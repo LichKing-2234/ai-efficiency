@@ -97,6 +97,10 @@ type CacheOptions struct {
 	NewToken       func() string
 	Sleep          func(context.Context, time.Duration) error
 	Metrics        readcache.Metrics
+	// QuotaMetrics and PoolMetrics record the two auxiliary read models
+	// (group quotas, OAuth pool usage) under their own cache names.
+	QuotaMetrics readcache.Metrics
+	PoolMetrics  readcache.Metrics
 }
 
 type ProviderResolver interface {

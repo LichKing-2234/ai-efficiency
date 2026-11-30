@@ -19,6 +19,8 @@ type Service struct {
 	encryptionKey string
 	cache         *Cache
 	poolContext   *poolContextCache
+	quotaCache    *auxCache[relay.UserUsageGroupQuotaState]
+	poolCache     *auxCache[relay.UserUsageGroupPoolUsageState]
 }
 
 type resolvedSubject struct {
@@ -35,7 +37,21 @@ type resolvedSubject struct {
 }
 
 func NewService(client *ent.Client, resolver ProviderResolver, encryptionKey string, cache *Cache) *Service {
-	return &Service{client: client, resolver: resolver, encryptionKey: encryptionKey, cache: cache, poolContext: &poolContextCache{}}
+	service := &Service{client: client, resolver: resolver, encryptionKey: encryptionKey, cache: cache, poolContext: &poolContextCache{}}
+	if cache != nil {
+		// Group quotas and pool usage are their own Redis read model: the
+		// dashboard snapshot is requested without quotas, so caching them only
+		// inside the snapshot leaves every reload paying the Relay roundtrips.
+		service.quotaCache = newAuxCache[relay.UserUsageGroupQuotaState](
+			cache.store, cache.options.Namespace, "group-quotas",
+			auxCacheFreshTTL, auxCacheStaleTTL, cache.options.Now, cache.options.QuotaMetrics,
+		)
+		service.poolCache = newAuxCache[relay.UserUsageGroupPoolUsageState](
+			cache.store, cache.options.Namespace, "group-pool-usage",
+			auxCacheFreshTTL, auxCacheStaleTTL, cache.options.Now, cache.options.PoolMetrics,
+		)
+	}
+	return service
 }
 
 func (s *Service) Dashboard(ctx context.Context, request Request) (*Snapshot, error) {
@@ -118,11 +134,53 @@ func (s *Service) GroupQuotas(ctx context.Context, request Request) (*GroupQuota
 			QuotaFreshness: QuotaFreshness{CacheStatus: "uncached", SourceStatus: "error"},
 		}, nil
 	}
+	if s.quotaCache != nil {
+		result, cacheErr := s.quotaCache.GetOrLoad(ctx, quotaDimensions(subject, request.Params), func(loadCtx context.Context) (relay.UserUsageGroupQuotaState, error) {
+			return s.loadQuotaAuthoritative(loadCtx, subject, request.Params)
+		})
+		if cacheErr != nil {
+			// Keep the panel up with an explicit unavailable state instead of
+			// failing the page; the cache contract only reaches here when no
+			// usable generation exists either.
+			return &GroupQuotaResponse{
+				GroupQuotas:    unavailableGroupQuotas(),
+				QuotaFreshness: QuotaFreshness{CacheStatus: "uncached", SourceStatus: "error"},
+			}, nil
+		}
+		asOf := result.AsOf
+		return &GroupQuotaResponse{
+			GroupQuotas:    result.Value,
+			QuotaFreshness: QuotaFreshness{AsOf: &asOf, CacheStatus: result.CacheStatus, SourceStatus: "ok"},
+		}, nil
+	}
 	quota, freshness, err := s.loadQuota(ctx, subject, request.Params)
 	if err != nil {
 		return nil, err
 	}
 	return &GroupQuotaResponse{GroupQuotas: quota, QuotaFreshness: freshness}, nil
+}
+
+// loadQuotaAuthoritative performs the quota read the cache stores. Unlike
+// loadQuota it surfaces origin failures so the cache can serve a fresh-enough
+// stale generation instead of caching an "unavailable" placeholder.
+func (s *Service) loadQuotaAuthoritative(ctx context.Context, subject *resolvedSubject, params relay.UserUsageDashboardParams) (relay.UserUsageGroupQuotaState, error) {
+	result, err := subject.origin.ReadUserUsageOrigin(ctx, relay.UserUsageOriginRequest{
+		Login:       subject.login,
+		Password:    subject.password,
+		RelayUserID: subject.relayUserID,
+		Params:      params,
+		Branches:    relay.UserUsageOriginBranches{Quota: true},
+	})
+	if err != nil {
+		return relay.UserUsageGroupQuotaState{}, err
+	}
+	if result == nil {
+		return relay.UserUsageGroupQuotaState{}, errors.New("quota origin returned an empty result")
+	}
+	if result.QuotaErr != nil {
+		return relay.UserUsageGroupQuotaState{}, result.QuotaErr
+	}
+	return mergeGroupQuotas(result.APIKeys, result.Subscriptions, quotaWindow(params)), nil
 }
 
 func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPoolUsageResponse, error) {
@@ -143,17 +201,36 @@ func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPo
 	if !ok {
 		return unavailablePoolUsageResponse(), nil
 	}
-	groups, err := subject.provider.ListAllowedGroupsForUser(ctx, subject.relayUserID)
-	if err != nil {
-		return unavailablePoolUsageResponse(), nil
-	}
-	groupIDs := make([]int64, 0, len(groups))
-	for _, group := range groups {
-		if group.ID > 0 {
-			groupIDs = append(groupIDs, group.ID)
+	loadPool := func(loadCtx context.Context) (relay.UserUsageGroupPoolUsageState, error) {
+		groups, err := subject.provider.ListAllowedGroupsForUser(loadCtx, subject.relayUserID)
+		if err != nil {
+			return relay.UserUsageGroupPoolUsageState{}, err
 		}
+		groupIDs := make([]int64, 0, len(groups))
+		for _, group := range groups {
+			if group.ID > 0 {
+				groupIDs = append(groupIDs, group.ID)
+			}
+		}
+		return reader.ReadGroupOAuthPoolUsage(loadCtx, groupIDs)
 	}
-	pool, err := reader.ReadGroupOAuthPoolUsage(ctx, groupIDs)
+	if s.poolCache != nil {
+		result, cacheErr := s.poolCache.GetOrLoad(ctx, poolDimensions(subject), loadPool)
+		if cacheErr != nil {
+			return unavailablePoolUsageResponse(), nil
+		}
+		s.attachPoolContext(ctx, subject, result.Value.Groups)
+		asOf := result.AsOf
+		return &GroupPoolUsageResponse{
+			PoolUsage: result.Value,
+			PoolUsageFreshness: PoolUsageFreshness{
+				AsOf:         &asOf,
+				CacheStatus:  result.CacheStatus,
+				SourceStatus: "ok",
+			},
+		}, nil
+	}
+	pool, err := loadPool(ctx)
 	if err != nil {
 		return unavailablePoolUsageResponse(), nil
 	}

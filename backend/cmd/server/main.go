@@ -389,6 +389,8 @@ func main() {
 			// being preempted by the flight deadline.
 			RefreshTimeout: personalusage.DefaultRefreshTimeout,
 			Metrics:        cacheMetrics.personalUsage,
+			QuotaMetrics:   cacheMetrics.groupQuotas,
+			PoolMetrics:    cacheMetrics.groupPoolUsage,
 		},
 	)
 	if err != nil {

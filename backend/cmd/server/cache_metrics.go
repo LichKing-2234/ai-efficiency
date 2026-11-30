@@ -18,6 +18,8 @@ type productionCacheMetrics struct {
 	teamUsageOrg        readcache.Metrics
 	teamUsageOrigin     readcache.Metrics
 	workItemsCounts     readcache.Metrics
+	groupQuotas         readcache.Metrics
+	groupPoolUsage      readcache.Metrics
 }
 
 func newProductionCacheMetrics(metrics *telemetry.Metrics) productionCacheMetrics {
@@ -33,6 +35,8 @@ func newProductionCacheMetrics(metrics *telemetry.Metrics) productionCacheMetric
 		teamUsageOrg:        metrics.CacheRecorder("team_usage_organization"),
 		teamUsageOrigin:     metrics.CacheRecorder("team_usage_origin"),
 		workItemsCounts:     metrics.CacheRecorder("work_items_counts"),
+		groupQuotas:         metrics.CacheRecorder("personal_group_quotas"),
+		groupPoolUsage:      metrics.CacheRecorder("personal_group_pool_usage"),
 	}
 }
 
@@ -50,15 +54,17 @@ func (m productionCacheMetrics) newTeamUsagePrewarmReader(cache *teamusage.Prewa
 
 func (m productionCacheMetrics) recorders() map[string]readcache.Metrics {
 	return map[string]readcache.Metrics{
-		"personal_usage":          m.personalUsage,
-		"provider_metadata":       m.providerMetadata,
-		"representative_scope":    m.representativeScope,
-		"repository_inventory":    m.repositoryInventory,
-		"team_usage_summary":      m.teamUsageSummary,
-		"team_usage_trend":        m.teamUsageTrend,
-		"team_usage_members":      m.teamUsageMembers,
-		"team_usage_organization": m.teamUsageOrg,
-		"team_usage_origin":       m.teamUsageOrigin,
-		"work_items_counts":       m.workItemsCounts,
+		"personal_usage":            m.personalUsage,
+		"provider_metadata":         m.providerMetadata,
+		"representative_scope":      m.representativeScope,
+		"repository_inventory":      m.repositoryInventory,
+		"team_usage_summary":        m.teamUsageSummary,
+		"team_usage_trend":          m.teamUsageTrend,
+		"team_usage_members":        m.teamUsageMembers,
+		"team_usage_organization":   m.teamUsageOrg,
+		"team_usage_origin":         m.teamUsageOrigin,
+		"work_items_counts":         m.workItemsCounts,
+		"personal_group_quotas":     m.groupQuotas,
+		"personal_group_pool_usage": m.groupPoolUsage,
 	}
 }
