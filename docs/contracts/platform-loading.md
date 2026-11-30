@@ -59,6 +59,17 @@ Refresh behavior preserves these invariants:
 - Values are size- and schema-validated before use. A version or authority-guard
   change selects another key or rejects the old value.
 
+### Personal usage side reads
+
+The personal usage page makes three Relay-backed reads. The dashboard snapshot
+has its own read model; group quotas (`/user/usage/group-quotas`) and OAuth pool
+usage (`/user/usage/group-pool-usage`) have a shared auxiliary read model
+(`personal_group_quotas`, `personal_group_pool_usage`) keyed by provider and
+configuration version, actor, relay user, binding version, and (for quotas) the
+requested window. Entries are fresh for 60 seconds and servable as stale for 15
+minutes, refresh single-flight with stale-if-error, and never cache an origin
+failure as a value. Pool usage is current state, so its key omits the window.
+
 A cache may be fresh-only or may define a soft and hard freshness window. A
 stale value is returned only when its owning contract permits stale-if-error,
 the authoritative refresh fails with an eligible transient error, and the hard

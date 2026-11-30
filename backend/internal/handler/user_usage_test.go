@@ -239,12 +239,25 @@ func TestUserUsageGroupQuotasReturnsOnlyFreshQuotaProjection(t *testing.T) {
 		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
 	}
 	response := decodeUserUsageData[personalusage.GroupQuotaResponse](t, recorder)
-	if response.GroupQuotas.Status != "ok" || response.QuotaFreshness.CacheStatus != "uncached" || response.QuotaFreshness.AsOf == nil {
+	if response.GroupQuotas.Status != "ok" || response.QuotaFreshness.CacheStatus != "miss" || response.QuotaFreshness.AsOf == nil {
 		t.Fatalf("quota response = %+v", response)
 	}
 	requests := fixture.stub.requestSnapshot()
 	if len(requests) != 1 || requests[0].Branches.Usage || !requests[0].Branches.Quota {
 		t.Fatalf("origin requests = %+v, want one quota-only read", requests)
+	}
+
+	// The same window is served from the Redis read model on the next reload.
+	again := fixture.get("/api/v1/user/usage/group-quotas?start_date=2026-07-01&end_date=2026-07-15")
+	if again.Code != http.StatusOK {
+		t.Fatalf("second status = %d, want 200; body=%s", again.Code, again.Body.String())
+	}
+	cached := decodeUserUsageData[personalusage.GroupQuotaResponse](t, again)
+	if cached.QuotaFreshness.CacheStatus != "fresh" {
+		t.Fatalf("second quota freshness = %+v, want a fresh cache hit", cached.QuotaFreshness)
+	}
+	if after := fixture.stub.requestSnapshot(); len(after) != 1 {
+		t.Fatalf("origin requests after cache hit = %d, want still 1", len(after))
 	}
 	var raw map[string]any
 	if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
