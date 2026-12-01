@@ -391,6 +391,7 @@ func main() {
 			Metrics:        cacheMetrics.personalUsage,
 			QuotaMetrics:   cacheMetrics.groupQuotas,
 			PoolMetrics:    cacheMetrics.groupPoolUsage,
+			StatsMetrics:   cacheMetrics.usageStats,
 		},
 	)
 	if err != nil {

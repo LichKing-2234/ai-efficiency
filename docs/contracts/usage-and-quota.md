@@ -308,6 +308,24 @@ accepted). Keys owned by other clients are never attributed.
   silently smaller team total.
 
 
+## Personal usage dashboard sections
+
+The personal usage page reads four independent projections: the snapshot
+(dashboard range, trend, models), the all-time stats cards, group quotas, and
+OAuth pool usage. Each has its own request, cache, and section-level state:
+
+- `GET /user/usage/dashboard` returns the range snapshot and never requires the
+  all-time stats. A failing section is named in `section_errors` while the rest
+  of the snapshot renders.
+- `GET /user/usage/stats` serves the all-time stats projection from its own read
+  model (fresh 5 minutes, stale 1 hour) and answers `available: false` plus an
+  error reason when the Relay stats query cannot complete, so the cards show an
+  unavailable state instead of blanking the page.
+- The all-time stats query is the slow one (tens of seconds for accounts with
+  over a million requests); it runs on a 30s budget with a derived HTTP client
+  whose response-header timeout matches, while the shared client keeps its
+  stricter limits.
+
 ## Failure Boundaries
 
 - Usage authorization, current Directory scope, and current group membership

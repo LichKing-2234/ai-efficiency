@@ -20,6 +20,7 @@ type productionCacheMetrics struct {
 	workItemsCounts     readcache.Metrics
 	groupQuotas         readcache.Metrics
 	groupPoolUsage      readcache.Metrics
+	usageStats          readcache.Metrics
 }
 
 func newProductionCacheMetrics(metrics *telemetry.Metrics) productionCacheMetrics {
@@ -37,6 +38,7 @@ func newProductionCacheMetrics(metrics *telemetry.Metrics) productionCacheMetric
 		workItemsCounts:     metrics.CacheRecorder("work_items_counts"),
 		groupQuotas:         metrics.CacheRecorder("personal_group_quotas"),
 		groupPoolUsage:      metrics.CacheRecorder("personal_group_pool_usage"),
+		usageStats:          metrics.CacheRecorder("personal_usage_stats"),
 	}
 }
 
@@ -66,5 +68,6 @@ func (m productionCacheMetrics) recorders() map[string]readcache.Metrics {
 		"work_items_counts":         m.workItemsCounts,
 		"personal_group_quotas":     m.groupQuotas,
 		"personal_group_pool_usage": m.groupPoolUsage,
+		"personal_usage_stats":      m.usageStats,
 	}
 }

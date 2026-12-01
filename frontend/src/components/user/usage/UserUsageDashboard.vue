@@ -120,11 +120,12 @@
         </template>
       </Suspense>
       <UsageStatsCards
-        :stats="currentSnapshot?.stats ?? null"
+        :stats="usageStats ?? currentSnapshot?.stats ?? null"
         :trend="currentSnapshot?.trend ?? []"
         :range-label="snapshotRangeLabel"
         :hide-cost="props.homeMode"
-        :loading="usageLoading && !!currentSnapshot"
+        :loading="(usageLoading || statsLoading) && !!currentSnapshot"
+        :stats-error="statsError"
         :credits="creditsForCard"
       />
       <div v-if="hasUsableUsage" class="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
@@ -161,7 +162,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { createQuotaResetRequest, getQuotaResetOptions } from '@/api/quotaReset'
-import { getUserKiroUsage, getUserUsageDashboard, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
+import { getUserKiroUsage, getUserUsageDashboard, getUserUsageStats, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
 import UsageRangePicker from '@/components/usage/UsageRangePicker.vue'
 import { presetSelection, quotaWindowForSelection, rangeGranularity } from '@/utils/usageRange'
 import type { UsageRangeSelection } from '@/utils/usageRange'
@@ -176,6 +177,7 @@ import type {
   UpdateTeamUsageRateMultiplierRequest,
   UserUsageDashboardParams,
   UserUsageDashboardSnapshot,
+  UserUsageDashboardStats,
   UserUsageGroupPoolUsageState,
   UserUsageGroupQuotaState,
   UserUsageKiroDay,
@@ -233,6 +235,10 @@ const { t } = useI18n()
 const route = useRoute()
 let requestGeneration = 0
 let usageController: AbortController | null = null
+let statsController: AbortController | null = null
+const usageStats = ref<UserUsageDashboardStats | null>(null)
+const statsLoading = ref(false)
+const statsError = ref('')
 let quotaController: AbortController | null = null
 let poolController: AbortController | null = null
 let kiroController: AbortController | null = null
@@ -241,7 +247,12 @@ const currentSnapshot = computed(() => snapshot.value)
 const currentGroupQuotas = computed(() => props.memberRoute ? currentSnapshot.value?.group_quotas ?? null : personalQuotas.value)
 const setupRequired = computed(() => !props.homeMode && currentSnapshot.value?.configured === false)
 const usageIsStale = computed(() => currentSnapshot.value?.usage_freshness?.cache_status === 'stale')
-const hasUsableUsage = computed(() => currentSnapshot.value?.configured === true && currentSnapshot.value?.stats != null)
+const hasUsableUsage = computed(() => {
+  const snapshot = currentSnapshot.value
+  if (snapshot?.configured !== true) return false
+  return snapshot.stats != null || usageStats.value != null
+    || (snapshot.trend?.length ?? 0) > 0 || (snapshot.models?.length ?? 0) > 0
+})
 const selectedRangeLabel = computed(() => rangeLabel(rangeSelection.value))
 const selectedQuotaWindow = computed(() => quotaWindowForSelection(rangeSelection.value))
 const snapshotRangeLabel = computed(() => rangeLabel(snapshotSelection.value))
@@ -302,10 +313,12 @@ function routeSubjectUserID() {
 
 function abortPersonalRequests() {
   usageController?.abort()
+  statsController?.abort()
   quotaController?.abort()
   poolController?.abort()
   kiroController?.abort()
   usageController = null
+  statsController = null
   quotaController = null
   poolController = null
   kiroController = null
@@ -335,6 +348,9 @@ async function loadMemberDashboard(generation: number, requestedRange: UsageRang
   quotaLoading.value = false
   usageErrorKind.value = ''
   selectedSubjectSubscriptions.value = []
+  usageStats.value = null
+  statsLoading.value = false
+  statsError.value = ''
   kiroUsage.value = null
   kiroLoading.value = false
   memberCredits.value = null
@@ -373,11 +389,16 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
   const nextQuotaController = new AbortController()
   const nextPoolController = new AbortController()
   const nextKiroController = new AbortController()
+  const nextStatsController = new AbortController()
   usageController = nextUsageController
+  statsController = nextStatsController
   quotaController = nextQuotaController
   poolController = nextPoolController
   kiroController = nextKiroController
   usageLoading.value = true
+  statsLoading.value = true
+  usageStats.value = null
+  statsError.value = ''
   quotaLoading.value = true
   personalQuotas.value = null
   personalPoolUsage.value = null
@@ -400,6 +421,29 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
     })
     .finally(() => {
       if (generation === requestGeneration) usageLoading.value = false
+    })
+
+  // The all-time stats read is slow for heavy accounts; keep it off the main
+  // snapshot so the trend and model panels render without it.
+  const statsTask = getUserUsageStats(params, nextStatsController.signal)
+    .then((response) => {
+      if (generation !== requestGeneration || nextStatsController.signal.aborted) return
+      const data = response.data.data
+      if (data?.available && data.stats) {
+        usageStats.value = data.stats
+        statsError.value = ''
+        return
+      }
+      usageStats.value = null
+      statsError.value = data?.error || 'unavailable'
+    })
+    .catch((error: any) => {
+      if (generation !== requestGeneration || isCanceled(error, nextStatsController.signal)) return
+      usageStats.value = null
+      statsError.value = 'unavailable'
+    })
+    .finally(() => {
+      if (generation === requestGeneration) statsLoading.value = false
     })
 
   const quotaTask = getUserUsageGroupQuotas(params, nextQuotaController.signal)
@@ -443,7 +487,7 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
       if (generation === requestGeneration) kiroLoading.value = false
     })
 
-  await Promise.allSettled([usageTask, quotaTask, poolTask, kiroTask])
+  await Promise.allSettled([usageTask, statsTask, quotaTask, poolTask, kiroTask])
 }
 
 async function handleMultiplierConfirm(event: { subjectUserId: number; groupID: string; payload: UpdateTeamUsageRateMultiplierRequest }) {

@@ -5,7 +5,7 @@ import { createRouter, createMemoryHistory } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import DashboardView from '@/views/DashboardView.vue'
 import { setLocale } from '@/i18n'
-import { getUserUsageDashboard, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
+import { getUserUsageDashboard, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas, getUserUsageStats } from '@/api/userUsage'
 import { getTeamUsageScope } from '@/api/teamUsage'
 import { withTeleportedContent } from './helpers/teleport'
 
@@ -24,6 +24,9 @@ vi.mock('@/api/userUsage', () => ({
         models: [],
       },
     },
+  })),
+  getUserUsageStats: vi.fn(() => Promise.resolve({
+    data: { data: { stats: null, available: false, error: 'unavailable' } },
   })),
   getUserUsageGroupQuotas: vi.fn(() => Promise.resolve({
     data: {
@@ -1913,5 +1916,77 @@ describe('DashboardView', () => {
     expect(wrapper.text()).toContain('Usage dashboard is temporarily unavailable')
     expect(wrapper.text()).not.toContain('Complete AI setup first')
     expect(wrapper.text()).not.toContain('Go to AI Setup & Configuration')
+  })
+})
+
+describe('DashboardView decoupled stats', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    setLocale('en-US')
+    vi.clearAllMocks()
+    ;(getTeamUsageScope as any).mockResolvedValue({
+      data: { data: { is_representative: false, departments: null } },
+    })
+  })
+
+  function mountDashboard() {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'Dashboard', component: DashboardView },
+        { path: '/user', name: 'User', component: { template: '<div />' } },
+        { path: '/activity', name: 'Activity', component: { template: '<div />' } },
+      ],
+    })
+    return router.push('/').then(() => mount(DashboardView, { global: { plugins: [createPinia(), router] } }))
+  }
+
+  it('renders trend and models even when the standalone stats read fails', async () => {
+    const snapshot = {
+      ...usageSnapshot,
+      stats: null,
+      section_errors: { stats: 'unavailable' },
+    }
+    ;(getUserUsageDashboard as any).mockResolvedValue({ data: { data: snapshot } })
+    ;(getUserUsageStats as any).mockResolvedValue({
+      data: { data: { stats: null, available: false, error: 'timeout' } },
+    })
+    ;(getUserUsageGroupQuotas as any).mockResolvedValue({
+      data: { data: { group_quotas: { status: 'empty', unit_label: 'USD', groups: [] }, quota_freshness: { as_of: null, cache_status: 'miss', source_status: 'ok' } } },
+    })
+    ;(getUserUsageGroupPoolUsage as any).mockResolvedValue({
+      data: { data: { group_pool_usage: { status: 'empty', groups: [] }, pool_usage_freshness: { as_of: null, cache_status: 'miss', source_status: 'ok' } } },
+    })
+
+    const wrapper = await mountDashboard()
+    await flushPromises()
+
+    // The page keeps the charts and says the stats section is unavailable
+    // instead of blanking the whole usage view.
+    expect(wrapper.text()).not.toContain('Usage service is busy')
+    expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).toContain('--')
+    expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).toContain('Stats are unavailable')
+    expect(wrapper.text()).toContain('30 Days Requests')
+  })
+
+  it('fills the stats cards from the standalone stats read', async () => {
+    ;(getUserUsageDashboard as any).mockResolvedValue({
+      data: { data: { ...usageSnapshot, stats: null } },
+    })
+    ;(getUserUsageStats as any).mockResolvedValue({
+      data: { data: { stats: usageSnapshot.stats, available: true, cache_status: 'miss' } },
+    })
+    ;(getUserUsageGroupQuotas as any).mockResolvedValue({
+      data: { data: { group_quotas: { status: 'empty', unit_label: 'USD', groups: [] }, quota_freshness: { as_of: null, cache_status: 'miss', source_status: 'ok' } } },
+    })
+    ;(getUserUsageGroupPoolUsage as any).mockResolvedValue({
+      data: { data: { group_pool_usage: { status: 'empty', groups: [] }, pool_usage_freshness: { as_of: null, cache_status: 'miss', source_status: 'ok' } } },
+    })
+
+    const wrapper = await mountDashboard()
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).toContain('ms')
+    expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).not.toContain('Stats are unavailable')
   })
 })

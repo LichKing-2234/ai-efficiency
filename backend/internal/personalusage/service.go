@@ -21,6 +21,7 @@ type Service struct {
 	poolContext   *poolContextCache
 	quotaCache    *auxCache[relay.UserUsageGroupQuotaState]
 	poolCache     *auxCache[relay.UserUsageGroupPoolUsageState]
+	statsCache    *auxCache[relay.UserUsageDashboardStats]
 }
 
 type resolvedSubject struct {
@@ -50,6 +51,12 @@ func NewService(client *ent.Client, resolver ProviderResolver, encryptionKey str
 			cache.store, cache.options.Namespace, "group-pool-usage",
 			auxCacheFreshTTL, auxCacheStaleTTL, cache.options.Now, cache.options.PoolMetrics,
 		)
+		// The all-time stats query is the slow one (tens of seconds for heavy
+		// accounts), so it gets its own cache and its own request path.
+		service.statsCache = newAuxCache[relay.UserUsageDashboardStats](
+			cache.store, cache.options.Namespace, "usage-stats",
+			usageStatsFreshTTL, usageStatsStaleTTL, cache.options.Now, cache.options.StatsMetrics,
+		)
 	}
 	return service
 }
@@ -77,8 +84,9 @@ func (s *Service) Dashboard(ctx context.Context, request Request) (*Snapshot, er
 	loader := func(loadCtx context.Context, includeQuota bool) (OriginLoadResult, error) {
 		originResult, originErr := subject.origin.ReadUserUsageOrigin(loadCtx, relay.UserUsageOriginRequest{
 			Login: subject.login, Password: subject.password, RelayUserID: subject.relayUserID,
-			Params:   request.Params,
-			Branches: relay.UserUsageOriginBranches{Usage: true, Quota: includeQuota},
+			Params:    request.Params,
+			Branches:  relay.UserUsageOriginBranches{Usage: true, Quota: includeQuota},
+			SkipStats: true,
 		})
 		if originErr != nil {
 			return OriginLoadResult{}, originErr
@@ -95,7 +103,11 @@ func (s *Service) Dashboard(ctx context.Context, request Request) (*Snapshot, er
 		if loadCtx.Err() != nil {
 			return OriginLoadResult{}, loadCtx.Err()
 		}
-		loaded := OriginLoadResult{Usage: originResult.Usage, UsageErr: originResult.UsageErr}
+		loaded := OriginLoadResult{
+			Usage:         originResult.Usage,
+			UsageErr:      originResult.UsageErr,
+			SectionErrors: sectionErrorStrings(originResult.SectionErrors),
+		}
 		if includeQuota {
 			loaded.Quota, loaded.QuotaFreshness = quotaResult(originResult, s.cache.now(), request.Params)
 			loaded.QuotaLoaded = true
@@ -118,6 +130,59 @@ func (s *Service) Dashboard(ctx context.Context, request Request) (*Snapshot, er
 		result.QuotaLoaded = true
 	}
 	return snapshotFromResult(result, request.IncludeGroupQuotas), nil
+}
+
+// Stats reads the all-time stats projection on its own. It never fails the
+// page: an unavailable read is reported as a section-level state.
+func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, error) {
+	if err := validateRequest(request); err != nil {
+		return nil, err
+	}
+	subject, err := s.resolveSubjectWithOptions(ctx, request.UserID, false)
+	if err != nil {
+		return nil, err
+	}
+	if !subject.configured {
+		return &StatsResponse{Available: false, Error: "not_configured"}, nil
+	}
+	reader, ok := subject.origin.(relay.UserUsageStatsReader)
+	if !ok {
+		return &StatsResponse{Available: false, Error: "unsupported"}, nil
+	}
+	load := func(loadCtx context.Context) (relay.UserUsageDashboardStats, error) {
+		stats, err := reader.ReadUserUsageStats(loadCtx, subject.login, subject.password)
+		if err != nil {
+			return relay.UserUsageDashboardStats{}, err
+		}
+		return *stats, nil
+	}
+	if s.statsCache == nil {
+		stats, loadErr := load(ctx)
+		if loadErr != nil {
+			return &StatsResponse{Available: false, Error: "timeout"}, nil
+		}
+		asOf := s.cache.now()
+		return &StatsResponse{Stats: &stats, Available: true, AsOf: &asOf}, nil
+	}
+	result, cacheErr := s.statsCache.GetOrLoad(ctx, statsDimensions(subject), load)
+	if cacheErr != nil {
+		return &StatsResponse{Available: false, Error: "timeout"}, nil
+	}
+	asOf := result.AsOf
+	return &StatsResponse{Stats: &result.Value, Available: true, AsOf: &asOf, CacheStatus: result.CacheStatus}, nil
+}
+
+func sectionErrorStrings(sectionErrors map[string]error) map[string]string {
+	if len(sectionErrors) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(sectionErrors))
+	for section, err := range sectionErrors {
+		if err != nil {
+			out[section] = "unavailable"
+		}
+	}
+	return out
 }
 
 func (s *Service) GroupQuotas(ctx context.Context, request Request) (*GroupQuotaResponse, error) {
@@ -366,6 +431,7 @@ func snapshotFromResult(result *CacheResult, includeQuota bool) *Snapshot {
 		Trend:          append([]relay.UserUsageTrendPoint{}, result.Usage.Trend...),
 		Models:         append([]relay.UserUsageModelStat{}, result.Usage.Models...),
 		UsageFreshness: &result.UsageFreshness,
+		SectionErrors:  result.SectionErrors,
 	}
 	if includeQuota {
 		quota := result.Quota

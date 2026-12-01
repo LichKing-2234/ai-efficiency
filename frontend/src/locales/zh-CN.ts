@@ -337,6 +337,7 @@ const zhCN = {
   'usageDashboard.unavailable': '用量概览暂时不可用',
   'usageDashboard.staleSnapshot': '实时用量暂时不可用，当前展示最近一次快照。',
   'usageDashboard.retryHelp': '检查接入配置后再刷新。',
+  'usageDashboard.statsUnavailable': '统计暂不可用（其余数据已加载）',
   'usageDashboard.transientErrorTitle': '用量服务暂时繁忙',
   'usageDashboard.transientErrorHelp': '上游用量服务响应超时，请稍后重试。',
   'usageDashboard.unexpectedErrorHelp': '请稍后重试；若持续失败，请联系管理员。',

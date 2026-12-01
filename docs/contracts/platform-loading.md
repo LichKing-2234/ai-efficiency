@@ -61,7 +61,10 @@ Refresh behavior preserves these invariants:
 
 ### Personal usage side reads
 
-The personal usage page makes three Relay-backed reads. The dashboard snapshot
+The personal usage page makes four Relay-backed reads (snapshot, all-time
+stats, group quotas, OAuth pool usage), each with its own read model and section
+state; a slow or failing projection shows a section placeholder instead of
+failing the page. The dashboard snapshot
 has its own read model; group quotas (`/user/usage/group-quotas`) and OAuth pool
 usage (`/user/usage/group-pool-usage`) have a shared auxiliary read model
 (`personal_group_quotas`, `personal_group_pool_usage`) keyed by provider and

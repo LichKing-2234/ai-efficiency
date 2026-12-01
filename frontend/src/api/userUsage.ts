@@ -6,11 +6,19 @@ import type {
   UserUsageGroupPoolUsageResponse,
   UserUsageGroupQuotaResponse,
   UserUsageKiroSnapshot,
+  UserUsageStatsResponse,
 } from '@/types'
 
 export function getUserUsageDashboard(params: UserUsageDashboardParams, signal?: AbortSignal) {
   return client.get<ApiResponse<UserUsageDashboardSnapshot>>('/user/usage/dashboard', {
     params: { ...params, include_group_quotas: false },
+    signal,
+  })
+}
+
+export function getUserUsageStats(params: UserUsageDashboardParams, signal?: AbortSignal) {
+  return client.get<ApiResponse<UserUsageStatsResponse>>('/user/usage/stats', {
+    params: { start_date: params.start_date, end_date: params.end_date, granularity: params.granularity, timezone: params.timezone },
     signal,
   })
 }
