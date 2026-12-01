@@ -739,6 +739,25 @@ export interface DirectoryOffboardingCandidateListResponse {
   total: number
 }
 
+export interface DirectoryOffboardingWhitelistEntry {
+  user_id: number
+  username: string
+  email: string
+  auth_source: string
+  relay_user_id: number
+  reason: string
+  added_by_user_id: number
+  created_at: string
+  in_directory: boolean
+}
+
+export interface DirectoryOffboardingWhitelistListResponse {
+  items: DirectoryOffboardingWhitelistEntry[]
+  page: number
+  page_size: number
+  total: number
+}
+
 export interface DirectoryOffboardingAction {
   id: number
   source_id: number

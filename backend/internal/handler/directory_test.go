@@ -22,6 +22,10 @@ type fakeDirectoryService struct {
 	runListRequest    directorysync.RunListRequest
 	runPage           *directorysync.RunPage
 	runDetail         *ent.DirectorySyncRun
+	whitelistParams   directorysync.OffboardingWhitelistListParams
+	whitelistPage     *directorysync.OffboardingWhitelistPage
+	whitelistAddReq   directorysync.AddOffboardingWhitelistRequest
+	whitelistRemoved  int
 	offboardingParams directorysync.OffboardingCandidateListParams
 	offboardingPage   *directorysync.OffboardingCandidatePage
 	countCall         int
@@ -117,6 +121,33 @@ func (f *fakeDirectoryService) CountOffboardingCandidates(context.Context, int) 
 func (f *fakeDirectoryService) DisableRelayUserForCandidate(_ context.Context, req directorysync.DisableCandidateRequest) (*ent.DirectoryOffboardingAction, error) {
 	f.disableReq = req
 	return &ent.DirectoryOffboardingAction{ID: 8, SourceID: req.SourceID, UserID: req.UserID, Status: "succeeded"}, nil
+}
+
+func (f *fakeDirectoryService) ListOffboardingWhitelist(_ context.Context, params directorysync.OffboardingWhitelistListParams) (*directorysync.OffboardingWhitelistPage, error) {
+	f.whitelistParams = params
+	if f.whitelistPage != nil {
+		return f.whitelistPage, nil
+	}
+	return &directorysync.OffboardingWhitelistPage{
+		Items: []directorysync.OffboardingWhitelistEntry{{
+			UserID:      11,
+			Username:    "carol",
+			Email:       "carol@example.com",
+			RelayUserID: 101,
+			Reason:      "external advisor",
+		}},
+		Page: 1, PageSize: 20, Total: 1,
+	}, nil
+}
+
+func (f *fakeDirectoryService) AddOffboardingWhitelist(_ context.Context, req directorysync.AddOffboardingWhitelistRequest) (*directorysync.OffboardingWhitelistEntry, error) {
+	f.whitelistAddReq = req
+	return &directorysync.OffboardingWhitelistEntry{UserID: req.UserID, Reason: req.Reason}, nil
+}
+
+func (f *fakeDirectoryService) RemoveOffboardingWhitelist(_ context.Context, userID int) error {
+	f.whitelistRemoved = userID
+	return nil
 }
 
 func TestDirectoryHandlerValidateSource(t *testing.T) {

@@ -619,6 +619,34 @@ var (
 			},
 		},
 	}
+	// DirectoryOffboardingWhitelistsColumns holds the columns for the "directory_offboarding_whitelists" table.
+	DirectoryOffboardingWhitelistsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "user_id", Type: field.TypeInt},
+		{Name: "relay_user_id", Type: field.TypeInt},
+		{Name: "reason", Type: field.TypeString},
+		{Name: "added_by_user_id", Type: field.TypeInt},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+	}
+	// DirectoryOffboardingWhitelistsTable holds the schema information for the "directory_offboarding_whitelists" table.
+	DirectoryOffboardingWhitelistsTable = &schema.Table{
+		Name:       "directory_offboarding_whitelists",
+		Columns:    DirectoryOffboardingWhitelistsColumns,
+		PrimaryKey: []*schema.Column{DirectoryOffboardingWhitelistsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "directoryoffboardingwhitelist_user_id",
+				Unique:  true,
+				Columns: []*schema.Column{DirectoryOffboardingWhitelistsColumns[1]},
+			},
+			{
+				Name:    "directoryoffboardingwhitelist_relay_user_id",
+				Unique:  false,
+				Columns: []*schema.Column{DirectoryOffboardingWhitelistsColumns[2]},
+			},
+		},
+	}
 	// DirectorySourcesColumns holds the columns for the "directory_sources" table.
 	DirectorySourcesColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeInt, Increment: true},
@@ -1909,6 +1937,7 @@ var (
 		DirectoryMembersTable,
 		DirectoryMemberDepartmentsTable,
 		DirectoryOffboardingActionsTable,
+		DirectoryOffboardingWhitelistsTable,
 		DirectorySourcesTable,
 		DirectorySyncRunsTable,
 		OwnerAccountOperationsTable,

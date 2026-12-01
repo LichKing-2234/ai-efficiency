@@ -177,6 +177,18 @@ func (f DirectoryOffboardingActionFunc) Mutate(ctx context.Context, m ent.Mutati
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.DirectoryOffboardingActionMutation", m)
 }
 
+// The DirectoryOffboardingWhitelistFunc type is an adapter to allow the use of ordinary
+// function as DirectoryOffboardingWhitelist mutator.
+type DirectoryOffboardingWhitelistFunc func(context.Context, *ent.DirectoryOffboardingWhitelistMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f DirectoryOffboardingWhitelistFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.DirectoryOffboardingWhitelistMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.DirectoryOffboardingWhitelistMutation", m)
+}
+
 // The DirectorySourceFunc type is an adapter to allow the use of ordinary
 // function as DirectorySource mutator.
 type DirectorySourceFunc func(context.Context, *ent.DirectorySourceMutation) (ent.Value, error)

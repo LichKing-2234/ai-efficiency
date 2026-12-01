@@ -48,6 +48,9 @@ type DirectoryMemberDepartment func(*sql.Selector)
 // DirectoryOffboardingAction is the predicate function for directoryoffboardingaction builders.
 type DirectoryOffboardingAction func(*sql.Selector)
 
+// DirectoryOffboardingWhitelist is the predicate function for directoryoffboardingwhitelist builders.
+type DirectoryOffboardingWhitelist func(*sql.Selector)
+
 // DirectorySource is the predicate function for directorysource builders.
 type DirectorySource func(*sql.Selector)
 

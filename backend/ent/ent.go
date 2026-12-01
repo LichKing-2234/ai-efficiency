@@ -26,6 +26,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/directorymember"
 	"github.com/ai-efficiency/backend/ent/directorymemberdepartment"
 	"github.com/ai-efficiency/backend/ent/directoryoffboardingaction"
+	"github.com/ai-efficiency/backend/ent/directoryoffboardingwhitelist"
 	"github.com/ai-efficiency/backend/ent/directorysource"
 	"github.com/ai-efficiency/backend/ent/directorysyncrun"
 	"github.com/ai-efficiency/backend/ent/owneraccountoperation"
@@ -129,6 +130,7 @@ func checkColumn(table, column string) error {
 			directorymember.Table:               directorymember.ValidColumn,
 			directorymemberdepartment.Table:     directorymemberdepartment.ValidColumn,
 			directoryoffboardingaction.Table:    directoryoffboardingaction.ValidColumn,
+			directoryoffboardingwhitelist.Table: directoryoffboardingwhitelist.ValidColumn,
 			directorysource.Table:               directorysource.ValidColumn,
 			directorysyncrun.Table:              directorysyncrun.ValidColumn,
 			owneraccountoperation.Table:         owneraccountoperation.ValidColumn,

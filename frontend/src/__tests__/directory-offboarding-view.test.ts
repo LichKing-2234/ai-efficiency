@@ -11,6 +11,9 @@ import { withTeleportedContent } from './helpers/teleport'
 vi.mock('@/api/directory', () => ({
   listDirectoryOffboardingCandidates: vi.fn(),
   disableDirectoryRelayUser: vi.fn(),
+  listDirectoryOffboardingWhitelist: vi.fn(),
+  addDirectoryOffboardingWhitelist: vi.fn(),
+  removeDirectoryOffboardingWhitelist: vi.fn(),
 }))
 
 vi.mock('@/api/workItems', () => ({
@@ -63,6 +66,33 @@ function candidatePage(items: ReturnType<typeof candidate>[], page = 1, total = 
   }
 }
 
+function whitelistEntry(userID: number, username: string, email: string) {
+  return {
+    user_id: userID,
+    username,
+    email,
+    auth_source: 'relay_sso',
+    relay_user_id: userID + 90,
+    reason: 'external advisor without a directory record',
+    added_by_user_id: 1,
+    created_at: '2026-11-20T08:00:00Z',
+    in_directory: false,
+  }
+}
+
+function whitelistPage(items: ReturnType<typeof whitelistEntry>[], page = 1, total = items.length, pageSize = 20) {
+  return {
+    data: {
+      data: {
+        items,
+        page,
+        page_size: pageSize,
+        total,
+      },
+    },
+  }
+}
+
 function countsResponse(total: number) {
   return {
     data: {
@@ -93,6 +123,9 @@ async function mountOffboarding(configureMocks?: (api: any) => void, path = '/ad
     candidate(7, 'bob', 'bob@example.org'),
   ]))
   api.disableDirectoryRelayUser.mockResolvedValue({ data: { data: { id: 8, status: 'succeeded' } } })
+  api.listDirectoryOffboardingWhitelist.mockResolvedValue(whitelistPage([whitelistEntry(11, 'carol', 'carol@example.com')]))
+  api.addDirectoryOffboardingWhitelist.mockResolvedValue({ data: { data: { user_id: 7 } } })
+  api.removeDirectoryOffboardingWhitelist.mockResolvedValue({ data: { data: { removed: true } } })
   configureMocks?.(api)
 
   const pinia = createPinia()
@@ -380,5 +413,86 @@ describe('DirectoryOffboardingView', () => {
 
     await wrapper.get('[data-testid="disable-relay-user-7"]').trigger('click')
     expect(wrapper.text()).toContain('不会自动移除现有订阅')
+  })
+  it('keeps whitelisted users out of the candidate view and on their own tab', async () => {
+    const { wrapper, api } = await mountOffboarding()
+
+    expect(wrapper.find('[data-testid="offboarding-tab-candidates"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="offboarding-tab-candidates"]').text()).toContain('Pending review')
+    expect(api.listDirectoryOffboardingWhitelist).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="offboarding-tab-whitelist"]').trigger('click')
+    await flushPromises()
+
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenCalledWith({ q: '', page: 1, page_size: 20 })
+    expect(wrapper.find('[data-testid="offboarding-work-surface"]').exists()).toBe(false)
+    const surface = wrapper.get('[data-testid="offboarding-whitelist-surface"]')
+    expect(surface.find('[data-testid="offboarding-whitelist-11"]').exists()).toBe(true)
+    expect(surface.find('[data-testid="disable-relay-user-11"]').exists()).toBe(false)
+    expect(surface.text()).toContain('external advisor without a directory record')
+    expect(wrapper.get('[data-testid="offboarding-whitelist-notice"]').text())
+      .toContain('neither disables nor grants upstream AI access')
+  })
+
+  it('flags whitelist entries that are back in the directory', async () => {
+    const { wrapper } = await mountOffboarding((api) => {
+      api.listDirectoryOffboardingWhitelist.mockResolvedValue(whitelistPage([
+        { ...whitelistEntry(11, 'carol', 'carol@example.com'), in_directory: true },
+      ]))
+    }, '/admin/directory/offboarding?tab=whitelist')
+
+    expect(wrapper.get('[data-testid="offboarding-whitelist-in-directory"]').text()).toBe('Back in the directory')
+  })
+
+  it('adds a candidate to the whitelist with a required audited reason', async () => {
+    const { wrapper, api, workItems } = await mountOffboarding()
+    const invalidate = vi.spyOn(workItems, 'invalidateCounts')
+
+    await wrapper.get('[data-testid="add-whitelist-7"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="offboarding-whitelist-dialog"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="offboarding-whitelist-submit"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('neither disables nor grants upstream AI access')
+
+    await wrapper.get('[data-testid="offboarding-whitelist-reason"]').setValue('  external advisor  ')
+    await wrapper.get('[data-testid="offboarding-whitelist-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(api.addDirectoryOffboardingWhitelist).toHaveBeenCalledWith(7, { reason: 'external advisor' })
+    expect(invalidate).toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="offboarding-success"]').text()).toContain('bob@example.org')
+    expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
+  })
+
+  it('surfaces whitelist submission failures inside the dialog', async () => {
+    const { wrapper } = await mountOffboarding((api) => {
+      api.addDirectoryOffboardingWhitelist.mockRejectedValue({ response: { data: { message: 'already whitelisted' } } })
+    })
+
+    await wrapper.get('[data-testid="add-whitelist-7"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="offboarding-whitelist-reason"]').setValue('reason')
+    await wrapper.get('[data-testid="offboarding-whitelist-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="offboarding-whitelist-dialog-error"]').text()).toContain('already whitelisted')
+  })
+
+  it('removes a whitelist entry and refreshes the work item count', async () => {
+    const { wrapper, api, workItems } = await mountOffboarding((api) => {
+      api.listDirectoryOffboardingWhitelist
+        .mockResolvedValueOnce(whitelistPage([whitelistEntry(11, 'carol', 'carol@example.com')]))
+        .mockResolvedValueOnce(whitelistPage([]))
+    }, '/admin/directory/offboarding?tab=whitelist')
+    const invalidate = vi.spyOn(workItems, 'invalidateCounts')
+
+    await wrapper.get('[data-testid="remove-whitelist-11"]').trigger('click')
+    await flushPromises()
+
+    expect(api.removeDirectoryOffboardingWhitelist).toHaveBeenCalledWith(11)
+    expect(invalidate).toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="offboarding-whitelist-success"]').text()).toContain('carol@example.com')
+    expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
   })
 })

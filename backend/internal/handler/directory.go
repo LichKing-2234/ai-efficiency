@@ -30,6 +30,9 @@ type DirectoryAdminService interface {
 	ListOffboardingCandidates(ctx context.Context, params directorysync.OffboardingCandidateListParams) (*directorysync.OffboardingCandidatePage, error)
 	CountOffboardingCandidates(ctx context.Context, sourceID int) (int, error)
 	DisableRelayUserForCandidate(ctx context.Context, req directorysync.DisableCandidateRequest) (*ent.DirectoryOffboardingAction, error)
+	ListOffboardingWhitelist(ctx context.Context, params directorysync.OffboardingWhitelistListParams) (*directorysync.OffboardingWhitelistPage, error)
+	AddOffboardingWhitelist(ctx context.Context, req directorysync.AddOffboardingWhitelistRequest) (*directorysync.OffboardingWhitelistEntry, error)
+	RemoveOffboardingWhitelist(ctx context.Context, userID int) error
 }
 
 type DirectoryHandler struct {
@@ -59,6 +62,10 @@ type disableRelayUserRequest struct {
 	SourceID     int    `json:"source_id"`
 	ConfirmEmail string `json:"confirm_email"`
 	Reason       string `json:"reason"`
+}
+
+type addOffboardingWhitelistRequest struct {
+	Reason string `json:"reason"`
 }
 
 func (h *DirectoryHandler) ListSources(c *gin.Context) {
@@ -313,6 +320,69 @@ func (h *DirectoryHandler) DisableRelayUser(c *gin.Context) {
 	pkg.Success(c, action)
 }
 
+func (h *DirectoryHandler) ListOffboardingWhitelist(c *gin.Context) {
+	page, ok := directoryOptionalPositiveQueryInt(c, "page", 1, 0)
+	if !ok {
+		return
+	}
+	pageSize, ok := directoryOptionalPositiveQueryInt(c, "page_size", 20, 100)
+	if !ok {
+		return
+	}
+	result, err := h.service.ListOffboardingWhitelist(c.Request.Context(), directorysync.OffboardingWhitelistListParams{
+		Query:    c.Query("q"),
+		Page:     page,
+		PageSize: pageSize,
+	})
+	if err != nil {
+		writeDirectoryError(c, err)
+		return
+	}
+	pkg.Success(c, result)
+}
+
+func (h *DirectoryHandler) AddOffboardingWhitelist(c *gin.Context) {
+	userID, ok := directoryIDParam(c, "user_id")
+	if !ok {
+		return
+	}
+	var req addOffboardingWhitelistRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		pkg.Error(c, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		pkg.Error(c, http.StatusBadRequest, "reason is required")
+		return
+	}
+	performedBy := 0
+	if uc := auth.GetUserContext(c); uc != nil {
+		performedBy = uc.UserID
+	}
+	entry, err := h.service.AddOffboardingWhitelist(c.Request.Context(), directorysync.AddOffboardingWhitelistRequest{
+		UserID:        userID,
+		Reason:        req.Reason,
+		AddedByUserID: performedBy,
+	})
+	if err != nil {
+		writeDirectoryError(c, err)
+		return
+	}
+	pkg.Success(c, entry)
+}
+
+func (h *DirectoryHandler) RemoveOffboardingWhitelist(c *gin.Context) {
+	userID, ok := directoryIDParam(c, "user_id")
+	if !ok {
+		return
+	}
+	if err := h.service.RemoveOffboardingWhitelist(c.Request.Context(), userID); err != nil {
+		writeDirectoryError(c, err)
+		return
+	}
+	pkg.Success(c, gin.H{"removed": true})
+}
+
 func (r directorySourceRequest) toInput() directorysync.SourceInput {
 	return directorysync.SourceInput{
 		Name:             r.Name,
@@ -406,4 +476,7 @@ func RegisterDirectoryRoutes(group *gin.RouterGroup, handler *DirectoryHandler) 
 	group.GET("/members", handler.ListMembers)
 	group.GET("/offboarding-candidates", handler.ListOffboardingCandidates)
 	group.POST("/offboarding-candidates/:user_id/disable-relay-user", handler.DisableRelayUser)
+	group.GET("/offboarding-whitelist", handler.ListOffboardingWhitelist)
+	group.POST("/offboarding-whitelist/:user_id", handler.AddOffboardingWhitelist)
+	group.DELETE("/offboarding-whitelist/:user_id", handler.RemoveOffboardingWhitelist)
 }

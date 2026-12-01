@@ -19,6 +19,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/directorymember"
 	"github.com/ai-efficiency/backend/ent/directorymemberdepartment"
 	"github.com/ai-efficiency/backend/ent/directoryoffboardingaction"
+	"github.com/ai-efficiency/backend/ent/directoryoffboardingwhitelist"
 	"github.com/ai-efficiency/backend/ent/directorysource"
 	"github.com/ai-efficiency/backend/ent/directorysyncrun"
 	"github.com/ai-efficiency/backend/ent/owneraccountoperation"
@@ -455,6 +456,22 @@ func init() {
 	directoryoffboardingaction.DefaultUpdatedAt = directoryoffboardingactionDescUpdatedAt.Default.(func() time.Time)
 	// directoryoffboardingaction.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
 	directoryoffboardingaction.UpdateDefaultUpdatedAt = directoryoffboardingactionDescUpdatedAt.UpdateDefault.(func() time.Time)
+	directoryoffboardingwhitelistFields := schema.DirectoryOffboardingWhitelist{}.Fields()
+	_ = directoryoffboardingwhitelistFields
+	// directoryoffboardingwhitelistDescReason is the schema descriptor for reason field.
+	directoryoffboardingwhitelistDescReason := directoryoffboardingwhitelistFields[2].Descriptor()
+	// directoryoffboardingwhitelist.ReasonValidator is a validator for the "reason" field. It is called by the builders before save.
+	directoryoffboardingwhitelist.ReasonValidator = directoryoffboardingwhitelistDescReason.Validators[0].(func(string) error)
+	// directoryoffboardingwhitelistDescCreatedAt is the schema descriptor for created_at field.
+	directoryoffboardingwhitelistDescCreatedAt := directoryoffboardingwhitelistFields[4].Descriptor()
+	// directoryoffboardingwhitelist.DefaultCreatedAt holds the default value on creation for the created_at field.
+	directoryoffboardingwhitelist.DefaultCreatedAt = directoryoffboardingwhitelistDescCreatedAt.Default.(func() time.Time)
+	// directoryoffboardingwhitelistDescUpdatedAt is the schema descriptor for updated_at field.
+	directoryoffboardingwhitelistDescUpdatedAt := directoryoffboardingwhitelistFields[5].Descriptor()
+	// directoryoffboardingwhitelist.DefaultUpdatedAt holds the default value on creation for the updated_at field.
+	directoryoffboardingwhitelist.DefaultUpdatedAt = directoryoffboardingwhitelistDescUpdatedAt.Default.(func() time.Time)
+	// directoryoffboardingwhitelist.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
+	directoryoffboardingwhitelist.UpdateDefaultUpdatedAt = directoryoffboardingwhitelistDescUpdatedAt.UpdateDefault.(func() time.Time)
 	directorysourceFields := schema.DirectorySource{}.Fields()
 	_ = directorysourceFields
 	// directorysourceDescName is the schema descriptor for name field.
