@@ -4399,21 +4399,33 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 			result.UsageErr = firstError(trendErr, modelsErr)
 		}
 		if result.UsageErr == nil {
-			if trend == nil || models == nil {
+			// Only a completely empty read is fatal; a single missing section
+			// keeps the rest renderable and is reported through SectionErrors.
+			if trend == nil && models == nil {
 				result.UsageErr = fmt.Errorf("relay: usage origin returned an incomplete generation")
 			} else {
-				result.Usage = &UserUsageDashboardResponse{
+				generation := &UserUsageDashboardResponse{
 					Configured: true,
 					Range: UserUsageDashboardRange{
-						StartDate:   firstNonEmpty(trend.StartDate, request.Params.StartDate),
-						EndDate:     firstNonEmpty(trend.EndDate, request.Params.EndDate),
-						Granularity: firstNonEmpty(trend.Granularity, request.Params.Granularity, "day"),
+						StartDate:   request.Params.StartDate,
+						EndDate:     request.Params.EndDate,
+						Granularity: firstNonEmpty(request.Params.Granularity, "day"),
 						Timezone:    strings.TrimSpace(request.Params.Timezone),
 					},
 					Stats:  stats,
-					Trend:  trend.Trend,
-					Models: models.Models,
+					Trend:  []UserUsageTrendPoint{},
+					Models: []UserUsageModelStat{},
 				}
+				if trend != nil {
+					generation.Range.StartDate = firstNonEmpty(trend.StartDate, request.Params.StartDate)
+					generation.Range.EndDate = firstNonEmpty(trend.EndDate, request.Params.EndDate)
+					generation.Range.Granularity = firstNonEmpty(trend.Granularity, request.Params.Granularity, "day")
+					generation.Trend = trend.Trend
+				}
+				if models != nil {
+					generation.Models = models.Models
+				}
+				result.Usage = generation
 			}
 		}
 	}

@@ -391,9 +391,10 @@ func (c *Cache) newEnvelope(usage *relay.UserUsageDashboardResponse, sectionErro
 }
 
 func validOriginUsage(usage *relay.UserUsageDashboardResponse) bool {
-	// Stats is optional: it is read separately so a slow stats query cannot
-	// reject an otherwise usable trend/models generation.
-	return usage != nil && usage.Configured && usage.Trend != nil && usage.Models != nil
+	// Stats is optional (read separately) and so is either of trend/models: a
+	// failing section is labelled through SectionErrors instead of rejecting an
+	// otherwise usable generation.
+	return usage != nil && usage.Configured && (usage.Trend != nil || usage.Models != nil)
 }
 
 func (c *Cache) read(ctx context.Context, key string) (*usageValueEnvelope, bool, error) {

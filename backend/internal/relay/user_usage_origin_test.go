@@ -237,6 +237,39 @@ func TestReadUserUsageOriginRetainsSubscriptionsOmittedByPartialProgress(t *test
 	}
 }
 
+func TestReadUserUsageOriginKeepsModelsWhenTrendFails(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, counts)
+	mux.HandleFunc("/api/v1/usage/dashboard/trend", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 502, "message": "synthetic trend outage"})
+	})
+	mux.HandleFunc("/api/v1/usage/dashboard/models", func(w http.ResponseWriter, r *http.Request) {
+		writeOriginEnvelope(w, map[string]any{"models": []any{map[string]any{"model": "claude"}}})
+	})
+
+	reader := newTestProvider(t, mux).(relay.UserUsageOriginReader)
+	result, err := reader.ReadUserUsageOrigin(context.Background(), relay.UserUsageOriginRequest{
+		Login: "alice@example.com", Password: "test-password", RelayUserID: 7,
+		Branches:  relay.UserUsageOriginBranches{Usage: true},
+		SkipStats: true,
+	})
+	if err != nil {
+		t.Fatalf("ReadUserUsageOrigin() error = %v", err)
+	}
+	if result == nil || result.UsageErr != nil || result.Usage == nil {
+		t.Fatalf("result = %+v, want a usable partial generation", result)
+	}
+	if len(result.Usage.Models) != 1 || len(result.Usage.Trend) != 0 {
+		t.Fatalf("usage = %+v, want models only", result.Usage)
+	}
+	if result.SectionErrors["trend"] == nil {
+		t.Fatalf("section errors = %+v, want trend", result.SectionErrors)
+	}
+}
+
 func TestReadUserUsageOriginSkipsStatsWhenAsked(t *testing.T) {
 	var mu sync.Mutex
 	counts := map[string]int{}
