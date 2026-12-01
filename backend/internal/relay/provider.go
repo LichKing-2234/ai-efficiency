@@ -240,6 +240,12 @@ type UserUsageOriginReader interface {
 	ReadUserUsageOrigin(ctx context.Context, request UserUsageOriginRequest) (*UserUsageOriginResult, error)
 }
 
+// UserUsageStatsReader reads the expensive all-time stats projection on its
+// own, so a slow stats query never blocks the rest of the usage dashboard.
+type UserUsageStatsReader interface {
+	ReadUserUsageStats(ctx context.Context, login, password string) (*UserUsageDashboardStats, error)
+}
+
 // GroupOAuthPoolUsageReader exposes privacy-safe OAuth account-pool snapshots
 // for the effective access groups of one relay user.
 type GroupOAuthPoolUsageReader interface {

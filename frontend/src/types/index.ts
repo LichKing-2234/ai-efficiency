@@ -922,6 +922,14 @@ export interface UserQuotaFreshness {
   source_status: 'ok' | 'error' | string
 }
 
+export interface UserUsageStatsResponse {
+  stats: UserUsageDashboardStats | null
+  available: boolean
+  error?: string
+  as_of?: string | null
+  cache_status?: string
+}
+
 export interface UserUsageGroupQuotaResponse {
   group_quotas: UserUsageGroupQuotaState
   quota_freshness: UserQuotaFreshness

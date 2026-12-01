@@ -40,6 +40,19 @@ type Snapshot struct {
 	UsageFreshness *UsageFreshness                 `json:"usage_freshness,omitempty"`
 	GroupQuotas    *relay.UserUsageGroupQuotaState `json:"group_quotas,omitempty"`
 	QuotaFreshness *QuotaFreshness                 `json:"quota_freshness,omitempty"`
+	// SectionErrors names the usage sections whose read failed even though the
+	// rest of the snapshot is usable, so the page renders what it has.
+	SectionErrors map[string]string `json:"section_errors,omitempty"`
+}
+
+// StatsResponse carries the standalone stats projection. A failing stats read
+// stays a section-level state instead of failing the usage page.
+type StatsResponse struct {
+	Stats       *relay.UserUsageDashboardStats `json:"stats"`
+	Available   bool                           `json:"available"`
+	Error       string                         `json:"error,omitempty"`
+	AsOf        *time.Time                     `json:"as_of,omitempty"`
+	CacheStatus string                         `json:"cache_status,omitempty"`
 }
 
 type GroupQuotaResponse struct {
@@ -70,6 +83,7 @@ type CacheKey struct {
 type OriginLoadResult struct {
 	Usage          *relay.UserUsageDashboardResponse
 	UsageErr       error
+	SectionErrors  map[string]string
 	Quota          relay.UserUsageGroupQuotaState
 	QuotaFreshness QuotaFreshness
 	QuotaLoaded    bool
@@ -80,6 +94,7 @@ type OriginLoader func(context.Context, bool) (OriginLoadResult, error)
 type CacheResult struct {
 	Usage          *relay.UserUsageDashboardResponse
 	UsageFreshness UsageFreshness
+	SectionErrors  map[string]string
 	Quota          relay.UserUsageGroupQuotaState
 	QuotaFreshness QuotaFreshness
 	QuotaLoaded    bool
@@ -101,6 +116,7 @@ type CacheOptions struct {
 	// (group quotas, OAuth pool usage) under their own cache names.
 	QuotaMetrics readcache.Metrics
 	PoolMetrics  readcache.Metrics
+	StatsMetrics readcache.Metrics
 }
 
 type ProviderResolver interface {

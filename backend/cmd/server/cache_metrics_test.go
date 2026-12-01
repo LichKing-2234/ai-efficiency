@@ -30,6 +30,7 @@ func TestProductionCacheMetricsBindStablePrivacySafeNames(t *testing.T) {
 		"work_items_counts",
 		"personal_group_quotas",
 		"personal_group_pool_usage",
+		"personal_usage_stats",
 	}
 	sort.Strings(wantNames)
 	gotNames := make([]string, 0, len(recorders))

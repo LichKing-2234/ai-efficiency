@@ -11,10 +11,12 @@ const props = withDefaults(defineProps<{
   rangeLabel: string
   hideCost?: boolean
   loading?: boolean
+  statsError?: string
   credits?: number | null
 }>(), {
   hideCost: false,
   loading: false,
+  statsError: '',
   credits: null,
 })
 
@@ -102,14 +104,20 @@ function formatDuration(ms: number): string {
       </p>
     </section>
 
-    <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
+    <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm" data-testid="usage-stats-duration">
       <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.avgResponse') }}</p>
-      <p class="mt-2 text-2xl font-semibold text-gray-900">
-        {{ formatDuration(stats?.average_duration_ms ?? 0) }}
-      </p>
-      <p class="mt-1 text-xs text-gray-500">
-        {{ t('usageDashboard.rpm') }} {{ formatTokenCount(stats?.rpm ?? 0) }} · {{ t('usageDashboard.tpm') }} {{ formatTokenCount(stats?.tpm ?? 0) }}
-      </p>
+      <template v-if="stats">
+        <p class="mt-2 text-2xl font-semibold text-gray-900">
+          {{ formatDuration(stats.average_duration_ms ?? 0) }}
+        </p>
+        <p class="mt-1 text-xs text-gray-500">
+          {{ t('usageDashboard.rpm') }} {{ formatTokenCount(stats.rpm ?? 0) }} · {{ t('usageDashboard.tpm') }} {{ formatTokenCount(stats.tpm ?? 0) }}
+        </p>
+      </template>
+      <template v-else>
+        <p class="mt-2 text-2xl font-semibold text-gray-400">--</p>
+        <p class="mt-1 text-xs text-gray-500">{{ props.statsError ? t('usageDashboard.statsUnavailable') : t('usageDashboard.loading') }}</p>
+      </template>
     </section>
     </template>
   </div>

@@ -442,11 +442,18 @@ type UserUsageOriginRequest struct {
 	RelayUserID int64
 	Params      UserUsageDashboardParams
 	Branches    UserUsageOriginBranches
+	// SkipStats keeps the expensive all-time stats query out of the dashboard
+	// read. Callers fetch it separately so a slow stats query cannot blank the
+	// whole snapshot.
+	SkipStats bool
 }
 
 type UserUsageOriginResult struct {
-	Usage         *UserUsageDashboardResponse
-	UsageErr      error
+	Usage    *UserUsageDashboardResponse
+	UsageErr error
+	// SectionErrors names the usage sections that failed even though the rest
+	// of the snapshot is usable ("stats", "trend", "models").
+	SectionErrors map[string]error
 	APIKeys       []APIKey
 	Subscriptions []UserSubscription
 	QuotaErr      error

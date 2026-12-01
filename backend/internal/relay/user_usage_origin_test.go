@@ -237,6 +237,56 @@ func TestReadUserUsageOriginRetainsSubscriptionsOmittedByPartialProgress(t *test
 	}
 }
 
+func TestReadUserUsageOriginSkipsStatsWhenAsked(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, counts)
+	registerCountingOriginHandlers(mux, &mu, counts, http.StatusOK, http.StatusOK)
+
+	reader := newTestProvider(t, mux).(relay.UserUsageOriginReader)
+	result, err := reader.ReadUserUsageOrigin(context.Background(), relay.UserUsageOriginRequest{
+		Login: "alice@example.com", Password: "test-password", RelayUserID: 7,
+		Branches:  relay.UserUsageOriginBranches{Usage: true},
+		SkipStats: true,
+	})
+	if err != nil || result == nil || result.UsageErr != nil {
+		t.Fatalf("origin result=%+v err=%v", result, err)
+	}
+	mu.Lock()
+	statsCalls := counts["stats"]
+	mu.Unlock()
+	if statsCalls != 0 {
+		t.Fatalf("stats calls = %d, want 0 when stats are skipped", statsCalls)
+	}
+	if result.Usage == nil || result.Usage.Stats != nil || len(result.SectionErrors) != 0 {
+		t.Fatalf("unexpected usage: %+v", result.Usage)
+	}
+}
+
+func TestReadUserUsageStatsReadsOnlyStats(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, counts)
+	registerCountingOriginHandlers(mux, &mu, counts, http.StatusOK, http.StatusOK)
+
+	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
+	stats, err := reader.ReadUserUsageStats(context.Background(), "alice@example.com", "test-password")
+	if err != nil {
+		t.Fatalf("ReadUserUsageStats() error = %v", err)
+	}
+	if stats == nil || stats.TotalRequests != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	mu.Lock()
+	trendCalls, modelCalls := counts["trend"], counts["models"]
+	mu.Unlock()
+	if trendCalls != 0 || modelCalls != 0 {
+		t.Fatalf("trend/models calls = %d/%d, want 0", trendCalls, modelCalls)
+	}
+}
+
 func TestReadUserUsageOriginFallsBackWhenSubscriptionProgressFails(t *testing.T) {
 	var mu sync.Mutex
 	counts := map[string]int{}
@@ -284,8 +334,16 @@ func TestReadUserUsageOriginSeparatesUsageAndQuotaErrors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("top-level error = %v", err)
 		}
-		if result == nil || result.Usage != nil || result.UsageErr == nil || result.QuotaErr != nil {
+		// A failing stats section no longer blanks the snapshot: trend/models
+		// still produce a usable generation and the failure is named.
+		if result == nil || result.Usage == nil || result.UsageErr != nil || result.QuotaErr != nil {
 			t.Fatalf("unexpected result: %+v", result)
+		}
+		if result.Usage.Stats != nil {
+			t.Fatalf("stats = %+v, want nil for the failed section", result.Usage.Stats)
+		}
+		if result.SectionErrors["stats"] == nil {
+			t.Fatalf("section errors = %+v, want stats", result.SectionErrors)
 		}
 	})
 

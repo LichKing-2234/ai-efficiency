@@ -16,11 +16,33 @@ const personalUsageTestEncryptionKey = "0000000000000000000000000000000000000000
 
 type originProviderStub struct {
 	relay.Provider
-	mu       sync.Mutex
-	requests []relay.UserUsageOriginRequest
-	read     func(relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error)
-	pool     relay.UserUsageGroupPoolUsageState
-	poolErr  error
+	mu        sync.Mutex
+	requests  []relay.UserUsageOriginRequest
+	statsRead int
+	read      func(relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error)
+	stats     *relay.UserUsageDashboardStats
+	statsErr  error
+	pool      relay.UserUsageGroupPoolUsageState
+	poolErr   error
+}
+
+func (s *originProviderStub) ReadUserUsageStats(context.Context, string, string) (*relay.UserUsageDashboardStats, error) {
+	s.mu.Lock()
+	s.statsRead++
+	s.mu.Unlock()
+	if s.statsErr != nil {
+		return nil, s.statsErr
+	}
+	if s.stats == nil {
+		return &relay.UserUsageDashboardStats{TotalRequests: 1}, nil
+	}
+	return s.stats, nil
+}
+
+func (s *originProviderStub) statsReadCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.statsRead
 }
 
 func (s *originProviderStub) ReadUserUsageOrigin(_ context.Context, request relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error) {
@@ -545,5 +567,79 @@ func assertOptionalFloat(t *testing.T, name string, got, want *float64) {
 	}
 	if *got != *want {
 		t.Fatalf("%s = %v, want %v", name, *got, *want)
+	}
+}
+
+func TestDashboardKeepsUsableSectionsWhenOneSectionFails(t *testing.T) {
+	service, origin, userID, _ := createPersonalUsageFixture(t, true)
+	origin.read = func(request relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error) {
+		return &relay.UserUsageOriginResult{
+			Usage:         testUsageSnapshot(10),
+			SectionErrors: map[string]error{"models": errors.New("synthetic models outage")},
+		}, nil
+	}
+
+	snapshot, err := service.Dashboard(context.Background(), Request{UserID: userID, Params: relay.UserUsageDashboardParams{
+		StartDate: "2026-07-01", EndDate: "2026-07-15", Granularity: "day", Timezone: "Asia/Shanghai",
+	}})
+	if err != nil {
+		t.Fatalf("Dashboard() error = %v", err)
+	}
+	if snapshot == nil || snapshot.SectionErrors["models"] != "unavailable" {
+		t.Fatalf("snapshot = %+v, want a usable snapshot with the models section flagged", snapshot)
+	}
+	if snapshot.Trend == nil {
+		t.Fatal("trend = nil, want the surviving section")
+	}
+}
+
+func TestDashboardSkipsTheStandaloneStatsRead(t *testing.T) {
+	service, origin, userID, _ := createPersonalUsageFixture(t, true)
+	read, err := service.Dashboard(context.Background(), Request{UserID: userID, Params: relay.UserUsageDashboardParams{
+		StartDate: "2026-07-01", EndDate: "2026-07-15", Granularity: "day", Timezone: "Asia/Shanghai",
+	}})
+	if err != nil || read == nil {
+		t.Fatalf("Dashboard() = %+v, %v", read, err)
+	}
+	requests := origin.requestSnapshot()
+	if len(requests) == 0 || !requests[0].SkipStats {
+		t.Fatalf("origin request = %+v, want SkipStats", requests)
+	}
+}
+
+func TestStatsReadsSeparatelyAndCaches(t *testing.T) {
+	service, origin, userID, _ := createPersonalUsageFixture(t, true)
+	request := Request{UserID: userID, Params: relay.UserUsageDashboardParams{
+		StartDate: "2026-07-01", EndDate: "2026-07-15", Granularity: "day", Timezone: "Asia/Shanghai",
+	}}
+
+	first, err := service.Stats(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Stats() error = %v", err)
+	}
+	if !first.Available || first.Stats == nil {
+		t.Fatalf("first = %+v, want available stats", first)
+	}
+	second, err := service.Stats(context.Background(), request)
+	if err != nil || !second.Available {
+		t.Fatalf("second = %+v, %v", second, err)
+	}
+	if origin.statsReadCount() != 1 {
+		t.Fatalf("stats reads = %d, want one cached read", origin.statsReadCount())
+	}
+}
+
+func TestStatsFailureIsSectionLevel(t *testing.T) {
+	service, origin, userID, _ := createPersonalUsageFixture(t, true)
+	origin.statsErr = errors.New("synthetic stats timeout")
+
+	response, err := service.Stats(context.Background(), Request{UserID: userID, Params: relay.UserUsageDashboardParams{
+		StartDate: "2026-07-01", EndDate: "2026-07-15", Granularity: "day", Timezone: "Asia/Shanghai",
+	}})
+	if err != nil {
+		t.Fatalf("Stats() error = %v, want a section-level state", err)
+	}
+	if response.Available || response.Error == "" {
+		t.Fatalf("response = %+v, want an unavailable section", response)
 	}
 }

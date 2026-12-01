@@ -12,6 +12,9 @@ vi.mock('@/api/user', () => ({
 
 vi.mock('@/api/userUsage', () => ({
   getUserUsageDashboard: vi.fn(),
+  getUserUsageStats: vi.fn(() => Promise.resolve({
+    data: { data: { stats: null, available: false, error: 'unavailable' } },
+  })),
   getUserUsageGroupQuotas: vi.fn(() => Promise.resolve({
     data: {
       data: {

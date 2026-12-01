@@ -53,10 +53,11 @@ type Cache struct {
 }
 
 type usagePayload struct {
-	Range  relay.UserUsageDashboardRange  `json:"range"`
-	Stats  *relay.UserUsageDashboardStats `json:"stats"`
-	Trend  []relay.UserUsageTrendPoint    `json:"trend"`
-	Models []relay.UserUsageModelStat     `json:"models"`
+	Range         relay.UserUsageDashboardRange  `json:"range"`
+	Stats         *relay.UserUsageDashboardStats `json:"stats"`
+	Trend         []relay.UserUsageTrendPoint    `json:"trend"`
+	Models        []relay.UserUsageModelStat     `json:"models"`
+	SectionErrors map[string]string              `json:"section_errors,omitempty"`
 }
 
 type usageValueEnvelope struct {
@@ -301,7 +302,7 @@ func (c *Cache) loadAuthoritative(ctx context.Context, key string, stale *usageV
 		return nil, fmt.Errorf("personal usage origin returned no usage generation")
 	}
 
-	envelope, err := c.newEnvelope(loaded.Usage)
+	envelope, err := c.newEnvelope(loaded.Usage, loaded.SectionErrors)
 	if err != nil {
 		c.record("error")
 		return nil, err
@@ -361,7 +362,7 @@ func applyLoadedQuota(result *CacheResult, loaded OriginLoadResult) {
 	result.QuotaLoaded = true
 }
 
-func (c *Cache) newEnvelope(usage *relay.UserUsageDashboardResponse) (*usageValueEnvelope, error) {
+func (c *Cache) newEnvelope(usage *relay.UserUsageDashboardResponse, sectionErrors map[string]string) (*usageValueEnvelope, error) {
 	if !validOriginUsage(usage) {
 		return nil, fmt.Errorf("personal usage origin returned an invalid generation")
 	}
@@ -382,14 +383,17 @@ func (c *Cache) newEnvelope(usage *relay.UserUsageDashboardResponse) (*usageValu
 		StaleUntil:    generatedAt.Add(staleWindow),
 		Usage: usagePayload{
 			Range: usage.Range, Stats: usage.Stats,
-			Trend:  append([]relay.UserUsageTrendPoint{}, usage.Trend...),
-			Models: append([]relay.UserUsageModelStat{}, usage.Models...),
+			Trend:         append([]relay.UserUsageTrendPoint{}, usage.Trend...),
+			Models:        append([]relay.UserUsageModelStat{}, usage.Models...),
+			SectionErrors: sectionErrors,
 		},
 	}, nil
 }
 
 func validOriginUsage(usage *relay.UserUsageDashboardResponse) bool {
-	return usage != nil && usage.Configured && usage.Stats != nil && usage.Trend != nil && usage.Models != nil
+	// Stats is optional: it is read separately so a slow stats query cannot
+	// reject an otherwise usable trend/models generation.
+	return usage != nil && usage.Configured && usage.Trend != nil && usage.Models != nil
 }
 
 func (c *Cache) read(ctx context.Context, key string) (*usageValueEnvelope, bool, error) {
@@ -436,6 +440,7 @@ func cacheResultFromEnvelope(envelope *usageValueEnvelope, cacheStatus, sourceSt
 			Trend:      append([]relay.UserUsageTrendPoint{}, envelope.Usage.Trend...),
 			Models:     append([]relay.UserUsageModelStat{}, envelope.Usage.Models...),
 		},
+		SectionErrors: envelope.Usage.SectionErrors,
 		UsageFreshness: UsageFreshness{
 			AsOf: envelope.GeneratedAt, FreshUntil: envelope.FreshUntil, StaleUntil: envelope.StaleUntil,
 			CacheStatus: cacheStatus, SourceStatus: sourceStatus,

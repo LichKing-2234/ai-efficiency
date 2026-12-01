@@ -24,6 +24,14 @@ const (
 
 	auxCacheCommandTimeout = 100 * time.Millisecond
 	auxCacheRefreshTimeout = relay.UserUsageOriginTimeout + RefreshTimeoutMargin
+
+	// The all-time stats projection is the expensive read: it aggregates a
+	// user's entire history (tens of seconds for heavy accounts). It is cached
+	// longer and refreshed independently from the trend/models snapshot.
+	usageStatsFreshTTL = 5 * time.Minute
+	usageStatsStaleTTL = time.Hour
+	// usageStatsRefreshTimeout must exceed the stats read budget.
+	usageStatsRefreshTimeout = relay.UserUsageStatsTimeout + RefreshTimeoutMargin
 )
 
 // auxValueEnvelope is the stored shape for one auxiliary personal usage read.
@@ -80,6 +88,10 @@ func newAuxCache[T any](
 	if stale <= 0 {
 		stale = auxCacheStaleTTL
 	}
+	refresh := auxCacheRefreshTimeout
+	if fresh >= usageStatsFreshTTL {
+		refresh = usageStatsRefreshTimeout
+	}
 	if now == nil {
 		now = time.Now
 	}
@@ -89,7 +101,7 @@ func newAuxCache[T any](
 		fresh:   fresh,
 		stale:   stale,
 		command: auxCacheCommandTimeout,
-		refresh: auxCacheRefreshTimeout,
+		refresh: refresh,
 		now:     now,
 		metrics: metrics,
 	}
@@ -240,6 +252,12 @@ func quotaDimensions(subject *resolvedSubject, params relay.UserUsageDashboardPa
 		Granularity:     params.Granularity,
 		Timezone:        params.Timezone,
 	}
+}
+
+// statsCacheDimensions identify the standalone stats read. It is current state
+// for the user, not window-scoped.
+func statsDimensions(subject *resolvedSubject) poolCacheDimensions {
+	return poolDimensions(subject)
 }
 
 func poolDimensions(subject *resolvedSubject) poolCacheDimensions {

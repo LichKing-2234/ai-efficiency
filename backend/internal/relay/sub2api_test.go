@@ -4037,7 +4037,7 @@ func TestGetUserUsageDashboard(t *testing.T) {
 	}
 }
 
-func TestGetUserUsageDashboardFailsFastOnSub2APIError(t *testing.T) {
+func TestGetUserUsageDashboardKeepsUsableSectionsWhenStatsFails(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -4057,14 +4057,22 @@ func TestGetUserUsageDashboardFailsFastOnSub2APIError(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 502, "message": "upstream failed"})
 	})
+	mux.HandleFunc("/api/v1/usage/dashboard/trend", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"trend": []any{}}})
+	})
+	mux.HandleFunc("/api/v1/usage/dashboard/models", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"models": []any{}}})
+	})
 
 	p := newTestProvider(t, mux)
-	_, err := p.GetUserUsageDashboard(context.Background(), "alice@example.com", "test-password", relay.UserUsageDashboardParams{})
-	if err == nil {
-		t.Fatal("GetUserUsageDashboard() expected error, got nil")
+	usage, err := p.GetUserUsageDashboard(context.Background(), "alice@example.com", "test-password", relay.UserUsageDashboardParams{})
+	if err != nil {
+		t.Fatalf("GetUserUsageDashboard() error = %v, want a usable partial snapshot", err)
 	}
-	if !strings.Contains(err.Error(), "usage dashboard stats") {
-		t.Fatalf("error = %v, want stats context", err)
+	if usage == nil || usage.Stats != nil {
+		t.Fatalf("usage = %+v, want trend/models without stats", usage)
 	}
 }
 

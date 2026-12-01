@@ -44,13 +44,14 @@ const (
 )
 
 type sub2apiRelay struct {
-	mu       sync.RWMutex
-	client   *http.Client
-	baseURL  string // LLM API endpoint, e.g. http://localhost:3000/v1
-	adminURL string // Admin API endpoint, e.g. http://localhost:3000
-	apiKey   string // Relay API key used for both admin and inference requests.
-	model    string
-	logger   *zap.Logger
+	mu          sync.RWMutex
+	client      *http.Client
+	statsClient *http.Client
+	baseURL     string // LLM API endpoint, e.g. http://localhost:3000/v1
+	adminURL    string // Admin API endpoint, e.g. http://localhost:3000
+	apiKey      string // Relay API key used for both admin and inference requests.
+	model       string
+	logger      *zap.Logger
 
 	providerWideTrendPointLimit int
 }
@@ -101,13 +102,31 @@ func (s envelopeStatus) messageSuffix() string {
 // NewSub2apiProvider creates a new relay provider backed by a sub2api instance.
 func NewSub2apiProvider(httpClient *http.Client, baseURL, apiKey, model string, logger *zap.Logger) Provider {
 	return &sub2apiRelay{
-		client:   httpClient,
-		baseURL:  normalizeInferenceBaseURL(baseURL),
-		adminURL: normalizeAdminBaseURL(baseURL),
-		apiKey:   strings.TrimSpace(apiKey),
-		model:    model,
-		logger:   logger,
+		client:      httpClient,
+		statsClient: newUsageStatsClient(httpClient),
+		baseURL:     normalizeInferenceBaseURL(baseURL),
+		adminURL:    normalizeAdminBaseURL(baseURL),
+		apiKey:      strings.TrimSpace(apiKey),
+		model:       model,
+		logger:      logger,
 	}
+}
+
+// newUsageStatsClient derives a client whose transport waits longer for
+// response headers. The shared client keeps its stricter health/read timeouts;
+// only the deliberately slow all-time stats read gets this budget.
+func newUsageStatsClient(base *http.Client) *http.Client {
+	if base == nil {
+		return nil
+	}
+	derived := *base
+	derived.Timeout = UserUsageStatsTimeout + 10*time.Second
+	if transport, ok := base.Transport.(*http.Transport); ok {
+		cloned := transport.Clone()
+		cloned.ResponseHeaderTimeout = UserUsageStatsTimeout
+		derived.Transport = cloned
+	}
+	return &derived
 }
 
 func normalizeInferenceBaseURL(raw string) string {
@@ -3560,6 +3579,14 @@ func (s *sub2apiRelay) resolveDefaultGroupID(ctx context.Context, platform strin
 }
 
 func (s *sub2apiRelay) loginSessionToken(ctx context.Context, username, password string) (string, *User, error) {
+	return s.loginSessionTokenWithClient(ctx, s.client, username, password)
+}
+
+// loginSessionTokenWithClient logs in over the given client.
+func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *http.Client, username, password string) (string, *User, error) {
+	if client == nil {
+		client = s.client
+	}
 	loginBody, _ := json.Marshal(map[string]string{
 		"email":    username,
 		"password": password,
@@ -3570,7 +3597,7 @@ func (s *sub2apiRelay) loginSessionToken(ctx context.Context, username, password
 	}
 	loginReq.Header.Set("Content-Type", "application/json")
 
-	loginResp, err := s.client.Do(loginReq)
+	loginResp, err := client.Do(loginReq)
 	if err != nil {
 		return "", nil, fmt.Errorf("relay: authenticate: %w", err)
 	}
@@ -3609,7 +3636,7 @@ func (s *sub2apiRelay) loginSessionToken(ctx context.Context, username, password
 	}
 	meReq.Header.Set("Authorization", "Bearer "+loginResult.Data.AccessToken)
 
-	meResp, err := s.client.Do(meReq)
+	meResp, err := client.Do(meReq)
 	if err != nil {
 		return "", nil, fmt.Errorf("relay: authenticate: %w", err)
 	}
@@ -4191,6 +4218,26 @@ func (s *sub2apiRelay) ReplaceGroupRateMultipliers(ctx context.Context, groupID 
 	return nil
 }
 
+// UserUsageStatsTimeout bounds the standalone stats read. The Relay's stats
+// query aggregates a user's entire history and can take tens of seconds for
+// heavy accounts, so it gets a much larger budget than the dashboard read.
+const UserUsageStatsTimeout = 30 * time.Second
+
+// ReadUserUsageStats reads only the stats projection, on its own budget.
+func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password string) (*UserUsageDashboardStats, error) {
+	statsCtx, cancel := context.WithTimeout(ctx, UserUsageStatsTimeout)
+	defer cancel()
+	client := s.statsClient
+	if client == nil {
+		client = s.client
+	}
+	token, _, err := s.loginSessionTokenWithClient(statsCtx, client, login, password)
+	if err != nil {
+		return nil, fmt.Errorf("relay: login for usage stats: %w", err)
+	}
+	return s.getUserUsageDashboardStatsWithClient(statsCtx, client, token)
+}
+
 func (s *sub2apiRelay) GetUserUsageDashboard(ctx context.Context, login, password string, params UserUsageDashboardParams) (*UserUsageDashboardResponse, error) {
 	result, err := s.ReadUserUsageOrigin(ctx, UserUsageOriginRequest{
 		Login:    login,
@@ -4257,10 +4304,12 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 
 	tasks := make([]branchTask, 0, 5)
 	if request.Branches.Usage {
-		tasks = append(tasks,
-			branchTask{kind: usageStatsBranch, run: func() (any, error) {
+		if !request.SkipStats {
+			tasks = append(tasks, branchTask{kind: usageStatsBranch, run: func() (any, error) {
 				return s.getUserUsageDashboardStats(originCtx, token)
-			}},
+			}})
+		}
+		tasks = append(tasks,
 			branchTask{kind: usageTrendBranch, run: func() (any, error) {
 				return s.getUserUsageDashboardTrend(originCtx, token, request.Params)
 			}},
@@ -4331,9 +4380,26 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 	}
 
 	if request.Branches.Usage {
-		result.UsageErr = firstError(statsErr, trendErr, modelsErr)
+		// A failing section must not blank the snapshot: keep whatever the other
+		// sections produced and let the caller label the missing ones.
+		sectionErrs := map[string]error{}
+		if !request.SkipStats && statsErr != nil {
+			sectionErrs["stats"] = statsErr
+		}
+		if trendErr != nil {
+			sectionErrs["trend"] = trendErr
+		}
+		if modelsErr != nil {
+			sectionErrs["models"] = modelsErr
+		}
+		if len(sectionErrs) > 0 {
+			result.SectionErrors = sectionErrs
+		}
+		if trendErr != nil && modelsErr != nil {
+			result.UsageErr = firstError(trendErr, modelsErr)
+		}
 		if result.UsageErr == nil {
-			if stats == nil || trend == nil || models == nil {
+			if trend == nil || models == nil {
 				result.UsageErr = fmt.Errorf("relay: usage origin returned an incomplete generation")
 			} else {
 				result.Usage = &UserUsageDashboardResponse{
@@ -4371,8 +4437,12 @@ func firstError(errors ...error) error {
 }
 
 func (s *sub2apiRelay) getUserUsageDashboardStats(ctx context.Context, token string) (*UserUsageDashboardStats, error) {
+	return s.getUserUsageDashboardStatsWithClient(ctx, s.client, token)
+}
+
+func (s *sub2apiRelay) getUserUsageDashboardStatsWithClient(ctx context.Context, client *http.Client, token string) (*UserUsageDashboardStats, error) {
 	var stats UserUsageDashboardStats
-	if err := s.getUserDashboardJSON(ctx, token, "/api/v1/usage/dashboard/stats", nil, &stats); err != nil {
+	if err := s.getUserDashboardJSONWithClient(ctx, client, token, "/api/v1/usage/dashboard/stats", nil, &stats); err != nil {
 		return nil, fmt.Errorf("relay: usage dashboard stats: %w", err)
 	}
 	return &stats, nil
@@ -4488,6 +4558,15 @@ func (s *sub2apiRelay) getAdminUsageModelsForUser(ctx context.Context, relayUser
 }
 
 func (s *sub2apiRelay) getUserDashboardJSON(ctx context.Context, token, path string, query url.Values, dst any) error {
+	return s.getUserDashboardJSONWithClient(ctx, s.client, token, path, query, dst)
+}
+
+// getUserDashboardJSONWithClient is the client-aware form used by the
+// standalone stats read, which runs on its own longer-timeout client.
+func (s *sub2apiRelay) getUserDashboardJSONWithClient(ctx context.Context, client *http.Client, token, path string, query url.Values, dst any) error {
+	if client == nil {
+		client = s.client
+	}
 	u, err := url.Parse(s.adminURL + path)
 	if err != nil {
 		return fmt.Errorf("parse url: %w", err)
@@ -4502,7 +4581,7 @@ func (s *sub2apiRelay) getUserDashboardJSON(ctx context.Context, token, path str
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := s.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("fetch: %w", err)
 	}
