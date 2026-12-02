@@ -40,6 +40,8 @@ type Tx struct {
 	DirectoryMemberDepartment *DirectoryMemberDepartmentClient
 	// DirectoryOffboardingAction is the client for interacting with the DirectoryOffboardingAction builders.
 	DirectoryOffboardingAction *DirectoryOffboardingActionClient
+	// DirectoryOffboardingWhitelist is the client for interacting with the DirectoryOffboardingWhitelist builders.
+	DirectoryOffboardingWhitelist *DirectoryOffboardingWhitelistClient
 	// DirectorySource is the client for interacting with the DirectorySource builders.
 	DirectorySource *DirectorySourceClient
 	// DirectorySyncRun is the client for interacting with the DirectorySyncRun builders.
@@ -243,6 +245,7 @@ func (tx *Tx) init() {
 	tx.DirectoryMember = NewDirectoryMemberClient(tx.config)
 	tx.DirectoryMemberDepartment = NewDirectoryMemberDepartmentClient(tx.config)
 	tx.DirectoryOffboardingAction = NewDirectoryOffboardingActionClient(tx.config)
+	tx.DirectoryOffboardingWhitelist = NewDirectoryOffboardingWhitelistClient(tx.config)
 	tx.DirectorySource = NewDirectorySourceClient(tx.config)
 	tx.DirectorySyncRun = NewDirectorySyncRunClient(tx.config)
 	tx.OwnerAccountOperation = NewOwnerAccountOperationClient(tx.config)

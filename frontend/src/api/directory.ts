@@ -5,6 +5,8 @@ import type {
   DirectoryMember,
   DirectoryOffboardingAction,
   DirectoryOffboardingCandidateListResponse,
+  DirectoryOffboardingWhitelistEntry,
+  DirectoryOffboardingWhitelistListResponse,
   DirectoryRunPage,
   DirectorySource,
   DirectorySourceListResponse,
@@ -63,4 +65,16 @@ export function listDirectoryOffboardingCandidates(params: { source_id?: number;
 
 export function disableDirectoryRelayUser(userID: number, data: { source_id?: number; confirm_email: string; reason: string }) {
   return client.post<ApiResponse<DirectoryOffboardingAction>>(`/admin/directory/offboarding-candidates/${userID}/disable-relay-user`, data)
+}
+
+export function listDirectoryOffboardingWhitelist(params: { q?: string; page?: number; page_size?: number }) {
+  return client.get<ApiResponse<DirectoryOffboardingWhitelistListResponse>>('/admin/directory/offboarding-whitelist', { params })
+}
+
+export function addDirectoryOffboardingWhitelist(userID: number, data: { reason: string }) {
+  return client.post<ApiResponse<DirectoryOffboardingWhitelistEntry>>(`/admin/directory/offboarding-whitelist/${userID}`, data)
+}
+
+export function removeDirectoryOffboardingWhitelist(userID: number) {
+  return client.delete<ApiResponse<{ removed: boolean }>>(`/admin/directory/offboarding-whitelist/${userID}`)
 }

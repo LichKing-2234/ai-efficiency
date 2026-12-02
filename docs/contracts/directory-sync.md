@@ -146,6 +146,21 @@ candidate selection. They exist independently of any directory member by
 design, and their absence from the directory snapshot carries no offboarding
 meaning.
 
+An administrator may also exempt one user through the offboarding whitelist
+(`DirectoryOffboardingWhitelist`, unique per `user_id`). A whitelist entry:
+
+- removes that user from candidate selection, so the same anti-join change
+  also removes them from the Work Items offboarding count;
+- appears only in the whitelist administrative view, together with its
+  mandatory reason, the operating administrator, and whether the user has since
+  returned to the current full-company snapshot;
+- never grants, restores, or revokes Relay access, subscriptions, or tokens.
+
+Candidate rejection is a hard precondition, not a hint: disabling a
+whitelisted user is refused until the entry is removed. Adding or removing an
+entry advances the Work Items revision in the same transaction as the
+whitelist mutation, matching every other candidate-set change.
+
 Disabling requires administrator authentication, exact email confirmation, and
 the fixed missing-directory reason. Immediately before mutation, the service
 re-resolves the current source/run and confirms that the user is still absent

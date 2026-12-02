@@ -29,6 +29,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/directorymember"
 	"github.com/ai-efficiency/backend/ent/directorymemberdepartment"
 	"github.com/ai-efficiency/backend/ent/directoryoffboardingaction"
+	"github.com/ai-efficiency/backend/ent/directoryoffboardingwhitelist"
 	"github.com/ai-efficiency/backend/ent/directorysource"
 	"github.com/ai-efficiency/backend/ent/directorysyncrun"
 	"github.com/ai-efficiency/backend/ent/owneraccountoperation"
@@ -93,6 +94,8 @@ type Client struct {
 	DirectoryMemberDepartment *DirectoryMemberDepartmentClient
 	// DirectoryOffboardingAction is the client for interacting with the DirectoryOffboardingAction builders.
 	DirectoryOffboardingAction *DirectoryOffboardingActionClient
+	// DirectoryOffboardingWhitelist is the client for interacting with the DirectoryOffboardingWhitelist builders.
+	DirectoryOffboardingWhitelist *DirectoryOffboardingWhitelistClient
 	// DirectorySource is the client for interacting with the DirectorySource builders.
 	DirectorySource *DirectorySourceClient
 	// DirectorySyncRun is the client for interacting with the DirectorySyncRun builders.
@@ -176,6 +179,7 @@ func (c *Client) init() {
 	c.DirectoryMember = NewDirectoryMemberClient(c.config)
 	c.DirectoryMemberDepartment = NewDirectoryMemberDepartmentClient(c.config)
 	c.DirectoryOffboardingAction = NewDirectoryOffboardingActionClient(c.config)
+	c.DirectoryOffboardingWhitelist = NewDirectoryOffboardingWhitelistClient(c.config)
 	c.DirectorySource = NewDirectorySourceClient(c.config)
 	c.DirectorySyncRun = NewDirectorySyncRunClient(c.config)
 	c.OwnerAccountOperation = NewOwnerAccountOperationClient(c.config)
@@ -311,6 +315,7 @@ func (c *Client) Tx(ctx context.Context) (*Tx, error) {
 		DirectoryMember:               NewDirectoryMemberClient(cfg),
 		DirectoryMemberDepartment:     NewDirectoryMemberDepartmentClient(cfg),
 		DirectoryOffboardingAction:    NewDirectoryOffboardingActionClient(cfg),
+		DirectoryOffboardingWhitelist: NewDirectoryOffboardingWhitelistClient(cfg),
 		DirectorySource:               NewDirectorySourceClient(cfg),
 		DirectorySyncRun:              NewDirectorySyncRunClient(cfg),
 		OwnerAccountOperation:         NewOwnerAccountOperationClient(cfg),
@@ -373,6 +378,7 @@ func (c *Client) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) 
 		DirectoryMember:               NewDirectoryMemberClient(cfg),
 		DirectoryMemberDepartment:     NewDirectoryMemberDepartmentClient(cfg),
 		DirectoryOffboardingAction:    NewDirectoryOffboardingActionClient(cfg),
+		DirectoryOffboardingWhitelist: NewDirectoryOffboardingWhitelistClient(cfg),
 		DirectorySource:               NewDirectorySourceClient(cfg),
 		DirectorySyncRun:              NewDirectorySyncRunClient(cfg),
 		OwnerAccountOperation:         NewOwnerAccountOperationClient(cfg),
@@ -435,9 +441,10 @@ func (c *Client) Use(hooks ...Hook) {
 		c.AttributionClaimGroup, c.AttributionRequestClaim, c.AttributionUsagePool,
 		c.AttributionUsagePoolCommit, c.CommitCheckpoint, c.CommitRewrite,
 		c.Credential, c.DirectoryDepartment, c.DirectoryMember,
-		c.DirectoryMemberDepartment, c.DirectoryOffboardingAction, c.DirectorySource,
-		c.DirectorySyncRun, c.OwnerAccountOperation, c.PRCommitUsageSnapshot,
-		c.PRSyncJob, c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
+		c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
+		c.DirectoryOffboardingWhitelist, c.DirectorySource, c.DirectorySyncRun,
+		c.OwnerAccountOperation, c.PRCommitUsageSnapshot, c.PRSyncJob,
+		c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
 		c.QuotaResetNotificationSetting, c.QuotaResetRequest, c.QuotaResetRequestEvent,
 		c.RelationshipOperation, c.RelationshipOperationAttempt,
 		c.RelationshipOperationMapping, c.RelationshipOperationStep,
@@ -458,9 +465,10 @@ func (c *Client) Intercept(interceptors ...Interceptor) {
 		c.AttributionClaimGroup, c.AttributionRequestClaim, c.AttributionUsagePool,
 		c.AttributionUsagePoolCommit, c.CommitCheckpoint, c.CommitRewrite,
 		c.Credential, c.DirectoryDepartment, c.DirectoryMember,
-		c.DirectoryMemberDepartment, c.DirectoryOffboardingAction, c.DirectorySource,
-		c.DirectorySyncRun, c.OwnerAccountOperation, c.PRCommitUsageSnapshot,
-		c.PRSyncJob, c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
+		c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
+		c.DirectoryOffboardingWhitelist, c.DirectorySource, c.DirectorySyncRun,
+		c.OwnerAccountOperation, c.PRCommitUsageSnapshot, c.PRSyncJob,
+		c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
 		c.QuotaResetNotificationSetting, c.QuotaResetRequest, c.QuotaResetRequestEvent,
 		c.RelationshipOperation, c.RelationshipOperationAttempt,
 		c.RelationshipOperationMapping, c.RelationshipOperationStep,
@@ -504,6 +512,8 @@ func (c *Client) Mutate(ctx context.Context, m Mutation) (Value, error) {
 		return c.DirectoryMemberDepartment.mutate(ctx, m)
 	case *DirectoryOffboardingActionMutation:
 		return c.DirectoryOffboardingAction.mutate(ctx, m)
+	case *DirectoryOffboardingWhitelistMutation:
+		return c.DirectoryOffboardingWhitelist.mutate(ctx, m)
 	case *DirectorySourceMutation:
 		return c.DirectorySource.mutate(ctx, m)
 	case *DirectorySyncRunMutation:
@@ -2554,6 +2564,139 @@ func (c *DirectoryOffboardingActionClient) mutate(ctx context.Context, m *Direct
 		return (&DirectoryOffboardingActionDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
 	default:
 		return nil, fmt.Errorf("ent: unknown DirectoryOffboardingAction mutation op: %q", m.Op())
+	}
+}
+
+// DirectoryOffboardingWhitelistClient is a client for the DirectoryOffboardingWhitelist schema.
+type DirectoryOffboardingWhitelistClient struct {
+	config
+}
+
+// NewDirectoryOffboardingWhitelistClient returns a client for the DirectoryOffboardingWhitelist from the given config.
+func NewDirectoryOffboardingWhitelistClient(c config) *DirectoryOffboardingWhitelistClient {
+	return &DirectoryOffboardingWhitelistClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `directoryoffboardingwhitelist.Hooks(f(g(h())))`.
+func (c *DirectoryOffboardingWhitelistClient) Use(hooks ...Hook) {
+	c.hooks.DirectoryOffboardingWhitelist = append(c.hooks.DirectoryOffboardingWhitelist, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `directoryoffboardingwhitelist.Intercept(f(g(h())))`.
+func (c *DirectoryOffboardingWhitelistClient) Intercept(interceptors ...Interceptor) {
+	c.inters.DirectoryOffboardingWhitelist = append(c.inters.DirectoryOffboardingWhitelist, interceptors...)
+}
+
+// Create returns a builder for creating a DirectoryOffboardingWhitelist entity.
+func (c *DirectoryOffboardingWhitelistClient) Create() *DirectoryOffboardingWhitelistCreate {
+	mutation := newDirectoryOffboardingWhitelistMutation(c.config, OpCreate)
+	return &DirectoryOffboardingWhitelistCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of DirectoryOffboardingWhitelist entities.
+func (c *DirectoryOffboardingWhitelistClient) CreateBulk(builders ...*DirectoryOffboardingWhitelistCreate) *DirectoryOffboardingWhitelistCreateBulk {
+	return &DirectoryOffboardingWhitelistCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *DirectoryOffboardingWhitelistClient) MapCreateBulk(slice any, setFunc func(*DirectoryOffboardingWhitelistCreate, int)) *DirectoryOffboardingWhitelistCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &DirectoryOffboardingWhitelistCreateBulk{err: fmt.Errorf("calling to DirectoryOffboardingWhitelistClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*DirectoryOffboardingWhitelistCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &DirectoryOffboardingWhitelistCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for DirectoryOffboardingWhitelist.
+func (c *DirectoryOffboardingWhitelistClient) Update() *DirectoryOffboardingWhitelistUpdate {
+	mutation := newDirectoryOffboardingWhitelistMutation(c.config, OpUpdate)
+	return &DirectoryOffboardingWhitelistUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *DirectoryOffboardingWhitelistClient) UpdateOne(dow *DirectoryOffboardingWhitelist) *DirectoryOffboardingWhitelistUpdateOne {
+	mutation := newDirectoryOffboardingWhitelistMutation(c.config, OpUpdateOne, withDirectoryOffboardingWhitelist(dow))
+	return &DirectoryOffboardingWhitelistUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *DirectoryOffboardingWhitelistClient) UpdateOneID(id int) *DirectoryOffboardingWhitelistUpdateOne {
+	mutation := newDirectoryOffboardingWhitelistMutation(c.config, OpUpdateOne, withDirectoryOffboardingWhitelistID(id))
+	return &DirectoryOffboardingWhitelistUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for DirectoryOffboardingWhitelist.
+func (c *DirectoryOffboardingWhitelistClient) Delete() *DirectoryOffboardingWhitelistDelete {
+	mutation := newDirectoryOffboardingWhitelistMutation(c.config, OpDelete)
+	return &DirectoryOffboardingWhitelistDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *DirectoryOffboardingWhitelistClient) DeleteOne(dow *DirectoryOffboardingWhitelist) *DirectoryOffboardingWhitelistDeleteOne {
+	return c.DeleteOneID(dow.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *DirectoryOffboardingWhitelistClient) DeleteOneID(id int) *DirectoryOffboardingWhitelistDeleteOne {
+	builder := c.Delete().Where(directoryoffboardingwhitelist.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &DirectoryOffboardingWhitelistDeleteOne{builder}
+}
+
+// Query returns a query builder for DirectoryOffboardingWhitelist.
+func (c *DirectoryOffboardingWhitelistClient) Query() *DirectoryOffboardingWhitelistQuery {
+	return &DirectoryOffboardingWhitelistQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeDirectoryOffboardingWhitelist},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a DirectoryOffboardingWhitelist entity by its id.
+func (c *DirectoryOffboardingWhitelistClient) Get(ctx context.Context, id int) (*DirectoryOffboardingWhitelist, error) {
+	return c.Query().Where(directoryoffboardingwhitelist.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *DirectoryOffboardingWhitelistClient) GetX(ctx context.Context, id int) *DirectoryOffboardingWhitelist {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// Hooks returns the client hooks.
+func (c *DirectoryOffboardingWhitelistClient) Hooks() []Hook {
+	return c.hooks.DirectoryOffboardingWhitelist
+}
+
+// Interceptors returns the client interceptors.
+func (c *DirectoryOffboardingWhitelistClient) Interceptors() []Interceptor {
+	return c.inters.DirectoryOffboardingWhitelist
+}
+
+func (c *DirectoryOffboardingWhitelistClient) mutate(ctx context.Context, m *DirectoryOffboardingWhitelistMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&DirectoryOffboardingWhitelistCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&DirectoryOffboardingWhitelistUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&DirectoryOffboardingWhitelistUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&DirectoryOffboardingWhitelistDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown DirectoryOffboardingWhitelist mutation op: %q", m.Op())
 	}
 }
 
@@ -6984,14 +7127,14 @@ type (
 		AttributionClaimGroup, AttributionRequestClaim, AttributionUsagePool,
 		AttributionUsagePoolCommit, CommitCheckpoint, CommitRewrite, Credential,
 		DirectoryDepartment, DirectoryMember, DirectoryMemberDepartment,
-		DirectoryOffboardingAction, DirectorySource, DirectorySyncRun,
-		OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob, PrAttributionRun,
-		PrRecord, QuotaResetApproverConfig, QuotaResetNotificationSetting,
-		QuotaResetRequest, QuotaResetRequestEvent, RelationshipOperation,
-		RelationshipOperationAttempt, RelationshipOperationMapping,
-		RelationshipOperationStep, RelayGroupMapping, RelayProvider, RepoConfig,
-		ReportingInstallation, ScmProvider, SystemSetting, TeamAccount,
-		TeamAccountEvent, TeamAccountKey, TeamAccountManager,
+		DirectoryOffboardingAction, DirectoryOffboardingWhitelist, DirectorySource,
+		DirectorySyncRun, OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob,
+		PrAttributionRun, PrRecord, QuotaResetApproverConfig,
+		QuotaResetNotificationSetting, QuotaResetRequest, QuotaResetRequestEvent,
+		RelationshipOperation, RelationshipOperationAttempt,
+		RelationshipOperationMapping, RelationshipOperationStep, RelayGroupMapping,
+		RelayProvider, RepoConfig, ReportingInstallation, ScmProvider, SystemSetting,
+		TeamAccount, TeamAccountEvent, TeamAccountKey, TeamAccountManager,
 		TeamUsageRateMultiplierAudit, ToolUsageEvent, User,
 		WebhookDeadLetter []ent.Hook
 	}
@@ -7000,14 +7143,14 @@ type (
 		AttributionClaimGroup, AttributionRequestClaim, AttributionUsagePool,
 		AttributionUsagePoolCommit, CommitCheckpoint, CommitRewrite, Credential,
 		DirectoryDepartment, DirectoryMember, DirectoryMemberDepartment,
-		DirectoryOffboardingAction, DirectorySource, DirectorySyncRun,
-		OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob, PrAttributionRun,
-		PrRecord, QuotaResetApproverConfig, QuotaResetNotificationSetting,
-		QuotaResetRequest, QuotaResetRequestEvent, RelationshipOperation,
-		RelationshipOperationAttempt, RelationshipOperationMapping,
-		RelationshipOperationStep, RelayGroupMapping, RelayProvider, RepoConfig,
-		ReportingInstallation, ScmProvider, SystemSetting, TeamAccount,
-		TeamAccountEvent, TeamAccountKey, TeamAccountManager,
+		DirectoryOffboardingAction, DirectoryOffboardingWhitelist, DirectorySource,
+		DirectorySyncRun, OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob,
+		PrAttributionRun, PrRecord, QuotaResetApproverConfig,
+		QuotaResetNotificationSetting, QuotaResetRequest, QuotaResetRequestEvent,
+		RelationshipOperation, RelationshipOperationAttempt,
+		RelationshipOperationMapping, RelationshipOperationStep, RelayGroupMapping,
+		RelayProvider, RepoConfig, ReportingInstallation, ScmProvider, SystemSetting,
+		TeamAccount, TeamAccountEvent, TeamAccountKey, TeamAccountManager,
 		TeamUsageRateMultiplierAudit, ToolUsageEvent, User,
 		WebhookDeadLetter []ent.Interceptor
 	}

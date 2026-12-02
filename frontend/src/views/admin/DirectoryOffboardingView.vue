@@ -3,11 +3,17 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import { useMediaQuery } from '@/composables/useMediaQuery'
-import { disableDirectoryRelayUser, listDirectoryOffboardingCandidates } from '@/api/directory'
+import {
+  addDirectoryOffboardingWhitelist,
+  disableDirectoryRelayUser,
+  listDirectoryOffboardingCandidates,
+  listDirectoryOffboardingWhitelist,
+  removeDirectoryOffboardingWhitelist,
+} from '@/api/directory'
 import { useI18n } from '@/i18n'
 import { directoryOffboardingMessages } from '@/locales/directoryOffboarding'
 import { useWorkItemsStore } from '@/stores/workItems'
-import type { DirectoryOffboardingCandidate } from '@/types'
+import type { DirectoryOffboardingCandidate, DirectoryOffboardingWhitelistEntry } from '@/types'
 import { authSourceLabel, offboardingReasonLabel, offboardingStatusLabel } from '@/utils/displayLabels'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { FULL_PAGE_SIZES, fullPageSize, positivePage } from '@/utils/pagination'
@@ -33,6 +39,33 @@ const message = ref('')
 const error = ref('')
 let requestGeneration = 0
 
+// Pending-review candidates and whitelisted users are two views over the same
+// admin decision surface, so they share the page and the search URL contract.
+type OffboardingTab = 'candidates' | 'whitelist'
+const activeTab = ref<OffboardingTab>(typeof route.query.tab === 'string' && route.query.tab === 'whitelist' ? 'whitelist' : 'candidates')
+
+const whitelist = ref<DirectoryOffboardingWhitelistEntry[]>([])
+const whitelistQuery = ref(typeof route.query.q === 'string' ? route.query.q : '')
+const whitelistPage = ref(1)
+const whitelistPageSize = ref(20)
+const whitelistTotal = ref(0)
+const whitelistLoading = ref(false)
+const whitelistError = ref('')
+const whitelistMessage = ref('')
+let whitelistGeneration = 0
+
+const whitelistDialogOpen = ref(false)
+const whitelistCandidate = ref<DirectoryOffboardingCandidate | null>(null)
+const whitelistReason = ref('')
+const whitelistSubmitting = ref(false)
+const whitelistDialogError = ref('')
+const removingWhitelistUserID = ref<number | null>(null)
+
+const hasWhitelist = computed(() => whitelist.value.length > 0)
+const whitelistTotalPages = computed(() => Math.max(1, Math.ceil(whitelistTotal.value / whitelistPageSize.value)))
+const showWhitelistPagination = computed(() => hasWhitelist.value && whitelistTotal.value > whitelistPageSize.value)
+const canSubmitWhitelist = computed(() => whitelistReason.value.trim().length > 0 && !whitelistSubmitting.value)
+
 const hasCandidates = computed(() => candidates.value.length > 0)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const pageStart = computed(() => total.value === 0 ? 0 : ((page.value - 1) * pageSize.value) + 1)
@@ -42,7 +75,10 @@ const disableConfirmationMatches = computed(() => (
   selectedCandidate.value ? confirmed(selectedCandidate.value) : false
 ))
 
-onMounted(loadCandidates)
+onMounted(() => {
+  if (activeTab.value === 'whitelist') void loadWhitelist()
+  else void loadCandidates()
+})
 
 async function loadCandidates(allowPageClamp = true, pushHistory = false) {
   const generation = ++requestGeneration
@@ -75,11 +111,139 @@ async function loadCandidates(allowPageClamp = true, pushHistory = false) {
 
 function syncQuery(pushHistory = false) {
   const query: Record<string, string> = {}
-  if (q.value.trim()) query.q = q.value.trim()
-  if (page.value > 1) query.page = String(page.value)
-  if (pageSize.value !== 20) query.page_size = String(pageSize.value)
+  if (activeTab.value === 'whitelist') {
+    // The whitelist tab keeps its own search term, so the shared `q` query
+    // parameter must describe whichever tab is showing.
+    query.tab = 'whitelist'
+    if (whitelistQuery.value.trim()) query.q = whitelistQuery.value.trim()
+    if (whitelistPage.value > 1) query.page = String(whitelistPage.value)
+    if (whitelistPageSize.value !== 20) query.page_size = String(whitelistPageSize.value)
+  } else {
+    if (q.value.trim()) query.q = q.value.trim()
+    if (page.value > 1) query.page = String(page.value)
+    if (pageSize.value !== 20) query.page_size = String(pageSize.value)
+  }
   if (pushHistory) void router.push({ query })
   else void router.replace({ query })
+}
+
+function selectTab(tab: OffboardingTab) {
+  if (activeTab.value === tab) return
+  activeTab.value = tab
+  message.value = ''
+  error.value = ''
+  whitelistMessage.value = ''
+  whitelistError.value = ''
+  if (tab === 'whitelist') {
+    whitelistQuery.value = q.value
+    void loadWhitelist()
+  } else {
+    void loadCandidates()
+  }
+  syncQuery()
+}
+
+async function loadWhitelist() {
+  const generation = ++whitelistGeneration
+  whitelistLoading.value = true
+  whitelistError.value = ''
+  try {
+    const res = await listDirectoryOffboardingWhitelist({
+      q: whitelistQuery.value.trim(),
+      page: whitelistPage.value,
+      page_size: whitelistPageSize.value,
+    })
+    if (generation !== whitelistGeneration) return undefined
+    const data = res.data.data
+    whitelist.value = data?.items ?? []
+    whitelistTotal.value = data?.total ?? whitelist.value.length
+    whitelistPage.value = data?.page ?? whitelistPage.value
+    whitelistPageSize.value = data?.page_size ?? whitelistPageSize.value
+    return true
+  } catch (e: any) {
+    if (generation !== whitelistGeneration) return undefined
+    whitelistError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.whitelistLoadFailed')
+    return false
+  } finally {
+    if (generation === whitelistGeneration) whitelistLoading.value = false
+  }
+}
+
+async function searchWhitelist() {
+  whitelistPage.value = 1
+  const loaded = await loadWhitelist()
+  if (loaded) syncQuery(true)
+}
+
+async function changeWhitelistPage(nextPage: number) {
+  if (nextPage < 1 || nextPage > whitelistTotalPages.value || nextPage === whitelistPage.value || whitelistLoading.value) return
+  const previousPage = whitelistPage.value
+  whitelistPage.value = nextPage
+  if (await loadWhitelist() === false) {
+    whitelistPage.value = previousPage
+    return
+  }
+  syncQuery(true)
+}
+
+function openWhitelistDialog(candidate: DirectoryOffboardingCandidate) {
+  whitelistCandidate.value = candidate
+  whitelistReason.value = ''
+  whitelistDialogError.value = ''
+  whitelistDialogOpen.value = true
+}
+
+function closeWhitelistDialog() {
+  if (whitelistSubmitting.value) return
+  whitelistDialogOpen.value = false
+  whitelistCandidate.value = null
+}
+
+async function submitWhitelist() {
+  const candidate = whitelistCandidate.value
+  if (!candidate || !canSubmitWhitelist.value) return
+  whitelistSubmitting.value = true
+  whitelistDialogError.value = ''
+  try {
+    await addDirectoryOffboardingWhitelist(candidate.user_id, { reason: whitelistReason.value.trim() })
+    whitelistDialogOpen.value = false
+    whitelistCandidate.value = null
+    message.value = t('directoryOffboarding.addedToWhitelist', { email: candidate.email })
+    workItems.invalidateCounts()
+    await Promise.all([
+      loadCandidates(),
+      // The whitelist badge is visible from both tabs, so it must refresh even
+      // when the add happened from the candidate list.
+      loadWhitelist(),
+      workItems.loadCounts({ force: true }),
+    ])
+  } catch (e: any) {
+    whitelistDialogError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.addWhitelistFailed')
+  } finally {
+    whitelistSubmitting.value = false
+  }
+}
+
+async function removeWhitelistEntry(entry: DirectoryOffboardingWhitelistEntry) {
+  if (removingWhitelistUserID.value !== null) return
+  removingWhitelistUserID.value = entry.user_id
+  whitelistError.value = ''
+  whitelistMessage.value = ''
+  try {
+    await removeDirectoryOffboardingWhitelist(entry.user_id)
+    whitelistMessage.value = t('directoryOffboarding.removedFromWhitelist', { email: entry.email })
+    workItems.invalidateCounts()
+    const remainingTotal = Math.max(0, whitelistTotal.value - 1)
+    whitelistPage.value = Math.min(whitelistPage.value, Math.max(1, Math.ceil(remainingTotal / whitelistPageSize.value)))
+    await Promise.all([
+      loadWhitelist(),
+      workItems.loadCounts({ force: true }),
+    ])
+  } catch (e: any) {
+    whitelistError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.removeWhitelistFailed')
+  } finally {
+    removingWhitelistUserID.value = null
+  }
 }
 
 async function searchCandidates() {
@@ -112,7 +276,31 @@ watch(
     const nextQuery = typeof route.query.q === 'string' ? route.query.q : ''
     const nextPage = positivePage(route.query.page)
     const nextPageSize = fullPageSize(route.query.page_size)
-    if (q.value === nextQuery && page.value === nextPage && pageSize.value === nextPageSize) return
+    const nextTab: OffboardingTab = route.query.tab === 'whitelist' ? 'whitelist' : 'candidates'
+    if (nextTab !== activeTab.value) {
+      activeTab.value = nextTab
+      message.value = ''
+      error.value = ''
+      whitelistMessage.value = ''
+      whitelistError.value = ''
+    }
+    if (nextTab === 'whitelist') {
+      if (
+        whitelistQuery.value === nextQuery
+        && whitelistPage.value === nextPage
+        && whitelistPageSize.value === nextPageSize
+      ) return
+      whitelistQuery.value = nextQuery
+      whitelistPage.value = nextPage
+      whitelistPageSize.value = nextPageSize
+      void loadWhitelist()
+      return
+    }
+    if (
+      q.value === nextQuery
+      && page.value === nextPage
+      && pageSize.value === nextPageSize
+    ) return
     q.value = nextQuery
     page.value = nextPage
     pageSize.value = nextPageSize
@@ -190,10 +378,39 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
     <div class="space-y-5">
       <div>
         <h1 class="text-2xl font-bold text-gray-900">{{ t('directoryOffboarding.title') }}</h1>
-        <p class="text-sm text-gray-500">{{ t('directoryOffboarding.subtitle') }}</p>
+        <p class="text-sm text-gray-500">{{ t('directoryOffboarding.subtitleWithWhitelist') }}</p>
       </div>
 
-      <div class="max-w-5xl">
+      <div class="max-w-5xl border-b border-slate-200">
+        <div class="flex gap-1">
+          <button
+            type="button"
+            data-testid="offboarding-tab-candidates"
+            class="-mb-px flex items-center gap-2 rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium"
+            :class="activeTab === 'candidates'
+              ? 'border-slate-200 bg-white text-gray-900'
+              : 'border-transparent text-gray-500 hover:text-gray-700'"
+            @click="selectTab('candidates')"
+          >
+            {{ t('directoryOffboarding.tabCandidates') }}
+            <span class="rounded-full bg-slate-100 px-2 text-xs font-semibold text-slate-600">{{ total }}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="offboarding-tab-whitelist"
+            class="-mb-px flex items-center gap-2 rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium"
+            :class="activeTab === 'whitelist'
+              ? 'border-slate-200 bg-white text-gray-900'
+              : 'border-transparent text-gray-500 hover:text-gray-700'"
+            @click="selectTab('whitelist')"
+          >
+            {{ t('directoryOffboarding.tabWhitelist') }}
+            <span class="rounded-full bg-cyan-50 px-2 text-xs font-semibold text-cyan-700">{{ whitelistTotal }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="activeTab === 'candidates'" data-testid="offboarding-candidate-view" class="max-w-5xl">
         <ElAlert
           data-testid="offboarding-warning"
           :title="t('directoryOffboarding.warning')"
@@ -202,6 +419,8 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           show-icon
         />
       </div>
+
+      <template v-if="activeTab === 'candidates'">
       <ElAlert
         v-if="message"
         data-testid="offboarding-success"
@@ -292,7 +511,15 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
               </div>
             </dl>
 
-            <div class="mt-4 flex justify-end">
+            <div class="mt-4 flex flex-wrap justify-end gap-2">
+              <ElButton
+                :data-testid="`add-whitelist-${candidate.user_id}`"
+                class="w-full sm:w-auto"
+                :disabled="disablingUserID !== null"
+                @click="openWhitelistDialog(candidate)"
+              >
+                {{ t('directoryOffboarding.addToWhitelist') }}
+              </ElButton>
               <ElButton
                 :data-testid="`disable-relay-user-${candidate.user_id}`"
                 type="danger"
@@ -333,6 +560,211 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           </ElPagination>
         </div>
       </section>
+      </template>
+
+      <template v-else>
+        <ElAlert
+          data-testid="offboarding-whitelist-notice"
+          :title="t('directoryOffboarding.whitelistEffectNotice')"
+          type="info"
+          :closable="false"
+          show-icon
+          class="max-w-5xl"
+        />
+        <ElAlert
+          v-if="whitelistMessage"
+          data-testid="offboarding-whitelist-success"
+          :title="whitelistMessage"
+          type="success"
+          :closable="false"
+          show-icon
+          class="max-w-5xl"
+        />
+        <ElAlert
+          v-if="whitelistError"
+          data-testid="offboarding-whitelist-error"
+          :title="whitelistError"
+          type="error"
+          :closable="false"
+          show-icon
+          class="max-w-5xl"
+        />
+
+        <section data-testid="offboarding-whitelist-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
+          <div class="flex flex-col gap-2 border-b border-slate-200 p-4 sm:flex-row sm:items-center">
+            <div class="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row">
+              <ElInput
+                v-model="whitelistQuery"
+                type="search"
+                class="w-full sm:max-w-64"
+                :placeholder="t('directoryOffboarding.whitelistSearchPlaceholder')"
+              />
+              <ElButton data-testid="offboarding-whitelist-search" class="shrink-0" @click="searchWhitelist">
+                {{ t('adminUsers.search') }}
+              </ElButton>
+            </div>
+          </div>
+
+          <div class="p-4">
+            <ElSkeleton v-if="whitelistLoading && !hasWhitelist" :rows="3" animated />
+            <ElEmpty v-else-if="!whitelistError && !hasWhitelist" :description="t('directoryOffboarding.whitelistEmpty')" />
+            <div
+              v-else
+              data-testid="offboarding-whitelist-grid"
+              class="grid gap-4"
+              :class="whitelist.length === 1 ? 'grid-cols-1' : 'lg:grid-cols-2'"
+            >
+              <ElCard
+                v-for="entry in whitelist"
+                :key="entry.user_id"
+                :data-testid="`offboarding-whitelist-${entry.user_id}`"
+                shadow="never"
+                class="min-w-0"
+              >
+                <template #header>
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="truncate font-medium text-gray-900">{{ entry.username }}</span>
+                      <ElTag v-if="entry.in_directory" data-testid="offboarding-whitelist-in-directory" type="success" size="small" effect="plain">
+                        {{ t('directoryOffboarding.whitelistInDirectory') }}
+                      </ElTag>
+                    </div>
+                    <div class="break-all text-sm text-gray-500">{{ entry.email }}</div>
+                    <ElTag class="mt-2" effect="plain">{{ authSourceLabel(entry.auth_source, t) }}</ElTag>
+                  </div>
+                </template>
+
+                <dl class="grid gap-3 text-sm sm:grid-cols-2">
+                  <div>
+                    <dt class="text-xs font-medium uppercase tracking-wide text-gray-400">{{ t('directoryOffboarding.relay') }}</dt>
+                    <dd class="mt-1 break-all text-gray-700">{{ entry.relay_user_id }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs font-medium uppercase tracking-wide text-gray-400">{{ t('directoryOffboarding.whitelistReason') }}</dt>
+                    <dd class="mt-1 break-words text-gray-700">{{ entry.reason }}</dd>
+                  </div>
+                  <div class="sm:col-span-2">
+                    <dt class="text-xs font-medium uppercase tracking-wide text-gray-400">{{ t('directoryOffboarding.tabWhitelist') }}</dt>
+                    <dd class="mt-1 text-gray-700">
+                      {{ t('directoryOffboarding.whitelistAddedBy', { id: entry.added_by_user_id, time: formatTimestamp(entry.created_at) }) }}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div class="mt-4 flex justify-end">
+                  <ElButton
+                    :data-testid="`remove-whitelist-${entry.user_id}`"
+                    class="w-full sm:w-auto"
+                    :loading="removingWhitelistUserID === entry.user_id"
+                    :disabled="removingWhitelistUserID !== null"
+                    @click="removeWhitelistEntry(entry)"
+                  >
+                    {{ t('directoryOffboarding.removeFromWhitelist') }}
+                  </ElButton>
+                </div>
+              </ElCard>
+            </div>
+          </div>
+
+          <div
+            v-if="showWhitelistPagination"
+            class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3"
+          >
+            <span class="text-sm text-slate-500">
+              {{ baseT('pagination.range', { start: (whitelistPage - 1) * whitelistPageSize + 1, end: Math.min(whitelistTotal, whitelistPage * whitelistPageSize), total: whitelistTotal }) }}
+            </span>
+            <ElPagination
+              data-testid="offboarding-whitelist-pagination"
+              class="ml-auto"
+              background
+              :current-page="whitelistPage"
+              :page-size="whitelistPageSize"
+              :total="whitelistTotal"
+              :pager-count="5"
+              :disabled="whitelistLoading"
+              layout="prev, pager, next"
+              @current-change="changeWhitelistPage"
+            />
+          </div>
+        </section>
+      </template>
+
+      <ElDialog
+        v-if="whitelistCandidate"
+        :model-value="whitelistDialogOpen"
+        append-to-body
+        :show-close="false"
+        align-center
+        width="min(100%, 34rem)"
+        :close-on-click-modal="!whitelistSubmitting"
+        :close-on-press-escape="!whitelistSubmitting"
+        @update:model-value="(value) => { if (!value) closeWhitelistDialog() }"
+      >
+        <template #header>
+          <div data-testid="offboarding-whitelist-dialog" class="flex items-start justify-between gap-4">
+            <div class="min-w-0">
+              <h2 class="text-base font-semibold text-gray-900">{{ t('directoryOffboarding.addWhitelistTitle') }}</h2>
+              <p class="mt-1 break-all text-sm text-gray-500">{{ whitelistCandidate.email }}</p>
+            </div>
+            <ElButton :disabled="whitelistSubmitting" @click="closeWhitelistDialog">
+              {{ t('adminUsers.closeDialog') }}
+            </ElButton>
+          </div>
+        </template>
+
+        <ElAlert
+          :title="t('directoryOffboarding.addWhitelistHint')"
+          type="info"
+          :closable="false"
+          show-icon
+        />
+        <ElAlert
+          class="mt-2"
+          :title="t('directoryOffboarding.whitelistEffectNotice')"
+          type="warning"
+          :closable="false"
+          show-icon
+        />
+        <label class="mt-4 block text-xs font-medium uppercase tracking-wide text-gray-500">
+          {{ t('directoryOffboarding.whitelistReasonLabel') }}
+          <ElInput
+            v-model="whitelistReason"
+            data-testid="offboarding-whitelist-reason"
+            class="mt-1 block w-full"
+            type="textarea"
+            :rows="2"
+            autofocus
+            :placeholder="t('directoryOffboarding.whitelistReasonPlaceholder')"
+            :disabled="whitelistSubmitting"
+          />
+        </label>
+        <ElAlert
+          v-if="whitelistDialogError"
+          data-testid="offboarding-whitelist-dialog-error"
+          class="mt-3"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="whitelistDialogError"
+        />
+
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <ElButton :disabled="whitelistSubmitting" @click="closeWhitelistDialog">
+              {{ t('adminUsers.cancelDisableUser') }}
+            </ElButton>
+            <ElButton
+              data-testid="offboarding-whitelist-submit"
+              type="primary"
+              :loading="whitelistSubmitting"
+              :disabled="!canSubmitWhitelist"
+              @click="submitWhitelist"
+            >
+              {{ t('directoryOffboarding.confirmAddWhitelist') }}
+            </ElButton>
+          </div>
+        </template>
+      </ElDialog>
 
       <ElDialog
         v-if="selectedCandidate"

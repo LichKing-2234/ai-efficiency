@@ -16,6 +16,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/directorymember"
 	"github.com/ai-efficiency/backend/ent/directorymemberdepartment"
 	"github.com/ai-efficiency/backend/ent/directoryoffboardingaction"
+	"github.com/ai-efficiency/backend/ent/directoryoffboardingwhitelist"
 	"github.com/ai-efficiency/backend/ent/directorysource"
 	"github.com/ai-efficiency/backend/ent/directorysyncrun"
 	"github.com/ai-efficiency/backend/ent/predicate"
@@ -1032,6 +1033,9 @@ func (s *Service) offboardingCandidateUsers(sourceID int, q string) *ent.UserQue
 		entuser.LoginPolicyNEQ(entuser.LoginPolicySSOOnly),
 		offboardingCandidateAntiJoin(sourceID),
 		notOrganizationAccountIdentityForUsers(),
+		// Administrator whitelist entries remove the user from candidate
+		// selection entirely; the whitelist has its own admin view.
+		notOffboardingWhitelistedForUsers(),
 	)
 	if q != "" {
 		query = query.Where(userSearchPredicate(q))
@@ -1104,6 +1108,15 @@ func (s *Service) DisableRelayUserForCandidate(ctx context.Context, req DisableC
 	}
 	if u.RelayUserID == nil {
 		return nil, &ValidationError{Message: "user does not have relay_user_id"}
+	}
+	whitelisted, err := s.client.DirectoryOffboardingWhitelist.Query().
+		Where(directoryoffboardingwhitelist.UserIDEQ(u.ID)).
+		Exist(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("check offboarding whitelist: %w", err)
+	}
+	if whitelisted {
+		return nil, &ConflictError{Message: "candidate is on the offboarding whitelist; remove the whitelist entry before disabling"}
 	}
 	sourceID, ok, err := CurrentSourceID(ctx, s.client)
 	if err != nil {
@@ -1372,6 +1385,22 @@ func (s *Service) unmarkSourceRunning(sourceID int) {
 	s.runningMu.Lock()
 	defer s.runningMu.Unlock()
 	delete(s.runningSources, sourceID)
+}
+
+// notOffboardingWhitelistedForUsers hides administrator-whitelisted users from
+// the offboarding candidate list. Whitelisting is a listing exemption only; it
+// never changes Relay access.
+func notOffboardingWhitelistedForUsers() predicate.User {
+	return func(users *entsql.Selector) {
+		whitelist := entsql.Table(directoryoffboardingwhitelist.Table)
+		exists := entsql.SelectExpr(entsql.Expr("1")).
+			From(whitelist).
+			Where(entsql.ColumnsEQ(
+				whitelist.C(directoryoffboardingwhitelist.FieldUserID),
+				users.C(entuser.FieldID),
+			))
+		users.Where(entsql.NotExists(exists))
+	}
 }
 
 // notOrganizationAccountIdentityForUsers hides organization-account shadow users
