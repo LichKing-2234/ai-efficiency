@@ -25,6 +25,7 @@ type fakeDirectoryService struct {
 	whitelistParams   directorysync.OffboardingWhitelistListParams
 	whitelistPage     *directorysync.OffboardingWhitelistPage
 	whitelistAddReq   directorysync.AddOffboardingWhitelistRequest
+	whitelistAddErr   error
 	whitelistRemoved  int
 	offboardingParams directorysync.OffboardingCandidateListParams
 	offboardingPage   *directorysync.OffboardingCandidatePage
@@ -142,6 +143,9 @@ func (f *fakeDirectoryService) ListOffboardingWhitelist(_ context.Context, param
 
 func (f *fakeDirectoryService) AddOffboardingWhitelist(_ context.Context, req directorysync.AddOffboardingWhitelistRequest) (*directorysync.OffboardingWhitelistEntry, error) {
 	f.whitelistAddReq = req
+	if f.whitelistAddErr != nil {
+		return nil, f.whitelistAddErr
+	}
 	return &directorysync.OffboardingWhitelistEntry{UserID: req.UserID, Reason: req.Reason}, nil
 }
 
@@ -728,5 +732,163 @@ func TestDirectoryHandlerDisableCandidateUsesCurrentSourceByDefault(t *testing.T
 	}
 	if svc.disableReq.SourceID != 0 || svc.disableReq.UserID != 7 || svc.disableReq.ConfirmEmail != "bob@example.org" {
 		t.Fatalf("disable request = %+v", svc.disableReq)
+	}
+}
+
+func TestDirectoryHandlerListOffboardingWhitelistReturnsRequestedPage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{whitelistPage: &directorysync.OffboardingWhitelistPage{
+		Items: []directorysync.OffboardingWhitelistEntry{{UserID: 11, Username: "carol", Email: "carol@example.com"}},
+		Page:  2, PageSize: 25, Total: 51,
+	}}
+	router := gin.New()
+	router.GET("/api/v1/admin/directory/offboarding-whitelist", NewDirectoryHandler(svc).ListOffboardingWhitelist)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/directory/offboarding-whitelist?page=2&page_size=25&q=advisor", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if svc.whitelistParams.Page != 2 || svc.whitelistParams.PageSize != 25 || svc.whitelistParams.Query != "advisor" {
+		t.Fatalf("whitelist params = %+v, want page=2 page_size=25 query=advisor", svc.whitelistParams)
+	}
+}
+
+func TestDirectoryHandlerListOffboardingWhitelistRejectsNonPositivePagination(t *testing.T) {
+	for _, query := range []string{"page=0", "page=-1", "page_size=0", "page_size=-1"} {
+		t.Run(query, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			router := gin.New()
+			router.GET("/api/v1/admin/directory/offboarding-whitelist", NewDirectoryHandler(&fakeDirectoryService{}).ListOffboardingWhitelist)
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/directory/offboarding-whitelist?"+query, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 for %s", rec.Code, query)
+			}
+		})
+	}
+}
+
+func TestDirectoryHandlerAddOffboardingWhitelist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{}
+	router := gin.New()
+	router.POST("/api/v1/admin/directory/offboarding-whitelist/:user_id", NewDirectoryHandler(svc).AddOffboardingWhitelist)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/directory/offboarding-whitelist/11", bytes.NewBufferString(`{"reason":"  external advisor  "}`))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if svc.whitelistAddReq.UserID != 11 || svc.whitelistAddReq.Reason != "  external advisor  " {
+		t.Fatalf("add request = %+v, want user 11 with the raw reason", svc.whitelistAddReq)
+	}
+}
+
+func TestDirectoryHandlerAddOffboardingWhitelistRejectsBlankReason(t *testing.T) {
+	for _, body := range []string{`{}`, `{"reason":""}`, `{"reason":"   "}`} {
+		t.Run(body, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			svc := &fakeDirectoryService{}
+			router := gin.New()
+			router.POST("/api/v1/admin/directory/offboarding-whitelist/:user_id", NewDirectoryHandler(svc).AddOffboardingWhitelist)
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/directory/offboarding-whitelist/11", bytes.NewBufferString(body))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 for %s", rec.Code, body)
+			}
+			if svc.whitelistAddReq.UserID != 0 {
+				t.Fatalf("service must not be called for a blank reason")
+			}
+		})
+	}
+}
+
+func TestDirectoryHandlerAddOffboardingWhitelistRejectsBadUserID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{}
+	router := gin.New()
+	router.POST("/api/v1/admin/directory/offboarding-whitelist/:user_id", NewDirectoryHandler(svc).AddOffboardingWhitelist)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/directory/offboarding-whitelist/not-a-number", bytes.NewBufferString(`{"reason":"why"}`))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestDirectoryHandlerAddOffboardingWhitelistMapsServiceErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"conflict", &directorysync.ConflictError{Message: "already whitelisted"}, http.StatusConflict},
+		{"validation", &directorysync.ValidationError{Message: "bad"}, http.StatusUnprocessableEntity},
+		{"not found", &ent.NotFoundError{}, http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			svc := &fakeDirectoryService{whitelistAddErr: tc.err}
+			router := gin.New()
+			router.POST("/api/v1/admin/directory/offboarding-whitelist/:user_id", NewDirectoryHandler(svc).AddOffboardingWhitelist)
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/directory/offboarding-whitelist/11", bytes.NewBufferString(`{"reason":"why"}`))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d, body = %s", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestDirectoryHandlerRemoveOffboardingWhitelist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{}
+	router := gin.New()
+	router.DELETE("/api/v1/admin/directory/offboarding-whitelist/:user_id", NewDirectoryHandler(svc).RemoveOffboardingWhitelist)
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/directory/offboarding-whitelist/11", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if svc.whitelistRemoved != 11 {
+		t.Fatalf("removed user = %d, want 11", svc.whitelistRemoved)
+	}
+}
+
+func TestDirectoryHandlerRemoveOffboardingWhitelistRejectsBadUserID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{}
+	router := gin.New()
+	router.DELETE("/api/v1/admin/directory/offboarding-whitelist/:user_id", NewDirectoryHandler(svc).RemoveOffboardingWhitelist)
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/directory/offboarding-whitelist/zero", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if svc.whitelistRemoved != 0 {
+		t.Fatalf("service must not be called for an invalid user id")
 	}
 }

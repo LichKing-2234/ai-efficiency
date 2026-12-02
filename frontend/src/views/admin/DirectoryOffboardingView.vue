@@ -111,10 +111,18 @@ async function loadCandidates(allowPageClamp = true, pushHistory = false) {
 
 function syncQuery(pushHistory = false) {
   const query: Record<string, string> = {}
-  if (activeTab.value === 'whitelist') query.tab = 'whitelist'
-  if (q.value.trim()) query.q = q.value.trim()
-  if (page.value > 1) query.page = String(page.value)
-  if (pageSize.value !== 20) query.page_size = String(pageSize.value)
+  if (activeTab.value === 'whitelist') {
+    // The whitelist tab keeps its own search term, so the shared `q` query
+    // parameter must describe whichever tab is showing.
+    query.tab = 'whitelist'
+    if (whitelistQuery.value.trim()) query.q = whitelistQuery.value.trim()
+    if (whitelistPage.value > 1) query.page = String(whitelistPage.value)
+    if (whitelistPageSize.value !== 20) query.page_size = String(whitelistPageSize.value)
+  } else {
+    if (q.value.trim()) query.q = q.value.trim()
+    if (page.value > 1) query.page = String(page.value)
+    if (pageSize.value !== 20) query.page_size = String(pageSize.value)
+  }
   if (pushHistory) void router.push({ query })
   else void router.replace({ query })
 }
@@ -163,13 +171,19 @@ async function loadWhitelist() {
 
 async function searchWhitelist() {
   whitelistPage.value = 1
-  await loadWhitelist()
+  const loaded = await loadWhitelist()
+  if (loaded) syncQuery(true)
 }
 
 async function changeWhitelistPage(nextPage: number) {
   if (nextPage < 1 || nextPage > whitelistTotalPages.value || nextPage === whitelistPage.value || whitelistLoading.value) return
+  const previousPage = whitelistPage.value
   whitelistPage.value = nextPage
-  await loadWhitelist()
+  if (await loadWhitelist() === false) {
+    whitelistPage.value = previousPage
+    return
+  }
+  syncQuery(true)
 }
 
 function openWhitelistDialog(candidate: DirectoryOffboardingCandidate) {
@@ -260,22 +274,34 @@ watch(
     const nextPage = positivePage(route.query.page)
     const nextPageSize = fullPageSize(route.query.page_size)
     const nextTab: OffboardingTab = route.query.tab === 'whitelist' ? 'whitelist' : 'candidates'
+    if (nextTab !== activeTab.value) {
+      activeTab.value = nextTab
+      message.value = ''
+      error.value = ''
+      whitelistMessage.value = ''
+      whitelistError.value = ''
+    }
+    if (nextTab === 'whitelist') {
+      if (
+        whitelistQuery.value === nextQuery
+        && whitelistPage.value === nextPage
+        && whitelistPageSize.value === nextPageSize
+      ) return
+      whitelistQuery.value = nextQuery
+      whitelistPage.value = nextPage
+      whitelistPageSize.value = nextPageSize
+      void loadWhitelist()
+      return
+    }
     if (
       q.value === nextQuery
       && page.value === nextPage
       && pageSize.value === nextPageSize
-      && activeTab.value === nextTab
     ) return
     q.value = nextQuery
     page.value = nextPage
     pageSize.value = nextPageSize
-    activeTab.value = nextTab
-    if (nextTab === 'whitelist') {
-      whitelistQuery.value = nextQuery
-      void loadWhitelist()
-    } else {
-      void loadCandidates()
-    }
+    void loadCandidates()
   },
 )
 

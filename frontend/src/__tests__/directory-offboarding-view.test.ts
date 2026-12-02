@@ -495,4 +495,57 @@ describe('DirectoryOffboardingView', () => {
     expect(wrapper.get('[data-testid="offboarding-whitelist-success"]').text()).toContain('carol@example.com')
     expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
   })
+  it('keeps the whitelist search and page in the URL and reloads on history navigation', async () => {
+    const { wrapper, api, router } = await mountOffboarding((api) => {
+      api.listDirectoryOffboardingWhitelist.mockImplementation(({ q, page }: { q: string; page: number }) =>
+        Promise.resolve(whitelistPage([whitelistEntry(11, `wl-${q || 'all'}-${page}`, 'wl@example.com')], page, 42)))
+    }, '/admin/directory/offboarding?tab=whitelist')
+
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenCalledWith({ q: '', page: 1, page_size: 20 })
+
+    await wrapper.get('input[type="search"]').setValue(' advisor ')
+    await wrapper.get('[data-testid="offboarding-whitelist-search"]').trigger('click')
+    await flushPromises()
+
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenLastCalledWith({ q: 'advisor', page: 1, page_size: 20 })
+    expect(router.currentRoute.value.query.tab).toBe('whitelist')
+    expect(router.currentRoute.value.query.q).toBe('advisor')
+
+    await router.push('/admin/directory/offboarding?tab=whitelist&q=intern&page=2')
+    await flushPromises()
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenLastCalledWith({ q: 'intern', page: 2, page_size: 20 })
+
+    router.back()
+    await flushPromises()
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenLastCalledWith({ q: 'advisor', page: 1, page_size: 20 })
+  })
+
+  it('does not reload candidates when switching to the whitelist tab', async () => {
+    const { wrapper, api } = await mountOffboarding()
+    const candidateCalls = api.listDirectoryOffboardingCandidates.mock.calls.length
+
+    await wrapper.get('[data-testid="offboarding-tab-whitelist"]').trigger('click')
+    await flushPromises()
+
+    expect(api.listDirectoryOffboardingCandidates.mock.calls.length).toBe(candidateCalls)
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders an empty whitelist with Element Plus', async () => {
+    const { wrapper } = await mountOffboarding((api) => {
+      api.listDirectoryOffboardingWhitelist.mockResolvedValue(whitelistPage([]))
+    }, '/admin/directory/offboarding?tab=whitelist')
+
+    expect(wrapper.find('.el-empty').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="offboarding-whitelist-surface"]').text()).toContain('No whitelisted users')
+  })
+
+  it('surfaces whitelist load failures without showing the empty state', async () => {
+    const { wrapper } = await mountOffboarding((api) => {
+      api.listDirectoryOffboardingWhitelist.mockRejectedValue(new Error('whitelist down'))
+    }, '/admin/directory/offboarding?tab=whitelist')
+
+    expect(wrapper.get('[data-testid="offboarding-whitelist-error"]').text()).toContain('whitelist down')
+    expect(wrapper.find('.el-empty').exists()).toBe(false)
+  })
 })

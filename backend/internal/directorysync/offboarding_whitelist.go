@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorymember"
@@ -11,8 +12,13 @@ import (
 	entuser "github.com/ai-efficiency/backend/ent/user"
 )
 
-const defaultOffboardingWhitelistPageSize = 20
-const maxOffboardingWhitelistPageSize = 100
+const (
+	defaultOffboardingWhitelistPageSize = 20
+	maxOffboardingWhitelistPageSize     = 100
+	// maxOffboardingWhitelistReasonLength bounds an audited free-text field so a
+	// single entry cannot bloat list payloads.
+	maxOffboardingWhitelistReasonLength = 500
+)
 
 // OffboardingWhitelistEntry is an explicit administrator exemption from
 // offboarding candidate selection. It deliberately carries no access state:
@@ -70,10 +76,15 @@ func (s *Service) ListOffboardingWhitelist(ctx context.Context, params Offboardi
 		if err != nil {
 			return nil, err
 		}
+		reasonMatches := directoryoffboardingwhitelist.ReasonContainsFold(params.Query)
 		if len(userIDs) == 0 {
-			return page, nil
+			query = query.Where(reasonMatches)
+		} else {
+			query = query.Where(directoryoffboardingwhitelist.Or(
+				directoryoffboardingwhitelist.UserIDIn(userIDs...),
+				reasonMatches,
+			))
 		}
-		query = query.Where(directoryoffboardingwhitelist.UserIDIn(userIDs...))
 	}
 
 	total, err := query.Clone().Count(ctx)
@@ -212,6 +223,9 @@ func (s *Service) AddOffboardingWhitelist(ctx context.Context, req AddOffboardin
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
 		return nil, &ValidationError{Message: "whitelist reason is required"}
+	}
+	if utf8.RuneCountInString(reason) > maxOffboardingWhitelistReasonLength {
+		return nil, &ValidationError{Message: fmt.Sprintf("whitelist reason must be at most %d characters", maxOffboardingWhitelistReasonLength)}
 	}
 	u, err := s.client.User.Get(ctx, req.UserID)
 	if err != nil {
