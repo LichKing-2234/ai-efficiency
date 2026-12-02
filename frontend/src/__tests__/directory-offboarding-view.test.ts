@@ -461,6 +461,8 @@ describe('DirectoryOffboardingView', () => {
 
     expect(api.addDirectoryOffboardingWhitelist).toHaveBeenCalledWith(7, { reason: 'external advisor' })
     expect(invalidate).toHaveBeenCalled()
+    // Both tab badges stay accurate without a manual refresh.
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenCalled()
     expect(wrapper.get('[data-testid="offboarding-success"]').text()).toContain('bob@example.org')
     expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
   })

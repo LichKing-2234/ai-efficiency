@@ -212,6 +212,9 @@ async function submitWhitelist() {
     workItems.invalidateCounts()
     await Promise.all([
       loadCandidates(),
+      // The whitelist badge is visible from both tabs, so it must refresh even
+      // when the add happened from the candidate list.
+      loadWhitelist(),
       workItems.loadCounts({ force: true }),
     ])
   } catch (e: any) {
