@@ -29,10 +29,20 @@ type DirectoryOffboardingAction struct {
 	Action directoryoffboardingaction.Action `json:"action,omitempty"`
 	// Status holds the value of the "status" field.
 	Status directoryoffboardingaction.Status `json:"status,omitempty"`
+	// Trigger holds the value of the "trigger" field.
+	Trigger directoryoffboardingaction.Trigger `json:"trigger,omitempty"`
 	// Reason holds the value of the "reason" field.
 	Reason string `json:"reason,omitempty"`
 	// ErrorMessage holds the value of the "error_message" field.
 	ErrorMessage *string `json:"error_message,omitempty"`
+	// UpstreamRestoredAt holds the value of the "upstream_restored_at" field.
+	UpstreamRestoredAt *time.Time `json:"upstream_restored_at,omitempty"`
+	// RestoredAt holds the value of the "restored_at" field.
+	RestoredAt *time.Time `json:"restored_at,omitempty"`
+	// RestoredByUserID holds the value of the "restored_by_user_id" field.
+	RestoredByUserID *int `json:"restored_by_user_id,omitempty"`
+	// RestoreErrorMessage holds the value of the "restore_error_message" field.
+	RestoreErrorMessage *string `json:"restore_error_message,omitempty"`
 	// PerformedByUserID holds the value of the "performed_by_user_id" field.
 	PerformedByUserID int `json:"performed_by_user_id,omitempty"`
 	// CreatedAt holds the value of the "created_at" field.
@@ -47,11 +57,11 @@ func (*DirectoryOffboardingAction) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case directoryoffboardingaction.FieldID, directoryoffboardingaction.FieldSourceID, directoryoffboardingaction.FieldUserID, directoryoffboardingaction.FieldRelayUserID, directoryoffboardingaction.FieldDirectoryRunID, directoryoffboardingaction.FieldPerformedByUserID:
+		case directoryoffboardingaction.FieldID, directoryoffboardingaction.FieldSourceID, directoryoffboardingaction.FieldUserID, directoryoffboardingaction.FieldRelayUserID, directoryoffboardingaction.FieldDirectoryRunID, directoryoffboardingaction.FieldRestoredByUserID, directoryoffboardingaction.FieldPerformedByUserID:
 			values[i] = new(sql.NullInt64)
-		case directoryoffboardingaction.FieldAction, directoryoffboardingaction.FieldStatus, directoryoffboardingaction.FieldReason, directoryoffboardingaction.FieldErrorMessage:
+		case directoryoffboardingaction.FieldAction, directoryoffboardingaction.FieldStatus, directoryoffboardingaction.FieldTrigger, directoryoffboardingaction.FieldReason, directoryoffboardingaction.FieldErrorMessage, directoryoffboardingaction.FieldRestoreErrorMessage:
 			values[i] = new(sql.NullString)
-		case directoryoffboardingaction.FieldCreatedAt, directoryoffboardingaction.FieldUpdatedAt:
+		case directoryoffboardingaction.FieldUpstreamRestoredAt, directoryoffboardingaction.FieldRestoredAt, directoryoffboardingaction.FieldCreatedAt, directoryoffboardingaction.FieldUpdatedAt:
 			values[i] = new(sql.NullTime)
 		default:
 			values[i] = new(sql.UnknownType)
@@ -110,6 +120,12 @@ func (doa *DirectoryOffboardingAction) assignValues(columns []string, values []a
 			} else if value.Valid {
 				doa.Status = directoryoffboardingaction.Status(value.String)
 			}
+		case directoryoffboardingaction.FieldTrigger:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field trigger", values[i])
+			} else if value.Valid {
+				doa.Trigger = directoryoffboardingaction.Trigger(value.String)
+			}
 		case directoryoffboardingaction.FieldReason:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field reason", values[i])
@@ -122,6 +138,34 @@ func (doa *DirectoryOffboardingAction) assignValues(columns []string, values []a
 			} else if value.Valid {
 				doa.ErrorMessage = new(string)
 				*doa.ErrorMessage = value.String
+			}
+		case directoryoffboardingaction.FieldUpstreamRestoredAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field upstream_restored_at", values[i])
+			} else if value.Valid {
+				doa.UpstreamRestoredAt = new(time.Time)
+				*doa.UpstreamRestoredAt = value.Time
+			}
+		case directoryoffboardingaction.FieldRestoredAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field restored_at", values[i])
+			} else if value.Valid {
+				doa.RestoredAt = new(time.Time)
+				*doa.RestoredAt = value.Time
+			}
+		case directoryoffboardingaction.FieldRestoredByUserID:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field restored_by_user_id", values[i])
+			} else if value.Valid {
+				doa.RestoredByUserID = new(int)
+				*doa.RestoredByUserID = int(value.Int64)
+			}
+		case directoryoffboardingaction.FieldRestoreErrorMessage:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field restore_error_message", values[i])
+			} else if value.Valid {
+				doa.RestoreErrorMessage = new(string)
+				*doa.RestoreErrorMessage = value.String
 			}
 		case directoryoffboardingaction.FieldPerformedByUserID:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -195,11 +239,34 @@ func (doa *DirectoryOffboardingAction) String() string {
 	builder.WriteString("status=")
 	builder.WriteString(fmt.Sprintf("%v", doa.Status))
 	builder.WriteString(", ")
+	builder.WriteString("trigger=")
+	builder.WriteString(fmt.Sprintf("%v", doa.Trigger))
+	builder.WriteString(", ")
 	builder.WriteString("reason=")
 	builder.WriteString(doa.Reason)
 	builder.WriteString(", ")
 	if v := doa.ErrorMessage; v != nil {
 		builder.WriteString("error_message=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := doa.UpstreamRestoredAt; v != nil {
+		builder.WriteString("upstream_restored_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	if v := doa.RestoredAt; v != nil {
+		builder.WriteString("restored_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	if v := doa.RestoredByUserID; v != nil {
+		builder.WriteString("restored_by_user_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := doa.RestoreErrorMessage; v != nil {
+		builder.WriteString("restore_error_message=")
 		builder.WriteString(*v)
 	}
 	builder.WriteString(", ")

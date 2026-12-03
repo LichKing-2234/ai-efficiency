@@ -6,15 +6,17 @@ import { useMediaQuery } from '@/composables/useMediaQuery'
 import {
   addDirectoryOffboardingWhitelist,
   disableDirectoryRelayUser,
+  listDirectoryDisabledOffboarding,
   listDirectoryOffboardingCandidates,
   listDirectoryOffboardingWhitelist,
   removeDirectoryOffboardingWhitelist,
+  restoreDirectoryOffboardingCandidate,
 } from '@/api/directory'
 import { useI18n } from '@/i18n'
 import { directoryOffboardingMessages } from '@/locales/directoryOffboarding'
 import { useWorkItemsStore } from '@/stores/workItems'
-import type { DirectoryOffboardingCandidate, DirectoryOffboardingWhitelistEntry } from '@/types'
-import { authSourceLabel, offboardingReasonLabel, offboardingStatusLabel } from '@/utils/displayLabels'
+import type { DirectoryOffboardingCandidate, DirectoryOffboardingDisabledEntry, DirectoryOffboardingWhitelistEntry } from '@/types'
+import { authSourceLabel, offboardingReasonLabel, offboardingStatusLabel, offboardingTriggerLabel } from '@/utils/displayLabels'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { FULL_PAGE_SIZES, fullPageSize, positivePage } from '@/utils/pagination'
 
@@ -39,10 +41,16 @@ const message = ref('')
 const error = ref('')
 let requestGeneration = 0
 
-// Pending-review candidates and whitelisted users are two views over the same
-// admin decision surface, so they share the page and the search URL contract.
-type OffboardingTab = 'candidates' | 'whitelist'
-const activeTab = ref<OffboardingTab>(typeof route.query.tab === 'string' && route.query.tab === 'whitelist' ? 'whitelist' : 'candidates')
+// Pending-review candidates, whitelisted users and already-disabled accounts are
+// three views over the same admin decision surface, so they share the page and
+// the search URL contract.
+type OffboardingTab = 'candidates' | 'whitelist' | 'disabled'
+function tabFromQuery(value: unknown): OffboardingTab {
+  if (value === 'whitelist') return 'whitelist'
+  if (value === 'disabled') return 'disabled'
+  return 'candidates'
+}
+const activeTab = ref<OffboardingTab>(tabFromQuery(route.query.tab))
 
 const whitelist = ref<DirectoryOffboardingWhitelistEntry[]>([])
 const whitelistQuery = ref(typeof route.query.q === 'string' ? route.query.q : '')
@@ -61,6 +69,25 @@ const whitelistSubmitting = ref(false)
 const whitelistDialogError = ref('')
 const removingWhitelistUserID = ref<number | null>(null)
 
+const disabledUsers = ref<DirectoryOffboardingDisabledEntry[]>([])
+const disabledQuery = ref(typeof route.query.q === 'string' ? route.query.q : '')
+const disabledPage = ref(1)
+const disabledPageSize = ref(20)
+const disabledTotal = ref(0)
+const disabledLoading = ref(false)
+const disabledError = ref('')
+const disabledMessage = ref('')
+let disabledGeneration = 0
+
+const restoreDialogOpen = ref(false)
+const restoreTarget = ref<DirectoryOffboardingDisabledEntry | null>(null)
+const restoringUserID = ref<number | null>(null)
+const restoreError = ref('')
+
+const hasDisabled = computed(() => disabledUsers.value.length > 0)
+const disabledTotalPages = computed(() => Math.max(1, Math.ceil(disabledTotal.value / disabledPageSize.value)))
+const showDisabledPagination = computed(() => hasDisabled.value && disabledTotal.value > disabledPageSize.value)
+
 const hasWhitelist = computed(() => whitelist.value.length > 0)
 const whitelistTotalPages = computed(() => Math.max(1, Math.ceil(whitelistTotal.value / whitelistPageSize.value)))
 const showWhitelistPagination = computed(() => hasWhitelist.value && whitelistTotal.value > whitelistPageSize.value)
@@ -77,6 +104,7 @@ const disableConfirmationMatches = computed(() => (
 
 onMounted(() => {
   if (activeTab.value === 'whitelist') void loadWhitelist()
+  else if (activeTab.value === 'disabled') void loadDisabled()
   else void loadCandidates()
 })
 
@@ -112,12 +140,17 @@ async function loadCandidates(allowPageClamp = true, pushHistory = false) {
 function syncQuery(pushHistory = false) {
   const query: Record<string, string> = {}
   if (activeTab.value === 'whitelist') {
-    // The whitelist tab keeps its own search term, so the shared `q` query
-    // parameter must describe whichever tab is showing.
+    // Each tab keeps its own search term, so the shared `q` query parameter must
+    // describe whichever tab is showing.
     query.tab = 'whitelist'
     if (whitelistQuery.value.trim()) query.q = whitelistQuery.value.trim()
     if (whitelistPage.value > 1) query.page = String(whitelistPage.value)
     if (whitelistPageSize.value !== 20) query.page_size = String(whitelistPageSize.value)
+  } else if (activeTab.value === 'disabled') {
+    query.tab = 'disabled'
+    if (disabledQuery.value.trim()) query.q = disabledQuery.value.trim()
+    if (disabledPage.value > 1) query.page = String(disabledPage.value)
+    if (disabledPageSize.value !== 20) query.page_size = String(disabledPageSize.value)
   } else {
     if (q.value.trim()) query.q = q.value.trim()
     if (page.value > 1) query.page = String(page.value)
@@ -134,9 +167,15 @@ function selectTab(tab: OffboardingTab) {
   error.value = ''
   whitelistMessage.value = ''
   whitelistError.value = ''
+  disabledMessage.value = ''
+  disabledError.value = ''
+  restoreError.value = ''
   if (tab === 'whitelist') {
     whitelistQuery.value = q.value
     void loadWhitelist()
+  } else if (tab === 'disabled') {
+    disabledQuery.value = q.value
+    void loadDisabled()
   } else {
     void loadCandidates()
   }
@@ -166,6 +205,95 @@ async function loadWhitelist() {
     return false
   } finally {
     if (generation === whitelistGeneration) whitelistLoading.value = false
+  }
+}
+
+async function loadDisabled() {
+  const generation = ++disabledGeneration
+  disabledLoading.value = true
+  disabledError.value = ''
+  try {
+    const res = await listDirectoryDisabledOffboarding({
+      q: disabledQuery.value.trim(),
+      page: disabledPage.value,
+      page_size: disabledPageSize.value,
+    })
+    if (generation !== disabledGeneration) return undefined
+    const data = res.data.data
+    disabledUsers.value = data?.items ?? []
+    disabledTotal.value = data?.total ?? disabledUsers.value.length
+    disabledPage.value = data?.page ?? disabledPage.value
+    disabledPageSize.value = data?.page_size ?? disabledPageSize.value
+    return true
+  } catch (e: any) {
+    if (generation !== disabledGeneration) return undefined
+    disabledError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.disabledLoadFailed')
+    return false
+  } finally {
+    if (generation === disabledGeneration) disabledLoading.value = false
+  }
+}
+
+async function searchDisabled() {
+  disabledPage.value = 1
+  const loaded = await loadDisabled()
+  if (loaded) syncQuery(true)
+}
+
+async function changeDisabledPage(nextPage: number) {
+  if (nextPage < 1 || nextPage > disabledTotalPages.value || nextPage === disabledPage.value || disabledLoading.value) return
+  const previousPage = disabledPage.value
+  disabledPage.value = nextPage
+  if (await loadDisabled() === false) {
+    disabledPage.value = previousPage
+    return
+  }
+  syncQuery(true)
+}
+
+function operatorLabel(entry: DirectoryOffboardingDisabledEntry) {
+  return entry.performed_by_user_id > 0
+    ? t('directoryOffboarding.operatorUser', { id: entry.performed_by_user_id })
+    : t('directoryOffboarding.operatorSystem')
+}
+
+function openRestoreDialog(entry: DirectoryOffboardingDisabledEntry) {
+  if (restoringUserID.value !== null) return
+  disabledMessage.value = ''
+  disabledError.value = ''
+  restoreError.value = ''
+  restoreTarget.value = entry
+  restoreDialogOpen.value = true
+}
+
+function closeRestoreDialog() {
+  if (restoringUserID.value !== null) return
+  restoreDialogOpen.value = false
+  restoreTarget.value = null
+}
+
+async function confirmRestore(entry: DirectoryOffboardingDisabledEntry) {
+  if (restoringUserID.value !== null) return
+  restoringUserID.value = entry.user_id
+  restoreError.value = ''
+  disabledMessage.value = ''
+  disabledError.value = ''
+  try {
+    await restoreDirectoryOffboardingCandidate(entry.user_id)
+    disabledMessage.value = t('directoryOffboarding.restored', { email: entry.email })
+    restoreDialogOpen.value = false
+    restoreTarget.value = null
+    const remainingTotal = Math.max(0, disabledTotal.value - 1)
+    disabledPage.value = Math.min(disabledPage.value, Math.max(1, Math.ceil(remainingTotal / disabledPageSize.value)))
+    workItems.invalidateCounts()
+    await Promise.all([
+      loadDisabled(),
+      workItems.loadCounts({ force: true }),
+    ])
+  } catch (e: any) {
+    restoreError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.restoreFailed')
+  } finally {
+    restoringUserID.value = null
   }
 }
 
@@ -276,13 +404,16 @@ watch(
     const nextQuery = typeof route.query.q === 'string' ? route.query.q : ''
     const nextPage = positivePage(route.query.page)
     const nextPageSize = fullPageSize(route.query.page_size)
-    const nextTab: OffboardingTab = route.query.tab === 'whitelist' ? 'whitelist' : 'candidates'
+    const nextTab = tabFromQuery(route.query.tab)
     if (nextTab !== activeTab.value) {
       activeTab.value = nextTab
       message.value = ''
       error.value = ''
       whitelistMessage.value = ''
       whitelistError.value = ''
+      disabledMessage.value = ''
+      disabledError.value = ''
+      restoreError.value = ''
     }
     if (nextTab === 'whitelist') {
       if (
@@ -294,6 +425,18 @@ watch(
       whitelistPage.value = nextPage
       whitelistPageSize.value = nextPageSize
       void loadWhitelist()
+      return
+    }
+    if (nextTab === 'disabled') {
+      if (
+        disabledQuery.value === nextQuery
+        && disabledPage.value === nextPage
+        && disabledPageSize.value === nextPageSize
+      ) return
+      disabledQuery.value = nextQuery
+      disabledPage.value = nextPage
+      disabledPageSize.value = nextPageSize
+      void loadDisabled()
       return
     }
     if (
@@ -406,6 +549,18 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           >
             {{ t('directoryOffboarding.tabWhitelist') }}
             <span class="rounded-full bg-cyan-50 px-2 text-xs font-semibold text-cyan-700">{{ whitelistTotal }}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="offboarding-tab-disabled"
+            class="-mb-px flex items-center gap-2 rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium"
+            :class="activeTab === 'disabled'
+              ? 'border-slate-200 bg-white text-gray-900'
+              : 'border-transparent text-gray-500 hover:text-gray-700'"
+            @click="selectTab('disabled')"
+          >
+            {{ t('directoryOffboarding.tabDisabled') }}
+            <span class="rounded-full bg-rose-50 px-2 text-xs font-semibold text-rose-700">{{ disabledTotal }}</span>
           </button>
         </div>
       </div>
@@ -560,6 +715,130 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           </ElPagination>
         </div>
       </section>
+      </template>
+
+      <template v-else-if="activeTab === 'disabled'">
+        <ElAlert
+          data-testid="offboarding-disabled-notice"
+          :title="t('directoryOffboarding.disabledSubtitle')"
+          type="info"
+          :closable="false"
+          show-icon
+          class="max-w-5xl"
+        />
+        <ElAlert
+          v-if="disabledMessage"
+          data-testid="offboarding-disabled-success"
+          :title="disabledMessage"
+          type="success"
+          :closable="false"
+          show-icon
+          class="max-w-5xl"
+        />
+        <ElAlert
+          v-if="disabledError"
+          data-testid="offboarding-disabled-error"
+          :title="disabledError"
+          type="error"
+          :closable="false"
+          show-icon
+          class="max-w-5xl"
+        />
+
+        <section data-testid="offboarding-disabled-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
+          <div class="flex flex-col gap-2 border-b border-slate-200 p-4 sm:flex-row sm:items-center">
+            <div class="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row">
+              <ElInput
+                v-model="disabledQuery"
+                type="search"
+                class="w-full sm:max-w-64"
+                :placeholder="t('directoryOffboarding.disabledSearchPlaceholder')"
+              />
+              <ElButton data-testid="offboarding-disabled-search" class="shrink-0" @click="searchDisabled">
+                {{ t('adminUsers.search') }}
+              </ElButton>
+            </div>
+          </div>
+
+          <div class="p-4">
+            <ElSkeleton v-if="disabledLoading && !hasDisabled" :rows="3" animated />
+            <ElEmpty v-else-if="!disabledError && !hasDisabled" :description="t('directoryOffboarding.disabledEmpty')" />
+            <div
+              v-else
+              data-testid="offboarding-disabled-grid"
+              class="grid gap-4"
+              :class="disabledUsers.length === 1 ? 'grid-cols-1' : 'lg:grid-cols-2'"
+            >
+              <ElCard
+                v-for="entry in disabledUsers"
+                :key="entry.action_id"
+                :data-testid="`offboarding-disabled-${entry.user_id}`"
+                shadow="never"
+                class="min-w-0"
+              >
+                <template #header>
+                  <div class="min-w-0">
+                    <div class="truncate font-medium text-gray-900">{{ entry.username }}</div>
+                    <div class="break-all text-sm text-gray-500">{{ entry.email }}</div>
+                    <ElTag class="mt-2" effect="plain">{{ authSourceLabel(entry.auth_source, t) }}</ElTag>
+                  </div>
+                </template>
+
+                <dl class="grid gap-3 text-sm sm:grid-cols-2">
+                  <div>
+                    <dt class="text-xs font-medium uppercase tracking-wide text-gray-400">{{ t('directoryOffboarding.disabledAt') }}</dt>
+                    <dd class="mt-1 text-gray-700">{{ formatTimestamp(entry.disabled_at) || t('display.unknown') }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs font-medium uppercase tracking-wide text-gray-400">{{ t('directoryOffboarding.trigger') }}</dt>
+                    <dd class="mt-1 text-gray-700">{{ offboardingTriggerLabel(entry.trigger, t) }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs font-medium uppercase tracking-wide text-gray-400">{{ t('directoryOffboarding.operator') }}</dt>
+                    <dd class="mt-1 text-gray-700">{{ operatorLabel(entry) }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs font-medium uppercase tracking-wide text-gray-400">{{ t('directoryOffboarding.relay') }}</dt>
+                    <dd class="mt-1 break-all text-gray-700">{{ entry.relay_user_id }}</dd>
+                  </div>
+                </dl>
+
+                <div class="mt-4 flex justify-end">
+                  <ElButton
+                    :data-testid="`restore-relay-user-${entry.user_id}`"
+                    type="primary"
+                    class="w-full sm:w-auto"
+                    :disabled="restoringUserID !== null"
+                    @click="openRestoreDialog(entry)"
+                  >
+                    {{ t('directoryOffboarding.restore') }}
+                  </ElButton>
+                </div>
+              </ElCard>
+            </div>
+          </div>
+
+          <div
+            v-if="showDisabledPagination"
+            class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3"
+          >
+            <span class="text-sm text-slate-500">
+              {{ baseT('pagination.range', { start: (disabledPage - 1) * disabledPageSize + 1, end: Math.min(disabledTotal, disabledPage * disabledPageSize), total: disabledTotal }) }}
+            </span>
+            <ElPagination
+              data-testid="offboarding-disabled-pagination"
+              class="ml-auto"
+              background
+              :current-page="disabledPage"
+              :page-size="disabledPageSize"
+              :total="disabledTotal"
+              :pager-count="5"
+              :disabled="disabledLoading"
+              layout="prev, pager, next"
+              @current-change="changeDisabledPage"
+            />
+          </div>
+        </section>
       </template>
 
       <template v-else>
@@ -829,6 +1108,63 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
               @click="disableCandidate(selectedCandidate)"
             >
               {{ disablingUserID === selectedCandidate.user_id ? t('adminUsers.working') : t('adminUsers.confirmDisableUser') }}
+            </ElButton>
+          </div>
+        </template>
+      </ElDialog>
+
+      <ElDialog
+        v-if="restoreTarget"
+        :model-value="restoreDialogOpen"
+        append-to-body
+        :show-close="false"
+        align-center
+        width="min(100%, 32rem)"
+        :close-on-click-modal="restoringUserID === null"
+        :close-on-press-escape="restoringUserID === null"
+        @update:model-value="(value) => { if (!value) closeRestoreDialog() }"
+      >
+        <template #header>
+          <div data-testid="offboarding-restore-dialog" class="flex items-start justify-between gap-4">
+            <div class="min-w-0">
+              <h2 class="text-base font-semibold text-gray-900">{{ t('directoryOffboarding.restoreTitle') }}</h2>
+              <p class="mt-1 break-all text-sm text-gray-500">{{ restoreTarget.email }}</p>
+            </div>
+            <ElButton :disabled="restoringUserID !== null" @click="closeRestoreDialog">
+              {{ t('adminUsers.closeDialog') }}
+            </ElButton>
+          </div>
+        </template>
+
+        <ElAlert
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="t('directoryOffboarding.restoreHint')"
+        />
+        <ElAlert
+          v-if="restoreError"
+          data-testid="offboarding-restore-error"
+          class="mt-3"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="restoreError"
+        />
+
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <ElButton :disabled="restoringUserID !== null" @click="closeRestoreDialog">
+              {{ t('directoryOffboarding.cancelRestore') }}
+            </ElButton>
+            <ElButton
+              :data-testid="`confirm-restore-${restoreTarget.user_id}`"
+              type="primary"
+              :loading="restoringUserID === restoreTarget.user_id"
+              :disabled="restoringUserID !== null"
+              @click="confirmRestore(restoreTarget)"
+            >
+              {{ t('directoryOffboarding.confirmRestore') }}
             </ElButton>
           </div>
         </template>

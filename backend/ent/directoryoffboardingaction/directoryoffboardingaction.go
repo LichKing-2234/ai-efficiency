@@ -26,10 +26,20 @@ const (
 	FieldAction = "action"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
+	// FieldTrigger holds the string denoting the trigger field in the database.
+	FieldTrigger = "trigger"
 	// FieldReason holds the string denoting the reason field in the database.
 	FieldReason = "reason"
 	// FieldErrorMessage holds the string denoting the error_message field in the database.
 	FieldErrorMessage = "error_message"
+	// FieldUpstreamRestoredAt holds the string denoting the upstream_restored_at field in the database.
+	FieldUpstreamRestoredAt = "upstream_restored_at"
+	// FieldRestoredAt holds the string denoting the restored_at field in the database.
+	FieldRestoredAt = "restored_at"
+	// FieldRestoredByUserID holds the string denoting the restored_by_user_id field in the database.
+	FieldRestoredByUserID = "restored_by_user_id"
+	// FieldRestoreErrorMessage holds the string denoting the restore_error_message field in the database.
+	FieldRestoreErrorMessage = "restore_error_message"
 	// FieldPerformedByUserID holds the string denoting the performed_by_user_id field in the database.
 	FieldPerformedByUserID = "performed_by_user_id"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
@@ -49,8 +59,13 @@ var Columns = []string{
 	FieldDirectoryRunID,
 	FieldAction,
 	FieldStatus,
+	FieldTrigger,
 	FieldReason,
 	FieldErrorMessage,
+	FieldUpstreamRestoredAt,
+	FieldRestoredAt,
+	FieldRestoredByUserID,
+	FieldRestoreErrorMessage,
 	FieldPerformedByUserID,
 	FieldCreatedAt,
 	FieldUpdatedAt,
@@ -109,6 +124,7 @@ const (
 	StatusSucceeded     Status = "succeeded"
 	StatusFailed        Status = "failed"
 	StatusPartialFailed Status = "partial_failed"
+	StatusSuperseded    Status = "superseded"
 )
 
 func (s Status) String() string {
@@ -118,10 +134,36 @@ func (s Status) String() string {
 // StatusValidator is a validator for the "status" field enum values. It is called by the builders before save.
 func StatusValidator(s Status) error {
 	switch s {
-	case StatusRunning, StatusSucceeded, StatusFailed, StatusPartialFailed:
+	case StatusRunning, StatusSucceeded, StatusFailed, StatusPartialFailed, StatusSuperseded:
 		return nil
 	default:
 		return fmt.Errorf("directoryoffboardingaction: invalid enum value for status field: %q", s)
+	}
+}
+
+// Trigger defines the type for the "trigger" enum field.
+type Trigger string
+
+// TriggerManual is the default value of the Trigger enum.
+const DefaultTrigger = TriggerManual
+
+// Trigger values.
+const (
+	TriggerManual    Trigger = "manual"
+	TriggerAutomatic Trigger = "automatic"
+)
+
+func (t Trigger) String() string {
+	return string(t)
+}
+
+// TriggerValidator is a validator for the "trigger" field enum values. It is called by the builders before save.
+func TriggerValidator(t Trigger) error {
+	switch t {
+	case TriggerManual, TriggerAutomatic:
+		return nil
+	default:
+		return fmt.Errorf("directoryoffboardingaction: invalid enum value for trigger field: %q", t)
 	}
 }
 
@@ -163,6 +205,11 @@ func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatus, opts...).ToFunc()
 }
 
+// ByTrigger orders the results by the trigger field.
+func ByTrigger(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldTrigger, opts...).ToFunc()
+}
+
 // ByReason orders the results by the reason field.
 func ByReason(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldReason, opts...).ToFunc()
@@ -171,6 +218,26 @@ func ByReason(opts ...sql.OrderTermOption) OrderOption {
 // ByErrorMessage orders the results by the error_message field.
 func ByErrorMessage(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldErrorMessage, opts...).ToFunc()
+}
+
+// ByUpstreamRestoredAt orders the results by the upstream_restored_at field.
+func ByUpstreamRestoredAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldUpstreamRestoredAt, opts...).ToFunc()
+}
+
+// ByRestoredAt orders the results by the restored_at field.
+func ByRestoredAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRestoredAt, opts...).ToFunc()
+}
+
+// ByRestoredByUserID orders the results by the restored_by_user_id field.
+func ByRestoredByUserID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRestoredByUserID, opts...).ToFunc()
+}
+
+// ByRestoreErrorMessage orders the results by the restore_error_message field.
+func ByRestoreErrorMessage(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRestoreErrorMessage, opts...).ToFunc()
 }
 
 // ByPerformedByUserID orders the results by the performed_by_user_id field.

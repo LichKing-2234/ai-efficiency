@@ -84,6 +84,26 @@ func ErrorMessage(v string) predicate.DirectoryOffboardingAction {
 	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldErrorMessage, v))
 }
 
+// UpstreamRestoredAt applies equality check predicate on the "upstream_restored_at" field. It's identical to UpstreamRestoredAtEQ.
+func UpstreamRestoredAt(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldUpstreamRestoredAt, v))
+}
+
+// RestoredAt applies equality check predicate on the "restored_at" field. It's identical to RestoredAtEQ.
+func RestoredAt(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldRestoredAt, v))
+}
+
+// RestoredByUserID applies equality check predicate on the "restored_by_user_id" field. It's identical to RestoredByUserIDEQ.
+func RestoredByUserID(v int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldRestoredByUserID, v))
+}
+
+// RestoreErrorMessage applies equality check predicate on the "restore_error_message" field. It's identical to RestoreErrorMessageEQ.
+func RestoreErrorMessage(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldRestoreErrorMessage, v))
+}
+
 // PerformedByUserID applies equality check predicate on the "performed_by_user_id" field. It's identical to PerformedByUserIDEQ.
 func PerformedByUserID(v int) predicate.DirectoryOffboardingAction {
 	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldPerformedByUserID, v))
@@ -299,6 +319,26 @@ func StatusNotIn(vs ...Status) predicate.DirectoryOffboardingAction {
 	return predicate.DirectoryOffboardingAction(sql.FieldNotIn(FieldStatus, vs...))
 }
 
+// TriggerEQ applies the EQ predicate on the "trigger" field.
+func TriggerEQ(v Trigger) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldTrigger, v))
+}
+
+// TriggerNEQ applies the NEQ predicate on the "trigger" field.
+func TriggerNEQ(v Trigger) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNEQ(FieldTrigger, v))
+}
+
+// TriggerIn applies the In predicate on the "trigger" field.
+func TriggerIn(vs ...Trigger) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIn(FieldTrigger, vs...))
+}
+
+// TriggerNotIn applies the NotIn predicate on the "trigger" field.
+func TriggerNotIn(vs ...Trigger) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotIn(FieldTrigger, vs...))
+}
+
 // ReasonEQ applies the EQ predicate on the "reason" field.
 func ReasonEQ(v string) predicate.DirectoryOffboardingAction {
 	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldReason, v))
@@ -437,6 +477,231 @@ func ErrorMessageEqualFold(v string) predicate.DirectoryOffboardingAction {
 // ErrorMessageContainsFold applies the ContainsFold predicate on the "error_message" field.
 func ErrorMessageContainsFold(v string) predicate.DirectoryOffboardingAction {
 	return predicate.DirectoryOffboardingAction(sql.FieldContainsFold(FieldErrorMessage, v))
+}
+
+// UpstreamRestoredAtEQ applies the EQ predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtEQ(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldUpstreamRestoredAt, v))
+}
+
+// UpstreamRestoredAtNEQ applies the NEQ predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtNEQ(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNEQ(FieldUpstreamRestoredAt, v))
+}
+
+// UpstreamRestoredAtIn applies the In predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtIn(vs ...time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIn(FieldUpstreamRestoredAt, vs...))
+}
+
+// UpstreamRestoredAtNotIn applies the NotIn predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtNotIn(vs ...time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotIn(FieldUpstreamRestoredAt, vs...))
+}
+
+// UpstreamRestoredAtGT applies the GT predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtGT(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGT(FieldUpstreamRestoredAt, v))
+}
+
+// UpstreamRestoredAtGTE applies the GTE predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtGTE(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGTE(FieldUpstreamRestoredAt, v))
+}
+
+// UpstreamRestoredAtLT applies the LT predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtLT(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLT(FieldUpstreamRestoredAt, v))
+}
+
+// UpstreamRestoredAtLTE applies the LTE predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtLTE(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLTE(FieldUpstreamRestoredAt, v))
+}
+
+// UpstreamRestoredAtIsNil applies the IsNil predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtIsNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIsNull(FieldUpstreamRestoredAt))
+}
+
+// UpstreamRestoredAtNotNil applies the NotNil predicate on the "upstream_restored_at" field.
+func UpstreamRestoredAtNotNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotNull(FieldUpstreamRestoredAt))
+}
+
+// RestoredAtEQ applies the EQ predicate on the "restored_at" field.
+func RestoredAtEQ(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldRestoredAt, v))
+}
+
+// RestoredAtNEQ applies the NEQ predicate on the "restored_at" field.
+func RestoredAtNEQ(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNEQ(FieldRestoredAt, v))
+}
+
+// RestoredAtIn applies the In predicate on the "restored_at" field.
+func RestoredAtIn(vs ...time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIn(FieldRestoredAt, vs...))
+}
+
+// RestoredAtNotIn applies the NotIn predicate on the "restored_at" field.
+func RestoredAtNotIn(vs ...time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotIn(FieldRestoredAt, vs...))
+}
+
+// RestoredAtGT applies the GT predicate on the "restored_at" field.
+func RestoredAtGT(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGT(FieldRestoredAt, v))
+}
+
+// RestoredAtGTE applies the GTE predicate on the "restored_at" field.
+func RestoredAtGTE(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGTE(FieldRestoredAt, v))
+}
+
+// RestoredAtLT applies the LT predicate on the "restored_at" field.
+func RestoredAtLT(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLT(FieldRestoredAt, v))
+}
+
+// RestoredAtLTE applies the LTE predicate on the "restored_at" field.
+func RestoredAtLTE(v time.Time) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLTE(FieldRestoredAt, v))
+}
+
+// RestoredAtIsNil applies the IsNil predicate on the "restored_at" field.
+func RestoredAtIsNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIsNull(FieldRestoredAt))
+}
+
+// RestoredAtNotNil applies the NotNil predicate on the "restored_at" field.
+func RestoredAtNotNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotNull(FieldRestoredAt))
+}
+
+// RestoredByUserIDEQ applies the EQ predicate on the "restored_by_user_id" field.
+func RestoredByUserIDEQ(v int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldRestoredByUserID, v))
+}
+
+// RestoredByUserIDNEQ applies the NEQ predicate on the "restored_by_user_id" field.
+func RestoredByUserIDNEQ(v int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNEQ(FieldRestoredByUserID, v))
+}
+
+// RestoredByUserIDIn applies the In predicate on the "restored_by_user_id" field.
+func RestoredByUserIDIn(vs ...int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIn(FieldRestoredByUserID, vs...))
+}
+
+// RestoredByUserIDNotIn applies the NotIn predicate on the "restored_by_user_id" field.
+func RestoredByUserIDNotIn(vs ...int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotIn(FieldRestoredByUserID, vs...))
+}
+
+// RestoredByUserIDGT applies the GT predicate on the "restored_by_user_id" field.
+func RestoredByUserIDGT(v int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGT(FieldRestoredByUserID, v))
+}
+
+// RestoredByUserIDGTE applies the GTE predicate on the "restored_by_user_id" field.
+func RestoredByUserIDGTE(v int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGTE(FieldRestoredByUserID, v))
+}
+
+// RestoredByUserIDLT applies the LT predicate on the "restored_by_user_id" field.
+func RestoredByUserIDLT(v int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLT(FieldRestoredByUserID, v))
+}
+
+// RestoredByUserIDLTE applies the LTE predicate on the "restored_by_user_id" field.
+func RestoredByUserIDLTE(v int) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLTE(FieldRestoredByUserID, v))
+}
+
+// RestoredByUserIDIsNil applies the IsNil predicate on the "restored_by_user_id" field.
+func RestoredByUserIDIsNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIsNull(FieldRestoredByUserID))
+}
+
+// RestoredByUserIDNotNil applies the NotNil predicate on the "restored_by_user_id" field.
+func RestoredByUserIDNotNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotNull(FieldRestoredByUserID))
+}
+
+// RestoreErrorMessageEQ applies the EQ predicate on the "restore_error_message" field.
+func RestoreErrorMessageEQ(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEQ(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageNEQ applies the NEQ predicate on the "restore_error_message" field.
+func RestoreErrorMessageNEQ(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNEQ(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageIn applies the In predicate on the "restore_error_message" field.
+func RestoreErrorMessageIn(vs ...string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIn(FieldRestoreErrorMessage, vs...))
+}
+
+// RestoreErrorMessageNotIn applies the NotIn predicate on the "restore_error_message" field.
+func RestoreErrorMessageNotIn(vs ...string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotIn(FieldRestoreErrorMessage, vs...))
+}
+
+// RestoreErrorMessageGT applies the GT predicate on the "restore_error_message" field.
+func RestoreErrorMessageGT(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGT(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageGTE applies the GTE predicate on the "restore_error_message" field.
+func RestoreErrorMessageGTE(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldGTE(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageLT applies the LT predicate on the "restore_error_message" field.
+func RestoreErrorMessageLT(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLT(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageLTE applies the LTE predicate on the "restore_error_message" field.
+func RestoreErrorMessageLTE(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldLTE(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageContains applies the Contains predicate on the "restore_error_message" field.
+func RestoreErrorMessageContains(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldContains(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageHasPrefix applies the HasPrefix predicate on the "restore_error_message" field.
+func RestoreErrorMessageHasPrefix(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldHasPrefix(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageHasSuffix applies the HasSuffix predicate on the "restore_error_message" field.
+func RestoreErrorMessageHasSuffix(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldHasSuffix(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageIsNil applies the IsNil predicate on the "restore_error_message" field.
+func RestoreErrorMessageIsNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldIsNull(FieldRestoreErrorMessage))
+}
+
+// RestoreErrorMessageNotNil applies the NotNil predicate on the "restore_error_message" field.
+func RestoreErrorMessageNotNil() predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldNotNull(FieldRestoreErrorMessage))
+}
+
+// RestoreErrorMessageEqualFold applies the EqualFold predicate on the "restore_error_message" field.
+func RestoreErrorMessageEqualFold(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldEqualFold(FieldRestoreErrorMessage, v))
+}
+
+// RestoreErrorMessageContainsFold applies the ContainsFold predicate on the "restore_error_message" field.
+func RestoreErrorMessageContainsFold(v string) predicate.DirectoryOffboardingAction {
+	return predicate.DirectoryOffboardingAction(sql.FieldContainsFold(FieldRestoreErrorMessage, v))
 }
 
 // PerformedByUserIDEQ applies the EQ predicate on the "performed_by_user_id" field.

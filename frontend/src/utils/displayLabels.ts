@@ -144,7 +144,20 @@ export function offboardingStatusLabel(status: string | null | undefined, t: Tra
       return t('directoryOffboarding.statusFailed')
     case 'partial_failed':
       return t('directoryOffboarding.statusPartialFailed')
+    case 'superseded':
+      return t('directoryOffboarding.statusSuperseded')
     default:
       return t('directoryOffboarding.statusPending')
+  }
+}
+
+export function offboardingTriggerLabel(trigger: string | null | undefined, t: Translate): string {
+  switch (trigger) {
+    case 'manual':
+      return t('directoryOffboarding.triggerManual')
+    case 'automatic':
+      return t('directoryOffboarding.triggerAutomatic')
+    default:
+      return t('display.unknown')
   }
 }

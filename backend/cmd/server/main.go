@@ -597,6 +597,7 @@ func main() {
 		Executor:                  directorysync.NewExecutor(directorysync.ExecutorOptions{HTTPClient: httpClients.directory}),
 		Credentials:               directorysync.NewEntCredentialResolver(entClient, cfg.Encryption.Key),
 		RelayDisablers:            directorysync.NewProviderRelayDisablerResolver(providerHandler),
+		RelayEnablers:             directorysync.NewProviderRelayEnablerResolver(providerHandler),
 		TokenRevoker:              authService,
 		WorkItemCountsInvalidator: workItemsRevisionStore,
 	})

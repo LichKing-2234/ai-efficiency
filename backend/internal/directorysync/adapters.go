@@ -78,3 +78,28 @@ func (r *ProviderRelayDisablerResolver) ResolveRelayDisabler(ctx context.Context
 	}
 	return disabler, nil
 }
+
+// ProviderRelayEnablerResolver resolves the optional UserEnabler capability so a
+// restore can re-enable an upstream Relay user without leaking provider details.
+type ProviderRelayEnablerResolver struct {
+	resolver RelayProviderResolver
+}
+
+func NewProviderRelayEnablerResolver(resolver RelayProviderResolver) *ProviderRelayEnablerResolver {
+	return &ProviderRelayEnablerResolver{resolver: resolver}
+}
+
+func (r *ProviderRelayEnablerResolver) ResolveRelayEnabler(ctx context.Context, providerID int) (relay.UserEnabler, error) {
+	if r == nil || r.resolver == nil {
+		return nil, nil
+	}
+	provider, err := r.resolver.Resolve(ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	enabler, ok := provider.(relay.UserEnabler)
+	if !ok {
+		return nil, nil
+	}
+	return enabler, nil
+}
