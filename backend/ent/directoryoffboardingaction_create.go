@@ -64,6 +64,20 @@ func (doac *DirectoryOffboardingActionCreate) SetNillableStatus(d *directoryoffb
 	return doac
 }
 
+// SetTrigger sets the "trigger" field.
+func (doac *DirectoryOffboardingActionCreate) SetTrigger(d directoryoffboardingaction.Trigger) *DirectoryOffboardingActionCreate {
+	doac.mutation.SetTrigger(d)
+	return doac
+}
+
+// SetNillableTrigger sets the "trigger" field if the given value is not nil.
+func (doac *DirectoryOffboardingActionCreate) SetNillableTrigger(d *directoryoffboardingaction.Trigger) *DirectoryOffboardingActionCreate {
+	if d != nil {
+		doac.SetTrigger(*d)
+	}
+	return doac
+}
+
 // SetReason sets the "reason" field.
 func (doac *DirectoryOffboardingActionCreate) SetReason(s string) *DirectoryOffboardingActionCreate {
 	doac.mutation.SetReason(s)
@@ -80,6 +94,62 @@ func (doac *DirectoryOffboardingActionCreate) SetErrorMessage(s string) *Directo
 func (doac *DirectoryOffboardingActionCreate) SetNillableErrorMessage(s *string) *DirectoryOffboardingActionCreate {
 	if s != nil {
 		doac.SetErrorMessage(*s)
+	}
+	return doac
+}
+
+// SetUpstreamRestoredAt sets the "upstream_restored_at" field.
+func (doac *DirectoryOffboardingActionCreate) SetUpstreamRestoredAt(t time.Time) *DirectoryOffboardingActionCreate {
+	doac.mutation.SetUpstreamRestoredAt(t)
+	return doac
+}
+
+// SetNillableUpstreamRestoredAt sets the "upstream_restored_at" field if the given value is not nil.
+func (doac *DirectoryOffboardingActionCreate) SetNillableUpstreamRestoredAt(t *time.Time) *DirectoryOffboardingActionCreate {
+	if t != nil {
+		doac.SetUpstreamRestoredAt(*t)
+	}
+	return doac
+}
+
+// SetRestoredAt sets the "restored_at" field.
+func (doac *DirectoryOffboardingActionCreate) SetRestoredAt(t time.Time) *DirectoryOffboardingActionCreate {
+	doac.mutation.SetRestoredAt(t)
+	return doac
+}
+
+// SetNillableRestoredAt sets the "restored_at" field if the given value is not nil.
+func (doac *DirectoryOffboardingActionCreate) SetNillableRestoredAt(t *time.Time) *DirectoryOffboardingActionCreate {
+	if t != nil {
+		doac.SetRestoredAt(*t)
+	}
+	return doac
+}
+
+// SetRestoredByUserID sets the "restored_by_user_id" field.
+func (doac *DirectoryOffboardingActionCreate) SetRestoredByUserID(i int) *DirectoryOffboardingActionCreate {
+	doac.mutation.SetRestoredByUserID(i)
+	return doac
+}
+
+// SetNillableRestoredByUserID sets the "restored_by_user_id" field if the given value is not nil.
+func (doac *DirectoryOffboardingActionCreate) SetNillableRestoredByUserID(i *int) *DirectoryOffboardingActionCreate {
+	if i != nil {
+		doac.SetRestoredByUserID(*i)
+	}
+	return doac
+}
+
+// SetRestoreErrorMessage sets the "restore_error_message" field.
+func (doac *DirectoryOffboardingActionCreate) SetRestoreErrorMessage(s string) *DirectoryOffboardingActionCreate {
+	doac.mutation.SetRestoreErrorMessage(s)
+	return doac
+}
+
+// SetNillableRestoreErrorMessage sets the "restore_error_message" field if the given value is not nil.
+func (doac *DirectoryOffboardingActionCreate) SetNillableRestoreErrorMessage(s *string) *DirectoryOffboardingActionCreate {
+	if s != nil {
+		doac.SetRestoreErrorMessage(*s)
 	}
 	return doac
 }
@@ -157,6 +227,10 @@ func (doac *DirectoryOffboardingActionCreate) defaults() {
 		v := directoryoffboardingaction.DefaultStatus
 		doac.mutation.SetStatus(v)
 	}
+	if _, ok := doac.mutation.Trigger(); !ok {
+		v := directoryoffboardingaction.DefaultTrigger
+		doac.mutation.SetTrigger(v)
+	}
 	if _, ok := doac.mutation.CreatedAt(); !ok {
 		v := directoryoffboardingaction.DefaultCreatedAt()
 		doac.mutation.SetCreatedAt(v)
@@ -195,6 +269,14 @@ func (doac *DirectoryOffboardingActionCreate) check() error {
 	if v, ok := doac.mutation.Status(); ok {
 		if err := directoryoffboardingaction.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "DirectoryOffboardingAction.status": %w`, err)}
+		}
+	}
+	if _, ok := doac.mutation.Trigger(); !ok {
+		return &ValidationError{Name: "trigger", err: errors.New(`ent: missing required field "DirectoryOffboardingAction.trigger"`)}
+	}
+	if v, ok := doac.mutation.Trigger(); ok {
+		if err := directoryoffboardingaction.TriggerValidator(v); err != nil {
+			return &ValidationError{Name: "trigger", err: fmt.Errorf(`ent: validator failed for field "DirectoryOffboardingAction.trigger": %w`, err)}
 		}
 	}
 	if _, ok := doac.mutation.Reason(); !ok {
@@ -259,6 +341,10 @@ func (doac *DirectoryOffboardingActionCreate) createSpec() (*DirectoryOffboardin
 		_spec.SetField(directoryoffboardingaction.FieldStatus, field.TypeEnum, value)
 		_node.Status = value
 	}
+	if value, ok := doac.mutation.Trigger(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldTrigger, field.TypeEnum, value)
+		_node.Trigger = value
+	}
 	if value, ok := doac.mutation.Reason(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldReason, field.TypeString, value)
 		_node.Reason = value
@@ -266,6 +352,22 @@ func (doac *DirectoryOffboardingActionCreate) createSpec() (*DirectoryOffboardin
 	if value, ok := doac.mutation.ErrorMessage(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldErrorMessage, field.TypeString, value)
 		_node.ErrorMessage = &value
+	}
+	if value, ok := doac.mutation.UpstreamRestoredAt(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldUpstreamRestoredAt, field.TypeTime, value)
+		_node.UpstreamRestoredAt = &value
+	}
+	if value, ok := doac.mutation.RestoredAt(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoredAt, field.TypeTime, value)
+		_node.RestoredAt = &value
+	}
+	if value, ok := doac.mutation.RestoredByUserID(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoredByUserID, field.TypeInt, value)
+		_node.RestoredByUserID = &value
+	}
+	if value, ok := doac.mutation.RestoreErrorMessage(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoreErrorMessage, field.TypeString, value)
+		_node.RestoreErrorMessage = &value
 	}
 	if value, ok := doac.mutation.PerformedByUserID(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldPerformedByUserID, field.TypeInt, value)

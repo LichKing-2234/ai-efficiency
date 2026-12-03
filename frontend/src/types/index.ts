@@ -763,8 +763,32 @@ export interface DirectoryOffboardingAction {
   source_id: number
   user_id: number
   relay_user_id: number
-  status: 'running' | 'succeeded' | 'failed' | 'partial_failed'
+  status: 'running' | 'succeeded' | 'failed' | 'partial_failed' | 'superseded'
+  trigger?: 'manual' | 'automatic'
   reason: string
+  restored_at?: string | null
+  restored_by_user_id?: number | null
+}
+
+export interface DirectoryOffboardingDisabledEntry {
+  action_id: number
+  user_id: number
+  username: string
+  email: string
+  auth_source: string
+  relay_user_id: number
+  source_id: number
+  trigger: 'manual' | 'automatic'
+  performed_by_user_id: number
+  disabled_at?: string | null
+  restored_at?: string | null
+}
+
+export interface DirectoryOffboardingDisabledListResponse {
+  items: DirectoryOffboardingDisabledEntry[]
+  page: number
+  page_size: number
+  total: number
 }
 
 export interface AdminAssignSubscriptionRequest {

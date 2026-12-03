@@ -16780,8 +16780,14 @@ type DirectoryOffboardingActionMutation struct {
 	adddirectory_run_id     *int
 	action                  *directoryoffboardingaction.Action
 	status                  *directoryoffboardingaction.Status
+	trigger                 *directoryoffboardingaction.Trigger
 	reason                  *string
 	error_message           *string
+	upstream_restored_at    *time.Time
+	restored_at             *time.Time
+	restored_by_user_id     *int
+	addrestored_by_user_id  *int
+	restore_error_message   *string
 	performed_by_user_id    *int
 	addperformed_by_user_id *int
 	created_at              *time.Time
@@ -17186,6 +17192,42 @@ func (m *DirectoryOffboardingActionMutation) ResetStatus() {
 	m.status = nil
 }
 
+// SetTrigger sets the "trigger" field.
+func (m *DirectoryOffboardingActionMutation) SetTrigger(d directoryoffboardingaction.Trigger) {
+	m.trigger = &d
+}
+
+// Trigger returns the value of the "trigger" field in the mutation.
+func (m *DirectoryOffboardingActionMutation) Trigger() (r directoryoffboardingaction.Trigger, exists bool) {
+	v := m.trigger
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldTrigger returns the old "trigger" field's value of the DirectoryOffboardingAction entity.
+// If the DirectoryOffboardingAction object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DirectoryOffboardingActionMutation) OldTrigger(ctx context.Context) (v directoryoffboardingaction.Trigger, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldTrigger is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldTrigger requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldTrigger: %w", err)
+	}
+	return oldValue.Trigger, nil
+}
+
+// ResetTrigger resets all changes to the "trigger" field.
+func (m *DirectoryOffboardingActionMutation) ResetTrigger() {
+	m.trigger = nil
+}
+
 // SetReason sets the "reason" field.
 func (m *DirectoryOffboardingActionMutation) SetReason(s string) {
 	m.reason = &s
@@ -17269,6 +17311,223 @@ func (m *DirectoryOffboardingActionMutation) ErrorMessageCleared() bool {
 func (m *DirectoryOffboardingActionMutation) ResetErrorMessage() {
 	m.error_message = nil
 	delete(m.clearedFields, directoryoffboardingaction.FieldErrorMessage)
+}
+
+// SetUpstreamRestoredAt sets the "upstream_restored_at" field.
+func (m *DirectoryOffboardingActionMutation) SetUpstreamRestoredAt(t time.Time) {
+	m.upstream_restored_at = &t
+}
+
+// UpstreamRestoredAt returns the value of the "upstream_restored_at" field in the mutation.
+func (m *DirectoryOffboardingActionMutation) UpstreamRestoredAt() (r time.Time, exists bool) {
+	v := m.upstream_restored_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUpstreamRestoredAt returns the old "upstream_restored_at" field's value of the DirectoryOffboardingAction entity.
+// If the DirectoryOffboardingAction object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DirectoryOffboardingActionMutation) OldUpstreamRestoredAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUpstreamRestoredAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUpstreamRestoredAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUpstreamRestoredAt: %w", err)
+	}
+	return oldValue.UpstreamRestoredAt, nil
+}
+
+// ClearUpstreamRestoredAt clears the value of the "upstream_restored_at" field.
+func (m *DirectoryOffboardingActionMutation) ClearUpstreamRestoredAt() {
+	m.upstream_restored_at = nil
+	m.clearedFields[directoryoffboardingaction.FieldUpstreamRestoredAt] = struct{}{}
+}
+
+// UpstreamRestoredAtCleared returns if the "upstream_restored_at" field was cleared in this mutation.
+func (m *DirectoryOffboardingActionMutation) UpstreamRestoredAtCleared() bool {
+	_, ok := m.clearedFields[directoryoffboardingaction.FieldUpstreamRestoredAt]
+	return ok
+}
+
+// ResetUpstreamRestoredAt resets all changes to the "upstream_restored_at" field.
+func (m *DirectoryOffboardingActionMutation) ResetUpstreamRestoredAt() {
+	m.upstream_restored_at = nil
+	delete(m.clearedFields, directoryoffboardingaction.FieldUpstreamRestoredAt)
+}
+
+// SetRestoredAt sets the "restored_at" field.
+func (m *DirectoryOffboardingActionMutation) SetRestoredAt(t time.Time) {
+	m.restored_at = &t
+}
+
+// RestoredAt returns the value of the "restored_at" field in the mutation.
+func (m *DirectoryOffboardingActionMutation) RestoredAt() (r time.Time, exists bool) {
+	v := m.restored_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRestoredAt returns the old "restored_at" field's value of the DirectoryOffboardingAction entity.
+// If the DirectoryOffboardingAction object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DirectoryOffboardingActionMutation) OldRestoredAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRestoredAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRestoredAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRestoredAt: %w", err)
+	}
+	return oldValue.RestoredAt, nil
+}
+
+// ClearRestoredAt clears the value of the "restored_at" field.
+func (m *DirectoryOffboardingActionMutation) ClearRestoredAt() {
+	m.restored_at = nil
+	m.clearedFields[directoryoffboardingaction.FieldRestoredAt] = struct{}{}
+}
+
+// RestoredAtCleared returns if the "restored_at" field was cleared in this mutation.
+func (m *DirectoryOffboardingActionMutation) RestoredAtCleared() bool {
+	_, ok := m.clearedFields[directoryoffboardingaction.FieldRestoredAt]
+	return ok
+}
+
+// ResetRestoredAt resets all changes to the "restored_at" field.
+func (m *DirectoryOffboardingActionMutation) ResetRestoredAt() {
+	m.restored_at = nil
+	delete(m.clearedFields, directoryoffboardingaction.FieldRestoredAt)
+}
+
+// SetRestoredByUserID sets the "restored_by_user_id" field.
+func (m *DirectoryOffboardingActionMutation) SetRestoredByUserID(i int) {
+	m.restored_by_user_id = &i
+	m.addrestored_by_user_id = nil
+}
+
+// RestoredByUserID returns the value of the "restored_by_user_id" field in the mutation.
+func (m *DirectoryOffboardingActionMutation) RestoredByUserID() (r int, exists bool) {
+	v := m.restored_by_user_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRestoredByUserID returns the old "restored_by_user_id" field's value of the DirectoryOffboardingAction entity.
+// If the DirectoryOffboardingAction object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DirectoryOffboardingActionMutation) OldRestoredByUserID(ctx context.Context) (v *int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRestoredByUserID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRestoredByUserID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRestoredByUserID: %w", err)
+	}
+	return oldValue.RestoredByUserID, nil
+}
+
+// AddRestoredByUserID adds i to the "restored_by_user_id" field.
+func (m *DirectoryOffboardingActionMutation) AddRestoredByUserID(i int) {
+	if m.addrestored_by_user_id != nil {
+		*m.addrestored_by_user_id += i
+	} else {
+		m.addrestored_by_user_id = &i
+	}
+}
+
+// AddedRestoredByUserID returns the value that was added to the "restored_by_user_id" field in this mutation.
+func (m *DirectoryOffboardingActionMutation) AddedRestoredByUserID() (r int, exists bool) {
+	v := m.addrestored_by_user_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearRestoredByUserID clears the value of the "restored_by_user_id" field.
+func (m *DirectoryOffboardingActionMutation) ClearRestoredByUserID() {
+	m.restored_by_user_id = nil
+	m.addrestored_by_user_id = nil
+	m.clearedFields[directoryoffboardingaction.FieldRestoredByUserID] = struct{}{}
+}
+
+// RestoredByUserIDCleared returns if the "restored_by_user_id" field was cleared in this mutation.
+func (m *DirectoryOffboardingActionMutation) RestoredByUserIDCleared() bool {
+	_, ok := m.clearedFields[directoryoffboardingaction.FieldRestoredByUserID]
+	return ok
+}
+
+// ResetRestoredByUserID resets all changes to the "restored_by_user_id" field.
+func (m *DirectoryOffboardingActionMutation) ResetRestoredByUserID() {
+	m.restored_by_user_id = nil
+	m.addrestored_by_user_id = nil
+	delete(m.clearedFields, directoryoffboardingaction.FieldRestoredByUserID)
+}
+
+// SetRestoreErrorMessage sets the "restore_error_message" field.
+func (m *DirectoryOffboardingActionMutation) SetRestoreErrorMessage(s string) {
+	m.restore_error_message = &s
+}
+
+// RestoreErrorMessage returns the value of the "restore_error_message" field in the mutation.
+func (m *DirectoryOffboardingActionMutation) RestoreErrorMessage() (r string, exists bool) {
+	v := m.restore_error_message
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRestoreErrorMessage returns the old "restore_error_message" field's value of the DirectoryOffboardingAction entity.
+// If the DirectoryOffboardingAction object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *DirectoryOffboardingActionMutation) OldRestoreErrorMessage(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRestoreErrorMessage is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRestoreErrorMessage requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRestoreErrorMessage: %w", err)
+	}
+	return oldValue.RestoreErrorMessage, nil
+}
+
+// ClearRestoreErrorMessage clears the value of the "restore_error_message" field.
+func (m *DirectoryOffboardingActionMutation) ClearRestoreErrorMessage() {
+	m.restore_error_message = nil
+	m.clearedFields[directoryoffboardingaction.FieldRestoreErrorMessage] = struct{}{}
+}
+
+// RestoreErrorMessageCleared returns if the "restore_error_message" field was cleared in this mutation.
+func (m *DirectoryOffboardingActionMutation) RestoreErrorMessageCleared() bool {
+	_, ok := m.clearedFields[directoryoffboardingaction.FieldRestoreErrorMessage]
+	return ok
+}
+
+// ResetRestoreErrorMessage resets all changes to the "restore_error_message" field.
+func (m *DirectoryOffboardingActionMutation) ResetRestoreErrorMessage() {
+	m.restore_error_message = nil
+	delete(m.clearedFields, directoryoffboardingaction.FieldRestoreErrorMessage)
 }
 
 // SetPerformedByUserID sets the "performed_by_user_id" field.
@@ -17433,7 +17692,7 @@ func (m *DirectoryOffboardingActionMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *DirectoryOffboardingActionMutation) Fields() []string {
-	fields := make([]string, 0, 11)
+	fields := make([]string, 0, 16)
 	if m.source_id != nil {
 		fields = append(fields, directoryoffboardingaction.FieldSourceID)
 	}
@@ -17452,11 +17711,26 @@ func (m *DirectoryOffboardingActionMutation) Fields() []string {
 	if m.status != nil {
 		fields = append(fields, directoryoffboardingaction.FieldStatus)
 	}
+	if m.trigger != nil {
+		fields = append(fields, directoryoffboardingaction.FieldTrigger)
+	}
 	if m.reason != nil {
 		fields = append(fields, directoryoffboardingaction.FieldReason)
 	}
 	if m.error_message != nil {
 		fields = append(fields, directoryoffboardingaction.FieldErrorMessage)
+	}
+	if m.upstream_restored_at != nil {
+		fields = append(fields, directoryoffboardingaction.FieldUpstreamRestoredAt)
+	}
+	if m.restored_at != nil {
+		fields = append(fields, directoryoffboardingaction.FieldRestoredAt)
+	}
+	if m.restored_by_user_id != nil {
+		fields = append(fields, directoryoffboardingaction.FieldRestoredByUserID)
+	}
+	if m.restore_error_message != nil {
+		fields = append(fields, directoryoffboardingaction.FieldRestoreErrorMessage)
 	}
 	if m.performed_by_user_id != nil {
 		fields = append(fields, directoryoffboardingaction.FieldPerformedByUserID)
@@ -17487,10 +17761,20 @@ func (m *DirectoryOffboardingActionMutation) Field(name string) (ent.Value, bool
 		return m.Action()
 	case directoryoffboardingaction.FieldStatus:
 		return m.Status()
+	case directoryoffboardingaction.FieldTrigger:
+		return m.Trigger()
 	case directoryoffboardingaction.FieldReason:
 		return m.Reason()
 	case directoryoffboardingaction.FieldErrorMessage:
 		return m.ErrorMessage()
+	case directoryoffboardingaction.FieldUpstreamRestoredAt:
+		return m.UpstreamRestoredAt()
+	case directoryoffboardingaction.FieldRestoredAt:
+		return m.RestoredAt()
+	case directoryoffboardingaction.FieldRestoredByUserID:
+		return m.RestoredByUserID()
+	case directoryoffboardingaction.FieldRestoreErrorMessage:
+		return m.RestoreErrorMessage()
 	case directoryoffboardingaction.FieldPerformedByUserID:
 		return m.PerformedByUserID()
 	case directoryoffboardingaction.FieldCreatedAt:
@@ -17518,10 +17802,20 @@ func (m *DirectoryOffboardingActionMutation) OldField(ctx context.Context, name 
 		return m.OldAction(ctx)
 	case directoryoffboardingaction.FieldStatus:
 		return m.OldStatus(ctx)
+	case directoryoffboardingaction.FieldTrigger:
+		return m.OldTrigger(ctx)
 	case directoryoffboardingaction.FieldReason:
 		return m.OldReason(ctx)
 	case directoryoffboardingaction.FieldErrorMessage:
 		return m.OldErrorMessage(ctx)
+	case directoryoffboardingaction.FieldUpstreamRestoredAt:
+		return m.OldUpstreamRestoredAt(ctx)
+	case directoryoffboardingaction.FieldRestoredAt:
+		return m.OldRestoredAt(ctx)
+	case directoryoffboardingaction.FieldRestoredByUserID:
+		return m.OldRestoredByUserID(ctx)
+	case directoryoffboardingaction.FieldRestoreErrorMessage:
+		return m.OldRestoreErrorMessage(ctx)
 	case directoryoffboardingaction.FieldPerformedByUserID:
 		return m.OldPerformedByUserID(ctx)
 	case directoryoffboardingaction.FieldCreatedAt:
@@ -17579,6 +17873,13 @@ func (m *DirectoryOffboardingActionMutation) SetField(name string, value ent.Val
 		}
 		m.SetStatus(v)
 		return nil
+	case directoryoffboardingaction.FieldTrigger:
+		v, ok := value.(directoryoffboardingaction.Trigger)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetTrigger(v)
+		return nil
 	case directoryoffboardingaction.FieldReason:
 		v, ok := value.(string)
 		if !ok {
@@ -17592,6 +17893,34 @@ func (m *DirectoryOffboardingActionMutation) SetField(name string, value ent.Val
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetErrorMessage(v)
+		return nil
+	case directoryoffboardingaction.FieldUpstreamRestoredAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUpstreamRestoredAt(v)
+		return nil
+	case directoryoffboardingaction.FieldRestoredAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRestoredAt(v)
+		return nil
+	case directoryoffboardingaction.FieldRestoredByUserID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRestoredByUserID(v)
+		return nil
+	case directoryoffboardingaction.FieldRestoreErrorMessage:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRestoreErrorMessage(v)
 		return nil
 	case directoryoffboardingaction.FieldPerformedByUserID:
 		v, ok := value.(int)
@@ -17634,6 +17963,9 @@ func (m *DirectoryOffboardingActionMutation) AddedFields() []string {
 	if m.adddirectory_run_id != nil {
 		fields = append(fields, directoryoffboardingaction.FieldDirectoryRunID)
 	}
+	if m.addrestored_by_user_id != nil {
+		fields = append(fields, directoryoffboardingaction.FieldRestoredByUserID)
+	}
 	if m.addperformed_by_user_id != nil {
 		fields = append(fields, directoryoffboardingaction.FieldPerformedByUserID)
 	}
@@ -17653,6 +17985,8 @@ func (m *DirectoryOffboardingActionMutation) AddedField(name string) (ent.Value,
 		return m.AddedRelayUserID()
 	case directoryoffboardingaction.FieldDirectoryRunID:
 		return m.AddedDirectoryRunID()
+	case directoryoffboardingaction.FieldRestoredByUserID:
+		return m.AddedRestoredByUserID()
 	case directoryoffboardingaction.FieldPerformedByUserID:
 		return m.AddedPerformedByUserID()
 	}
@@ -17692,6 +18026,13 @@ func (m *DirectoryOffboardingActionMutation) AddField(name string, value ent.Val
 		}
 		m.AddDirectoryRunID(v)
 		return nil
+	case directoryoffboardingaction.FieldRestoredByUserID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddRestoredByUserID(v)
+		return nil
 	case directoryoffboardingaction.FieldPerformedByUserID:
 		v, ok := value.(int)
 		if !ok {
@@ -17710,6 +18051,18 @@ func (m *DirectoryOffboardingActionMutation) ClearedFields() []string {
 	if m.FieldCleared(directoryoffboardingaction.FieldErrorMessage) {
 		fields = append(fields, directoryoffboardingaction.FieldErrorMessage)
 	}
+	if m.FieldCleared(directoryoffboardingaction.FieldUpstreamRestoredAt) {
+		fields = append(fields, directoryoffboardingaction.FieldUpstreamRestoredAt)
+	}
+	if m.FieldCleared(directoryoffboardingaction.FieldRestoredAt) {
+		fields = append(fields, directoryoffboardingaction.FieldRestoredAt)
+	}
+	if m.FieldCleared(directoryoffboardingaction.FieldRestoredByUserID) {
+		fields = append(fields, directoryoffboardingaction.FieldRestoredByUserID)
+	}
+	if m.FieldCleared(directoryoffboardingaction.FieldRestoreErrorMessage) {
+		fields = append(fields, directoryoffboardingaction.FieldRestoreErrorMessage)
+	}
 	return fields
 }
 
@@ -17726,6 +18079,18 @@ func (m *DirectoryOffboardingActionMutation) ClearField(name string) error {
 	switch name {
 	case directoryoffboardingaction.FieldErrorMessage:
 		m.ClearErrorMessage()
+		return nil
+	case directoryoffboardingaction.FieldUpstreamRestoredAt:
+		m.ClearUpstreamRestoredAt()
+		return nil
+	case directoryoffboardingaction.FieldRestoredAt:
+		m.ClearRestoredAt()
+		return nil
+	case directoryoffboardingaction.FieldRestoredByUserID:
+		m.ClearRestoredByUserID()
+		return nil
+	case directoryoffboardingaction.FieldRestoreErrorMessage:
+		m.ClearRestoreErrorMessage()
 		return nil
 	}
 	return fmt.Errorf("unknown DirectoryOffboardingAction nullable field %s", name)
@@ -17753,11 +18118,26 @@ func (m *DirectoryOffboardingActionMutation) ResetField(name string) error {
 	case directoryoffboardingaction.FieldStatus:
 		m.ResetStatus()
 		return nil
+	case directoryoffboardingaction.FieldTrigger:
+		m.ResetTrigger()
+		return nil
 	case directoryoffboardingaction.FieldReason:
 		m.ResetReason()
 		return nil
 	case directoryoffboardingaction.FieldErrorMessage:
 		m.ResetErrorMessage()
+		return nil
+	case directoryoffboardingaction.FieldUpstreamRestoredAt:
+		m.ResetUpstreamRestoredAt()
+		return nil
+	case directoryoffboardingaction.FieldRestoredAt:
+		m.ResetRestoredAt()
+		return nil
+	case directoryoffboardingaction.FieldRestoredByUserID:
+		m.ResetRestoredByUserID()
+		return nil
+	case directoryoffboardingaction.FieldRestoreErrorMessage:
+		m.ResetRestoreErrorMessage()
 		return nil
 	case directoryoffboardingaction.FieldPerformedByUserID:
 		m.ResetPerformedByUserID()
@@ -53992,6 +54372,7 @@ type UserMutation struct {
 	login_policy                   *user.LoginPolicy
 	token_valid_after              *time.Time
 	relay_disabled_at              *time.Time
+	directory_absent_since         *time.Time
 	created_at                     *time.Time
 	updated_at                     *time.Time
 	clearedFields                  map[string]struct{}
@@ -54654,6 +55035,55 @@ func (m *UserMutation) ResetRelayDisabledAt() {
 	delete(m.clearedFields, user.FieldRelayDisabledAt)
 }
 
+// SetDirectoryAbsentSince sets the "directory_absent_since" field.
+func (m *UserMutation) SetDirectoryAbsentSince(t time.Time) {
+	m.directory_absent_since = &t
+}
+
+// DirectoryAbsentSince returns the value of the "directory_absent_since" field in the mutation.
+func (m *UserMutation) DirectoryAbsentSince() (r time.Time, exists bool) {
+	v := m.directory_absent_since
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldDirectoryAbsentSince returns the old "directory_absent_since" field's value of the User entity.
+// If the User object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UserMutation) OldDirectoryAbsentSince(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldDirectoryAbsentSince is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldDirectoryAbsentSince requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldDirectoryAbsentSince: %w", err)
+	}
+	return oldValue.DirectoryAbsentSince, nil
+}
+
+// ClearDirectoryAbsentSince clears the value of the "directory_absent_since" field.
+func (m *UserMutation) ClearDirectoryAbsentSince() {
+	m.directory_absent_since = nil
+	m.clearedFields[user.FieldDirectoryAbsentSince] = struct{}{}
+}
+
+// DirectoryAbsentSinceCleared returns if the "directory_absent_since" field was cleared in this mutation.
+func (m *UserMutation) DirectoryAbsentSinceCleared() bool {
+	_, ok := m.clearedFields[user.FieldDirectoryAbsentSince]
+	return ok
+}
+
+// ResetDirectoryAbsentSince resets all changes to the "directory_absent_since" field.
+func (m *UserMutation) ResetDirectoryAbsentSince() {
+	m.directory_absent_since = nil
+	delete(m.clearedFields, user.FieldDirectoryAbsentSince)
+}
+
 // SetCreatedAt sets the "created_at" field.
 func (m *UserMutation) SetCreatedAt(t time.Time) {
 	m.created_at = &t
@@ -54976,7 +55406,7 @@ func (m *UserMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UserMutation) Fields() []string {
-	fields := make([]string, 0, 14)
+	fields := make([]string, 0, 15)
 	if m.username != nil {
 		fields = append(fields, user.FieldUsername)
 	}
@@ -55012,6 +55442,9 @@ func (m *UserMutation) Fields() []string {
 	}
 	if m.relay_disabled_at != nil {
 		fields = append(fields, user.FieldRelayDisabledAt)
+	}
+	if m.directory_absent_since != nil {
+		fields = append(fields, user.FieldDirectoryAbsentSince)
 	}
 	if m.created_at != nil {
 		fields = append(fields, user.FieldCreatedAt)
@@ -55051,6 +55484,8 @@ func (m *UserMutation) Field(name string) (ent.Value, bool) {
 		return m.TokenValidAfter()
 	case user.FieldRelayDisabledAt:
 		return m.RelayDisabledAt()
+	case user.FieldDirectoryAbsentSince:
+		return m.DirectoryAbsentSince()
 	case user.FieldCreatedAt:
 		return m.CreatedAt()
 	case user.FieldUpdatedAt:
@@ -55088,6 +55523,8 @@ func (m *UserMutation) OldField(ctx context.Context, name string) (ent.Value, er
 		return m.OldTokenValidAfter(ctx)
 	case user.FieldRelayDisabledAt:
 		return m.OldRelayDisabledAt(ctx)
+	case user.FieldDirectoryAbsentSince:
+		return m.OldDirectoryAbsentSince(ctx)
 	case user.FieldCreatedAt:
 		return m.OldCreatedAt(ctx)
 	case user.FieldUpdatedAt:
@@ -55185,6 +55622,13 @@ func (m *UserMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetRelayDisabledAt(v)
 		return nil
+	case user.FieldDirectoryAbsentSince:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetDirectoryAbsentSince(v)
+		return nil
 	case user.FieldCreatedAt:
 		v, ok := value.(time.Time)
 		if !ok {
@@ -55265,6 +55709,9 @@ func (m *UserMutation) ClearedFields() []string {
 	if m.FieldCleared(user.FieldRelayDisabledAt) {
 		fields = append(fields, user.FieldRelayDisabledAt)
 	}
+	if m.FieldCleared(user.FieldDirectoryAbsentSince) {
+		fields = append(fields, user.FieldDirectoryAbsentSince)
+	}
 	return fields
 }
 
@@ -55299,6 +55746,9 @@ func (m *UserMutation) ClearField(name string) error {
 		return nil
 	case user.FieldRelayDisabledAt:
 		m.ClearRelayDisabledAt()
+		return nil
+	case user.FieldDirectoryAbsentSince:
+		m.ClearDirectoryAbsentSince()
 		return nil
 	}
 	return fmt.Errorf("unknown User nullable field %s", name)
@@ -55343,6 +55793,9 @@ func (m *UserMutation) ResetField(name string) error {
 		return nil
 	case user.FieldRelayDisabledAt:
 		m.ResetRelayDisabledAt()
+		return nil
+	case user.FieldDirectoryAbsentSince:
+		m.ResetDirectoryAbsentSince()
 		return nil
 	case user.FieldCreatedAt:
 		m.ResetCreatedAt()

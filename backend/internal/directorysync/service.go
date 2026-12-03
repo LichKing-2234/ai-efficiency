@@ -90,10 +90,15 @@ type RelayDisablerResolver interface {
 	ResolveRelayDisabler(ctx context.Context, providerID int) (relay.UserDisabler, error)
 }
 
+type RelayEnablerResolver interface {
+	ResolveRelayEnabler(ctx context.Context, providerID int) (relay.UserEnabler, error)
+}
+
 type ServiceOptions struct {
 	Executor                  *Executor
 	Credentials               CredentialResolver
 	RelayDisablers            RelayDisablerResolver
+	RelayEnablers             RelayEnablerResolver
 	TokenRevoker              TokenRevoker
 	WorkItemCountsInvalidator workItemCountsInvalidator
 	Now                       func() time.Time
@@ -104,6 +109,7 @@ type Service struct {
 	executor       *Executor
 	credentials    CredentialResolver
 	relayDisablers RelayDisablerResolver
+	relayEnablers  RelayEnablerResolver
 	tokenRevoker   TokenRevoker
 	invalidator    workItemCountsInvalidator
 	now            func() time.Time
@@ -139,6 +145,7 @@ func NewService(client *ent.Client, options ServiceOptions) *Service {
 		executor:       executor,
 		credentials:    options.Credentials,
 		relayDisablers: options.RelayDisablers,
+		relayEnablers:  options.RelayEnablers,
 		tokenRevoker:   options.TokenRevoker,
 		invalidator:    options.WorkItemCountsInvalidator,
 		now:            now,
@@ -1088,11 +1095,17 @@ type DisableCandidateRequest struct {
 	ConfirmEmail      string
 	Reason            string
 	PerformedByUserID int
+	// Trigger distinguishes an administrator-driven disable from the automatic
+	// directory-absence sweep; empty defaults to manual.
+	Trigger directoryoffboardingaction.Trigger
 }
 
 func (s *Service) DisableRelayUserForCandidate(ctx context.Context, req DisableCandidateRequest) (*ent.DirectoryOffboardingAction, error) {
 	req.ConfirmEmail = normalizeEmail(req.ConfirmEmail)
 	req.Reason = strings.TrimSpace(req.Reason)
+	if req.Trigger == "" {
+		req.Trigger = directoryoffboardingaction.TriggerManual
+	}
 	if req.Reason == "" {
 		req.Reason = offboardingReasonMissingFromDirectory
 	}
@@ -1268,6 +1281,10 @@ func upsertOffboardingAction(ctx context.Context, actions *ent.DirectoryOffboard
 	if cause != nil {
 		errorMessage = cause.Error()
 	}
+	trigger := req.Trigger
+	if trigger == "" {
+		trigger = directoryoffboardingaction.TriggerManual
+	}
 	if ent.IsNotFound(err) {
 		create := actions.Create().
 			SetSourceID(req.SourceID).
@@ -1276,6 +1293,7 @@ func upsertOffboardingAction(ctx context.Context, actions *ent.DirectoryOffboard
 			SetDirectoryRunID(runID).
 			SetAction(directoryoffboardingaction.ActionDisableRelayUser).
 			SetStatus(status).
+			SetTrigger(trigger).
 			SetReason(req.Reason).
 			SetPerformedByUserID(req.PerformedByUserID)
 		if errorMessage != "" {
@@ -1283,12 +1301,19 @@ func upsertOffboardingAction(ctx context.Context, actions *ent.DirectoryOffboard
 		}
 		return create.Save(ctx)
 	}
+	// A fresh disable supersedes any prior restore bookkeeping so a re-disabled
+	// user is listed as disabled again and a later restore starts cleanly.
 	update := actions.UpdateOne(action).
 		SetRelayUserID(relayUserID).
 		SetDirectoryRunID(runID).
 		SetStatus(status).
+		SetTrigger(trigger).
 		SetReason(req.Reason).
-		SetPerformedByUserID(req.PerformedByUserID)
+		SetPerformedByUserID(req.PerformedByUserID).
+		ClearUpstreamRestoredAt().
+		ClearRestoredAt().
+		ClearRestoredByUserID().
+		ClearRestoreErrorMessage()
 	if errorMessage != "" {
 		update.SetErrorMessage(errorMessage)
 	} else {

@@ -447,11 +447,11 @@ func init() {
 	directoryoffboardingactionFields := schema.DirectoryOffboardingAction{}.Fields()
 	_ = directoryoffboardingactionFields
 	// directoryoffboardingactionDescCreatedAt is the schema descriptor for created_at field.
-	directoryoffboardingactionDescCreatedAt := directoryoffboardingactionFields[9].Descriptor()
+	directoryoffboardingactionDescCreatedAt := directoryoffboardingactionFields[14].Descriptor()
 	// directoryoffboardingaction.DefaultCreatedAt holds the default value on creation for the created_at field.
 	directoryoffboardingaction.DefaultCreatedAt = directoryoffboardingactionDescCreatedAt.Default.(func() time.Time)
 	// directoryoffboardingactionDescUpdatedAt is the schema descriptor for updated_at field.
-	directoryoffboardingactionDescUpdatedAt := directoryoffboardingactionFields[10].Descriptor()
+	directoryoffboardingactionDescUpdatedAt := directoryoffboardingactionFields[15].Descriptor()
 	// directoryoffboardingaction.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	directoryoffboardingaction.DefaultUpdatedAt = directoryoffboardingactionDescUpdatedAt.Default.(func() time.Time)
 	// directoryoffboardingaction.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
@@ -1351,11 +1351,11 @@ func init() {
 	// user.EmailValidator is a validator for the "email" field. It is called by the builders before save.
 	user.EmailValidator = userDescEmail.Validators[0].(func(string) error)
 	// userDescCreatedAt is the schema descriptor for created_at field.
-	userDescCreatedAt := userFields[12].Descriptor()
+	userDescCreatedAt := userFields[13].Descriptor()
 	// user.DefaultCreatedAt holds the default value on creation for the created_at field.
 	user.DefaultCreatedAt = userDescCreatedAt.Default.(func() time.Time)
 	// userDescUpdatedAt is the schema descriptor for updated_at field.
-	userDescUpdatedAt := userFields[13].Descriptor()
+	userDescUpdatedAt := userFields[14].Descriptor()
 	// user.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	user.DefaultUpdatedAt = userDescUpdatedAt.Default.(func() time.Time)
 	// user.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.

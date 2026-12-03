@@ -39,6 +39,8 @@ const (
 	FieldTokenValidAfter = "token_valid_after"
 	// FieldRelayDisabledAt holds the string denoting the relay_disabled_at field in the database.
 	FieldRelayDisabledAt = "relay_disabled_at"
+	// FieldDirectoryAbsentSince holds the string denoting the directory_absent_since field in the database.
+	FieldDirectoryAbsentSince = "directory_absent_since"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
 	FieldCreatedAt = "created_at"
 	// FieldUpdatedAt holds the string denoting the updated_at field in the database.
@@ -98,6 +100,7 @@ var Columns = []string{
 	FieldLoginPolicy,
 	FieldTokenValidAfter,
 	FieldRelayDisabledAt,
+	FieldDirectoryAbsentSince,
 	FieldCreatedAt,
 	FieldUpdatedAt,
 }
@@ -268,6 +271,11 @@ func ByTokenValidAfter(opts ...sql.OrderTermOption) OrderOption {
 // ByRelayDisabledAt orders the results by the relay_disabled_at field.
 func ByRelayDisabledAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldRelayDisabledAt, opts...).ToFunc()
+}
+
+// ByDirectoryAbsentSince orders the results by the directory_absent_since field.
+func ByDirectoryAbsentSince(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDirectoryAbsentSince, opts...).ToFunc()
 }
 
 // ByCreatedAt orders the results by the created_at field.

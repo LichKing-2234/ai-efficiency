@@ -100,6 +100,11 @@ func RelayDisabledAt(v time.Time) predicate.User {
 	return predicate.User(sql.FieldEQ(FieldRelayDisabledAt, v))
 }
 
+// DirectoryAbsentSince applies equality check predicate on the "directory_absent_since" field. It's identical to DirectoryAbsentSinceEQ.
+func DirectoryAbsentSince(v time.Time) predicate.User {
+	return predicate.User(sql.FieldEQ(FieldDirectoryAbsentSince, v))
+}
+
 // CreatedAt applies equality check predicate on the "created_at" field. It's identical to CreatedAtEQ.
 func CreatedAt(v time.Time) predicate.User {
 	return predicate.User(sql.FieldEQ(FieldCreatedAt, v))
@@ -748,6 +753,56 @@ func RelayDisabledAtIsNil() predicate.User {
 // RelayDisabledAtNotNil applies the NotNil predicate on the "relay_disabled_at" field.
 func RelayDisabledAtNotNil() predicate.User {
 	return predicate.User(sql.FieldNotNull(FieldRelayDisabledAt))
+}
+
+// DirectoryAbsentSinceEQ applies the EQ predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceEQ(v time.Time) predicate.User {
+	return predicate.User(sql.FieldEQ(FieldDirectoryAbsentSince, v))
+}
+
+// DirectoryAbsentSinceNEQ applies the NEQ predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceNEQ(v time.Time) predicate.User {
+	return predicate.User(sql.FieldNEQ(FieldDirectoryAbsentSince, v))
+}
+
+// DirectoryAbsentSinceIn applies the In predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceIn(vs ...time.Time) predicate.User {
+	return predicate.User(sql.FieldIn(FieldDirectoryAbsentSince, vs...))
+}
+
+// DirectoryAbsentSinceNotIn applies the NotIn predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceNotIn(vs ...time.Time) predicate.User {
+	return predicate.User(sql.FieldNotIn(FieldDirectoryAbsentSince, vs...))
+}
+
+// DirectoryAbsentSinceGT applies the GT predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceGT(v time.Time) predicate.User {
+	return predicate.User(sql.FieldGT(FieldDirectoryAbsentSince, v))
+}
+
+// DirectoryAbsentSinceGTE applies the GTE predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceGTE(v time.Time) predicate.User {
+	return predicate.User(sql.FieldGTE(FieldDirectoryAbsentSince, v))
+}
+
+// DirectoryAbsentSinceLT applies the LT predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceLT(v time.Time) predicate.User {
+	return predicate.User(sql.FieldLT(FieldDirectoryAbsentSince, v))
+}
+
+// DirectoryAbsentSinceLTE applies the LTE predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceLTE(v time.Time) predicate.User {
+	return predicate.User(sql.FieldLTE(FieldDirectoryAbsentSince, v))
+}
+
+// DirectoryAbsentSinceIsNil applies the IsNil predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceIsNil() predicate.User {
+	return predicate.User(sql.FieldIsNull(FieldDirectoryAbsentSince))
+}
+
+// DirectoryAbsentSinceNotNil applies the NotNil predicate on the "directory_absent_since" field.
+func DirectoryAbsentSinceNotNil() predicate.User {
+	return predicate.User(sql.FieldNotNull(FieldDirectoryAbsentSince))
 }
 
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.

@@ -30,6 +30,8 @@ type DirectoryAdminService interface {
 	ListOffboardingCandidates(ctx context.Context, params directorysync.OffboardingCandidateListParams) (*directorysync.OffboardingCandidatePage, error)
 	CountOffboardingCandidates(ctx context.Context, sourceID int) (int, error)
 	DisableRelayUserForCandidate(ctx context.Context, req directorysync.DisableCandidateRequest) (*ent.DirectoryOffboardingAction, error)
+	RestoreRelayUserForCandidate(ctx context.Context, req directorysync.RestoreCandidateRequest) (*ent.DirectoryOffboardingAction, error)
+	ListDisabledOffboarding(ctx context.Context, params directorysync.DisabledOffboardingListParams) (*directorysync.DisabledOffboardingPage, error)
 	ListOffboardingWhitelist(ctx context.Context, params directorysync.OffboardingWhitelistListParams) (*directorysync.OffboardingWhitelistPage, error)
 	AddOffboardingWhitelist(ctx context.Context, req directorysync.AddOffboardingWhitelistRequest) (*directorysync.OffboardingWhitelistEntry, error)
 	RemoveOffboardingWhitelist(ctx context.Context, userID int) error
@@ -320,6 +322,47 @@ func (h *DirectoryHandler) DisableRelayUser(c *gin.Context) {
 	pkg.Success(c, action)
 }
 
+func (h *DirectoryHandler) RestoreOffboardingCandidate(c *gin.Context) {
+	userID, ok := directoryIDParam(c, "user_id")
+	if !ok {
+		return
+	}
+	performedBy := 0
+	if uc := auth.GetUserContext(c); uc != nil {
+		performedBy = uc.UserID
+	}
+	action, err := h.service.RestoreRelayUserForCandidate(c.Request.Context(), directorysync.RestoreCandidateRequest{
+		UserID:           userID,
+		RestoredByUserID: performedBy,
+	})
+	if err != nil {
+		writeDirectoryError(c, err)
+		return
+	}
+	pkg.Success(c, action)
+}
+
+func (h *DirectoryHandler) ListDisabledOffboarding(c *gin.Context) {
+	page, ok := directoryOptionalPositiveQueryInt(c, "page", 1, 0)
+	if !ok {
+		return
+	}
+	pageSize, ok := directoryOptionalPositiveQueryInt(c, "page_size", 20, 100)
+	if !ok {
+		return
+	}
+	result, err := h.service.ListDisabledOffboarding(c.Request.Context(), directorysync.DisabledOffboardingListParams{
+		Query:    c.Query("q"),
+		Page:     page,
+		PageSize: pageSize,
+	})
+	if err != nil {
+		writeDirectoryError(c, err)
+		return
+	}
+	pkg.Success(c, result)
+}
+
 func (h *DirectoryHandler) ListOffboardingWhitelist(c *gin.Context) {
 	page, ok := directoryOptionalPositiveQueryInt(c, "page", 1, 0)
 	if !ok {
@@ -476,6 +519,8 @@ func RegisterDirectoryRoutes(group *gin.RouterGroup, handler *DirectoryHandler) 
 	group.GET("/members", handler.ListMembers)
 	group.GET("/offboarding-candidates", handler.ListOffboardingCandidates)
 	group.POST("/offboarding-candidates/:user_id/disable-relay-user", handler.DisableRelayUser)
+	group.POST("/offboarding-candidates/:user_id/restore", handler.RestoreOffboardingCandidate)
+	group.GET("/offboarding-disabled", handler.ListDisabledOffboarding)
 	group.GET("/offboarding-whitelist", handler.ListOffboardingWhitelist)
 	group.POST("/offboarding-whitelist/:user_id", handler.AddOffboardingWhitelist)
 	group.DELETE("/offboarding-whitelist/:user_id", handler.RemoveOffboardingWhitelist)

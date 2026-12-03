@@ -54,6 +54,12 @@ func (User) Fields() []ent.Field {
 		field.Time("relay_disabled_at").
 			Optional().
 			Nillable(),
+		// directory_absent_since is the first time the user was observed missing
+		// from the current full-company directory snapshot. It is cleared on
+		// restore and by a return to the directory so the absence clock restarts.
+		field.Time("directory_absent_since").
+			Optional().
+			Nillable(),
 		field.Time("created_at").
 			Immutable().
 			Default(timeNow),

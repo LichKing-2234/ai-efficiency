@@ -41,6 +41,8 @@ type User struct {
 	TokenValidAfter *time.Time `json:"token_valid_after,omitempty"`
 	// RelayDisabledAt holds the value of the "relay_disabled_at" field.
 	RelayDisabledAt *time.Time `json:"relay_disabled_at,omitempty"`
+	// DirectoryAbsentSince holds the value of the "directory_absent_since" field.
+	DirectoryAbsentSince *time.Time `json:"directory_absent_since,omitempty"`
 	// CreatedAt holds the value of the "created_at" field.
 	CreatedAt time.Time `json:"created_at,omitempty"`
 	// UpdatedAt holds the value of the "updated_at" field.
@@ -111,7 +113,7 @@ func (*User) scanValues(columns []string) ([]any, error) {
 			values[i] = new(sql.NullInt64)
 		case user.FieldUsername, user.FieldEmail, user.FieldAuthSource, user.FieldOidcIssuer, user.FieldOidcSubject, user.FieldRelayAuthPassword, user.FieldLdapDn, user.FieldRole, user.FieldLoginPolicy:
 			values[i] = new(sql.NullString)
-		case user.FieldTokenValidAfter, user.FieldRelayDisabledAt, user.FieldCreatedAt, user.FieldUpdatedAt:
+		case user.FieldTokenValidAfter, user.FieldRelayDisabledAt, user.FieldDirectoryAbsentSince, user.FieldCreatedAt, user.FieldUpdatedAt:
 			values[i] = new(sql.NullTime)
 		default:
 			values[i] = new(sql.UnknownType)
@@ -212,6 +214,13 @@ func (u *User) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				u.RelayDisabledAt = new(time.Time)
 				*u.RelayDisabledAt = value.Time
+			}
+		case user.FieldDirectoryAbsentSince:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field directory_absent_since", values[i])
+			} else if value.Valid {
+				u.DirectoryAbsentSince = new(time.Time)
+				*u.DirectoryAbsentSince = value.Time
 			}
 		case user.FieldCreatedAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
@@ -325,6 +334,11 @@ func (u *User) String() string {
 	builder.WriteString(", ")
 	if v := u.RelayDisabledAt; v != nil {
 		builder.WriteString("relay_disabled_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	if v := u.DirectoryAbsentSince; v != nil {
+		builder.WriteString("directory_absent_since=")
 		builder.WriteString(v.Format(time.ANSIC))
 	}
 	builder.WriteString(", ")

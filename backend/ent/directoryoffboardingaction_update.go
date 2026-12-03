@@ -140,6 +140,20 @@ func (doau *DirectoryOffboardingActionUpdate) SetNillableStatus(d *directoryoffb
 	return doau
 }
 
+// SetTrigger sets the "trigger" field.
+func (doau *DirectoryOffboardingActionUpdate) SetTrigger(d directoryoffboardingaction.Trigger) *DirectoryOffboardingActionUpdate {
+	doau.mutation.SetTrigger(d)
+	return doau
+}
+
+// SetNillableTrigger sets the "trigger" field if the given value is not nil.
+func (doau *DirectoryOffboardingActionUpdate) SetNillableTrigger(d *directoryoffboardingaction.Trigger) *DirectoryOffboardingActionUpdate {
+	if d != nil {
+		doau.SetTrigger(*d)
+	}
+	return doau
+}
+
 // SetReason sets the "reason" field.
 func (doau *DirectoryOffboardingActionUpdate) SetReason(s string) *DirectoryOffboardingActionUpdate {
 	doau.mutation.SetReason(s)
@@ -171,6 +185,93 @@ func (doau *DirectoryOffboardingActionUpdate) SetNillableErrorMessage(s *string)
 // ClearErrorMessage clears the value of the "error_message" field.
 func (doau *DirectoryOffboardingActionUpdate) ClearErrorMessage() *DirectoryOffboardingActionUpdate {
 	doau.mutation.ClearErrorMessage()
+	return doau
+}
+
+// SetUpstreamRestoredAt sets the "upstream_restored_at" field.
+func (doau *DirectoryOffboardingActionUpdate) SetUpstreamRestoredAt(t time.Time) *DirectoryOffboardingActionUpdate {
+	doau.mutation.SetUpstreamRestoredAt(t)
+	return doau
+}
+
+// SetNillableUpstreamRestoredAt sets the "upstream_restored_at" field if the given value is not nil.
+func (doau *DirectoryOffboardingActionUpdate) SetNillableUpstreamRestoredAt(t *time.Time) *DirectoryOffboardingActionUpdate {
+	if t != nil {
+		doau.SetUpstreamRestoredAt(*t)
+	}
+	return doau
+}
+
+// ClearUpstreamRestoredAt clears the value of the "upstream_restored_at" field.
+func (doau *DirectoryOffboardingActionUpdate) ClearUpstreamRestoredAt() *DirectoryOffboardingActionUpdate {
+	doau.mutation.ClearUpstreamRestoredAt()
+	return doau
+}
+
+// SetRestoredAt sets the "restored_at" field.
+func (doau *DirectoryOffboardingActionUpdate) SetRestoredAt(t time.Time) *DirectoryOffboardingActionUpdate {
+	doau.mutation.SetRestoredAt(t)
+	return doau
+}
+
+// SetNillableRestoredAt sets the "restored_at" field if the given value is not nil.
+func (doau *DirectoryOffboardingActionUpdate) SetNillableRestoredAt(t *time.Time) *DirectoryOffboardingActionUpdate {
+	if t != nil {
+		doau.SetRestoredAt(*t)
+	}
+	return doau
+}
+
+// ClearRestoredAt clears the value of the "restored_at" field.
+func (doau *DirectoryOffboardingActionUpdate) ClearRestoredAt() *DirectoryOffboardingActionUpdate {
+	doau.mutation.ClearRestoredAt()
+	return doau
+}
+
+// SetRestoredByUserID sets the "restored_by_user_id" field.
+func (doau *DirectoryOffboardingActionUpdate) SetRestoredByUserID(i int) *DirectoryOffboardingActionUpdate {
+	doau.mutation.ResetRestoredByUserID()
+	doau.mutation.SetRestoredByUserID(i)
+	return doau
+}
+
+// SetNillableRestoredByUserID sets the "restored_by_user_id" field if the given value is not nil.
+func (doau *DirectoryOffboardingActionUpdate) SetNillableRestoredByUserID(i *int) *DirectoryOffboardingActionUpdate {
+	if i != nil {
+		doau.SetRestoredByUserID(*i)
+	}
+	return doau
+}
+
+// AddRestoredByUserID adds i to the "restored_by_user_id" field.
+func (doau *DirectoryOffboardingActionUpdate) AddRestoredByUserID(i int) *DirectoryOffboardingActionUpdate {
+	doau.mutation.AddRestoredByUserID(i)
+	return doau
+}
+
+// ClearRestoredByUserID clears the value of the "restored_by_user_id" field.
+func (doau *DirectoryOffboardingActionUpdate) ClearRestoredByUserID() *DirectoryOffboardingActionUpdate {
+	doau.mutation.ClearRestoredByUserID()
+	return doau
+}
+
+// SetRestoreErrorMessage sets the "restore_error_message" field.
+func (doau *DirectoryOffboardingActionUpdate) SetRestoreErrorMessage(s string) *DirectoryOffboardingActionUpdate {
+	doau.mutation.SetRestoreErrorMessage(s)
+	return doau
+}
+
+// SetNillableRestoreErrorMessage sets the "restore_error_message" field if the given value is not nil.
+func (doau *DirectoryOffboardingActionUpdate) SetNillableRestoreErrorMessage(s *string) *DirectoryOffboardingActionUpdate {
+	if s != nil {
+		doau.SetRestoreErrorMessage(*s)
+	}
+	return doau
+}
+
+// ClearRestoreErrorMessage clears the value of the "restore_error_message" field.
+func (doau *DirectoryOffboardingActionUpdate) ClearRestoreErrorMessage() *DirectoryOffboardingActionUpdate {
+	doau.mutation.ClearRestoreErrorMessage()
 	return doau
 }
 
@@ -268,6 +369,11 @@ func (doau *DirectoryOffboardingActionUpdate) check() error {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "DirectoryOffboardingAction.status": %w`, err)}
 		}
 	}
+	if v, ok := doau.mutation.Trigger(); ok {
+		if err := directoryoffboardingaction.TriggerValidator(v); err != nil {
+			return &ValidationError{Name: "trigger", err: fmt.Errorf(`ent: validator failed for field "DirectoryOffboardingAction.trigger": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -313,6 +419,9 @@ func (doau *DirectoryOffboardingActionUpdate) sqlSave(ctx context.Context) (n in
 	if value, ok := doau.mutation.Status(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldStatus, field.TypeEnum, value)
 	}
+	if value, ok := doau.mutation.Trigger(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldTrigger, field.TypeEnum, value)
+	}
 	if value, ok := doau.mutation.Reason(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldReason, field.TypeString, value)
 	}
@@ -321,6 +430,33 @@ func (doau *DirectoryOffboardingActionUpdate) sqlSave(ctx context.Context) (n in
 	}
 	if doau.mutation.ErrorMessageCleared() {
 		_spec.ClearField(directoryoffboardingaction.FieldErrorMessage, field.TypeString)
+	}
+	if value, ok := doau.mutation.UpstreamRestoredAt(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldUpstreamRestoredAt, field.TypeTime, value)
+	}
+	if doau.mutation.UpstreamRestoredAtCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldUpstreamRestoredAt, field.TypeTime)
+	}
+	if value, ok := doau.mutation.RestoredAt(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoredAt, field.TypeTime, value)
+	}
+	if doau.mutation.RestoredAtCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldRestoredAt, field.TypeTime)
+	}
+	if value, ok := doau.mutation.RestoredByUserID(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoredByUserID, field.TypeInt, value)
+	}
+	if value, ok := doau.mutation.AddedRestoredByUserID(); ok {
+		_spec.AddField(directoryoffboardingaction.FieldRestoredByUserID, field.TypeInt, value)
+	}
+	if doau.mutation.RestoredByUserIDCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldRestoredByUserID, field.TypeInt)
+	}
+	if value, ok := doau.mutation.RestoreErrorMessage(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoreErrorMessage, field.TypeString, value)
+	}
+	if doau.mutation.RestoreErrorMessageCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldRestoreErrorMessage, field.TypeString)
 	}
 	if value, ok := doau.mutation.PerformedByUserID(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldPerformedByUserID, field.TypeInt, value)
@@ -466,6 +602,20 @@ func (doauo *DirectoryOffboardingActionUpdateOne) SetNillableStatus(d *directory
 	return doauo
 }
 
+// SetTrigger sets the "trigger" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetTrigger(d directoryoffboardingaction.Trigger) *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.SetTrigger(d)
+	return doauo
+}
+
+// SetNillableTrigger sets the "trigger" field if the given value is not nil.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetNillableTrigger(d *directoryoffboardingaction.Trigger) *DirectoryOffboardingActionUpdateOne {
+	if d != nil {
+		doauo.SetTrigger(*d)
+	}
+	return doauo
+}
+
 // SetReason sets the "reason" field.
 func (doauo *DirectoryOffboardingActionUpdateOne) SetReason(s string) *DirectoryOffboardingActionUpdateOne {
 	doauo.mutation.SetReason(s)
@@ -497,6 +647,93 @@ func (doauo *DirectoryOffboardingActionUpdateOne) SetNillableErrorMessage(s *str
 // ClearErrorMessage clears the value of the "error_message" field.
 func (doauo *DirectoryOffboardingActionUpdateOne) ClearErrorMessage() *DirectoryOffboardingActionUpdateOne {
 	doauo.mutation.ClearErrorMessage()
+	return doauo
+}
+
+// SetUpstreamRestoredAt sets the "upstream_restored_at" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetUpstreamRestoredAt(t time.Time) *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.SetUpstreamRestoredAt(t)
+	return doauo
+}
+
+// SetNillableUpstreamRestoredAt sets the "upstream_restored_at" field if the given value is not nil.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetNillableUpstreamRestoredAt(t *time.Time) *DirectoryOffboardingActionUpdateOne {
+	if t != nil {
+		doauo.SetUpstreamRestoredAt(*t)
+	}
+	return doauo
+}
+
+// ClearUpstreamRestoredAt clears the value of the "upstream_restored_at" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) ClearUpstreamRestoredAt() *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.ClearUpstreamRestoredAt()
+	return doauo
+}
+
+// SetRestoredAt sets the "restored_at" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetRestoredAt(t time.Time) *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.SetRestoredAt(t)
+	return doauo
+}
+
+// SetNillableRestoredAt sets the "restored_at" field if the given value is not nil.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetNillableRestoredAt(t *time.Time) *DirectoryOffboardingActionUpdateOne {
+	if t != nil {
+		doauo.SetRestoredAt(*t)
+	}
+	return doauo
+}
+
+// ClearRestoredAt clears the value of the "restored_at" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) ClearRestoredAt() *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.ClearRestoredAt()
+	return doauo
+}
+
+// SetRestoredByUserID sets the "restored_by_user_id" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetRestoredByUserID(i int) *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.ResetRestoredByUserID()
+	doauo.mutation.SetRestoredByUserID(i)
+	return doauo
+}
+
+// SetNillableRestoredByUserID sets the "restored_by_user_id" field if the given value is not nil.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetNillableRestoredByUserID(i *int) *DirectoryOffboardingActionUpdateOne {
+	if i != nil {
+		doauo.SetRestoredByUserID(*i)
+	}
+	return doauo
+}
+
+// AddRestoredByUserID adds i to the "restored_by_user_id" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) AddRestoredByUserID(i int) *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.AddRestoredByUserID(i)
+	return doauo
+}
+
+// ClearRestoredByUserID clears the value of the "restored_by_user_id" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) ClearRestoredByUserID() *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.ClearRestoredByUserID()
+	return doauo
+}
+
+// SetRestoreErrorMessage sets the "restore_error_message" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetRestoreErrorMessage(s string) *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.SetRestoreErrorMessage(s)
+	return doauo
+}
+
+// SetNillableRestoreErrorMessage sets the "restore_error_message" field if the given value is not nil.
+func (doauo *DirectoryOffboardingActionUpdateOne) SetNillableRestoreErrorMessage(s *string) *DirectoryOffboardingActionUpdateOne {
+	if s != nil {
+		doauo.SetRestoreErrorMessage(*s)
+	}
+	return doauo
+}
+
+// ClearRestoreErrorMessage clears the value of the "restore_error_message" field.
+func (doauo *DirectoryOffboardingActionUpdateOne) ClearRestoreErrorMessage() *DirectoryOffboardingActionUpdateOne {
+	doauo.mutation.ClearRestoreErrorMessage()
 	return doauo
 }
 
@@ -607,6 +844,11 @@ func (doauo *DirectoryOffboardingActionUpdateOne) check() error {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "DirectoryOffboardingAction.status": %w`, err)}
 		}
 	}
+	if v, ok := doauo.mutation.Trigger(); ok {
+		if err := directoryoffboardingaction.TriggerValidator(v); err != nil {
+			return &ValidationError{Name: "trigger", err: fmt.Errorf(`ent: validator failed for field "DirectoryOffboardingAction.trigger": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -669,6 +911,9 @@ func (doauo *DirectoryOffboardingActionUpdateOne) sqlSave(ctx context.Context) (
 	if value, ok := doauo.mutation.Status(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldStatus, field.TypeEnum, value)
 	}
+	if value, ok := doauo.mutation.Trigger(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldTrigger, field.TypeEnum, value)
+	}
 	if value, ok := doauo.mutation.Reason(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldReason, field.TypeString, value)
 	}
@@ -677,6 +922,33 @@ func (doauo *DirectoryOffboardingActionUpdateOne) sqlSave(ctx context.Context) (
 	}
 	if doauo.mutation.ErrorMessageCleared() {
 		_spec.ClearField(directoryoffboardingaction.FieldErrorMessage, field.TypeString)
+	}
+	if value, ok := doauo.mutation.UpstreamRestoredAt(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldUpstreamRestoredAt, field.TypeTime, value)
+	}
+	if doauo.mutation.UpstreamRestoredAtCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldUpstreamRestoredAt, field.TypeTime)
+	}
+	if value, ok := doauo.mutation.RestoredAt(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoredAt, field.TypeTime, value)
+	}
+	if doauo.mutation.RestoredAtCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldRestoredAt, field.TypeTime)
+	}
+	if value, ok := doauo.mutation.RestoredByUserID(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoredByUserID, field.TypeInt, value)
+	}
+	if value, ok := doauo.mutation.AddedRestoredByUserID(); ok {
+		_spec.AddField(directoryoffboardingaction.FieldRestoredByUserID, field.TypeInt, value)
+	}
+	if doauo.mutation.RestoredByUserIDCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldRestoredByUserID, field.TypeInt)
+	}
+	if value, ok := doauo.mutation.RestoreErrorMessage(); ok {
+		_spec.SetField(directoryoffboardingaction.FieldRestoreErrorMessage, field.TypeString, value)
+	}
+	if doauo.mutation.RestoreErrorMessageCleared() {
+		_spec.ClearField(directoryoffboardingaction.FieldRestoreErrorMessage, field.TypeString)
 	}
 	if value, ok := doauo.mutation.PerformedByUserID(); ok {
 		_spec.SetField(directoryoffboardingaction.FieldPerformedByUserID, field.TypeInt, value)
