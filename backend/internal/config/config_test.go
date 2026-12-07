@@ -43,6 +43,25 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadDirectoryAutoDisableDefaultsOffAndBindsEnvironment(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Directory.AutoDisable.Enabled {
+		t.Fatal("directory.auto_disable.enabled default = true, want false")
+	}
+
+	t.Setenv("AE_DIRECTORY_AUTO_DISABLE_ENABLED", "true")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if !cfg.Directory.AutoDisable.Enabled {
+		t.Fatal("directory.auto_disable.enabled = false with AE_DIRECTORY_AUTO_DISABLE_ENABLED=true, want true")
+	}
+}
+
 func TestLoadPrewarmerDefaultsToExactTimezoneListWithoutEnabledFlag(t *testing.T) {
 	cfg, err := Load("")
 	if err != nil {

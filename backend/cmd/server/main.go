@@ -600,6 +600,7 @@ func main() {
 		RelayEnablers:             directorysync.NewProviderRelayEnablerResolver(providerHandler),
 		TokenRevoker:              authService,
 		WorkItemCountsInvalidator: workItemsRevisionStore,
+		AutoDisableEnabled:        cfg.Directory.AutoDisable.Enabled,
 	})
 	directorySchedulerCtx, stopDirectoryScheduler := context.WithCancel(context.Background())
 	defer stopDirectoryScheduler()

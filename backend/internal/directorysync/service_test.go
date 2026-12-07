@@ -818,7 +818,7 @@ func TestCompleteApplyPersistsVersionedEffectiveHierarchy(t *testing.T) {
 	}
 
 	firstRun := createRunningDirectoryApplyRun(t, client, source.ID)
-	if _, err := svc.completeApplyRun(ctx, firstRun.ID, source.ID, &ExecutionResult{Departments: departments}); err != nil {
+	if _, err := svc.completeApplyRun(ctx, firstRun.ID, source, &ExecutionResult{Departments: departments}); err != nil {
 		t.Fatalf("complete first apply: %v", err)
 	}
 	assertAppliedHierarchy(firstRun.ID)
@@ -828,7 +828,7 @@ func TestCompleteApplyPersistsVersionedEffectiveHierarchy(t *testing.T) {
 		reversed[left], reversed[right] = reversed[right], reversed[left]
 	}
 	secondRun := createRunningDirectoryApplyRun(t, client, source.ID)
-	if _, err := svc.completeApplyRun(ctx, secondRun.ID, source.ID, &ExecutionResult{Departments: reversed}); err != nil {
+	if _, err := svc.completeApplyRun(ctx, secondRun.ID, source, &ExecutionResult{Departments: reversed}); err != nil {
 		t.Fatalf("complete second apply: %v", err)
 	}
 	assertAppliedHierarchy(secondRun.ID)
