@@ -573,8 +573,9 @@ func main() {
 	// gated async mutation surface. Both mutations stay off unless the deployment
 	// opts in, and the startup sweep fails closed on abandoned running rows.
 	ownerAccountService, err := owneraccount.NewService(entClient, sqlDB, providerRuntime, logger, owneraccount.Options{
-		MutationsEnabled: cfg.Relay.OwnerAccountMutationsEnabled,
-		Observer:         metrics.OwnerAccountRecorder(),
+		MutationsEnabled:     cfg.Relay.OwnerAccountMutationsEnabled,
+		ImpersonationEnabled: cfg.Relay.OwnerAccountImpersonationEnabled,
+		Observer:             metrics.OwnerAccountRecorder(),
 	})
 	if err != nil {
 		logger.Fatal("initialize owner account service", zap.Error(err))
@@ -692,17 +693,18 @@ func main() {
 			AttributionProtocol: attributionledger.ProtocolContract{
 				LedgerEpoch: cfg.Attribution.LedgerEpoch, V1WritePolicy: cfg.Attribution.V1WritePolicy, MinimumCLIVersion: cfg.Attribution.MinimumCLIVersion,
 			},
-			AttributionCutoverAt:          attributionCutoverAt,
-			AttributionSetupAvailable:     cfg.Attribution.SetupAvailable,
-			AttributionReadinessAvailable: cfg.Attribution.ReadinessAvailable,
-			GuideCCSwitchLabel:            cfg.Guides.CCSwitchLabel,
-			GuideCCSwitchURL:              cfg.Guides.CCSwitchURL,
-			ActivityCache:                 activityCache,
-			OpsMonitoringCache:            opsMonitoringCache,
-			OwnerAccounts:                 ownerAccountService,
-			AccountQuota:                  accountQuotaService,
-			Release:                       versionInfo.Version,
-			RequestTimeout:                time.Duration(cfg.Server.RequestTimeoutSeconds) * time.Second,
+			AttributionCutoverAt:             attributionCutoverAt,
+			AttributionSetupAvailable:        cfg.Attribution.SetupAvailable,
+			AttributionReadinessAvailable:    cfg.Attribution.ReadinessAvailable,
+			GuideCCSwitchLabel:               cfg.Guides.CCSwitchLabel,
+			GuideCCSwitchURL:                 cfg.Guides.CCSwitchURL,
+			ActivityCache:                    activityCache,
+			OpsMonitoringCache:               opsMonitoringCache,
+			OwnerAccounts:                    ownerAccountService,
+			OwnerAccountImpersonationEnabled: cfg.Relay.OwnerAccountImpersonationEnabled,
+			AccountQuota:                     accountQuotaService,
+			Release:                          versionInfo.Version,
+			RequestTimeout:                   time.Duration(cfg.Server.RequestTimeoutSeconds) * time.Second,
 		},
 	)
 	if err != nil {

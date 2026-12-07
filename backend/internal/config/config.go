@@ -81,6 +81,10 @@ type RelayConfig struct {
 	// OwnerAccountMutationsEnabled gates owner-initiated upstream writes
 	// (reset-credit and invitation). It is off unless an operator opts in.
 	OwnerAccountMutationsEnabled bool `mapstructure:"owner_account_mutations_enabled"`
+	// OwnerAccountImpersonationEnabled allows an administrator to mint a
+	// short-lived session for another local user so the owner page can be
+	// exercised in staging. It is off unless an operator opts in.
+	OwnerAccountImpersonationEnabled bool `mapstructure:"owner_account_impersonation_enabled"`
 }
 
 type AttributionConfig struct {
@@ -189,6 +193,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("relay.default_group_id", "")
 	v.SetDefault("relay.owner_account_mutations_enabled", false)
 	v.SetDefault("directory.auto_disable.enabled", false)
+	v.SetDefault("relay.owner_account_impersonation_enabled", false)
 	v.SetDefault("attribution.ledger_epoch", "shadow_v2")
 	v.SetDefault("attribution.v1_write_policy", "accept")
 	v.SetDefault("attribution.minimum_cli_version", "")
@@ -247,6 +252,7 @@ func Load(path string) (*Config, error) {
 		"relay.default_group_id",
 		"relay.owner_account_mutations_enabled",
 		"directory.auto_disable.enabled",
+		"relay.owner_account_impersonation_enabled",
 		"attribution.ledger_epoch",
 		"attribution.v1_write_policy",
 		"attribution.minimum_cli_version",

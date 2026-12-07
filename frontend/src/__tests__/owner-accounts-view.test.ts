@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import DashboardView from '@/views/DashboardView.vue'
 import OwnerAccountsView from '@/views/OwnerAccountsView.vue'
@@ -7,6 +9,7 @@ import { getTeamUsageScope } from '@/api/teamUsage'
 import {
   createOwnerAccountInvitation,
   createOwnerAccountReset,
+  getOwnerAccountHealth,
   getOwnerAccountOperation,
   getOwnerAccountScope,
   getOwnerAccountUsage,
@@ -25,6 +28,8 @@ vi.mock('@/api/ownerAccounts', () => ({
   getOwnerAccountScope: vi.fn(),
   listOwnerAccounts: vi.fn(),
   getOwnerAccountUsage: vi.fn(),
+  getOwnerAccountHealth: vi.fn(),
+  impersonateOwner: vi.fn(),
   refreshOwnerAccountUsage: vi.fn(),
   refreshOwnerAccountQuota: vi.fn(),
   refreshOwnerAccountReferral: vi.fn(),
@@ -38,6 +43,7 @@ vi.mock('@/components/AppLayout.vue', () => ({
 }))
 
 const mountedWrappers: Array<{ unmount: () => void }> = []
+const testPinia = createPinia()
 
 const scopeWithAccounts = { data: { data: { account_count: 1, mutations_enabled: true } } }
 const scopeWithoutAccounts = { data: { data: { account_count: 0, mutations_enabled: true } } }
@@ -63,7 +69,7 @@ function createHarness(initialPath = '/usage') {
       { template: '<RouterView />', components: { RouterView } },
       {
         global: {
-          plugins: [router],
+          plugins: [router, testPinia],
           stubs: {
             teleport: true,
             ElPagination: {
@@ -106,6 +112,9 @@ describe('owner account console tab visibility', () => {
     vi.mocked(getOwnerAccountScope).mockResolvedValue(scopeWithAccounts as any)
     vi.mocked(listOwnerAccounts).mockResolvedValue({
       data: { data: { items: [], total: 0, page: 1, page_size: 20, mutations_enabled: true } },
+    } as any)
+    vi.mocked(getOwnerAccountHealth).mockResolvedValue({
+      data: { data: { window: '1h', items: [], errors: [] } },
     } as any)
   })
 
@@ -306,6 +315,9 @@ describe('owner account sections', () => {
     vi.mocked(getOwnerAccountScope).mockResolvedValue(scopeWithAccounts as any)
     vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([ownerAccount(1)]) as any)
     vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch([{ account_id: 1, usage: usagePayload }]) as any)
+    vi.mocked(getOwnerAccountHealth).mockResolvedValue({
+      data: { data: { window: '1h', items: [], errors: [] } },
+    } as any)
     vi.mocked(refreshOwnerAccountUsage).mockResolvedValue({ data: { data: { account_id: 1, usage: usagePayload } } } as any)
     vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)
     vi.mocked(refreshOwnerAccountReferral).mockResolvedValue({ data: { data: { account_id: 1, referral: ownerAccount(1).referral } } } as any)
@@ -333,6 +345,24 @@ describe('owner account sections', () => {
     expect(usage.text()).toContain('Observed')
     const apiCost = wrapper.get('[data-testid="owner-account-usage-api-cost-5h-1"]')
     expect(apiCost.findComponent({ name: 'ElTooltip' }).props('content')).toContain('9.99')
+  })
+
+  it('renders the current upstream error rate and health for an owned account', async () => {
+    vi.mocked(getOwnerAccountHealth).mockResolvedValue({
+      data: {
+        data: {
+          window: '1h',
+          items: [{ account_id: 1, status: 'ok', upstream_error_rate: 0.1234, health: 87.7 }],
+          errors: [],
+        },
+      },
+    } as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+
+    const health = wrapper.get('[data-testid="owner-account-current-health"]')
+    expect(health.text()).toContain('Upstream error rate 12.3%')
+    expect(health.text()).toContain('Health 87.7')
   })
 
   it('hides A $ instead of substituting standard cost when upstream omits cost', async () => {
@@ -546,6 +576,9 @@ describe('reset credit flow', () => {
     vi.mocked(getOwnerAccountScope).mockResolvedValue(scopeWithAccounts as any)
     vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([ownerAccount(1)] ) as any)
     vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch([{ account_id: 1, usage: usagePayload }]) as any)
+    vi.mocked(getOwnerAccountHealth).mockResolvedValue({
+      data: { data: { window: '1h', items: [], errors: [] } },
+    } as any)
     vi.mocked(refreshOwnerAccountUsage).mockResolvedValue({ data: { data: { account_id: 1, usage: usagePayload } } } as any)
     vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)
     vi.mocked(refreshOwnerAccountReferral).mockResolvedValue({ data: { data: { account_id: 1, referral: ownerAccount(1).referral } } } as any)
@@ -768,6 +801,9 @@ describe('invitation flow', () => {
       ownerAccount(1, { referral: inviteReferral() }),
     ]) as any)
     vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch([{ account_id: 1, usage: usagePayload }]) as any)
+    vi.mocked(getOwnerAccountHealth).mockResolvedValue({
+      data: { data: { window: '1h', items: [], errors: [] } },
+    } as any)
     vi.mocked(refreshOwnerAccountUsage).mockResolvedValue({ data: { data: { account_id: 1, usage: usagePayload } } } as any)
     vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)
     vi.mocked(refreshOwnerAccountReferral).mockResolvedValue({ data: { data: { account_id: 1, referral: inviteReferral() } } } as any)
@@ -1128,5 +1164,43 @@ describe('usage accounts route', () => {
   it('registers the account console at /usage/accounts', async () => {
     const { default: router } = await import('@/router')
     expect(router.resolve('/usage/accounts').name).toBe('usage-accounts')
+  })
+})
+
+describe('owner account staging impersonation', () => {
+  beforeEach(() => {
+    setLocale('en-US')
+    vi.clearAllMocks()
+    vi.mocked(getTeamUsageScope).mockResolvedValue({ data: { data: { is_representative: false } } } as any)
+    vi.mocked(getOwnerAccountScope).mockResolvedValue(scopeWithAccounts as any)
+    vi.mocked(getOwnerAccountHealth).mockResolvedValue({ data: { data: { window: '1h', items: [], errors: [] } } } as any)
+    vi.mocked(listOwnerAccounts).mockResolvedValue({
+      data: { data: { items: [], total: 0, page: 1, page_size: 20, mutations_enabled: true, impersonation_enabled: true } },
+    } as any)
+  })
+
+  afterEach(() => {
+    const auth = useAuthStore(testPinia)
+    auth.user = null
+  })
+
+  it('shows the sign-in-as-owner panel to an administrator when enabled', async () => {
+    const auth = useAuthStore(testPinia)
+    auth.user = { id: 1, username: 'admin', email: 'admin@example.com', role: 'admin', auth_source: 'sso' } as any
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="owner-impersonation"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Staging: sign in as an owner')
+    expect(wrapper.find('[data-testid="owner-accounts-admin-empty-hint"]').exists()).toBe(true)
+  })
+
+  it('hides the panel from a non-administrator', async () => {
+    const auth = useAuthStore(testPinia)
+    auth.user = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'sso' } as any
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="owner-impersonation"]').exists()).toBe(false)
   })
 })

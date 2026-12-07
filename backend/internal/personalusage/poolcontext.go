@@ -152,6 +152,9 @@ func (s *Service) loadPoolContext(ctx context.Context, subject *resolvedSubject,
 		}
 		emailByUserID := make(map[int64]string, len(users))
 		for _, user := range users {
+			if isSyntheticAccountEmail(user.Email) {
+				continue
+			}
 			if email := strings.TrimSpace(user.Email); email != "" {
 				emailByUserID[user.ID] = email
 			}
@@ -209,9 +212,44 @@ func (s *Service) attachPoolContext(ctx context.Context, subject *resolvedSubjec
 		if err != nil {
 			continue
 		}
-		groups[index].Accounts = directory.accounts[groupID]
+		accounts := append([]relay.UserUsageGroupPoolUsageAccount(nil), directory.accounts[groupID]...)
+		if len(groups[index].AccountHealth) > 0 {
+			healthByAccount := make(map[int64]relay.UserUsageGroupPoolUsageAccountHealth, len(groups[index].AccountHealth))
+			for _, health := range groups[index].AccountHealth {
+				healthByAccount[health.AccountID] = health
+			}
+			for accountIndex := range accounts {
+				if health, ok := healthByAccount[accounts[accountIndex].ID]; ok {
+					accounts[accountIndex].UpstreamErrorRate = health.UpstreamErrorRate
+					accounts[accountIndex].UpstreamErrorCount = health.UpstreamErrorCount
+					accounts[accountIndex].RequestCount = health.RequestCount
+					accounts[accountIndex].Health = health.Health
+					accounts[accountIndex].HealthStatus = health.Status
+				}
+			}
+		}
+		groups[index].Accounts = accounts
 		groups[index].Members = directory.members[groupID]
 	}
+}
+
+// clearPoolAccountHealth drops the Relay-only health map after it has been
+// merged onto the public account projection. The map is an internal transport
+// for the merge and cache round-trip, not a response field.
+func clearPoolAccountHealth(groups []relay.UserUsageGroupPoolUsageGroupItem) {
+	for index := range groups {
+		groups[index].AccountHealth = nil
+	}
+}
+
+// syntheticAccountEmailDomain is the reserved mailbox domain used by
+// organization and team accounts. Those relay users are managed by their own
+// lifecycle and are not people sharing a pool. Keep in step with
+// orgaccount.OrgAccountEmailDomain and teamaccount.EmailDomain.
+const syntheticAccountEmailDomain = "invalid.account"
+
+func isSyntheticAccountEmail(email string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(email)), "@"+syntheticAccountEmailDomain)
 }
 
 func reportsManagedGroup(groups []relay.UserUsageGroupPoolUsageGroupItem, managed map[int64]struct{}) bool {

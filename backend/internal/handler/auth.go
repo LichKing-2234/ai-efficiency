@@ -15,6 +15,7 @@ import (
 	"github.com/ai-efficiency/backend/internal/authstate"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 // AuthHandler handles authentication HTTP requests.
@@ -24,6 +25,7 @@ type AuthHandler struct {
 	adminSettingsHandler  *AdminSettingsHandler
 	reportingCapabilities ReportingCapabilities
 	guides                Guides
+	logger                *zap.Logger
 }
 
 // Guides carries externally maintained documentation links. A guide with an
@@ -53,10 +55,13 @@ type ReportingCapabilities struct {
 }
 
 // NewAuthHandler creates a new auth handler.
-func NewAuthHandler(authService *auth.Service, entClient *ent.Client, adminSettingsHandler *AdminSettingsHandler, reportingCapabilities ReportingCapabilities, guides Guides) *AuthHandler {
+func NewAuthHandler(authService *auth.Service, entClient *ent.Client, adminSettingsHandler *AdminSettingsHandler, reportingCapabilities ReportingCapabilities, guides Guides, logger *zap.Logger) *AuthHandler {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	return &AuthHandler{
 		authService: authService, entClient: entClient, adminSettingsHandler: adminSettingsHandler,
-		reportingCapabilities: reportingCapabilities, guides: guides,
+		reportingCapabilities: reportingCapabilities, guides: guides, logger: logger,
 	}
 }
 
@@ -400,6 +405,84 @@ func (h *AuthHandler) DevLogin(c *gin.Context, entClient *ent.Client) {
 			"username": u.Username,
 			"email":    u.Email,
 			"role":     string(u.Role),
+		},
+	})
+}
+
+// ImpersonateOwner mints a normal session for another local user's email so an
+// administrator can exercise the owner page in staging. The route is
+// administrator-gated; the flag is additionally required and defaults off.
+func (h *AuthHandler) ImpersonateOwner(c *gin.Context, enabled bool) {
+	if !enabled {
+		pkg.ErrorWithDetails(c, http.StatusForbidden, "owner impersonation is disabled", gin.H{
+			"error_code": "owner-impersonation-disabled",
+		})
+		return
+	}
+	if h.entClient == nil || h.authService == nil {
+		pkg.Error(c, http.StatusServiceUnavailable, "owner impersonation is unavailable")
+		return
+	}
+	actor := auth.GetUserContext(c)
+	if actor == nil || actor.Role != "admin" {
+		pkg.Error(c, http.StatusForbidden, "admin access required")
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		pkg.Error(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if email == "" || !strings.Contains(email, "@") {
+		pkg.Error(c, http.StatusBadRequest, "a valid email is required")
+		return
+	}
+	user, err := h.entClient.User.Query().Where(entuser.EmailEqualFold(email)).Only(c.Request.Context())
+	if ent.IsNotFound(err) {
+		pkg.ErrorWithDetails(c, http.StatusNotFound, "owner user not found", gin.H{
+			"error_code": "owner-not-found",
+		})
+		return
+	}
+	if err != nil {
+		pkg.Error(c, http.StatusInternalServerError, "load owner user failed")
+		return
+	}
+	if string(user.Role) == "admin" {
+		pkg.ErrorWithDetails(c, http.StatusForbidden, "administrators cannot be impersonated", gin.H{
+			"error_code": "owner-impersonation-admin-forbidden",
+		})
+		return
+	}
+	if user.RelayDisabledAt != nil {
+		pkg.ErrorWithDetails(c, http.StatusForbidden, "owner is inactive", gin.H{
+			"error_code": "owner-inactive",
+		})
+		return
+	}
+	pair, err := h.authService.GenerateTokenPairForUser(&auth.UserInfo{
+		ID:       user.ID,
+		Username: user.Username,
+		Email:    user.Email,
+		Role:     string(user.Role),
+	})
+	if err != nil {
+		pkg.Error(c, http.StatusInternalServerError, "generate owner session failed")
+		return
+	}
+	h.logger.Info("owner account impersonation",
+		zap.Int("actor_user_id", actor.UserID),
+		zap.Int("target_user_id", user.ID),
+	)
+	pkg.Success(c, gin.H{
+		"token":         pair.AccessToken,
+		"refresh_token": pair.RefreshToken,
+		"expires_in":    pair.ExpiresIn,
+		"user": gin.H{
+			"id": user.ID, "username": user.Username, "email": user.Email, "role": string(user.Role),
 		},
 	})
 }

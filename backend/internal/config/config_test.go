@@ -387,6 +387,28 @@ func TestLoadOwnerAccountMutationsFromEnvironment(t *testing.T) {
 	}
 }
 
+func TestLoadOwnerAccountImpersonationDisabledByDefault(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Relay.OwnerAccountImpersonationEnabled {
+		t.Fatal("relay.owner_account_impersonation_enabled = true, want default false")
+	}
+}
+
+func TestLoadOwnerAccountImpersonationFromEnvironment(t *testing.T) {
+	t.Setenv("AE_RELAY_OWNER_ACCOUNT_IMPERSONATION_ENABLED", "true")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Relay.OwnerAccountImpersonationEnabled {
+		t.Fatal("relay.owner_account_impersonation_enabled = false, want env override true")
+	}
+}
+
 func TestLoadOwnerAccountMutationsFromConfigFile(t *testing.T) {
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
 	content := `

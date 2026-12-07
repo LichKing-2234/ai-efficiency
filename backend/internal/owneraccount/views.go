@@ -8,20 +8,22 @@ import (
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
-// ScopeResponse reports whether the signed-in user has any owner account and
-// whether the two mutations are globally enabled.
+// ScopeResponse reports whether the signed-in user has any owner account, the
+// global mutation switch, and the staging impersonation switch.
 type ScopeResponse struct {
-	AccountCount     int  `json:"account_count"`
-	MutationsEnabled bool `json:"mutations_enabled"`
+	AccountCount         int  `json:"account_count"`
+	MutationsEnabled     bool `json:"mutations_enabled"`
+	ImpersonationEnabled bool `json:"impersonation_enabled"`
 }
 
 // AccountListResponse is one page of owner accounts plus the exact total.
 type AccountListResponse struct {
-	Items            []AccountView `json:"items"`
-	Total            int           `json:"total"`
-	Page             int           `json:"page"`
-	PageSize         int           `json:"page_size"`
-	MutationsEnabled bool          `json:"mutations_enabled"`
+	Items                []AccountView `json:"items"`
+	Total                int           `json:"total"`
+	Page                 int           `json:"page"`
+	PageSize             int           `json:"page_size"`
+	MutationsEnabled     bool          `json:"mutations_enabled"`
+	ImpersonationEnabled bool          `json:"impersonation_enabled"`
 }
 
 // AccountView is the owner-safe account surface. Only fields listed in the

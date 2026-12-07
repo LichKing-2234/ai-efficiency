@@ -573,15 +573,50 @@ type UserUsageGroupPoolUsageGroupItem struct {
 	// upstream accounts and the users sharing it.
 	Accounts []UserUsageGroupPoolUsageAccount `json:"accounts,omitempty"`
 	Members  []string                         `json:"members,omitempty"`
+	// AccountHealth is the Relay adapter's current ops read for the pool's
+	// upstream accounts. The personal usage service copies it onto Accounts so
+	// the tooltip can show one account's rate and health without another read.
+	AccountHealth []UserUsageGroupPoolUsageAccountHealth `json:"account_health,omitempty"`
+	HealthWindow  string                                 `json:"health_window,omitempty"`
 }
 
+// AccountOpsHealth is one account's current upstream ops facts. Rate and Health
+// are nil when the upstream reported no traffic in the window; callers then show
+// "no data" instead of a fabricated zero.
+type AccountOpsHealth struct {
+	AccountID int64 `json:"account_id"`
+	// Status is "ok", "no_data" (the window has zero requests), or
+	// "unavailable" (the Relay ops read failed or timed out).
+	Status string `json:"status"`
+	// UpstreamErrorRate is a fraction (0.12 = 12%) and may exceed 1 when
+	// upstream attempts outnumber requests.
+	UpstreamErrorRate  *float64 `json:"upstream_error_rate,omitempty"`
+	UpstreamErrorCount *int64   `json:"upstream_error_count,omitempty"`
+	RequestCount       *int64   `json:"request_count,omitempty"`
+	// Health is 100 - upstream_error_rate * 100, clamped to 0..100.
+	Health *float64 `json:"health,omitempty"`
+}
+
+// UserUsageGroupPoolUsageAccountHealth is the pool-tooltip alias of the shared
+// account ops health projection.
+type UserUsageGroupPoolUsageAccountHealth = AccountOpsHealth
+
 // UserUsageGroupPoolUsageAccount is the tooltip projection of one upstream
-// account behind a pool. It carries the display name and plan type only; the
-// managed Account relationship has no per-Account priority to report.
+// account behind a pool. It carries the display name and plan type; the managed
+// Account relationship has no per-Account priority to report.
 type UserUsageGroupPoolUsageAccount struct {
 	ID       int64  `json:"id"`
 	Name     string `json:"name"`
 	PlanType string `json:"plan_type,omitempty"`
+	// Current upstream ops facts, populated for managed pools only. Nil means
+	// no traffic in the health window (or the upstream read was unavailable).
+	UpstreamErrorRate  *float64 `json:"upstream_error_rate,omitempty"`
+	UpstreamErrorCount *int64   `json:"upstream_error_count,omitempty"`
+	RequestCount       *int64   `json:"request_count,omitempty"`
+	Health             *float64 `json:"health,omitempty"`
+	// HealthStatus distinguishes "no_data" from "unavailable"; empty means the
+	// account was not part of a managed pool read.
+	HealthStatus string `json:"health_status,omitempty"`
 }
 
 type TeamUserUsageStats struct {

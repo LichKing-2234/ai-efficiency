@@ -8,9 +8,11 @@ import { getTeamUsageScope } from '@/api/teamUsage'
 import { getOwnerAccountScope } from '@/api/ownerAccounts'
 import { listTeamAccounts } from '@/api/teamAccounts'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
 const { t } = useI18n()
+const auth = useAuthStore()
 const hasTeamUsageScope = ref(false)
 const hasOwnerAccountsScope = ref(false)
 const isMemberUsageRoute = computed(() => route.name === 'UsageMember')
@@ -37,7 +39,11 @@ onMounted(() => {
     })
     .catch(() => { hasTeamUsageScope.value = false })
   void getOwnerAccountScope()
-    .then((response) => { hasOwnerAccountsScope.value = (response.data.data?.account_count ?? 0) > 0 })
+    .then((response) => {
+      const data = response.data.data
+      hasOwnerAccountsScope.value = (data?.account_count ?? 0) > 0
+        || (auth.isAdmin && data?.impersonation_enabled === true)
+    })
     .catch(() => { hasOwnerAccountsScope.value = false })
 })
 </script>

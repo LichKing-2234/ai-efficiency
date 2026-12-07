@@ -984,6 +984,18 @@ export interface UserUsageGroupPoolUsageAccount {
   id: number
   name: string
   plan_type?: string
+  /**
+   * Current upstream ops facts for managed pools; null means no traffic.
+   * The rate is a fraction (0.12 = 12%) and may exceed 1 when attempts
+   * outnumber requests.
+   */
+  upstream_error_rate?: number | null
+  upstream_error_count?: number | null
+  request_count?: number | null
+  /** 100 - upstream_error_rate * 100, clamped to 0..100. */
+  health?: number | null
+  /** Distinguishes no traffic from an unavailable upstream read. */
+  health_status?: 'ok' | 'no_data' | 'unavailable' | string
 }
 
 export interface UserUsageGroupPoolUsageItem {
@@ -998,6 +1010,8 @@ export interface UserUsageGroupPoolUsageItem {
   accounts?: UserUsageGroupPoolUsageAccount[]
   /** Mapped pools only: users observed in the pool, sorted by email. */
   members?: string[]
+  /** Window of the per-account upstream error rate, e.g. "1h". */
+  health_window?: string
 }
 
 export interface UserUsageGroupPoolUsageState {
@@ -1506,6 +1520,27 @@ export interface OwnerAccountReferral {
   observed_at: string | null
 }
 
+export interface OwnerAccountHealthItem {
+  account_id: number
+  status: 'ok' | 'no_data' | 'unavailable' | string
+  /** Fraction (0.12 = 12%); may exceed 1 when attempts outnumber requests. */
+  upstream_error_rate?: number | null
+  upstream_error_count?: number | null
+  request_count?: number | null
+  /** 100 - upstream_error_rate * 100, clamped to 0..100. */
+  health?: number | null
+}
+
+export interface OwnerAccountHealthBatchParams {
+  account_ids: number[]
+}
+
+export interface OwnerAccountHealthBatchResponse {
+  window: string
+  items: OwnerAccountHealthItem[]
+  errors: OwnerAccountUsageError[]
+}
+
 export interface OwnerAccountHealth {
   schedulable: boolean
   reauth_required: boolean
@@ -1540,10 +1575,25 @@ export interface OwnerAccount {
 export interface OwnerAccountScopeResponse {
   account_count: number
   mutations_enabled: boolean
+  /** Staging only: an admin may sign in as another owner. */
+  impersonation_enabled?: boolean
 }
 
 export interface OwnerAccountListResponse extends PagedResponse<OwnerAccount> {
   mutations_enabled: boolean
+  /** Staging only: an admin may sign in as another owner. */
+  impersonation_enabled?: boolean
+}
+
+export interface OwnerAccountImpersonationRequest {
+  email: string
+}
+
+export interface OwnerAccountImpersonationResponse {
+  token: string
+  refresh_token?: string | null
+  expires_in?: number
+  user: User
 }
 
 export interface OwnerAccountUsageItem {

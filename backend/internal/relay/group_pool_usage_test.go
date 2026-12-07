@@ -3,6 +3,7 @@ package relay_test
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"sort"
 	"testing"
@@ -77,6 +78,27 @@ func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots
 		})
 	})
 
+	healthTotals := map[string][2]int64{
+		"1": {2, 100},
+		"2": {5, 20},
+		"5": {1, 10},
+		"6": {0, 0},
+	}
+	mux.HandleFunc("/api/v1/admin/ops/upstream-errors", func(w http.ResponseWriter, r *http.Request) {
+		accountID := r.URL.Query().Get("account_id")
+		if got := r.URL.Query().Get("page_size"); got != "1" {
+			t.Errorf("upstream-errors page_size = %q, want 1", got)
+		}
+		writeOriginEnvelope(w, map[string]any{"items": []any{}, "total": healthTotals[accountID][0]})
+	})
+	mux.HandleFunc("/api/v1/admin/ops/requests", func(w http.ResponseWriter, r *http.Request) {
+		accountID := r.URL.Query().Get("account_id")
+		if got := r.URL.Query().Get("page_size"); got != "1" {
+			t.Errorf("requests page_size = %q, want 1", got)
+		}
+		writeOriginEnvelope(w, map[string]any{"items": []any{}, "total": healthTotals[accountID][1]})
+	})
+
 	reader := newTestProvider(t, mux).(relay.GroupOAuthPoolUsageReader)
 	state, err := reader.ReadGroupOAuthPoolUsage(context.Background(), []int64{43, 42, 42})
 	if err != nil {
@@ -99,6 +121,45 @@ func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots
 	group43 := state.Groups[1]
 	if group43.GroupID != "43" || group43.Status != "partial" || group43.ValidOAuthAccounts != 1 || group43.TotalActiveOAuthAccounts != 2 || group43.AverageWeeklyUtilization != 30 {
 		t.Fatalf("group 43 = %+v", group43)
+	}
+
+	health42 := make(map[int64]relay.UserUsageGroupPoolUsageAccountHealth, len(group42.AccountHealth))
+	for _, health := range group42.AccountHealth {
+		health42[health.AccountID] = health
+	}
+	if len(health42) != 3 {
+		t.Fatalf("group 42 health = %+v, want three accounts", group42.AccountHealth)
+	}
+	assertPoolHealth(t, health42[1], 0.02, 98)
+	assertPoolHealth(t, health42[2], 0.25, 75)
+	if health, ok := health42[6]; !ok || health.Status != "no_data" || health.UpstreamErrorRate != nil || health.Health != nil {
+		t.Fatalf("account 6 health = %+v, want no_data without a rate", health42[6])
+	}
+	if got := group42.HealthWindow; got != "1h" {
+		t.Fatalf("group 42 health window = %q, want 1h", got)
+	}
+
+	health43 := make(map[int64]relay.UserUsageGroupPoolUsageAccountHealth, len(group43.AccountHealth))
+	for _, health := range group43.AccountHealth {
+		health43[health.AccountID] = health
+	}
+	if len(health43) != 2 {
+		t.Fatalf("group 43 health = %+v, want two accounts", group43.AccountHealth)
+	}
+	assertPoolHealth(t, health43[2], 0.25, 75)
+	assertPoolHealth(t, health43[5], 0.1, 90)
+}
+
+func assertPoolHealth(t *testing.T, health relay.UserUsageGroupPoolUsageAccountHealth, wantRate, wantHealth float64) {
+	t.Helper()
+	if health.Status != "ok" {
+		t.Fatalf("account %d status = %q, want ok", health.AccountID, health.Status)
+	}
+	if health.UpstreamErrorRate == nil || math.Abs(*health.UpstreamErrorRate-wantRate) > 1e-9 {
+		t.Fatalf("account %d rate = %v, want %v", health.AccountID, health.UpstreamErrorRate, wantRate)
+	}
+	if health.Health == nil || math.Abs(*health.Health-wantHealth) > 1e-9 {
+		t.Fatalf("account %d health = %v, want %v", health.AccountID, health.Health, wantHealth)
 	}
 }
 
