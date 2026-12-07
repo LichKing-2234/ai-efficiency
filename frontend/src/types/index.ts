@@ -942,6 +942,8 @@ export interface UserUsageGroupQuotaItem {
   is_unlimited: boolean
   quota_source?: string
   reset_at?: string | null
+  range_used_amount?: number | null
+  window_start?: string | null
 }
 
 export interface UserUsageGroupQuotaState {

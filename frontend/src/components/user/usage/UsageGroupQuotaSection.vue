@@ -67,14 +67,24 @@ function quotaValueClass(group: NonNullable<UserUsageGroupQuotaState['groups']>[
   return 'text-green-600'
 }
 
-function quotaTitle(rangeLabel?: string, window?: string) {
-  if (window === 'daily') return t('usageDashboard.dailyQuotaTitle')
-  if (window === 'weekly') return t('usageDashboard.weeklyQuotaTitle')
-  if (window === 'monthly') return t('usageDashboard.monthlyQuotaTitle')
-  if (!rangeLabel) return t('usageDashboard.groupQuotasTitle')
-  if (rangeLabel === t('usageDashboard.today')) return t('usageDashboard.dailyQuotaTitle')
-  if (rangeLabel === t('usageDashboard.sevenDays')) return t('usageDashboard.weeklyQuotaTitle')
-  return t('usageDashboard.monthlyQuotaTitle')
+function quotaUsedLabel(window?: string) {
+  if (window === 'daily') return t('usageDashboard.dailyQuotaUsed')
+  if (window === 'weekly') return t('usageDashboard.weeklyQuotaUsed')
+  if (window === 'monthly') return t('usageDashboard.monthlyQuotaUsed')
+  return t('usageDashboard.quotaUsed')
+}
+
+function windowStartLabel(value?: string | null) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date)
 }
 
 function resetDateLabel(value?: string | null) {
@@ -117,7 +127,7 @@ onBeforeUnmount(() => {
   <section v-if="!shouldHide" class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm" data-testid="usage-group-quotas">
     <div class="flex items-start justify-between gap-3">
       <div>
-        <h2 class="text-base font-semibold text-gray-900">{{ quotaTitle(props.rangeLabel, props.window) }}</h2>
+        <h2 class="text-base font-semibold text-gray-900">{{ t('usageDashboard.groupUsageQuotasTitle') }}</h2>
         <p class="mt-1 text-sm text-gray-500">{{ t('usageDashboard.groupQuotasHelp') }}</p>
       </div>
       <ElButton
@@ -168,11 +178,23 @@ onBeforeUnmount(() => {
         <p class="text-xs font-medium uppercase tracking-wide text-gray-500">{{ group.platform }}</p>
         <h3 class="mt-2 text-lg font-semibold text-gray-900">{{ group.group_name }}</h3>
         <p class="mt-2 text-xs font-medium uppercase text-gray-500">
-          {{ t('usageDashboard.usedOverQuota') }}
+          {{ t('usageDashboard.selectedRangeUsage') }}
         </p>
-        <p class="mt-2 text-2xl font-semibold" :class="quotaValueClass(group)">
-          {{ formatCurrency(group.used_amount, props.quotas?.unit_label) }} /
-          {{ displayQuotaValue(group, props.quotas?.unit_label) }}
+        <p class="mt-2 text-2xl font-semibold text-gray-900" data-testid="quota-range-used">
+          {{ formatCurrency(group.range_used_amount, props.quotas?.unit_label) }}
+        </p>
+        <p v-if="group.range_used_amount == null" class="mt-1 text-xs text-gray-500">
+          {{ t('usageDashboard.rangeUsageUnavailable') }}
+        </p>
+        <p class="mt-3 text-xs font-medium text-gray-500" data-testid="quota-window-used">
+          {{ quotaUsedLabel(props.window) }}
+          <span class="ml-1 font-semibold" :class="quotaValueClass(group)">
+            {{ formatCurrency(group.used_amount, props.quotas?.unit_label) }} /
+            {{ displayQuotaValue(group, props.quotas?.unit_label) }}
+          </span>
+          <span v-if="windowStartLabel(group.window_start)" class="ml-1 font-normal text-gray-500">
+            {{ t('usageDashboard.quotaSince', { time: windowStartLabel(group.window_start) }) }}
+          </span>
         </p>
         <div
           v-if="resetDateLabel(group.reset_at)"

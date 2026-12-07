@@ -35,7 +35,18 @@ func resetAtForWindow(subscription relay.UserSubscription, selectedWindow string
 	}
 }
 
-func mergeGroupQuotas(keys []relay.APIKey, subscriptions []relay.UserSubscription, selectedWindow string) relay.UserUsageGroupQuotaState {
+func windowStartForWindow(subscription relay.UserSubscription, selectedWindow string) *time.Time {
+	switch selectedWindow {
+	case "daily":
+		return subscription.DailyWindowStart
+	case "weekly":
+		return subscription.WeeklyWindowStart
+	default:
+		return subscription.MonthlyWindowStart
+	}
+}
+
+func mergeGroupQuotas(keys []relay.APIKey, subscriptions []relay.UserSubscription, selectedWindow string, rangeUsage map[string]float64) relay.UserUsageGroupQuotaState {
 	subscriptionsByGroup := make(map[string]relay.UserSubscription, len(subscriptions))
 	for _, subscription := range subscriptions {
 		if subscription.GroupID <= 0 {
@@ -48,14 +59,16 @@ func mergeGroupQuotas(keys []relay.APIKey, subscriptions []relay.UserSubscriptio
 	}
 
 	type quotaCard struct {
-		groupID   string
-		groupName string
-		platform  string
-		used      *float64
-		quota     *float64
-		unlimited bool
-		source    string
-		resetAt   *time.Time
+		groupID     string
+		groupName   string
+		platform    string
+		used        *float64
+		quota       *float64
+		unlimited   bool
+		source      string
+		resetAt     *time.Time
+		windowStart *time.Time
+		rangeUsed   *float64
 	}
 	byGroup := make(map[string]quotaCard)
 	for _, key := range keys {
@@ -64,20 +77,26 @@ func mergeGroupQuotas(keys []relay.APIKey, subscriptions []relay.UserSubscriptio
 		}
 		groupID := strconv.FormatInt(key.Group.ID, 10)
 		used, quota, source, unlimited := selectQuotaPresentation(&key, subscriptionsByGroup[groupID], selectedWindow)
-		var resetAt *time.Time
+		var resetAt, windowStart *time.Time
 		if isSubscriptionQuotaSource(source) {
 			resetAt = resetAtForWindow(subscriptionsByGroup[groupID], selectedWindow)
+			windowStart = windowStartForWindow(subscriptionsByGroup[groupID], selectedWindow)
 		}
-		byGroup[groupID] = quotaCard{
-			groupID:   groupID,
-			groupName: firstNonEmpty(strings.TrimSpace(key.Group.Name), groupID),
-			platform:  strings.TrimSpace(key.Group.Platform),
-			used:      used,
-			quota:     quota,
-			unlimited: unlimited,
-			source:    source,
-			resetAt:   resetAt,
+		card := quotaCard{
+			groupID:     groupID,
+			groupName:   firstNonEmpty(strings.TrimSpace(key.Group.Name), groupID),
+			platform:    strings.TrimSpace(key.Group.Platform),
+			used:        used,
+			quota:       quota,
+			unlimited:   unlimited,
+			source:      source,
+			resetAt:     resetAt,
+			windowStart: windowStart,
 		}
+		if amount, ok := rangeUsage[groupID]; ok {
+			card.rangeUsed = float64Pointer(amount)
+		}
+		byGroup[groupID] = card
 	}
 	if len(byGroup) == 0 {
 		return emptyGroupQuotas()
@@ -98,6 +117,7 @@ func mergeGroupQuotas(keys []relay.APIKey, subscriptions []relay.UserSubscriptio
 		out.Groups = append(out.Groups, relay.UserUsageGroupQuotaGroupItem{
 			GroupID: item.groupID, GroupName: item.groupName, Platform: item.platform,
 			UsedAmount: item.used, QuotaAmount: item.quota, IsUnlimited: item.unlimited, QuotaSource: item.source, ResetAt: item.resetAt,
+			RangeUsedAmount: item.rangeUsed, WindowStart: item.windowStart,
 		})
 	}
 	return out

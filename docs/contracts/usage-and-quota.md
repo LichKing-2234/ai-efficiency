@@ -38,10 +38,9 @@ pick uses daily granularity. Future dates are not selectable. The two date
 controls always mirror the effective range, so selecting 今天/7 天/30 天 fills
 them with the corresponding start and end dates, and editing either date moves
 the selection to the custom range. Both AI Usage and Team Overview share one
-range control component. The quota card
-window for a custom range follows the same span rule as the backend, so a
-one-day pick shows the daily quota, up to seven days shows the weekly quota, and
-longer picks show the monthly quota.
+range control component. The quota card's subscription-window line follows the
+same span rule as the backend, so a one-day pick shows the daily quota, up to
+seven days shows the weekly quota, and longer picks show the monthly quota.
 
 ## Personal Usage
 
@@ -101,6 +100,20 @@ The dashboard range maps to subscription enforcement windows:
 Custom ranges are the only selections whose enforcement window is not fixed by
 a preset; the span rule above keeps the quota card consistent with the backend
 derivation instead of relying on a pin parameter.
+
+The quota card separates two facts rather than conflating them:
+
+- **Selected range usage** is the group-filtered actual cost for the selected
+  start/end dates. It is read from the Relay admin usage stats with the same
+  range and timezone as the usage trend, so the card and the trend chart agree.
+  The read is best-effort: when it fails, the card marks the range value
+  unavailable and still renders the quota window facts.
+- **Quota window used** is the subscription's current daily/weekly/monthly
+  accumulation, together with the window start. The window start is always
+  shown for subscription rows, including unlimited quotas, so the accumulation
+  is not mistaken for the selected range's total. Weekly and monthly windows
+  advance by whole periods from their persisted anchor; the daily window resets
+  at the configured calendar-day start.
 
 A subscription reset timestamp appears only when the matching window returns a
 valid reset. API-key quota rows and subscriptions without that timestamp retain
@@ -325,6 +338,32 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
   over a million requests); it runs on a 30s budget with a derived HTTP client
   whose response-header timeout matches, while the shared client keeps its
   stricter limits.
+
+### Pool tooltip account health
+
+The managed OAuth pool tooltip shows each upstream account's current
+(last-one-hour) upstream error rate and a derived health value. The Relay
+adapter reads two sub2api admin ops totals per account:
+
+- `GET /admin/ops/upstream-errors?account_id=...&start_time=...&end_time=...`
+  (the upstream error count; includes 429/529 and recovered attempts)
+- `GET /admin/ops/requests?account_id=...&start_time=...&end_time=...`
+  (all successful and failed requests in the window)
+
+`upstream_error_rate = upstream_error_count / request_count`; `health =
+max(0, 100 - upstream_error_rate * 100)`, rounded to one decimal, higher is
+better. `health_status` is `ok`, `no_data` (the window has zero requests), or
+`unavailable` (the ops read failed or timed out). Both values are nil for
+`no_data` and `unavailable`; the tooltip renders "no requests in the last hour"
+or "account health temporarily unavailable" rather than a fabricated 100. The
+read is best-effort and bounded (5s total, 2s per account, 4 concurrent): one
+failed account keeps its unavailable state and the rest of the pool snapshot
+still renders.
+
+The denominator is all requests, not the SLA denominator, and the numerator
+includes 429/529. This is deliberately a per-account diagnostic, not the
+admin-only Ops Monitoring group `upstream_error_rate`, which excludes 429/529
+and is group-scoped. The tooltip labels the window and states the formula.
 
 ## Failure Boundaries
 

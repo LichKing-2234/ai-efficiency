@@ -1064,7 +1064,7 @@ describe('DashboardView', () => {
     await flushPromises()
 
     const subscriptionIndex = wrapper.text().indexOf('Subscription groups')
-    const quotaIndex = wrapper.text().indexOf('Monthly Quotas')
+    const quotaIndex = wrapper.text().indexOf('Monthly quota used')
     expect(subscriptionIndex).toBeGreaterThanOrEqual(0)
     expect(quotaIndex).toBeGreaterThanOrEqual(0)
     expect(subscriptionIndex).toBeLessThan(quotaIndex)
@@ -1311,7 +1311,7 @@ describe('DashboardView', () => {
     const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('Monthly Quotas')
+    expect(wrapper.text()).toContain('Monthly quota used')
     expect(wrapper.text()).toContain('Group Alpha')
     expect(wrapper.text()).toContain('$32.40 / $100.00')
     expect(wrapper.text()).toContain('$18.20 / ∞')
@@ -1624,7 +1624,7 @@ describe('DashboardView', () => {
     const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('Monthly Quotas')
+    expect(wrapper.text()).toContain('Group usage & quota')
     expect(wrapper.text()).toContain('temporarily unavailable')
     expect(wrapper.text()).toContain('Usage trend')
     expect(wrapper.text()).toContain('Model Distribution')
