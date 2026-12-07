@@ -35,8 +35,10 @@ describe('UsageGroupQuotaSection range usage and quota window', () => {
     expect(wrapper.text()).toContain('$361.40')
     expect(wrapper.text()).toContain('本周配额已用')
     expect(wrapper.text()).toContain('$842.94 / ∞')
-    expect(wrapper.text()).toContain('12/4')
-    expect(wrapper.text()).toContain('17:19')
+    const windowStart = new Intl.DateTimeFormat(undefined, {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).format(new Date('2026-12-04T09:19:04.419931Z'))
+    expect(wrapper.text()).toContain(windowStart)
   })
 
   it('labels the daily window when the range spans one day', async () => {
