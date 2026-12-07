@@ -152,6 +152,9 @@ func (s *Service) loadPoolContext(ctx context.Context, subject *resolvedSubject,
 		}
 		emailByUserID := make(map[int64]string, len(users))
 		for _, user := range users {
+			if isSyntheticAccountEmail(user.Email) {
+				continue
+			}
 			if email := strings.TrimSpace(user.Email); email != "" {
 				emailByUserID[user.ID] = email
 			}
@@ -237,6 +240,16 @@ func clearPoolAccountHealth(groups []relay.UserUsageGroupPoolUsageGroupItem) {
 	for index := range groups {
 		groups[index].AccountHealth = nil
 	}
+}
+
+// syntheticAccountEmailDomain is the reserved mailbox domain used by
+// organization and team accounts. Those relay users are managed by their own
+// lifecycle and are not people sharing a pool. Keep in step with
+// orgaccount.OrgAccountEmailDomain and teamaccount.EmailDomain.
+const syntheticAccountEmailDomain = "invalid.account"
+
+func isSyntheticAccountEmail(email string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(email)), "@"+syntheticAccountEmailDomain)
 }
 
 func reportsManagedGroup(groups []relay.UserUsageGroupPoolUsageGroupItem, managed map[int64]struct{}) bool {

@@ -63,12 +63,16 @@ func newPoolContextStub() *poolContextProviderStub {
 			{ID: 101, Email: "bob@example.org"},
 			{ID: 102, Email: "carol@example.net"},
 			{ID: 103, Email: "  "},
+			// A team/organization account uses the reserved invalid.account
+			// domain; it must never be presented as a pool member.
+			{ID: 104, Email: "team-dept-a@invalid.account"},
 		},
 		activeGroup: map[int64][]int64{
 			100: {42},
 			101: {42, 99},
 			102: {99},
 			103: {42},
+			104: {42},
 		},
 		pool: relay.UserUsageGroupPoolUsageState{
 			Status: "ok",
