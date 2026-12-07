@@ -349,7 +349,7 @@ func TestServiceListDisabledOffboardingShowsTimeTriggerAndOperator(t *testing.T)
 		t.Fatalf("carol disabled_at = %v, want %v", carolEntry.DisabledAt, carolDisabledAt)
 	}
 	daveEntry := byUserID[dave.ID]
-	if daveEntry.DisabledAt == nil || !daveEntry.DisabledAt.Equal(daveAction.UpdatedAt) {
+	if daveEntry.DisabledAt == nil || !daveEntry.DisabledAt.Truncate(time.Microsecond).Equal(daveAction.UpdatedAt.Truncate(time.Microsecond)) {
 		t.Fatalf("dave disabled_at = %v, want action updated_at %v", daveEntry.DisabledAt, daveAction.UpdatedAt)
 	}
 
