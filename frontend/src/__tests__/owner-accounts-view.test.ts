@@ -1192,6 +1192,7 @@ describe('owner account staging impersonation', () => {
 
     expect(wrapper.find('[data-testid="owner-impersonation"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('Staging: sign in as an owner')
+    expect(wrapper.find('[data-testid="owner-accounts-admin-empty-hint"]').exists()).toBe(true)
   })
 
   it('hides the panel from a non-administrator', async () => {

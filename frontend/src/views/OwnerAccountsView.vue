@@ -49,6 +49,13 @@
     >
       <p class="text-sm font-medium text-slate-900">{{ t('ownerAccounts.empty') }}</p>
       <p class="mt-1 text-sm text-slate-500">{{ t('ownerAccounts.emptyHint') }}</p>
+      <p
+        v-if="auth.isAdmin && impersonationEnabled"
+        data-testid="owner-accounts-admin-empty-hint"
+        class="mt-2 text-sm text-amber-700"
+      >
+        {{ t('ownerAccounts.adminEmptyHint') }}
+      </p>
     </div>
 
     <template v-else>
