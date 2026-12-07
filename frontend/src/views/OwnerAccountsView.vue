@@ -383,9 +383,12 @@
       :usage="usageFor(resetTarget.id)"
       :quota="quotaFor(resetTarget)"
       :submitting="resetSubmitting"
+      :refreshing="resetRefreshing"
+      :cooldown-until="resetTarget && cooldownActive(resetTarget.id) ? (cooldowns[resetTarget.id] ?? '') : ''"
       :error="resetDialogError"
       @close="closeResetDialog"
       @confirm="submitReset"
+      @refresh="refreshResetQuota"
     />
   </section>
 </template>
@@ -479,6 +482,7 @@ const unknownBlocks = reactive<Record<number, { reset?: boolean; invite?: boolea
 const resetTarget = ref<OwnerAccount | null>(null)
 const resetDialogOpen = ref(false)
 const resetSubmitting = ref(false)
+const resetRefreshing = ref(false)
 const resetDialogError = ref('')
 const inviteTarget = ref<OwnerAccount | null>(null)
 const inviteDialogOpen = ref(false)
@@ -784,6 +788,30 @@ function openResetDialog(account: OwnerAccount) {
 function closeResetDialog() {
   resetDialogOpen.value = false
   resetSubmitting.value = false
+}
+
+// The dialog asks for this when its observation is missing or older than the
+// server's 15-minute gate. It reuses the same quota refresh and the same
+// 30-second cooldown as the row-level query, so opening the dialog never
+// bypasses a cooldown that the operator already spent.
+async function refreshResetQuota() {
+  const target = resetTarget.value
+  if (!target || resetRefreshing.value || cooldownActive(target.id)) return
+  resetRefreshing.value = true
+  resetDialogError.value = ''
+  try {
+    const response = await refreshOwnerAccountQuota(target.id)
+    const quota = response.data.data?.quota
+    if (quota) localQuota[target.id] = quota
+  } catch (error) {
+    if (errorCode(error) === 'refresh-cooldown') {
+      cooldowns[target.id] = cooldownFromError(error)
+    } else {
+      resetDialogError.value = operationErrorMessage(error)
+    }
+  } finally {
+    resetRefreshing.value = false
+  }
 }
 
 function openInviteDialog(account: OwnerAccount) {

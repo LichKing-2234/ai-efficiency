@@ -136,6 +136,23 @@ mutation for the account also sweep stale `running` rows to `unknown`.
 `usage refresh` does not start the 30-second refresh cooldown; quota and
 referral refresh rows do.
 
+## Reset dialog observation refresh
+
+Opening the reset dialog on an observation that is missing or older than the
+15-minute gate issues one `POST /user/owner-accounts/:id/quota/refresh` in the
+background. The dialog still opens immediately on the existing observation, the
+confirm action stays disabled while the query runs, and a success replaces the
+observation in place. The query is subject to the same 30-second cooldown as the
+row-level query: opening during a cooldown skips the automatic query and shows
+the remaining seconds instead.
+
+The dialog re-evaluates its deadline on a one-second tick, so an observation
+that ages out while the dialog stays open disables the confirm action within a
+second. Aging out never starts another automatic query; the banner offers an
+explicit 「query again」 action instead. A failed refresh falls back to the
+existing observation and keeps the stale banner — a failure must never present
+as a fresh observation.
+
 ## Failure identifiers
 
 Errors put a stable identifier in top-level `details.error_code` (kebab-case)
@@ -174,7 +191,7 @@ outcome and is alertable.
 - `health.reauth_required`, `banned`, and `forbidden` are not available from the
   directory projection; usage-derived health facts appear only on the usage
   surface.
-- Client-side freshness checks are UX defense only; server gates are
-  authoritative.
+- Client-side freshness checks, including the reset dialog's automatic
+  observation refresh, are UX defense only; server gates are authoritative.
 - A poll timeout or transport error is shown as "poll interrupted / still
   running"; only a server `unknown` state blocks the action.

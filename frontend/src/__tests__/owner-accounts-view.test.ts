@@ -1160,6 +1160,154 @@ describe('responsive composition and server state', () => {
   })
 })
 
+describe('reset dialog observation refresh', () => {
+  beforeEach(() => {
+    setLocale('en-US')
+    vi.clearAllMocks()
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2026-10-23T12:00:00Z'))
+    vi.mocked(getTeamUsageScope).mockResolvedValue({ data: { data: { is_representative: false } } } as any)
+    vi.mocked(getOwnerAccountScope).mockResolvedValue(scopeWithAccounts as any)
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([ownerAccount(1)]) as any)
+    vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch([{ account_id: 1, usage: usagePayload }]) as any)
+    vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({
+      data: { data: { account_id: 1, quota: { ...ownerAccount(1).quota, observed_at: '2026-10-23T12:00:00Z' } } },
+    } as any)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function mountDialog(overrides: {
+    quota?: Record<string, unknown>
+    refreshing?: boolean
+    cooldownUntil?: string
+  } = {}) {
+    return mount(OwnerAccountResetDialog, {
+      props: {
+        open: true,
+        account: ownerAccount(1),
+        usage: usagePayload,
+        quota: { ...ownerAccount(1).quota, ...overrides.quota },
+        submitting: false,
+        refreshing: overrides.refreshing ?? false,
+        cooldownUntil: overrides.cooldownUntil ?? '',
+      },
+      global: { stubs: { teleport: true } },
+    })
+  }
+
+  it('asks for a fresh observation when it opens on a stale one', async () => {
+    const wrapper = mountDialog({ quota: { observed_at: '2026-10-23T11:00:00Z' } })
+    await flushPromises()
+
+    expect(wrapper.emitted('refresh')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="owner-account-reset-precondition"]').text()).toContain('older than 15 minutes')
+    expect(wrapper.get('[data-testid="owner-account-reset-confirm"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('does not query again when the observation is already fresh', async () => {
+    const wrapper = mountDialog()
+    await flushPromises()
+
+    expect(wrapper.emitted('refresh')).toBeUndefined()
+    expect(wrapper.find('[data-testid="owner-account-reset-precondition"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('skips the automatic query while the refresh cooldown is running', async () => {
+    const wrapper = mountDialog({
+      quota: { observed_at: '2026-10-23T11:00:00Z' },
+      cooldownUntil: '2026-10-23T12:00:20Z',
+    })
+    await flushPromises()
+
+    expect(wrapper.emitted('refresh')).toBeUndefined()
+    const button = wrapper.get('[data-testid="owner-account-reset-refresh"]')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toContain('20s')
+    wrapper.unmount()
+  })
+
+  it('reports the refresh in progress and keeps the action disabled', async () => {
+    const wrapper = mountDialog({ quota: { observed_at: '2026-10-23T11:00:00Z' }, refreshing: true })
+    await flushPromises()
+
+    expect(wrapper.emitted('refresh')).toBeUndefined()
+    expect(wrapper.get('[data-testid="owner-account-reset-precondition"]').text()).toContain('Refreshing the quota observation')
+    expect(wrapper.get('[data-testid="owner-account-reset-refresh"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('stops admitting the observation within a second of it aging out', async () => {
+    const wrapper = mountDialog({ quota: { observed_at: '2026-10-23T11:45:01Z' } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="owner-account-reset-precondition"]').exists()).toBe(false)
+    expect(wrapper.emitted('refresh')).toBeUndefined()
+
+    vi.setSystemTime(new Date('2026-10-23T12:00:02Z'))
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="owner-account-reset-precondition"]').text()).toContain('older than 15 minutes')
+    expect(wrapper.get('[data-testid="owner-account-reset-confirm"]').attributes('disabled')).toBeDefined()
+    // Aging out while open asks the operator to act; it must not spend another
+    // upstream observation on its own.
+    expect(wrapper.emitted('refresh')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('refreshes the quota once when the console opens a stale dialog', async () => {
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([
+      ownerAccount(1, { quota: { ...ownerAccount(1).quota, observed_at: '2026-10-23T11:00:00Z' } }),
+    ]) as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="owner-account-use-reset-1"]').trigger('click')
+    await flushPromises()
+
+    expect(refreshOwnerAccountQuota).toHaveBeenCalledWith(1)
+    expect(refreshOwnerAccountQuota).toHaveBeenCalledTimes(1)
+    expect(refreshOwnerAccountUsage).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="owner-account-reset-precondition"]').exists()).toBe(false)
+  })
+
+  it('falls back to the stale banner when the dialog refresh fails', async () => {
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([
+      ownerAccount(1, { quota: { ...ownerAccount(1).quota, observed_at: '2026-10-23T11:00:00Z' } }),
+    ]) as any)
+    vi.mocked(refreshOwnerAccountQuota).mockRejectedValue(axiosError(503, { error_code: 'upstream-unavailable' }))
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="owner-account-use-reset-1"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="owner-account-reset-precondition"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="owner-account-reset-error"]').text()).toContain('upstream service is unavailable')
+    expect(wrapper.get('[data-testid="owner-account-reset-confirm"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('turns a cooldown rejection into a countdown instead of an error', async () => {
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([
+      ownerAccount(1, { quota: { ...ownerAccount(1).quota, observed_at: '2026-10-23T11:00:00Z' } }),
+    ]) as any)
+    vi.mocked(refreshOwnerAccountQuota).mockRejectedValue(axiosError(429, { error_code: 'refresh-cooldown', retry_after_seconds: 30 }))
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="owner-account-use-reset-1"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="owner-account-reset-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="owner-account-reset-refresh"]').text()).toContain('30s')
+  })
+})
+
 describe('usage accounts route', () => {
   it('registers the account console at /usage/accounts', async () => {
     const { default: router } = await import('@/router')
