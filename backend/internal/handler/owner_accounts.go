@@ -40,6 +40,10 @@ type ownerAccountUsageRequest struct {
 	Force      bool    `json:"force"`
 }
 
+type ownerAccountHealthRequest struct {
+	AccountIDs []int64 `json:"account_ids"`
+}
+
 // Scope handles GET /api/v1/user/owner-accounts/scope.
 func (h *OwnerAccountsHandler) Scope(c *gin.Context) {
 	actor, ok := ownerAccountActor(c)
@@ -84,6 +88,25 @@ func (h *OwnerAccountsHandler) Usage(c *gin.Context) {
 		return
 	}
 	response, err := h.service.Usage(c.Request.Context(), actor, request.AccountIDs, request.Force)
+	if err != nil {
+		writeOwnerAccountError(c, err)
+		return
+	}
+	pkg.Success(c, response)
+}
+
+// Health handles POST /api/v1/user/owner-accounts/health.
+func (h *OwnerAccountsHandler) Health(c *gin.Context) {
+	actor, ok := ownerAccountActor(c)
+	if !ok {
+		return
+	}
+	var request ownerAccountHealthRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		writeOwnerAccountRequestError(c)
+		return
+	}
+	response, err := h.service.Health(c.Request.Context(), actor, request.AccountIDs)
 	if err != nil {
 		writeOwnerAccountError(c, err)
 		return

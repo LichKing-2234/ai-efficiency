@@ -142,6 +142,55 @@ func TestGroupPoolUsageAttachesManagedPoolAccountsAndMembers(t *testing.T) {
 	}
 }
 
+func TestGroupPoolUsageMergesPerAccountHealth(t *testing.T) {
+	service, _, userID, _ := createPersonalUsageFixture(t, true)
+	stub := newPoolContextStub()
+	rate := 0.12
+	health := 88.0
+	stub.pool.Groups[0].AccountHealth = []relay.UserUsageGroupPoolUsageAccountHealth{{
+		AccountID:         1,
+		UpstreamErrorRate: &rate,
+		Health:            &health,
+	}}
+	stub.pool.Groups[0].HealthWindow = "1h"
+	service.resolver.(*providerResolverStub).provider = stub
+
+	providerRow, err := service.client.RelayProvider.Query().Only(context.Background())
+	if err != nil {
+		t.Fatalf("load provider: %v", err)
+	}
+	if _, err := service.client.RelayGroupMapping.Create().
+		SetProviderID(providerRow.ID).
+		SetDepartmentExternalID("dept-alpha").
+		SetDepartmentName("Department Alpha").
+		SetPlatform("openai").
+		SetGroupIds([]int64{42}).
+		Save(context.Background()); err != nil {
+		t.Fatalf("create mapping: %v", err)
+	}
+
+	response, err := service.GroupPoolUsage(context.Background(), poolContextRequest(userID))
+	if err != nil {
+		t.Fatalf("GroupPoolUsage() error = %v", err)
+	}
+	group := response.PoolUsage.Groups[0]
+	if len(group.AccountHealth) != 0 {
+		t.Fatalf("internal account health leaked to the response: %+v", group.AccountHealth)
+	}
+	if len(group.Accounts) != 2 {
+		t.Fatalf("accounts = %+v", group.Accounts)
+	}
+	if group.Accounts[0].ID != 1 || group.Accounts[0].Health == nil || *group.Accounts[0].Health != health {
+		t.Fatalf("account 1 health = %+v", group.Accounts[0])
+	}
+	if group.Accounts[0].UpstreamErrorRate == nil || *group.Accounts[0].UpstreamErrorRate != rate {
+		t.Fatalf("account 1 rate = %+v", group.Accounts[0])
+	}
+	if group.Accounts[1].ID != 2 || group.Accounts[1].Health != nil || group.Accounts[1].UpstreamErrorRate != nil {
+		t.Fatalf("account 2 health = %+v", group.Accounts[1])
+	}
+}
+
 func TestGroupPoolUsageSkipsTheDirectoryForUnmanagedGroups(t *testing.T) {
 	service, _, userID, _ := createPersonalUsageFixture(t, true)
 	stub := newPoolContextStub()

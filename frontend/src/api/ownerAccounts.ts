@@ -8,6 +8,10 @@ import type {
   OwnerAccountOperationAccepted,
   OwnerAccountQuotaResponse,
   OwnerAccountReferralResponse,
+  OwnerAccountHealthBatchParams,
+  OwnerAccountHealthBatchResponse,
+  OwnerAccountImpersonationRequest,
+  OwnerAccountImpersonationResponse,
   OwnerAccountScopeResponse,
   OwnerAccountUsageBatchParams,
   OwnerAccountUsageBatchResponse,
@@ -35,6 +39,18 @@ export function listOwnerAccounts(params?: OwnerAccountListParams) {
 
 export function getOwnerAccountUsage(data: OwnerAccountUsageBatchParams) {
   return client.post<ApiResponse<OwnerAccountUsageBatchResponse>>('/user/owner-accounts/usage', data, {
+    timeout: 30000,
+  })
+}
+
+export function impersonateOwner(data: OwnerAccountImpersonationRequest) {
+  return client.post<ApiResponse<OwnerAccountImpersonationResponse>>('/admin/owner-operations/impersonate', data, {
+    timeout: 30000,
+  })
+}
+
+export function getOwnerAccountHealth(data: OwnerAccountHealthBatchParams) {
+  return client.post<ApiResponse<OwnerAccountHealthBatchResponse>>('/user/owner-accounts/health', data, {
     timeout: 30000,
   })
 }

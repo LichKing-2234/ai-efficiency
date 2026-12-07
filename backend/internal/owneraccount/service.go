@@ -65,6 +65,7 @@ type OperationObserver interface {
 // product defaults; tests override the timing knobs instead of sleeping.
 type Options struct {
 	MutationsEnabled         bool
+	ImpersonationEnabled     bool
 	OperationTimeout         time.Duration
 	HeartbeatInterval        time.Duration
 	TerminalWriteTimeout     time.Duration

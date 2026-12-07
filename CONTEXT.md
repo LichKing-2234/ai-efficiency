@@ -32,6 +32,10 @@ _Avoid_: Access Group, Target Group, department group
 The verbatim Sub2API ops overview for one Sub2API Group over one explicit time window, shown as returned. The platform never recomputes it.
 _Avoid_: computed health score, derived metric
 
+**Pool Account Health**:
+The per-account current upstream error rate and derived 0–100 health shown in the AI Usage Center's managed OAuth pool tooltip. It is a diagnostic over all requests in the last hour, not the group-scoped Ops Monitoring metric.
+_Avoid_: Platform health score, group health score
+
 **Ops Monitoring**:
 The admin-only surface that presents Group Health Snapshots for every Sub2API Group at once and shows each account's Account Concurrency Capacity, with no alerting and no relationship or bulk account mutations.
 _Avoid_: Relay Planning, dashboard, alerting
@@ -43,6 +47,10 @@ _Avoid_: quota, rate limit, effective load factor, platform concurrency
 **Account Custodian (号主)**:
 The local user whose normalized email equals an upstream Sub2API OpenAI account's `credentials.email` or its email-shaped `name`, and therefore may read that account's facts or act on its upstream-scoped capabilities. Either field is sufficient; ownership is derived on every request from `users.email` and is not stored as a registry.
 _Avoid_: Account owner registry, assigned owner
+
+**Owner Impersonation**:
+A staging-only, admin-initiated session minted for another local user's email so the owner page can be exercised. The browser keeps the operator session in a side slot and restores it from the banner; it is not a production preview mode.
+_Avoid_: Production login-as, preview mode
 
 **Owner Account**:
 An OpenAI OAuth account on the primary Relay provider whose normalized `credentials.email` or email-shaped `name` (exactly one `@` with non-empty local and domain parts) equals the current local user's email. Shadow accounts are excluded. Only Owner Accounts appear in 「我的账号」.

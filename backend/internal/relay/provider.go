@@ -161,6 +161,14 @@ type AccountConfigurationApplier interface {
 	ApplyAccountConfiguration(ctx context.Context, accountIDs []int64, config AccountConfiguration) error
 }
 
+// AccountOpsHealthReader exposes one account's current upstream error and
+// request totals over an explicit window. The platform derives the display
+// rate and health from these counts; the reader itself returns only sub2api
+// facts.
+type AccountOpsHealthReader interface {
+	ReadAccountOpsHealth(ctx context.Context, accountID int64, start, end time.Time) (*AccountOpsHealth, error)
+}
+
 // OwnerAccountDirectoryReader lists every account on one platform through an
 // owner-safe projection. The projection is the boundary that keeps parent
 // identity, notes, proxies, credential material and non-allowlisted extra keys

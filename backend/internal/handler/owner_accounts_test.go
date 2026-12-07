@@ -117,7 +117,10 @@ func setupOwnerAccountEnvWithRuntime(t *testing.T, configure func(*owneraccount.
 		middleware.CORS(nil),
 		nil, providerHandler, nil, nil,
 		nil,
-		RouterOptions{OwnerAccounts: service},
+		RouterOptions{
+			OwnerAccounts:                    service,
+			OwnerAccountImpersonationEnabled: options.ImpersonationEnabled,
+		},
 	)
 
 	env := &ownerAccountTestEnv{
@@ -303,6 +306,8 @@ type ownerAccountUpstream struct {
 	referralCode map[int64]int
 	inviteStatus int
 	inviteData   map[string]any
+	healthUp     map[int64]int64
+	healthReq    map[int64]int64
 
 	resetBlock  chan struct{}
 	resetGate   chan struct{}
@@ -325,6 +330,8 @@ func newOwnerAccountUpstream(t *testing.T) *ownerAccountUpstream {
 		resetStatus:  map[int64]int{},
 		referralData: map[int64]map[string]any{},
 		referralCode: map[int64]int{},
+		healthUp:     map[int64]int64{},
+		healthReq:    map[int64]int64{},
 	}
 	upstream.server = httptest.NewServer(http.HandlerFunc(upstream.handle))
 	t.Cleanup(upstream.server.Close)
@@ -343,6 +350,10 @@ func (u *ownerAccountUpstream) handle(w http.ResponseWriter, r *http.Request) {
 		u.handleUsageBatch(w, r)
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/admin/openai/accounts/"):
 		u.handleOpenAIAccount(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/ops/upstream-errors":
+		u.handleOpsTotal(w, r, u.healthUp)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/ops/requests":
+		u.handleOpsTotal(w, r, u.healthReq)
 	default:
 		http.NotFound(w, r)
 	}
@@ -360,6 +371,25 @@ func (u *ownerAccountUpstream) handleAccounts(w http.ResponseWriter, r *http.Req
 	}
 	u.mu.Unlock()
 	writeOwnerAccountEnvelope(w, http.StatusOK, map[string]any{"items": items, "pages": 1})
+}
+
+func (u *ownerAccountUpstream) handleOpsTotal(w http.ResponseWriter, r *http.Request, counts map[int64]int64) {
+	accountID, err := strconv.ParseInt(r.URL.Query().Get("account_id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		http.Error(w, "invalid account_id", http.StatusBadRequest)
+		return
+	}
+	u.mu.Lock()
+	total := counts[accountID]
+	u.mu.Unlock()
+	writeOwnerAccountEnvelope(w, http.StatusOK, map[string]any{"items": []any{}, "total": total})
+}
+
+func (u *ownerAccountUpstream) setHealth(accountID, upstream, requests int64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.healthUp[accountID] = upstream
+	u.healthReq[accountID] = requests
 }
 
 func (u *ownerAccountUpstream) handleUsageBatch(w http.ResponseWriter, r *http.Request) {
@@ -765,6 +795,9 @@ func (p *ownerAccountCapability) ListOwnerAccounts(ctx context.Context, platform
 
 func (p *ownerAccountCapability) ReadOwnerAccountUsage(ctx context.Context, accountIDs []int64, force bool) ([]relay.OwnerAccountUsage, error) {
 	return p.inner.(relay.OwnerAccountUsageReader).ReadOwnerAccountUsage(ctx, accountIDs, force)
+}
+func (p *ownerAccountCapability) ReadAccountOpsHealth(ctx context.Context, accountID int64, start, end time.Time) (*relay.AccountOpsHealth, error) {
+	return p.inner.(relay.AccountOpsHealthReader).ReadAccountOpsHealth(ctx, accountID, start, end)
 }
 
 func (p *ownerAccountCapability) RefreshOpenAIQuota(ctx context.Context, accountID int64) (*relay.OpenAIQuota, error) {

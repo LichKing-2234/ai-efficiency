@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createPinia } from 'pinia'
 import DashboardView from '@/views/DashboardView.vue'
 import { getTeamUsageScope } from '@/api/teamUsage'
 import { setLocale } from '@/i18n'
@@ -32,7 +33,7 @@ function createHarness(initialPath = '/usage') {
   })
   return router.push(initialPath).then(() => router.isReady()).then(() => ({
     router,
-    wrapper: mount({ template: '<RouterView />', components: { RouterView } }, { global: { plugins: [router] } }),
+    wrapper: mount({ template: '<RouterView />', components: { RouterView } }, { global: { plugins: [router, createPinia()] } }),
   }))
 }
 

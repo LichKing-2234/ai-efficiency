@@ -68,6 +68,9 @@ type RouterOptions struct {
 	// OwnerAccounts is the owner-account console service. It is required in
 	// production and may be nil in tests that do not exercise those routes.
 	OwnerAccounts *owneraccount.Service
+	// OwnerAccountImpersonationEnabled exposes the staging-only "sign in as an
+	// owner" endpoint. It is off unless the deployment opts in.
+	OwnerAccountImpersonationEnabled bool
 	// AccountQuota is the admin OpenAI quota sweep service. It is required in
 	// production and may be nil in tests that do not exercise those routes.
 	AccountQuota accountQuotaService
@@ -262,7 +265,7 @@ func setupRouter(
 	// Handlers
 	authHandler := NewAuthHandler(authService, entClient, adminSettingsHandler, ReportingCapabilities{
 		SetupAvailable: options.AttributionSetupAvailable, ReadinessAvailable: options.AttributionReadinessAvailable,
-	}, NewGuides(options.GuideCCSwitchLabel, options.GuideCCSwitchURL))
+	}, NewGuides(options.GuideCCSwitchLabel, options.GuideCCSwitchURL), options.RequestLogger)
 	r.GET("/auth/oidc/start", authHandler.OIDCStart)
 	r.GET("/auth/oidc/callback", authHandler.OIDCCallback)
 	r.GET("/auth/oidc/complete", authHandler.OIDCComplete)
@@ -523,6 +526,7 @@ func setupRouter(
 			userGroup.GET("/owner-accounts/scope", ownerAccountsHandler.Scope)
 			userGroup.GET("/owner-accounts", ownerAccountsHandler.List)
 			userGroup.POST("/owner-accounts/usage", ownerAccountsHandler.Usage)
+			userGroup.POST("/owner-accounts/health", ownerAccountsHandler.Health)
 			userGroup.POST("/owner-accounts/:id/usage/refresh", ownerAccountsHandler.RefreshUsage)
 			userGroup.POST("/owner-accounts/:id/quota/refresh", ownerAccountsHandler.RefreshQuota)
 			userGroup.POST("/owner-accounts/:id/referral/refresh", ownerAccountsHandler.RefreshReferral)
@@ -549,7 +553,7 @@ func setupRouter(
 			// User usage dashboard
 			userUsageHandler := NewUserUsageHandler(personalUsageService)
 			userGroup.GET("/usage/dashboard", userUsageHandler.Dashboard)
-		userGroup.GET("/usage/stats", userUsageHandler.Stats)
+			userGroup.GET("/usage/stats", userUsageHandler.Stats)
 			userGroup.GET("/usage/group-quotas", userUsageHandler.GroupQuotas)
 			userGroup.GET("/usage/group-pool-usage", userUsageHandler.GroupPoolUsage)
 			kiroUsageHandler := NewKiroUsageHandler(kiroCreditsService)
@@ -674,6 +678,9 @@ func setupRouter(
 		adminOwnerOperationsGroup.Use(auth.RequireAdmin())
 		{
 			adminOwnerOperationsGroup.GET("", ownerAccountsHandler.AdminListOperations)
+			adminOwnerOperationsGroup.POST("/impersonate", func(c *gin.Context) {
+				authHandler.ImpersonateOwner(c, options.OwnerAccountImpersonationEnabled)
+			})
 		}
 	}
 

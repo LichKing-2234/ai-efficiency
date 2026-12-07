@@ -220,7 +220,7 @@ chore(deploy): update Docker Compose configuration
 - `docs/contracts/README.md` — 当前行为合同索引与读取触发条件
 - `docs/history/README.md` — 非权威历史理由与证据索引
 - `docs/ui-guidelines.md` — 当前前端组件库、响应式布局、图表和体积预算合同
-- `docs/contracts/owner-account-console.md` — 已实现的「我的账号」号主控制台当前合同：邮箱派生归属（`credentials.email` 或 email 形状 `name` 任一匹配）、只读账号事实、异步 owner 操作、门禁与审计；mutation 由 `relay.owner_account_mutations_enabled`（`AE_RELAY_OWNER_ACCOUNT_MUTATIONS_ENABLED`，默认关闭）控制
+- `docs/contracts/owner-account-console.md` — 已实现的「我的账号」号主控制台当前合同：邮箱派生归属（`credentials.email` 或 email 形状 `name` 任一匹配）、只读账号事实、当前上游错误率/健康度批量读、异步 owner 操作、门禁与审计；mutation 由 `relay.owner_account_mutations_enabled`（`AE_RELAY_OWNER_ACCOUNT_MUTATIONS_ENABLED`，默认关闭）控制；staging 专用管理员「以号主身份登录」由 `relay.owner_account_impersonation_enabled`（`AE_RELAY_OWNER_ACCOUNT_IMPERSONATION_ENABLED`，默认关闭）控制
 - `backend/internal/scm/provider.go` — SCM Provider 统一接口定义
 - `backend/internal/relay/provider.go` — relay Provider 统一接口定义
 - `backend/ent/schema/` — 所有数据模型定义

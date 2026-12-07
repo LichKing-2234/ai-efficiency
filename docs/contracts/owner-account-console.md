@@ -39,9 +39,10 @@ All routes use the standard `/api/v1` envelope and session auth.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/user/owner-accounts/scope` | `{account_count, mutations_enabled}` for tab visibility |
-| GET | `/user/owner-accounts?page&page_size` | Paginated list, exact total, `mutations_enabled` |
+| GET | `/user/owner-accounts/scope` | `{account_count, mutations_enabled, impersonation_enabled}` for tab visibility |
+| GET | `/user/owner-accounts?page&page_size` | Paginated list, exact total, `mutations_enabled`, `impersonation_enabled` |
 | POST | `/user/owner-accounts/usage` | Batch usage for up to 100 account ids (chunks upstream at 20) |
+| POST | `/user/owner-accounts/health` | Batch current upstream error rate and health for up to 100 account ids |
 | POST | `/user/owner-accounts/:id/usage/refresh` | Operator-triggered usage refresh |
 | POST | `/user/owner-accounts/:id/quota/refresh` | Fresh quota observation |
 | POST | `/user/owner-accounts/:id/referral/refresh` | Fresh referral observation |
@@ -50,10 +51,57 @@ All routes use the standard `/api/v1` envelope and session auth.
 | GET | `/user/owner-accounts/operations/:operation_id` | Poll one operation |
 | GET | `/user/owner-accounts/:id/operations` | Paginated operation history |
 | GET | `/admin/owner-operations` | Read-only admin operation list (status/action/account filters) |
+| POST | `/admin/owner-operations/impersonate` | Staging-only admin sign-in-as-owner session; disabled unless the deployment flag is on |
 
 Page size is 20, 50, or 100. Account rows expose identity, group names,
 expiry-clamped reset credits, Codex credits, referral eligibility, scheduler and
-rate-limit health, `blocked_actions`, and `refresh_cooldown_until`.
+rate-limit health, `blocked_actions`, and `refresh_cooldown_until`. The list and
+scope responses also report `impersonation_enabled`, which is true only when
+`relay.owner_account_impersonation_enabled` is on.
+
+## Current account health
+
+`POST /user/owner-accounts/health` accepts `{account_ids: []}` for at most 100
+ids. It resolves the same email-derived ownership as the usage batch: an id that
+is not one of the caller's accounts returns `account-not-found` in `errors` and
+is never distinguished from a missing account. It reads two sub2api admin ops
+totals per account over the **last hour**:
+
+- `/admin/ops/upstream-errors?account_id=...` (upstream attempts, including
+  429/529 and recovered rows)
+- `/admin/ops/requests?account_id=...` (all successful and failed requests)
+
+`upstream_error_rate = upstream_error_count / request_count` (a fraction, may
+exceed 1); `health = max(0, 100 - upstream_error_rate * 100)`. Each item carries
+`status`: `ok`, `no_data` (zero requests), or `unavailable` (the ops read failed
+or timed out). `upstream_error_rate` and `health` are omitted for `no_data` and
+`unavailable`; the page renders a no-request or unavailable state rather than a
+fabricated 100. The read is best-effort and bounded to a 5-second budget, 2
+seconds per account, and four concurrent accounts; one account's failure does
+not fail the batch.
+
+The denominator is all requests, not the SLA denominator, and the numerator
+includes 429/529. This is deliberately a per-account diagnostic, not the
+admin-only Ops Monitoring group `upstream_error_rate`, which excludes 429/529
+and is group-scoped.
+
+## Staging owner impersonation
+
+`POST /admin/owner-operations/impersonate` is an administrator-only, staging-only
+capability that mints a normal local session for another user's email so the
+owner page can be exercised. It is disabled by default and requires both
+`relay.owner_account_impersonation_enabled`
+(`AE_RELAY_OWNER_ACCOUNT_IMPERSONATION_ENABLED`) and the admin route gate.
+
+The target must be an existing local user with a non-admin role and no
+`relay_disabled_at`; an unknown email returns `owner-not-found`, an admin target
+returns `owner-impersonation-admin-forbidden`, and a disabled target returns
+`owner-inactive`. The endpoint logs the operator and target user ids, never
+their tokens. The browser stores the operator's access/refresh token in the
+existing impersonation side slot before replacing the session; the shared banner
+restores it. This is a testing session, not a preview mode: the impersonated
+session has the target user's ordinary permissions. Do not enable the flag in
+production.
 
 ## Mutation gates
 

@@ -1,5 +1,32 @@
 <template>
   <section class="space-y-4" data-testid="owner-accounts-view">
+    <section
+      v-if="auth.isAdmin && impersonationEnabled"
+      data-testid="owner-impersonation"
+      class="rounded-lg border border-amber-300 bg-amber-50 p-4"
+    >
+      <h2 class="text-sm font-semibold text-amber-900">{{ t('ownerAccounts.impersonationTitle') }}</h2>
+      <p class="mt-1 text-xs text-amber-800">{{ t('ownerAccounts.impersonationHelp') }}</p>
+      <div class="mt-3 flex flex-col gap-2 sm:flex-row">
+        <ElInput
+          v-model="impersonationEmail"
+          data-testid="owner-impersonation-email"
+          :placeholder="t('ownerAccounts.impersonationEmailPlaceholder')"
+          class="sm:flex-1"
+          @keyup.enter="submitImpersonation"
+        />
+        <ElButton
+          type="warning"
+          data-testid="owner-impersonation-submit"
+          :loading="impersonationSubmitting"
+          @click="submitImpersonation"
+        >
+          {{ impersonationSubmitting ? t('ownerAccounts.impersonationSubmitting') : t('ownerAccounts.impersonationSubmit') }}
+        </ElButton>
+      </div>
+      <p v-if="impersonationError" class="mt-2 text-xs text-red-700">{{ impersonationError }}</p>
+    </section>
+
     <div v-if="initialLoading" data-testid="owner-accounts-loading" class="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-500">
       {{ t('ownerAccounts.loading') }}
     </div>
@@ -55,6 +82,12 @@
               {{ t('ownerAccounts.groups') }}: {{ account.group_names.join(', ') }}
             </p>
           </header>
+
+          <OwnerAccountCurrentHealth
+            :health="healthFor(account.id)"
+            :loading="healthLoading"
+            :error="healthErrors[account.id] ?? ''"
+          />
 
           <OwnerAccountUsageSection
             :account="account"
@@ -214,6 +247,15 @@
             </div>
           </template>
         </ElTableColumn>
+        <ElTableColumn :label="t('ownerAccounts.currentHealth')" min-width="190">
+          <template #default="{ row }">
+            <OwnerAccountCurrentHealth
+              :health="healthFor(accountRow(row).id)"
+              :loading="healthLoading"
+              :error="healthErrors[accountRow(row).id] ?? ''"
+            />
+          </template>
+        </ElTableColumn>
         <ElTableColumn :label="t('ownerAccounts.window5h')" min-width="96">
           <template #default="{ row }">
             <div class="text-sm">
@@ -346,7 +388,9 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import {
+  getOwnerAccountHealth,
   getOwnerAccountUsage,
+  impersonateOwner,
   listOwnerAccounts,
   createOwnerAccountInvitation,
   createOwnerAccountReset,
@@ -358,6 +402,9 @@ import {
 } from '@/api/ownerAccounts'
 import { useI18n } from '@/i18n'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
+import { useAuthStore } from '@/stores/auth'
+import { replaceBrowserSession } from '@/auth/browserSession'
+import { stashImpersonationReturn } from '@/auth/impersonation'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
 import { FULL_PAGE_SIZES, fullPageSize, positivePage } from '@/utils/pagination'
 import {
@@ -367,6 +414,7 @@ import {
 } from '@/utils/ownerAccounts'
 import OwnerAccountUsageSection from '@/components/owner-accounts/OwnerAccountUsageSection.vue'
 import OwnerAccountHealthFacts from '@/components/owner-accounts/OwnerAccountHealthFacts.vue'
+import OwnerAccountCurrentHealth from '@/components/owner-accounts/OwnerAccountCurrentHealth.vue'
 import OwnerAccountActions from '@/components/owner-accounts/OwnerAccountActions.vue'
 import OwnerAccountOperationStatus from '@/components/owner-accounts/OwnerAccountOperationStatus.vue'
 import OwnerAccountResetDialog from '@/components/owner-accounts/OwnerAccountResetDialog.vue'
@@ -374,6 +422,7 @@ import OwnerAccountInviteDialog from '@/components/owner-accounts/OwnerAccountIn
 import OwnerAccountHistoryDrawer from '@/components/owner-accounts/OwnerAccountHistoryDrawer.vue'
 import type {
   OwnerAccount,
+  OwnerAccountHealthItem,
   OwnerAccountOperation,
   OwnerAccountQuota,
   OwnerAccountReferral,
@@ -385,15 +434,23 @@ const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsM
 const route = useRoute()
 const router = useRouter()
 const wide = useWideContentLayout()
+const auth = useAuthStore()
 
 const accounts = ref<OwnerAccount[]>([])
 const total = ref(0)
 const mutationsEnabled = ref(false)
+const impersonationEnabled = ref(false)
+const impersonationEmail = ref('')
+const impersonationSubmitting = ref(false)
+const impersonationError = ref('')
 const loading = ref(false)
 const loadError = ref(false)
 const usageLoading = ref(false)
 const usageByAccount = ref<Record<number, OwnerAccountUsage>>({})
 const usageErrors = reactive<Record<number, string>>({})
+const healthByAccount = ref<Record<number, OwnerAccountHealthItem>>({})
+const healthLoading = ref(false)
+const healthErrors = reactive<Record<number, string>>({})
 const quotaErrors = reactive<Record<number, string>>({})
 const referralErrors = reactive<Record<number, string>>({})
 const localQuota = reactive<Record<number, OwnerAccountQuota>>({})
@@ -452,6 +509,10 @@ function usageFor(accountID: number) {
   return usageByAccount.value[accountID] ?? null
 }
 
+function healthFor(accountID: number) {
+  return healthByAccount.value[accountID] ?? null
+}
+
 function quotaFor(account: OwnerAccount) {
   return localQuota[account.id] ?? account.quota
 }
@@ -501,7 +562,9 @@ function toggleHealth(accountID: number) {
 
 function clearAccountState() {
   usageByAccount.value = {}
+  healthByAccount.value = {}
   for (const key of Object.keys(usageErrors)) delete usageErrors[Number(key)]
+  for (const key of Object.keys(healthErrors)) delete healthErrors[Number(key)]
   for (const key of Object.keys(quotaErrors)) delete quotaErrors[Number(key)]
   for (const key of Object.keys(referralErrors)) delete referralErrors[Number(key)]
   for (const key of Object.keys(localQuota)) delete localQuota[Number(key)]
@@ -525,6 +588,23 @@ async function loadUsage(accountIDs: number[], generation: number) {
   }
 }
 
+async function loadHealth(accountIDs: number[], generation: number) {
+  if (accountIDs.length === 0) return
+  healthLoading.value = true
+  try {
+    const response = await getOwnerAccountHealth({ account_ids: accountIDs })
+    if (generation !== requestGeneration) return
+    const data = response.data.data
+    for (const item of data?.items ?? []) healthByAccount.value[item.account_id] = item
+    for (const item of data?.errors ?? []) healthErrors[item.account_id] = item.code
+  } catch {
+    if (generation !== requestGeneration) return
+    for (const accountID of accountIDs) healthErrors[accountID] = 'health-unavailable'
+  } finally {
+    if (generation === requestGeneration) healthLoading.value = false
+  }
+}
+
 async function loadPage() {
   const generation = ++requestGeneration
   loading.value = true
@@ -537,13 +617,16 @@ async function loadPage() {
     accounts.value = data?.items ?? []
     total.value = data?.total ?? 0
     mutationsEnabled.value = data?.mutations_enabled === true
+    impersonationEnabled.value = data?.impersonation_enabled === true
     for (const account of accounts.value) {
       const serverCooldown = account.refresh_cooldown_until ?? ''
       if (!cooldownActive(account.id)) cooldowns[account.id] = serverCooldown
       if (!serverUnknownFor(account, 'reset_credit')) unknownBlocks[account.id] = { ...unknownBlocks[account.id], reset: false }
       if (!serverUnknownFor(account, 'send_invitation')) unknownBlocks[account.id] = { ...unknownBlocks[account.id], invite: false }
     }
-    await loadUsage(accounts.value.map((account) => account.id), generation)
+    const accountIDs = accounts.value.map((account) => account.id)
+    await loadUsage(accountIDs, generation)
+    void loadHealth(accountIDs, generation)
   } catch {
     if (generation !== requestGeneration) return
     accounts.value = []
@@ -551,6 +634,42 @@ async function loadPage() {
     loadError.value = true
   } finally {
     if (generation === requestGeneration) loading.value = false
+  }
+}
+
+function impersonationErrorText(code: string) {
+  switch (code) {
+    case 'owner-impersonation-disabled':
+      return t('ownerAccounts.impersonationDisabled')
+    case 'owner-not-found':
+      return t('ownerAccounts.impersonationNotFound')
+    case 'owner-impersonation-admin-forbidden':
+      return t('ownerAccounts.impersonationAdminTarget')
+    case 'owner-inactive':
+      return t('ownerAccounts.impersonationInactive')
+    default:
+      return t('ownerAccounts.impersonationFailed')
+  }
+}
+
+async function submitImpersonation() {
+  const email = impersonationEmail.value.trim()
+  if (!email || impersonationSubmitting.value) return
+  impersonationSubmitting.value = true
+  impersonationError.value = ''
+  try {
+    const response = await impersonateOwner({ email })
+    const data = response.data.data
+    if (!data?.token) throw new Error('missing token')
+    if (!stashImpersonationReturn(data.user.email || data.user.username)) {
+      throw new Error('cannot restore the current session')
+    }
+    replaceBrowserSession({ accessToken: data.token, refreshToken: data.refresh_token ?? null })
+    window.location.assign('/usage/accounts')
+  } catch (error) {
+    impersonationError.value = impersonationErrorText(errorCode(error))
+  } finally {
+    impersonationSubmitting.value = false
   }
 }
 

@@ -18,7 +18,10 @@ func (s *Service) Scope(ctx context.Context, actorUserID int) (*ScopeResponse, e
 	if err != nil {
 		return nil, err
 	}
-	response := &ScopeResponse{MutationsEnabled: s.options.MutationsEnabled}
+	response := &ScopeResponse{
+		MutationsEnabled:     s.options.MutationsEnabled,
+		ImpersonationEnabled: s.options.ImpersonationEnabled,
+	}
 	provider, err := s.primaryProvider(ctx)
 	if err != nil {
 		return nil, err
@@ -46,7 +49,8 @@ func (s *Service) List(ctx context.Context, actorUserID, page, pageSize int) (*A
 	}
 	response := &AccountListResponse{
 		Items: []AccountView{}, Page: page, PageSize: pageSize,
-		MutationsEnabled: s.options.MutationsEnabled,
+		MutationsEnabled:     s.options.MutationsEnabled,
+		ImpersonationEnabled: s.options.ImpersonationEnabled,
 	}
 	provider, err := s.primaryProvider(ctx)
 	if err != nil {
@@ -378,6 +382,15 @@ func (s *Service) usageReader(ctx context.Context, provider *ent.RelayProvider) 
 		return nil, false
 	}
 	reader, ok := resolved.(relay.OwnerAccountUsageReader)
+	return reader, ok
+}
+
+func (s *Service) healthReader(ctx context.Context, provider *ent.RelayProvider) (relay.AccountOpsHealthReader, bool) {
+	resolved, err := s.runtime.Resolve(ctx, provider.ID)
+	if err != nil {
+		return nil, false
+	}
+	reader, ok := resolved.(relay.AccountOpsHealthReader)
 	return reader, ok
 }
 

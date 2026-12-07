@@ -799,3 +799,121 @@ func equalStrings(left, right []string) bool {
 	}
 	return true
 }
+
+// TestOwnerAccountHealthBatch covers the owner-page current health read:
+// ownership, per-account rate/health, no-data, and unknown ids.
+func TestOwnerAccountHealthBatch(t *testing.T) {
+	env := setupOwnerAccountEnv(t, nil)
+	env.upstream.setAccounts(
+		ownerAccountWire(11, "Alice", "alice@example.com", "openai", "oauth"),
+		ownerAccountWire(12, "Alice", "alice@example.com", "openai", "oauth"),
+		ownerAccountWire(18, "Bob", "bob@example.org", "openai", "oauth"),
+	)
+	env.upstream.setHealth(11, 2, 100)
+	env.upstream.setHealth(12, 0, 0)
+
+	response := env.request(http.MethodPost, "/api/v1/user/owner-accounts/health", map[string]any{
+		"account_ids": []int64{11, 12, 18, 999},
+	}, env.aliceAuth)
+	if response.Code != http.StatusOK {
+		t.Fatalf("health status = %d, body: %s", response.Code, response.Body.String())
+	}
+	data := env.data(t, response)
+	if got := data["window"]; got != "1h" {
+		t.Fatalf("window = %v, want 1h", got)
+	}
+	items, ok := data["items"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("items = %#v, want two owned accounts", data["items"])
+	}
+	first, ok := items[0].(map[string]any)
+	if !ok || first["account_id"] != float64(11) || first["status"] != "ok" {
+		t.Fatalf("first item = %#v", items[0])
+	}
+	if got := first["upstream_error_rate"]; got != 0.02 {
+		t.Fatalf("account 11 rate = %v, want 0.02", got)
+	}
+	if got := first["health"]; got != float64(98) {
+		t.Fatalf("account 11 health = %v, want 98", got)
+	}
+	second, ok := items[1].(map[string]any)
+	if !ok || second["account_id"] != float64(12) || second["status"] != "no_data" {
+		t.Fatalf("second item = %#v", items[1])
+	}
+	if _, exists := second["upstream_error_rate"]; exists {
+		t.Fatalf("no-data item carries a rate: %#v", second)
+	}
+
+	errors, ok := data["errors"].([]any)
+	if !ok || len(errors) != 2 {
+		t.Fatalf("errors = %#v, want two account-not-found entries", data["errors"])
+	}
+	for _, raw := range errors {
+		entry, ok := raw.(map[string]any)
+		if !ok || entry["code"] != "account-not-found" {
+			t.Fatalf("error entry = %#v", raw)
+		}
+	}
+}
+
+// TestOwnerAccountImpersonation covers the staging-only admin sign-in-as-owner
+// path: disabled by default, admin-only, non-admin target only, and the minted
+// session sees the target owner's accounts.
+func TestOwnerAccountImpersonation(t *testing.T) {
+	disabled := setupOwnerAccountEnv(t, nil)
+	disabled.upstream.setAccounts(ownerAccountWire(11, "Alice", "alice@example.com", "openai", "oauth"))
+	response := disabled.request(http.MethodPost, "/api/v1/admin/owner-operations/impersonate", map[string]any{
+		"email": "alice@example.com",
+	}, disabled.adminAuth)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("disabled status = %d, want 403", response.Code)
+	}
+	if got := disabled.errorCode(t, response); got != "owner-impersonation-disabled" {
+		t.Fatalf("disabled error_code = %q", got)
+	}
+
+	env := setupOwnerAccountEnv(t, func(options *owneraccount.Options) {
+		options.ImpersonationEnabled = true
+	})
+	env.upstream.setAccounts(ownerAccountWire(11, "Alice", "alice@example.com", "openai", "oauth"))
+
+	nonAdmin := env.request(http.MethodPost, "/api/v1/admin/owner-operations/impersonate", map[string]any{
+		"email": "alice@example.com",
+	}, env.aliceAuth)
+	if nonAdmin.Code != http.StatusForbidden {
+		t.Fatalf("non-admin status = %d, want 403", nonAdmin.Code)
+	}
+
+	unknown := env.request(http.MethodPost, "/api/v1/admin/owner-operations/impersonate", map[string]any{
+		"email": "nobody@example.com",
+	}, env.adminAuth)
+	if unknown.Code != http.StatusNotFound {
+		t.Fatalf("unknown status = %d, want 404, body: %s", unknown.Code, unknown.Body.String())
+	}
+
+	adminTarget := env.request(http.MethodPost, "/api/v1/admin/owner-operations/impersonate", map[string]any{
+		"email": env.admin.Email,
+	}, env.adminAuth)
+	if adminTarget.Code != http.StatusForbidden {
+		t.Fatalf("admin target status = %d, want 403", adminTarget.Code)
+	}
+
+	success := env.request(http.MethodPost, "/api/v1/admin/owner-operations/impersonate", map[string]any{
+		"email": "alice@example.com",
+	}, env.adminAuth)
+	if success.Code != http.StatusOK {
+		t.Fatalf("success status = %d, body: %s", success.Code, success.Body.String())
+	}
+	payload := env.data(t, success)
+	token, _ := payload["token"].(string)
+	if token == "" {
+		t.Fatalf("impersonation response has no token: %#v", payload)
+	}
+	scope := env.request(http.MethodGet, "/api/v1/user/owner-accounts/scope", nil, token)
+	if scope.Code != http.StatusOK {
+		t.Fatalf("impersonated scope status = %d, body: %s", scope.Code, scope.Body.String())
+	}
+	if got := env.data(t, scope)["account_count"]; got != float64(1) {
+		t.Fatalf("impersonated account_count = %v, want 1", got)
+	}
+}
