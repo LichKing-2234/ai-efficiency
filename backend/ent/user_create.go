@@ -168,6 +168,20 @@ func (uc *UserCreate) SetNillableRelayDisabledAt(t *time.Time) *UserCreate {
 	return uc
 }
 
+// SetDirectoryAbsentSince sets the "directory_absent_since" field.
+func (uc *UserCreate) SetDirectoryAbsentSince(t time.Time) *UserCreate {
+	uc.mutation.SetDirectoryAbsentSince(t)
+	return uc
+}
+
+// SetNillableDirectoryAbsentSince sets the "directory_absent_since" field if the given value is not nil.
+func (uc *UserCreate) SetNillableDirectoryAbsentSince(t *time.Time) *UserCreate {
+	if t != nil {
+		uc.SetDirectoryAbsentSince(*t)
+	}
+	return uc
+}
+
 // SetCreatedAt sets the "created_at" field.
 func (uc *UserCreate) SetCreatedAt(t time.Time) *UserCreate {
 	uc.mutation.SetCreatedAt(t)
@@ -430,6 +444,10 @@ func (uc *UserCreate) createSpec() (*User, *sqlgraph.CreateSpec) {
 	if value, ok := uc.mutation.RelayDisabledAt(); ok {
 		_spec.SetField(user.FieldRelayDisabledAt, field.TypeTime, value)
 		_node.RelayDisabledAt = &value
+	}
+	if value, ok := uc.mutation.DirectoryAbsentSince(); ok {
+		_spec.SetField(user.FieldDirectoryAbsentSince, field.TypeTime, value)
+		_node.DirectoryAbsentSince = &value
 	}
 	if value, ok := uc.mutation.CreatedAt(); ok {
 		_spec.SetField(user.FieldCreatedAt, field.TypeTime, value)

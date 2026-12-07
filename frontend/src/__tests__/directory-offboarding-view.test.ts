@@ -14,6 +14,8 @@ vi.mock('@/api/directory', () => ({
   listDirectoryOffboardingWhitelist: vi.fn(),
   addDirectoryOffboardingWhitelist: vi.fn(),
   removeDirectoryOffboardingWhitelist: vi.fn(),
+  listDirectoryDisabledOffboarding: vi.fn(),
+  restoreDirectoryOffboardingCandidate: vi.fn(),
 }))
 
 vi.mock('@/api/workItems', () => ({
@@ -93,6 +95,35 @@ function whitelistPage(items: ReturnType<typeof whitelistEntry>[], page = 1, tot
   }
 }
 
+function disabledEntry(userID: number, username: string, email: string) {
+  return {
+    action_id: 30 + userID,
+    user_id: userID,
+    username,
+    email,
+    auth_source: 'relay_sso',
+    relay_user_id: userID + 90,
+    source_id: 3,
+    trigger: 'manual' as 'manual' | 'automatic',
+    performed_by_user_id: 1,
+    disabled_at: '2026-11-21T08:00:00Z',
+    restored_at: null,
+  }
+}
+
+function disabledPage(items: ReturnType<typeof disabledEntry>[], page = 1, total = items.length, pageSize = 20) {
+  return {
+    data: {
+      data: {
+        items,
+        page,
+        page_size: pageSize,
+        total,
+      },
+    },
+  }
+}
+
 function countsResponse(total: number) {
   return {
     data: {
@@ -126,6 +157,8 @@ async function mountOffboarding(configureMocks?: (api: any) => void, path = '/ad
   api.listDirectoryOffboardingWhitelist.mockResolvedValue(whitelistPage([whitelistEntry(11, 'carol', 'carol@example.com')]))
   api.addDirectoryOffboardingWhitelist.mockResolvedValue({ data: { data: { user_id: 7 } } })
   api.removeDirectoryOffboardingWhitelist.mockResolvedValue({ data: { data: { removed: true } } })
+  api.listDirectoryDisabledOffboarding.mockResolvedValue(disabledPage([disabledEntry(9, 'dave', 'dave@example.org')]))
+  api.restoreDirectoryOffboardingCandidate.mockResolvedValue({ data: { data: { id: 39, status: 'superseded' } } })
   configureMocks?.(api)
 
   const pinia = createPinia()
@@ -549,5 +582,59 @@ describe('DirectoryOffboardingView', () => {
 
     expect(wrapper.get('[data-testid="offboarding-whitelist-error"]').text()).toContain('whitelist down')
     expect(wrapper.find('.el-empty').exists()).toBe(false)
+  })
+
+  it('lists disabled accounts with disabled time, trigger and operator', async () => {
+    const { wrapper, api } = await mountOffboarding((api) => {
+      api.listDirectoryDisabledOffboarding.mockResolvedValue(disabledPage([
+        disabledEntry(9, 'dave', 'dave@example.org'),
+        { ...disabledEntry(10, 'erin', 'erin@example.org'), trigger: 'automatic', performed_by_user_id: 0 },
+      ]))
+    }, '/admin/directory/offboarding?tab=disabled')
+
+    expect(api.listDirectoryDisabledOffboarding).toHaveBeenCalledWith({ q: '', page: 1, page_size: 20 })
+    const dave = wrapper.get('[data-testid="offboarding-disabled-9"]')
+    expect(dave.text()).toContain('Disabled at')
+    expect(dave.text()).toContain('Manual')
+    expect(dave.text()).toContain('User 1')
+    expect(dave.text()).not.toContain('relay_sso')
+    const erin = wrapper.get('[data-testid="offboarding-disabled-10"]')
+    expect(erin.text()).toContain('Automatic')
+    expect(erin.text()).toContain('System')
+  })
+
+  it('restores a disabled account with one click after confirmation', async () => {
+    const { wrapper, api, workItems } = await mountOffboarding(undefined, '/admin/directory/offboarding?tab=disabled')
+    const invalidate = vi.spyOn(workItems, 'invalidateCounts')
+
+    await wrapper.get('[data-testid="restore-relay-user-9"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="offboarding-restore-dialog"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('re-enables the upstream Relay user')
+
+    await wrapper.get('[data-testid="confirm-restore-9"]').trigger('click')
+    await flushPromises()
+
+    expect(api.restoreDirectoryOffboardingCandidate).toHaveBeenCalledWith(9)
+    expect(invalidate).toHaveBeenCalled()
+    expect(api.listDirectoryDisabledOffboarding).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="offboarding-disabled-success"]').text()).toContain('dave@example.org')
+    expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
+  })
+
+  it('surfaces restore failures inside the restore dialog', async () => {
+    const { wrapper } = await mountOffboarding((api) => {
+      api.restoreDirectoryOffboardingCandidate.mockRejectedValue(new Error('restore failed'))
+    }, '/admin/directory/offboarding?tab=disabled')
+
+    await wrapper.get('[data-testid="restore-relay-user-9"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="confirm-restore-9"]').trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get('[data-testid="offboarding-restore-dialog"]').element.closest('.el-dialog')
+    expect(dialog?.textContent).toContain('restore failed')
+    expect(wrapper.find('[data-testid="offboarding-restore-error"] .el-alert--error').exists()).toBe(true)
   })
 })

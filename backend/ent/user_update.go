@@ -249,6 +249,26 @@ func (uu *UserUpdate) ClearRelayDisabledAt() *UserUpdate {
 	return uu
 }
 
+// SetDirectoryAbsentSince sets the "directory_absent_since" field.
+func (uu *UserUpdate) SetDirectoryAbsentSince(t time.Time) *UserUpdate {
+	uu.mutation.SetDirectoryAbsentSince(t)
+	return uu
+}
+
+// SetNillableDirectoryAbsentSince sets the "directory_absent_since" field if the given value is not nil.
+func (uu *UserUpdate) SetNillableDirectoryAbsentSince(t *time.Time) *UserUpdate {
+	if t != nil {
+		uu.SetDirectoryAbsentSince(*t)
+	}
+	return uu
+}
+
+// ClearDirectoryAbsentSince clears the value of the "directory_absent_since" field.
+func (uu *UserUpdate) ClearDirectoryAbsentSince() *UserUpdate {
+	uu.mutation.ClearDirectoryAbsentSince()
+	return uu
+}
+
 // SetUpdatedAt sets the "updated_at" field.
 func (uu *UserUpdate) SetUpdatedAt(t time.Time) *UserUpdate {
 	uu.mutation.SetUpdatedAt(t)
@@ -541,6 +561,12 @@ func (uu *UserUpdate) sqlSave(ctx context.Context) (n int, err error) {
 	}
 	if uu.mutation.RelayDisabledAtCleared() {
 		_spec.ClearField(user.FieldRelayDisabledAt, field.TypeTime)
+	}
+	if value, ok := uu.mutation.DirectoryAbsentSince(); ok {
+		_spec.SetField(user.FieldDirectoryAbsentSince, field.TypeTime, value)
+	}
+	if uu.mutation.DirectoryAbsentSinceCleared() {
+		_spec.ClearField(user.FieldDirectoryAbsentSince, field.TypeTime)
 	}
 	if value, ok := uu.mutation.UpdatedAt(); ok {
 		_spec.SetField(user.FieldUpdatedAt, field.TypeTime, value)
@@ -962,6 +988,26 @@ func (uuo *UserUpdateOne) ClearRelayDisabledAt() *UserUpdateOne {
 	return uuo
 }
 
+// SetDirectoryAbsentSince sets the "directory_absent_since" field.
+func (uuo *UserUpdateOne) SetDirectoryAbsentSince(t time.Time) *UserUpdateOne {
+	uuo.mutation.SetDirectoryAbsentSince(t)
+	return uuo
+}
+
+// SetNillableDirectoryAbsentSince sets the "directory_absent_since" field if the given value is not nil.
+func (uuo *UserUpdateOne) SetNillableDirectoryAbsentSince(t *time.Time) *UserUpdateOne {
+	if t != nil {
+		uuo.SetDirectoryAbsentSince(*t)
+	}
+	return uuo
+}
+
+// ClearDirectoryAbsentSince clears the value of the "directory_absent_since" field.
+func (uuo *UserUpdateOne) ClearDirectoryAbsentSince() *UserUpdateOne {
+	uuo.mutation.ClearDirectoryAbsentSince()
+	return uuo
+}
+
 // SetUpdatedAt sets the "updated_at" field.
 func (uuo *UserUpdateOne) SetUpdatedAt(t time.Time) *UserUpdateOne {
 	uuo.mutation.SetUpdatedAt(t)
@@ -1284,6 +1330,12 @@ func (uuo *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) 
 	}
 	if uuo.mutation.RelayDisabledAtCleared() {
 		_spec.ClearField(user.FieldRelayDisabledAt, field.TypeTime)
+	}
+	if value, ok := uuo.mutation.DirectoryAbsentSince(); ok {
+		_spec.SetField(user.FieldDirectoryAbsentSince, field.TypeTime, value)
+	}
+	if uuo.mutation.DirectoryAbsentSinceCleared() {
+		_spec.ClearField(user.FieldDirectoryAbsentSince, field.TypeTime)
 	}
 	if value, ok := uuo.mutation.UpdatedAt(); ok {
 		_spec.SetField(user.FieldUpdatedAt, field.TypeTime, value)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorysyncrun"
+	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/directorysync"
 	"github.com/gin-gonic/gin"
 )
@@ -30,6 +31,9 @@ type fakeDirectoryService struct {
 	offboardingParams directorysync.OffboardingCandidateListParams
 	offboardingPage   *directorysync.OffboardingCandidatePage
 	countCall         int
+	restoreReq        directorysync.RestoreCandidateRequest
+	disabledParams    directorysync.DisabledOffboardingListParams
+	disabledPage      *directorysync.DisabledOffboardingPage
 }
 
 func (f *fakeDirectoryService) ListSources(context.Context) ([]*ent.DirectorySource, error) {
@@ -122,6 +126,30 @@ func (f *fakeDirectoryService) CountOffboardingCandidates(context.Context, int) 
 func (f *fakeDirectoryService) DisableRelayUserForCandidate(_ context.Context, req directorysync.DisableCandidateRequest) (*ent.DirectoryOffboardingAction, error) {
 	f.disableReq = req
 	return &ent.DirectoryOffboardingAction{ID: 8, SourceID: req.SourceID, UserID: req.UserID, Status: "succeeded"}, nil
+}
+
+func (f *fakeDirectoryService) RestoreRelayUserForCandidate(_ context.Context, req directorysync.RestoreCandidateRequest) (*ent.DirectoryOffboardingAction, error) {
+	f.restoreReq = req
+	return &ent.DirectoryOffboardingAction{ID: 8, SourceID: req.SourceID, UserID: req.UserID, Status: "superseded"}, nil
+}
+
+func (f *fakeDirectoryService) ListDisabledOffboarding(_ context.Context, params directorysync.DisabledOffboardingListParams) (*directorysync.DisabledOffboardingPage, error) {
+	f.disabledParams = params
+	if f.disabledPage != nil {
+		return f.disabledPage, nil
+	}
+	return &directorysync.DisabledOffboardingPage{
+		Items: []directorysync.DisabledOffboardingEntry{{
+			ActionID:          8,
+			UserID:            9,
+			Username:          "dave",
+			Email:             "dave@example.org",
+			RelayUserID:       99,
+			Trigger:           "manual",
+			PerformedByUserID: 1,
+		}},
+		Page: 1, PageSize: 20, Total: 1,
+	}, nil
 }
 
 func (f *fakeDirectoryService) ListOffboardingWhitelist(_ context.Context, params directorysync.OffboardingWhitelistListParams) (*directorysync.OffboardingWhitelistPage, error) {
@@ -890,5 +918,69 @@ func TestDirectoryHandlerRemoveOffboardingWhitelistRejectsBadUserID(t *testing.T
 	}
 	if svc.whitelistRemoved != 0 {
 		t.Fatalf("service must not be called for an invalid user id")
+	}
+}
+
+func TestDirectoryHandlerRestoreOffboardingCandidatePassesOperator(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(auth.ContextKeyUser, &auth.UserContext{UserID: 10002, Username: "admin", Role: "admin"})
+		c.Next()
+	})
+	router.POST("/api/v1/admin/directory/offboarding-candidates/:user_id/restore", NewDirectoryHandler(svc).RestoreOffboardingCandidate)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/directory/offboarding-candidates/7/restore", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if svc.restoreReq.UserID != 7 || svc.restoreReq.RestoredByUserID != 10002 {
+		t.Fatalf("restore request = %+v, want user 7 by 10002", svc.restoreReq)
+	}
+}
+
+func TestDirectoryRestoreRouteRejectsNonAdmin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{}
+	router := gin.New()
+	group := router.Group("/api/v1/admin/directory")
+	group.Use(func(c *gin.Context) {
+		c.Set(auth.ContextKeyUser, &auth.UserContext{UserID: 5, Username: "member", Role: "member"})
+		c.Next()
+	})
+	group.Use(auth.RequireAdmin())
+	RegisterDirectoryRoutes(group, NewDirectoryHandler(svc))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/directory/offboarding-candidates/7/restore", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403, body = %s", rec.Code, rec.Body.String())
+	}
+	if svc.restoreReq.UserID != 0 {
+		t.Fatal("service must not be called for a non-admin caller")
+	}
+}
+
+func TestDirectoryHandlerListDisabledOffboarding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeDirectoryService{}
+	router := gin.New()
+	router.GET("/api/v1/admin/directory/offboarding-disabled", NewDirectoryHandler(svc).ListDisabledOffboarding)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/directory/offboarding-disabled?q=dave&page=2&page_size=5", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if svc.disabledParams.Query != "dave" || svc.disabledParams.Page != 2 || svc.disabledParams.PageSize != 5 {
+		t.Fatalf("list params = %+v, want q=dave page=2 page_size=5", svc.disabledParams)
 	}
 }
