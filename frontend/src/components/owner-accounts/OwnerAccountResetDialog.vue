@@ -12,12 +12,15 @@ const props = defineProps<{
   usage: OwnerAccountUsage | null
   quota: OwnerAccountQuota | null
   submitting: boolean
+  refreshing?: boolean
+  cooldownUntil?: string
   error?: string
 }>()
 
 const emit = defineEmits<{
   close: []
   confirm: []
+  refresh: []
 }>()
 
 const { t: baseT, locale } = useI18n()
@@ -26,26 +29,9 @@ const QUOTA_OBSERVATION_MAX_AGE_MS = 15 * 60 * 1000
 const acknowledged = ref(false)
 const now = ref(Date.now())
 let freshnessTimer: ReturnType<typeof setInterval> | undefined
-
-watch(
-  () => props.open,
-  (open) => {
-    if (freshnessTimer) clearInterval(freshnessTimer)
-    freshnessTimer = undefined
-    if (!open) return
-    acknowledged.value = false
-    now.value = Date.now()
-    // A dialog left open must not keep admitting an observation that aged out.
-    freshnessTimer = setInterval(() => {
-      now.value = Date.now()
-    }, 30000)
-  },
-  { immediate: true },
-)
-
-onBeforeUnmount(() => {
-  if (freshnessTimer) clearInterval(freshnessTimer)
-})
+// One automatic observation per opening. A failed attempt must fall back to the
+// stale banner instead of retrying in a loop.
+let autoRefreshRequested = false
 
 // The server gate is authoritative; this precondition only stops an obviously
 // stale observation from reaching it.
@@ -60,6 +46,54 @@ const hasCredits = computed(() => (props.quota?.reset_credits_remaining ?? 0) > 
 const canSubmit = computed(() => hasFreshQuota.value && hasCredits.value)
 const expiries = computed(() => props.quota?.reset_credit_expiries ?? [])
 const observation = computed(() => ownerAccountDateTime(props.quota?.observed_at, locale.value))
+
+const cooldownSeconds = computed(() => {
+  const until = props.cooldownUntil ? new Date(props.cooldownUntil).getTime() : Number.NaN
+  if (Number.isNaN(until)) return 0
+  const remaining = until - now.value
+  return remaining > 0 ? Math.ceil(remaining / 1000) : 0
+})
+const refreshing = computed(() => props.refreshing === true)
+const refreshBlocked = computed(() => refreshing.value || cooldownSeconds.value > 0 || props.submitting)
+const refreshLabel = computed(() => (cooldownSeconds.value > 0
+  ? t('ownerAccounts.resetRefreshCooldown', { seconds: cooldownSeconds.value })
+  : t('ownerAccounts.resetRefreshNow')))
+const preconditionTitle = computed(() => {
+  if (refreshing.value) return t('ownerAccounts.resetRefreshing')
+  return observationStale.value ? t('ownerAccounts.resetObservationStale') : t('ownerAccounts.resetPrecondition')
+})
+
+function requestObservationIfStale() {
+  if (autoRefreshRequested || refreshing.value) return
+  if (cooldownSeconds.value > 0) return
+  if (props.quota?.observed_at && !observationStale.value) return
+  autoRefreshRequested = true
+  emit('refresh')
+}
+
+watch(
+  () => props.open,
+  (open) => {
+    if (freshnessTimer) clearInterval(freshnessTimer)
+    freshnessTimer = undefined
+    autoRefreshRequested = false
+    if (!open) return
+    acknowledged.value = false
+    now.value = Date.now()
+    // The countdown text and the observation deadline both follow a one-second
+    // tick, so a dialog left open stops admitting an aged-out observation
+    // within a second instead of the previous thirty.
+    freshnessTimer = setInterval(() => {
+      now.value = Date.now()
+    }, 1000)
+    requestObservationIfStale()
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (freshnessTimer) clearInterval(freshnessTimer)
+})
 </script>
 
 <template>
@@ -80,8 +114,18 @@ const observation = computed(() => ownerAccountDateTime(props.quota?.observed_at
         type="warning"
         :closable="false"
         show-icon
-        :title="observationStale ? t('ownerAccounts.resetObservationStale') : t('ownerAccounts.resetPrecondition')"
-      />
+        :title="preconditionTitle"
+      >
+        <ElButton
+          data-testid="owner-account-reset-refresh"
+          size="small"
+          :disabled="refreshBlocked"
+          :loading="refreshing"
+          @click="emit('refresh')"
+        >
+          {{ refreshLabel }}
+        </ElButton>
+      </ElAlert>
 
       <div v-if="usage" class="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm">
         <p
