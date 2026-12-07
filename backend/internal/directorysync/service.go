@@ -102,19 +102,24 @@ type ServiceOptions struct {
 	TokenRevoker              TokenRevoker
 	WorkItemCountsInvalidator workItemCountsInvalidator
 	Now                       func() time.Time
+	// AutoDisableEnabled gates the post-sync automatic absence disable. When it
+	// is false the sync still maintains directory_absent_since but disables no
+	// account.
+	AutoDisableEnabled bool
 }
 
 type Service struct {
-	client         *ent.Client
-	executor       *Executor
-	credentials    CredentialResolver
-	relayDisablers RelayDisablerResolver
-	relayEnablers  RelayEnablerResolver
-	tokenRevoker   TokenRevoker
-	invalidator    workItemCountsInvalidator
-	now            func() time.Time
-	runningMu      sync.Mutex
-	runningSources map[int]struct{}
+	client             *ent.Client
+	executor           *Executor
+	credentials        CredentialResolver
+	relayDisablers     RelayDisablerResolver
+	relayEnablers      RelayEnablerResolver
+	tokenRevoker       TokenRevoker
+	invalidator        workItemCountsInvalidator
+	now                func() time.Time
+	autoDisableEnabled bool
+	runningMu          sync.Mutex
+	runningSources     map[int]struct{}
 }
 
 type DepartmentOption struct {
@@ -141,15 +146,16 @@ func NewService(client *ent.Client, options ServiceOptions) *Service {
 		now = time.Now
 	}
 	return &Service{
-		client:         client,
-		executor:       executor,
-		credentials:    options.Credentials,
-		relayDisablers: options.RelayDisablers,
-		relayEnablers:  options.RelayEnablers,
-		tokenRevoker:   options.TokenRevoker,
-		invalidator:    options.WorkItemCountsInvalidator,
-		now:            now,
-		runningSources: make(map[int]struct{}),
+		client:             client,
+		executor:           executor,
+		credentials:        options.Credentials,
+		relayDisablers:     options.RelayDisablers,
+		relayEnablers:      options.RelayEnablers,
+		tokenRevoker:       options.TokenRevoker,
+		invalidator:        options.WorkItemCountsInvalidator,
+		now:                now,
+		autoDisableEnabled: options.AutoDisableEnabled,
+		runningSources:     make(map[int]struct{}),
 	}
 }
 
@@ -426,7 +432,7 @@ func (s *Service) ExecuteRun(ctx context.Context, runID int) (*ent.DirectorySync
 			Save(ctx); err != nil {
 			return nil, err
 		}
-		completed, err := s.completeApplyRun(ctx, run.ID, source.ID, result)
+		completed, err := s.completeApplyRun(ctx, run.ID, source, result)
 		if err != nil {
 			return s.failRun(ctx, run.ID, "apply facts: "+err.Error())
 		}
@@ -525,17 +531,20 @@ func (s *Service) completeRun(ctx context.Context, runID int, source *ent.Direct
 	return run, nil
 }
 
-func (s *Service) completeApplyRun(ctx context.Context, runID, sourceID int, result *ExecutionResult) (*ent.DirectorySyncRun, error) {
+func (s *Service) completeApplyRun(ctx context.Context, runID int, source *ent.DirectorySource, result *ExecutionResult) (*ent.DirectorySyncRun, error) {
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	if err := s.replaceFactsTx(ctx, tx, sourceID, runID, result); err != nil {
+	// One timestamp drives both the absence clock written with the new facts and
+	// the run completion marker, so a first-time absence starts at this sync.
+	syncAt := s.now()
+	if err := s.replaceFactsTx(ctx, tx, source.ID, runID, result, syncAt); err != nil {
 		return nil, err
 	}
-	completedAt := s.now()
+	completedAt := syncAt
 	status := directorysyncrun.StatusCompleted
 	if len(result.Warnings) > 0 {
 		status = directorysyncrun.StatusCompletedWithWarnings
@@ -563,7 +572,7 @@ func (s *Service) completeApplyRun(ctx context.Context, runID, sourceID int, res
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.DirectorySource.UpdateOneID(sourceID).
+	if _, err := tx.DirectorySource.UpdateOneID(source.ID).
 		SetLastRunID(run.ID).
 		SetLastSuccessfulRunID(run.ID).
 		Save(ctx); err != nil {
@@ -576,6 +585,9 @@ func (s *Service) completeApplyRun(ctx context.Context, runID, sourceID int, res
 		return nil, err
 	}
 	run.Unwrap()
+	// The facts and run status are already committed; an automatic sweep failure
+	// must not turn a successful directory sync into a failed run.
+	_ = s.runAutoDisableSweep(ctx, source, syncAt)
 	return run, nil
 }
 
@@ -608,13 +620,13 @@ func (s *Service) replaceFacts(ctx context.Context, sourceID, runID int, result 
 	}
 	defer tx.Rollback()
 
-	if err := s.replaceFactsTx(ctx, tx, sourceID, runID, result); err != nil {
+	if err := s.replaceFactsTx(ctx, tx, sourceID, runID, result, s.now()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Service) replaceFactsTx(ctx context.Context, tx *ent.Tx, sourceID, runID int, result *ExecutionResult) error {
+func (s *Service) replaceFactsTx(ctx context.Context, tx *ent.Tx, sourceID, runID int, result *ExecutionResult, syncAt time.Time) error {
 	effectiveParents, err := resolveEffectiveParents(result.Departments)
 	if err != nil {
 		return fmt.Errorf("resolve effective department hierarchy: %w", err)
@@ -681,6 +693,9 @@ func (s *Service) replaceFactsTx(ctx context.Context, tx *ent.Tx, sourceID, runI
 				return err
 			}
 		}
+	}
+	if err := s.updateAbsenceClockTx(ctx, tx, sourceID, syncAt); err != nil {
+		return fmt.Errorf("update directory absence clock: %w", err)
 	}
 	return nil
 }

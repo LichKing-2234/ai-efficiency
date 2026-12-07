@@ -24,6 +24,18 @@ type Config struct {
 	Attribution  AttributionConfig  `mapstructure:"attribution"`
 	VersionCheck VersionCheckConfig `mapstructure:"version_check"`
 	Guides       GuidesConfig       `mapstructure:"guides"`
+	Directory    DirectoryConfig    `mapstructure:"directory"`
+}
+
+// DirectoryConfig controls organization-directory sync behavior.
+type DirectoryConfig struct {
+	AutoDisable AutoDisableConfig `mapstructure:"auto_disable"`
+}
+
+// AutoDisableConfig gates the automatic directory-absence sweep. It is off by
+// default: sync still maintains directory_absent_since but never disables.
+type AutoDisableConfig struct {
+	Enabled bool `mapstructure:"enabled"`
 }
 
 // GuidesConfig points the UI at externally maintained walkthroughs. Empty
@@ -176,6 +188,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("relay.model", "claude-sonnet-4-20250514")
 	v.SetDefault("relay.default_group_id", "")
 	v.SetDefault("relay.owner_account_mutations_enabled", false)
+	v.SetDefault("directory.auto_disable.enabled", false)
 	v.SetDefault("attribution.ledger_epoch", "shadow_v2")
 	v.SetDefault("attribution.v1_write_policy", "accept")
 	v.SetDefault("attribution.minimum_cli_version", "")
@@ -233,6 +246,7 @@ func Load(path string) (*Config, error) {
 		"relay.model",
 		"relay.default_group_id",
 		"relay.owner_account_mutations_enabled",
+		"directory.auto_disable.enabled",
 		"attribution.ledger_epoch",
 		"attribution.v1_write_policy",
 		"attribution.minimum_cli_version",

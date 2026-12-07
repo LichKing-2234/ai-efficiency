@@ -184,6 +184,30 @@ Directory offboarding does not remove subscriptions. The general Admin Users
 direct-disable action is a separate contract: it records the upstream disable
 but intentionally does not revoke local tokens or change subscriptions.
 
+### Automatic absence disable
+
+Every successful full-company apply maintains `users.directory_absent_since` in
+the same transaction as the replaced facts: users present in the applied
+snapshot clear it, and Relay-bound users missing from it start it at that sync's
+completion time. An existing absence start is never refreshed, so the clock
+keeps measuring the first observed absence. A return to the directory clears the
+clock, and a restore also clears it, so a restored account starts a fresh
+absence window instead of being disabled again immediately.
+
+When `directory.auto_disable.enabled` (`AE_DIRECTORY_AUTO_DISABLE_ENABLED`,
+default `false`) is on, the same apply then disables Relay-bound users whose
+absence began more than 24 hours before that sync, provided they are not
+whitelisted, are not organization (`sso_only`) accounts, and have no running or
+succeeded disable action. It reuses the manual disable flow and records
+`directory_offboarding_actions.trigger=automatic` with `performed_by_user_id=0`,
+so the record stays auditable and the user appears in the disabled list. A
+repeated sweep is idempotent: a succeeded action is never re-executed, while a
+`failed`/`partial_failed` action stays retryable.
+
+With the default daily schedule the effective disable delay is up to about two
+days after the first absent sync. With the flag off, sync only maintains the
+absence clock and disables nothing.
+
 ## Safety Boundaries
 
 - Directory APIs and mutations are administrator-only.
