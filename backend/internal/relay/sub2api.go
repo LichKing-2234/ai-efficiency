@@ -2546,18 +2546,21 @@ type subscriptionAssignment struct {
 }
 
 type sub2apiUserSubscription struct {
-	ID              int64      `json:"id"`
-	UserID          int64      `json:"user_id"`
-	GroupID         int64      `json:"group_id"`
-	Status          string     `json:"status"`
-	ExpiresAt       time.Time  `json:"expires_at"`
-	DailyUsageUSD   float64    `json:"daily_usage_usd"`
-	WeeklyUsageUSD  float64    `json:"weekly_usage_usd"`
-	MonthlyUsageUSD float64    `json:"monthly_usage_usd"`
-	DailyResetAt    *time.Time `json:"daily_reset_at,omitempty"`
-	WeeklyResetAt   *time.Time `json:"weekly_reset_at,omitempty"`
-	MonthlyResetAt  *time.Time `json:"monthly_reset_at,omitempty"`
-	Group           *Group     `json:"group"`
+	ID                 int64      `json:"id"`
+	UserID             int64      `json:"user_id"`
+	GroupID            int64      `json:"group_id"`
+	Status             string     `json:"status"`
+	ExpiresAt          time.Time  `json:"expires_at"`
+	DailyUsageUSD      float64    `json:"daily_usage_usd"`
+	WeeklyUsageUSD     float64    `json:"weekly_usage_usd"`
+	MonthlyUsageUSD    float64    `json:"monthly_usage_usd"`
+	DailyWindowStart   *time.Time `json:"daily_window_start,omitempty"`
+	WeeklyWindowStart  *time.Time `json:"weekly_window_start,omitempty"`
+	MonthlyWindowStart *time.Time `json:"monthly_window_start,omitempty"`
+	DailyResetAt       *time.Time `json:"daily_reset_at,omitempty"`
+	WeeklyResetAt      *time.Time `json:"weekly_reset_at,omitempty"`
+	MonthlyResetAt     *time.Time `json:"monthly_reset_at,omitempty"`
+	Group              *Group     `json:"group"`
 }
 
 type sub2apiUsageWindowProgress struct {
@@ -2637,18 +2640,21 @@ func (s *sub2apiRelay) ListUserSubscriptions(ctx context.Context, userID int64) 
 
 func userSubscriptionFromSub2API(item sub2apiUserSubscription) UserSubscription {
 	return UserSubscription{
-		ID:              item.ID,
-		UserID:          item.UserID,
-		GroupID:         item.GroupID,
-		Status:          item.Status,
-		ExpiresAt:       item.ExpiresAt,
-		DailyUsageUSD:   item.DailyUsageUSD,
-		WeeklyUsageUSD:  item.WeeklyUsageUSD,
-		MonthlyUsageUSD: item.MonthlyUsageUSD,
-		DailyResetAt:    item.DailyResetAt,
-		WeeklyResetAt:   item.WeeklyResetAt,
-		MonthlyResetAt:  item.MonthlyResetAt,
-		Group:           item.Group,
+		ID:                 item.ID,
+		UserID:             item.UserID,
+		GroupID:            item.GroupID,
+		Status:             item.Status,
+		ExpiresAt:          item.ExpiresAt,
+		DailyUsageUSD:      item.DailyUsageUSD,
+		WeeklyUsageUSD:     item.WeeklyUsageUSD,
+		MonthlyUsageUSD:    item.MonthlyUsageUSD,
+		DailyResetAt:       item.DailyResetAt,
+		WeeklyResetAt:      item.WeeklyResetAt,
+		MonthlyResetAt:     item.MonthlyResetAt,
+		DailyWindowStart:   item.DailyWindowStart,
+		WeeklyWindowStart:  item.WeeklyWindowStart,
+		MonthlyWindowStart: item.MonthlyWindowStart,
+		Group:              item.Group,
 	}
 }
 
@@ -4422,6 +4428,9 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 		if result.QuotaErr != nil {
 			result.APIKeys = nil
 			result.Subscriptions = nil
+		} else {
+			// Best-effort enrichment: the quota card keeps working without it.
+			result.GroupRangeUsage = s.readGroupRangeUsage(ctx, request.RelayUserID, request.Params, result.APIKeys)
 		}
 	}
 	return result, nil
@@ -4476,6 +4485,81 @@ func (s *sub2apiRelay) getAdminUsageStatsForUser(ctx context.Context, relayUserI
 		return nil, fmt.Errorf("relay: subject usage dashboard stats: %w", err)
 	}
 	return &stats, nil
+}
+
+// getAdminUsageStatsForUserGroup reads one group's selected-range actual cost
+// for the subject. The admin stats endpoint accepts the same date range as the
+// personal trend read, so the quota card's range number and the usage chart
+// share one range definition. A group-less call is deliberately not used here:
+// the card is per group and multi-group users need their own split.
+func (s *sub2apiRelay) getAdminUsageStatsForUserGroup(ctx context.Context, relayUserID, groupID int64, params UserUsageDashboardParams) (*UserUsageDashboardStats, error) {
+	query := url.Values{}
+	query.Set("user_id", strconv.FormatInt(relayUserID, 10))
+	query.Set("group_id", strconv.FormatInt(groupID, 10))
+	addUserUsageDashboardQuery(query, params, false)
+	var stats UserUsageDashboardStats
+	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/usage/stats", query, &stats); err != nil {
+		return nil, fmt.Errorf("relay: group usage stats: %w", err)
+	}
+	return &stats, nil
+}
+
+const (
+	groupRangeUsageConcurrency = 4
+	groupRangeUsageTimeout     = 6 * time.Second
+)
+
+// readGroupRangeUsage reads the selected-range actual cost for every group that
+// can produce a quota card. It is best-effort: a failed group is omitted and the
+// card still renders its quota window values.
+func (s *sub2apiRelay) readGroupRangeUsage(ctx context.Context, relayUserID int64, params UserUsageDashboardParams, keys []APIKey) map[string]float64 {
+	groupIDs := make([]int64, 0, len(keys))
+	seen := make(map[int64]struct{}, len(keys))
+	for _, key := range keys {
+		if !strings.EqualFold(strings.TrimSpace(key.Status), "active") || key.Group == nil || key.Group.ID <= 0 {
+			continue
+		}
+		if _, ok := seen[key.Group.ID]; ok {
+			continue
+		}
+		seen[key.Group.ID] = struct{}{}
+		groupIDs = append(groupIDs, key.Group.ID)
+	}
+	if len(groupIDs) == 0 {
+		return nil
+	}
+
+	rangeCtx, cancel := context.WithTimeout(ctx, groupRangeUsageTimeout)
+	defer cancel()
+	var mu sync.Mutex
+	out := make(map[string]float64, len(groupIDs))
+	sem := make(chan struct{}, groupRangeUsageConcurrency)
+	var wg sync.WaitGroup
+	for _, groupID := range groupIDs {
+		groupID := groupID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-rangeCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			stats, err := s.getAdminUsageStatsForUserGroup(rangeCtx, relayUserID, groupID, params)
+			if err != nil || stats == nil {
+				return
+			}
+			mu.Lock()
+			out[strconv.FormatInt(groupID, 10)] = stats.TotalActualCost
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (s *sub2apiRelay) ReadRequestUsage(ctx context.Context, requestID string, limit int) ([]RequestUsage, error) {

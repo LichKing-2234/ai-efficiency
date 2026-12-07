@@ -245,7 +245,7 @@ func (s *Service) loadQuotaAuthoritative(ctx context.Context, subject *resolvedS
 	if result.QuotaErr != nil {
 		return relay.UserUsageGroupQuotaState{}, result.QuotaErr
 	}
-	return mergeGroupQuotas(result.APIKeys, result.Subscriptions, quotaWindow(params)), nil
+	return mergeGroupQuotas(result.APIKeys, result.Subscriptions, quotaWindow(params), result.GroupRangeUsage), nil
 }
 
 func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPoolUsageResponse, error) {
@@ -340,7 +340,7 @@ func quotaResult(result *relay.UserUsageOriginResult, now time.Time, params rela
 		return unavailableGroupQuotas(), QuotaFreshness{CacheStatus: "uncached", SourceStatus: "error"}
 	}
 	asOf := now.UTC()
-	return mergeGroupQuotas(result.APIKeys, result.Subscriptions, quotaWindow(params)), QuotaFreshness{
+	return mergeGroupQuotas(result.APIKeys, result.Subscriptions, quotaWindow(params), result.GroupRangeUsage), QuotaFreshness{
 		AsOf: &asOf, CacheStatus: "uncached", SourceStatus: "ok",
 	}
 }

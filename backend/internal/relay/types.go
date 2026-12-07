@@ -243,18 +243,21 @@ func StableProtocolCapabilities(group Group) ProtocolCapabilities {
 }
 
 type UserSubscription struct {
-	ID              int64      `json:"id"`
-	UserID          int64      `json:"user_id"`
-	GroupID         int64      `json:"group_id"`
-	Status          string     `json:"status"`
-	ExpiresAt       time.Time  `json:"expires_at"`
-	DailyUsageUSD   float64    `json:"daily_usage_usd"`
-	WeeklyUsageUSD  float64    `json:"weekly_usage_usd"`
-	MonthlyUsageUSD float64    `json:"monthly_usage_usd"`
-	DailyResetAt    *time.Time `json:"daily_reset_at,omitempty"`
-	WeeklyResetAt   *time.Time `json:"weekly_reset_at,omitempty"`
-	MonthlyResetAt  *time.Time `json:"monthly_reset_at,omitempty"`
-	Group           *Group     `json:"group,omitempty"`
+	ID                 int64      `json:"id"`
+	UserID             int64      `json:"user_id"`
+	GroupID            int64      `json:"group_id"`
+	Status             string     `json:"status"`
+	ExpiresAt          time.Time  `json:"expires_at"`
+	DailyUsageUSD      float64    `json:"daily_usage_usd"`
+	WeeklyUsageUSD     float64    `json:"weekly_usage_usd"`
+	MonthlyUsageUSD    float64    `json:"monthly_usage_usd"`
+	DailyResetAt       *time.Time `json:"daily_reset_at,omitempty"`
+	WeeklyResetAt      *time.Time `json:"weekly_reset_at,omitempty"`
+	MonthlyResetAt     *time.Time `json:"monthly_reset_at,omitempty"`
+	DailyWindowStart   *time.Time `json:"daily_window_start,omitempty"`
+	WeeklyWindowStart  *time.Time `json:"weekly_window_start,omitempty"`
+	MonthlyWindowStart *time.Time `json:"monthly_window_start,omitempty"`
+	Group              *Group     `json:"group,omitempty"`
 }
 
 // UserRelationship is one provider-directory identity with the complete
@@ -456,7 +459,11 @@ type UserUsageOriginResult struct {
 	SectionErrors map[string]error
 	APIKeys       []APIKey
 	Subscriptions []UserSubscription
-	QuotaErr      error
+	// GroupRangeUsage maps a relay group ID to the selected range's actual cost
+	// for this user. It is best-effort: a missing group means the range read was
+	// unavailable and the quota card keeps its window values only.
+	GroupRangeUsage map[string]float64
+	QuotaErr        error
 }
 
 type UserUsageDashboardRange struct {
@@ -537,6 +544,14 @@ type UserUsageGroupQuotaGroupItem struct {
 	IsUnlimited bool       `json:"is_unlimited"`
 	QuotaSource string     `json:"quota_source,omitempty"`
 	ResetAt     *time.Time `json:"reset_at,omitempty"`
+	// RangeUsedAmount is the selected range's actual cost for this group. It is
+	// absent when the relay range read failed; the quota window values below do
+	// not depend on it.
+	RangeUsedAmount *float64 `json:"range_used_amount,omitempty"`
+	// WindowStart is the start of the subscription quota window selected by the
+	// range span (daily/weekly/monthly). The card labels the window instead of
+	// presenting the window accumulation as a range total.
+	WindowStart *time.Time `json:"window_start,omitempty"`
 }
 
 type UserUsageGroupPoolUsageState struct {

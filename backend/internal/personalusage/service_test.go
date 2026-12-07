@@ -503,7 +503,7 @@ func TestQuotaPresentationUsesCurrentDailyWeeklyAndMonthlyWindows(t *testing.T) 
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			state := mergeGroupQuotas(keys, subscriptions, quotaWindow(tt.params))
+			state := mergeGroupQuotas(keys, subscriptions, quotaWindow(tt.params), nil)
 			if state.Status != "ok" || len(state.Groups) != 1 {
 				t.Fatalf("quota state = %+v", state)
 			}
@@ -512,6 +512,38 @@ func TestQuotaPresentationUsesCurrentDailyWeeklyAndMonthlyWindows(t *testing.T) 
 				t.Fatalf("quota group = %+v", group)
 			}
 		})
+	}
+}
+
+func TestQuotaPresentationAddsSelectedRangeAndQuotaWindowStart(t *testing.T) {
+	weeklyStart := time.Date(2026, 12, 4, 9, 19, 4, 0, time.UTC)
+	keys := []relay.APIKey{{
+		ID: 11, UserID: 7, Status: "active",
+		Group: &relay.Group{ID: 42, Name: "Group Alpha", Platform: "example", SubscriptionType: "subscription"},
+	}}
+	subscriptions := []relay.UserSubscription{{
+		ID: 12, UserID: 7, GroupID: 42, Status: "active",
+		WeeklyUsageUSD: 7.5, WeeklyWindowStart: &weeklyStart,
+	}}
+
+	state := mergeGroupQuotas(keys, subscriptions, "weekly", map[string]float64{"42": 12.34})
+	if state.Status != "ok" || len(state.Groups) != 1 {
+		t.Fatalf("quota state = %+v", state)
+	}
+	group := state.Groups[0]
+	if group.RangeUsedAmount == nil || *group.RangeUsedAmount != 12.34 {
+		t.Fatalf("range used = %v, want 12.34", group.RangeUsedAmount)
+	}
+	if group.WindowStart == nil || !group.WindowStart.Equal(weeklyStart) {
+		t.Fatalf("window start = %v, want %v", group.WindowStart, weeklyStart)
+	}
+	if group.UsedAmount == nil || *group.UsedAmount != 7.5 {
+		t.Fatalf("window used = %v, want 7.5", group.UsedAmount)
+	}
+
+	withoutRange := mergeGroupQuotas(keys, subscriptions, "weekly", nil)
+	if withoutRange.Groups[0].RangeUsedAmount != nil {
+		t.Fatalf("range used = %v, want nil when the range read is unavailable", withoutRange.Groups[0].RangeUsedAmount)
 	}
 }
 
