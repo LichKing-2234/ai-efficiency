@@ -573,33 +573,12 @@ type UserUsageGroupPoolUsageGroupItem struct {
 	// upstream accounts and the users sharing it.
 	Accounts []UserUsageGroupPoolUsageAccount `json:"accounts,omitempty"`
 	Members  []string                         `json:"members,omitempty"`
-	// AccountHealth is the Relay adapter's current ops read for the pool's
-	// upstream accounts. The personal usage service copies it onto Accounts so
-	// the tooltip can show one account's rate and health without another read.
-	AccountHealth []UserUsageGroupPoolUsageAccountHealth `json:"account_health,omitempty"`
-	HealthWindow  string                                 `json:"health_window,omitempty"`
+	// GroupOps is the group's Sub2API ops overview subset, copied verbatim. It
+	// is the same number the admin Ops Monitoring surface shows, including
+	// TTFT and infrastructure, so it is not an account-level metric.
+	GroupOps *GroupOpsSummary `json:"group_ops,omitempty"`
 }
 
-// AccountOpsHealth is one account's current upstream ops facts. Rate and Health
-// are nil when the upstream reported no traffic in the window; callers then show
-// "no data" instead of a fabricated zero.
-type AccountOpsHealth struct {
-	AccountID int64 `json:"account_id"`
-	// Status is "ok", "no_data" (the window has zero requests), or
-	// "unavailable" (the Relay ops read failed or timed out).
-	Status string `json:"status"`
-	// UpstreamErrorRate is a fraction (0.12 = 12%) and may exceed 1 when
-	// upstream attempts outnumber requests.
-	UpstreamErrorRate  *float64 `json:"upstream_error_rate,omitempty"`
-	UpstreamErrorCount *int64   `json:"upstream_error_count,omitempty"`
-	RequestCount       *int64   `json:"request_count,omitempty"`
-	// Health is 100 - upstream_error_rate * 100, clamped to 0..100.
-	Health *float64 `json:"health,omitempty"`
-}
-
-// UserUsageGroupPoolUsageAccountHealth is the pool-tooltip alias of the shared
-// account ops health projection.
-type UserUsageGroupPoolUsageAccountHealth = AccountOpsHealth
 
 // UserUsageGroupPoolUsageAccount is the tooltip projection of one upstream
 // account behind a pool. It carries the display name and plan type; the managed
@@ -608,15 +587,6 @@ type UserUsageGroupPoolUsageAccount struct {
 	ID       int64  `json:"id"`
 	Name     string `json:"name"`
 	PlanType string `json:"plan_type,omitempty"`
-	// Current upstream ops facts, populated for managed pools only. Nil means
-	// no traffic in the health window (or the upstream read was unavailable).
-	UpstreamErrorRate  *float64 `json:"upstream_error_rate,omitempty"`
-	UpstreamErrorCount *int64   `json:"upstream_error_count,omitempty"`
-	RequestCount       *int64   `json:"request_count,omitempty"`
-	Health             *float64 `json:"health,omitempty"`
-	// HealthStatus distinguishes "no_data" from "unavailable"; empty means the
-	// account was not part of a managed pool read.
-	HealthStatus string `json:"health_status,omitempty"`
 }
 
 type TeamUserUsageStats struct {
@@ -698,4 +668,48 @@ type GroupRateMultiplierInput struct {
 	UserID         int64    `json:"user_id"`
 	RateMultiplier *float64 `json:"rate_multiplier,omitempty"`
 	RPMOverride    *int     `json:"rpm_override,omitempty"`
+}
+
+// GroupOpsSummary is the display-only subset of one group's Sub2API ops
+// overview. Every value is copied from the upstream payload; nothing is
+// recomputed, so it matches the admin Ops Monitoring surface exactly.
+type GroupOpsSummary struct {
+	GroupID int64 `json:"group_id"`
+	// HealthScore is Sub2API's own composite group score (0-100). It includes
+	// TTFT and infrastructure, so it is not an account-level metric.
+	HealthScore       *int     `json:"health_score,omitempty"`
+	UpstreamErrorRate *float64 `json:"upstream_error_rate,omitempty"`
+	ErrorRate         *float64 `json:"error_rate,omitempty"`
+	SLA               *float64 `json:"sla,omitempty"`
+	RequestCountSLA   *int64   `json:"request_count_sla,omitempty"`
+	TTFTP99Ms         *int64   `json:"ttft_p99_ms,omitempty"`
+}
+
+// ParseGroupOpsSummary extracts the display subset from one raw overview. A
+// field the upstream omitted stays nil rather than becoming a zero.
+func ParseGroupOpsSummary(groupID int64, overview json.RawMessage) GroupOpsSummary {
+	summary := GroupOpsSummary{GroupID: groupID}
+	if len(overview) == 0 {
+		return summary
+	}
+	var payload struct {
+		HealthScore       *int     `json:"health_score"`
+		UpstreamErrorRate *float64 `json:"upstream_error_rate"`
+		ErrorRate         *float64 `json:"error_rate"`
+		SLA               *float64 `json:"sla"`
+		RequestCountSLA   *int64   `json:"request_count_sla"`
+		TTFT              struct {
+			P99 *int64 `json:"p99_ms"`
+		} `json:"ttft"`
+	}
+	if err := json.Unmarshal(overview, &payload); err != nil {
+		return summary
+	}
+	summary.HealthScore = payload.HealthScore
+	summary.UpstreamErrorRate = payload.UpstreamErrorRate
+	summary.ErrorRate = payload.ErrorRate
+	summary.SLA = payload.SLA
+	summary.RequestCountSLA = payload.RequestCountSLA
+	summary.TTFTP99Ms = payload.TTFT.P99
+	return summary
 }

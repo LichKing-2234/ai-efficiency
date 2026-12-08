@@ -146,17 +146,11 @@ func TestGroupPoolUsageAttachesManagedPoolAccountsAndMembers(t *testing.T) {
 	}
 }
 
-func TestGroupPoolUsageMergesPerAccountHealth(t *testing.T) {
+func TestGroupPoolUsageKeepsGroupOpsBesideAccounts(t *testing.T) {
 	service, _, userID, _ := createPersonalUsageFixture(t, true)
 	stub := newPoolContextStub()
-	rate := 0.12
-	health := 88.0
-	stub.pool.Groups[0].AccountHealth = []relay.UserUsageGroupPoolUsageAccountHealth{{
-		AccountID:         1,
-		UpstreamErrorRate: &rate,
-		Health:            &health,
-	}}
-	stub.pool.Groups[0].HealthWindow = "1h"
+	score := 63
+	stub.pool.Groups[0].GroupOps = &relay.GroupOpsSummary{GroupID: 42, HealthScore: &score}
 	service.resolver.(*providerResolverStub).provider = stub
 
 	providerRow, err := service.client.RelayProvider.Query().Only(context.Background())
@@ -178,20 +172,11 @@ func TestGroupPoolUsageMergesPerAccountHealth(t *testing.T) {
 		t.Fatalf("GroupPoolUsage() error = %v", err)
 	}
 	group := response.PoolUsage.Groups[0]
-	if len(group.AccountHealth) != 0 {
-		t.Fatalf("internal account health leaked to the response: %+v", group.AccountHealth)
+	if group.GroupOps == nil || group.GroupOps.HealthScore == nil || *group.GroupOps.HealthScore != 63 {
+		t.Fatalf("group ops = %+v, want health_score 63", group.GroupOps)
 	}
 	if len(group.Accounts) != 2 {
 		t.Fatalf("accounts = %+v", group.Accounts)
-	}
-	if group.Accounts[0].ID != 1 || group.Accounts[0].Health == nil || *group.Accounts[0].Health != health {
-		t.Fatalf("account 1 health = %+v", group.Accounts[0])
-	}
-	if group.Accounts[0].UpstreamErrorRate == nil || *group.Accounts[0].UpstreamErrorRate != rate {
-		t.Fatalf("account 1 rate = %+v", group.Accounts[0])
-	}
-	if group.Accounts[1].ID != 2 || group.Accounts[1].Health != nil || group.Accounts[1].UpstreamErrorRate != nil {
-		t.Fatalf("account 2 health = %+v", group.Accounts[1])
 	}
 }
 

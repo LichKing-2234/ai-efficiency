@@ -40,25 +40,21 @@ function planTypeLabel(value?: string) {
   return planTypeLabels[value] ?? value
 }
 
-function formatPoolRate(value?: number | null) {
+function formatGroupRate(value?: number | null) {
   if (value == null || !Number.isFinite(value)) return '—'
-  return `${(value * 100).toFixed(1)}%`
+  return `${(value * 100).toFixed(2)}%`
 }
 
-function formatPoolHealth(value?: number | null) {
+function formatGroupScore(value?: number | null) {
   if (value == null || !Number.isFinite(value)) return '—'
-  return value.toFixed(1)
+  return String(Math.round(value))
 }
 
-function poolHealthClass(value?: number | null) {
+function groupScoreClass(value?: number | null) {
   if (value == null) return 'opacity-60'
-  if (value >= 95) return 'text-emerald-300'
-  if (value >= 85) return 'text-amber-300'
+  if (value >= 90) return 'text-emerald-300'
+  if (value >= 60) return 'text-amber-300'
   return 'text-red-300'
-}
-
-function hasPoolHealth(account: { upstream_error_rate?: number | null; health?: number | null }) {
-  return account.upstream_error_rate != null || account.health != null
 }
 
 onMounted(() => {
@@ -118,27 +114,24 @@ onBeforeUnmount(() => {
       <div v-if="item.accounts?.length" class="mt-2">
         <p class="opacity-75">{{ t('usageDashboard.poolUsageAccounts') }}</p>
         <ul class="mt-1">
-          <li v-for="account in item.accounts" :key="account.id">
-            <div class="break-all">
-              #{{ account.id }} {{ account.name }}
-              <template v-if="account.plan_type"> · {{ planTypeLabel(account.plan_type) }}</template>
-            </div>
-            <div v-if="hasPoolHealth(account)" class="mt-0.5 text-[11px] opacity-80">
-              {{ t('usageDashboard.poolUsageAccountWindow') }} ·
-              {{ t('usageDashboard.poolUsageAccountRate', { rate: formatPoolRate(account.upstream_error_rate) }) }} ·
-              <span :class="poolHealthClass(account.health)">
-                {{ t('usageDashboard.poolUsageAccountHealth', { health: formatPoolHealth(account.health) }) }}
-              </span>
-            </div>
-            <div v-else-if="account.health_status === 'unavailable'" class="mt-0.5 text-[11px] opacity-60">
-              {{ t('usageDashboard.poolUsageAccountUnavailable') }}
-            </div>
-            <div v-else class="mt-0.5 text-[11px] opacity-60">
-              {{ t('usageDashboard.poolUsageAccountNoData') }}
-            </div>
+          <li v-for="account in item.accounts" :key="account.id" class="break-all">
+            #{{ account.id }} {{ account.name }}
+            <template v-if="account.plan_type"> · {{ planTypeLabel(account.plan_type) }}</template>
           </li>
         </ul>
-        <p class="mt-2 text-[11px] opacity-60">{{ t('usageDashboard.poolUsageAccountHealthHelp') }}</p>
+      </div>
+      <div v-if="item.group_ops" class="mt-2 border-t border-white/15 pt-2">
+        <p class="flex items-baseline justify-between gap-3">
+          <span class="opacity-75">{{ t('usageDashboard.poolUsageGroupHealth') }}</span>
+          <span :class="groupScoreClass(item.group_ops.health_score)" class="text-sm font-semibold tabular-nums">
+            {{ formatGroupScore(item.group_ops.health_score) }}
+          </span>
+        </p>
+        <p class="mt-1 text-[11px] opacity-70">
+          {{ t('usageDashboard.poolUsageGroupRate', { rate: formatGroupRate(item.group_ops.upstream_error_rate) }) }}
+          · {{ t('usageDashboard.poolUsageGroupTtft', { ms: item.group_ops.ttft_p99_ms ?? '—' }) }}
+        </p>
+        <p class="mt-1 text-[11px] opacity-55">{{ t('usageDashboard.poolUsageGroupHealthHelp') }}</p>
       </div>
       <div v-if="item.members?.length" class="mt-2">
         <p class="opacity-75">{{ t('usageDashboard.poolUsageMembers', { count: item.members.length }) }}</p>

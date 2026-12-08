@@ -284,10 +284,7 @@ func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPo
 		if cacheErr != nil {
 			return unavailablePoolUsageResponse(), nil
 		}
-		groups := append([]relay.UserUsageGroupPoolUsageGroupItem(nil), result.Value.Groups...)
-		s.attachPoolContext(ctx, subject, groups)
-		clearPoolAccountHealth(groups)
-		result.Value.Groups = groups
+		s.attachPoolContext(ctx, subject, result.Value.Groups)
 		asOf := result.AsOf
 		return &GroupPoolUsageResponse{
 			PoolUsage: result.Value,
@@ -302,10 +299,7 @@ func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPo
 	if err != nil {
 		return unavailablePoolUsageResponse(), nil
 	}
-	groups := append([]relay.UserUsageGroupPoolUsageGroupItem(nil), pool.Groups...)
-	s.attachPoolContext(ctx, subject, groups)
-	clearPoolAccountHealth(groups)
-	pool.Groups = groups
+	s.attachPoolContext(ctx, subject, pool.Groups)
 	return &GroupPoolUsageResponse{
 		PoolUsage: pool,
 		PoolUsageFreshness: PoolUsageFreshness{

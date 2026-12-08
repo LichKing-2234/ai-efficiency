@@ -61,29 +61,36 @@ scope responses also report `impersonation_enabled`, which is true only when
 
 ## Current account health
 
+Health is **group-scoped in Sub2API**: the only upstream health score is the
+composite group score the admin Ops Monitoring surface shows. The owner surface
+therefore displays that same number instead of deriving a second, per-account
+score. Two accounts in one group legitimately show the same score.
+
 `POST /user/owner-accounts/health` accepts `{account_ids: []}` for at most 100
 ids. It resolves the same email-derived ownership as the usage batch: an id that
 is not one of the caller's accounts returns `account-not-found` in `errors` and
-is never distinguished from a missing account. It reads two sub2api admin ops
-totals per account over the **last hour**:
+is never distinguished from a missing account. For each owned account it takes
+the account's **primary group** (the first group in upstream priority order) and
+reads that group's overview over the **last hour**:
 
-- `/admin/ops/upstream-errors?account_id=...` (upstream attempts, including
-  429/529 and recovered rows)
-- `/admin/ops/requests?account_id=...` (all successful and failed requests)
+- `/admin/ops/dashboard/overview?group_id=...` — the same call Ops Monitoring
+  makes, so the two surfaces cannot disagree.
 
-`upstream_error_rate = upstream_error_count / request_count` (a fraction, may
-exceed 1); `health = max(0, 100 - upstream_error_rate * 100)`. Each item carries
-`status`: `ok`, `no_data` (zero requests), or `unavailable` (the ops read failed
-or timed out). `upstream_error_rate` and `health` are omitted for `no_data` and
-`unavailable`; the page renders a no-request or unavailable state rather than a
-fabricated 100. The read is best-effort and bounded to a 5-second budget, 2
-seconds per account, and four concurrent accounts; one account's failure does
-not fail the batch.
+Each item is `{account_id, group_id, group_ops}` where `group_ops` carries the
+display subset copied verbatim from the upstream payload: `health_score`,
+`upstream_error_rate`, `error_rate`, `sla`, `request_count_sla`, and `ttft_p99_ms`.
+A field the upstream omitted stays absent rather than becoming a zero.
+`group_ops` is omitted when the group read failed or timed out; the page then
+renders an unavailable state rather than a fabricated score.
 
-The denominator is all requests, not the SLA denominator, and the numerator
-includes 429/529. This is deliberately a per-account diagnostic, not the
-admin-only Ops Monitoring group `upstream_error_rate`, which excludes 429/529
-and is group-scoped.
+The read is best-effort and bounded to a 5-second budget, 2 seconds per group,
+and four concurrent groups; one group's failure does not fail the batch. Because
+the score is group-scoped, the page labels it as the group health score and says
+it includes the whole group's TTFT and infrastructure.
+
+The same subset is attached to each managed pool row in
+`/user/usage/group-pool-usage` as `group_ops`, so the OAuth pool tooltip shows the
+identical number.
 
 ## Staging owner impersonation
 

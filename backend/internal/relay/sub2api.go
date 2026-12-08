@@ -2741,16 +2741,17 @@ func mergeSubscriptionProgress(base, progress UserSubscription) UserSubscription
 }
 
 const (
-	// poolAccountHealthWindow is the "current" window shown in the pool tooltip.
-	poolAccountHealthWindow = time.Hour
-	// poolAccountHealthBudget bounds the whole per-account health fan-out so a
-	// slow ops API cannot hold the pool snapshot indefinitely.
-	poolAccountHealthBudget = 5 * time.Second
-	// poolAccountHealthCallTimeout bounds one account's two ops reads.
-	poolAccountHealthCallTimeout = 2 * time.Second
-	// poolAccountHealthConcurrency keeps the fan-out small: a pool normally has
-	// a handful of upstream accounts, not hundreds.
-	poolAccountHealthConcurrency = 4
+	// poolGroupOpsWindow is the "current" window shown in the pool tooltip. It
+	// matches the admin Ops Monitoring default so both surfaces agree.
+	poolGroupOpsWindow = time.Hour
+	// poolGroupOpsBudget bounds the whole per-group ops fan-out so a slow ops
+	// API cannot hold the pool snapshot indefinitely.
+	poolGroupOpsBudget = 5 * time.Second
+	// poolGroupOpsCallTimeout bounds one group's ops read.
+	poolGroupOpsCallTimeout = 2 * time.Second
+	// poolGroupOpsConcurrency keeps the fan-out small: a user belongs to a few
+	// pools, not hundreds.
+	poolGroupOpsConcurrency = 4
 )
 
 func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []int64) (UserUsageGroupPoolUsageState, error) {
@@ -2799,7 +2800,7 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 	if err != nil {
 		return UserUsageGroupPoolUsageState{}, err
 	}
-	healthByAccount := s.readPoolAccountHealth(ctx, orderedAccountIDs)
+	groupOpsByGroup := s.readPoolGroupOps(ctx, orderedGroupIDs)
 
 	now := time.Now().UTC()
 	result := UserUsageGroupPoolUsageState{Status: "ok", Groups: make([]UserUsageGroupPoolUsageGroupItem, 0, len(orderedGroupIDs))}
@@ -2835,14 +2836,7 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 		if validCount < len(accountIDs) {
 			status = "partial"
 		}
-		accountHealth := make([]UserUsageGroupPoolUsageAccountHealth, 0, len(accountIDs))
-		for accountID := range accountIDs {
-			if health, ok := healthByAccount[accountID]; ok {
-				accountHealth = append(accountHealth, health)
-			}
-		}
-		sort.Slice(accountHealth, func(i, j int) bool { return accountHealth[i].AccountID < accountHealth[j].AccountID })
-		result.Groups = append(result.Groups, UserUsageGroupPoolUsageGroupItem{
+		item := UserUsageGroupPoolUsageGroupItem{
 			GroupID:                  strconv.FormatInt(groupID, 10),
 			Status:                   status,
 			AverageWeeklyUtilization: totalUtilization / float64(validCount),
@@ -2850,9 +2844,11 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 			TotalActiveOAuthAccounts: len(accountIDs),
 			NextResetAt:              nextResetAt,
 			AsOf:                     asOf,
-			AccountHealth:            accountHealth,
-			HealthWindow:             "1h",
-		})
+		}
+		if ops, ok := groupOpsByGroup[groupID]; ok {
+			item.GroupOps = ops
+		}
+		result.Groups = append(result.Groups, item)
 	}
 	if len(result.Groups) == 0 {
 		result.Status = "empty"
@@ -2860,29 +2856,28 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 	return result, nil
 }
 
-// readPoolAccountHealth reads each account's current upstream error and request
-// totals for the pool tooltip. It is best-effort: a slow or failing account is
-// returned as "unavailable", and the pool snapshot still returns.
-func (s *sub2apiRelay) readPoolAccountHealth(ctx context.Context, accountIDs []int64) map[int64]UserUsageGroupPoolUsageAccountHealth {
-	result := make(map[int64]UserUsageGroupPoolUsageAccountHealth, len(accountIDs))
-	for _, accountID := range accountIDs {
-		if accountID > 0 {
-			result[accountID] = UserUsageGroupPoolUsageAccountHealth{AccountID: accountID, Status: "unavailable"}
-		}
-	}
-	if len(accountIDs) == 0 {
+// readPoolGroupOps reads each pool group's Sub2API ops overview and keeps only
+// the display subset. It is best-effort: a failing group simply has no summary
+// and the pool snapshot still returns.
+func (s *sub2apiRelay) readPoolGroupOps(ctx context.Context, groupIDs []int64) map[int64]*GroupOpsSummary {
+	result := make(map[int64]*GroupOpsSummary, len(groupIDs))
+	if len(groupIDs) == 0 {
 		return result
 	}
-	healthCtx, cancel := context.WithTimeout(ctx, poolAccountHealthBudget)
+	reader, ok := any(s).(GroupOpsHealthReader)
+	if !ok {
+		return result
+	}
+	opsCtx, cancel := context.WithTimeout(ctx, poolGroupOpsBudget)
 	defer cancel()
 	end := time.Now().UTC()
-	start := end.Add(-poolAccountHealthWindow)
+	start := end.Add(-poolGroupOpsWindow)
 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, poolAccountHealthConcurrency)
-	for _, accountID := range accountIDs {
-		if accountID <= 0 {
+	sem := make(chan struct{}, poolGroupOpsConcurrency)
+	for _, groupID := range groupIDs {
+		if groupID <= 0 {
 			continue
 		}
 		wg.Add(1)
@@ -2891,66 +2886,23 @@ func (s *sub2apiRelay) readPoolAccountHealth(ctx context.Context, accountIDs []i
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-healthCtx.Done():
+			case <-opsCtx.Done():
 				return
 			}
-			callCtx, callCancel := context.WithTimeout(healthCtx, poolAccountHealthCallTimeout)
+			callCtx, callCancel := context.WithTimeout(opsCtx, poolGroupOpsCallTimeout)
 			defer callCancel()
-			health, err := s.ReadAccountOpsHealth(callCtx, id, start, end)
+			health, err := reader.ReadGroupOpsHealth(callCtx, id, start, end)
 			if err != nil {
 				return
 			}
+			summary := ParseGroupOpsSummary(id, health.Overview)
 			mu.Lock()
-			result[id] = *health
+			result[id] = &summary
 			mu.Unlock()
-		}(accountID)
+		}(groupID)
 	}
 	wg.Wait()
 	return result
-}
-
-// ReadAccountOpsHealth reads the two ops totals behind one account's current
-// upstream error rate. The denominator is all requests in the window, so the
-// ratio is intentionally an "attempts / requests" diagnostic rather than the
-// SLA-aligned ops overview rate.
-func (s *sub2apiRelay) ReadAccountOpsHealth(ctx context.Context, accountID int64, start, end time.Time) (*AccountOpsHealth, error) {
-	query := url.Values{}
-	query.Set("account_id", strconv.FormatInt(accountID, 10))
-	query.Set("start_time", start.UTC().Format(time.RFC3339))
-	query.Set("end_time", end.UTC().Format(time.RFC3339))
-	query.Set("page", "1")
-	query.Set("page_size", "1")
-
-	var upstream struct {
-		Total int64 `json:"total"`
-	}
-	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/ops/upstream-errors", query, &upstream); err != nil {
-		return nil, err
-	}
-	var requests struct {
-		Total int64 `json:"total"`
-	}
-	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/ops/requests", query, &requests); err != nil {
-		return nil, err
-	}
-
-	upstreamCount := upstream.Total
-	requestCount := requests.Total
-	health := &AccountOpsHealth{
-		AccountID:          accountID,
-		Status:             "no_data",
-		UpstreamErrorCount: &upstreamCount,
-		RequestCount:       &requestCount,
-	}
-	if requestCount <= 0 {
-		return health, nil
-	}
-	rate := math.Round((float64(upstreamCount)/float64(requestCount))*10000) / 10000
-	score := math.Round(math.Max(0, 100*(1-rate))*10) / 10
-	health.Status = "ok"
-	health.UpstreamErrorRate = &rate
-	health.Health = &score
-	return health, nil
 }
 
 func (s *sub2apiRelay) listActiveOAuthAccountsByGroup(ctx context.Context, groupID int64) ([]sub2apiAccountSummary, error) {

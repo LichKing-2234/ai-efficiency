@@ -800,8 +800,9 @@ func equalStrings(left, right []string) bool {
 	return true
 }
 
-// TestOwnerAccountHealthBatch covers the owner-page current health read:
-// ownership, per-account rate/health, no-data, and unknown ids.
+// TestOwnerAccountHealthBatch covers the owner-page current health read: it is
+// one group ops overview per owned account's primary group, copied verbatim,
+// with unknown ids rejected.
 func TestOwnerAccountHealthBatch(t *testing.T) {
 	env := setupOwnerAccountEnv(t, nil)
 	env.upstream.setAccounts(
@@ -809,8 +810,17 @@ func TestOwnerAccountHealthBatch(t *testing.T) {
 		ownerAccountWire(12, "Alice", "alice@example.com", "openai", "oauth"),
 		ownerAccountWire(18, "Bob", "bob@example.org", "openai", "oauth"),
 	)
-	env.upstream.setHealth(11, 2, 100)
-	env.upstream.setHealth(12, 0, 0)
+	// ownerAccountWire already carries group 5 ("Group Alpha").
+	// The upstream overview is passed through untouched; the page reads only
+	// the display subset.
+	env.upstream.setGroupOps(5, map[string]any{
+		"health_score":        63,
+		"upstream_error_rate": 0.0017,
+		"error_rate":          0.0017,
+		"sla":                 0.9983,
+		"request_count_sla":   592,
+		"ttft":                map[string]any{"p99_ms": 82077},
+	})
 
 	response := env.request(http.MethodPost, "/api/v1/user/owner-accounts/health", map[string]any{
 		"account_ids": []int64{11, 12, 18, 999},
@@ -826,22 +836,24 @@ func TestOwnerAccountHealthBatch(t *testing.T) {
 	if !ok || len(items) != 2 {
 		t.Fatalf("items = %#v, want two owned accounts", data["items"])
 	}
-	first, ok := items[0].(map[string]any)
-	if !ok || first["account_id"] != float64(11) || first["status"] != "ok" {
-		t.Fatalf("first item = %#v", items[0])
-	}
-	if got := first["upstream_error_rate"]; got != 0.02 {
-		t.Fatalf("account 11 rate = %v, want 0.02", got)
-	}
-	if got := first["health"]; got != float64(98) {
-		t.Fatalf("account 11 health = %v, want 98", got)
-	}
-	second, ok := items[1].(map[string]any)
-	if !ok || second["account_id"] != float64(12) || second["status"] != "no_data" {
-		t.Fatalf("second item = %#v", items[1])
-	}
-	if _, exists := second["upstream_error_rate"]; exists {
-		t.Fatalf("no-data item carries a rate: %#v", second)
+	for index, wantID := range []float64{11, 12} {
+		item, ok := items[index].(map[string]any)
+		if !ok {
+			t.Fatalf("item %d = %#v", index, items[index])
+		}
+		if item["account_id"] != wantID || item["group_id"] != float64(5) {
+			t.Fatalf("item %d = %#v, want account %v in group 5", index, item, wantID)
+		}
+		ops, ok := item["group_ops"].(map[string]any)
+		if !ok {
+			t.Fatalf("item %d group_ops = %#v", index, item["group_ops"])
+		}
+		if ops["health_score"] != float64(63) {
+			t.Fatalf("item %d health_score = %v, want 63", index, ops["health_score"])
+		}
+		if ops["ttft_p99_ms"] != float64(82077) {
+			t.Fatalf("item %d ttft_p99_ms = %v, want 82077", index, ops["ttft_p99_ms"])
+		}
 	}
 
 	errors, ok := data["errors"].([]any)
