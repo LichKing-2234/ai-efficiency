@@ -3,7 +3,6 @@ package relay_test
 import (
 	"context"
 	"encoding/json"
-	"math"
 	"net/http"
 	"sort"
 	"testing"
@@ -78,25 +77,20 @@ func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots
 		})
 	})
 
-	healthTotals := map[string][2]int64{
-		"1": {2, 100},
-		"2": {5, 20},
-		"5": {1, 10},
-		"6": {0, 0},
-	}
-	mux.HandleFunc("/api/v1/admin/ops/upstream-errors", func(w http.ResponseWriter, r *http.Request) {
-		accountID := r.URL.Query().Get("account_id")
-		if got := r.URL.Query().Get("page_size"); got != "1" {
-			t.Errorf("upstream-errors page_size = %q, want 1", got)
+	// Each pool group's ops overview is passed through: the tooltip shows the
+	// same health_score the admin Ops Monitoring surface shows.
+	mux.HandleFunc("/api/v1/admin/ops/dashboard/overview", func(w http.ResponseWriter, r *http.Request) {
+		groupID := r.URL.Query().Get("group_id")
+		scores := map[string]map[string]any{
+			"42": {"health_score": 63, "upstream_error_rate": 0.0, "ttft": map[string]any{"p99_ms": 82077}},
+			"43": {"health_score": 41, "upstream_error_rate": 0.25, "ttft": map[string]any{"p99_ms": 12000}},
 		}
-		writeOriginEnvelope(w, map[string]any{"items": []any{}, "total": healthTotals[accountID][0]})
-	})
-	mux.HandleFunc("/api/v1/admin/ops/requests", func(w http.ResponseWriter, r *http.Request) {
-		accountID := r.URL.Query().Get("account_id")
-		if got := r.URL.Query().Get("page_size"); got != "1" {
-			t.Errorf("requests page_size = %q, want 1", got)
+		payload, ok := scores[groupID]
+		if !ok {
+			http.Error(w, "unknown group", http.StatusBadGateway)
+			return
 		}
-		writeOriginEnvelope(w, map[string]any{"items": []any{}, "total": healthTotals[accountID][1]})
+		writeOriginEnvelope(w, payload)
 	})
 
 	reader := newTestProvider(t, mux).(relay.GroupOAuthPoolUsageReader)
@@ -123,44 +117,16 @@ func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots
 		t.Fatalf("group 43 = %+v", group43)
 	}
 
-	health42 := make(map[int64]relay.UserUsageGroupPoolUsageAccountHealth, len(group42.AccountHealth))
-	for _, health := range group42.AccountHealth {
-		health42[health.AccountID] = health
+	if group42.GroupOps == nil || group42.GroupOps.HealthScore == nil || *group42.GroupOps.HealthScore != 63 {
+		t.Fatalf("group 42 ops = %+v, want health_score 63", group42.GroupOps)
 	}
-	if len(health42) != 3 {
-		t.Fatalf("group 42 health = %+v, want three accounts", group42.AccountHealth)
+	if group42.GroupOps.TTFTP99Ms == nil || *group42.GroupOps.TTFTP99Ms != 82077 {
+		t.Fatalf("group 42 ttft = %+v", group42.GroupOps)
 	}
-	assertPoolHealth(t, health42[1], 0.02, 98)
-	assertPoolHealth(t, health42[2], 0.25, 75)
-	if health, ok := health42[6]; !ok || health.Status != "no_data" || health.UpstreamErrorRate != nil || health.Health != nil {
-		t.Fatalf("account 6 health = %+v, want no_data without a rate", health42[6])
-	}
-	if got := group42.HealthWindow; got != "1h" {
-		t.Fatalf("group 42 health window = %q, want 1h", got)
+	if group43.GroupOps == nil || group43.GroupOps.HealthScore == nil || *group43.GroupOps.HealthScore != 41 {
+		t.Fatalf("group 43 ops = %+v, want health_score 41", group43.GroupOps)
 	}
 
-	health43 := make(map[int64]relay.UserUsageGroupPoolUsageAccountHealth, len(group43.AccountHealth))
-	for _, health := range group43.AccountHealth {
-		health43[health.AccountID] = health
-	}
-	if len(health43) != 2 {
-		t.Fatalf("group 43 health = %+v, want two accounts", group43.AccountHealth)
-	}
-	assertPoolHealth(t, health43[2], 0.25, 75)
-	assertPoolHealth(t, health43[5], 0.1, 90)
-}
-
-func assertPoolHealth(t *testing.T, health relay.UserUsageGroupPoolUsageAccountHealth, wantRate, wantHealth float64) {
-	t.Helper()
-	if health.Status != "ok" {
-		t.Fatalf("account %d status = %q, want ok", health.AccountID, health.Status)
-	}
-	if health.UpstreamErrorRate == nil || math.Abs(*health.UpstreamErrorRate-wantRate) > 1e-9 {
-		t.Fatalf("account %d rate = %v, want %v", health.AccountID, health.UpstreamErrorRate, wantRate)
-	}
-	if health.Health == nil || math.Abs(*health.Health-wantHealth) > 1e-9 {
-		t.Fatalf("account %d health = %v, want %v", health.AccountID, health.Health, wantHealth)
-	}
 }
 
 func equalInt64s(left, right []int64) bool {

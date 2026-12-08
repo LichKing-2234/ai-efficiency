@@ -339,31 +339,23 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
   whose response-header timeout matches, while the shared client keeps its
   stricter limits.
 
-### Pool tooltip account health
+### Pool tooltip group health
 
-The managed OAuth pool tooltip shows each upstream account's current
-(last-one-hour) upstream error rate and a derived health value. The Relay
-adapter reads two sub2api admin ops totals per account:
+The managed OAuth pool tooltip shows the pool group's Sub2API ops overview
+subset. Health is group-scoped upstream, so the tooltip shows the same
+`health_score` the admin Ops Monitoring surface shows rather than a derived
+per-account score.
 
-- `GET /admin/ops/upstream-errors?account_id=...&start_time=...&end_time=...`
-  (the upstream error count; includes 429/529 and recovered attempts)
-- `GET /admin/ops/requests?account_id=...&start_time=...&end_time=...`
-  (all successful and failed requests in the window)
+The Relay adapter calls `/admin/ops/dashboard/overview?group_id=...` over the
+last hour per pooled group and keeps only the display subset: `health_score`,
+`upstream_error_rate`, `error_rate`, `sla`, `request_count_sla`, and
+`ttft_p99_ms`. Every value is copied verbatim; a field the upstream omitted stays
+absent rather than becoming a zero.
 
-`upstream_error_rate = upstream_error_count / request_count`; `health =
-max(0, 100 - upstream_error_rate * 100)`, rounded to one decimal, higher is
-better. `health_status` is `ok`, `no_data` (the window has zero requests), or
-`unavailable` (the ops read failed or timed out). Both values are nil for
-`no_data` and `unavailable`; the tooltip renders "no requests in the last hour"
-or "account health temporarily unavailable" rather than a fabricated 100. The
-read is best-effort and bounded (5s total, 2s per account, 4 concurrent): one
-failed account keeps its unavailable state and the rest of the pool snapshot
-still renders.
-
-The denominator is all requests, not the SLA denominator, and the numerator
-includes 429/529. This is deliberately a per-account diagnostic, not the
-admin-only Ops Monitoring group `upstream_error_rate`, which excludes 429/529
-and is group-scoped. The tooltip labels the window and states the formula.
+The read is best-effort and bounded (5s total, 2s per group, 4 concurrent): a
+failed group simply has no `group_ops` and the rest of the pool snapshot still
+renders. Because the score includes the whole group's TTFT and infrastructure,
+the tooltip states that it is not an account-level metric.
 
 ## Failure Boundaries
 

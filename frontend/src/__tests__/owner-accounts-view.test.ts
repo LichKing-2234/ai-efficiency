@@ -347,12 +347,16 @@ describe('owner account sections', () => {
     expect(apiCost.findComponent({ name: 'ElTooltip' }).props('content')).toContain('9.99')
   })
 
-  it('renders the current upstream error rate and health for an owned account', async () => {
+  it('renders the Sub2API group health score for an owned account', async () => {
     vi.mocked(getOwnerAccountHealth).mockResolvedValue({
       data: {
         data: {
           window: '1h',
-          items: [{ account_id: 1, status: 'ok', upstream_error_rate: 0.1234, health: 87.7 }],
+          items: [{
+            account_id: 1,
+            group_id: 5,
+            group_ops: { group_id: 5, health_score: 63, upstream_error_rate: 0.0017, ttft_p99_ms: 82077 },
+          }],
           errors: [],
         },
       },
@@ -361,8 +365,9 @@ describe('owner account sections', () => {
     await flushPromises()
 
     const health = wrapper.get('[data-testid="owner-account-current-health"]')
-    expect(health.text()).toContain('Upstream error rate 12.3%')
-    expect(health.text()).toContain('Health 87.7')
+    expect(health.text()).toContain('Health score 63')
+    expect(health.text()).toContain('Upstream error rate 0.17%')
+    expect(health.text()).toContain('TTFT p99 82077 ms')
   })
 
   it('hides A $ instead of substituting standard cost when upstream omits cost', async () => {

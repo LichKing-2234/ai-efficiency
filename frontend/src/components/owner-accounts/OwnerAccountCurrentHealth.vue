@@ -13,21 +13,21 @@ defineProps<{
 const { t: baseT, locale } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsMessages)
 
+function formatScore(value?: number | null) {
+  if (value == null || !Number.isFinite(value)) return '—'
+  return String(Math.round(value))
+}
+
+function scoreClass(value?: number | null) {
+  if (value == null) return 'text-slate-500'
+  if (value >= 90) return 'text-emerald-600'
+  if (value >= 60) return 'text-amber-600'
+  return 'text-red-600'
+}
+
 function formatRate(value?: number | null) {
   if (value == null || !Number.isFinite(value)) return '—'
-  return `${(value * 100).toFixed(1)}%`
-}
-
-function formatHealth(value?: number | null) {
-  if (value == null || !Number.isFinite(value)) return '—'
-  return value.toFixed(1)
-}
-
-function healthClass(value?: number | null) {
-  if (value == null) return 'text-slate-500'
-  if (value >= 95) return 'text-emerald-600'
-  if (value >= 85) return 'text-amber-600'
-  return 'text-red-600'
+  return `${(value * 100).toFixed(2)}%`
 }
 </script>
 
@@ -40,19 +40,20 @@ function healthClass(value?: number | null) {
       <span class="font-medium text-slate-600">{{ t('ownerAccounts.currentHealth') }}</span>
       <span v-if="loading" class="text-slate-500">{{ t('ownerAccounts.currentHealthLoading') }}</span>
     </div>
-    <p v-if="error || health?.status === 'unavailable'" class="mt-1 text-slate-500">
+    <p v-if="error || (health && !health.group_ops)" class="mt-1 text-slate-500">
       {{ t('ownerAccounts.currentHealthUnavailable') }}
     </p>
-    <p v-else-if="!health || health.status === 'no_data' || health.upstream_error_rate == null" class="mt-1 text-slate-500">
-      {{ t('ownerAccounts.currentHealthNoData') }}
-    </p>
-    <div v-else class="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1">
-      <span class="text-slate-600">
-        {{ t('ownerAccounts.currentHealthRate', { rate: formatRate(health.upstream_error_rate) }) }}
+    <div v-else-if="health?.group_ops" class="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+      <span :class="scoreClass(health.group_ops.health_score)" class="text-base font-semibold">
+        {{ t('ownerAccounts.currentHealthScore', { health: formatScore(health.group_ops.health_score) }) }}
       </span>
-      <span :class="healthClass(health.health)" class="font-medium">
-        {{ t('ownerAccounts.currentHealthScore', { health: formatHealth(health.health) }) }}
+      <span class="text-slate-600">
+        {{ t('ownerAccounts.currentHealthRate', { rate: formatRate(health.group_ops.upstream_error_rate) }) }}
+      </span>
+      <span class="text-slate-500">
+        {{ t('ownerAccounts.currentHealthTtft', { ms: health.group_ops.ttft_p99_ms ?? '—' }) }}
       </span>
     </div>
+    <p class="mt-1 text-[11px] text-slate-400">{{ t('ownerAccounts.currentHealthScope') }}</p>
   </div>
 </template>

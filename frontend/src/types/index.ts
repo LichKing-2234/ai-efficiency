@@ -984,18 +984,6 @@ export interface UserUsageGroupPoolUsageAccount {
   id: number
   name: string
   plan_type?: string
-  /**
-   * Current upstream ops facts for managed pools; null means no traffic.
-   * The rate is a fraction (0.12 = 12%) and may exceed 1 when attempts
-   * outnumber requests.
-   */
-  upstream_error_rate?: number | null
-  upstream_error_count?: number | null
-  request_count?: number | null
-  /** 100 - upstream_error_rate * 100, clamped to 0..100. */
-  health?: number | null
-  /** Distinguishes no traffic from an unavailable upstream read. */
-  health_status?: 'ok' | 'no_data' | 'unavailable' | string
 }
 
 export interface UserUsageGroupPoolUsageItem {
@@ -1010,8 +998,8 @@ export interface UserUsageGroupPoolUsageItem {
   accounts?: UserUsageGroupPoolUsageAccount[]
   /** Mapped pools only: users observed in the pool, sorted by email. */
   members?: string[]
-  /** Window of the per-account upstream error rate, e.g. "1h". */
-  health_window?: string
+  /** The group's Ops Monitoring overview subset, copied verbatim. */
+  group_ops?: GroupOpsSummary | null
 }
 
 export interface UserUsageGroupPoolUsageState {
@@ -1520,15 +1508,24 @@ export interface OwnerAccountReferral {
   observed_at: string | null
 }
 
+/** The display subset of one Sub2API group's ops overview, copied verbatim. */
+export interface GroupOpsSummary {
+  group_id: number
+  /** Sub2API's own composite group score (0-100), same as Ops Monitoring. */
+  health_score?: number | null
+  upstream_error_rate?: number | null
+  error_rate?: number | null
+  sla?: number | null
+  request_count_sla?: number | null
+  ttft_p99_ms?: number | null
+}
+
 export interface OwnerAccountHealthItem {
   account_id: number
-  status: 'ok' | 'no_data' | 'unavailable' | string
-  /** Fraction (0.12 = 12%); may exceed 1 when attempts outnumber requests. */
-  upstream_error_rate?: number | null
-  upstream_error_count?: number | null
-  request_count?: number | null
-  /** 100 - upstream_error_rate * 100, clamped to 0..100. */
-  health?: number | null
+  /** The account's primary group; the score is group-scoped, not per account. */
+  group_id: number
+  /** Absent when the group ops read failed or timed out. */
+  group_ops?: GroupOpsSummary | null
 }
 
 export interface OwnerAccountHealthBatchParams {

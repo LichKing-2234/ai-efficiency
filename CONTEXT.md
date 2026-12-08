@@ -32,9 +32,9 @@ _Avoid_: Access Group, Target Group, department group
 The verbatim Sub2API ops overview for one Sub2API Group over one explicit time window, shown as returned. The platform never recomputes it.
 _Avoid_: computed health score, derived metric
 
-**Pool Account Health**:
-The per-account current upstream error rate and derived 0–100 health shown in the AI Usage Center's managed OAuth pool tooltip. It is a diagnostic over all requests in the last hour, not the group-scoped Ops Monitoring metric.
-_Avoid_: Platform health score, group health score
+**Pool Group Health**:
+The Sub2API group ops overview subset (`health_score`, upstream error rate, SLA, TTFT p99) shown in the AI Usage Center's managed OAuth pool tooltip and on an owner's account row. It is copied verbatim from the same per-group overview Ops Monitoring reads, so it is group-scoped and includes TTFT and infrastructure rather than being an account-level score.
+_Avoid_: Account health score, derived health
 
 **Ops Monitoring**:
 The admin-only surface that presents Group Health Snapshots for every Sub2API Group at once and shows each account's Account Concurrency Capacity, with no alerting and no relationship or bulk account mutations.
