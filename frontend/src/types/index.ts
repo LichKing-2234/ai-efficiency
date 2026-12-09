@@ -992,6 +992,8 @@ export interface UserUsageGroupPoolUsageAccount {
   id: number
   name: string
   plan_type?: string
+  /** Live per-account concurrency, shared by everyone in the pool. */
+  concurrency?: AccountLiveConcurrency | null
 }
 
 export interface UserUsageGroupPoolUsageItem {
@@ -1526,6 +1528,26 @@ export interface GroupOpsSummary {
   sla?: number | null
   request_count_sla?: number | null
   ttft_p99_ms?: number | null
+}
+
+export interface OwnerAccountHealthItem {
+  account_id: number
+  /** The account's primary group; the score is group-scoped, not per account. */
+  group_id: number
+  /** Absent when the group ops read failed or timed out. */
+  group_ops?: GroupOpsSummary | null
+}
+
+/** One Sub2API live concurrency row, copied verbatim. */
+export interface LiveConcurrency {
+  current_in_use?: number | null
+  max_capacity?: number | null
+  load_percentage?: number | null
+  waiting_in_queue?: number | null
+}
+
+export interface AccountLiveConcurrency extends LiveConcurrency {
+  account_id: number
 }
 
 export interface OwnerAccountHealthItem {

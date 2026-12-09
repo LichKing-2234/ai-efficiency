@@ -57,6 +57,25 @@ function groupScoreClass(value?: number | null) {
   return 'text-red-300'
 }
 
+function concurrencyLabel(current?: number | null, max?: number | null) {
+  const used = current ?? 0
+  const limit = max ?? 0
+  return limit > 0 ? `${used} / ${limit}` : String(used)
+}
+
+function concurrencyPercent(value?: number | null, current?: number | null, max?: number | null) {
+  if (value != null && Number.isFinite(value)) return Math.round(value)
+  if (current != null && max != null && max > 0) return Math.round((current / max) * 100)
+  return null
+}
+
+function concurrencyClass(pct: number | null) {
+  if (pct == null) return 'opacity-70'
+  if (pct >= 100) return 'text-red-300'
+  if (pct >= 80) return 'text-amber-300'
+  return 'text-emerald-300'
+}
+
 onMounted(() => {
   resetTimer = setInterval(() => {
     now.value = Date.now()
@@ -114,9 +133,29 @@ onBeforeUnmount(() => {
       <div v-if="item.accounts?.length" class="mt-2">
         <p class="opacity-75">{{ t('usageDashboard.poolUsageAccounts') }}</p>
         <ul class="mt-1">
-          <li v-for="account in item.accounts" :key="account.id" class="break-all">
-            #{{ account.id }} {{ account.name }}
-            <template v-if="account.plan_type"> · {{ planTypeLabel(account.plan_type) }}</template>
+          <li v-for="account in item.accounts" :key="account.id">
+            <div class="break-all">
+              #{{ account.id }} {{ account.name }}
+              <template v-if="account.plan_type"> · {{ planTypeLabel(account.plan_type) }}</template>
+            </div>
+            <div v-if="account.concurrency" :data-testid="`usage-pool-concurrency-${account.id}`" class="mt-0.5 text-[11px] opacity-80">
+              {{ t('usageDashboard.poolUsageAccountConcurrency') }}
+              <span
+                :class="concurrencyClass(concurrencyPercent(account.concurrency.load_percentage, account.concurrency.current_in_use, account.concurrency.max_capacity))"
+                class="font-medium tabular-nums"
+              >
+                {{ concurrencyLabel(account.concurrency.current_in_use, account.concurrency.max_capacity) }}
+              </span>
+              <span v-if="concurrencyPercent(account.concurrency.load_percentage, account.concurrency.current_in_use, account.concurrency.max_capacity) != null">
+                ({{ concurrencyPercent(account.concurrency.load_percentage, account.concurrency.current_in_use, account.concurrency.max_capacity) }}%)
+              </span>
+              <span v-if="(account.concurrency.waiting_in_queue ?? 0) > 0" class="ml-1 text-red-300">
+                {{ t('usageDashboard.poolUsageAccountConcurrencyQueued', { count: account.concurrency.waiting_in_queue ?? 0 }) }}
+              </span>
+            </div>
+            <div v-else class="mt-0.5 text-[11px] opacity-60">
+              {{ t('usageDashboard.poolUsageAccountConcurrencyNoActivity') }}
+            </div>
           </li>
         </ul>
       </div>

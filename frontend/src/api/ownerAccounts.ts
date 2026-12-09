@@ -8,8 +8,6 @@ import type {
   OwnerAccountOperationAccepted,
   OwnerAccountQuotaResponse,
   OwnerAccountReferralResponse,
-  OwnerAccountConcurrencyParams,
-  OwnerAccountConcurrencyResponse,
   OwnerAccountHealthBatchParams,
   OwnerAccountHealthBatchResponse,
   OwnerAccountImpersonationRequest,
@@ -42,12 +40,6 @@ export function listOwnerAccounts(params?: OwnerAccountListParams) {
 export function getOwnerAccountUsage(data: OwnerAccountUsageBatchParams) {
   return client.post<ApiResponse<OwnerAccountUsageBatchResponse>>('/user/owner-accounts/usage', data, {
     timeout: 30000,
-  })
-}
-
-export function getOwnerAccountConcurrency(data: OwnerAccountConcurrencyParams) {
-  return client.post<ApiResponse<OwnerAccountConcurrencyResponse>>('/user/owner-accounts/concurrency', data, {
-    timeout: 20000,
   })
 }
 

@@ -9,7 +9,6 @@ import { getTeamUsageScope } from '@/api/teamUsage'
 import {
   createOwnerAccountInvitation,
   createOwnerAccountReset,
-  getOwnerAccountConcurrency,
   getOwnerAccountHealth,
   getOwnerAccountOperation,
   getOwnerAccountScope,
@@ -30,7 +29,6 @@ vi.mock('@/api/ownerAccounts', () => ({
   listOwnerAccounts: vi.fn(),
   getOwnerAccountUsage: vi.fn(),
   getOwnerAccountHealth: vi.fn(),
-  getOwnerAccountConcurrency: vi.fn(),
   impersonateOwner: vi.fn(),
   refreshOwnerAccountUsage: vi.fn(),
   refreshOwnerAccountQuota: vi.fn(),
@@ -117,9 +115,6 @@ describe('owner account console tab visibility', () => {
     } as any)
     vi.mocked(getOwnerAccountHealth).mockResolvedValue({
       data: { data: { window: '1h', items: [], errors: [] } },
-    } as any)
-    vi.mocked(getOwnerAccountConcurrency).mockResolvedValue({
-      data: { data: { user: null, accounts: {}, user_unavailable: false, accounts_unavailable: false } },
     } as any)
   })
 
@@ -323,9 +318,6 @@ describe('owner account sections', () => {
     vi.mocked(getOwnerAccountHealth).mockResolvedValue({
       data: { data: { window: '1h', items: [], errors: [] } },
     } as any)
-    vi.mocked(getOwnerAccountConcurrency).mockResolvedValue({
-      data: { data: { user: null, accounts: {}, user_unavailable: false, accounts_unavailable: false } },
-    } as any)
     vi.mocked(refreshOwnerAccountUsage).mockResolvedValue({ data: { data: { account_id: 1, usage: usagePayload } } } as any)
     vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)
     vi.mocked(refreshOwnerAccountReferral).mockResolvedValue({ data: { data: { account_id: 1, referral: ownerAccount(1).referral } } } as any)
@@ -353,32 +345,6 @@ describe('owner account sections', () => {
     expect(usage.text()).toContain('Observed')
     const apiCost = wrapper.get('[data-testid="owner-account-usage-api-cost-5h-1"]')
     expect(apiCost.findComponent({ name: 'ElTooltip' }).props('content')).toContain('9.99')
-  })
-
-  it('renders both the user and upstream account concurrency', async () => {
-    vi.mocked(getOwnerAccountConcurrency).mockResolvedValue({
-      data: {
-        data: {
-          user: { user_id: 1001, current_in_use: 6, max_capacity: 10, load_percentage: 60, waiting_in_queue: 0 },
-          accounts: {
-            '1': { account_id: 1, current_in_use: 11, max_capacity: 20, load_percentage: 55, waiting_in_queue: 2 },
-          },
-          user_unavailable: false,
-          accounts_unavailable: false,
-        },
-      },
-    } as any)
-    const { wrapper } = await createHarness('/usage/accounts')
-    await flushPromises()
-
-    const user = wrapper.get('[data-testid="owner-account-concurrency-user"]')
-    expect(user.text()).toContain('6 / 10')
-    expect(user.text()).toContain('60%')
-
-    const account = wrapper.get('[data-testid="owner-account-concurrency-account"]')
-    expect(account.text()).toContain('11 / 20')
-    expect(account.text()).toContain('55%')
-    expect(account.text()).toContain('2 queued')
   })
 
   it('renders the Sub2API group health score for an owned account', async () => {
@@ -618,9 +584,6 @@ describe('reset credit flow', () => {
     vi.mocked(getOwnerAccountHealth).mockResolvedValue({
       data: { data: { window: '1h', items: [], errors: [] } },
     } as any)
-    vi.mocked(getOwnerAccountConcurrency).mockResolvedValue({
-      data: { data: { user: null, accounts: {}, user_unavailable: false, accounts_unavailable: false } },
-    } as any)
     vi.mocked(refreshOwnerAccountUsage).mockResolvedValue({ data: { data: { account_id: 1, usage: usagePayload } } } as any)
     vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)
     vi.mocked(refreshOwnerAccountReferral).mockResolvedValue({ data: { data: { account_id: 1, referral: ownerAccount(1).referral } } } as any)
@@ -845,9 +808,6 @@ describe('invitation flow', () => {
     vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch([{ account_id: 1, usage: usagePayload }]) as any)
     vi.mocked(getOwnerAccountHealth).mockResolvedValue({
       data: { data: { window: '1h', items: [], errors: [] } },
-    } as any)
-    vi.mocked(getOwnerAccountConcurrency).mockResolvedValue({
-      data: { data: { user: null, accounts: {}, user_unavailable: false, accounts_unavailable: false } },
     } as any)
     vi.mocked(refreshOwnerAccountUsage).mockResolvedValue({ data: { data: { account_id: 1, usage: usagePayload } } } as any)
     vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)

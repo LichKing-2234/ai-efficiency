@@ -357,6 +357,13 @@ failed group simply has no `group_ops` and the rest of the pool snapshot still
 renders. Because the score includes the whole group's TTFT and infrastructure,
 the tooltip states that it is not an account-level metric.
 
+Each pooled account also carries its live Sub2API concurrency, read from
+`/admin/ops/concurrency` and copied verbatim (`current_in_use`, `max_capacity`,
+`load_percentage`, `waiting_in_queue`). This is a different quantity from the
+caller's own limit: a shared pool account counts every member's in-flight
+requests. The read is bounded to 3 seconds and never blocks the pool section; an
+account Sub2API omits (no activity) simply has no concurrency field.
+
 ## Failure Boundaries
 
 - Usage authorization, current Directory scope, and current group membership

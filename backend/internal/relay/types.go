@@ -592,6 +592,10 @@ type UserUsageGroupPoolUsageAccount struct {
 	ID       int64  `json:"id"`
 	Name     string `json:"name"`
 	PlanType string `json:"plan_type,omitempty"`
+	// Concurrency is this account's live Sub2API concurrency, copied verbatim
+	// from /admin/ops/concurrency. It is shared by everyone in the pool, so it
+	// is not the caller's own limit. Nil means Sub2API reported no activity.
+	Concurrency *AccountConcurrency `json:"concurrency,omitempty"`
 }
 
 type TeamUserUsageStats struct {
@@ -688,46 +692,6 @@ type GroupOpsSummary struct {
 	SLA               *float64 `json:"sla,omitempty"`
 	RequestCountSLA   *int64   `json:"request_count_sla,omitempty"`
 	TTFTP99Ms         *int64   `json:"ttft_p99_ms,omitempty"`
-}
-
-// UserConcurrency is one user's live concurrency from Sub2API. The platform
-// copies it verbatim: it never recomputes or estimates a limit.
-type UserConcurrency struct {
-	UserID         int64    `json:"user_id"`
-	CurrentInUse   *int64   `json:"current_in_use,omitempty"`
-	MaxCapacity    *int64   `json:"max_capacity,omitempty"`
-	LoadPercentage *float64 `json:"load_percentage,omitempty"`
-	WaitingInQueue *int64   `json:"waiting_in_queue,omitempty"`
-}
-
-// ParseUserConcurrency extracts one user's row from the upstream user
-// concurrency map. The map is keyed by the string form of the user id. A user
-// with no activity is absent upstream, so a missing row is not an error.
-func ParseUserConcurrency(payload json.RawMessage, userID int64) (*UserConcurrency, bool) {
-	if len(payload) == 0 || userID <= 0 {
-		return nil, false
-	}
-	var rows map[string]struct {
-		UserID         int64    `json:"user_id"`
-		CurrentInUse   *int64   `json:"current_in_use"`
-		MaxCapacity    *int64   `json:"max_capacity"`
-		LoadPercentage *float64 `json:"load_percentage"`
-		WaitingInQueue *int64   `json:"waiting_in_queue"`
-	}
-	if err := json.Unmarshal(payload, &rows); err != nil {
-		return nil, false
-	}
-	row, ok := rows[strconv.FormatInt(userID, 10)]
-	if !ok {
-		return nil, false
-	}
-	return &UserConcurrency{
-		UserID:         row.UserID,
-		CurrentInUse:   row.CurrentInUse,
-		MaxCapacity:    row.MaxCapacity,
-		LoadPercentage: row.LoadPercentage,
-		WaitingInQueue: row.WaitingInQueue,
-	}, true
 }
 
 // AccountConcurrency is one upstream account's live concurrency from Sub2API.

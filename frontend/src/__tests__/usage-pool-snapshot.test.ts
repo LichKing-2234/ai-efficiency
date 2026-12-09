@@ -12,7 +12,12 @@ function poolItem(groupOps: UserUsageGroupPoolUsageItem['group_ops']): UserUsage
     valid_oauth_accounts: 2,
     total_active_oauth_accounts: 2,
     accounts: [
-      { id: 61, name: 'owner@example.com', plan_type: 'pro' },
+      {
+        id: 61,
+        name: 'owner@example.com',
+        plan_type: 'pro',
+        concurrency: { account_id: 61, current_in_use: 7, max_capacity: 20, load_percentage: 35, waiting_in_queue: 0 },
+      },
       { id: 62, name: 'second@example.com' },
     ],
     group_ops: groupOps,
@@ -35,6 +40,20 @@ describe('UsagePoolSnapshot group health', () => {
     expect(text).toContain('TTFT p99 82077 ms')
     // The score is group-scoped, not repeated per account.
     expect(text).not.toContain('健康分 63')
+  })
+
+  it('shows each account live concurrency inside the upstream account row', async () => {
+    await setLocale('zh-CN')
+    const wrapper = mount(UsagePoolSnapshot, {
+      props: { item: poolItem({ group_id: 42, health_score: 63 }) },
+    })
+
+    const row = wrapper.get('[data-testid="usage-pool-concurrency-61"]')
+    expect(row.text()).toContain('当前并发')
+    expect(row.text()).toContain('7 / 20')
+    expect(row.text()).toContain('(35%)')
+    // An account with no upstream activity has no concurrency row.
+    expect(wrapper.find('[data-testid="usage-pool-concurrency-62"]').exists()).toBe(false)
   })
 
   it('omits the health block when the group ops read failed', async () => {
