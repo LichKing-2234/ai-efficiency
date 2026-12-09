@@ -4,7 +4,10 @@ import UsagePoolSnapshot from '@/components/user/usage/UsagePoolSnapshot.vue'
 import { setLocale } from '@/i18n'
 import type { UserUsageGroupPoolUsageItem } from '@/types'
 
-function poolItem(groupOps: UserUsageGroupPoolUsageItem['group_ops']): UserUsageGroupPoolUsageItem {
+function poolItem(
+  groupOps: UserUsageGroupPoolUsageItem['group_ops'],
+  extra: Partial<UserUsageGroupPoolUsageItem> = {},
+): UserUsageGroupPoolUsageItem {
   return {
     group_id: '42',
     status: 'ok',
@@ -21,6 +24,7 @@ function poolItem(groupOps: UserUsageGroupPoolUsageItem['group_ops']): UserUsage
       { id: 62, name: 'second@example.com' },
     ],
     group_ops: groupOps,
+    ...extra,
   }
 }
 
@@ -54,6 +58,33 @@ describe('UsagePoolSnapshot group health', () => {
     expect(row.text()).toContain('(35%)')
     // An account with no upstream activity has no concurrency row.
     expect(wrapper.find('[data-testid="usage-pool-concurrency-62"]').exists()).toBe(false)
+  })
+
+  it("shows the caller's own concurrency alongside the pool", async () => {
+    await setLocale('zh-CN')
+    const wrapper = mount(UsagePoolSnapshot, {
+      props: {
+        item: poolItem(null, {
+          user_concurrency: { current_in_use: 6, max_capacity: 10, load_percentage: 60, waiting_in_queue: 0 },
+        }),
+      },
+    })
+
+    const row = wrapper.get('[data-testid="usage-pool-user-concurrency-42"]')
+    expect(row.text()).toContain('你的并发')
+    expect(row.text()).toContain('6 / 10')
+    expect(row.text()).toContain('(60%)')
+  })
+
+  it('distinguishes a failed user concurrency read from no activity', async () => {
+    await setLocale('zh-CN')
+    const failed = mount(UsagePoolSnapshot, {
+      props: { item: poolItem(null, { user_concurrency_unavailable: true }) },
+    })
+    expect(failed.get('[data-testid="usage-pool-user-concurrency-42"]').text()).toContain('暂不可用')
+
+    const idle = mount(UsagePoolSnapshot, { props: { item: poolItem(null) } })
+    expect(idle.get('[data-testid="usage-pool-user-concurrency-42"]').text()).toContain('当前无并发活动')
   })
 
   it('omits the health block when the group ops read failed', async () => {

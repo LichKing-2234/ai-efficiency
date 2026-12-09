@@ -108,7 +108,15 @@ function resetCountdown(value?: string | null) {
 }
 
 function poolItem(groupID: string) {
-  return props.poolUsage?.groups?.find((item) => item.group_id === groupID) ?? null
+  const item = props.poolUsage?.groups?.find((row) => row.group_id === groupID)
+  if (!item) return null
+  // The caller's own concurrency is one figure for the whole response; project
+  // it onto the row so the tooltip renders it without a second prop path.
+  return {
+    ...item,
+    user_concurrency: props.poolUsage?.user_concurrency ?? null,
+    user_concurrency_unavailable: props.poolUsage?.user_concurrency_unavailable === true,
+  }
 }
 
 onMounted(() => {

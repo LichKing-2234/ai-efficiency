@@ -50,7 +50,11 @@ _Avoid_: Account owner registry, assigned owner
 
 **Pool Account Concurrency**:
 One upstream account's live Sub2API concurrency shown in the OAuth pool tooltip, copied verbatim. It is shared by every pool member, so it is not the caller's own limit.
-_Avoid_: Estimated concurrency, user concurrency
+_Avoid_: Estimated concurrency, aggregate load
+
+**Caller User Concurrency**:
+The signed-in user's own live Sub2API concurrency, shown next to the pool account figure. It is the limit that throttles this person, distinct from the shared pool account load.
+_Avoid_: Pool load, aggregate concurrency
 
 **Owner Impersonation**:
 A staging-only, admin-initiated session minted for another local user's email so the owner page can be exercised. The browser keeps the operator session in a side slot and restores it from the banner; it is not a production preview mode.

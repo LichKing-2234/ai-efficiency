@@ -120,9 +120,11 @@ type GroupOpsHealthReader interface {
 	TestProxy(ctx context.Context, proxyID int64) (*ProxyEgressCheck, error)
 }
 
-// RealtimeConcurrencyReader exposes Sub2API's live per-account concurrency. The
-// platform displays it verbatim and never estimates or recomputes a limit.
+// RealtimeConcurrencyReader exposes Sub2API's live concurrency counts. The
+// platform displays them verbatim and never estimates or recomputes a limit.
 type RealtimeConcurrencyReader interface {
+	// ReadUserConcurrency returns the map keyed by Sub2API user id.
+	ReadUserConcurrency(ctx context.Context) (json.RawMessage, error)
 	// ReadAccountConcurrency returns the map keyed by Sub2API account id.
 	ReadAccountConcurrency(ctx context.Context) (json.RawMessage, error)
 }

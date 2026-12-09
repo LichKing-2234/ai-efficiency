@@ -21,6 +21,7 @@ type poolContextProviderStub struct {
 	activeGroup map[int64][]int64
 	pool        relay.UserUsageGroupPoolUsageState
 	accountConc map[string]any
+	userConc    map[string]any
 }
 
 func (s *poolContextProviderStub) ListAllowedGroupsForUser(context.Context, int64) ([]relay.Group, error) {
@@ -29,6 +30,13 @@ func (s *poolContextProviderStub) ListAllowedGroupsForUser(context.Context, int6
 
 func (s *poolContextProviderStub) ReadGroupOAuthPoolUsage(context.Context, []int64) (relay.UserUsageGroupPoolUsageState, error) {
 	return s.pool, nil
+}
+
+func (s *poolContextProviderStub) ReadUserConcurrency(context.Context) (json.RawMessage, error) {
+	if s.userConc == nil {
+		return nil, errors.New("no user concurrency fixture")
+	}
+	return json.Marshal(s.userConc)
 }
 
 func (s *poolContextProviderStub) ReadAccountConcurrency(context.Context) (json.RawMessage, error) {
@@ -236,6 +244,51 @@ func TestGroupPoolUsageAttachesLiveAccountConcurrency(t *testing.T) {
 	// An account with no upstream activity simply has no concurrency row.
 	if group.Accounts[1].Concurrency != nil {
 		t.Fatalf("account 2 concurrency = %+v, want nil", group.Accounts[1].Concurrency)
+	}
+}
+
+func TestGroupPoolUsageAttachesCallerUserConcurrency(t *testing.T) {
+	service, _, userID, _ := createPersonalUsageFixture(t, true)
+	stub := newPoolContextStub()
+	// The fixture binds the local user to Relay user 7.
+	stub.userConc = map[string]any{
+		"7": map[string]any{
+			"user_id": 7, "current_in_use": 6, "max_capacity": 10,
+			"load_percentage": 60, "waiting_in_queue": 0,
+		},
+	}
+	service.resolver.(*providerResolverStub).provider = stub
+
+	providerRow, err := service.client.RelayProvider.Query().Only(context.Background())
+	if err != nil {
+		t.Fatalf("load provider: %v", err)
+	}
+	if _, err := service.client.RelayGroupMapping.Create().
+		SetProviderID(providerRow.ID).
+		SetDepartmentExternalID("dept-alpha").
+		SetDepartmentName("Department Alpha").
+		SetPlatform("openai").
+		SetGroupIds([]int64{42}).
+		Save(context.Background()); err != nil {
+		t.Fatalf("create mapping: %v", err)
+	}
+
+	response, err := service.GroupPoolUsage(context.Background(), poolContextRequest(userID))
+	if err != nil {
+		t.Fatalf("GroupPoolUsage() error = %v", err)
+	}
+	user := response.PoolUsage.UserConcurrency
+	if user == nil {
+		t.Fatalf("user concurrency = nil, want the caller row")
+	}
+	if user.CurrentInUse == nil || *user.CurrentInUse != 6 {
+		t.Fatalf("user current_in_use = %+v", user)
+	}
+	if user.MaxCapacity == nil || *user.MaxCapacity != 10 {
+		t.Fatalf("user max_capacity = %+v", user)
+	}
+	if response.PoolUsage.UserConcurrencyUnavailable {
+		t.Fatal("user concurrency reported unavailable despite a successful read")
 	}
 }
 

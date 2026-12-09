@@ -21,9 +21,9 @@ const (
 	poolContextTTL = 5 * time.Minute
 	// poolContextLoadTimeout covers listing every provider account and user.
 	poolContextLoadTimeout = 60 * time.Second
-	// poolAccountConcurrencyTimeout bounds the live concurrency read that decorates
-	// the tooltip. It must never delay the pool section.
-	poolAccountConcurrencyTimeout = 3 * time.Second
+	// poolConcurrencyTimeout bounds the live concurrency reads that decorate the
+	// tooltip. They must never delay the pool section.
+	poolConcurrencyTimeout = 3 * time.Second
 )
 
 // poolContext is the managed-pool directory: the upstream accounts behind each
@@ -247,7 +247,7 @@ func (s *Service) attachPoolAccountConcurrency(ctx context.Context, subject *res
 	if len(accountIDs) == 0 {
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, poolAccountConcurrencyTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, poolConcurrencyTimeout)
 	defer cancel()
 	payload, err := reader.ReadAccountConcurrency(readCtx)
 	if err != nil {
@@ -290,4 +290,29 @@ func reportsManagedGroup(groups []relay.UserUsageGroupPoolUsageGroupItem, manage
 		}
 	}
 	return false
+}
+
+// attachUserConcurrency adds the caller's own live concurrency to the pool
+// response. It is read per request and never cached: this is the limit that
+// actually throttles the caller, so a cached load figure would mislead.
+func (s *Service) attachUserConcurrency(ctx context.Context, subject *resolvedSubject, state *relay.UserUsageGroupPoolUsageState) {
+	if state == nil || subject.relayUserID <= 0 {
+		return
+	}
+	reader, ok := subject.provider.(relay.RealtimeConcurrencyReader)
+	if !ok {
+		state.UserConcurrencyUnavailable = true
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, poolConcurrencyTimeout)
+	defer cancel()
+	payload, err := reader.ReadUserConcurrency(readCtx)
+	if err != nil {
+		state.UserConcurrencyUnavailable = true
+		return
+	}
+	if row, found := relay.ParseUserConcurrency(payload, subject.relayUserID); found {
+		state.UserConcurrency = row
+	}
+	// Sub2API omits idle users, so a missing row is "no activity", not an error.
 }

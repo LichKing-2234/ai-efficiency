@@ -357,12 +357,21 @@ failed group simply has no `group_ops` and the rest of the pool snapshot still
 renders. Because the score includes the whole group's TTFT and infrastructure,
 the tooltip states that it is not an account-level metric.
 
-Each pooled account also carries its live Sub2API concurrency, read from
-`/admin/ops/concurrency` and copied verbatim (`current_in_use`, `max_capacity`,
-`load_percentage`, `waiting_in_queue`). This is a different quantity from the
-caller's own limit: a shared pool account counts every member's in-flight
-requests. The read is bounded to 3 seconds and never blocks the pool section; an
-account Sub2API omits (no activity) simply has no concurrency field.
+Two live concurrency figures are attached to the pool response, both copied
+verbatim and read on every request (never cached — a cached load figure would
+mislead):
+
+- `user_concurrency` on the response — the caller's own Sub2API user
+  concurrency, keyed by `users.relay_user_id`. This is the limit that actually
+  throttles the caller. Absent for a user with no Relay binding or no activity;
+  `user_concurrency_unavailable` distinguishes a failed read from no activity.
+- `concurrency` on each pooled account — read from `/admin/ops/concurrency`. A
+  shared pool account counts every member's in-flight requests, so it is a
+  different quantity from the caller's own limit.
+
+Each figure carries `current_in_use`, `max_capacity`, `load_percentage`, and
+`waiting_in_queue`. The reads are bounded to 3 seconds and never block the pool
+section.
 
 ## Failure Boundaries
 

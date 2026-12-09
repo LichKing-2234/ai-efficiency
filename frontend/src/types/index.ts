@@ -1010,12 +1010,21 @@ export interface UserUsageGroupPoolUsageItem {
   members?: string[]
   /** The group's Ops Monitoring overview subset, copied verbatim. */
   group_ops?: GroupOpsSummary | null
+  /**
+   * The caller's own live concurrency, projected onto each row by the view so
+   * the tooltip can render it without a second prop path.
+   */
+  user_concurrency?: AccountLiveConcurrency | null
+  user_concurrency_unavailable?: boolean
 }
 
 export interface UserUsageGroupPoolUsageState {
   status: 'ok' | 'empty' | 'unavailable' | string
   message?: string
   groups: UserUsageGroupPoolUsageItem[]
+  /** The caller's own live concurrency for the whole pool response. */
+  user_concurrency?: AccountLiveConcurrency | null
+  user_concurrency_unavailable?: boolean
 }
 
 export interface UserPoolUsageFreshness {
@@ -1547,7 +1556,8 @@ export interface LiveConcurrency {
 }
 
 export interface AccountLiveConcurrency extends LiveConcurrency {
-  account_id: number
+  account_id?: number
+  user_id?: number
 }
 
 export interface OwnerAccountHealthItem {
