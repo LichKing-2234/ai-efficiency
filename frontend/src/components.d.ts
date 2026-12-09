@@ -73,6 +73,7 @@ declare module 'vue' {
     OpsMonitoringGroupDetail: typeof import('./components/admin/OpsMonitoringGroupDetail.vue')['default']
     OrganizationLoginSettings: typeof import('./components/settings/OrganizationLoginSettings.vue')['default']
     OwnerAccountActions: typeof import('./components/owner-accounts/OwnerAccountActions.vue')['default']
+    OwnerAccountConcurrency: typeof import('./components/owner-accounts/OwnerAccountConcurrency.vue')['default']
     OwnerAccountCurrentHealth: typeof import('./components/owner-accounts/OwnerAccountCurrentHealth.vue')['default']
     OwnerAccountHealthFacts: typeof import('./components/owner-accounts/OwnerAccountHealthFacts.vue')['default']
     OwnerAccountHistoryDrawer: typeof import('./components/owner-accounts/OwnerAccountHistoryDrawer.vue')['default']

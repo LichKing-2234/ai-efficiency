@@ -307,6 +307,8 @@ type ownerAccountUpstream struct {
 	inviteStatus int
 	inviteData   map[string]any
 	groupOps     map[int64]map[string]any
+	userConc     map[string]any
+	accountConc  map[string]any
 
 	resetBlock  chan struct{}
 	resetGate   chan struct{}
@@ -330,6 +332,8 @@ func newOwnerAccountUpstream(t *testing.T) *ownerAccountUpstream {
 		referralData: map[int64]map[string]any{},
 		referralCode: map[int64]int{},
 		groupOps:     map[int64]map[string]any{},
+		userConc:     map[string]any{},
+		accountConc:  map[string]any{},
 	}
 	upstream.server = httptest.NewServer(http.HandlerFunc(upstream.handle))
 	t.Cleanup(upstream.server.Close)
@@ -350,6 +354,10 @@ func (u *ownerAccountUpstream) handle(w http.ResponseWriter, r *http.Request) {
 		u.handleOpenAIAccount(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/ops/dashboard/overview":
 		u.handleGroupOpsOverview(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/ops/user-concurrency":
+		u.handleConcurrency(w, true)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/ops/concurrency":
+		u.handleConcurrency(w, false)
 	default:
 		http.NotFound(w, r)
 	}
@@ -390,6 +398,32 @@ func (u *ownerAccountUpstream) setGroupOps(groupID int64, payload map[string]any
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.groupOps[groupID] = payload
+}
+
+func (u *ownerAccountUpstream) handleConcurrency(w http.ResponseWriter, forUser bool) {
+	u.mu.Lock()
+	payload := u.accountConc
+	if forUser {
+		payload = u.userConc
+	}
+	u.mu.Unlock()
+	if forUser {
+		writeOwnerAccountEnvelope(w, http.StatusOK, map[string]any{"enabled": true, "user": payload})
+		return
+	}
+	writeOwnerAccountEnvelope(w, http.StatusOK, map[string]any{"enabled": true, "account": payload})
+}
+
+func (u *ownerAccountUpstream) setUserConcurrency(rows map[string]any) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.userConc = rows
+}
+
+func (u *ownerAccountUpstream) setAccountConcurrency(rows map[string]any) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.accountConc = rows
 }
 
 func (u *ownerAccountUpstream) handleUsageBatch(w http.ResponseWriter, r *http.Request) {
@@ -798,6 +832,14 @@ func (p *ownerAccountCapability) ReadOwnerAccountUsage(ctx context.Context, acco
 }
 func (p *ownerAccountCapability) ReadGroupOpsHealth(ctx context.Context, groupID int64, start, end time.Time) (*relay.GroupOpsHealth, error) {
 	return p.inner.(relay.GroupOpsHealthReader).ReadGroupOpsHealth(ctx, groupID, start, end)
+}
+
+func (p *ownerAccountCapability) ReadUserConcurrency(ctx context.Context) (json.RawMessage, error) {
+	return p.inner.(relay.RealtimeConcurrencyReader).ReadUserConcurrency(ctx)
+}
+
+func (p *ownerAccountCapability) ReadAccountConcurrency(ctx context.Context) (json.RawMessage, error) {
+	return p.inner.(relay.RealtimeConcurrencyReader).ReadAccountConcurrency(ctx)
 }
 
 func (p *ownerAccountCapability) RefreshOpenAIQuota(ctx context.Context, accountID int64) (*relay.OpenAIQuota, error) {

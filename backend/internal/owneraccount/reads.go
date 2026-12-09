@@ -385,6 +385,15 @@ func (s *Service) usageReader(ctx context.Context, provider *ent.RelayProvider) 
 	return reader, ok
 }
 
+func (s *Service) concurrencyReader(ctx context.Context, provider *ent.RelayProvider) (relay.RealtimeConcurrencyReader, bool) {
+	resolved, err := s.runtime.Resolve(ctx, provider.ID)
+	if err != nil {
+		return nil, false
+	}
+	reader, ok := resolved.(relay.RealtimeConcurrencyReader)
+	return reader, ok
+}
+
 func (s *Service) groupOpsReader(ctx context.Context, provider *ent.RelayProvider) (relay.GroupOpsHealthReader, bool) {
 	resolved, err := s.runtime.Resolve(ctx, provider.ID)
 	if err != nil {

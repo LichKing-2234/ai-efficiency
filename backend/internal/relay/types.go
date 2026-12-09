@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -579,7 +580,6 @@ type UserUsageGroupPoolUsageGroupItem struct {
 	GroupOps *GroupOpsSummary `json:"group_ops,omitempty"`
 }
 
-
 // UserUsageGroupPoolUsageAccount is the tooltip projection of one upstream
 // account behind a pool. It carries the display name and plan type; the managed
 // Account relationship has no per-Account priority to report.
@@ -683,6 +683,94 @@ type GroupOpsSummary struct {
 	SLA               *float64 `json:"sla,omitempty"`
 	RequestCountSLA   *int64   `json:"request_count_sla,omitempty"`
 	TTFTP99Ms         *int64   `json:"ttft_p99_ms,omitempty"`
+}
+
+// UserConcurrency is one user's live concurrency from Sub2API. The platform
+// copies it verbatim: it never recomputes or estimates a limit.
+type UserConcurrency struct {
+	UserID         int64    `json:"user_id"`
+	CurrentInUse   *int64   `json:"current_in_use,omitempty"`
+	MaxCapacity    *int64   `json:"max_capacity,omitempty"`
+	LoadPercentage *float64 `json:"load_percentage,omitempty"`
+	WaitingInQueue *int64   `json:"waiting_in_queue,omitempty"`
+}
+
+// ParseUserConcurrency extracts one user's row from the upstream user
+// concurrency map. The map is keyed by the string form of the user id. A user
+// with no activity is absent upstream, so a missing row is not an error.
+func ParseUserConcurrency(payload json.RawMessage, userID int64) (*UserConcurrency, bool) {
+	if len(payload) == 0 || userID <= 0 {
+		return nil, false
+	}
+	var rows map[string]struct {
+		UserID         int64    `json:"user_id"`
+		CurrentInUse   *int64   `json:"current_in_use"`
+		MaxCapacity    *int64   `json:"max_capacity"`
+		LoadPercentage *float64 `json:"load_percentage"`
+		WaitingInQueue *int64   `json:"waiting_in_queue"`
+	}
+	if err := json.Unmarshal(payload, &rows); err != nil {
+		return nil, false
+	}
+	row, ok := rows[strconv.FormatInt(userID, 10)]
+	if !ok {
+		return nil, false
+	}
+	return &UserConcurrency{
+		UserID:         row.UserID,
+		CurrentInUse:   row.CurrentInUse,
+		MaxCapacity:    row.MaxCapacity,
+		LoadPercentage: row.LoadPercentage,
+		WaitingInQueue: row.WaitingInQueue,
+	}, true
+}
+
+// AccountConcurrency is one upstream account's live concurrency from Sub2API.
+// It is a different quantity from UserConcurrency: a shared pool account
+// counts every member's in-flight requests.
+type AccountConcurrency struct {
+	AccountID      int64    `json:"account_id"`
+	CurrentInUse   *int64   `json:"current_in_use,omitempty"`
+	MaxCapacity    *int64   `json:"max_capacity,omitempty"`
+	LoadPercentage *float64 `json:"load_percentage,omitempty"`
+	WaitingInQueue *int64   `json:"waiting_in_queue,omitempty"`
+}
+
+// ParseAccountConcurrencies extracts the requested accounts' rows from the
+// upstream account concurrency map. Accounts with no activity are absent
+// upstream, so a missing row is not an error.
+func ParseAccountConcurrencies(payload json.RawMessage, accountIDs []int64) map[int64]AccountConcurrency {
+	out := make(map[int64]AccountConcurrency, len(accountIDs))
+	if len(payload) == 0 || len(accountIDs) == 0 {
+		return out
+	}
+	var rows map[string]struct {
+		AccountID      int64    `json:"account_id"`
+		CurrentInUse   *int64   `json:"current_in_use"`
+		MaxCapacity    *int64   `json:"max_capacity"`
+		LoadPercentage *float64 `json:"load_percentage"`
+		WaitingInQueue *int64   `json:"waiting_in_queue"`
+	}
+	if err := json.Unmarshal(payload, &rows); err != nil {
+		return out
+	}
+	for _, accountID := range accountIDs {
+		if accountID <= 0 {
+			continue
+		}
+		row, ok := rows[strconv.FormatInt(accountID, 10)]
+		if !ok {
+			continue
+		}
+		out[accountID] = AccountConcurrency{
+			AccountID:      row.AccountID,
+			CurrentInUse:   row.CurrentInUse,
+			MaxCapacity:    row.MaxCapacity,
+			LoadPercentage: row.LoadPercentage,
+			WaitingInQueue: row.WaitingInQueue,
+		}
+	}
+	return out
 }
 
 // ParseGroupOpsSummary extracts the display subset from one raw overview. A

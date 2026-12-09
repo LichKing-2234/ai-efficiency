@@ -48,6 +48,10 @@ _Avoid_: quota, rate limit, effective load factor, platform concurrency
 The local user whose normalized email equals an upstream Sub2API OpenAI account's `credentials.email` or its email-shaped `name`, and therefore may read that account's facts or act on its upstream-scoped capabilities. Either field is sufficient; ownership is derived on every request from `users.email` and is not stored as a registry.
 _Avoid_: Account owner registry, assigned owner
 
+**Owner Live Concurrency**:
+The caller's own Sub2API user concurrency and their owned upstream accounts' concurrency, copied verbatim and read once when the owner page opens. The user and account figures are different quantities: a shared pool account counts every member's in-flight requests.
+_Avoid_: Estimated concurrency, aggregate load
+
 **Owner Impersonation**:
 A staging-only, admin-initiated session minted for another local user's email so the owner page can be exercised. The browser keeps the operator session in a side slot and restores it from the banner; it is not a production preview mode.
 _Avoid_: Production login-as, preview mode

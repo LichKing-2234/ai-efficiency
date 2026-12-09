@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -117,6 +118,15 @@ type GroupOpsHealthReader interface {
 	ReadGroupOpsHealth(ctx context.Context, groupID int64, start, end time.Time) (*GroupOpsHealth, error)
 	ListGroupAccounts(ctx context.Context, groupID int64) ([]GroupAccount, error)
 	TestProxy(ctx context.Context, proxyID int64) (*ProxyEgressCheck, error)
+}
+
+// RealtimeConcurrencyReader exposes Sub2API's live concurrency counts. The
+// platform displays them verbatim and never estimates or recomputes a limit.
+type RealtimeConcurrencyReader interface {
+	// ReadUserConcurrency returns the map keyed by Sub2API user id.
+	ReadUserConcurrency(ctx context.Context) (json.RawMessage, error)
+	// ReadAccountConcurrency returns the map keyed by Sub2API account id.
+	ReadAccountConcurrency(ctx context.Context) (json.RawMessage, error)
 }
 
 // AccountConcurrencyUpdater changes one account's configured concurrency.

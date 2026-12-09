@@ -527,6 +527,7 @@ func setupRouter(
 			userGroup.GET("/owner-accounts", ownerAccountsHandler.List)
 			userGroup.POST("/owner-accounts/usage", ownerAccountsHandler.Usage)
 			userGroup.POST("/owner-accounts/health", ownerAccountsHandler.Health)
+			userGroup.POST("/owner-accounts/concurrency", ownerAccountsHandler.Concurrency)
 			userGroup.POST("/owner-accounts/:id/usage/refresh", ownerAccountsHandler.RefreshUsage)
 			userGroup.POST("/owner-accounts/:id/quota/refresh", ownerAccountsHandler.RefreshQuota)
 			userGroup.POST("/owner-accounts/:id/referral/refresh", ownerAccountsHandler.RefreshReferral)
