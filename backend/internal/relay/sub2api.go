@@ -2909,6 +2909,19 @@ func (s *sub2apiRelay) readPoolGroupOps(ctx context.Context, groupIDs []int64) m
 	return result
 }
 
+// ReadUserConcurrency returns Sub2API's live per-user concurrency map. The
+// payload is returned raw so the caller picks the row it needs without the
+// adapter inventing a projection.
+func (s *sub2apiRelay) ReadUserConcurrency(ctx context.Context) (json.RawMessage, error) {
+	var payload struct {
+		User json.RawMessage `json:"user"`
+	}
+	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/ops/user-concurrency", nil, &payload); err != nil {
+		return nil, fmt.Errorf("relay: read user concurrency: %w", err)
+	}
+	return payload.User, nil
+}
+
 // ReadAccountConcurrency returns Sub2API's live per-account concurrency map.
 func (s *sub2apiRelay) ReadAccountConcurrency(ctx context.Context) (json.RawMessage, error) {
 	var payload struct {

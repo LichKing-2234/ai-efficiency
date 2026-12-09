@@ -1016,6 +1016,9 @@ export interface UserUsageGroupPoolUsageState {
   status: 'ok' | 'empty' | 'unavailable' | string
   message?: string
   groups: UserUsageGroupPoolUsageItem[]
+  /** The caller's own live concurrency for the whole pool response. */
+  user_concurrency?: AccountLiveConcurrency | null
+  user_concurrency_unavailable?: boolean
 }
 
 export interface UserPoolUsageFreshness {
@@ -1547,7 +1550,8 @@ export interface LiveConcurrency {
 }
 
 export interface AccountLiveConcurrency extends LiveConcurrency {
-  account_id: number
+  account_id?: number
+  user_id?: number
 }
 
 export interface OwnerAccountHealthItem {
