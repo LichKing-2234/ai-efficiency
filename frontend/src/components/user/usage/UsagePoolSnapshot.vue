@@ -122,32 +122,6 @@ onBeforeUnmount(() => {
       </div>
       <p class="mt-1">{{ t('usageDashboard.poolUsageCoverage', { valid: item.valid_oauth_accounts, total: item.total_active_oauth_accounts }) }}</p>
       <p class="mt-1 opacity-75">{{ t('usageDashboard.poolUsageHelp') }}</p>
-      <p
-        :data-testid="`usage-pool-user-concurrency-${item.group_id}`"
-        class="mt-2 border-t border-white/15 pt-2"
-      >
-        <span class="opacity-75">{{ t('usageDashboard.poolUsageUserConcurrency') }}</span>
-        <span v-if="item.user_concurrency_unavailable" class="ml-1 opacity-60">
-          {{ t('usageDashboard.poolUsageAccountConcurrencyUnavailable') }}
-        </span>
-        <span v-else-if="!item.user_concurrency" class="ml-1 opacity-60">
-          {{ t('usageDashboard.poolUsageAccountConcurrencyNoActivity') }}
-        </span>
-        <template v-else>
-          <span
-            :class="concurrencyClass(concurrencyPercent(item.user_concurrency.load_percentage, item.user_concurrency.current_in_use, item.user_concurrency.max_capacity))"
-            class="ml-1 font-medium tabular-nums"
-          >
-            {{ concurrencyLabel(item.user_concurrency.current_in_use, item.user_concurrency.max_capacity) }}
-          </span>
-          <span v-if="concurrencyPercent(item.user_concurrency.load_percentage, item.user_concurrency.current_in_use, item.user_concurrency.max_capacity) != null" class="ml-1 opacity-70">
-            ({{ concurrencyPercent(item.user_concurrency.load_percentage, item.user_concurrency.current_in_use, item.user_concurrency.max_capacity) }}%)
-          </span>
-          <span v-if="(item.user_concurrency.waiting_in_queue ?? 0) > 0" class="ml-1 text-red-300">
-            {{ t('usageDashboard.poolUsageAccountConcurrencyQueued', { count: item.user_concurrency.waiting_in_queue ?? 0 }) }}
-          </span>
-        </template>
-      </p>
       <p v-if="item.next_reset_at" class="mt-2">
         {{ t('usageDashboard.poolUsageReset') }}
         <time class="ml-1" :datetime="item.next_reset_at ?? undefined">{{ resetDateLabel(item.next_reset_at) }}</time>

@@ -1010,12 +1010,6 @@ export interface UserUsageGroupPoolUsageItem {
   members?: string[]
   /** The group's Ops Monitoring overview subset, copied verbatim. */
   group_ops?: GroupOpsSummary | null
-  /**
-   * The caller's own live concurrency, projected onto each row by the view so
-   * the tooltip can render it without a second prop path.
-   */
-  user_concurrency?: AccountLiveConcurrency | null
-  user_concurrency_unavailable?: boolean
 }
 
 export interface UserUsageGroupPoolUsageState {

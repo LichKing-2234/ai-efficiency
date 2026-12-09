@@ -108,15 +108,37 @@ function resetCountdown(value?: string | null) {
 }
 
 function poolItem(groupID: string) {
-  const item = props.poolUsage?.groups?.find((row) => row.group_id === groupID)
-  if (!item) return null
-  // The caller's own concurrency is one figure for the whole response; project
-  // it onto the row so the tooltip renders it without a second prop path.
-  return {
-    ...item,
-    user_concurrency: props.poolUsage?.user_concurrency ?? null,
-    user_concurrency_unavailable: props.poolUsage?.user_concurrency_unavailable === true,
-  }
+  return props.poolUsage?.groups?.find((item) => item.group_id === groupID) ?? null
+}
+
+// The caller's own concurrency is one figure for the whole response, so it
+// belongs in this section header rather than inside a single pool's tooltip.
+const userConcurrency = computed(() => props.poolUsage?.user_concurrency ?? null)
+const userConcurrencyUnavailable = computed(() => props.poolUsage?.user_concurrency_unavailable === true)
+
+function concurrencyLabel(current?: number | null, max?: number | null) {
+  const used = current ?? 0
+  const limit = max ?? 0
+  return limit > 0 ? `${used} / ${limit}` : String(used)
+}
+
+function concurrencyPercent(value?: number | null, current?: number | null, max?: number | null) {
+  if (value != null && Number.isFinite(value)) return Math.round(value)
+  if (current != null && max != null && max > 0) return Math.round((current / max) * 100)
+  return null
+}
+
+const userConcurrencyPercent = computed(() => concurrencyPercent(
+  userConcurrency.value?.load_percentage,
+  userConcurrency.value?.current_in_use,
+  userConcurrency.value?.max_capacity,
+))
+
+function concurrencyClass(pct: number | null) {
+  if (pct == null) return 'text-gray-900'
+  if (pct >= 100) return 'text-red-600'
+  if (pct >= 80) return 'text-amber-600'
+  return 'text-emerald-600'
 }
 
 onMounted(() => {
@@ -136,6 +158,29 @@ onBeforeUnmount(() => {
     <div class="flex items-start justify-between gap-3">
       <div>
         <h2 class="text-base font-semibold text-gray-900">{{ t('usageDashboard.groupUsageQuotasTitle') }}</h2>
+        <p
+          data-testid="usage-user-concurrency"
+          class="mt-2 inline-flex flex-wrap items-baseline gap-x-2 rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1 text-sm"
+        >
+          <span class="text-gray-500">{{ t('usageDashboard.userConcurrencyLabel') }}</span>
+          <span v-if="userConcurrencyUnavailable" class="text-gray-500">
+            {{ t('usageDashboard.concurrencyUnavailable') }}
+          </span>
+          <span v-else-if="!userConcurrency" class="text-gray-500">
+            {{ t('usageDashboard.concurrencyNoActivity') }}
+          </span>
+          <template v-else>
+            <span :class="concurrencyClass(userConcurrencyPercent)" class="font-semibold tabular-nums">
+              {{ concurrencyLabel(userConcurrency.current_in_use, userConcurrency.max_capacity) }}
+            </span>
+            <span v-if="userConcurrencyPercent != null" class="text-gray-500">
+              ({{ userConcurrencyPercent }}%)
+            </span>
+            <span v-if="(userConcurrency.waiting_in_queue ?? 0) > 0" class="text-red-600">
+              {{ t('usageDashboard.concurrencyQueued', { count: userConcurrency.waiting_in_queue ?? 0 }) }}
+            </span>
+          </template>
+        </p>
         <p class="mt-1 text-sm text-gray-500">{{ t('usageDashboard.groupQuotasHelp') }}</p>
       </div>
       <ElButton

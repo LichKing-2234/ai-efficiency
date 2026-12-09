@@ -365,6 +365,8 @@ mislead):
   concurrency, keyed by `users.relay_user_id`. This is the limit that actually
   throttles the caller. Absent for a user with no Relay binding or no activity;
   `user_concurrency_unavailable` distinguishes a failed read from no activity.
+  Because it is one figure for the whole response, the page renders it in the
+  "Group 用量与配额" section header rather than inside a single pool's tooltip.
 - `concurrency` on each pooled account — read from `/admin/ops/concurrency`. A
   shared pool account counts every member's in-flight requests, so it is a
   different quantity from the caller's own limit.

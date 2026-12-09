@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import UsageGroupQuotaSection from '@/components/user/usage/UsageGroupQuotaSection.vue'
 import { setLocale } from '@/i18n'
-import type { UserUsageGroupQuotaState } from '@/types'
+import type { UserUsageGroupPoolUsageState, UserUsageGroupQuotaState } from '@/types'
 
 function quotaState(overrides: Partial<UserUsageGroupQuotaState['groups'][number]> = {}, status: UserUsageGroupQuotaState['status'] = 'ok'): UserUsageGroupQuotaState {
   return {
@@ -60,5 +60,44 @@ describe('UsageGroupQuotaSection range usage and quota window', () => {
     expect(wrapper.text()).toContain('所选范围用量暂不可用')
     expect(wrapper.text()).toContain('本周配额已用')
     expect(wrapper.text()).toContain('$842.94 / ∞')
+  })
+
+  it("shows the caller's own concurrency in the section header", async () => {
+    await setLocale('zh-CN')
+    const poolUsage: UserUsageGroupPoolUsageState = {
+      status: 'ok',
+      groups: [{
+        group_id: '42',
+        status: 'ok',
+        average_weekly_utilization: 59,
+        valid_oauth_accounts: 1,
+        total_active_oauth_accounts: 1,
+      }],
+      user_concurrency: { current_in_use: 6, max_capacity: 10, load_percentage: 60, waiting_in_queue: 0 },
+    }
+    const wrapper = mount(UsageGroupQuotaSection, {
+      props: { quotas: quotaState(), poolUsage },
+    })
+
+    const chip = wrapper.get('[data-testid="usage-user-concurrency"]')
+    expect(chip.text()).toContain('你的并发')
+    expect(chip.text()).toContain('6 / 10')
+    expect(chip.text()).toContain('(60%)')
+  })
+
+  it('distinguishes a failed concurrency read from no activity', async () => {
+    await setLocale('zh-CN')
+    const failed = mount(UsageGroupQuotaSection, {
+      props: {
+        quotas: quotaState(),
+        poolUsage: { status: 'ok', groups: [], user_concurrency_unavailable: true },
+      },
+    })
+    expect(failed.get('[data-testid="usage-user-concurrency"]').text()).toContain('暂不可用')
+
+    const idle = mount(UsageGroupQuotaSection, {
+      props: { quotas: quotaState(), poolUsage: { status: 'ok', groups: [] } },
+    })
+    expect(idle.get('[data-testid="usage-user-concurrency"]').text()).toContain('当前无并发活动')
   })
 })
