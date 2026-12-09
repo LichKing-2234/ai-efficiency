@@ -23,6 +23,7 @@ type metadataRelayProvider struct {
 	relay.Provider
 	mu                  sync.Mutex
 	allowedGroupIDs     []int64
+	allowedGroups       []relay.Group
 	platformGroups      []relay.Group
 	getUserCalls        int
 	platformGroupsCalls int
@@ -88,7 +89,11 @@ func (p *metadataRelayProvider) GetUser(_ context.Context, userID int64) (*relay
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.getUserCalls++
-	return &relay.User{ID: userID, AllowedGroupIDs: append([]int64(nil), p.allowedGroupIDs...)}, nil
+	return &relay.User{
+		ID:              userID,
+		AllowedGroupIDs: append([]int64(nil), p.allowedGroupIDs...),
+		AllowedGroups:   append([]relay.Group(nil), p.allowedGroups...),
+	}, nil
 }
 
 func (p *metadataRelayProvider) ListPlatformGroups(_ context.Context) ([]relay.Group, error) {
@@ -607,5 +612,51 @@ func TestProviderMetadataEnvelopeDoesNotSerializeUnknownFields(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "key") || strings.Contains(string(raw), "user") {
 		t.Fatalf("metadata envelope contains identity or key fields: %s", raw)
+	}
+}
+
+// The cached platform-group metadata is the only group directory the user
+// surface sees, so a status dropped on the way in or out of the cache makes a
+// paused Group look usable. Guard both directions.
+func TestProviderMetadataPreservesGroupStatusAcrossCache(t *testing.T) {
+	client := testdbClient(t)
+	row := createProviderRow(t, client)
+	server := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { redisClient.Close() })
+	store := readcache.NewRedisStore(redisClient)
+
+	// A paused Group still carries the user's active subscription, so membership
+	// arrives as an allowed Group that already knows its own status. The Relay
+	// directory cannot help here: it lists only active Groups.
+	subscribed := []relay.Group{
+		{ID: 5, Name: "Group Alpha", Platform: "openai", Status: "active"},
+		{ID: 6, Name: "Group Paused", Platform: "composite", SubscriptionType: "subscription", Status: "inactive"},
+	}
+	leftProvider := &metadataRelayProvider{allowedGroups: subscribed, platformGroups: subscribed}
+	rightProvider := &metadataRelayProvider{allowedGroups: subscribed, platformGroups: subscribed}
+	left := metadataManager(t, client, store, leftProvider)
+	right := metadataManager(t, client, store, rightProvider)
+
+	if _, err := left.ListAllowedGroupsForUser(context.Background(), row.ID, row.ConfigurationVersion, 42); err != nil {
+		t.Fatalf("left groups: %v", err)
+	}
+	cached, err := right.ListAllowedGroupsForUser(context.Background(), row.ID, row.ConfigurationVersion, 84)
+	if err != nil {
+		t.Fatalf("right groups: %v", err)
+	}
+	byID := make(map[int64]relay.Group, len(cached))
+	for _, group := range cached {
+		byID[group.ID] = group
+	}
+	if got := byID[5].Status; got != "active" {
+		t.Fatalf("cached active group status = %q, want active", got)
+	}
+	if got := byID[6].Status; got != "inactive" {
+		t.Fatalf("cached paused group status = %q, want inactive", got)
+	}
+	_, rightGroups := rightProvider.callCounts()
+	if rightGroups != 0 {
+		t.Fatalf("right manager refreshed platform groups %d times, want cache hit", rightGroups)
 	}
 }
