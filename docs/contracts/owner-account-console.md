@@ -43,6 +43,7 @@ All routes use the standard `/api/v1` envelope and session auth.
 | GET | `/user/owner-accounts?page&page_size` | Paginated list, exact total, `mutations_enabled`, `impersonation_enabled` |
 | POST | `/user/owner-accounts/usage` | Batch usage for up to 100 account ids (chunks upstream at 20) |
 | POST | `/user/owner-accounts/health` | Batch current upstream error rate and health for up to 100 account ids |
+| POST | `/user/owner-accounts/concurrency` | Live user and upstream-account concurrency for the caller's owned accounts |
 | POST | `/user/owner-accounts/:id/usage/refresh` | Operator-triggered usage refresh |
 | POST | `/user/owner-accounts/:id/quota/refresh` | Fresh quota observation |
 | POST | `/user/owner-accounts/:id/referral/refresh` | Fresh referral observation |
@@ -91,6 +92,31 @@ it includes the whole group's TTFT and infrastructure.
 The same subset is attached to each managed pool row in
 `/user/usage/group-pool-usage` as `group_ops`, so the OAuth pool tooltip shows the
 identical number.
+
+## Live concurrency
+
+`POST /user/owner-accounts/concurrency` accepts `{account_ids: []}` and returns
+two distinct live figures, both copied verbatim from Sub2API:
+
+- `user` — the caller's own concurrency, keyed by the local user's
+  `relay_user_id`. It is null when the caller has no Relay binding, and also
+  null when Sub2API reports no activity for them (the upstream map omits idle
+  users).
+- `accounts` — a map keyed by upstream account id, filtered to the caller's
+  owned accounts. A shared pool account counts every member's in-flight
+  requests, so this figure is larger than the caller's own.
+
+Each row carries `current_in_use`, `max_capacity`, `load_percentage`, and
+`waiting_in_queue` exactly as Sub2API returns them. The platform never estimates
+or recomputes a limit.
+
+`user_unavailable` and `accounts_unavailable` report a failed live read so the
+page distinguishes "no activity" from "could not read". The two reads are
+independent: one failing does not fail the other. The whole read is bounded to a
+3-second budget and is taken once when the page opens; it is not polled.
+
+This endpoint is a current-state read, not history: the page shows one snapshot
+per load and never claims the numbers are live-updating.
 
 ## Staging owner impersonation
 

@@ -1528,6 +1528,35 @@ export interface OwnerAccountHealthItem {
   group_ops?: GroupOpsSummary | null
 }
 
+/** One Sub2API live concurrency row, copied verbatim. */
+export interface LiveConcurrency {
+  current_in_use?: number | null
+  max_capacity?: number | null
+  load_percentage?: number | null
+  waiting_in_queue?: number | null
+}
+
+export interface OwnerUserConcurrency extends LiveConcurrency {
+  user_id: number
+}
+
+export interface OwnerAccountConcurrency extends LiveConcurrency {
+  account_id: number
+}
+
+export interface OwnerAccountConcurrencyParams {
+  account_ids: number[]
+}
+
+export interface OwnerAccountConcurrencyResponse {
+  /** The caller's own concurrency; null when the caller has no Relay identity. */
+  user: OwnerUserConcurrency | null
+  /** Keyed by upstream account id; only owned accounts appear. */
+  accounts: Record<string, OwnerAccountConcurrency>
+  user_unavailable: boolean
+  accounts_unavailable: boolean
+}
+
 export interface OwnerAccountHealthBatchParams {
   account_ids: number[]
 }

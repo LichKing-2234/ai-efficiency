@@ -96,6 +96,14 @@
             :error="healthErrors[account.id] ?? ''"
           />
 
+          <OwnerAccountConcurrency
+            :user="concurrency?.user ?? null"
+            :user-unavailable="concurrency?.user_unavailable === true"
+            :account="concurrencyAccountFor(account.id)"
+            :account-unavailable="concurrency?.accounts_unavailable === true"
+            :loading="concurrencyLoading"
+          />
+
           <OwnerAccountUsageSection
             :account="account"
             :usage="usageFor(account.id)"
@@ -263,6 +271,17 @@
             />
           </template>
         </ElTableColumn>
+        <ElTableColumn :label="t('ownerAccounts.concurrency')" min-width="200">
+          <template #default="{ row }">
+            <OwnerAccountConcurrency
+              :user="concurrency?.user ?? null"
+              :user-unavailable="concurrency?.user_unavailable === true"
+              :account="concurrencyAccountFor(accountRow(row).id)"
+              :account-unavailable="concurrency?.accounts_unavailable === true"
+              :loading="concurrencyLoading"
+            />
+          </template>
+        </ElTableColumn>
         <ElTableColumn :label="t('ownerAccounts.window5h')" min-width="96">
           <template #default="{ row }">
             <div class="text-sm">
@@ -398,6 +417,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import {
+  getOwnerAccountConcurrency,
   getOwnerAccountHealth,
   getOwnerAccountUsage,
   impersonateOwner,
@@ -425,6 +445,7 @@ import {
 import OwnerAccountUsageSection from '@/components/owner-accounts/OwnerAccountUsageSection.vue'
 import OwnerAccountHealthFacts from '@/components/owner-accounts/OwnerAccountHealthFacts.vue'
 import OwnerAccountCurrentHealth from '@/components/owner-accounts/OwnerAccountCurrentHealth.vue'
+import OwnerAccountConcurrency from '@/components/owner-accounts/OwnerAccountConcurrency.vue'
 import OwnerAccountActions from '@/components/owner-accounts/OwnerAccountActions.vue'
 import OwnerAccountOperationStatus from '@/components/owner-accounts/OwnerAccountOperationStatus.vue'
 import OwnerAccountResetDialog from '@/components/owner-accounts/OwnerAccountResetDialog.vue'
@@ -432,6 +453,7 @@ import OwnerAccountInviteDialog from '@/components/owner-accounts/OwnerAccountIn
 import OwnerAccountHistoryDrawer from '@/components/owner-accounts/OwnerAccountHistoryDrawer.vue'
 import type {
   OwnerAccount,
+  OwnerAccountConcurrencyResponse,
   OwnerAccountHealthItem,
   OwnerAccountOperation,
   OwnerAccountQuota,
@@ -461,6 +483,8 @@ const usageErrors = reactive<Record<number, string>>({})
 const healthByAccount = ref<Record<number, OwnerAccountHealthItem>>({})
 const healthLoading = ref(false)
 const healthErrors = reactive<Record<number, string>>({})
+const concurrency = ref<OwnerAccountConcurrencyResponse | null>(null)
+const concurrencyLoading = ref(false)
 const quotaErrors = reactive<Record<number, string>>({})
 const referralErrors = reactive<Record<number, string>>({})
 const localQuota = reactive<Record<number, OwnerAccountQuota>>({})
@@ -524,6 +548,10 @@ function healthFor(accountID: number) {
   return healthByAccount.value[accountID] ?? null
 }
 
+function concurrencyAccountFor(accountID: number) {
+  return concurrency.value?.accounts?.[String(accountID)] ?? null
+}
+
 function quotaFor(account: OwnerAccount) {
   return localQuota[account.id] ?? account.quota
 }
@@ -574,6 +602,7 @@ function toggleHealth(accountID: number) {
 function clearAccountState() {
   usageByAccount.value = {}
   healthByAccount.value = {}
+  concurrency.value = null
   for (const key of Object.keys(usageErrors)) delete usageErrors[Number(key)]
   for (const key of Object.keys(healthErrors)) delete healthErrors[Number(key)]
   for (const key of Object.keys(quotaErrors)) delete quotaErrors[Number(key)]
@@ -616,6 +645,20 @@ async function loadHealth(accountIDs: number[], generation: number) {
   }
 }
 
+async function loadConcurrency(accountIDs: number[], generation: number) {
+  concurrencyLoading.value = true
+  try {
+    const response = await getOwnerAccountConcurrency({ account_ids: accountIDs })
+    if (generation !== requestGeneration) return
+    concurrency.value = response.data.data ?? null
+  } catch {
+    if (generation !== requestGeneration) return
+    concurrency.value = null
+  } finally {
+    if (generation === requestGeneration) concurrencyLoading.value = false
+  }
+}
+
 async function loadPage() {
   const generation = ++requestGeneration
   loading.value = true
@@ -638,6 +681,7 @@ async function loadPage() {
     const accountIDs = accounts.value.map((account) => account.id)
     await loadUsage(accountIDs, generation)
     void loadHealth(accountIDs, generation)
+    void loadConcurrency(accountIDs, generation)
   } catch {
     if (generation !== requestGeneration) return
     accounts.value = []

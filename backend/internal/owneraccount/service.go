@@ -176,6 +176,10 @@ func withDefaults(options Options) Options {
 type actor struct {
 	ID    int
 	Email string
+	// RelayUserID is the Sub2API user id this local user is bound to, when the
+	// binding exists. It is the key for live user concurrency; zero means the
+	// local user has no Relay identity yet.
+	RelayUserID int64
 }
 
 // loadActor rejects a missing or locally disabled/offboarded user. The console
@@ -204,7 +208,11 @@ func (s *Service) loadActor(ctx context.Context, userID int) (*actor, error) {
 		// inactive owner instead of matching the empty string.
 		return nil, errOwnerInactive()
 	}
-	return &actor{ID: user.ID, Email: email}, nil
+	relayUserID := int64(0)
+	if user.RelayUserID != nil && *user.RelayUserID > 0 {
+		relayUserID = int64(*user.RelayUserID)
+	}
+	return &actor{ID: user.ID, Email: email, RelayUserID: relayUserID}, nil
 }
 
 // primaryProvider returns the only provider ownership is derived from. A
