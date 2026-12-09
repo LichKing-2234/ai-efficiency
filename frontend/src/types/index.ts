@@ -419,6 +419,13 @@ export interface UserGroupCredentialState {
   last_used_at?: string | null
 }
 
+/**
+ * Upstream Group lifecycle as projected by the platform. `inactive` means the
+ * user's subscription is still valid but the Relay operator has switched the
+ * Group off: it is listed for transparency and cannot create or serve keys.
+ */
+export type UserGroupAvailability = 'active' | 'inactive'
+
 export type UserProviderProtocol =
   | 'responses'
   | 'chat_completions'
@@ -432,6 +439,7 @@ export interface UserGroupCredentialSummary {
   platform: string
   supported_protocols: UserProviderProtocol[]
   recommended_protocol: UserProviderProtocol
+  availability?: UserGroupAvailability
   credential: UserGroupCredentialState
 }
 

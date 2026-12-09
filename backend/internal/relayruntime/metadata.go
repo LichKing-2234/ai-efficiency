@@ -19,7 +19,10 @@ import (
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
-const metadataSchemaVersion = 2
+// v3 adds Group.Status to the cached metadata envelope. The version is part of
+// the cache key, so bumping it retires entries written before the field existed
+// instead of serving them as status-less (and therefore apparently active).
+const metadataSchemaVersion = 3
 
 type metadataEnvelope[T any] struct {
 	SchemaVersion int `json:"schema_version"`
@@ -414,6 +417,7 @@ func sanitizeGroup(group relay.Group) relay.Group {
 		IsExclusive:           group.IsExclusive,
 		SubscriptionType:      strings.TrimSpace(group.SubscriptionType),
 		AllowMessagesDispatch: group.AllowMessagesDispatch,
+		Status:                strings.TrimSpace(group.Status),
 	}
 }
 
@@ -437,6 +441,9 @@ func mergeGroup(groups map[int64]relay.Group, incoming relay.Group) {
 	}
 	if existing.SubscriptionType == "" {
 		existing.SubscriptionType = incoming.SubscriptionType
+	}
+	if existing.Status == "" {
+		existing.Status = incoming.Status
 	}
 	if !existing.AllowMessagesDispatch {
 		existing.AllowMessagesDispatch = incoming.AllowMessagesDispatch

@@ -64,6 +64,7 @@ and platform. Each group summary contains:
 
 - Stable ID, display name, and platform.
 - Current supported protocols and one recommended protocol.
+- An availability state derived from the upstream Group status.
 - A credential state derived from an active group-scoped managed key.
 
 An allowed group without a managed key remains visible with credential state
@@ -71,6 +72,27 @@ An allowed group without a managed key remains visible with credential state
 managed username/email-derived key name. The response may expose a key value
 when Relay returns it, but callers must treat key material as a secret and must
 not log it.
+
+### Group Availability
+
+Group subscriptions and Group lifecycle are independent upstream facts. An
+operator can switch a Group to inactive while every user's subscription to that
+Group stays active. In that state the Group accepts no API-Key writes and serves
+no traffic, but the user is still entitled to it and must be able to see why it
+is unusable. Availability therefore is projected on the summary, not inferred
+from credential state:
+
+| Availability | Source | Surface behaviour |
+| --- | --- | --- |
+| `active` | Upstream Group status `active`, or a payload without a status | Selectable; key create and regenerate are offered. |
+| `inactive` | Any other upstream Group status | Listed with a paused badge; the group cannot be selected for key creation: creation and regeneration are refused before reaching Relay, and the surface states that the group opens later. |
+
+The projection must not drop an inactive Group, and must not report it as
+usable. A Relay payload that carries no Group status is treated as `active` so an
+older Relay never turns every Group read-only. When several Groups are
+available, the workflow selects the first usable Group; when all of a provider's
+Groups are inactive it still selects one, so the paused explanation is shown
+instead of an empty state.
 
 The legacy provider-delivery endpoint remains a compatibility path and may
 ensure one key for the first group. The `/user` workflow uses explicit

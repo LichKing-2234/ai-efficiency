@@ -21,7 +21,15 @@ export type UserOnboardingMessageKey =
   | 'modelLoadFailed'
   | 'createKeyBeforeTesting'
   | 'modelRequired'
+  | 'groupNotAvailable'
   | 'requestFailed'
+
+// Only an explicitly active Group accepts key writes; the Relay rejects
+// everything else. A missing availability keeps backward compatibility with
+// payloads that predate the field.
+export function isGroupAvailable(group: { availability?: string } | null | undefined): boolean {
+  return (group?.availability ?? 'active') === 'active'
+}
 
 export interface UserOnboardingWorkflowOptions {
   loadProviders: () => Promise<UserProvidersResponse | null>
@@ -76,6 +84,12 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
   const keyRevealed = computed(() => Boolean(
     selectedSecretKey.value && revealedSecretKeys[selectedSecretKey.value],
   ))
+  // An inactive Group still has a valid subscription, so it is listed, but the
+  // Relay rejects key writes for it. Treat it as read-only here rather than
+  // letting the user reach a button that must fail.
+  const selectedGroupAvailable = computed(() => (
+    (selectedGroup.value?.availability ?? 'active') === 'active'
+  ))
   const reachableStep = computed<UserOnboardingStep>(() => selectedKeyValue.value ? 2 : 0)
   const canTestConnection = computed(() => Boolean(
     selectedKeyValue.value && model.value.trim() && protocol.value,
@@ -102,6 +116,16 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
       ?? null
   }
 
+  // The first Group of a provider becomes the default selection. A provider
+  // whose only Groups are switched off still opens with that Group selected, so
+  // the surface explains why nothing is usable instead of showing "no group".
+  function preferredGroupID(provider: UserProviderSummary | null): string | null {
+    if (!provider) return null
+    return provider.groups.find(isGroupAvailable)?.group_id
+      ?? provider.groups[0]?.group_id
+      ?? null
+  }
+
   function preferredConfigMethod(): UserOnboardingConfigMethod {
     const group = selectedGroup.value
     if (!group || !selectedKeyValue.value) return 'manual'
@@ -116,7 +140,7 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
     invalidateConnection()
     error.value = ''
     selectedProviderID.value = provider?.id ?? null
-    selectedGroupID.value = groupID ?? provider?.groups[0]?.group_id ?? null
+    selectedGroupID.value = groupID ?? preferredGroupID(provider)
     protocol.value = selectedGroup.value?.recommended_protocol
       || selectedGroup.value?.supported_protocols?.[0]
       || ''
@@ -276,6 +300,12 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
     const provider = selectedProvider.value
     const group = selectedGroup.value
     if (!provider || !group || credentialLoading.value) return
+    // An inactive Group rejects key writes upstream; fail here with the same
+    // reason the surface shows instead of surfacing a raw Relay 400.
+    if (!isGroupAvailable(group)) {
+      error.value = options.message('groupNotAvailable')
+      return
+    }
     const generation = ++credentialGeneration
     credentialLoading.value = true
     error.value = ''
@@ -300,6 +330,10 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
     const provider = selectedProvider.value
     const group = selectedGroup.value
     if (!provider || !group || credentialLoading.value) return
+    if (!isGroupAvailable(group)) {
+      error.value = options.message('groupNotAvailable')
+      return
+    }
     const generation = ++credentialGeneration
     credentialLoading.value = true
     error.value = ''
@@ -370,6 +404,7 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
     selectedGroupID,
     selectedProvider,
     selectedGroup,
+    selectedGroupAvailable,
     selectedKeyValue,
     keyRevealed,
     visibleStep,
