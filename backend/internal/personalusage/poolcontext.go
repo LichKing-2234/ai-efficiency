@@ -21,6 +21,9 @@ const (
 	poolContextTTL = 5 * time.Minute
 	// poolContextLoadTimeout covers listing every provider account and user.
 	poolContextLoadTimeout = 60 * time.Second
+	// poolAccountConcurrencyTimeout bounds the live concurrency read that decorates
+	// the tooltip. It must never delay the pool section.
+	poolAccountConcurrencyTimeout = 3 * time.Second
 )
 
 // poolContext is the managed-pool directory: the upstream accounts behind each
@@ -214,6 +217,55 @@ func (s *Service) attachPoolContext(ctx context.Context, subject *resolvedSubjec
 		}
 		groups[index].Accounts = directory.accounts[groupID]
 		groups[index].Members = directory.members[groupID]
+	}
+	s.attachPoolAccountConcurrency(ctx, subject, groups)
+}
+
+// attachPoolAccountConcurrency adds each pooled account's live Sub2API
+// concurrency to the tooltip projection. It runs on every request rather than
+// from the directory cache, because concurrency is a live figure: caching it
+// behind the five-minute directory TTL would show a stale load.
+func (s *Service) attachPoolAccountConcurrency(ctx context.Context, subject *resolvedSubject, groups []relay.UserUsageGroupPoolUsageGroupItem) {
+	reader, ok := subject.provider.(relay.RealtimeConcurrencyReader)
+	if !ok {
+		return
+	}
+	accountIDs := make([]int64, 0, len(groups))
+	seen := make(map[int64]struct{}, len(groups))
+	for _, group := range groups {
+		for _, account := range group.Accounts {
+			if account.ID <= 0 {
+				continue
+			}
+			if _, exists := seen[account.ID]; exists {
+				continue
+			}
+			seen[account.ID] = struct{}{}
+			accountIDs = append(accountIDs, account.ID)
+		}
+	}
+	if len(accountIDs) == 0 {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, poolAccountConcurrencyTimeout)
+	defer cancel()
+	payload, err := reader.ReadAccountConcurrency(readCtx)
+	if err != nil {
+		return
+	}
+	rows := relay.ParseAccountConcurrencies(payload, accountIDs)
+	if len(rows) == 0 {
+		return
+	}
+	for index := range groups {
+		accounts := append([]relay.UserUsageGroupPoolUsageAccount(nil), groups[index].Accounts...)
+		for accountIndex := range accounts {
+			if row, found := rows[accounts[accountIndex].ID]; found {
+				row := row
+				accounts[accountIndex].Concurrency = &row
+			}
+		}
+		groups[index].Accounts = accounts
 	}
 }
 
