@@ -1372,3 +1372,72 @@ func groupIDs(groups []usersetup.GroupCredentialSummary) []string {
 	}
 	return out
 }
+
+func TestListProvidersReportsGroupAvailabilityFromUpstreamStatus(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+
+	provider := client.RelayProvider.Create().
+		SetName("sub2api").
+		SetDisplayName("sub2api").
+		SetBaseURL("https://relay.example.com/").
+		SetAdminAPIKey("test-admin-key").
+		SetDefaultModel("gpt-5.4").
+		SetIsPrimary(true).
+		SetEnabled(true).
+		SaveX(ctx)
+
+	localUser := client.User.Create().
+		SetUsername("alice@example.com").
+		SetEmail("alice@example.com").
+		SetAuthSource(user.AuthSourceRelaySSO).
+		SetRole(user.RoleAdmin).
+		SetRelayUserID(1).
+		SaveX(ctx)
+
+	// A subscription stays valid while its Group is switched off upstream, so
+	// the Group must still be projected - just not as usable.
+	fakeRelay := &fakeRelayProvider{
+		listAllowedGroupsForUserFn: func(_ context.Context, userID int64) ([]relay.Group, error) {
+			if userID != 1 {
+				t.Fatalf("userID = %d, want 1", userID)
+			}
+			return []relay.Group{
+				{ID: 5, Name: "Group Active", Platform: "openai", Status: "active"},
+				{ID: 6, Name: "Group Inactive", Platform: "openai", Status: "inactive"},
+				{ID: 7, Name: "Group Legacy Payload", Platform: "openai"},
+			}, nil
+		},
+	}
+
+	svc := usersetup.NewService(client, usersetup.ProviderResolverFunc(func(_ context.Context, providerID int) (relay.Provider, error) {
+		if providerID != provider.ID {
+			t.Fatalf("providerID = %d, want %d", providerID, provider.ID)
+		}
+		return fakeRelay, nil
+	}), "d98460dc58409c713d1586802217c23932d58c95479641e4b0fec1c740386696")
+
+	resp, err := svc.ListProviders(ctx, usersetup.ListProvidersRequest{UserID: localUser.ID})
+	if err != nil {
+		t.Fatalf("ListProviders() unexpected error: %v", err)
+	}
+	if len(resp.Providers) != 1 {
+		t.Fatalf("providers len = %d, want 1", len(resp.Providers))
+	}
+	byID := make(map[string]usersetup.GroupCredentialSummary, len(resp.Providers[0].Groups))
+	for _, group := range resp.Providers[0].Groups {
+		byID[group.GroupID] = group
+	}
+	if got := byID["5"].Availability; got != usersetup.GroupAvailabilityActive {
+		t.Fatalf("active group availability = %q, want %q", got, usersetup.GroupAvailabilityActive)
+	}
+	if got := byID["6"].Availability; got != usersetup.GroupAvailabilityInactive {
+		t.Fatalf("inactive group availability = %q, want %q", got, usersetup.GroupAvailabilityInactive)
+	}
+	if got := byID["6"].GroupName; got != "Group Inactive" {
+		t.Fatalf("inactive group name = %q, want it preserved", got)
+	}
+	if got := byID["7"].Availability; got != usersetup.GroupAvailabilityActive {
+		t.Fatalf("status-less group availability = %q, want %q", got, usersetup.GroupAvailabilityActive)
+	}
+}

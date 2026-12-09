@@ -65,13 +65,26 @@ type GroupCredentialState struct {
 }
 
 type GroupCredentialSummary struct {
-	GroupID             string               `json:"group_id"`
-	GroupName           string               `json:"group_name"`
-	Platform            string               `json:"platform"`
-	SupportedProtocols  []string             `json:"supported_protocols"`
-	RecommendedProtocol string               `json:"recommended_protocol"`
-	Credential          GroupCredentialState `json:"credential"`
+	GroupID             string   `json:"group_id"`
+	GroupName           string   `json:"group_name"`
+	Platform            string   `json:"platform"`
+	SupportedProtocols  []string `json:"supported_protocols"`
+	RecommendedProtocol string   `json:"recommended_protocol"`
+	// Availability mirrors the upstream Group lifecycle state. A Group whose
+	// subscription is still active but which the Relay operator has switched to
+	// "inactive" is listed with availability "inactive": the user may see it,
+	// but the Relay rejects key writes for it and it serves no traffic.
+	Availability string               `json:"availability"`
+	Credential   GroupCredentialState `json:"credential"`
 }
+
+const (
+	// GroupAvailabilityActive means the upstream Group accepts key writes.
+	GroupAvailabilityActive = "active"
+	// GroupAvailabilityInactive means the upstream Group exists and the user's
+	// subscription is active, but the Group itself is switched off upstream.
+	GroupAvailabilityInactive = "inactive"
+)
 
 type ProviderSummary struct {
 	ID           int                      `json:"id"`
@@ -287,6 +300,7 @@ func (s *Service) summarizeGroups(ctx context.Context, provider *ent.RelayProvid
 			Platform:            strings.TrimSpace(group.Platform),
 			SupportedProtocols:  capabilities.Supported,
 			RecommendedProtocol: capabilities.Recommended,
+			Availability:        groupAvailability(group),
 			Credential: GroupCredentialState{
 				State: "missing",
 			},
@@ -318,6 +332,21 @@ func (s *Service) summarizeGroups(ctx context.Context, provider *ent.RelayProvid
 	}
 	canonicalGroupOrder(groups)
 	return groups, nil
+}
+
+// groupAvailability maps the upstream Group lifecycle state onto the projection
+// the user surface renders. A Group is writable only while upstream reports it
+// active; an inactive Group still appears because the user's subscription to it
+// is valid, but the Relay rejects key writes for it and it serves no traffic.
+// An absent status keeps the historical behaviour (treated as active) so an
+// older Relay payload never turns every Group read-only.
+func groupAvailability(group relay.Group) string {
+	switch strings.ToLower(strings.TrimSpace(group.Status)) {
+	case "", GroupAvailabilityActive:
+		return GroupAvailabilityActive
+	default:
+		return GroupAvailabilityInactive
+	}
 }
 
 func selectReusableKeyByGroup(keys []relay.APIKey, groupID, username, email string) *relay.APIKey {

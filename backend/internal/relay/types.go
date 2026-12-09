@@ -70,16 +70,21 @@ type APIKey struct {
 }
 
 type Group struct {
-	ID                    int64    `json:"id"`
-	Name                  string   `json:"name"`
-	Platform              string   `json:"platform"`
-	IsExclusive           bool     `json:"is_exclusive,omitempty"`
-	SubscriptionType      string   `json:"subscription_type,omitempty"`
-	AllowMessagesDispatch bool     `json:"allow_messages_dispatch,omitempty"`
-	RateMultiplier        *float64 `json:"rate_multiplier,omitempty"`
-	DailyLimitUSD         *float64 `json:"daily_limit_usd,omitempty"`
-	WeeklyLimitUSD        *float64 `json:"weekly_limit_usd,omitempty"`
-	MonthlyLimitUSD       *float64 `json:"monthly_limit_usd,omitempty"`
+	ID                    int64  `json:"id"`
+	Name                  string `json:"name"`
+	Platform              string `json:"platform"`
+	IsExclusive           bool   `json:"is_exclusive,omitempty"`
+	SubscriptionType      string `json:"subscription_type,omitempty"`
+	AllowMessagesDispatch bool   `json:"allow_messages_dispatch,omitempty"`
+	// Status is the upstream Group lifecycle state ("active"/"inactive").
+	// A subscription can stay active while its Group is inactive; such a Group
+	// is visible to the user but cannot accept API keys or serve traffic, so
+	// projections must surface it instead of dropping it or marking it usable.
+	Status          string   `json:"status,omitempty"`
+	RateMultiplier  *float64 `json:"rate_multiplier,omitempty"`
+	DailyLimitUSD   *float64 `json:"daily_limit_usd,omitempty"`
+	WeeklyLimitUSD  *float64 `json:"weekly_limit_usd,omitempty"`
+	MonthlyLimitUSD *float64 `json:"monthly_limit_usd,omitempty"`
 	// AccountCount and ActiveAccountCount are upstream group directory facts,
 	// populated only by directory listings that request them.
 	AccountCount       int `json:"account_count,omitempty"`

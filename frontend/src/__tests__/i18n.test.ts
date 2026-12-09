@@ -235,8 +235,8 @@ describe('i18n locale loading', () => {
       ...Object.keys(teamAccountsMessages['zh-CN']),
     ].sort()
 
-    expect(englishKeys).toHaveLength(1932)
-    expect(chineseKeys).toHaveLength(1932)
+    expect(englishKeys).toHaveLength(1936)
+    expect(chineseKeys).toHaveLength(1936)
     expect(englishKeys).toContain('user.ccSwitchStep2')
     expect(englishKeys).toContain('user.manualConfigRestartHint')
     expect(englishKeys).toContain('user.ccSwitchSecretHint')
@@ -249,6 +249,10 @@ describe('i18n locale loading', () => {
     expect(chineseKeys).toContain('user.ccSwitchSecretHint')
     expect(chineseKeys).toContain('user.manualConfigEnvHint')
     expect(chineseKeys).toContain('user.ccSwitchTutorialTitle')
+    expect(englishKeys).toContain('user.groupPausedTitle')
+    expect(chineseKeys).toContain('user.groupPausedTitle')
+    expect(englishKeys).toContain('user.groupNotAvailable')
+    expect(chineseKeys).toContain('user.groupNotAvailable')
     expect(englishKeys).toContain('activity.title')
     expect(englishKeys).toContain('pagination.range')
     expect(englishKeys).toContain('pagination.pageOf')

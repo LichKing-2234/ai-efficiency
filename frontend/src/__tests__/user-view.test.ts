@@ -1304,3 +1304,73 @@ describe('UserView', () => {
     expect(testUserProvider).not.toHaveBeenCalled()
   })
 })
+
+describe('UserView paused access groups', () => {
+  beforeEach(() => {
+    setLocale('en-US')
+  })
+
+  const pausedProviders = [
+    {
+      id: 2,
+      name: 'prod',
+      display_name: 'Production',
+      base_url: 'https://prod.example.com',
+      default_model: 'claude-sonnet',
+      is_primary: true,
+      groups: [
+        {
+          group_id: '90',
+          group_name: 'Group Seasonal',
+          platform: 'composite',
+          supported_protocols: ['chat_completions'],
+          recommended_protocol: 'chat_completions',
+          availability: 'inactive',
+          credential: { state: 'missing' },
+        },
+        {
+          group_id: '42',
+          group_name: 'Group Alpha',
+          platform: 'openai',
+          supported_protocols: ['responses', 'chat_completions'],
+          recommended_protocol: 'responses',
+          availability: 'active',
+          credential: { state: 'missing' },
+        },
+      ],
+    },
+  ]
+
+  it('lists a group whose subscription is valid but which is switched off, with an inactive badge', async () => {
+    const { wrapper } = await mountUserViewWithProviders(pausedProviders)
+
+    const pausedCard = wrapper.get('[data-testid="group-90"]')
+    expect(pausedCard.attributes('data-availability')).toBe('inactive')
+    expect(wrapper.get('[data-testid="group-paused-badge-90"]').text()).toContain('Not open yet')
+    expect(wrapper.find('[data-testid="group-paused-badge-42"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="group-42"]').attributes('data-availability')).toBe('active')
+  })
+
+  it('prefers a usable group over a paused one as the default selection', async () => {
+    const { wrapper } = await mountUserViewWithProviders(pausedProviders)
+
+    expect(wrapper.get('[data-testid="group-42"]').attributes('data-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="group-paused-notice"]').exists()).toBe(false)
+  })
+
+  it('explains the paused group and blocks key creation when it is selected', async () => {
+    const { wrapper } = await mountUserViewWithProviders(pausedProviders)
+    const { createGroupCredential } = await import('@/api/user')
+
+    await selectAccessGroup(wrapper, '90')
+
+    const notice = wrapper.get('[data-testid="group-paused-notice"]')
+    expect(notice.text()).toContain('Not open yet')
+    const primaryAction = wrapper.get('[data-testid="primary-onboarding-action"]')
+    expect(primaryAction.attributes('disabled')).toBeDefined()
+
+    await primaryAction.trigger('click')
+    await flushPromises()
+    expect(createGroupCredential).not.toHaveBeenCalled()
+  })
+})

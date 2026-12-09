@@ -4,6 +4,7 @@ import AppLayout from '@/components/AppLayout.vue'
 import ReportingReadinessGuide from '@/components/activity/ReportingReadinessGuide.vue'
 import { createGroupCredential, getUserProviderModels, getUserProviders, regenerateGroupCredential, testUserProvider } from '@/api/user'
 import {
+  isGroupAvailable,
   useUserOnboardingWorkflow,
   type UserOnboardingMessageKey,
 } from '@/composables/useUserOnboardingWorkflow'
@@ -11,6 +12,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useI18n, type MessageKey } from '@/i18n'
 import { authSourceLabel, userRoleLabel } from '@/utils/displayLabels'
 import type {
+  UserGroupCredentialSummary,
   UserProviderModel,
   UserProviderProtocol,
 } from '@/types'
@@ -49,6 +51,7 @@ const workflowMessageKeys: Record<UserOnboardingMessageKey, MessageKey> = {
   modelLoadFailed: 'user.modelLoadFailed',
   createKeyBeforeTesting: 'user.createKeyBeforeTesting',
   modelRequired: 'user.modelRequired',
+  groupNotAvailable: 'user.groupNotAvailable',
   requestFailed: 'user.requestFailed',
 }
 
@@ -82,6 +85,7 @@ const {
   selectedGroupID: selectedGroupId,
   selectedProvider,
   selectedGroup,
+  selectedGroupAvailable: selectedGroupUsable,
   selectedKeyValue,
   keyRevealed: isSecretRevealed,
   visibleStep: onboardingVisibleStep,
@@ -224,6 +228,10 @@ watch(selectedClient, () => {
     setConfigMethod('manual')
   }
 })
+
+function groupAvailability(group: UserGroupCredentialSummary) {
+  return isGroupAvailable(group) ? 'active' : 'inactive'
+}
 
 function credentialStatusLabel(state: string) {
   return state === 'existing_hidden' ? t('user.readyToUse') : t('user.needsSetup')
@@ -656,7 +664,7 @@ onBeforeUnmount(() => {
                     class="w-full xl:w-auto xl:shrink-0"
                     type="primary"
                     :loading="credentialMutationLoading"
-                    :disabled="credentialMutationLoading"
+                    :disabled="credentialMutationLoading || !selectedGroupUsable"
                     @click="handlePrimaryOnboardingAction"
                   >
                     {{ credentialMutationLoading ? t('user.creatingKey') : primaryOnboardingActionLabel }}
@@ -675,6 +683,7 @@ onBeforeUnmount(() => {
                       :key="group.group_id"
                       :data-testid="`group-${group.group_id}`"
                       :data-selected="selectedGroupId === group.group_id"
+                      :data-availability="groupAvailability(group)"
                       :value="group.group_id"
                       @click="selectGroup(group.group_id)"
                     >
@@ -687,12 +696,29 @@ onBeforeUnmount(() => {
                         >
                           <span v-if="selectedGroupId === group.group_id" class="h-2.5 w-2.5 rounded-full bg-gray-900" />
                         </span>
-                        {{ group.group_name }}
+                        <span :class="groupAvailability(group) === 'inactive' ? 'text-gray-400' : ''">{{ group.group_name }}</span>
+                        <span
+                          v-if="groupAvailability(group) === 'inactive'"
+                          :data-testid="`group-paused-badge-${group.group_id}`"
+                          class="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs text-amber-800"
+                        >
+                          {{ t('user.groupPausedBadge') }}
+                        </span>
                       </span>
                     </ElRadioButton>
                   </ElRadioGroup>
 
-                  <div v-if="selectedGroup" class="rounded-md bg-gray-50 p-4 text-sm text-gray-700">
+                  <div
+                    v-if="selectedGroup && !selectedGroupUsable"
+                    data-testid="group-paused-notice"
+                    class="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"
+                  >
+                    <div class="font-medium">{{ t('user.groupPausedTitle') }}</div>
+                    <div class="mt-2">{{ t('user.group') }}: {{ selectedGroup.group_name }}</div>
+                    <div class="mt-1">{{ t('user.platform') }}: {{ selectedGroup.platform }}</div>
+                    <p class="mt-2">{{ t('user.groupPausedHelp') }}</p>
+                  </div>
+                  <div v-else-if="selectedGroup" class="rounded-md bg-gray-50 p-4 text-sm text-gray-700">
                     <div class="font-medium text-gray-900">{{ credentialStatusLabel(selectedGroup.credential.state) }}</div>
                     <div class="mt-2">{{ t('user.group') }}: {{ selectedGroup.group_name }}</div>
                     <div class="mt-1">{{ t('user.platform') }}: {{ selectedGroup.platform }}</div>

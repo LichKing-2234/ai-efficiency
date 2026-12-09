@@ -354,6 +354,7 @@ func decodeUserWithFacts(data json.RawMessage) (User, error) {
 			IsExclusive:           subscription.Group.IsExclusive,
 			SubscriptionType:      strings.TrimSpace(subscription.Group.SubscriptionType),
 			AllowMessagesDispatch: subscription.Group.AllowMessagesDispatch,
+			Status:                strings.TrimSpace(subscription.Group.Status),
 		})
 	}
 	user.AllowedGroups = sortedGroups(groupsByID)
@@ -502,6 +503,9 @@ func addGroupByID(groups map[int64]Group, group Group) {
 	}
 	if !existing.AllowMessagesDispatch {
 		existing.AllowMessagesDispatch = group.AllowMessagesDispatch
+	}
+	if strings.TrimSpace(existing.Status) == "" {
+		existing.Status = strings.TrimSpace(group.Status)
 	}
 	groups[group.ID] = existing
 }

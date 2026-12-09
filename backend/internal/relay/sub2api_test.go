@@ -5647,3 +5647,51 @@ func TestUpdateAccountConcurrencyRejectsInvalidInputBeforeCallingUpstream(t *tes
 		t.Fatalf("upstream requests = %d, want 0 for invalid input", requests.Load())
 	}
 }
+
+// An operator can switch a Group to "inactive" while user subscriptions to it
+// stay active. The Group must survive the projection (so the user can see why
+// access is paused) but must carry the upstream status, because the Relay
+// rejects key writes for it and it serves no traffic.
+func TestGetUserKeepsInactiveSubscribedGroupWithStatus(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/users/1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"id":       1,
+				"email":    "alice@example.com",
+				"username": "alice@example.com",
+				"role":     "admin",
+				"subscriptions": []any{
+					map[string]any{
+						"id":       301,
+						"user_id":  1,
+						"group_id": 6,
+						"status":   "active",
+						"group":    map[string]any{"id": 6, "name": "Group Alpha", "platform": "openai", "status": "active"},
+					},
+					map[string]any{
+						"id":       302,
+						"user_id":  1,
+						"group_id": 8,
+						"status":   "active",
+						"group":    map[string]any{"id": 8, "name": "Group Paused", "platform": "composite", "status": "inactive", "subscription_type": "subscription"},
+					},
+				},
+			},
+		})
+	})
+
+	p := newTestProvider(t, mux)
+	user, err := p.GetUser(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetUser() unexpected error: %v", err)
+	}
+	if diff := cmp.Diff([]relay.Group{
+		{ID: 6, Name: "Group Alpha", Platform: "openai", Status: "active"},
+		{ID: 8, Name: "Group Paused", Platform: "composite", Status: "inactive", SubscriptionType: "subscription"},
+	}, user.AllowedGroups); diff != "" {
+		t.Fatalf("subscribed groups mismatch (-want +got):\n%s", diff)
+	}
+}
