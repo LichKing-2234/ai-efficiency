@@ -28,11 +28,14 @@ type AuthHandler struct {
 	logger                *zap.Logger
 }
 
-// Guides carries externally maintained documentation links. A guide with an
-// empty URL is omitted so deployments that do not maintain one never render a
-// dead link.
+// Guides carries externally maintained documentation and download links. A
+// guide with an empty URL is omitted so deployments that do not maintain one
+// never render a dead link.
 type Guides struct {
-	CCSwitch *GuideLink `json:"ccswitch,omitempty"`
+	CCSwitch         *GuideLink `json:"ccswitch,omitempty"`
+	DSH              *GuideLink `json:"dsh,omitempty"`
+	Qoder            *GuideLink `json:"qoder,omitempty"`
+	CCSwitchDownload *GuideLink `json:"ccswitch_download,omitempty"`
 }
 
 type GuideLink struct {
@@ -40,13 +43,29 @@ type GuideLink struct {
 	URL   string `json:"url"`
 }
 
+// GuideLinkOption is one configured link, kept structurally identical to the
+// config struct so callers can forward a whole GuidesConfig entry.
+type GuideLinkOption struct {
+	Label string
+	URL   string
+}
+
 // NewGuides builds the guide payload, dropping entries without a URL.
-func NewGuides(ccSwitchLabel, ccSwitchURL string) Guides {
-	guides := Guides{}
-	if url := strings.TrimSpace(ccSwitchURL); url != "" {
-		guides.CCSwitch = &GuideLink{Label: strings.TrimSpace(ccSwitchLabel), URL: url}
+func NewGuides(ccSwitch, dsh, qoder, ccSwitchDownload GuideLinkOption) Guides {
+	return Guides{
+		CCSwitch:         guideLink(ccSwitch),
+		DSH:              guideLink(dsh),
+		Qoder:            guideLink(qoder),
+		CCSwitchDownload: guideLink(ccSwitchDownload),
 	}
-	return guides
+}
+
+func guideLink(option GuideLinkOption) *GuideLink {
+	url := strings.TrimSpace(option.URL)
+	if url == "" {
+		return nil
+	}
+	return &GuideLink{Label: strings.TrimSpace(option.Label), URL: url}
 }
 
 type ReportingCapabilities struct {

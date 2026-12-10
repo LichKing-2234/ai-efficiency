@@ -1,3 +1,8 @@
+export type GuideLinkEntry = {
+  label?: string
+  url?: string
+}
+
 export interface User {
   id: number
   username: string
@@ -9,12 +14,13 @@ export interface User {
     setup_available: boolean
     readiness_available: boolean
   }
-  // Documented walkthrough maintained outside the app (Helm → env → /auth/me).
+  // Walkthroughs and download pages maintained outside the app
+  // (Helm values → env → config → /auth/me). An entry without a URL is hidden.
   guides?: {
-    ccswitch?: {
-      label?: string
-      url?: string
-    }
+    ccswitch?: GuideLinkEntry
+    dsh?: GuideLinkEntry
+    qoder?: GuideLinkEntry
+    ccswitch_download?: GuideLinkEntry
   }
 }
 

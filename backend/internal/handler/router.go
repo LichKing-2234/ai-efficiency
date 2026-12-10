@@ -13,6 +13,7 @@ import (
 	"github.com/ai-efficiency/backend/internal/attributionclaim"
 	"github.com/ai-efficiency/backend/internal/attributionledger"
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/config"
 	"github.com/ai-efficiency/backend/internal/kirocredits"
 	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/oauth"
@@ -61,8 +62,7 @@ type RouterOptions struct {
 	AttributionReadinessAvailable bool
 	// Guide links are maintained outside the binary (Helm values → env vars) so
 	// documentation can be edited without a release.
-	GuideCCSwitchLabel string
-	GuideCCSwitchURL   string
+	GuidesConfig       config.GuidesConfig
 	ActivityCache      *activity.Cache
 	OpsMonitoringCache *opsmonitoring.Cache
 	// OwnerAccounts is the owner-account console service. It is required in
@@ -265,7 +265,12 @@ func setupRouter(
 	// Handlers
 	authHandler := NewAuthHandler(authService, entClient, adminSettingsHandler, ReportingCapabilities{
 		SetupAvailable: options.AttributionSetupAvailable, ReadinessAvailable: options.AttributionReadinessAvailable,
-	}, NewGuides(options.GuideCCSwitchLabel, options.GuideCCSwitchURL), options.RequestLogger)
+	}, NewGuides(
+		GuideLinkOption{Label: options.GuidesConfig.CCSwitch.Label, URL: options.GuidesConfig.CCSwitch.URL},
+		GuideLinkOption{Label: options.GuidesConfig.DSH.Label, URL: options.GuidesConfig.DSH.URL},
+		GuideLinkOption{Label: options.GuidesConfig.Qoder.Label, URL: options.GuidesConfig.Qoder.URL},
+		GuideLinkOption{Label: options.GuidesConfig.CCSwitchDownload.Label, URL: options.GuidesConfig.CCSwitchDownload.URL},
+	), options.RequestLogger)
 	r.GET("/auth/oidc/start", authHandler.OIDCStart)
 	r.GET("/auth/oidc/callback", authHandler.OIDCCallback)
 	r.GET("/auth/oidc/complete", authHandler.OIDCComplete)

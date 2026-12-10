@@ -21,7 +21,6 @@ import {
   buildHooksStatusUploadsCommand,
   buildInstallCommand,
   buildDshEndpoint,
-  DSH_GUIDE_URL,
   buildQoderStepsSnippet,
   buildLinkSegments,
   buildDshGuideSnippet,
@@ -605,7 +604,7 @@ describe('userSetupReview command builders', () => {
     expect(guide.render).toBe('link')
     expect(guide.path).toBe('')
     expect(guide.containsSecret).toBe(false)
-    expect(guide.body).toBe(DSH_GUIDE_URL)
+    expect(guide.body).toBe('')
     expect(snippets.filter((item) => item.render === 'steps')).toHaveLength(1)
 
     const qoder = snippets.find((item) => item.key === 'qoder-steps')!
@@ -660,8 +659,8 @@ describe('userSetupReview command builders', () => {
   })
 
   it('keeps the DSH guide free of config files and duplicated steps', () => {
-    const guide = buildDshGuideSnippet()
-    expect(guide).toBe(DSH_GUIDE_URL)
+    const guide = buildDshGuideSnippet('https://guides.example.com/dsh')
+    expect(guide).toBe('https://guides.example.com/dsh')
     expect(guide).not.toContain('cordis.patch.yml')
     expect(guide).not.toContain('openai-completions')
     expect(guide).not.toContain('添加 API Key')

@@ -38,12 +38,27 @@ type AutoDisableConfig struct {
 	Enabled bool `mapstructure:"enabled"`
 }
 
-// GuidesConfig points the UI at externally maintained walkthroughs. Empty
-// values hide the corresponding link, so self-hosted deployments can omit them
-// and internal deployments can point at their own pages without a rebuild.
+// GuideLinkConfig is one externally maintained walkthrough: a label plus the
+// URL it opens. Empty values hide the link, so deployments that do not run an
+// intro page never render a dead entry.
+type GuideLinkConfig struct {
+	Label string `mapstructure:"label"`
+	URL   string `mapstructure:"url"`
+}
+
+// GuidesConfig points the UI at externally maintained walkthroughs and download
+// pages. Every link the UI ships is configurable here so this repository — which
+// is public — never has to carry an internal hostname, and operators can repoint
+// a guide without rebuilding the binary.
 type GuidesConfig struct {
-	CCSwitchLabel string `mapstructure:"ccswitch_label"`
-	CCSwitchURL   string `mapstructure:"ccswitch_url"`
+	// CCSwitch is the walkthrough shown beside the CC Switch import flow.
+	CCSwitch GuideLinkConfig `mapstructure:"ccswitch"`
+	// DSH is the illustrated DSH onboarding page.
+	DSH GuideLinkConfig `mapstructure:"dsh"`
+	// Qoder is the Qoder desktop download page.
+	Qoder GuideLinkConfig `mapstructure:"qoder"`
+	// CCSwitchDownload is the CC Switch application download page.
+	CCSwitchDownload GuideLinkConfig `mapstructure:"ccswitch_download"`
 }
 
 type MetricsConfig struct {
@@ -206,8 +221,14 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("auth.oidc.enabled", false)
 	v.SetDefault("auth.oidc.allow_email_link", false)
 	v.SetDefault("auth.oidc.scopes", []string{"openid", "profile", "email"})
-	v.SetDefault("guides.ccswitch_label", "")
-	v.SetDefault("guides.ccswitch_url", "")
+	v.SetDefault("guides.ccswitch.label", "")
+	v.SetDefault("guides.ccswitch.url", "")
+	v.SetDefault("guides.dsh.label", "")
+	v.SetDefault("guides.dsh.url", "")
+	v.SetDefault("guides.qoder.label", "")
+	v.SetDefault("guides.qoder.url", "")
+	v.SetDefault("guides.ccswitch_download.label", "")
+	v.SetDefault("guides.ccswitch_download.url", "")
 	v.SetDefault("version_check.enabled", true)
 	v.SetDefault("version_check.release_api_url", "https://api.github.com/repos/LichKing-2234/ai-efficiency/releases/latest")
 	// Config file
@@ -282,8 +303,14 @@ func Load(path string) (*Config, error) {
 		"redis.db",
 		"redis.namespace",
 		"prewarmer.timezones",
-		"guides.ccswitch_label",
-		"guides.ccswitch_url",
+		"guides.ccswitch.label",
+		"guides.ccswitch.url",
+		"guides.dsh.label",
+		"guides.dsh.url",
+		"guides.qoder.label",
+		"guides.qoder.url",
+		"guides.ccswitch_download.label",
+		"guides.ccswitch_download.url",
 		"version_check.enabled",
 		"version_check.release_api_url",
 	} {
