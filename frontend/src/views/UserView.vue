@@ -321,10 +321,8 @@ function buildSelectedManualConfigSnippets(apiKey: string) {
 }
 
 const manualConfigIsDsh = computed(() => showClientSelector.value && selectedClient.value === 'dsh')
-// DSH 要填的是域名一级的「API 地址」，不是带 /v1 的服务入口
 const manualConfigDisplayEndpoint = computed(() => {
   const raw = selectedProvider.value?.base_url?.trim() ?? ''
-  if (!raw) return ''
   return manualConfigIsDsh.value ? buildDshEndpoint(raw) : raw
 })
 
@@ -1038,17 +1036,7 @@ onBeforeUnmount(() => {
                         </ElButton>
                       </div>
                       <p v-if="snippet.render === 'link'" class="mt-2 break-all text-sm">
-                        <template v-for="(segment, segmentIndex) in buildLinkSegments(snippet.body, { skipHrefs: manualConfigLinkSkipHrefs })" :key="segmentIndex">
-                          <a
-                            v-if="segment.href"
-                            :href="segment.href"
-                            target="_blank"
-                            rel="noreferrer noopener"
-                            class="text-blue-600 underline"
-                            :data-testid="`manual-config-guide-${snippet.key}`"
-                          >{{ segment.text }}</a>
-                          <template v-else>{{ segment.text }}</template>
-                        </template>
+                        <a :href="snippet.body" target="_blank" rel="noreferrer noopener" class="text-blue-600 underline">{{ snippet.body }}</a>
                       </p>
                       <ol v-else-if="snippet.render === 'steps'" class="mt-3 space-y-4">
                         <li
