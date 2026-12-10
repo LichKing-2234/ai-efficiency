@@ -19,6 +19,12 @@ import (
 
 var ErrManagedKeyAlreadyExists = errors.New("managed key already exists")
 
+// ErrGroupNotAvailable rejects a key write for a Group the Relay operator has
+// switched off. The Relay would accept the write and return a key that fails
+// every request with GROUP_DISABLED, so the platform refuses earlier with a
+// message the user can act on.
+var ErrGroupNotAvailable = errors.New("access group is not open yet")
+
 var groupCredentialCreateLocks sync.Map
 
 type ProviderResolver interface {
@@ -184,6 +190,10 @@ func (s *Service) CreateGroupCredential(ctx context.Context, req CreateGroupCred
 	if err != nil {
 		return nil, err
 	}
+	providerRow, err := s.entClient.RelayProvider.Get(ctx, req.ProviderID)
+	if err != nil {
+		return nil, fmt.Errorf("get provider: %w", err)
+	}
 	u, err = s.ensureRelayUserForWrite(ctx, u, rp)
 	if err != nil {
 		return nil, err
@@ -194,6 +204,13 @@ func (s *Service) CreateGroupCredential(ctx context.Context, req CreateGroupCred
 	}
 	if selected := selectReusableKeyByGroup(keys, groupID, strings.TrimSpace(u.Username), strings.TrimSpace(u.Email)); selected != nil {
 		return toExistingCreateResult(selected), nil
+	}
+	// A closed Group still accepts the Relay write but hands back a key that
+	// every request rejects with GROUP_DISABLED, so refuse before writing.
+	// A reusable key is returned above: it exists already and the user must
+	// keep seeing it even while the Group is closed.
+	if err := s.requireGroupAvailable(ctx, providerRow, rp, int64(*u.RelayUserID), groupID); err != nil {
+		return nil, err
 	}
 	createCtx, u, err := s.withRelayWriteCredentials(ctx, u, rp)
 	if err != nil {
@@ -239,6 +256,15 @@ func (s *Service) RegenerateGroupCredential(ctx context.Context, req RegenerateG
 	keys, err := rp.ListUserAPIKeys(ctx, int64(*u.RelayUserID))
 	if err != nil {
 		return nil, fmt.Errorf("list user api keys: %w", err)
+	}
+	// Regenerating revokes the current key first, so a closed Group must be
+	// rejected before that revoke would leave the user with no key at all.
+	providerRow, err := s.entClient.RelayProvider.Get(ctx, req.ProviderID)
+	if err != nil {
+		return nil, fmt.Errorf("get provider: %w", err)
+	}
+	if err := s.requireGroupAvailable(ctx, providerRow, rp, int64(*u.RelayUserID), groupID); err != nil {
+		return nil, err
 	}
 	updateCtx, u, err := s.withRelayWriteCredentials(ctx, u, rp)
 	if err != nil {
@@ -340,6 +366,37 @@ func (s *Service) summarizeGroups(ctx context.Context, provider *ent.RelayProvid
 // is valid, but the Relay rejects key writes for it and it serves no traffic.
 // An absent status keeps the historical behaviour (treated as active) so an
 // older Relay payload never turns every Group read-only.
+// requireGroupAvailable fails the write when the target Group exists but is not
+// active. An unknown Group is left to the Relay to reject: only a Group the
+// platform can see and that is switched off is turned away here.
+func (s *Service) requireGroupAvailable(ctx context.Context, provider *ent.RelayProvider, rp relay.Provider, relayUserID int64, groupID string) error {
+	if strings.TrimSpace(groupID) == "" {
+		return nil
+	}
+	var groups []relay.Group
+	var err error
+	if lister, ok := s.resolver.(versionedAllowedGroupLister); ok {
+		groups, err = lister.ListAllowedGroupsForUser(ctx, provider.ID, provider.ConfigurationVersion, relayUserID)
+	} else if lister, ok := rp.(allowedGroupLister); ok {
+		groups, err = lister.ListAllowedGroupsForUser(ctx, relayUserID)
+	} else {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("list allowed groups: %w", err)
+	}
+	for _, group := range groups {
+		if strconv.FormatInt(group.ID, 10) != groupID {
+			continue
+		}
+		if groupAvailability(group) != GroupAvailabilityActive {
+			return ErrGroupNotAvailable
+		}
+		return nil
+	}
+	return nil
+}
+
 func groupAvailability(group relay.Group) string {
 	switch strings.ToLower(strings.TrimSpace(group.Status)) {
 	case "", GroupAvailabilityActive:

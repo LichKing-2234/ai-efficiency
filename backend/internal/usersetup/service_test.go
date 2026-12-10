@@ -1441,3 +1441,117 @@ func TestListProvidersReportsGroupAvailabilityFromUpstreamStatus(t *testing.T) {
 		t.Fatalf("status-less group availability = %q, want %q", got, usersetup.GroupAvailabilityActive)
 	}
 }
+
+// A closed Group still accepts the Relay write and returns a key that every
+// request later rejects with GROUP_DISABLED. Creating one must fail here so the
+// user is never handed a key that cannot work.
+func TestCreateGroupCredentialRejectsInactiveGroup(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	encryptionKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	provider := client.RelayProvider.Create().
+		SetName("sub2api").
+		SetDisplayName("sub2api").
+		SetBaseURL("https://relay.example.com/").
+		SetAdminAPIKey("test-admin-key").
+		SetDefaultModel("gpt-5.4").
+		SetIsPrimary(true).
+		SetEnabled(true).
+		SaveX(ctx)
+
+	localUser := client.User.Create().
+		SetUsername("alice@example.com").
+		SetEmail("alice@example.com").
+		SetAuthSource(user.AuthSourceRelaySSO).
+		SetRole(user.RoleAdmin).
+		SetRelayUserID(1).
+		SaveX(ctx)
+
+	fakeRelay := &fakeRelayProvider{
+		keysByUser: map[int64][]relay.APIKey{1: {}},
+		createResult: &relay.APIKeyWithSecret{
+			APIKey: relay.APIKey{ID: 702, UserID: 1, Name: "alice", Status: "active",
+				Group: &relay.Group{ID: 42, Name: "Group Alpha", Platform: "openai"}},
+			Secret: "sk-should-not-exist",
+		},
+		listAllowedGroupsForUserFn: func(_ context.Context, _ int64) ([]relay.Group, error) {
+			return []relay.Group{
+				{ID: 42, Name: "Group Alpha", Platform: "composite", SubscriptionType: "subscription", Status: "inactive"},
+			}, nil
+		},
+	}
+	svc := usersetup.NewService(client, usersetup.ProviderResolverFunc(func(_ context.Context, _ int) (relay.Provider, error) {
+		return fakeRelay, nil
+	}), encryptionKey)
+
+	_, err := svc.CreateGroupCredential(ctx, usersetup.CreateGroupCredentialRequest{
+		UserID:     localUser.ID,
+		ProviderID: provider.ID,
+		GroupID:    "42",
+	})
+	if !errors.Is(err, usersetup.ErrGroupNotAvailable) {
+		t.Fatalf("CreateGroupCredential() error = %v, want ErrGroupNotAvailable", err)
+	}
+	if fakeRelay.lastCreateReq.GroupID != "" {
+		t.Fatalf("Relay key creation was attempted for a closed group: %+v", fakeRelay.lastCreateReq)
+	}
+}
+
+// Regenerate revokes the existing key before creating a new one, so a closed
+// Group must be rejected before that revoke leaves the user with no key.
+func TestRegenerateGroupCredentialRejectsInactiveGroupBeforeRevoking(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	encryptionKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	encryptedPassword, err := pkg.Encrypt("sso-password", encryptionKey)
+	if err != nil {
+		t.Fatalf("Encrypt() unexpected error: %v", err)
+	}
+
+	provider := client.RelayProvider.Create().
+		SetName("sub2api").
+		SetDisplayName("sub2api").
+		SetBaseURL("https://relay.example.com/").
+		SetAdminAPIKey("test-admin-key").
+		SetDefaultModel("gpt-5.4").
+		SetIsPrimary(true).
+		SetEnabled(true).
+		SaveX(ctx)
+
+	localUser := client.User.Create().
+		SetUsername("alice@example.com").
+		SetEmail("alice@example.com").
+		SetAuthSource(user.AuthSourceRelaySSO).
+		SetRole(user.RoleAdmin).
+		SetRelayUserID(1).
+		SetRelayAuthPassword(encryptedPassword).
+		SaveX(ctx)
+
+	fakeRelay := &fakeRelayProvider{
+		keysByUser: map[int64][]relay.APIKey{1: {
+			{ID: 55, UserID: 1, Key: "sk-old", Name: "alice", Status: "active",
+				Group: &relay.Group{ID: 42, Name: "Group Alpha", Platform: "composite"}, CreatedAt: time.Now()},
+		}},
+		listAllowedGroupsForUserFn: func(_ context.Context, _ int64) ([]relay.Group, error) {
+			return []relay.Group{
+				{ID: 42, Name: "Group Alpha", Platform: "composite", SubscriptionType: "subscription", Status: "inactive"},
+			}, nil
+		},
+	}
+	svc := usersetup.NewService(client, usersetup.ProviderResolverFunc(func(_ context.Context, _ int) (relay.Provider, error) {
+		return fakeRelay, nil
+	}), encryptionKey)
+
+	_, err = svc.RegenerateGroupCredential(ctx, usersetup.RegenerateGroupCredentialRequest{
+		UserID:     localUser.ID,
+		ProviderID: provider.ID,
+		GroupID:    "42",
+	})
+	if !errors.Is(err, usersetup.ErrGroupNotAvailable) {
+		t.Fatalf("RegenerateGroupCredential() error = %v, want ErrGroupNotAvailable", err)
+	}
+	if len(fakeRelay.updatedStatuses) != 0 {
+		t.Fatalf("existing key was revoked before the availability check: %v", fakeRelay.updatedStatuses)
+	}
+}
