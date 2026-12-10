@@ -20,10 +20,11 @@ import {
   buildHooksGlobalCommand,
   buildHooksStatusUploadsCommand,
   buildInstallCommand,
-  buildDshProviderSnippet,
+  buildDshEndpoint,
+  DSH_GUIDE_URL,
   buildQoderStepsSnippet,
   buildLinkSegments,
-  buildDshStepsSnippet,
+  buildDshGuideSnippet,
   buildManualConfigSnippets,
   getAvailableClients,
   buildLoginCommand,
@@ -572,8 +573,7 @@ describe('userSetupReview command builders', () => {
       'codex-dotenv',
       'codex-env',
       'claude-settings',
-      'dsh-config',
-      'dsh-steps',
+      'dsh-guide',
       'qoder-steps',
     ])
 
@@ -598,22 +598,15 @@ describe('userSetupReview command builders', () => {
     expect(env.body).toContain('$env:SUB2API_API_KEY="sk-test"')
     expect(snippets.some((item) => item.key === 'codex-auth')).toBe(false)
 
-    const dsh = snippets.find((item) => item.key === 'dsh-config')!
-    expect(dsh.body).toContain('apiKeyEnv: SUB2API_API_KEY')
-    expect(dsh.body).toContain('baseURL: https://relay.example.com/v1')
-    expect(dsh.body).toContain('api: openai-completions')
-    expect(dsh.body).toContain('- id: deepseek-flash')
-    expect(dsh.body).toContain('- id: deepseek-v4-pro')
+    expect(snippets.some((item) => (item.key as string) === 'dsh-config')).toBe(false)
+    expect(snippets.some((item) => (item.key as string) === 'dsh-steps')).toBe(false)
 
-    const steps = snippets.find((item) => item.key === 'dsh-steps')!
-    expect(steps.render).toBe('steps')
-    expect(steps.path).toBe('')
-    expect(snippets.filter((item) => item.render === 'steps')).toHaveLength(2)
-    expect(steps.body).toContain('https://deepseek-harness.github.io/deepseek-harness/guide/quickstart')
-    expect(steps.body).toContain('https://deepseek-harness.github.io/deepseek-harness/guide/providers')
-    expect(steps.body).toContain('探测失败时也可手动填写模型 ID')
-    expect(steps.body).toContain('获取可用模型')
-    expect(steps.body).toContain('sk-test')
+    const guide = snippets.find((item) => item.key === 'dsh-guide')!
+    expect(guide.render).toBe('link')
+    expect(guide.path).toBe('')
+    expect(guide.containsSecret).toBe(false)
+    expect(guide.body).toBe(DSH_GUIDE_URL)
+    expect(snippets.filter((item) => item.render === 'steps')).toHaveLength(1)
 
     const qoder = snippets.find((item) => item.key === 'qoder-steps')!
     expect(qoder.render).toBe('steps')
@@ -666,23 +659,22 @@ describe('userSetupReview command builders', () => {
     expect(buildQoderStepsSnippet(input)).not.toContain('Model ID: deepseek-v4-pro')
   })
 
-  it('falls back to a single model when no model list is supplied', () => {
-    const dsh = buildDshProviderSnippet({
-      providerName: 'Sub2API',
-      baseUrl: 'https://relay.example.com',
-      platform: 'composite',
-      apiKey: 'sk-test',
-      model: 'deepseek-flash',
-    })
-    expect(dsh).toContain('- id: deepseek-flash')
-    expect(dsh).not.toContain('- id: deepseek-v4-pro')
+  it('keeps the DSH guide free of config files and duplicated steps', () => {
+    const guide = buildDshGuideSnippet()
+    expect(guide).toBe(DSH_GUIDE_URL)
+    expect(guide).not.toContain('cordis.patch.yml')
+    expect(guide).not.toContain('openai-completions')
+    expect(guide).not.toContain('添加 API Key')
+  })
 
-    const steps = buildDshStepsSnippet({
-      providerName: 'Sub2API',
-      baseUrl: 'https://relay.example.com',
-      platform: 'composite',
-      apiKey: 'sk-test',
-    })
-    expect(steps).toContain('deepseek-v4-pro / deepseek-flash')
+  it('normalizes the DSH API address to a bare origin', () => {
+    for (const input of [
+      'https://relay.example.com',
+      'https://relay.example.com/',
+      'https://relay.example.com/v1',
+      'https://relay.example.com/anthropic',
+    ]) {
+      expect(buildDshEndpoint(input)).toBe('https://relay.example.com')
+    }
   })
 })
