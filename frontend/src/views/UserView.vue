@@ -22,7 +22,6 @@ import {
   buildLinkSegments,
   buildManualConfigSnippets,
   buildDshEndpoint,
-  DSH_GUIDE_URL,
   resolveCCSwitchAppsForGroup,
   isAgentAccessGroup,
   resolveDiscoverToolForPlatform,
@@ -322,7 +321,6 @@ function buildSelectedManualConfigSnippets(apiKey: string) {
 }
 
 const manualConfigIsDsh = computed(() => showClientSelector.value && selectedClient.value === 'dsh')
-const manualConfigGuideUrl = computed(() => (manualConfigIsDsh.value ? DSH_GUIDE_URL : ''))
 // DSH 要填的是域名一级的「API 地址」，不是带 /v1 的服务入口
 const manualConfigDisplayEndpoint = computed(() => {
   const raw = selectedProvider.value?.base_url?.trim() ?? ''
@@ -1007,19 +1005,6 @@ onBeforeUnmount(() => {
                     <dd class="break-all text-xs text-slate-900">{{ selectedGroup?.group_name || '—' }}</dd>
                     <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">{{ t('user.manualConfigApiKey') }}</dt>
                     <dd class="text-xs text-slate-900">{{ t('user.manualConfigApiKeyHelp') }}</dd>
-                    <template v-if="manualConfigGuideUrl">
-                      <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">{{ t('user.manualConfigGuide') }}</dt>
-                      <dd class="text-xs text-slate-900">
-                        <a
-                          :href="manualConfigGuideUrl"
-                          target="_blank"
-                          rel="noreferrer noopener"
-                          class="text-blue-600 underline"
-                          data-testid="manual-config-dsh-guide"
-                        >{{ t('user.manualConfigDshGuideLink') }}</a>
-                        <p class="mt-1 text-xs text-gray-600">{{ t('user.manualConfigDshGuideHelp') }}</p>
-                      </dd>
-                    </template>
                   </dl>
 
                   <p
