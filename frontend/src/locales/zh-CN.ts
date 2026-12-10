@@ -556,7 +556,7 @@ const zhCN = {
   'user.manualConfigOpenClaw': 'OpenClaw',
   'user.manualConfigCustomAgentEnv': '自定义 Agent 环境变量',
   'user.manualConfigCustomAgentJson': '自定义 Agent JSON',
-  'user.manualConfigDshSteps': 'DSH 接入步骤',
+  'user.manualConfigDshGuide': 'DSH 接入图文教程',
   'user.manualConfigDshApiAddress': 'API 地址',
   'user.manualConfigQoderSteps': 'Qoder 界面配置步骤',
   'user.manualConfigCodexEnv': 'API Key 环境变量',

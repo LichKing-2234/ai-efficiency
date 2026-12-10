@@ -17,7 +17,7 @@ export type ManualConfigSnippetKey =
   | 'openclaw-agent'
   | 'custom-agent-env'
   | 'custom-agent-json'
-  | 'dsh-steps'
+  | 'dsh-guide'
   | 'qoder-steps'
 
 export type ManualConfigSnippet = {
@@ -25,8 +25,8 @@ export type ManualConfigSnippet = {
   path: string
   body: string
   containsSecret: boolean
-  /** code: 可复制的配置片段；steps: 供人阅读的操作步骤，不提供复制 */
-  render?: 'code' | 'steps'
+  /** code: 可复制的配置片段；steps: 供人阅读的操作步骤；link: 单条教程链接 */
+  render?: 'code' | 'steps' | 'link'
 }
 
 export type ManualConfigSnippetInput = {
@@ -449,21 +449,9 @@ export function buildDshEndpoint(baseUrl: string) {
   return baseUrl.trim().replace(/\/+$/, '').replace(/\/v\d+$/i, '').replace(/\/anthropic$/i, '')
 }
 
-/** DSH 接入步骤：不写配置文件，装好 → 弹窗填 key → 改 API 地址 → 开聊 */
-export function buildDshStepsSnippet(input: ManualConfigSnippetInput) {
-  const endpoint = buildDshEndpoint(input.baseUrl)
-  return [
-    `1. 打开 DSH 接入图文教程（带截图）：${DSH_GUIDE_URL}`,
-    ``,
-    `2. 安装并打开 DSH；首次打开点「继续」跳过预览版说明，在弹出的「开始使用」里点「添加 API Key」，粘贴：`,
-    `   API Key: ${input.apiKey}`,
-    ``,
-    `3. 点左下角「更多」→「设置」→「模型」→ DeepSeek 卡片「编辑」→ 展开「自定义设置」，把「API 地址」改成：`,
-    `   ${endpoint}`,
-    `   保存后看到「已保存 DeepSeek」即可；密钥和模型目录都不用动。`,
-    ``,
-    `4. 回主界面点「选择工作区」选一个目录，发一句「只回复两个字：收到」，收到回复就通了。`,
-  ].join('\n')
+/** DSH 接入只给一条图文教程链接：步骤和截图都在页面里维护，不再重复文案。 */
+export function buildDshGuideSnippet() {
+  return DSH_GUIDE_URL
 }
 
 /** Qoder（新版桌面端）自定义供应商接入步骤 */
@@ -618,11 +606,11 @@ function buildDshClientSnippets(input: ManualConfigSnippetInput): ManualConfigSn
   // DSH 走界面配置，不再提供 cordis.patch.yml 片段；图文教程见 DSH_GUIDE_URL。
   return [
     {
-      key: 'dsh-steps',
+      key: 'dsh-guide',
       path: '',
-      body: buildDshStepsSnippet(input),
-      containsSecret: true,
-      render: 'steps',
+      body: buildDshGuideSnippet(),
+      containsSecret: false,
+      render: 'link',
     },
   ]
 }

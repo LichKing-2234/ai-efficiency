@@ -387,8 +387,8 @@ function manualConfigSnippetTitle(snippet: ManualConfigSnippet) {
       return t('user.manualConfigCustomAgentEnv')
     case 'custom-agent-json':
       return t('user.manualConfigCustomAgentJson')
-    case 'dsh-steps':
-      return t('user.manualConfigDshSteps')
+    case 'dsh-guide':
+      return t('user.manualConfigDshGuide')
     case 'qoder-steps':
       return t('user.manualConfigQoderSteps')
     default:
@@ -1027,7 +1027,7 @@ onBeforeUnmount(() => {
                           <div v-if="snippet.path" class="mt-1 break-all font-mono text-xs text-slate-500">{{ snippet.path }}</div>
                         </div>
                         <ElButton
-                          v-if="snippet.render !== 'steps'"
+                          v-if="snippet.render !== 'steps' && snippet.render !== 'link'"
                           class="shrink-0"
                           link
                           type="primary"
@@ -1037,7 +1037,20 @@ onBeforeUnmount(() => {
                           {{ manualConfigCopyLabel(snippet) }}
                         </ElButton>
                       </div>
-                      <ol v-if="snippet.render === 'steps'" class="mt-3 space-y-4">
+                      <p v-if="snippet.render === 'link'" class="mt-2 break-all text-sm">
+                        <template v-for="(segment, segmentIndex) in buildLinkSegments(snippet.body, { skipHrefs: manualConfigLinkSkipHrefs })" :key="segmentIndex">
+                          <a
+                            v-if="segment.href"
+                            :href="segment.href"
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            class="text-blue-600 underline"
+                            :data-testid="`manual-config-guide-${snippet.key}`"
+                          >{{ segment.text }}</a>
+                          <template v-else>{{ segment.text }}</template>
+                        </template>
+                      </p>
+                      <ol v-else-if="snippet.render === 'steps'" class="mt-3 space-y-4">
                         <li
                           v-for="(step, index) in manualConfigSteps(snippet)"
                           :key="index"

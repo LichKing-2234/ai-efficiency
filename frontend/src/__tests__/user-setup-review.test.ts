@@ -24,7 +24,7 @@ import {
   DSH_GUIDE_URL,
   buildQoderStepsSnippet,
   buildLinkSegments,
-  buildDshStepsSnippet,
+  buildDshGuideSnippet,
   buildManualConfigSnippets,
   getAvailableClients,
   buildLoginCommand,
@@ -573,7 +573,7 @@ describe('userSetupReview command builders', () => {
       'codex-dotenv',
       'codex-env',
       'claude-settings',
-      'dsh-steps',
+      'dsh-guide',
       'qoder-steps',
     ])
 
@@ -599,17 +599,14 @@ describe('userSetupReview command builders', () => {
     expect(snippets.some((item) => item.key === 'codex-auth')).toBe(false)
 
     expect(snippets.some((item) => (item.key as string) === 'dsh-config')).toBe(false)
+    expect(snippets.some((item) => (item.key as string) === 'dsh-steps')).toBe(false)
 
-    const steps = snippets.find((item) => item.key === 'dsh-steps')!
-    expect(steps.render).toBe('steps')
-    expect(steps.path).toBe('')
-    expect(snippets.filter((item) => item.render === 'steps')).toHaveLength(2)
-    expect(steps.body).toContain(DSH_GUIDE_URL)
-    expect(steps.body).toContain('添加 API Key')
-    expect(steps.body).toContain('自定义设置')
-    expect(steps.body).toContain('https://relay.example.com')
-    expect(steps.body).not.toContain('/v1')
-    expect(steps.body).toContain('sk-test')
+    const guide = snippets.find((item) => item.key === 'dsh-guide')!
+    expect(guide.render).toBe('link')
+    expect(guide.path).toBe('')
+    expect(guide.containsSecret).toBe(false)
+    expect(guide.body).toBe(DSH_GUIDE_URL)
+    expect(snippets.filter((item) => item.render === 'steps')).toHaveLength(1)
 
     const qoder = snippets.find((item) => item.key === 'qoder-steps')!
     expect(qoder.render).toBe('steps')
@@ -662,16 +659,12 @@ describe('userSetupReview command builders', () => {
     expect(buildQoderStepsSnippet(input)).not.toContain('Model ID: deepseek-v4-pro')
   })
 
-  it('keeps the DSH steps free of config files', () => {
-    const steps = buildDshStepsSnippet({
-      providerName: 'Sub2API',
-      baseUrl: 'https://relay.example.com',
-      platform: 'composite',
-      apiKey: 'sk-test',
-    })
-    expect(steps).toContain(DSH_GUIDE_URL)
-    expect(steps).not.toContain('cordis.patch.yml')
-    expect(steps).not.toContain('openai-completions')
+  it('keeps the DSH guide free of config files and duplicated steps', () => {
+    const guide = buildDshGuideSnippet()
+    expect(guide).toBe(DSH_GUIDE_URL)
+    expect(guide).not.toContain('cordis.patch.yml')
+    expect(guide).not.toContain('openai-completions')
+    expect(guide).not.toContain('添加 API Key')
   })
 
   it('normalizes the DSH API address to a bare origin', () => {

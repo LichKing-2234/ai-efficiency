@@ -561,7 +561,7 @@ const enUS = {
   'user.manualConfigOpenClaw': 'OpenClaw',
   'user.manualConfigCustomAgentEnv': 'Custom Agent environment',
   'user.manualConfigCustomAgentJson': 'Custom Agent JSON',
-  'user.manualConfigDshSteps': 'DSH setup steps',
+  'user.manualConfigDshGuide': 'DSH illustrated setup guide',
   'user.manualConfigDshApiAddress': 'API address',
   'user.manualConfigQoderSteps': 'Qoder UI setup steps',
   'user.manualConfigCodexEnv': 'API key environment variable',
