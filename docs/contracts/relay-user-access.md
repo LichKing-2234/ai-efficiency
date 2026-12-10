@@ -87,6 +87,13 @@ from credential state:
 | `active` | Upstream Group status `active`, or a payload without a status | Selectable; key create and regenerate are offered. |
 | `inactive` | Any other upstream Group status | Listed with a paused badge; the group cannot be selected for key creation: creation and regeneration are refused before reaching Relay, and the surface states that the group opens later. |
 
+The refusal is enforced server-side, not only in the browser. Creating a key
+for an inactive Group returns `409` with `access group is not open yet`; the
+Relay itself would accept the write and hand back a key that every request then
+rejects with `GROUP_DISABLED`. Regeneration is refused before the existing key
+is revoked, so a closed Group never leaves the user without a key. A key that
+already exists keeps being returned so the user can still inspect it.
+
 The projection must not drop an inactive Group, and must not report it as
 usable. A Relay payload that carries no Group status is treated as `active` so an
 older Relay never turns every Group read-only. When several Groups are

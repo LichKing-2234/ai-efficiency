@@ -74,6 +74,10 @@ func (h *UserSetupHandler) CreateGroupCredential(c *gin.Context) {
 			pkg.Error(c, http.StatusConflict, err.Error())
 			return
 		}
+		if errors.Is(err, usersetup.ErrGroupNotAvailable) {
+			pkg.Error(c, http.StatusConflict, "access group is not open yet")
+			return
+		}
 		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -105,6 +109,10 @@ func (h *UserSetupHandler) RegenerateGroupCredential(c *gin.Context) {
 		GroupID:    groupID,
 	})
 	if err != nil {
+		if errors.Is(err, usersetup.ErrGroupNotAvailable) {
+			pkg.Error(c, http.StatusConflict, "access group is not open yet")
+			return
+		}
 		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
