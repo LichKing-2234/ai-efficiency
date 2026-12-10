@@ -17,7 +17,6 @@ export type ManualConfigSnippetKey =
   | 'openclaw-agent'
   | 'custom-agent-env'
   | 'custom-agent-json'
-  | 'dsh-config'
   | 'dsh-steps'
   | 'qoder-steps'
 
@@ -435,7 +434,8 @@ export function buildCodexDotenvSnippet(apiKey: string) {
   ].join('\n')
 }
 
-const DSH_API_KEY_ENV = 'SUB2API_API_KEY'
+/** DSH 图文教程（平台发布在 static spaces，随界面更新） */
+export const DSH_GUIDE_URL = 'https://static-spaces.sh3.agoralab.co/spaces/public/dsh-onboarding/'
 
 export function resolveOnboardingModels(input: ManualConfigSnippetInput): string[] {
   const listed = (input.models ?? []).map((item) => item.trim()).filter(Boolean)
@@ -444,66 +444,25 @@ export function resolveOnboardingModels(input: ManualConfigSnippetInput): string
   return single ? [single] : []
 }
 
-/** DSH 的自定义供应商配置（写入 ~/.dsh/profiles/<profile>/cordis.patch.yml） */
-export function buildDshProviderSnippet(input: ManualConfigSnippetInput) {
-  const baseUrl = buildAgentProviderBaseUrl(input.baseUrl)
-  const providerId = 'sub2api'
-  const models = resolveOnboardingModels(input)
-  const modelLines = models.length > 0
-    ? models.flatMap((model) => [
-        `          - id: ${model}`,
-        `            name: ${model}`,
-        `            contextWindow: 1000000`,
-        `            maxTokens: 384000`,
-      ])
-    : [
-        `          # 先点击「获取可用模型」再把模型 id 填入这里`,
-        `          - id: deepseek-v4-pro`,
-        `            name: deepseek-v4-pro`,
-        `            contextWindow: 1000000`,
-        `            maxTokens: 384000`,
-      ]
-  return [
-    `- id: llm-pi-ai`,
-    `  name: "@deepseek-ai/dsh-llm-pi-ai"`,
-    `  config:`,
-    `    providers:`,
-    `      ${providerId}:`,
-    `        displayName: ${input.providerName.trim() || 'Sub2API'}`,
-    `        apiKeyEnv: ${DSH_API_KEY_ENV}`,
-    `        api: openai-completions`,
-    `        baseURL: ${baseUrl}`,
-    `        compat:`,
-    `          supportsStore: false`,
-    `          supportsDeveloperRole: false`,
-    `          maxTokensField: max_tokens`,
-    `          requiresReasoningContentOnAssistantMessages: true`,
-    `          thinkingFormat: deepseek`,
-    `        defaultContextWindow: 1000000`,
-    `        defaultMaxTokens: 384000`,
-    `        models:`,
-    ...modelLines,
-  ].join('\n')
+/** DSH 的「API 地址」按域名一级填写：适配器自己追加 /v1/messages。 */
+export function buildDshEndpoint(baseUrl: string) {
+  return baseUrl.trim().replace(/\/+$/, '').replace(/\/v\d+$/i, '').replace(/\/anthropic$/i, '')
 }
 
-/** DSH 界面配置步骤（新手推荐路径） */
+/** DSH 接入步骤：不写配置文件，装好 → 弹窗填 key → 改 API 地址 → 开聊 */
 export function buildDshStepsSnippet(input: ManualConfigSnippetInput) {
-  const baseUrl = buildAgentProviderBaseUrl(input.baseUrl)
-  const models = resolveOnboardingModels(input)
-  const modelHint = models.length > 0 ? models.join(' / ') : 'deepseek-v4-pro / deepseek-flash'
+  const endpoint = buildDshEndpoint(input.baseUrl)
   return [
-    `1. 安装并启动 DSH（已安装可跳过）。官方安装说明：https://deepseek-harness.github.io/deepseek-harness/guide/quickstart`,
+    `1. 打开 DSH 接入图文教程（带截图）：${DSH_GUIDE_URL}`,
     ``,
-    `2. 打开 DSH 设置 → 模型供应商 → 添加自定义供应商。官方配置说明：https://deepseek-harness.github.io/deepseek-harness/guide/providers`,
-    `   名称:     ${input.providerName.trim() || 'Sub2API'}`,
-    `   Base URL: ${baseUrl}`,
-    `   API Key:  ${input.apiKey}`,
-    `   协议:     openai-completions`,
+    `2. 安装并打开 DSH；首次打开点「继续」跳过预览版说明，在弹出的「开始使用」里点「添加 API Key」，粘贴：`,
+    `   API Key: ${input.apiKey}`,
     ``,
-    `3. 点击「获取可用模型」，从列表中选择（不要手动输入；探测失败时也可手动填写模型 ID）`,
-    `   可选模型: ${modelHint}`,
+    `3. 点左下角「更多」→「设置」→「模型」→ DeepSeek 卡片「编辑」→ 展开「自定义设置」，把「API 地址」改成：`,
+    `   ${endpoint}`,
+    `   保存后看到「已保存 DeepSeek」即可；密钥和模型目录都不用动。`,
     ``,
-    `4. 新建会话，在模型选择器里选中 ${modelHint.split(' / ')[0]}`,
+    `4. 回主界面点「选择工作区」选一个目录，发一句「只回复两个字：收到」，收到回复就通了。`,
   ].join('\n')
 }
 
@@ -656,13 +615,8 @@ function buildGeminiClientSnippets(input: ManualConfigSnippetInput): ManualConfi
 }
 
 function buildDshClientSnippets(input: ManualConfigSnippetInput): ManualConfigSnippet[] {
+  // DSH 走界面配置，不再提供 cordis.patch.yml 片段；图文教程见 DSH_GUIDE_URL。
   return [
-    {
-      key: 'dsh-config',
-      path: '~/.dsh/profiles/desktop/cordis.patch.yml',
-      body: buildDshProviderSnippet(input),
-      containsSecret: false,
-    },
     {
       key: 'dsh-steps',
       path: '',

@@ -21,6 +21,8 @@ import {
   buildDiscoverCommand,
   buildLinkSegments,
   buildManualConfigSnippets,
+  buildDshEndpoint,
+  DSH_GUIDE_URL,
   resolveCCSwitchAppsForGroup,
   isAgentAccessGroup,
   resolveDiscoverToolForPlatform,
@@ -319,6 +321,15 @@ function buildSelectedManualConfigSnippets(apiKey: string) {
   })
 }
 
+const manualConfigIsDsh = computed(() => showClientSelector.value && selectedClient.value === 'dsh')
+const manualConfigGuideUrl = computed(() => (manualConfigIsDsh.value ? DSH_GUIDE_URL : ''))
+// DSH 要填的是域名一级的「API 地址」，不是带 /v1 的服务入口
+const manualConfigDisplayEndpoint = computed(() => {
+  const raw = selectedProvider.value?.base_url?.trim() ?? ''
+  if (!raw) return ''
+  return manualConfigIsDsh.value ? buildDshEndpoint(raw) : raw
+})
+
 const manualConfigLinkSkipHrefs = computed(() => {
   const raw = selectedProvider.value?.base_url?.trim()
   if (!raw) return []
@@ -327,7 +338,7 @@ const manualConfigLinkSkipHrefs = computed(() => {
 })
 
 const manualConfigNoticeLines = computed(() => {
-  if (showClientSelector.value && selectedClient.value === 'qoder') {
+  if (showClientSelector.value && (selectedClient.value === 'qoder' || selectedClient.value === 'dsh')) {
     return []
   }
   return [t('user.manualConfigRestartHint'), t('user.manualConfigEnvHint')]
@@ -378,8 +389,6 @@ function manualConfigSnippetTitle(snippet: ManualConfigSnippet) {
       return t('user.manualConfigCustomAgentEnv')
     case 'custom-agent-json':
       return t('user.manualConfigCustomAgentJson')
-    case 'dsh-config':
-      return t('user.manualConfigDshConfig')
     case 'dsh-steps':
       return t('user.manualConfigDshSteps')
     case 'qoder-steps':
@@ -988,14 +997,29 @@ onBeforeUnmount(() => {
                 <div v-if="selectedConfigMethod === 'manual'" class="mt-4 rounded-lg border border-gray-200 p-4">
                   <div class="font-medium text-gray-900">{{ t('user.manualConfigDetailsTitle') }}</div>
                   <dl class="mt-3 grid gap-2 sm:grid-cols-[120px_minmax(0,1fr)]">
-                    <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">{{ t('user.manualConfigProviderUrl') }}</dt>
-                    <dd class="break-all font-mono text-xs text-slate-900">{{ selectedProvider?.base_url || '—' }}</dd>
+                    <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">
+                      {{ manualConfigIsDsh ? t('user.manualConfigDshApiAddress') : t('user.manualConfigProviderUrl') }}
+                    </dt>
+                    <dd class="break-all font-mono text-xs text-slate-900">{{ manualConfigDisplayEndpoint || '—' }}</dd>
                     <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">{{ t('user.manualConfigPlatform') }}</dt>
                     <dd class="break-all font-mono text-xs text-slate-900">{{ selectedGroup?.platform || '—' }}</dd>
                     <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">{{ t('user.manualConfigGroup') }}</dt>
                     <dd class="break-all text-xs text-slate-900">{{ selectedGroup?.group_name || '—' }}</dd>
                     <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">{{ t('user.manualConfigApiKey') }}</dt>
                     <dd class="text-xs text-slate-900">{{ t('user.manualConfigApiKeyHelp') }}</dd>
+                    <template v-if="manualConfigGuideUrl">
+                      <dt class="text-xs font-medium uppercase tracking-wide text-slate-500">{{ t('user.manualConfigGuide') }}</dt>
+                      <dd class="text-xs text-slate-900">
+                        <a
+                          :href="manualConfigGuideUrl"
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          class="text-blue-600 underline"
+                          data-testid="manual-config-dsh-guide"
+                        >{{ t('user.manualConfigDshGuideLink') }}</a>
+                        <p class="mt-1 text-xs text-gray-600">{{ t('user.manualConfigDshGuideHelp') }}</p>
+                      </dd>
+                    </template>
                   </dl>
 
                   <p
