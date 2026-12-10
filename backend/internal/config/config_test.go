@@ -87,15 +87,28 @@ func TestLoadPrewarmerBindsDedicatedTimezoneEnvironment(t *testing.T) {
 }
 
 func TestLoadBindsGuideLinksFromEnvironment(t *testing.T) {
-	t.Setenv("AE_GUIDES_CCSWITCH_URL", "https://confluence.example/page")
+	t.Setenv("AE_GUIDES_CCSWITCH_URL", "https://guides.example.com/ccswitch")
 	t.Setenv("AE_GUIDES_CCSWITCH_LABEL", "图文教程")
+	t.Setenv("AE_GUIDES_DSH_URL", "https://guides.example.com/dsh")
+	t.Setenv("AE_GUIDES_DSH_LABEL", "DSH 接入图文教程")
+	t.Setenv("AE_GUIDES_QODER_URL", "https://downloads.example.com/qoder")
+	t.Setenv("AE_GUIDES_CCSWITCH_DOWNLOAD_URL", "https://downloads.example.com/ccswitch")
 
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.Guides.CCSwitchURL != "https://confluence.example/page" || cfg.Guides.CCSwitchLabel != "图文教程" {
-		t.Fatalf("Guides = %#v", cfg.Guides)
+	if cfg.Guides.CCSwitch.URL != "https://guides.example.com/ccswitch" || cfg.Guides.CCSwitch.Label != "图文教程" {
+		t.Fatalf("CCSwitch = %#v", cfg.Guides.CCSwitch)
+	}
+	if cfg.Guides.DSH.URL != "https://guides.example.com/dsh" || cfg.Guides.DSH.Label != "DSH 接入图文教程" {
+		t.Fatalf("DSH = %#v", cfg.Guides.DSH)
+	}
+	if cfg.Guides.Qoder.URL != "https://downloads.example.com/qoder" {
+		t.Fatalf("Qoder = %#v", cfg.Guides.Qoder)
+	}
+	if cfg.Guides.CCSwitchDownload.URL != "https://downloads.example.com/ccswitch" {
+		t.Fatalf("CCSwitchDownload = %#v", cfg.Guides.CCSwitchDownload)
 	}
 }
 

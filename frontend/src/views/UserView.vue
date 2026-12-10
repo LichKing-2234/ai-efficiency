@@ -125,10 +125,11 @@ const ccSwitchMethodHelp = computed(() => selectedIsAgentGroup.value ? t('user.a
 const ccSwitchMethodAudience = computed(() => selectedIsAgentGroup.value ? t('user.appImportMethodAudience') : t('user.ccSwitchConfigMethodAudience'))
 // The walkthrough lives outside the binary: deployments point at their own page
 // through guides.ccswitch_url, and an unset value simply hides the link.
+const guideLinks = computed(() => auth.user?.guides)
+const ccSwitchDownloadUrl = computed(() => guideLinks.value?.ccswitch_download?.url || t('user.ccSwitchDownloadUrl'))
 const ccSwitchGuide = computed(() => {
-  const guide = auth.user?.guides?.ccswitch
-  if (!guide?.url) return null
-  return { label: guide.label || t('user.ccSwitchTutorialTitle'), href: guide.url }
+  const guide = guideLinks.value?.ccswitch
+  return guide?.url ? { label: guide.label || t('user.ccSwitchTutorialTitle'), href: guide.url } : null
 })
 const discoverCommand = computed(() => selectedProvider.value ? buildDiscoverCommand(currentOrigin.value, selectedProvider.value.name) : '')
 const discoverTool = computed(() => resolveDiscoverToolForPlatform(selectedGroup.value?.platform ?? ''))
@@ -211,8 +212,12 @@ watch(
   { immediate: true },
 )
 const clientSnippets = computed(() => {
-  if (!showClientSelector.value) return manualConfigDisplaySnippets.value
-  return manualConfigDisplaySnippets.value.filter((snippet) => clientForSnippetKey(snippet.key) === selectedClient.value)
+  const snippets = showClientSelector.value
+    ? manualConfigDisplaySnippets.value.filter((snippet) => clientForSnippetKey(snippet.key) === selectedClient.value)
+    : manualConfigDisplaySnippets.value
+  // A guide link carries no copyable body; hide the card when the deployment
+  // has not configured one instead of rendering an empty anchor.
+  return snippets.filter((snippet) => snippet.render !== 'link' || snippet.body.trim() !== '')
 })
 const clientCcSwitchImports = computed(() => {
   if (!showClientSelector.value) return ccSwitchImports.value
@@ -317,6 +322,7 @@ function buildSelectedManualConfigSnippets(apiKey: string) {
     groupName: selectedGroup.value.group_name,
     model: providerTestModel.value.trim(),
     models: providerModelOptions.value.map((item) => item.id),
+    guides: { dsh: guideLinks.value?.dsh?.url, qoder: guideLinks.value?.qoder?.url },
   })
 }
 
@@ -1125,7 +1131,7 @@ onBeforeUnmount(() => {
                   <p class="mt-1 text-sm text-gray-600">{{ ccSwitchMethodHelp }}</p>
                   <div class="mt-3 text-sm" data-testid="ccswitch-download">
                     <ElLink
-                      :href="t('user.ccSwitchDownloadUrl')"
+                      :href="ccSwitchDownloadUrl"
                       target="_blank"
                       rel="noreferrer noopener"
                       type="primary"

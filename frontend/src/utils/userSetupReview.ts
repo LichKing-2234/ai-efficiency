@@ -37,6 +37,13 @@ export type ManualConfigSnippetInput = {
   groupName?: string | null
   model?: string
   models?: string[]
+  /** Walkthrough URLs owned by the deployment (`/auth/me` → `guides`). The UI
+   * hides a link when the corresponding URL is empty, so this repository can
+   * stay free of internal hostnames. */
+  guides?: {
+    dsh?: string
+    qoder?: string
+  }
 }
 
 export type CCSwitchProviderImportInput = {
@@ -434,9 +441,6 @@ export function buildCodexDotenvSnippet(apiKey: string) {
   ].join('\n')
 }
 
-/** DSH 图文教程（平台发布在 static spaces，随界面更新） */
-export const DSH_GUIDE_URL = 'https://static-spaces.sh3.agoralab.co/spaces/public/dsh-onboarding/'
-
 export function resolveOnboardingModels(input: ManualConfigSnippetInput): string[] {
   const listed = (input.models ?? []).map((item) => item.trim()).filter(Boolean)
   if (listed.length > 0) return listed
@@ -449,18 +453,22 @@ export function buildDshEndpoint(baseUrl: string) {
   return baseUrl.trim().replace(/\/+$/, '').replace(/\/v\d+$/i, '').replace(/\/anthropic$/i, '')
 }
 
-/** DSH 接入只给一条图文教程链接：步骤和截图都在页面里维护，不再重复文案。 */
-export function buildDshGuideSnippet() {
-  return DSH_GUIDE_URL
+/**
+ * DSH 接入只给一条图文教程链接：步骤和截图都在页面里维护，不再重复文案。
+ * 地址由部署侧通过 guides.dsh.url 提供，仓库本身不携带内部域名。
+ */
+export function buildDshGuideSnippet(guideUrl = '') {
+  return guideUrl.trim()
 }
 
 /** Qoder（新版桌面端）自定义供应商接入步骤 */
-export function buildQoderStepsSnippet(input: ManualConfigSnippetInput) {
+export function buildQoderStepsSnippet(input: ManualConfigSnippetInput, downloadUrl = '') {
   const baseUrl = buildAgentProviderBaseUrl(input.baseUrl)
   const model = input.model?.trim() || resolveOnboardingModels(input)[0] || 'deepseek-v4-pro'
+  const download = downloadUrl.trim()
   return [
     `1. 安装并登录新版 Qoder 桌面端（Qoder IDE / JetBrains 插件 / CLI 都不支持自定义接口）`,
-    `   下载地址：https://qoder.com/download`,
+    ...(download ? [`   下载地址：${download}`] : []),
     `   下载得到 zip，解压后运行 Qoder Installer，点「点击安装」→「打开 Qoder」`,
     `   点「立即登录」，在浏览器里确认；浏览器没弹出就复制界面上的登录链接手工打开，超时则点「重新发起登录」`,
     `   登录后会依次出现自我介绍、导入工作、欢迎三屏引导，跳过或点「开始使用」即可`,
@@ -603,12 +611,12 @@ function buildGeminiClientSnippets(input: ManualConfigSnippetInput): ManualConfi
 }
 
 function buildDshClientSnippets(input: ManualConfigSnippetInput): ManualConfigSnippet[] {
-  // DSH 走界面配置，不再提供 cordis.patch.yml 片段；图文教程见 DSH_GUIDE_URL。
+  // DSH 走界面配置，不再提供 cordis.patch.yml 片段；图文教程地址由部署侧配置。
   return [
     {
       key: 'dsh-guide',
       path: '',
-      body: buildDshGuideSnippet(),
+      body: buildDshGuideSnippet(input.guides?.dsh),
       containsSecret: false,
       render: 'link',
     },
@@ -620,7 +628,7 @@ function buildQoderClientSnippets(input: ManualConfigSnippetInput): ManualConfig
     {
       key: 'qoder-steps',
       path: '',
-      body: buildQoderStepsSnippet(input),
+      body: buildQoderStepsSnippet(input, input.guides?.qoder),
       containsSecret: true,
       render: 'steps',
     },
