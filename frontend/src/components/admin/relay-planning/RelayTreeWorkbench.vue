@@ -27,6 +27,7 @@ interface TreeGroup {
   name: string
   members: GroupMember[]
   accounts: RelayPlanningAccount[]
+  accountsKnown: boolean
 }
 
 interface TreePlatform {
@@ -154,6 +155,7 @@ function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
         cost: memberCost(userID),
       })),
       accounts: assignment.accounts ?? accountsForMapping(mapping, assignment.target_group_id),
+      accountsKnown: true,
     }))
   }
   return mapping.group_ids.map((id, index) => {
@@ -171,6 +173,7 @@ function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
         cost: memberCost(userID),
       })),
       accounts: accountsForMapping(mapping, id),
+      accountsKnown: mapping.account_pools != null,
     }
   })
 }
@@ -196,6 +199,7 @@ const departments = computed<TreeDepartment[]>(() => {
             cost: memberCost(userID),
           })),
           accounts: assignment.accounts ?? [],
+          accountsKnown: true,
         })),
       }],
     }]
@@ -364,7 +368,7 @@ function reviewLockedMessage() {
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
                 <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
-                <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.accounts.length }} 账号</span>
+                <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.accountsKnown ? `${group.accounts.length} 账号` : '账号 —' }}</span>
               </div>
               <div v-if="platform.active && groupMetric(group).hasData" class="flex flex-wrap gap-3 px-2 pb-1 text-[9px] text-slate-500" data-testid="tree-group-metrics">
                 <span>并发 <b class="text-slate-700">{{ groupMetric(group).current }}/{{ groupMetric(group).max }}</b></span>
@@ -378,7 +382,7 @@ function reviewLockedMessage() {
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>上游账号</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.accounts.length }}</span>
                 </div>
-                <div v-if="group.accounts.length" class="mb-2 space-y-0.5">
+                <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
                     <div class="flex items-center gap-2 text-[11px]">
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
@@ -394,7 +398,7 @@ function reviewLockedMessage() {
                     </div>
                   </div>
                 </div>
-                <div v-else class="mb-2 text-[10px] text-slate-400">还没有账号</div>
+                <div v-else class="mb-2 text-[10px] text-slate-400">{{ group.accountsKnown ? '还没有账号' : '账号信息加载中' }}</div>
 
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>成员</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>

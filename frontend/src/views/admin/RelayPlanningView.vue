@@ -207,11 +207,12 @@ const selectedTreeMapping = computed(() => mappings.value.find((mapping) => mapp
 const treeInspectorMapping = computed(() => activeMapping.value ?? selectedTreeMapping.value)
 const treeStats = computed(() => {
 	const mapping = treeInspectorMapping.value
-	if (!mapping) return { groups: plan.value?.group_count ?? 0, members: plan.value?.candidates.filter((candidate) => selectedUserIDs.value.has(candidate.user_id)).length ?? 0, accounts: 0 }
+	if (!mapping) return { groups: plan.value?.group_count ?? 0, members: plan.value?.candidates.filter((candidate) => selectedUserIDs.value.has(candidate.user_id)).length ?? 0, accounts: 0, accountsKnown: true }
 	return {
 		groups: mapping.group_ids.length,
 		members: Object.keys(mapping.member_assignments ?? {}).length,
 		accounts: (mapping.account_pools ?? []).reduce((sum, pool) => sum + pool.current.length, 0),
+		accountsKnown: mapping.account_pools != null,
 	}
 })
 const treeIssue = computed(() => {
@@ -1459,12 +1460,12 @@ onBeforeUnmount(() => {
                 <div class="break-words text-base font-semibold text-slate-900">{{ treeInspectorMapping?.department_name || plan?.department_name || '未选择方案' }}</div>
                 <div class="mt-1 text-xs text-slate-500">{{ platformLabel(treeInspectorMapping?.platform || plan?.platform) || '从左侧选择一个平台' }}</div>
               </div>
-              <el-tag v-if="treeInspectorMapping" :type="treeInspectorMapping.alignment === 'drifted' ? 'danger' : treeInspectorMapping.alignment === 'operating' ? 'warning' : 'success'" size="small">{{ alignmentText(treeInspectorMapping) }}</el-tag>
+              <el-tag v-if="treeInspectorMapping" :type="treeInspectorMapping.alignment === 'drifted' ? 'danger' : treeInspectorMapping.alignment === 'operating' ? 'warning' : treeInspectorMapping.alignment === 'unknown' ? 'info' : 'success'" size="small">{{ alignmentText(treeInspectorMapping) }}</el-tag>
             </div>
             <div class="mt-3 grid grid-cols-3 gap-2 text-center">
               <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">分组</div><div class="text-lg font-semibold">{{ treeStats.groups }}</div></div>
               <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">成员</div><div class="text-lg font-semibold">{{ treeStats.members }}</div></div>
-              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">账号</div><div class="text-lg font-semibold">{{ treeStats.accounts }}</div></div>
+              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">账号</div><div class="text-lg font-semibold">{{ treeStats.accountsKnown ? treeStats.accounts : '—' }}</div></div>
             </div>
 
             <div class="mt-3 space-y-2">
