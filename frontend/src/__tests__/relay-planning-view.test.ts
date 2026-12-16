@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { ElDialog, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
+import { ElDialog, ElDrawer, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
 import RelayPlanningView from '@/views/admin/RelayPlanningView.vue'
 import { setLocale } from '@/i18n'
 
@@ -356,10 +356,9 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 
 		expect(relayPlanning.previewRelayMappingRenewal).toHaveBeenCalledWith(9, { renewal_days: 365 })
-		const dialog = wrapper.findAllComponents(ElDialog).find((item) => item.props('modelValue') === true)
-		expect(dialog?.props('modelValue')).toBe(true)
-		expect(dialog?.props('appendToBody')).toBe(true)
-		expect(dialog?.props('alignCenter')).toBe(true)
+		const drawer = wrapper.findAllComponents(ElDrawer).find((item) => item.props('modelValue') === true)
+		expect(drawer?.props('modelValue')).toBe(true)
+		expect(drawer?.props('direction')).toBe('rtl')
 		expect(wrapper.get('[data-testid="renewal-selected-count"]').text()).toContain('4')
 		for (const userID of [1, 2, 3, 4]) {
 			expect((wrapper.get(`[data-testid="renewal-member-${userID}"]`).find('input').element as HTMLInputElement).checked).toBe(true)
@@ -2093,10 +2092,9 @@ describe('RelayPlanningView', () => {
 		relayPlanning.rebindRelayGroupMapping.mockReturnValue(pending)
 
 		await wrapper.get('[data-testid="rebind-mapping-9"]').trigger('click')
-		const dialog = wrapper.findAllComponents(ElDialog).find((item) => item.props('modelValue') === true)
+		const drawer = wrapper.findAllComponents(ElDrawer).find((item) => item.props('modelValue') === true)
 		expect(prompt).not.toHaveBeenCalled()
-		expect(dialog?.props('appendToBody')).toBe(true)
-		expect(dialog?.props('alignCenter')).toBe(true)
+		expect(drawer?.props('direction')).toBe('rtl')
 		const departmentPicker = wrapper.get('[data-testid="rebind-department-select"]')
 		expect(departmentPicker.element.parentElement?.classList.contains('min-w-0')).toBe(true)
 		expect(wrapper.find('[data-testid="rebind-template-select"]').exists()).toBe(true)

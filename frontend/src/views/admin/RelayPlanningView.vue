@@ -1817,13 +1817,13 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-		<el-dialog
+		<el-drawer
 			v-model="renewalDialogOpen"
+			direction="rtl"
+			size="min(100%, 56rem)"
 			data-testid="renewal-preview-dialog"
 			:title="t('relayPlanning.renewalPreviewTitle')"
 			append-to-body
-			align-center
-			width="min(100%, 56rem)"
 			:show-close="!renewalExecuting && !renewalPreviewLoading"
 			:close-on-click-modal="!renewalExecuting && !renewalPreviewLoading"
 			:close-on-press-escape="!renewalExecuting && !renewalPreviewLoading"
@@ -1868,7 +1868,7 @@ onBeforeUnmount(() => {
 				<el-button v-if="!renewalExecution" data-testid="confirm-renewal" type="primary" :loading="renewalExecuting" :disabled="selectedRenewalUserIDs.size === 0" @click="confirmMappingRenewal">{{ t('relayPlanning.confirmRenewal') }}</el-button>
 				<el-button v-else-if="failedRenewalMembers.length" data-testid="retry-renewal-failures" type="primary" :loading="renewalExecuting || renewalPreviewLoading" @click="retryMappingRenewalFailures">{{ t('relayPlanning.retryFailedRenewals') }}</el-button>
 			</template>
-		</el-dialog>
+		</el-drawer>
 
       <el-dialog
         v-if="!treeMode"
@@ -1920,13 +1920,13 @@ onBeforeUnmount(() => {
 			</template>
 		</el-dialog>
 
-		<el-dialog
+		<el-drawer
 			v-model="recoveryDialogOpen"
+			direction="rtl"
+			size="min(100%, 38rem)"
 			data-testid="recovery-dialog"
 			:title="t(recoveryDirection === 'resume' ? 'relayPlanning.continueToTarget' : 'relayPlanning.restoreBaseline')"
 			append-to-body
-			align-center
-			width="min(100%, 38rem)"
 			:show-close="!recoveryConfirming"
 			:close-on-click-modal="!recoveryConfirming"
 			:close-on-press-escape="!recoveryConfirming"
@@ -1955,15 +1955,15 @@ onBeforeUnmount(() => {
 					<el-button data-testid="confirm-recovery" :type="recoveryDirection === 'restore' ? 'warning' : 'primary'" :loading="recoveryConfirming" :disabled="!recoveryPreview || Boolean(recoveryPreview.external_blocker)" @click="confirmRecovery">{{ t('relayPlanning.confirmRecovery') }}</el-button>
 				</div>
 			</template>
-		</el-dialog>
+		</el-drawer>
 
-		<el-dialog
+		<el-drawer
 			v-model="rebindDialogOpen"
+			direction="rtl"
+			size="min(100%, 34rem)"
 			data-testid="rebind-dialog"
 			:title="t('relayPlanning.confirmRebind')"
 			append-to-body
-			align-center
-			width="min(100%, 34rem)"
 			:show-close="rebindPendingID === null"
 			:close-on-click-modal="rebindPendingID === null"
 			:close-on-press-escape="rebindPendingID === null"
@@ -1999,7 +1999,7 @@ onBeforeUnmount(() => {
 				<el-button :disabled="rebindPendingID !== null" @click="rebindDialogOpen = false">{{ t('relayPlanning.cancel') }}</el-button>
 				<el-button data-testid="confirm-rebind" type="primary" :loading="rebindPendingID !== null" @click="submitRebind">{{ t('relayPlanning.confirm') }}</el-button>
 			</template>
-		</el-dialog>
+		</el-drawer>
       <RelayPlanDiffDialog
         v-if="treeMode && plan"
         v-model="treeConfirmOpen"
