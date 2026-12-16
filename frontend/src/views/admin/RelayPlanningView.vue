@@ -316,6 +316,7 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 	treePlanLoading.value = true
 	try {
 		await replan(mapping)
+		if (plan.value) void loadTreeWeekUsage()
 	} finally {
 		treePlanLoading.value = false
 	}
