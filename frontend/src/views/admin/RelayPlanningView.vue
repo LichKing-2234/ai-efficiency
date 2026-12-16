@@ -71,6 +71,7 @@ interface TreeAccountMetric { current?: number; max?: number; used5h?: number; u
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
 const treeGroupHealth = ref<Record<number, number>>({})
 const treePlanLoading = ref(false)
+const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
 const copyDialogOpen = ref(false)
 const copyUserID = ref<number | null>(null)
 const copyUserName = ref('')
@@ -510,6 +511,16 @@ async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID
 	} catch (err: any) {
 		ElMessage.error(err.response?.data?.message || err.message || '复制失败')
 	}
+}
+
+async function retryFailedExecution() {
+	if (treeSafeMode.value) {
+		ElMessage.info('只读预览：不会重试或写 Relay。')
+		return
+	}
+	if (!activeMapping.value) return
+	await replan(activeMapping.value)
+	await requestTreeConfirmation()
 }
 
 async function requestTreeConfirmation() {
@@ -1786,7 +1797,10 @@ onBeforeUnmount(() => {
       </section>
 
 		<section v-if="lastExecution" class="border-y border-slate-200 bg-white px-4 py-4">
-			<div class="mb-3 text-sm font-semibold text-slate-900">{{ t('relayPlanning.executionResults') }}</div>
+			<div class="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
+				<span>{{ t('relayPlanning.executionResults') }}</span>
+				<el-button v-if="hasExecutionFailures" class="ml-auto" size="small" type="primary" plain :disabled="treeSafeMode" @click="retryFailedExecution">重试失败项</el-button>
+			</div>
 			<el-alert v-if="lastExecution.mapping?.status === 'needs_retry'" data-testid="execution-needs-retry" class="mb-3" type="error" :closable="false" show-icon :title="t('relayPlanning.needsRetry')" />
 			<div v-if="lastExecution.members.some((member) => member.error)" class="mb-3 divide-y divide-red-100 border-y border-red-100">
 				<div v-for="member in lastExecution.members.filter((item) => item.error)" :key="`${member.user_id || 0}:${member.relay_user_id || 0}:${member.target_group_id || 0}`" :data-testid="`execution-member-error-${member.user_id || member.relay_user_id}`" class="py-2 text-sm">
