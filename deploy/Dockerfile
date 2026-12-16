@@ -18,7 +18,7 @@ ARG APP_VERSION=dev
 ARG APP_COMMIT=unknown
 ARG APP_BUILD_TIME=
 COPY backend/go.mod backend/go.sum ./
-ENV GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=https://mirrors.aliyun.com/goproxy/,direct
 RUN go mod download
 COPY backend/ ./
 # Embed frontend dist into the backend package tree before building.
