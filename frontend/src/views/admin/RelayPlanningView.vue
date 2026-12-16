@@ -189,6 +189,10 @@ const {
 	dispose: disposeReviewedPlan,
 } = reviewedPlanWorkflow
 const accountMapping = computed(() => mappings.value.find((mapping) => mapping.id === accountMappingID.value) ?? null)
+const accountDrawerOpen = computed({
+	get: () => accountMappingID.value !== null,
+	set: (value: boolean) => { if (!value) accountMappingID.value = null },
+})
 const paginatedMappings = computed(() => {
   const start = (mappingPage.value - 1) * mappingPageSize
   return mappings.value.slice(start, start + mappingPageSize)
@@ -320,7 +324,6 @@ async function adjustTreeMapping(mapping: RelayPlanningMapping) {
 
 function manageTreeAccounts(mapping: RelayPlanningMapping) {
 	manageAccounts(mapping)
-	void nextTick(() => document.getElementById('relay-account-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
 }
 
 function addTreeGroup() {
@@ -1736,7 +1739,7 @@ onBeforeUnmount(() => {
 			</div>
 		</section>
 
-      <section v-if="!treeMode || accountMapping" class="rounded-lg border border-slate-200 bg-white p-4">
+      <section v-if="!treeMode" class="rounded-lg border border-slate-200 bg-white p-4">
         <div v-if="!treeMode" class="mb-2 flex items-center justify-between"><div class="text-sm font-semibold text-slate-900">{{ t('relayPlanning.managedMappings') }}</div><span class="text-xs text-slate-500">{{ t('relayPlanning.groupIdsAuthoritative') }}</span></div>
         <el-empty v-if="!mappings.length" :description="t('relayPlanning.noMappings')" />
         <div v-if="!treeMode && mappings.length && !wideContentLayout" data-testid="mapping-card-layout" class="space-y-3">
@@ -1763,7 +1766,17 @@ onBeforeUnmount(() => {
         <el-pagination v-if="!treeMode && mappings.length > mappingPageSize" data-testid="mapping-pagination" class="mt-4 justify-end" size="small" background :layout="desktopPagination ? 'prev, pager, next' : 'prev, slot, next'" :pager-count="5" :current-page="mappingPage" :page-size="mappingPageSize" :total="mappings.length" @current-change="mappingPage = $event">
           <span v-if="!desktopPagination" class="px-1 text-xs text-slate-500">{{ baseT('pagination.pageOf', { page: mappingPage, pages: Math.ceil(mappings.length / mappingPageSize) }) }}</span>
         </el-pagination>
-        <div v-if="accountMapping" id="relay-account-panel" class="mt-4 border-t border-slate-200 pt-4">
+        
+      </section>
+
+		<el-drawer
+			v-model="accountDrawerOpen"
+			direction="rtl"
+			size="min(100%, 56rem)"
+			:title="t('relayPlanning.manageAccounts')"
+			append-to-body
+		>
+<div v-if="accountMapping" id="relay-account-panel" class="mt-4 border-t border-slate-200 pt-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div><div class="text-sm font-semibold text-slate-900">{{ t('relayPlanning.accountRelationships') }}</div><div class="text-xs text-slate-500">{{ accountMapping.department_name }} · {{ accountMapping.platform }}</div></div>
 			<div class="flex gap-2">
@@ -1822,7 +1835,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-      </section>
+		</el-drawer>
 
 		<el-drawer
 			v-model="renewalDialogOpen"
