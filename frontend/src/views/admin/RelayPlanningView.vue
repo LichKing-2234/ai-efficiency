@@ -457,8 +457,8 @@ function handleTreeRemovalSource(userID: number, groupID: number) {
 }
 
 function openTreeCopy(userID: number) {
-	if (!activeMapping.value || treeSafeMode.value) {
-		ElMessage.info(treeSafeMode.value ? '只读预览：当前不会执行复制。' : '请先打开源方案。')
+	if (!activeMapping.value) {
+		ElMessage.info('请先打开源方案。')
 		return
 	}
 	copyUserID.value = userID
