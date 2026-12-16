@@ -19,6 +19,7 @@ interface GroupMember {
   name: string
   email: string
   cost: number
+  weekCost: number
 }
 
 interface TreeGroup {
@@ -103,7 +104,8 @@ function memberEmail(userID: number): string {
 }
 
 function memberCost(userID: number): number {
-  return Number(candidateByID.value.get(userID)?.range_cost ?? 0)
+  const candidate = candidateByID.value.get(userID)
+  return Number(candidate?.week_cost ?? candidate?.range_cost ?? 0)
 }
 
 function platformLabel(value: string): string {
@@ -156,6 +158,7 @@ function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
         name: memberName(userID),
         email: memberEmail(userID),
         cost: memberCost(userID),
+        weekCost: memberCost(userID),
       })),
       accounts: assignment.accounts ?? accountsForMapping(mapping, assignment.target_group_id),
       accountsKnown: true,
@@ -174,6 +177,7 @@ function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
         name: memberName(userID),
         email: memberEmail(userID),
         cost: memberCost(userID),
+        weekCost: memberCost(userID),
       })),
       accounts: accountsForMapping(mapping, id),
       accountsKnown: mapping.account_pools != null,
@@ -200,6 +204,7 @@ const departments = computed<TreeDepartment[]>(() => {
             name: memberName(userID),
             email: memberEmail(userID),
             cost: memberCost(userID),
+            weekCost: memberCost(userID),
           })),
           accounts: assignment.accounts ?? [],
           accountsKnown: true,
@@ -426,7 +431,7 @@ function reviewLockedMessage() {
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-indigo-100 text-[8px] font-bold text-indigo-700">{{ member.name.slice(0, 1) }}</span>
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
-                    <span class="ml-auto text-[9px] text-slate-400">${{ member.cost.toFixed(2) }}</span>
+                    <span class="ml-auto text-[9px] text-slate-400" title="本周用量">本周 ${{ member.weekCost.toFixed(2) }}</span>
                   </div>
                 </div>
                 <div v-else class="text-[10px] text-slate-400">还没有成员</div>

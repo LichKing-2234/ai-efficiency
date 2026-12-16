@@ -14,6 +14,7 @@ export interface RelayPlanningCandidate {
   email: string
   department?: RelayPlanningCandidateDepartment
   range_cost: number
+  week_cost?: number
   range_tokens: number
   usage_known: boolean
   range_requests: number

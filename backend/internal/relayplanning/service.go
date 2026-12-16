@@ -202,6 +202,7 @@ type Candidate struct {
 	Username      string  `json:"username"`
 	Email         string  `json:"email"`
 	RangeCost     float64 `json:"range_cost"`
+	WeekCost      float64 `json:"week_cost"`
 	RangeTokens   int64   `json:"range_tokens"`
 	RangeRequests int64   `json:"range_requests"`
 	UsageKnown    bool    `json:"usage_known"`
@@ -5519,6 +5520,7 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	if err != nil {
 		return nil, fmt.Errorf("load 30-day usage: %w", err)
 	}
+	weekStats := loadWeekUsageStats(ctx, p, ids)
 	globalStats := stats
 	if len(globalStats) == 0 {
 		globalStats = stats
@@ -5571,7 +5573,7 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 						}
 					}
 				}
-				out[job.index] = s.buildCandidate(ctx, p, requestFacts, job.user, candidateSource, platform, departmentWarnings[job.user.ID], platformGroupIDs, departmentsByUserID[job.user.ID], globalStats, ranks, now)
+				out[job.index] = s.buildCandidate(ctx, p, requestFacts, job.user, candidateSource, platform, departmentWarnings[job.user.ID], platformGroupIDs, departmentsByUserID[job.user.ID], globalStats, weekStats, ranks, now)
 			}
 		}()
 	}
@@ -5582,7 +5584,7 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	return out, nil
 }
 
-func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, platformGroupIDs map[int64]struct{}, departments []*adminusers.Department, globalStats map[int64]relay.TeamUserUsageStats, ranks map[int64]int, now time.Time) Candidate {
+func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, platformGroupIDs map[int64]struct{}, departments []*adminusers.Department, globalStats map[int64]relay.TeamUserUsageStats, weekStats map[int64]relay.TeamUserUsageStats, ranks map[int64]int, now time.Time) Candidate {
 	candidate := Candidate{UserID: u.ID, Username: u.Username, Email: u.Email, Eligible: false, Selected: true, replanUnavailableReason: replanRosterUnavailableIdentity}
 	if len(departments) > 0 && departments[0] != nil {
 		candidate.Department = &CandidateDepartment{
@@ -5635,6 +5637,9 @@ func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestF
 		stat, usageKnown := globalStats[candidate.RelayUserID]
 		candidate.UsageKnown = usageKnown
 		candidate.RangeCost = usageCost(stat)
+		if weekStat, ok := weekStats[candidate.RelayUserID]; ok {
+			candidate.WeekCost = usageCost(weekStat)
+		}
 		candidate.RangeTokens = usageTokens(stat)
 	}
 	candidate.PeakHourRequests = loadPeakHourlyRequests(ctx, p, candidate.RelayUserID, now)
@@ -5943,6 +5948,39 @@ func usageStatsAt(ctx context.Context, p relay.Provider, ids []int64, now time.T
 		result[id] = relay.TeamUserUsageStats{UserID: id, RangeActualCost: &cost, RangeTotalTokens: &tokens, TotalActualCost: cost, TotalTokens: &tokens}
 	}
 	return result, nil
+}
+
+func sevenDayUsageParams(now time.Time) relay.TeamUsageSummaryParams {
+	now = now.UTC()
+	return relay.TeamUsageSummaryParams{
+		StartDate: now.AddDate(0, 0, -6).Format(time.DateOnly),
+		EndDate:   now.Format(time.DateOnly), Granularity: "day", Timezone: "UTC",
+	}
+}
+
+// loadWeekUsageStats is advisory tree metadata. It uses one bounded batch read
+// and degrades to zero when the provider cannot batch or the read fails.
+func loadWeekUsageStats(ctx context.Context, p relay.Provider, ids []int64) map[int64]relay.TeamUserUsageStats {
+	result := make(map[int64]relay.TeamUserUsageStats)
+	batch, ok := p.(relay.TeamUsageSummaryProvider)
+	if !ok || len(ids) == 0 {
+		return result
+	}
+	params := sevenDayUsageParams(time.Now().UTC())
+	for start := 0; start < len(ids); start += 500 {
+		end := start + 500
+		if end > len(ids) {
+			end = len(ids)
+		}
+		stats, err := batch.GetBatchUserUsageStats(ctx, ids[start:end], params)
+		if err != nil {
+			return map[int64]relay.TeamUserUsageStats{}
+		}
+		for id, stat := range stats {
+			result[id] = stat
+		}
+	}
+	return result
 }
 
 func thirtyDayUsageParams(now time.Time) relay.TeamUsageSummaryParams {
