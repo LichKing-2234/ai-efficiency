@@ -3746,6 +3746,7 @@ func TestListUsageLogsByAPIKeyExact(t *testing.T) {
 						"output_tokens":     20,
 						"cache_read_tokens": 3,
 						"total_cost":        0.12,
+						"actual_cost":       0.03,
 					},
 				},
 			},
@@ -3763,6 +3764,10 @@ func TestListUsageLogsByAPIKeyExact(t *testing.T) {
 	if logs[0].RequestID != "req-1" {
 		t.Fatalf("expected RequestID=req-1, got %q", logs[0].RequestID)
 	}
+	if logs[0].TotalCost != 0.12 || logs[0].ActualCost != 0.03 {
+		t.Fatalf("total_cost = %v, actual_cost = %v; want 0.12 and 0.03", logs[0].TotalCost, logs[0].ActualCost)
+	}
+
 	if logs[0].APIKeyID != 99 || logs[0].UserID != 3 || logs[0].AccountID != "152" || logs[0].GroupID != "7" {
 		t.Fatalf("unexpected ids: %+v", logs[0])
 	}
@@ -3772,8 +3777,32 @@ func TestListUsageLogsByAPIKeyExact(t *testing.T) {
 	if logs[0].TotalTokens != 33 {
 		t.Fatalf("expected TotalTokens=33, got %d", logs[0].TotalTokens)
 	}
-	if logs[0].TotalCost != 0.12 {
-		t.Fatalf("expected TotalCost=0.12, got %v", logs[0].TotalCost)
+}
+
+func TestListUsageLogsByAPIKeyExactPreservesZeroActualCost(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/usage", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"success":true,"data":{"total":3,"items":[
+			{"request_id":"missing","total_cost":0.12},
+			{"request_id":"null","total_cost":0.12,"actual_cost":null},
+			{"request_id":"zero","total_cost":0.12,"actual_cost":0}
+		]}}`)
+	})
+	from := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	logs, err := newTestProvider(t, mux).ListUsageLogsByAPIKeyExact(context.Background(), 99, from, from.AddDate(0, 0, 1))
+	if err != nil {
+		t.Fatalf("ListUsageLogsByAPIKeyExact() unexpected error: %v", err)
+	}
+	requestIDs := []string{"missing", "null", "zero"}
+	if len(logs) != len(requestIDs) {
+		t.Fatalf("expected %d logs, got %d", len(requestIDs), len(logs))
+	}
+	for i, entry := range logs {
+		if entry.RequestID != requestIDs[i] || entry.TotalCost != 0.12 || entry.ActualCost != 0 {
+			t.Errorf("expected request %q with total_cost=0.12 and actual_cost=0, got %q, %v, %v",
+				requestIDs[i], entry.RequestID, entry.TotalCost, entry.ActualCost)
+		}
 	}
 }
 

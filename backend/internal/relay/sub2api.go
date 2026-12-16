@@ -3830,6 +3830,7 @@ func (s *sub2apiRelay) ListUsageLogsByAPIKeyExact(ctx context.Context, apiKeyID 
 					OutputTokens int64     `json:"output_tokens"`
 					CacheTokens  int64     `json:"cache_read_tokens"`
 					TotalCost    float64   `json:"total_cost"`
+					ActualCost   float64   `json:"actual_cost"`
 				} `json:"items"`
 				Total int `json:"total"`
 			} `json:"data"`
@@ -3860,6 +3861,7 @@ func (s *sub2apiRelay) ListUsageLogsByAPIKeyExact(ctx context.Context, apiKeyID 
 				CacheTokens:  item.CacheTokens,
 				TotalTokens:  item.InputTokens + item.OutputTokens + item.CacheTokens,
 				TotalCost:    item.TotalCost,
+				ActualCost:   item.ActualCost,
 			})
 		}
 		if len(result.Data.Items) < 200 || len(logs) >= result.Data.Total {
