@@ -2156,4 +2156,29 @@ describe('RelayPlanningView', () => {
 		expect(wrapper.text()).not.toContain('Retry')
 	})
 
+	it('switches to the tree workbench and back to the list view', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = structuredClone(existingMapping)
+		const { wrapper } = await mountView([mapping], false)
+		await flushPromises()
+		expect(wrapper.find('[data-testid="relay-tree-workbench"]').exists()).toBe(true)
+		expect(wrapper.find('[data-testid="mapping-card-layout"]').exists()).toBe(false)
+
+		await wrapper.get('[data-testid="tree-view-toggle"]').trigger('click')
+		await flushPromises()
+		expect(wrapper.find('[data-testid="relay-tree-workbench"]').exists()).toBe(false)
+		expect(wrapper.find('[data-testid="mapping-card-layout"]').exists()).toBe(true)
+		window.history.replaceState({}, '', '/')
+	})
+
+	it('shows the read-only banner and disables tree confirmation in safe preview', async () => {
+		window.history.replaceState({}, '', '/?view=tree&safe=1')
+		const mapping = structuredClone(existingMapping)
+		const { wrapper } = await mountView([mapping], false)
+		await flushPromises()
+		expect(wrapper.find('[data-testid="tree-safe-banner"]').exists()).toBe(true)
+		expect(wrapper.text()).toContain('只读预览')
+		window.history.replaceState({}, '', '/')
+	})
+
 })

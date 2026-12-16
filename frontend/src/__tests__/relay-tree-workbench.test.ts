@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest'
+import { mount } from '@vue/test-utils'
+import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
+import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
+
+const providers = [{
+  id: 7,
+  name: 'relay',
+  display_name: 'Relay',
+  groups: [
+    { group_id: '101', group_name: '基础资源-01', platform: 'openai' },
+    { group_id: '102', group_name: '基础资源-02', platform: 'openai' },
+  ],
+}]
+
+const accounts = [
+  { id: 11, name: 'Account-A', platform: 'openai', type: 'Plus', status: 'active', schedulable: true, priority: 1 },
+  { id: 12, name: 'Account-B', platform: 'openai', type: 'Team', status: 'active', schedulable: false, priority: 1 },
+]
+
+const mapping = {
+  id: 9,
+  provider_id: 7,
+  department_id: 'dept-alpha',
+  department_name: '基础资源',
+  platform: 'openai',
+  template_group_id: 42,
+  template_group_name: 'Template Alpha',
+  source_group_id: 42,
+  source_group_name: 'Old Group',
+  group_ids: [101],
+  status: 'active',
+  weekly_cost_target: 500,
+  member_assignments: { '1': 101, '2': 101 },
+  member_sources: {},
+  account_management_initialized: true,
+  desired_accounts: {},
+  account_pools: [{ target_group_id: 101, current: accounts, desired: [], drift: false }],
+  alignment: 'aligned' as const,
+  updated_at: '2026-12-16T00:00:00Z',
+}
+
+const plan = {
+  provider_id: 7,
+  department_id: 'dept-alpha',
+  department_name: '基础资源',
+  platform: 'openai',
+  template_group_id: 42,
+  template_group_name: 'Template Alpha',
+  source_group_id: 42,
+  source_group_name: 'Old Group',
+  weekly_cost_target: 500,
+  recommended_group_count: 1,
+  group_count: 1,
+  candidates: [
+    { user_id: 1, relay_user_id: 101, username: '张三', email: 'zhang@example.com', range_cost: 9.8, range_tokens: 10, range_requests: 20, peak_hour_requests: 3, rpm_peak: 4, usage_known: true, global_token_rank: 10, migratable_key_count: 1, source_member: true, can_add: true, selected: true, eligible: true, can_retain: false, disposition: 'migration' as const },
+    { user_id: 2, relay_user_id: 102, username: '李四', email: 'li@example.com', range_cost: 7.2, range_tokens: 8, range_requests: 16, peak_hour_requests: 2, rpm_peak: 3, usage_known: true, global_token_rank: 12, migratable_key_count: 1, source_member: true, can_add: true, selected: true, eligible: true, can_retain: false, disposition: 'migration' as const },
+    { user_id: 3, relay_user_id: 103, username: '王五', email: 'wang@example.com', range_cost: 4.2, range_tokens: 5, range_requests: 9, peak_hour_requests: 1, rpm_peak: 2, usage_known: true, global_token_rank: 20, migratable_key_count: 0, source_member: false, can_add: true, selected: false, eligible: true, can_retain: false, disposition: 'available' as const },
+  ],
+  assignments: [{
+    index: 0,
+    total_cost: 17,
+    peak_rpm_sum: 0,
+    user_ids: [1, 2],
+    target_group_id: 101,
+    target_group_name: '基础资源-01',
+    desired_accounts: [],
+    accounts,
+  }],
+  unmanaged_members: [{ relay_user_id: 201, username: '陈十三', email: 'chen@example.com', target_group_ids: [101], range_cost: 4 }],
+  target_summaries: [],
+  relationship_fingerprint: 'v2:test',
+  accounts_reviewed: true,
+  template_accounts: accounts,
+  generated_at: '2026-12-16T00:00:00Z',
+}
+
+describe('RelayTreeWorkbench', () => {
+  it('renders department, platform, group, accounts, members and trays', () => {
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping],
+        providers,
+        plan,
+        activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]),
+        removedUserIds: new Set<number>(),
+        removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(),
+        reviewLocked: false,
+        loading: false,
+      },
+    })
+    expect(wrapper.text()).toContain('基础资源')
+    expect(wrapper.text()).toContain('OpenAI')
+    expect(wrapper.text()).toContain('基础资源-01')
+    expect(wrapper.text()).toContain('Account-A')
+    expect(wrapper.text()).toContain('张三')
+    expect(wrapper.text()).toContain('未分配')
+    expect(wrapper.text()).toContain('已移出')
+    expect(wrapper.text()).toContain('未纳管')
+  })
+
+  it('emits select-mapping for another platform and drop-member for a dragged member', async () => {
+    const secondMapping = { ...mapping, id: 10, group_ids: [102], member_assignments: { '2': 102 } }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping, secondMapping],
+        providers,
+        plan,
+        activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]),
+        removedUserIds: new Set<number>(),
+        removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(),
+        reviewLocked: false,
+        loading: false,
+      },
+    })
+    await wrapper.find('[data-testid="tree-platform-openai-10"]').trigger('click')
+    expect(wrapper.emitted('select-mapping')?.[0]?.[0]).toMatchObject({ id: 10 })
+
+    const group = wrapper.find('[data-testid="tree-group-9-0"]')
+    await group.trigger('drop', { dataTransfer: { getData: () => '3', effectAllowed: 'move' }, altKey: false })
+    expect(wrapper.emitted('drop-member')?.[0]?.[0]).toMatchObject({ userID: 3, assignmentIndex: 0, copy: false })
+  })
+
+  it('emits removal source and unmanaged adoption from the bottom tray', async () => {
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping],
+        providers,
+        plan,
+        activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]),
+        removedUserIds: new Set<number>([2]),
+        removalSources: { '2': null },
+        selectedUnmanagedRelayIds: new Set<number>([201]),
+        reviewLocked: false,
+        loading: false,
+      },
+    })
+    const tabs = wrapper.findAll('button').filter((button) => button.text().includes('已移出'))
+    await tabs[0].trigger('click')
+    const select = wrapper.find('[data-testid="tree-removed-tray"] select')
+    await select.setValue('0')
+    expect(wrapper.emitted('set-removal-source')?.[0]).toEqual([2, 0])
+
+    const unmanagedTab = wrapper.findAll('button').filter((button) => button.text().includes('未纳管'))[0]
+    await unmanagedTab.trigger('click')
+    const checkbox = wrapper.find('[data-testid="tree-unmanaged-tray"] input[type="checkbox"]')
+    await checkbox.setValue(false)
+    expect(wrapper.emitted('toggle-unmanaged')?.[0]).toEqual([201, false])
+  })
+  it('disables the final confirmation in read-only preview', () => {
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, plan, mapping, providers, readOnly: true },
+      global: { stubs: { teleport: true } },
+    })
+    const button = wrapper.get('[data-testid="confirm-tree-execution"]')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toBe('只读预览')
+  })
+
+  it('renders account quota, concurrency and group health when metrics are available', () => {
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping],
+        providers,
+        plan,
+        activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]),
+        removedUserIds: new Set<number>(),
+        removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(),
+        reviewLocked: false,
+        loading: false,
+        accountMetrics: { 11: { current: 3, max: 10, used7d: 24, used5h: 61, reset: 2 } },
+        groupHealth: { 101: 92 },
+      },
+    })
+    expect(wrapper.find('[data-testid="tree-account-metrics"]').text()).toContain('7d 余 24%')
+    expect(wrapper.find('[data-testid="tree-account-metrics"]').text()).toContain('5h 余 61%')
+    expect(wrapper.find('[data-testid="tree-group-metrics"]').text()).toContain('组健康 92')
+  })
+
+})
+
+describe('RelayPlanDiffDialog', () => {
+  it('shows current vs proposed members, moved users, account changes and confirms', async () => {
+    const changedPlan = {
+      ...plan,
+      assignments: [{ ...plan.assignments[0], user_ids: [1, 3] }],
+    }
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, plan: changedPlan, mapping, providers },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.text()).toContain('确认调整')
+    expect(wrapper.text()).toContain('当前')
+    expect(wrapper.text()).toContain('调整后')
+    expect(wrapper.text()).toContain('王五')
+    expect(wrapper.text()).toContain('新增')
+    expect(wrapper.text()).toContain('李四')
+    expect(wrapper.text()).toContain('将移出')
+    await wrapper.find('[data-testid="confirm-tree-execution"]').trigger('click')
+    expect(wrapper.emitted('confirm')).toHaveLength(1)
+  })
+})

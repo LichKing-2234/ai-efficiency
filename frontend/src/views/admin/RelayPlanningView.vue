@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ArrowDown, ArrowRight, Calendar, Check, Delete, Plus, Refresh, Setting, Switch } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
@@ -7,6 +7,8 @@ import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
 import { useI18n } from '@/i18n'
 import { relayPlanningMessages } from '@/locales/relayPlanning'
 import { listAdminUserSubscriptionOptions } from '@/api/adminUsers'
+import { listAccountQuotas } from '@/api/accountQuota'
+import { getOpsMonitoringGroupAccounts, getOpsMonitoringGroups } from '@/api/opsMonitoring'
 import {
 	adoptCurrentRelayAccounts,
 	confirmRelayPlanningRecovery,
@@ -41,6 +43,8 @@ import { formatTokenCount } from '@/utils/formatters'
 import { isRequestTimeout } from '@/api/client'
 import { useMediaQuery, useWideContentLayout } from '@/composables/useMediaQuery'
 import { useRelayPlanningWorkflow } from '@/composables/useRelayPlanningWorkflow'
+import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
+import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
 
 // Accounts sharing a target carry no scheduling preference over each other.
 const ACCOUNT_PRIORITY = 1
@@ -51,6 +55,16 @@ const wideContentLayout = useWideContentLayout()
 const desktopPagination = useMediaQuery('(min-width: 768px)', true)
 
 const error = ref('')
+const mappingsLoading = ref(true)
+const treeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('view') === 'tree')
+const createPlanOpen = ref(false)
+const treeConfirmOpen = ref(false)
+const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
+const selectedTreeMappingID = ref<number | null>(null)
+const treeUndoStack = ref<Array<{ assignments: unknown; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, unknown> }>>([])
+interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number }
+const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
+const treeGroupHealth = ref<Record<number, number>>({})
 const mappings = ref<RelayPlanningMapping[]>([])
 const mappingPage = ref(1)
 const mappingPageSize = 10
@@ -189,6 +203,30 @@ const targetNameErrors = computed(() => Object.fromEntries(Object.entries(review
 ])))
 const failedRenewalMembers = computed(() => renewalExecution.value?.members.filter((member) => member.status === 'failed') ?? [])
 const activeMapping = computed(() => mappings.value.find((mapping) => mapping.id === activeMappingID.value) ?? null)
+const selectedTreeMapping = computed(() => mappings.value.find((mapping) => mapping.id === selectedTreeMappingID.value) ?? activeMapping.value)
+const treeInspectorMapping = computed(() => activeMapping.value ?? selectedTreeMapping.value)
+const treeStats = computed(() => {
+	const mapping = treeInspectorMapping.value
+	if (!mapping) return { groups: plan.value?.group_count ?? 0, members: plan.value?.candidates.filter((candidate) => selectedUserIDs.value.has(candidate.user_id)).length ?? 0, accounts: 0 }
+	return {
+		groups: mapping.group_ids.length,
+		members: Object.keys(mapping.member_assignments ?? {}).length,
+		accounts: (mapping.account_pools ?? []).reduce((sum, pool) => sum + pool.current.length, 0),
+	}
+})
+const treeIssue = computed(() => {
+	const mapping = treeInspectorMapping.value
+	if (!mapping) return null
+	if (containmentMode(mapping) !== 'none') return { title: containmentTitle(mapping), description: t(containmentMode(mapping) === 'resume_exact' ? 'relayPlanning.exactResumeHelp' : 'relayPlanning.manualInterventionHelp') }
+	if (mapping.alignment === 'drifted') return { title: t('relayPlanning.alignmentDrifted'), description: mapping.alignment_differences?.map(translateWarning).join('; ') ?? '' }
+	if (mapping.active_operation?.lifecycle === 'blocked_external') return { title: t('relayPlanning.externalBlocker'), description: t('relayPlanning.externalBlockerDetail', { type: mapping.active_operation.external_blocker?.resource_type || '-', id: mapping.active_operation.external_blocker?.resource_id || '-' }) }
+	return null
+})
+
+function platformLabel(value?: string): string {
+	if (!value) return ''
+	return value.toLowerCase() === 'openai' ? 'OpenAI' : value
+}
 
 function containmentMode(mapping: RelayPlanningMapping) {
 	return relayPlanningContainment(mapping).mode
@@ -221,6 +259,178 @@ function replanLocked(mapping: RelayPlanningMapping) {
 
 function recoveryAvailable(mapping: RelayPlanningMapping, direction: 'resume' | 'restore') {
 	return mapping.active_operation?.lifecycle === 'interrupted' && mapping.active_operation.supported_directions.includes(direction)
+}
+
+const treeConfirmationDisabled = computed(() => {
+	if (!plan.value) return true
+	return plan.value.group_count === 0
+		|| hasTargetNameErrors.value
+		|| hasUnreviewedRemovalSources.value
+		|| (!activeMappingID.value && selectedUserIDs.value.size === 0 && selectedUnmanagedRelayIDs.value.size === 0)
+})
+
+function toggleTreeMode() {
+	treeMode.value = !treeMode.value
+	createPlanOpen.value = false
+}
+
+async function scrollToInputs() {
+	await nextTick()
+	document.getElementById('relay-planning-inputs')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+async function openNewPlan() {
+	treeMode.value = true
+	createPlanOpen.value = true
+	await scrollToInputs()
+}
+
+async function previewFromForm() {
+	await preview()
+	if (treeMode.value && plan.value) createPlanOpen.value = false
+}
+
+async function selectTreeMapping(mapping: RelayPlanningMapping) {
+	selectedTreeMappingID.value = mapping.id
+	if (activeMappingID.value === mapping.id) return
+	if (replanLocked(mapping)) {
+		ElMessage.warning(containmentTitle(mapping))
+		return
+	}
+	await replan(mapping)
+}
+
+async function adjustTreeMapping(mapping: RelayPlanningMapping) {
+	selectedTreeMappingID.value = mapping.id
+	if (activeMappingID.value !== mapping.id) {
+		await selectTreeMapping(mapping)
+	}
+	await nextTick()
+	document.querySelector('[data-testid="relay-tree-workbench"]')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function manageTreeAccounts(mapping: RelayPlanningMapping) {
+	manageAccounts(mapping)
+	void nextTick(() => document.getElementById('relay-account-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+}
+
+function addTreeGroup() {
+	if (!plan.value) {
+		ElMessage.warning(t('relayPlanning.requiredFields'))
+		return
+	}
+	addSuggestedGroup()
+}
+
+function repairTreeIssue(mapping: RelayPlanningMapping) {
+	if (recoveryAvailable(mapping, 'resume')) {
+		void reviewRecovery(mapping, 'resume')
+		return
+	}
+	if (recoveryAvailable(mapping, 'restore')) {
+		void reviewRecovery(mapping, 'restore')
+		return
+	}
+	if (replanLocked(mapping)) {
+		ElMessage.warning(containmentTitle(mapping))
+		return
+	}
+	void replan(mapping)
+}
+
+async function loadTreeAccountMetrics() {
+	if (!treeMode.value) return
+	const mapping = treeInspectorMapping.value
+	const providerID = Number(mapping?.provider_id || plan.value?.provider_id || form.provider_id)
+	const platform = String(mapping?.platform || plan.value?.platform || form.platform || '').toLowerCase()
+	if (!providerID) return
+	const groupIDs = Array.from(new Set([
+		...(mapping?.group_ids ?? []),
+		...(plan.value?.assignments ?? []).map((assignment) => Number(assignment.target_group_id || 0)).filter(Boolean),
+	]))
+	const requestID = (loadTreeAccountMetrics as unknown as { seq?: number }).seq = ((loadTreeAccountMetrics as unknown as { seq?: number }).seq ?? 0) + 1
+	const next: Record<number, TreeAccountMetric> = {}
+	const health: Record<number, number> = {}
+	try {
+		const [quotaResult, groupsResult] = await Promise.all([
+			platform === 'openai' ? listAccountQuotas({ provider_id: providerID, platform: 'openai' }) : Promise.resolve(null),
+			groupIDs.length ? getOpsMonitoringGroups({ provider_id: providerID, window: '1h' }) : Promise.resolve(null),
+		])
+		if (quotaResult) {
+			for (const item of quotaResult.data.data?.items ?? []) {
+				const observation = item.observation
+				const metric: TreeAccountMetric = {}
+				for (const window of observation?.windows ?? []) {
+					const remaining = Math.max(0, Math.min(100, 100 - Number(window.used_percent ?? 0)))
+					if (Number(window.window_seconds) === 18000) metric.used5h = remaining
+					if (Number(window.window_seconds) === 604800) metric.used7d = remaining
+				}
+				if (observation?.reset_credits) metric.reset = Number(observation.reset_credits.available || 0)
+				next[Number(item.account.id)] = metric
+			}
+		}
+		if (groupsResult) {
+			for (const group of groupsResult.data.data?.groups ?? []) {
+				const score = group.overview?.health_score
+				if (typeof score === 'number') health[Number(group.group_id)] = score
+			}
+		}
+		if (platform === 'openai' && groupIDs.length) {
+			const accountResults = await Promise.all(groupIDs.map((groupID) => getOpsMonitoringGroupAccounts(groupID, { provider_id: providerID }).catch(() => null)))
+			for (const result of accountResults) {
+				for (const account of result?.data.data?.accounts ?? []) {
+					const metric = next[Number(account.account_id)] ?? {}
+					if (typeof account.current_concurrency === 'number') metric.current = account.current_concurrency
+					if (typeof account.concurrency === 'number') metric.max = account.concurrency
+					next[Number(account.account_id)] = metric
+				}
+			}
+		}
+		if ((loadTreeAccountMetrics as unknown as { seq?: number }).seq === requestID) {
+			treeAccountMetrics.value = next
+			treeGroupHealth.value = health
+		}
+	} catch {
+		// Metrics are advisory; a failed read must not block the tree or editing.
+	}
+}
+
+function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy: boolean }) {
+	if (!plan.value || reviewLocked.value) return
+	if (payload.copy) {
+		ElMessage.info('同一方案内一个成员只能有一个目标分组；跨方案复制在 v1.1 开放。')
+		return
+	}
+	moveCandidate(payload.userID, payload.assignmentIndex)
+}
+
+function handleTreeRemove(userID: number) {
+	if (!plan.value || reviewLocked.value) return
+	moveCandidate(userID, null)
+}
+
+function handleTreeRemovalSource(userID: number, groupID: number) {
+	setMemberSource(userID, groupID)
+}
+
+async function requestTreeConfirmation() {
+	if (!plan.value) return
+	try {
+		await requestReviewedConfirmation()
+		if (confirmDialogOpen.value) {
+			confirmDialogOpen.value = false
+			treeConfirmOpen.value = true
+		}
+	} catch (err: any) {
+		if (await recoverExistingMapping(err)) return
+		ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.refreshPlanFailed'))
+	}
+}
+
+async function executeTreeConfirmation() {
+	if (treeSafeMode.value) return
+	treeConfirmOpen.value = false
+	await executeConfirmed()
 }
 
 async function reviewRecovery(mapping: RelayPlanningMapping, direction: 'resume' | 'restore') {
@@ -573,10 +783,16 @@ async function loadOptions() {
 }
 
 async function loadMappings() {
-  const response = await listRelayGroupMappings(form.provider_id || undefined)
-  mappings.value = response.data.data?.items ?? []
-  mappingPage.value = Math.min(mappingPage.value, Math.max(1, Math.ceil(mappings.value.length / mappingPageSize)))
-  scheduleOperationPoll()
+  mappingsLoading.value = true
+  try {
+    const response = await listRelayGroupMappings(form.provider_id || undefined)
+    mappings.value = response.data.data?.items ?? []
+    mappingPage.value = Math.min(mappingPage.value, Math.max(1, Math.ceil(mappings.value.length / mappingPageSize)))
+    if (treeMode.value && selectedTreeMappingID.value === null) selectedTreeMappingID.value = mappings.value[0]?.id ?? null
+    scheduleOperationPoll()
+  } finally {
+    mappingsLoading.value = false
+  }
 }
 
 // A non-terminal Relationship Operation keeps owning its Mapping. Durable Relay
@@ -1053,12 +1269,14 @@ async function replan(mapping: RelayPlanningMapping) {
   try {
     const openedPlan = await openReviewedReplan(mapping)
 		if (!openedPlan) return
+    selectedTreeMappingID.value = mapping.id
     form.provider_id = mapping.provider_id
     form.department_id = mapping.department_id
     form.platform = mapping.platform
     form.template_group_id = mapping.template_group_id || mapping.source_group_id
     form.source_group_id = mapping.source_group_id
     form.weekly_cost_target = mapping.weekly_cost_target
+    void loadTreeAccountMetrics()
   } catch (err: any) {
     ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.replanFailed'))
   }
@@ -1138,14 +1356,20 @@ onBeforeUnmount(() => {
             <el-icon><Switch /></el-icon>
             {{ t('relayPlanning.eyebrow') }}
           </div>
-          <h1 class="mt-1 text-2xl font-semibold text-slate-900">{{ t('relayPlanning.title') }}</h1>
-          <p class="mt-1 text-sm text-slate-500">{{ t('relayPlanning.subtitle') }}</p>
+          <h1 class="mt-1 text-2xl font-semibold text-slate-900">{{ treeMode ? 'Relay 分组' : t('relayPlanning.title') }}</h1>
+          <p class="mt-1 text-sm text-slate-500">{{ treeMode ? '按部门看分组；点方案在右侧操作，进入“调整成员”后才可拖拽。' : t('relayPlanning.subtitle') }}</p>
         </div>
-        <el-button :icon="Refresh" :loading="loading" @click="loadMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
+        <div class="flex flex-wrap items-center gap-2">
+          <el-button v-if="treeMode" data-testid="tree-new-plan" @click="openNewPlan">+ 新建方案</el-button>
+          <el-button data-testid="tree-view-toggle" @click="toggleTreeMode">{{ treeMode ? '列表视图' : '树视图（预览）' }}</el-button>
+          <el-button :icon="Refresh" :loading="loading" @click="loadMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
+        </div>
       </header>
 
-      <section class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-        <div class="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-900"><el-icon><Setting /></el-icon> {{ t('relayPlanning.inputs') }}</div>
+      <section id="relay-planning-inputs" v-show="!treeMode || createPlanOpen" class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+        <div class="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-900"><el-icon><Setting /></el-icon> {{ t('relayPlanning.inputs') }}
+          <el-button v-if="treeMode" class="ml-auto" size="small" text @click="createPlanOpen = false">收起</el-button>
+        </div>
         <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           <el-form-item :label="t('relayPlanning.provider')" class="!mb-0">
             <el-select v-model="form.provider_id" data-testid="provider-select" class="w-full" :placeholder="t('relayPlanning.selectProvider')" @change="resetPlan">
@@ -1182,13 +1406,85 @@ onBeforeUnmount(() => {
           </el-form-item>
         </div>
         <div class="mt-4 flex flex-wrap gap-2">
-          <el-button data-testid="preview-allocation" type="primary" :loading="loading" @click="preview">{{ t('relayPlanning.preview') }}</el-button>
-          <el-button v-if="plan" data-testid="open-execution-confirmation" :icon="Check" type="success" :loading="confirming" :disabled="plan.group_count === 0 || hasTargetNameErrors || hasUnreviewedRemovalSources || (!activeMappingID && selectedUserIDs.size === 0 && selectedUnmanagedRelayIDs.size === 0)" @click="requestExecution">{{ t(reviewLocked ? 'relayPlanning.continueExactOperation' : 'relayPlanning.confirmExecute') }}</el-button>
+          <el-button data-testid="preview-allocation" type="primary" :loading="loading" @click="previewFromForm">{{ t('relayPlanning.preview') }}</el-button>
+          <el-button v-if="plan && !treeMode" data-testid="open-execution-confirmation" :icon="Check" type="success" :loading="confirming" :disabled="plan.group_count === 0 || hasTargetNameErrors || hasUnreviewedRemovalSources || (!activeMappingID && selectedUserIDs.size === 0 && selectedUnmanagedRelayIDs.size === 0)" @click="requestExecution">{{ t(reviewLocked ? 'relayPlanning.continueExactOperation' : 'relayPlanning.confirmExecute') }}</el-button>
         </div>
         <el-alert v-if="error" class="mt-4" type="error" :closable="false" :title="error" />
       </section>
 
-      <section v-if="plan" class="space-y-4">
+      <section v-if="treeMode" class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <div v-if="treeSafeMode" class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 xl:col-span-2" data-testid="tree-safe-banner">
+          只读预览：拖拽只改本地计划，「确认调整 / 执行」已禁用，不会写 Relay。staging 的 Relay 指向生产，请勿在此执行真实变更。
+        </div>
+        <RelayTreeWorkbench
+          :mappings="mappings"
+          :providers="providers"
+          :plan="plan"
+          :active-mapping-id="activeMappingID"
+          :selected-user-ids="selectedUserIDs"
+          :removed-user-ids="removedUserIDs"
+          :removal-sources="removalSources"
+          :selected-unmanaged-relay-ids="selectedUnmanagedRelayIDs"
+          :review-locked="reviewLocked"
+          :loading="loading || mappingsLoading"
+          :account-metrics="treeAccountMetrics"
+          :group-health="treeGroupHealth"
+          @select-mapping="selectTreeMapping"
+          @add-group="addTreeGroup"
+          @confirm="requestTreeConfirmation"
+          @drop-member="handleTreeDrop"
+          @remove-member="handleTreeRemove"
+          @set-removal-source="handleTreeRemovalSource"
+          @toggle-unmanaged="toggleUnmanagedRelayUser"
+          @notify="(message) => ElMessage.info(message)"
+        />
+
+        <aside class="space-y-3" data-testid="relay-tree-inspector">
+          <div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="break-words text-base font-semibold text-slate-900">{{ treeInspectorMapping?.department_name || plan?.department_name || '未选择方案' }}</div>
+                <div class="mt-1 text-xs text-slate-500">{{ platformLabel(treeInspectorMapping?.platform || plan?.platform) || '从左侧选择一个平台' }}</div>
+              </div>
+              <el-tag v-if="treeInspectorMapping" :type="treeInspectorMapping.alignment === 'drifted' ? 'danger' : treeInspectorMapping.alignment === 'operating' ? 'warning' : 'success'" size="small">{{ alignmentText(treeInspectorMapping) }}</el-tag>
+            </div>
+            <div class="mt-3 grid grid-cols-3 gap-2 text-center">
+              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">分组</div><div class="text-lg font-semibold">{{ treeStats.groups }}</div></div>
+              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">成员</div><div class="text-lg font-semibold">{{ treeStats.members }}</div></div>
+              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">账号</div><div class="text-lg font-semibold">{{ treeStats.accounts }}</div></div>
+            </div>
+
+            <div class="mt-3 space-y-2">
+              <el-button class="w-full" type="primary" :disabled="!treeInspectorMapping" @click="treeInspectorMapping && adjustTreeMapping(treeInspectorMapping)">调整成员</el-button>
+              <div class="grid grid-cols-2 gap-2">
+                <el-button :disabled="!treeInspectorMapping || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && renewMapping(treeInspectorMapping)">续期</el-button>
+                <el-button :disabled="!treeInspectorMapping || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && manageTreeAccounts(treeInspectorMapping)">账号</el-button>
+              </div>
+              <el-button class="w-full" :disabled="!plan || reviewLocked" @click="addTreeGroup">+ 新增分组</el-button>
+            </div>
+
+            <el-alert v-if="treeIssue" class="mt-3" type="warning" :closable="false" show-icon :title="treeIssue.title" :description="treeIssue.description">
+              <template #default>
+                <el-button size="small" type="warning" plain @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
+              </template>
+            </el-alert>
+
+            <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">确认调整</el-button>
+
+            <details class="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-500">
+              <summary class="cursor-pointer select-none py-1 font-medium text-slate-600">更多</summary>
+              <div class="mt-1 space-y-1">
+                <button class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50 disabled:text-slate-300" :disabled="!treeInspectorMapping || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && rebind(treeInspectorMapping)">修改方案归属</button>
+                <button v-if="treeInspectorMapping && recoveryAvailable(treeInspectorMapping, 'resume')" class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50" @click="reviewRecovery(treeInspectorMapping!, 'resume')">继续未完成操作</button>
+                <button v-if="treeInspectorMapping && recoveryAvailable(treeInspectorMapping, 'restore')" class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50" @click="reviewRecovery(treeInspectorMapping!, 'restore')">恢复原基线</button>
+              </div>
+            </details>
+            <div class="mt-2 text-center text-[10px] text-slate-400">确认前只改本地计划，不写 Relay</div>
+          </div>
+        </aside>
+      </section>
+
+      <section v-if="!treeMode && plan" class="space-y-4">
 		<el-alert v-if="reviewLocked && activeMapping" data-testid="legacy-review-lock" type="warning" :closable="false" show-icon :title="containmentTitle(activeMapping)" :description="t('relayPlanning.exactResumeLockedHelp')" />
 		<fieldset class="contents" :disabled="reviewLocked" :aria-disabled="reviewLocked">
         <div class="grid gap-4 sm:grid-cols-3">
@@ -1358,10 +1654,10 @@ onBeforeUnmount(() => {
 			</div>
 		</section>
 
-      <section class="rounded-lg border border-slate-200 bg-white p-4">
-        <div class="mb-2 flex items-center justify-between"><div class="text-sm font-semibold text-slate-900">{{ t('relayPlanning.managedMappings') }}</div><span class="text-xs text-slate-500">{{ t('relayPlanning.groupIdsAuthoritative') }}</span></div>
+      <section v-if="!treeMode || accountMapping" class="rounded-lg border border-slate-200 bg-white p-4">
+        <div v-if="!treeMode" class="mb-2 flex items-center justify-between"><div class="text-sm font-semibold text-slate-900">{{ t('relayPlanning.managedMappings') }}</div><span class="text-xs text-slate-500">{{ t('relayPlanning.groupIdsAuthoritative') }}</span></div>
         <el-empty v-if="!mappings.length" :description="t('relayPlanning.noMappings')" />
-        <div v-if="mappings.length && !wideContentLayout" data-testid="mapping-card-layout" class="space-y-3">
+        <div v-if="!treeMode && mappings.length && !wideContentLayout" data-testid="mapping-card-layout" class="space-y-3">
           <article v-for="mapping in paginatedMappings" :key="mapping.id" class="rounded-md border border-slate-200 p-3">
             <div class="flex items-start justify-between gap-3"><div class="min-w-0"><div class="break-words font-medium text-slate-900">{{ mapping.department_name || mapping.department_id }}</div><div class="text-xs text-slate-500">{{ mapping.platform }}</div></div><span class="flex shrink-0 flex-wrap justify-end gap-1"><el-tag :type="mapping.alignment === 'drifted' ? 'danger' : mapping.alignment === 'operating' ? 'warning' : 'success'">{{ alignmentText(mapping) }}</el-tag><el-tag v-if="mapping.active_operation" type="info">{{ operationLifecycleText(mapping) }}</el-tag><el-tag v-if="mapping.status === 'needs_retry'" type="warning">{{ t('relayPlanning.needsRetry') }}</el-tag></span></div>
             <dl class="mt-3 space-y-2 text-sm"><div><dt class="text-xs text-slate-500">{{ t('relayPlanning.templateGroup') }}</dt><dd class="break-words">{{ mapping.template_group_name || '-' }} (#{{ mapping.template_group_id }})</dd></div><div><dt class="text-xs text-slate-500">{{ t('relayPlanning.migrationSource') }}</dt><dd class="break-words">{{ mapping.source_group_name }} (#{{ mapping.source_group_id }})</dd></div><div><dt class="text-xs text-slate-500">{{ t('relayPlanning.managedGroups') }}</dt><dd class="break-words">{{ mapping.group_ids.join(', ') || '-' }}</dd></div></dl>
@@ -1373,7 +1669,7 @@ onBeforeUnmount(() => {
             <div class="mt-3 flex flex-wrap gap-2"><el-button v-if="recoveryAvailable(mapping, 'resume')" :data-testid="`resume-operation-${mapping.id}`" size="small" type="primary" :loading="recoveryLoading && recoveryMapping?.id === mapping.id" @click="reviewRecovery(mapping, 'resume')">{{ t('relayPlanning.continueToTarget') }}</el-button><el-button v-if="recoveryAvailable(mapping, 'restore')" :data-testid="`restore-operation-${mapping.id}`" size="small" type="warning" plain :loading="recoveryLoading && recoveryMapping?.id === mapping.id" @click="reviewRecovery(mapping, 'restore')">{{ t('relayPlanning.restoreBaseline') }}</el-button><el-button :data-testid="`replan-mapping-${mapping.id}`" size="small" type="primary" :disabled="replanLocked(mapping)" @click="replan(mapping)">{{ t(containmentMode(mapping) === 'resume_exact' ? 'relayPlanning.continueExactOperation' : 'relayPlanning.replan') }}</el-button><el-button :data-testid="`renew-mapping-${mapping.id}`" size="small" :icon="Calendar" :loading="renewalLoadingID === mapping.id" :disabled="mappingLocked(mapping) || (renewalLoadingID !== null && renewalLoadingID !== mapping.id)" @click="renewMapping(mapping)">{{ t('relayPlanning.renewSubscriptions') }}</el-button><el-button :data-testid="`rebind-mapping-${mapping.id}`" size="small" :loading="rebindPendingID === mapping.id" :disabled="mappingLocked(mapping) || (rebindPendingID !== null && rebindPendingID !== mapping.id)" @click="rebind(mapping)">{{ t('relayPlanning.rebind') }}</el-button><el-button :data-testid="`manage-accounts-${mapping.id}`" size="small" :disabled="mappingLocked(mapping)" @click="manageAccounts(mapping)">{{ t('relayPlanning.manageAccounts') }}</el-button></div>
           </article>
         </div>
-        <el-table v-else-if="mappings.length" data-testid="mapping-table-layout" :data="paginatedMappings" stripe>
+        <el-table v-else-if="!treeMode && mappings.length" data-testid="mapping-table-layout" :data="paginatedMappings" stripe>
           <el-table-column prop="department_name" :label="t('relayPlanning.department')" min-width="150" />
           <el-table-column prop="platform" :label="t('relayPlanning.platform')" width="110" />
           <el-table-column :label="t('relayPlanning.templateGroup')" min-width="160"><template #default="scope">{{ scope.row.template_group_name || '-' }} (#{{ scope.row.template_group_id }})</template></el-table-column>
@@ -1382,10 +1678,10 @@ onBeforeUnmount(() => {
           <el-table-column :label="t('relayPlanning.status')" min-width="210"><template #default="scope"><span class="flex flex-wrap gap-1"><el-tag :type="scope.row.alignment === 'drifted' ? 'danger' : scope.row.alignment === 'operating' ? 'warning' : 'success'">{{ alignmentText(scope.row as RelayPlanningMapping) }}</el-tag><el-tag v-if="scope.row.active_operation" type="info">{{ operationLifecycleText(scope.row as RelayPlanningMapping) }}</el-tag><el-tag v-if="scope.row.status === 'needs_retry'" type="warning">{{ t('relayPlanning.needsRetry') }}</el-tag></span><div v-if="containmentMode(scope.row as RelayPlanningMapping) !== 'none'" :data-testid="`mapping-containment-${scope.row.id}`" class="mt-1 break-words text-xs font-medium text-amber-700">{{ containmentTitle(scope.row as RelayPlanningMapping) }}</div><div v-else-if="scope.row.alignment === 'drifted'" :data-testid="`mapping-drift-${scope.row.id}`" class="mt-1 break-words text-xs font-medium text-red-700">{{ scope.row.alignment_differences?.map(translateWarning).join('; ') }}</div><div v-if="scope.row.warnings?.length" class="mt-1 break-words text-xs text-amber-700">{{ scope.row.warnings.map(translateWarning).join('; ') }}</div><div v-if="scope.row.department_suggestions?.length" class="mt-1 break-words text-xs text-slate-500">{{ t('relayPlanning.departmentSuggestions') }}: {{ scope.row.department_suggestions.map(departmentSuggestionLabel).join(', ') }}</div></template></el-table-column>
           <el-table-column :label="t('relayPlanning.actions')" min-width="440"><template #default="scope"><el-button v-if="recoveryAvailable(scope.row as RelayPlanningMapping, 'resume')" :data-testid="`resume-operation-${scope.row.id}`" link type="primary" @click="reviewRecovery(scope.row as RelayPlanningMapping, 'resume')">{{ t('relayPlanning.continueToTarget') }}</el-button><el-button v-if="recoveryAvailable(scope.row as RelayPlanningMapping, 'restore')" :data-testid="`restore-operation-${scope.row.id}`" link type="warning" @click="reviewRecovery(scope.row as RelayPlanningMapping, 'restore')">{{ t('relayPlanning.restoreBaseline') }}</el-button><el-button :data-testid="`replan-mapping-${scope.row.id}`" link type="primary" :disabled="replanLocked(scope.row as RelayPlanningMapping)" @click="replan(scope.row as RelayPlanningMapping)">{{ t(containmentMode(scope.row as RelayPlanningMapping) === 'resume_exact' ? 'relayPlanning.continueExactOperation' : 'relayPlanning.replan') }}</el-button><el-button :data-testid="`renew-mapping-${scope.row.id}`" link type="primary" :icon="Calendar" :loading="renewalLoadingID === scope.row.id" :disabled="mappingLocked(scope.row as RelayPlanningMapping) || (renewalLoadingID !== null && renewalLoadingID !== scope.row.id)" @click="renewMapping(scope.row as RelayPlanningMapping)">{{ t('relayPlanning.renewSubscriptions') }}</el-button><el-button :data-testid="`rebind-mapping-${scope.row.id}`" link type="primary" :loading="rebindPendingID === scope.row.id" :disabled="mappingLocked(scope.row as RelayPlanningMapping) || (rebindPendingID !== null && rebindPendingID !== scope.row.id)" @click="rebind(scope.row as RelayPlanningMapping)">{{ t('relayPlanning.rebind') }}</el-button><el-button :data-testid="`manage-accounts-${scope.row.id}`" link type="primary" :disabled="mappingLocked(scope.row as RelayPlanningMapping)" @click="manageAccounts(scope.row as RelayPlanningMapping)">{{ t('relayPlanning.manageAccounts') }}</el-button></template></el-table-column>
         </el-table>
-        <el-pagination v-if="mappings.length > mappingPageSize" data-testid="mapping-pagination" class="mt-4 justify-end" size="small" background :layout="desktopPagination ? 'prev, pager, next' : 'prev, slot, next'" :pager-count="5" :current-page="mappingPage" :page-size="mappingPageSize" :total="mappings.length" @current-change="mappingPage = $event">
+        <el-pagination v-if="!treeMode && mappings.length > mappingPageSize" data-testid="mapping-pagination" class="mt-4 justify-end" size="small" background :layout="desktopPagination ? 'prev, pager, next' : 'prev, slot, next'" :pager-count="5" :current-page="mappingPage" :page-size="mappingPageSize" :total="mappings.length" @current-change="mappingPage = $event">
           <span v-if="!desktopPagination" class="px-1 text-xs text-slate-500">{{ baseT('pagination.pageOf', { page: mappingPage, pages: Math.ceil(mappings.length / mappingPageSize) }) }}</span>
         </el-pagination>
-        <div v-if="accountMapping" class="mt-4 border-t border-slate-200 pt-4">
+        <div v-if="accountMapping" id="relay-account-panel" class="mt-4 border-t border-slate-200 pt-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div><div class="text-sm font-semibold text-slate-900">{{ t('relayPlanning.accountRelationships') }}</div><div class="text-xs text-slate-500">{{ accountMapping.department_name }} · {{ accountMapping.platform }}</div></div>
 			<div class="flex gap-2">
@@ -1500,6 +1796,7 @@ onBeforeUnmount(() => {
 		</el-dialog>
 
       <el-dialog
+        v-if="!treeMode"
         :model-value="confirmDialogOpen"
         :title="t('relayPlanning.confirmPlan')"
         append-to-body
@@ -1628,6 +1925,16 @@ onBeforeUnmount(() => {
 				<el-button data-testid="confirm-rebind" type="primary" :loading="rebindPendingID !== null" @click="submitRebind">{{ t('relayPlanning.confirm') }}</el-button>
 			</template>
 		</el-dialog>
+      <RelayPlanDiffDialog
+        v-if="treeMode && plan"
+        v-model="treeConfirmOpen"
+        :plan="plan"
+        :mapping="activeMapping"
+        :providers="providers"
+        :read-only="treeSafeMode"
+        @confirm="executeTreeConfirmation"
+        @cancel="treeConfirmOpen = false"
+      />
 	</div>
   </AppLayout>
 </template>
