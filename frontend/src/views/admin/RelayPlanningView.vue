@@ -46,6 +46,7 @@ import { useMediaQuery, useWideContentLayout } from '@/composables/useMediaQuery
 import { useRelayPlanningWorkflow } from '@/composables/useRelayPlanningWorkflow'
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
+import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
 
 // Accounts sharing a target carry no scheduling preference over each other.
 const ACCOUNT_PRIORITY = 1
@@ -70,6 +71,10 @@ interface TreeAccountMetric { current?: number; max?: number; used5h?: number; u
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
 const treeGroupHealth = ref<Record<number, number>>({})
 const treePlanLoading = ref(false)
+const copyDialogOpen = ref(false)
+const copyUserID = ref<number | null>(null)
+const copyUserName = ref('')
+const copySourceMapping = ref<RelayPlanningMapping | null>(null)
 const mappings = ref<RelayPlanningMapping[]>([])
 const mappingPage = ref(1)
 const mappingPageSize = 10
@@ -448,6 +453,63 @@ function handleTreeRemove(userID: number) {
 
 function handleTreeRemovalSource(userID: number, groupID: number) {
 	setMemberSource(userID, groupID)
+}
+
+function openTreeCopy(userID: number) {
+	if (!activeMapping.value || treeSafeMode.value) {
+		ElMessage.info(treeSafeMode.value ? '只读预览：当前不会执行复制。' : '请先打开源方案。')
+		return
+	}
+	copyUserID.value = userID
+	copyUserName.value = candidateLabel(userID)
+	copySourceMapping.value = activeMapping.value
+	copyDialogOpen.value = true
+}
+
+async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID: number }) {
+	const source = copySourceMapping.value
+	const userID = copyUserID.value
+	copyDialogOpen.value = false
+	if (!source || !userID || treeSafeMode.value) return
+	try {
+		const base = await previewRelayReplan(payload.mapping.id, {})
+		const basePlan = base.data.data
+		if (!basePlan) throw new Error('目标方案预检失败')
+		const assignments = structuredClone(basePlan.assignments)
+		if (assignments.some((assignment) => assignment.user_ids.includes(userID))) {
+			ElMessage.info('该成员已经在目标方案里。')
+			return
+		}
+		const target = assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(payload.groupID))
+		if (!target) throw new Error('目标分组不存在')
+		target.user_ids = [...target.user_ids, userID]
+		const selected = Array.from(new Set(assignments.flatMap((assignment) => assignment.user_ids)))
+		const memberActions = { [String(userID)]: { mode: 'add_additionally' as const, from_mapping_id: source.id } }
+		const preview = await previewRelayReplan(payload.mapping.id, {
+			selected_user_ids: selected,
+			assignments,
+			member_actions: memberActions,
+		})
+		const plan = preview.data.data
+		if (!plan) throw new Error('目标方案预检失败')
+		await executeRelayReplan(payload.mapping.id, {
+			provider_id: plan.provider_id,
+			department_id: plan.department_id,
+			platform: plan.platform,
+			template_group_id: plan.template_group_id,
+			source_group_id: plan.source_group_id,
+			weekly_cost_target: plan.weekly_cost_target,
+			selected_user_ids: selected,
+			assignments,
+			member_actions: memberActions,
+			expected_relationship_fingerprint: plan.relationship_fingerprint,
+			operation_key: crypto.randomUUID(),
+		})
+		await loadMappings()
+		ElMessage.success('已复制成员关系；原方案订阅保留')
+	} catch (err: any) {
+		ElMessage.error(err.response?.data?.message || err.message || '复制失败')
+	}
 }
 
 async function requestTreeConfirmation() {
@@ -1521,6 +1583,7 @@ onBeforeUnmount(() => {
           @remove-member="handleTreeRemove"
           @set-removal-source="handleTreeRemovalSource"
           @toggle-unmanaged="toggleUnmanagedRelayUser"
+          @copy-member="openTreeCopy"
           @notify="(message) => ElMessage.info(message)"
         />
 
@@ -2020,6 +2083,18 @@ onBeforeUnmount(() => {
 				<el-button data-testid="confirm-rebind" type="primary" :loading="rebindPendingID !== null" @click="submitRebind">{{ t('relayPlanning.confirm') }}</el-button>
 			</template>
 		</el-drawer>
+      <RelayCopyMemberDialog
+        v-if="treeMode"
+        v-model="copyDialogOpen"
+        :mappings="mappings"
+        :providers="providers"
+        :source-mapping="copySourceMapping"
+        :user-i-d="copyUserID"
+        :user-name="copyUserName"
+        :read-only="treeSafeMode"
+        @confirm="confirmTreeCopy"
+        @cancel="copyDialogOpen = false"
+      />
       <RelayPlanDiffDialog
         v-if="treeMode && plan"
         v-model="treeConfirmOpen"

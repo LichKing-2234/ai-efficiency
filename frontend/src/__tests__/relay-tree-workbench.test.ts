@@ -208,3 +208,46 @@ describe('RelayPlanDiffDialog', () => {
     expect(wrapper.emitted('confirm')).toHaveLength(1)
   })
 })
+
+import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
+
+describe('RelayCopyMemberDialog', () => {
+  it('lists target mappings and emits the selected target group', async () => {
+    const target = { ...mapping, id: 10, department_name: '目标部门', group_ids: [102] }
+    const wrapper = mount(RelayCopyMemberDialog, {
+      props: {
+        modelValue: true,
+        mappings: [mapping, target],
+        providers,
+        sourceMapping: mapping,
+        userID: 1,
+        userName: '张三',
+        readOnly: false,
+      },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.text()).toContain('目标部门')
+    const confirm = wrapper.get('[data-testid="confirm-copy-member"]')
+    expect(confirm.attributes('disabled')).toBeUndefined()
+    await confirm.trigger('click')
+    expect(wrapper.emitted('confirm')?.[0]?.[0]).toMatchObject({ mapping: { id: 10 }, groupID: 102 })
+  })
+
+  it('disables copy in read-only preview', () => {
+    const wrapper = mount(RelayCopyMemberDialog, {
+      props: {
+        modelValue: true,
+        mappings: [mapping, { ...mapping, id: 10, group_ids: [102] }],
+        providers,
+        sourceMapping: mapping,
+        userID: 1,
+        userName: '张三',
+        readOnly: true,
+      },
+      global: { stubs: { teleport: true } },
+    })
+    const confirm = wrapper.get('[data-testid="confirm-copy-member"]')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    expect(confirm.text()).toBe('只读预览')
+  })
+})

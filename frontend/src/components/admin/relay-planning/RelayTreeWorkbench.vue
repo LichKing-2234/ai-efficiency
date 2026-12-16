@@ -72,6 +72,7 @@ const emit = defineEmits<{
   'toggle-unmanaged': [relayUserID: number, selected: boolean]
   'notify': [message: string]
   'undo': []
+  'copy-member': [userID: number]
 }>()
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
@@ -434,6 +435,7 @@ function reviewLockedMessage() {
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-indigo-100 text-[8px] font-bold text-indigo-700">{{ member.name.slice(0, 1) }}</span>
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
+                    <button v-if="platform.active && !reviewLocked" type="button" class="rounded px-1 text-[9px] text-blue-600 hover:bg-blue-50" :data-testid="`tree-copy-${member.id}`" @click.stop="emit('copy-member', member.id)">复制</button>
                     <span class="ml-auto text-[9px] text-slate-400" title="本周用量">本周 ${{ member.weekCost.toFixed(2) }}</span>
                   </div>
                 </div>
