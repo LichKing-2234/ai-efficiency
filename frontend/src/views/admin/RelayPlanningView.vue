@@ -56,7 +56,8 @@ const desktopPagination = useMediaQuery('(min-width: 768px)', true)
 
 const error = ref('')
 const mappingsLoading = ref(true)
-const treeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('view') === 'tree')
+const mappingsError = ref('')
+const treeMode = ref(typeof window === 'undefined' || new URLSearchParams(window.location.search).get('view') !== 'list')
 const createPlanOpen = ref(false)
 const treeConfirmOpen = ref(false)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
@@ -270,11 +271,6 @@ const treeConfirmationDisabled = computed(() => {
 		|| hasUnreviewedRemovalSources.value
 		|| (!activeMappingID.value && selectedUserIDs.value.size === 0 && selectedUnmanagedRelayIDs.value.size === 0)
 })
-
-function toggleTreeMode() {
-	treeMode.value = !treeMode.value
-	createPlanOpen.value = false
-}
 
 async function scrollToInputs() {
 	await nextTick()
@@ -797,6 +793,7 @@ async function loadFullMappings() {
 
 async function loadMappings() {
   mappingsLoading.value = true
+  mappingsError.value = ''
   try {
     const summary = treeMode.value
     const response = await listRelayGroupMappings(form.provider_id || undefined, summary)
@@ -805,6 +802,9 @@ async function loadMappings() {
     if (treeMode.value && selectedTreeMappingID.value === null) selectedTreeMappingID.value = mappings.value[0]?.id ?? null
     if (summary) void loadFullMappings()
     scheduleOperationPoll()
+  } catch (err: any) {
+    mappingsError.value = err.response?.data?.message || err.message || '分组映射加载失败'
+    throw err
   } finally {
     mappingsLoading.value = false
   }
@@ -1375,7 +1375,6 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <el-button v-if="treeMode" data-testid="tree-new-plan" @click="openNewPlan">+ 新建方案</el-button>
-          <el-button data-testid="tree-view-toggle" @click="toggleTreeMode">{{ treeMode ? '列表视图' : '树视图（预览）' }}</el-button>
           <el-button :icon="Refresh" :loading="loading" @click="loadMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
         </div>
       </header>
@@ -1427,6 +1426,9 @@ onBeforeUnmount(() => {
       </section>
 
       <section v-if="treeMode" class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <el-alert v-if="mappingsError" class="xl:col-span-2" data-testid="tree-load-error" type="error" :closable="false" show-icon :title="mappingsError">
+          <template #default><el-button size="small" @click="loadMappings">重试</el-button></template>
+        </el-alert>
         <div v-if="treeSafeMode" class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 xl:col-span-2" data-testid="tree-safe-banner">
           只读预览：拖拽只改本地计划，「确认调整 / 执行」已禁用，不会写 Relay。staging 的 Relay 指向生产，请勿在此执行真实变更。
         </div>

@@ -173,6 +173,7 @@ function existingMappingConflict() {
 }
 
 async function mountView(initialMappings: any[] = [], wide = false, previewPlan = plan) {
+	if (!window.location.search.includes('view=')) window.history.replaceState({}, '', '/?view=list')
 	const mediaQuery = {
 		matches: wide,
 		media: '(min-width: 1280px)',
@@ -2156,18 +2157,14 @@ describe('RelayPlanningView', () => {
 		expect(wrapper.text()).not.toContain('Retry')
 	})
 
-	it('switches to the tree workbench and back to the list view', async () => {
+	it('renders the tree workbench as the only relay planning surface', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const mapping = structuredClone(existingMapping)
 		const { wrapper } = await mountView([mapping], false)
 		await flushPromises()
 		expect(wrapper.find('[data-testid="relay-tree-workbench"]').exists()).toBe(true)
 		expect(wrapper.find('[data-testid="mapping-card-layout"]').exists()).toBe(false)
-
-		await wrapper.get('[data-testid="tree-view-toggle"]').trigger('click')
-		await flushPromises()
-		expect(wrapper.find('[data-testid="relay-tree-workbench"]').exists()).toBe(false)
-		expect(wrapper.find('[data-testid="mapping-card-layout"]').exists()).toBe(true)
+		expect(wrapper.find('[data-testid="tree-view-toggle"]').exists()).toBe(false)
 		window.history.replaceState({}, '', '/')
 	})
 
