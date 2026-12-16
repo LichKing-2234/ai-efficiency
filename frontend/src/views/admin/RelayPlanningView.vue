@@ -15,6 +15,7 @@ import {
   executeRelayMappingRenewal,
   executeRelayPlan,
   executeRelayReplan,
+  getRelayPlanningWeekUsage,
   listRelayGroupMappings,
 	previewRelayMappingRenewal,
 	previewRelayPlanningRecovery,
@@ -71,6 +72,7 @@ interface TreeAccountMetric { current?: number; max?: number; used5h?: number; u
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
 const treeGroupHealth = ref<Record<number, number>>({})
 const treePlanLoading = ref(false)
+const treeWeekUsage = ref<Record<number, number>>({})
 const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
 const copyDialogOpen = ref(false)
 const copyUserID = ref<number | null>(null)
@@ -892,6 +894,21 @@ async function loadOptions() {
   if (!form.provider_id) form.provider_id = providers.value[0]?.id ?? 0
 }
 
+async function loadTreeWeekUsage() {
+	if (!treeMode.value || !form.provider_id) return
+	try {
+		const response = await getRelayPlanningWeekUsage(form.provider_id)
+		const items = response.data.data?.items ?? {}
+		treeWeekUsage.value = Object.fromEntries(Object.entries(items).map(([key, value]) => [Number(key), Number(value)]))
+		for (const candidate of plan.value?.candidates ?? []) {
+			const value = treeWeekUsage.value[candidate.user_id]
+			if (value !== undefined) candidate.week_cost = value
+		}
+	} catch {
+		// Weekly usage is advisory; the tree remains usable without it.
+	}
+}
+
 async function loadFullMappings() {
   try {
     const response = await listRelayGroupMappings(form.provider_id || undefined, false)
@@ -1586,6 +1603,7 @@ onBeforeUnmount(() => {
           :group-health="treeGroupHealth"
           :can-undo="treeUndoStack.length > 0"
           :plan-loading="treePlanLoading"
+          :week-usage="treeWeekUsage"
           @select-mapping="selectTreeMapping"
           @undo="undoTreeEdit"
           @add-group="addTreeGroup"

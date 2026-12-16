@@ -5520,7 +5520,7 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	if err != nil {
 		return nil, fmt.Errorf("load 30-day usage: %w", err)
 	}
-	weekStats := loadWeekUsageStats(ctx, p, ids)
+	weekStats := map[int64]relay.TeamUserUsageStats{}
 	globalStats := stats
 	if len(globalStats) == 0 {
 		globalStats = stats
@@ -5956,6 +5956,31 @@ func sevenDayUsageParams(now time.Time) relay.TeamUsageSummaryParams {
 		StartDate: now.AddDate(0, 0, -6).Format(time.DateOnly),
 		EndDate:   now.Format(time.DateOnly), Granularity: "day", Timezone: "UTC",
 	}
+}
+
+// WeekUsage returns advisory 7-day member spend for the tree. It is a separate
+// bounded read so normal plan previews never wait on the slow usage provider.
+func (s *Service) WeekUsage(ctx context.Context, providerID int) (map[int64]float64, error) {
+	p, err := s.resolver.Resolve(ctx, providerID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve relay provider: %w", err)
+	}
+	users, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).Limit(maxPlanningUsers).All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load users for weekly usage: %w", err)
+	}
+	ids := make([]int64, 0, len(users))
+	for _, item := range users {
+		if item.RelayUserID != nil && *item.RelayUserID > 0 {
+			ids = append(ids, int64(*item.RelayUserID))
+		}
+	}
+	stats := loadWeekUsageStats(ctx, p, ids)
+	out := make(map[int64]float64, len(stats))
+	for id, stat := range stats {
+		out[id] = usageCost(stat)
+	}
+	return out, nil
 }
 
 // loadWeekUsageStats is advisory tree metadata. It uses one bounded batch read

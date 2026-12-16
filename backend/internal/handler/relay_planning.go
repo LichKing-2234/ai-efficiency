@@ -153,6 +153,20 @@ func (h *RelayPlanningHandler) ListMappings(c *gin.Context) {
 	pkg.Success(c, gin.H{"items": items})
 }
 
+func (h *RelayPlanningHandler) WeekUsage(c *gin.Context) {
+	providerID, err := strconv.Atoi(c.Query("provider_id"))
+	if err != nil || providerID <= 0 {
+		pkg.Error(c, http.StatusBadRequest, "provider_id is required")
+		return
+	}
+	usage, err := h.service.WeekUsage(c.Request.Context(), providerID)
+	if err != nil {
+		pkg.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pkg.Success(c, gin.H{"items": usage})
+}
+
 func (h *RelayPlanningHandler) AuditLegacyMigration(c *gin.Context) {
 	report, err := h.service.AuditLegacyOperations(c.Request.Context())
 	if err != nil {
