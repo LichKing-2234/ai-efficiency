@@ -30,6 +30,7 @@ import {
 	type RelayPlanningCandidate,
 	type RelayPlanningRequest,
 	type RelayPlanningMapping,
+	type RelayPlanningMemberAction,
 	type RelayPlanningRecoveryPreview,
 	type RelayPlanningMappingRenewalExecution,
 	type RelayPlanningMappingRenewalMember,
@@ -59,10 +60,12 @@ const mappingsLoading = ref(true)
 const mappingsError = ref('')
 const treeMode = ref(typeof window === 'undefined' || new URLSearchParams(window.location.search).get('view') !== 'list')
 const createPlanOpen = ref(false)
+const createStep = ref<1 | 2>(1)
 const treeConfirmOpen = ref(false)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
 const selectedTreeMappingID = ref<number | null>(null)
-const treeUndoStack = ref<Array<{ assignments: unknown; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, unknown> }>>([])
+const treeUndoStack = ref<Array<{ assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction> }>>([])
+interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_rpm_sum?: number; user_ids: number[]; target_group_id?: number; target_group_name?: string; rename_selected?: boolean; desired_accounts: RelayPlanningAccountIntent[]; accounts: RelayPlanningAccount[] }
 interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number }
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
 const treeGroupHealth = ref<Record<number, number>>({})
@@ -176,6 +179,7 @@ const {
 	addPreviewAccount: addAccountToPreviewTarget,
 	removePreviewAccount: removeAccountFromPreviewTarget,
 	setMemberAction,
+	recalculateAssignments,
 	scheduleUserSearch,
 	searchUserPage,
 	addSearchedUser: addSearchedUserToReview,
@@ -279,6 +283,7 @@ async function scrollToInputs() {
 
 async function openNewPlan() {
 	treeMode.value = true
+	createStep.value = 1
 	createPlanOpen.value = true
 	await scrollToInputs()
 }
@@ -393,17 +398,42 @@ async function loadTreeAccountMetrics() {
 	}
 }
 
+function pushTreeUndo() {
+	if (!plan.value) return
+	treeUndoStack.value.push({
+		assignments: structuredClone(plan.value.assignments) as RelayPlanAssignmentSnapshot[],
+		selected: new Set(selectedUserIDs.value),
+		removed: new Set(removedUserIDs.value),
+		sources: { ...removalSources.value },
+		actions: structuredClone(memberActions.value),
+	})
+	if (treeUndoStack.value.length > 30) treeUndoStack.value.shift()
+}
+
+function undoTreeEdit() {
+	const snapshot = treeUndoStack.value.pop()
+	if (!snapshot || !plan.value) return
+	plan.value.assignments = snapshot.assignments as typeof plan.value.assignments
+	selectedUserIDs.value = new Set(snapshot.selected)
+	removedUserIDs.value = new Set(snapshot.removed)
+	removalSources.value = { ...snapshot.sources }
+	memberActions.value = structuredClone(snapshot.actions)
+	recalculateAssignments()
+}
+
 function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy: boolean }) {
 	if (!plan.value || reviewLocked.value) return
 	if (payload.copy) {
 		ElMessage.info('同一方案内一个成员只能有一个目标分组；跨方案复制在 v1.1 开放。')
 		return
 	}
+	pushTreeUndo()
 	moveCandidate(payload.userID, payload.assignmentIndex)
 }
 
 function handleTreeRemove(userID: number) {
 	if (!plan.value || reviewLocked.value) return
+	pushTreeUndo()
 	moveCandidate(userID, null)
 }
 
@@ -1380,10 +1410,20 @@ onBeforeUnmount(() => {
       </header>
 
       <section id="relay-planning-inputs" v-show="!treeMode || createPlanOpen" class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-        <div class="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-900"><el-icon><Setting /></el-icon> {{ t('relayPlanning.inputs') }}
+        <div class="mb-4 flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+          <el-icon><Setting /></el-icon>
+          <span>{{ treeMode ? '新建方案' : t('relayPlanning.inputs') }}</span>
+          <div v-if="treeMode" class="ml-3 flex items-center gap-2 text-xs font-normal">
+            <span class="rounded-full px-2 py-0.5" :class="createStep === 1 ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-500'">1 范围与来源</span>
+            <span class="text-slate-300">›</span>
+            <span class="rounded-full px-2 py-0.5" :class="createStep === 2 ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-500'">2 预算与生成</span>
+            <span class="text-slate-300">›</span>
+            <span class="rounded-full bg-slate-100 px-2 py-0.5 text-slate-500">3 对比确认</span>
+          </div>
           <el-button v-if="treeMode" class="ml-auto" size="small" text @click="createPlanOpen = false">收起</el-button>
         </div>
-        <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+
+        <div v-show="!treeMode || createStep === 1" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           <el-form-item :label="t('relayPlanning.provider')" class="!mb-0">
             <el-select v-model="form.provider_id" data-testid="provider-select" class="w-full" :placeholder="t('relayPlanning.selectProvider')" @change="resetPlan">
               <el-option v-for="item in providers" :key="item.id" :label="item.display_name || item.name" :value="item.id" />
@@ -1414,12 +1454,29 @@ onBeforeUnmount(() => {
               <el-option v-for="item in groups" :key="item.group_id" :label="`${item.group_name} (#${item.group_id})`" :value="Number(item.group_id)" />
             </el-select>
           </el-form-item>
+          <div class="flex items-end rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-5 text-slate-500 md:col-span-2 xl:col-span-1">
+            配置模板只复制账号配置；迁移来源会移除旧订阅并迁移 Key。两者不是一回事。
+          </div>
+        </div>
+
+        <div v-show="!treeMode || createStep === 2" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           <el-form-item :label="t('relayPlanning.costTarget')" class="!mb-0">
             <el-input-number v-model="form.weekly_cost_target" data-testid="cost-target-input" class="!w-full" :min="0" :precision="2" controls-position="right" />
           </el-form-item>
+          <div class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] leading-5 text-slate-500 md:col-span-2 xl:col-span-2">
+            生成后会先进入树形分配：可以按组看预算、拖动成员、再进入左右对比。预算只影响推荐组数，不会直接写 Relay。
+          </div>
         </div>
+
         <div class="mt-4 flex flex-wrap gap-2">
-          <el-button data-testid="preview-allocation" type="primary" :loading="loading" @click="previewFromForm">{{ t('relayPlanning.preview') }}</el-button>
+          <template v-if="treeMode">
+            <el-button v-if="createStep === 1" data-testid="create-step-next" type="primary" @click="createStep = 2">下一步：预算与生成</el-button>
+            <template v-else>
+              <el-button data-testid="create-step-back" @click="createStep = 1">上一步</el-button>
+              <el-button data-testid="preview-allocation" type="primary" :loading="loading" @click="previewFromForm">生成分配</el-button>
+            </template>
+          </template>
+          <el-button v-else data-testid="preview-allocation" type="primary" :loading="loading" @click="previewFromForm">{{ t('relayPlanning.preview') }}</el-button>
           <el-button v-if="plan && !treeMode" data-testid="open-execution-confirmation" :icon="Check" type="success" :loading="confirming" :disabled="plan.group_count === 0 || hasTargetNameErrors || hasUnreviewedRemovalSources || (!activeMappingID && selectedUserIDs.size === 0 && selectedUnmanagedRelayIDs.size === 0)" @click="requestExecution">{{ t(reviewLocked ? 'relayPlanning.continueExactOperation' : 'relayPlanning.confirmExecute') }}</el-button>
         </div>
         <el-alert v-if="error" class="mt-4" type="error" :closable="false" :title="error" />
@@ -1445,7 +1502,9 @@ onBeforeUnmount(() => {
           :loading="loading || mappingsLoading"
           :account-metrics="treeAccountMetrics"
           :group-health="treeGroupHealth"
+          :can-undo="treeUndoStack.length > 0"
           @select-mapping="selectTreeMapping"
+          @undo="undoTreeEdit"
           @add-group="addTreeGroup"
           @confirm="requestTreeConfirmation"
           @drop-member="handleTreeDrop"

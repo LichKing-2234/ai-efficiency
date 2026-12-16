@@ -57,6 +57,7 @@ const props = defineProps<{
   loading: boolean
   accountMetrics?: Record<number, { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number }>
   groupHealth?: Record<number, number>
+  canUndo?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -68,6 +69,7 @@ const emit = defineEmits<{
   'set-removal-source': [userID: number, groupID: number]
   'toggle-unmanaged': [relayUserID: number, selected: boolean]
   'notify': [message: string]
+  'undo': []
 }>()
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
@@ -323,7 +325,8 @@ function reviewLockedMessage() {
     <div class="flex flex-wrap items-center gap-2 border-b border-slate-100 px-4 py-3">
       <div class="text-sm font-semibold text-slate-900">Relay 分组树</div>
       <span class="text-xs text-slate-500">{{ activeMapping ? `${activeMapping.department_name} · ${activeMapping.platform}` : plan ? `${plan.department_name} · ${plan.platform}` : '选择一个方案开始' }}</span>
-      <span class="ml-auto text-[10px] text-slate-400">拖动 = 移动 · ⌥/Ctrl = 复制 · 拖到底部 = 移出所有受管组</span>
+      <button v-if="canUndo" type="button" class="ml-auto rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
+      <span :class="canUndo ? '' : 'ml-auto'" class="text-[10px] text-slate-400">拖动 = 移动 · ⌥/Ctrl = 复制 · 拖到底部 = 移出所有受管组</span>
     </div>
 
     <div v-if="loading" class="px-4 py-10 text-center text-sm text-slate-400">加载中…</div>

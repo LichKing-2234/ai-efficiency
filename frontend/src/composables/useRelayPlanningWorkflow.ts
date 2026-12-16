@@ -916,6 +916,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     addPreviewAccount,
     removePreviewAccount,
     setMemberAction,
+    recalculateAssignments,
     addSearchedUser,
     scheduleUserSearch,
     searchUserPage,
