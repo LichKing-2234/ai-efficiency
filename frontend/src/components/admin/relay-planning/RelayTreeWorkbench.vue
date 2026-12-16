@@ -59,6 +59,7 @@ const props = defineProps<{
   accountMetrics?: Record<number, { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number }>
   groupHealth?: Record<number, number>
   canUndo?: boolean
+  planLoading?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -78,6 +79,7 @@ const expandedGroups = ref<Set<string>>(new Set(['0']))
 const dragOverGroup = ref<string | null>(null)
 const draggingUserID = ref<number | null>(null)
 const pendingExpandIndex = ref<number | null>(null)
+const pendingPlatformKey = ref<string | null>(null)
 
 const provider = computed(() => props.providers.find((item) => item.id === props.plan?.provider_id) ?? props.providers[0])
 const groupNames = computed(() => {
@@ -259,6 +261,7 @@ function isExpanded(platform: TreePlatform, group: TreeGroup): boolean {
 function toggleGroup(platform: TreePlatform, group: TreeGroup) {
   if (!platform.active) {
     pendingExpandIndex.value = group.index
+    pendingPlatformKey.value = platform.key
     if (platform.mapping) emit('select-mapping', platform.mapping)
     return
   }
@@ -378,7 +381,7 @@ function reviewLockedMessage() {
                 <span class="w-3 text-[9px] text-slate-400">{{ isExpanded(platform, group) ? '▼' : '▶' }}</span>
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
                 <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
-                <span v-if="!platform.active && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
+                <span v-if="!platform.active && pendingPlatformKey === platform.key && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.accountsKnown ? `${group.accounts.length} 账号` : '账号 —' }}</span>
               </div>

@@ -69,6 +69,7 @@ interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_
 interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number }
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
 const treeGroupHealth = ref<Record<number, number>>({})
+const treePlanLoading = ref(false)
 const mappings = ref<RelayPlanningMapping[]>([])
 const mappingPage = ref(1)
 const mappingPageSize = 10
@@ -300,7 +301,12 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 		ElMessage.warning(containmentTitle(mapping))
 		return
 	}
-	await replan(mapping)
+	treePlanLoading.value = true
+	try {
+		await replan(mapping)
+	} finally {
+		treePlanLoading.value = false
+	}
 }
 
 async function adjustTreeMapping(mapping: RelayPlanningMapping) {
@@ -1503,6 +1509,7 @@ onBeforeUnmount(() => {
           :account-metrics="treeAccountMetrics"
           :group-health="treeGroupHealth"
           :can-undo="treeUndoStack.length > 0"
+          :plan-loading="treePlanLoading"
           @select-mapping="selectTreeMapping"
           @undo="undoTreeEdit"
           @add-group="addTreeGroup"
