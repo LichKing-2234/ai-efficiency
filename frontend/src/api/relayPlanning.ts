@@ -112,7 +112,7 @@ export interface RelayPlanningMapping {
   operation_state?: Record<string, Record<string, string>>
   source_department_ids?: string[]
 	baseline_revision?: number
-	alignment?: 'aligned' | 'drifted' | 'operating'
+	alignment?: 'aligned' | 'drifted' | 'operating' | 'unknown'
 	alignment_differences?: string[]
 	active_operation?: RelayPlanningOperation
   department_suggestions?: Array<{ id: string; name: string }>
@@ -369,9 +369,12 @@ export function executeRelayPlan(data: RelayPlanningRequest & { operation_key: s
   return client.post<ApiResponse<RelayPlanningExecution>>('/admin/relay-planning/execute', data)
 }
 
-export function listRelayGroupMappings(providerId?: number) {
+export function listRelayGroupMappings(providerId?: number, summary = false) {
   return client.get<ApiResponse<{ items: RelayPlanningMapping[] }>>('/admin/relay-planning/mappings', {
-    params: providerId ? { provider_id: providerId } : undefined,
+    params: {
+      ...(providerId ? { provider_id: providerId } : {}),
+      ...(summary ? { summary: true } : {}),
+    },
   })
 }
 

@@ -136,7 +136,16 @@ func (h *RelayPlanningHandler) Execute(c *gin.Context) {
 
 func (h *RelayPlanningHandler) ListMappings(c *gin.Context) {
 	providerID, _ := strconv.Atoi(strings.TrimSpace(c.Query("provider_id")))
-	items, err := h.service.ListMappings(c.Request.Context(), providerID)
+	summary := strings.EqualFold(strings.TrimSpace(c.Query("summary")), "true") || strings.TrimSpace(c.Query("summary")) == "1"
+	var (
+		items []relayplanning.Mapping
+		err   error
+	)
+	if summary {
+		items, err = h.service.ListMappingSummaries(c.Request.Context(), providerID)
+	} else {
+		items, err = h.service.ListMappings(c.Request.Context(), providerID)
+	}
 	if err != nil {
 		pkg.Error(c, http.StatusInternalServerError, err.Error())
 		return

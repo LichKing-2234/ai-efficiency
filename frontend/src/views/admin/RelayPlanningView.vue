@@ -241,6 +241,7 @@ function mappingLocked(mapping: RelayPlanningMapping) {
 }
 
 function alignmentText(mapping: RelayPlanningMapping) {
+	if (!mapping.alignment || mapping.alignment === 'unknown') return '状态加载中'
 	return t(mapping.alignment === 'operating' ? 'relayPlanning.alignmentOperating' : mapping.alignment === 'drifted' ? 'relayPlanning.alignmentDrifted' : 'relayPlanning.alignmentAligned')
 }
 
@@ -782,13 +783,26 @@ async function loadOptions() {
   if (!form.provider_id) form.provider_id = providers.value[0]?.id ?? 0
 }
 
+async function loadFullMappings() {
+  try {
+    const response = await listRelayGroupMappings(form.provider_id || undefined, false)
+    if (!treeMode.value) return
+    mappings.value = response.data.data?.items ?? []
+    scheduleOperationPoll()
+  } catch {
+    // The summary tree remains usable when the full relationship read fails.
+  }
+}
+
 async function loadMappings() {
   mappingsLoading.value = true
   try {
-    const response = await listRelayGroupMappings(form.provider_id || undefined)
+    const summary = treeMode.value
+    const response = await listRelayGroupMappings(form.provider_id || undefined, summary)
     mappings.value = response.data.data?.items ?? []
     mappingPage.value = Math.min(mappingPage.value, Math.max(1, Math.ceil(mappings.value.length / mappingPageSize)))
     if (treeMode.value && selectedTreeMappingID.value === null) selectedTreeMappingID.value = mappings.value[0]?.id ?? null
+    if (summary) void loadFullMappings()
     scheduleOperationPoll()
   } finally {
     mappingsLoading.value = false
@@ -1330,8 +1344,7 @@ async function submitRebind() {
 
 onMounted(async () => {
   try {
-    await loadOptions()
-    await loadMappings()
+    await Promise.all([loadOptions(), loadMappings()])
   } catch (err: any) {
     error.value = err.response?.data?.message || err.message || t('relayPlanning.loadFailed')
   }

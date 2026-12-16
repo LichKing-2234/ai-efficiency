@@ -2713,6 +2713,28 @@ func sortTargetChangeSummary(summary *TargetChangeSummary) {
 	})
 }
 
+// ListMappingSummaries returns the local mapping index without provider groups,
+// relationship snapshots, Account pools, or alignment reads. The tree workbench
+// uses it for first paint and then loads the full mapping in the background.
+func (s *Service) ListMappingSummaries(ctx context.Context, providerID int) ([]Mapping, error) {
+	query := s.client.RelayGroupMapping.Query().Order(ent.Asc(relaygroupmapping.FieldID))
+	if providerID > 0 {
+		query = query.Where(relaygroupmapping.ProviderIDEQ(providerID))
+	}
+	rows, err := query.All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list relay group mapping summaries: %w", err)
+	}
+	out := make([]Mapping, 0, len(rows))
+	for _, row := range rows {
+		mapping := mappingFromEnt(row)
+		mapping.Alignment = "unknown"
+		mapping.AccountPools = nil
+		out = append(out, mapping)
+	}
+	return out, nil
+}
+
 func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, error) {
 	query := s.client.RelayGroupMapping.Query().Order(ent.Asc(relaygroupmapping.FieldID))
 	if providerID > 0 {
