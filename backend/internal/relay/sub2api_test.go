@@ -2963,6 +2963,68 @@ func TestListUserAPIKeysFetchesAllPages(t *testing.T) {
 	}
 }
 
+func TestListUserAPIKeysRejectsUnverifiedOwner(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		pages []string
+	}{
+		{
+			name:  "foreign owner in legacy envelope",
+			pages: []string{`{"success":true,"data":[{"id":9,"user_id":8,"key":"fixture-foreign-key"}]}`},
+		},
+		{
+			name:  "missing owner in paginated envelope",
+			pages: []string{`{"code":0,"data":{"items":[{"id":9,"key":"fixture-unverified-key"}],"page":1,"pages":1}}`},
+		},
+		{
+			name:  "null owner in legacy envelope",
+			pages: []string{`{"success":true,"data":[{"id":9,"user_id":null,"key":"fixture-unverified-key"}]}`},
+		},
+		{
+			name: "foreign owner after a valid page",
+			pages: []string{
+				`{"code":0,"data":{"items":[{"id":8,"user_id":7,"key":"fixture-own-key"}],"page":1,"pages":2}}`,
+				`{"code":0,"data":{"items":[{"id":9,"user_id":8,"key":"fixture-foreign-key"}],"page":2,"pages":2}}`,
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/admin/users/7/api-keys", func(w http.ResponseWriter, r *http.Request) {
+				page, err := strconv.Atoi(r.URL.Query().Get("page"))
+				if r.Method != http.MethodGet || err != nil || page < 1 || page > len(tt.pages) {
+					t.Error("unexpected Relay key list request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.pages[page-1])
+			})
+
+			keys, err := newTestProvider(t, mux).ListUserAPIKeys(context.Background(), 7)
+			if err == nil || err.Error() != "relay: list api keys: key owner does not match requested user" {
+				t.Errorf("expected a sanitized owner validation error, got %v", err)
+			}
+			if keys != nil {
+				t.Errorf("unexpected partial or unverified key result, length %d", len(keys))
+			}
+		})
+	}
+}
+
+func TestListUserAPIKeysRejectsInvalidRequestedOwnerBeforeRelayRead(t *testing.T) {
+	provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("Relay contacted with an invalid requested owner")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	for _, userID := range []int64{0, -1} {
+		keys, err := provider.ListUserAPIKeys(context.Background(), userID)
+		if keys != nil || err == nil || err.Error() != "relay: list api keys: requested user ID must be positive" {
+			t.Errorf("expected invalid owner rejection for user ID %d, got %d keys and error %v", userID, len(keys), err)
+		}
+	}
+}
+
 func TestFindUserByUsernameAcceptsCodeEnvelope(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/admin/users", func(w http.ResponseWriter, r *http.Request) {

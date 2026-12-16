@@ -1775,6 +1775,9 @@ func (s *sub2apiRelay) GetUsageStats(ctx context.Context, userID int64, from, to
 }
 
 func (s *sub2apiRelay) ListUserAPIKeys(ctx context.Context, userID int64) ([]APIKey, error) {
+	if userID <= 0 {
+		return nil, errors.New("relay: list api keys: requested user ID must be positive")
+	}
 	var all []APIKey
 	for page := 1; ; page++ {
 		resp, err := s.doAdminRequest(ctx, http.MethodGet, fmt.Sprintf("/api/v1/admin/users/%d/api-keys?page=%d&page_size=100", userID, page), nil)
@@ -1805,6 +1808,9 @@ func (s *sub2apiRelay) ListUserAPIKeys(ctx context.Context, userID int64) ([]API
 			if !paginated.ok() {
 				return nil, fmt.Errorf("relay: list api keys: request failed")
 			}
+			if err := validateUserAPIKeyOwners(paginated.Data.Items, userID); err != nil {
+				return nil, err
+			}
 			all = append(all, paginated.Data.Items...)
 			if paginated.Data.Pages <= 1 || page >= paginated.Data.Pages {
 				return all, nil
@@ -1822,8 +1828,20 @@ func (s *sub2apiRelay) ListUserAPIKeys(ctx context.Context, userID int64) ([]API
 		if !legacy.ok() {
 			return nil, fmt.Errorf("relay: list api keys: request failed")
 		}
+		if err := validateUserAPIKeyOwners(legacy.Data, userID); err != nil {
+			return nil, err
+		}
 		return legacy.Data, nil
 	}
+}
+
+func validateUserAPIKeyOwners(keys []APIKey, userID int64) error {
+	for _, key := range keys {
+		if key.UserID != userID {
+			return errors.New("relay: list api keys: key owner does not match requested user")
+		}
+	}
+	return nil
 }
 
 func (s *sub2apiRelay) CreateUserAPIKey(ctx context.Context, userID int64, req APIKeyCreateRequest) (*APIKeyWithSecret, error) {

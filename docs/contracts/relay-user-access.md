@@ -59,8 +59,10 @@ without a Relay binding receives an empty provider list and an explanatory
 message rather than invented access.
 
 For each enabled provider, AI Efficiency reads the current Relay user's API
-keys and allowed Access Groups. A group is exposed only when it has a stable ID
-and platform. Each group summary contains:
+keys and allowed Access Groups. Every returned key must declare the requested
+Relay user as its owner. A missing or different owner fails the entire key
+read, including when it appears on a later page. A group is exposed only when
+it has a stable ID and platform. Each group summary contains:
 
 - Stable ID, display name, and platform.
 - Current supported protocols and one recommended protocol.
