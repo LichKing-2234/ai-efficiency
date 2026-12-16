@@ -53,7 +53,7 @@ const plan = {
   recommended_group_count: 1,
   group_count: 1,
   candidates: [
-    { user_id: 1, relay_user_id: 101, username: '张三', email: 'zhang@example.com', range_cost: 9.8, range_tokens: 10, range_requests: 20, peak_hour_requests: 3, rpm_peak: 4, usage_known: true, global_token_rank: 10, migratable_key_count: 1, source_member: true, can_add: true, selected: true, eligible: true, can_retain: false, disposition: 'migration' as const },
+    { user_id: 1, relay_user_id: 101, username: '张三', email: 'zhang@example.com', range_cost: 9.8, week_cost: 2.5, range_tokens: 10, range_requests: 20, peak_hour_requests: 3, rpm_peak: 4, usage_known: true, global_token_rank: 10, migratable_key_count: 1, source_member: true, can_add: true, selected: true, eligible: true, can_retain: false, disposition: 'migration' as const },
     { user_id: 2, relay_user_id: 102, username: '李四', email: 'li@example.com', range_cost: 7.2, range_tokens: 8, range_requests: 16, peak_hour_requests: 2, rpm_peak: 3, usage_known: true, global_token_rank: 12, migratable_key_count: 1, source_member: true, can_add: true, selected: true, eligible: true, can_retain: false, disposition: 'migration' as const },
     { user_id: 3, relay_user_id: 103, username: '王五', email: 'wang@example.com', range_cost: 4.2, range_tokens: 5, range_requests: 9, peak_hour_requests: 1, rpm_peak: 2, usage_known: true, global_token_rank: 20, migratable_key_count: 0, source_member: false, can_add: true, selected: false, eligible: true, can_retain: false, disposition: 'available' as const },
   ],
@@ -96,6 +96,7 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.text()).toContain('基础资源-01')
     expect(wrapper.text()).toContain('Account-A')
     expect(wrapper.text()).toContain('张三')
+    expect(wrapper.text()).toContain('本周 $2.50')
     expect(wrapper.text()).toContain('未分配')
     expect(wrapper.text()).toContain('已移出')
     expect(wrapper.text()).toContain('未纳管')
