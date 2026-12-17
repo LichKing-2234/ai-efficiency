@@ -619,7 +619,7 @@ function reviewLockedMessage() {
                     v-for="member in group.members"
                     :key="member.id"
                     class="flex select-none items-center gap-2 rounded bg-white px-1 py-1 text-[11px] transition-opacity hover:bg-slate-50"
-                    :class="draggingUserID === member.id && draggingUserSourceKey === groupKey(platform, group) ? 'opacity-0' : ''"
+                    :class="draggingUserID === member.id && draggingUserSourceKey === groupKey(platform, group) ? (dragCopy ? 'opacity-100' : 'opacity-0') : ''"
                     :draggable="platform.active && !reviewLocked"
                     :data-testid="`tree-member-${member.id}`"
                     @dragstart="startDrag($event, member.id, groupKey(platform, group))"
