@@ -83,6 +83,7 @@ const expandedGroups = ref<Set<string>>(new Set(['0']))
 const dragOverGroup = ref<string | null>(null)
 const draggingUserID = ref<number | null>(null)
 const draggingAccountID = ref<number | null>(null)
+const selectedGroupKey = ref<string | null>(null)
 const editingGroupIndex = ref<number | null>(null)
 const editingGroupName = ref('')
 const pendingExpandIndex = ref<number | null>(null)
@@ -115,6 +116,26 @@ function memberEmail(userID: number): string {
 function memberCost(userID: number): number {
   const candidate = candidateByID.value.get(userID)
   return Number(props.weekUsage?.[userID] ?? candidate?.week_cost ?? 0)
+}
+
+function selectionKey(platform: TreePlatform, group: TreeGroup): string {
+  return `${platform.key}:${group.index}`
+}
+
+function isSelected(platform: TreePlatform, group: TreeGroup): boolean {
+  if (selectedGroupKey.value === null) return platform.active && group.index === 0
+  return selectedGroupKey.value === selectionKey(platform, group)
+}
+
+function selectGroup(platform: TreePlatform, group: TreeGroup) {
+  selectedGroupKey.value = selectionKey(platform, group)
+  toggleGroup(platform, group)
+}
+
+function accountLabel(account: RelayPlanningAccount): string {
+  const name = String(account.name || '').trim()
+  if (!name) return `账号 #${account.id}`
+  return /^\d+$/.test(name) ? `账号 #${name}` : name
 }
 
 function platformLabel(value: string): string {
@@ -286,7 +307,10 @@ function commitRename() {
 
 function toggleGroup(platform: TreePlatform, group: TreeGroup) {
   if (!platform.active) {
-    if (platform.mapping) emit('focus-mapping', platform.mapping)
+    pendingExpandIndex.value = group.index
+    pendingPlatformKey.value = platform.key
+    if (platform.mapping) emit('select-mapping', platform.mapping)
+    return
   }
   const key = String(group.index)
   const next = new Set(expandedGroups.value)
@@ -297,6 +321,7 @@ function toggleGroup(platform: TreePlatform, group: TreeGroup) {
 
 watch(() => props.activeMappingId, async () => {
   expandedGroups.value = new Set([String(pendingExpandIndex.value ?? 0)])
+  selectedGroupKey.value = pendingPlatformKey.value ? `${pendingPlatformKey.value}:${pendingExpandIndex.value ?? 0}` : null
   pendingExpandIndex.value = null
   activeTab.value = 'unassigned'
   await nextTick()
@@ -324,13 +349,14 @@ function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) 
   if (dragOverGroup.value === groupKey(platform, group)) dragOverGroup.value = null
 }
 
-function dropOnGroup(event: DragEvent, group: TreeGroup) {
+function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   event.preventDefault()
   dragOverGroup.value = null
   const raw = event.dataTransfer?.getData('text/plain') || ''
   const [kind, rawID] = raw.split(':')
   const targetID = Number(rawID)
   if (!targetID) return
+  selectedGroupKey.value = `${groupKey(platform, group).split(':').slice(0, 2).join(':')}`
   if (kind === 'account') {
     emit('drop-account', {
       accountID: targetID,
@@ -403,15 +429,15 @@ function reviewLockedMessage() {
             <div
               v-for="group in platform.groups"
               :key="group.index"
-              class="overflow-hidden rounded-md border border-slate-100 bg-slate-50/40"
-              :class="dragOverGroup === groupKey(platform, group) && platform.active ? 'border-blue-300 bg-blue-50/60' : ''"
+              class="overflow-hidden rounded-md border bg-slate-50/40"
+              :class="dragOverGroup === groupKey(platform, group) && platform.active ? 'border-blue-400 bg-blue-100/70 ring-2 ring-blue-300' : isSelected(platform, group) ? 'border-blue-300 bg-blue-50/50 ring-1 ring-blue-200' : 'border-slate-100'"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
               @dragenter.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
               @dragover.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
               @dragleave="leaveGroup($event, platform, group)"
-              @drop="platform.active && dropOnGroup($event, group)"
+              @drop="platform.active && dropOnGroup($event, platform, group)"
             >
-              <div class="flex cursor-pointer items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click="toggleGroup(platform, group)">
+              <div class="flex cursor-pointer select-none items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click="selectGroup(platform, group)">
                 <span class="w-3 text-[9px] text-slate-400">{{ isExpanded(platform, group) ? '▼' : '▶' }}</span>
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
                 <template v-if="editingGroupIndex === group.index">
@@ -419,7 +445,7 @@ function reviewLockedMessage() {
                 </template>
                 <template v-else>
                   <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
-                  <button v-if="platform.active && !reviewLocked" type="button" class="rounded px-1 text-[9px] text-blue-500 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(group)">✎ 重命名</button>
+                  <button v-if="platform.active && !reviewLocked && isSelected(platform, group)" type="button" class="rounded px-1 text-[9px] text-blue-500 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(group)">✎ 重命名</button>
                 </template>
                 <span v-if="!platform.active && pendingPlatformKey === platform.key && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
@@ -439,10 +465,11 @@ function reviewLockedMessage() {
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
-                    <div class="flex items-center gap-2 text-[11px]" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id)" @dragend="draggingAccountID = null">
-                      <span class="cursor-grab text-[10px] text-slate-300">⠿</span>
+                    <div class="flex select-none items-center gap-2 text-[11px]" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id)" @dragend="draggingAccountID = null">
+                      <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
+                      <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
-                      <span class="font-medium text-slate-700">{{ account.name }}</span>
+                      <span class="font-medium text-slate-700">{{ accountLabel(account) }}</span>
                       <span class="text-slate-400">{{ account.type }} · {{ account.status }}</span>
                       <span class="ml-auto text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
                     </div>
@@ -464,14 +491,15 @@ function reviewLockedMessage() {
                   <div
                     v-for="member in group.members"
                     :key="member.id"
-                    class="flex items-center gap-2 rounded px-1 py-1 text-[11px] hover:bg-slate-50"
+                    class="flex select-none items-center gap-2 rounded px-1 py-1 text-[11px] hover:bg-slate-50"
                     :draggable="platform.active && !reviewLocked"
                     :data-testid="`tree-member-${member.id}`"
                     @dragstart="startDrag($event, member.id)"
                     @dragend="draggingUserID = null"
                     @click="reviewLocked ? reviewLockedMessage() : undefined"
                   >
-                    <span class="cursor-grab text-[10px] text-slate-300">⠿</span>
+                    <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
+                    <span v-else class="w-2.5"></span>
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-indigo-100 text-[8px] font-bold text-indigo-700">{{ member.name.slice(0, 1) }}</span>
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
