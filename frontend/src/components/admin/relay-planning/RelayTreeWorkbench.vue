@@ -415,7 +415,7 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
     if (copy) return { text: '复制至该组', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
     return { text: '移动至该组', tone: 'border-emerald-400 bg-emerald-50/80', textTone: 'text-emerald-800' }
   }
-  if (copy) return { text: '成员只能属于一个分组，不能复制', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  if (copy) return { text: '同一方案内成员只能移动，不能复制', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
   if (group.members.some((member) => member.id === draggingUserID.value)) {
     return { text: '该组已有这个成员', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
   }

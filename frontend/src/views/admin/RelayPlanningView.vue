@@ -635,7 +635,7 @@ function undoTreeEdit() {
 function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy: boolean }) {
 	if (!plan.value || reviewLocked.value) return
 	if (payload.copy) {
-		ElMessage.info('同一方案内一个成员只能有一个目标分组；跨方案复制在 v1.1 开放。')
+		ElMessage.info('同一方案内成员只能移动，不能复制；跨方案复制暂未在这个树视图开放。')
 		return
 	}
 	pushTreeUndo()
