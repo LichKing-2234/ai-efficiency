@@ -442,7 +442,8 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     for (const assignment of plan.value.assignments) {
       assignment.user_ids = (assignment.user_ids ?? []).filter((id) => id !== userID)
     }
-    if (targetIndex !== null) plan.value.assignments[targetIndex]?.user_ids.push(userID)
+    const targetAssignment = targetIndex === null ? undefined : plan.value.assignments.find((item) => item.index === targetIndex)
+    if (targetAssignment) targetAssignment.user_ids.push(userID)
     const nextRemoved = new Set(removedUserIDs.value)
 		const nextRemovalSources = { ...removalSources.value }
     if (targetIndex === null && activeMappingMemberAssignments.value[String(userID)]) {
@@ -460,7 +461,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     removalSources.value = nextRemovalSources
 		const candidate = plan.value.candidates.find((item) => item.user_id === userID)
 		if (candidate) {
-			const targetID = targetIndex === null ? 0 : Number(plan.value.assignments[targetIndex]?.target_group_id || 0)
+			const targetID = targetIndex === null ? 0 : Number(targetAssignment?.target_group_id || 0)
 			const baselineTarget = Number(activeMappingMemberAssignments.value[String(userID)] || 0)
 			candidate.disposition = targetIndex === null
 				? candidate.can_add ? 'available' : 'excluded'
