@@ -295,7 +295,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     }
   }
 
-  async function openReplan(mapping: RelayPlanningMapping) {
+  async function openReplan(mapping: RelayPlanningMapping, prefetchedPlan: RelayPlanningPlan | null = null) {
     const generation = invalidatePlanRequests()
     lastExecution.value = null
     const retryRemovedUserIDs = retryRemovalUserIDs(mapping)
@@ -309,7 +309,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
       ...(Object.keys(retryActions).length ? { member_actions: retryActions } : {}),
     }
     try {
-      const nextPlan = await options.previewReplan(mapping.id, retryRequest)
+      const nextPlan = prefetchedPlan ?? await options.previewReplan(mapping.id, retryRequest)
       if (!isCurrentPlanRequest(generation)) return null
       applyPlan(nextPlan)
       activeMappingID.value = mapping.id

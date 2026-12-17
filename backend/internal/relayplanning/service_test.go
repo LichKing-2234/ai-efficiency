@@ -2229,6 +2229,21 @@ func TestListMappingsLabelsCrossMappingConflictAndDepartment(t *testing.T) {
 	if containsWarning(mappings[1].AlignmentDifferences, fmt.Sprintf("user %d (bob@example.org) is assigned in multiple mappings", bob.ID)) {
 		t.Fatalf("mapping 1 differences = %#v, bob is only assigned once and must not conflict", mappings[1].AlignmentDifferences)
 	}
+	wantFirstLabels := map[string]MemberProfile{
+		aliceKey: {Username: "alice", Email: "alice@example.com"},
+		carolKey: {Username: "carol", Email: "carol@example.org"},
+	}
+	if !reflect.DeepEqual(mappings[0].MemberLabels, wantFirstLabels) {
+		t.Fatalf("mapping 0 member_labels = %#v, want only its own members %#v", mappings[0].MemberLabels, wantFirstLabels)
+	}
+	wantSecondLabels := map[string]MemberProfile{
+		aliceKey: {Username: "alice", Email: "alice@example.com"},
+		bobKey:   {Username: "bob", Email: "bob@example.org"},
+		carolKey: {Username: "carol", Email: "carol@example.org"},
+	}
+	if !reflect.DeepEqual(mappings[1].MemberLabels, wantSecondLabels) {
+		t.Fatalf("mapping 1 member_labels = %#v, want only its own members %#v", mappings[1].MemberLabels, wantSecondLabels)
+	}
 	for _, mapping := range mappings {
 		if mapping.Alignment != "drifted" || len(mapping.Warnings) != 0 {
 			t.Fatalf("mapping = %+v, want drifted differences without Account advisories", mapping)

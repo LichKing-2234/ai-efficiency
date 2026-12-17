@@ -56,7 +56,7 @@ const props = defineProps<{
   selectedUnmanagedRelayIds: Set<number>
   reviewLocked: boolean
   loading: boolean
-  accountMetrics?: Record<number, { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number }>
+  accountMetrics?: Record<number, { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }>
   groupHealth?: Record<number, number>
   canUndo?: boolean
   planLoading?: boolean
@@ -66,6 +66,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'select-mapping': [mapping: RelayPlanningMapping]
   'focus-mapping': [mapping: RelayPlanningMapping]
+  'prefetch-mapping': [mapping: RelayPlanningMapping]
   'add-group': []
   'confirm': []
   'drop-member': [payload: { userID: number; assignmentIndex: number; copy: boolean }]
@@ -79,13 +80,15 @@ const emit = defineEmits<{
 }>()
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
-const expandedGroups = ref<Set<string>>(new Set(['0']))
+const expandedGroups = ref<Set<string>>(new Set())
 const dragOverGroup = ref<string | null>(null)
 const draggingUserID = ref<number | null>(null)
 const draggingAccountID = ref<number | null>(null)
 const selectedGroupKey = ref<string | null>(null)
 const draggingAccountSourceKey = ref<string | null>(null)
+const draggingUserSourceKey = ref<string | null>(null)
 const dragCopy = ref(false)
+const dragBadge = ref<{ x: number; y: number } | null>(null)
 const editingGroupIndex = ref<number | null>(null)
 const editingGroupName = ref('')
 const pendingExpandIndex = ref<number | null>(null)
@@ -131,11 +134,22 @@ function isSelected(platform: TreePlatform, group: TreeGroup): boolean {
 
 function selectGroup(platform: TreePlatform, group: TreeGroup) {
   selectedGroupKey.value = selectionKey(platform, group)
-  toggleGroup(platform, group)
+  if (!platform.active && platform.mapping) {
+    pendingExpandIndex.value = group.index
+    pendingPlatformKey.value = platform.key
+    const key = `${platform.key}:${group.index}`
+    const next = new Set(expandedGroups.value)
+    next.add(key)
+    expandedGroups.value = next
+    emit('select-mapping', platform.mapping)
+  }
 }
 
 function accountLabel(account: RelayPlanningAccount): string {
-  const name = String(account.name || '').trim()
+  const metric = props.accountMetrics?.[account.id]
+  const email = String(metric?.email || '').trim()
+  if (email) return email
+  const name = String(metric?.name || account.name || '').trim()
   if (!name) return `账号 #${account.id}`
   return /^\d+$/.test(name) ? `账号 #${name}` : name
 }
@@ -290,7 +304,7 @@ function groupKey(platform: TreePlatform, group: TreeGroup): string {
 }
 
 function isExpanded(platform: TreePlatform, group: TreeGroup): boolean {
-  return expandedGroups.value.has(String(group.index))
+  return expandedGroups.value.has(`${platform.key}:${group.index}`)
 }
 
 function beginRename(group: TreeGroup) {
@@ -308,13 +322,18 @@ function commitRename() {
 }
 
 function toggleGroup(platform: TreePlatform, group: TreeGroup) {
+  selectedGroupKey.value = selectionKey(platform, group)
   if (!platform.active) {
     pendingExpandIndex.value = group.index
     pendingPlatformKey.value = platform.key
+    const key = `${platform.key}:${group.index}`
+    const next = new Set(expandedGroups.value)
+    next.add(key)
+    expandedGroups.value = next
     if (platform.mapping) emit('select-mapping', platform.mapping)
     return
   }
-  const key = String(group.index)
+  const key = `${platform.key}:${group.index}`
   const next = new Set(expandedGroups.value)
   if (next.has(key)) next.delete(key)
   else next.add(key)
@@ -322,19 +341,38 @@ function toggleGroup(platform: TreePlatform, group: TreeGroup) {
 }
 
 watch(() => props.activeMappingId, async () => {
-  expandedGroups.value = new Set([String(pendingExpandIndex.value ?? 0)])
-  selectedGroupKey.value = pendingPlatformKey.value ? `${pendingPlatformKey.value}:${pendingExpandIndex.value ?? 0}` : null
+  const platformKey = pendingPlatformKey.value ?? (props.activeMappingId ? String(props.activeMappingId) : null)
+  const groupIndex = pendingExpandIndex.value ?? 0
+  expandedGroups.value = platformKey ? new Set([`${platformKey}:${groupIndex}`]) : new Set()
+  selectedGroupKey.value = platformKey ? `${platformKey}:${groupIndex}` : null
   pendingExpandIndex.value = null
+  pendingPlatformKey.value = null
   activeTab.value = 'unassigned'
   await nextTick()
   document.querySelector('[data-testid="relay-tree-workbench"] [data-active="true"]')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 })
 
-function startDrag(event: DragEvent, userID: number) {
+watch(() => props.plan, (plan) => {
+  if (plan && !props.activeMappingId) {
+    expandedGroups.value = new Set(['new:0'])
+    selectedGroupKey.value = 'new:0'
+  }
+}, { immediate: true })
+
+watch(() => props.mappings, (list) => {
+  if (expandedGroups.value.size > 0 || !list.length) return
+  const active = list.find((mapping) => mapping.id === props.activeMappingId) ?? list[0]
+  if (!active) return
+  expandedGroups.value = new Set([`${active.id}:0`])
+}, { immediate: true, deep: false })
+
+function startDrag(event: DragEvent, userID: number, sourceKey: string | null = null) {
   if (!event.dataTransfer) return
   event.dataTransfer.effectAllowed = 'move'
   event.dataTransfer.setData('text/plain', `user:${userID}`)
   draggingUserID.value = userID
+  draggingUserSourceKey.value = sourceKey
+  dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
 }
 
 function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string) {
@@ -344,6 +382,7 @@ function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string
   draggingAccountID.value = accountID
   draggingAccountSourceKey.value = sourceKey
   dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
+  dragBadge.value = null
 }
 
 function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
@@ -353,22 +392,52 @@ function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) 
   if (dragOverGroup.value === groupKey(platform, group)) dragOverGroup.value = null
 }
 
-function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string } | null {
+function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string; textTone: string } | null {
   if (dragOverGroup.value !== groupKey(platform, group)) return null
   if (!draggingAccountID.value && !draggingUserID.value) return null
-  if (!platform.active || props.reviewLocked) return { text: '当前组只读，先点开该组加载方案', tone: 'bg-red-500/85' }
-  return dragCopy.value
-    ? { text: '复制至该组', tone: 'bg-amber-400/90' }
-    : { text: '移动至该组', tone: 'bg-emerald-500/85' }
+  if (!platform.active) return { text: '属于其他方案 · 暂不支持跨方案拖拽', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  if (props.reviewLocked) return { text: '当前方案已锁定，暂不能调整', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  const copy = dragCopy.value
+  if (draggingAccountID.value) {
+    if (group.accounts.some((account) => account.id === draggingAccountID.value)) {
+      return { text: '该组已有这个账号', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+    }
+    if (copy) return { text: '复制至该组', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
+    return { text: '移动至该组', tone: 'border-emerald-400 bg-emerald-50/80', textTone: 'text-emerald-800' }
+  }
+  if (copy) return { text: '成员只能属于一个分组，不能复制', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  if (group.members.some((member) => member.id === draggingUserID.value)) {
+    return { text: '该组已有这个成员', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  }
+  return { text: '移动至该组', tone: 'border-emerald-400 bg-emerald-50/80', textTone: 'text-emerald-800' }
 }
 
 function updateDragCopy(event: DragEvent) {
   dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
+  dragBadge.value = draggingAccountID.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
 }
 
 function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   event.preventDefault()
   dragOverGroup.value = null
+  if (!platform.active) {
+    emit('notify', '这个分组属于其他方案，暂不支持跨方案拖拽。')
+    draggingUserID.value = null
+    draggingUserSourceKey.value = null
+    draggingAccountID.value = null
+    draggingAccountSourceKey.value = null
+    dragBadge.value = null
+    return
+  }
+  if (props.reviewLocked) {
+    emit('notify', '当前方案已锁定，暂时不能调整成员或账号。')
+    draggingUserID.value = null
+    draggingUserSourceKey.value = null
+    draggingAccountID.value = null
+    draggingAccountSourceKey.value = null
+    dragBadge.value = null
+    return
+  }
   const raw = event.dataTransfer?.getData('text/plain') || ''
   const [kind, rawID] = raw.split(':')
   const targetID = Number(rawID)
@@ -378,17 +447,21 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
     emit('drop-account', {
       accountID: targetID,
       assignmentIndex: group.index,
-      copy: Boolean(event.altKey || event.ctrlKey || event.metaKey),
+      copy: Boolean(event.ctrlKey || event.metaKey),
     })
     draggingAccountID.value = null
+    draggingAccountSourceKey.value = null
+    dragBadge.value = null
     return
   }
   emit('drop-member', {
     userID: targetID,
     assignmentIndex: group.index,
-    copy: Boolean(event.altKey || event.ctrlKey || event.metaKey),
+    copy: Boolean(event.ctrlKey || event.metaKey),
   })
   draggingUserID.value = null
+  draggingUserSourceKey.value = null
+  dragBadge.value = null
 }
 
 function dropOnRemoved(event: DragEvent) {
@@ -400,6 +473,8 @@ function dropOnRemoved(event: DragEvent) {
   emit('remove-member', userID)
   activeTab.value = 'removed'
   draggingUserID.value = null
+  draggingUserSourceKey.value = null
+  dragBadge.value = null
 }
 
 function startUnassignedDrag(event: DragEvent, userID: number) {
@@ -449,14 +524,15 @@ function reviewLockedMessage() {
               :class="dragOverGroup === groupKey(platform, group) && platform.active ? 'border-blue-400 bg-blue-100/70 ring-2 ring-blue-300' : isSelected(platform, group) ? 'border-blue-300 bg-blue-50/50 ring-1 ring-blue-200' : 'border-slate-100'"
               :data-selected="isSelected(platform, group) ? 'true' : undefined"
               :data-drag-over="dragOverGroup === groupKey(platform, group) && platform.active ? 'true' : undefined"
-              @click="selectedGroupKey = selectionKey(platform, group)"
+              @click="selectGroup(platform, group)"
+              @mouseenter="platform.mapping && emit('prefetch-mapping', platform.mapping)"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
               @dragenter.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy($event)"
               @dragover.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy($event)"
               @dragleave="leaveGroup($event, platform, group)"
-              @drop="platform.active && dropOnGroup($event, platform, group)"
+              @drop="dropOnGroup($event, platform, group)"
             >
-              <div class="flex cursor-pointer select-none items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click="selectGroup(platform, group)">
+              <div class="flex cursor-pointer select-none items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">
                 <span class="w-3 text-[9px] text-slate-400">{{ isExpanded(platform, group) ? '▼' : '▶' }}</span>
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
                 <template v-if="editingGroupIndex === group.index">
@@ -485,12 +561,11 @@ function reviewLockedMessage() {
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
-                    <div class="flex select-none items-center gap-2 text-[11px]" :class="draggingAccountID === account.id && !dragCopy && draggingAccountSourceKey === groupKey(platform, group) ? 'opacity-40' : ''" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group))" @dragend="draggingAccountID = null; draggingAccountSourceKey = null">
+                    <div class="flex select-none items-center gap-2 text-[11px] transition-opacity" :class="draggingAccountID === account.id && draggingAccountSourceKey === groupKey(platform, group) ? (dragCopy ? 'opacity-100' : 'opacity-0') : ''" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group))" @dragend="draggingAccountID = null; draggingAccountSourceKey = null; dragBadge = null">
                       <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
                       <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
                       <span class="font-medium text-slate-700">{{ accountLabel(account) }}</span>
-                      <span v-if="draggingAccountID === account.id && !dragCopy" class="rounded bg-blue-50 px-1 text-[9px] text-blue-600">按住 Ctrl/⌘ 复制</span>
                       <span class="text-slate-400">{{ account.type }} · {{ account.status }}</span>
                       <span class="ml-auto text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
                     </div>
@@ -512,11 +587,12 @@ function reviewLockedMessage() {
                   <div
                     v-for="member in group.members"
                     :key="member.id"
-                    class="flex select-none items-center gap-2 rounded px-1 py-1 text-[11px] hover:bg-slate-50"
+                    class="flex select-none items-center gap-2 rounded px-1 py-1 text-[11px] transition-opacity hover:bg-slate-50"
+                    :class="draggingUserID === member.id && draggingUserSourceKey === groupKey(platform, group) ? 'opacity-0' : ''"
                     :draggable="platform.active && !reviewLocked"
                     :data-testid="`tree-member-${member.id}`"
-                    @dragstart="startDrag($event, member.id)"
-                    @dragend="draggingUserID = null"
+                    @dragstart="startDrag($event, member.id, groupKey(platform, group))"
+                    @dragend="draggingUserID = null; draggingUserSourceKey = null; dragBadge = null"
                     @click="reviewLocked ? reviewLockedMessage() : undefined"
                   >
                     <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
@@ -529,13 +605,17 @@ function reviewLockedMessage() {
                 </div>
                 <div v-else class="text-[10px] text-slate-400">还没有成员</div>
               </div>
-              <div v-if="dropHint(platform, group)" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-md" :class="dropHint(platform, group)!.tone">
-                <span class="rounded bg-white/95 px-2 py-1 text-[11px] font-semibold text-slate-800 shadow-sm">{{ dropHint(platform, group)!.text }}</span>
+              <div v-if="dropHint(platform, group)" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-md border-2" :class="dropHint(platform, group)!.tone">
+                <span class="pointer-events-none text-[12px] font-semibold drop-shadow-sm" :class="dropHint(platform, group)!.textTone">{{ dropHint(platform, group)!.text }}</span>
               </div>
             </div>
           </div>
         </div>
       </div>
+    </div>
+
+    <div v-if="draggingAccountID && !dragCopy && dragBadge" class="pointer-events-none fixed z-50 rounded-full bg-slate-900/85 px-2.5 py-1 text-[10px] font-medium text-white shadow-lg" :style="{ left: dragBadge.x + 'px', top: dragBadge.y + 'px' }" data-testid="tree-drag-copy-hint">
+      按住 Ctrl/⌘ 复制
     </div>
 
     <div v-if="activeMapping || plan" class="border-t border-slate-100 bg-slate-50/60 px-3 py-2">

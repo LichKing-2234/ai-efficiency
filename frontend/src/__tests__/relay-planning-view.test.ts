@@ -2176,4 +2176,76 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
+	it('moves members and accounts between groups from the tree', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const accountA = { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }
+		const accountB = { id: 22, name: 'Account Beta', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }
+		const mapping = {
+			...structuredClone(existingMapping),
+			group_ids: [101, 102],
+			member_assignments: { '1': 101, '2': 102 },
+			account_management_initialized: true,
+			account_pools: [
+				{ target_group_id: 101, current: [accountA], desired: [], drift: false },
+				{ target_group_id: 102, current: [accountB], desired: [], drift: false },
+			],
+		}
+		const bob = { ...structuredClone(plan.candidates[0]), user_id: 2, relay_user_id: 102, username: 'bob', email: 'bob@example.org' }
+		const replan = structuredClone({
+			...plan,
+			mapping_id: 9,
+			group_count: 2,
+			recommended_group_count: 2,
+			candidates: [structuredClone(plan.candidates[0]), bob],
+			assignments: [
+				{ ...plan.assignments[0], index: 0, target_group_id: 101, target_group_name: 'SDK Framework-openai-01', user_ids: [1], accounts: [accountA] },
+				{ ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: 'SDK Framework-openai-02', user_ids: [2], accounts: [accountB] },
+			],
+		})
+		const { wrapper, relayPlanning } = await mountView([mapping], false)
+		relayPlanning.previewRelayReplan.mockResolvedValue({ data: { data: replan } })
+		await flushPromises()
+
+		await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
+		await flushPromises()
+
+		await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+		await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+		await flushPromises()
+		expect(wrapper.get('[data-testid="tree-group-9-1"]').find('[data-testid="tree-member-1"]').exists()).toBe(true)
+		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-member-1"]').exists()).toBe(false)
+
+		await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'copyMove' } })
+		await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' } })
+		await flushPromises()
+		expect(wrapper.get('[data-testid="tree-group-9-1"]').find('[data-testid="tree-account-11"]').exists()).toBe(true)
+		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-account-11"]').exists()).toBe(false)
+		window.history.replaceState({}, '', '/')
+	})
+
+	it('opens the new-plan wizard and previews a generated plan', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { wrapper, relayPlanning } = await mountView([], false)
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-new-plan"]').trigger('click')
+		await flushPromises()
+		const dialog = wrapper.find('[data-testid="create-plan-dialog"]')
+		expect(dialog.exists()).toBe(true)
+		const picker = wrapper.get('[data-testid="wizard-department-select"]')
+		await picker.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
+		await flushPromises()
+		await picker.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="wizard-template-group-select"]').setValue('42')
+		await wrapper.get('[data-testid="wizard-cost-target-input"]').setValue(2500)
+		await flushPromises()
+		await wrapper.get('[data-testid="wizard-preview"]').trigger('click')
+		await flushPromises()
+		expect(relayPlanning.previewRelayPlan).toHaveBeenCalled()
+		expect(wrapper.find('[data-testid="wizard-group-card"]').exists()).toBe(true)
+		window.history.replaceState({}, '', '/')
+	})
+
 })

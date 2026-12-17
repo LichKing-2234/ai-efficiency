@@ -151,6 +151,12 @@ func (h *RelayPlanningHandler) ListMappings(c *gin.Context) {
 		return
 	}
 	pkg.Success(c, gin.H{"items": items})
+	if summary {
+		// The summary response is already written; fill the provider-facts
+		// cache in the background so the first full mapping or Replan click is
+		// not the request that pays for Relay reads.
+		h.service.WarmProviderFacts(c.Request.Context(), items)
+	}
 }
 
 func (h *RelayPlanningHandler) WeekUsage(c *gin.Context) {

@@ -65,6 +65,10 @@ type RouterOptions struct {
 	GuidesConfig       config.GuidesConfig
 	ActivityCache      *activity.Cache
 	OpsMonitoringCache *opsmonitoring.Cache
+	// RelayPlanningCache caches reconstructible Relay provider facts for the
+	// planning tree workbench. It is optional in tests that exercise other
+	// routes; production always supplies it.
+	RelayPlanningCache *relayplanning.Cache
 	// OwnerAccounts is the owner-account console service. It is required in
 	// production and may be nil in tests that do not exercise those routes.
 	OwnerAccounts *owneraccount.Service
@@ -339,7 +343,11 @@ func setupRouter(
 	if providerHandler != nil {
 		adminUsersHandler = NewAdminUsersHandler(entClient, encryptionKey, providerHandler)
 		adminUsersHandler.logger = providerHandler.logger
-		relayPlanningHandler = NewRelayPlanningHandler(relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader))
+		relayPlanningService := relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader)
+		if options.RelayPlanningCache != nil {
+			relayPlanningService = relayPlanningService.WithCache(options.RelayPlanningCache)
+		}
+		relayPlanningHandler = NewRelayPlanningHandler(relayPlanningService)
 		opsMonitoringHandler = NewOpsMonitoringHandler(opsmonitoring.NewService(providerHandler, options.OpsMonitoringCache))
 		quotaResetService := quotareset.NewService(
 			entClient,

@@ -186,6 +186,9 @@ func (s *Service) ApplyAccountConfiguration(ctx context.Context, req ApplyAccoun
 	// reads. Verification compares against the baseline as stored; the inert
 	// comparison rule in relay.CompareAccountConfiguration accepts both shapes.
 	copyConfiguration := relay.NormalizeAccountConfigurationForCopy(baseline)
+	// A copy can change which Account relationships are reviewable; invalidate
+	// cached provider facts even if verification below fails.
+	defer s.invalidateProviderFacts(ctx, req.ProviderID, req.Platform)
 	if err := applier.ApplyAccountConfiguration(ctx, targets, copyConfiguration); err != nil {
 		return nil, fmt.Errorf("apply relay account configuration: %w", err)
 	}

@@ -702,9 +702,13 @@ Preview/Replan use one request-scoped provider-wide identity/subscription
 snapshot for candidate validation, Managed Mapping Member and Relay-only
 unmanaged membership, effects, retry, and fingerprint construction. Group and
 Account collections load once; each relevant user's API Keys load at most once.
-Directory facts are resolved once per mapping-list request. These facts are
-discarded after the request and are not cross-request authorization or
-relationship caches.
+Directory facts are resolved once per mapping-list request. Provider Group,
+relationship, and Account facts are reconstructible upstream snapshots and may
+be served from a short-TTL cross-request read cache (60s for Groups, 30s for
+relationships and Accounts). The mapping list and Preview/Replan may use that
+cache; confirmation and execution force fresh upstream reads, validate the
+relationship fingerprint, and invalidate the cached facts after writes. Cached
+facts never authorize a write.
 
 The mapping list begins Provider Group, relationship, Account, and Directory
 reads concurrently; upstream read count scales with Relay pagination and
