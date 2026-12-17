@@ -108,10 +108,7 @@ func (v *AssertionVerifier) Verify(raw string, expectedKind string, now time.Tim
 		result.EmployeeIssuer, _ = claims.MapClaims["employee_issuer"].(string)
 		result.EmployeeSubject, _ = claims.MapClaims["employee_subject"].(string)
 		if len(claims.MapClaims) != 8 || !validEmployeeIssuer(result.EmployeeIssuer) ||
-			len(result.EmployeeSubject) == 0 || len(result.EmployeeSubject) > 255 ||
-			strings.TrimSpace(result.EmployeeSubject) != result.EmployeeSubject ||
-			strings.ContainsFunc(result.EmployeeSubject, unicode.IsControl) ||
-			strings.ContainsRune(result.EmployeeSubject, unicode.ReplacementChar) {
+			!validEmployeeSubject(result.EmployeeSubject) {
 			return Assertion{}, errInvalidAssertion
 		}
 	case AssertionExecute:
@@ -144,6 +141,11 @@ func validEmployeeIssuer(value string) bool {
 	}
 	issuer, err := url.Parse(value)
 	return err == nil && issuer.Hostname() != "" && issuer.User == nil && issuer.String() == value
+}
+
+func validEmployeeSubject(value string) bool {
+	return len(value) > 0 && len(value) <= 255 && strings.TrimSpace(value) == value &&
+		!strings.ContainsFunc(value, unicode.IsControl) && !strings.ContainsRune(value, unicode.ReplacementChar)
 }
 
 func validAssertionUUID(value string) bool {

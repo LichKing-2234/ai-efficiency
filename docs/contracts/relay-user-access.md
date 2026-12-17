@@ -31,6 +31,19 @@ one immutable payer binding. Revocation through
 `DELETE /api/v1/autowonder/task-grants/:id` belongs to that AE employee. The
 maximum grant lifetime is 24 hours.
 
+AE returns a `binding_receipt` only in its authenticated, `no-store` approval
+response. AutoWonder verifies the receipt before binding the approved grant to
+its persisted root dispatch. The receipt uses HS256 and the integration
+signing key, with issuer set to that integration ID, audience
+`autowonder:ae-task-grant`, the decimal root dispatch in `sub`, and
+`kind=grant`. Its remaining claims are the verified `employee_issuer` and
+`employee_subject`, canonical UUIDv4 `grant_id`, `model`, `protocol`,
+`budget_micros`, and the integer epoch seconds `grant_expires_at`, `iat`,
+and `exp`. The receipt expires within five minutes and expires no later
+than the grant. An exact, still-active approval replay returns the same
+immutable grant and signs a fresh receipt. The receipt does not grant
+inference access or contain Relay credentials.
+
 The AutoWonder server calls `POST /api/v1/autowonder/inference` with a
 dedicated signed Bearer assertion and the verbatim model JSON. Assertions use
 HS256, a configured integration issuer, the exact audience

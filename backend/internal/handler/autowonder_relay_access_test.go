@@ -333,16 +333,19 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response := request(http.MethodPost, grantPath, bobToken, string(approval)); response.Code != http.StatusForbidden {
+	if response := request(http.MethodPost, grantPath, bobToken, string(approval)); response.Code != http.StatusForbidden ||
+		bytes.Contains(response.Body.Bytes(), []byte("binding_receipt")) {
 		t.Fatalf("Bob used Alice's root consent assertion: HTTP %d", response.Code)
 	}
 	created := request(http.MethodPost, grantPath, aliceToken, string(approval))
-	if created.Code != http.StatusCreated || bytes.Contains(created.Body.Bytes(), []byte(aliceKey)) {
+	if created.Code != http.StatusCreated || created.Header().Get("Cache-Control") != "no-store" ||
+		bytes.Contains(created.Body.Bytes(), []byte(aliceKey)) {
 		t.Fatalf("Alice's task was not granted safely: HTTP %d, %s", created.Code, created.Body.String())
 	}
 	var approvalResult struct {
-		GrantID      string `json:"grant_id"`
-		RootDispatch string `json:"root_dispatch"`
+		GrantID        string `json:"grant_id"`
+		RootDispatch   string `json:"root_dispatch"`
+		BindingReceipt string `json:"binding_receipt"`
 	}
 	if err := json.Unmarshal(created.Body.Bytes(), &approvalResult); err != nil ||
 		approvalResult.GrantID == "" || approvalResult.RootDispatch != rootDispatch {
@@ -353,6 +356,35 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		stored.RelayUserID != 42 || stored.OidcSubject != *alice.OidcSubject ||
 		string(stored.BillingBucket) != "wallet" || stored.SubscriptionID != 0 {
 		t.Fatal("the durable grant did not bind Alice's employee and Relay identity")
+	}
+	verifyBindingReceipt := func(raw string) {
+		t.Helper()
+		claims := jwt.MapClaims{}
+		token, err := jwt.NewParser(jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer(integrationID),
+			jwt.WithAudience("autowonder:ae-task-grant"), jwt.WithExpirationRequired(), jwt.WithJSONNumber()).
+			ParseWithClaims(raw, claims, func(_ *jwt.Token) (any, error) { return secret, nil })
+		if err != nil || !token.Valid || len(claims) != 13 || claims["kind"] != "grant" || claims["sub"] != stored.RootDispatch ||
+			claims["grant_id"] != stored.PublicID || claims["employee_issuer"] != stored.OidcIssuer ||
+			claims["employee_subject"] != stored.OidcSubject || claims["model"] != stored.Model || claims["protocol"] != stored.Protocol ||
+			claims["budget_micros"] != json.Number("400") {
+			t.Fatalf("receipt did not prove the exact stored grant: %v", err)
+		}
+		grantExpiry, err := claims["grant_expires_at"].(json.Number).Int64()
+		if err != nil || grantExpiry != stored.ExpiresAt.Unix() {
+			t.Fatal("receipt did not preserve grant expiry")
+		}
+	}
+	verifyBindingReceipt(approvalResult.BindingReceipt)
+	reapproved := request(http.MethodPost, grantPath, aliceToken, string(approval))
+	if reapproved.Code != http.StatusCreated || reapproved.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("exact approval replay did not yield a no-store receipt: HTTP %d", reapproved.Code)
+	}
+	if err := json.Unmarshal(reapproved.Body.Bytes(), &approvalResult); err != nil || approvalResult.GrantID != stored.PublicID {
+		t.Fatal("approval replay rebound the grant")
+	}
+	verifyBindingReceipt(approvalResult.BindingReceipt)
+	if response := request(http.MethodPost, executePath, approvalResult.BindingReceipt, streamBody); response.Code != http.StatusUnauthorized {
+		t.Fatalf("a binding receipt was treated as an execution assertion: HTTP %d", response.Code)
 	}
 	grantPathByID := grantPath + "/" + approvalResult.GrantID
 	if response := request(http.MethodDelete, grantPathByID, bobToken, ""); response.Code != http.StatusNotFound {
@@ -386,6 +418,10 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 	}
 	if response := request(http.MethodDelete, grantPathByID, aliceToken, ""); response.Code != http.StatusNoContent {
 		t.Fatalf("Alice could not revoke her grant: HTTP %d", response.Code)
+	}
+	if response := request(http.MethodPost, grantPath, aliceToken, string(approval)); response.Code != http.StatusConflict ||
+		bytes.Contains(response.Body.Bytes(), []byte("binding_receipt")) {
+		t.Fatalf("a revoked grant received a new binding receipt: HTTP %d", response.Code)
 	}
 	if response := request(http.MethodPost, executePath, execution(rootDispatch, uuid.NewString(), plainBody), plainBody); response.Code != http.StatusForbidden ||
 		upstreamPOSTs.Load() != 2 {

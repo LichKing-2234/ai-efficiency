@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/internal/auth"
@@ -61,6 +62,7 @@ func validAutoWonderTaskPolicy(cfg config.AutoWonderTaskConfig) bool {
 	}
 	return cfg.ProviderID > 0 && cfg.GroupID > 0 && cfg.Platform != "" && cfg.Model != "" &&
 		strings.TrimSpace(cfg.Platform) == cfg.Platform && strings.TrimSpace(cfg.Model) == cfg.Model &&
+		!strings.ContainsFunc(cfg.Model, unicode.IsControl) && !strings.ContainsRune(cfg.Model, unicode.ReplacementChar) &&
 		len(cfg.Platform) <= 80 && len(cfg.Model) <= 255 && len(cfg.ProviderOrigin) <= 255 &&
 		cfg.OperationMaximumMicros > 0 && cfg.GrantMaximumMicros >= cfg.OperationMaximumMicros
 }
@@ -108,6 +110,10 @@ func (h *AutoWonderTaskHandler) Approve(c *gin.Context) {
 		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_INTENT")
 		return
 	}
+	if req.ExpiresAt.Unix() <= now.Unix() {
+		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_BUDGET_OR_EXPIRY")
+		return
+	}
 	grant, err := h.store.Approve(c.Request.Context(), taskinference.GrantInput{
 		IntegrationID: intent.IntegrationID, RootDispatch: intent.RootDispatch,
 		UserID: binding.UserID, ProviderID: binding.ProviderID, ProviderVersion: binding.ProviderVersion,
@@ -126,9 +132,14 @@ func (h *AutoWonderTaskHandler) Approve(c *gin.Context) {
 		}
 		return
 	}
+	receipt, err := h.verifier.SignGrantBindingReceipt(grant, time.Now().UTC())
+	if err != nil {
+		taskInferenceError(c, http.StatusServiceUnavailable, "TASK_GRANT_RECEIPT_UNAVAILABLE")
+		return
+	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusCreated, gin.H{"grant_id": grant.PublicID, "root_dispatch": grant.RootDispatch, "model": grant.Model,
-		"protocol": grant.Protocol, "budget_micros": grant.BudgetMicros, "expires_at": grant.ExpiresAt})
+		"protocol": grant.Protocol, "budget_micros": grant.BudgetMicros, "expires_at": grant.ExpiresAt, "binding_receipt": receipt})
 }
 
 func (h *AutoWonderTaskHandler) Revoke(c *gin.Context) {
