@@ -119,7 +119,7 @@ describe('RelayTreeWorkbench', () => {
       },
     })
     await wrapper.find('[data-testid="tree-group-head-10-0"]').trigger('click')
-    expect(wrapper.emitted('select-mapping')?.[0]?.[0]).toMatchObject({ id: 10 })
+    expect(wrapper.emitted('focus-mapping')?.[0]?.[0]).toMatchObject({ id: 10 })
 
     const group = wrapper.find('[data-testid="tree-group-9-0"]')
     await group.trigger('drop', { dataTransfer: { getData: () => 'user:3', effectAllowed: 'move' }, altKey: false })

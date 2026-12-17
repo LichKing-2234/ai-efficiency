@@ -225,7 +225,7 @@ const targetNameErrors = computed(() => Object.fromEntries(Object.entries(review
 const failedRenewalMembers = computed(() => renewalExecution.value?.members.filter((member) => member.status === 'failed') ?? [])
 const activeMapping = computed(() => mappings.value.find((mapping) => mapping.id === activeMappingID.value) ?? null)
 const selectedTreeMapping = computed(() => mappings.value.find((mapping) => mapping.id === selectedTreeMappingID.value) ?? activeMapping.value)
-const treeInspectorMapping = computed(() => activeMapping.value ?? selectedTreeMapping.value)
+const treeInspectorMapping = computed(() => selectedTreeMapping.value ?? activeMapping.value)
 const treeStats = computed(() => {
 	const mapping = treeInspectorMapping.value
 	if (!mapping) return { groups: plan.value?.group_count ?? 0, members: plan.value?.candidates.filter((candidate) => selectedUserIDs.value.has(candidate.user_id)).length ?? 0, accounts: 0, accountsKnown: true }
@@ -307,6 +307,10 @@ async function openNewPlan() {
 async function previewFromForm() {
 	await preview()
 	if (treeMode.value && plan.value) createPlanOpen.value = false
+}
+
+function focusTreeMapping(mapping: RelayPlanningMapping) {
+	selectedTreeMappingID.value = mapping.id
 }
 
 async function selectTreeMapping(mapping: RelayPlanningMapping) {
@@ -1685,6 +1689,7 @@ onBeforeUnmount(() => {
           :plan-loading="treePlanLoading"
           :week-usage="treeWeekUsage"
           @select-mapping="selectTreeMapping"
+          @focus-mapping="focusTreeMapping"
           @undo="undoTreeEdit"
           @add-group="addTreeGroup"
           @confirm="requestTreeConfirmation"

@@ -65,6 +65,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'select-mapping': [mapping: RelayPlanningMapping]
+  'focus-mapping': [mapping: RelayPlanningMapping]
   'add-group': []
   'confirm': []
   'drop-member': [payload: { userID: number; assignmentIndex: number; copy: boolean }]
@@ -75,7 +76,6 @@ const emit = defineEmits<{
   'toggle-unmanaged': [relayUserID: number, selected: boolean]
   'notify': [message: string]
   'undo': []
-  'copy-member': [userID: number]
 }>()
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
@@ -267,7 +267,6 @@ function groupKey(platform: TreePlatform, group: TreeGroup): string {
 }
 
 function isExpanded(platform: TreePlatform, group: TreeGroup): boolean {
-  if (!platform.active) return false
   return expandedGroups.value.has(String(group.index))
 }
 
@@ -287,10 +286,7 @@ function commitRename() {
 
 function toggleGroup(platform: TreePlatform, group: TreeGroup) {
   if (!platform.active) {
-    pendingExpandIndex.value = group.index
-    pendingPlatformKey.value = platform.key
-    if (platform.mapping) emit('select-mapping', platform.mapping)
-    return
+    if (platform.mapping) emit('focus-mapping', platform.mapping)
   }
   const key = String(group.index)
   const next = new Set(expandedGroups.value)
@@ -319,6 +315,13 @@ function startAccountDrag(event: DragEvent, accountID: number) {
   event.dataTransfer.effectAllowed = 'move'
   event.dataTransfer.setData('text/plain', `account:${accountID}`)
   draggingAccountID.value = accountID
+}
+
+function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
+  const current = event.currentTarget as HTMLElement | null
+  const next = event.relatedTarget as Node | null
+  if (current && next && current.contains(next)) return
+  if (dragOverGroup.value === groupKey(platform, group)) dragOverGroup.value = null
 }
 
 function dropOnGroup(event: DragEvent, group: TreeGroup) {
@@ -379,7 +382,7 @@ function reviewLockedMessage() {
       <div class="text-sm font-semibold text-slate-900">Relay 分组树</div>
       <span class="text-xs text-slate-500">{{ activeMapping ? `${activeMapping.department_name} · ${activeMapping.platform}` : plan ? `${plan.department_name} · ${plan.platform}` : '选择一个方案开始' }}</span>
       <button v-if="canUndo" type="button" class="ml-auto rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
-      <span :class="canUndo ? '' : 'ml-auto'" class="text-[10px] text-slate-400">拖动 = 移动 · ⌥/Ctrl = 复制 · 拖到底部 = 移出所有受管组</span>
+      <span :class="canUndo ? '' : 'ml-auto'" class="text-[10px] text-slate-400">拖动 = 移动 · Ctrl/⌘ = 复制 · 拖到底部 = 移出所有受管组</span>
     </div>
 
     <div v-if="loading" class="px-4 py-10 text-center text-sm text-slate-400">加载中…</div>
@@ -403,8 +406,9 @@ function reviewLockedMessage() {
               class="overflow-hidden rounded-md border border-slate-100 bg-slate-50/40"
               :class="dragOverGroup === groupKey(platform, group) && platform.active ? 'border-blue-300 bg-blue-50/60' : ''"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
+              @dragenter.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
               @dragover.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
-              @dragleave="dragOverGroup = null"
+              @dragleave="leaveGroup($event, platform, group)"
               @drop="platform.active && dropOnGroup($event, group)"
             >
               <div class="flex cursor-pointer items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click="toggleGroup(platform, group)">
@@ -415,7 +419,7 @@ function reviewLockedMessage() {
                 </template>
                 <template v-else>
                   <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
-                  <button v-if="platform.active && !reviewLocked" type="button" class="text-[10px] text-slate-300 hover:text-blue-600" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(group)">✎</button>
+                  <button v-if="platform.active && !reviewLocked" type="button" class="rounded px-1 text-[9px] text-blue-500 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(group)">✎ 重命名</button>
                 </template>
                 <span v-if="!platform.active && pendingPlatformKey === platform.key && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
@@ -471,7 +475,6 @@ function reviewLockedMessage() {
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-indigo-100 text-[8px] font-bold text-indigo-700">{{ member.name.slice(0, 1) }}</span>
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
-                    <button v-if="platform.active && !reviewLocked" type="button" class="rounded px-1 text-[9px] text-blue-600 hover:bg-blue-50" :data-testid="`tree-copy-${member.id}`" @click.stop="emit('copy-member', member.id)">复制</button>
                     <span class="ml-auto text-[9px] text-slate-400" title="本周用量">本周 {{ member.weekCost ? `$${member.weekCost.toFixed(2)}` : '—' }}</span>
                   </div>
                 </div>

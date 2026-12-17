@@ -357,6 +357,11 @@ type UnmanagedMember struct {
 	RangeCost      float64 `json:"range_cost"`
 }
 
+type MemberProfile struct {
+	Username string `json:"username"`
+	Email    string `json:"email"`
+}
+
 type Mapping struct {
 	ID                           int                           `json:"id"`
 	ProviderID                   int                           `json:"provider_id"`
@@ -371,6 +376,7 @@ type Mapping struct {
 	Status                       string                        `json:"status"`
 	WeeklyCostTarget             float64                       `json:"weekly_cost_target"`
 	MemberAssignments            map[string]int64              `json:"member_assignments,omitempty"`
+	MemberLabels                 map[string]MemberProfile      `json:"member_labels,omitempty"`
 	MemberSources                map[string]int64              `json:"member_sources,omitempty"`
 	AccountManagementInitialized bool                          `json:"account_management_initialized"`
 	DesiredAccounts              map[string][]AccountIntent    `json:"desired_accounts"`
@@ -2733,6 +2739,7 @@ func (s *Service) ListMappingSummaries(ctx context.Context, providerID int) ([]M
 		mapping.AccountPools = nil
 		out = append(out, mapping)
 	}
+	s.attachMappingMemberLabels(ctx, out)
 	return out, nil
 }
 
@@ -2870,6 +2877,7 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 	if err := s.decorateMappingOperationState(ctx, out); err != nil {
 		return nil, err
 	}
+	s.attachMappingMemberLabels(ctx, out)
 	return out, nil
 }
 
@@ -6397,6 +6405,38 @@ func desiredAccountsForGroupIDs(assignments []Assignment, groupIDs []int64) map[
 		desired[strconv.FormatInt(groupIDs[assignment.Index], 10)] = slices.Clone(assignment.DesiredAccounts)
 	}
 	return desired
+}
+
+func (s *Service) attachMappingMemberLabels(ctx context.Context, mappings []Mapping) {
+	ids := make(map[string]struct{})
+	for _, mapping := range mappings {
+		for userID := range mapping.MemberAssignments {
+			ids[userID] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	userIDs := make([]int, 0, len(ids))
+	for raw := range ids {
+		if id, err := strconv.Atoi(raw); err == nil && id > 0 {
+			userIDs = append(userIDs, id)
+		}
+	}
+	if len(userIDs) == 0 {
+		return
+	}
+	users, err := s.client.User.Query().Where(user.IDIn(userIDs...)).All(ctx)
+	if err != nil {
+		return
+	}
+	labels := make(map[string]MemberProfile, len(users))
+	for _, user := range users {
+		labels[strconv.Itoa(user.ID)] = MemberProfile{Username: user.Username, Email: user.Email}
+	}
+	for index := range mappings {
+		mappings[index].MemberLabels = labels
+	}
 }
 
 func mappingFromEnt(row *ent.RelayGroupMapping) Mapping {

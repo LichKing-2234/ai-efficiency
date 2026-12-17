@@ -106,6 +106,7 @@ export interface RelayPlanningMapping {
   status: string
   weekly_cost_target: number
   member_assignments?: Record<string, number>
+  member_labels?: Record<string, { username?: string; email?: string }>
   member_sources?: Record<string, number>
 	account_management_initialized: boolean
 	desired_accounts: Record<string, RelayPlanningAccountIntent[]>
