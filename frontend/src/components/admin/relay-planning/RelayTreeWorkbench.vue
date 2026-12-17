@@ -372,7 +372,6 @@ function toggleGroup(platform: TreePlatform, group: TreeGroup) {
   focusTree()
 }
 function selectAccount(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount) {
-  if (!platform.active) return
   const current = selectedAccount.value
   if (!current || current.accountID !== account.id || current.platformKey !== platform.key || current.groupIndex !== group.index) {
     accountClipboard.value = null
@@ -503,6 +502,7 @@ function pasteAccountClipboard() {
 
 function handleTreeKeydown(event: KeyboardEvent) {
   if (!event.metaKey && !event.ctrlKey) return
+  if (event.altKey || event.shiftKey) return
   if (event.repeat) return
   const target = event.target as HTMLElement | null
   if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
@@ -548,7 +548,7 @@ watch(() => props.activeMappingId, async () => {
   pendingPlatformKey.value = null
   activeTab.value = 'unassigned'
   await nextTick()
-  document.querySelector('[data-testid="relay-tree-workbench"] [data-active="true"]')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  document.querySelector('[data-testid="relay-tree-workbench"] [data-active="true"]')?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
 })
 
 watch(() => props.plan, (plan) => {

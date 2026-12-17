@@ -234,6 +234,32 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: false })
   })
 
+  it('keeps expanded groups when another mapping becomes active', async () => {
+    const sourceMapping = { ...mapping, group_ids: [101, 102], member_assignments: { '1': 101, '2': 102 } }
+    const secondMapping = { ...mapping, id: 10, group_ids: [103], member_assignments: { '2': 103 }, account_pools: [{ target_group_id: 103, current: [], desired: [], drift: false }] }
+    const twoGroups = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        plan.assignments[0],
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [], total_cost: 0 },
+      ],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [sourceMapping, secondMapping], providers, plan: twoGroups, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
+    expect(wrapper.get('[data-testid="tree-group-9-1"]').text()).toContain('上游账号')
+    await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
+    await wrapper.setProps({ activeMappingId: 10 })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tree-group-9-1"]').text()).toContain('上游账号')
+  })
+
   it('keeps expanded groups open when selecting a group header and toggles only via the arrow', async () => {
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
