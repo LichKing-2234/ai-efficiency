@@ -71,6 +71,7 @@ const emit = defineEmits<{
   'confirm': []
   'drop-member': [payload: { userID: number; assignmentIndex: number; copy: boolean }]
   'drop-account': [payload: { accountID: number; assignmentIndex: number; copy: boolean }]
+  'copy-member-mapping': [payload: { userID: number; mappingID: number; groupID: number }]
   'rename-group': [index: number, name: string]
   'remove-member': [userID: number]
   'set-removal-source': [userID: number, groupID: number]
@@ -80,6 +81,7 @@ const emit = defineEmits<{
 }>()
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
+const copyKey = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
 const expandedGroups = ref<Set<string>>(new Set())
 const dragOverGroup = ref<string | null>(null)
 const draggingUserID = ref<number | null>(null)
@@ -405,7 +407,15 @@ function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) 
 function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string; textTone: string } | null {
   if (dragOverGroup.value !== groupKey(platform, group)) return null
   if (!draggingAccountID.value && !draggingUserID.value) return null
-  if (!platform.active) return { text: '属于其他方案 · 暂不支持跨方案拖拽', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  if (!platform.active) {
+    if (draggingUserID.value && dragCopy.value && platform.mapping && group.targetGroupID) {
+      return { text: '复制到其他方案（需确认）', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
+    }
+    if (draggingUserID.value) {
+      return { text: `跨方案移动暂不支持；按住 ${copyKey} 可复制成员`, tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+    }
+    return { text: '账号暂不支持跨方案拖拽', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  }
   if (props.reviewLocked) return { text: '当前方案已锁定，暂不能调整', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
   const copy = dragCopy.value
   if (draggingAccountID.value) {
@@ -415,7 +425,7 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
     if (copy) return { text: '复制至该组', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
     return { text: '移动至该组', tone: 'border-emerald-400 bg-emerald-50/80', textTone: 'text-emerald-800' }
   }
-  if (copy) return { text: '同一方案内成员只能移动，不能复制', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  if (copy) return { text: '同一方案内只能移动；拖到其他方案可复制', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
   if (group.members.some((member) => member.id === draggingUserID.value)) {
     return { text: '该组已有这个成员', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
   }
@@ -427,51 +437,62 @@ function updateDragCopy(event: DragEvent) {
   dragBadge.value = draggingAccountID.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
 }
 
+function clearDragState() {
+  draggingUserID.value = null
+  draggingUserSourceKey.value = null
+  draggingAccountID.value = null
+  draggingAccountSourceKey.value = null
+  dragBadge.value = null
+  dragCopy.value = false
+}
+
 function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   event.preventDefault()
   dragOverGroup.value = null
+  const copy = dragCopy.value || Boolean(event.ctrlKey || event.metaKey)
+  const raw = event.dataTransfer?.getData('text/plain') || ''
+  const [kind, rawID] = raw.split(':')
+  const targetID = Number(rawID)
+  if (!targetID) {
+    clearDragState()
+    return
+  }
   if (!platform.active) {
-    emit('notify', '这个分组属于其他方案，暂不支持跨方案拖拽。')
-    draggingUserID.value = null
-    draggingUserSourceKey.value = null
-    draggingAccountID.value = null
-    draggingAccountSourceKey.value = null
-    dragBadge.value = null
+    if (kind === 'user' && copy && platform.mapping && group.targetGroupID) {
+      emit('copy-member-mapping', {
+        userID: targetID,
+        mappingID: platform.mapping.id,
+        groupID: Number(group.targetGroupID),
+      })
+    } else if (kind === 'user') {
+      emit('notify', `跨方案移动暂不支持；按住 ${copyKey} 可复制成员到其他方案。`)
+    } else {
+      emit('notify', '账号暂不支持跨方案拖拽。')
+    }
+    clearDragState()
     return
   }
   if (props.reviewLocked) {
     emit('notify', '当前方案已锁定，暂时不能调整成员或账号。')
-    draggingUserID.value = null
-    draggingUserSourceKey.value = null
-    draggingAccountID.value = null
-    draggingAccountSourceKey.value = null
-    dragBadge.value = null
+    clearDragState()
     return
   }
-  const raw = event.dataTransfer?.getData('text/plain') || ''
-  const [kind, rawID] = raw.split(':')
-  const targetID = Number(rawID)
-  if (!targetID) return
   selectedGroupKey.value = `${groupKey(platform, group).split(':').slice(0, 2).join(':')}`
   if (kind === 'account') {
     emit('drop-account', {
       accountID: targetID,
       assignmentIndex: group.index,
-      copy: Boolean(event.ctrlKey || event.metaKey),
+      copy,
     })
-    draggingAccountID.value = null
-    draggingAccountSourceKey.value = null
-    dragBadge.value = null
+    clearDragState()
     return
   }
   emit('drop-member', {
     userID: targetID,
     assignmentIndex: group.index,
-    copy: Boolean(event.ctrlKey || event.metaKey),
+    copy,
   })
-  draggingUserID.value = null
-  draggingUserSourceKey.value = null
-  dragBadge.value = null
+  clearDragState()
 }
 
 function dropOnRemoved(event: DragEvent) {
@@ -482,9 +503,7 @@ function dropOnRemoved(event: DragEvent) {
   if (!userID || kind === 'account') return
   emit('remove-member', userID)
   activeTab.value = 'removed'
-  draggingUserID.value = null
-  draggingUserSourceKey.value = null
-  dragBadge.value = null
+  clearDragState()
 }
 
 function startUnassignedDrag(event: DragEvent, userID: number) {
@@ -573,7 +592,7 @@ function reviewLockedMessage() {
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
-                    <div class="flex select-none items-center gap-2 text-[11px] transition-opacity" :class="draggingAccountID === account.id && draggingAccountSourceKey === groupKey(platform, group) ? (dragCopy ? 'opacity-100' : 'opacity-0') : ''" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group))" @dragend="draggingAccountID = null; draggingAccountSourceKey = null; dragBadge = null">
+                    <div class="flex select-none items-center gap-2 rounded bg-white px-1 text-[11px] transition-opacity" :class="draggingAccountID === account.id && draggingAccountSourceKey === groupKey(platform, group) ? (dragCopy ? 'opacity-100' : 'opacity-0') : ''" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group))" @dragend="clearDragState()">
                       <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
                       <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
@@ -599,12 +618,12 @@ function reviewLockedMessage() {
                   <div
                     v-for="member in group.members"
                     :key="member.id"
-                    class="flex select-none items-center gap-2 rounded px-1 py-1 text-[11px] transition-opacity hover:bg-slate-50"
+                    class="flex select-none items-center gap-2 rounded bg-white px-1 py-1 text-[11px] transition-opacity hover:bg-slate-50"
                     :class="draggingUserID === member.id && draggingUserSourceKey === groupKey(platform, group) ? 'opacity-0' : ''"
                     :draggable="platform.active && !reviewLocked"
                     :data-testid="`tree-member-${member.id}`"
                     @dragstart="startDrag($event, member.id, groupKey(platform, group))"
-                    @dragend="draggingUserID = null; draggingUserSourceKey = null; dragBadge = null"
+                    @dragend="clearDragState()"
                     @click="reviewLocked ? reviewLockedMessage() : undefined"
                   >
                     <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
@@ -627,7 +646,7 @@ function reviewLockedMessage() {
     </div>
 
     <div v-if="draggingAccountID && !dragCopy && dragBadge" class="pointer-events-none fixed z-50 rounded-full bg-slate-900/85 px-2.5 py-1 text-[10px] font-medium text-white shadow-lg" :style="{ left: dragBadge.x + 'px', top: dragBadge.y + 'px' }" data-testid="tree-drag-copy-hint">
-      按住 Ctrl/⌘ 复制
+      按住 {{ copyKey }} 复制
     </div>
 
     <div v-if="activeMapping || plan" class="border-t border-slate-100 bg-slate-50/60 px-3 py-2">
@@ -653,6 +672,7 @@ function reviewLockedMessage() {
               class="cursor-grab rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600"
               draggable="true"
               @dragstart="startUnassignedDrag($event, candidate.user_id)"
+              @dragend="clearDragState()"
             >{{ candidate.username || candidate.email }}</span>
             <span v-if="!unassigned.length" class="text-[10px] text-slate-400">没有未分配成员</span>
           </div>

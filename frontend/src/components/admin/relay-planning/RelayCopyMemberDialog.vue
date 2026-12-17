@@ -16,6 +16,8 @@ const props = defineProps<{
   sourceMapping: RelayPlanningMapping | null
   userID: number | null
   userName: string
+  initialTargetMappingId?: number | null
+  initialTargetGroupId?: number | null
   readOnly?: boolean
 }>()
 
@@ -44,12 +46,18 @@ const groups = computed(() => {
 
 watch(() => props.modelValue, (open) => {
   if (!open) return
-  targetMappingID.value = targets.value[0]?.id ?? null
-  targetGroupID.value = targetMapping.value?.group_ids[0] ?? null
+  const preferred = targets.value.find((mapping) => mapping.id === props.initialTargetMappingId) ?? targets.value[0]
+  targetMappingID.value = preferred?.id ?? null
+  targetGroupID.value = preferred && props.initialTargetGroupId && preferred.group_ids.includes(Number(props.initialTargetGroupId))
+    ? Number(props.initialTargetGroupId)
+    : preferred?.group_ids[0] ?? null
 }, { immediate: true })
-watch(targetMappingID, () => {
-  targetGroupID.value = targetMapping.value?.group_ids[0] ?? null
-})
+
+function handleTargetMappingChange(event: Event) {
+  const id = Number((event.target as HTMLSelectElement).value)
+  const mapping = targets.value.find((item) => item.id === id)
+  targetGroupID.value = mapping?.group_ids[0] ?? null
+}
 </script>
 
 <template>
@@ -69,7 +77,7 @@ watch(targetMappingID, () => {
           </div>
           <template v-else>
             <label class="block text-xs font-medium text-slate-600">目标方案
-              <select v-model.number="targetMappingID" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm">
+              <select v-model.number="targetMappingID" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm" @change="handleTargetMappingChange">
                 <option v-for="mapping in targets" :key="mapping.id" :value="mapping.id">{{ mapping.department_name || mapping.department_id }} · {{ mapping.platform }}</option>
               </select>
             </label>

@@ -126,6 +126,27 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.emitted('drop-member')?.[0]?.[0]).toMatchObject({ userID: 3, assignmentIndex: 0, copy: false })
   })
 
+  it('offers cross-scheme member copy through the copy dialog', async () => {
+    const secondMapping = { ...mapping, id: 10, group_ids: [102], member_assignments: { '2': 102 } }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping, secondMapping],
+        providers,
+        plan,
+        activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]),
+        removedUserIds: new Set<number>(),
+        removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(),
+        reviewLocked: false,
+        loading: false,
+      },
+    })
+    await wrapper.find('[data-testid="tree-member-1"]').trigger('dragstart', { ctrlKey: true, dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+    await wrapper.find('[data-testid="tree-group-10-0"]').trigger('drop', { ctrlKey: true, dataTransfer: { getData: () => 'user:1' } })
+    expect(wrapper.emitted('copy-member-mapping')?.[0]?.[0]).toMatchObject({ userID: 1, mappingID: 10, groupID: 102 })
+  })
+
   it('emits removal source and unmanaged adoption from the bottom tray', async () => {
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
@@ -274,6 +295,28 @@ describe('RelayCopyMemberDialog', () => {
     expect(confirm.attributes('disabled')).toBeUndefined()
     await confirm.trigger('click')
     expect(wrapper.emitted('confirm')?.[0]?.[0]).toMatchObject({ mapping: { id: 10 }, groupID: 102 })
+  })
+
+  it('can open with the dropped target mapping and group preselected', async () => {
+    const target = { ...mapping, id: 10, department_name: '目标部门', group_ids: [102, 103] }
+    const wrapper = mount(RelayCopyMemberDialog, {
+      props: {
+        modelValue: true,
+        mappings: [mapping, target],
+        providers,
+        sourceMapping: mapping,
+        userID: 1,
+        userName: '张三',
+        initialTargetMappingId: 10,
+        initialTargetGroupId: 103,
+        readOnly: false,
+      },
+      global: { stubs: { teleport: true } },
+    })
+    const confirm = wrapper.get('[data-testid="confirm-copy-member"]')
+    expect(confirm.attributes('disabled')).toBeUndefined()
+    await confirm.trigger('click')
+    expect(wrapper.emitted('confirm')?.[0]?.[0]).toMatchObject({ mapping: { id: 10 }, groupID: 103 })
   })
 
   it('disables copy in read-only preview', () => {

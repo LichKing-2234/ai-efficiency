@@ -86,6 +86,8 @@ const copyDialogOpen = ref(false)
 const copyUserID = ref<number | null>(null)
 const copyUserName = ref('')
 const copySourceMapping = ref<RelayPlanningMapping | null>(null)
+const copyInitialMappingID = ref<number | null>(null)
+const copyInitialGroupID = ref<number | null>(null)
 const mappings = ref<RelayPlanningMapping[]>([])
 const mappingPage = ref(1)
 const mappingPageSize = 10
@@ -635,7 +637,11 @@ function undoTreeEdit() {
 function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy: boolean }) {
 	if (!plan.value || reviewLocked.value) return
 	if (payload.copy) {
-		ElMessage.info('同一方案内成员只能移动，不能复制；跨方案复制暂未在这个树视图开放。')
+		ElMessage.info('同一方案内成员只能移动；跨方案复制请拖到其他方案的分组。')
+		return
+	}
+	if (!plan.value.assignments.some((assignment) => assignment.index === payload.assignmentIndex)) {
+		ElMessage.warning('目标分组不在当前方案里，请刷新后重试。')
 		return
 	}
 	pushTreeUndo()
@@ -657,14 +663,23 @@ function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: nu
 		return
 	}
 	const target = plan.value.assignments.find((assignment) => assignment.index === payload.assignmentIndex)
-	if (!target) return
+	if (!target) {
+		ElMessage.warning('目标分组不在当前方案里，请刷新后重试。')
+		return
+	}
 	const source = plan.value.assignments.find((assignment) => (assignment.accounts ?? []).some((account) => account.id === payload.accountID))
 	if (!source) {
 		ElMessage.warning('这个账号不在当前方案的账号池里，先从「账号」面板加入再拖。')
 		return
 	}
-	if (source.index === target.index) return
-	if ((target.accounts ?? []).some((account) => account.id === payload.accountID)) return
+	if (source.index === target.index) {
+		ElMessage.info('这个账号已经在这个分组里了。')
+		return
+	}
+	if ((target.accounts ?? []).some((account) => account.id === payload.accountID)) {
+		ElMessage.info(payload.copy ? '目标分组已经有这个账号，没有重复添加。' : '目标分组已经有这个账号。')
+		return
+	}
 	const account = (source.accounts ?? []).find((item) => item.id === payload.accountID)
 	if (!account) return
 	pushTreeUndo()
@@ -692,6 +707,24 @@ function openTreeCopy(userID: number) {
 	copyUserID.value = userID
 	copyUserName.value = candidateLabel(userID)
 	copySourceMapping.value = activeMapping.value
+	copyInitialMappingID.value = null
+	copyInitialGroupID.value = null
+	copyDialogOpen.value = true
+}
+
+function openTreeCopyTo(payload: { userID: number; mappingID: number; groupID: number }) {
+	const source = activeMapping.value
+	const target = mappings.value.find((mapping) => mapping.id === payload.mappingID)
+	if (!source || !target) return
+	if (target.provider_id !== source.provider_id || target.platform !== source.platform) {
+		ElMessage.warning('只能在同 Provider、同平台的方案之间复制成员。')
+		return
+	}
+	copyUserID.value = payload.userID
+	copyUserName.value = candidateLabel(payload.userID)
+	copySourceMapping.value = source
+	copyInitialMappingID.value = payload.mappingID
+	copyInitialGroupID.value = payload.groupID
 	copyDialogOpen.value = true
 }
 
@@ -700,6 +733,7 @@ async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID
 	const userID = copyUserID.value
 	copyDialogOpen.value = false
 	if (!source || !userID || treeSafeMode.value) return
+	const loading = ElMessage({ message: '正在复制成员到其他方案…', type: 'info', duration: 0, showClose: false })
 	try {
 		const base = await previewRelayReplan(payload.mapping.id, {})
 		const basePlan = base.data.data
@@ -738,6 +772,8 @@ async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID
 		ElMessage.success('已复制成员关系；原方案订阅保留')
 	} catch (err: any) {
 		ElMessage.error(err.response?.data?.message || err.message || '复制失败')
+	} finally {
+		loading.close()
 	}
 }
 
@@ -1866,6 +1902,7 @@ onBeforeUnmount(() => {
           @set-removal-source="handleTreeRemovalSource"
           @toggle-unmanaged="toggleUnmanagedRelayUser"
           @copy-member="openTreeCopy"
+          @copy-member-mapping="openTreeCopyTo"
           @notify="(message) => ElMessage.info(message)"
         />
 
@@ -2380,6 +2417,8 @@ onBeforeUnmount(() => {
         :source-mapping="copySourceMapping"
         :user-i-d="copyUserID"
         :user-name="copyUserName"
+        :initial-target-mapping-id="copyInitialMappingID"
+        :initial-target-group-id="copyInitialGroupID"
         :read-only="treeSafeMode"
         @confirm="confirmTreeCopy"
         @cancel="copyDialogOpen = false"
