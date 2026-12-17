@@ -65,6 +65,8 @@ const createPlanOpen = ref(false)
 const createStep = ref<1 | 2>(1)
 const treeConfirmOpen = ref(false)
 const treeRepairing = ref(false)
+const treeIssueOpen = ref(false)
+const treeIssueMapping = ref<RelayPlanningMapping | null>(null)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
 const selectedTreeMappingID = ref<number | null>(null)
 const treeUndoStack = ref<Array<{ assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction> }>>([])
@@ -344,23 +346,36 @@ function addTreeGroup() {
 	addSuggestedGroup()
 }
 
-async function repairTreeIssue(mapping: RelayPlanningMapping) {
+function repairTreeIssue(mapping: RelayPlanningMapping) {
 	if (treeRepairing.value) return
+	if (recoveryAvailable(mapping, 'resume')) {
+		void reviewRecovery(mapping, 'resume')
+		return
+	}
+	if (recoveryAvailable(mapping, 'restore')) {
+		void reviewRecovery(mapping, 'restore')
+		return
+	}
 	if (replanLocked(mapping)) {
 		ElMessage.warning(containmentTitle(mapping))
 		return
 	}
+	treeIssueMapping.value = mapping
+	treeIssueOpen.value = true
+}
+
+const treeIssueDifferences = computed(() => {
+	const differences = treeIssueMapping.value?.alignment_differences ?? []
+	return differences.length ? differences.map((difference) => translateWarning(difference)) : ['Relay 当前关系与平台保存的映射不一致。']
+})
+
+async function startTreeRepair() {
+	const mapping = treeIssueMapping.value
+	if (!mapping || treeRepairing.value) return
+	treeIssueOpen.value = false
 	treeRepairing.value = true
 	ElMessage.info('正在读取与 Relay 的差异…')
 	try {
-		if (recoveryAvailable(mapping, 'resume')) {
-			await reviewRecovery(mapping, 'resume')
-			return
-		}
-		if (recoveryAvailable(mapping, 'restore')) {
-			await reviewRecovery(mapping, 'restore')
-			return
-		}
 		await replan(mapping)
 		if (activeMappingID.value !== mapping.id) {
 			ElMessage.warning('差异没有加载完成，请重试。')
@@ -2144,6 +2159,20 @@ onBeforeUnmount(() => {
         @confirm="confirmTreeCopy"
         @cancel="copyDialogOpen = false"
       />
+      <el-dialog v-model="treeIssueOpen" data-testid="tree-issue-dialog" title="关系漂移" append-to-body align-center width="min(100%, 36rem)">
+        <div class="space-y-3 text-sm text-slate-600">
+          <div class="text-slate-500">{{ treeIssueMapping?.department_name }} · {{ platformLabel(treeIssueMapping?.platform) }}</div>
+          <div>平台保存的映射和 Relay 当前关系不一致。开始修复会先加载当前关系，不会自动写 Relay。</div>
+          <ul class="max-h-64 space-y-1 overflow-y-auto rounded border border-slate-200 bg-slate-50 p-3 text-xs">
+            <li v-for="(difference, index) in treeIssueDifferences" :key="index" class="flex gap-2"><span class="text-amber-500">•</span><span>{{ difference }}</span></li>
+          </ul>
+        </div>
+        <template #footer>
+          <el-button :disabled="treeRepairing" @click="treeIssueOpen = false">取消</el-button>
+          <el-button type="primary" :loading="treeRepairing" @click="startTreeRepair">开始修复</el-button>
+        </template>
+      </el-dialog>
+
       <RelayPlanDiffDialog
         v-if="treeMode && plan"
         v-model="treeConfirmOpen"
