@@ -92,7 +92,7 @@ describe('RelayTreeWorkbench', () => {
       },
     })
     expect(wrapper.text()).toContain('基础资源')
-    expect(wrapper.text()).toContain('OpenAI')
+    expect(wrapper.text()).not.toContain('tree-platform')
     expect(wrapper.text()).toContain('基础资源-01')
     expect(wrapper.text()).toContain('Account-A')
     expect(wrapper.text()).toContain('张三')
@@ -118,11 +118,11 @@ describe('RelayTreeWorkbench', () => {
         loading: false,
       },
     })
-    await wrapper.find('[data-testid="tree-platform-openai-10"]').trigger('click')
+    await wrapper.find('[data-testid="tree-group-head-10-0"]').trigger('click')
     expect(wrapper.emitted('select-mapping')?.[0]?.[0]).toMatchObject({ id: 10 })
 
     const group = wrapper.find('[data-testid="tree-group-9-0"]')
-    await group.trigger('drop', { dataTransfer: { getData: () => '3', effectAllowed: 'move' }, altKey: false })
+    await group.trigger('drop', { dataTransfer: { getData: () => 'user:3', effectAllowed: 'move' }, altKey: false })
     expect(wrapper.emitted('drop-member')?.[0]?.[0]).toMatchObject({ userID: 3, assignmentIndex: 0, copy: false })
   })
 

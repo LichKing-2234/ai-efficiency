@@ -68,6 +68,7 @@ const emit = defineEmits<{
   'add-group': []
   'confirm': []
   'drop-member': [payload: { userID: number; assignmentIndex: number; copy: boolean }]
+  'drop-account': [payload: { accountID: number; assignmentIndex: number; copy: boolean }]
   'remove-member': [userID: number]
   'set-removal-source': [userID: number, groupID: number]
   'toggle-unmanaged': [relayUserID: number, selected: boolean]
@@ -80,6 +81,7 @@ const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
 const expandedGroups = ref<Set<string>>(new Set(['0']))
 const dragOverGroup = ref<string | null>(null)
 const draggingUserID = ref<number | null>(null)
+const draggingAccountID = ref<number | null>(null)
 const pendingExpandIndex = ref<number | null>(null)
 const pendingPlatformKey = ref<string | null>(null)
 
@@ -232,7 +234,13 @@ const departments = computed<TreeDepartment[]>(() => {
       groups: groupsFor(mapping),
     })
   }
-  return Array.from(byDepartment.values()).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  return Array.from(byDepartment.values())
+    .map((department) => ({
+      ...department,
+      platforms: department.platforms.filter((platform) => platform.platform.toLowerCase() === 'openai'),
+    }))
+    .filter((department) => department.platforms.length > 0)
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
 })
 
 const activeMapping = computed(() => props.mappings.find((mapping) => mapping.id === props.activeMappingId) ?? null)
@@ -285,18 +293,35 @@ watch(() => props.activeMappingId, async () => {
 function startDrag(event: DragEvent, userID: number) {
   if (!event.dataTransfer) return
   event.dataTransfer.effectAllowed = 'move'
-  event.dataTransfer.setData('text/plain', String(userID))
+  event.dataTransfer.setData('text/plain', `user:${userID}`)
   draggingUserID.value = userID
+}
+
+function startAccountDrag(event: DragEvent, accountID: number) {
+  if (!event.dataTransfer) return
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('text/plain', `account:${accountID}`)
+  draggingAccountID.value = accountID
 }
 
 function dropOnGroup(event: DragEvent, group: TreeGroup) {
   event.preventDefault()
   dragOverGroup.value = null
   const raw = event.dataTransfer?.getData('text/plain') || ''
-  const userID = Number(raw)
-  if (!userID) return
+  const [kind, rawID] = raw.split(':')
+  const targetID = Number(rawID)
+  if (!targetID) return
+  if (kind === 'account') {
+    emit('drop-account', {
+      accountID: targetID,
+      assignmentIndex: group.index,
+      copy: Boolean(event.altKey || event.ctrlKey || event.metaKey),
+    })
+    draggingAccountID.value = null
+    return
+  }
   emit('drop-member', {
-    userID,
+    userID: targetID,
     assignmentIndex: group.index,
     copy: Boolean(event.altKey || event.ctrlKey || event.metaKey),
   })
@@ -306,8 +331,9 @@ function dropOnGroup(event: DragEvent, group: TreeGroup) {
 function dropOnRemoved(event: DragEvent) {
   event.preventDefault()
   const raw = event.dataTransfer?.getData('text/plain') || ''
-  const userID = Number(raw)
-  if (!userID) return
+  const [kind, rawID] = raw.split(':')
+  const userID = Number(rawID)
+  if (!userID || kind === 'account') return
   emit('remove-member', userID)
   activeTab.value = 'removed'
   draggingUserID.value = null
@@ -349,26 +375,11 @@ function reviewLockedMessage() {
         <div class="flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-semibold text-slate-900">
           <span class="flex h-5 w-5 items-center justify-center rounded bg-blue-100 text-[9px] font-bold text-blue-700">部</span>
           <span class="min-w-0 truncate">{{ department.name }}</span>
-          <span class="ml-auto text-[10px] font-normal text-slate-400">{{ department.platforms.length }} 个平台</span>
+          <span class="ml-auto text-[10px] font-normal text-slate-400">{{ department.platforms.reduce((sum, platform) => sum + platform.groups.length, 0) }} 组 · {{ department.platforms.reduce((sum, platform) => sum + platform.groups.reduce((total, group) => total + group.members.length, 0), 0) }} 人</span>
         </div>
 
         <div v-for="platform in department.platforms" :key="platform.key" class="space-y-1">
-          <button
-            type="button"
-            class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-50"
-            :class="platform.active ? 'bg-blue-50 ring-1 ring-blue-100' : ''"
-            :data-testid="`tree-platform-${platform.platform}-${platform.mapping?.id ?? 'new'}`"
-            :data-active="platform.active ? 'true' : undefined"
-            @click="selectMapping(platform)"
-          >
-            <span class="flex h-5 w-5 items-center justify-center rounded bg-indigo-100 text-[9px] font-bold text-indigo-700">{{ platform.platform.slice(0, 1).toUpperCase() }}</span>
-            <span class="font-semibold">{{ platformLabel(platform.platform) }}</span>
-            <span class="text-slate-400">{{ platform.groups.length }} 组 · {{ platform.groups.reduce((sum, group) => sum + group.members.length, 0) }} 人</span>
-            <span v-if="platform.active" class="ml-auto rounded bg-blue-600 px-1.5 py-0.5 text-[9px] font-semibold text-white">当前</span>
-            <span v-else class="ml-auto text-[10px] text-blue-600">打开</span>
-          </button>
-
-          <div class="space-y-1 pl-5">
+          <div class="space-y-1 pl-1" :data-active="platform.active ? 'true' : undefined">
             <div
               v-for="group in platform.groups"
               :key="group.index"
@@ -379,7 +390,7 @@ function reviewLockedMessage() {
               @dragleave="dragOverGroup = null"
               @drop="platform.active && dropOnGroup($event, group)"
             >
-              <div class="flex cursor-pointer items-center gap-2 px-2 py-1.5" @click="toggleGroup(platform, group)">
+              <div class="flex cursor-pointer items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click="toggleGroup(platform, group)">
                 <span class="w-3 text-[9px] text-slate-400">{{ isExpanded(platform, group) ? '▼' : '▶' }}</span>
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
                 <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
@@ -401,7 +412,8 @@ function reviewLockedMessage() {
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
-                    <div class="flex items-center gap-2 text-[11px]">
+                    <div class="flex items-center gap-2 text-[11px]" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id)" @dragend="draggingAccountID = null">
+                      <span class="cursor-grab text-[10px] text-slate-300">⠿</span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
                       <span class="font-medium text-slate-700">{{ account.name }}</span>
                       <span class="text-slate-400">{{ account.type }} · {{ account.status }}</span>

@@ -505,6 +505,20 @@ function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy
 	moveCandidate(payload.userID, payload.assignmentIndex)
 }
 
+function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: number; copy: boolean }) {
+	if (!plan.value || reviewLocked.value) return
+	const target = plan.value.assignments.find((assignment) => assignment.index === payload.assignmentIndex)
+	if (!target) return
+	const source = plan.value.assignments.find((assignment) => (assignment.accounts ?? []).some((account) => account.id === payload.accountID))
+	if (!source) return
+	if (source.index === target.index) return
+	if ((target.accounts ?? []).some((account) => account.id === payload.accountID)) return
+	const account = (source.accounts ?? []).find((item) => item.id === payload.accountID)
+	if (!account) return
+	if (!payload.copy) removeAccountFromPreviewTarget(source.index, payload.accountID)
+	addAccountToPreviewTarget(target.index, account)
+}
+
 function handleTreeRemove(userID: number) {
 	if (!plan.value || reviewLocked.value) return
 	pushTreeUndo()
@@ -1666,6 +1680,7 @@ onBeforeUnmount(() => {
           @add-group="addTreeGroup"
           @confirm="requestTreeConfirmation"
           @drop-member="handleTreeDrop"
+          @drop-account="handleTreeAccountDrop"
           @remove-member="handleTreeRemove"
           @set-removal-source="handleTreeRemovalSource"
           @toggle-unmanaged="toggleUnmanagedRelayUser"
