@@ -657,7 +657,7 @@ func main() {
 	versionCheckService := versioncheck.NewService(versionInfo, releaseSource)
 	healthHandler := handler.NewHealthHandler(healthService, versionCheckService)
 	webVitalsHandler := handler.NewWebVitalsHandler(metrics, handler.WebVitalsOptions{})
-	autoWonderTasks, err := handler.NewAutoWonderTaskHandler(cfg.AutoWonder, providerHandler, entClient, cfg.Auth.JWTSecret)
+	autoWonderTasks, err := handler.NewAutoWonderTaskHandler(cfg.AutoWonder, providerHandler, entClient, cfg.Auth.JWTSecret, authStateStore)
 	if err != nil {
 		logger.Fatal("configure AutoWonder task inference", zap.Error(err))
 	}

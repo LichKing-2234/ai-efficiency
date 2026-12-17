@@ -18,6 +18,7 @@ import (
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/authstate"
 	"github.com/ai-efficiency/backend/internal/config"
 	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -284,9 +285,10 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		Platform: "openai", Protocol: relay.ProtocolChatCompletions, Model: model,
 		OperationMaximumMicros: 100, GrantMaximumMicros: 400,
 	}
+	reviewState := authstate.NewMemoryStore()
 	newRouter := func() *gin.Engine {
 		t.Helper()
-		h, err := NewAutoWonderTaskHandler(policy, providerHandler, client, "test-only-local-synthetic-jwt-secret")
+		h, err := NewAutoWonderTaskHandler(policy, providerHandler, client, "test-only-local-synthetic-jwt-secret", reviewState)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -487,4 +489,111 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		upstreamPOSTs.Load() != 2 {
 		t.Fatalf("a revoked grant made an upstream request: HTTP %d, %s", response.Code, response.Body.String())
 	}
+	t.Run("opaque employee review and service result", func(t *testing.T) {
+		const reviewsPath = "/api/v1/autowonder/task-reviews"
+		const reviewRoot = "2468"
+		employee := jwt.MapClaims{"employee_issuer": oidcIssuer, "employee_subject": *alice.OidcSubject}
+		reviewIntent := assertion("consent", reviewRoot, employee)
+		expires := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+		body := func(values map[string]any) string {
+			t.Helper()
+			data, err := json.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(data)
+		}
+		check := func(path, bearer, payload string, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			response := request(http.MethodPost, reviewsPath+path, bearer, payload)
+			if response.Code != status {
+				t.Fatalf("%s returned HTTP %d, expected %d", path, response.Code, status)
+			}
+			return response
+		}
+		start := func(rawIntent string) string {
+			t.Helper()
+			response := check("/start", "", body(map[string]any{"intent": rawIntent}), http.StatusCreated)
+			var data struct {
+				Code      string    `json:"review_code"`
+				ExpiresAt time.Time `json:"expires_at"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &data); err != nil || len(data.Code) != 43 ||
+				!data.ExpiresAt.After(time.Now()) || response.Header().Get("Cache-Control") != "no-store" {
+				t.Fatal("invalid browser review code")
+			}
+			return data.Code
+		}
+		check("/start", aliceToken, body(map[string]any{"intent": "unsigned"}), http.StatusBadRequest)
+		code := start(reviewIntent)
+		secondCode := start(reviewIntent)
+		codeBody := body(map[string]any{"review_code": code})
+		check("/resolve", bobToken, codeBody, http.StatusNotFound)
+		router = newRouter()
+		resolved := check("/resolve", aliceToken, codeBody, http.StatusOK)
+		if bytes.Contains(resolved.Body.Bytes(), []byte(reviewIntent)) ||
+			!bytes.Contains(resolved.Body.Bytes(), []byte(`"root_dispatch":"2468"`)) {
+			t.Fatal("the review did not expose only the expected task scope")
+		}
+		poll := func(rawIntent, reviewCode string, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			return check("/result", "", body(map[string]any{"intent": rawIntent, "review_code": reviewCode}), status)
+		}
+		wrongRoot := assertion("consent", "2469", employee)
+		wrongEmployee := assertion("consent", reviewRoot, jwt.MapClaims{"employee_issuer": oidcIssuer, "employee_subject": *bob.OidcSubject})
+		poll(wrongRoot, code, http.StatusNotFound)
+		poll(wrongEmployee, code, http.StatusNotFound)
+		if got := poll(reviewIntent, code, http.StatusOK).Body.String(); got != `{"status":"pending"}` {
+			t.Fatal("unconfirmed review did not remain pending")
+		}
+
+		terms := map[string]any{"review_code": code, "budget_micros": 400, "expires_at": expires}
+		previewed := check("/preview", aliceToken, body(terms), http.StatusOK)
+		var preview struct {
+			Binding string `json:"preview_binding"`
+		}
+		if err := json.Unmarshal(previewed.Body.Bytes(), &preview); err != nil || preview.Binding == "" ||
+			bytes.Contains(previewed.Body.Bytes(), []byte(aliceKey)) || bytes.Contains(previewed.Body.Bytes(), []byte(reviewIntent)) {
+			t.Fatal("the preview returned unsafe or incomplete data")
+		}
+		terms["confirmed"], terms["preview_binding"] = true, preview.Binding
+		terms["review_code"] = secondCode
+		check("/approve", aliceToken, body(terms), http.StatusConflict)
+		terms["review_code"] = code
+		check("/approve", bobToken, body(terms), http.StatusNotFound)
+		if client.AutoWonderTaskGrant.Query().CountX(ctx) != 1 {
+			t.Fatal("an unapproved review persisted a grant")
+		}
+		approved := check("/approve", aliceToken, body(terms), http.StatusOK)
+		if approved.Body.String() != `{"status":"approved"}` || approved.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("browser approval disclosed more than status")
+		}
+		check("/approve", aliceToken, body(terms), http.StatusOK)
+		freshIntent := assertion("consent", reviewRoot, jwt.MapClaims{
+			"employee_issuer": oidcIssuer, "employee_subject": *alice.OidcSubject,
+			"iat": time.Now().Add(time.Second).Unix(), "exp": time.Now().Add(61 * time.Second).Unix(),
+		})
+		polled := poll(freshIntent, code, http.StatusOK)
+		var result struct {
+			Status         string `json:"status"`
+			BindingReceipt string `json:"binding_receipt"`
+		}
+		if err := json.Unmarshal(polled.Body.Bytes(), &result); err != nil || result.Status != "approved" ||
+			result.BindingReceipt == "" || polled.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("the service did not retrieve the approved grant")
+		}
+		claims := jwt.MapClaims{}
+		_, err := jwt.NewParser(jwt.WithAudience("autowonder:ae-task-grant"), jwt.WithValidMethods([]string{"HS256"})).
+			ParseWithClaims(result.BindingReceipt, claims, func(*jwt.Token) (any, error) { return secret, nil })
+		if err != nil || claims["sub"] != reviewRoot || claims["employee_subject"] != *alice.OidcSubject {
+			t.Fatal("the receipt rebound the reviewed task or payer")
+		}
+		if got := poll(freshIntent, secondCode, http.StatusOK).Body.String(); got != `{"status":"pending"}` {
+			t.Fatal("a separate unconfirmed code could retrieve the receipt")
+		}
+		if client.AutoWonderTaskGrant.Query().CountX(ctx) != 2 || upstreamPOSTs.Load() != 2 {
+			t.Fatal("review replay duplicated the grant or triggered inference")
+		}
+	})
+
 }

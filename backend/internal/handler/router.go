@@ -394,6 +394,11 @@ func setupRouter(
 		protected.POST("/autowonder/task-grants", taskHandler.Approve)
 		protected.POST("/autowonder/task-grants/preview", taskHandler.Preview)
 		protected.POST("/autowonder/task-grants/approve-preview", taskHandler.ApprovePreview)
+		protected.POST("/autowonder/task-reviews/resolve", taskHandler.ResolveBrowserReview)
+		protected.POST("/autowonder/task-reviews/preview", taskHandler.PreviewBrowserReview)
+		protected.POST("/autowonder/task-reviews/approve", taskHandler.ApproveBrowserReview)
+		api.POST("/autowonder/task-reviews/start", taskHandler.StartBrowserReview)
+		api.POST("/autowonder/task-reviews/result", taskHandler.BrowserReviewResult)
 		protected.DELETE("/autowonder/task-grants/:id", taskHandler.Revoke)
 		api.POST("/autowonder/inference", taskHandler.Execute)
 	}

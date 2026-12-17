@@ -106,6 +106,27 @@ func sameTimestamp(left, right *time.Time) bool {
 	return left.Truncate(time.Microsecond).Equal(right.Truncate(time.Microsecond))
 }
 
+// ReadReviewedGrant observes a committed employee grant for the exact terms
+// attached to a browser review. Absence means the approval has not committed.
+func (s *Store) ReadReviewedGrant(ctx context.Context, input GrantInput, now time.Time) (*ent.AutoWonderTaskGrant, error) {
+	grant, err := s.client.AutoWonderTaskGrant.Query().Where(
+		autowondertaskgrant.IntegrationIDEQ(input.IntegrationID), autowondertaskgrant.RootDispatchEQ(input.RootDispatch),
+	).Only(ctx)
+	if ent.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !sameApproval(grant, input) {
+		return nil, ErrGrantConflict
+	}
+	if grant.RevokedAt != nil || !grant.ExpiresAt.After(now) {
+		return nil, ErrGrantInactive
+	}
+	return grant, nil
+}
+
 func (s *Store) Read(ctx context.Context, publicID, integrationID, rootDispatch string) (*ent.AutoWonderTaskGrant, error) {
 	return s.client.AutoWonderTaskGrant.Query().Where(
 		autowondertaskgrant.PublicIDEQ(publicID), autowondertaskgrant.IntegrationIDEQ(integrationID),

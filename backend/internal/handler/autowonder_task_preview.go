@@ -11,6 +11,7 @@ import (
 
 type autoWonderTaskGrantRequest struct {
 	Intent         string    `json:"intent"`
+	ReviewCode     string    `json:"review_code"`
 	BudgetMicros   int64     `json:"budget_micros"`
 	ExpiresAt      time.Time `json:"expires_at"`
 	Confirmed      bool      `json:"confirmed"`
@@ -28,6 +29,10 @@ func (h *AutoWonderTaskHandler) Preview(c *gin.Context) {
 	if !ok {
 		return
 	}
+	h.respondGrantPreview(c, input, now)
+}
+
+func (h *AutoWonderTaskHandler) respondGrantPreview(c *gin.Context, input autoWonderGrantReview, now time.Time) {
 	token, expires, err := h.previews.Sign(input.request.Intent, input.intentExpires, input.grant, now)
 	if err != nil {
 		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_INTENT")
@@ -70,13 +75,17 @@ func (h *AutoWonderTaskHandler) resolveGrantReview(c *gin.Context, requireConfir
 		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_INTENT")
 		return autoWonderGrantReview{}, time.Time{}, false
 	}
+	return h.resolveGrantTerms(c, actor.UserID, req, intent, now)
+}
+
+func (h *AutoWonderTaskHandler) resolveGrantTerms(c *gin.Context, userID int, req autoWonderTaskGrantRequest, intent taskinference.Assertion, now time.Time) (autoWonderGrantReview, time.Time, bool) {
 	configured := h.policy
 	if req.BudgetMicros > configured.GrantMaximumMicros || req.BudgetMicros < configured.OperationMaximumMicros ||
 		!req.ExpiresAt.After(now) || req.ExpiresAt.After(now.Add(24*time.Hour)) {
 		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_BUDGET_OR_EXPIRY")
 		return autoWonderGrantReview{}, time.Time{}, false
 	}
-	binding, err := h.provider.resolveAutoWonderRelayConsent(c.Request.Context(), actor.UserID, autoWonderRelaySelection{
+	binding, err := h.provider.resolveAutoWonderRelayConsent(c.Request.Context(), userID, autoWonderRelaySelection{
 		ProviderID: configured.ProviderID, GroupID: configured.GroupID,
 		Platform: configured.Platform, Protocol: configured.Protocol, Model: configured.Model,
 	})

@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/authstate"
 	"github.com/ai-efficiency/backend/internal/config"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/taskinference"
@@ -27,10 +28,11 @@ type AutoWonderTaskHandler struct {
 	store    *taskinference.Store
 	verifier *taskinference.AssertionVerifier
 	previews *taskinference.GrantPreviewSigner
+	reviews  *taskinference.BrowserReviewStore
 	policy   config.AutoWonderTaskConfig
 }
 
-func NewAutoWonderTaskHandler(cfg config.AutoWonderTaskConfig, provider *ProviderHandler, client *ent.Client, reviewSigningSecret string) (*AutoWonderTaskHandler, error) {
+func NewAutoWonderTaskHandler(cfg config.AutoWonderTaskConfig, provider *ProviderHandler, client *ent.Client, reviewSigningSecret string, reviewState authstate.Store) (*AutoWonderTaskHandler, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -43,7 +45,7 @@ func NewAutoWonderTaskHandler(cfg config.AutoWonderTaskConfig, provider *Provide
 	if err != nil {
 		return nil, err
 	}
-	if provider == nil || client == nil || !validAutoWonderTaskPolicy(cfg) {
+	if provider == nil || client == nil || reviewState == nil || !validAutoWonderTaskPolicy(cfg) {
 		return nil, errors.New("AutoWonder tasks require an exact Relay origin, model, group and positive billing limits")
 	}
 	previews, err := taskinference.NewGrantPreviewSigner(reviewSigningSecret)
@@ -51,7 +53,10 @@ func NewAutoWonderTaskHandler(cfg config.AutoWonderTaskConfig, provider *Provide
 		return nil, err
 	}
 	cfg.SigningSecret = ""
-	return &AutoWonderTaskHandler{provider: provider, store: taskinference.NewStore(client), verifier: verifier, previews: previews, policy: cfg}, nil
+	return &AutoWonderTaskHandler{
+		provider: provider, store: taskinference.NewStore(client), verifier: verifier,
+		previews: previews, reviews: taskinference.NewBrowserReviewStore(reviewState), policy: cfg,
+	}, nil
 }
 
 func validAutoWonderTaskPolicy(cfg config.AutoWonderTaskConfig) bool {
@@ -91,11 +96,7 @@ func (h *AutoWonderTaskHandler) approve(c *gin.Context, requirePreview bool) {
 	}
 	grant, err := h.store.Approve(c.Request.Context(), input.grant, now)
 	if err != nil {
-		if errors.Is(err, taskinference.ErrGrantConflict) || errors.Is(err, taskinference.ErrGrantInactive) {
-			taskInferenceError(c, http.StatusConflict, "TASK_GRANT_ALREADY_BOUND")
-		} else {
-			taskInferenceError(c, http.StatusServiceUnavailable, "TASK_GRANT_STORE_UNAVAILABLE")
-		}
+		respondTaskGrantError(c, err)
 		return
 	}
 	receipt, err := h.verifier.SignGrantBindingReceipt(grant, time.Now().UTC())

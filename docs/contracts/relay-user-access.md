@@ -53,6 +53,44 @@ and employee are otherwise eligible. The reviewed endpoint returns the same
 grant and receipt fields as direct approval. While the same review and grant
 are active, a repeated confirmation returns the original grant.
 
+### Browser handoff
+
+The trusted AutoWonder server posts `{"intent":"…"}` to
+`POST /api/v1/autowonder/task-reviews/start`. AE verifies the signed consent
+intent and returns `201` with a random `review_code` and `expires_at`. The
+43-character base64url review code is the only handoff value the browser
+needs. Each code expires after at most ten minutes. AE uses the shared
+Redis auth-state store to keep the integration, root dispatch, employee
+OIDC identity and review deadline under a digest of the code. The signed
+intent and employee Key are absent from the browser handoff and Redis
+review state.
+
+The employee uses their authenticated AE session for these endpoints:
+
+- `POST /api/v1/autowonder/task-reviews/resolve` takes `review_code` and
+  returns `root_dispatch`, `review_expires_at`, `operation_maximum_micros`
+  and `grant_maximum_micros`. AE checks the current employee's OIDC issuer
+  and subject before showing task details.
+- `POST /api/v1/autowonder/task-reviews/preview` takes `review_code`,
+  `budget_micros` and RFC3339 `expires_at` and returns the same billing
+  terms and proof as direct grant preview. Its proof also expires by the
+  review code deadline. The requested grant can outlive the review.
+- `POST /api/v1/autowonder/task-reviews/approve` takes those exact inputs
+  with `confirmed: true` and `preview_binding`. It rechecks the employee
+  and Relay eligibility and returns `{"status":"approved"}` only after
+  the reviewed grant commits. The browser response carries no receipt.
+
+The trusted AutoWonder server posts `intent` and `review_code` to
+`POST /api/v1/autowonder/task-reviews/result`. The intent must be valid
+and cover the same integration, root dispatch and employee. Before
+PostgreSQL commits the exact confirmed terms, the result is
+`{"status":"pending"}`. After commit, AE returns `status: "approved"`
+with a fresh `binding_receipt`. A second code for the same task needs
+its own confirmation before it can return a receipt. Exact confirmation
+retries recover the original grant without creating a second grant.
+These APIs return no-store responses. Expired or mismatched codes return
+404, and changed preview terms return 409.
+
 AE returns a `binding_receipt` only in its authenticated, `no-store` approval
 response. AutoWonder verifies the receipt before binding the approved grant to
 its persisted root dispatch. The receipt uses HS256 and the integration
