@@ -364,9 +364,39 @@ function repairTreeIssue(mapping: RelayPlanningMapping) {
 	treeIssueOpen.value = true
 }
 
-const treeIssueDifferences = computed(() => {
-	const differences = treeIssueMapping.value?.alignment_differences ?? []
-	return differences.length ? differences.map((difference) => translateWarning(difference)) : ['Relay 当前关系与平台保存的映射不一致。']
+interface TreeIssueRow {
+	kind: string
+	member: string
+	memberID: string
+	current: string
+	expected: string
+	note: string
+}
+
+function parseTreeIssue(raw: string): TreeIssueRow {
+	const unmanaged = raw.match(/^(?:unmanaged relay member|unmanaged member)\s+(\d+)\s+\((.*?)\)\s+in target group\s+(\d+)\s+\((.*)\)$/)
+	if (unmanaged) {
+		return { kind: '未纳管成员', member: unmanaged[2], memberID: unmanaged[1], current: unmanaged[4], expected: '—', note: 'Relay 中存在，平台未纳管；修复时只加订阅' }
+	}
+	const wrong = raw.match(/^member\s+(\d+)\s+\((.*?)\)\s+is subscribed to target group\s+(\d+)\s+\((.*?)\)\s+instead of\s+(\d+)\s+\((.*)\)$/)
+	if (wrong) {
+		return { kind: '分组不一致', member: wrong[2], memberID: wrong[1], current: wrong[4], expected: wrong[6], note: '当前订阅在错误分组' }
+	}
+	const missing = raw.match(/^mapping member\s+(\d+)\s+\((.*?)\)\s+is missing from target group\s+(\d+)\s+\((.*)\)$/)
+	if (missing) {
+		return { kind: '成员缺失', member: missing[2], memberID: missing[1], current: '—', expected: missing[4], note: '平台有映射，Relay 里缺少订阅' }
+	}
+	return { kind: '其他', member: '—', memberID: '', current: '—', expected: '—', note: translateWarning(raw) }
+}
+
+const treeIssueRows = computed<TreeIssueRow[]>(() => {
+	const rows = (treeIssueMapping.value?.alignment_differences ?? []).map(parseTreeIssue)
+	return rows.length ? rows : [{ kind: '其他', member: '—', memberID: '', current: '—', expected: '—', note: 'Relay 当前关系与平台保存的映射不一致。' }]
+})
+const treeIssueSummary = computed(() => {
+	const counts = new Map<string, number>()
+	for (const row of treeIssueRows.value) counts.set(row.kind, (counts.get(row.kind) ?? 0) + 1)
+	return Array.from(counts.entries()).map(([kind, count]) => `${kind} ${count}`).join(' · ')
 })
 
 async function startTreeRepair() {
@@ -1672,7 +1702,6 @@ onBeforeUnmount(() => {
                 <span class="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded-full bg-amber-400 text-[9px] font-bold text-white">!</span>
                 <div class="min-w-0 flex-1">
                   <div class="text-xs font-semibold text-slate-800">{{ treeIssue.title }}</div>
-                  <div class="mt-1 max-h-9 overflow-hidden text-[10px] leading-4 text-slate-500">{{ treeIssue.description }}</div>
                 </div>
               </div>
               <el-button class="mt-2" size="small" type="primary" plain :loading="treeRepairing" :disabled="treeRepairing" @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
@@ -2159,13 +2188,29 @@ onBeforeUnmount(() => {
         @confirm="confirmTreeCopy"
         @cancel="copyDialogOpen = false"
       />
-      <el-dialog v-model="treeIssueOpen" data-testid="tree-issue-dialog" title="关系漂移" append-to-body align-center width="min(100%, 36rem)">
+      <el-dialog v-model="treeIssueOpen" data-testid="tree-issue-dialog" title="关系漂移" append-to-body align-center width="min(100%, 52rem)">
         <div class="space-y-3 text-sm text-slate-600">
-          <div class="text-slate-500">{{ treeIssueMapping?.department_name }} · {{ platformLabel(treeIssueMapping?.platform) }}</div>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span class="text-slate-500">{{ treeIssueMapping?.department_name }} · {{ platformLabel(treeIssueMapping?.platform) }}</span>
+            <span class="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700">{{ treeIssueSummary }}</span>
+          </div>
           <div>平台保存的映射和 Relay 当前关系不一致。开始修复会先加载当前关系，不会自动写 Relay。</div>
-          <ul class="max-h-64 space-y-1 overflow-y-auto rounded border border-slate-200 bg-slate-50 p-3 text-xs">
-            <li v-for="(difference, index) in treeIssueDifferences" :key="index" class="flex gap-2"><span class="text-amber-500">•</span><span>{{ difference }}</span></li>
-          </ul>
+          <div class="max-h-72 overflow-auto rounded border border-slate-200">
+            <table class="w-full min-w-[680px] text-left text-[11px]" data-testid="tree-issue-table">
+              <thead class="sticky top-0 bg-slate-50 text-[10px] text-slate-500">
+                <tr><th class="px-3 py-2 font-semibold">类型</th><th class="px-3 py-2 font-semibold">成员</th><th class="px-3 py-2 font-semibold">当前分组</th><th class="px-3 py-2 font-semibold">平台目标</th><th class="px-3 py-2 font-semibold">说明</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, index) in treeIssueRows" :key="index" class="border-t border-slate-100 align-top">
+                  <td class="px-3 py-2"><span class="rounded px-1.5 py-0.5 text-[9px] font-semibold" :class="row.kind === '未纳管成员' ? 'bg-amber-50 text-amber-700' : row.kind === '分组不一致' ? 'bg-red-50 text-red-700' : row.kind === '成员缺失' ? 'bg-red-50 text-red-700' : 'bg-slate-100 text-slate-600'">{{ row.kind }}</span></td>
+                  <td class="px-3 py-2"><div class="break-all text-slate-700">{{ row.member }}</div><div v-if="row.memberID" class="mt-0.5 text-[9px] text-slate-400">#{{ row.memberID }}</div></td>
+                  <td class="px-3 py-2 text-slate-600">{{ row.current }}</td>
+                  <td class="px-3 py-2 text-slate-600">{{ row.expected }}</td>
+                  <td class="px-3 py-2 text-slate-500">{{ row.note }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
         <template #footer>
           <el-button :disabled="treeRepairing" @click="treeIssueOpen = false">取消</el-button>
