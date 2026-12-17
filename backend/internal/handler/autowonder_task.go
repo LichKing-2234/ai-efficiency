@@ -26,10 +26,11 @@ type AutoWonderTaskHandler struct {
 	provider *ProviderHandler
 	store    *taskinference.Store
 	verifier *taskinference.AssertionVerifier
+	previews *taskinference.GrantPreviewSigner
 	policy   config.AutoWonderTaskConfig
 }
 
-func NewAutoWonderTaskHandler(cfg config.AutoWonderTaskConfig, provider *ProviderHandler, client *ent.Client) (*AutoWonderTaskHandler, error) {
+func NewAutoWonderTaskHandler(cfg config.AutoWonderTaskConfig, provider *ProviderHandler, client *ent.Client, reviewSigningSecret string) (*AutoWonderTaskHandler, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -45,8 +46,12 @@ func NewAutoWonderTaskHandler(cfg config.AutoWonderTaskConfig, provider *Provide
 	if provider == nil || client == nil || !validAutoWonderTaskPolicy(cfg) {
 		return nil, errors.New("AutoWonder tasks require an exact Relay origin, model, group and positive billing limits")
 	}
+	previews, err := taskinference.NewGrantPreviewSigner(reviewSigningSecret)
+	if err != nil {
+		return nil, err
+	}
 	cfg.SigningSecret = ""
-	return &AutoWonderTaskHandler{provider: provider, store: taskinference.NewStore(client), verifier: verifier, policy: cfg}, nil
+	return &AutoWonderTaskHandler{provider: provider, store: taskinference.NewStore(client), verifier: verifier, previews: previews, policy: cfg}, nil
 }
 
 func validAutoWonderTaskPolicy(cfg config.AutoWonderTaskConfig) bool {
@@ -68,62 +73,23 @@ func validAutoWonderTaskPolicy(cfg config.AutoWonderTaskConfig) bool {
 }
 
 func (h *AutoWonderTaskHandler) Approve(c *gin.Context) {
-	actor := auth.GetUserContext(c)
-	if actor == nil || actor.UserID <= 0 {
-		taskInferenceError(c, http.StatusUnauthorized, "EMPLOYEE_AUTH_REQUIRED")
+	h.approve(c, false)
+}
+
+func (h *AutoWonderTaskHandler) ApprovePreview(c *gin.Context) {
+	h.approve(c, true)
+}
+
+func (h *AutoWonderTaskHandler) approve(c *gin.Context, requirePreview bool) {
+	input, now, ok := h.resolveGrantReview(c, true)
+	if !ok {
 		return
 	}
-	var req struct {
-		Intent       string    `json:"intent"`
-		BudgetMicros int64     `json:"budget_micros"`
-		ExpiresAt    time.Time `json:"expires_at"`
-		Confirmed    bool      `json:"confirmed"`
-	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
-	if c.ShouldBindJSON(&req) != nil || !req.Confirmed {
-		taskInferenceError(c, http.StatusBadRequest, "EMPLOYEE_CONFIRMATION_REQUIRED")
+	if requirePreview && !h.previews.Verify(input.request.PreviewBinding, input.request.Intent, input.grant, now) {
+		taskInferenceError(c, http.StatusConflict, "TASK_GRANT_PREVIEW_CHANGED")
 		return
 	}
-	now := time.Now().UTC()
-	intent, err := h.verifier.Verify(req.Intent, taskinference.AssertionConsent, now)
-	if err != nil {
-		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_INTENT")
-		return
-	}
-	configured := h.policy
-	if req.BudgetMicros > configured.GrantMaximumMicros || req.BudgetMicros < configured.OperationMaximumMicros ||
-		!req.ExpiresAt.After(now) || req.ExpiresAt.After(now.Add(24*time.Hour)) {
-		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_BUDGET_OR_EXPIRY")
-		return
-	}
-	binding, err := h.provider.resolveAutoWonderRelayConsent(c.Request.Context(), actor.UserID, autoWonderRelaySelection{
-		ProviderID: configured.ProviderID, GroupID: configured.GroupID,
-		Platform: configured.Platform, Protocol: configured.Protocol, Model: configured.Model,
-	})
-	if err != nil || binding.OIDCIssuer != intent.EmployeeIssuer || binding.OIDCSubject != intent.EmployeeSubject ||
-		binding.ProviderOrigin != configured.ProviderOrigin {
-		taskInferenceError(c, http.StatusForbidden, "TASK_EMPLOYEE_OR_RELAY_INELIGIBLE")
-		return
-	}
-	now = time.Now().UTC()
-	if !intent.ExpiresAt.After(now) {
-		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_INTENT")
-		return
-	}
-	if req.ExpiresAt.Unix() <= now.Unix() {
-		taskInferenceError(c, http.StatusBadRequest, "INVALID_TASK_BUDGET_OR_EXPIRY")
-		return
-	}
-	grant, err := h.store.Approve(c.Request.Context(), taskinference.GrantInput{
-		IntegrationID: intent.IntegrationID, RootDispatch: intent.RootDispatch,
-		UserID: binding.UserID, ProviderID: binding.ProviderID, ProviderVersion: binding.ProviderVersion,
-		OIDCIssuer: binding.OIDCIssuer, OIDCSubject: binding.OIDCSubject, TokenValidAfter: binding.TokenValidAfter,
-		UserUpdatedAt: binding.UserUpdatedAt, ProviderOrigin: binding.ProviderOrigin,
-		RelayUserID: binding.RelayUserID, GroupID: binding.GroupID, KeyID: binding.KeyID,
-		BillingBucket: binding.BillingBucket, SubscriptionID: binding.SubscriptionID,
-		Platform: binding.Platform, Protocol: binding.Protocol, Model: binding.Model,
-		BudgetMicros: req.BudgetMicros, OperationMaximumMicros: configured.OperationMaximumMicros, ExpiresAt: req.ExpiresAt,
-	}, now)
+	grant, err := h.store.Approve(c.Request.Context(), input.grant, now)
 	if err != nil {
 		if errors.Is(err, taskinference.ErrGrantConflict) || errors.Is(err, taskinference.ErrGrantInactive) {
 			taskInferenceError(c, http.StatusConflict, "TASK_GRANT_ALREADY_BOUND")

@@ -392,6 +392,8 @@ func setupRouter(
 
 	if taskHandler := options.AutoWonderTasks; taskHandler != nil {
 		protected.POST("/autowonder/task-grants", taskHandler.Approve)
+		protected.POST("/autowonder/task-grants/preview", taskHandler.Preview)
+		protected.POST("/autowonder/task-grants/approve-preview", taskHandler.ApprovePreview)
 		protected.DELETE("/autowonder/task-grants/:id", taskHandler.Revoke)
 		api.POST("/autowonder/inference", taskHandler.Execute)
 	}

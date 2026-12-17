@@ -216,6 +216,8 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 	)
 	streamReceipt, plainReceipt := uuid.NewString(), uuid.NewString()
 	var upstreamPOSTs atomic.Int32
+	var aliceKeyID atomic.Int64
+	aliceKeyID.Store(6)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		reply := func(data any) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
@@ -228,7 +230,7 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		case "/api/v1/admin/groups/5":
 			reply(map[string]any{"id": 5, "platform": "openai", "status": "active", "subscription_type": "standard"})
 		case "/api/v1/admin/users/42/api-keys":
-			reply([]map[string]any{{"id": 6, "user_id": 42, "group_id": 5, "status": "active", "key": aliceKey}})
+			reply([]map[string]any{{"id": aliceKeyID.Load(), "user_id": 42, "group_id": 5, "status": "active", "key": aliceKey}})
 		case "/api/v1/admin/users/43/api-keys":
 			reply([]map[string]any{{"id": 7, "user_id": 43, "group_id": 5, "status": "active", "key": bobKey}})
 		case "/v1/models":
@@ -284,7 +286,7 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 	}
 	newRouter := func() *gin.Engine {
 		t.Helper()
-		h, err := NewAutoWonderTaskHandler(policy, providerHandler, client)
+		h, err := NewAutoWonderTaskHandler(policy, providerHandler, client, "test-only-local-synthetic-jwt-secret")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,7 +339,65 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		bytes.Contains(response.Body.Bytes(), []byte("binding_receipt")) {
 		t.Fatalf("Bob used Alice's root consent assertion: HTTP %d", response.Code)
 	}
-	created := request(http.MethodPost, grantPath, aliceToken, string(approval))
+	previewPath := grantPath + "/preview"
+	reviewedPath := grantPath + "/approve-preview"
+	if response := request(http.MethodPost, previewPath, "", string(approval)); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated preview returned HTTP %d", response.Code)
+	}
+	if response := request(http.MethodPost, previewPath, bobToken, string(approval)); response.Code != http.StatusForbidden {
+		t.Fatalf("Bob previewed Alice's consent: HTTP %d", response.Code)
+	}
+	previewed := request(http.MethodPost, previewPath, aliceToken, string(approval))
+	if previewed.Code != http.StatusOK || previewed.Header().Get("Cache-Control") != "no-store" ||
+		bytes.Contains(previewed.Body.Bytes(), []byte(aliceKey)) || bytes.Contains(previewed.Body.Bytes(), []byte(adminKey)) ||
+		bytes.Contains(previewed.Body.Bytes(), []byte(intent)) || bytes.Contains(previewed.Body.Bytes(), []byte("binding_receipt")) {
+		t.Fatalf("Alice's preview did not return safe review metadata: HTTP %d", previewed.Code)
+	}
+	var preview struct {
+		Token            string    `json:"preview_binding"`
+		RootDispatch     string    `json:"root_dispatch"`
+		KeyID            int64     `json:"key_id"`
+		BillingBucket    string    `json:"billing_bucket"`
+		SubscriptionID   *int64    `json:"subscription_id"`
+		Model            string    `json:"model"`
+		BudgetMicros     int64     `json:"budget_micros"`
+		GrantExpiresAt   time.Time `json:"expires_at"`
+		PreviewExpiresAt time.Time `json:"preview_expires_at"`
+	}
+	if err := json.Unmarshal(previewed.Body.Bytes(), &preview); err != nil || preview.Token == "" ||
+		preview.RootDispatch != rootDispatch || preview.KeyID != 6 || preview.BillingBucket != "wallet" ||
+		preview.SubscriptionID != nil || preview.Model != model || preview.BudgetMicros != 400 ||
+		!preview.PreviewExpiresAt.After(time.Now()) {
+		t.Fatal("preview did not identify the exact proposed billing terms")
+	}
+	reviewedApproval := func(binding string, budget int64, expiry time.Time) string {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{"intent": intent, "confirmed": true, "budget_micros": budget,
+			"expires_at": expiry, "preview_binding": binding})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(payload)
+	}
+	assertReviewConflict := func(body string) {
+		t.Helper()
+		response := request(http.MethodPost, reviewedPath, aliceToken, body)
+		if response.Code != http.StatusConflict || response.Body.String() != `{"code":"TASK_GRANT_PREVIEW_CHANGED"}` {
+			t.Fatalf("changed review was not rejected: HTTP %d, %s", response.Code, response.Body.String())
+		}
+	}
+	assertReviewConflict(string(approval))
+	assertReviewConflict(reviewedApproval(preview.Token, 399, preview.GrantExpiresAt))
+	assertReviewConflict(reviewedApproval(preview.Token, 400, preview.GrantExpiresAt.Add(time.Second)))
+	exactReview := reviewedApproval(preview.Token, 400, preview.GrantExpiresAt)
+	aliceKeyID.Store(8)
+	assertReviewConflict(exactReview)
+	aliceKeyID.Store(6)
+	if client.AutoWonderTaskGrant.Query().CountX(ctx) != 0 || upstreamPOSTs.Load() != 0 {
+		t.Fatal("preview or declined approvals persisted a grant or sent inference")
+	}
+	router = newRouter()
+	created := request(http.MethodPost, reviewedPath, aliceToken, exactReview)
 	if created.Code != http.StatusCreated || created.Header().Get("Cache-Control") != "no-store" ||
 		bytes.Contains(created.Body.Bytes(), []byte(aliceKey)) {
 		t.Fatalf("Alice's task was not granted safely: HTTP %d, %s", created.Code, created.Body.String())

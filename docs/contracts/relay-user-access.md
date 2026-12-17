@@ -29,7 +29,29 @@ grant keeps the exact AE employee, Relay user, provider version, origin,
 group, Key, model, protocol and wallet or subscription ID. A root dispatch has
 one immutable payer binding. Revocation through
 `DELETE /api/v1/autowonder/task-grants/:id` belongs to that AE employee. The
-maximum grant lifetime is 24 hours.
+maximum grant lifetime is 24 hours. The existing direct approval endpoint
+remains supported.
+
+The browser review flow uses the same authenticated employee session. Send
+`intent`, `budget_micros` and RFC3339 `expires_at` in the body of
+`POST /api/v1/autowonder/task-grants/preview`. AE reads current eligibility and
+returns a no-store response with the root dispatch, provider, group and Key IDs,
+the billing bucket and subscription ID (null for a wallet), model, protocol,
+budget, per-operation maximum and grant expiry. Preview creates no grant and
+sends no inference.
+
+The response also returns an opaque `preview_binding` and
+`preview_expires_at`. Its validity is at most two minutes and ends no later
+than the intent or requested grant. The signing key is derived from AE's
+server-only auth secret, independently from the shared AutoWonder assertion
+key. Send the same intent, budget and expiry with `confirmed: true` and the
+`preview_binding` to
+`POST /api/v1/autowonder/task-grants/approve-preview`. AE revalidates the
+current billing identity and grant terms before writing. A missing, expired
+or changed preview returns `409 TASK_GRANT_PREVIEW_CHANGED` when the intent
+and employee are otherwise eligible. The reviewed endpoint returns the same
+grant and receipt fields as direct approval. While the same review and grant
+are active, a repeated confirmation returns the original grant.
 
 AE returns a `binding_receipt` only in its authenticated, `no-store` approval
 response. AutoWonder verifies the receipt before binding the approved grant to
