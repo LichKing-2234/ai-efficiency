@@ -78,7 +78,7 @@ const treeGroupHealth = ref<Record<number, number>>({})
 const treePlanLoading = ref(false)
 const pendingTreeMappingID = ref<number | null>(null)
 const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number }>()
-const treePrefetchInFlight = new Set<number>()
+const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
 const TREE_PLAN_PREFETCH_TTL = 30_000
 const treeWeekUsage = ref<Record<number, number>>({})
 const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
@@ -357,6 +357,8 @@ const wizardSourceMode = computed<'department' | 'migration'>({
 	},
 })
 
+const treeConfirmLabel = computed(() => (treeSafeMode.value ? '预览调整' : '确认调整'))
+
 const treeConfirmationDisabled = computed(() => {
 	if (!plan.value) return true
 	return plan.value.group_count === 0
@@ -372,7 +374,13 @@ async function scrollToInputs() {
 
 async function openNewPlan() {
 	treeMode.value = true
-	if (activeMappingID.value) resetPlan()
+	if (activeMappingID.value || !plan.value) {
+		if (activeMappingID.value) resetPlan()
+		form.department_id = ''
+		form.source_group_id = 0
+		form.template_group_id = 0
+		form.weekly_cost_target = 0
+	}
 	prepareWizardDefaults()
 	createStep.value = plan.value && !activeMappingID.value ? 2 : 1
 	createPlanOpen.value = true
@@ -404,8 +412,14 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 	treePlanLoading.value = true
 	try {
 		const cached = treePrefetchedPlans.get(mapping.id)
+		let prefetchedPlan = cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL ? cached.plan : null
+		if (!prefetchedPlan) {
+			const pending = treePrefetchPromises.get(mapping.id)
+			if (pending) prefetchedPlan = await pending
+		}
+		if (pendingTreeMappingID.value !== mapping.id) return
 		treePrefetchedPlans.delete(mapping.id)
-		await replan(mapping, cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL ? cached.plan : null)
+		await replan(mapping, prefetchedPlan)
 		if (plan.value && pendingTreeMappingID.value === mapping.id) void loadTreeWeekUsage()
 	} finally {
 		if (pendingTreeMappingID.value === mapping.id) {
@@ -505,20 +519,29 @@ async function startTreeRepair() {
 	}
 }
 
+function prefetchFirstTreeMappings(limit = 2) {
+	const candidates = [...mappings.value]
+		.filter((mapping) => mapping.status === 'active' && !mapping.active_operation && mapping.platform.toLowerCase() === 'openai')
+		.sort((left, right) => String(left.department_name || '').localeCompare(String(right.department_name || ''), 'zh-CN'))
+	for (const mapping of candidates.slice(0, limit)) prefetchTreeMapping(mapping)
+}
+
 function prefetchTreeMapping(mapping: RelayPlanningMapping | null | undefined) {
-	if (!mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchInFlight.has(mapping.id)) return
+	if (!mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchPromises.has(mapping.id)) return
 	if (mapping.status !== 'active' || mapping.active_operation) return
 	const cached = treePrefetchedPlans.get(mapping.id)
 	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL) return
-	treePrefetchInFlight.add(mapping.id)
-	void previewRelayReplan(mapping.id, {}).then((response) => {
+	const promise = previewRelayReplan(mapping.id, {}).then((response) => {
 		const plan = response.data.data ?? null
 		if (plan) treePrefetchedPlans.set(mapping.id, { plan, at: Date.now() })
+		return plan
 	}).catch(() => {
 		// Prefetch is an optimization; selecting the mapping still retries synchronously.
+		return null
 	}).finally(() => {
-		treePrefetchInFlight.delete(mapping.id)
+		treePrefetchPromises.delete(mapping.id)
 	})
+	treePrefetchPromises.set(mapping.id, promise)
 }
 
 async function loadTreeAccountMetrics() {
@@ -1132,7 +1155,7 @@ async function loadFullMappings() {
     const response = await listRelayGroupMappings(form.provider_id || undefined, false)
     if (!treeMode.value) return
     mappings.value = response.data.data?.items ?? []
-    prefetchTreeMapping(mappings.value.find((mapping) => mapping.platform.toLowerCase() === 'openai'))
+    prefetchFirstTreeMappings()
     scheduleOperationPoll()
   } catch {
     // The summary tree remains usable when the full relationship read fails.
@@ -1149,7 +1172,7 @@ async function loadMappings() {
     mappingPage.value = Math.min(mappingPage.value, Math.max(1, Math.ceil(mappings.value.length / mappingPageSize)))
     if (treeMode.value && selectedTreeMappingID.value === null) selectedTreeMappingID.value = mappings.value[0]?.id ?? null
     if (summary) {
-      prefetchTreeMapping(mappings.value[0])
+      prefetchFirstTreeMappings()
       void loadFullMappings()
     }
     scheduleOperationPoll()
@@ -1812,7 +1835,7 @@ onBeforeUnmount(() => {
           <template #default><el-button size="small" @click="loadMappings">重试</el-button></template>
         </el-alert>
         <div v-if="treeSafeMode" class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 xl:col-span-2" data-testid="tree-safe-banner">
-          只读预览：拖拽只改本地计划，「确认调整 / 执行」已禁用，不会写 Relay。staging 的 Relay 指向生产，请勿在此执行真实变更。
+          只读预览：拖拽只改本地计划；可打开差异预览，但最终「确认执行」已禁用，不会写 Relay。staging 的 Relay 指向生产，请勿在此执行真实变更。
         </div>
         <RelayTreeWorkbench
           :mappings="mappings"
@@ -1880,7 +1903,7 @@ onBeforeUnmount(() => {
               <el-button class="mt-2" size="small" type="primary" plain :loading="treeRepairing" :disabled="treeRepairing" @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
             </div>
 
-            <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">确认调整</el-button>
+            <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">{{ treeConfirmLabel }}</el-button>
 
             <details class="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-500">
               <summary class="cursor-pointer select-none py-1 font-medium text-slate-600">更多</summary>
