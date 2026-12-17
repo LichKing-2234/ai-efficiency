@@ -33,6 +33,11 @@ const router = createRouter({
       meta: { public: true, redirectOnAuthExpiry: true },
     },
     {
+      path: '/autowonder/task-review',
+      name: 'AutoWonderTaskReview',
+      component: () => import('@/views/AutoWonderTaskReviewView.vue'),
+    },
+    {
       path: '/',
       redirect: '/usage',
     },
