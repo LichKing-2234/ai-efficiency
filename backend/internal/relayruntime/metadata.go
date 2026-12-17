@@ -32,6 +32,16 @@ type metadataEnvelope[T any] struct {
 type MetadataLoader func(context.Context) ([]relay.ModelOption, error)
 
 func (m *Manager) ListAllowedGroupsForUser(ctx context.Context, providerID int, configurationVersion, userID int64) ([]relay.Group, error) {
+	return m.listAllowedGroupsForUser(ctx, providerID, configurationVersion, userID, false)
+}
+
+// ListAllowedGroupsForInference requires the current Relay employee identity
+// before exposing group eligibility for a request that can consume quota.
+func (m *Manager) ListAllowedGroupsForInference(ctx context.Context, providerID int, configurationVersion, userID int64) ([]relay.Group, error) {
+	return m.listAllowedGroupsForUser(ctx, providerID, configurationVersion, userID, true)
+}
+
+func (m *Manager) listAllowedGroupsForUser(ctx context.Context, providerID int, configurationVersion, userID int64, inference bool) ([]relay.Group, error) {
 	if providerID <= 0 || configurationVersion <= 0 || userID <= 0 {
 		return nil, fmt.Errorf("provider ID, configuration version, and relay user ID must be positive")
 	}
@@ -52,6 +62,9 @@ func (m *Manager) ListAllowedGroupsForUser(ctx context.Context, providerID int, 
 	}
 	if user == nil {
 		return []relay.Group{}, nil
+	}
+	if inference && (user.ID != userID || (user.Status != "" && user.Status != "active")) {
+		return nil, fmt.Errorf("current Relay user is not eligible for inference")
 	}
 
 	groupsByID := make(map[int64]relay.Group, len(user.AllowedGroups)+len(user.AllowedGroupIDs))
@@ -88,7 +101,12 @@ func (m *Manager) ListAllowedGroupsForUser(ctx context.Context, providerID int, 
 			}
 			return sanitizeAndSortGroups(groups), nil
 		}
-		metadata, err := m.platformGroups(ctx, row, lister)
+		var metadata []relay.Group
+		if inference {
+			metadata, err = lister.ListPlatformGroups(ctx)
+		} else {
+			metadata, err = m.platformGroups(ctx, row, lister)
+		}
 		if err != nil {
 			return nil, err
 		}

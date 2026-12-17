@@ -265,11 +265,20 @@ A Connection Test result is bound to exactly this identity:
 provider + Access Group + current personal key + model + protocol
 ```
 
-The backend revalidates current group membership, protocol support, and the
-active group-scoped personal key for every request. Omitting protocol selects
-the current recommendation; an explicitly unsupported protocol is rejected.
-The test sends one small non-streaming `Reply with OK` request through the
-selected protocol with no retry and no fallback.
+Before sending the test, the backend checks the local employee's Relay status
+and the provider's enabled state. It checks the current Relay identity,
+membership, and selected group's status and protocol capabilities through
+the upstream reads. The provider's admin credential must be able to read the
+selected Group by ID. It skips disabled, expired, malformed, or wrong-group
+personal keys. Older responses can omit lifecycle status or a Key's top-level
+group ID. A missing Key owner or contradictory group evidence is rejected.
+Local account and provider authorization are checked again immediately
+before building the user-scoped client. Relay still enforces changes after
+these reads, including credential revocation, quota, and network policy at
+request admission. Omitting protocol selects the current recommendation.
+An explicitly unsupported protocol is rejected. The test sends one small
+non-streaming `Reply with OK` request using the selected protocol with no
+retry and no fallback.
 
 Success requires all of these facts:
 

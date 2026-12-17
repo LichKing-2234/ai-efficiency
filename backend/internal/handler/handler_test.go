@@ -326,6 +326,10 @@ func TestUserRelayProviderTestAllowsRegularUserOwnAPIKey(t *testing.T) {
 					"pages": 1,
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/groups/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"id": 5, "name": "Group Alpha", "platform": "openai",
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/responses":
 			responsesAuth = r.Header.Get("Authorization")
 			var body struct {
@@ -502,6 +506,10 @@ func TestUserRelayProviderTestUsesAnthropicMessagesEndpoint(t *testing.T) {
 					"pages": 1,
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/groups/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"id": 5, "name": "Group Alpha", "platform": "anthropic", "status": "active",
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/messages":
 			messagesAuth = r.Header.Get("Authorization")
 			messagesAPIKey = r.Header.Get("x-api-key")
@@ -858,6 +866,10 @@ func TestUserRelayProviderTestRequiresSelectedGroupAPIKey(t *testing.T) {
 					"pages": 1,
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/groups/6":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"id": 6, "name": "Group Beta", "platform": "openai", "status": "active",
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
 			chatCalled = true
 			w.Header().Set("Content-Type", "application/json")
