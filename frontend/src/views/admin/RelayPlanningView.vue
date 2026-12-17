@@ -64,6 +64,7 @@ const treeMode = ref(typeof window === 'undefined' || new URLSearchParams(window
 const createPlanOpen = ref(false)
 const createStep = ref<1 | 2>(1)
 const treeConfirmOpen = ref(false)
+const treeRepairing = ref(false)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
 const selectedTreeMappingID = ref<number | null>(null)
 const treeUndoStack = ref<Array<{ assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction> }>>([])
@@ -343,20 +344,30 @@ function addTreeGroup() {
 	addSuggestedGroup()
 }
 
-function repairTreeIssue(mapping: RelayPlanningMapping) {
-	if (recoveryAvailable(mapping, 'resume')) {
-		void reviewRecovery(mapping, 'resume')
-		return
-	}
-	if (recoveryAvailable(mapping, 'restore')) {
-		void reviewRecovery(mapping, 'restore')
-		return
-	}
+async function repairTreeIssue(mapping: RelayPlanningMapping) {
+	if (treeRepairing.value) return
 	if (replanLocked(mapping)) {
 		ElMessage.warning(containmentTitle(mapping))
 		return
 	}
-	void replan(mapping)
+	treeRepairing.value = true
+	ElMessage.info('正在读取与 Relay 的差异…')
+	try {
+		if (recoveryAvailable(mapping, 'resume')) {
+			await reviewRecovery(mapping, 'resume')
+			return
+		}
+		if (recoveryAvailable(mapping, 'restore')) {
+			await reviewRecovery(mapping, 'restore')
+			return
+		}
+		await replan(mapping)
+		if (activeMappingID.value !== mapping.id) {
+			ElMessage.warning('差异没有加载完成，请重试。')
+		}
+	} finally {
+		treeRepairing.value = false
+	}
 }
 
 async function loadTreeAccountMetrics() {
@@ -1641,11 +1652,16 @@ onBeforeUnmount(() => {
               <el-button class="w-full" :disabled="!plan || reviewLocked" @click="addTreeGroup">+ 新增分组</el-button>
             </div>
 
-            <el-alert v-if="treeIssue" class="mt-3" type="warning" :closable="false" show-icon :title="treeIssue.title" :description="treeIssue.description">
-              <template #default>
-                <el-button size="small" type="warning" plain @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
-              </template>
-            </el-alert>
+            <div v-if="treeIssue" class="mt-3 rounded-md border border-amber-200 bg-amber-50/60 p-3" data-testid="tree-issue-card">
+              <div class="flex items-start gap-2">
+                <span class="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded-full bg-amber-400 text-[9px] font-bold text-white">!</span>
+                <div class="min-w-0 flex-1">
+                  <div class="text-xs font-semibold text-slate-800">{{ treeIssue.title }}</div>
+                  <div class="mt-1 max-h-9 overflow-hidden text-[10px] leading-4 text-slate-500">{{ treeIssue.description }}</div>
+                </div>
+              </div>
+              <el-button class="mt-2" size="small" type="primary" plain :loading="treeRepairing" :disabled="treeRepairing" @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
+            </div>
 
             <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">确认调整</el-button>
 
