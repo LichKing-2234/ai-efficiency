@@ -106,11 +106,15 @@ func sameTimestamp(left, right *time.Time) bool {
 	return left.Truncate(time.Microsecond).Equal(right.Truncate(time.Microsecond))
 }
 
-// ReadReviewedGrant observes a committed employee grant for the exact terms
-// attached to a browser review. Absence means the approval has not committed.
-func (s *Store) ReadReviewedGrant(ctx context.Context, input GrantInput, now time.Time) (*ent.AutoWonderTaskGrant, error) {
+// ReadReviewedGrant observes a committed approval for exactly this employee
+// and root dispatch. If this review recorded a confirmation, the persisted
+// grant must also match its terms.
+func (s *Store) ReadReviewedGrant(ctx context.Context, review BrowserReview, confirmed *GrantInput, now time.Time) (*ent.AutoWonderTaskGrant, error) {
 	grant, err := s.client.AutoWonderTaskGrant.Query().Where(
-		autowondertaskgrant.IntegrationIDEQ(input.IntegrationID), autowondertaskgrant.RootDispatchEQ(input.RootDispatch),
+		autowondertaskgrant.IntegrationIDEQ(review.IntegrationID),
+		autowondertaskgrant.RootDispatchEQ(review.RootDispatch),
+		autowondertaskgrant.OidcIssuerEQ(review.EmployeeIssuer),
+		autowondertaskgrant.OidcSubjectEQ(review.EmployeeSubject),
 	).Only(ctx)
 	if ent.IsNotFound(err) {
 		return nil, nil
@@ -118,10 +122,10 @@ func (s *Store) ReadReviewedGrant(ctx context.Context, input GrantInput, now tim
 	if err != nil {
 		return nil, err
 	}
-	if !sameApproval(grant, input) {
+	if confirmed != nil && !sameApproval(grant, *confirmed) {
 		return nil, ErrGrantConflict
 	}
-	if grant.RevokedAt != nil || !grant.ExpiresAt.After(now) {
+	if grant.ApprovedAt.IsZero() || grant.RevokedAt != nil || !grant.ExpiresAt.After(now) {
 		return nil, ErrGrantInactive
 	}
 	return grant, nil

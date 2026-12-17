@@ -34,6 +34,28 @@ func TestTaskGrantAtomicallyBindsPayerAndOperationBudget(t *testing.T) {
 	if err != nil || same.ID != grant.ID {
 		t.Fatalf("repeat same consent: %v", err)
 	}
+	t.Run("browser review recovers only the active scoped grant", func(t *testing.T) {
+		scope := BrowserReview{
+			IntegrationID: input.IntegrationID, RootDispatch: input.RootDispatch,
+			EmployeeIssuer: input.OIDCIssuer, EmployeeSubject: input.OIDCSubject,
+		}
+		recovered, err := store.ReadReviewedGrant(ctx, scope, nil, now)
+		if err != nil || recovered == nil || recovered.ID != grant.ID {
+			t.Fatalf("active approval was not recovered: %v", err)
+		}
+		changed := input
+		changed.ExpiresAt = input.ExpiresAt.Add(time.Minute)
+		if recovered, err := store.ReadReviewedGrant(ctx, scope, &changed, now); recovered != nil || !errors.Is(err, ErrGrantConflict) {
+			t.Fatalf("confirmation with different terms did not reject old grant: %v", err)
+		}
+		if recovered, err := store.ReadReviewedGrant(ctx, scope, nil, input.ExpiresAt); recovered != nil || !errors.Is(err, ErrGrantInactive) {
+			t.Fatalf("expired grant was recoverable: %v", err)
+		}
+		scope.EmployeeSubject = "employee-b"
+		if recovered, err := store.ReadReviewedGrant(ctx, scope, nil, now); recovered != nil || err != nil {
+			t.Fatalf("another employee's grant was discoverable: %v", err)
+		}
+	})
 	input.UserID, input.KeyID = 9, 726
 	if _, err := store.Approve(ctx, input, now); !errors.Is(err, ErrGrantConflict) {
 		t.Fatalf("second payer must not rebind root: %v", err)

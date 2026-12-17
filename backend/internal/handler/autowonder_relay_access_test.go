@@ -588,11 +588,36 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		if err != nil || claims["sub"] != reviewRoot || claims["employee_subject"] != *alice.OidcSubject {
 			t.Fatal("the receipt rebound the reviewed task or payer")
 		}
-		if got := poll(freshIntent, secondCode, http.StatusOK).Body.String(); got != `{"status":"pending"}` {
-			t.Fatal("a separate unconfirmed code could retrieve the receipt")
+		recoveryCode := start(freshIntent)
+		router = newRouter()
+		poll(wrongRoot, recoveryCode, http.StatusNotFound)
+		poll(wrongEmployee, recoveryCode, http.StatusNotFound)
+		recovered := poll(freshIntent, recoveryCode, http.StatusOK)
+		result.BindingReceipt = ""
+		if err := json.Unmarshal(recovered.Body.Bytes(), &result); err != nil || result.Status != "approved" {
+			t.Fatal("a fresh review could not recover the existing approval")
 		}
+		recoveredClaims := jwt.MapClaims{}
+		_, err = jwt.NewParser(jwt.WithAudience("autowonder:ae-task-grant"), jwt.WithValidMethods([]string{"HS256"})).
+			ParseWithClaims(result.BindingReceipt, recoveredClaims, func(*jwt.Token) (any, error) { return secret, nil })
+		if err != nil || recoveredClaims["grant_id"] != claims["grant_id"] || recoveredClaims["budget_micros"] != claims["budget_micros"] ||
+			recoveredClaims["grant_expires_at"] != claims["grant_expires_at"] || recoveredClaims["employee_subject"] != claims["employee_subject"] {
+			t.Fatal("a new review changed the existing approval")
+		}
+		client.User.UpdateOneID(alice.ID).SetOidcSubject("different-current-employee").SaveX(ctx)
+		poll(freshIntent, recoveryCode, http.StatusNotFound)
+		client.User.UpdateOneID(alice.ID).SetOidcSubject(*alice.OidcSubject).SaveX(ctx)
+		approvedID, ok := claims["grant_id"].(string)
+		if !ok || approvedID == "" {
+			t.Fatal("missing approved grant ID")
+		}
+		if revoked := request(http.MethodDelete, grantPath+"/"+approvedID, aliceToken, ""); revoked.Code != http.StatusNoContent {
+			t.Fatalf("could not revoke the recovered grant: HTTP %d", revoked.Code)
+		}
+		poll(freshIntent, recoveryCode, http.StatusConflict)
+		poll(freshIntent, code, http.StatusConflict)
 		if client.AutoWonderTaskGrant.Query().CountX(ctx) != 2 || upstreamPOSTs.Load() != 2 {
-			t.Fatal("review replay duplicated the grant or triggered inference")
+			t.Fatal("review recovery duplicated the grant or triggered inference")
 		}
 	})
 

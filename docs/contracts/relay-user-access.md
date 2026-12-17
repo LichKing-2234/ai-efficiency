@@ -85,9 +85,11 @@ The trusted AutoWonder server posts `intent` and `review_code` to
 and cover the same integration, root dispatch and employee. Before
 PostgreSQL commits the exact confirmed terms, the result is
 `{"status":"pending"}`. After commit, AE returns `status: "approved"`
-with a fresh `binding_receipt`. A second code for the same task needs
-its own confirmation before it can return a receipt. Exact confirmation
-retries recover the original grant without creating a second grant.
+with a fresh `binding_receipt`. A new code can recover an active, previously
+approved grant for the same integration, root and current OIDC employee
+after a lost response. If the new code already has confirmation terms, they
+must match that grant. The result endpoint reads the committed grant and
+signs its current receipt.
 These APIs return no-store responses. Expired or mismatched codes return
 404, and changed preview terms return 409.
 

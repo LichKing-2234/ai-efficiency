@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"time"
@@ -52,17 +53,17 @@ func (h *AutoWonderTaskHandler) BrowserReviewResult(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	if confirmed == nil {
-		c.JSON(http.StatusOK, gin.H{"status": "pending"})
-		return
-	}
-	grant, err := h.store.ReadReviewedGrant(ctx, *confirmed, now)
+	grant, err := h.store.ReadReviewedGrant(ctx, review, confirmed, now)
 	if err != nil {
 		respondTaskGrantError(c, err)
 		return
 	}
 	if grant == nil {
 		c.JSON(http.StatusOK, gin.H{"status": "pending"})
+		return
+	}
+	if err := h.requireCurrentReviewEmployee(ctx, grant.UserID, review); err != nil {
+		respondBrowserReviewError(c, err)
 		return
 	}
 	now = time.Now().UTC()
@@ -176,20 +177,26 @@ func (h *AutoWonderTaskHandler) readOwnedBrowserReview(c *gin.Context, code stri
 		respondBrowserReviewError(c, err)
 		return ownedBrowserReview{}, false
 	}
-	user, err := h.provider.entClient.User.Get(ctx, actor.UserID)
-	if err != nil {
-		if ent.IsNotFound(err) {
-			err = taskinference.ErrBrowserReviewNotFound
-		}
+	if err := h.requireCurrentReviewEmployee(ctx, actor.UserID, review); err != nil {
 		respondBrowserReviewError(c, err)
 		return ownedBrowserReview{}, false
 	}
+	return ownedBrowserReview{userID: actor.UserID, review: review}, true
+}
+
+func (h *AutoWonderTaskHandler) requireCurrentReviewEmployee(ctx context.Context, userID int, review taskinference.BrowserReview) error {
+	user, err := h.provider.entClient.User.Get(ctx, userID)
+	if ent.IsNotFound(err) {
+		return taskinference.ErrBrowserReviewNotFound
+	}
+	if err != nil {
+		return err
+	}
 	if user.RelayDisabledAt != nil || user.OidcIssuer == nil || user.OidcSubject == nil ||
 		*user.OidcIssuer != review.EmployeeIssuer || *user.OidcSubject != review.EmployeeSubject {
-		respondBrowserReviewError(c, taskinference.ErrBrowserReviewNotFound)
-		return ownedBrowserReview{}, false
+		return taskinference.ErrBrowserReviewNotFound
 	}
-	return ownedBrowserReview{userID: actor.UserID, review: review}, true
+	return nil
 }
 
 func (h *AutoWonderTaskHandler) resolveBrowserGrant(c *gin.Context, confirm bool) (autoWonderGrantReview, taskinference.BrowserReview, time.Time, bool) {
