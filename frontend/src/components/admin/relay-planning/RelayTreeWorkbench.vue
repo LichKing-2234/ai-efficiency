@@ -84,6 +84,8 @@ const dragOverGroup = ref<string | null>(null)
 const draggingUserID = ref<number | null>(null)
 const draggingAccountID = ref<number | null>(null)
 const selectedGroupKey = ref<string | null>(null)
+const draggingAccountSourceKey = ref<string | null>(null)
+const dragCopy = ref(false)
 const editingGroupIndex = ref<number | null>(null)
 const editingGroupName = ref('')
 const pendingExpandIndex = ref<number | null>(null)
@@ -335,11 +337,13 @@ function startDrag(event: DragEvent, userID: number) {
   draggingUserID.value = userID
 }
 
-function startAccountDrag(event: DragEvent, accountID: number) {
+function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string) {
   if (!event.dataTransfer) return
-  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.effectAllowed = 'copyMove'
   event.dataTransfer.setData('text/plain', `account:${accountID}`)
   draggingAccountID.value = accountID
+  draggingAccountSourceKey.value = sourceKey
+  dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
 }
 
 function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
@@ -347,6 +351,19 @@ function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) 
   const next = event.relatedTarget as Node | null
   if (current && next && current.contains(next)) return
   if (dragOverGroup.value === groupKey(platform, group)) dragOverGroup.value = null
+}
+
+function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string } | null {
+  if (dragOverGroup.value !== groupKey(platform, group)) return null
+  if (!draggingAccountID.value && !draggingUserID.value) return null
+  if (!platform.active || props.reviewLocked) return { text: '当前组只读，先点开该组加载方案', tone: 'bg-red-500/85' }
+  return dragCopy.value
+    ? { text: '复制至该组', tone: 'bg-amber-400/90' }
+    : { text: '移动至该组', tone: 'bg-emerald-500/85' }
+}
+
+function updateDragCopy(event: DragEvent) {
+  dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
 }
 
 function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
@@ -408,7 +425,6 @@ function reviewLockedMessage() {
       <div class="text-sm font-semibold text-slate-900">Relay 分组树</div>
       <span class="text-xs text-slate-500">{{ activeMapping ? `${activeMapping.department_name} · ${activeMapping.platform}` : plan ? `${plan.department_name} · ${plan.platform}` : '选择一个方案开始' }}</span>
       <button v-if="canUndo" type="button" class="ml-auto rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
-      <span :class="canUndo ? '' : 'ml-auto'" class="text-[10px] text-slate-400">拖动 = 移动 · Ctrl/⌘ = 复制 · 拖到底部 = 移出所有受管组</span>
     </div>
 
     <div v-if="loading" class="px-4 py-10 text-center text-sm text-slate-400">加载中…</div>
@@ -429,14 +445,14 @@ function reviewLockedMessage() {
             <div
               v-for="group in platform.groups"
               :key="group.index"
-              class="overflow-hidden rounded-md border bg-slate-50/40"
+              class="relative overflow-hidden rounded-md border bg-slate-50/40"
               :class="dragOverGroup === groupKey(platform, group) && platform.active ? 'border-blue-400 bg-blue-100/70 ring-2 ring-blue-300' : isSelected(platform, group) ? 'border-blue-300 bg-blue-50/50 ring-1 ring-blue-200' : 'border-slate-100'"
               :data-selected="isSelected(platform, group) ? 'true' : undefined"
               :data-drag-over="dragOverGroup === groupKey(platform, group) && platform.active ? 'true' : undefined"
               @click="selectedGroupKey = selectionKey(platform, group)"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
-              @dragenter.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
-              @dragover.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
+              @dragenter.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy($event)"
+              @dragover.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy($event)"
               @dragleave="leaveGroup($event, platform, group)"
               @drop="platform.active && dropOnGroup($event, platform, group)"
             >
@@ -469,11 +485,12 @@ function reviewLockedMessage() {
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
-                    <div class="flex select-none items-center gap-2 text-[11px]" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id)" @dragend="draggingAccountID = null">
+                    <div class="flex select-none items-center gap-2 text-[11px]" :class="draggingAccountID === account.id && !dragCopy && draggingAccountSourceKey === groupKey(platform, group) ? 'opacity-40' : ''" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group))" @dragend="draggingAccountID = null; draggingAccountSourceKey = null">
                       <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
                       <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
                       <span class="font-medium text-slate-700">{{ accountLabel(account) }}</span>
+                      <span v-if="draggingAccountID === account.id && !dragCopy" class="rounded bg-blue-50 px-1 text-[9px] text-blue-600">按住 Ctrl/⌘ 复制</span>
                       <span class="text-slate-400">{{ account.type }} · {{ account.status }}</span>
                       <span class="ml-auto text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
                     </div>
@@ -511,6 +528,9 @@ function reviewLockedMessage() {
                   </div>
                 </div>
                 <div v-else class="text-[10px] text-slate-400">还没有成员</div>
+              </div>
+              <div v-if="dropHint(platform, group)" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-md" :class="dropHint(platform, group)!.tone">
+                <span class="rounded bg-white/95 px-2 py-1 text-[11px] font-semibold text-slate-800 shadow-sm">{{ dropHint(platform, group)!.text }}</span>
               </div>
             </div>
           </div>
