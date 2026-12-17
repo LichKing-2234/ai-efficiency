@@ -657,6 +657,10 @@ func main() {
 	versionCheckService := versioncheck.NewService(versionInfo, releaseSource)
 	healthHandler := handler.NewHealthHandler(healthService, versionCheckService)
 	webVitalsHandler := handler.NewWebVitalsHandler(metrics, handler.WebVitalsOptions{})
+	autoWonderTasks, err := handler.NewAutoWonderTaskHandler(cfg.AutoWonder, providerHandler, entClient)
+	if err != nil {
+		logger.Fatal("configure AutoWonder task inference", zap.Error(err))
+	}
 
 	r, err := handler.SetupRouter(
 		entClient,
@@ -675,6 +679,7 @@ func main() {
 		checkpointHandler,
 		healthHandler,
 		handler.RouterOptions{
+			AutoWonderTasks:          autoWonderTasks,
 			TeamAccounts:             teamaccount.New(entClient, providerHandler, representativescope.NewWithCache(entClient, representativeScopeCache), cfg.Encryption.Key, logger),
 			DirectoryService:         directoryService,
 			PersonalUsageCache:       personalUsageCache,

@@ -19,6 +19,8 @@ import (
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
 	"github.com/ai-efficiency/backend/ent/attributionusagepoolcommit"
+	"github.com/ai-efficiency/backend/ent/autowondertaskgrant"
+	"github.com/ai-efficiency/backend/ent/autowondertaskoperation"
 	"github.com/ai-efficiency/backend/ent/commitcheckpoint"
 	"github.com/ai-efficiency/backend/ent/commitrewrite"
 	"github.com/ai-efficiency/backend/ent/credential"
@@ -123,6 +125,8 @@ func checkColumn(table, column string) error {
 			attributionrequestclaim.Table:       attributionrequestclaim.ValidColumn,
 			attributionusagepool.Table:          attributionusagepool.ValidColumn,
 			attributionusagepoolcommit.Table:    attributionusagepoolcommit.ValidColumn,
+			autowondertaskgrant.Table:           autowondertaskgrant.ValidColumn,
+			autowondertaskoperation.Table:       autowondertaskoperation.ValidColumn,
 			commitcheckpoint.Table:              commitcheckpoint.ValidColumn,
 			commitrewrite.Table:                 commitrewrite.ValidColumn,
 			credential.Table:                    credential.ValidColumn,

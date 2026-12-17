@@ -9,6 +9,50 @@ probes, or administrator subscription jobs.
 Authentication, local identity reconciliation, JWTs, and OAuth grants are
 defined in [`auth-and-oauth.md`](./auth-and-oauth.md).
 
+## AutoWonder Task Inference
+
+Setting `autowonder.enabled` registers the integration. Its deployment policy
+selects one reviewed Relay origin, provider, group, platform, protocol and
+model. It configures a conservative ceiling for any permitted request and a
+maximum employee grant amount. Amounts use millionths of Relay's billing
+unit. The ceiling must cover the model, group rates, supported request
+features and upstream routing. Every ready Relay backend for the origin must
+run the operation claim guard and use the same claim store.
+
+An employee authenticates to AE and explicitly confirms
+`POST /api/v1/autowonder/task-grants` with the signed `intent`,
+`confirmed: true`, `budget_micros` and `expires_at`. The trusted AutoWonder
+server signs the integration, root dispatch and expected company OIDC issuer
+and subject. AE compares both OIDC values to the authenticated employee and
+resolves their current group, eligible personal Key and billing source. The
+grant keeps the exact AE employee, Relay user, provider version, origin,
+group, Key, model, protocol and wallet or subscription ID. A root dispatch has
+one immutable payer binding. Revocation through
+`DELETE /api/v1/autowonder/task-grants/:id` belongs to that AE employee. The
+maximum grant lifetime is 24 hours.
+
+The AutoWonder server calls `POST /api/v1/autowonder/inference` with a
+dedicated signed Bearer assertion and the verbatim model JSON. Assertions use
+HS256, a configured integration issuer, the exact audience
+`ai-efficiency:autowonder-task`, root dispatch in `sub`, `iat`, `exp`, and at
+most five minutes of validity. A consent assertion has `kind=consent`,
+`employee_issuer` and `employee_subject`. An inference assertion has
+`kind=execute`, the grant UUIDv4 in `grant_id`, a stable UUIDv4 in
+`operation_key`, and `request_sha256` for the exact request body.
+AutoWonder's server keeps the assertion signing secret and execution
+identity mapping. AE keeps the employee's Relay Key.
+
+Before sending, AE rechecks the employee, provider version, Key, group,
+model and billing source. PostgreSQL reserves the configured ceiling and
+records one UUIDv7 for the logical operation in the same transaction. Only
+the claimant that commits the new operation sends the request. AE uses the
+canonical Relay text paths and rejects redirects. It records the first
+verified Relay request ID before returning JSON or streaming events. A
+repeated operation returns that ID when known and keeps its reservation
+pending reconciliation otherwise. The Relay usage ledger supplies the
+final charge and billing source. Revocation prevents subsequent admissions.
+Requests admitted before revocation can complete.
+
 ## Provider Authority and Runtime
 
 DB-backed Relay Provider rows are the normal source for user-facing provider

@@ -42,6 +42,7 @@ var ginDefaultNotFoundBody = []byte("404 page not found")
 
 // RouterOptions supplies the runtime dependencies required by the production router.
 type RouterOptions struct {
+	AutoWonderTasks               *AutoWonderTaskHandler
 	DirectoryService              DirectoryAdminService
 	PersonalUsageCache            *personalusage.Cache
 	KiroCredits                   *kirocredits.Service
@@ -388,6 +389,12 @@ func setupRouter(
 	// Protected routes
 	protected := api.Group("")
 	protected.Use(auth.RequireAuth(authService))
+
+	if taskHandler := options.AutoWonderTasks; taskHandler != nil {
+		protected.POST("/autowonder/task-grants", taskHandler.Approve)
+		protected.DELETE("/autowonder/task-grants/:id", taskHandler.Revoke)
+		api.POST("/autowonder/inference", taskHandler.Execute)
+	}
 
 	if healthHandler != nil {
 		systemGroup := protected.Group("/system")

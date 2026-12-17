@@ -22,6 +22,8 @@ import (
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
 	"github.com/ai-efficiency/backend/ent/attributionusagepoolcommit"
+	"github.com/ai-efficiency/backend/ent/autowondertaskgrant"
+	"github.com/ai-efficiency/backend/ent/autowondertaskoperation"
 	"github.com/ai-efficiency/backend/ent/commitcheckpoint"
 	"github.com/ai-efficiency/backend/ent/commitrewrite"
 	"github.com/ai-efficiency/backend/ent/credential"
@@ -80,6 +82,10 @@ type Client struct {
 	AttributionUsagePool *AttributionUsagePoolClient
 	// AttributionUsagePoolCommit is the client for interacting with the AttributionUsagePoolCommit builders.
 	AttributionUsagePoolCommit *AttributionUsagePoolCommitClient
+	// AutoWonderTaskGrant is the client for interacting with the AutoWonderTaskGrant builders.
+	AutoWonderTaskGrant *AutoWonderTaskGrantClient
+	// AutoWonderTaskOperation is the client for interacting with the AutoWonderTaskOperation builders.
+	AutoWonderTaskOperation *AutoWonderTaskOperationClient
 	// CommitCheckpoint is the client for interacting with the CommitCheckpoint builders.
 	CommitCheckpoint *CommitCheckpointClient
 	// CommitRewrite is the client for interacting with the CommitRewrite builders.
@@ -172,6 +178,8 @@ func (c *Client) init() {
 	c.AttributionRequestClaim = NewAttributionRequestClaimClient(c.config)
 	c.AttributionUsagePool = NewAttributionUsagePoolClient(c.config)
 	c.AttributionUsagePoolCommit = NewAttributionUsagePoolCommitClient(c.config)
+	c.AutoWonderTaskGrant = NewAutoWonderTaskGrantClient(c.config)
+	c.AutoWonderTaskOperation = NewAutoWonderTaskOperationClient(c.config)
 	c.CommitCheckpoint = NewCommitCheckpointClient(c.config)
 	c.CommitRewrite = NewCommitRewriteClient(c.config)
 	c.Credential = NewCredentialClient(c.config)
@@ -308,6 +316,8 @@ func (c *Client) Tx(ctx context.Context) (*Tx, error) {
 		AttributionRequestClaim:       NewAttributionRequestClaimClient(cfg),
 		AttributionUsagePool:          NewAttributionUsagePoolClient(cfg),
 		AttributionUsagePoolCommit:    NewAttributionUsagePoolCommitClient(cfg),
+		AutoWonderTaskGrant:           NewAutoWonderTaskGrantClient(cfg),
+		AutoWonderTaskOperation:       NewAutoWonderTaskOperationClient(cfg),
 		CommitCheckpoint:              NewCommitCheckpointClient(cfg),
 		CommitRewrite:                 NewCommitRewriteClient(cfg),
 		Credential:                    NewCredentialClient(cfg),
@@ -371,6 +381,8 @@ func (c *Client) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) 
 		AttributionRequestClaim:       NewAttributionRequestClaimClient(cfg),
 		AttributionUsagePool:          NewAttributionUsagePoolClient(cfg),
 		AttributionUsagePoolCommit:    NewAttributionUsagePoolCommitClient(cfg),
+		AutoWonderTaskGrant:           NewAutoWonderTaskGrantClient(cfg),
+		AutoWonderTaskOperation:       NewAutoWonderTaskOperationClient(cfg),
 		CommitCheckpoint:              NewCommitCheckpointClient(cfg),
 		CommitRewrite:                 NewCommitRewriteClient(cfg),
 		Credential:                    NewCredentialClient(cfg),
@@ -439,9 +451,9 @@ func (c *Client) Use(hooks ...Hook) {
 	for _, n := range []interface{ Use(...Hook) }{
 		c.AccountQuotaObservation, c.AccountQuotaSweep, c.AdminSubscriptionJob,
 		c.AttributionClaimGroup, c.AttributionRequestClaim, c.AttributionUsagePool,
-		c.AttributionUsagePoolCommit, c.CommitCheckpoint, c.CommitRewrite,
-		c.Credential, c.DirectoryDepartment, c.DirectoryMember,
-		c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
+		c.AttributionUsagePoolCommit, c.AutoWonderTaskGrant, c.AutoWonderTaskOperation,
+		c.CommitCheckpoint, c.CommitRewrite, c.Credential, c.DirectoryDepartment,
+		c.DirectoryMember, c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
 		c.DirectoryOffboardingWhitelist, c.DirectorySource, c.DirectorySyncRun,
 		c.OwnerAccountOperation, c.PRCommitUsageSnapshot, c.PRSyncJob,
 		c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
@@ -463,9 +475,9 @@ func (c *Client) Intercept(interceptors ...Interceptor) {
 	for _, n := range []interface{ Intercept(...Interceptor) }{
 		c.AccountQuotaObservation, c.AccountQuotaSweep, c.AdminSubscriptionJob,
 		c.AttributionClaimGroup, c.AttributionRequestClaim, c.AttributionUsagePool,
-		c.AttributionUsagePoolCommit, c.CommitCheckpoint, c.CommitRewrite,
-		c.Credential, c.DirectoryDepartment, c.DirectoryMember,
-		c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
+		c.AttributionUsagePoolCommit, c.AutoWonderTaskGrant, c.AutoWonderTaskOperation,
+		c.CommitCheckpoint, c.CommitRewrite, c.Credential, c.DirectoryDepartment,
+		c.DirectoryMember, c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
 		c.DirectoryOffboardingWhitelist, c.DirectorySource, c.DirectorySyncRun,
 		c.OwnerAccountOperation, c.PRCommitUsageSnapshot, c.PRSyncJob,
 		c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
@@ -498,6 +510,10 @@ func (c *Client) Mutate(ctx context.Context, m Mutation) (Value, error) {
 		return c.AttributionUsagePool.mutate(ctx, m)
 	case *AttributionUsagePoolCommitMutation:
 		return c.AttributionUsagePoolCommit.mutate(ctx, m)
+	case *AutoWonderTaskGrantMutation:
+		return c.AutoWonderTaskGrant.mutate(ctx, m)
+	case *AutoWonderTaskOperationMutation:
+		return c.AutoWonderTaskOperation.mutate(ctx, m)
 	case *CommitCheckpointMutation:
 		return c.CommitCheckpoint.mutate(ctx, m)
 	case *CommitRewriteMutation:
@@ -1505,6 +1521,304 @@ func (c *AttributionUsagePoolCommitClient) mutate(ctx context.Context, m *Attrib
 		return (&AttributionUsagePoolCommitDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
 	default:
 		return nil, fmt.Errorf("ent: unknown AttributionUsagePoolCommit mutation op: %q", m.Op())
+	}
+}
+
+// AutoWonderTaskGrantClient is a client for the AutoWonderTaskGrant schema.
+type AutoWonderTaskGrantClient struct {
+	config
+}
+
+// NewAutoWonderTaskGrantClient returns a client for the AutoWonderTaskGrant from the given config.
+func NewAutoWonderTaskGrantClient(c config) *AutoWonderTaskGrantClient {
+	return &AutoWonderTaskGrantClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `autowondertaskgrant.Hooks(f(g(h())))`.
+func (c *AutoWonderTaskGrantClient) Use(hooks ...Hook) {
+	c.hooks.AutoWonderTaskGrant = append(c.hooks.AutoWonderTaskGrant, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `autowondertaskgrant.Intercept(f(g(h())))`.
+func (c *AutoWonderTaskGrantClient) Intercept(interceptors ...Interceptor) {
+	c.inters.AutoWonderTaskGrant = append(c.inters.AutoWonderTaskGrant, interceptors...)
+}
+
+// Create returns a builder for creating a AutoWonderTaskGrant entity.
+func (c *AutoWonderTaskGrantClient) Create() *AutoWonderTaskGrantCreate {
+	mutation := newAutoWonderTaskGrantMutation(c.config, OpCreate)
+	return &AutoWonderTaskGrantCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of AutoWonderTaskGrant entities.
+func (c *AutoWonderTaskGrantClient) CreateBulk(builders ...*AutoWonderTaskGrantCreate) *AutoWonderTaskGrantCreateBulk {
+	return &AutoWonderTaskGrantCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *AutoWonderTaskGrantClient) MapCreateBulk(slice any, setFunc func(*AutoWonderTaskGrantCreate, int)) *AutoWonderTaskGrantCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &AutoWonderTaskGrantCreateBulk{err: fmt.Errorf("calling to AutoWonderTaskGrantClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*AutoWonderTaskGrantCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &AutoWonderTaskGrantCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for AutoWonderTaskGrant.
+func (c *AutoWonderTaskGrantClient) Update() *AutoWonderTaskGrantUpdate {
+	mutation := newAutoWonderTaskGrantMutation(c.config, OpUpdate)
+	return &AutoWonderTaskGrantUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *AutoWonderTaskGrantClient) UpdateOne(awtg *AutoWonderTaskGrant) *AutoWonderTaskGrantUpdateOne {
+	mutation := newAutoWonderTaskGrantMutation(c.config, OpUpdateOne, withAutoWonderTaskGrant(awtg))
+	return &AutoWonderTaskGrantUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *AutoWonderTaskGrantClient) UpdateOneID(id int) *AutoWonderTaskGrantUpdateOne {
+	mutation := newAutoWonderTaskGrantMutation(c.config, OpUpdateOne, withAutoWonderTaskGrantID(id))
+	return &AutoWonderTaskGrantUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for AutoWonderTaskGrant.
+func (c *AutoWonderTaskGrantClient) Delete() *AutoWonderTaskGrantDelete {
+	mutation := newAutoWonderTaskGrantMutation(c.config, OpDelete)
+	return &AutoWonderTaskGrantDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *AutoWonderTaskGrantClient) DeleteOne(awtg *AutoWonderTaskGrant) *AutoWonderTaskGrantDeleteOne {
+	return c.DeleteOneID(awtg.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *AutoWonderTaskGrantClient) DeleteOneID(id int) *AutoWonderTaskGrantDeleteOne {
+	builder := c.Delete().Where(autowondertaskgrant.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &AutoWonderTaskGrantDeleteOne{builder}
+}
+
+// Query returns a query builder for AutoWonderTaskGrant.
+func (c *AutoWonderTaskGrantClient) Query() *AutoWonderTaskGrantQuery {
+	return &AutoWonderTaskGrantQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeAutoWonderTaskGrant},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a AutoWonderTaskGrant entity by its id.
+func (c *AutoWonderTaskGrantClient) Get(ctx context.Context, id int) (*AutoWonderTaskGrant, error) {
+	return c.Query().Where(autowondertaskgrant.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *AutoWonderTaskGrantClient) GetX(ctx context.Context, id int) *AutoWonderTaskGrant {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// QueryOperations queries the operations edge of a AutoWonderTaskGrant.
+func (c *AutoWonderTaskGrantClient) QueryOperations(awtg *AutoWonderTaskGrant) *AutoWonderTaskOperationQuery {
+	query := (&AutoWonderTaskOperationClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := awtg.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(autowondertaskgrant.Table, autowondertaskgrant.FieldID, id),
+			sqlgraph.To(autowondertaskoperation.Table, autowondertaskoperation.FieldID),
+			sqlgraph.Edge(sqlgraph.O2M, false, autowondertaskgrant.OperationsTable, autowondertaskgrant.OperationsColumn),
+		)
+		fromV = sqlgraph.Neighbors(awtg.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
+// Hooks returns the client hooks.
+func (c *AutoWonderTaskGrantClient) Hooks() []Hook {
+	return c.hooks.AutoWonderTaskGrant
+}
+
+// Interceptors returns the client interceptors.
+func (c *AutoWonderTaskGrantClient) Interceptors() []Interceptor {
+	return c.inters.AutoWonderTaskGrant
+}
+
+func (c *AutoWonderTaskGrantClient) mutate(ctx context.Context, m *AutoWonderTaskGrantMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&AutoWonderTaskGrantCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&AutoWonderTaskGrantUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&AutoWonderTaskGrantUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&AutoWonderTaskGrantDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown AutoWonderTaskGrant mutation op: %q", m.Op())
+	}
+}
+
+// AutoWonderTaskOperationClient is a client for the AutoWonderTaskOperation schema.
+type AutoWonderTaskOperationClient struct {
+	config
+}
+
+// NewAutoWonderTaskOperationClient returns a client for the AutoWonderTaskOperation from the given config.
+func NewAutoWonderTaskOperationClient(c config) *AutoWonderTaskOperationClient {
+	return &AutoWonderTaskOperationClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `autowondertaskoperation.Hooks(f(g(h())))`.
+func (c *AutoWonderTaskOperationClient) Use(hooks ...Hook) {
+	c.hooks.AutoWonderTaskOperation = append(c.hooks.AutoWonderTaskOperation, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `autowondertaskoperation.Intercept(f(g(h())))`.
+func (c *AutoWonderTaskOperationClient) Intercept(interceptors ...Interceptor) {
+	c.inters.AutoWonderTaskOperation = append(c.inters.AutoWonderTaskOperation, interceptors...)
+}
+
+// Create returns a builder for creating a AutoWonderTaskOperation entity.
+func (c *AutoWonderTaskOperationClient) Create() *AutoWonderTaskOperationCreate {
+	mutation := newAutoWonderTaskOperationMutation(c.config, OpCreate)
+	return &AutoWonderTaskOperationCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of AutoWonderTaskOperation entities.
+func (c *AutoWonderTaskOperationClient) CreateBulk(builders ...*AutoWonderTaskOperationCreate) *AutoWonderTaskOperationCreateBulk {
+	return &AutoWonderTaskOperationCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *AutoWonderTaskOperationClient) MapCreateBulk(slice any, setFunc func(*AutoWonderTaskOperationCreate, int)) *AutoWonderTaskOperationCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &AutoWonderTaskOperationCreateBulk{err: fmt.Errorf("calling to AutoWonderTaskOperationClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*AutoWonderTaskOperationCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &AutoWonderTaskOperationCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for AutoWonderTaskOperation.
+func (c *AutoWonderTaskOperationClient) Update() *AutoWonderTaskOperationUpdate {
+	mutation := newAutoWonderTaskOperationMutation(c.config, OpUpdate)
+	return &AutoWonderTaskOperationUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *AutoWonderTaskOperationClient) UpdateOne(awto *AutoWonderTaskOperation) *AutoWonderTaskOperationUpdateOne {
+	mutation := newAutoWonderTaskOperationMutation(c.config, OpUpdateOne, withAutoWonderTaskOperation(awto))
+	return &AutoWonderTaskOperationUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *AutoWonderTaskOperationClient) UpdateOneID(id int) *AutoWonderTaskOperationUpdateOne {
+	mutation := newAutoWonderTaskOperationMutation(c.config, OpUpdateOne, withAutoWonderTaskOperationID(id))
+	return &AutoWonderTaskOperationUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for AutoWonderTaskOperation.
+func (c *AutoWonderTaskOperationClient) Delete() *AutoWonderTaskOperationDelete {
+	mutation := newAutoWonderTaskOperationMutation(c.config, OpDelete)
+	return &AutoWonderTaskOperationDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *AutoWonderTaskOperationClient) DeleteOne(awto *AutoWonderTaskOperation) *AutoWonderTaskOperationDeleteOne {
+	return c.DeleteOneID(awto.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *AutoWonderTaskOperationClient) DeleteOneID(id int) *AutoWonderTaskOperationDeleteOne {
+	builder := c.Delete().Where(autowondertaskoperation.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &AutoWonderTaskOperationDeleteOne{builder}
+}
+
+// Query returns a query builder for AutoWonderTaskOperation.
+func (c *AutoWonderTaskOperationClient) Query() *AutoWonderTaskOperationQuery {
+	return &AutoWonderTaskOperationQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeAutoWonderTaskOperation},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a AutoWonderTaskOperation entity by its id.
+func (c *AutoWonderTaskOperationClient) Get(ctx context.Context, id int) (*AutoWonderTaskOperation, error) {
+	return c.Query().Where(autowondertaskoperation.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *AutoWonderTaskOperationClient) GetX(ctx context.Context, id int) *AutoWonderTaskOperation {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// QueryGrant queries the grant edge of a AutoWonderTaskOperation.
+func (c *AutoWonderTaskOperationClient) QueryGrant(awto *AutoWonderTaskOperation) *AutoWonderTaskGrantQuery {
+	query := (&AutoWonderTaskGrantClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := awto.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(autowondertaskoperation.Table, autowondertaskoperation.FieldID, id),
+			sqlgraph.To(autowondertaskgrant.Table, autowondertaskgrant.FieldID),
+			sqlgraph.Edge(sqlgraph.M2O, true, autowondertaskoperation.GrantTable, autowondertaskoperation.GrantColumn),
+		)
+		fromV = sqlgraph.Neighbors(awto.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
+// Hooks returns the client hooks.
+func (c *AutoWonderTaskOperationClient) Hooks() []Hook {
+	return c.hooks.AutoWonderTaskOperation
+}
+
+// Interceptors returns the client interceptors.
+func (c *AutoWonderTaskOperationClient) Interceptors() []Interceptor {
+	return c.inters.AutoWonderTaskOperation
+}
+
+func (c *AutoWonderTaskOperationClient) mutate(ctx context.Context, m *AutoWonderTaskOperationMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&AutoWonderTaskOperationCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&AutoWonderTaskOperationUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&AutoWonderTaskOperationUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&AutoWonderTaskOperationDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown AutoWonderTaskOperation mutation op: %q", m.Op())
 	}
 }
 
@@ -7125,32 +7439,34 @@ type (
 	hooks struct {
 		AccountQuotaObservation, AccountQuotaSweep, AdminSubscriptionJob,
 		AttributionClaimGroup, AttributionRequestClaim, AttributionUsagePool,
-		AttributionUsagePoolCommit, CommitCheckpoint, CommitRewrite, Credential,
-		DirectoryDepartment, DirectoryMember, DirectoryMemberDepartment,
-		DirectoryOffboardingAction, DirectoryOffboardingWhitelist, DirectorySource,
-		DirectorySyncRun, OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob,
-		PrAttributionRun, PrRecord, QuotaResetApproverConfig,
-		QuotaResetNotificationSetting, QuotaResetRequest, QuotaResetRequestEvent,
-		RelationshipOperation, RelationshipOperationAttempt,
-		RelationshipOperationMapping, RelationshipOperationStep, RelayGroupMapping,
-		RelayProvider, RepoConfig, ReportingInstallation, ScmProvider, SystemSetting,
-		TeamAccount, TeamAccountEvent, TeamAccountKey, TeamAccountManager,
+		AttributionUsagePoolCommit, AutoWonderTaskGrant, AutoWonderTaskOperation,
+		CommitCheckpoint, CommitRewrite, Credential, DirectoryDepartment,
+		DirectoryMember, DirectoryMemberDepartment, DirectoryOffboardingAction,
+		DirectoryOffboardingWhitelist, DirectorySource, DirectorySyncRun,
+		OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob, PrAttributionRun,
+		PrRecord, QuotaResetApproverConfig, QuotaResetNotificationSetting,
+		QuotaResetRequest, QuotaResetRequestEvent, RelationshipOperation,
+		RelationshipOperationAttempt, RelationshipOperationMapping,
+		RelationshipOperationStep, RelayGroupMapping, RelayProvider, RepoConfig,
+		ReportingInstallation, ScmProvider, SystemSetting, TeamAccount,
+		TeamAccountEvent, TeamAccountKey, TeamAccountManager,
 		TeamUsageRateMultiplierAudit, ToolUsageEvent, User,
 		WebhookDeadLetter []ent.Hook
 	}
 	inters struct {
 		AccountQuotaObservation, AccountQuotaSweep, AdminSubscriptionJob,
 		AttributionClaimGroup, AttributionRequestClaim, AttributionUsagePool,
-		AttributionUsagePoolCommit, CommitCheckpoint, CommitRewrite, Credential,
-		DirectoryDepartment, DirectoryMember, DirectoryMemberDepartment,
-		DirectoryOffboardingAction, DirectoryOffboardingWhitelist, DirectorySource,
-		DirectorySyncRun, OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob,
-		PrAttributionRun, PrRecord, QuotaResetApproverConfig,
-		QuotaResetNotificationSetting, QuotaResetRequest, QuotaResetRequestEvent,
-		RelationshipOperation, RelationshipOperationAttempt,
-		RelationshipOperationMapping, RelationshipOperationStep, RelayGroupMapping,
-		RelayProvider, RepoConfig, ReportingInstallation, ScmProvider, SystemSetting,
-		TeamAccount, TeamAccountEvent, TeamAccountKey, TeamAccountManager,
+		AttributionUsagePoolCommit, AutoWonderTaskGrant, AutoWonderTaskOperation,
+		CommitCheckpoint, CommitRewrite, Credential, DirectoryDepartment,
+		DirectoryMember, DirectoryMemberDepartment, DirectoryOffboardingAction,
+		DirectoryOffboardingWhitelist, DirectorySource, DirectorySyncRun,
+		OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob, PrAttributionRun,
+		PrRecord, QuotaResetApproverConfig, QuotaResetNotificationSetting,
+		QuotaResetRequest, QuotaResetRequestEvent, RelationshipOperation,
+		RelationshipOperationAttempt, RelationshipOperationMapping,
+		RelationshipOperationStep, RelayGroupMapping, RelayProvider, RepoConfig,
+		ReportingInstallation, ScmProvider, SystemSetting, TeamAccount,
+		TeamAccountEvent, TeamAccountKey, TeamAccountManager,
 		TeamUsageRateMultiplierAudit, ToolUsageEvent, User,
 		WebhookDeadLetter []ent.Interceptor
 	}

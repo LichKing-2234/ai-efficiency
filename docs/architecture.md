@@ -31,6 +31,7 @@ flowchart LR
     Redis[("bounded reconstructible read models<br/>Redis")]
     SCM["SCM providers<br/>GitHub / Bitbucket Server"]
     Relay["Relay provider<br/>sub2api HTTP APIs"]
+    AutoWonder["AutoWonder server<br/>opt-in signed task assertions"]
     Directory["Configured directory APIs<br/>admin-provided HTTPS DSL"]
     Workspace["Developer workspace<br/>repo, managed git hooks, local artifacts"]
 
@@ -43,11 +44,13 @@ flowchart LR
     Backend <--> Redis
     Backend <--> SCM
     Backend <--> Relay
+    AutoWonder -->|task inference| Backend
     Backend --> Directory
 ```
 
 ### Notes
 
+- The optional AutoWonder integration uses the existing AE employee session for consent and dedicated signed server assertions for task inference. PostgreSQL persists the root dispatch's employee billing binding, budget reservation and stable operation ID before the Relay send. Model responses use the employee-scoped Relay transport; usage is reconciled in the Relay ledger. See [AutoWonder Task Inference](./contracts/relay-user-access.md#autowonder-task-inference).
 - `ai-efficiency` is a standalone system. It integrates with `sub2api` through relay/provider HTTP APIs rather than direct database coupling.
 - Release units remain in one repository but are published separately. Platform releases use `v*` tags for the backend/frontend/deploy unit, GHCR image, and Helm-consumed image tags. `ae-cli` releases use `ae-cli/v*` tags and publish only CLI artifacts; CLI installer and updater discovery filters that tag namespace instead of using the platform-owned repository latest release. The exact `v0.2.0-cli.1` tag is a one-time bridge for older CLIs that still read repository `/releases/latest`; it publishes only CLI artifacts and is excluded from the platform release workflow.
 - The backend is the central orchestration point for auth, repo configuration, attribution, provider management, and SCM/webhook workflows. Browser SSO can use a deployment-configured OIDC client; the app owns its local session and roles while Authentik or another issuer remains the identity provider.

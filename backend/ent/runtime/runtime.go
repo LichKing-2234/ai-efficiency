@@ -12,6 +12,8 @@ import (
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
 	"github.com/ai-efficiency/backend/ent/attributionusagepoolcommit"
+	"github.com/ai-efficiency/backend/ent/autowondertaskgrant"
+	"github.com/ai-efficiency/backend/ent/autowondertaskoperation"
 	"github.com/ai-efficiency/backend/ent/commitcheckpoint"
 	"github.com/ai-efficiency/backend/ent/commitrewrite"
 	"github.com/ai-efficiency/backend/ent/credential"
@@ -312,6 +314,280 @@ func init() {
 	attributionusagepoolcommit.DefaultUpdatedAt = attributionusagepoolcommitDescUpdatedAt.Default.(func() time.Time)
 	// attributionusagepoolcommit.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
 	attributionusagepoolcommit.UpdateDefaultUpdatedAt = attributionusagepoolcommitDescUpdatedAt.UpdateDefault.(func() time.Time)
+	autowondertaskgrantFields := schema.AutoWonderTaskGrant{}.Fields()
+	_ = autowondertaskgrantFields
+	// autowondertaskgrantDescPublicID is the schema descriptor for public_id field.
+	autowondertaskgrantDescPublicID := autowondertaskgrantFields[0].Descriptor()
+	// autowondertaskgrant.PublicIDValidator is a validator for the "public_id" field. It is called by the builders before save.
+	autowondertaskgrant.PublicIDValidator = func() func(string) error {
+		validators := autowondertaskgrantDescPublicID.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(public_id string) error {
+			for _, fn := range fns {
+				if err := fn(public_id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescIntegrationID is the schema descriptor for integration_id field.
+	autowondertaskgrantDescIntegrationID := autowondertaskgrantFields[1].Descriptor()
+	// autowondertaskgrant.IntegrationIDValidator is a validator for the "integration_id" field. It is called by the builders before save.
+	autowondertaskgrant.IntegrationIDValidator = func() func(string) error {
+		validators := autowondertaskgrantDescIntegrationID.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(integration_id string) error {
+			for _, fn := range fns {
+				if err := fn(integration_id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescRootDispatch is the schema descriptor for root_dispatch field.
+	autowondertaskgrantDescRootDispatch := autowondertaskgrantFields[2].Descriptor()
+	// autowondertaskgrant.RootDispatchValidator is a validator for the "root_dispatch" field. It is called by the builders before save.
+	autowondertaskgrant.RootDispatchValidator = func() func(string) error {
+		validators := autowondertaskgrantDescRootDispatch.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(root_dispatch string) error {
+			for _, fn := range fns {
+				if err := fn(root_dispatch); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescUserID is the schema descriptor for user_id field.
+	autowondertaskgrantDescUserID := autowondertaskgrantFields[3].Descriptor()
+	// autowondertaskgrant.UserIDValidator is a validator for the "user_id" field. It is called by the builders before save.
+	autowondertaskgrant.UserIDValidator = autowondertaskgrantDescUserID.Validators[0].(func(int) error)
+	// autowondertaskgrantDescOidcIssuer is the schema descriptor for oidc_issuer field.
+	autowondertaskgrantDescOidcIssuer := autowondertaskgrantFields[4].Descriptor()
+	// autowondertaskgrant.OidcIssuerValidator is a validator for the "oidc_issuer" field. It is called by the builders before save.
+	autowondertaskgrant.OidcIssuerValidator = func() func(string) error {
+		validators := autowondertaskgrantDescOidcIssuer.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(oidc_issuer string) error {
+			for _, fn := range fns {
+				if err := fn(oidc_issuer); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescOidcSubject is the schema descriptor for oidc_subject field.
+	autowondertaskgrantDescOidcSubject := autowondertaskgrantFields[5].Descriptor()
+	// autowondertaskgrant.OidcSubjectValidator is a validator for the "oidc_subject" field. It is called by the builders before save.
+	autowondertaskgrant.OidcSubjectValidator = func() func(string) error {
+		validators := autowondertaskgrantDescOidcSubject.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(oidc_subject string) error {
+			for _, fn := range fns {
+				if err := fn(oidc_subject); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescProviderID is the schema descriptor for provider_id field.
+	autowondertaskgrantDescProviderID := autowondertaskgrantFields[8].Descriptor()
+	// autowondertaskgrant.ProviderIDValidator is a validator for the "provider_id" field. It is called by the builders before save.
+	autowondertaskgrant.ProviderIDValidator = autowondertaskgrantDescProviderID.Validators[0].(func(int) error)
+	// autowondertaskgrantDescProviderVersion is the schema descriptor for provider_version field.
+	autowondertaskgrantDescProviderVersion := autowondertaskgrantFields[9].Descriptor()
+	// autowondertaskgrant.ProviderVersionValidator is a validator for the "provider_version" field. It is called by the builders before save.
+	autowondertaskgrant.ProviderVersionValidator = autowondertaskgrantDescProviderVersion.Validators[0].(func(int64) error)
+	// autowondertaskgrantDescProviderOrigin is the schema descriptor for provider_origin field.
+	autowondertaskgrantDescProviderOrigin := autowondertaskgrantFields[10].Descriptor()
+	// autowondertaskgrant.ProviderOriginValidator is a validator for the "provider_origin" field. It is called by the builders before save.
+	autowondertaskgrant.ProviderOriginValidator = func() func(string) error {
+		validators := autowondertaskgrantDescProviderOrigin.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(provider_origin string) error {
+			for _, fn := range fns {
+				if err := fn(provider_origin); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescRelayUserID is the schema descriptor for relay_user_id field.
+	autowondertaskgrantDescRelayUserID := autowondertaskgrantFields[11].Descriptor()
+	// autowondertaskgrant.RelayUserIDValidator is a validator for the "relay_user_id" field. It is called by the builders before save.
+	autowondertaskgrant.RelayUserIDValidator = autowondertaskgrantDescRelayUserID.Validators[0].(func(int64) error)
+	// autowondertaskgrantDescGroupID is the schema descriptor for group_id field.
+	autowondertaskgrantDescGroupID := autowondertaskgrantFields[12].Descriptor()
+	// autowondertaskgrant.GroupIDValidator is a validator for the "group_id" field. It is called by the builders before save.
+	autowondertaskgrant.GroupIDValidator = autowondertaskgrantDescGroupID.Validators[0].(func(int64) error)
+	// autowondertaskgrantDescKeyID is the schema descriptor for key_id field.
+	autowondertaskgrantDescKeyID := autowondertaskgrantFields[13].Descriptor()
+	// autowondertaskgrant.KeyIDValidator is a validator for the "key_id" field. It is called by the builders before save.
+	autowondertaskgrant.KeyIDValidator = autowondertaskgrantDescKeyID.Validators[0].(func(int64) error)
+	// autowondertaskgrantDescSubscriptionID is the schema descriptor for subscription_id field.
+	autowondertaskgrantDescSubscriptionID := autowondertaskgrantFields[15].Descriptor()
+	// autowondertaskgrant.SubscriptionIDValidator is a validator for the "subscription_id" field. It is called by the builders before save.
+	autowondertaskgrant.SubscriptionIDValidator = autowondertaskgrantDescSubscriptionID.Validators[0].(func(int64) error)
+	// autowondertaskgrantDescPlatform is the schema descriptor for platform field.
+	autowondertaskgrantDescPlatform := autowondertaskgrantFields[16].Descriptor()
+	// autowondertaskgrant.PlatformValidator is a validator for the "platform" field. It is called by the builders before save.
+	autowondertaskgrant.PlatformValidator = func() func(string) error {
+		validators := autowondertaskgrantDescPlatform.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(platform string) error {
+			for _, fn := range fns {
+				if err := fn(platform); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescProtocol is the schema descriptor for protocol field.
+	autowondertaskgrantDescProtocol := autowondertaskgrantFields[17].Descriptor()
+	// autowondertaskgrant.ProtocolValidator is a validator for the "protocol" field. It is called by the builders before save.
+	autowondertaskgrant.ProtocolValidator = func() func(string) error {
+		validators := autowondertaskgrantDescProtocol.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(protocol string) error {
+			for _, fn := range fns {
+				if err := fn(protocol); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescModel is the schema descriptor for model field.
+	autowondertaskgrantDescModel := autowondertaskgrantFields[18].Descriptor()
+	// autowondertaskgrant.ModelValidator is a validator for the "model" field. It is called by the builders before save.
+	autowondertaskgrant.ModelValidator = func() func(string) error {
+		validators := autowondertaskgrantDescModel.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(model string) error {
+			for _, fn := range fns {
+				if err := fn(model); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskgrantDescBudgetMicros is the schema descriptor for budget_micros field.
+	autowondertaskgrantDescBudgetMicros := autowondertaskgrantFields[19].Descriptor()
+	// autowondertaskgrant.BudgetMicrosValidator is a validator for the "budget_micros" field. It is called by the builders before save.
+	autowondertaskgrant.BudgetMicrosValidator = autowondertaskgrantDescBudgetMicros.Validators[0].(func(int64) error)
+	// autowondertaskgrantDescOperationMaximumMicros is the schema descriptor for operation_maximum_micros field.
+	autowondertaskgrantDescOperationMaximumMicros := autowondertaskgrantFields[20].Descriptor()
+	// autowondertaskgrant.OperationMaximumMicrosValidator is a validator for the "operation_maximum_micros" field. It is called by the builders before save.
+	autowondertaskgrant.OperationMaximumMicrosValidator = autowondertaskgrantDescOperationMaximumMicros.Validators[0].(func(int64) error)
+	// autowondertaskgrantDescReservedMicros is the schema descriptor for reserved_micros field.
+	autowondertaskgrantDescReservedMicros := autowondertaskgrantFields[21].Descriptor()
+	// autowondertaskgrant.DefaultReservedMicros holds the default value on creation for the reserved_micros field.
+	autowondertaskgrant.DefaultReservedMicros = autowondertaskgrantDescReservedMicros.Default.(int64)
+	// autowondertaskgrant.ReservedMicrosValidator is a validator for the "reserved_micros" field. It is called by the builders before save.
+	autowondertaskgrant.ReservedMicrosValidator = autowondertaskgrantDescReservedMicros.Validators[0].(func(int64) error)
+	autowondertaskoperationFields := schema.AutoWonderTaskOperation{}.Fields()
+	_ = autowondertaskoperationFields
+	// autowondertaskoperationDescGrantID is the schema descriptor for grant_id field.
+	autowondertaskoperationDescGrantID := autowondertaskoperationFields[0].Descriptor()
+	// autowondertaskoperation.GrantIDValidator is a validator for the "grant_id" field. It is called by the builders before save.
+	autowondertaskoperation.GrantIDValidator = autowondertaskoperationDescGrantID.Validators[0].(func(int) error)
+	// autowondertaskoperationDescOperationKey is the schema descriptor for operation_key field.
+	autowondertaskoperationDescOperationKey := autowondertaskoperationFields[1].Descriptor()
+	// autowondertaskoperation.OperationKeyValidator is a validator for the "operation_key" field. It is called by the builders before save.
+	autowondertaskoperation.OperationKeyValidator = func() func(string) error {
+		validators := autowondertaskoperationDescOperationKey.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(operation_key string) error {
+			for _, fn := range fns {
+				if err := fn(operation_key); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskoperationDescRelayOperationID is the schema descriptor for relay_operation_id field.
+	autowondertaskoperationDescRelayOperationID := autowondertaskoperationFields[2].Descriptor()
+	// autowondertaskoperation.RelayOperationIDValidator is a validator for the "relay_operation_id" field. It is called by the builders before save.
+	autowondertaskoperation.RelayOperationIDValidator = func() func(string) error {
+		validators := autowondertaskoperationDescRelayOperationID.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(relay_operation_id string) error {
+			for _, fn := range fns {
+				if err := fn(relay_operation_id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskoperationDescRequestSha256 is the schema descriptor for request_sha256 field.
+	autowondertaskoperationDescRequestSha256 := autowondertaskoperationFields[3].Descriptor()
+	// autowondertaskoperation.RequestSha256Validator is a validator for the "request_sha256" field. It is called by the builders before save.
+	autowondertaskoperation.RequestSha256Validator = func() func(string) error {
+		validators := autowondertaskoperationDescRequestSha256.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(request_sha256 string) error {
+			for _, fn := range fns {
+				if err := fn(request_sha256); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// autowondertaskoperationDescReservedMicros is the schema descriptor for reserved_micros field.
+	autowondertaskoperationDescReservedMicros := autowondertaskoperationFields[4].Descriptor()
+	// autowondertaskoperation.ReservedMicrosValidator is a validator for the "reserved_micros" field. It is called by the builders before save.
+	autowondertaskoperation.ReservedMicrosValidator = autowondertaskoperationDescReservedMicros.Validators[0].(func(int64) error)
+	// autowondertaskoperationDescFirstRelayRequestID is the schema descriptor for first_relay_request_id field.
+	autowondertaskoperationDescFirstRelayRequestID := autowondertaskoperationFields[6].Descriptor()
+	// autowondertaskoperation.FirstRelayRequestIDValidator is a validator for the "first_relay_request_id" field. It is called by the builders before save.
+	autowondertaskoperation.FirstRelayRequestIDValidator = autowondertaskoperationDescFirstRelayRequestID.Validators[0].(func(string) error)
 	commitcheckpointFields := schema.CommitCheckpoint{}.Fields()
 	_ = commitcheckpointFields
 	// commitcheckpointDescWorkspaceID is the schema descriptor for workspace_id field.

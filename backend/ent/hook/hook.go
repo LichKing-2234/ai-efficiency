@@ -93,6 +93,30 @@ func (f AttributionUsagePoolCommitFunc) Mutate(ctx context.Context, m ent.Mutati
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.AttributionUsagePoolCommitMutation", m)
 }
 
+// The AutoWonderTaskGrantFunc type is an adapter to allow the use of ordinary
+// function as AutoWonderTaskGrant mutator.
+type AutoWonderTaskGrantFunc func(context.Context, *ent.AutoWonderTaskGrantMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f AutoWonderTaskGrantFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.AutoWonderTaskGrantMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.AutoWonderTaskGrantMutation", m)
+}
+
+// The AutoWonderTaskOperationFunc type is an adapter to allow the use of ordinary
+// function as AutoWonderTaskOperation mutator.
+type AutoWonderTaskOperationFunc func(context.Context, *ent.AutoWonderTaskOperationMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f AutoWonderTaskOperationFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.AutoWonderTaskOperationMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.AutoWonderTaskOperationMutation", m)
+}
+
 // The CommitCheckpointFunc type is an adapter to allow the use of ordinary
 // function as CommitCheckpoint mutator.
 type CommitCheckpointFunc func(context.Context, *ent.CommitCheckpointMutation) (ent.Value, error)

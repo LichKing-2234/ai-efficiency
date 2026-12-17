@@ -26,6 +26,10 @@ type Tx struct {
 	AttributionUsagePool *AttributionUsagePoolClient
 	// AttributionUsagePoolCommit is the client for interacting with the AttributionUsagePoolCommit builders.
 	AttributionUsagePoolCommit *AttributionUsagePoolCommitClient
+	// AutoWonderTaskGrant is the client for interacting with the AutoWonderTaskGrant builders.
+	AutoWonderTaskGrant *AutoWonderTaskGrantClient
+	// AutoWonderTaskOperation is the client for interacting with the AutoWonderTaskOperation builders.
+	AutoWonderTaskOperation *AutoWonderTaskOperationClient
 	// CommitCheckpoint is the client for interacting with the CommitCheckpoint builders.
 	CommitCheckpoint *CommitCheckpointClient
 	// CommitRewrite is the client for interacting with the CommitRewrite builders.
@@ -238,6 +242,8 @@ func (tx *Tx) init() {
 	tx.AttributionRequestClaim = NewAttributionRequestClaimClient(tx.config)
 	tx.AttributionUsagePool = NewAttributionUsagePoolClient(tx.config)
 	tx.AttributionUsagePoolCommit = NewAttributionUsagePoolCommitClient(tx.config)
+	tx.AutoWonderTaskGrant = NewAutoWonderTaskGrantClient(tx.config)
+	tx.AutoWonderTaskOperation = NewAutoWonderTaskOperationClient(tx.config)
 	tx.CommitCheckpoint = NewCommitCheckpointClient(tx.config)
 	tx.CommitRewrite = NewCommitRewriteClient(tx.config)
 	tx.Credential = NewCredentialClient(tx.config)
