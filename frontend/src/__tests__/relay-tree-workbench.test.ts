@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
 
@@ -232,6 +232,87 @@ describe('RelayTreeWorkbench', () => {
     await wrapper.find('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
     await wrapper.find('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' }, altKey: false })
     expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: false })
+  })
+
+  it('keeps expanded groups open when selecting a group header and toggles only via the arrow', async () => {
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping], providers, plan, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    expect(wrapper.find('[data-testid="tree-member-1"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="tree-member-1"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="tree-group-toggle-9-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="tree-member-1"]').exists()).toBe(false)
+  })
+
+  it('copies and moves an account with the keyboard after selecting a target group', async () => {
+    const twoGroups = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        plan.assignments[0],
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [], total_cost: 0 },
+      ],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping], providers, plan: twoGroups, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-account-11"]').trigger('click')
+    expect(wrapper.get('[data-testid="tree-account-11"]').classes()).toContain('bg-blue-50')
+    expect(wrapper.find('[data-testid="tree-account-selection-hint"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tree-group-9-1"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'c', ctrlKey: true })
+    expect(wrapper.find('[data-testid="tree-clipboard-hint"]').text()).toContain('已复制账号')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'v', ctrlKey: true })
+    {
+      const emitted = wrapper.emitted('drop-account') ?? []
+      expect(emitted[emitted.length - 1]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, sourceAssignmentIndex: 0, copy: true })
+    }
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'x', ctrlKey: true })
+    expect(wrapper.find('[data-testid="tree-clipboard-hint"]').text()).toContain('已剪切账号')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'v', ctrlKey: true })
+    {
+      const emitted = wrapper.emitted('drop-account') ?? []
+      expect(emitted[emitted.length - 1]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, sourceAssignmentIndex: 0, copy: false })
+    }
+  })
+
+  it('expands a collapsed group after hovering it while dragging an account', async () => {
+    vi.useFakeTimers()
+    try {
+      const twoGroups = {
+        ...plan,
+        group_count: 2,
+        assignments: [
+          plan.assignments[0],
+          { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [], total_cost: 0 },
+        ],
+      }
+      const wrapper = mount(RelayTreeWorkbench, {
+        props: {
+          mappings: [mapping], providers, plan: twoGroups, activeMappingId: 9,
+          selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+          selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+        },
+      })
+      await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+      await wrapper.get('[data-testid="tree-group-9-1"]').trigger('dragenter', { dataTransfer: { getData: () => 'account:11' } })
+      expect(wrapper.get('[data-testid="tree-group-9-1"]').text()).not.toContain('上游账号')
+      vi.advanceTimersByTime(500)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="tree-group-9-1"]').text()).toContain('上游账号')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('emits a reviewed rename for an existing target group', async () => {

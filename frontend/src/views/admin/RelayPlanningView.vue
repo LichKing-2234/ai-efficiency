@@ -657,7 +657,7 @@ function renameTreeGroup(index: number, name: string) {
 	setTargetName(index, nextName)
 }
 
-function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: number; copy: boolean }) {
+function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: number; sourceAssignmentIndex?: number; copy: boolean }) {
 	if (!plan.value || reviewLocked.value) {
 		ElMessage.warning('当前方案已锁定，不能移动账号。')
 		return
@@ -667,7 +667,9 @@ function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: nu
 		ElMessage.warning('目标分组不在当前方案里，请刷新后重试。')
 		return
 	}
-	const source = plan.value.assignments.find((assignment) => (assignment.accounts ?? []).some((account) => account.id === payload.accountID))
+	const source = payload.sourceAssignmentIndex !== undefined
+		? plan.value.assignments.find((assignment) => assignment.index === payload.sourceAssignmentIndex && (assignment.accounts ?? []).some((account) => account.id === payload.accountID))
+		: plan.value.assignments.find((assignment) => (assignment.accounts ?? []).some((account) => account.id === payload.accountID))
 	if (!source) {
 		ElMessage.warning('这个账号不在当前方案的账号池里，先从「账号」面板加入再拖。')
 		return

@@ -70,7 +70,7 @@ const emit = defineEmits<{
   'add-group': []
   'confirm': []
   'drop-member': [payload: { userID: number; assignmentIndex: number; copy: boolean }]
-  'drop-account': [payload: { accountID: number; assignmentIndex: number; copy: boolean }]
+  'drop-account': [payload: { accountID: number; assignmentIndex: number; sourceAssignmentIndex?: number; copy: boolean }]
   'copy-member-mapping': [payload: { userID: number; mappingID: number; groupID: number }]
   'rename-group': [index: number, name: string]
   'remove-member': [userID: number]
@@ -81,13 +81,20 @@ const emit = defineEmits<{
 }>()
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
+const treeRoot = ref<HTMLElement | null>(null)
+const selectedAccount = ref<{ accountID: number; platformKey: string; groupIndex: number; name: string } | null>(null)
+const accountClipboard = ref<{ accountID: number; mode: 'copy' | 'cut'; sourcePlatformKey: string; sourceGroupIndex: number; name: string } | null>(null)
+const dragExpandTimer = ref<number | null>(null)
+const dragExpandKey = ref<string | null>(null)
 const copyKey = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
 const expandedGroups = ref<Set<string>>(new Set())
+const expansionInitialized = ref(false)
 const dragOverGroup = ref<string | null>(null)
 const draggingUserID = ref<number | null>(null)
 const draggingAccountID = ref<number | null>(null)
 const selectedGroupKey = ref<string | null>(null)
 const draggingAccountSourceKey = ref<string | null>(null)
+const draggingAccountSourceIndex = ref<number | null>(null)
 const draggingUserSourceKey = ref<string | null>(null)
 const dragCopy = ref(false)
 const dragBadge = ref<{ x: number; y: number } | null>(null)
@@ -134,17 +141,40 @@ function isSelected(platform: TreePlatform, group: TreeGroup): boolean {
   return selectedGroupKey.value === selectionKey(platform, group)
 }
 
+function focusTree() {
+  treeRoot.value?.focus({ preventScroll: true })
+}
+
+function expandGroup(platform: TreePlatform, group: TreeGroup) {
+  const key = selectionKey(platform, group)
+  if (expandedGroups.value.has(key)) return
+  const next = new Set(expandedGroups.value)
+  next.add(key)
+  expandedGroups.value = next
+}
+
 function selectGroup(platform: TreePlatform, group: TreeGroup) {
   selectedGroupKey.value = selectionKey(platform, group)
+  focusTree()
   if (!platform.active && platform.mapping) {
     pendingExpandIndex.value = group.index
     pendingPlatformKey.value = platform.key
-    const key = `${platform.key}:${group.index}`
-    const next = new Set(expandedGroups.value)
-    next.add(key)
-    expandedGroups.value = next
+    expandGroup(platform, group)
     emit('select-mapping', platform.mapping)
   }
+}
+
+function clickGroupHeader(platform: TreePlatform, group: TreeGroup) {
+  selectedGroupKey.value = selectionKey(platform, group)
+  focusTree()
+  if (!platform.active) {
+    pendingExpandIndex.value = group.index
+    pendingPlatformKey.value = platform.key
+    expandGroup(platform, group)
+    if (platform.mapping) emit('select-mapping', platform.mapping)
+    return
+  }
+  expandGroup(platform, group)
 }
 
 function accountLabel(account: RelayPlanningAccount): string {
@@ -334,29 +364,186 @@ function commitRename() {
 }
 
 function toggleGroup(platform: TreePlatform, group: TreeGroup) {
-  selectedGroupKey.value = selectionKey(platform, group)
-  if (!platform.active) {
-    pendingExpandIndex.value = group.index
-    pendingPlatformKey.value = platform.key
-    const key = `${platform.key}:${group.index}`
-    const next = new Set(expandedGroups.value)
-    next.add(key)
-    expandedGroups.value = next
-    if (platform.mapping) emit('select-mapping', platform.mapping)
-    return
-  }
-  const key = `${platform.key}:${group.index}`
+  const key = selectionKey(platform, group)
   const next = new Set(expandedGroups.value)
   if (next.has(key)) next.delete(key)
   else next.add(key)
   expandedGroups.value = next
+  focusTree()
+}
+function selectAccount(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount) {
+  if (!platform.active) return
+  const current = selectedAccount.value
+  if (!current || current.accountID !== account.id || current.platformKey !== platform.key || current.groupIndex !== group.index) {
+    accountClipboard.value = null
+  }
+  selectedAccount.value = { accountID: account.id, platformKey: platform.key, groupIndex: group.index, name: accountLabel(account) }
+  focusTree()
+}
+
+function accountRowClass(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount): string[] {
+  const classes: string[] = []
+  const current = selectedAccount.value
+  if (current && current.accountID === account.id && current.platformKey === platform.key && current.groupIndex === group.index) {
+    classes.push(accountClipboard.value?.mode === 'cut' ? 'bg-amber-50 ring-1 ring-amber-300' : 'bg-blue-50 ring-1 ring-blue-300')
+  } else {
+    classes.push('bg-white hover:bg-slate-50')
+  }
+  if (draggingAccountID.value === account.id && draggingAccountSourceKey.value === groupKey(platform, group)) {
+    classes.push(dragCopy.value ? 'opacity-100' : 'opacity-0')
+  }
+  return classes
+}
+
+function findAccountInGroup(platformKey: string, groupIndex: number, accountID: number): { platform: TreePlatform; group: TreeGroup; account: RelayPlanningAccount } | null {
+  for (const department of departments.value) {
+    for (const platform of department.platforms) {
+      if (platform.key !== platformKey) continue
+      const group = platform.groups.find((item) => item.index === groupIndex)
+      const account = group?.accounts.find((item) => item.id === accountID)
+      if (group && account) return { platform, group, account }
+    }
+  }
+  return null
+}
+
+function selectedTarget(): { platform: TreePlatform; group: TreeGroup } | null {
+  const key = selectedGroupKey.value
+  if (!key) return null
+  const [platformKey, rawIndex] = key.split(':')
+  const groupIndex = Number(rawIndex)
+  for (const department of departments.value) {
+    for (const platform of department.platforms) {
+      if (platform.key !== platformKey) continue
+      const group = platform.groups.find((item) => item.index === groupIndex)
+      if (group) return { platform, group }
+    }
+  }
+  return null
+}
+
+function clearAccountClipboard() {
+  accountClipboard.value = null
+  selectedAccount.value = null
+}
+
+function copySelectedAccount(mode: 'copy' | 'cut') {
+  if (props.reviewLocked) {
+    emit('notify', '当前方案已锁定，暂不能调整账号。')
+    return
+  }
+  const selected = selectedAccount.value
+  if (!selected) return
+  const found = findAccountInGroup(selected.platformKey, selected.groupIndex, selected.accountID)
+  if (!found) {
+    clearAccountClipboard()
+    emit('notify', '这个账号已经不在当前方案里，请重新选择。')
+    return
+  }
+  if (!found.platform.active) {
+    emit('notify', '请先等源方案加载完成。')
+    return
+  }
+  const name = accountLabel(found.account)
+  accountClipboard.value = {
+    accountID: selected.accountID,
+    mode,
+    sourcePlatformKey: selected.platformKey,
+    sourceGroupIndex: selected.groupIndex,
+    name,
+  }
+  emit('notify', mode === 'copy'
+    ? `已复制账号 ${name}，选择分组后按 ${copyKey}V 粘贴`
+    : `已剪切账号 ${name}，选择分组后按 ${copyKey}V 移动`)
+}
+
+function pasteAccountClipboard() {
+  const clipboard = accountClipboard.value
+  if (!clipboard) return
+  if (props.reviewLocked) {
+    emit('notify', '当前方案已锁定，暂不能调整账号。')
+    return
+  }
+  const target = selectedTarget()
+  if (!target) {
+    emit('notify', `请先选择一个目标分组，再按 ${copyKey}V。`)
+    return
+  }
+  if (target.platform.key !== clipboard.sourcePlatformKey) {
+    emit('notify', '账号暂不支持跨方案复制或移动。')
+    return
+  }
+  if (!target.platform.active) {
+    emit('notify', '目标方案还在加载，请稍后再试。')
+    return
+  }
+  const source = findAccountInGroup(clipboard.sourcePlatformKey, clipboard.sourceGroupIndex, clipboard.accountID)
+  if (!source) {
+    clearAccountClipboard()
+    emit('notify', '源账号已经不在当前方案里，请重新复制。')
+    return
+  }
+  if (target.group.index === clipboard.sourceGroupIndex) {
+    emit('notify', '已经在这个分组里了。')
+    return
+  }
+  if (target.group.accounts.some((account) => account.id === clipboard.accountID)) {
+    emit('notify', '目标分组已经有这个账号，没有重复添加。')
+    return
+  }
+  expandGroup(target.platform, target.group)
+  emit('drop-account', {
+    accountID: clipboard.accountID,
+    assignmentIndex: target.group.index,
+    sourceAssignmentIndex: clipboard.sourceGroupIndex,
+    copy: clipboard.mode === 'copy',
+  })
+  if (clipboard.mode === 'cut') clearAccountClipboard()
+}
+
+function handleTreeKeydown(event: KeyboardEvent) {
+  if (!event.metaKey && !event.ctrlKey) return
+  if (event.repeat) return
+  const target = event.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
+  const key = event.key.toLowerCase()
+  const isCopy = key === 'c' || event.code === 'KeyC'
+  const isCut = key === 'x' || event.code === 'KeyX'
+  const isPaste = key === 'v' || event.code === 'KeyV'
+  if (isCopy) {
+    if (!selectedAccount.value) return
+    event.preventDefault()
+    copySelectedAccount('copy')
+    return
+  }
+  if (isCut) {
+    if (!selectedAccount.value) return
+    event.preventDefault()
+    copySelectedAccount('cut')
+    return
+  }
+  if (isPaste) {
+    if (!accountClipboard.value) return
+    event.preventDefault()
+    pasteAccountClipboard()
+  }
 }
 
 watch(() => props.activeMappingId, async () => {
   const platformKey = pendingPlatformKey.value ?? (props.activeMappingId ? String(props.activeMappingId) : null)
   const groupIndex = pendingExpandIndex.value ?? 0
-  expandedGroups.value = platformKey ? new Set([`${platformKey}:${groupIndex}`]) : new Set()
-  selectedGroupKey.value = platformKey ? `${platformKey}:${groupIndex}` : null
+  if (platformKey) {
+    const key = `${platformKey}:${groupIndex}`
+    const hasActiveExpansion = Array.from(expandedGroups.value).some((item) => item.startsWith(`${platformKey}:`))
+    if (pendingExpandIndex.value !== null || !hasActiveExpansion) {
+      const next = new Set(expandedGroups.value)
+      next.add(key)
+      expandedGroups.value = next
+    }
+    selectedGroupKey.value = key
+  } else {
+    selectedGroupKey.value = null
+  }
   pendingExpandIndex.value = null
   pendingPlatformKey.value = null
   activeTab.value = 'unassigned'
@@ -366,13 +553,16 @@ watch(() => props.activeMappingId, async () => {
 
 watch(() => props.plan, (plan) => {
   if (plan && !props.activeMappingId) {
-    expandedGroups.value = new Set(['new:0'])
+    const next = new Set(expandedGroups.value)
+    next.add('new:0')
+    expandedGroups.value = next
     selectedGroupKey.value = 'new:0'
   }
 }, { immediate: true })
 
 watch(() => props.mappings, (list) => {
-  if (expandedGroups.value.size > 0 || !list.length) return
+  if (expansionInitialized.value || !list.length) return
+  expansionInitialized.value = true
   const active = list.find((mapping) => mapping.id === props.activeMappingId) ?? list[0]
   if (!active) return
   expandedGroups.value = new Set([`${active.id}:0`])
@@ -387,12 +577,13 @@ function startDrag(event: DragEvent, userID: number, sourceKey: string | null = 
   dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
 }
 
-function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string) {
+function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string, sourceIndex: number) {
   if (!event.dataTransfer) return
   event.dataTransfer.effectAllowed = 'copyMove'
   event.dataTransfer.setData('text/plain', `account:${accountID}`)
   draggingAccountID.value = accountID
   draggingAccountSourceKey.value = sourceKey
+  draggingAccountSourceIndex.value = sourceIndex
   dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
   dragBadge.value = null
 }
@@ -402,6 +593,7 @@ function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) 
   const next = event.relatedTarget as Node | null
   if (current && next && current.contains(next)) return
   if (dragOverGroup.value === groupKey(platform, group)) dragOverGroup.value = null
+  if (dragExpandKey.value === selectionKey(platform, group)) clearDragExpandTimer()
 }
 
 function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string; textTone: string } | null {
@@ -436,12 +628,44 @@ function updateDragCopy(event: DragEvent) {
   dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
   dragBadge.value = draggingAccountID.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
 }
+function clearDragExpandTimer() {
+  if (dragExpandTimer.value !== null) {
+    window.clearTimeout(dragExpandTimer.value)
+    dragExpandTimer.value = null
+  }
+  dragExpandKey.value = null
+}
+
+function scheduleGroupExpand(platform: TreePlatform, group: TreeGroup) {
+  if (!draggingUserID.value && !draggingAccountID.value) return
+  if (isExpanded(platform, group)) return
+  const key = selectionKey(platform, group)
+  if (dragExpandKey.value === key) return
+  clearDragExpandTimer()
+  dragExpandKey.value = key
+  dragExpandTimer.value = window.setTimeout(() => {
+    dragExpandTimer.value = null
+    dragExpandKey.value = null
+    if (!draggingUserID.value && !draggingAccountID.value) return
+    if (dragOverGroup.value !== groupKey(platform, group)) return
+    expandGroup(platform, group)
+  }, 350)
+}
+
+function enterGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
+  dragOverGroup.value = groupKey(platform, group)
+  updateDragCopy(event)
+  const canAcceptDrag = platform.active || (Boolean(draggingUserID.value) && dragCopy.value)
+  if (canAcceptDrag) scheduleGroupExpand(platform, group)
+}
 
 function clearDragState() {
+  clearDragExpandTimer()
   draggingUserID.value = null
   draggingUserSourceKey.value = null
   draggingAccountID.value = null
   draggingAccountSourceKey.value = null
+  draggingAccountSourceIndex.value = null
   dragBadge.value = null
   dragCopy.value = false
 }
@@ -459,6 +683,7 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
   }
   if (!platform.active) {
     if (kind === 'user' && copy && platform.mapping && group.targetGroupID) {
+      expandGroup(platform, group)
       emit('copy-member-mapping', {
         userID: targetID,
         mappingID: platform.mapping.id,
@@ -478,10 +703,12 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
     return
   }
   selectedGroupKey.value = `${groupKey(platform, group).split(':').slice(0, 2).join(':')}`
+  expandGroup(platform, group)
   if (kind === 'account') {
     emit('drop-account', {
       accountID: targetID,
       assignmentIndex: group.index,
+      sourceAssignmentIndex: draggingAccountSourceIndex.value ?? undefined,
       copy,
     })
     clearDragState()
@@ -524,11 +751,22 @@ function reviewLockedMessage() {
 </script>
 
 <template>
-  <section class="rounded-lg border border-slate-200 bg-white shadow-sm" data-testid="relay-tree-workbench">
+  <section ref="treeRoot" tabindex="-1" class="rounded-lg border border-slate-200 bg-white shadow-sm outline-none" data-testid="relay-tree-workbench" @keydown="handleTreeKeydown">
     <div class="flex flex-wrap items-center gap-2 border-b border-slate-100 px-4 py-3">
       <div class="text-sm font-semibold text-slate-900">Relay 分组树</div>
       <span class="text-xs text-slate-500">{{ activeMapping ? `${activeMapping.department_name} · ${activeMapping.platform}` : plan ? `${plan.department_name} · ${plan.platform}` : '选择一个方案开始' }}</span>
       <button v-if="canUndo" type="button" class="ml-auto rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
+    </div>
+
+    <div v-if="accountClipboard" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-blue-100 bg-blue-50 px-4 py-1.5 text-[10px] text-blue-700" data-testid="tree-clipboard-hint">
+      <span class="font-medium">{{ accountClipboard.mode === 'copy' ? '已复制账号' : '已剪切账号' }} {{ accountClipboard.name }}</span>
+      <span class="text-blue-600/80">选择分组后按 {{ copyKey }}V {{ accountClipboard.mode === 'copy' ? '复制' : '移动' }}</span>
+      <button type="button" class="ml-auto rounded px-1 text-blue-500 hover:bg-blue-100" @click="clearAccountClipboard">取消</button>
+    </div>
+    <div v-else-if="selectedAccount" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-slate-100 bg-slate-50 px-4 py-1.5 text-[10px] text-slate-500" data-testid="tree-account-selection-hint">
+      <span class="font-medium text-slate-700">已选账号 {{ selectedAccount.name }}</span>
+      <span>{{ copyKey }}C 复制 · {{ copyKey }}X 剪切；再选目标分组按 {{ copyKey }}V</span>
+      <button type="button" class="ml-auto rounded px-1 text-slate-400 hover:bg-slate-100" @click="clearAccountClipboard">取消</button>
     </div>
 
     <div v-if="loading" class="px-4 py-10 text-center text-sm text-slate-400">加载中…</div>
@@ -556,13 +794,13 @@ function reviewLockedMessage() {
               @click="selectGroup(platform, group)"
               @mouseenter="platform.mapping && emit('prefetch-mapping', platform.mapping)"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
-              @dragenter.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy($event)"
+              @dragenter.prevent="enterGroup($event, platform, group)"
               @dragover.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy($event)"
               @dragleave="leaveGroup($event, platform, group)"
               @drop="dropOnGroup($event, platform, group)"
             >
-              <div class="flex cursor-pointer select-none flex-wrap items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">
-                <span class="w-3 text-[9px] text-slate-400">{{ isExpanded(platform, group) ? '▼' : '▶' }}</span>
+              <div class="flex cursor-pointer select-none flex-wrap items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="clickGroupHeader(platform, group)">
+                <button type="button" class="flex h-5 w-4 items-center justify-center rounded text-[9px] text-slate-400 hover:bg-slate-100 hover:text-slate-600" :aria-label="isExpanded(platform, group) ? '收起分组' : '展开分组'" :data-testid="`tree-group-toggle-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">{{ isExpanded(platform, group) ? '▼' : '▶' }}</button>
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
                 <template v-if="editingGroupIndex === group.index">
                   <input v-model="editingGroupName" class="min-w-0 flex-1 rounded border border-blue-300 px-1 py-0.5 text-xs text-slate-800 outline-none" :data-testid="`tree-group-rename-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="editingGroupIndex = null" @blur="commitRename" />
@@ -591,8 +829,8 @@ function reviewLockedMessage() {
                   <span v-if="!platform.active" class="ml-auto font-normal text-slate-400">只读 · 点分组加载后可拖拽</span>
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
-                  <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
-                    <div class="flex select-none items-center gap-2 rounded bg-white px-1 text-[11px] transition-opacity" :class="draggingAccountID === account.id && draggingAccountSourceKey === groupKey(platform, group) ? (dragCopy ? 'opacity-100' : 'opacity-0') : ''" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group))" @dragend="clearDragState()">
+                  <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5" @click="selectAccount(platform, group, account)">
+                    <div class="flex select-none items-center gap-2 rounded px-1 text-[11px] transition-opacity" :class="accountRowClass(platform, group, account)" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group), group.index)" @dragend="clearDragState()">
                       <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
                       <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
