@@ -2198,11 +2198,11 @@ onBeforeUnmount(() => {
           <div class="max-h-72 overflow-auto rounded border border-slate-200">
             <table class="w-full min-w-[680px] text-left text-[11px]" data-testid="tree-issue-table">
               <thead class="sticky top-0 bg-slate-50 text-[10px] text-slate-500">
-                <tr><th class="px-3 py-2 font-semibold">类型</th><th class="px-3 py-2 font-semibold">成员</th><th class="px-3 py-2 font-semibold">当前分组</th><th class="px-3 py-2 font-semibold">平台目标</th><th class="px-3 py-2 font-semibold">说明</th></tr>
+                <tr><th class="w-[104px] whitespace-nowrap px-3 py-2 font-semibold">类型</th><th class="px-3 py-2 font-semibold">成员</th><th class="px-3 py-2 font-semibold">当前分组</th><th class="px-3 py-2 font-semibold">平台目标</th><th class="px-3 py-2 font-semibold">说明</th></tr>
               </thead>
               <tbody>
                 <tr v-for="(row, index) in treeIssueRows" :key="index" class="border-t border-slate-100 align-top">
-                  <td class="px-3 py-2"><span class="rounded px-1.5 py-0.5 text-[9px] font-semibold" :class="row.kind === '未纳管成员' ? 'bg-amber-50 text-amber-700' : row.kind === '分组不一致' ? 'bg-red-50 text-red-700' : row.kind === '成员缺失' ? 'bg-red-50 text-red-700' : 'bg-slate-100 text-slate-600'">{{ row.kind }}</span></td>
+                  <td class="whitespace-nowrap px-3 py-2"><span class="whitespace-nowrap rounded px-1.5 py-0.5 text-[9px] font-semibold" :class="row.kind === '未纳管成员' ? 'bg-amber-50 text-amber-700' : row.kind === '分组不一致' ? 'bg-red-50 text-red-700' : row.kind === '成员缺失' ? 'bg-red-50 text-red-700' : 'bg-slate-100 text-slate-600'">{{ row.kind }}</span></td>
                   <td class="px-3 py-2"><div class="break-all text-slate-700">{{ row.member }}</div><div v-if="row.memberID" class="mt-0.5 text-[9px] text-slate-400">#{{ row.memberID }}</div></td>
                   <td class="px-3 py-2 text-slate-600">{{ row.current }}</td>
                   <td class="px-3 py-2 text-slate-600">{{ row.expected }}</td>
