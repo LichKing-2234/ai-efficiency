@@ -181,6 +181,16 @@ function groupMetric(group: TreeGroup) {
   }
 }
 
+function groupWeekCost(group: TreeGroup): number {
+  return group.members.reduce((sum, member) => sum + Number(member.weekCost || 0), 0)
+}
+
+function groupTotalCost(group: TreeGroup, platform: TreePlatform): number | undefined {
+  if (!platform.active || !props.plan) return undefined
+  const assignment = props.plan.assignments.find((item) => item.index === group.index)
+  return assignment ? Number(assignment.total_cost || 0) : undefined
+}
+
 function groupDisplayName(id: number | undefined, fallback?: string): string {
   if (fallback) return fallback
   if (id) return groupNames.value.get(id) ?? `分组 #${id}`
@@ -532,7 +542,7 @@ function reviewLockedMessage() {
               @dragleave="leaveGroup($event, platform, group)"
               @drop="dropOnGroup($event, platform, group)"
             >
-              <div class="flex cursor-pointer select-none items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">
+              <div class="flex cursor-pointer select-none flex-wrap items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">
                 <span class="w-3 text-[9px] text-slate-400">{{ isExpanded(platform, group) ? '▼' : '▶' }}</span>
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
                 <template v-if="editingGroupIndex === group.index">
@@ -545,6 +555,7 @@ function reviewLockedMessage() {
                 <span v-if="!platform.active && pendingPlatformKey === platform.key && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.accountsKnown ? `${group.accounts.length} 账号` : '账号 —' }}</span>
+                <span v-if="groupWeekCost(group) > 0" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">本周 ${{ groupWeekCost(group).toFixed(2) }}</span>
               </div>
               <div v-if="platform.active && groupMetric(group).hasData" class="flex flex-wrap gap-3 px-2 pb-1 text-[9px] text-slate-500" data-testid="tree-group-metrics">
                 <span>并发 <b class="text-slate-700">{{ groupMetric(group).current }}/{{ groupMetric(group).max }}</b></span>
@@ -552,6 +563,7 @@ function reviewLockedMessage() {
                 <span v-if="groupMetric(group).used5h !== undefined">5h 余 <b class="text-slate-700">{{ groupMetric(group).used5h }}%</b></span>
                 <span>券 <b class="text-slate-700">{{ groupMetric(group).reset }}</b></span>
                 <span v-if="groupMetric(group).health !== undefined">组健康 <b class="text-slate-700">{{ groupMetric(group).health }}</b> · 1h</span>
+                <span v-if="groupTotalCost(group, platform) !== undefined">30天 <b class="text-slate-700">${{ groupTotalCost(group, platform)!.toFixed(2) }}</b><template v-if="Number(props.plan?.weekly_cost_target || 0) > 0">/{{ Number(props.plan?.weekly_cost_target).toFixed(2) }}</template></span>
               </div>
 
               <div v-if="isExpanded(platform, group)" class="border-t border-slate-100 bg-white px-2 py-1.5">
