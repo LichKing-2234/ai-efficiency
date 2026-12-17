@@ -185,6 +185,49 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.find('[data-testid="tree-group-metrics"]').text()).toContain('组健康 92')
   })
 
+  it('emits drop-account when an account is dragged to another group', async () => {
+    const twoGroups = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        plan.assignments[0],
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [], total_cost: 0 },
+      ],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping],
+        providers,
+        plan: twoGroups as typeof plan,
+        activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]),
+        removedUserIds: new Set<number>(),
+        removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(),
+        reviewLocked: false,
+        loading: false,
+      },
+    })
+    await wrapper.find('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+    await wrapper.find('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' }, altKey: false })
+    expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: false })
+  })
+
+  it('emits a reviewed rename for an existing target group', async () => {
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping], providers, plan, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.find('[data-testid="tree-group-rename-trigger-9-0"]').trigger('click')
+    const input = wrapper.find('[data-testid="tree-group-rename-9-0"]')
+    await input.setValue('基础资源-新')
+    await input.trigger('keydown.enter')
+    expect(wrapper.emitted('rename-group')?.[0]).toEqual([0, '基础资源-新'])
+  })
+
 })
 
 describe('RelayPlanDiffDialog', () => {
