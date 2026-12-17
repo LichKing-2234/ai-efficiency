@@ -519,7 +519,7 @@ async function startTreeRepair() {
 	}
 }
 
-function prefetchFirstTreeMappings(limit = 2) {
+function prefetchFirstTreeMappings(limit = 3) {
 	const candidates = [...mappings.value]
 		.filter((mapping) => mapping.status === 'active' && !mapping.active_operation && mapping.platform.toLowerCase() === 'openai')
 		.sort((left, right) => String(left.department_name || '').localeCompare(String(right.department_name || ''), 'zh-CN'))
