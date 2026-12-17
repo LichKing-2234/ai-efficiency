@@ -196,7 +196,7 @@ func TestAdminUsersStartSubscriptionJobUsesCurrentAccessStatusFilter(t *testing.
 		SetAuthSource("ldap").
 		SetRole("user").
 		SetRelayUserID(42).
-		SetTokenValidAfter(time.Date(2026, 6, 26, 9, 0, 0, 0, time.UTC)).
+		SetRelayDisabledAt(time.Date(2026, 6, 26, 9, 0, 0, 0, time.UTC)).
 		SaveX(ctx)
 	client.User.Create().
 		SetUsername("bob").

@@ -607,7 +607,7 @@ func createTargetUser(t *testing.T, client *ent.Client, username, email string, 
 		builder.SetRelayAuthPassword(relayPassword)
 	}
 	if disabledAt != nil {
-		builder.SetTokenValidAfter(*disabledAt)
+		builder.SetRelayDisabledAt(*disabledAt)
 	}
 	user, err := builder.Save(context.Background())
 	if err != nil {

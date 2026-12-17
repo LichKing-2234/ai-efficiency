@@ -25,13 +25,20 @@ type OffboardingFact struct {
 }
 
 // Disabled is the canonical locally-disabled predicate: a user is inactive when
-// their relay token was revoked, their relay access was disabled, or a
-// disable-relay-user offboarding action succeeded.
+// their relay access was disabled or a disable-relay-user offboarding action
+// succeeded.
+//
+// users.token_valid_after is deliberately not part of this predicate. It is a
+// token freshness floor written by OIDC back-channel logout, directory
+// offboarding, and team-account session revocation, so it also advances when an
+// ordinary logout ends an SSO session. Reading it as "this account is disabled"
+// marked active owners and approvers inactive until the floor was cleared by
+// hand. Token revocation is enforced by auth.ValidateAccessToken, not here.
 func Disabled(u *ent.User, offboardingSucceeded bool) bool {
 	if u == nil {
 		return true
 	}
-	return u.TokenValidAfter != nil || u.RelayDisabledAt != nil || offboardingSucceeded
+	return u.RelayDisabledAt != nil || offboardingSucceeded
 }
 
 func Derive(u *ent.User, relayPassword string, offboardingSucceeded bool) string {
@@ -47,17 +54,15 @@ func Derive(u *ent.User, relayPassword string, offboardingSucceeded bool) string
 func ApplyFilter(query *ent.UserQuery, status string) (*ent.UserQuery, error) {
 	switch status {
 	case StatusDisabled:
-		return query.Where(entuser.Or(entuser.TokenValidAfterNotNil(), entuser.RelayDisabledAtNotNil(), succeededOffboardingActionExists())), nil
+		return query.Where(entuser.Or(entuser.RelayDisabledAtNotNil(), succeededOffboardingActionExists())), nil
 	case StatusConfigured:
 		return query.Where(
-			entuser.TokenValidAfterIsNil(),
 			entuser.RelayDisabledAtIsNil(),
 			relayPasswordHasNonBlankValue(),
 			succeededOffboardingActionNotExists(),
 		), nil
 	case StatusMissingCredential:
 		return query.Where(
-			entuser.TokenValidAfterIsNil(),
 			entuser.RelayDisabledAtIsNil(),
 			entuser.Or(entuser.RelayAuthPasswordIsNil(), relayPasswordIsBlank()),
 			succeededOffboardingActionNotExists(),

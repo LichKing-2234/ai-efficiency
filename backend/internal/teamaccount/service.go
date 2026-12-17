@@ -28,6 +28,7 @@ import (
 	entteamaccount "github.com/ai-efficiency/backend/ent/teamaccount"
 	entteamaccountmanager "github.com/ai-efficiency/backend/ent/teamaccountmanager"
 	entuser "github.com/ai-efficiency/backend/ent/user"
+	"github.com/ai-efficiency/backend/internal/adminuseraccess"
 	"github.com/ai-efficiency/backend/internal/directoryfacts"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -988,6 +989,11 @@ func (s *Service) hydrateOwners(ctx context.Context, accounts []Account) {
 	for _, user := range users {
 		byID[user.ID] = user
 	}
+	offboarding, err := adminuseraccess.OffboardingFactsForUsers(ctx, s.client, ids)
+	if err != nil {
+		// Owner identity stays useful even when the offboarding audit read fails.
+		offboarding = nil
+	}
 	for index := range accounts {
 		user := byID[accounts[index].OwnerUserID]
 		if user == nil {
@@ -995,7 +1001,7 @@ func (s *Service) hydrateOwners(ctx context.Context, accounts []Account) {
 		}
 		accounts[index].OwnerUsername = user.Username
 		accounts[index].OwnerEmail = user.Email
-		accounts[index].OwnerDisabled = user.TokenValidAfter != nil || user.RelayDisabledAt != nil
+		accounts[index].OwnerDisabled = adminuseraccess.Disabled(user, offboarding[user.ID].Succeeded)
 	}
 }
 
