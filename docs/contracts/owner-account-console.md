@@ -23,8 +23,10 @@ Ownership is **derived on every request; it is never stored**:
   Relay provider.
 - A non-matching account returns `404 account-not-found`; a locally disabled or
   offboarded user returns `403 owner-inactive` and sees no accounts. The
-  canonical disabled predicate covers token revocation, Relay disablement, and
-  a succeeded offboarding action.
+  canonical disabled predicate covers local Relay disablement and a succeeded
+  offboarding action. `users.token_valid_after` is a token freshness floor, not
+  a disable marker: OIDC back-channel logout advances it on ordinary logout, so
+  it must never hide the console.
 - Because the account name is admin-editable, renaming an account to another
   person's email grants that person access. Operators keep account names equal
   to the owner's email. If the two fields match different local users, both

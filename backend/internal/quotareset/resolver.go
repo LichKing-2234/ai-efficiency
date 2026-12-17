@@ -351,7 +351,9 @@ func (f *workflowDirectoryFacts) representativeApprovers(departmentID string, re
 }
 
 func workflowCandidateUsable(user *directoryfacts.User, member *directoryfacts.Member) bool {
-	return user != nil && member != nil && strings.EqualFold(strings.TrimSpace(member.Status), "active") && user.RelayDisabledAt == nil && user.TokenValidAfter == nil
+	// A token freshness floor is not a disable marker: signing out of the SSO
+	// session must not remove an active colleague from the approval workflow.
+	return user != nil && member != nil && strings.EqualFold(strings.TrimSpace(member.Status), "active") && user.RelayDisabledAt == nil
 }
 
 func workflowApprover(user *directoryfacts.User, member *directoryfacts.Member) WorkflowApprover {

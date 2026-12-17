@@ -110,30 +110,46 @@ func TestOwnerAccountOwnershipMatchingAndInactiveOwner(t *testing.T) {
 	}
 }
 
-// TestOwnerAccountLocallyDisabledPredicates covers every canonical local
-// disable signal: revoked relay token, disabled relay access, and a succeeded
-// disable-relay-user offboarding action.
+// TestOwnerAccountLocallyDisabledPredicates covers the canonical local disable
+// signals: disabled relay access and a succeeded disable-relay-user
+// offboarding action. A token freshness floor is not a disable signal.
 func TestOwnerAccountLocallyDisabledPredicates(t *testing.T) {
-	t.Run("token revoked", func(t *testing.T) {
+	t.Run("token freshness floor alone stays active", func(t *testing.T) {
 		env := setupOwnerAccountEnv(t, nil)
 		env.upstream.setAccounts(ownerAccountWire(11, "Alice", "alice@example.com", "openai", "oauth"))
-		if err := env.client.User.UpdateOneID(env.alice.ID).SetTokenValidAfter(time.Now()).Exec(context.Background()); err != nil {
-			t.Fatalf("revoke alice token: %v", err)
+		// OIDC back-channel logout advances this floor without disabling the
+		// account. The current session was issued afterwards, so auth passes and
+		// the owner must still see the console.
+		if err := env.client.User.UpdateOneID(env.alice.ID).
+			SetTokenValidAfter(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)).
+			Exec(context.Background()); err != nil {
+			t.Fatalf("set alice token floor: %v", err)
 		}
-		// The auth middleware also enforces token validity, so the route may
-		// answer 401 before the service runs. The service predicate itself must
-		// still classify the owner as inactive.
-		inactive := env.request(http.MethodGet, "/api/v1/user/owner-accounts", nil, env.aliceAuth)
-		if inactive.Code != http.StatusUnauthorized && inactive.Code != http.StatusForbidden {
-			t.Fatalf("list status = %d, want 401 or 403", inactive.Code)
+		active := env.request(http.MethodGet, "/api/v1/user/owner-accounts/scope", nil, env.aliceAuth)
+		if active.Code != http.StatusOK {
+			t.Fatalf("scope status = %d, want 200, body: %s", active.Code, active.Body.String())
 		}
-		if _, err := env.service.Scope(context.Background(), env.alice.ID); err == nil {
-			t.Fatal("service accepted an owner with a revoked relay token")
-		} else {
-			var classified *owneraccount.Error
-			if !errors.As(err, &classified) || classified.Code != "owner-inactive" {
-				t.Fatalf("service scope error = %v, want owner-inactive", err)
-			}
+		if got := env.data(t, active)["account_count"]; got != float64(1) {
+			t.Fatalf("account_count = %v, want 1", got)
+		}
+		response, err := env.service.Scope(context.Background(), env.alice.ID)
+		if err != nil {
+			t.Fatalf("service scope rejected a token-floor-only owner: %v", err)
+		}
+		if response.AccountCount != 1 {
+			t.Fatalf("service account_count = %d, want 1", response.AccountCount)
+		}
+	})
+
+	t.Run("relay access disabled", func(t *testing.T) {
+		env := setupOwnerAccountEnv(t, nil)
+		env.upstream.setAccounts(ownerAccountWire(11, "Alice", "alice@example.com", "openai", "oauth"))
+		if err := env.client.User.UpdateOneID(env.alice.ID).SetRelayDisabledAt(time.Now()).Exec(context.Background()); err != nil {
+			t.Fatalf("disable alice relay access: %v", err)
+		}
+		inactive := env.request(http.MethodGet, "/api/v1/user/owner-accounts/scope", nil, env.aliceAuth)
+		if inactive.Code != http.StatusForbidden || env.errorCode(t, inactive) != "owner-inactive" {
+			t.Fatalf("scope = %d/%s, want 403/owner-inactive", inactive.Code, env.errorCode(t, inactive))
 		}
 	})
 

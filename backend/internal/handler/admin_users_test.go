@@ -703,9 +703,9 @@ func TestAdminUsersListAccessStatusAndFilter(t *testing.T) {
 	ctx := context.Background()
 
 	if _, err := env.client.User.UpdateOneID(fixture.aliceID).
-		SetTokenValidAfter(time.Date(2026, 6, 26, 9, 0, 0, 0, time.UTC)).
+		SetRelayDisabledAt(time.Date(2026, 6, 26, 9, 0, 0, 0, time.UTC)).
 		Save(ctx); err != nil {
-		t.Fatalf("revoke alice tokens: %v", err)
+		t.Fatalf("disable alice relay access: %v", err)
 	}
 	if _, err := env.client.User.Create().
 		SetUsername("dana").
@@ -741,8 +741,8 @@ func TestAdminUsersListAccessStatusAndFilter(t *testing.T) {
 	if row["username"] != "alice" || row["access_status"] != "disabled" {
 		t.Fatalf("disabled row = %+v, want alice disabled", row)
 	}
-	if row["token_valid_after"] == nil {
-		t.Fatalf("disabled row missing token_valid_after: %+v", row)
+	if row["relay_disabled_at"] == nil {
+		t.Fatalf("disabled row missing relay_disabled_at: %+v", row)
 	}
 
 	w = doFullRequest(env, http.MethodGet, "/api/v1/admin/users?access_status=configured&page=1&page_size=20", nil)
