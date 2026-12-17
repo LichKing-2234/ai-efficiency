@@ -923,6 +923,9 @@ onBeforeUnmount(() => {
                     <div v-if="providerTestResult?.response" class="mt-3 rounded-md bg-gray-50 p-3 text-sm text-gray-700">
                       {{ providerTestResult.response }}
                     </div>
+                    <p v-if="providerTestResult?.relay_client_request_id" data-testid="user-provider-test-relay-id" class="mt-2 break-all text-xs text-gray-600">
+                      {{ t('user.relayCorrelationId') }} <code>{{ providerTestResult.relay_client_request_id }}</code>
+                    </p>
                   </div>
                 </div>
                 <div v-else class="mt-4 rounded-md border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">

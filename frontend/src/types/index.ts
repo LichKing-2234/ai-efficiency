@@ -492,6 +492,7 @@ export interface UserProviderTestResult {
   success: boolean
   message: string
   response?: string
+  relay_client_request_id?: string
 }
 
 export interface AdminUser {

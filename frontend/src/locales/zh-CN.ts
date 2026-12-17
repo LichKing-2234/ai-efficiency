@@ -651,6 +651,7 @@ const zhCN = {
   'user.modelLoadFailed': '模型列表加载失败，可手动输入模型。',
   'user.createKeyBeforeModelList': '请先为这个接入组创建 API Key，再加载模型选项。',
   'user.testing': '测试中...',
+  'user.relayCorrelationId': 'Relay 请求关联 ID',
   'user.commandReference': '高级命令参考',
   'user.commandReferenceHelp': '这里放的是排查和补传时才需要的命令。',
   'user.alternateInstall': '备用系统安装命令',

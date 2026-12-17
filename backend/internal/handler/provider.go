@@ -557,26 +557,20 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		return
 	}
 	resp, err := protocolCompleter.CompletionForProtocol(ctx, platform, protocol, testReq)
-	if err != nil {
-		pkg.Success(c, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
+	data := gin.H{"success": false}
+	if correlation := relay.CompletionClientRequestID(resp, err); correlation != "" {
+		data["relay_client_request_id"] = correlation
 	}
-	if resp == nil || strings.TrimSpace(resp.Content) == "" {
-		pkg.Success(c, gin.H{
-			"success": false,
-			"message": fmt.Sprintf("relay: %s returned empty assistant text", protocol),
-		})
-		return
+	switch {
+	case err != nil:
+		data["message"] = err.Error()
+	case resp == nil || strings.TrimSpace(resp.Content) == "":
+		data["message"] = fmt.Sprintf("relay: %s returned empty assistant text", protocol)
+	default:
+		data["success"] = true
+		data["message"] = "Connection successful"
+		data["response"] = strings.TrimSpace(resp.Content)
 	}
-
-	data := gin.H{
-		"success": true,
-		"message": "Connection successful",
-	}
-	data["response"] = strings.TrimSpace(resp.Content)
 	pkg.Success(c, data)
 }
 

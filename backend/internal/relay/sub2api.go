@@ -1228,10 +1228,10 @@ func (s *sub2apiRelay) UpdateUserPassword(ctx context.Context, userID int64, pas
 }
 
 func (s *sub2apiRelay) ChatCompletion(ctx context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
-	return s.chatCompletion(ctx, req, relayErrorMessageSuffix, false)
+	return s.chatCompletion(ctx, s.client, req, relayErrorMessageSuffix, false)
 }
 
-func (s *sub2apiRelay) chatCompletion(ctx context.Context, req ChatCompletionRequest, errorSuffix func(io.Reader) string, requireTerminal bool) (*ChatCompletionResponse, error) {
+func (s *sub2apiRelay) chatCompletion(ctx context.Context, client *http.Client, req ChatCompletionRequest, errorSuffix func(io.Reader) string, requireTerminal bool) (result *ChatCompletionResponse, failure error) {
 	req.Model = s.inferenceModel()
 
 	body, err := json.Marshal(req)
@@ -1246,7 +1246,10 @@ func (s *sub2apiRelay) chatCompletion(ctx context.Context, req ChatCompletionReq
 	httpReq.Header.Set("Authorization", "Bearer "+s.inferenceAPIKey())
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := s.client.Do(httpReq)
+	resp, err := client.Do(httpReq)
+	if client != s.client {
+		defer captureCompletionClientRequestID(httpReq, resp, &result, &failure)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("relay: chat completion: %w", err)
 	}
@@ -1279,47 +1282,52 @@ func (s *sub2apiRelay) chatCompletion(ctx context.Context, req ChatCompletionReq
 // that sub2api exposes for the selected group platform.
 func (s *sub2apiRelay) ChatCompletionForPlatform(ctx context.Context, platform string, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
 	if isClaudePlatform(platform) {
-		return s.anthropicMessages(ctx, req, "", false)
+		return s.anthropicMessages(ctx, s.client, req, "", false)
 	}
 	switch strings.ToLower(strings.TrimSpace(platform)) {
 	case "gemini":
-		return s.geminiGenerateContent(ctx, req, "")
+		return s.geminiGenerateContent(ctx, s.client, req, "")
 	case "antigravity":
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "gemini") ||
 			strings.HasPrefix(strings.ToLower(s.inferenceModel()), "gemini") {
-			return s.geminiGenerateContent(ctx, req, "/antigravity")
+			return s.geminiGenerateContent(ctx, s.client, req, "/antigravity")
 		}
-		return s.anthropicMessages(ctx, req, "/antigravity", false)
+		return s.anthropicMessages(ctx, s.client, req, "/antigravity", false)
 	default:
 		return s.ChatCompletion(ctx, req)
 	}
 }
 
 func (s *sub2apiRelay) CompletionForProtocol(ctx context.Context, platform, protocol string, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
+	if s.client == nil {
+		return nil, fmt.Errorf("relay: HTTP client is required for a Connection Test")
+	}
 	stream := false
 	req.Stream = &stream
+	client := *s.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case ProtocolResponses:
-		return s.openAIResponses(ctx, req, strings.EqualFold(strings.TrimSpace(platform), "openai"))
+		return s.openAIResponses(ctx, &client, req, strings.EqualFold(strings.TrimSpace(platform), "openai"))
 	case ProtocolChatCompletions:
-		return s.chatCompletion(ctx, req, relayProbeErrorMessageSuffix, true)
+		return s.chatCompletion(ctx, &client, req, relayProbeErrorMessageSuffix, true)
 	case ProtocolMessages:
 		normalizedPlatform := strings.ToLower(strings.TrimSpace(platform))
 		routePrefix := ""
 		if normalizedPlatform == "antigravity" {
 			routePrefix = "/antigravity"
 		}
-		return s.anthropicMessages(ctx, req, routePrefix, isClaudePlatform(platform))
+		return s.anthropicMessages(ctx, &client, req, routePrefix, isClaudePlatform(platform))
 	case ProtocolGenerateContent:
-		return s.geminiGenerateContent(ctx, req, "")
+		return s.geminiGenerateContent(ctx, &client, req, "")
 	case ProtocolAntigravityGenerateContent:
-		return s.geminiGenerateContent(ctx, req, "/antigravity")
+		return s.geminiGenerateContent(ctx, &client, req, "/antigravity")
 	default:
 		return nil, fmt.Errorf("relay: unsupported completion protocol %q", protocol)
 	}
 }
 
-func (s *sub2apiRelay) openAIResponses(ctx context.Context, req ChatCompletionRequest, applyCodexIdentity bool) (*ChatCompletionResponse, error) {
+func (s *sub2apiRelay) openAIResponses(ctx context.Context, client *http.Client, req ChatCompletionRequest, applyCodexIdentity bool) (result *ChatCompletionResponse, failure error) {
 	prompt := firstUserMessage(req.Messages)
 	if prompt == "" {
 		prompt = "Hi"
@@ -1354,7 +1362,8 @@ func (s *sub2apiRelay) openAIResponses(ctx context.Context, req ChatCompletionRe
 		httpReq.Header.Set("X-Codex-Window-ID", uuid.NewString())
 	}
 
-	resp, err := s.client.Do(httpReq)
+	resp, err := client.Do(httpReq)
+	defer captureCompletionClientRequestID(httpReq, resp, &result, &failure)
 	if err != nil {
 		return nil, fmt.Errorf("relay: responses: %w", err)
 	}
@@ -1464,7 +1473,7 @@ func normalizeModelListItems(items []modelListItem) []ModelOption {
 	return models
 }
 
-func (s *sub2apiRelay) anthropicMessages(ctx context.Context, req ChatCompletionRequest, routePrefix string, withClaudeClientIdentity bool) (*ChatCompletionResponse, error) {
+func (s *sub2apiRelay) anthropicMessages(ctx context.Context, client *http.Client, req ChatCompletionRequest, routePrefix string, withClaudeClientIdentity bool) (result *ChatCompletionResponse, failure error) {
 	req.Model = s.completionModel(req.Model)
 
 	payload := any(req)
@@ -1498,7 +1507,10 @@ func (s *sub2apiRelay) anthropicMessages(ctx context.Context, req ChatCompletion
 		httpReq.Header.Set("anthropic-beta", claudeConnectionProbeBeta)
 	}
 
-	resp, err := s.client.Do(httpReq)
+	resp, err := client.Do(httpReq)
+	if client != s.client {
+		defer captureCompletionClientRequestID(httpReq, resp, &result, &failure)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("relay: messages: %w", err)
 	}
@@ -1522,7 +1534,7 @@ func (s *sub2apiRelay) anthropicMessages(ctx context.Context, req ChatCompletion
 	}, nil
 }
 
-func (s *sub2apiRelay) geminiGenerateContent(ctx context.Context, req ChatCompletionRequest, routePrefix string) (*ChatCompletionResponse, error) {
+func (s *sub2apiRelay) geminiGenerateContent(ctx context.Context, client *http.Client, req ChatCompletionRequest, routePrefix string) (result *ChatCompletionResponse, failure error) {
 	model := s.completionModel(req.Model)
 	prompt := firstUserMessage(req.Messages)
 	if prompt == "" {
@@ -1556,7 +1568,10 @@ func (s *sub2apiRelay) geminiGenerateContent(ctx context.Context, req ChatComple
 	httpReq.Header.Set("x-goog-api-key", apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := s.client.Do(httpReq)
+	resp, err := client.Do(httpReq)
+	if client != s.client {
+		defer captureCompletionClientRequestID(httpReq, resp, &result, &failure)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("relay: gemini generate content: %w", err)
 	}

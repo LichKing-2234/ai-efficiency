@@ -400,6 +400,8 @@ type ChatMessage struct {
 type ChatCompletionResponse struct {
 	Content    string `json:"content"`
 	TokensUsed int    `json:"tokens_used"`
+
+	clientRequestID string
 }
 
 type ModelOption struct {

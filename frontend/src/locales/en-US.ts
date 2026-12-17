@@ -656,6 +656,7 @@ const enUS = {
   'user.modelLoadFailed': 'Failed to load models. Enter a model manually.',
   'user.createKeyBeforeModelList': 'Create an API key for this group before loading model choices.',
   'user.testing': 'Testing...',
+  'user.relayCorrelationId': 'Relay correlation ID',
   'user.commandReference': 'Advanced command reference',
   'user.commandReferenceHelp': 'Use these commands only when you need to diagnose or recover setup.',
   'user.alternateInstall': 'Alternate OS installer',

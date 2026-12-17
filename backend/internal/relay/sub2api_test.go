@@ -96,9 +96,11 @@ func TestNewSub2apiProviderNormalizesInferenceBaseURL(t *testing.T) {
 
 func TestProtocolProbeReturnsCompleteUpstreamError(t *testing.T) {
 	const upstreamBody = `{"error":{"message":"upstream failed","code":"terminal_event_missing","details":{"reason":"response.completed was not received"}}}`
+	const clientRequestID = "b21390b8-84f9-43bb-8b8b-a14d477fccc5"
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/responses", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Client-Request-ID", clientRequestID)
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(upstreamBody))
 	})
@@ -113,6 +115,95 @@ func TestProtocolProbeReturnsCompleteUpstreamError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), upstreamBody) {
 		t.Fatalf("CompletionForProtocol() error = %q, want complete upstream body %q", err, upstreamBody)
+	}
+	if got := relay.CompletionClientRequestID(nil, err); got != clientRequestID {
+		t.Fatalf("CompletionClientRequestID() = %q, want %q", got, clientRequestID)
+	}
+}
+
+func TestProtocolProbeCorrelatesOnlyOneValidRelayResponseHeader(t *testing.T) {
+	const terminal = `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}`
+	const clientRequestID = "08de2fbe-9826-416a-8e29-e031989fa890"
+	for _, tc := range []struct {
+		name      string
+		headers   []string
+		body      string
+		wantID    string
+		wantError string
+	}{
+		{name: "malformed response", headers: []string{clientRequestID}, body: "{", wantID: clientRequestID, wantError: "decode"},
+		{name: "no header", body: terminal},
+		{name: "invalid characters", headers: []string{"invalid id"}, body: terminal},
+		{name: "arbitrary token", headers: []string{"test-admin-key"}, body: terminal},
+		{name: "non-canonical uuid", headers: []string{strings.ToUpper(clientRequestID)}, body: terminal},
+		{name: "other uuid version", headers: []string{"08de2fbe-9826-716a-8e29-e031989fa890"}, body: terminal},
+		{name: "too long", headers: []string{strings.Repeat("x", 65)}, body: terminal},
+		{name: "repeated header", headers: []string{clientRequestID, clientRequestID}, body: terminal},
+		{name: "coalesced header", headers: []string{clientRequestID + ", second"}, body: terminal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Header.Get("X-Client-Request-ID") != "" {
+					t.Error("unexpected caller-supplied Relay Client Request ID")
+				}
+				w.Header().Set("X-Request-ID", "an-unrelated-request-id")
+				for _, value := range tc.headers {
+					w.Header().Add("X-Client-Request-ID", value)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})).(relay.ProtocolCompleter)
+			response, err := provider.CompletionForProtocol(context.Background(), "openai", relay.ProtocolResponses, relay.ChatCompletionRequest{})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("CompletionForProtocol() error = %v, want %q", err, tc.wantError)
+				}
+			} else if err != nil || response == nil || response.Content != "OK" {
+				t.Fatalf("CompletionForProtocol() = %v, %v, want OK", response, err)
+			}
+			if got := relay.CompletionClientRequestID(response, err); got != tc.wantID {
+				t.Fatalf("CompletionClientRequestID() = %q, want %q", got, tc.wantID)
+			}
+		})
+	}
+}
+
+func TestProtocolProbeHasNoCorrelationBeforeRelayResponds(t *testing.T) {
+	provider := newTestProvider(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("canceled request unexpectedly reached Relay")
+	})).(relay.ProtocolCompleter)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	response, err := provider.CompletionForProtocol(ctx, "openai", relay.ProtocolResponses, relay.ChatCompletionRequest{})
+	if !errors.Is(err, context.Canceled) || relay.CompletionClientRequestID(response, err) != "" {
+		t.Fatalf("CompletionForProtocol() = %v, %v, want cancellation without a Relay ID", response, err)
+	}
+}
+
+func TestProtocolProbeDoesNotFollowRedirectsWithPersonalKeys(t *testing.T) {
+	var destinationRequests atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		destinationRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+	provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Client-Request-ID", "34f85b2f-ab63-416c-84f2-800cd9e60d36")
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	})).(relay.ProtocolCompleter)
+
+	for _, probe := range []struct{ platform, protocol string }{
+		{"anthropic", relay.ProtocolMessages},
+		{"gemini", relay.ProtocolGenerateContent},
+	} {
+		result, err := provider.CompletionForProtocol(context.Background(), probe.platform, probe.protocol,
+			relay.ChatCompletionRequest{})
+		if err == nil || !strings.Contains(err.Error(), "unexpected status 307") ||
+			relay.CompletionClientRequestID(result, err) != "" {
+			t.Fatalf("%s result = %v, %v, want redirect error without correlation", probe.protocol, result, err)
+		}
+	}
+	if calls := destinationRequests.Load(); calls != 0 {
+		t.Fatalf("redirect target received %d requests, want none", calls)
 	}
 }
 
@@ -345,6 +436,7 @@ func TestProtocolCompleterScopesCodexIdentityToOpenAIResponses(t *testing.T) {
 }
 
 func TestProtocolCompleterUsesStableRoutes(t *testing.T) {
+	const clientRequestID = "46e4be04-ba34-4d2f-b73d-e0f81360359e"
 	tests := []struct {
 		name     string
 		platform string
@@ -406,6 +498,7 @@ func TestProtocolCompleterUsesStableRoutes(t *testing.T) {
 					}
 				}
 				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Client-Request-ID", clientRequestID)
 				switch tt.protocol {
 				case relay.ProtocolResponses:
 					_, _ = io.WriteString(w, `{"id":"resp_test","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"total_tokens":3}}`)
@@ -430,6 +523,9 @@ func TestProtocolCompleterUsesStableRoutes(t *testing.T) {
 			}
 			if response.Content != "OK" {
 				t.Fatalf("CompletionForProtocol() content = %q, want OK", response.Content)
+			}
+			if got := relay.CompletionClientRequestID(response, err); got != clientRequestID {
+				t.Fatalf("CompletionClientRequestID() = %q, want %q", got, clientRequestID)
 			}
 		})
 	}

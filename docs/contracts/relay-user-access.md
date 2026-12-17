@@ -284,7 +284,19 @@ Success requires all of these facts:
 HTTP success without valid terminal evidence or assistant text is failure.
 The Relay adapter owns protocol endpoint selection, payload/headers, terminal
 parsing, and a bounded upstream error body. AI Efficiency performs no protocol
-retry or automatic fallback.
+retry or automatic fallback. The connection probe also refuses HTTP redirects
+so a personal key is sent only to the configured Relay endpoint.
+
+The Connection Test API and page show the optional `relay_client_request_id`
+when the configured Relay returns one canonical UUIDv4 in the
+`X-Client-Request-ID` response header. It is omitted on redirects. The field
+remains available on other HTTP errors and failures to read or
+validate the response body. It carries only the server's correlation value.
+Relay operators can use it to locate the corresponding request and check
+settlement separately. If the connection ends before Relay provides this
+identifier, settlement can remain unknown and must be reconciled before
+replaying the same work. The Connection Test continues to use one fixed probe
+with the selected personal key.
 
 Claude/Anthropic Messages and OpenAI Responses probes may carry the exact
 official-client-compatible identity profile currently required by Relay

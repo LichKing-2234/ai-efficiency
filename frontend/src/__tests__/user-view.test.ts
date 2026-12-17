@@ -1157,8 +1157,9 @@ describe('UserView', () => {
 
   it('tests the selected provider with the current group platform', async () => {
     const { testUserProvider } = await import('@/api/user')
+    const correlationId = '08de2fbe-9826-416a-8e29-e031989fa890'
     ;(testUserProvider as any).mockResolvedValue({
-      data: { data: { success: true, message: 'Connection successful', response: 'pong' } },
+      data: { data: { success: true, message: 'Connection successful', response: 'pong', relay_client_request_id: correlationId } },
     })
 
     const { wrapper } = await mountUserView()
@@ -1176,6 +1177,7 @@ describe('UserView', () => {
     })
     expect(wrapper.text()).toContain('Connection successful')
     expect(wrapper.text()).toContain('pong')
+    expect(wrapper.get('[data-testid="user-provider-test-relay-id"]').text()).toContain(correlationId)
   })
 
   it('keeps long upstream diagnostics readable inside the result alert', async () => {
@@ -1191,6 +1193,7 @@ describe('UserView', () => {
 
     const message = wrapper.get('[data-testid="user-provider-test-message"]')
     expect(message.text()).toBe(diagnostic)
+    expect(wrapper.find('[data-testid="user-provider-test-relay-id"]').exists()).toBe(false)
     expect(message.classes()).toEqual(expect.arrayContaining(['max-h-64', 'overflow-y-auto', 'break-all', 'whitespace-pre-wrap']))
     expect(wrapper.find('[data-testid="onboarding-step-1"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="user-provider-test-run"]').text()).toBe('Retry connection test')
