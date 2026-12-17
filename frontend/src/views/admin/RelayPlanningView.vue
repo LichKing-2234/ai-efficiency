@@ -519,17 +519,25 @@ function renameTreeGroup(index: number, name: string) {
 }
 
 function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: number; copy: boolean }) {
-	if (!plan.value || reviewLocked.value) return
+	if (!plan.value || reviewLocked.value) {
+		ElMessage.warning('当前方案已锁定，不能移动账号。')
+		return
+	}
 	const target = plan.value.assignments.find((assignment) => assignment.index === payload.assignmentIndex)
 	if (!target) return
 	const source = plan.value.assignments.find((assignment) => (assignment.accounts ?? []).some((account) => account.id === payload.accountID))
-	if (!source) return
+	if (!source) {
+		ElMessage.warning('这个账号不在当前方案的账号池里，先从「账号」面板加入再拖。')
+		return
+	}
 	if (source.index === target.index) return
 	if ((target.accounts ?? []).some((account) => account.id === payload.accountID)) return
 	const account = (source.accounts ?? []).find((item) => item.id === payload.accountID)
 	if (!account) return
 	if (!payload.copy) removeAccountFromPreviewTarget(source.index, payload.accountID)
 	addAccountToPreviewTarget(target.index, account)
+	selectedTreeMappingID.value = activeMappingID.value
+	ElMessage.success(payload.copy ? '已复制账号到目标分组' : '已移动账号到目标分组')
 }
 
 function handleTreeRemove(userID: number) {

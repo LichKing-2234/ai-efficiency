@@ -431,6 +431,9 @@ function reviewLockedMessage() {
               :key="group.index"
               class="overflow-hidden rounded-md border bg-slate-50/40"
               :class="dragOverGroup === groupKey(platform, group) && platform.active ? 'border-blue-400 bg-blue-100/70 ring-2 ring-blue-300' : isSelected(platform, group) ? 'border-blue-300 bg-blue-50/50 ring-1 ring-blue-200' : 'border-slate-100'"
+              :data-selected="isSelected(platform, group) ? 'true' : undefined"
+              :data-drag-over="dragOverGroup === groupKey(platform, group) && platform.active ? 'true' : undefined"
+              @click="selectedGroupKey = selectionKey(platform, group)"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
               @dragenter.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
               @dragover.prevent="platform.active && (dragOverGroup = groupKey(platform, group))"
@@ -462,6 +465,7 @@ function reviewLockedMessage() {
               <div v-if="isExpanded(platform, group)" class="border-t border-slate-100 bg-white px-2 py-1.5">
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>上游账号</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.accounts.length }}</span>
+                  <span v-if="!platform.active" class="ml-auto font-normal text-slate-400">只读 · 点分组加载后可拖拽</span>
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5">
