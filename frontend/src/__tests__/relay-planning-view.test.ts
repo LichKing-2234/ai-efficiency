@@ -2231,6 +2231,37 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
+	it('removes the selected account and member with Delete in the tree', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const accountA = { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }
+		const mapping = {
+			...structuredClone(existingMapping),
+			account_management_initialized: true,
+			account_pools: [{ target_group_id: 101, current: [accountA], desired: [], drift: false }],
+		}
+		const replan = structuredClone({
+			...plan,
+			mapping_id: 9,
+			group_count: 1,
+			recommended_group_count: 1,
+			assignments: [{ ...plan.assignments[0], index: 0, target_group_id: 101, user_ids: [1], accounts: [accountA] }],
+		})
+		const { wrapper, relayPlanning } = await mountView([mapping], false)
+		relayPlanning.previewRelayReplan.mockResolvedValue({ data: { data: replan } })
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-account-11"]').trigger('click')
+		await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'Delete' })
+		await flushPromises()
+		expect(wrapper.find('[data-testid="tree-account-11"]').exists()).toBe(false)
+		await wrapper.get('[data-testid="tree-member-1"]').trigger('click')
+		await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'Delete' })
+		await flushPromises()
+		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-member-1"]').exists()).toBe(false)
+		window.history.replaceState({}, '', '/')
+	})
+
 	it('opens the new-plan wizard and previews a generated plan', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const { wrapper, relayPlanning } = await mountView([], false)

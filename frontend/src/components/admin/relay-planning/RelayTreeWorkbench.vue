@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
   RelayPlanningAccount,
   RelayPlanningCandidate,
@@ -45,6 +45,19 @@ interface TreeDepartment {
   platforms: TreePlatform[]
 }
 
+interface TreeSelection {
+  kind: 'account' | 'member'
+  id: number
+  platformKey: string
+  groupIndex: number
+  name: string
+}
+
+interface TreeClipboard extends TreeSelection {
+  mode: 'copy' | 'cut'
+  sourceMappingID: number | null
+}
+
 const props = defineProps<{
   mappings: RelayPlanningMapping[]
   providers: ProviderOption[]
@@ -71,8 +84,9 @@ const emit = defineEmits<{
   'confirm': []
   'drop-member': [payload: { userID: number; assignmentIndex: number; copy: boolean }]
   'drop-account': [payload: { accountID: number; assignmentIndex: number; sourceAssignmentIndex?: number; copy: boolean }]
-  'copy-member-mapping': [payload: { userID: number; mappingID: number; groupID: number }]
+  'copy-member-mapping': [payload: { userID: number; mappingID: number; groupID: number; sourceMappingID?: number; userName?: string }]
   'rename-group': [index: number, name: string]
+  'remove-account': [payload: { accountID: number; assignmentIndex: number }]
   'remove-member': [userID: number]
   'set-removal-source': [userID: number, groupID: number]
   'toggle-unmanaged': [relayUserID: number, selected: boolean]
@@ -82,8 +96,9 @@ const emit = defineEmits<{
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
 const treeRoot = ref<HTMLElement | null>(null)
-const selectedAccount = ref<{ accountID: number; platformKey: string; groupIndex: number; name: string } | null>(null)
-const accountClipboard = ref<{ accountID: number; mode: 'copy' | 'cut'; sourcePlatformKey: string; sourceGroupIndex: number; name: string } | null>(null)
+const selectedEntity = ref<TreeSelection | null>(null)
+const entityClipboard = ref<TreeClipboard | null>(null)
+const copyModifierHeld = ref(false)
 const dragExpandTimer = ref<number | null>(null)
 const dragExpandKey = ref<string | null>(null)
 const copyKey = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
@@ -371,24 +386,59 @@ function toggleGroup(platform: TreePlatform, group: TreeGroup) {
   expandedGroups.value = next
   focusTree()
 }
-function selectAccount(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount) {
-  const current = selectedAccount.value
-  if (!current || current.accountID !== account.id || current.platformKey !== platform.key || current.groupIndex !== group.index) {
-    accountClipboard.value = null
+function entityKindLabel(kind: 'account' | 'member'): string {
+  return kind === 'account' ? '账号' : '成员'
+}
+
+function isSelectedEntity(kind: 'account' | 'member', platform: TreePlatform, group: TreeGroup, id: number): boolean {
+  const current = selectedEntity.value
+  return Boolean(current
+    && current.kind === kind
+    && current.id === id
+    && current.platformKey === platform.key
+    && current.groupIndex === group.index)
+}
+
+function selectEntity(kind: 'account' | 'member', platform: TreePlatform, group: TreeGroup, id: number, name: string) {
+  const current = selectedEntity.value
+  if (!current || current.kind !== kind || current.id !== id || current.platformKey !== platform.key || current.groupIndex !== group.index) {
+    entityClipboard.value = null
   }
-  selectedAccount.value = { accountID: account.id, platformKey: platform.key, groupIndex: group.index, name: accountLabel(account) }
+  selectedEntity.value = { kind, id, platformKey: platform.key, groupIndex: group.index, name }
   focusTree()
 }
 
+function selectAccount(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount) {
+  selectEntity('account', platform, group, account.id, accountLabel(account))
+}
+
+function selectMember(platform: TreePlatform, group: TreeGroup, member: GroupMember) {
+  selectEntity('member', platform, group, member.id, member.name || member.email)
+}
+
+function entityRowClass(kind: 'account' | 'member', platform: TreePlatform, group: TreeGroup, id: number): string {
+  if (!isSelectedEntity(kind, platform, group, id)) return 'bg-white hover:bg-slate-50'
+  const clipboard = entityClipboard.value
+  const cut = clipboard
+    && clipboard.kind === kind
+    && clipboard.id === id
+    && clipboard.platformKey === platform.key
+    && clipboard.groupIndex === group.index
+    && clipboard.mode === 'cut'
+  return cut ? 'bg-amber-50 ring-1 ring-amber-300' : 'bg-blue-50 ring-1 ring-blue-300'
+}
+
 function accountRowClass(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount): string[] {
-  const classes: string[] = []
-  const current = selectedAccount.value
-  if (current && current.accountID === account.id && current.platformKey === platform.key && current.groupIndex === group.index) {
-    classes.push(accountClipboard.value?.mode === 'cut' ? 'bg-amber-50 ring-1 ring-amber-300' : 'bg-blue-50 ring-1 ring-blue-300')
-  } else {
-    classes.push('bg-white hover:bg-slate-50')
-  }
+  const classes = [entityRowClass('account', platform, group, account.id)]
   if (draggingAccountID.value === account.id && draggingAccountSourceKey.value === groupKey(platform, group)) {
+    classes.push(dragCopy.value ? 'opacity-100' : 'opacity-0')
+  }
+  return classes
+}
+
+function memberRowClass(platform: TreePlatform, group: TreeGroup, member: GroupMember): string[] {
+  const classes = [entityRowClass('member', platform, group, member.id)]
+  if (draggingUserID.value === member.id && draggingUserSourceKey.value === groupKey(platform, group)) {
     classes.push(dragCopy.value ? 'opacity-100' : 'opacity-0')
   }
   return classes
@@ -401,6 +451,18 @@ function findAccountInGroup(platformKey: string, groupIndex: number, accountID: 
       const group = platform.groups.find((item) => item.index === groupIndex)
       const account = group?.accounts.find((item) => item.id === accountID)
       if (group && account) return { platform, group, account }
+    }
+  }
+  return null
+}
+
+function findMemberInGroup(platformKey: string, groupIndex: number, memberID: number): { platform: TreePlatform; group: TreeGroup; member: GroupMember } | null {
+  for (const department of departments.value) {
+    for (const platform of department.platforms) {
+      if (platform.key !== platformKey) continue
+      const group = platform.groups.find((item) => item.index === groupIndex)
+      const member = group?.members.find((item) => item.id === memberID)
+      if (group && member) return { platform, group, member }
     }
   }
   return null
@@ -421,46 +483,74 @@ function selectedTarget(): { platform: TreePlatform; group: TreeGroup } | null {
   return null
 }
 
-function clearAccountClipboard() {
-  accountClipboard.value = null
-  selectedAccount.value = null
+function clearEntityClipboard() {
+  entityClipboard.value = null
+  selectedEntity.value = null
 }
 
-function copySelectedAccount(mode: 'copy' | 'cut') {
+function copySelectedEntity(mode: 'copy' | 'cut') {
   if (props.reviewLocked) {
-    emit('notify', '当前方案已锁定，暂不能调整账号。')
+    emit('notify', '当前方案已锁定，暂不能调整账号或成员。')
     return
   }
-  const selected = selectedAccount.value
+  const selected = selectedEntity.value
   if (!selected) return
-  const found = findAccountInGroup(selected.platformKey, selected.groupIndex, selected.accountID)
+  if (selected.kind === 'account') {
+    const found = findAccountInGroup(selected.platformKey, selected.groupIndex, selected.id)
+    if (!found) {
+      clearEntityClipboard()
+      emit('notify', '这个账号已经不在当前方案里，请重新选择。')
+      return
+    }
+    if (!found.platform.active) {
+      emit('notify', '请先等源方案加载完成。')
+      return
+    }
+    const name = accountLabel(found.account)
+    entityClipboard.value = {
+      kind: 'account',
+      id: selected.id,
+      platformKey: selected.platformKey,
+      groupIndex: selected.groupIndex,
+      name,
+      mode,
+      sourceMappingID: found.platform.mapping?.id ?? null,
+    }
+    emit('notify', mode === 'copy'
+      ? `已复制账号 ${name}，选择分组后按 ${copyKey}V 粘贴`
+      : `已剪切账号 ${name}，选择分组后按 ${copyKey}V 移动`)
+    return
+  }
+  const found = findMemberInGroup(selected.platformKey, selected.groupIndex, selected.id)
   if (!found) {
-    clearAccountClipboard()
-    emit('notify', '这个账号已经不在当前方案里，请重新选择。')
+    clearEntityClipboard()
+    emit('notify', '这个成员已经不在当前方案里，请重新选择。')
     return
   }
   if (!found.platform.active) {
     emit('notify', '请先等源方案加载完成。')
     return
   }
-  const name = accountLabel(found.account)
-  accountClipboard.value = {
-    accountID: selected.accountID,
-    mode,
-    sourcePlatformKey: selected.platformKey,
-    sourceGroupIndex: selected.groupIndex,
+  const name = found.member.name || found.member.email
+  entityClipboard.value = {
+    kind: 'member',
+    id: selected.id,
+    platformKey: selected.platformKey,
+    groupIndex: selected.groupIndex,
     name,
+    mode,
+    sourceMappingID: found.platform.mapping?.id ?? null,
   }
   emit('notify', mode === 'copy'
-    ? `已复制账号 ${name}，选择分组后按 ${copyKey}V 粘贴`
-    : `已剪切账号 ${name}，选择分组后按 ${copyKey}V 移动`)
+    ? `已复制成员 ${name}${copyKey}V 只能复制到其他方案的分组`
+    : `已剪切成员 ${name}，选择分组后按 ${copyKey}V 移动`)
 }
 
-function pasteAccountClipboard() {
-  const clipboard = accountClipboard.value
+function pasteEntityClipboard() {
+  const clipboard = entityClipboard.value
   if (!clipboard) return
   if (props.reviewLocked) {
-    emit('notify', '当前方案已锁定，暂不能调整账号。')
+    emit('notify', '当前方案已锁定，暂不能调整账号或成员。')
     return
   }
   const target = selectedTarget()
@@ -468,66 +558,199 @@ function pasteAccountClipboard() {
     emit('notify', `请先选择一个目标分组，再按 ${copyKey}V。`)
     return
   }
-  if (target.platform.key !== clipboard.sourcePlatformKey) {
-    emit('notify', '账号暂不支持跨方案复制或移动。')
+  if (clipboard.kind === 'account') {
+    if (target.platform.key !== clipboard.platformKey) {
+      emit('notify', '账号暂不支持跨方案复制或移动。')
+      return
+    }
+    if (!target.platform.active) {
+      emit('notify', '目标方案还在加载，请稍后再试。')
+      return
+    }
+    const source = findAccountInGroup(clipboard.platformKey, clipboard.groupIndex, clipboard.id)
+    if (!source) {
+      clearEntityClipboard()
+      emit('notify', '源账号已经不在当前方案里，请重新复制。')
+      return
+    }
+    if (target.group.index === clipboard.groupIndex) {
+      emit('notify', '已经在这个分组里了。')
+      return
+    }
+    if (target.group.accounts.some((account) => account.id === clipboard.id)) {
+      emit('notify', '目标分组已经有这个账号，没有重复添加。')
+      return
+    }
+    expandGroup(target.platform, target.group)
+    emit('drop-account', {
+      accountID: clipboard.id,
+      assignmentIndex: target.group.index,
+      sourceAssignmentIndex: clipboard.groupIndex,
+      copy: clipboard.mode === 'copy',
+    })
+    if (clipboard.mode === 'cut') clearEntityClipboard()
     return
   }
-  if (!target.platform.active) {
-    emit('notify', '目标方案还在加载，请稍后再试。')
-    return
-  }
-  const source = findAccountInGroup(clipboard.sourcePlatformKey, clipboard.sourceGroupIndex, clipboard.accountID)
+  const source = findMemberInGroup(clipboard.platformKey, clipboard.groupIndex, clipboard.id)
   if (!source) {
-    clearAccountClipboard()
-    emit('notify', '源账号已经不在当前方案里，请重新复制。')
+    clearEntityClipboard()
+    emit('notify', '源成员已经不在当前方案里，请重新复制。')
     return
   }
-  if (target.group.index === clipboard.sourceGroupIndex) {
-    emit('notify', '已经在这个分组里了。')
+  if (target.platform.key === clipboard.platformKey) {
+    if (clipboard.mode === 'copy') {
+      emit('notify', '同一方案内成员只能移动，不能复制。')
+      return
+    }
+    if (!target.platform.active) {
+      emit('notify', '目标方案还在加载，请稍后再试。')
+      return
+    }
+    if (target.group.index === clipboard.groupIndex) {
+      emit('notify', '已经在这个分组里了。')
+      return
+    }
+    if (target.group.members.some((member) => member.id === clipboard.id)) {
+      emit('notify', '目标分组已经有这个成员。')
+      return
+    }
+    expandGroup(target.platform, target.group)
+    emit('drop-member', {
+      userID: clipboard.id,
+      assignmentIndex: target.group.index,
+      copy: false,
+    })
+    clearEntityClipboard()
     return
   }
-  if (target.group.accounts.some((account) => account.id === clipboard.accountID)) {
-    emit('notify', '目标分组已经有这个账号，没有重复添加。')
+  if (clipboard.mode !== 'copy') {
+    emit('notify', '跨方案移动成员暂不支持；可以复制到其他方案后保留原组订阅。')
     return
   }
-  expandGroup(target.platform, target.group)
-  emit('drop-account', {
-    accountID: clipboard.accountID,
-    assignmentIndex: target.group.index,
-    sourceAssignmentIndex: clipboard.sourceGroupIndex,
-    copy: clipboard.mode === 'copy',
+  if (!target.platform.mapping || target.group.targetGroupID === undefined) {
+    emit('notify', '目标分组不存在或不支持复制。')
+    return
+  }
+  if (!clipboard.sourceMappingID) {
+    emit('notify', '源方案还没有加载完成，请稍后再试。')
+    return
+  }
+  emit('copy-member-mapping', {
+    userID: clipboard.id,
+    mappingID: target.platform.mapping.id,
+    groupID: Number(target.group.targetGroupID),
+    sourceMappingID: clipboard.sourceMappingID,
+    userName: clipboard.name,
   })
-  if (clipboard.mode === 'cut') clearAccountClipboard()
+  clearEntityClipboard()
+}
+
+function removeSelectedEntity() {
+  if (props.reviewLocked) {
+    emit('notify', '当前方案已锁定，暂不能调整账号或成员。')
+    return
+  }
+  const selected = selectedEntity.value
+  if (!selected) return
+  if (selected.kind === 'account') {
+    const found = findAccountInGroup(selected.platformKey, selected.groupIndex, selected.id)
+    if (!found) {
+      clearEntityClipboard()
+      emit('notify', '这个账号已经不在当前方案里。')
+      return
+    }
+    if (!found.platform.active) {
+      emit('notify', '请先点开这个方案再移除账号。')
+      return
+    }
+    emit('remove-account', { accountID: selected.id, assignmentIndex: selected.groupIndex })
+    emit('notify', `已从分组移除账号 ${accountLabel(found.account)}（待确认）`)
+    clearEntityClipboard()
+    return
+  }
+  const found = findMemberInGroup(selected.platformKey, selected.groupIndex, selected.id)
+  if (!found) {
+    clearEntityClipboard()
+    emit('notify', '这个成员已经不在当前方案里。')
+    return
+  }
+  if (!found.platform.active) {
+    emit('notify', '请先点开这个方案再移出成员。')
+    return
+  }
+  emit('remove-member', selected.id)
+  activeTab.value = 'removed'
+  emit('notify', `已从分组移出成员 ${found.member.name || found.member.email}（待确认）`)
+  clearEntityClipboard()
 }
 
 function handleTreeKeydown(event: KeyboardEvent) {
+  const target = event.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
+  if (event.defaultPrevented) return
+  if (draggingAccountID.value !== null || draggingUserID.value !== null) return
+  if ((event.key === 'Delete' || event.key === 'Backspace') && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    if (!selectedEntity.value) return
+    event.preventDefault()
+    removeSelectedEntity()
+    return
+  }
   if (!event.metaKey && !event.ctrlKey) return
   if (event.altKey || event.shiftKey) return
   if (event.repeat) return
-  const target = event.target as HTMLElement | null
-  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
   const key = event.key.toLowerCase()
   const isCopy = key === 'c' || event.code === 'KeyC'
   const isCut = key === 'x' || event.code === 'KeyX'
   const isPaste = key === 'v' || event.code === 'KeyV'
   if (isCopy) {
-    if (!selectedAccount.value) return
+    if (!selectedEntity.value) return
     event.preventDefault()
-    copySelectedAccount('copy')
+    copySelectedEntity('copy')
     return
   }
   if (isCut) {
-    if (!selectedAccount.value) return
+    if (!selectedEntity.value) return
     event.preventDefault()
-    copySelectedAccount('cut')
+    copySelectedEntity('cut')
     return
   }
   if (isPaste) {
-    if (!accountClipboard.value) return
+    if (!entityClipboard.value) return
     event.preventDefault()
-    pasteAccountClipboard()
+    pasteEntityClipboard()
   }
 }
+
+function isCopyModifierKey(event: KeyboardEvent): boolean {
+  return event.key === 'Control' || event.key === 'Meta'
+}
+
+function handleCopyModifierDown(event: KeyboardEvent) {
+  if (!isCopyModifierKey(event)) return
+  copyModifierHeld.value = true
+  if (draggingAccountID.value !== null || draggingUserID.value !== null) {
+    dragCopy.value = true
+    dragBadge.value = null
+  }
+}
+
+function handleCopyModifierUp(event: KeyboardEvent) {
+  if (!isCopyModifierKey(event)) return
+  copyModifierHeld.value = Boolean(event.ctrlKey || event.metaKey)
+  if (draggingAccountID.value !== null || draggingUserID.value !== null) {
+    dragCopy.value = copyModifierHeld.value
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleCopyModifierDown, true)
+  window.addEventListener('keyup', handleCopyModifierUp, true)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleCopyModifierDown, true)
+  window.removeEventListener('keyup', handleCopyModifierUp, true)
+})
 
 watch(() => props.activeMappingId, async () => {
   const platformKey = pendingPlatformKey.value ?? (props.activeMappingId ? String(props.activeMappingId) : null)
@@ -574,7 +797,8 @@ function startDrag(event: DragEvent, userID: number, sourceKey: string | null = 
   event.dataTransfer.setData('text/plain', `user:${userID}`)
   draggingUserID.value = userID
   draggingUserSourceKey.value = sourceKey
-  dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
+  copyModifierHeld.value = copyModifierHeld.value || Boolean(event.ctrlKey || event.metaKey)
+  dragCopy.value = copyModifierHeld.value
 }
 
 function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string, sourceIndex: number) {
@@ -584,7 +808,8 @@ function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string
   draggingAccountID.value = accountID
   draggingAccountSourceKey.value = sourceKey
   draggingAccountSourceIndex.value = sourceIndex
-  dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
+  copyModifierHeld.value = copyModifierHeld.value || Boolean(event.ctrlKey || event.metaKey)
+  dragCopy.value = copyModifierHeld.value
   dragBadge.value = null
 }
 
@@ -625,8 +850,8 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
 }
 
 function updateDragCopy(event: DragEvent) {
-  dragCopy.value = Boolean(event.ctrlKey || event.metaKey)
-  dragBadge.value = draggingAccountID.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
+  dragCopy.value = copyModifierHeld.value || Boolean(event.ctrlKey || event.metaKey)
+  dragBadge.value = draggingAccountID.value && !dragCopy.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
 }
 function clearDragExpandTimer() {
   if (dragExpandTimer.value !== null) {
@@ -758,15 +983,16 @@ function reviewLockedMessage() {
       <button v-if="canUndo" type="button" class="ml-auto rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
     </div>
 
-    <div v-if="accountClipboard" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-blue-100 bg-blue-50 px-4 py-1.5 text-[10px] text-blue-700" data-testid="tree-clipboard-hint">
-      <span class="font-medium">{{ accountClipboard.mode === 'copy' ? '已复制账号' : '已剪切账号' }} {{ accountClipboard.name }}</span>
-      <span class="text-blue-600/80">选择分组后按 {{ copyKey }}V {{ accountClipboard.mode === 'copy' ? '复制' : '移动' }}</span>
-      <button type="button" class="ml-auto rounded px-1 text-blue-500 hover:bg-blue-100" @click="clearAccountClipboard">取消</button>
+    <div v-if="entityClipboard" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-blue-100 bg-blue-50 px-4 py-1.5 text-[10px] text-blue-700" data-testid="tree-clipboard-hint">
+      <span class="font-medium">已{{ entityClipboard.mode === 'copy' ? '复制' : '剪切' }}{{ entityKindLabel(entityClipboard.kind) }} {{ entityClipboard.name }}</span>
+      <span class="text-blue-600/80">选择分组后按 {{ copyKey }}V {{ entityClipboard.mode === 'copy' ? '复制' : '移动' }}</span>
+      <span v-if="entityClipboard.kind === 'member' && entityClipboard.mode === 'copy'" class="text-amber-600">成员复制仅支持其他方案</span>
+      <button type="button" class="ml-auto rounded px-1 text-blue-500 hover:bg-blue-100" @click="clearEntityClipboard">取消</button>
     </div>
-    <div v-else-if="selectedAccount" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-slate-100 bg-slate-50 px-4 py-1.5 text-[10px] text-slate-500" data-testid="tree-account-selection-hint">
-      <span class="font-medium text-slate-700">已选账号 {{ selectedAccount.name }}</span>
-      <span>{{ copyKey }}C 复制 · {{ copyKey }}X 剪切；再选目标分组按 {{ copyKey }}V</span>
-      <button type="button" class="ml-auto rounded px-1 text-slate-400 hover:bg-slate-100" @click="clearAccountClipboard">取消</button>
+    <div v-else-if="selectedEntity" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-slate-100 bg-slate-50 px-4 py-1.5 text-[10px] text-slate-500" data-testid="tree-selection-hint">
+      <span class="font-medium text-slate-700">已选{{ entityKindLabel(selectedEntity.kind) }} {{ selectedEntity.name }}</span>
+      <span>{{ copyKey }}C 复制 · {{ copyKey }}X 剪切 · Delete 移除；再选目标分组按 {{ copyKey }}V</span>
+      <button type="button" class="ml-auto rounded px-1 text-slate-400 hover:bg-slate-100" @click="clearEntityClipboard">取消</button>
     </div>
 
     <div v-if="loading" class="px-4 py-10 text-center text-sm text-slate-400">加载中…</div>
@@ -856,13 +1082,13 @@ function reviewLockedMessage() {
                   <div
                     v-for="member in group.members"
                     :key="member.id"
-                    class="flex select-none items-center gap-2 rounded bg-white px-1 py-1 text-[11px] transition-opacity hover:bg-slate-50"
-                    :class="draggingUserID === member.id && draggingUserSourceKey === groupKey(platform, group) ? (dragCopy ? 'opacity-100' : 'opacity-0') : ''"
+                    class="flex select-none items-center gap-2 rounded px-1 py-1 text-[11px] transition-opacity"
+                    :class="memberRowClass(platform, group, member)"
                     :draggable="platform.active && !reviewLocked"
                     :data-testid="`tree-member-${member.id}`"
                     @dragstart="startDrag($event, member.id, groupKey(platform, group))"
                     @dragend="clearDragState()"
-                    @click="reviewLocked ? reviewLockedMessage() : undefined"
+                    @click="selectMember(platform, group, member)"
                   >
                     <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
                     <span v-else class="w-2.5"></span>

@@ -697,6 +697,14 @@ function handleTreeRemove(userID: number) {
 	moveCandidate(userID, null)
 }
 
+function handleTreeRemoveAccount(payload: { accountID: number; assignmentIndex: number }) {
+	if (!plan.value || reviewLocked.value) return
+	const assignment = plan.value.assignments.find((item) => item.index === payload.assignmentIndex)
+	if (!assignment || !(assignment.accounts ?? []).some((account) => account.id === payload.accountID)) return
+	pushTreeUndo()
+	removeAccountFromPreviewTarget(payload.assignmentIndex, payload.accountID)
+}
+
 function handleTreeRemovalSource(userID: number, groupID: number) {
 	setMemberSource(userID, groupID)
 }
@@ -714,8 +722,10 @@ function openTreeCopy(userID: number) {
 	copyDialogOpen.value = true
 }
 
-function openTreeCopyTo(payload: { userID: number; mappingID: number; groupID: number }) {
-	const source = activeMapping.value
+function openTreeCopyTo(payload: { userID: number; mappingID: number; groupID: number; sourceMappingID?: number; userName?: string }) {
+	const source = payload.sourceMappingID
+		? mappings.value.find((mapping) => mapping.id === payload.sourceMappingID) ?? null
+		: activeMapping.value
 	const target = mappings.value.find((mapping) => mapping.id === payload.mappingID)
 	if (!source || !target) return
 	if (target.provider_id !== source.provider_id || target.platform !== source.platform) {
@@ -723,7 +733,7 @@ function openTreeCopyTo(payload: { userID: number; mappingID: number; groupID: n
 		return
 	}
 	copyUserID.value = payload.userID
-	copyUserName.value = candidateLabel(payload.userID)
+	copyUserName.value = payload.userName || candidateLabel(payload.userID)
 	copySourceMapping.value = source
 	copyInitialMappingID.value = payload.mappingID
 	copyInitialGroupID.value = payload.groupID
@@ -1900,6 +1910,7 @@ onBeforeUnmount(() => {
           @drop-member="handleTreeDrop"
           @drop-account="handleTreeAccountDrop"
           @rename-group="renameTreeGroup"
+          @remove-account="handleTreeRemoveAccount"
           @remove-member="handleTreeRemove"
           @set-removal-source="handleTreeRemovalSource"
           @toggle-unmanaged="toggleUnmanagedRelayUser"

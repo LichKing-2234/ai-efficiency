@@ -293,7 +293,7 @@ describe('RelayTreeWorkbench', () => {
     })
     await wrapper.get('[data-testid="tree-account-11"]').trigger('click')
     expect(wrapper.get('[data-testid="tree-account-11"]').classes()).toContain('bg-blue-50')
-    expect(wrapper.find('[data-testid="tree-account-selection-hint"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tree-selection-hint"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tree-group-9-1"]').exists()).toBe(true)
     await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
     await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'c', ctrlKey: true })
@@ -339,6 +339,90 @@ describe('RelayTreeWorkbench', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('copies an account with Ctrl even when the drop event reports no modifier', async () => {
+    const twoGroups = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        plan.assignments[0],
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [], total_cost: 0 },
+      ],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping], providers, plan: twoGroups, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'copyMove' } })
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }))
+    await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' } })
+    expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: true })
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control' }))
+  })
+
+  it('selects members and supports keyboard cut, paste and Delete', async () => {
+    const twoGroups = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        plan.assignments[0],
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [], total_cost: 0 },
+      ],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping], providers, plan: twoGroups, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-member-1"]').trigger('click')
+    expect(wrapper.get('[data-testid="tree-member-1"]').classes()).toContain('bg-blue-50')
+    expect(wrapper.find('[data-testid="tree-selection-hint"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'c', ctrlKey: true })
+    expect(wrapper.find('[data-testid="tree-clipboard-hint"]').text()).toContain('已复制成员')
+    await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'v', ctrlKey: true })
+    expect(wrapper.emitted('drop-member')).toBeUndefined()
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'x', ctrlKey: true })
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'v', ctrlKey: true })
+    expect(wrapper.emitted('drop-member')?.[0]?.[0]).toMatchObject({ userID: 1, assignmentIndex: 1, copy: false })
+    await wrapper.get('[data-testid="tree-member-2"]').trigger('click')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'Delete' })
+    expect(wrapper.emitted('remove-member')?.[0]?.[0]).toBe(2)
+  })
+
+  it('copies a member to another scheme with the keyboard', async () => {
+    const secondMapping = { ...mapping, id: 10, group_ids: [102], member_assignments: { '2': 102 }, account_pools: [{ target_group_id: 102, current: [], desired: [], drift: false }] }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping, secondMapping], providers, plan, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-member-1"]').trigger('click')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'c', ctrlKey: true })
+    await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'v', ctrlKey: true })
+    expect(wrapper.emitted('copy-member-mapping')?.[0]?.[0]).toMatchObject({ userID: 1, mappingID: 10, groupID: 102, sourceMappingID: 9 })
+  })
+
+  it('removes the selected account with Delete', async () => {
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping], providers, plan, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-account-11"]').trigger('click')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'Delete' })
+    expect(wrapper.emitted('remove-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 0 })
   })
 
   it('emits a reviewed rename for an existing target group', async () => {
