@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { RelayPlanningAccount, RelayPlanningMapping, RelayPlanningPlan } from '@/api/relayPlanning'
+import type { PendingMemberTransfer } from './pendingTransfers'
 
 interface ProviderOption {
   id: number
@@ -28,6 +29,7 @@ const props = defineProps<{
   plan: RelayPlanningPlan
   mapping: RelayPlanningMapping | null
   providers: ProviderOption[]
+  pendingTransfers?: PendingMemberTransfer[]
   readOnly?: boolean
 }>()
 
@@ -151,6 +153,16 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <button type="button" class="ml-auto rounded px-2 py-1 text-sm text-slate-400 hover:bg-slate-100" aria-label="关闭" @click="emit('update:modelValue', false); emit('cancel')">✕</button>
         </header>
 
+        <div v-if="pendingTransfers?.length" class="mx-4 mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" data-testid="diff-pending-transfers">
+          <div class="font-semibold">跨方案成员改动（{{ pendingTransfers.length }} 项，应用时一并生效）</div>
+          <ul class="mt-1 space-y-0.5">
+            <li v-for="item in pendingTransfers" :key="item.id" class="flex flex-wrap items-center gap-1.5">
+              <span class="rounded bg-white px-1 text-[10px] font-medium ring-1 ring-amber-200">{{ item.mode === 'copy' ? '复制' : '移动' }}</span>
+              <span class="font-medium">{{ item.userName }}</span>
+              <span>{{ item.sourceMappingName }} / {{ item.sourceGroupName }} → {{ item.targetMappingName }} / {{ item.targetGroupName }}</span>
+            </li>
+          </ul>
+        </div>
         <div class="grid min-h-0 flex-1 gap-3 overflow-y-auto p-4 md:grid-cols-2">
           <section class="rounded-lg border border-slate-200">
             <div class="flex items-center gap-2 border-b border-slate-100 bg-slate-50 px-3 py-2">
