@@ -81,6 +81,10 @@ const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: numbe
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
 const TREE_PLAN_PREFETCH_TTL = 30_000
 const treeWeekUsage = ref<Record<number, number>>({})
+const treeDetailsLoading = ref(false)
+const treeDetailsError = ref('')
+const treeAccountMetricsLoading = ref(false)
+let treeDetailsRequest = 0
 const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
 const copyDialogOpen = ref(false)
 const copyUserID = ref<number | null>(null)
@@ -557,6 +561,7 @@ async function loadTreeAccountMetrics() {
 		...(plan.value?.assignments ?? []).map((assignment) => Number(assignment.target_group_id || 0)).filter(Boolean),
 	]))
 	const requestID = (loadTreeAccountMetrics as unknown as { seq?: number }).seq = ((loadTreeAccountMetrics as unknown as { seq?: number }).seq ?? 0) + 1
+	treeAccountMetricsLoading.value = true
 	const next: Record<number, TreeAccountMetric> = {}
 	const health: Record<number, number> = {}
 	try {
@@ -604,6 +609,10 @@ async function loadTreeAccountMetrics() {
 		}
 	} catch {
 		// Metrics are advisory; a failed read must not block the tree or editing.
+	} finally {
+		if ((loadTreeAccountMetrics as unknown as { seq?: number }).seq === requestID) {
+			treeAccountMetricsLoading.value = false
+		}
 	}
 }
 
@@ -1199,14 +1208,23 @@ async function loadTreeWeekUsage() {
 }
 
 async function loadFullMappings() {
+  const requestID = ++treeDetailsRequest
+  treeDetailsLoading.value = true
+  treeDetailsError.value = ''
   try {
     const response = await listRelayGroupMappings(form.provider_id || undefined, false)
-    if (!treeMode.value) return
+    if (!treeMode.value || requestID !== treeDetailsRequest) return
     mappings.value = response.data.data?.items ?? []
     prefetchFirstTreeMappings()
     scheduleOperationPoll()
-  } catch {
-    // The summary tree remains usable when the full relationship read fails.
+  } catch (err: any) {
+    // The summary tree remains usable when the full relationship read fails,
+    // but the user must see that account details are not silently pending forever.
+    if (requestID === treeDetailsRequest) {
+      treeDetailsError.value = err.response?.data?.message || err.message || '账号与分组详情加载失败'
+    }
+  } finally {
+    if (requestID === treeDetailsRequest) treeDetailsLoading.value = false
   }
 }
 
@@ -1882,6 +1900,9 @@ onBeforeUnmount(() => {
         <el-alert v-if="mappingsError" class="xl:col-span-2" data-testid="tree-load-error" type="error" :closable="false" show-icon :title="mappingsError">
           <template #default><el-button size="small" @click="loadMappings">重试</el-button></template>
         </el-alert>
+        <el-alert v-if="treeDetailsError" class="xl:col-span-2" data-testid="tree-details-error" type="warning" :closable="false" show-icon :title="`账号与分组详情加载失败：${treeDetailsError}`">
+          <template #default><el-button size="small" @click="loadFullMappings">重试</el-button></template>
+        </el-alert>
         <div v-if="treeSafeMode" class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 xl:col-span-2" data-testid="tree-safe-banner">
           只读预览：拖拽只改本地计划；可打开差异预览，但最终「确认执行」已禁用，不会写 Relay。staging 的 Relay 指向生产，请勿在此执行真实变更。
         </div>
@@ -1900,6 +1921,8 @@ onBeforeUnmount(() => {
           :group-health="treeGroupHealth"
           :can-undo="treeUndoStack.length > 0"
           :plan-loading="treePlanLoading"
+          :details-loading="treeDetailsLoading"
+          :account-metrics-loading="treeAccountMetricsLoading"
           :week-usage="treeWeekUsage"
           @select-mapping="selectTreeMapping"
           @focus-mapping="focusTreeMapping"

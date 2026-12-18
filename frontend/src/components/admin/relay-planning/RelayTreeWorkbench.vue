@@ -73,6 +73,8 @@ const props = defineProps<{
   groupHealth?: Record<number, number>
   canUndo?: boolean
   planLoading?: boolean
+  detailsLoading?: boolean
+  accountMetricsLoading?: boolean
   weekUsage?: Record<number, number>
 }>()
 
@@ -133,13 +135,38 @@ const candidateByID = computed(() => {
   return map
 })
 
+const memberProfiles = computed(() => {
+  const profiles = new Map<number, { username?: string; email?: string }>()
+  for (const mapping of props.mappings) {
+    for (const [rawUserID, profile] of Object.entries(mapping.member_labels ?? {})) {
+      const userID = Number(rawUserID)
+      if (userID > 0) profiles.set(userID, profile)
+    }
+  }
+  return profiles
+})
+
 function memberName(userID: number): string {
   const candidate = candidateByID.value.get(userID)
-  return candidate?.username || candidate?.email || `用户 #${userID}`
+  const profile = memberProfiles.value.get(userID)
+  return candidate?.username || candidate?.email || profile?.username || profile?.email || `用户 #${userID}`
 }
 
 function memberEmail(userID: number): string {
-  return candidateByID.value.get(userID)?.email || ''
+  return candidateByID.value.get(userID)?.email || memberProfiles.value.get(userID)?.email || ''
+}
+
+function memberIdentityPending(userID: number): boolean {
+  return Boolean(props.detailsLoading)
+    && !candidateByID.value.has(userID)
+    && !memberProfiles.value.has(userID)
+}
+
+function accountIdentityPending(account: RelayPlanningAccount): boolean {
+  if (!props.accountMetricsLoading) return false
+  const metric = metricFor(account.id)
+  if (metric?.email || metric?.name && !/^\d+$/.test(String(metric.name).trim())) return false
+  return /^账号 #/.test(accountLabel(account))
 }
 
 function memberCost(userID: number): number {
@@ -1037,7 +1064,7 @@ function reviewLockedMessage() {
                 </template>
                 <span v-if="!platform.active && pendingPlatformKey === platform.key && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
-                <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.accountsKnown ? `${group.accounts.length} 账号` : '账号 —' }}</span>
+                <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.accountsKnown ? `${group.accounts.length} 账号` : (detailsLoading ? '账号 加载中…' : '账号 —') }}</span>
                 <span v-if="groupWeekCost(group) > 0" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">本周 ${{ groupWeekCost(group).toFixed(2) }}</span>
               </div>
               <div v-if="platform.active && groupMetric(group).hasData" class="flex flex-wrap gap-3 px-2 pb-1 text-[9px] text-slate-500" data-testid="tree-group-metrics">
@@ -1051,7 +1078,7 @@ function reviewLockedMessage() {
 
               <div v-if="isExpanded(platform, group)" class="border-t border-slate-100 bg-white px-2 py-1.5">
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
-                  <span>上游账号</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.accounts.length }}</span>
+                  <span>上游账号</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : '…' }}</span>
                   <span v-if="!platform.active" class="ml-auto font-normal text-slate-400">只读 · 点分组加载后可拖拽</span>
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
@@ -1061,6 +1088,7 @@ function reviewLockedMessage() {
                       <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
                       <span class="font-medium text-slate-700">{{ accountLabel(account) }}</span>
+                      <span v-if="accountIdentityPending(account)" class="rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
                       <span class="text-slate-400">{{ account.type }} · {{ account.status }}</span>
                       <span class="ml-auto text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
                     </div>
@@ -1072,7 +1100,10 @@ function reviewLockedMessage() {
                     </div>
                   </div>
                 </div>
-                <div v-else class="mb-2 text-[10px] text-slate-400">{{ group.accountsKnown ? '还没有账号' : '账号信息加载中' }}</div>
+                <div v-else class="mb-2 flex items-center gap-1.5 text-[10px] text-slate-400">
+                  <span v-if="!group.accountsKnown && detailsLoading" class="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-slate-300"></span>
+                  {{ group.accountsKnown ? '还没有账号' : (detailsLoading ? '账号信息加载中…' : '账号信息暂不可用') }}
+                </div>
 
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>成员</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
@@ -1094,6 +1125,7 @@ function reviewLockedMessage() {
                     <span v-else class="w-2.5"></span>
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-indigo-100 text-[8px] font-bold text-indigo-700">{{ member.name.slice(0, 1) }}</span>
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
+                    <span v-if="memberIdentityPending(member.id)" class="rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
                     <span class="ml-auto text-[9px] text-slate-400" title="本周用量">本周 {{ member.weekCost ? `$${member.weekCost.toFixed(2)}` : '—' }}</span>
                   </div>

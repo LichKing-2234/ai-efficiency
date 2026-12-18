@@ -260,6 +260,28 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.get('[data-testid="tree-group-9-1"]').text()).toContain('上游账号')
   })
 
+  it('renders member labels from the summary and marks identities that are still loading', () => {
+    const summaryMapping = {
+      ...mapping,
+      id: 11,
+      member_labels: { '1': { username: '张三', email: 'zhang@example.com' } },
+      member_assignments: { '1': 101, '3': 101 },
+      account_pools: undefined as any,
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [summaryMapping], providers, plan: null, activeMappingId: null,
+        selectedUserIds: new Set<number>(), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+        detailsLoading: true, accountMetricsLoading: true,
+      },
+    })
+    expect(wrapper.text()).toContain('张三')
+    expect(wrapper.text()).toContain('账号 加载中')
+    expect(wrapper.find('[data-testid="tree-member-1"]').text()).toContain('zhang@example.com')
+    expect(wrapper.find('[data-testid="tree-member-3"]').text()).toContain('加载中')
+  })
+
   it('keeps expanded groups open when selecting a group header and toggles only via the arrow', async () => {
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
