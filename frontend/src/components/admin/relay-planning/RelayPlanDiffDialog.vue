@@ -337,8 +337,8 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
             </div>
             <div class="space-y-2 p-2">
               <div v-for="group in displayLeftGroups" :key="`left-${group.key}`" class="rounded border border-slate-100" :class="group.removed.length || group.accountRemoved.length ? 'border-red-100' : ''">
-                <div class="flex items-center gap-2 bg-slate-50/70 px-2 py-1.5">
-                  <span class="text-xs font-semibold text-slate-800">{{ group.name }}</span>
+                <div class="flex flex-wrap items-center gap-2 bg-slate-50/70 px-2 py-1.5">
+                  <span class="text-xs font-semibold text-slate-800">{{ group.leftName || group.name }}</span>
                   <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.left.length }} 人</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.leftAccounts.length }} 账号</span>
@@ -366,9 +366,11 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
             </div>
             <div class="space-y-2 p-2">
               <div v-for="group in displayRightGroups" :key="`right-${group.key}`" class="rounded border border-slate-100" :class="group.added.length || group.accountAdded.length ? 'border-emerald-100' : ''">
-                <div class="flex items-center gap-2 bg-blue-50/40 px-2 py-1.5">
-                  <span class="text-xs font-semibold text-slate-800">{{ group.name }}</span>
+                <div class="flex flex-wrap items-center gap-2 bg-blue-50/40 px-2 py-1.5">
+                  <span class="text-xs font-semibold text-slate-800">{{ group.rightName || group.name }}</span>
                   <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
+                  <span v-if="group.isNew" class="rounded bg-emerald-100 px-1 text-[9px] text-emerald-700">新分组</span>
+                  <span v-if="group.nameChanged" class="rounded bg-amber-100 px-1 text-[9px] text-amber-700">改名：{{ group.leftName }} → {{ group.rightName }}</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.right.length }} 人</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.rightAccounts.length }} 账号</span>
                 </div>
