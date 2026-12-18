@@ -133,10 +133,32 @@ const groups = computed<DiffGroup[]>(() => {
     .map((id) => byID.get(id))
     .filter((mapping): mapping is RelayPlanningMapping => Boolean(mapping))
     .sort((left, right) => (left.id === props.mapping?.id ? -1 : right.id === props.mapping?.id ? 1 : left.id - right.id))
+  if (!props.mapping && props.plan) {
+    // A brand-new plan has no saved mapping baseline yet: every planned group is
+    // new, and the right side comes straight from plan.assignments.
+    affected.unshift({
+      id: 0,
+      provider_id: props.plan.provider_id,
+      department_id: props.plan.department_id,
+      department_name: props.plan.department_name,
+      platform: props.plan.platform,
+      template_group_id: props.plan.template_group_id,
+      template_group_name: props.plan.template_group_name,
+      source_group_id: props.plan.source_group_id,
+      source_group_name: props.plan.source_group_name,
+      group_ids: [],
+      status: 'active',
+      weekly_cost_target: props.plan.weekly_cost_target,
+      member_assignments: {},
+      account_pools: [],
+      account_management_initialized: false,
+      updated_at: '',
+    } as unknown as RelayPlanningMapping)
+  }
 
   const result: DiffGroup[] = []
   for (const mapping of affected) {
-    const active = mapping.id === props.mapping?.id && Boolean(props.plan)
+    const active = (props.mapping ? mapping.id === props.mapping.id : mapping.id === 0) && Boolean(props.plan)
     const baseline = new Map<string, PreviewGroup>()
     mapping.group_ids.forEach((groupID, index) => {
       const activeBaseline = active
@@ -376,6 +398,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <span class="ml-auto rounded bg-slate-200 px-1.5 py-0.5 text-[9px] font-semibold text-slate-600">只读</span>
             </div>
             <div class="space-y-2 p-2">
+              <div v-if="!displayLeftGroups.length" class="rounded border border-dashed border-slate-200 p-3 text-[11px] text-slate-400">新方案，暂无已保存的分组基线。</div>
               <div v-for="group in displayLeftGroups" :key="`left-${group.key}`" class="rounded border border-slate-100" :class="group.removed.length || group.accountRemoved.length ? 'border-red-100' : ''">
                 <div class="flex flex-wrap items-center gap-2 bg-slate-50/70 px-2 py-1.5">
                   <span class="text-xs font-semibold text-slate-800">{{ group.leftName || group.name }}</span>

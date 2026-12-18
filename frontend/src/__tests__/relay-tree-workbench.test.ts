@@ -695,4 +695,43 @@ describe('RelayCopyMemberDialog', () => {
     expect(wrapper.text()).toContain('陈十三')
     expect(wrapper.text()).toContain('纳管 1 人')
   })
+
+  it('lists every destination when a moved member lands in multiple right-side groups', () => {
+    const multiMapping = { ...mapping, group_ids: [101, 102, 103], member_assignments: { '1': 101 } }
+    const multiPlan = {
+      ...plan,
+      group_count: 3,
+      assignments: [
+        { ...plan.assignments[0], index: 0, target_group_id: 101, target_group_name: '基础资源-01', user_ids: [], accounts: [] },
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [1], accounts: [] },
+        { ...plan.assignments[0], index: 2, target_group_id: 103, target_group_name: '基础资源-03', user_ids: [1], accounts: [] },
+      ],
+    }
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, plan: multiPlan, mapping: multiMapping, providers },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.text()).toContain('基础资源-01 → 基础资源 · openai / 基础资源-02、基础资源 · openai / 基础资源-03')
+  })
+
+  it('counts one unmanaged Relay member once even when it targets multiple groups', () => {
+    const multiMapping = { ...mapping, group_ids: [101, 102], member_assignments: { '1': 101 } }
+    const multiPlan = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        { ...plan.assignments[0], index: 0, target_group_id: 101, target_group_name: '基础资源-01', user_ids: [1] },
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [] },
+      ],
+    }
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: {
+        modelValue: true, plan: multiPlan, mapping: multiMapping, providers,
+        adoptedUnmanagedMembers: [{ relay_user_id: 201, name: '陈十三', target_group_ids: [101, 102] }],
+      },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.text()).toContain('纳管 1 人')
+    expect(wrapper.text()).not.toContain('纳管 2 人')
+  })
 })
