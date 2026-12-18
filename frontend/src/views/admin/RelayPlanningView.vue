@@ -386,13 +386,10 @@ const treeHasPlanChanges = computed(() => {
 	for (const [userID, groupID] of Object.entries(baselineMembers)) {
 		if (Number(currentMembers[userID] ?? 0) !== Number(groupID)) return true
 	}
-	const providerGroups = providers.value.find((item) => item.id === mapping.provider_id)?.groups ?? []
-	const baselineNames = new Map(providerGroups.map((group) => [Number(group.group_id), group.group_name]))
 	for (const assignment of plan.value.assignments) {
 		const groupID = Number(assignment.target_group_id || 0)
 		if (!groupID) return true
-		const name = baselineNames.get(groupID)
-		if (name && assignment.target_group_name && assignment.target_group_name !== name) return true
+		if (assignment.current_target_group_name && assignment.target_group_name && assignment.target_group_name !== assignment.current_target_group_name) return true
 	}
 	if (mapping.account_pools?.length) {
 		for (const assignment of plan.value.assignments) {
@@ -437,16 +434,12 @@ const treeChangeCount = computed(() => {
 			for (const accountID of after) if (!before.has(accountID)) count++
 		}
 	}
-	const providerGroups = providers.value.find((item) => item.id === mapping.provider_id)?.groups ?? []
-	const baselineNames = new Map(providerGroups.map((group) => [Number(group.group_id), group.group_name]))
 	for (const assignment of plan.value.assignments) {
-		const groupID = Number(assignment.target_group_id || 0)
-		if (!groupID) {
+		if (!Number(assignment.target_group_id || 0)) {
 			count++
 			continue
 		}
-		const baselineName = baselineNames.get(groupID)
-		if (baselineName && assignment.target_group_name && assignment.target_group_name !== baselineName) count++
+		if (assignment.current_target_group_name && assignment.target_group_name && assignment.target_group_name !== assignment.current_target_group_name) count++
 	}
 	return count
 })

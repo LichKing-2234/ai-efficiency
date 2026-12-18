@@ -131,11 +131,14 @@ const groups = computed<DiffGroup[]>(() => {
     const active = mapping.id === props.mapping?.id && Boolean(props.plan)
     const baseline = new Map<string, PreviewGroup>()
     mapping.group_ids.forEach((groupID, index) => {
+      const activeBaseline = active
+        ? props.plan.assignments.find((assignment) => Number(assignment.target_group_id) === Number(groupID))
+        : undefined
       baseline.set(`g:${index}`, {
         key: `g:${index}`,
         index,
         id: groupID,
-        name: groupName(groupID),
+        name: activeBaseline?.current_target_group_name || groupName(groupID),
         members: baselineMembers(mapping, groupID),
         accounts: baselineAccounts(mapping, groupID),
       })
