@@ -368,6 +368,47 @@ const wizardSourceMode = computed<'department' | 'migration'>({
 	},
 })
 
+const treeHasPlanChanges = computed(() => {
+	const mapping = activeMapping.value
+	if (!plan.value) return false
+	if (!activeMappingID.value || !mapping) return true
+	if (treeUndoStack.value.some((item) => item.planChanged)) return true
+	if (selectedUnmanagedRelayIDs.value.size > 0) return true
+	const baselineIDs = mapping.group_ids.map((id) => Number(id))
+	const planIDs = plan.value.assignments.map((assignment) => Number(assignment.target_group_id || 0))
+	if (baselineIDs.length !== planIDs.length || planIDs.some((id, index) => id !== baselineIDs[index])) return true
+	const baselineMembers = mapping.member_assignments ?? {}
+	const currentMembers: Record<string, number> = {}
+	for (const assignment of plan.value.assignments) {
+		for (const userID of assignment.user_ids ?? []) currentMembers[String(userID)] = Number(assignment.target_group_id || 0)
+	}
+	if (Object.keys(baselineMembers).length !== Object.keys(currentMembers).length) return true
+	for (const [userID, groupID] of Object.entries(baselineMembers)) {
+		if (Number(currentMembers[userID] ?? 0) !== Number(groupID)) return true
+	}
+	for (const [userID, sourceGroupID] of Object.entries(memberSources.value)) {
+		if (Number(mapping.member_sources?.[userID] ?? 0) !== Number(sourceGroupID || 0)) return true
+	}
+	const providerGroups = providers.value.find((item) => item.id === mapping.provider_id)?.groups ?? []
+	const baselineNames = new Map(providerGroups.map((group) => [Number(group.group_id), group.group_name]))
+	for (const assignment of plan.value.assignments) {
+		const groupID = Number(assignment.target_group_id || 0)
+		if (!groupID) return true
+		const name = baselineNames.get(groupID)
+		if (name && assignment.target_group_name && assignment.target_group_name !== name) return true
+	}
+	if (mapping.account_pools?.length) {
+		for (const assignment of plan.value.assignments) {
+			const groupID = Number(assignment.target_group_id || 0)
+			const pool = mapping.account_pools.find((item) => Number(item.target_group_id) === groupID)
+			const before = new Set((pool?.current ?? []).map((account) => account.id))
+			const after = new Set((assignment.accounts ?? []).map((account) => account.id))
+			if (before.size !== after.size || Array.from(before).some((id) => !after.has(id))) return true
+		}
+	}
+	return false
+})
+
 const treeChangeCount = computed(() => {
 	const mapping = activeMapping.value
 	if (!plan.value || !mapping) return pendingTransfers.value.length + pendingAccountTransfers.value.length
@@ -398,6 +439,17 @@ const treeChangeCount = computed(() => {
 			for (const accountID of before) if (!after.has(accountID)) count++
 			for (const accountID of after) if (!before.has(accountID)) count++
 		}
+	}
+	const providerGroups = providers.value.find((item) => item.id === mapping.provider_id)?.groups ?? []
+	const baselineNames = new Map(providerGroups.map((group) => [Number(group.group_id), group.group_name]))
+	for (const assignment of plan.value.assignments) {
+		const groupID = Number(assignment.target_group_id || 0)
+		if (!groupID) {
+			count++
+			continue
+		}
+		const baselineName = baselineNames.get(groupID)
+		if (baselineName && assignment.target_group_name && assignment.target_group_name !== baselineName) count++
 	}
 	return count
 })
@@ -1017,12 +1069,21 @@ async function executeTreeConfirmation() {
 	if (treeSafeMode.value) return
 	const pending = [...pendingTransfers.value]
 	const pendingAccounts = [...pendingAccountTransfers.value]
+	const hasPlanChanges = treeHasPlanChanges.value
 	treeConfirmOpen.value = false
 	treePrefetchedPlans.clear()
-	const applied = await executeConfirmed()
-	if (!applied) return
+	if (!hasPlanChanges && !pending.length && !pendingAccounts.length) {
+		ElMessage.info('没有需要应用的改动')
+		return
+	}
+	if (hasPlanChanges) {
+		const applied = await executeConfirmed()
+		if (!applied) return
+		treeUndoStack.value = []
+	}
 	if (pending.length) await applyPendingMemberTransfers(pending)
 	if (pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
+	if (!pendingTransfers.value.length && !pendingAccountTransfers.value.length) treeUndoStack.value = []
 }
 
 async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {

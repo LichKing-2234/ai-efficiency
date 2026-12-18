@@ -17,6 +17,12 @@ interface DiffGroup {
   index: number
   id?: number
   name: string
+  leftName: string
+  rightName: string
+  leftExists: boolean
+  rightExists: boolean
+  isNew: boolean
+  nameChanged: boolean
   left: number[]
   right: number[]
   added: number[]
@@ -195,7 +201,13 @@ const groups = computed<DiffGroup[]>(() => {
       const rightAccountIDs = new Set(rightAccounts.map((account) => account.id))
       const accountAdded = rightAccounts.filter((account) => !leftAccountIDs.has(account.id))
       const accountRemoved = leftAccounts.filter((account) => !rightAccountIDs.has(account.id))
-      const changed = added.length || removed.length || accountAdded.length || accountRemoved.length
+      const leftName = leftGroup?.name ?? ''
+      const rightName = rightGroup?.name ?? leftName
+      const leftExists = Boolean(leftGroup)
+      const rightExists = Boolean(rightGroup)
+      const isNew = !leftExists && rightExists
+      const nameChanged = leftExists && rightExists && leftName !== rightName
+      const changed = added.length || removed.length || accountAdded.length || accountRemoved.length || isNew || nameChanged
       if (!active && !changed) continue
       result.push({
         key: `${mapping.id}:${key}`,
@@ -203,7 +215,13 @@ const groups = computed<DiffGroup[]>(() => {
         mappingName: mappingName(mapping),
         index: rightGroup?.index ?? leftGroup?.index ?? 0,
         id: rightGroup?.id ?? leftGroup?.id,
-        name: rightGroup?.name ?? leftGroup?.name ?? '',
+        name: rightName,
+        leftName,
+        rightName,
+        leftExists,
+        rightExists,
+        isNew,
+        nameChanged,
         left,
         right,
         added,
@@ -220,10 +238,12 @@ const groups = computed<DiffGroup[]>(() => {
 
 const displayGroups = computed(() => {
   const changed = groups.value.filter((group) => (
-    group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length
+    group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged
   ))
   return changed.length ? changed : groups.value
 })
+const displayLeftGroups = computed(() => displayGroups.value.filter((group) => group.leftExists))
+const displayRightGroups = computed(() => displayGroups.value.filter((group) => group.rightExists))
 
 const moved = computed(() => {
   const leftByUser = new Map<number, DiffGroup[]>()
@@ -267,7 +287,7 @@ const partialAccountRemovalGroups = computed(() => groups.value.filter((group) =
   group.accountRemoved.length > 0 && group.rightAccounts.length > 0
 )))
 const affectedGroups = computed(() => groups.value.filter((group) => (
-  group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length
+  group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged
 )).length)
 </script>
 
@@ -313,7 +333,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <span class="ml-auto rounded bg-slate-200 px-1.5 py-0.5 text-[9px] font-semibold text-slate-600">只读</span>
             </div>
             <div class="space-y-2 p-2">
-              <div v-for="group in displayGroups" :key="`left-${group.key}`" class="rounded border border-slate-100" :class="group.removed.length || group.accountRemoved.length ? 'border-red-100' : ''">
+              <div v-for="group in displayLeftGroups" :key="`left-${group.key}`" class="rounded border border-slate-100" :class="group.removed.length || group.accountRemoved.length ? 'border-red-100' : ''">
                 <div class="flex items-center gap-2 bg-slate-50/70 px-2 py-1.5">
                   <span class="text-xs font-semibold text-slate-800">{{ group.name }}</span>
                   <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
@@ -342,7 +362,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <span class="ml-auto rounded bg-blue-100 px-1.5 py-0.5 text-[9px] font-semibold text-blue-700">待确认</span>
             </div>
             <div class="space-y-2 p-2">
-              <div v-for="group in displayGroups" :key="`right-${group.key}`" class="rounded border border-slate-100" :class="group.added.length || group.accountAdded.length ? 'border-emerald-100' : ''">
+              <div v-for="group in displayRightGroups" :key="`right-${group.key}`" class="rounded border border-slate-100" :class="group.added.length || group.accountAdded.length ? 'border-emerald-100' : ''">
                 <div class="flex items-center gap-2 bg-blue-50/40 px-2 py-1.5">
                   <span class="text-xs font-semibold text-slate-800">{{ group.name }}</span>
                   <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
