@@ -1830,7 +1830,7 @@ onBeforeUnmount(() => {
             {{ t('relayPlanning.eyebrow') }}
           </div>
           <h1 class="mt-1 text-2xl font-semibold text-slate-900">{{ treeMode ? 'Relay 分组' : t('relayPlanning.title') }}</h1>
-          <p class="mt-1 text-sm text-slate-500">{{ treeMode ? '按部门看分组；点分组即可选中并加载，之后可直接拖拽成员和账号。' : t('relayPlanning.subtitle') }}</p>
+          <p class="mt-1 text-sm text-slate-500">{{ treeMode ? '按部门看分组；点分组加载后可移动/编辑；成员可直接拖到其他方案复制（需确认）。' : t('relayPlanning.subtitle') }}</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <el-button v-if="treeMode" data-testid="tree-new-plan" @click="openNewPlan">+ 新建方案</el-button>

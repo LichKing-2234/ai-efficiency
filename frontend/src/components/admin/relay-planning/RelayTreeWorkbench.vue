@@ -873,6 +873,9 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
   // existing copy-confirmation dialog, so no Ctrl/Cmd gesture is required and a
   // released modifier can never turn the drop into a failed cross-scheme move.
   if (draggingMember && sourceMappingID !== null && targetMappingID !== null && targetMappingID !== sourceMappingID) {
+    if (platform.active && props.reviewLocked) {
+      return { text: '当前方案已锁定，暂不能调整', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+    }
     return { text: '复制到其他方案（需确认）', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
   }
   if (draggingMember && sourceMappingID !== null && targetMappingID === null) {
@@ -976,6 +979,11 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
   // stays in its original group; no loaded target plan is needed to open the
   // dialog, and no Ctrl/Cmd state has to survive the drag.
   if (draggingMember && sourceMappingID !== null && targetMappingID !== null && targetMappingID !== sourceMappingID) {
+    if (platform.active && props.reviewLocked) {
+      emit('notify', '当前方案已锁定，暂时不能调整成员或账号。')
+      clearDragState()
+      return
+    }
     if (!platform.mapping || targetGroupID === undefined) {
       emit('notify', '目标分组不存在或不支持复制。')
       clearDragState()
@@ -1191,7 +1199,7 @@ function reviewLockedMessage() {
 
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>成员</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
-                  <span class="ml-auto font-normal text-slate-400">{{ platform.active ? '拖到其他组，或拖到底部移出' : '成员可拖到其他方案复制；移动/移出请先加载分组' }}</span>
+                  <span class="ml-auto font-normal text-slate-400">{{ platform.active ? '拖到其他组移动；拖到其他方案复制；拖到底部移出' : '成员可拖到其他方案复制；移动/移出请先加载分组' }}</span>
                 </div>
                 <div v-if="group.members.length" class="space-y-0.5">
                   <div
