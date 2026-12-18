@@ -542,7 +542,7 @@ function copySelectedEntity(mode: 'copy' | 'cut') {
     sourceMappingID: found.platform.mapping?.id ?? null,
   }
   emit('notify', mode === 'copy'
-    ? `已复制成员 ${name}${copyKey}V 只能复制到其他方案的分组`
+    ? `已复制成员 ${name}；同方案内只能移动，复制请选择其他方案的分组后按 ${copyKey}V`
     : `已剪切成员 ${name}，选择分组后按 ${copyKey}V 移动`)
 }
 
