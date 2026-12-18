@@ -241,6 +241,8 @@ const moved = computed(() => {
 
 const addedCount = computed(() => groups.value.reduce((sum, group) => sum + group.added.length, 0))
 const removedCount = computed(() => groups.value.reduce((sum, group) => sum + group.removed.length, 0))
+const memberAddedCount = computed(() => Math.max(0, addedCount.value - moved.value.length))
+const memberRemovedCount = computed(() => Math.max(0, removedCount.value - moved.value.length))
 const accountChanges = computed(() => groups.value.reduce((sum, group) => sum + group.accountAdded.length + group.accountRemoved.length, 0))
 const accountRemovedCount = computed(() => groups.value.reduce((sum, group) => sum + group.accountRemoved.length, 0))
 const clearedAccountGroups = computed(() => groups.value.filter((group) => (
@@ -350,7 +352,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
 
         <footer class="border-t border-slate-200 bg-slate-50 px-4 py-3">
           <div class="grid gap-2 text-xs text-slate-600 md:grid-cols-3">
-            <div><span class="font-semibold text-slate-900">成员：</span>{{ addedCount ? `新增/移入 ${addedCount} 人` : '无新增' }}{{ removedCount ? `，移出 ${removedCount} 人` : '' }}{{ moved.length ? `，移动 ${moved.length} 人` : '' }}</div>
+            <div><span class="font-semibold text-slate-900">成员：</span>{{ memberAddedCount ? `新增/移入 ${memberAddedCount} 人` : '无新增' }}{{ memberRemovedCount ? `，移出 ${memberRemovedCount} 人` : '' }}{{ moved.length ? `，移动 ${moved.length} 人` : '' }}</div>
             <div><span class="font-semibold text-slate-900">账号：</span>{{ accountChanges ? `${accountChanges} 处变化` : '无变化' }}</div>
             <div><span class="font-semibold text-slate-900">影响：</span>{{ affectedGroups }} 个分组</div>
           </div>
