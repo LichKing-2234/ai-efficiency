@@ -381,9 +381,9 @@ describe('RelayTreeWorkbench', () => {
     })
     await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'copyMove' } })
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }))
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control' }))
     await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' } })
     expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: true })
-    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control' }))
   })
 
   it('selects members and supports keyboard cut, paste and Delete', async () => {

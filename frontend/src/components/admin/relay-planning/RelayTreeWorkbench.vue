@@ -101,7 +101,7 @@ const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
 const treeRoot = ref<HTMLElement | null>(null)
 const selectedEntity = ref<TreeSelection | null>(null)
 const entityClipboard = ref<TreeClipboard | null>(null)
-const copyModifierHeld = ref(false)
+const dragCopyLatched = ref(false)
 const dragExpandTimer = ref<number | null>(null)
 const dragExpandKey = ref<string | null>(null)
 const copyKey = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
@@ -114,6 +114,7 @@ const selectedGroupKey = ref<string | null>(null)
 const draggingAccountSourceKey = ref<string | null>(null)
 const draggingAccountSourceIndex = ref<number | null>(null)
 const draggingUserSourceKey = ref<string | null>(null)
+const draggingUserSourceMappingID = ref<number | null>(null)
 const dragCopy = ref(false)
 const dragBadge = ref<{ x: number; y: number } | null>(null)
 const editingGroupIndex = ref<number | null>(null)
@@ -755,29 +756,21 @@ function isCopyModifierKey(event: KeyboardEvent): boolean {
 
 function handleCopyModifierDown(event: KeyboardEvent) {
   if (!isCopyModifierKey(event)) return
-  copyModifierHeld.value = true
-  if (draggingAccountID.value !== null || draggingUserID.value !== null) {
-    dragCopy.value = true
-    dragBadge.value = null
-  }
-}
-
-function handleCopyModifierUp(event: KeyboardEvent) {
-  if (!isCopyModifierKey(event)) return
-  copyModifierHeld.value = Boolean(event.ctrlKey || event.metaKey)
-  if (draggingAccountID.value !== null || draggingUserID.value !== null) {
-    dragCopy.value = copyModifierHeld.value
-  }
+  if (draggingAccountID.value === null && draggingUserID.value === null) return
+  // Once the copy modifier is pressed during a drag, keep copy mode for the
+  // rest of that drag. Releasing Ctrl/Cmd a fraction before the mouse can
+  // otherwise turn the drop into an unsupported cross-scheme move.
+  dragCopyLatched.value = true
+  dragCopy.value = true
+  dragBadge.value = null
 }
 
 onMounted(() => {
   window.addEventListener('keydown', handleCopyModifierDown, true)
-  window.addEventListener('keyup', handleCopyModifierUp, true)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleCopyModifierDown, true)
-  window.removeEventListener('keyup', handleCopyModifierUp, true)
 })
 
 watch(() => props.activeMappingId, async () => {
@@ -819,14 +812,15 @@ watch(() => props.mappings, (list) => {
   expandedGroups.value = new Set([`${active.id}:0`])
 }, { immediate: true, deep: false })
 
-function startDrag(event: DragEvent, userID: number, sourceKey: string | null = null) {
+function startDrag(event: DragEvent, userID: number, sourceKey: string | null = null, sourceMappingID: number | null = null) {
   if (!event.dataTransfer) return
   event.dataTransfer.effectAllowed = 'move'
   event.dataTransfer.setData('text/plain', `user:${userID}`)
   draggingUserID.value = userID
   draggingUserSourceKey.value = sourceKey
-  copyModifierHeld.value = copyModifierHeld.value || Boolean(event.ctrlKey || event.metaKey)
-  dragCopy.value = copyModifierHeld.value
+  draggingUserSourceMappingID.value = sourceMappingID
+  dragCopyLatched.value = Boolean(event.ctrlKey || event.metaKey)
+  dragCopy.value = dragCopyLatched.value
 }
 
 function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string, sourceIndex: number) {
@@ -836,8 +830,8 @@ function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string
   draggingAccountID.value = accountID
   draggingAccountSourceKey.value = sourceKey
   draggingAccountSourceIndex.value = sourceIndex
-  copyModifierHeld.value = copyModifierHeld.value || Boolean(event.ctrlKey || event.metaKey)
-  dragCopy.value = copyModifierHeld.value
+  dragCopyLatched.value = Boolean(event.ctrlKey || event.metaKey)
+  dragCopy.value = dragCopyLatched.value
   dragBadge.value = null
 }
 
@@ -878,7 +872,8 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
 }
 
 function updateDragCopy(event: DragEvent) {
-  dragCopy.value = copyModifierHeld.value || Boolean(event.ctrlKey || event.metaKey)
+  if (Boolean(event.ctrlKey || event.metaKey)) dragCopyLatched.value = true
+  dragCopy.value = dragCopyLatched.value
   dragBadge.value = draggingAccountID.value && !dragCopy.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
 }
 function clearDragExpandTimer() {
@@ -919,8 +914,10 @@ function clearDragState() {
   draggingAccountID.value = null
   draggingAccountSourceKey.value = null
   draggingAccountSourceIndex.value = null
+  draggingUserSourceMappingID.value = null
   dragBadge.value = null
   dragCopy.value = false
+  dragCopyLatched.value = false
 }
 
 function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
@@ -941,6 +938,7 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
         userID: targetID,
         mappingID: platform.mapping.id,
         groupID: Number(group.targetGroupID),
+        sourceMappingID: draggingUserSourceMappingID.value ?? undefined,
       })
     } else if (kind === 'user') {
       emit('notify', `跨方案移动暂不支持；按住 ${copyKey} 可复制成员到其他方案。`)

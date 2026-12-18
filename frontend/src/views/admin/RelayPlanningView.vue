@@ -738,7 +738,14 @@ function openTreeCopyTo(payload: { userID: number; mappingID: number; groupID: n
 		? mappings.value.find((mapping) => mapping.id === payload.sourceMappingID) ?? null
 		: activeMapping.value
 	const target = mappings.value.find((mapping) => mapping.id === payload.mappingID)
-	if (!source || !target) return
+	if (!source) {
+		ElMessage.warning('没有找到源方案，请重新打开源方案后再复制成员。')
+		return
+	}
+	if (!target) {
+		ElMessage.warning('没有找到目标方案，请刷新后重试。')
+		return
+	}
 	if (target.provider_id !== source.provider_id || target.platform !== source.platform) {
 		ElMessage.warning('只能在同 Provider、同平台的方案之间复制成员。')
 		return
