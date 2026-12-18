@@ -71,7 +71,7 @@ const treeIssueOpen = ref(false)
 const treeIssueMapping = ref<RelayPlanningMapping | null>(null)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
 const selectedTreeMappingID = ref<number | null>(null)
-const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[]; pendingAccounts: PendingAccountTransfer[]; unmanaged: Set<number> }>>([])
+const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[]; pendingAccounts: PendingAccountTransfer[]; unmanaged: Set<number>; groupCount: number }>>([])
 interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_rpm_sum?: number; user_ids: number[]; target_group_id?: number; target_group_name?: string; rename_selected?: boolean; desired_accounts: RelayPlanningAccountIntent[]; accounts: RelayPlanningAccount[] }
 interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
@@ -372,7 +372,6 @@ const treeHasPlanChanges = computed(() => {
 	const mapping = activeMapping.value
 	if (!plan.value) return false
 	if (!activeMappingID.value || !mapping) return true
-	if (treeUndoStack.value.some((item) => item.planChanged)) return true
 	if (selectedUnmanagedRelayIDs.value.size > 0) return true
 	const baselineIDs = mapping.group_ids.map((id) => Number(id))
 	const planIDs = plan.value.assignments.map((assignment) => Number(assignment.target_group_id || 0))
@@ -421,7 +420,14 @@ const pendingAccountChangeCount = computed(() => pendingAccountTransfers.value.r
 
 const treeChangeCount = computed(() => {
 	const mapping = activeMapping.value
-	if (!plan.value || !mapping) return pendingTransfers.value.length + pendingAccountChangeCount.value + selectedUnmanagedRelayIDs.value.size
+	if (!plan.value) return pendingTransfers.value.length + pendingAccountChangeCount.value + selectedUnmanagedRelayIDs.value.size
+	if (!mapping) {
+		let count = pendingTransfers.value.length + pendingAccountChangeCount.value + selectedUnmanagedRelayIDs.value.size
+		for (const assignment of plan.value.assignments) {
+			count += 1 + (assignment.user_ids?.length ?? 0) + (assignment.accounts?.length ?? 0)
+		}
+		return count
+	}
 	let count = pendingTransfers.value.length + pendingAccountChangeCount.value + selectedUnmanagedRelayIDs.value.size
 	const baselineMembers = mapping.member_assignments ?? {}
 	const currentMembers: Record<string, number> = {}
@@ -735,6 +741,7 @@ function pushTreeUndo(planChanged = true) {
 		pending: cloneJsonState(pendingTransfers.value),
 		pendingAccounts: cloneJsonState(pendingAccountTransfers.value),
 		unmanaged: new Set(selectedUnmanagedRelayIDs.value),
+		groupCount: plan.value?.group_count ?? 0,
 	})
 	if (treeUndoStack.value.length > 30) treeUndoStack.value.shift()
 }
@@ -751,6 +758,7 @@ function undoTreeEdit() {
 		removalSources.value = { ...snapshot.sources }
 		memberActions.value = cloneJsonState(snapshot.actions)
 		selectedUnmanagedRelayIDs.value = new Set(snapshot.unmanaged ?? [])
+		plan.value.group_count = snapshot.groupCount ?? plan.value.group_count
 		recalculateAssignments()
 	}
 }
@@ -842,6 +850,10 @@ function handleTreeTransfer(payload: Omit<PendingMemberTransfer, 'id'>) {
 		ElMessage.warning('只能在同 Provider、同平台的方案之间转移成员。')
 		return
 	}
+	if (mappingLocked(source) || mappingLocked(target)) {
+		ElMessage.warning('源方案或目标方案当前已锁定，不能转移成员。')
+		return
+	}
 	const targetAssignments = target.id === activeMappingID.value && plan.value
 		? Object.fromEntries(plan.value.assignments.flatMap((assignment) => (assignment.user_ids ?? []).map((id) => [String(id), Number(assignment.target_group_id || 0)])))
 		: (target.member_assignments ?? {})
@@ -853,7 +865,7 @@ function handleTreeTransfer(payload: Omit<PendingMemberTransfer, 'id'>) {
 		ElMessage.info('该成员已经有一个待应用到目标方案的改动。')
 		return
 	}
-	const hadPlanEdits = treeUndoStack.value.some((item) => item.planChanged)
+	const hadPlanEdits = treeHasPlanChanges.value
 	pushTreeUndo(false)
 	pendingTransfers.value.push({ ...payload, id: crypto.randomUUID() })
 	ElMessage.success(`已加入待应用：${payload.mode === 'copy' ? '复制' : '移动'} ${payload.userName} → ${payload.targetMappingName} · ${payload.targetGroupName}（尚未写入 Relay）`)
@@ -882,6 +894,10 @@ function handleTreeTransferAccount(payload: PendingAccountTransferPayload) {
 		ElMessage.warning('没有找到目标方案，请刷新后再试。')
 		return
 	}
+	if (mappingLocked(mapping)) {
+		ElMessage.warning('当前方案已锁定，不能转移账号。')
+		return
+	}
 	if (pendingAccountTransfers.value.some((item) => item.accountID === payload.accountID && item.mappingID === payload.mappingID && item.targetGroupIndex === payload.targetGroupIndex)) {
 		ElMessage.info('该账号已有待应用到目标组的改动。')
 		return
@@ -891,7 +907,7 @@ function handleTreeTransferAccount(payload: PendingAccountTransferPayload) {
 		ElMessage.info('该组已有这个账号。')
 		return
 	}
-	const hadPlanEdits = treeUndoStack.value.some((item) => item.planChanged)
+	const hadPlanEdits = treeHasPlanChanges.value
 	pushTreeUndo(false)
 	pendingAccountTransfers.value.push({ ...payload, id: crypto.randomUUID() })
 	ElMessage.success(`已加入待应用：${payload.mode === 'copy' ? '复制' : '移动'}账号 ${payload.accountName} → ${payload.mappingName} · ${payload.targetGroupName}（尚未写入 Relay）`)
@@ -913,6 +929,11 @@ function handleTreeRetargetAccountTransfer(payload: PendingAccountRetarget) {
 	}
 	if (payload.targetGroupIndex === undefined || payload.targetGroupID === undefined) return
 	const current = pendingAccountTransfers.value[index]
+	const accountMapping = mappings.value.find((item) => item.id === current.mappingID)
+	if (accountMapping && mappingLocked(accountMapping)) {
+		ElMessage.warning('当前方案已锁定，不能调整待应用账号改动。')
+		return
+	}
 	pendingAccountTransfers.value.splice(index, 1, {
 		...current,
 		targetGroupIndex: payload.targetGroupIndex,
@@ -938,6 +959,12 @@ function handleTreeRetargetTransfer(payload: PendingMemberRetarget) {
 	}
 	if (payload.targetMappingID === undefined || payload.targetGroupIndex === undefined || payload.targetGroupID === undefined) return
 	const current = pendingTransfers.value[index]
+	const transferTarget = mappings.value.find((item) => item.id === payload.targetMappingID)
+	const transferSource = mappings.value.find((item) => item.id === current.sourceMappingID)
+	if ((transferTarget && mappingLocked(transferTarget)) || (transferSource && mappingLocked(transferSource))) {
+		ElMessage.warning('源方案或目标方案已锁定，不能调整待应用成员改动。')
+		return
+	}
 	pendingTransfers.value.splice(index, 1, {
 		...current,
 		targetMappingID: payload.targetMappingID,
@@ -1113,10 +1140,12 @@ async function executeTreeConfirmation() {
 		}
 		for (const item of pendingAccounts) affected.add(item.mappingID)
 		const active = activeMapping.value
-		if (active && affected.has(active.id)) {
-			// Pending applies change the saved mapping, but the editable plan in
-			// memory still holds the pre-apply baseline. Reload it so applied
-			// members/accounts remain visible instead of seeming to disappear.
+		if (active && (hasPlanChanges || affected.has(active.id))) {
+			// Applying changes leaves the editable plan holding pre-apply baseline
+			// facts (renamed groups still have their old current name, pending
+			// members/accounts are absent, adopted unmanaged members are not yet
+			// in assignments). Reload the affected plan so the tree reflects the
+			// just-applied state instead of looking unchanged again.
 			treePrefetchedPlans.clear()
 			await replan(active)
 		}

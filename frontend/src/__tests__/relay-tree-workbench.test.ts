@@ -201,6 +201,9 @@ describe('RelayTreeWorkbench', () => {
     const tabs = wrapper.findAll('button').filter((button) => button.text().includes('已移出'))
     await tabs[0].trigger('click')
     const select = wrapper.find('[data-testid="tree-removed-tray"] select')
+    const optionValues = select.findAll('option').map((option) => option.attributes('value'))
+    expect(optionValues).toContain('102')
+    expect(optionValues).not.toContain('101')
     await select.setValue('0')
     expect(wrapper.emitted('set-removal-source')?.[0]).toEqual([2, 0])
 
@@ -368,6 +371,30 @@ describe('RelayTreeWorkbench', () => {
       const emitted = wrapper.emitted('drop-account') ?? []
       expect(emitted[emitted.length - 1]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, sourceAssignmentIndex: 0, copy: false })
     }
+  })
+
+  it('copies an account from an unloaded mapping without waiting for its plan', async () => {
+    const inactiveAccount = { ...accounts[0], id: 21, name: 'Account-C' }
+    const secondMapping = {
+      ...mapping,
+      id: 10,
+      group_ids: [102],
+      member_assignments: {},
+      account_pools: [{ target_group_id: 102, current: [inactiveAccount], desired: [], drift: false }],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping, secondMapping], providers, plan, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-group-toggle-10-0"]').trigger('click')
+    await wrapper.get('[data-testid="tree-account-21"]').trigger('click')
+    await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'c', ctrlKey: true })
+    expect(wrapper.find('[data-testid="tree-clipboard-hint"]').text()).toContain('已复制账号')
+    const notes = wrapper.emitted('notify') ?? []
+    expect(notes[notes.length - 1]?.[0]).not.toContain('请先等')
   })
 
   it('expands a collapsed group after hovering it while dragging an account', async () => {
@@ -606,5 +633,44 @@ describe('RelayCopyMemberDialog', () => {
     const confirm = wrapper.get('[data-testid="confirm-copy-member"]')
     expect(confirm.attributes('disabled')).toBeDefined()
     expect(confirm.text()).toBe('只读预览')
+  })
+
+  it('shows a reviewed removal destination without asking for it again', () => {
+    const destinationProviders = [{
+      ...providers[0],
+      groups: [...providers[0].groups, { group_id: '202', group_name: '回收组-01', platform: 'openai' }],
+    }]
+    const removalMapping = { ...mapping, group_ids: [101], member_assignments: { '1': 101, '2': 101 } }
+    const removalPlan = {
+      ...plan,
+      assignments: [{ ...plan.assignments[0], user_ids: [1] }],
+      target_summaries: [{
+        index: 0,
+        target_group_id: 101,
+        target_group_name: '基础资源-01',
+        accounts: [],
+        members: [{ user_id: 2, action: 'remove' as const, from_group_id: 101, to_group_id: 202 }],
+        subscriptions: [],
+        api_keys: [],
+      }],
+    }
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, plan: removalPlan, mapping: removalMapping, providers: destinationProviders },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.text()).toContain('移出去向：李四 → 回收组-01')
+    expect(wrapper.text()).not.toContain('仅从受管组移出')
+  })
+
+  it('shows adopted unmanaged members in the after group and in the summary', () => {
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: {
+        modelValue: true, plan, mapping, providers,
+        adoptedUnmanagedMembers: [{ relay_user_id: 201, name: '陈十三', target_group_ids: [101] }],
+      },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.text()).toContain('陈十三')
+    expect(wrapper.text()).toContain('纳管 1 人')
   })
 })

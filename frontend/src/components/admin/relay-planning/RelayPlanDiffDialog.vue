@@ -281,8 +281,8 @@ const moved = computed(() => {
     if (!rightGroups.length) continue
     if (leftGroups.some((group) => rightGroups.some((other) => other.key === group.key))) continue
     const from = leftGroups[0]
-    const to = rightGroups[0]
-    list.push({ id, from: `${from.mappingName} / ${from.name}`, to: `${to.mappingName} / ${to.name}` })
+    const to = rightGroups.map((group) => `${group.mappingName} / ${group.name}`).join('、')
+    list.push({ id, from: `${from.mappingName} / ${from.name}`, to })
   }
   return list
 })
@@ -297,7 +297,11 @@ const removedUserIDs = computed(() => {
   return Array.from(left).filter((id) => !right.has(id))
 })
 
-const adoptedCount = computed(() => groups.value.reduce((sum, group) => sum + group.adopted.length, 0))
+const adoptedCount = computed(() => {
+  const relayUserIDs = new Set<number>()
+  for (const group of groups.value) for (const member of group.adopted) relayUserIDs.add(member.relayUserID)
+  return relayUserIDs.size
+})
 const removalDestinations = computed(() => {
   const seen = new Set<number>()
   const list: Array<{ userID: number; toGroupName: string }> = []
@@ -444,7 +448,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
             <span v-for="item in removalDestinations" :key="`dst-${item.userID}`">移出去向：{{ userName(item.userID) }} → {{ item.toGroupName }}</span>
           </div>
           <div v-if="unassignedRemovedIDs.length" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
-            {{ unassignedRemovedIDs.length }} 人将仅从受管组移出，不回到旧组；应用前请在树下方「已移出」确认去向。
+            {{ unassignedRemovedIDs.length }} 人将仅从受管组移出，不回到旧组。
           </div>
           <div v-if="clearedAccountGroups.length" class="mt-2 rounded border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] text-red-800" data-testid="account-deactivation-warning">
             ⚠ 账号池将被清空：{{ clearedAccountGroups.map((group) => group.name).join('、') }}。应用后这些分组会被停用（inactive），账号实体不会被删除。

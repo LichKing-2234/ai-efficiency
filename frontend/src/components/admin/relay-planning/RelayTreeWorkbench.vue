@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { relayPlanningContainment } from '@/api/relayPlanning'
 import type {
   RelayPlanningAccount,
   RelayPlanningCandidate,
@@ -527,6 +528,13 @@ const sourceGroups = computed(() => {
   ))
 })
 
+function mappingPlanLocked(mapping: RelayPlanningMapping | null | undefined): boolean {
+  if (!mapping) return false
+  return relayPlanningContainment(mapping).mode !== 'none'
+    || mapping.alignment === 'operating'
+    || mapping.alignment === 'drifted'
+}
+
 function groupKey(platform: TreePlatform, group: TreeGroup): string {
   return `${platform.key}:${group.index}:${group.targetGroupID ?? 0}`
 }
@@ -1027,6 +1035,7 @@ function pendingAccountDrop(platform: TreePlatform, group: TreeGroup): { valid: 
   } else if (group.index === drag.sourceGroupIndex) {
     return invalid('已经在这个分组里了')
   }
+  if (mappingPlanLocked(targetMapping)) return invalid('当前方案已锁定，暂不能调整')
   if (platform.active && props.reviewLocked) return invalid('当前方案已锁定，暂不能调整')
   if (group.accounts.some((account) => account.id === drag.account.id && account.pendingAccountTransfer?.id !== transfer?.id)) {
     return invalid('该组已有这个账号')
@@ -1064,6 +1073,7 @@ function pendingTransferDrop(platform: TreePlatform, group: TreeGroup): { valid:
   if (sourceMapping.provider_id !== targetMapping.provider_id || sourceMapping.platform !== targetMapping.platform) {
     return invalid('只能在同 Provider、同平台的方案之间转移')
   }
+  if (mappingPlanLocked(targetMapping) || mappingPlanLocked(sourceMapping)) return invalid('源方案或目标方案已锁定')
   if (platform.active && props.reviewLocked) return invalid('当前方案已锁定')
   const targetAssignments = targetMapping.id === props.activeMappingId && props.plan
     ? Object.fromEntries(props.plan.assignments.flatMap((assignment) => (assignment.user_ids ?? []).map((id) => [String(id), Number(assignment.target_group_id || 0)])))
@@ -1092,6 +1102,7 @@ function memberTransferBlockReason(platform: TreePlatform, group: TreeGroup, use
   if (!sourceMapping) return '找不到源方案'
   if (targetMapping.id === sourceMapping.id) return '同一方案内请直接拖动成员'
   if (sourceMapping.provider_id !== targetMapping.provider_id || sourceMapping.platform !== targetMapping.platform) return '只能在同 Provider、同平台的方案之间转移'
+  if (mappingPlanLocked(targetMapping) || mappingPlanLocked(sourceMapping)) return '源方案或目标方案已锁定'
   if (platform.active && props.reviewLocked) return '当前方案已锁定，暂不能调整'
   const targetAssignments = targetMapping.id === props.activeMappingId && props.plan
     ? Object.fromEntries(props.plan.assignments.flatMap((assignment) => (assignment.user_ids ?? []).map((id) => [String(id), Number(assignment.target_group_id || 0)])))
