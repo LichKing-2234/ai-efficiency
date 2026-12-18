@@ -237,11 +237,11 @@ function clickGroupHeader(platform: TreePlatform, group: TreeGroup) {
 
 function accountLabel(account: RelayPlanningAccount): string {
   const metric = props.accountMetrics?.[account.id]
+  const name = String(metric?.name || account.name || '').trim()
+  if (name) return /^\d+$/.test(name) ? `账号 #${name}` : name
   const email = String(metric?.email || '').trim()
   if (email) return email
-  const name = String(metric?.name || account.name || '').trim()
-  if (!name) return `账号 #${account.id}`
-  return /^\d+$/.test(name) ? `账号 #${name}` : name
+  return `账号 #${account.id}`
 }
 
 function platformLabel(value: string): string {
