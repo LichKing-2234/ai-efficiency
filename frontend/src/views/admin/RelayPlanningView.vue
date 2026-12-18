@@ -49,7 +49,7 @@ import { useRelayPlanningWorkflow } from '@/composables/useRelayPlanningWorkflow
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
 import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
-import type { PendingMemberRetarget, PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
+import type { PendingAccountRetarget, PendingAccountTransfer, PendingAccountTransferPayload, PendingMemberRetarget, PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
 
 // Accounts sharing a target carry no scheduling preference over each other.
 const ACCOUNT_PRIORITY = 1
@@ -71,7 +71,7 @@ const treeIssueOpen = ref(false)
 const treeIssueMapping = ref<RelayPlanningMapping | null>(null)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
 const selectedTreeMappingID = ref<number | null>(null)
-const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[] }>>([])
+const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[]; pendingAccounts: PendingAccountTransfer[] }>>([])
 interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_rpm_sum?: number; user_ids: number[]; target_group_id?: number; target_group_name?: string; rename_selected?: boolean; desired_accounts: RelayPlanningAccountIntent[]; accounts: RelayPlanningAccount[] }
 interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
@@ -85,6 +85,7 @@ const treeWeekUsage = ref<Record<number, number>>({})
 const treeWeekUsageLoading = ref(false)
 let treeWeekUsageRequest = 0
 const pendingTransfers = ref<PendingMemberTransfer[]>([])
+const pendingAccountTransfers = ref<PendingAccountTransfer[]>([])
 const treeDetailsLoading = ref(false)
 const treeDetailsError = ref('')
 const treeAccountMetricsLoading = ref(false)
@@ -369,8 +370,8 @@ const wizardSourceMode = computed<'department' | 'migration'>({
 
 const treeChangeCount = computed(() => {
 	const mapping = activeMapping.value
-	if (!plan.value || !mapping) return pendingTransfers.value.length
-	let count = pendingTransfers.value.length
+	if (!plan.value || !mapping) return pendingTransfers.value.length + pendingAccountTransfers.value.length
+	let count = pendingTransfers.value.length + pendingAccountTransfers.value.length
 	const baselineMembers = mapping.member_assignments ?? {}
 	const currentMembers: Record<string, number> = {}
 	for (const assignment of plan.value.assignments) {
@@ -673,6 +674,7 @@ function pushTreeUndo(planChanged = true) {
 		sources: { ...removalSources.value },
 		actions: cloneJsonState(memberActions.value),
 		pending: cloneJsonState(pendingTransfers.value),
+		pendingAccounts: cloneJsonState(pendingAccountTransfers.value),
 	})
 	if (treeUndoStack.value.length > 30) treeUndoStack.value.shift()
 }
@@ -681,6 +683,7 @@ function undoTreeEdit() {
 	const snapshot = treeUndoStack.value.pop()
 	if (!snapshot) return
 	pendingTransfers.value = cloneJsonState(snapshot.pending ?? [])
+	pendingAccountTransfers.value = cloneJsonState(snapshot.pendingAccounts ?? [])
 	if (plan.value && snapshot.mappingID === activeMappingID.value) {
 		plan.value.assignments = snapshot.assignments as typeof plan.value.assignments
 		selectedUserIDs.value = new Set(snapshot.selected)
@@ -810,6 +813,57 @@ function removePendingTransfer(id: string) {
 function clearPendingTransfers() {
 	pushTreeUndo(false)
 	pendingTransfers.value = []
+}
+
+function handleTreeTransferAccount(payload: PendingAccountTransferPayload) {
+	const mapping = mappings.value.find((item) => item.id === payload.mappingID)
+	if (!mapping) {
+		ElMessage.warning('没有找到目标方案，请刷新后再试。')
+		return
+	}
+	if (pendingAccountTransfers.value.some((item) => item.accountID === payload.accountID && item.mappingID === payload.mappingID && item.targetGroupIndex === payload.targetGroupIndex)) {
+		ElMessage.info('该账号已有待应用到目标组的改动。')
+		return
+	}
+	const targetPool = (mapping.account_pools ?? []).find((pool) => Number(pool.target_group_id) === Number(payload.targetGroupID))
+	if (targetPool?.current?.some((account) => account.id === payload.accountID)) {
+		ElMessage.info('该组已有这个账号。')
+		return
+	}
+	const hadPlanEdits = treeUndoStack.value.some((item) => item.planChanged)
+	pushTreeUndo(false)
+	pendingAccountTransfers.value.push({ ...payload, id: crypto.randomUUID() })
+	ElMessage.success(`已加入待应用：${payload.mode === 'copy' ? '复制' : '移动'}账号 ${payload.accountName} → ${payload.mappingName} · ${payload.targetGroupName}（尚未写入 Relay）`)
+	if (!plan.value) {
+		void selectTreeMapping(mapping)
+	} else if (!hadPlanEdits && mapping.id !== activeMappingID.value) {
+		void selectTreeMapping(mapping)
+	}
+}
+
+function handleTreeRetargetAccountTransfer(payload: PendingAccountRetarget) {
+	const index = pendingAccountTransfers.value.findIndex((item) => item.id === payload.id)
+	if (index < 0) return
+	pushTreeUndo(false)
+	if (payload.cancel) {
+		pendingAccountTransfers.value.splice(index, 1)
+		ElMessage.info('已取消该待应用账号改动')
+		return
+	}
+	if (payload.targetGroupIndex === undefined || payload.targetGroupID === undefined) return
+	const current = pendingAccountTransfers.value[index]
+	pendingAccountTransfers.value.splice(index, 1, {
+		...current,
+		targetGroupIndex: payload.targetGroupIndex,
+		targetGroupID: payload.targetGroupID,
+		targetGroupName: payload.targetGroupName ?? current.targetGroupName,
+	})
+	ElMessage.success('已更新待应用账号目标组')
+}
+
+function removePendingAccountTransfer(id: string) {
+	pushTreeUndo(false)
+	pendingAccountTransfers.value = pendingAccountTransfers.value.filter((item) => item.id !== id)
 }
 
 function handleTreeRetargetTransfer(payload: PendingMemberRetarget) {
@@ -962,11 +1016,13 @@ async function confirmWizard() {
 async function executeTreeConfirmation() {
 	if (treeSafeMode.value) return
 	const pending = [...pendingTransfers.value]
+	const pendingAccounts = [...pendingAccountTransfers.value]
 	treeConfirmOpen.value = false
 	treePrefetchedPlans.clear()
 	const applied = await executeConfirmed()
-	if (!applied || !pending.length) return
-	await applyPendingMemberTransfers(pending)
+	if (!applied) return
+	if (pending.length) await applyPendingMemberTransfers(pending)
+	if (pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
 }
 
 async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {
@@ -1861,6 +1917,7 @@ async function preview() {
 function resetPlan() {
 	resetReviewedPlan()
 	pendingTransfers.value = []
+	pendingAccountTransfers.value = []
 	error.value = ''
 }
 
@@ -1918,6 +1975,74 @@ async function executeConfirmed(): Promise<boolean> {
     ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.executionFailed'))
 		return false
   }
+}
+
+async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[]) {
+	if (!transfers.length) return
+	const loading = ElMessage({ message: '正在应用账号改动…', type: 'info', duration: 0, showClose: false })
+	try {
+		const grouped = new Map<number, PendingAccountTransfer[]>()
+		for (const transfer of transfers) {
+			const list = grouped.get(transfer.mappingID) ?? []
+			list.push(transfer)
+			grouped.set(transfer.mappingID, list)
+		}
+		for (const [mappingID, items] of grouped) {
+			const base = await previewRelayReplan(mappingID, {})
+			const basePlan = base.data.data
+			if (!basePlan) throw new Error('目标方案预检失败')
+			const assignments = cloneJsonState(basePlan.assignments)
+			for (const item of items) {
+				const target = assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
+					?? assignments.find((assignment) => assignment.index === item.targetGroupIndex)
+				if (!target) throw new Error(`目标分组不存在：${item.targetGroupName}`)
+				const source = assignments.find((assignment) => assignment.index === item.sourceGroupIndex)
+				const desiredIDs = (assignment: typeof target) => new Set<number>(
+					(assignment.desired_accounts?.length ? assignment.desired_accounts.map((intent) => intent.account_id) : (assignment.accounts ?? []).map((account) => account.id)),
+				)
+				if (item.mode === 'move') {
+					if (!source) throw new Error(`源分组不存在：${item.sourceGroupName}`)
+					const sourceIDs = desiredIDs(source)
+					sourceIDs.delete(item.accountID)
+					source.desired_accounts = Array.from(sourceIDs).map((accountID) => ({ account_id: accountID, priority: 1 }))
+					source.accounts = (source.accounts ?? []).filter((account) => account.id !== item.accountID)
+				}
+				const targetIDs = desiredIDs(target)
+				targetIDs.add(item.accountID)
+				target.desired_accounts = Array.from(targetIDs).map((accountID) => ({ account_id: accountID, priority: 1 }))
+				if (!(target.accounts ?? []).some((account) => account.id === item.accountID)) {
+					target.accounts = [...(target.accounts ?? []), { ...item.account, priority: 1 }]
+				}
+			}
+			const selected = Array.from(new Set(assignments.flatMap((assignment) => assignment.user_ids ?? [])))
+			const preview = await previewRelayReplan(mappingID, {
+				selected_user_ids: selected,
+				assignments,
+			})
+			const planOut = preview.data.data
+			if (!planOut) throw new Error('目标方案预检失败')
+			await executeRelayReplan(mappingID, {
+				provider_id: planOut.provider_id,
+				department_id: planOut.department_id,
+				platform: planOut.platform,
+				template_group_id: planOut.template_group_id,
+				source_group_id: planOut.source_group_id,
+				weekly_cost_target: planOut.weekly_cost_target,
+				selected_user_ids: selected,
+				assignments,
+				expected_relationship_fingerprint: planOut.relationship_fingerprint,
+				operation_key: crypto.randomUUID(),
+			})
+			pendingAccountTransfers.value = pendingAccountTransfers.value.filter((item) => item.mappingID !== mappingID)
+		}
+		await loadMappings()
+		ElMessage.success('账号改动已全部应用')
+	} catch (err: any) {
+		ElMessage.error(err.response?.data?.message || err.message || '账号改动应用失败')
+		await loadMappings().catch(() => {})
+	} finally {
+		loading.close()
+	}
 }
 
 async function replan(mapping: RelayPlanningMapping, prefetchedPlan: RelayPlanningPlan | null = null) {
@@ -2124,6 +2249,7 @@ onBeforeUnmount(() => {
           :week-usage-loading="treeWeekUsageLoading"
           :week-usage="treeWeekUsage"
           :pending-transfers="pendingTransfers"
+          :pending-account-transfers="pendingAccountTransfers"
           @select-mapping="selectTreeMapping"
           @focus-mapping="focusTreeMapping"
           @prefetch-mapping="prefetchTreeMapping"
@@ -2141,6 +2267,8 @@ onBeforeUnmount(() => {
           @copy-member-mapping="openTreeCopyTo"
           @transfer-member="handleTreeTransfer"
           @retarget-member-transfer="handleTreeRetargetTransfer"
+          @transfer-account="handleTreeTransferAccount"
+          @retarget-account-transfer="handleTreeRetargetAccountTransfer"
           @notify="(message) => ElMessage.info(message)"
         />
 
@@ -2831,9 +2959,11 @@ onBeforeUnmount(() => {
         :mapping="activeMapping"
         :providers="providers"
         :pending-transfers="pendingTransfers"
+        :pending-account-transfers="pendingAccountTransfers"
         :read-only="treeSafeMode"
         @confirm="executeTreeConfirmation"
         @remove-pending-transfer="removePendingTransfer"
+        @remove-pending-account-transfer="removePendingAccountTransfer"
         @cancel="treeConfirmOpen = false"
       />
 	</div>

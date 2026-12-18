@@ -6,7 +6,7 @@ import type {
   RelayPlanningMapping,
   RelayPlanningPlan,
 } from '@/api/relayPlanning'
-import type { PendingMemberRetarget, PendingMemberTransfer, PendingMemberTransferPayload } from './pendingTransfers'
+import type { PendingAccountRetarget, PendingAccountTransfer, PendingAccountTransferPayload, PendingMemberRetarget, PendingMemberTransfer, PendingMemberTransferPayload } from './pendingTransfers'
 
 interface ProviderOption {
   id: number
@@ -24,12 +24,14 @@ interface GroupMember {
   pendingTransfer?: PendingMemberTransfer
 }
 
+type TreeAccount = RelayPlanningAccount & { pendingAccountTransfer?: PendingAccountTransfer }
+
 interface TreeGroup {
   index: number
   targetGroupID?: number
   name: string
   members: GroupMember[]
-  accounts: RelayPlanningAccount[]
+  accounts: TreeAccount[]
   accountsKnown: boolean
 }
 
@@ -80,6 +82,7 @@ const props = defineProps<{
   weekUsageLoading?: boolean
   weekUsage?: Record<number, number>
   pendingTransfers?: PendingMemberTransfer[]
+  pendingAccountTransfers?: PendingAccountTransfer[]
 }>()
 
 const emit = defineEmits<{
@@ -93,6 +96,8 @@ const emit = defineEmits<{
   'copy-member-mapping': [payload: { userID: number; mappingID: number; groupID: number; sourceMappingID?: number; userName?: string }]
   'transfer-member': [payload: PendingMemberTransferPayload]
   'retarget-member-transfer': [payload: PendingMemberRetarget]
+  'transfer-account': [payload: PendingAccountTransferPayload]
+  'retarget-account-transfer': [payload: PendingAccountRetarget]
   'rename-group': [index: number, name: string]
   'remove-account': [payload: { accountID: number; assignmentIndex: number }]
   'remove-member': [userID: number]
@@ -123,6 +128,7 @@ const draggingUserSourceMappingID = ref<number | null>(null)
 const draggingUserSourceName = ref('')
 const draggingUserSourceIndex = ref<number | null>(null)
 const draggingPendingTransferID = ref<string | null>(null)
+const pendingAccountDrag = ref<{ account: RelayPlanningAccount; sourceMappingID: number; sourceGroupIndex: number; transferID: string | null } | null>(null)
 const dragMode = ref<'move' | 'copy'>('move')
 const dragCopy = ref(false)
 const editingGroupIndex = ref<number | null>(null)
@@ -311,6 +317,21 @@ function withPendingMembers(members: GroupMember[], mappingID: number, groupInde
   return list
 }
 
+function withPendingAccounts(accounts: TreeAccount[], mappingID: number, groupIndex: number): TreeAccount[] {
+  let list = accounts.map((account) => ({ ...account }))
+  for (const transfer of props.pendingAccountTransfers ?? []) {
+    if (transfer.mode === 'move' && transfer.mappingID === mappingID && transfer.sourceGroupIndex === groupIndex) {
+      list = list.filter((account) => account.id !== transfer.accountID)
+    }
+  }
+  for (const transfer of props.pendingAccountTransfers ?? []) {
+    if (transfer.targetGroupIndex === groupIndex && transfer.mappingID === mappingID && !list.some((account) => account.id === transfer.accountID && !account.pendingAccountTransfer)) {
+      list.push({ ...transfer.account, pendingAccountTransfer: transfer })
+    }
+  }
+  return list
+}
+
 function mappingGroupInfo(mappingID: number, groupIndex: number): { mappingName: string; groupName: string } {
   for (const department of departments.value) {
     for (const platform of department.platforms) {
@@ -463,7 +484,11 @@ const departments = computed<TreeDepartment[]>(() => {
       platform: mapping.platform,
       mapping,
       active: mapping.id === props.activeMappingId,
-      groups: groupsFor(mapping).map((group) => ({ ...group, members: withPendingMembers(group.members, mapping.id, group.index) })),
+      groups: groupsFor(mapping).map((group) => ({
+        ...group,
+        members: withPendingMembers(group.members, mapping.id, group.index),
+        accounts: withPendingAccounts(group.accounts, mapping.id, group.index),
+      })),
     })
   }
   return Array.from(byDepartment.values())
@@ -561,6 +586,7 @@ function selectEntity(kind: 'account' | 'member', platform: TreePlatform, group:
 }
 
 function selectAccount(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount) {
+  if ((account as TreeAccount).pendingAccountTransfer) return
   selectEntity('account', platform, group, account.id, accountLabel(account))
 }
 
@@ -936,6 +962,74 @@ function startPendingTransferDrag(event: DragEvent, transfer: PendingMemberTrans
   dragCopy.value = dragCopyLatched.value
 }
 
+function startPendingAccountDrag(event: DragEvent, platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount) {
+  if (!event.dataTransfer) return
+  event.dataTransfer.effectAllowed = 'copyMove'
+  event.dataTransfer.setData('text/plain', `account:${account.id}`)
+  pendingAccountDrag.value = {
+    account,
+    sourceMappingID: platform.mapping?.id ?? 0,
+    sourceGroupIndex: group.index,
+    transferID: null,
+  }
+  draggingAccountID.value = account.id
+  draggingAccountSourceKey.value = groupKey(platform, group)
+  draggingAccountSourceIndex.value = group.index
+  dragCopyLatched.value = dragMode.value === 'copy'
+  dragCopy.value = dragCopyLatched.value
+}
+
+function startPendingAccountTransferDrag(event: DragEvent, transfer: PendingAccountTransfer) {
+  if (!event.dataTransfer) return
+  event.dataTransfer.effectAllowed = 'copyMove'
+  event.dataTransfer.setData('text/plain', `account:${transfer.accountID}`)
+  pendingAccountDrag.value = {
+    account: transfer.account,
+    sourceMappingID: transfer.mappingID,
+    sourceGroupIndex: transfer.sourceGroupIndex,
+    transferID: transfer.id,
+  }
+  draggingAccountID.value = transfer.accountID
+  draggingAccountSourceKey.value = null
+  draggingAccountSourceIndex.value = null
+  dragCopyLatched.value = transfer.mode === 'copy'
+  dragCopy.value = dragCopyLatched.value
+}
+
+function pendingAccountDrop(platform: TreePlatform, group: TreeGroup): { valid: boolean; cancel?: boolean; message: string; tone: string; textTone: string } | null {
+  const drag = pendingAccountDrag.value
+  if (!drag) return null
+  const invalid = (message: string) => ({ valid: false, message, tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' })
+  const targetMapping = platform.mapping
+  if (!targetMapping) return invalid('新方案暂不支持账号转移')
+  if (targetMapping.id !== drag.sourceMappingID) return invalid('账号暂不支持跨方案拖拽')
+  const transfer = drag.transferID ? props.pendingAccountTransfers?.find((item) => item.id === drag.transferID) ?? null : null
+  const mode = transfer?.mode ?? (dragCopy.value ? 'copy' : 'move')
+  const valid = (message: string, cancel = false) => ({
+    valid: true,
+    cancel,
+    message,
+    tone: mode === 'copy' ? 'border-amber-400 bg-amber-50/80' : 'border-emerald-400 bg-emerald-50/80',
+    textTone: mode === 'copy' ? 'text-amber-800' : 'text-emerald-800',
+  })
+  if (transfer) {
+    if (group.index === transfer.targetGroupIndex) return invalid('已经在这个分组里了')
+    if (group.index === transfer.sourceGroupIndex) {
+      return valid(mode === 'copy' ? '取消复制，回到原组' : '移回原组，取消待应用', true)
+    }
+  } else if (group.index === drag.sourceGroupIndex) {
+    return invalid('已经在这个分组里了')
+  }
+  if (platform.active && props.reviewLocked) return invalid('当前方案已锁定，暂不能调整')
+  if (group.accounts.some((account) => account.id === drag.account.id && account.pendingAccountTransfer?.id !== transfer?.id)) {
+    return invalid('该组已有这个账号')
+  }
+  if (props.pendingAccountTransfers?.some((item) => item.id !== transfer?.id && item.accountID === drag.account.id && item.targetGroupIndex === group.index)) {
+    return invalid('该账号已有待应用到目标组的改动')
+  }
+  return valid(mode === 'copy' ? '复制至该组（待应用）' : '移动至该组（待应用）')
+}
+
 function draggingPendingTransfer(): PendingMemberTransfer | null {
   return props.pendingTransfers?.find((transfer) => transfer.id === draggingPendingTransferID.value) ?? null
 }
@@ -1006,6 +1100,8 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
   if (!draggingAccountID.value && !draggingUserID.value) return null
   const pendingDrop = pendingTransferDrop(platform, group)
   if (pendingDrop) return { text: pendingDrop.message, tone: pendingDrop.tone, textTone: pendingDrop.textTone }
+  const pendingAccount = pendingAccountDrop(platform, group)
+  if (pendingAccount) return { text: pendingAccount.message, tone: pendingAccount.tone, textTone: pendingAccount.textTone }
   const draggingMember = draggingUserID.value !== null
   const sourceMappingID = draggingUserSourceMappingID.value
   const targetMappingID = platform.mapping?.id ?? null
@@ -1102,6 +1198,7 @@ function clearDragState() {
   draggingUserSourceName.value = ''
   draggingUserSourceIndex.value = null
   draggingPendingTransferID.value = null
+  pendingAccountDrag.value = null
   dragCopy.value = false
   dragCopyLatched.value = false
 }
@@ -1149,6 +1246,58 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
       targetGroupID: Number(group.targetGroupID),
       targetGroupName: targetInfo.groupName,
     })
+    clearDragState()
+    return
+  }
+  if (pendingAccountDrag.value) {
+    const drag = pendingAccountDrag.value
+    const pendingAccount = pendingAccountDrop(platform, group)
+    const transfer = drag.transferID ? props.pendingAccountTransfers?.find((item) => item.id === drag.transferID) ?? null : null
+    if (!pendingAccount) {
+      clearDragState()
+      return
+    }
+    if (!pendingAccount.valid) {
+      emit('notify', pendingAccount.message)
+      clearDragState()
+      return
+    }
+    if (pendingAccount.cancel && transfer) {
+      emit('retarget-account-transfer', { id: transfer.id, cancel: true })
+      clearDragState()
+      return
+    }
+    const targetMapping = platform.mapping
+    if (!targetMapping || group.targetGroupID === undefined) {
+      emit('notify', '目标分组不存在或不支持转移。')
+      clearDragState()
+      return
+    }
+    if (transfer) {
+      emit('retarget-account-transfer', {
+        id: transfer.id,
+        targetGroupIndex: group.index,
+        targetGroupID: Number(group.targetGroupID),
+        targetGroupName: mappingGroupInfo(targetMapping.id, group.index).groupName,
+      })
+    } else {
+      const sourceInfo = mappingGroupInfo(drag.sourceMappingID, drag.sourceGroupIndex)
+      const targetInfo = mappingGroupInfo(targetMapping.id, group.index)
+      emit('transfer-account', {
+        mode: dragCopy.value ? 'copy' : 'move',
+        accountID: drag.account.id,
+        accountName: accountLabel(drag.account),
+        account: drag.account,
+        mappingID: targetMapping.id,
+        mappingName: targetInfo.mappingName,
+        sourceGroupIndex: drag.sourceGroupIndex,
+        sourceGroupName: sourceInfo.groupName,
+        targetGroupIndex: group.index,
+        targetGroupID: Number(group.targetGroupID),
+        targetGroupName: targetInfo.groupName,
+      })
+    }
+    expandGroup(platform, group)
     clearDragState()
     return
   }
@@ -1237,6 +1386,15 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
 
 function dropOnRemoved(event: DragEvent) {
   event.preventDefault()
+  if (pendingAccountDrag.value) {
+    if (pendingAccountDrag.value.transferID) {
+      emit('retarget-account-transfer', { id: pendingAccountDrag.value.transferID, cancel: true })
+    } else {
+      emit('notify', '账号不能拖到底部移出。')
+    }
+    clearDragState()
+    return
+  }
   if (draggingPendingTransferID.value) {
     emit('retarget-member-transfer', { id: draggingPendingTransferID.value, cancel: true })
     clearDragState()
@@ -1365,8 +1523,8 @@ function reviewLockedMessage() {
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5" @click="selectAccount(platform, group, account)">
-                    <div class="flex select-none items-center gap-2 rounded px-1 text-[11px] transition-opacity" :class="accountRowClass(platform, group, account)" :draggable="platform.active && !reviewLocked" :data-testid="`tree-account-${account.id}`" @dragstart="startAccountDrag($event, account.id, groupKey(platform, group), group.index)" @dragend="clearDragState()">
-                      <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
+                    <div class="flex select-none items-center gap-2 rounded px-1 text-[11px] transition-opacity" :class="accountRowClass(platform, group, account)" :draggable="!reviewLocked && (platform.active || Boolean(platform.mapping))" :data-testid="`tree-account-${account.id}`" @dragstart="account.pendingAccountTransfer ? startPendingAccountTransferDrag($event, account.pendingAccountTransfer) : platform.active ? startAccountDrag($event, account.id, groupKey(platform, group), group.index) : startPendingAccountDrag($event, platform, group, account)" @dragend="clearDragState()">
+                      <span v-if="!reviewLocked && (platform.active || Boolean(platform.mapping))" class="cursor-grab text-[10px] text-slate-300">⠿</span>
                       <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
                       <span class="font-medium text-slate-700">{{ accountLabel(account) }}</span>
