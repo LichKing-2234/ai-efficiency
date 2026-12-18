@@ -2283,6 +2283,8 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 		expect(relayPlanning.previewRelayPlan).toHaveBeenCalled()
 		expect(wrapper.find('[data-testid="wizard-group-card"]').exists()).toBe(true)
+		const treeActionTexts = wrapper.findAll('button').map((button) => button.text())
+		expect(treeActionTexts.some((text) => text.includes('预览改动（3 处改动）'))).toBe(true)
 		window.history.replaceState({}, '', '/')
 	})
 

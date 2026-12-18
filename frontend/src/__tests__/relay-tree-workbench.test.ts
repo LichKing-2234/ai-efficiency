@@ -154,6 +154,28 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.emitted('copy-member-mapping')).toBeUndefined()
   })
 
+  it('rejects a pending cross-scheme member drop into a locked mapping', async () => {
+    const locked = {
+      ...mapping,
+      id: 10,
+      group_ids: [102],
+      member_assignments: {},
+      alignment: 'operating' as const,
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping, locked], providers, plan, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+    await wrapper.get('[data-testid="tree-group-10-0"]').trigger('dragenter', { dataTransfer: { getData: () => 'user:1' } })
+    expect(wrapper.get('[data-testid="tree-group-10-0"]').text()).toContain('已锁定')
+    await wrapper.get('[data-testid="tree-group-10-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+    expect(wrapper.emitted('transfer-member')).toBeUndefined()
+  })
+
   it('lets an unloaded mapping member drag to another scheme as a pending move, without loading it', async () => {
     const secondMapping = {
       ...mapping,
