@@ -1073,7 +1073,23 @@ async function executeTreeConfirmation() {
 	}
 	if (pending.length) await applyPendingMemberTransfers(pending)
 	if (pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
-	if (!pendingTransfers.value.length && !pendingAccountTransfers.value.length) treeUndoStack.value = []
+	if (!pendingTransfers.value.length && !pendingAccountTransfers.value.length) {
+		treeUndoStack.value = []
+		const affected = new Set<number>()
+		for (const item of pending) {
+			affected.add(item.sourceMappingID)
+			affected.add(item.targetMappingID)
+		}
+		for (const item of pendingAccounts) affected.add(item.mappingID)
+		const active = activeMapping.value
+		if (active && affected.has(active.id)) {
+			// Pending applies change the saved mapping, but the editable plan in
+			// memory still holds the pre-apply baseline. Reload it so applied
+			// members/accounts remain visible instead of seeming to disappear.
+			treePrefetchedPlans.clear()
+			await replan(active)
+		}
+	}
 }
 
 async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {

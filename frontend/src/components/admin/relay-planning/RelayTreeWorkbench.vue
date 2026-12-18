@@ -1517,9 +1517,9 @@ function reviewLockedMessage() {
               </div>
 
               <div v-if="isExpanded(platform, group)" class="border-t border-slate-100 bg-white px-2 py-1.5">
-                <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
-                  <span>上游账号</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : '…' }}</span>
-                  <span v-if="!platform.active" class="ml-auto font-normal text-slate-400">只读 · 编辑请点分组加载</span>
+                <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
+                  <span class="shrink-0 whitespace-nowrap">上游账号</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : '…' }}</span>
+                  <span v-if="!platform.active" class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">只读 · 编辑请点分组加载</span>
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5" @click="selectAccount(platform, group, account)">
@@ -1527,10 +1527,10 @@ function reviewLockedMessage() {
                       <span v-if="!reviewLocked && (platform.active || Boolean(platform.mapping))" class="cursor-grab text-[10px] text-slate-300">⠿</span>
                       <span v-else class="w-2.5"></span>
                       <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
-                      <span class="font-medium text-slate-700">{{ accountLabel(account) }}</span>
-                      <span v-if="accountIdentityPending(account)" class="rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
-                      <span class="text-slate-400">{{ account.type }} · {{ account.status }}</span>
-                      <span class="ml-auto text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
+                      <span class="min-w-0 truncate font-medium text-slate-700">{{ accountLabel(account) }}</span>
+                      <span v-if="accountIdentityPending(account)" class="shrink-0 rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
+                      <span class="shrink-0 whitespace-nowrap text-slate-400">{{ account.type }} · {{ account.status }}</span>
+                      <span class="ml-auto shrink-0 whitespace-nowrap text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
                     </div>
                     <div v-if="metricFor(account.id)" class="ml-6 flex flex-wrap gap-2 text-[9px] text-slate-400" data-testid="tree-account-metrics">
                       <span>并发 {{ metricFor(account.id)?.current ?? '—' }}/{{ metricFor(account.id)?.max ?? '—' }}</span>
@@ -1545,9 +1545,9 @@ function reviewLockedMessage() {
                   {{ group.accountsKnown ? '还没有账号' : (detailsLoading ? '账号信息加载中…' : '账号信息暂不可用') }}
                 </div>
 
-                <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
-                  <span>成员</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
-                  <span class="ml-auto font-normal text-slate-400">{{ platform.active ? '拖到其他分组会移动；用上方「移动 / 复制」切换拖拽模式；拖到底部移出' : '成员可拖到其他方案；用上方「移动 / 复制」切换模式；同方案操作请先加载分组' }}</span>
+                <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
+                  <span class="shrink-0 whitespace-nowrap">成员</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
+                  <span class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">{{ platform.active ? '拖到其他分组会移动；用上方「移动 / 复制」切换拖拽模式；拖到底部移出' : '成员可拖到其他方案；用上方「移动 / 复制」切换模式；同方案操作请先加载分组' }}</span>
                 </div>
                 <div v-if="group.members.length" class="space-y-0.5">
                   <div
