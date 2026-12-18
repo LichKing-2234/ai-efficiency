@@ -71,7 +71,7 @@ const treeIssueOpen = ref(false)
 const treeIssueMapping = ref<RelayPlanningMapping | null>(null)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
 const selectedTreeMappingID = ref<number | null>(null)
-const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[]; pendingAccounts: PendingAccountTransfer[] }>>([])
+const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[]; pendingAccounts: PendingAccountTransfer[]; unmanaged: Set<number> }>>([])
 interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_rpm_sum?: number; user_ids: number[]; target_group_id?: number; target_group_name?: string; rename_selected?: boolean; desired_accounts: RelayPlanningAccountIntent[]; accounts: RelayPlanningAccount[] }
 interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
@@ -403,10 +403,21 @@ const treeHasPlanChanges = computed(() => {
 	return false
 })
 
+const adoptedTreeUnmanagedMembers = computed(() => {
+	if (!plan.value || !selectedUnmanagedRelayIDs.value.size) return []
+	return (plan.value.unmanaged_members ?? [])
+		.filter((member) => selectedUnmanagedRelayIDs.value.has(member.relay_user_id))
+		.map((member) => ({
+			relay_user_id: member.relay_user_id,
+			name: member.username || member.email || `Relay #${member.relay_user_id}`,
+			target_group_ids: member.target_group_ids ?? [],
+		}))
+})
+
 const treeChangeCount = computed(() => {
 	const mapping = activeMapping.value
-	if (!plan.value || !mapping) return pendingTransfers.value.length + pendingAccountTransfers.value.length
-	let count = pendingTransfers.value.length + pendingAccountTransfers.value.length
+	if (!plan.value || !mapping) return pendingTransfers.value.length + pendingAccountTransfers.value.length + selectedUnmanagedRelayIDs.value.size
+	let count = pendingTransfers.value.length + pendingAccountTransfers.value.length + selectedUnmanagedRelayIDs.value.size
 	const baselineMembers = mapping.member_assignments ?? {}
 	const currentMembers: Record<string, number> = {}
 	for (const assignment of plan.value.assignments) {
@@ -706,7 +717,8 @@ function cloneJsonState<T>(value: T): T {
 }
 
 function pushTreeUndo(planChanged = true) {
-	if (!plan.value && !pendingTransfers.value.length) return
+	// Always push: the first pending transfer may happen before any mapping
+	// plan has been loaded, and it still must be undoable.
 	treeUndoStack.value.push({
 		mappingID: activeMappingID.value,
 		planChanged,
@@ -717,6 +729,7 @@ function pushTreeUndo(planChanged = true) {
 		actions: cloneJsonState(memberActions.value),
 		pending: cloneJsonState(pendingTransfers.value),
 		pendingAccounts: cloneJsonState(pendingAccountTransfers.value),
+		unmanaged: new Set(selectedUnmanagedRelayIDs.value),
 	})
 	if (treeUndoStack.value.length > 30) treeUndoStack.value.shift()
 }
@@ -732,6 +745,7 @@ function undoTreeEdit() {
 		removedUserIDs.value = new Set(snapshot.removed)
 		removalSources.value = { ...snapshot.sources }
 		memberActions.value = cloneJsonState(snapshot.actions)
+		selectedUnmanagedRelayIDs.value = new Set(snapshot.unmanaged ?? [])
 		recalculateAssignments()
 	}
 }
@@ -931,7 +945,15 @@ function handleTreeRetargetTransfer(payload: PendingMemberRetarget) {
 }
 
 function handleTreeRemovalSource(userID: number, groupID: number) {
+	if (Number(removalSources.value[String(userID)] ?? 0) === Number(groupID)) return
+	pushTreeUndo()
 	setMemberSource(userID, groupID)
+}
+
+function handleTreeToggleUnmanaged(relayUserID: number, selected: boolean) {
+	if (selectedUnmanagedRelayIDs.value.has(relayUserID) === selected) return
+	pushTreeUndo()
+	toggleUnmanagedRelayUser(relayUserID, selected)
 }
 
 function openTreeCopy(userID: number) {
@@ -1070,6 +1092,10 @@ async function executeTreeConfirmation() {
 		const applied = await executeConfirmed()
 		if (!applied) return
 		treeUndoStack.value = []
+		selectedUnmanagedRelayIDs.value = new Set()
+		removedUserIDs.value = new Set()
+		removalSources.value = {}
+		memberActions.value = {}
 	}
 	if (pending.length) await applyPendingMemberTransfers(pending)
 	if (pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
@@ -2329,7 +2355,7 @@ onBeforeUnmount(() => {
           @remove-account="handleTreeRemoveAccount"
           @remove-member="handleTreeRemove"
           @set-removal-source="handleTreeRemovalSource"
-          @toggle-unmanaged="toggleUnmanagedRelayUser"
+          @toggle-unmanaged="handleTreeToggleUnmanaged"
           @copy-member="openTreeCopy"
           @copy-member-mapping="openTreeCopyTo"
           @transfer-member="handleTreeTransfer"
@@ -3026,6 +3052,7 @@ onBeforeUnmount(() => {
         :mapping="activeMapping"
         :providers="providers"
         :mappings="mappings"
+        :adopted-unmanaged-members="adoptedTreeUnmanagedMembers"
         :pending-transfers="pendingTransfers"
         :pending-account-transfers="pendingAccountTransfers"
         :read-only="treeSafeMode"

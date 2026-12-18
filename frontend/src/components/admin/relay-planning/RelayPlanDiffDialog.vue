@@ -10,6 +10,12 @@ interface ProviderOption {
   groups: Array<{ group_id: string; group_name: string; platform: string }>
 }
 
+interface AdoptedUnmanagedMember {
+  relay_user_id: number
+  name: string
+  target_group_ids: number[]
+}
+
 interface DiffGroup {
   key: string
   mappingID: number | null
@@ -23,6 +29,7 @@ interface DiffGroup {
   rightExists: boolean
   isNew: boolean
   nameChanged: boolean
+  adopted: Array<{ relayUserID: number; name: string }>
   left: number[]
   right: number[]
   added: number[]
@@ -39,6 +46,7 @@ const props = defineProps<{
   mapping: RelayPlanningMapping | null
   mappings?: RelayPlanningMapping[]
   providers: ProviderOption[]
+  adoptedUnmanagedMembers?: AdoptedUnmanagedMember[]
   pendingTransfers?: PendingMemberTransfer[]
   pendingAccountTransfers?: PendingAccountTransfer[]
   readOnly?: boolean
@@ -186,6 +194,16 @@ const groups = computed<DiffGroup[]>(() => {
         target.accounts = [...target.accounts, { ...transfer.account }]
       }
     }
+    const adoptedByGroup = new Map<number, Array<{ relayUserID: number; name: string }>>()
+    if (active) {
+      for (const member of props.adoptedUnmanagedMembers ?? []) {
+        for (const groupID of member.target_group_ids ?? []) {
+          const list = adoptedByGroup.get(Number(groupID)) ?? []
+          list.push({ relayUserID: member.relay_user_id, name: member.name })
+          adoptedByGroup.set(Number(groupID), list)
+        }
+      }
+    }
     const ordered = [
       ...Array.from(baseline.values()).map((group) => group.key),
       ...Array.from(after.keys()).filter((key) => !baseline.has(key)),
@@ -210,7 +228,8 @@ const groups = computed<DiffGroup[]>(() => {
       const rightExists = Boolean(rightGroup)
       const isNew = !leftExists && rightExists
       const nameChanged = leftExists && rightExists && leftName !== rightName
-      const changed = added.length || removed.length || accountAdded.length || accountRemoved.length || isNew || nameChanged
+      const adopted = adoptedByGroup.get(Number(rightGroup?.id ?? leftGroup?.id)) ?? []
+      const changed = added.length || removed.length || accountAdded.length || accountRemoved.length || isNew || nameChanged || adopted.length
       if (!active && !changed) continue
       result.push({
         key: `${mapping.id}:${key}`,
@@ -225,6 +244,7 @@ const groups = computed<DiffGroup[]>(() => {
         rightExists,
         isNew,
         nameChanged,
+        adopted,
         left,
         right,
         added,
@@ -241,7 +261,7 @@ const groups = computed<DiffGroup[]>(() => {
 
 const displayGroups = computed(() => {
   const changed = groups.value.filter((group) => (
-    group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged
+    group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged || group.adopted.length
   ))
   return changed.length ? changed : groups.value
 })
@@ -277,6 +297,7 @@ const removedUserIDs = computed(() => {
   return Array.from(left).filter((id) => !right.has(id))
 })
 
+const adoptedCount = computed(() => groups.value.reduce((sum, group) => sum + group.adopted.length, 0))
 const addedCount = computed(() => groups.value.reduce((sum, group) => sum + group.added.length, 0))
 const removedCount = computed(() => groups.value.reduce((sum, group) => sum + group.removed.length, 0))
 const memberAddedCount = computed(() => Math.max(0, addedCount.value - moved.value.length))
@@ -290,7 +311,7 @@ const partialAccountRemovalGroups = computed(() => groups.value.filter((group) =
   group.accountRemoved.length > 0 && group.rightAccounts.length > 0
 )))
 const affectedGroups = computed(() => groups.value.filter((group) => (
-  group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged
+  group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged || group.adopted.length
 )).length)
 </script>
 
@@ -365,13 +386,13 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <span class="ml-auto rounded bg-blue-100 px-1.5 py-0.5 text-[9px] font-semibold text-blue-700">待确认</span>
             </div>
             <div class="space-y-2 p-2">
-              <div v-for="group in displayRightGroups" :key="`right-${group.key}`" class="rounded border border-slate-100" :class="group.added.length || group.accountAdded.length ? 'border-emerald-100' : ''">
+              <div v-for="group in displayRightGroups" :key="`right-${group.key}`" class="rounded border border-slate-100" :class="group.added.length || group.adopted.length || group.accountAdded.length ? 'border-emerald-100' : ''">
                 <div class="flex flex-wrap items-center gap-2 bg-blue-50/40 px-2 py-1.5">
                   <span class="text-xs font-semibold text-slate-800">{{ group.rightName || group.name }}</span>
                   <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
                   <span v-if="group.isNew" class="rounded bg-emerald-100 px-1 text-[9px] text-emerald-700">新分组</span>
                   <span v-if="group.nameChanged" class="rounded bg-amber-100 px-1 text-[9px] text-amber-700">改名：{{ group.leftName }} → {{ group.rightName }}</span>
-                  <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.right.length }} 人</span>
+                  <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.right.length + group.adopted.length }} 人</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.rightAccounts.length }} 账号</span>
                 </div>
                 <div class="space-y-0.5 p-2">
@@ -381,6 +402,11 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
                     <span v-if="group.added.includes(id)" class="ml-auto rounded bg-emerald-100 px-1 text-[9px]">新增</span>
                   </div>
                   <div v-if="!group.right.length" class="text-[10px] text-slate-400">空</div>
+                  <div v-for="member in group.adopted" :key="`adopt-${group.key}-${member.relayUserID}`" class="flex items-center gap-2 rounded bg-emerald-50 px-1 py-0.5 text-[11px] text-emerald-700">
+                    <span class="flex h-4 w-4 items-center justify-center rounded-full bg-emerald-100 text-[8px] font-bold">{{ member.name.slice(0, 1) }}</span>
+                    <span>{{ member.name }}</span>
+                    <span class="ml-auto rounded bg-emerald-100 px-1 text-[9px]">纳管</span>
+                  </div>
                   <div class="mt-1 flex flex-wrap gap-1">
                     <span v-for="account in group.rightAccounts" :key="`ra-${account.id}`" class="rounded border px-1 text-[9px]" :class="group.accountAdded.some((item) => item.id === account.id) ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-slate-200 text-slate-500'">{{ account.name }}</span>
                   </div>
@@ -392,7 +418,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
 
         <footer class="border-t border-slate-200 bg-slate-50 px-4 py-3">
           <div class="grid gap-2 text-xs text-slate-600 md:grid-cols-3">
-            <div><span class="font-semibold text-slate-900">成员：</span>{{ memberAddedCount ? `新增/移入 ${memberAddedCount} 人` : '无新增' }}{{ memberRemovedCount ? `，移出 ${memberRemovedCount} 人` : '' }}{{ moved.length ? `，移动 ${moved.length} 人` : '' }}</div>
+            <div><span class="font-semibold text-slate-900">成员：</span>{{ memberAddedCount ? `新增/移入 ${memberAddedCount} 人` : '无新增' }}{{ memberRemovedCount ? `，移出 ${memberRemovedCount} 人` : '' }}{{ moved.length ? `，移动 ${moved.length} 人` : '' }}{{ adoptedCount ? `，纳管 ${adoptedCount} 人` : '' }}</div>
             <div><span class="font-semibold text-slate-900">账号：</span>{{ accountChanges ? `${accountChanges} 处变化` : '无变化' }}</div>
             <div><span class="font-semibold text-slate-900">影响：</span>{{ affectedGroups }} 个分组</div>
           </div>

@@ -681,10 +681,6 @@ function copySelectedEntity(mode: 'copy' | 'cut') {
       emit('notify', '这个账号已经不在当前方案里，请重新选择。')
       return
     }
-    if (!found.platform.active) {
-      emit('notify', '请先等源方案加载完成。')
-      return
-    }
     const name = accountLabel(found.account)
     entityClipboard.value = {
       kind: 'account',
