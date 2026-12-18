@@ -81,6 +81,8 @@ const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: numbe
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
 const TREE_PLAN_PREFETCH_TTL = 30_000
 const treeWeekUsage = ref<Record<number, number>>({})
+const treeWeekUsageLoading = ref(false)
+let treeWeekUsageRequest = 0
 const treeDetailsLoading = ref(false)
 const treeDetailsError = ref('')
 const treeAccountMetricsLoading = ref(false)
@@ -1194,8 +1196,11 @@ async function loadOptions() {
 
 async function loadTreeWeekUsage() {
 	if (!treeMode.value || !form.provider_id) return
+	const requestID = ++treeWeekUsageRequest
+	treeWeekUsageLoading.value = true
 	try {
 		const response = await getRelayPlanningWeekUsage(form.provider_id)
+		if (requestID !== treeWeekUsageRequest) return
 		const items = response.data.data?.items ?? {}
 		treeWeekUsage.value = Object.fromEntries(Object.entries(items).map(([key, value]) => [Number(key), Number(value)]))
 		for (const candidate of plan.value?.candidates ?? []) {
@@ -1204,6 +1209,8 @@ async function loadTreeWeekUsage() {
 		}
 	} catch {
 		// Weekly usage is advisory; the tree remains usable without it.
+	} finally {
+		if (requestID === treeWeekUsageRequest) treeWeekUsageLoading.value = false
 	}
 }
 
@@ -1924,6 +1931,7 @@ onBeforeUnmount(() => {
           :plan-loading="treePlanLoading"
           :details-loading="treeDetailsLoading"
           :account-metrics-loading="treeAccountMetricsLoading"
+          :week-usage-loading="treeWeekUsageLoading"
           :week-usage="treeWeekUsage"
           @select-mapping="selectTreeMapping"
           @focus-mapping="focusTreeMapping"

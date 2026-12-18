@@ -75,6 +75,7 @@ const props = defineProps<{
   planLoading?: boolean
   detailsLoading?: boolean
   accountMetricsLoading?: boolean
+  weekUsageLoading?: boolean
   weekUsage?: Record<number, number>
 }>()
 
@@ -1127,7 +1128,7 @@ function reviewLockedMessage() {
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
                     <span v-if="memberIdentityPending(member.id)" class="rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
-                    <span class="ml-auto text-[9px] text-slate-400" title="本周用量">本周 {{ member.weekCost ? `$${member.weekCost.toFixed(2)}` : '—' }}</span>
+                    <span class="ml-auto text-[9px] text-slate-400" title="本周用量">{{ weekUsageLoading && !member.weekCost ? '本周 加载中' : `本周 ${member.weekCost ? `$${member.weekCost.toFixed(2)}` : '—'}` }}</span>
                   </div>
                 </div>
                 <div v-else class="text-[10px] text-slate-400">还没有成员</div>
