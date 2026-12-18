@@ -115,6 +115,7 @@ const draggingAccountSourceKey = ref<string | null>(null)
 const draggingAccountSourceIndex = ref<number | null>(null)
 const draggingUserSourceKey = ref<string | null>(null)
 const draggingUserSourceMappingID = ref<number | null>(null)
+const draggingUserSourceName = ref('')
 const dragCopy = ref(false)
 const dragBadge = ref<{ x: number; y: number } | null>(null)
 const editingGroupIndex = ref<number | null>(null)
@@ -389,6 +390,23 @@ function groupKey(platform: TreePlatform, group: TreeGroup): string {
   return `${platform.key}:${group.index}:${group.targetGroupID ?? 0}`
 }
 
+function isCrossSchemeMemberTarget(platform: TreePlatform): boolean {
+  const sourceMappingID = draggingUserSourceMappingID.value
+  const targetMappingID = platform.mapping?.id ?? null
+  return draggingUserID.value !== null
+    && sourceMappingID !== null
+    && targetMappingID !== null
+    && targetMappingID !== sourceMappingID
+}
+
+function isDragOverCrossSchemeMemberTarget(): boolean {
+  if (draggingUserID.value === null || draggingUserSourceMappingID.value === null) return false
+  const key = dragOverGroup.value
+  if (!key) return false
+  const platformKey = key.split(':')[0] ?? ''
+  return platformKey !== 'new' && Number(platformKey) !== draggingUserSourceMappingID.value
+}
+
 function isExpanded(platform: TreePlatform, group: TreeGroup): boolean {
   return expandedGroups.value.has(`${platform.key}:${group.index}`)
 }
@@ -468,7 +486,7 @@ function accountRowClass(platform: TreePlatform, group: TreeGroup, account: Rela
 function memberRowClass(platform: TreePlatform, group: TreeGroup, member: GroupMember): string[] {
   const classes = [entityRowClass('member', platform, group, member.id)]
   if (draggingUserID.value === member.id && draggingUserSourceKey.value === groupKey(platform, group)) {
-    classes.push(dragCopy.value ? 'opacity-100' : 'opacity-0')
+    classes.push(dragCopy.value || isDragOverCrossSchemeMemberTarget() ? 'opacity-100' : 'opacity-0')
   }
   return classes
 }
@@ -812,13 +830,14 @@ watch(() => props.mappings, (list) => {
   expandedGroups.value = new Set([`${active.id}:0`])
 }, { immediate: true, deep: false })
 
-function startDrag(event: DragEvent, userID: number, sourceKey: string | null = null, sourceMappingID: number | null = null) {
+function startDrag(event: DragEvent, userID: number, sourceKey: string | null = null, sourceMappingID: number | null = null, sourceName = '') {
   if (!event.dataTransfer) return
   event.dataTransfer.effectAllowed = 'move'
   event.dataTransfer.setData('text/plain', `user:${userID}`)
   draggingUserID.value = userID
   draggingUserSourceKey.value = sourceKey
   draggingUserSourceMappingID.value = sourceMappingID
+  draggingUserSourceName.value = sourceName
   dragCopyLatched.value = Boolean(event.ctrlKey || event.metaKey)
   dragCopy.value = dragCopyLatched.value
 }
@@ -846,12 +865,28 @@ function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) 
 function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string; textTone: string } | null {
   if (dragOverGroup.value !== groupKey(platform, group)) return null
   if (!draggingAccountID.value && !draggingUserID.value) return null
+  const draggingMember = draggingUserID.value !== null
+  const sourceMappingID = draggingUserSourceMappingID.value
+  const targetMappingID = platform.mapping?.id ?? null
+
+  // Dropping a member into another scheme never moves it. It always opens the
+  // existing copy-confirmation dialog, so no Ctrl/Cmd gesture is required and a
+  // released modifier can never turn the drop into a failed cross-scheme move.
+  if (draggingMember && sourceMappingID !== null && targetMappingID !== null && targetMappingID !== sourceMappingID) {
+    return { text: '复制到其他方案（需确认）', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
+  }
+  if (draggingMember && sourceMappingID !== null && targetMappingID === null) {
+    return { text: '新方案暂不支持从其他方案拖入成员', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  }
+  if (draggingMember && sourceMappingID === null && draggingUserSourceKey.value !== null && platform.mapping) {
+    return { text: '新方案成员暂不支持跨方案拖入已有方案', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  }
   if (!platform.active) {
-    if (draggingUserID.value && dragCopy.value && platform.mapping && group.targetGroupID) {
-      return { text: '复制到其他方案（需确认）', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
-    }
-    if (draggingUserID.value) {
-      return { text: `跨方案移动暂不支持；按住 ${copyKey} 可复制成员`, tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+    if (draggingMember) {
+      if (sourceMappingID !== null && targetMappingID === sourceMappingID) {
+        return { text: '请先点分组加载后再移动成员', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+      }
+      return { text: '请先点分组加载后再添加成员', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
     }
     return { text: '账号暂不支持跨方案拖拽', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
   }
@@ -903,7 +938,7 @@ function scheduleGroupExpand(platform: TreePlatform, group: TreeGroup) {
 function enterGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   dragOverGroup.value = groupKey(platform, group)
   updateDragCopy(event)
-  const canAcceptDrag = platform.active || (Boolean(draggingUserID.value) && dragCopy.value)
+  const canAcceptDrag = platform.active || isCrossSchemeMemberTarget(platform)
   if (canAcceptDrag) scheduleGroupExpand(platform, group)
 }
 
@@ -915,6 +950,7 @@ function clearDragState() {
   draggingAccountSourceKey.value = null
   draggingAccountSourceIndex.value = null
   draggingUserSourceMappingID.value = null
+  draggingUserSourceName.value = ''
   dragBadge.value = null
   dragCopy.value = false
   dragCopyLatched.value = false
@@ -931,17 +967,57 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
     clearDragState()
     return
   }
+  const draggingMember = kind === 'user' && draggingUserID.value !== null
+  const sourceMappingID = draggingUserSourceMappingID.value
+  const targetMappingID = platform.mapping?.id ?? null
+  const targetGroupID = group.targetGroupID
+
+  // Cross-scheme member drops are always copy-with-confirmation. The source
+  // stays in its original group; no loaded target plan is needed to open the
+  // dialog, and no Ctrl/Cmd state has to survive the drag.
+  if (draggingMember && sourceMappingID !== null && targetMappingID !== null && targetMappingID !== sourceMappingID) {
+    if (!platform.mapping || targetGroupID === undefined) {
+      emit('notify', '目标分组不存在或不支持复制。')
+      clearDragState()
+      return
+    }
+    const source = props.mappings.find((mapping) => mapping.id === sourceMappingID)
+    if (!source) {
+      emit('notify', '没有找到源方案，请重新打开源方案后再复制成员。')
+      clearDragState()
+      return
+    }
+    if (source.provider_id !== platform.mapping.provider_id || source.platform !== platform.mapping.platform) {
+      emit('notify', '只能在同 Provider、同平台的方案之间复制成员。')
+      clearDragState()
+      return
+    }
+    expandGroup(platform, group)
+    emit('copy-member-mapping', {
+      userID: targetID,
+      mappingID: platform.mapping.id,
+      groupID: Number(targetGroupID),
+      sourceMappingID,
+      userName: draggingUserSourceName.value || undefined,
+    })
+    clearDragState()
+    return
+  }
+  if (draggingMember && sourceMappingID !== null && targetMappingID === null) {
+    emit('notify', '新方案暂不支持从其他方案拖入成员。')
+    clearDragState()
+    return
+  }
+  if (draggingMember && sourceMappingID === null && draggingUserSourceKey.value !== null && platform.mapping) {
+    emit('notify', '新方案成员暂不支持跨方案拖入已有方案。')
+    clearDragState()
+    return
+  }
   if (!platform.active) {
-    if (kind === 'user' && copy && platform.mapping && group.targetGroupID) {
-      expandGroup(platform, group)
-      emit('copy-member-mapping', {
-        userID: targetID,
-        mappingID: platform.mapping.id,
-        groupID: Number(group.targetGroupID),
-        sourceMappingID: draggingUserSourceMappingID.value ?? undefined,
-      })
-    } else if (kind === 'user') {
-      emit('notify', `跨方案移动暂不支持；按住 ${copyKey} 可复制成员到其他方案。`)
+    if (draggingMember) {
+      emit('notify', sourceMappingID !== null && targetMappingID === sourceMappingID
+        ? '请先点开这个分组所在方案加载后再移动成员。'
+        : '请先点分组加载后再添加成员。')
     } else {
       emit('notify', '账号暂不支持跨方案拖拽。')
     }
@@ -978,7 +1054,16 @@ function dropOnRemoved(event: DragEvent) {
   const raw = event.dataTransfer?.getData('text/plain') || ''
   const [kind, rawID] = raw.split(':')
   const userID = Number(rawID)
-  if (!userID || kind === 'account') return
+  if (!userID || kind === 'account') {
+    clearDragState()
+    return
+  }
+  const sourceMappingID = draggingUserSourceMappingID.value
+  if (draggingUserSourceKey.value !== null && sourceMappingID !== null && sourceMappingID !== props.activeMappingId) {
+    emit('notify', '请先点开这个分组所在方案加载后再移出成员。')
+    clearDragState()
+    return
+  }
   emit('remove-member', userID)
   activeTab.value = 'removed'
   clearDragState()
@@ -1078,7 +1163,7 @@ function reviewLockedMessage() {
               <div v-if="isExpanded(platform, group)" class="border-t border-slate-100 bg-white px-2 py-1.5">
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>上游账号</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : '…' }}</span>
-                  <span v-if="!platform.active" class="ml-auto font-normal text-slate-400">只读 · 点分组加载后可拖拽</span>
+                  <span v-if="!platform.active" class="ml-auto font-normal text-slate-400">只读 · 编辑请点分组加载</span>
                 </div>
                 <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                   <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5" @click="selectAccount(platform, group, account)">
@@ -1106,7 +1191,7 @@ function reviewLockedMessage() {
 
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>成员</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
-                  <span class="ml-auto font-normal text-slate-400">拖到其他组，或拖到底部移出</span>
+                  <span class="ml-auto font-normal text-slate-400">{{ platform.active ? '拖到其他组，或拖到底部移出' : '成员可拖到其他方案复制；移动/移出请先加载分组' }}</span>
                 </div>
                 <div v-if="group.members.length" class="space-y-0.5">
                   <div
@@ -1114,13 +1199,13 @@ function reviewLockedMessage() {
                     :key="member.id"
                     class="flex select-none items-center gap-2 rounded px-1 py-1 text-[11px] transition-opacity"
                     :class="memberRowClass(platform, group, member)"
-                    :draggable="platform.active && !reviewLocked"
+                    :draggable="!reviewLocked && (platform.active || Boolean(platform.mapping))"
                     :data-testid="`tree-member-${member.id}`"
-                    @dragstart="startDrag($event, member.id, groupKey(platform, group))"
+                    @dragstart="startDrag($event, member.id, groupKey(platform, group), platform.mapping?.id ?? null, member.name)"
                     @dragend="clearDragState()"
                     @click="selectMember(platform, group, member)"
                   >
-                    <span v-if="platform.active && !reviewLocked" class="cursor-grab text-[10px] text-slate-300">⠿</span>
+                    <span v-if="!reviewLocked && (platform.active || Boolean(platform.mapping))" class="cursor-grab text-[10px] text-slate-300" :title="platform.active ? '拖动成员' : '拖到其他方案可复制成员'">⠿</span>
                     <span v-else class="w-2.5"></span>
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-indigo-100 text-[8px] font-bold text-indigo-700">{{ member.name.slice(0, 1) }}</span>
                     <span class="font-medium text-slate-700">{{ member.name }}</span>

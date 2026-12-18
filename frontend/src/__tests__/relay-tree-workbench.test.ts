@@ -142,9 +142,41 @@ describe('RelayTreeWorkbench', () => {
         loading: false,
       },
     })
-    await wrapper.find('[data-testid="tree-member-1"]').trigger('dragstart', { ctrlKey: true, dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
-    await wrapper.find('[data-testid="tree-group-10-0"]').trigger('drop', { ctrlKey: true, dataTransfer: { getData: () => 'user:1' } })
-    expect(wrapper.emitted('copy-member-mapping')?.[0]?.[0]).toMatchObject({ userID: 1, mappingID: 10, groupID: 102 })
+    await wrapper.find('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+    await wrapper.find('[data-testid="tree-group-10-0"]').trigger('dragenter', { dataTransfer: { getData: () => 'user:1' } })
+    expect(wrapper.find('[data-testid="tree-group-10-0"]').text()).toContain('复制到其他方案（需确认）')
+    await wrapper.find('[data-testid="tree-group-10-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+    expect(wrapper.emitted('copy-member-mapping')?.[0]?.[0]).toMatchObject({ userID: 1, mappingID: 10, groupID: 102, sourceMappingID: 9 })
+    expect(wrapper.emitted('drop-member')).toBeUndefined()
+  })
+
+  it('lets an unloaded mapping member drag to another scheme as a copy, without loading it', async () => {
+    const secondMapping = {
+      ...mapping,
+      id: 10,
+      group_ids: [102],
+      member_assignments: { '4': 102 },
+      member_labels: { '4': { username: '赵六', email: 'zhao@example.com' } },
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping, secondMapping],
+        providers,
+        plan,
+        activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]),
+        removedUserIds: new Set<number>(),
+        removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(),
+        reviewLocked: false,
+        loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-group-toggle-10-0"]').trigger('click')
+    await wrapper.get('[data-testid="tree-member-4"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+    await wrapper.get('[data-testid="tree-group-9-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:4' } })
+    expect(wrapper.emitted('copy-member-mapping')?.[0]?.[0]).toMatchObject({ userID: 4, mappingID: 9, groupID: 101, sourceMappingID: 10 })
+    expect(wrapper.emitted('drop-member')).toBeUndefined()
   })
 
   it('emits removal source and unmanaged adoption from the bottom tray', async () => {
