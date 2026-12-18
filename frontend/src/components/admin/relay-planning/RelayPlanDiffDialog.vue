@@ -218,7 +218,12 @@ const groups = computed<DiffGroup[]>(() => {
   return result
 })
 
-const displayGroups = computed(() => groups.value)
+const displayGroups = computed(() => {
+  const changed = groups.value.filter((group) => (
+    group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length
+  ))
+  return changed.length ? changed : groups.value
+})
 
 const moved = computed(() => {
   const leftByUser = new Map<number, DiffGroup[]>()
@@ -237,6 +242,16 @@ const moved = computed(() => {
     list.push({ id, from: `${from.mappingName} / ${from.name}`, to: `${to.mappingName} / ${to.name}` })
   }
   return list
+})
+
+const removedUserIDs = computed(() => {
+  const left = new Set<number>()
+  const right = new Set<number>()
+  for (const group of groups.value) {
+    for (const id of group.left) left.add(id)
+    for (const id of group.right) right.add(id)
+  }
+  return Array.from(left).filter((id) => !right.has(id))
 })
 
 const addedCount = computed(() => groups.value.reduce((sum, group) => sum + group.added.length, 0))
@@ -302,7 +317,6 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
                 <div class="flex items-center gap-2 bg-slate-50/70 px-2 py-1.5">
                   <span class="text-xs font-semibold text-slate-800">{{ group.name }}</span>
                   <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
-                  <span class="rounded bg-slate-100 px-1 text-[9px] text-slate-500">{{ group.mappingName }}</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.left.length }} 人</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.leftAccounts.length }} 账号</span>
                 </div>
@@ -331,6 +345,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <div v-for="group in displayGroups" :key="`right-${group.key}`" class="rounded border border-slate-100" :class="group.added.length || group.accountAdded.length ? 'border-emerald-100' : ''">
                 <div class="flex items-center gap-2 bg-blue-50/40 px-2 py-1.5">
                   <span class="text-xs font-semibold text-slate-800">{{ group.name }}</span>
+                  <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.right.length }} 人</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.rightAccounts.length }} 账号</span>
                 </div>
@@ -359,8 +374,8 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <div v-if="moved.length" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
             <span v-for="item in moved" :key="`m-${item.id}`">{{ userName(item.id) }}：{{ item.from }} → {{ item.to }}</span>
           </div>
-          <div v-if="removedCount" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
-            {{ removedCount }} 人将移出当前分组；请在左侧确认去向（回旧组或仅移出），再执行。
+          <div v-if="removedUserIDs.length" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
+            {{ removedUserIDs.length }} 人将移出当前分组；请在左侧确认去向（回旧组或仅移出），再执行。
           </div>
           <div v-if="clearedAccountGroups.length" class="mt-2 rounded border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] text-red-800" data-testid="account-deactivation-warning">
             ⚠ 账号池将被清空：{{ clearedAccountGroups.map((group) => group.name).join('、') }}。应用后这些分组会被停用（inactive），账号实体不会被删除。
