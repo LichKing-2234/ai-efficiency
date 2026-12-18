@@ -20,12 +20,12 @@ import (
 const (
 	relayPlanningCacheSchemaVersion = 1
 
-	// Provider facts are reconstructible upstream snapshots. Short TTLs keep the
-	// mapping list and Replan previews fast without letting a confirmed plan
-	// drift far from what Relay holds; every execution path bypasses the cache.
-	providerGroupsCacheTTL        = 60 * time.Second
-	providerRelationshipsCacheTTL = 30 * time.Second
-	providerAccountsCacheTTL      = 30 * time.Second
+	// Provider facts are reconstructible upstream snapshots. They are cached
+	// across page loads until the user explicitly refreshes; execution paths
+	// still bypass the cache and validate the live relationship fingerprint.
+	providerGroupsCacheTTL        = 5 * time.Minute
+	providerRelationshipsCacheTTL = 2 * time.Minute
+	providerAccountsCacheTTL      = 2 * time.Minute
 
 	// Invalidation outlives the request that triggered the write so a client
 	// disconnect or request timeout cannot leave stale facts behind.

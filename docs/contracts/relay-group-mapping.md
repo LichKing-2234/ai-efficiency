@@ -704,8 +704,9 @@ unmanaged membership, effects, retry, and fingerprint construction. Group and
 Account collections load once; each relevant user's API Keys load at most once.
 Directory facts are resolved once per mapping-list request. Provider Group,
 relationship, and Account facts are reconstructible upstream snapshots and may
-be served from a short-TTL cross-request read cache (60s for Groups, 30s for
-relationships and Accounts). The mapping list and Preview/Replan may use that
+be served from a cross-request read cache (5 minutes for Groups, 2 minutes for
+relationships and Accounts). An explicit `refresh=true` mapping-list request
+invalidates those facts before reading. The mapping list and Preview/Replan may use that
 cache; confirmation and execution force fresh upstream reads, validate the
 relationship fingerprint, and invalidate the cached facts after writes. Cached
 facts never authorize a write.

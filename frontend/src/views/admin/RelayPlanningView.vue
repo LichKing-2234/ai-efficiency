@@ -1228,12 +1228,13 @@ async function loadFullMappings() {
   }
 }
 
-async function loadMappings() {
+async function loadMappings(options: { refresh?: boolean } = {}) {
   mappingsLoading.value = true
   mappingsError.value = ''
+  const refresh = options.refresh === true
   try {
     const summary = treeMode.value
-    const response = await listRelayGroupMappings(form.provider_id || undefined, summary)
+    const response = await listRelayGroupMappings(form.provider_id || undefined, summary, refresh)
     mappings.value = response.data.data?.items ?? []
     mappingPage.value = Math.min(mappingPage.value, Math.max(1, Math.ceil(mappings.value.length / mappingPageSize)))
     if (treeMode.value && selectedTreeMappingID.value === null) selectedTreeMappingID.value = mappings.value[0]?.id ?? null
@@ -1819,7 +1820,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <el-button v-if="treeMode" data-testid="tree-new-plan" @click="openNewPlan">+ 新建方案</el-button>
-          <el-button :icon="Refresh" :loading="loading" @click="loadMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
+          <el-button :icon="Refresh" :loading="loading || mappingsLoading" @click="loadMappings({ refresh: true })">{{ t('relayPlanning.refreshMappings') }}</el-button>
         </div>
       </header>
 
@@ -1898,7 +1899,7 @@ onBeforeUnmount(() => {
 
       <section v-if="treeMode" class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
         <el-alert v-if="mappingsError" class="xl:col-span-2" data-testid="tree-load-error" type="error" :closable="false" show-icon :title="mappingsError">
-          <template #default><el-button size="small" @click="loadMappings">重试</el-button></template>
+          <template #default><el-button size="small" @click="loadMappings()">重试</el-button></template>
         </el-alert>
         <el-alert v-if="treeDetailsError" class="xl:col-span-2" data-testid="tree-details-error" type="warning" :closable="false" show-icon :title="`账号与分组详情加载失败：${treeDetailsError}`">
           <template #default><el-button size="small" @click="loadFullMappings">重试</el-button></template>

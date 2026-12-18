@@ -375,11 +375,12 @@ export function getRelayPlanningWeekUsage(providerID: number) {
   return client.get<ApiResponse<{ items: Record<string, number> }>>('/admin/relay-planning/week-usage', { params: { provider_id: providerID }, timeout: 60000 })
 }
 
-export function listRelayGroupMappings(providerId?: number, summary = false) {
+export function listRelayGroupMappings(providerId?: number, summary = false, refresh = false) {
   return client.get<ApiResponse<{ items: RelayPlanningMapping[] }>>('/admin/relay-planning/mappings', {
     params: {
       ...(providerId ? { provider_id: providerId } : {}),
       ...(summary ? { summary: true } : {}),
+      ...(refresh ? { refresh: true } : {}),
     },
   })
 }

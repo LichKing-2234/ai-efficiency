@@ -137,6 +137,10 @@ func (h *RelayPlanningHandler) Execute(c *gin.Context) {
 func (h *RelayPlanningHandler) ListMappings(c *gin.Context) {
 	providerID, _ := strconv.Atoi(strings.TrimSpace(c.Query("provider_id")))
 	summary := strings.EqualFold(strings.TrimSpace(c.Query("summary")), "true") || strings.TrimSpace(c.Query("summary")) == "1"
+	refresh := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") || strings.TrimSpace(c.Query("refresh")) == "1"
+	if refresh {
+		h.service.RefreshProviderFacts(c.Request.Context(), providerID)
+	}
 	var (
 		items []relayplanning.Mapping
 		err   error

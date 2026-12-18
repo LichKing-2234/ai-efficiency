@@ -149,6 +149,39 @@ func NewService(client *ent.Client, resolver ProviderResolver, prewarmReader *te
 
 // WithCache attaches the optional provider-facts read cache. It returns the
 // receiver so wiring sites can keep service construction chainable.
+// RefreshProviderFacts discards cached Relay facts for the providers represented
+// by the current mappings. It backs the explicit "refresh mappings" action so a
+// longer cache TTL never makes that button a no-op.
+func (s *Service) RefreshProviderFacts(ctx context.Context, providerID int) {
+	if s == nil || s.cache == nil {
+		return
+	}
+	query := s.client.RelayGroupMapping.Query()
+	if providerID > 0 {
+		query = query.Where(relaygroupmapping.ProviderIDEQ(providerID))
+	}
+	rows, err := query.All(ctx)
+	if err != nil {
+		return
+	}
+	platformsByProvider := make(map[int]map[string]struct{})
+	for _, row := range rows {
+		if platformsByProvider[row.ProviderID] == nil {
+			platformsByProvider[row.ProviderID] = make(map[string]struct{})
+		}
+		if platform := strings.TrimSpace(row.Platform); platform != "" {
+			platformsByProvider[row.ProviderID][platform] = struct{}{}
+		}
+	}
+	for currentProviderID, platforms := range platformsByProvider {
+		names := make([]string, 0, len(platforms))
+		for platform := range platforms {
+			names = append(names, platform)
+		}
+		s.invalidateProviderFacts(ctx, currentProviderID, names...)
+	}
+}
+
 func (s *Service) WithCache(cache *Cache) *Service {
 	if s != nil {
 		s.cache = cache
