@@ -386,9 +386,6 @@ const treeHasPlanChanges = computed(() => {
 	for (const [userID, groupID] of Object.entries(baselineMembers)) {
 		if (Number(currentMembers[userID] ?? 0) !== Number(groupID)) return true
 	}
-	for (const [userID, sourceGroupID] of Object.entries(memberSources.value)) {
-		if (Number(mapping.member_sources?.[userID] ?? 0) !== Number(sourceGroupID || 0)) return true
-	}
 	const providerGroups = providers.value.find((item) => item.id === mapping.provider_id)?.groups ?? []
 	const baselineNames = new Map(providerGroups.map((group) => [Number(group.group_id), group.group_name]))
 	for (const assignment of plan.value.assignments) {
