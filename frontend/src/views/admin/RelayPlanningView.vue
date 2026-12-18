@@ -2958,6 +2958,7 @@ onBeforeUnmount(() => {
         :plan="plan"
         :mapping="activeMapping"
         :providers="providers"
+        :mappings="mappings"
         :pending-transfers="pendingTransfers"
         :pending-account-transfers="pendingAccountTransfers"
         :read-only="treeSafeMode"

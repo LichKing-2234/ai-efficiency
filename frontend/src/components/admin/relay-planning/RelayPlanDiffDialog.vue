@@ -12,6 +12,9 @@ interface ProviderOption {
 
 interface DiffGroup {
   key: string
+  mappingID: number | null
+  mappingName: string
+  index: number
   id?: number
   name: string
   left: number[]
@@ -28,6 +31,7 @@ const props = defineProps<{
   modelValue: boolean
   plan: RelayPlanningPlan
   mapping: RelayPlanningMapping | null
+  mappings?: RelayPlanningMapping[]
   providers: ProviderOption[]
   pendingTransfers?: PendingMemberTransfer[]
   pendingAccountTransfers?: PendingAccountTransfer[]
@@ -49,10 +53,22 @@ const groupNames = computed(() => {
   return map
 })
 const candidates = computed(() => new Map((props.plan.candidates ?? []).map((candidate) => [candidate.user_id, candidate])))
+const memberLabels = computed(() => {
+  const map = new Map<number, { username?: string; email?: string }>()
+  for (const mapping of props.mappings ?? (props.mapping ? [props.mapping] : [])) {
+    for (const [rawUserID, label] of Object.entries(mapping.member_labels ?? {})) {
+      const userID = Number(rawUserID)
+      if (userID > 0) map.set(userID, label)
+    }
+  }
+  return map
+})
 
 function userName(userID: number): string {
   const candidate = candidates.value.get(userID)
-  return candidate?.username || candidate?.email || `用户 #${userID}`
+  const label = memberLabels.value.get(userID)
+  const pending = props.pendingTransfers?.find((item) => item.userID === userID)?.userName
+  return candidate?.username || candidate?.email || label?.username || label?.email || pending || `用户 #${userID}`
 }
 
 function groupName(id: number | undefined, fallback?: string): string {
@@ -61,79 +77,166 @@ function groupName(id: number | undefined, fallback?: string): string {
   return '新分组'
 }
 
-function baselineMembers(groupID: number): number[] {
-  return Object.entries(props.mapping?.member_assignments ?? {})
+function mappingName(mapping: RelayPlanningMapping): string {
+  return `${mapping.department_name} · ${mapping.platform}`
+}
+
+function baselineMembers(mapping: RelayPlanningMapping, groupID: number): number[] {
+  return Object.entries(mapping.member_assignments ?? {})
     .filter(([, id]) => Number(id) === groupID)
     .map(([userID]) => Number(userID))
 }
 
-function baselineAccounts(groupID: number): RelayPlanningAccount[] {
-  const pool = (props.mapping?.account_pools ?? []).find((item) => Number(item.target_group_id) === groupID)
+function baselineAccounts(mapping: RelayPlanningMapping, groupID: number): RelayPlanningAccount[] {
+  const pool = (mapping.account_pools ?? []).find((item) => Number(item.target_group_id) === groupID)
   return pool?.current ?? []
 }
 
+interface PreviewGroup {
+  key: string
+  index: number
+  id?: number
+  name: string
+  members: number[]
+  accounts: RelayPlanningAccount[]
+}
+
+function clonePreviewGroup(group: PreviewGroup): PreviewGroup {
+  return { ...group, members: [...group.members], accounts: group.accounts.map((account) => ({ ...account })) }
+}
+
 const groups = computed<DiffGroup[]>(() => {
-  const byKey = new Map<string, DiffGroup>()
-  const ensure = (key: string, id: number | undefined, name: string) => {
-    let group = byKey.get(key)
-    if (!group) {
-      group = {
-        key, id, name,
-        left: id ? baselineMembers(id) : [],
-        right: [],
-        added: [], removed: [],
-        leftAccounts: id ? baselineAccounts(id) : [],
-        rightAccounts: [], accountAdded: [], accountRemoved: [],
+  const allMappings = props.mappings?.length ? props.mappings : (props.mapping ? [props.mapping] : [])
+  const byID = new Map(allMappings.map((mapping) => [mapping.id, mapping]))
+  const affectedIDs = new Set<number>()
+  if (props.mapping) affectedIDs.add(props.mapping.id)
+  for (const item of props.pendingTransfers ?? []) {
+    affectedIDs.add(item.sourceMappingID)
+    affectedIDs.add(item.targetMappingID)
+  }
+  for (const item of props.pendingAccountTransfers ?? []) affectedIDs.add(item.mappingID)
+  const affected = Array.from(affectedIDs)
+    .map((id) => byID.get(id))
+    .filter((mapping): mapping is RelayPlanningMapping => Boolean(mapping))
+    .sort((left, right) => (left.id === props.mapping?.id ? -1 : right.id === props.mapping?.id ? 1 : left.id - right.id))
+
+  const result: DiffGroup[] = []
+  for (const mapping of affected) {
+    const active = mapping.id === props.mapping?.id && Boolean(props.plan)
+    const baseline = new Map<string, PreviewGroup>()
+    mapping.group_ids.forEach((groupID, index) => {
+      baseline.set(`g:${index}`, {
+        key: `g:${index}`,
+        index,
+        id: groupID,
+        name: groupName(groupID),
+        members: baselineMembers(mapping, groupID),
+        accounts: baselineAccounts(mapping, groupID),
+      })
+    })
+    const after = new Map<string, PreviewGroup>()
+    for (const [key, group] of baseline) after.set(key, clonePreviewGroup(group))
+    if (active) {
+      for (const assignment of props.plan.assignments) {
+        let key = Array.from(after.values()).find((group) => group.id && Number(group.id) === Number(assignment.target_group_id))?.key
+        if (!key) key = `g:${assignment.index}`
+        const existing = after.get(key)
+        const next: PreviewGroup = {
+          key,
+          index: assignment.index,
+          id: assignment.target_group_id,
+          name: assignment.target_group_name || existing?.name || groupName(assignment.target_group_id),
+          members: [...(assignment.user_ids ?? [])],
+          accounts: (assignment.accounts ?? []).map((account) => ({ ...account })),
+        }
+        after.set(key, next)
       }
-      byKey.set(key, group)
     }
-    return group
+    const findGroup = (index: number, groupID?: number) => (
+      Array.from(after.values()).find((group) => group.index === index)
+      ?? Array.from(after.values()).find((group) => groupID !== undefined && Number(group.id) === Number(groupID))
+    )
+    for (const transfer of props.pendingTransfers ?? []) {
+      if (transfer.sourceMappingID === mapping.id) {
+        const source = findGroup(transfer.sourceGroupIndex)
+        if (source && transfer.mode === 'move') source.members = source.members.filter((id) => id !== transfer.userID)
+      }
+      if (transfer.targetMappingID === mapping.id) {
+        const target = findGroup(transfer.targetGroupIndex, transfer.targetGroupID)
+        if (target && !target.members.includes(transfer.userID)) target.members = [...target.members, transfer.userID]
+      }
+    }
+    for (const transfer of props.pendingAccountTransfers ?? []) {
+      if (transfer.mappingID !== mapping.id) continue
+      if (transfer.mode === 'move') {
+        const source = findGroup(transfer.sourceGroupIndex)
+        if (source) source.accounts = source.accounts.filter((account) => account.id !== transfer.accountID)
+      }
+      const target = findGroup(transfer.targetGroupIndex, transfer.targetGroupID)
+      if (target && !target.accounts.some((account) => account.id === transfer.accountID)) {
+        target.accounts = [...target.accounts, { ...transfer.account }]
+      }
+    }
+    const ordered = [
+      ...Array.from(baseline.values()).map((group) => group.key),
+      ...Array.from(after.keys()).filter((key) => !baseline.has(key)),
+    ]
+    for (const key of ordered) {
+      const leftGroup = baseline.get(key)
+      const rightGroup = after.get(key)
+      if (!leftGroup && !rightGroup) continue
+      const left = leftGroup?.members ?? []
+      const right = rightGroup?.members ?? []
+      const leftAccounts = leftGroup?.accounts ?? []
+      const rightAccounts = rightGroup?.accounts ?? []
+      const added = right.filter((id) => !left.includes(id))
+      const removed = left.filter((id) => !right.includes(id))
+      const leftAccountIDs = new Set(leftAccounts.map((account) => account.id))
+      const rightAccountIDs = new Set(rightAccounts.map((account) => account.id))
+      const accountAdded = rightAccounts.filter((account) => !leftAccountIDs.has(account.id))
+      const accountRemoved = leftAccounts.filter((account) => !rightAccountIDs.has(account.id))
+      const changed = added.length || removed.length || accountAdded.length || accountRemoved.length
+      if (!active && !changed) continue
+      result.push({
+        key: `${mapping.id}:${key}`,
+        mappingID: mapping.id,
+        mappingName: mappingName(mapping),
+        index: rightGroup?.index ?? leftGroup?.index ?? 0,
+        id: rightGroup?.id ?? leftGroup?.id,
+        name: rightGroup?.name ?? leftGroup?.name ?? '',
+        left,
+        right,
+        added,
+        removed,
+        leftAccounts,
+        rightAccounts,
+        accountAdded,
+        accountRemoved,
+      })
+    }
   }
-
-  for (const id of props.mapping?.group_ids ?? []) {
-    ensure(`id:${id}`, id, groupName(id))
-  }
-  for (const assignment of props.plan.assignments) {
-    const key = assignment.target_group_id ? `id:${assignment.target_group_id}` : `proposal:${assignment.index}`
-    const group = ensure(key, assignment.target_group_id, groupName(assignment.target_group_id, assignment.target_group_name))
-    group.right = [...(assignment.user_ids ?? [])]
-    group.rightAccounts = assignment.accounts ?? []
-  }
-
-  for (const group of byKey.values()) {
-    const left = new Set(group.left)
-    const right = new Set(group.right)
-    group.added = group.right.filter((id) => !left.has(id))
-    group.removed = group.left.filter((id) => !right.has(id))
-    const leftAccountIDs = new Set(group.leftAccounts.map((account) => account.id))
-    const rightAccountIDs = new Set(group.rightAccounts.map((account) => account.id))
-    group.accountAdded = group.rightAccounts.filter((account) => !leftAccountIDs.has(account.id))
-    group.accountRemoved = group.leftAccounts.filter((account) => !rightAccountIDs.has(account.id))
-  }
-  return Array.from(byKey.values())
+  return result
 })
 
-const displayGroups = computed(() => {
-  const changed = groups.value.filter((group) => (
-    group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length
-  ))
-  return changed.length ? changed : groups.value
-})
+const displayGroups = computed(() => groups.value)
 
 const moved = computed(() => {
-  const locations = new Map<number, { from: DiffGroup; to: DiffGroup }>()
+  const leftByUser = new Map<number, DiffGroup[]>()
+  const rightByUser = new Map<number, DiffGroup[]>()
   for (const group of groups.value) {
-    for (const id of group.left) locations.set(id, { from: group, to: group })
+    for (const id of group.left) leftByUser.set(id, [...(leftByUser.get(id) ?? []), group])
+    for (const id of group.right) rightByUser.set(id, [...(rightByUser.get(id) ?? []), group])
   }
-  for (const group of groups.value) {
-    for (const id of group.right) {
-      const current = locations.get(id)
-      if (current && current.to.key !== group.key) current.to = group
-    }
+  const list: Array<{ id: number; from: string; to: string }> = []
+  for (const [id, leftGroups] of leftByUser) {
+    const rightGroups = rightByUser.get(id) ?? []
+    if (!rightGroups.length) continue
+    if (leftGroups.some((group) => rightGroups.some((other) => other.key === group.key))) continue
+    const from = leftGroups[0]
+    const to = rightGroups[0]
+    list.push({ id, from: `${from.mappingName} / ${from.name}`, to: `${to.mappingName} / ${to.name}` })
   }
-  return Array.from(locations.entries())
-    .filter(([, item]) => item.from.key !== item.to.key)
-    .map(([id, item]) => ({ id, from: item.from.name, to: item.to.name }))
+  return list
 })
 
 const addedCount = computed(() => groups.value.reduce((sum, group) => sum + group.added.length, 0))
@@ -158,13 +261,13 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
         <header class="flex items-start gap-3 border-b border-slate-200 px-5 py-4">
           <div>
             <h2 class="text-lg font-semibold text-slate-900">确认调整</h2>
-            <p class="mt-1 text-xs text-slate-500">{{ plan.department_name }} · {{ plan.platform }} · 左侧当前，右侧调整后；确认后才写 Relay。</p>
+            <p class="mt-1 text-xs text-slate-500">左侧当前，右侧调整后（含跨方案待应用改动）；确认后才写 Relay。</p>
           </div>
           <button type="button" class="ml-auto rounded px-2 py-1 text-sm text-slate-400 hover:bg-slate-100" aria-label="关闭" @click="emit('update:modelValue', false); emit('cancel')">✕</button>
         </header>
 
         <div v-if="pendingTransfers?.length" class="mx-4 mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" data-testid="diff-pending-transfers">
-          <div class="font-semibold">跨方案成员改动（{{ pendingTransfers.length }} 项，应用时一并生效）</div>
+          <div class="font-semibold">跨方案成员改动（{{ pendingTransfers.length }} 项，已计入下方对比）</div>
           <ul class="mt-1 space-y-0.5">
             <li v-for="item in pendingTransfers" :key="item.id" class="flex flex-wrap items-center gap-1.5">
               <span class="rounded bg-white px-1 text-[10px] font-medium ring-1 ring-amber-200">{{ item.mode === 'copy' ? '复制' : '移动' }}</span>
@@ -175,7 +278,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           </ul>
         </div>
         <div v-if="pendingAccountTransfers?.length" class="mx-4 mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" data-testid="diff-pending-account-transfers">
-          <div class="font-semibold">待应用账号改动（{{ pendingAccountTransfers.length }} 项，应用时一并生效）</div>
+          <div class="font-semibold">待应用账号改动（{{ pendingAccountTransfers.length }} 项，已计入下方对比）</div>
           <ul class="mt-1 space-y-0.5">
             <li v-for="item in pendingAccountTransfers" :key="item.id" class="flex flex-wrap items-center gap-1.5">
               <span class="rounded bg-white px-1 text-[10px] font-medium ring-1 ring-amber-200">{{ item.mode === 'copy' ? '复制' : '移动' }}</span>
@@ -196,6 +299,8 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <div v-for="group in displayGroups" :key="`left-${group.key}`" class="rounded border border-slate-100" :class="group.removed.length || group.accountRemoved.length ? 'border-red-100' : ''">
                 <div class="flex items-center gap-2 bg-slate-50/70 px-2 py-1.5">
                   <span class="text-xs font-semibold text-slate-800">{{ group.name }}</span>
+                  <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
+                  <span class="rounded bg-slate-100 px-1 text-[9px] text-slate-500">{{ group.mappingName }}</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.left.length }} 人</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.leftAccounts.length }} 账号</span>
                 </div>
