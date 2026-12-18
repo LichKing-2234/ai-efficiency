@@ -37,6 +37,7 @@ const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   confirm: []
   cancel: []
+  'remove-pending-transfer': [id: string]
 }>()
 
 const provider = computed(() => props.providers.find((item) => item.id === props.plan.provider_id) ?? props.providers[0])
@@ -160,6 +161,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <span class="rounded bg-white px-1 text-[10px] font-medium ring-1 ring-amber-200">{{ item.mode === 'copy' ? '复制' : '移动' }}</span>
               <span class="font-medium">{{ item.userName }}</span>
               <span>{{ item.sourceMappingName }} / {{ item.sourceGroupName }} → {{ item.targetMappingName }} / {{ item.targetGroupName }}</span>
+              <button type="button" class="ml-auto rounded px-1 text-amber-700 hover:bg-amber-100" @click="emit('remove-pending-transfer', item.id)">移除</button>
             </li>
           </ul>
         </div>

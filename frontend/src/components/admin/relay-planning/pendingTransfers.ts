@@ -15,3 +15,13 @@ export interface PendingMemberTransfer {
 }
 
 export type PendingMemberTransferPayload = Omit<PendingMemberTransfer, 'id'>
+
+export interface PendingMemberRetarget {
+  id: string
+  cancel?: boolean
+  targetMappingID?: number
+  targetMappingName?: string
+  targetGroupIndex?: number
+  targetGroupID?: number
+  targetGroupName?: string
+}

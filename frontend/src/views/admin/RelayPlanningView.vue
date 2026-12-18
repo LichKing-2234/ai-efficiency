@@ -49,7 +49,7 @@ import { useRelayPlanningWorkflow } from '@/composables/useRelayPlanningWorkflow
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
 import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
-import type { PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
+import type { PendingMemberRetarget, PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
 
 // Accounts sharing a target carry no scheduling preference over each other.
 const ACCOUNT_PRIORITY = 1
@@ -758,6 +758,27 @@ function removePendingTransfer(id: string) {
 
 function clearPendingTransfers() {
 	pendingTransfers.value = []
+}
+
+function handleTreeRetargetTransfer(payload: PendingMemberRetarget) {
+	const index = pendingTransfers.value.findIndex((item) => item.id === payload.id)
+	if (index < 0) return
+	if (payload.cancel) {
+		pendingTransfers.value.splice(index, 1)
+		ElMessage.info('已取消该待应用跨方案改动')
+		return
+	}
+	if (payload.targetMappingID === undefined || payload.targetGroupIndex === undefined || payload.targetGroupID === undefined) return
+	const current = pendingTransfers.value[index]
+	pendingTransfers.value.splice(index, 1, {
+		...current,
+		targetMappingID: payload.targetMappingID,
+		targetMappingName: payload.targetMappingName ?? current.targetMappingName,
+		targetGroupIndex: payload.targetGroupIndex,
+		targetGroupID: payload.targetGroupID,
+		targetGroupName: payload.targetGroupName ?? current.targetGroupName,
+	})
+	ElMessage.success('已更新待应用目标')
 }
 
 function handleTreeRemovalSource(userID: number, groupID: number) {
@@ -2030,26 +2051,6 @@ onBeforeUnmount(() => {
         <el-alert v-if="treeDetailsError" class="xl:col-span-2" data-testid="tree-details-error" type="warning" :closable="false" show-icon :title="`账号与分组详情加载失败：${treeDetailsError}`">
           <template #default><el-button size="small" @click="loadFullMappings">重试</el-button></template>
         </el-alert>
-        <div v-if="treeSafeMode" class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 xl:col-span-2" data-testid="tree-safe-banner">
-          只读预览：拖拽只改本地计划；可打开差异预览，但最终「确认执行」已禁用，不会写 Relay。staging 的 Relay 指向生产，请勿在此执行真实变更。
-        </div>
-        <div v-if="pendingTransfers.length" class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 xl:col-span-2" data-testid="tree-pending-transfers">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-semibold">待应用的跨方案成员改动（{{ pendingTransfers.length }} 项）</span>
-            <span class="text-amber-700">只在前端暂存，点「{{ treeSafeMode ? '预览改动' : '应用改动' }}」时一起生效；当前尚未写入 Relay。</span>
-            <button type="button" class="ml-auto rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-100" data-testid="clear-pending-transfers" @click="clearPendingTransfers">清空</button>
-          </div>
-          <ul class="mt-1.5 space-y-0.5">
-            <li v-for="item in pendingTransfers" :key="item.id" class="flex flex-wrap items-center gap-1.5" :data-testid="`pending-transfer-${item.id}`">
-              <span class="rounded bg-white px-1 text-[10px] font-medium ring-1 ring-amber-200">{{ item.mode === 'copy' ? '复制' : '移动' }}</span>
-              <span class="font-medium">{{ item.userName }}</span>
-              <span class="text-amber-700">{{ item.sourceMappingName }} / {{ item.sourceGroupName }}</span>
-              <span>→</span>
-              <span class="font-medium">{{ item.targetMappingName }} / {{ item.targetGroupName }}</span>
-              <button type="button" class="ml-auto rounded px-1 text-amber-700 hover:bg-amber-100" @click="removePendingTransfer(item.id)">移除</button>
-            </li>
-          </ul>
-        </div>
         <RelayTreeWorkbench
           :mappings="mappings"
           :providers="providers"
@@ -2086,6 +2087,7 @@ onBeforeUnmount(() => {
           @copy-member="openTreeCopy"
           @copy-member-mapping="openTreeCopyTo"
           @transfer-member="handleTreeTransfer"
+          @retarget-member-transfer="handleTreeRetargetTransfer"
           @notify="(message) => ElMessage.info(message)"
         />
 
@@ -2778,6 +2780,7 @@ onBeforeUnmount(() => {
         :pending-transfers="pendingTransfers"
         :read-only="treeSafeMode"
         @confirm="executeTreeConfirmation"
+        @remove-pending-transfer="removePendingTransfer"
         @cancel="treeConfirmOpen = false"
       />
 	</div>

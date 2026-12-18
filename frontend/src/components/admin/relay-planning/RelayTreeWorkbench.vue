@@ -6,7 +6,7 @@ import type {
   RelayPlanningMapping,
   RelayPlanningPlan,
 } from '@/api/relayPlanning'
-import type { PendingMemberTransfer, PendingMemberTransferPayload } from './pendingTransfers'
+import type { PendingMemberRetarget, PendingMemberTransfer, PendingMemberTransferPayload } from './pendingTransfers'
 
 interface ProviderOption {
   id: number
@@ -21,8 +21,7 @@ interface GroupMember {
   email: string
   cost: number
   weekCost: number
-  pendingIn?: 'copy' | 'move'
-  pendingOut?: boolean
+  pendingTransfer?: PendingMemberTransfer
 }
 
 interface TreeGroup {
@@ -93,6 +92,7 @@ const emit = defineEmits<{
   'drop-account': [payload: { accountID: number; assignmentIndex: number; sourceAssignmentIndex?: number; copy: boolean }]
   'copy-member-mapping': [payload: { userID: number; mappingID: number; groupID: number; sourceMappingID?: number; userName?: string }]
   'transfer-member': [payload: PendingMemberTransferPayload]
+  'retarget-member-transfer': [payload: PendingMemberRetarget]
   'rename-group': [index: number, name: string]
   'remove-account': [payload: { accountID: number; assignmentIndex: number }]
   'remove-member': [userID: number]
@@ -122,6 +122,8 @@ const draggingUserSourceKey = ref<string | null>(null)
 const draggingUserSourceMappingID = ref<number | null>(null)
 const draggingUserSourceName = ref('')
 const draggingUserSourceIndex = ref<number | null>(null)
+const draggingPendingTransferID = ref<string | null>(null)
+const dragMode = ref<'move' | 'copy'>('move')
 const dragCopy = ref(false)
 const dragBadge = ref<{ x: number; y: number } | null>(null)
 const editingGroupIndex = ref<number | null>(null)
@@ -287,21 +289,24 @@ function accountsForMapping(mapping: RelayPlanningMapping, targetGroupID: number
 }
 
 function withPendingMembers(members: GroupMember[], mappingID: number, groupIndex: number): GroupMember[] {
-  const list = members.map((member) => ({ ...member }))
+  let list = members.map((member) => ({ ...member }))
+  // A pending move behaves like moving a file: the row leaves its source and
+  // lives in the target until the operation is applied or moved elsewhere.
   for (const transfer of props.pendingTransfers ?? []) {
-    if (transfer.targetMappingID === mappingID && transfer.targetGroupIndex === groupIndex && !list.some((member) => member.id === transfer.userID)) {
+    if (transfer.mode === 'move' && transfer.sourceMappingID === mappingID && transfer.sourceGroupIndex === groupIndex) {
+      list = list.filter((member) => member.id !== transfer.userID)
+    }
+  }
+  for (const transfer of props.pendingTransfers ?? []) {
+    if (transfer.targetMappingID === mappingID && transfer.targetGroupIndex === groupIndex && !list.some((member) => member.id === transfer.userID && !member.pendingTransfer)) {
       list.push({
         id: transfer.userID,
         name: memberName(transfer.userID),
         email: memberEmail(transfer.userID),
         cost: memberCost(transfer.userID),
         weekCost: memberCost(transfer.userID),
-        pendingIn: transfer.mode,
+        pendingTransfer: transfer,
       })
-    }
-    if (transfer.mode === 'move' && transfer.sourceMappingID === mappingID && transfer.sourceGroupIndex === groupIndex) {
-      const source = list.find((member) => member.id === transfer.userID)
-      if (source) source.pendingOut = true
     }
   }
   return list
@@ -561,6 +566,7 @@ function selectAccount(platform: TreePlatform, group: TreeGroup, account: RelayP
 }
 
 function selectMember(platform: TreePlatform, group: TreeGroup, member: GroupMember) {
+  if (member.pendingTransfer) return
   selectEntity('member', platform, group, member.id, member.name || member.email)
 }
 
@@ -927,7 +933,7 @@ function startDrag(event: DragEvent, userID: number, sourceKey: string | null = 
   draggingUserSourceName.value = sourceName
   const sourceParts = sourceKey?.split(':') ?? []
   draggingUserSourceIndex.value = sourceParts.length > 1 ? Number(sourceParts[1]) : null
-  dragCopyLatched.value = Boolean(event.ctrlKey || event.metaKey)
+  dragCopyLatched.value = dragMode.value === 'copy' || Boolean(event.ctrlKey || event.metaKey)
   dragCopy.value = dragCopyLatched.value
 }
 
@@ -943,6 +949,59 @@ function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string
   dragBadge.value = null
 }
 
+function startPendingTransferDrag(event: DragEvent, transfer: PendingMemberTransfer) {
+  if (!event.dataTransfer) return
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('text/plain', `user:${transfer.userID}`)
+  draggingPendingTransferID.value = transfer.id
+  draggingUserID.value = transfer.userID
+  draggingUserSourceMappingID.value = transfer.sourceMappingID
+  draggingUserSourceIndex.value = transfer.sourceGroupIndex
+  draggingUserSourceName.value = transfer.userName
+  draggingUserSourceKey.value = null
+  dragCopyLatched.value = transfer.mode === 'copy'
+  dragCopy.value = dragCopyLatched.value
+}
+
+function draggingPendingTransfer(): PendingMemberTransfer | null {
+  return props.pendingTransfers?.find((transfer) => transfer.id === draggingPendingTransferID.value) ?? null
+}
+
+function pendingTransferDrop(platform: TreePlatform, group: TreeGroup): { valid: boolean; cancel?: boolean; message: string; tone: string; textTone: string } | null {
+  const transfer = draggingPendingTransfer()
+  if (!transfer) return null
+  const invalid = (message: string) => ({ valid: false, message, tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' })
+  const valid = (message: string, cancel = false) => ({
+    valid: true,
+    cancel,
+    message,
+    tone: transfer.mode === 'copy' ? 'border-amber-400 bg-amber-50/80' : 'border-emerald-400 bg-emerald-50/80',
+    textTone: transfer.mode === 'copy' ? 'text-amber-800' : 'text-emerald-800',
+  })
+  const targetMapping = platform.mapping
+  if (!targetMapping) return invalid('新方案暂不支持成员转移')
+  if (targetMapping.id === transfer.targetMappingID && group.index === transfer.targetGroupIndex) return invalid('已经在这个分组里了')
+  if (targetMapping.id === transfer.sourceMappingID && group.index === transfer.sourceGroupIndex) {
+    return valid(transfer.mode === 'copy' ? '取消复制，回到原组' : '移回原组，取消待应用', true)
+  }
+  const sourceMapping = props.mappings.find((mapping) => mapping.id === transfer.sourceMappingID)
+  if (!sourceMapping) return invalid('找不到源方案')
+  if (targetMapping.id === sourceMapping.id) return invalid('同一方案内请直接拖动原成员')
+  if (sourceMapping.provider_id !== targetMapping.provider_id || sourceMapping.platform !== targetMapping.platform) {
+    return invalid('只能在同 Provider、同平台的方案之间转移')
+  }
+  if (platform.active && props.reviewLocked) return invalid('当前方案已锁定')
+  const targetAssignments = targetMapping.id === props.activeMappingId && props.plan
+    ? Object.fromEntries(props.plan.assignments.flatMap((assignment) => (assignment.user_ids ?? []).map((id) => [String(id), Number(assignment.target_group_id || 0)])))
+    : (targetMapping.member_assignments ?? {})
+  if (Object.keys(targetAssignments).some((rawID) => Number(rawID) === transfer.userID)) return invalid('该成员已经在目标方案里')
+  if (props.pendingTransfers?.some((item) => item.id !== transfer.id && item.userID === transfer.userID && item.targetMappingID === targetMapping.id)) {
+    return invalid('该成员已有待应用到目标方案的改动')
+  }
+  if (group.members.some((member) => member.id === transfer.userID && !member.pendingTransfer)) return invalid('该组已有这个成员')
+  return valid(transfer.mode === 'copy' ? '复制到该组（待应用）' : '移动到该组（待应用）')
+}
+
 function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   const current = event.currentTarget as HTMLElement | null
   const next = event.relatedTarget as Node | null
@@ -951,9 +1010,29 @@ function leaveGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) 
   if (dragExpandKey.value === selectionKey(platform, group)) clearDragExpandTimer()
 }
 
+function memberTransferBlockReason(platform: TreePlatform, group: TreeGroup, userID: number, sourceMappingID: number | null): string | null {
+  const targetMapping = platform.mapping
+  if (!targetMapping) return '新方案暂不支持跨方案拖入成员'
+  if (sourceMappingID === null) return '请先打开源方案'
+  const sourceMapping = props.mappings.find((mapping) => mapping.id === sourceMappingID)
+  if (!sourceMapping) return '找不到源方案'
+  if (targetMapping.id === sourceMapping.id) return '同一方案内请直接拖动成员'
+  if (sourceMapping.provider_id !== targetMapping.provider_id || sourceMapping.platform !== targetMapping.platform) return '只能在同 Provider、同平台的方案之间转移'
+  if (platform.active && props.reviewLocked) return '当前方案已锁定，暂不能调整'
+  const targetAssignments = targetMapping.id === props.activeMappingId && props.plan
+    ? Object.fromEntries(props.plan.assignments.flatMap((assignment) => (assignment.user_ids ?? []).map((id) => [String(id), Number(assignment.target_group_id || 0)])))
+    : (targetMapping.member_assignments ?? {})
+  if (Object.keys(targetAssignments).some((rawID) => Number(rawID) === userID)) return '该成员已经在目标方案里'
+  if (props.pendingTransfers?.some((item) => item.userID === userID && item.targetMappingID === targetMapping.id)) return '该成员已有待应用到目标方案的改动'
+  if (group.members.some((member) => member.id === userID && !member.pendingTransfer)) return '该组已有这个成员'
+  return null
+}
+
 function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string; textTone: string } | null {
   if (dragOverGroup.value !== groupKey(platform, group)) return null
   if (!draggingAccountID.value && !draggingUserID.value) return null
+  const pendingDrop = pendingTransferDrop(platform, group)
+  if (pendingDrop) return { text: pendingDrop.message, tone: pendingDrop.tone, textTone: pendingDrop.textTone }
   const draggingMember = draggingUserID.value !== null
   const sourceMappingID = draggingUserSourceMappingID.value
   const targetMappingID = platform.mapping?.id ?? null
@@ -965,6 +1044,8 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
     if (platform.active && props.reviewLocked) {
       return { text: '当前方案已锁定，暂不能调整', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
     }
+    const reason = memberTransferBlockReason(platform, group, draggingUserID.value ?? 0, sourceMappingID)
+    if (reason) return { text: reason, tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
     if (dragCopy.value) {
       return { text: '复制到其他方案（待应用）', tone: 'border-amber-400 bg-amber-50/80', textTone: 'text-amber-800' }
     }
@@ -1002,7 +1083,7 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
 }
 
 function updateDragCopy(event: DragEvent) {
-  if (Boolean(event.ctrlKey || event.metaKey)) dragCopyLatched.value = true
+  if (dragMode.value === 'copy' || Boolean(event.ctrlKey || event.metaKey)) dragCopyLatched.value = true
   dragCopy.value = dragCopyLatched.value
   dragBadge.value = draggingAccountID.value && !dragCopy.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
 }
@@ -1047,6 +1128,7 @@ function clearDragState() {
   draggingUserSourceMappingID.value = null
   draggingUserSourceName.value = ''
   draggingUserSourceIndex.value = null
+  draggingPendingTransferID.value = null
   dragBadge.value = null
   dragCopy.value = false
   dragCopyLatched.value = false
@@ -1060,6 +1142,41 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
   const [kind, rawID] = raw.split(':')
   const targetID = Number(rawID)
   if (!targetID) {
+    clearDragState()
+    return
+  }
+  if (draggingPendingTransferID.value) {
+    const pendingDrop = pendingTransferDrop(platform, group)
+    const transfer = draggingPendingTransfer()
+    if (!pendingDrop || !transfer) {
+      clearDragState()
+      return
+    }
+    if (!pendingDrop.valid) {
+      emit('notify', pendingDrop.message)
+      clearDragState()
+      return
+    }
+    if (pendingDrop.cancel) {
+      emit('retarget-member-transfer', { id: transfer.id, cancel: true })
+      clearDragState()
+      return
+    }
+    if (!platform.mapping || group.targetGroupID === undefined) {
+      emit('notify', '目标分组不存在或不支持转移。')
+      clearDragState()
+      return
+    }
+    expandGroup(platform, group)
+    const targetInfo = mappingGroupInfo(platform.mapping.id, group.index)
+    emit('retarget-member-transfer', {
+      id: transfer.id,
+      targetMappingID: platform.mapping.id,
+      targetMappingName: targetInfo.mappingName,
+      targetGroupIndex: group.index,
+      targetGroupID: Number(group.targetGroupID),
+      targetGroupName: targetInfo.groupName,
+    })
     clearDragState()
     return
   }
@@ -1078,6 +1195,12 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
     }
     if (!platform.mapping || targetGroupID === undefined) {
       emit('notify', '目标分组不存在或不支持跨方案转移。')
+      clearDragState()
+      return
+    }
+    const transferBlock = memberTransferBlockReason(platform, group, targetID, sourceMappingID)
+    if (transferBlock) {
+      emit('notify', transferBlock)
       clearDragState()
       return
     }
@@ -1142,6 +1265,11 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
 
 function dropOnRemoved(event: DragEvent) {
   event.preventDefault()
+  if (draggingPendingTransferID.value) {
+    emit('retarget-member-transfer', { id: draggingPendingTransferID.value, cancel: true })
+    clearDragState()
+    return
+  }
   const raw = event.dataTransfer?.getData('text/plain') || ''
   const [kind, rawID] = raw.split(':')
   const userID = Number(rawID)
@@ -1182,7 +1310,14 @@ function reviewLockedMessage() {
     <div class="flex flex-wrap items-center gap-2 border-b border-slate-100 px-4 py-3">
       <div class="text-sm font-semibold text-slate-900">Relay 分组树</div>
       <span class="text-xs text-slate-500">{{ activeMapping ? `${activeMapping.department_name} · ${activeMapping.platform}` : plan ? `${plan.department_name} · ${plan.platform}` : '选择一个方案开始' }}</span>
-      <button v-if="canUndo" type="button" class="ml-auto rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
+      <div class="ml-auto flex items-center gap-1.5">
+        <span class="text-[10px] text-slate-400">拖拽</span>
+        <div class="flex overflow-hidden rounded border border-slate-200 bg-slate-50 p-0.5 text-[10px]" data-testid="tree-drag-mode">
+          <button type="button" class="rounded px-1.5 py-0.5" :class="dragMode === 'move' ? 'bg-white font-semibold text-emerald-700 shadow-sm' : 'text-slate-500'" @click.stop="dragMode = 'move'">移动</button>
+          <button type="button" class="rounded px-1.5 py-0.5" :class="dragMode === 'copy' ? 'bg-white font-semibold text-amber-700 shadow-sm' : 'text-slate-500'" @click.stop="dragMode = 'copy'">复制</button>
+        </div>
+        <button v-if="canUndo" type="button" class="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
+      </div>
     </div>
 
     <div v-if="entityClipboard" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-blue-100 bg-blue-50 px-4 py-1.5 text-[10px] text-blue-700" data-testid="tree-clipboard-hint">
@@ -1290,9 +1425,9 @@ function reviewLockedMessage() {
                     :key="member.id"
                     class="flex select-none items-center gap-2 rounded px-1 py-1 text-[11px] transition-opacity"
                     :class="memberRowClass(platform, group, member)"
-                    :draggable="!reviewLocked && !member.pendingIn && (platform.active || Boolean(platform.mapping))"
+                    :draggable="!reviewLocked && (platform.active || Boolean(platform.mapping))"
                     :data-testid="`tree-member-${member.id}`"
-                    @dragstart="startDrag($event, member.id, groupKey(platform, group), platform.mapping?.id ?? null, member.name)"
+                    @dragstart="member.pendingTransfer ? startPendingTransferDrag($event, member.pendingTransfer) : startDrag($event, member.id, groupKey(platform, group), platform.mapping?.id ?? null, member.name)"
                     @dragend="clearDragState()"
                     @click="selectMember(platform, group, member)"
                   >
@@ -1300,8 +1435,6 @@ function reviewLockedMessage() {
                     <span v-else class="w-2.5"></span>
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-indigo-100 text-[8px] font-bold text-indigo-700">{{ member.name.slice(0, 1) }}</span>
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
-                    <span v-if="member.pendingIn" class="rounded bg-amber-100 px-1 text-[9px] text-amber-700">{{ member.pendingIn === 'copy' ? '待复制' : '待移入' }}</span>
-                    <span v-if="member.pendingOut" class="rounded bg-red-100 px-1 text-[9px] text-red-600">待移出</span>
                     <span v-if="memberIdentityPending(member.id)" class="rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
                     <span class="ml-auto text-[9px] text-slate-400" title="本周用量">{{ weekUsageLoading && !member.weekCost ? '本周 加载中' : `本周 ${member.weekCost ? `$${member.weekCost.toFixed(2)}` : '—'}` }}</span>
