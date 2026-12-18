@@ -143,6 +143,16 @@ func (h *ProviderHandler) resolveAutoWonderRelay(ctx context.Context, userID int
 		selected.ExpiresAt != nil && !selected.ExpiresAt.After(time.Now()) {
 		return autoWonderRelayBinding{}, nil, errAutoWonderRelayAccess
 	}
+	if frozen != nil {
+		inference, err := h.runtime.NewAutoWonderInferenceProvider(confirmedProvider, selected.Key, binding.Model)
+		if err != nil {
+			return autoWonderRelayBinding{}, nil, errAutoWonderRelayAccess
+		}
+		scoped = autoWonderTaskProvider(inference)
+		if scoped == nil {
+			return autoWonderRelayBinding{}, nil, errAutoWonderRelayAccess
+		}
+	}
 	return binding, scoped, nil
 }
 

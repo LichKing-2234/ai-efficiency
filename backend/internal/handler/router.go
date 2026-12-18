@@ -149,6 +149,21 @@ func SetPRUsageService(service prUsageRefresher) {
 	prUsageService = service
 }
 
+// Inference requests originate from the signed AutoWonder server integration,
+// whose streaming deadline differs from that of first-party browser requests.
+// The employee review routes keep the shared request timeout.
+func requestTimeoutMiddleware(timeout time.Duration, autoWonderEnabled bool) gin.HandlerFunc {
+	regular := middleware.RequestTimeout(timeout)
+	taskInference := middleware.RequestTimeout(85 * time.Second)
+	return func(c *gin.Context) {
+		if autoWonderEnabled && c.Request.Method == http.MethodPost && c.FullPath() == "/api/v1/autowonder/inference" {
+			taskInference(c)
+			return
+		}
+		regular(c)
+	}
+}
+
 // SetupRouter validates production dependencies and configures all route groups.
 func SetupRouter(
 	entClient *ent.Client,
@@ -236,7 +251,7 @@ func setupRouter(
 	r.Use(middleware.RequestTelemetry(options.RequestLogger, options.Release, options.RequestObserver))
 	r.Use(middleware.Recovery(options.RequestLogger, options.Release))
 	if options.RequestTimeout > 0 {
-		r.Use(middleware.RequestTimeout(options.RequestTimeout))
+		r.Use(requestTimeoutMiddleware(options.RequestTimeout, options.AutoWonderTasks != nil))
 	}
 	r.Use(corsMiddleware)
 	r.Use(web.RedirectCanonicalBrowserPath())
