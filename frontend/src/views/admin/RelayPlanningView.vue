@@ -71,7 +71,7 @@ const treeIssueOpen = ref(false)
 const treeIssueMapping = ref<RelayPlanningMapping | null>(null)
 const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('safe') !== '0')
 const selectedTreeMappingID = ref<number | null>(null)
-const treeUndoStack = ref<Array<{ assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction> }>>([])
+const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[] }>>([])
 interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_rpm_sum?: number; user_ids: number[]; target_group_id?: number; target_group_name?: string; rename_selected?: boolean; desired_accounts: RelayPlanningAccountIntent[]; accounts: RelayPlanningAccount[] }
 interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
@@ -460,6 +460,7 @@ function addTreeGroup() {
 		ElMessage.warning(t('relayPlanning.requiredFields'))
 		return
 	}
+	pushTreeUndo()
 	addSuggestedGroup()
 }
 
@@ -627,27 +628,33 @@ function cloneJsonState<T>(value: T): T {
 	return JSON.parse(JSON.stringify(value)) as T
 }
 
-function pushTreeUndo() {
-	if (!plan.value) return
+function pushTreeUndo(planChanged = true) {
+	if (!plan.value && !pendingTransfers.value.length) return
 	treeUndoStack.value.push({
-		assignments: cloneJsonState(plan.value.assignments) as RelayPlanAssignmentSnapshot[],
+		mappingID: activeMappingID.value,
+		planChanged,
+		assignments: plan.value ? cloneJsonState(plan.value.assignments) as RelayPlanAssignmentSnapshot[] : [],
 		selected: new Set(selectedUserIDs.value),
 		removed: new Set(removedUserIDs.value),
 		sources: { ...removalSources.value },
 		actions: cloneJsonState(memberActions.value),
+		pending: cloneJsonState(pendingTransfers.value),
 	})
 	if (treeUndoStack.value.length > 30) treeUndoStack.value.shift()
 }
 
 function undoTreeEdit() {
 	const snapshot = treeUndoStack.value.pop()
-	if (!snapshot || !plan.value) return
-	plan.value.assignments = snapshot.assignments as typeof plan.value.assignments
-	selectedUserIDs.value = new Set(snapshot.selected)
-	removedUserIDs.value = new Set(snapshot.removed)
-	removalSources.value = { ...snapshot.sources }
-	memberActions.value = cloneJsonState(snapshot.actions)
-	recalculateAssignments()
+	if (!snapshot) return
+	pendingTransfers.value = cloneJsonState(snapshot.pending ?? [])
+	if (plan.value && snapshot.mappingID === activeMappingID.value) {
+		plan.value.assignments = snapshot.assignments as typeof plan.value.assignments
+		selectedUserIDs.value = new Set(snapshot.selected)
+		removedUserIDs.value = new Set(snapshot.removed)
+		removalSources.value = { ...snapshot.sources }
+		memberActions.value = cloneJsonState(snapshot.actions)
+		recalculateAssignments()
+	}
 }
 
 function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy: boolean }) {
@@ -669,6 +676,7 @@ function renameTreeGroup(index: number, name: string) {
 	if (!assignment || reviewLocked.value) return
 	const nextName = name.trim()
 	if (!nextName || nextName === assignment.target_group_name) return
+	pushTreeUndo()
 	if (assignment.target_group_id) toggleTargetRename(index, true)
 	setTargetName(index, nextName)
 }
@@ -747,22 +755,33 @@ function handleTreeTransfer(payload: Omit<PendingMemberTransfer, 'id'>) {
 		ElMessage.info('该成员已经有一个待应用到目标方案的改动。')
 		return
 	}
+	const hadPlanEdits = treeUndoStack.value.some((item) => item.planChanged)
+	pushTreeUndo(false)
 	pendingTransfers.value.push({ ...payload, id: crypto.randomUUID() })
 	ElMessage.success(`已加入待应用：${payload.mode === 'copy' ? '复制' : '移动'} ${payload.userName} → ${payload.targetMappingName} · ${payload.targetGroupName}（尚未写入 Relay）`)
-	if (!plan.value) void selectTreeMapping(source)
+	if (!plan.value) {
+		void selectTreeMapping(source)
+	} else if (!hadPlanEdits && target.id !== activeMappingID.value) {
+		// Opening the destination mapping makes its upstream Accounts editable;
+		// only auto-switch when the source plan has no local edits to lose.
+		void selectTreeMapping(target)
+	}
 }
 
 function removePendingTransfer(id: string) {
+	pushTreeUndo(false)
 	pendingTransfers.value = pendingTransfers.value.filter((item) => item.id !== id)
 }
 
 function clearPendingTransfers() {
+	pushTreeUndo(false)
 	pendingTransfers.value = []
 }
 
 function handleTreeRetargetTransfer(payload: PendingMemberRetarget) {
 	const index = pendingTransfers.value.findIndex((item) => item.id === payload.id)
 	if (index < 0) return
+	pushTreeUndo(false)
 	if (payload.cancel) {
 		pendingTransfers.value.splice(index, 1)
 		ElMessage.info('已取消该待应用跨方案改动')

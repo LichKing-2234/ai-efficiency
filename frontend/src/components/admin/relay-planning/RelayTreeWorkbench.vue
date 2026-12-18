@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
   RelayPlanningAccount,
   RelayPlanningCandidate,
@@ -902,8 +902,6 @@ watch(() => props.activeMappingId, async () => {
   pendingExpandIndex.value = null
   pendingPlatformKey.value = null
   activeTab.value = 'unassigned'
-  await nextTick()
-  document.querySelector('[data-testid="relay-tree-workbench"] [data-active="true"]')?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
 })
 
 watch(() => props.plan, (plan) => {
