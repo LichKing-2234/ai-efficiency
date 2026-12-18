@@ -367,9 +367,43 @@ const wizardSourceMode = computed<'department' | 'migration'>({
 	},
 })
 
+const treeChangeCount = computed(() => {
+	const mapping = activeMapping.value
+	if (!plan.value || !mapping) return pendingTransfers.value.length
+	let count = pendingTransfers.value.length
+	const baselineMembers = mapping.member_assignments ?? {}
+	const currentMembers: Record<string, number> = {}
+	for (const assignment of plan.value.assignments) {
+		for (const userID of assignment.user_ids ?? []) currentMembers[String(userID)] = Number(assignment.target_group_id || 0)
+	}
+	for (const [userID, groupID] of Object.entries(baselineMembers)) {
+		if (!(userID in currentMembers) || Number(currentMembers[userID]) !== Number(groupID)) count++
+	}
+	for (const userID of Object.keys(currentMembers)) {
+		if (!(userID in baselineMembers)) count++
+	}
+	if (mapping.account_pools?.length) {
+		const left = new Map<number, Set<number>>()
+		for (const pool of mapping.account_pools) left.set(Number(pool.target_group_id), new Set(pool.current.map((account) => account.id)))
+		const right = new Map<number, Set<number>>()
+		for (const assignment of plan.value.assignments) {
+			const groupID = Number(assignment.target_group_id || 0)
+			if (!groupID) continue
+			right.set(groupID, new Set((assignment.accounts ?? []).map((account) => account.id)))
+		}
+		for (const groupID of new Set([...left.keys(), ...right.keys()])) {
+			const before = left.get(groupID) ?? new Set<number>()
+			const after = right.get(groupID) ?? new Set<number>()
+			for (const accountID of before) if (!after.has(accountID)) count++
+			for (const accountID of after) if (!before.has(accountID)) count++
+		}
+	}
+	return count
+})
+
 const treeConfirmLabel = computed(() => {
 	const base = treeSafeMode.value ? '预览改动' : '应用改动'
-	return pendingTransfers.value.length ? `${base}（含 ${pendingTransfers.value.length} 项跨方案）` : base
+	return treeChangeCount.value > 0 ? `${base}（${treeChangeCount.value} 处改动）` : base
 })
 
 const treeConfirmationDisabled = computed(() => {
