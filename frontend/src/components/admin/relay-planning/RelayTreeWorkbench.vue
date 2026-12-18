@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   RelayPlanningAccount,
   RelayPlanningCandidate,
@@ -125,7 +125,6 @@ const draggingUserSourceIndex = ref<number | null>(null)
 const draggingPendingTransferID = ref<string | null>(null)
 const dragMode = ref<'move' | 'copy'>('move')
 const dragCopy = ref(false)
-const dragBadge = ref<{ x: number; y: number } | null>(null)
 const editingGroupIndex = ref<number | null>(null)
 const editingGroupName = ref('')
 const pendingExpandIndex = ref<number | null>(null)
@@ -861,29 +860,6 @@ function handleTreeKeydown(event: KeyboardEvent) {
   }
 }
 
-function isCopyModifierKey(event: KeyboardEvent): boolean {
-  return event.key === 'Control' || event.key === 'Meta'
-}
-
-function handleCopyModifierDown(event: KeyboardEvent) {
-  if (!isCopyModifierKey(event)) return
-  if (draggingAccountID.value === null && draggingUserID.value === null) return
-  // Once the copy modifier is pressed during a drag, keep copy mode for the
-  // rest of that drag. Releasing Ctrl/Cmd a fraction before the mouse can
-  // otherwise turn the drop into an unsupported cross-scheme move.
-  dragCopyLatched.value = true
-  dragCopy.value = true
-  dragBadge.value = null
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', handleCopyModifierDown, true)
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleCopyModifierDown, true)
-})
-
 watch(() => props.activeMappingId, async () => {
   const platformKey = pendingPlatformKey.value ?? (props.activeMappingId ? String(props.activeMappingId) : null)
   const groupIndex = pendingExpandIndex.value ?? 0
@@ -931,7 +907,7 @@ function startDrag(event: DragEvent, userID: number, sourceKey: string | null = 
   draggingUserSourceName.value = sourceName
   const sourceParts = sourceKey?.split(':') ?? []
   draggingUserSourceIndex.value = sourceParts.length > 1 ? Number(sourceParts[1]) : null
-  dragCopyLatched.value = dragMode.value === 'copy' || Boolean(event.ctrlKey || event.metaKey)
+  dragCopyLatched.value = dragMode.value === 'copy'
   dragCopy.value = dragCopyLatched.value
 }
 
@@ -942,9 +918,8 @@ function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string
   draggingAccountID.value = accountID
   draggingAccountSourceKey.value = sourceKey
   draggingAccountSourceIndex.value = sourceIndex
-  dragCopyLatched.value = Boolean(event.ctrlKey || event.metaKey)
+  dragCopyLatched.value = dragMode.value === 'copy'
   dragCopy.value = dragCopyLatched.value
-  dragBadge.value = null
 }
 
 function startPendingTransferDrag(event: DragEvent, transfer: PendingMemberTransfer) {
@@ -1035,8 +1010,8 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
   const sourceMappingID = draggingUserSourceMappingID.value
   const targetMappingID = platform.mapping?.id ?? null
 
-  // Cross-scheme member drops become pending local transfers. Default drag is
-  // move (cut), holding Ctrl/Cmd makes it a copy; nothing is written until the
+  // Cross-scheme member drops become pending local transfers. The drag-mode
+  // switch above the tree decides move vs copy; nothing is written until the
   // final "apply changes" step.
   if (draggingMember && sourceMappingID !== null && targetMappingID !== null && targetMappingID !== sourceMappingID) {
     if (platform.active && props.reviewLocked) {
@@ -1080,10 +1055,10 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
   return { text: '移动至该组', tone: 'border-emerald-400 bg-emerald-50/80', textTone: 'text-emerald-800' }
 }
 
-function updateDragCopy(event: DragEvent) {
-  if (dragMode.value === 'copy' || Boolean(event.ctrlKey || event.metaKey)) dragCopyLatched.value = true
+function updateDragCopy() {
+  if (draggingPendingTransferID.value) return
+  dragCopyLatched.value = dragMode.value === 'copy'
   dragCopy.value = dragCopyLatched.value
-  dragBadge.value = draggingAccountID.value && !dragCopy.value ? { x: event.clientX + 14, y: event.clientY + 14 } : null
 }
 function clearDragExpandTimer() {
   if (dragExpandTimer.value !== null) {
@@ -1111,7 +1086,7 @@ function scheduleGroupExpand(platform: TreePlatform, group: TreeGroup) {
 
 function enterGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   dragOverGroup.value = groupKey(platform, group)
-  updateDragCopy(event)
+  updateDragCopy()
   const canAcceptDrag = platform.active || isCrossSchemeMemberTarget(platform)
   if (canAcceptDrag) scheduleGroupExpand(platform, group)
 }
@@ -1127,7 +1102,6 @@ function clearDragState() {
   draggingUserSourceName.value = ''
   draggingUserSourceIndex.value = null
   draggingPendingTransferID.value = null
-  dragBadge.value = null
   dragCopy.value = false
   dragCopyLatched.value = false
 }
@@ -1135,7 +1109,7 @@ function clearDragState() {
 function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   event.preventDefault()
   dragOverGroup.value = null
-  const copy = dragCopy.value || Boolean(event.ctrlKey || event.metaKey)
+  const copy = dragCopy.value
   const raw = event.dataTransfer?.getData('text/plain') || ''
   const [kind, rawID] = raw.split(':')
   const targetID = Number(rawID)
@@ -1356,7 +1330,7 @@ function reviewLockedMessage() {
               @mouseenter="platform.mapping && emit('prefetch-mapping', platform.mapping)"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
               @dragenter.prevent="enterGroup($event, platform, group)"
-              @dragover.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy($event)"
+              @dragover.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy()"
               @dragleave="leaveGroup($event, platform, group)"
               @drop="dropOnGroup($event, platform, group)"
             >
@@ -1415,7 +1389,7 @@ function reviewLockedMessage() {
 
                 <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span>成员</span><span class="rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
-                  <span class="ml-auto font-normal text-slate-400">{{ platform.active ? `拖到其他组移动；按住 ${copyKey} 拖到其他方案复制；拖到底部移出` : `可拖到其他方案移动；按住 ${copyKey} 复制；同方案操作请先加载分组` }}</span>
+                  <span class="ml-auto font-normal text-slate-400">{{ platform.active ? '拖到其他分组会移动；用上方「移动 / 复制」切换拖拽模式；拖到底部移出' : '成员可拖到其他方案；用上方「移动 / 复制」切换模式；同方案操作请先加载分组' }}</span>
                 </div>
                 <div v-if="group.members.length" class="space-y-0.5">
                   <div
@@ -1449,9 +1423,6 @@ function reviewLockedMessage() {
       </div>
     </div>
 
-    <div v-if="draggingAccountID && !dragCopy && dragBadge" class="pointer-events-none fixed z-50 rounded-full bg-slate-900/85 px-2.5 py-1 text-[10px] font-medium text-white shadow-lg" :style="{ left: dragBadge.x + 'px', top: dragBadge.y + 'px' }" data-testid="tree-drag-copy-hint">
-      按住 {{ copyKey }} 复制
-    </div>
 
     <div v-if="activeMapping || plan" class="border-t border-slate-100 bg-slate-50/60 px-3 py-2">
       <div class="flex gap-1">

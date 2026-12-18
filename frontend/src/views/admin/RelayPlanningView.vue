@@ -1982,7 +1982,7 @@ onBeforeUnmount(() => {
             {{ t('relayPlanning.eyebrow') }}
           </div>
           <h1 class="mt-1 text-2xl font-semibold text-slate-900">{{ treeMode ? 'Relay 分组' : t('relayPlanning.title') }}</h1>
-          <p class="mt-1 text-sm text-slate-500">{{ treeMode ? '按部门看分组；成员可跨方案拖拽（默认移动，按住 ⌘/Ctrl 复制），所有改动先在本地暂存，最后统一预览应用。' : t('relayPlanning.subtitle') }}</p>
+          <p class="mt-1 text-sm text-slate-500">{{ treeMode ? '按部门看分组；拖拽用上方「移动 / 复制」切换模式；所有改动先在本地暂存，最后统一预览应用。' : t('relayPlanning.subtitle') }}</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <el-button v-if="treeMode" data-testid="tree-new-plan" @click="openNewPlan">+ 新建方案</el-button>

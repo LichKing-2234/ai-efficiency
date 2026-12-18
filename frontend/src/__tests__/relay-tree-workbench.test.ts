@@ -126,7 +126,7 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.emitted('drop-member')?.[0]?.[0]).toMatchObject({ userID: 3, assignmentIndex: 0, copy: false })
   })
 
-  it('stages a cross-scheme member copy with Ctrl as a local pending transfer', async () => {
+  it('stages a cross-scheme member copy in copy drag mode as a local pending transfer', async () => {
     const secondMapping = { ...mapping, id: 10, group_ids: [102], member_assignments: { '2': 102 } }
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
@@ -142,8 +142,9 @@ describe('RelayTreeWorkbench', () => {
         loading: false,
       },
     })
-    await wrapper.find('[data-testid="tree-member-1"]').trigger('dragstart', { ctrlKey: true, dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
-    await wrapper.find('[data-testid="tree-group-10-0"]').trigger('dragenter', { ctrlKey: true, dataTransfer: { getData: () => 'user:1' } })
+    await wrapper.get('[data-testid="tree-drag-mode"]').findAll('button')[1].trigger('click')
+    await wrapper.find('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+    await wrapper.find('[data-testid="tree-group-10-0"]').trigger('dragenter', { dataTransfer: { getData: () => 'user:1' } })
     expect(wrapper.find('[data-testid="tree-group-10-0"]').text()).toContain('复制到其他方案（待应用）')
     await wrapper.find('[data-testid="tree-group-10-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
     expect(wrapper.emitted('transfer-member')?.[0]?.[0]).toMatchObject({
@@ -398,7 +399,29 @@ describe('RelayTreeWorkbench', () => {
     }
   })
 
-  it('copies an account with Ctrl even when the drop event reports no modifier', async () => {
+  it('copies an account in copy drag mode', async () => {
+    const twoGroups = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        plan.assignments[0],
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [], accounts: [], total_cost: 0 },
+      ],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [mapping], providers, plan: twoGroups, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-drag-mode"]').findAll('button')[1].trigger('click')
+    await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'copyMove' } })
+    await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' } })
+    expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: true })
+  })
+
+  it('ignores Control during a drag and uses only the drag-mode switch', async () => {
     const twoGroups = {
       ...plan,
       group_count: 2,
@@ -416,9 +439,9 @@ describe('RelayTreeWorkbench', () => {
     })
     await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'copyMove' } })
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }))
+    await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' }, ctrlKey: true })
+    expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: false })
     window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control' }))
-    await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' } })
-    expect(wrapper.emitted('drop-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 1, copy: true })
   })
 
   it('selects members and supports keyboard cut, paste and Delete', async () => {
