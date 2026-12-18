@@ -513,7 +513,18 @@ const removedMembers = computed(() => Array.from(props.removedUserIds).map((user
 const unmanagedMembers = computed(() => props.plan?.unmanaged_members ?? [])
 const sourceGroups = computed(() => {
   const platform = props.plan?.platform || activeMapping.value?.platform
-  return (provider.value?.groups ?? []).filter((group) => !platform || group.platform === platform)
+  const excluded = new Set<number>()
+  for (const groupID of activeMapping.value?.group_ids ?? []) excluded.add(Number(groupID))
+  for (const assignment of props.plan?.assignments ?? []) {
+    const groupID = Number(assignment.target_group_id || 0)
+    if (groupID) excluded.add(groupID)
+  }
+  for (const groupID of [props.plan?.template_group_id, activeMapping.value?.template_group_id]) {
+    if (groupID) excluded.add(Number(groupID))
+  }
+  return (provider.value?.groups ?? []).filter((group) => (
+    (!platform || group.platform === platform) && !excluded.has(Number(group.group_id))
+  ))
 })
 
 function groupKey(platform: TreePlatform, group: TreeGroup): string {

@@ -414,10 +414,15 @@ const adoptedTreeUnmanagedMembers = computed(() => {
 		}))
 })
 
+const pendingAccountChangeCount = computed(() => pendingAccountTransfers.value.reduce(
+	(sum, item) => sum + (item.mode === 'move' ? 2 : 1),
+	0,
+))
+
 const treeChangeCount = computed(() => {
 	const mapping = activeMapping.value
-	if (!plan.value || !mapping) return pendingTransfers.value.length + pendingAccountTransfers.value.length + selectedUnmanagedRelayIDs.value.size
-	let count = pendingTransfers.value.length + pendingAccountTransfers.value.length + selectedUnmanagedRelayIDs.value.size
+	if (!plan.value || !mapping) return pendingTransfers.value.length + pendingAccountChangeCount.value + selectedUnmanagedRelayIDs.value.size
+	let count = pendingTransfers.value.length + pendingAccountChangeCount.value + selectedUnmanagedRelayIDs.value.size
 	const baselineMembers = mapping.member_assignments ?? {}
 	const currentMembers: Record<string, number> = {}
 	for (const assignment of plan.value.assignments) {
@@ -1138,7 +1143,9 @@ async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {
 				if (assignments.some((assignment) => (assignment.user_ids ?? []).includes(item.userID))) {
 					throw new Error(`成员 ${item.userName} 已经在目标方案里`)
 				}
-				const target = assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
+				const target = (Number(item.targetGroupID) > 0
+					? assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
+					: undefined)
 					?? assignments.find((assignment) => assignment.index === item.targetGroupIndex)
 				if (!target) throw new Error(`目标分组不存在：${item.targetGroupName}`)
 				target.user_ids = [...(target.user_ids ?? []), item.userID]
@@ -2086,7 +2093,9 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 			if (!basePlan) throw new Error('目标方案预检失败')
 			const assignments = cloneJsonState(basePlan.assignments)
 			for (const item of items) {
-				const target = assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
+				const target = (Number(item.targetGroupID) > 0
+					? assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
+					: undefined)
 					?? assignments.find((assignment) => assignment.index === item.targetGroupIndex)
 				if (!target) throw new Error(`目标分组不存在：${item.targetGroupName}`)
 				const source = assignments.find((assignment) => assignment.index === item.sourceGroupIndex)

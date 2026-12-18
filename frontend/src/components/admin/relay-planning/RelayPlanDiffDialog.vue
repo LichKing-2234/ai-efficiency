@@ -298,6 +298,21 @@ const removedUserIDs = computed(() => {
 })
 
 const adoptedCount = computed(() => groups.value.reduce((sum, group) => sum + group.adopted.length, 0))
+const removalDestinations = computed(() => {
+  const seen = new Set<number>()
+  const list: Array<{ userID: number; toGroupName: string }> = []
+  for (const summary of props.plan.target_summaries ?? []) {
+    for (const member of summary.members ?? []) {
+      if (member.action !== 'remove' || !member.user_id || !member.to_group_id || seen.has(member.user_id)) continue
+      seen.add(member.user_id)
+      list.push({ userID: member.user_id, toGroupName: groupNames.value.get(Number(member.to_group_id)) ?? `分组 #${member.to_group_id}` })
+    }
+  }
+  return list
+})
+const destinationUserIDs = computed(() => new Set(removalDestinations.value.map((item) => item.userID)))
+const unassignedRemovedIDs = computed(() => removedUserIDs.value.filter((id) => !destinationUserIDs.value.has(id)))
+
 const addedCount = computed(() => groups.value.reduce((sum, group) => sum + group.added.length, 0))
 const removedCount = computed(() => groups.value.reduce((sum, group) => sum + group.removed.length, 0))
 const memberAddedCount = computed(() => Math.max(0, addedCount.value - moved.value.length))
@@ -425,8 +440,11 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <div v-if="moved.length" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
             <span v-for="item in moved" :key="`m-${item.id}`">{{ userName(item.id) }}：{{ item.from }} → {{ item.to }}</span>
           </div>
-          <div v-if="removedUserIDs.length" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
-            {{ removedUserIDs.length }} 人将移出当前分组；请在左侧确认去向（回旧组或仅移出），再执行。
+          <div v-if="removalDestinations.length" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
+            <span v-for="item in removalDestinations" :key="`dst-${item.userID}`">移出去向：{{ userName(item.userID) }} → {{ item.toGroupName }}</span>
+          </div>
+          <div v-if="unassignedRemovedIDs.length" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
+            {{ unassignedRemovedIDs.length }} 人将仅从受管组移出，不回到旧组；应用前请在树下方「已移出」确认去向。
           </div>
           <div v-if="clearedAccountGroups.length" class="mt-2 rounded border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] text-red-800" data-testid="account-deactivation-warning">
             ⚠ 账号池将被清空：{{ clearedAccountGroups.map((group) => group.name).join('、') }}。应用后这些分组会被停用（inactive），账号实体不会被删除。
