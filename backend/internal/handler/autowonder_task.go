@@ -236,15 +236,8 @@ func (h *AutoWonderTaskHandler) forward(c *gin.Context, transport relay.AutoWond
 		defer result.Body.Close()
 	}
 	requestID := result.ClientRequestID
-	if result.OriginalRequestID != "" {
-		requestID = result.OriginalRequestID
-	}
 	if err := h.store.RecordReceipt(ctx, op, requestID); err != nil {
 		taskInferenceError(c, http.StatusBadGateway, "TASK_OPERATION_AWAITING_RECONCILIATION")
-		return
-	}
-	if result.OriginalRequestID != "" {
-		taskInferenceReplay(c, &requestID)
 		return
 	}
 	c.Header("X-Client-Request-ID", requestID)

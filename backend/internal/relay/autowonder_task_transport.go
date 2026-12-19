@@ -16,9 +16,7 @@ import (
 
 const (
 	AutoWonderTaskMaxRequestBytes = 2 << 20
-	autoWonderReplayReadLimit     = 16 << 10
-	autoWonderOperationHeader     = "X-Relay-Operation-ID"
-	autoWonderOriginalIDHeader    = "X-Relay-Original-Request-ID"
+	autoWonderRequestIDHeader     = "X-Request-ID"
 	autoWonderClientIDHeader      = "X-Client-Request-ID"
 )
 
@@ -36,18 +34,18 @@ type AutoWonderTaskTransport interface {
 type AutoWonderTaskRequest struct {
 	Protocol       string
 	ApprovedOrigin string
-	OperationID    string
-	Body           []byte
+	// OperationID correlates Relay logs with the broker's durable admission.
+	OperationID string
+	Body        []byte
 }
 
-// A new admission exposes the upstream body to the caller, who must close it.
-// A replay only recovers the original correlation ID. Neither is a billing receipt.
+// The caller must close the upstream body. ClientRequestID identifies the
+// native Relay request for reconciliation and is not a billing receipt.
 type AutoWonderTaskResponse struct {
-	StatusCode        int
-	ContentType       string
-	Body              io.ReadCloser
-	ClientRequestID   string
-	OriginalRequestID string
+	StatusCode      int
+	ContentType     string
+	Body            io.ReadCloser
+	ClientRequestID string
 }
 
 var _ AutoWonderTaskTransport = (*sub2apiRelay)(nil)
@@ -84,7 +82,9 @@ func (s *sub2apiRelay) InferAutoWonderTask(ctx context.Context, input AutoWonder
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set(autoWonderOperationHeader, input.OperationID)
+	// Correlation only. The broker has already claimed this operation. Use the
+	// standard Relay API without an idempotency header that could enable replay.
+	req.Header.Set(autoWonderRequestIDHeader, input.OperationID)
 	if input.Protocol == ProtocolMessages {
 		req.Header.Set("x-api-key", key)
 		req.Header.Set("anthropic-version", "2023-06-01")
@@ -100,21 +100,13 @@ func (s *sub2apiRelay) InferAutoWonderTask(ctx context.Context, input AutoWonder
 		resp.Body.Close()
 		return nil, ErrAutoWonderTaskOutcomeUnknown
 	}
-	if echoed := resp.Header.Values(autoWonderOperationHeader); len(echoed) == 1 &&
-		echoed[0] == input.OperationID && len(resp.Header.Values(autoWonderOriginalIDHeader)) == 0 {
-		if id := autoWonderRequestID(resp.Header, autoWonderClientIDHeader, key); id != "" {
-			return &AutoWonderTaskResponse{
-				StatusCode: resp.StatusCode, ContentType: resp.Header.Get("Content-Type"),
-				Body: resp.Body, ClientRequestID: id,
-			}, nil
-		}
+	if id := autoWonderRequestID(resp.Header, autoWonderClientIDHeader, key); id != "" {
+		return &AutoWonderTaskResponse{
+			StatusCode: resp.StatusCode, ContentType: resp.Header.Get("Content-Type"),
+			Body: resp.Body, ClientRequestID: id,
+		}, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusConflict && len(resp.Header.Values(autoWonderOperationHeader)) == 0 {
-		if id := autoWonderRequestID(resp.Header, autoWonderOriginalIDHeader, key); id != "" && autoWonderRelayReplay(resp.Body) {
-			return &AutoWonderTaskResponse{StatusCode: resp.StatusCode, OriginalRequestID: id}, nil
-		}
-	}
+	resp.Body.Close()
 	return nil, fmt.Errorf("%w (HTTP %d)", ErrAutoWonderTaskOutcomeUnknown, resp.StatusCode)
 }
 
@@ -198,20 +190,4 @@ func autoWonderRequestID(headers http.Header, name, key string) string {
 		return ""
 	}
 	return values[0]
-}
-
-func autoWonderRelayReplay(body io.Reader) bool {
-	raw, err := io.ReadAll(io.LimitReader(body, autoWonderReplayReadLimit+1))
-	if err != nil || len(raw) > autoWonderReplayReadLimit {
-		return false
-	}
-	var replay struct {
-		Type  string
-		Error struct {
-			Type string
-			Code string
-		}
-	}
-	return json.Unmarshal(raw, &replay) == nil && replay.Type == "error" &&
-		replay.Error.Type == "api_error" && replay.Error.Code == "MODEL_OPERATION_ALREADY_ADMITTED"
 }

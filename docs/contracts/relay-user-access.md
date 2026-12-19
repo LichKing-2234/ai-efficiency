@@ -16,8 +16,10 @@ selects one reviewed Relay origin, provider, group, platform, protocol and
 model. It configures a conservative ceiling for any permitted request and a
 maximum employee grant amount. Amounts use millionths of Relay's billing
 unit. The ceiling must cover the model, group rates, supported request
-features and upstream routing. Every ready Relay backend for the origin must
-run the operation claim guard and use the same claim store.
+features and upstream routing. The operation claim is owned by AE and shared
+through its PostgreSQL database. Relay uses its ordinary text inference API
+and native request-correlation response header, with no AutoWonder-specific
+admission extension.
 
 An employee authenticates to AE and explicitly confirms
 `POST /api/v1/autowonder/task-grants` with the signed `intent`,
@@ -120,12 +122,19 @@ identity mapping. AE keeps the employee's Relay Key.
 Before sending, AE rechecks the employee, provider version, Key, group,
 model and billing source. PostgreSQL reserves the configured ceiling and
 records one UUIDv7 for the logical operation in the same transaction. Only
-the claimant that commits the new operation sends the request. AE uses the
-canonical Relay text paths and rejects redirects. It records the first
-verified Relay request ID before returning JSON or streaming events. A
-repeated operation returns that ID when known and keeps its reservation
-pending reconciliation otherwise. The Relay usage ledger supplies the
-final charge and billing source. Revocation prevents subsequent admissions.
+the claimant that commits the new operation sends a single HTTP POST. AE uses
+the canonical Relay text paths, disables redirects and does not retransmit
+an admitted operation. Its stored UUIDv7 is also sent as `X-Request-ID` for
+best-effort tracing, as an ingress proxy can rewrite this header. AE stores
+the native Relay-generated UUIDv4 `X-Client-Request-ID` before returning JSON
+or streaming events. The existing AE-to-AutoWonder operation and replay
+headers remain compatible. A repeated operation returns the original Relay
+request ID when known, or an outcome requiring reconciliation otherwise;
+the reservation remains held. The Relay usage ledger supplies the final
+charge and billing source. Lack of a response or usage row does not establish
+that the operation never executed. AE prevents multiple submissions of the
+same logical operation across replicas and restarts; Relay may manage its own
+upstream attempts internally. Revocation prevents subsequent admissions.
 Requests admitted before revocation can complete.
 
 ## Provider Authority and Runtime

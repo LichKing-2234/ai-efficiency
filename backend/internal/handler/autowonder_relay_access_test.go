@@ -217,6 +217,7 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 	)
 	streamReceipt, plainReceipt := uuid.NewString(), uuid.NewString()
 	var upstreamPOSTs atomic.Int32
+	var omitReceipt atomic.Bool
 	var aliceKeyID atomic.Int64
 	aliceKeyID.Store(6)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -242,8 +243,9 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 			reply([]map[string]string{{"id": model}})
 		case "/v1/chat/completions":
 			upstreamPOSTs.Add(1)
-			op, err := uuid.Parse(req.Header.Get("X-Relay-Operation-ID"))
-			if err != nil || op.Version() != 7 || req.Method != http.MethodPost || req.Header.Get("Authorization") != "Bearer "+aliceKey {
+			op, err := uuid.Parse(req.Header.Get("X-Request-ID"))
+			if err != nil || op.Version() != 7 || req.Method != http.MethodPost || req.Header.Get("Authorization") != "Bearer "+aliceKey ||
+				req.Header.Get("X-Relay-Operation-ID") != "" || req.Header.Get("Idempotency-Key") != "" {
 				t.Error("the inference did not use Alice's exact Key and a persisted operation")
 				http.Error(w, "invalid synthetic execution", http.StatusBadRequest)
 				return
@@ -253,7 +255,13 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 				t.Error("failed to read the synthetic inference request")
 				return
 			}
-			w.Header().Set("X-Relay-Operation-ID", op.String())
+			// Match stock Relay: the request correlation header is independently
+			// generated; the gateway has no AutoWonder admission protocol.
+			if omitReceipt.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, plainData)
+				return
+			}
 			switch string(body) {
 			case streamBody:
 				w.Header().Set("X-Client-Request-ID", streamReceipt)
@@ -478,6 +486,21 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		plain.Header().Get("Content-Type") != "application/json" || upstreamPOSTs.Load() != 2 {
 		t.Fatalf("the protected JSON response did not preserve its body and receipt: HTTP %d, %s", plain.Code, plain.Body.String())
 	}
+	omitReceipt.Store(true)
+	unknownToken := execution(rootDispatch, uuid.NewString(), plainBody)
+	unknown := request(http.MethodPost, executePath, unknownToken, plainBody)
+	if unknown.Code != http.StatusBadGateway || !strings.Contains(unknown.Body.String(), "TASK_OPERATION_AWAITING_RECONCILIATION") || upstreamPOSTs.Load() != 3 {
+		t.Fatalf("missing native receipt did not hold the admitted operation: HTTP %d, %s", unknown.Code, unknown.Body.String())
+	}
+	// A different handler momentarily shares no process state with the first.
+	// Even after a restart and a working upstream, the durable claim fences replay.
+	router = newRouter()
+	omitReceipt.Store(false)
+	unknownReplay := request(http.MethodPost, executePath, unknownToken, plainBody)
+	if unknownReplay.Code != http.StatusConflict || !strings.Contains(unknownReplay.Body.String(), "TASK_OPERATION_AWAITING_RECONCILIATION") ||
+		unknownReplay.Header().Get("X-Relay-Original-Request-ID") != "" || upstreamPOSTs.Load() != 3 {
+		t.Fatalf("uncertain operation was retransmitted: HTTP %d, %s", unknownReplay.Code, unknownReplay.Body.String())
+	}
 	if response := request(http.MethodDelete, grantPathByID, aliceToken, ""); response.Code != http.StatusNoContent {
 		t.Fatalf("Alice could not revoke her grant: HTTP %d", response.Code)
 	}
@@ -486,7 +509,7 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		t.Fatalf("a revoked grant received a new binding receipt: HTTP %d", response.Code)
 	}
 	if response := request(http.MethodPost, executePath, execution(rootDispatch, uuid.NewString(), plainBody), plainBody); response.Code != http.StatusForbidden ||
-		upstreamPOSTs.Load() != 2 {
+		upstreamPOSTs.Load() != 3 {
 		t.Fatalf("a revoked grant made an upstream request: HTTP %d, %s", response.Code, response.Body.String())
 	}
 	t.Run("opaque employee review and service result", func(t *testing.T) {
@@ -616,7 +639,7 @@ func TestAutoWonderTaskHTTPConsentAndReplay(t *testing.T) {
 		}
 		poll(freshIntent, recoveryCode, http.StatusConflict)
 		poll(freshIntent, code, http.StatusConflict)
-		if client.AutoWonderTaskGrant.Query().CountX(ctx) != 2 || upstreamPOSTs.Load() != 2 {
+		if client.AutoWonderTaskGrant.Query().CountX(ctx) != 2 || upstreamPOSTs.Load() != 3 {
 			t.Fatal("review recovery duplicated the grant or triggered inference")
 		}
 	})
