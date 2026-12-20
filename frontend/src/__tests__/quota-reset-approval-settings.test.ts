@@ -26,6 +26,12 @@ vi.mock('@/api/directory', () => ({
 
 const alpha: AdminDepartmentOption = { external_id: 'dept-alpha', name: 'Platform', display_path: 'Department Alpha / Platform' }
 const beta: AdminDepartmentOption = { external_id: 'dept-beta', name: 'Platform', display_path: 'Department Beta / Platform' }
+const replacement = { ...alpha, display_path: 'New Directory / Platform' }
+const savedRow = {
+  id: 8, directory_source_id: 2, department_external_id: replacement.external_id,
+  department_display_path: replacement.display_path, approver_user_id: 19, enabled: false,
+}
+const newSource = { data: { data: { current_directory_source_id: 2, items: [savedRow] } } }
 
 function departmentPage(items: AdminDepartmentOption[], page = 1, total = items.length) {
   return { data: { data: { items, page, page_size: 20, total, selected: null } } }
@@ -56,6 +62,18 @@ async function openDepartments(wrapper: VueWrapper) {
 async function chooseDepartment(wrapper: VueWrapper, department: AdminDepartmentOption) {
   await openDepartments(wrapper)
   await wrapper.get(`[data-testid="admin-department-picker-option-${department.external_id}"]`).trigger('click')
+  await flushPromises()
+}
+
+async function chooseApprover(wrapper: VueWrapper) {
+  await chooseDepartment(wrapper, alpha)
+  await openElementPlusSelect(wrapper, 'quota-reset-approver-select')
+  await wrapper.get('[data-testid="quota-reset-approver-option-12"]').trigger('click')
+  await flushPromises()
+}
+
+async function saveApprovers(wrapper: VueWrapper) {
+  await wrapper.get('[data-testid="quota-reset-save-approvers"]').trigger('click')
   await flushPromises()
 }
 
@@ -105,7 +123,7 @@ afterEach(() => { vi.useRealTimers() })
 beforeEach(() => {
   setActivePinia(createPinia())
   setLocale('en-US')
-  vi.clearAllMocks()
+  vi.resetAllMocks()
   listOptions.mockResolvedValue(departmentPage([alpha, beta]))
   matchMediaController = installMatchMedia(true)
   api.getQuotaResetApproverConfigs.mockResolvedValue({ data: { data: { current_directory_source_id: 1, items: [] } } })
@@ -124,7 +142,7 @@ beforeEach(() => {
       },
     },
   })
-  api.saveQuotaResetApproverConfigs.mockResolvedValue({ data: { data: { items: [] } } })
+  api.saveQuotaResetApproverConfigs.mockResolvedValue({ data: { data: { current_directory_source_id: 1, items: [] } } })
   api.getQuotaResetNotificationSettings.mockResolvedValue({ data: { data: { enabled: false, channel: 'generic_webhook', url: '', auth_type: 'none' } } })
   api.updateQuotaResetNotificationSettings.mockResolvedValue({
     data: { data: { enabled: true, channel: 'wecom_group_robot', url: 'https://hooks.example.com/ai-efficiency', auth_type: 'none' } },
@@ -164,7 +182,7 @@ describe('QuotaResetApprovalSettings', () => {
       approver_user_id: 12, enabled: true,
     }
     const current = { id: 7, ...existing }
-    api.getQuotaResetApproverConfigs.mockResolvedValueOnce({
+    api.getQuotaResetApproverConfigs.mockResolvedValue({
       data: { data: { current_directory_source_id: 1, items: [current] } },
     })
     api.saveQuotaResetApproverConfigs.mockResolvedValueOnce({
@@ -219,12 +237,18 @@ describe('QuotaResetApprovalSettings', () => {
 
     expect(wrapper.text()).toContain('Failed to load quota reset approval settings')
     expect(wrapper.text()).not.toContain('No approver configs yet.')
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="quota-reset-reload-source"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').attributes('disabled')).toBeUndefined()
   })
 
   it('removes existing approver rows with explicit full replacement save', async () => {
-    api.getQuotaResetApproverConfigs.mockResolvedValueOnce({
+    api.getQuotaResetApproverConfigs.mockResolvedValue({
       data: {
         data: {
+          current_directory_source_id: 1,
           items: [
             {
               id: 7,
@@ -242,17 +266,17 @@ describe('QuotaResetApprovalSettings', () => {
         },
       },
     })
-    api.saveQuotaResetApproverConfigs.mockResolvedValueOnce({ data: { data: { items: [] } } })
     const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
     await flushPromises()
 
     expect(wrapper.text()).toContain('Department Alpha')
     expect(wrapper.find('input[aria-label="Display path"]').exists()).toBe(false)
     await wrapper.find('[data-testid="quota-reset-config-remove-7"]').trigger('click')
-    await wrapper.find('[data-testid="quota-reset-save-approvers"]').trigger('click')
-    await flushPromises()
-
-    expect(api.saveQuotaResetApproverConfigs).toHaveBeenCalledWith([], 'replace_all')
+    await saveApprovers(wrapper)
+    expect(api.getQuotaResetApproverConfigs).toHaveBeenCalledTimes(2)
+    expect(api.saveQuotaResetApproverConfigs.mock.calls).toEqual([[[], 'replace_all']])
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).toHaveBeenCalledTimes(1)
   })
 
   it('mounts one responsive approver-config representation without horizontal scrolling', async () => {
@@ -449,7 +473,7 @@ describe('QuotaResetApprovalSettings', () => {
   })
 
   it('uses the backend-selected current directory source for candidates', async () => {
-    api.getQuotaResetApproverConfigs.mockResolvedValueOnce({
+    api.getQuotaResetApproverConfigs.mockResolvedValue({
       data: { data: { current_directory_source_id: 2, items: [] } },
     })
 
@@ -519,6 +543,11 @@ describe('QuotaResetApprovalSettings', () => {
     await openDepartments(wrapper)
     expect(listOptions).not.toHaveBeenCalled()
     expect(api.listQuotaResetApproverCandidates).not.toHaveBeenCalled()
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Cannot verify the directory source')
+    await setLocale('zh-CN')
+    expect(wrapper.text()).toContain('无法确认当前组织来源')
   })
 
   it('clears the previous member on candidate failure and lets the same department retry', async () => {
@@ -530,41 +559,67 @@ describe('QuotaResetApprovalSettings', () => {
 
     api.listQuotaResetApproverCandidates.mockRejectedValueOnce(new Error('unavailable'))
     await chooseDepartment(wrapper, beta)
-    expect(wrapper.text()).toContain('No active matched members')
+    expect(wrapper.text()).toContain('Failed to load approvers')
+    expect(wrapper.text()).not.toContain('No active matched members')
     expect(wrapper.text()).not.toContain('Lead Alpha')
     expect(elementPlusSelectInput(wrapper, 'quota-reset-approver-select').attributes('disabled')).toBeDefined()
 
     await chooseDepartment(wrapper, beta)
     expect(api.listQuotaResetApproverCandidates).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).not.toContain('Failed to load approvers')
     expect(elementPlusSelectInput(wrapper, 'quota-reset-approver-select').attributes('disabled')).toBeUndefined()
     expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
   })
 
-  it('resets selection, requests and cached paths on a source change in the save readback', async () => {
-    const previous = deferred<ReturnType<typeof unmatched>>()
-    const oldPage = deferred<ReturnType<typeof departmentPage>>()
-    const nextSource = { data: { data: { current_directory_source_id: 2, items: [] } } }
-    const save = deferred<typeof nextSource>()
-    api.listQuotaResetApproverCandidates.mockReturnValueOnce(previous.promise)
-    api.saveQuotaResetApproverConfigs.mockReturnValueOnce(save.promise)
+  it('only reports no matches for a successful empty candidate list', async () => {
+    api.listQuotaResetApproverCandidates
+      .mockResolvedValueOnce({ data: {} })
+      .mockResolvedValueOnce({ data: { data: { items: [] } } })
     const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
     await flushPromises()
     await chooseDepartment(wrapper, alpha)
-    await wrapper.get('[data-testid="quota-reset-save-approvers"]').trigger('click')
-    listOptions.mockReturnValueOnce(oldPage.promise)
+    expect(wrapper.text()).toContain('Failed to load approvers')
+    expect(wrapper.text()).not.toContain('No active matched members')
+    await chooseDepartment(wrapper, alpha)
+    expect(wrapper.text()).toContain('No active matched members')
+    expect(wrapper.text()).not.toContain('Failed to load approvers')
+  })
+
+  it('discards a page from a new source before opening it over an empty configuration', async () => {
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+    listOptions.mockResolvedValue(departmentPage([replacement]))
     await openDepartments(wrapper)
-    save.resolve(nextSource)
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    expect(api.listQuotaResetApproverCandidates).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-approver-config-row]').text()).toContain(replacement.display_path)
+    expect(wrapper.text()).toContain('Directory source changed')
+    expect(wrapper.find('[data-testid="admin-department-picker-menu"]').exists()).toBe(false)
+    expect(listOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('invalidates a pending candidate and a page when the source changes during paging', async () => {
+    const previous = deferred<ReturnType<typeof unmatched>>()
+    const oldPage = deferred<ReturnType<typeof departmentPage>>()
+    api.listQuotaResetApproverCandidates.mockReturnValueOnce(previous.promise)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await chooseDepartment(wrapper, alpha)
+    listOptions.mockResolvedValueOnce(departmentPage([alpha], 1, 21)).mockReturnValueOnce(oldPage.promise)
+    await openDepartments(wrapper)
+    await wrapper.get('[data-testid="admin-department-picker-pagination"] button[aria-label="Go to next page"]').trigger('click')
+    await flushPromises()
+    api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+    oldPage.resolve(departmentPage([beta], 2, 21))
     await flushPromises()
     expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe('Select department')
     expect(wrapper.find('[data-testid="admin-department-picker-menu"]').exists()).toBe(false)
-    expect(listOptions).toHaveBeenCalledTimes(2)
+    expect(listOptions).toHaveBeenCalledTimes(3)
 
-    const replacement = { ...alpha, display_path: 'New Directory / Platform' }
     listOptions.mockResolvedValueOnce(departmentPage([replacement]))
-    await openDepartments(wrapper)
-    oldPage.resolve(departmentPage([alpha]))
-    await flushPromises()
-    await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+    await chooseDepartment(wrapper, replacement)
     previous.resolve(unmatched('Obsolete representative'))
     await flushPromises()
     expect(api.listQuotaResetApproverCandidates).toHaveBeenLastCalledWith({
@@ -573,6 +628,202 @@ describe('QuotaResetApprovalSettings', () => {
     expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe(replacement.display_path)
     expect(wrapper.text()).not.toContain('Obsolete representative')
     expect(elementPlusSelectInput(wrapper, 'quota-reset-approver-select').attributes('disabled')).toBeUndefined()
+  })
+
+  it('rechecks the source after displaying an option and before requesting its candidates', async () => {
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await openDepartments(wrapper)
+    api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+    await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+    await flushPromises()
+    expect(api.listQuotaResetApproverCandidates).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe('Select department')
+    expect(wrapper.get('[data-approver-config-row]').text()).toContain(replacement.display_path)
+  })
+
+  it('recovers a source change rejected by the candidate endpoint without reporting no matches', async () => {
+    const pending = deferred<ReturnType<typeof unmatched>>()
+    api.listQuotaResetApproverCandidates.mockReturnValueOnce(pending.promise)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await chooseDepartment(wrapper, alpha)
+    api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+    pending.reject({ response: { status: 422 } })
+    await flushPromises()
+    await saveApprovers(wrapper)
+    expect(wrapper.text()).not.toContain('No active matched members')
+    expect(wrapper.text()).toContain('Directory source changed')
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+  })
+
+  it('blocks replace_all if the source has changed after selection', async () => {
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await chooseApprover(wrapper)
+    api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Directory source changed')
+    expect(wrapper.get('[data-approver-config-row]').text()).toContain(replacement.display_path)
+    expect(wrapper.text()).not.toContain('Lead Alpha')
+  })
+
+  it('keeps local changes to existing approvers across same-source reads', async () => {
+    api.getQuotaResetApproverConfigs.mockImplementation(async () => ({
+      data: { data: { current_directory_source_id: 2, items: [{ ...savedRow }] } },
+    }))
+    api.saveQuotaResetApproverConfigs.mockResolvedValueOnce(newSource)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await wrapper.get('[data-approver-config-list="desktop"] .el-switch').trigger('click')
+    await openDepartments(wrapper)
+    await wrapper.get('[data-testid="admin-department-picker-search"]').trigger('keydown', { key: 'Escape' })
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs.mock.calls).toEqual([[[{
+      department_external_id: replacement.external_id, department_display_path: replacement.display_path,
+      approver_user_id: 19, enabled: true,
+    }], 'replace_all']])
+  })
+
+  it('does not issue a pending save after leaving the settings panel', async () => {
+    const pending = deferred<typeof newSource>()
+    api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="quota-reset-config-remove-8"]').trigger('click')
+    api.getQuotaResetApproverConfigs.mockReturnValueOnce(pending.promise)
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    wrapper.unmount()
+    pending.resolve(newSource)
+    await flushPromises()
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+  })
+
+  it('never writes after a failed source check and preserves same-source edits on retry', async () => {
+    api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+    const restored = { data: { data: { ...departmentPage([]).data.data, selected: replacement } } }
+    const pending = deferred<typeof restored>()
+    listOptions.mockResolvedValueOnce(departmentPage([replacement])).mockReturnValueOnce(pending.promise)
+    api.saveQuotaResetApproverConfigs.mockResolvedValueOnce(newSource)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="quota-reset-config-remove-8"]').trigger('click')
+    await chooseApprover(wrapper)
+    api.getQuotaResetApproverConfigs.mockRejectedValueOnce(new Error('source unavailable'))
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="quota-reset-save-approvers"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="quota-reset-reload-source"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-approver-config-row]').exists()).toBe(false)
+    expect(listOptions).toHaveBeenLastCalledWith({ selected_id: alpha.external_id, page: 1, page_size: 20 })
+    await openDepartments(wrapper)
+    await wrapper.get('[data-testid="admin-department-picker-search"]').trigger('keydown', { key: 'Escape' })
+    pending.resolve(restored)
+    await flushPromises()
+    expect(listOptions).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe(replacement.display_path)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs.mock.calls).toEqual([[[{
+      department_external_id: alpha.external_id, department_display_path: replacement.display_path,
+      approver_user_id: 12, enabled: true,
+    }], 'replace_all']])
+    expect(api.getQuotaResetNotificationSettings).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not accept or cache the selected option when the source check fails', async () => {
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await openDepartments(wrapper)
+    api.getQuotaResetApproverConfigs.mockRejectedValueOnce(new Error('source unavailable'))
+    await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+    await flushPromises()
+    expect(api.listQuotaResetApproverCandidates).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe('Select department')
+    expect(wrapper.find('[data-testid="quota-reset-reload-source"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('No active matched members')
+  })
+
+  it('invalidates in-flight candidates on a failed page check without inventing an empty result on retry', async () => {
+    const pending = deferred<ReturnType<typeof unmatched>>()
+    api.listQuotaResetApproverCandidates.mockReturnValueOnce(pending.promise)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await chooseDepartment(wrapper, alpha)
+    api.getQuotaResetApproverConfigs.mockRejectedValueOnce(new Error('offline'))
+    await openDepartments(wrapper)
+    expect(wrapper.find('[data-testid="admin-department-picker-menu"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="quota-reset-reload-source"]').trigger('click')
+    await flushPromises()
+    pending.resolve(unmatched('Obsolete representative'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Obsolete representative')
+    expect(wrapper.text()).not.toContain('No active matched members')
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe('Select department')
+    await chooseDepartment(wrapper, beta)
+    expect(elementPlusSelectInput(wrapper, 'quota-reset-approver-select').attributes('disabled')).toBeUndefined()
+  })
+
+  it('does not publish a stale source check after a newer department choice', async () => {
+    const check = deferred<typeof newSource>()
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await openDepartments(wrapper)
+    api.getQuotaResetApproverConfigs.mockReturnValueOnce(check.promise)
+    await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+    await chooseDepartment(wrapper, beta)
+    check.resolve(newSource)
+    await flushPromises()
+    expect(api.listQuotaResetApproverCandidates.mock.calls).toEqual([[{
+      source_id: 1, department_external_id: beta.external_id,
+    }]])
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe(beta.display_path)
+  })
+
+  it.each([
+    { current_directory_source_id: 1 },
+    { current_directory_source_id: 1, items: newSource.data.data.items },
+  ])('rejects missing or mixed-source approver rows during save validation', async (data) => {
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await chooseApprover(wrapper)
+    api.getQuotaResetApproverConfigs.mockResolvedValueOnce({ data: { data } })
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="quota-reset-reload-source"]').exists()).toBe(true)
+  })
+
+  it('does not apply a stale source check from a previous query', async () => {
+    vi.useFakeTimers()
+    const pending = deferred<typeof newSource>()
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    api.getQuotaResetApproverConfigs.mockReturnValueOnce(pending.promise)
+    await openDepartments(wrapper)
+    expect(wrapper.find('[data-testid="admin-department-picker-option-dept-alpha"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="admin-department-picker-search"]').setValue('Platform')
+    await vi.advanceTimersByTimeAsync(300)
+    pending.resolve(newSource)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-department-picker-option-dept-alpha"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('Directory source changed')
+  })
+
+  it('invalidates drafts and cached paths when the save readback reports a new source', async () => {
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    await chooseApprover(wrapper)
+    api.saveQuotaResetApproverConfigs.mockResolvedValueOnce(newSource)
+    await saveApprovers(wrapper)
+    expect(api.saveQuotaResetApproverConfigs).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').text()).toBe('Select department')
+    expect(wrapper.text()).toContain('Directory source changed')
+    expect(wrapper.text()).not.toContain('Approver configs saved')
+    expect(wrapper.get('[data-approver-config-row]').text()).toContain(replacement.display_path)
   })
 
   it('filters member picker options after opening the dropdown', async () => {

@@ -4,6 +4,7 @@ import type { OpsMonitoringMessageKey } from './opsMonitoring'
 import type { OwnerAccountsMessageKey } from './ownerAccounts'
 import type { AccountQuotaMessageKey } from './accountQuota'
 import type { TeamAccountsMessageKey } from './teamAccounts'
+import type { QuotaResetSettingsMessageKey } from './quotaResetSettings'
 
 const enUS = {
   'app.title': 'AI Efficiency',
@@ -1127,6 +1128,7 @@ export type MessageKey =
   | OwnerAccountsMessageKey
   | AccountQuotaMessageKey
   | TeamAccountsMessageKey
+  | QuotaResetSettingsMessageKey
 export type Messages = { readonly [Key in keyof typeof enUS]: string }
 
 export default enUS

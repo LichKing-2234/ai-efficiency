@@ -92,6 +92,12 @@ requests page 1 for the trimmed query. Search matches names and external IDs
 only. A failed page change keeps the prior page available for retry. Obsolete
 results, errors and loading completions cannot replace a newer query or page.
 
+Pressing a disabled paging button keeps the search focused and the pending
+query intact. Tab reaches enabled paging controls. Enter changes the page and
+returns focus to the search field before the controls become disabled. Escape
+closes the menu and returns focus to the trigger. Moving focus or clicking
+outside the picker also closes it.
+
 The external ID distinguishes same-name departments. An uncached selection
 uses `selected_id` on a bounded first-page request. Its independent `selected`
 result restores the display path even when the visible page omits that ID.

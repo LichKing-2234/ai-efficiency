@@ -132,19 +132,36 @@ The [shared picker](./collection-navigation.md#administrator-department-picker)
 keeps the selected `display_path` across pages and resolves an uncached external
 ID through `selected_id` independently of the visible results.
 
+Department option pages omit their source. Settings read
+`GET /api/v1/admin/quota-reset/approver-configs` to check
+`current_directory_source_id` before accepting a page, requesting candidates
+or submitting a replacement. A source change stops the current action, clears
+the draft and cached department labels, and shows the new source's rows for
+review. A failed check or unavailable source invalidates pending requests and
+the picker cache and blocks editing and saving. Retry reads the configuration
+again. A confirmed same-source read preserves local edits and completed
+selections. It never repeats a pending save.
+
 Choosing a department reads `GET /api/v1/admin/quota-reset/approver-candidates`
 with the configuration's current source as `source_id` and the chosen
 `department_external_id`. Each choice clears the previous approver and starts
 a new request generation. Only that generation for the same source and
 department may update eligible members, unmatched representative diagnostics
 or loading state, even when the administrator returns to the first department.
+A failed candidate request triggers a source check and has its own error
+state. Only a successful empty response can report no matched members.
 
 Browsing and selection are read-only. The settings API supports replacing
 selected departments or the complete current-source configuration. Only the
-explicit Save approvers action submits `replace_all`, including retained rows
-and the new approver's department external ID and full display path. Successful
-readback replaces the rows and clears the draft and pending candidates. A
-source change also discards cached department options and labels.
+explicit Save approvers action submits `replace_all` after a configuration edit
+or selection of an eligible approver. The payload retains existing rows and
+includes the new approver's department external ID and full display path.
+Removing the last row explicitly allows an empty replacement. Successful
+readback replaces the rows and clears the draft and pending candidates.
+
+The PUT body contains only `items` and `mode`. The server resolves its current
+source independently. A source switch between the final client check and that
+resolution can still affect which source receives the replacement.
 
 ## Workbench and Work Items
 

@@ -11,6 +11,8 @@ import {
 import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
 import { useI18n } from '@/i18n'
+import { quotaResetSettingsMessages } from '@/locales/quotaResetSettings'
+import { createFeatureTranslator } from '@/utils/featureI18n'
 import type {
   AdminDepartmentOption,
   Credential,
@@ -26,7 +28,8 @@ const props = defineProps<{
   credentials: Credential[]
 }>()
 
-const { t } = useI18n()
+const { t: baseT, locale } = useI18n()
+const t = createFeatureTranslator(locale, baseT, 'quotaResetSettings.', quotaResetSettingsMessages)
 const departmentLabelID = useId()
 const configs = ref<QuotaResetApproverConfig[]>([])
 const loading = ref(false)
@@ -37,6 +40,10 @@ const loadingApproverCandidates = ref(false)
 const message = ref('')
 const error = ref('')
 const selectedDirectorySourceID = ref<number | null>(null)
+const sourceVersion = ref(0)
+const sourceNotice = ref<'changed' | 'unavailable' | null>(null)
+const configsEdited = ref(false)
+const candidatesFailed = ref(false)
 const approverCandidates = ref<QuotaResetApproverCandidate[]>([])
 const approverFilter = ref('')
 const unmatchedRepresentatives = ref<QuotaResetUnmatchedApproverRepresentative[]>([])
@@ -60,6 +67,10 @@ const notification = ref<QuotaResetNotificationSettings>({
 
 const bearerCredentials = computed(() => props.credentials.filter((credential) => credential.kind === 'secret_text'))
 const selectedApprover = computed(() => approverCandidates.value.find((candidate) => candidate.user_id === configForm.value.approver_user_id))
+const sourceReady = computed(() => !!selectedDirectorySourceID.value && sourceNotice.value !== 'unavailable')
+const canEditConfigs = computed(() => sourceReady.value && !loading.value && !savingConfigs.value)
+const canSaveConfigs = computed(() => canEditConfigs.value && !loadingApproverCandidates.value
+  && (configsEdited.value || !!selectedApprover.value))
 const filteredApproverCandidates = computed(() => {
   const query = approverFilter.value.trim().toLowerCase()
   return query ? approverCandidates.value.filter((candidate) => approverOptionLabel(candidate).toLowerCase().includes(query)) : approverCandidates.value
@@ -69,17 +80,19 @@ onMounted(() => {
   void loadSettings()
 })
 
-onBeforeUnmount(() => { candidateGeneration += 1 })
+onBeforeUnmount(() => {
+  sourceVersion.value += 1
+  candidateGeneration += 1
+})
 
 async function loadSettings() {
   loading.value = true
   error.value = ''
   try {
-    const [configsRes, notificationRes] = await Promise.all([
-      getQuotaResetApproverConfigs(),
+    const [, notificationRes] = await Promise.all([
+      verifySource(),
       getQuotaResetNotificationSettings(),
     ])
-    applyApproverConfigs(configsRes.data.data)
     notification.value = {
       enabled: notificationRes.data.data?.enabled ?? false,
       channel: notificationRes.data.data?.channel ?? 'generic_webhook',
@@ -116,50 +129,89 @@ function handleApproverVisibility(open: boolean) {
   if (!open) approverFilter.value = ''
 }
 
-function resetApproverCandidates() {
+function resetDraft() {
   candidateGeneration += 1
   loadingApproverCandidates.value = false
-  configForm.value.approver_user_id = null
+  candidatesFailed.value = false
+  configForm.value = { department_external_id: '', department_display_path: '', approver_user_id: null, enabled: true }
   approverFilter.value = ''
   approverCandidates.value = []
   unmatchedRepresentatives.value = []
 }
 
-function applyApproverConfigs(data?: QuotaResetApproverConfigListResponse) {
-  configs.value = data?.items ?? []
-  selectedDirectorySourceID.value = data?.current_directory_source_id ?? null
-  configForm.value = { department_external_id: '', department_display_path: '', approver_user_id: null, enabled: true }
-  resetApproverCandidates()
+function applyApproverConfigs(data?: QuotaResetApproverConfigListResponse, saved = false) {
+  const sourceID = data?.current_directory_source_id
+  if (!sourceID || !Number.isSafeInteger(sourceID) || sourceID < 1 || !Array.isArray(data?.items)
+      || data.items.some(row => !row || (row.directory_source_id != null && row.directory_source_id !== sourceID))) {
+    // Suspend local edits until a successful read confirms their original source.
+    sourceNotice.value = 'unavailable'
+    sourceVersion.value += 1
+    if (loadingApproverCandidates.value) resetDraft()
+    return false
+  }
+  const previous = selectedDirectorySourceID.value
+  const changed = previous !== null && sourceID !== previous
+  if (sourceID !== previous || saved) {
+    sourceVersion.value += 1
+    selectedDirectorySourceID.value = sourceID
+    configs.value = data.items
+    configsEdited.value = false
+    resetDraft()
+  } else if (!configsEdited.value && (savingConfigs.value || sourceNotice.value === 'unavailable')) {
+    configs.value = data.items
+  }
+  sourceNotice.value = changed ? 'changed' : null
+  return !changed
+}
+
+// Department pages omit their source. Only accept the readback for the still-active operation.
+async function verifySource(isCurrent: () => boolean = () => true) {
+  const version = sourceVersion.value
+  const result = await getQuotaResetApproverConfigs().catch(() => undefined)
+  if (version !== sourceVersion.value || !isCurrent()) return false
+  return applyApproverConfigs(result?.data?.data)
+}
+
+async function reloadSource() {
+  loading.value = true
+  try {
+    await verifySource()
+  } finally {
+    loading.value = false
+  }
 }
 
 async function selectDepartment(department: AdminDepartmentOption | null) {
   const sourceID = selectedDirectorySourceID.value
-  if (!sourceID || !department) return
+  if (!sourceID || !department || !canEditConfigs.value) return
   const departmentID = department.external_id.trim()
-  resetApproverCandidates()
+  if (!departmentID) return
+  resetDraft()
+  const generation = candidateGeneration
+  const isCurrent = () => generation === candidateGeneration && sourceID === selectedDirectorySourceID.value
+  loadingApproverCandidates.value = true
+  const verified = await verifySource(isCurrent)
+  if (!verified || !isCurrent()) return
   configForm.value.department_external_id = departmentID
   configForm.value.department_display_path = department.display_path || department.name || departmentID
-  if (!departmentID) return
 
-  const generation = candidateGeneration
-  const isCurrent = () => generation === candidateGeneration
-    && sourceID === selectedDirectorySourceID.value
-    && departmentID === configForm.value.department_external_id
-  loadingApproverCandidates.value = true
+  const matchesDepartment = () => isCurrent() && departmentID === configForm.value.department_external_id
   try {
     const res = await listQuotaResetApproverCandidates({
       source_id: sourceID,
       department_external_id: departmentID,
     })
-    if (!isCurrent()) return
-    approverCandidates.value = res.data.data?.items ?? []
-    unmatchedRepresentatives.value = res.data.data?.unmatched_representatives ?? []
+    if (!matchesDepartment()) return
+    const data = res.data.data
+    if (!Array.isArray(data?.items)) throw new Error('Missing approver candidate list')
+    approverCandidates.value = data.items
+    unmatchedRepresentatives.value = data.unmatched_representatives ?? []
   } catch {
-    if (!isCurrent()) return
-    approverCandidates.value = []
-    unmatchedRepresentatives.value = []
+    if (!matchesDepartment()) return
+    candidatesFailed.value = true
+    await verifySource(matchesDepartment)
   } finally {
-    if (isCurrent()) loadingApproverCandidates.value = false
+    if (matchesDepartment()) loadingApproverCandidates.value = false
   }
 }
 
@@ -187,13 +239,17 @@ function configRowsForSave(): QuotaResetApproverConfigInput[] {
 }
 
 async function saveConfigs() {
+  if (!canSaveConfigs.value) return
+  const version = sourceVersion.value
   savingConfigs.value = true
   message.value = ''
   error.value = ''
   try {
+    const verified = await verifySource()
+    if (!verified || version !== sourceVersion.value) return
     const res = await saveQuotaResetApproverConfigs(configRowsForSave(), 'replace_all')
-    applyApproverConfigs(res.data.data)
-    message.value = t('quotaResetSettings.configSaved')
+    if (version !== sourceVersion.value) return
+    if (applyApproverConfigs(res.data.data, true)) message.value = t('quotaResetSettings.configSaved')
   } catch {
     error.value = t('quotaResetSettings.configSaveFailed')
   } finally {
@@ -203,6 +259,7 @@ async function saveConfigs() {
 
 function removeConfig(index: number) {
   configs.value = configs.value.filter((_, i) => i !== index)
+  configsEdited.value = true
 }
 
 async function saveNotification() {
@@ -277,6 +334,23 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
     <ElAlert v-if="message" class="mt-4" type="success" :title="message" :closable="false" />
 
     <div class="mt-5 space-y-4">
+      <ElAlert
+        v-if="sourceNotice"
+        type="warning"
+        :closable="false"
+        :title="sourceNotice === 'changed' ? t('quotaResetSettings.sourceChanged') : t('quotaResetSettings.loadFailed')"
+      >
+        <span v-if="sourceNotice === 'unavailable'">{{ t('quotaResetSettings.sourceUnavailable') }}</span>
+        <ElButton
+          v-if="sourceNotice === 'unavailable'"
+          data-testid="quota-reset-reload-source"
+          link
+          :loading="loading"
+          @click="reloadSource"
+        >
+          {{ t('pagination.retry') }}
+        </ElButton>
+      </ElAlert>
       <div>
         <h4 class="text-sm font-semibold text-gray-900">{{ t('quotaResetSettings.approvers') }}</h4>
         <div
@@ -300,12 +374,15 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
               </template>
             </ElTableColumn>
             <ElTableColumn :label="t('settings.enabled')" width="100">
-              <template #default="{ row: config }"><ElSwitch v-model="config.enabled" /></template>
+              <template #default="{ row: config }">
+                <ElSwitch v-model="config.enabled" :disabled="!canEditConfigs" @change="configsEdited = true" />
+              </template>
             </ElTableColumn>
             <ElTableColumn :label="t('settings.actions')" width="100" align="right">
               <template #default="{ row: config, $index }">
                 <ElButton
                   :data-testid="`quota-reset-config-remove-${config.id}`"
+                  :disabled="!canEditConfigs"
                   link
                   type="danger"
                   @click="removeConfig($index)"
@@ -315,7 +392,7 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
               </template>
             </ElTableColumn>
             <template #empty>
-              <span v-if="!loading && !error">{{ t('quotaResetSettings.noApprovers') }}</span>
+              <span v-if="sourceReady && !loading && !error">{{ t('quotaResetSettings.noApprovers') }}</span>
             </template>
           </ElTable>
         </div>
@@ -340,11 +417,12 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
             </dl>
             <div class="mt-4 flex items-center justify-between gap-3 border-t border-slate-100 pt-3">
               <label class="flex items-center gap-2 text-sm text-slate-700">
-                <ElSwitch v-model="config.enabled" />
+                <ElSwitch v-model="config.enabled" :disabled="!canEditConfigs" @change="configsEdited = true" />
                 {{ t('settings.enabled') }}
               </label>
               <ElButton
                 :data-testid="`quota-reset-config-remove-${config.id}`"
+                :disabled="!canEditConfigs"
                 link
                 type="danger"
                 @click="removeConfig(index)"
@@ -353,7 +431,7 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
               </ElButton>
             </div>
           </ElCard>
-          <div v-if="!loading && !error && configs.length === 0" class="rounded-md border border-gray-200 px-3 py-3 text-sm text-gray-500">
+          <div v-if="sourceReady && !loading && !error && configs.length === 0" class="rounded-md border border-gray-200 px-3 py-3 text-sm text-gray-500">
             {{ t('quotaResetSettings.noApprovers') }}
           </div>
         </div>
@@ -363,13 +441,14 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
         <div class="min-w-0">
           <span :id="departmentLabelID" class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.departmentSearch') }}</span>
           <AdminDepartmentPicker
-            :key="selectedDirectorySourceID ?? undefined"
-            :model-value="configForm.department_external_id"
+            :key="sourceVersion"
+            :model-value="sourceReady ? configForm.department_external_id : ''"
+            :validate-options="verifySource"
             data-testid="quota-reset-department-select"
             :labelled-by="departmentLabelID"
             :allow-all="false"
             show-external-id
-            :disabled="!selectedDirectorySourceID"
+            :disabled="!canEditConfigs"
             :placeholder="t('quotaResetSettings.departmentSelectPlaceholder')"
             @select="selectDepartment"
           />
@@ -383,7 +462,7 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
             filterable
             :filter-method="filterApprovers"
             :loading="loadingApproverCandidates"
-            :disabled="loadingApproverCandidates || !configForm.department_external_id || approverCandidates.length === 0"
+            :disabled="!canEditConfigs || loadingApproverCandidates || !configForm.department_external_id || approverCandidates.length === 0"
             :placeholder="t('quotaResetSettings.selectApproverPlaceholder')"
             :teleported="false"
             :aria-label="t('quotaResetSettings.approverSelect')"
@@ -402,11 +481,18 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
               {{ approverOptionLabel(candidate) }}
             </ElOption>
           </ElSelect>
-          <div v-if="configForm.department_external_id && !loadingApproverCandidates && approverCandidates.length === 0 && unmatchedRepresentatives.length === 0" class="mt-2 text-xs text-gray-500">
+          <ElAlert
+            v-if="sourceReady && candidatesFailed"
+            class="mt-2"
+            type="error"
+            :closable="false"
+            :title="t('quotaResetSettings.candidatesFailed')"
+          />
+          <div v-else-if="sourceReady && configForm.department_external_id && !loadingApproverCandidates && approverCandidates.length === 0 && unmatchedRepresentatives.length === 0" class="mt-2 text-xs text-gray-500">
             {{ t('quotaResetSettings.noApproverCandidates') }}
           </div>
           <ElAlert
-            v-else-if="configForm.department_external_id && !loadingApproverCandidates && approverCandidates.length === 0 && unmatchedRepresentatives.length > 0"
+            v-else-if="sourceReady && configForm.department_external_id && !loadingApproverCandidates && approverCandidates.length === 0 && unmatchedRepresentatives.length > 0"
             class="mt-2"
             type="warning"
             :closable="false"
@@ -427,6 +513,7 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
           type="primary"
           class="self-start md:mt-6"
           :loading="savingConfigs"
+          :disabled="!canSaveConfigs"
           @click="saveConfigs"
         >
           {{ t('quotaResetSettings.saveApprovers') }}

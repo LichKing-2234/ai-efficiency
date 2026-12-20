@@ -13,6 +13,7 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   showExternalId?: boolean
   placeholder?: string
+  validateOptions?: (isCurrent: () => boolean) => Promise<boolean>
 }>(), {
   allowAll: true,
 })
@@ -34,6 +35,7 @@ const searchInput = ref<{ input?: HTMLInputElement } | null>(null)
 const activeOptionIndex = ref(0)
 const workflow = useAdminDepartmentPickerWorkflow({
   getModelValue: () => props.modelValue,
+  validateOptions: props.validateOptions,
   loadOptions: async (params) => (await listAdminUserDepartmentOptions(params)).data.data ?? {
     items: [],
     selected: null,
@@ -57,7 +59,6 @@ const {
   pageSize,
   total,
   showPagination,
-  changePage,
 } = workflow
 
 const selectedLabel = computed(() => {
@@ -118,6 +119,12 @@ function choose(value: string, option: AdminDepartmentOption | null, restoreTrig
 function scheduleSearch(value: string) {
   activeOptionIndex.value = 0
   workflow.setSearchQuery(value)
+}
+
+function changePage(page: number) {
+  // Disabling the focused pager button would otherwise dismiss the menu.
+  searchInput.value?.input?.focus({ preventScroll: true })
+  void workflow.changePage(page)
 }
 
 function handleDocumentPointerDown(event: Event) {
@@ -283,7 +290,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="showPagination" class="flex justify-end border-t border-gray-100 px-2 py-2">
+      <div
+        v-if="showPagination"
+        class="flex justify-end border-t border-gray-100 px-2 py-2"
+        @pointerdown.capture.prevent
+      >
         <ElPagination
           data-testid="admin-department-picker-pagination"
           size="small"

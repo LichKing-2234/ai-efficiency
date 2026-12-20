@@ -51,6 +51,7 @@ function queryString(route: AdminUsersWorkflowRoute, key: string) {
 export interface AdminDepartmentPickerWorkflowOptions {
   getModelValue: () => string
   loadOptions: (params: AdminDepartmentOptionsParams) => Promise<AdminDepartmentOptionsResponse>
+  validateOptions?: (isCurrent: () => boolean) => Promise<boolean>
   optionLoadError: (error: unknown) => string
 }
 
@@ -104,6 +105,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
   ) {
     const generation = ++requestGeneration
     const selectionGeneration = selectedID ? ++selectionRequestGeneration : 0
+    const selectionIsCurrent = () => !!selectedID && selectionGeneration === selectionRequestGeneration
     if (selectedID) selectionPendingID = selectedID
     optionsRequested = true
     loading.value = true
@@ -115,7 +117,14 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
         page: targetPage,
         page_size: 20,
       })
-      if (selectedID && selectionGeneration === selectionRequestGeneration) {
+      if (options.validateOptions) {
+        // Closing the page can leave a selected_id label lookup active.
+        const isCurrent = () => generation === requestGeneration || selectionIsCurrent()
+        if (!isCurrent()) return
+        const valid = await options.validateOptions(isCurrent)
+        if (!valid || !isCurrent()) return
+      }
+      if (selectionIsCurrent()) {
         const resolved = data?.selected ?? null
         selectionCache.set(selectedID, resolved)
         if (options.getModelValue() === selectedID) selectedOption.value = resolved
@@ -133,7 +142,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
       if (!preserveResults) resetOptions()
       error.value = options.optionLoadError(requestError)
     } finally {
-      if (selectedID && selectionGeneration === selectionRequestGeneration && selectionPendingID === selectedID) {
+      if (selectionIsCurrent() && selectionPendingID === selectedID) {
         selectionPendingID = ''
       }
       if (generation === requestGeneration) loading.value = false
