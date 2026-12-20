@@ -1,4 +1,5 @@
 import client from './client'
+import { USER_BASE } from './teamAccountList'
 import type {
   AdminTeamAccountCreateRequest,
   ApiResponse,
@@ -22,7 +23,8 @@ import type {
   TeamAccountUsageParams,
 } from '@/types'
 
-const USER_BASE = '/user/team-accounts'
+export { listTeamAccounts } from './teamAccountList'
+
 const ADMIN_BASE = '/admin/team-accounts'
 
 function accountPath(base: string, id: number, suffix = '') {
@@ -31,10 +33,6 @@ function accountPath(base: string, id: number, suffix = '') {
 
 // User routes. Administrators may use them as well; the backend widens the
 // actor scope for admins.
-
-export function listTeamAccounts() {
-  return client.get<ApiResponse<TeamAccountListResponse>>(USER_BASE)
-}
 
 export function createTeamAccount(data: TeamAccountCreateRequest) {
   return client.post<ApiResponse<TeamAccountSummary>>(USER_BASE, data)
@@ -61,6 +59,12 @@ export function createTeamAccountKey(id: number, data: TeamAccountKeyCreateReque
 export function revokeTeamAccountKey(id: number, keyID: number) {
   return client.post<ApiResponse<TeamAccountKeyRevokeResponse>>(
     accountPath(USER_BASE, id, `/keys/${keyID}/revoke`),
+  )
+}
+
+export function syncTeamAccountRelayName(id: number, surface: 'account' | 'admin') {
+  return client.post<ApiResponse<{ display_name: string; updated: boolean }>>(
+    accountPath(surface === 'admin' ? ADMIN_BASE : USER_BASE, id, '/sync-relay-name'),
   )
 }
 

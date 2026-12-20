@@ -55,6 +55,7 @@ const SubscriptionValidityDays = 365
 const EmailDomain = "invalid.account"
 
 const teamUsernamePrefix = "team-"
+const teamProvisioningNote = "provisioned_by_ai_efficiency_team"
 
 // ProviderResolver resolves a concrete Relay provider by id.
 type ProviderResolver interface {
@@ -386,6 +387,7 @@ func (s *Service) provision(ctx context.Context, in provisionRequest) (*Account,
 	}
 
 	baseUsername := deriveUsername(departmentID)
+	departmentLabel := s.departmentLabel(ctx, departmentID, name)
 
 	password, err := generatedPassword()
 	if err != nil {
@@ -417,11 +419,11 @@ func (s *Service) provision(ctx context.Context, in provisionRequest) (*Account,
 			return nil, identityErr
 		}
 		created, createErr := provider.CreateUser(ctx, relay.CreateUserRequest{
-			Username:    candidate,
+			Username:    relayDisplayName(departmentLabel, candidate),
 			Email:       candidateEmail,
 			Password:    password,
 			Role:        "user",
-			Notes:       "provisioned_by_ai_efficiency_team",
+			Notes:       teamProvisioningNote,
 			Concurrency: in.concurrency,
 		})
 		if createErr != nil {
@@ -459,7 +461,7 @@ func (s *Service) provision(ctx context.Context, in provisionRequest) (*Account,
 
 	created, err := tx.TeamAccount.Create().
 		SetDepartmentExternalID(departmentID).
-		SetDepartmentDisplayPath(s.departmentLabel(ctx, departmentID, name)).
+		SetDepartmentDisplayPath(departmentLabel).
 		SetName(name).
 		SetRelayProviderID(providerID).
 		SetRelayUserID(relayUser.ID).

@@ -104,7 +104,7 @@ func (s fakeScope) Resolve(context.Context, int) (*representativescope.Scope, er
 	return &representativescope.Scope{IsRepresentative: len(s.departments) > 0, RepresentedDepartmentIDs: s.departments}, nil
 }
 
-type fakeResolver struct{ provider *fakeProvider }
+type fakeResolver struct{ provider relay.Provider }
 
 func (r fakeResolver) Resolve(context.Context, int) (relay.Provider, error) { return r.provider, nil }
 
@@ -203,7 +203,7 @@ func TestCreateProvisionsRelayIdentityAndOwnership(t *testing.T) {
 		t.Fatalf("relay users created = %d", len(provider.created))
 	}
 	req := provider.created[0]
-	if req.Username != "team-department-alpha" {
+	if req.Username != "Alpha Team (team-department-alpha)" {
 		t.Errorf("username = %q", req.Username)
 	}
 	if req.Email != "team-department-alpha@invalid.account" {

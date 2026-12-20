@@ -207,6 +207,24 @@ func (h *TeamAccountHandler) RevealCredentials(c *gin.Context) {
 	pkg.Success(c, credentials)
 }
 
+// SyncRelayName handles an explicit upgrade of a generated Relay display name.
+func (h *TeamAccountHandler) SyncRelayName(c *gin.Context) {
+	userID, isAdmin, ok := h.actor(c)
+	if !ok {
+		return
+	}
+	id, ok := accountIDParam(c)
+	if !ok {
+		return
+	}
+	result, err := h.service.SyncRelayName(c.Request.Context(), userID, isAdmin, id)
+	if err != nil {
+		h.respondError(c, err)
+		return
+	}
+	pkg.Success(c, result)
+}
+
 // AddManager handles POST /api/v1/user/team-accounts/:id/managers.
 func (h *TeamAccountHandler) AddManager(c *gin.Context) {
 	userID, isAdmin, ok := h.actor(c)
