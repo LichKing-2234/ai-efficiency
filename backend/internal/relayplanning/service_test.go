@@ -1652,7 +1652,7 @@ func previewCandidateForTest(t *testing.T, p relay.Provider, globalStats map[int
 		t.Fatalf("list platform groups: %v", err)
 	}
 	service := &Service{}
-	return service.buildCandidate(context.Background(), p, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet(groups, "openai"), nil, globalStats, nil, now)
+	return service.buildCandidate(context.Background(), p, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet(groups, "openai"), nil, globalStats, nil, nil, now)
 }
 
 func TestBuildCandidateScopesUsageToPlatformGroupsAndComputesPeakRequests(t *testing.T) {
@@ -1677,7 +1677,7 @@ func TestBuildCandidateScopesUsageToPlatformGroupsAndComputesPeakRequests(t *tes
 		},
 	}
 	departments := []*adminusers.Department{{ExternalID: "dept-alpha", Name: "Department Alpha", DisplayPath: "Department Alpha"}}
-	candidate := (&Service{}).buildCandidate(context.Background(), provider, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet([]relay.Group{{ID: 101, Platform: "openai"}, {ID: 300, Platform: "anthropic"}}, "openai"), departments, nil, nil, now)
+	candidate := (&Service{}).buildCandidate(context.Background(), provider, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet([]relay.Group{{ID: 101, Platform: "openai"}, {ID: 300, Platform: "anthropic"}}, "openai"), departments, nil, nil, nil, now)
 	if !candidate.UsageKnown {
 		t.Fatal("platform-scoped usage read must be known even when rows are filtered out")
 	}
@@ -2090,13 +2090,13 @@ func TestAccountPoolWarningsDegradeToBareIDsWithoutLabels(t *testing.T) {
 
 func TestBuildCandidateLabelsUserWithoutRelayMapping(t *testing.T) {
 	service := &Service{}
-	candidate := service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 7, Username: "alice", Email: "alice@example.com"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, time.Now().UTC())
+	candidate := service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 7, Username: "alice", Email: "alice@example.com"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, nil, time.Now().UTC())
 	assertWarningSet(t, candidate.Warnings, []string{"user 7 (alice@example.com) has no relay mapping"})
 
-	candidate = service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 8, Username: "bob"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, time.Now().UTC())
+	candidate = service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 8, Username: "bob"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, nil, time.Now().UTC())
 	assertWarningSet(t, candidate.Warnings, []string{"user 8 (bob) has no relay mapping"})
 
-	candidate = service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 9}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, time.Now().UTC())
+	candidate = service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 9}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, nil, time.Now().UTC())
 	assertWarningSet(t, candidate.Warnings, []string{"user 9 has no relay mapping"})
 }
 
@@ -2228,6 +2228,21 @@ func TestListMappingsLabelsCrossMappingConflictAndDepartment(t *testing.T) {
 	}
 	if containsWarning(mappings[1].AlignmentDifferences, fmt.Sprintf("user %d (bob@example.org) is assigned in multiple mappings", bob.ID)) {
 		t.Fatalf("mapping 1 differences = %#v, bob is only assigned once and must not conflict", mappings[1].AlignmentDifferences)
+	}
+	wantFirstLabels := map[string]MemberProfile{
+		aliceKey: {Username: "alice", Email: "alice@example.com"},
+		carolKey: {Username: "carol", Email: "carol@example.org"},
+	}
+	if !reflect.DeepEqual(mappings[0].MemberLabels, wantFirstLabels) {
+		t.Fatalf("mapping 0 member_labels = %#v, want only its own members %#v", mappings[0].MemberLabels, wantFirstLabels)
+	}
+	wantSecondLabels := map[string]MemberProfile{
+		aliceKey: {Username: "alice", Email: "alice@example.com"},
+		bobKey:   {Username: "bob", Email: "bob@example.org"},
+		carolKey: {Username: "carol", Email: "carol@example.org"},
+	}
+	if !reflect.DeepEqual(mappings[1].MemberLabels, wantSecondLabels) {
+		t.Fatalf("mapping 1 member_labels = %#v, want only its own members %#v", mappings[1].MemberLabels, wantSecondLabels)
 	}
 	for _, mapping := range mappings {
 		if mapping.Alignment != "drifted" || len(mapping.Warnings) != 0 {
