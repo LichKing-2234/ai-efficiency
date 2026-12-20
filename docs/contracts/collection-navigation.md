@@ -78,6 +78,35 @@ normalize offset or 0-based representations before rendering.
 Indexed collections use `ElPagination` directly. Shared constants and tested
 recipes own common layouts; a forwarding pagination wrapper adds no contract.
 
+### Administrator Department Picker
+
+Admin Users, Relay Planning and [quota reset approval settings](./quota-reset.md#approver-configuration)
+share an embedded picker backed by `GET /api/v1/admin/users/department-options`.
+An empty closed picker makes no request. Opening it loads page 1 with
+`page_size=20` and never prefetches later pages. Only Admin Users offers All
+departments.
+
+Typing immediately invalidates the previous request and disables paging and
+selection of old results. After 300 ms without further input, the picker
+requests page 1 for the trimmed query. Search matches names and external IDs
+only. A failed page change keeps the prior page available for retry. Obsolete
+results, errors and loading completions cannot replace a newer query or page.
+
+Pressing a disabled paging button keeps the search focused and the pending
+query intact. Tab reaches enabled paging controls. Enter changes the page and
+returns focus to the search field before the controls become disabled. Escape
+closes the menu and returns focus to the trigger. Moving focus or clicking
+outside the picker also closes it.
+
+The external ID distinguishes same-name departments. An uncached selection
+uses `selected_id` on a bounded first-page request. Its independent `selected`
+result restores the display path even when the visible page omits that ID.
+Closing the menu discards the page while allowing a still-current label
+lookup to finish. [Quota reset approval settings](./quota-reset.md#approver-configuration)
+also invalidate the lookup's source check on a newer query, choice or save.
+Choosing an option emits the ID through `update:modelValue` and `change`, and
+the complete option through `select` (null for All departments).
+
 ## Cursor Pagination
 
 Cursor footers keep Previous and Next in fixed positions and disable an
@@ -134,7 +163,6 @@ explicit action rather than nested automatic infinite scroll.
 | Team Usage and Activity organization trees | Branch incremental | Per parent |
 | Admin Users child departments | Branch incremental | Per parent; fixed 25 |
 
-Quota Reset currently fetches all pages for its queues and performs local
-filtering/selection without visible pagination. That behavior remains a
-separate loading gap; collection styling does not reclassify it or change its
-requests.
+The Quota Reset workbench still fetches all pages of each opened request
+queue and filters them locally without visible pagination. The approval
+settings picker follows the embedded pagination contract above.
