@@ -64,6 +64,12 @@ export function revokeTeamAccountKey(id: number, keyID: number) {
   )
 }
 
+export function syncTeamAccountRelayName(id: number, surface: 'account' | 'admin') {
+  return client.post<ApiResponse<{ display_name: string; updated: boolean }>>(
+    accountPath(surface === 'admin' ? ADMIN_BASE : USER_BASE, id, '/sync-relay-name'),
+  )
+}
+
 export function addTeamAccountManager(id: number, userID: number) {
   return client.post<ApiResponse<TeamAccountManagerAddResponse>>(accountPath(USER_BASE, id, '/managers'), {
     user_id: userID,

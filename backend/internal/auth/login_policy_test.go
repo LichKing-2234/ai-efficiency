@@ -174,3 +174,47 @@ func (p *recordingProvider) Authenticate(ctx context.Context, username, password
 	*p.record = username
 	return p.info, nil
 }
+
+func TestTeamRelayDisplayNameDoesNotChangeLocalLogin(t *testing.T) {
+	svc, _ := newTestServiceWithDB(t)
+	ctx := context.Background()
+	relayID := 42
+	const alias, email, display = "team-123", "team-123@invalid.account", "平台研发组 (team-123)"
+	person := svc.entClient.User.Create().SetUsername(display).SetEmail("alice@example.com").SetAuthSource("ldap").SaveX(ctx)
+	shadow := svc.entClient.User.Create().SetUsername(alias).SetEmail(email).SetAuthSource("relay_sso").SetRelayUserID(relayID).SaveX(ctx)
+	svc.entClient.TeamAccount.Create().SetName("平台研发组").SetDepartmentExternalID("123").
+		SetRelayProviderID(1).SetRelayUserID(int64(relayID)).SetRelayEmail(email).SetRelayUsername(alias).SetOwnerUserID(person.ID).SaveX(ctx)
+	svc.RegisterProvider(&countingProvider{name: "sso", info: &UserInfo{
+		Username: display, Email: email, RelayUserID: &relayID, AuthSource: "relay_sso", Role: "user",
+	}})
+	_, info, err := svc.Login(ctx, LoginRequest{Username: email, Password: "test-password", Source: "sso"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.ID != shadow.ID || info.Username != alias {
+		t.Errorf("signed into local id %d as %q, want the original team login", info.ID, info.Username)
+	}
+	if svc.entClient.User.GetX(ctx, person.ID).RelayUserID != nil {
+		t.Error("unrelated user binding changed")
+	}
+}
+
+func TestTeamRelayDisplayNameRequiresBoundRelayID(t *testing.T) {
+	svc, _ := newTestServiceWithDB(t)
+	ctx := context.Background()
+	const alias, email = "team-123", "team-123@invalid.account"
+	shadow := svc.entClient.User.Create().SetUsername(alias).SetEmail(email).SetAuthSource("relay_sso").SetRelayUserID(42).SaveX(ctx)
+	svc.entClient.TeamAccount.Create().SetName("Example Team").SetDepartmentExternalID("123").
+		SetRelayProviderID(1).SetRelayUserID(42).SetRelayEmail(email).SetRelayUsername(alias).SetOwnerUserID(1).SaveX(ctx)
+	otherID := 99
+	for _, id := range []*int{&otherID, nil} {
+		info := &UserInfo{Username: "Team (team-123)", Email: email, AuthSource: "relay_sso", RelayUserID: id}
+		if _, err := svc.ensureLocalUser(ctx, info); err == nil {
+			t.Fatal("unconfirmed team identity should be rejected")
+		}
+	}
+	saved := svc.entClient.User.GetX(ctx, shadow.ID)
+	if saved.RelayUserID == nil || *saved.RelayUserID != 42 || svc.entClient.User.Query().CountX(ctx) != 1 {
+		t.Fatal("team binding changed")
+	}
+}

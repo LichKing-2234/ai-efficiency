@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { setLocale } from '@/i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox, type MessageBoxData } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import TeamAccountDetailDialog from '@/components/team-accounts/TeamAccountDetailDialog.vue'
 import TeamAccountUserPicker from '@/components/team-accounts/TeamAccountUserPicker.vue'
 
 vi.mock('@/api/teamAccounts', () => ({
+  syncTeamAccountRelayName: vi.fn(),
   getTeamAccount: vi.fn(),
   getTeamAccountUsage: vi.fn(),
   listTeamAccountEvents: vi.fn(),
@@ -29,21 +30,21 @@ vi.mock('@/api/teamAccounts', () => ({
 const detail = {
   id: 6,
   name: 'test',
-  department_external_id: '1684078',
-  department_display_path: '声网 / SDK框架与效能组',
-  relay_username: 'team-1684078',
-  relay_email: 'team-1684078@invalid.account',
+  department_external_id: '123',
+  department_display_path: 'Example / Platform',
+  relay_username: 'team-123',
+  relay_email: 'team-123@invalid.account',
   owner_user_id: 447,
-  owner_username: 'sdkrep',
-  owner_email: 'sdkrep@invalid.account',
+  owner_username: 'alice',
+  owner_email: 'alice@example.com',
   status: 'active',
   created_at: '2026-11-05T10:00:00Z',
   keys: [],
   managers: [
-    { user_id: 447, username: 'sdkrep', email: 'sdkrep@invalid.account', role: 'owner' },
-    { user_id: 448, username: 'sdkmember', email: 'sdkmember@invalid.account', role: 'manager' },
+    { user_id: 447, username: 'alice', email: 'alice@example.com', role: 'owner' },
+    { user_id: 448, username: 'bob', email: 'bob@example.com', role: 'manager' },
   ],
-  available_groups: [{ id: 10, name: 'China', platform: 'composite' }],
+  available_groups: [{ id: 10, name: 'Group Alpha', platform: 'composite' }],
 }
 
 async function mountAs(userID: number, mode: 'user' | 'admin' = 'user') {
@@ -61,7 +62,7 @@ async function mountAs(userID: number, mode: 'user' | 'admin' = 'user') {
   vi.mocked(api.listTeamAccountEvents).mockResolvedValue({ data: { code: 0, data: { items: [] } } } as any)
   vi.mocked(api.listAdminTeamAccountEvents).mockResolvedValue({ data: { code: 0, data: { items: [] } } } as any)
   const wrapper = mount(TeamAccountDetailDialog, {
-    props: { modelValue: true, accountId: 6, mode },
+    props: { modelValue: true, accountId: 6, surface: mode === 'user' ? 'account' : 'admin' },
     global: {
       plugins: [pinia],
       config: { errorHandler: (error: unknown) => { console.error('RENDER ERROR', error) } },
@@ -87,6 +88,7 @@ describe('TeamAccountDetailDialog permissions', () => {
     expect(body.find('[data-testid="team-account-managers"]').exists()).toBe(true)
     expect(body.find('[data-testid="team-account-transfer"]').exists()).toBe(false)
     expect(body.find('[data-testid="team-account-add-manager"]').exists()).toBe(false)
+    expect(body.find('[data-testid="team-account-sync-relay-name"]').exists()).toBe(false)
     expect(body.find('[data-testid="team-account-remove-manager-448"]').exists()).toBe(false)
   })
 
@@ -95,6 +97,24 @@ describe('TeamAccountDetailDialog permissions', () => {
     expect(body.find('[data-testid="team-account-transfer"]').exists()).toBe(true)
     expect(body.find('[data-testid="team-account-add-manager"]').exists()).toBe(true)
     expect(body.find('[data-testid="team-account-remove-manager-448"]').exists()).toBe(true)
+  })
+
+  it.each(['user', 'admin'] as const)('syncs the Relay name on the %s surface without changing the login', async (mode) => {
+    const { api, body } = await mountAs(mode === 'user' ? 447 : 1, mode)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as MessageBoxData)
+    vi.mocked(api.syncTeamAccountRelayName).mockResolvedValue({
+      data: { code: 0, data: { display_name: 'Example / Platform (team-123)', updated: true } },
+    } as any)
+    const button = body.get('[data-testid="team-account-sync-relay-name"]')
+    await button.trigger('click')
+    await flushPromises()
+    expect(api.syncTeamAccountRelayName).not.toHaveBeenCalled()
+    await button.trigger('click')
+    await flushPromises()
+    expect(api.syncTeamAccountRelayName).toHaveBeenCalledWith(6, mode === 'user' ? 'account' : 'admin')
+    expect(body.get('[data-testid="team-account-detail-summary"] code').text()).toBe('team-123')
+    expect(body.get('[data-testid="team-account-relay-display-name"]').text()).toContain('Example / Platform (team-123)')
+    confirm.mockRestore()
   })
 
   it('reports that a person is already a manager instead of claiming success', async () => {
@@ -109,6 +129,7 @@ describe('TeamAccountDetailDialog permissions', () => {
 
     expect(api.addTeamAccountManager).toHaveBeenCalledWith(6, 448)
     expect(success).toHaveBeenCalledWith('该用户已经是管理员')
+    success.mockRestore()
   })
 
 })

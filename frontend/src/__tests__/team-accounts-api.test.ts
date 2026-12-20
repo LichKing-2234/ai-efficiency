@@ -23,6 +23,7 @@ import {
   listTeamAccountUserOptions,
   updateAdminTeamAccountGroups,
   listTeamAccounts,
+  syncTeamAccountRelayName,
   removeTeamAccountManager,
   revealTeamAccountCredentials,
   revokeTeamAccountKey,
@@ -77,6 +78,13 @@ describe('team accounts API', () => {
     await revokeTeamAccountKey(7, 11)
     expect(mockClient.post).toHaveBeenNthCalledWith(1, '/user/team-accounts/7/keys', payload)
     expect(mockClient.post).toHaveBeenNthCalledWith(2, '/user/team-accounts/7/keys/11/revoke')
+  })
+
+  it('requests a generated name without sending arbitrary profile fields', async () => {
+    await syncTeamAccountRelayName(7, 'account')
+    await syncTeamAccountRelayName(7, 'admin')
+    expect(mockClient.post).toHaveBeenNthCalledWith(1, '/user/team-accounts/7/sync-relay-name')
+    expect(mockClient.post).toHaveBeenNthCalledWith(2, '/admin/team-accounts/7/sync-relay-name')
   })
 
   it('adds and removes managers', async () => {

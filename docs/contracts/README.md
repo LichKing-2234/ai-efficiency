@@ -14,6 +14,7 @@ Read only the contracts directly relevant to a change:
 | [Repository Binding](./repository-binding.md) | Remote resolution, repository auto-binding, SCM credentials, or hook eligibility |
 | [Release Units](./release-units.md) | Platform or CLI release tags, artifacts, update discovery, or rollout boundaries |
 | [Directory Sync](./directory-sync.md) | Directory source configuration, hierarchy, membership, representatives, or offboarding |
+| [Department Team Accounts](./team-accounts.md) | Organization account creation, Relay naming and login, manager selection, transfer, credentials or suspension |
 | [Usage and Quota](./usage-and-quota.md) | Personal or team Usage, range preferences, quotas, multipliers, or OAuth pools |
 | [Quota Reset](./quota-reset.md) | Reset requests, approvals, queues, notifications, or Relay execution |
 | [Platform Loading](./platform-loading.md) | Frontend loading, Redis read models, static serving, readiness, timeouts, or performance telemetry |
