@@ -20,6 +20,7 @@ import {
   getTeamAccountUsage,
   listAdminTeamAccounts,
   listTeamAccountEvents,
+  listTeamAccountUserOptions,
   updateAdminTeamAccountGroups,
   listTeamAccounts,
   removeTeamAccountManager,
@@ -88,6 +89,17 @@ describe('team accounts API', () => {
   it('transfers ownership with the new owner id', async () => {
     await transferTeamAccount(7, 4)
     expect(mockClient.post).toHaveBeenCalledWith('/user/team-accounts/7/transfer', { new_owner_user_id: 4 })
+  })
+
+  it('distinguishes manager and transfer candidate searches', async () => {
+    await listTeamAccountUserOptions(7, 'bob')
+    expect(mockClient.get).toHaveBeenLastCalledWith('/user/team-accounts/7/user-options', {
+      params: { q: 'bob', purpose: 'manager' },
+    })
+    await listTeamAccountUserOptions(7, 'bob', 'transfer')
+    expect(mockClient.get).toHaveBeenLastCalledWith('/user/team-accounts/7/user-options', {
+      params: { q: 'bob', purpose: 'transfer' },
+    })
   })
 
   it('loads usage and events', async () => {
