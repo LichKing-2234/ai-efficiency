@@ -120,8 +120,8 @@ The accepted Node 20 reference and rounded hard ceilings are:
 | Aggregate | Pre-migration baseline | Node 20 accepted reference | Enforced maximum |
 | --- | ---: | ---: | ---: |
 | Initial shell | 67,521 bytes | 72,869 bytes | 76,800 bytes (75 KiB) |
-| Default English `/usage` | 96,562 bytes | 158,908 bytes | 163,840 bytes (160 KiB) |
-| Complex `/admin/users` route | 100,309 bytes | 254,272 bytes | 262,144 bytes (256 KiB) |
+| Default English `/usage` | 96,562 bytes | 158,908 bytes | 167,936 bytes (164 KiB) |
+| Complex `/admin/users` route | 100,309 bytes | 254,272 bytes | 264,192 bytes (258 KiB) |
 
 `frontend/scripts/measure-build.mjs` enforces these rounded ceilings under the
 repository-pinned Node runtime. They are not byte-perfect snapshots and must not

@@ -1,4 +1,5 @@
 import client from './client'
+import { USER_BASE } from './teamAccountList'
 import type {
   AdminTeamAccountCreateRequest,
   ApiResponse,
@@ -22,7 +23,8 @@ import type {
   TeamAccountUsageParams,
 } from '@/types'
 
-const USER_BASE = '/user/team-accounts'
+export { listTeamAccounts } from './teamAccountList'
+
 const ADMIN_BASE = '/admin/team-accounts'
 
 function accountPath(base: string, id: number, suffix = '') {
@@ -31,10 +33,6 @@ function accountPath(base: string, id: number, suffix = '') {
 
 // User routes. Administrators may use them as well; the backend widens the
 // actor scope for admins.
-
-export function listTeamAccounts() {
-  return client.get<ApiResponse<TeamAccountListResponse>>(USER_BASE)
-}
 
 export function createTeamAccount(data: TeamAccountCreateRequest) {
   return client.post<ApiResponse<TeamAccountSummary>>(USER_BASE, data)
