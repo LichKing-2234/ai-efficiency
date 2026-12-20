@@ -101,6 +101,9 @@ outside the picker also closes it.
 The external ID distinguishes same-name departments. An uncached selection
 uses `selected_id` on a bounded first-page request. Its independent `selected`
 result restores the display path even when the visible page omits that ID.
+Closing the menu discards the page while allowing a still-current label
+lookup to finish. [Quota reset approval settings](./quota-reset.md#approver-configuration)
+also invalidate the lookup's source check on a newer query, choice or save.
 Choosing an option emits the ID through `update:modelValue` and `change`, and
 the complete option through `select` (null for All departments).
 

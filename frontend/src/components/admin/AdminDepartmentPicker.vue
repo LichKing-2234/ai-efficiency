@@ -182,6 +182,9 @@ watch(
   (value) => { void workflow.changeModelValue(value) },
 )
 watch(items, resetActiveOption)
+watch(() => props.disabled, disabled => {
+  if (disabled && props.validateOptions) workflow.closePicker({ cancelSelection: true })
+})
 
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointerDown)

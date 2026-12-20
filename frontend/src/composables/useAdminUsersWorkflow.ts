@@ -84,6 +84,21 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
 
   function cacheOptions(nextItems: AdminDepartmentOption[]) {
     for (const item of nextItems) selectionCache.set(item.external_id, item)
+    if (options.validateOptions && !selectedOption.value) {
+      selectedOption.value = selectionCache.get(options.getModelValue()) ?? null
+    }
+  }
+
+  function cancelSelectionRequest() {
+    selectionRequestGeneration += 1
+    selectionPendingID = ''
+  }
+
+  function beginQuery() {
+    // A validated lookup can change the parent's source. Only closing the
+    // menu, without a newer query, may leave that lookup authoritative.
+    if (options.validateOptions && selectionPendingID) cancelSelectionRequest()
+    return ++requestGeneration
   }
 
   function resetOptions(clearSearch = false) {
@@ -103,7 +118,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
     query = searchQuery.value.trim(),
     preserveResults = false,
   ) {
-    const generation = ++requestGeneration
+    const generation = beginQuery()
     const selectionGeneration = selectedID ? ++selectionRequestGeneration : 0
     const selectionIsCurrent = () => !!selectedID && selectionGeneration === selectionRequestGeneration
     if (selectedID) selectionPendingID = selectedID
@@ -119,7 +134,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
       })
       if (options.validateOptions) {
         // Closing the page can leave a selected_id label lookup active.
-        const isCurrent = () => generation === requestGeneration || selectionIsCurrent()
+        const isCurrent = selectedID ? selectionIsCurrent : () => generation === requestGeneration
         if (!isCurrent()) return
         const valid = await options.validateOptions(isCurrent)
         if (!valid || !isCurrent()) return
@@ -164,8 +179,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
   }
 
   async function changeModelValue(value: string) {
-    selectionRequestGeneration += 1
-    selectionPendingID = ''
+    cancelSelectionRequest()
     if (!value) {
       selectedOption.value = null
       return
@@ -190,8 +204,9 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
     }
   }
 
-  function closePicker() {
-    if (!open.value) return false
+  function closePicker({ cancelSelection = false } = {}) {
+    if (!open.value && !cancelSelection) return false
+    if (cancelSelection) cancelSelectionRequest()
     open.value = false
     clearSearchTimer()
     requestGeneration += 1
@@ -201,8 +216,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
   }
 
   function chooseOption(option: AdminDepartmentOption | null) {
-    selectionRequestGeneration += 1
-    selectionPendingID = ''
+    cancelSelectionRequest()
     selectedOption.value = option
     if (option) selectionCache.set(option.external_id, option)
     closePicker()
@@ -212,7 +226,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
   function setSearchQuery(value: string) {
     searchQuery.value = value
     clearSearchTimer()
-    requestGeneration += 1
+    beginQuery()
     // The visible page belongs to the previous query throughout the debounce.
     loading.value = true
     error.value = ''
@@ -229,8 +243,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
 
   function dispose() {
     requestGeneration += 1
-    selectionRequestGeneration += 1
-    selectionPendingID = ''
+    cancelSelectionRequest()
     clearSearchTimer()
   }
 

@@ -172,6 +172,12 @@ async function verifySource(isCurrent: () => boolean = () => true) {
   return applyApproverConfigs(result?.data?.data)
 }
 
+async function verifyPickerSource(isCurrent: () => boolean) {
+  // Save owns the source immediately, before Vue disables the picker on the next render.
+  if (savingConfigs.value) return false
+  return verifySource(() => !savingConfigs.value && isCurrent())
+}
+
 async function reloadSource() {
   loading.value = true
   try {
@@ -443,7 +449,7 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
           <AdminDepartmentPicker
             :key="sourceVersion"
             :model-value="sourceReady ? configForm.department_external_id : ''"
-            :validate-options="verifySource"
+            :validate-options="verifyPickerSource"
             data-testid="quota-reset-department-select"
             :labelled-by="departmentLabelID"
             :allow-all="false"

@@ -142,6 +142,13 @@ the picker cache and blocks editing and saving. Retry reads the configuration
 again. A confirmed same-source read preserves local edits and completed
 selections. It never repeats a pending save.
 
+Closing the picker allows a pending `selected_id` lookup to restore its label.
+A newer search, page request or department choice supersedes that lookup and
+its source check. Starting a save also invalidates pending picker reads. Only
+the save's own source check and PUT response can update the configuration
+during that save. Late picker responses cannot change the cache, block the
+save or discard its readback.
+
 Choosing a department reads `GET /api/v1/admin/quota-reset/approver-candidates`
 with the configuration's current source as `source_id` and the chosen
 `department_external_id`. Each choice clears the previous approver and starts
@@ -157,7 +164,8 @@ explicit Save approvers action submits `replace_all` after a configuration edit
 or selection of an eligible approver. The payload retains existing rows and
 includes the new approver's department external ID and full display path.
 Removing the last row explicitly allows an empty replacement. Successful
-readback replaces the rows and clears the draft and pending candidates.
+readback replaces the rows, clears the draft and pending candidates, and
+disables saving until another edit or approver selection.
 
 The PUT body contains only `items` and `mode`. The server resolves its current
 source independently. A source switch between the final client check and that

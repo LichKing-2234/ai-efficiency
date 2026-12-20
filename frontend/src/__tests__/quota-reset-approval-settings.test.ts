@@ -735,6 +735,213 @@ describe('QuotaResetApprovalSettings', () => {
     expect(api.getQuotaResetNotificationSettings).toHaveBeenCalledTimes(1)
   })
 
+  describe('source checks while restoring a selected department', () => {
+    const row = { ...savedRow, id: 9, approver_user_id: 12, enabled: true }
+    const saved = { data: { data: { current_directory_source_id: 2, items: [row] } } }
+    const otherSource = { data: { data: { current_directory_source_id: 1, items: [] } } }
+    const restored = { data: { data: { ...departmentPage([]).data.data, selected: replacement } } }
+    const save = '[data-testid="quota-reset-save-approvers"]'
+    const retry = '[data-testid="quota-reset-reload-source"]'
+    const trigger = '[data-testid="admin-department-picker-trigger"]'
+
+    async function failFirstSave() {
+      api.getQuotaResetApproverConfigs.mockResolvedValue(newSource)
+      listOptions.mockResolvedValue(departmentPage([replacement]))
+      const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+      await flushPromises()
+      await wrapper.get('[data-testid="quota-reset-config-remove-8"]').trigger('click')
+      await chooseApprover(wrapper)
+      api.getQuotaResetApproverConfigs.mockRejectedValueOnce(new Error('offline'))
+      await saveApprovers(wrapper)
+      expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+      expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+      return wrapper
+    }
+
+    async function retryEditedDraft() {
+      const wrapper = await failFirstSave()
+      const check = deferred<typeof newSource>()
+      listOptions.mockResolvedValueOnce(restored)
+      api.getQuotaResetApproverConfigs.mockResolvedValueOnce(newSource).mockReturnValueOnce(check.promise)
+      await wrapper.get(retry).trigger('click')
+      await flushPromises()
+      expect(listOptions).toHaveBeenLastCalledWith({ selected_id: replacement.external_id, page: 1, page_size: 20 })
+      expect(api.getQuotaResetApproverConfigs).toHaveBeenCalledTimes(6)
+      expect(wrapper.get(save).attributes('disabled')).toBeUndefined()
+      return { wrapper, check }
+    }
+
+    it.each(['failure', 'different source', 'missing source', 'same source', 'failure after PUT'])(
+      'keeps a newer save authoritative when an old label check settles with %s', async outcome => {
+        const { wrapper, check } = await retryEditedDraft()
+        const put = deferred<typeof saved>()
+        api.saveQuotaResetApproverConfigs.mockReturnValueOnce(put.promise)
+        await saveApprovers(wrapper)
+        expect(api.saveQuotaResetApproverConfigs.mock.calls).toEqual([[[{
+          department_external_id: replacement.external_id, department_display_path: replacement.display_path,
+          approver_user_id: 12, enabled: true,
+        }], 'replace_all']])
+        if (outcome === 'failure after PUT') {
+          put.resolve(saved)
+          await flushPromises()
+        }
+        if (outcome === 'different source') check.resolve(otherSource)
+        else if (outcome === 'same source') check.resolve(newSource)
+        else if (outcome === 'missing source') check.resolve({ data: { data: { current_directory_source_id: 0, items: [] } } })
+        else check.reject(new Error('late label check'))
+        await flushPromises()
+        if (outcome !== 'failure after PUT') {
+          expect(wrapper.get(trigger).text()).not.toBe(replacement.display_path)
+          expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+          put.resolve(saved)
+          await flushPromises()
+        }
+        expect(wrapper.find(retry).exists()).toBe(false)
+        expect(wrapper.text()).toContain('Approver configs saved')
+        expect(wrapper.get('[data-approver-config-row]').text()).toContain(replacement.display_path)
+        expect(wrapper.text()).toContain('User #12')
+        expect(wrapper.get(trigger).text()).toBe('Select department')
+        expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+        expect(api.getQuotaResetApproverConfigs).toHaveBeenCalledTimes(7)
+        expect(listOptions).toHaveBeenCalledTimes(2)
+        await chooseDepartment(wrapper, replacement)
+        expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+        await saveApprovers(wrapper)
+        expect(api.saveQuotaResetApproverConfigs).toHaveBeenCalledTimes(1)
+      },
+    )
+
+    it('reserves the save even when an old check has queued its completion before the next render', async () => {
+      const { wrapper, check } = await retryEditedDraft()
+      api.saveQuotaResetApproverConfigs.mockResolvedValueOnce(saved)
+      check.reject(new Error('old offline'))
+      await Promise.resolve()
+      await saveApprovers(wrapper)
+      expect(api.saveQuotaResetApproverConfigs).toHaveBeenCalledTimes(1)
+      expect(wrapper.find(retry).exists()).toBe(false)
+      expect(wrapper.text()).toContain('User #12')
+    })
+
+    it('allows only the pending save check to decide whether the source changed', async () => {
+      const { wrapper, check } = await retryEditedDraft()
+      const current = deferred<typeof newSource>()
+      api.getQuotaResetApproverConfigs.mockReturnValueOnce(current.promise)
+      await saveApprovers(wrapper)
+      check.reject(new Error('old offline'))
+      await flushPromises()
+      expect(wrapper.find(retry).exists()).toBe(false)
+      expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+      current.resolve(otherSource)
+      await flushPromises()
+      expect(wrapper.text()).toContain('Directory source changed')
+      expect(wrapper.get(trigger).text()).toBe('Select department')
+      expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    })
+
+    it('stays blocked after a new check fails until an explicit retry, even if the old check succeeds', async () => {
+      const { wrapper, check } = await retryEditedDraft()
+      api.getQuotaResetApproverConfigs.mockResolvedValueOnce({ data: {} })
+      await saveApprovers(wrapper)
+      check.resolve(newSource)
+      await flushPromises()
+      expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+      listOptions.mockResolvedValueOnce(restored)
+      await wrapper.get(retry).trigger('click')
+      await flushPromises()
+      expect(wrapper.get(trigger).text()).toBe(replacement.display_path)
+      expect(wrapper.get(save).attributes('disabled')).toBeUndefined()
+      expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    })
+
+    it('keeps the draft after a failed PUT without reviving a late label check', async () => {
+      const { wrapper, check } = await retryEditedDraft()
+      api.saveQuotaResetApproverConfigs.mockRejectedValueOnce(new Error('save unavailable'))
+      await saveApprovers(wrapper)
+      check.resolve(otherSource)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('Directory source changed')
+      expect(wrapper.get(save).attributes('disabled')).toBeUndefined()
+      expect(api.saveQuotaResetApproverConfigs).toHaveBeenCalledTimes(1)
+      api.saveQuotaResetApproverConfigs.mockResolvedValueOnce(saved)
+      await saveApprovers(wrapper)
+      expect(api.saveQuotaResetApproverConfigs.mock.calls[1]).toEqual(api.saveQuotaResetApproverConfigs.mock.calls[0])
+      expect(wrapper.text()).toContain('User #12')
+      expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+    })
+
+    it('discards an option response that arrives during the PUT before it can start another source read', async () => {
+      const wrapper = await failFirstSave()
+      const page = deferred<typeof restored>()
+      const put = deferred<typeof saved>()
+      listOptions.mockReturnValueOnce(page.promise)
+      await wrapper.get(retry).trigger('click')
+      await flushPromises()
+      api.saveQuotaResetApproverConfigs.mockReturnValueOnce(put.promise)
+      await saveApprovers(wrapper)
+      expect(api.saveQuotaResetApproverConfigs).toHaveBeenCalledTimes(1)
+      expect(api.getQuotaResetApproverConfigs).toHaveBeenCalledTimes(6)
+      page.resolve(restored)
+      await flushPromises()
+      expect(api.getQuotaResetApproverConfigs).toHaveBeenCalledTimes(6)
+      put.resolve(saved)
+      await flushPromises()
+      expect(wrapper.text()).toContain('User #12')
+      expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+    })
+
+    it.each([0, 300])('keeps a new search loading when a label check fails %i ms after input', async delay => {
+      const { wrapper, check } = await retryEditedDraft()
+      vi.useFakeTimers()
+      await openDepartments(wrapper)
+      const search = wrapper.get('[data-testid="admin-department-picker-search"]')
+      const page = deferred<ReturnType<typeof departmentPage>>()
+      listOptions.mockReturnValueOnce(page.promise)
+      await search.setValue('beta')
+      await vi.advanceTimersByTimeAsync(delay)
+      check.reject(new Error('obsolete label check'))
+      await flushPromises()
+      expect(wrapper.find(retry).exists()).toBe(false)
+      expect(wrapper.find('[data-testid="admin-department-picker-empty"]').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(300 - delay)
+      expect(listOptions).toHaveBeenCalledTimes(3)
+      expect(listOptions).toHaveBeenLastCalledWith({ q: 'beta', page: 1, page_size: 20 })
+      page.resolve(departmentPage([beta]))
+      await flushPromises()
+      await wrapper.get('[data-testid="admin-department-picker-option-dept-beta"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get(trigger).text()).toBe(beta.display_path)
+      expect(api.listQuotaResetApproverCandidates).toHaveBeenLastCalledWith({ source_id: 2, department_external_id: beta.external_id })
+      expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+    })
+
+    it.each(['failure', 'different source', 'success'])(
+      'does not let a late label check (%s) change the new search or its cache', async outcome => {
+        const { wrapper, check } = await retryEditedDraft()
+        vi.useFakeTimers()
+        await openDepartments(wrapper)
+        const search = wrapper.get('[data-testid="admin-department-picker-search"]')
+        const fresh = { ...replacement, display_path: 'Updated / Platform' }
+        listOptions.mockResolvedValueOnce(departmentPage([fresh]))
+        await search.setValue('updated')
+        await vi.advanceTimersByTimeAsync(300)
+        const option = '[data-testid="admin-department-picker-option-dept-alpha"]'
+        expect(wrapper.get(option).text()).toContain(fresh.display_path)
+        if (outcome === 'failure') check.reject(new Error('old offline'))
+        else check.resolve(outcome === 'success' ? newSource : otherSource)
+        await flushPromises()
+        expect(wrapper.find(retry).exists()).toBe(false)
+        expect(wrapper.get(option).text()).toContain(fresh.display_path)
+        expect(wrapper.get(trigger).text()).toBe(fresh.display_path)
+        expect(api.getQuotaResetApproverConfigs).toHaveBeenCalledTimes(7)
+        await wrapper.get(option).trigger('click')
+        await flushPromises()
+        expect(wrapper.get(trigger).text()).toBe(fresh.display_path)
+        expect(api.listQuotaResetApproverCandidates).toHaveBeenCalledTimes(2)
+        expect(api.saveQuotaResetApproverConfigs).not.toHaveBeenCalled()
+      },
+    )
+  })
+
   it('does not accept or cache the selected option when the source check fails', async () => {
     const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
     await flushPromises()

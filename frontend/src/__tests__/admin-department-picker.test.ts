@@ -294,6 +294,26 @@ describe('AdminDepartmentPicker', () => {
     expect(wrapper.find('[data-testid="admin-department-picker-option-dept-beta"]').exists()).toBe(false)
   })
 
+  it('keeps an ordinary deep-link label independent of a newer search and emits only the chosen ID', async () => {
+    vi.useFakeTimers()
+    const initial = deferred<Awaited<ReturnType<typeof optionsResponse>>>()
+    mockGet.mockReturnValueOnce(initial.promise).mockImplementationOnce(() => optionsResponse([alpha]))
+    const wrapper = mountPicker(beta.external_id)
+    const trigger = wrapper.get('[data-testid="admin-department-picker-trigger"]')
+    await trigger.trigger('click')
+    await wrapper.get('[data-testid="admin-department-picker-search"]').setValue('alpha')
+    await vi.advanceTimersByTimeAsync(300)
+    initial.resolve(await optionsResponse([beta], { selected: beta }))
+    await flushPromises()
+    expect(trigger.text()).toBe(beta.display_path)
+    expect(wrapper.find('[data-testid="admin-department-picker-option-dept-beta"]').exists()).toBe(false)
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(wrapper.emitted('change')).toBeUndefined()
+    await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+    expect(wrapper.emitted('change')).toEqual([[alpha.external_id]])
+    expect(wrapper.emitted('select')).toEqual([[alpha]])
+  })
+
   it('retries an uncached failed deep-link selection with selected_id when reopened', async () => {
     let selectionAttempts = 0
     mockGet.mockImplementation((_path: string, config: { params: { selected_id?: string } }) => {
