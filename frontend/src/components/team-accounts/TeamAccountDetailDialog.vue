@@ -22,6 +22,7 @@ import {
   revealTeamAccountCredentials,
   revokeAdminTeamAccountKey,
   revokeTeamAccountKey,
+  syncTeamAccountRelayName,
 } from '@/api/teamAccounts'
 import TeamAccountUserPicker from './TeamAccountUserPicker.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -81,6 +82,8 @@ const keyForm = reactive<{ groupId: number | ''; name: string }>({ groupId: '', 
 const keyCreating = ref(false)
 const keyError = ref('')
 const createdKey = ref<{ name: string; secret: string } | null>(null)
+const syncingName = ref(false)
+const syncedName = ref('')
 const managerUserID = ref<number | null>(null)
 const managerAdding = ref(false)
 const managerError = ref('')
@@ -189,6 +192,7 @@ function resetTransientState() {
   keyForm.groupId = detail.value?.available_groups?.[0]?.id ?? ''
   keyForm.name = ''
   keyError.value = ''
+  syncedName.value = ''
   managerUserID.value = null
   managerError.value = ''
   usageRange.value = '7d'
@@ -385,6 +389,39 @@ async function revokeKey(keyID: number, name: string) {
   }
 }
 
+async function syncRelayName() {
+  const account = detail.value
+  if (!account || !isOwner.value || syncingName.value) return
+  const surface = props.surface
+  const current = () => props.modelValue && props.accountId === account.id && props.surface === surface
+  syncingName.value = true
+  try {
+    await ElMessageBox.confirm(
+      t('teamAccounts.relayName.confirm', { department: account.department_display_path, login: account.relay_username }),
+      t('teamAccounts.relayName.sync'),
+      { confirmButtonText: t('teamAccounts.confirm'), cancelButtonText: t('teamAccounts.cancel') },
+    )
+  } catch {
+    syncingName.value = false
+    return
+  }
+  try {
+    if (!current()) return
+    const response = await syncTeamAccountRelayName(account.id, surface)
+    if (!current()) return
+    const result = response.data.data
+    if (!result?.display_name) throw new Error()
+    syncedName.value = result.display_name
+    ElMessage.success(t(result.updated ? 'teamAccounts.relayName.updated' : 'teamAccounts.relayName.unchanged'))
+  } catch (error) {
+    if (!current()) return
+    const status = (error as { response?: { status?: number } })?.response?.status
+    ElMessage.error(t(status === 409 ? 'teamAccounts.relayName.conflict' : 'teamAccounts.relayName.failed'))
+  } finally {
+    syncingName.value = false
+  }
+}
+
 async function addManager() {
   if (props.accountId == null) return
   if (!canAddManager.value) {
@@ -522,6 +559,19 @@ function requestTransfer() {
                 >
                   {{ t('teamAccounts.copy') }}
                 </ElButton>
+                <ElButton
+                  v-if="isOwner && !detail.department_missing && !syncedName"
+                  data-testid="team-account-sync-relay-name"
+                  link
+                  type="primary"
+                  :loading="syncingName"
+                  @click="syncRelayName"
+                >
+                  {{ t('teamAccounts.relayName.sync') }}
+                </ElButton>
+              </dd>
+              <dd v-if="syncedName" class="mt-1 break-words text-xs text-slate-600" data-testid="team-account-relay-display-name">
+                {{ t('teamAccounts.relayName.verified', { name: syncedName }) }}
               </dd>
             </div>
           </dl>

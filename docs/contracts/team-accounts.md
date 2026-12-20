@@ -26,11 +26,10 @@ department id. People never own the account: they are recorded in
   who left without transferring leaves the account usable and claimable by an
   administrator.
 
-Organization accounts are stored in `team_accounts` as the canonical record. An
-SSO sign-in as the account creates a hidden local user (`auth_source=relay_sso`)
-that only binds browser sessions; it is excluded from the administrator user
-list, people pickers, and directory offboarding candidates, so it is never
-treated as a person or a leaver.
+The canonical team account is stored in `team_accounts`. Provisioning also
+creates a hidden local user (`auth_source=relay_sso`) for usage and browser
+sessions. The administrator user list, people pickers and offboarding
+candidates exclude this identity.
 
 `Transfer` replaces the owner atomically and removes the previous owner's
 manager row in the same transaction, so a completed handover immediately
@@ -38,36 +37,25 @@ revokes the old owner's access.
 
 ## Provisioning
 
-Creating an account for a department:
-
-1. Requires an administrator, or a representative of that department. A
-   representative may not create an account for a department they do not
-   represent, and the department is never accepted from an untrusted source.
-2. Derives the Relay identity deterministically from the department id:
-   username `team-<normalized-department-id>`, mailbox
-   `<username>@invalid.account`. The domain is the organization-account domain
-   so every synthetic identity stays out of the corporate namespace.
-4. Generates the Relay password server-side and stores only its ciphertext in
-   `team_accounts.relay_auth_password`. The plaintext exists only inside the
-   provisioning call and the explicit credential-reveal response.
-5. Creates the Relay user exactly like a personal account: no allow-list is
-   pinned and the Relay assigns its default subscriptions. Optional additional
-   groups are granted on top; a non-administrative caller may only grant groups
-   they are subscribed to themselves.
-6. Grants Relay user concurrency 5, matching sub2api's registration default;
-   the admin create API would otherwise default to 0 (unlimited).
-
-The two surfaces are separate code paths, not one path behind a flag:
-
-- `CreateForRepresentative` (`POST /user/team-accounts`) accepts only a
-  department. The account name is generated from the department, the owner is
-  the caller, concurrency is 20 and only the Agent group is kept (every other
-  default subscription is revoked). There is no member group picker.
-- `CreateForAdmin` (`POST /admin/team-accounts`) accepts name, department,
-  owner and any groups; it is the only surface with group choice.
-7. Records the account, the owner row, and an `account_created` event in one
-   local transaction. If any step fails, the Relay user is disabled so no orphan
-   identity can authenticate.
+1. A representative creates an account for a department they represent via
+   `POST /user/team-accounts`. The caller becomes owner, the department
+   supplies the account name, concurrency is 20 and only the designated
+   representative subscription is kept. An administrator uses
+   `POST /admin/team-accounts` to choose the name, department, owner and
+   optional additional groups. Concurrency is 5 for this path.
+2. Derive the login alias `team-<normalized-department-id>` and mailbox
+   `<alias>@invalid.account`. Store them in `team_accounts.relay_username`
+   and `relay_email`. The local shadow user and credential reveal use the
+   same alias. Relay SSO resolves the alias by mailbox and checks the bound
+   Relay user ID before reconciling local users.
+3. Create the Relay user with its current department path and alias as the
+   visible username, for example `Platform / Tools (team-123)`. If the path
+   is unavailable, use the account name. Long labels retain the end of the
+   path and the full alias within 100 UTF-8 bytes. The generated password
+   is stored encrypted in `team_accounts.relay_auth_password`.
+4. Apply subscriptions through Relay. Record the account, its owner and the
+   `account_created` event in one local transaction. Provisioning failures
+   before commit trigger a compensating Relay disable when possible.
 
 At most one **active** account may exist per department. Suspending an account
 releases the creation slot: a replacement account may be created for the same
@@ -81,6 +69,22 @@ identity and audit history.
 A suspended account is an administrator-only surface: representatives and
 managers no longer see it in account lists, member details, usage trends, or by
 id, while the administrator console can still inspect, transfer, and restore it.
+
+## Existing Relay names
+
+The owner of an active account or a platform administrator can confirm
+`POST /api/v1/{user,admin}/team-accounts/:id/sync-relay-name` in account
+details. This action requires a current department path, the expected alias
+and synthetic mailbox, and a matching Relay user ID, mailbox, role and
+provisioning marker. It updates only the Relay username when the current
+name still equals the generated login alias. An already matching label is a
+no-op. A different name is preserved and returns a conflict.
+
+The service reads back the Relay identity and label after the update, including
+when the write response was lost. A confirmed change records
+`relay_name_synced`. The login alias, mailbox, user ID, password, keys and
+subscriptions stay unchanged. Opening account details and syncing the
+directory never rename a Relay user.
 
 ## Groups
 
@@ -103,9 +107,9 @@ Revocation calls the Relay revoke endpoint and marks the local row. Only a
 
 ## Credentials
 
-Owner, manager, and administrator may retrieve the Relay username and decrypted
-password. Every reveal appends `credentials_revealed` to the audit trail. The
-password is decrypted in place and never cached.
+Owners, managers and administrators may retrieve the stable login alias,
+mailbox and decrypted password. Every reveal appends `credentials_revealed`
+to the audit trail. The password is decrypted in place and never cached.
 
 ## Usage
 
@@ -131,14 +135,6 @@ never included in member counts of the directory itself.
 credentials or full key secrets. Owners and managers read events for their own
 accounts; administrators read every account.
 
-## Groups
-
-Administrators reconcile an account's subscriptions from the console
-(`PUT /api/v1/admin/team-accounts/:id/groups`): checked groups are assigned,
-unchecked groups are revoked, and the change is recorded as a `groups_updated`
-event. Representative-created accounts start from the Agent group only. Group
-selection and group editing exist only in the administrator surface.
-
 ## Keys and suspension
 
 Keys minted while signed in as the organization account are normal Relay user
@@ -152,7 +148,7 @@ are revoked permanently on suspension.
 credential operations, and transfer. The administrator user console no longer
 creates SSO-only organization accounts; organization accounts are created from
 the team-account console. The representative opens accounts inside the AI usage center (there is no
-separate organization-account navigation); the account card shows ownership, credentials, and managers only. API keys,
+separate organization-account navigation); account details include ownership, credentials, manager controls and the Relay name action. API keys,
 access groups, usage, and the audit record are not rendered in the card (for
 either role); keys are created by signing in as the account, and usage is read
 from the AI usage center member details. The administrator console keeps

@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
+	entteamaccount "github.com/ai-efficiency/backend/ent/teamaccount"
 	entuser "github.com/ai-efficiency/backend/ent/user"
+	"github.com/ai-efficiency/backend/internal/orgaccount"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/golang-jwt/jwt/v5"
@@ -324,6 +326,23 @@ func (s *Service) ensureLocalUser(ctx context.Context, info *UserInfo) (*ent.Use
 	ldapLogin := strings.EqualFold(info.AuthSource, "ldap")
 	if ldapLogin {
 		info.RelayAuthPassword = ""
+	}
+
+	// A team Relay username is a display label, not a local login. Resolve its
+	// stable alias before the normal username-first reconciliation.
+	if info.AuthSource == string(entuser.AuthSourceRelaySSO) && strings.HasSuffix(strings.ToLower(info.Email), "@"+orgaccount.OrgAccountEmailDomain) {
+		account, err := s.entClient.TeamAccount.Query().
+			Where(entteamaccount.RelayEmailEqualFold(info.Email)).
+			Select(entteamaccount.FieldRelayUsername, entteamaccount.FieldRelayUserID).Only(ctx)
+		switch {
+		case err == nil:
+			if info.RelayUserID == nil || int64(*info.RelayUserID) != account.RelayUserID {
+				return nil, errors.New("team account relay identity mismatch")
+			}
+			info.Username = account.RelayUsername
+		case !ent.IsNotFound(err):
+			return nil, fmt.Errorf("resolve team account login: %w", err)
+		}
 	}
 
 	// Try to find existing user by username

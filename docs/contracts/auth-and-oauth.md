@@ -158,17 +158,19 @@ This ordering is required, not cosmetic: the LDAP path resolves and may rewrite
 the relay identity and reset its relay password, so rejecting after a successful
 LDAP bind would already have mutated the account.
 
-Because the relay authenticates by email, the login identifier of an
-organization account is `<username>@invalid.account`. The SSO provider expands a
-bare username to that address before calling the relay, so operators can sign in
-with the username alone; inputs that already contain `@` are used verbatim.
+Relay SSO expands a bare organization login alias to
+`<alias>@invalid.account` for email-based authentication. Inputs containing
+`@` are used verbatim. For a mailbox registered to a department team account,
+the authenticated Relay user ID must agree with the stored Relay binding.
+Before local username reconciliation, the platform uses the stable
+`team_accounts.relay_username` alias. The human-readable department label
+returned by Relay can change without changing the local account or session
+identity.
 
-`sso_only` accounts are created by an administrator through
-`POST /api/v1/admin/users/org-accounts`. Creation provisions the relay user
-first, then the local user with `login_policy=sso_only` and
-`auth_source=relay_sso`; the generated password is returned exactly once and is
-also stored encrypted so the existing relay-password reveal endpoint keeps
-working. The account receives no group or subscription at creation time.
+The `sso_only` policy still applies to legacy organization users. New
+department accounts are provisioned through the
+[team account surfaces](./team-accounts.md) with a hidden local user for
+sessions and usage.
 
 Organization accounts are excluded from missing-from-directory offboarding
 candidates; see `docs/contracts/directory-sync.md`.

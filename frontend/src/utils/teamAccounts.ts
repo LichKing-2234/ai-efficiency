@@ -23,6 +23,7 @@ const eventLabelKeys: Record<string, MessageKey> = {
   key_created: 'teamAccounts.event.key_created',
   key_revoked: 'teamAccounts.event.key_revoked',
   credentials_revealed: 'teamAccounts.event.credentials_revealed',
+  relay_name_synced: 'teamAccounts.event.relay_name_synced',
   manager_added: 'teamAccounts.event.manager_added',
   manager_removed: 'teamAccounts.event.manager_removed',
   owner_transferred: 'teamAccounts.event.owner_transferred',
