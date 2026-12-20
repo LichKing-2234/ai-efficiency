@@ -38,6 +38,9 @@ func TestAutoWonderRelayBindingUsesOnlyItsApprovedKey(t *testing.T) {
 	person := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").
 		SetAuthSource("oidc").SetOidcIssuer("https://identity.example.com").SetOidcSubject("oidc-alice").
 		SetRelayUserID(42).SaveX(ctx)
+	// Create returns the in-memory pre-write timestamp (nanoseconds on Linux);
+	// compare against the stored microsecond value that the service rereads.
+	person = client.User.GetX(ctx, person.ID)
 
 	const approved = "test-approved-personal-key"
 	const replacement = "test-different-personal-key"
