@@ -139,6 +139,9 @@ Page loading follows these rules:
   loading, success, empty, stale, and error states.
 - Each replaceable request branch has cancellation or a generation guard so an
   older response cannot overwrite a newer range, filter, route, or subject.
+- The authenticated layout loads the mobile navigation drawer on its first
+  open. Closing it destroys the mobile sidebar content. The desktop sidebar
+  stays mounted and changing to desktop width closes the drawer.
 - The personal usage dashboard imports only the organization account list for
   the team tab visibility check. Team account actions, including Relay name
   sync, load with the account UI.

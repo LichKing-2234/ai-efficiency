@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { defineAsyncComponent, ref, watch } from 'vue'
-import { Close, Menu, Switch } from '@element-plus/icons-vue'
+import { Menu, Switch } from '@element-plus/icons-vue'
 import AppSidebar from './AppSidebar.vue'
 // Loaded only when an impersonation session exists, so the shared shell stays inside its budget.
 const ImpersonationBanner = defineAsyncComponent(() => import('./ImpersonationBanner.vue'))
@@ -8,20 +8,19 @@ import ElementPlusLocaleProvider from './ElementPlusLocaleProvider.vue'
 import { useDesktopLayout } from '@/composables/useMediaQuery'
 import { useI18n } from '@/i18n'
 
+const MobileNavigationDrawer = defineAsyncComponent(() => import('./MobileNavigationDrawer.vue'))
+const mobileNavRequested = ref(false)
 const mobileNavOpen = ref(false)
 const desktopLayout = useDesktopLayout()
 const { languageToggleLabel, t, toggleLocale } = useI18n()
 
 function openMobileNav() {
+  mobileNavRequested.value = true
   mobileNavOpen.value = true
 }
 
-function closeMobileNav() {
-  mobileNavOpen.value = false
-}
-
 watch(desktopLayout, (isDesktop) => {
-  if (isDesktop) closeMobileNav()
+  if (isDesktop) mobileNavOpen.value = false
 })
 
 </script>
@@ -51,29 +50,7 @@ watch(desktopLayout, (isDesktop) => {
         <slot />
       </main>
 
-      <el-drawer
-        v-model="mobileNavOpen"
-        append-to-body
-        destroy-on-close
-        direction="ltr"
-        :show-close="false"
-        header-class="!m-0"
-        body-class="!p-0"
-        size="min(20rem, 86vw)"
-      >
-        <template #header>
-          <span class="text-sm font-semibold text-slate-900">{{ t('nav.menu') }}</span>
-          <el-button
-            :icon="Close"
-            :title="t('app.close')"
-            text
-            @click="closeMobileNav"
-          />
-        </template>
-        <div id="mobile-navigation" class="h-full">
-          <AppSidebar v-if="mobileNavOpen" mobile @navigate="closeMobileNav" />
-        </div>
-      </el-drawer>
+      <MobileNavigationDrawer v-if="mobileNavRequested" v-model="mobileNavOpen" />
     </div>
   </ElementPlusLocaleProvider>
 </template>

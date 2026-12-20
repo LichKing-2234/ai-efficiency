@@ -44,6 +44,7 @@ const sources = {
   workItemsStore: 'src/stores/workItems.ts',
   workItemsApi: 'src/api/workItems.ts',
   teamAccountsApi: 'src/api/teamAccounts.ts',
+  mobileNavigationDrawer: 'src/components/MobileNavigationDrawer.vue',
   lineCanvas: 'src/components/charts/LineChartCanvas.vue',
   doughnutCanvas: 'src/components/charts/DoughnutChartCanvas.vue',
 }
@@ -115,6 +116,7 @@ assertAbsent(
   usageModules,
   [
     sources.teamAccountsApi,
+    sources.mobileNavigationDrawer,
     sources.chinese,
     sources.elementChinese,
     sources.lineCanvas,

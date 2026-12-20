@@ -151,14 +151,16 @@ describe('AppLayout', () => {
       global: { plugins: [createPinia(), router] },
     }))
 
+    expect(wrapper.findComponent({ name: 'ElDrawer' }).exists()).toBe(false)
+    await wrapper.get('[aria-controls="mobile-navigation"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await flushPromises()
+
     const drawer = wrapper.findComponent({ name: 'ElDrawer' })
     expect(drawer.props('appendToBody')).toBe(true)
     expect(drawer.props('showClose')).toBe(false)
     expect(drawer.props('headerClass')).toBe('!m-0')
     expect(drawer.props('bodyClass')).toBe('!p-0')
-
-    await wrapper.get('[aria-controls="mobile-navigation"]').trigger('click')
-    await flushPromises()
 
     const close = wrapper.get('button[title="Close"]')
     const header = close.element.closest('header')
@@ -177,6 +179,7 @@ describe('AppLayout', () => {
     }))
 
     await wrapper.get('[aria-controls="mobile-navigation"]').trigger('click')
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(wrapper.findComponent({ name: 'ElDrawer' }).props('modelValue')).toBe(true)
 
@@ -244,6 +247,7 @@ describe('AppLayout', () => {
       const menuButton = wrapper.get('[aria-controls="mobile-navigation"]')
       for (let i = 0; i < 5; i += 1) {
         await menuButton.trigger('click')
+        await vi.dynamicImportSettled()
         await flushPromises()
         await wrapper.get('button[title="Close"]').trigger('click')
         await flushPromises()

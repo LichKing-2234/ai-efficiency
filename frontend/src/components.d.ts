@@ -69,6 +69,7 @@ declare module 'vue' {
     HighlightedText: typeof import('./components/team-accounts/HighlightedText.vue')['default']
     ImpersonationBanner: typeof import('./components/ImpersonationBanner.vue')['default']
     LineChartCanvas: typeof import('./components/charts/LineChartCanvas.vue')['default']
+    MobileNavigationDrawer: typeof import('./components/MobileNavigationDrawer.vue')['default']
     OIDCSettings: typeof import('./components/settings/OIDCSettings.vue')['default']
     OpsMonitoringGroupDetail: typeof import('./components/admin/OpsMonitoringGroupDetail.vue')['default']
     OrganizationLoginSettings: typeof import('./components/settings/OrganizationLoginSettings.vue')['default']
