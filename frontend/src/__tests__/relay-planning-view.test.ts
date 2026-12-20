@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { ElDialog, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
+import { ElDialog, ElDrawer, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
 import RelayPlanningView from '@/views/admin/RelayPlanningView.vue'
 import { setLocale } from '@/i18n'
 
@@ -173,6 +173,7 @@ function existingMappingConflict() {
 }
 
 async function mountView(initialMappings: any[] = [], wide = false, previewPlan = plan) {
+	if (!window.location.search.includes('view=')) window.history.replaceState({}, '', '/?view=list')
 	const mediaQuery = {
 		matches: wide,
 		media: '(min-width: 1280px)',
@@ -355,10 +356,9 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 
 		expect(relayPlanning.previewRelayMappingRenewal).toHaveBeenCalledWith(9, { renewal_days: 365 })
-		const dialog = wrapper.findAllComponents(ElDialog).find((item) => item.props('modelValue') === true)
-		expect(dialog?.props('modelValue')).toBe(true)
-		expect(dialog?.props('appendToBody')).toBe(true)
-		expect(dialog?.props('alignCenter')).toBe(true)
+		const drawer = wrapper.findAllComponents(ElDrawer).find((item) => item.props('modelValue') === true)
+		expect(drawer?.props('modelValue')).toBe(true)
+		expect(drawer?.props('direction')).toBe('rtl')
 		expect(wrapper.get('[data-testid="renewal-selected-count"]').text()).toContain('4')
 		for (const userID of [1, 2, 3, 4]) {
 			expect((wrapper.get(`[data-testid="renewal-member-${userID}"]`).find('input').element as HTMLInputElement).checked).toBe(true)
@@ -2092,10 +2092,9 @@ describe('RelayPlanningView', () => {
 		relayPlanning.rebindRelayGroupMapping.mockReturnValue(pending)
 
 		await wrapper.get('[data-testid="rebind-mapping-9"]').trigger('click')
-		const dialog = wrapper.findAllComponents(ElDialog).find((item) => item.props('modelValue') === true)
+		const drawer = wrapper.findAllComponents(ElDrawer).find((item) => item.props('modelValue') === true)
 		expect(prompt).not.toHaveBeenCalled()
-		expect(dialog?.props('appendToBody')).toBe(true)
-		expect(dialog?.props('alignCenter')).toBe(true)
+		expect(drawer?.props('direction')).toBe('rtl')
 		const departmentPicker = wrapper.get('[data-testid="rebind-department-select"]')
 		expect(departmentPicker.element.parentElement?.classList.contains('min-w-0')).toBe(true)
 		expect(wrapper.find('[data-testid="rebind-template-select"]').exists()).toBe(true)
@@ -2154,6 +2153,145 @@ describe('RelayPlanningView', () => {
 		expect(wrapper.find('[data-testid="resume-operation-9"]').exists()).toBe(false)
 		expect(wrapper.find('[data-testid="restore-operation-9"]').exists()).toBe(false)
 		expect(wrapper.text()).not.toContain('Retry')
+	})
+
+	it('renders the tree workbench as the only relay planning surface', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = structuredClone(existingMapping)
+		const { wrapper } = await mountView([mapping], false)
+		await flushPromises()
+		expect(wrapper.find('[data-testid="relay-tree-workbench"]').exists()).toBe(true)
+		expect(wrapper.find('[data-testid="mapping-card-layout"]').exists()).toBe(false)
+		expect(wrapper.find('[data-testid="tree-view-toggle"]').exists()).toBe(false)
+		window.history.replaceState({}, '', '/')
+	})
+
+	it('hides the read-only banner but keeps preview-only mode in safe preview', async () => {
+		window.history.replaceState({}, '', '/?view=tree&safe=1')
+		const mapping = structuredClone(existingMapping)
+		const { wrapper } = await mountView([mapping], false)
+		await flushPromises()
+		expect(wrapper.find('[data-testid="tree-safe-banner"]').exists()).toBe(false)
+		expect(wrapper.text()).toContain('确认前只改本地计划')
+		window.history.replaceState({}, '', '/')
+	})
+
+	it('moves members and accounts between groups from the tree', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const accountA = { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }
+		const accountB = { id: 22, name: 'Account Beta', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }
+		const mapping = {
+			...structuredClone(existingMapping),
+			group_ids: [101, 102],
+			member_assignments: { '1': 101, '2': 102 },
+			account_management_initialized: true,
+			account_pools: [
+				{ target_group_id: 101, current: [accountA], desired: [], drift: false },
+				{ target_group_id: 102, current: [accountB], desired: [], drift: false },
+			],
+		}
+		const bob = { ...structuredClone(plan.candidates[0]), user_id: 2, relay_user_id: 102, username: 'bob', email: 'bob@example.org' }
+		const replan = structuredClone({
+			...plan,
+			mapping_id: 9,
+			group_count: 2,
+			recommended_group_count: 2,
+			candidates: [structuredClone(plan.candidates[0]), bob],
+			assignments: [
+				{ ...plan.assignments[0], index: 0, target_group_id: 101, target_group_name: 'SDK Framework-openai-01', user_ids: [1], accounts: [accountA] },
+				{ ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: 'SDK Framework-openai-02', user_ids: [2], accounts: [accountB] },
+			],
+		})
+		const { wrapper, relayPlanning } = await mountView([mapping], false)
+		relayPlanning.previewRelayReplan.mockResolvedValue({ data: { data: replan } })
+		await flushPromises()
+
+		await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
+		await flushPromises()
+
+		await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+		await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+		await flushPromises()
+		expect(wrapper.get('[data-testid="tree-group-9-1"]').find('[data-testid="tree-member-1"]').exists()).toBe(true)
+		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-member-1"]').exists()).toBe(false)
+
+		await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'copyMove' } })
+		await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' } })
+		await flushPromises()
+		expect(wrapper.get('[data-testid="tree-group-9-1"]').find('[data-testid="tree-account-11"]').exists()).toBe(true)
+		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-account-11"]').exists()).toBe(false)
+
+		await wrapper.get('[data-testid="tree-drag-mode"]').findAll('button')[1].trigger('click')
+		await wrapper.get('[data-testid="tree-account-11"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'copyMove' } })
+		await wrapper.get('[data-testid="tree-group-9-0"]').trigger('drop', { dataTransfer: { getData: () => 'account:11' } })
+		await flushPromises()
+		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-account-11"]').exists()).toBe(true)
+		expect(wrapper.get('[data-testid="tree-group-9-1"]').find('[data-testid="tree-account-11"]').exists()).toBe(true)
+		window.history.replaceState({}, '', '/')
+	})
+
+	it('removes the selected account and member with Delete in the tree', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const accountA = { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }
+		const mapping = {
+			...structuredClone(existingMapping),
+			account_management_initialized: true,
+			account_pools: [{ target_group_id: 101, current: [accountA], desired: [], drift: false }],
+		}
+		const replan = structuredClone({
+			...plan,
+			mapping_id: 9,
+			group_count: 1,
+			recommended_group_count: 1,
+			assignments: [{ ...plan.assignments[0], index: 0, target_group_id: 101, user_ids: [1], accounts: [accountA] }],
+		})
+		const { wrapper, relayPlanning } = await mountView([mapping], false)
+		relayPlanning.previewRelayReplan.mockResolvedValue({ data: { data: replan } })
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-account-11"]').trigger('click')
+		await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'Delete' })
+		await flushPromises()
+		expect(wrapper.find('[data-testid="tree-account-11"]').exists()).toBe(false)
+		await wrapper.get('[data-testid="tree-member-1"]').trigger('click')
+		await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'Delete' })
+		await flushPromises()
+		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-member-1"]').exists()).toBe(false)
+		window.history.replaceState({}, '', '/')
+	})
+
+	it('opens the new-plan wizard and previews a generated plan', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { wrapper, relayPlanning } = await mountView([], false)
+		await flushPromises()
+		await wrapper.get('[data-testid="tree-new-plan"]').trigger('click')
+		await flushPromises()
+		const dialog = wrapper.find('[data-testid="create-plan-dialog"]')
+		expect(dialog.exists()).toBe(true)
+		const picker = wrapper.get('[data-testid="wizard-department-select"]')
+		await picker.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
+		await flushPromises()
+		await picker.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="wizard-template-group-select"]').setValue('42')
+		await wrapper.get('[data-testid="wizard-cost-target-input"]').setValue(2500)
+		await flushPromises()
+		await wrapper.get('[data-testid="wizard-preview"]').trigger('click')
+		await flushPromises()
+		expect(relayPlanning.previewRelayPlan).toHaveBeenCalled()
+		expect(wrapper.find('[data-testid="wizard-group-card"]').exists()).toBe(true)
+		const treeAction = wrapper.findAll('button').find((button) => button.text().includes('预览改动（3 处改动）'))
+		expect(treeAction).toBeTruthy()
+		await treeAction!.trigger('click')
+		await flushPromises()
+		const newPlanDiff = wrapper.find('[data-testid="relay-plan-diff"]')
+		expect(newPlanDiff.exists()).toBe(true)
+		expect(newPlanDiff.text()).toContain('SDK Framework-openai-01')
+		expect(newPlanDiff.text()).toContain('新分组')
+		window.history.replaceState({}, '', '/')
 	})
 
 })

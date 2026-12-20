@@ -14,6 +14,7 @@ export interface RelayPlanningCandidate {
   email: string
   department?: RelayPlanningCandidateDepartment
   range_cost: number
+  week_cost?: number
   range_tokens: number
   usage_known: boolean
   range_requests: number
@@ -105,6 +106,7 @@ export interface RelayPlanningMapping {
   status: string
   weekly_cost_target: number
   member_assignments?: Record<string, number>
+  member_labels?: Record<string, { username?: string; email?: string }>
   member_sources?: Record<string, number>
 	account_management_initialized: boolean
 	desired_accounts: Record<string, RelayPlanningAccountIntent[]>
@@ -112,7 +114,7 @@ export interface RelayPlanningMapping {
   operation_state?: Record<string, Record<string, string>>
   source_department_ids?: string[]
 	baseline_revision?: number
-	alignment?: 'aligned' | 'drifted' | 'operating'
+	alignment?: 'aligned' | 'drifted' | 'operating' | 'unknown'
 	alignment_differences?: string[]
 	active_operation?: RelayPlanningOperation
   department_suggestions?: Array<{ id: string; name: string }>
@@ -369,9 +371,17 @@ export function executeRelayPlan(data: RelayPlanningRequest & { operation_key: s
   return client.post<ApiResponse<RelayPlanningExecution>>('/admin/relay-planning/execute', data)
 }
 
-export function listRelayGroupMappings(providerId?: number) {
+export function getRelayPlanningWeekUsage(providerID: number) {
+  return client.get<ApiResponse<{ items: Record<string, number> }>>('/admin/relay-planning/week-usage', { params: { provider_id: providerID }, timeout: 60000 })
+}
+
+export function listRelayGroupMappings(providerId?: number, summary = false, refresh = false) {
   return client.get<ApiResponse<{ items: RelayPlanningMapping[] }>>('/admin/relay-planning/mappings', {
-    params: providerId ? { provider_id: providerId } : undefined,
+    params: {
+      ...(providerId ? { provider_id: providerId } : {}),
+      ...(summary ? { summary: true } : {}),
+      ...(refresh ? { refresh: true } : {}),
+    },
   })
 }
 

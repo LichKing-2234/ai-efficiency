@@ -136,12 +136,45 @@ func (h *RelayPlanningHandler) Execute(c *gin.Context) {
 
 func (h *RelayPlanningHandler) ListMappings(c *gin.Context) {
 	providerID, _ := strconv.Atoi(strings.TrimSpace(c.Query("provider_id")))
-	items, err := h.service.ListMappings(c.Request.Context(), providerID)
+	summary := strings.EqualFold(strings.TrimSpace(c.Query("summary")), "true") || strings.TrimSpace(c.Query("summary")) == "1"
+	refresh := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") || strings.TrimSpace(c.Query("refresh")) == "1"
+	if refresh {
+		h.service.RefreshProviderFacts(c.Request.Context(), providerID)
+	}
+	var (
+		items []relayplanning.Mapping
+		err   error
+	)
+	if summary {
+		items, err = h.service.ListMappingSummaries(c.Request.Context(), providerID)
+	} else {
+		items, err = h.service.ListMappings(c.Request.Context(), providerID)
+	}
 	if err != nil {
 		pkg.Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	pkg.Success(c, gin.H{"items": items})
+	if summary {
+		// The summary response is already written; fill the provider-facts
+		// cache in the background so the first full mapping or Replan click is
+		// not the request that pays for Relay reads.
+		h.service.WarmProviderFacts(c.Request.Context(), items)
+	}
+}
+
+func (h *RelayPlanningHandler) WeekUsage(c *gin.Context) {
+	providerID, err := strconv.Atoi(c.Query("provider_id"))
+	if err != nil || providerID <= 0 {
+		pkg.Error(c, http.StatusBadRequest, "provider_id is required")
+		return
+	}
+	usage, err := h.service.WeekUsage(c.Request.Context(), providerID)
+	if err != nil {
+		pkg.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pkg.Success(c, gin.H{"items": usage})
 }
 
 func (h *RelayPlanningHandler) AuditLegacyMigration(c *gin.Context) {

@@ -38,6 +38,21 @@ Template Group, optional Migration Source Group, and every existing Target are
 independent IDs. Each must exist on the selected Provider and Platform. Template
 and Migration Source are never implicitly interchangeable.
 
+## Tree workbench
+
+The administrator page opens the tree workbench by default. `?view=list`
+selects the list. Tree edits and pending transfers stay in the browser until
+review. The tree defaults to preview mode, which blocks applying changes and
+retrying failed operations. The administrator can explicitly select
+`?safe=0` for the confirmation workflow. Server authorization and relationship
+checks apply independently of that browser setting.
+
+The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
+local index. Group alignment and account counts are unknown until the full
+mapping read completes. The summary response starts a background warm-up of
+provider facts. `GET /admin/relay-planning/week-usage` returns advisory
+seven-day usage for the requested provider independently of the mapping read.
+
 ## Initial Preview
 
 An initial Preview selects Provider, department, Platform, Template Group,
@@ -702,11 +717,16 @@ Preview/Replan use one request-scoped provider-wide identity/subscription
 snapshot for candidate validation, Managed Mapping Member and Relay-only
 unmanaged membership, effects, retry, and fingerprint construction. Group and
 Account collections load once; each relevant user's API Keys load at most once.
-Directory facts are resolved once per mapping-list request. These facts are
-discarded after the request and are not cross-request authorization or
-relationship caches.
+Directory facts are resolved once per mapping-list request. Provider Group,
+relationship, and Account facts are reconstructible upstream snapshots and may
+be served from a cross-request read cache (5 minutes for Groups, 2 minutes for
+relationships and Accounts). An explicit `refresh=true` mapping-list request
+invalidates those facts before reading. The mapping list and Preview/Replan may use that
+cache; confirmation and execution force fresh upstream reads, validate the
+relationship fingerprint, and invalidate the cached facts after writes. Cached
+facts never authorize a write.
 
-The mapping list begins Provider Group, relationship, Account, and Directory
+The full mapping list begins Provider Group, relationship, Account, and Directory
 reads concurrently; upstream read count scales with Relay pagination and
 Provider/Platform count, not managed-mapping count. Provider-wide usage that
 feeds only the global Token rank remains advisory and may use a valid Team Usage
