@@ -123,8 +123,28 @@ department. A department may have multiple approvers; one user may appear in
 multiple departments. Missing/stale departments remain visible for cleanup but
 do not resolve new requests.
 
-The settings API supports replacing selected departments or the complete
-current-source configuration.
+In Organization & Login settings, the department picker stays disabled without
+a `current_directory_source_id` from the approver configuration. It requires a
+specific department. Opening an empty picker reads just the first 20 options
+from `GET /api/v1/admin/users/department-options`. Further pages load on demand.
+Search matches department names and external IDs only, with a 300 ms debounce.
+The [shared picker](./collection-navigation.md#administrator-department-picker)
+keeps the selected `display_path` across pages and resolves an uncached external
+ID through `selected_id` independently of the visible results.
+
+Choosing a department reads `GET /api/v1/admin/quota-reset/approver-candidates`
+with the configuration's current source as `source_id` and the chosen
+`department_external_id`. Each choice clears the previous approver and starts
+a new request generation. Only that generation for the same source and
+department may update eligible members, unmatched representative diagnostics
+or loading state, even when the administrator returns to the first department.
+
+Browsing and selection are read-only. The settings API supports replacing
+selected departments or the complete current-source configuration. Only the
+explicit Save approvers action submits `replace_all`, including retained rows
+and the new approver's department external ID and full display path. Successful
+readback replaces the rows and clears the draft and pending candidates. A
+source change also discards cached department options and labels.
 
 ## Workbench and Work Items
 

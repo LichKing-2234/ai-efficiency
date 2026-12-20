@@ -10,6 +10,8 @@ const props = withDefaults(defineProps<{
   modelValue: string
   labelledBy?: string
   allowAll?: boolean
+  disabled?: boolean
+  showExternalId?: boolean
   placeholder?: string
 }>(), {
   allowAll: true,
@@ -18,6 +20,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: string]
   change: [value: string]
+  select: [option: AdminDepartmentOption | null]
 }>()
 
 const { t } = useI18n()
@@ -84,18 +87,14 @@ function resetActiveOption() {
   activeOptionIndex.value = selectedIndex >= 0 ? selectedIndex + optionOffset.value : 0
 }
 
-async function openPicker() {
-  await workflow.openPicker()
-  await nextTick()
-  searchInput.value?.input?.focus()
-}
-
 async function toggleOpen() {
   if (open.value) {
     close()
     return
   }
-  await openPicker()
+  void workflow.openPicker()
+  await nextTick()
+  searchInput.value?.input?.focus()
 }
 
 function close(restoreTriggerFocus = false) {
@@ -111,6 +110,7 @@ function choose(value: string, option: AdminDepartmentOption | null, restoreTrig
   workflow.chooseOption(option)
   emit('update:modelValue', value)
   emit('change', value)
+  emit('select', option)
   activeOptionIndex.value = 0
   if (restoreTriggerFocus) void nextTick(() => trigger.value?.ref?.focus())
 }
@@ -133,6 +133,7 @@ function handleFocusOut(event: FocusEvent) {
 function moveActiveOption(nextIndex: number) {
   const maxIndex = Math.max(0, items.value.length - 1 + optionOffset.value)
   activeOptionIndex.value = Math.max(0, Math.min(nextIndex, maxIndex))
+  if (activeOptionID.value) document.getElementById(activeOptionID.value)?.scrollIntoView?.({ block: 'nearest' })
 }
 
 function activateActiveOption() {
@@ -192,6 +193,7 @@ onBeforeUnmount(() => {
       ref="trigger"
       data-testid="admin-department-picker-trigger"
       class="!ml-0 h-[38px] w-full text-left [&>span]:min-w-0 [&>span]:w-full"
+      :disabled="disabled"
       :aria-expanded="open"
       :aria-labelledby="triggerLabelledBy"
       aria-haspopup="listbox"
@@ -200,7 +202,7 @@ onBeforeUnmount(() => {
       @keydown.esc.stop.prevent="close(true)"
     >
       <span data-testid="admin-department-picker-trigger-content" class="flex min-w-0 w-full items-center justify-between gap-2">
-        <span :id="valueID" data-testid="admin-department-picker-trigger-label" class="min-w-0 truncate">{{ selectedLabel }}</span>
+        <span :id="valueID" data-testid="admin-department-picker-trigger-label" class="min-w-0 truncate" :title="selectedLabel">{{ selectedLabel }}</span>
         <ElIcon class="shrink-0" aria-hidden="true"><ArrowUp v-if="open" /><ArrowDown v-else /></ElIcon>
       </span>
     </ElButton>
@@ -252,8 +254,11 @@ onBeforeUnmount(() => {
           :id="optionID(index + optionOffset)"
           text
           :data-testid="`admin-department-picker-option-${option.external_id}`"
-          class="!ml-0 !flex w-full !justify-start px-3 py-2 text-left"
-          :class="modelValue === option.external_id || activeOptionIndex === index + optionOffset ? 'bg-gray-50 font-medium text-gray-900' : 'text-gray-700'"
+          class="!ml-0 !flex w-full !justify-start px-3 py-2 text-left [&>span]:min-w-0"
+          :class="[
+            modelValue === option.external_id || activeOptionIndex === index + optionOffset ? 'bg-gray-50 font-medium text-gray-900' : 'text-gray-700',
+            { '!h-auto': showExternalId },
+          ]"
           :disabled="loading"
           role="option"
           tabindex="-1"
@@ -261,7 +266,10 @@ onBeforeUnmount(() => {
           @mouseenter="activeOptionIndex = index + optionOffset"
           @click="choose(option.external_id, option)"
         >
-          <span class="block truncate">{{ option.display_path || option.name }}</span>
+          <span class="block min-w-0 text-left">
+            <span class="block truncate" :title="option.display_path || option.name">{{ option.display_path || option.name }}</span>
+            <span v-if="showExternalId" class="block truncate text-xs text-slate-500">{{ option.external_id }}</span>
+          </span>
         </ElButton>
         <p
           v-if="!loading && !error && items.length === 0"

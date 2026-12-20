@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import {
   getQuotaResetApproverConfigs,
   getQuotaResetNotificationSettings,
@@ -8,15 +8,16 @@ import {
   testQuotaResetNotificationSettings,
   updateQuotaResetNotificationSettings,
 } from '@/api/quotaReset'
-import { listDirectoryDepartments } from '@/api/directory'
+import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
 import { useI18n } from '@/i18n'
 import type {
+  AdminDepartmentOption,
   Credential,
-  DirectoryDepartment,
   QuotaResetApproverCandidate,
   QuotaResetApproverConfig,
   QuotaResetApproverConfigInput,
+  QuotaResetApproverConfigListResponse,
   QuotaResetNotificationSettings,
   QuotaResetUnmatchedApproverRepresentative,
 } from '@/types'
@@ -26,23 +27,21 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
+const departmentLabelID = useId()
 const configs = ref<QuotaResetApproverConfig[]>([])
 const loading = ref(false)
 const savingConfigs = ref(false)
 const savingNotification = ref(false)
 const testingNotification = ref(false)
-const searchingDepartments = ref(false)
 const loadingApproverCandidates = ref(false)
 const message = ref('')
 const error = ref('')
 const selectedDirectorySourceID = ref<number | null>(null)
-const departmentSearch = ref('')
-const departmentOptions = ref<DirectoryDepartment[]>([])
 const approverCandidates = ref<QuotaResetApproverCandidate[]>([])
 const approverFilter = ref('')
 const unmatchedRepresentatives = ref<QuotaResetUnmatchedApproverRepresentative[]>([])
 const desktopApproverConfigs = useWideContentLayout()
-let departmentSearchRequestSeq = 0
+let candidateGeneration = 0
 
 const configForm = ref({
   department_external_id: '',
@@ -70,6 +69,8 @@ onMounted(() => {
   void loadSettings()
 })
 
+onBeforeUnmount(() => { candidateGeneration += 1 })
+
 async function loadSettings() {
   loading.value = true
   error.value = ''
@@ -78,8 +79,7 @@ async function loadSettings() {
       getQuotaResetApproverConfigs(),
       getQuotaResetNotificationSettings(),
     ])
-    configs.value = configsRes.data.data?.items ?? []
-    selectedDirectorySourceID.value = configsRes.data.data?.current_directory_source_id ?? null
+    applyApproverConfigs(configsRes.data.data)
     notification.value = {
       enabled: notificationRes.data.data?.enabled ?? false,
       channel: notificationRes.data.data?.channel ?? 'generic_webhook',
@@ -95,10 +95,6 @@ async function loadSettings() {
   }
 }
 
-function departmentDisplayPath(department: DirectoryDepartment) {
-  return department.display_path || department.name || department.path || department.external_id
-}
-
 function approverOptionLabel(candidate: QuotaResetApproverCandidate) {
   const name = candidate.display_name || candidate.username || `User #${candidate.user_id}`
   const identity = candidate.email ? `${name} · ${candidate.email}` : name
@@ -112,46 +108,6 @@ function unmatchedRepresentativeLabel(representative: QuotaResetUnmatchedApprove
   return representative.email ? `${name} · ${representative.email}` : name
 }
 
-async function searchDepartments(query = departmentSearch.value) {
-  const requestSeq = ++departmentSearchRequestSeq
-  const sourceID = selectedDirectorySourceID.value
-  if (!sourceID) {
-    if (requestSeq === departmentSearchRequestSeq) {
-      departmentOptions.value = []
-      searchingDepartments.value = false
-    }
-    return
-  }
-  departmentSearch.value = query
-  const normalizedQuery = query.trim()
-  searchingDepartments.value = true
-  try {
-    const res = await listDirectoryDepartments({
-      source_id: sourceID,
-      q: normalizedQuery,
-    })
-    if (requestSeq !== departmentSearchRequestSeq) return
-    departmentOptions.value = res.data.data?.items ?? []
-  } catch {
-    if (requestSeq !== departmentSearchRequestSeq) return
-    departmentOptions.value = []
-  } finally {
-    if (requestSeq === departmentSearchRequestSeq) {
-      searchingDepartments.value = false
-    }
-  }
-}
-
-function invalidateDepartmentSearch() {
-  departmentSearchRequestSeq += 1
-  searchingDepartments.value = false
-}
-
-function handleDepartmentChange(departmentID: string) {
-  const department = departmentOptions.value.find((option) => option.external_id === departmentID)
-  if (department) selectDepartment(department)
-}
-
 function filterApprovers(query: string) {
   approverFilter.value = query
 }
@@ -160,39 +116,50 @@ function handleApproverVisibility(open: boolean) {
   if (!open) approverFilter.value = ''
 }
 
-function selectDepartment(department: DirectoryDepartment) {
-  invalidateDepartmentSearch()
-  configForm.value.department_external_id = department.external_id
-  configForm.value.department_display_path = departmentDisplayPath(department)
-  configForm.value.approver_user_id = null
-  departmentSearch.value = ''
-  unmatchedRepresentatives.value = []
-  void loadApproverCandidates()
-}
-
-async function loadApproverCandidates() {
-  const sourceID = selectedDirectorySourceID.value
-  const departmentID = configForm.value.department_external_id.trim()
+function resetApproverCandidates() {
+  candidateGeneration += 1
+  loadingApproverCandidates.value = false
   configForm.value.approver_user_id = null
   approverFilter.value = ''
-  if (!sourceID || !departmentID) {
-    approverCandidates.value = []
-    unmatchedRepresentatives.value = []
-    return
-  }
+  approverCandidates.value = []
+  unmatchedRepresentatives.value = []
+}
+
+function applyApproverConfigs(data?: QuotaResetApproverConfigListResponse) {
+  configs.value = data?.items ?? []
+  selectedDirectorySourceID.value = data?.current_directory_source_id ?? null
+  configForm.value = { department_external_id: '', department_display_path: '', approver_user_id: null, enabled: true }
+  resetApproverCandidates()
+}
+
+async function selectDepartment(department: AdminDepartmentOption | null) {
+  const sourceID = selectedDirectorySourceID.value
+  if (!sourceID || !department) return
+  const departmentID = department.external_id.trim()
+  resetApproverCandidates()
+  configForm.value.department_external_id = departmentID
+  configForm.value.department_display_path = department.display_path || department.name || departmentID
+  if (!departmentID) return
+
+  const generation = candidateGeneration
+  const isCurrent = () => generation === candidateGeneration
+    && sourceID === selectedDirectorySourceID.value
+    && departmentID === configForm.value.department_external_id
   loadingApproverCandidates.value = true
   try {
     const res = await listQuotaResetApproverCandidates({
       source_id: sourceID,
       department_external_id: departmentID,
     })
+    if (!isCurrent()) return
     approverCandidates.value = res.data.data?.items ?? []
     unmatchedRepresentatives.value = res.data.data?.unmatched_representatives ?? []
   } catch {
+    if (!isCurrent()) return
     approverCandidates.value = []
     unmatchedRepresentatives.value = []
   } finally {
-    loadingApproverCandidates.value = false
+    if (isCurrent()) loadingApproverCandidates.value = false
   }
 }
 
@@ -225,14 +192,7 @@ async function saveConfigs() {
   error.value = ''
   try {
     const res = await saveQuotaResetApproverConfigs(configRowsForSave(), 'replace_all')
-    configs.value = res.data.data?.items ?? []
-    configForm.value = { department_external_id: '', department_display_path: '', approver_user_id: null, enabled: true }
-    invalidateDepartmentSearch()
-    departmentSearch.value = ''
-    departmentOptions.value = []
-    approverCandidates.value = []
-    approverFilter.value = ''
-    unmatchedRepresentatives.value = []
+    applyApproverConfigs(res.data.data)
     message.value = t('quotaResetSettings.configSaved')
   } catch {
     error.value = t('quotaResetSettings.configSaveFailed')
@@ -400,33 +360,19 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
       </div>
 
       <div class="grid gap-3 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] md:items-start">
-        <div class="block">
-          <span class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.departmentSearch') }}</span>
-          <ElSelect
-            v-model="configForm.department_external_id"
+        <div class="min-w-0">
+          <span :id="departmentLabelID" class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.departmentSearch') }}</span>
+          <AdminDepartmentPicker
+            :key="selectedDirectorySourceID ?? undefined"
+            :model-value="configForm.department_external_id"
             data-testid="quota-reset-department-select"
-            class="mt-1 w-full"
-            filterable
-            remote
-            :remote-method="searchDepartments"
-            :loading="searchingDepartments"
+            :labelled-by="departmentLabelID"
+            :allow-all="false"
+            show-external-id
             :disabled="!selectedDirectorySourceID"
             :placeholder="t('quotaResetSettings.departmentSelectPlaceholder')"
-            :teleported="false"
-            :aria-label="t('quotaResetSettings.departmentSearch')"
-            @change="handleDepartmentChange"
-          >
-            <ElOption
-              v-for="department in departmentOptions"
-              :key="department.id"
-              :value="department.external_id"
-              :label="departmentDisplayPath(department)"
-              :data-testid="`quota-reset-department-option-${department.external_id}`"
-            >
-              <span class="block truncate font-medium text-slate-800">{{ departmentDisplayPath(department) }}</span>
-              <span class="block truncate text-xs text-slate-500">{{ department.external_id }}</span>
-            </ElOption>
-          </ElSelect>
+            @select="selectDepartment"
+          />
         </div>
         <div class="block">
           <span class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.approverSelect') }}</span>

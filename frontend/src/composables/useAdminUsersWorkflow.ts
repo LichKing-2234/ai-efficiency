@@ -204,6 +204,9 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
     searchQuery.value = value
     clearSearchTimer()
     requestGeneration += 1
+    // The visible page belongs to the previous query throughout the debounce.
+    loading.value = true
+    error.value = ''
     searchTimer = window.setTimeout(() => {
       searchTimer = undefined
       void loadOptions(1)
@@ -211,7 +214,7 @@ export function useAdminDepartmentPickerWorkflow(options: AdminDepartmentPickerW
   }
 
   async function changePage(targetPage: number) {
-    if (loading.value || targetPage === page.value) return
+    if (!open.value || loading.value || targetPage === page.value) return
     await loadOptions(targetPage, '', searchQuery.value.trim(), true)
   }
 
