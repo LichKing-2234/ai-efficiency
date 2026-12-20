@@ -139,6 +139,9 @@ Page loading follows these rules:
   loading, success, empty, stale, and error states.
 - Each replaceable request branch has cancellation or a generation guard so an
   older response cannot overwrite a newer range, filter, route, or subject.
+- The personal usage dashboard imports only the organization account list for
+  the team tab visibility check. Team account actions, including Relay name
+  sync, load with the account UI.
 - Chart and other heavy modules load behind async boundaries when their data is
   usable. Hidden Settings sections and unopened queues do not issue requests.
 - Responsive layouts render one record subtree from one loaded collection.

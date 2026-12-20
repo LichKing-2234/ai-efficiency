@@ -1270,6 +1270,43 @@ func TestAdminUsersDepartmentOptionsPagingSelectionAndBounds(t *testing.T) {
 	}
 }
 
+func TestAdminUsersDepartmentOptionsDeepPageAndSearch(t *testing.T) {
+	t.Parallel()
+
+	env := setupFullTestEnv(t)
+	seedAdminUsersHierarchicalDirectorySnapshot(t, env, seedAdminUsersFixture(t, env))
+	seedAdminUsersDepartmentOptionFillers(t, env, 98)
+	const target = "dept-alpha-team-one"
+	const displayPath = "Department Alpha / Team One"
+	for _, tc := range []struct {
+		query string
+		total int
+	}{
+		{"page=6", 101},
+		{"q=TEAM+ONE", 1},
+		{"q=DEPT-ALPHA-TEAM-ONE", 1},
+		{"q=Department+Alpha+%2F+Team+One", 0},
+		{"q=synthetic%2Fteam", 0},
+	} {
+		w := doFullRequest(env, http.MethodGet, "/api/v1/admin/users/department-options?page_size=20&selected_id="+target+"&"+tc.query, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.query, w.Code)
+		}
+		data := parseFullResponse(t, w)["data"].(map[string]any)
+		selected := data["selected"].(map[string]any)
+		if selected["external_id"] != target || selected["display_path"] != displayPath {
+			t.Fatalf("%s: selected department = %+v", tc.query, selected)
+		}
+		items := data["items"].([]any)
+		if int(data["total"].(float64)) != tc.total || len(items) != min(tc.total, 1) {
+			t.Fatalf("%s: unexpected department page %+v", tc.query, data)
+		}
+		if len(items) == 1 && items[0].(map[string]any)["external_id"] != target {
+			t.Fatalf("%s: item = %+v, want %s", tc.query, items[0], target)
+		}
+	}
+}
+
 func TestAdminUsersDepartmentOptionsAndChildrenWithoutCurrentSource(t *testing.T) {
 	t.Parallel()
 
