@@ -43,6 +43,7 @@ const sources = {
   elementChinese: 'node_modules/element-plus/es/locale/lang/zh-cn.mjs',
   workItemsStore: 'src/stores/workItems.ts',
   workItemsApi: 'src/api/workItems.ts',
+  teamAccountsApi: 'src/api/teamAccounts.ts',
   lineCanvas: 'src/components/charts/LineChartCanvas.vue',
   doughnutCanvas: 'src/components/charts/DoughnutChartCanvas.vue',
 }
@@ -113,6 +114,7 @@ assert(usageModules.has(sources.english), 'default English /usage closure must c
 assertAbsent(
   usageModules,
   [
+    sources.teamAccountsApi,
     sources.chinese,
     sources.elementChinese,
     sources.lineCanvas,

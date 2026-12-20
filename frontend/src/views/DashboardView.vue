@@ -6,7 +6,7 @@ import UserUsageDashboard from '@/components/user/usage/UserUsageDashboard.vue'
 import UsageCenterTabs from '@/components/user/usage/UsageCenterTabs.vue'
 import { getTeamUsageScope } from '@/api/teamUsage'
 import { getOwnerAccountScope } from '@/api/ownerAccounts'
-import { listTeamAccounts } from '@/api/teamAccounts'
+import { listTeamAccounts } from '@/api/teamAccountList'
 import { useI18n } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
 
