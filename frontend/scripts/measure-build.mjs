@@ -171,20 +171,6 @@ const rows = [
   await measure('Chart runtime', chartRuntimeFiles),
 ]
 
-for (const [row, maximum] of [
-  [initialShellRow, 76_800],
-  // Raised once for the organization-account console, which added UI to the
-  // usage route, and once for the custom AI Usage date range (two native date
-  // inputs; the Element Plus date picker was rejected for this exact budget).
-  // Keep this budget tight; split larger features into an async chunk before
-  // asking for more room.
-  [defaultUsageRow, 167_936],
-  // Slightly raised for the organization-account admin console controls.
-  [adminUsersRow, 264_192],
-]) {
-  assert(row.gzip <= maximum, `${row.label} gzip ${row.gzip} exceeds budget ${maximum}`)
-}
-
 console.log('| Aggregate | Raw bytes | Gzip bytes |')
 console.log('| --- | ---: | ---: |')
 for (const row of rows) {

@@ -229,10 +229,12 @@ describe('AdminDepartmentPicker', () => {
 
     expect(wrapper.emitted('update:modelValue')).toEqual([['dept-alpha']])
     expect(wrapper.emitted('change')).toEqual([['dept-alpha']])
+    expect(wrapper.emitted('select')).toEqual([[alpha]])
   })
 
-  it('resolves one initial deep-linked selection with selected_id and no duplicate request on open', async () => {
-    mockGet.mockImplementation(() => optionsResponse([alpha], { selected: beta, total: 1 }))
+  it('restores an off-page selection by ID even when the first page has the same name', async () => {
+    const otherBeta = { ...beta, external_id: 'dept-other', display_path: 'Other / Department Beta' }
+    mockGet.mockImplementation(() => optionsResponse([otherBeta], { selected: beta, total: 21 }))
     const wrapper = mountPicker('dept-beta')
 
     await flushPromises()
@@ -246,6 +248,9 @@ describe('AdminDepartmentPicker', () => {
     await wrapper.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
     await flushPromises()
     expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="admin-department-picker-option-dept-other"]').attributes('aria-selected')).toBe('false')
+    expect(wrapper.emitted('change')).toBeUndefined()
+    expect(wrapper.emitted('select')).toBeUndefined()
   })
 
   it('does not cancel a closed deep-link label request on an unrelated pointer click', async () => {
@@ -287,6 +292,26 @@ describe('AdminDepartmentPicker', () => {
     })
     expect(wrapper.find('[data-testid="admin-department-picker-option-dept-alpha"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="admin-department-picker-option-dept-beta"]').exists()).toBe(false)
+  })
+
+  it('keeps an ordinary deep-link label independent of a newer search and emits only the chosen ID', async () => {
+    vi.useFakeTimers()
+    const initial = deferred<Awaited<ReturnType<typeof optionsResponse>>>()
+    mockGet.mockReturnValueOnce(initial.promise).mockImplementationOnce(() => optionsResponse([alpha]))
+    const wrapper = mountPicker(beta.external_id)
+    const trigger = wrapper.get('[data-testid="admin-department-picker-trigger"]')
+    await trigger.trigger('click')
+    await wrapper.get('[data-testid="admin-department-picker-search"]').setValue('alpha')
+    await vi.advanceTimersByTimeAsync(300)
+    initial.resolve(await optionsResponse([beta], { selected: beta }))
+    await flushPromises()
+    expect(trigger.text()).toBe(beta.display_path)
+    expect(wrapper.find('[data-testid="admin-department-picker-option-dept-beta"]').exists()).toBe(false)
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(wrapper.emitted('change')).toBeUndefined()
+    await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+    expect(wrapper.emitted('change')).toEqual([[alpha.external_id]])
+    expect(wrapper.emitted('select')).toEqual([[alpha]])
   })
 
   it('retries an uncached failed deep-link selection with selected_id when reopened', async () => {
@@ -340,6 +365,7 @@ describe('AdminDepartmentPicker', () => {
     await wrapper.get('[data-testid="admin-department-picker-all"]').trigger('click')
     expect(wrapper.emitted('update:modelValue')).toEqual([['']])
     expect(wrapper.emitted('change')).toEqual([['']])
+    expect(wrapper.emitted('select')).toEqual([[null]])
   })
 
   it('uses compact indexed pagination for multi-page options', async () => {
@@ -353,6 +379,33 @@ describe('AdminDepartmentPicker', () => {
     expect(pagination.props('pageSize')).toBe(20)
     expect(pagination.props('total')).toBe(21)
     expect(pagination.props('layout')).toBe('prev, slot, next')
+  })
+
+  it('blocks old pagination and selection as soon as a new search is typed', async () => {
+    vi.useFakeTimers()
+    mockGet
+      .mockImplementationOnce(() => optionsResponse([alpha], { total: 41 }))
+      .mockImplementation(() => optionsResponse([beta]))
+    const wrapper = mountPicker('', { allowAll: false })
+    await wrapper.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
+    await flushPromises()
+
+    const search = wrapper.get('[data-testid="admin-department-picker-search"]')
+    await search.setValue('dept')
+    await vi.advanceTimersByTimeAsync(150)
+    await search.setValue('  dept-beta  ')
+    await clickPickerPage(wrapper, 'next')
+    await search.trigger('keydown', { key: 'Enter' })
+    await vi.advanceTimersByTimeAsync(299)
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('change')).toBeUndefined()
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(mockGet).toHaveBeenLastCalledWith('/admin/users/department-options', {
+      params: { q: 'dept-beta', page: 1, page_size: 20 },
+    })
+    expect(wrapper.text()).toContain(beta.display_path)
   })
 
   it('keeps the current options visible while the next page is loading', async () => {
@@ -383,10 +436,11 @@ describe('AdminDepartmentPicker', () => {
     expect(wrapper.getComponent(ElPagination).props('currentPage')).toBe(2)
   })
 
-  it('keeps the current options and page when the next page fails', async () => {
+  it('keeps the current options and page on failure and retries the same page', async () => {
     mockGet
       .mockImplementationOnce(() => optionsResponse([alpha], { total: 21 }))
       .mockRejectedValueOnce(new Error('synthetic option page failure'))
+      .mockImplementationOnce(() => optionsResponse([beta], { total: 21, page: 2 }))
     const wrapper = mountPicker('', { allowAll: false })
 
     await wrapper.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
@@ -396,6 +450,61 @@ describe('AdminDepartmentPicker', () => {
     expect(wrapper.find('[data-testid="admin-department-picker-option-dept-alpha"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="admin-department-picker-error"]').text()).toContain('synthetic option page failure')
     expect(wrapper.getComponent(ElPagination).props('currentPage')).toBe(1)
+
+    await clickPickerPage(wrapper, 'next')
+    expect(mockGet).toHaveBeenLastCalledWith('/admin/users/department-options', {
+      params: { page: 2, page_size: 20 },
+    })
+    expect(wrapper.getComponent(ElPagination).props('currentPage')).toBe(2)
+    expect(wrapper.find('[data-testid="admin-department-picker-error"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain(beta.display_path)
+  })
+
+  it.each(['success', 'failure'])('ignores stale page %s and completion during a newer search', async (outcome) => {
+    vi.useFakeTimers()
+    const page = deferred<Awaited<ReturnType<typeof optionsResponse>>>()
+    const search = deferred<Awaited<ReturnType<typeof optionsResponse>>>()
+    mockGet
+      .mockImplementationOnce(() => optionsResponse([alpha], { total: 21 }))
+      .mockReturnValueOnce(page.promise)
+      .mockReturnValueOnce(search.promise)
+    const wrapper = mountPicker('', { allowAll: false })
+    await wrapper.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
+    await flushPromises()
+    await clickPickerPage(wrapper, 'next')
+    await wrapper.get('[data-testid="admin-department-picker-search"]').setValue('beta')
+    await vi.advanceTimersByTimeAsync(300)
+
+    if (outcome === 'success') page.resolve(await optionsResponse([beta], { total: 21, page: 2 }))
+    else page.reject(new Error('stale page'))
+    await flushPromises()
+    expect(wrapper.getComponent(ElPagination).props('disabled')).toBe(true)
+    expect(wrapper.getComponent(ElPagination).props('currentPage')).toBe(1)
+    expect(wrapper.find('[data-testid="admin-department-picker-error"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain(alpha.display_path)
+
+    search.resolve(await optionsResponse([beta]))
+    await flushPromises()
+    expect(wrapper.text()).toContain(beta.display_path)
+    expect(wrapper.text()).not.toContain(alpha.display_path)
+  })
+
+  it('focuses search before the first page arrives and ignores its failure after typing', async () => {
+    vi.useFakeTimers()
+    const initial = deferred<Awaited<ReturnType<typeof optionsResponse>>>()
+    mockGet.mockReturnValueOnce(initial.promise).mockImplementationOnce(() => optionsResponse([beta]))
+    const wrapper = mountPicker('', { attachToDocument: true, allowAll: false })
+    await wrapper.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
+    await flushPromises()
+    const search = wrapper.get('[data-testid="admin-department-picker-search"]')
+    expect(document.activeElement).toBe(search.element)
+    await search.setValue('beta')
+    initial.reject(new Error('obsolete load'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-department-picker-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="admin-department-picker-empty"]').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(wrapper.text()).toContain(beta.display_path)
   })
 
   it('cancels a debounced search on Escape and restores trigger focus', async () => {
