@@ -1,0 +1,163 @@
+# AE 交付工具的软件质量检查 v1
+
+`deploy/ae-delivery assure` 检查本机受信工具检出。它使用合成输入，始终返回 `deployment_authorized=false`。应用交付仍走[原 v1 订单流程](ae-delivery.md)。工具模式不接受业务订单。可选的 [业务候选核对](#下一单业务候选怎样使用) 只读本单 v1 验收记录。两种模式都不接受采集参数或历史工具测试结果，不签发 `start`、`merge` 或 `gate` 回执。
+
+## 先固定版本和判据
+
+1. 持有人在执行前核对完整候选提交、树、`deploy/ae-delivery version` 的 `tool` 和[判据原件](delivery/assurance-v1.json)的**文件字节**摘要。在受信记录中独立留存这四项。下文的 `C`、`T` 是 40 位小写 Git ID，`H…` 是 `sha256:` 加 64 位小写十六进制。核实的四项分别填入 `C`、`T`、`AE_TOOL`、`AE_CRITERIA`。不要用待验输出自填受信值。
+2. 在经核对的工具仓库根目录运行。`assure` 对照本机 HEAD、树及相关文件，检查工具指纹、判据版本和合成夹具摘要。使用干净的受信 Python、Git、源码和隔离环境，不安装包。质量检查需要仓库中的 `deploy/test/delivery_support.py`。旧订单继续用原受信版本的入口和整个 `delivery/` 目录，不能改订单指纹续跑。
+3. 在仓库外的本机私有目录保存原始输出和失败记录。先跑下列命令。退出码沿用原入口，非零即停。
+
+```sh
+umask 077
+deploy/ae-delivery assure --offline --commit "$C" --tree "$T" \
+  --tool "$AE_TOOL" --criteria "$AE_CRITERIA"
+python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
+```
+
+`deploy-static` 保留原全套检查，另以[独立固定的两个摘要](../.github/workflows/ci.yml)运行 `--offline`。CI 的结果是 `quality=offline-only`、`reviews.status=not-checked`。测试中的模型、会话和原件全是合成数据。CI 不请求模型。提交中的固定值可以随提交一起被改动，不能替代持有人的独立批准。
+
+## 判据和反证
+
+| 要求 | 正例 | 反例及需要观察的行为 |
+| --- | --- | --- |
+| `probe-ratio` | 请求 10m/64Mi，比例上限 1.2，限制 12m/76Mi 合规 | 13m/76Mi 只拒 CPU，12m/77Mi 只拒内存，100m/256Mi 同时拒两项。逐项核 Container、索引、资源、ratio、6/5 边界和完整报告，输入不变，无状态写入。 |
+| `ordered-views` | 打开、筛选、清空，完成进度 1、2、3 | 相同终态，筛选时提前显示全部行。第二步持久化失败，进度保持 1，阻断再领和合并。另一个变异仅把进度提前到 2、2、3，终态正确仍应检出。 |
+
+每次都新建私有副本和独立进程，调用真实入口。页面样本是脱敏状态向量，检查观察顺序和交付判断，不访问页面。`expect` 和 `observed` 分列冻结。对照实际响应全文、逐次状态、领取编号、头指针及新增事件内容和顺序。`trials.controls` 和 `trials.killed` 保留输入摘要、实测值、调用顺序及返回码和原因、执行位置和证据摘要。顺序场景走 `plan --offline` 到合并，再确认 `gate` 拒绝。全套中的[综合用例](test/test_delivery_assurance.py)另走合成 Git 起点、正式计划、预演回执、失败续领和最终重检。
+
+先跑完全部未改对照。每个变异只跑绑定的场景，保持同组业务输入，按副本重算工具指纹并核对本次生成的动态编号。必须唯一定位并加载目标模块、命中指定函数和判断、只出现预先列出的精确差异。CPU 漏检时双错的顶层拒绝原因不变，仍须检出少报的一项。存活、无变化、未执行、定位或装载错误、超时、错误断言和其他失败全部阻断。这里的覆盖只针对清单列出的场景和变异，临时目录和进程隔离不能防御恶意工具源码。
+
+## 独立双审
+
+完整模式会重新执行全部确定性检查。由独立主责核验真实身份、准入模型及别名、原生任务分派与时间、上下文隔离、报告内容、裁定和证据。模型、原件和索引均不进 Git。工具只核对外部锚覆盖的内容和一致性，始终返回 `issuer_authenticated=false`。若提交方同时控制原件与受信锚，本机摘要无法证明签发人或评审独立性。
+
+1. 主责独立生成并留存本轮唯一的 `ROUND`，例如 `python3 -IBS -c 'import secrets; print("sha256:" + secrets.token_hex(32))'`。固定下列 `subject`，核实实现者原件并封存。主责在两个不同新会话中分别给出同一目标、轮次和评审范围，双方初审封存前不分享彼此结论。每人使用实际准入的模型标识，努力等级不计入模型差异。
+2. 由主责在工具树外创建独占目录 `B`（0700），文件 0600，无链接。将三个角色 `implementation`、`first`、`second` 的脱敏原生消息对象和报告原件分别按原字节保存为 `角色.done.json`、`角色.report.json`。不重排键、不改变换行。报告路径保留原生 `payload.reportPath` 的绝对路径，工具只读取固定文件名，不打开原件里指定的路径。
+3. 全部时间是正整数 UTC Unix 秒。每个角色满足 `opened_at ≤ 报告 at ≤ sealed_at`，两位评审的开始秒严格晚于实现封存秒。两份初审都封存后才可共享，`shared_at` 严格晚于封存秒。主责按真实时点记录，不能调时间迁就检查。
+
+下例是字段模板。完整、可执行的合成形状见 [example 和 seal 测试](test/test_delivery_peers.py)。测试签发逻辑仅用于反例，不能生成真实评审证据。
+
+```json
+{"version":1,"scope":"tool","commit":"C","tree":"T","tool":"Htool","criteria":"Hcriteria"}
+```
+
+将 `SUBJECT` 替换成上述对象。原生 `worker_done` 消息保留全部字段。检查使用以下字段，`from` 和 `session` 接受规范小写 UUID 或带 `orca_session_id:` 前缀的同一 UUID。
+
+```json
+{"type":"worker_done","from":"orca_session_id:00000000-0000-4000-8000-000000000002",
+ "payload":{"taskId":"task_sample2","dispatchId":"ctx_sample2","outcome":"succeeded",
+ "reportPath":"/private/sample/first.json",
+ "workerSettings":{"runtime":{"source":"admitted","model":"model-a","effort":"high"}}}}
+```
+
+实现报告至少含下例前五个字段。初审必须提供完整结构。`AC1` 检查变异，`AC2` 检查判据与行为，`AC3` 检查双审约束，`AC4` 检查入口、兼容性与 CI。每项填写实际检查和观测的简短单行文本。`result` 只能为 `clear` 或 `finding`，并与该项问题清单吻合。第二位评审必须独立产出报告。
+
+```json
+{"session":"orca_session_id:00000000-0000-4000-8000-000000000002",
+ "taskId":"task_sample2","dispatchId":"ctx_sample2","subject":"SUBJECT","at":1700000021,
+ "phase":"independent","round":"Hround",
+ "checks":{
+   "AC1":{"check":"移除 CPU 拒绝","observed":"仅余内存违规","result":"clear"},
+   "AC2":{"check":"第二步状态","observed":"进度仍为一","result":"finding"},
+   "AC3":{"check":"复用同一会话","observed":"被拒绝","result":"clear"},
+   "AC4":{"check":"离线入口","observed":"未核外部评审","result":"clear"}},
+ "findings":[{"id":"F1","ac":"AC2","detail":"筛选场景停在第二步",
+              "evidence":{"check":"读取状态","observed":"出现停止记录"}}]}
+```
+
+主责将裁定写为 `decision.json`，`reports` 绑定三个原始报告的文件摘要。每个问题按角色和编号恰好裁定一次。只有同版复核排除的问题可用 `dismissed`，列出原因、复核时间和不同于原问题的复核证据。无问题时 `resolutions` 为 `[]`。待修、未复核或证据不全均停。需改代码时保留旧记录，在新提交上重新固定四项、生成新轮次、重新双审并在报告中复核原问题，禁止携带旧结论放行。
+
+```json
+{"subject":"SUBJECT","round":"Hround","at":1700000090,"verdict":"accept",
+ "reports":{"implementation":"Hi","first":"Hf","second":"Hs"},
+ "evidence":{"check":"逐项核对两份报告","observed":"无待修项"},
+ "resolutions":[{"role":"first","finding":"F1","decision":"dismissed",
+   "reason":"该样本故意在第二步注入错态","rechecked_at":1700000085,
+   "evidence":{"check":"独立重跑正反例","observed":"正例完成，反例只在第二步停止"}}]}
+```
+
+主责从已独立核准的原件计算每个文件的摘要，例如 `shasum -a 256 < "$B/first.done.json"`，取摘要并补 `sha256:` 前缀。索引 `index.json` 按以下形状固定。任务、分派、会话和原始报告路径须各自独立。原生模型标识使用已核实的小写标识符，两个评审模型必须不同，至少一种异于实现模型。
+
+```json
+{"version":1,"subject":"SUBJECT","round":"Hround","shared_at":1700000080,"decision":"Hdecision",
+ "sources":{
+  "implementation":{"session":"00000000-0000-4000-8000-000000000001",
+   "taskId":"task_sample1","dispatchId":"ctx_sample1","reportPath":"/private/sample/implementation.json",
+   "opened_at":1700000010,"sealed_at":1700000019,"receipt":"HiDone","report":"Hi"},
+  "first":{"session":"00000000-0000-4000-8000-000000000002",
+   "taskId":"task_sample2","dispatchId":"ctx_sample2","reportPath":"/private/sample/first.json",
+   "opened_at":1700000020,"sealed_at":1700000052,"receipt":"HfDone","report":"Hf"},
+  "second":{"session":"00000000-0000-4000-8000-000000000003",
+   "taskId":"task_sample3","dispatchId":"ctx_sample3","reportPath":"/private/sample/second.json",
+   "opened_at":1700000030,"sealed_at":1700000053,"receipt":"HsDone","report":"Hs"}}}
+```
+
+主责复查索引后，在独立受信记录中保存 `shasum -a 256 < "$B/index.json"` 的带前缀摘要。验证时从该记录取得 `ANCHOR` 及事先固定的 `ROUND` 和四项目标参数。不要在验证命令中对收到的待验索引现算锚。相同轮次可复核原件，换版本或换目标必须重新取得独立原件和锚。
+
+```sh
+deploy/ae-delivery assure --commit "$C" --tree "$T" \
+  --tool "$AE_TOOL" --criteria "$AE_CRITERIA" \
+  --reviews "$B" --round "$ROUND" --anchor "$ANCHOR"
+```
+
+仅 `quality=evidence-consistent` 且 `reviews.status=originals-consistent` 表示本次三项软件检查一致。没有任何发布含义。
+
+## 下一单业务候选怎样使用
+
+单独运行 `assure --offline` 或核工具双审时，`subject.scope=tool`，`application_receipt=null`。固定工具版本的 `check_source`、合成场景和工具评审 AC1 至 AC4 只覆盖工具。即使它们全部通过，新业务仍需冻结自己的 AC、执行自己的用例、取得自己的异构双审与裁定。`--application` 复用 v1 日志和原件核对，不执行应用、不修改订单或日志。完整的[双检出合成回归](test/test_delivery_assurance.py)见 `test_separate_application_requires_its_own_frozen_cases_receipts_and_peers`。
+
+### 开发前和构建后
+
+`D` 指向上面已固定版本的工具，`APP` 指向独立应用检出。按[下单说明](ae-delivery.md)准备私有目录 `R`、起点意向和受管及全部运行观察。此时不需要候选、套件、镜像或评审。
+
+```sh
+D="$PWD/deploy/ae-delivery"
+S="$R/state"
+O="$R/order.json"
+"$D" start --repo "$APP" --state "$S" --order "$R/intent.json" \
+  --live "$R/before.json" >"$R/start.json"
+```
+
+保管首条 `head`。确定业务候选完整提交 `APP_C` 后，用下列方式核对其树。不要把工具 HEAD 或应用当前 HEAD 当作候选。
+
+```sh
+APP_T=$(git --no-lazy-fetch --no-replace-objects -c core.fsmonitor=false \
+  -C "$APP" rev-parse --verify "$APP_C^{tree}")
+```
+
+**业务实测前**独立审定并封存 `$R/suite.json`。`start` 是首条 `head`，`commit/tree` 为 `APP_C/APP_T`，`executor` 是经核对的业务用例实现摘要。每项业务 AC 给出预期和正反例 ID，完整覆盖有序 `cases` 且没有交叉或重复。下例只检查 HTTP 状态。若须核中间状态、原因或副作用，应逐步冻结包含这些事实的状态向量摘要，由获准执行器从真实观察独立计算 `actual`，逐步留原件。
+
+```json
+{"version":1,"start":"Hstart","commit":"Capp","tree":"Tapp","executor":"Hexecutor",
+ "requirements":{"visibility":{"expect":"仅所有者可读取私有内容",
+   "positive":["allowed"],"negative":["denied"]}},
+ "cases":[{"id":"allowed","steps":[{"id":"read","mode":"read","expect":200}]},
+          {"id":"denied","steps":[{"id":"read","mode":"read","expect":403}]}]}
+```
+
+独立保存 `shasum -a 256 < "$R/suite.json"` 对应的带前缀摘要 `Hsuite`。构建完成后才填写完整 v1 订单。沿用 `Hstart`、`candidate=APP_C`、`suite=Hsuite` 和完全相同的 `cases`，另填实际制品、环境、夹具、原发布和探针等原有字段。用新观察计划、登记已获准的预演，再按[领取与记录](ae-delivery.md#领取记录和续跑)逐步完成本单所有实测。禁止用 `plan --offline` 或本工具的样本代替。
+
+```sh
+"$D" plan --order "$O" --state "$S" --repo "$APP" --live "$R/live.json" \
+  --export "$R/export.json" >"$R/plan.json"
+"$D" admission --order "$O" --state "$S" --receipt "$R/dry-run.json"
+# 完成每步 claim、外部实测、finish，必要时按原合同核准 resume。停点和冲突不得跳过。
+"$D" status --order "$O" --state "$S" >"$R/status.json"
+```
+
+### 业务双审和合并前核对
+
+主责取本次业务实现者和两次全新独立评审的原件，按上节重新签发轮次及锚。三方 `subject` 改为 `{"version":1,"scope":"application","commit":"Capp","tree":"Tapp","tool":"Htool","criteria":"Hsuite"}`。实现报告时间不得早于本单起点。初审 `checks` 必须逐项覆盖业务 `requirements` 的全部键（例中为 `visibility`），问题的 `ac` 也用这些键。裁定须在本单实测完成后核对执行器、实际证据与副作用，在 `decision.json` 额外加入 `"acceptance":{"order":"Horder","head":"Hhead"}`。两值分别来自本单 `plan.json` 的 `order` 和合并前 `status.json` 的 `head`。从业务独立受信记录取得 `APP_ROUND`、`APP_ANCHOR`，`APP_REVIEWS` 为新原件目录。
+
+```sh
+"$D" assure --commit "$C" --tree "$T" --tool "$AE_TOOL" --criteria "$AE_CRITERIA" \
+  --application "$R/suite.json" --order "$O" --state "$S" --repo "$APP" \
+  --reviews "$APP_REVIEWS" --round "$APP_ROUND" --anchor "$APP_ANCHOR"
+```
+
+验收方逐项比对 `subject.scope=application`、候选提交与树、`Hsuite`、`application_receipt` 和本单双审结论。`tool_source` 与 `trials.scope=tool` 始终只描述工具。离线模式、原工具双审、错检出、错树、缺少正反例、未完成或已领合并挑战的日志均不能通过这一步。仍须按[发布前重新核对](ae-delivery.md#发布前重新核对)执行原 `merge`、取得两份新的独立证据并 `gate`。v1 的单项检查和 `gate` 不会反向证明已完成业务双审。目标平台实证、原件真实性和操作授权仍须另核。
+
+## 增补工具检查要求
+
+先在判据中登记独立 ID、互斥的正反例、输入、精确预期和副作用。每个样本只归属一项，不能遗漏、重名或用同一输入给出冲突预期。新场景在 [trials.py](delivery/trials.py) 中补真实命令、逐步观察和完整断言，并在 [assurance.py](delivery/assurance.py) 校验覆盖。定点变异在 [experiments.py](delivery/experiments.py) 登记模块、函数、唯一表达式、替换和目标断言，在判据的 `mutations` 中只列关联样本和允许的差异。先验证已知错实现能被拒绝，再复核冻结原件、更新 CI 固定值并跑全套。不兼容的结构另起判据版本，保留旧工具与原单绑定。

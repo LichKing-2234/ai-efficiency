@@ -323,9 +323,12 @@ class Progress:
             getattr(self, action)(data)
             return
         require(action in ("merge", "consume", "collected", "verified", "rejected"), "unknown-event")
+        self.require_complete()
+        self.review(action, data, at)
+
+    def require_complete(self):
         require(self.position == len(self.steps) and not self.stop and not self.pending and
                 list(self.completed) == [c["id"] for c in self.order["cases"]], "incomplete-suite")
-        self.review(action, data, at)
 
     def check_attempt(self, snapshot=None):
         require(self.attempt and self.attempt["live"] and self.attempt["export"], "incomplete-review")

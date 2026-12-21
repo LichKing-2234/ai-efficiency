@@ -46,6 +46,10 @@ def verify_blobs(command, root, env, owners):
                 proc.kill()
 
 
+def checkout_identity(root, gitdir):
+    return fingerprint([(str(p), p.stat().st_dev, p.stat().st_ino) for p in (root, gitdir)])
+
+
 def graph(repo, live, candidate, base=None, expected_repo=None):
     require(repo and str(repo).strip(), "explicit-application-checkout-required")
     root = Path(repo).resolve(strict=True)
@@ -69,7 +73,7 @@ def graph(repo, live, candidate, base=None, expected_repo=None):
 
     require(Path(git("rev-parse", "--show-toplevel")).resolve() == root, "invalid-repo-root")
     gitdir = Path(git("rev-parse", "--absolute-git-dir")).resolve()
-    identity = fingerprint([(str(p), p.stat().st_dev, p.stat().st_ino) for p in (root, gitdir)])
+    identity = checkout_identity(root, gitdir)
     require(expected_repo is None or expected_repo == identity, "release-drift", field="repo")
     require(git("rev-parse", "--is-shallow-repository") == "false", "shallow-graph")
     common = root / git("rev-parse", "--git-common-dir")

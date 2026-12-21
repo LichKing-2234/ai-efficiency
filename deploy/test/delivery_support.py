@@ -81,7 +81,8 @@ class Sandbox(unittest.TestCase):
         self.env = {"HOME": str(self.root), "PATH": str(self.bin), "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
                     "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
-                    "GIT_NO_REPLACE_OBJECTS": "1"}
+                    "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false"}
         self.repo.mkdir()
         hooks = self.root / "empty-hooks"
         hooks.mkdir()

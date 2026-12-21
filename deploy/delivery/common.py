@@ -90,9 +90,14 @@ def fingerprint(value):
     return "sha256:" + hashlib.sha256(canonical(value)).hexdigest()
 
 
-def tool_version():
+def tool_files(root=ROOT):
+    return [root.parent / "ae-delivery", *sorted(root.glob("*.py")),
+            *sorted(root.glob("assurance-v*.json"))]
+
+
+def tool_version(root=ROOT):
     # Pin the code that executes, independent of either Git checkout's HEAD.
-    files = [ROOT.parent / "ae-delivery", *sorted(ROOT.glob("*.py"))]
+    files = tool_files(root)
     return fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
 
 

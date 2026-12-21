@@ -36,6 +36,7 @@ def parse():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("version", "fingerprint this trusted tool"),
+        ("assure", "check this tool offline, optionally binding independent review originals"),
         ("start", "freeze the pre-build starting commit and current release"),
         ("compare", "compare explicit application Git history and release observations"),
         ("resources", "check the temporary probe against both namespace lists"),
@@ -50,6 +51,18 @@ def parse():
     ):
         sub = commands.add_parser(name, help=description, allow_abbrev=False)
         if name == "version":
+            continue
+        if name == "assure":
+            for option in ("--commit", "--tree", "--tool", "--criteria"):
+                sub.add_argument(option, required=True)
+            mode = sub.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--offline", action="store_true", help="no external review check")
+            mode.add_argument("--reviews", help="private directory of independently anchored originals")
+            sub.add_argument("--anchor")
+            sub.add_argument("--round")
+            sub.add_argument("--application", help="frozen business suite for a separate v1 order")
+            for option in ("--repo", "--order", "--state"):
+                sub.add_argument(option)
             continue
         sub.add_argument("--order", required=True)
         if name not in ("compare", "resources"):
@@ -252,6 +265,9 @@ def run(args):
     command = args.command
     if command == "version":
         return {"version": 1, "tool": tool_version()}
+    if command == "assure":
+        from delivery.assurance import assure
+        return assure(args)
     order = validate_order(read(args.order), starting=command == "start")
     if command == "start":
         return start(args, order)
