@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 )
 
 type previewLatencyProvider struct {
+	batchGate    <-chan struct{}
+	batchStarted chan struct{}
+	groupUsage   func(relay.TeamUsageSummaryParams) []relay.GroupUsageStat
+	hourlyTrend  []relay.UsageTrendPoint
 	*planningFactsTestProvider
 	mu            sync.Mutex
 	reads         map[string]int
@@ -55,6 +60,14 @@ func (p *previewLatencyProvider) GetBatchUserUsageStats(ctx context.Context, use
 			return nil, ctx.Err()
 		}
 	}
+	if p.batchStarted != nil {
+		close(p.batchStarted)
+		select {
+		case <-p.batchGate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if p.batchErr != nil {
 		return nil, p.batchErr
 	}
@@ -72,9 +85,12 @@ func (p *previewLatencyProvider) GetUsageTrendForUsers(ctx context.Context, _ []
 	return nil, errors.New("synthetic advisory timeout")
 }
 
-func (p *previewLatencyProvider) GetUserGroupUsage(ctx context.Context, id int64, _ relay.TeamUsageSummaryParams) ([]relay.GroupUsageStat, error) {
+func (p *previewLatencyProvider) GetUserGroupUsage(ctx context.Context, id int64, params relay.TeamUsageSummaryParams) ([]relay.GroupUsageStat, error) {
 	if err := p.recordRead(ctx, "group usage", p.delay); err != nil {
 		return nil, err
+	}
+	if p.groupUsage != nil {
+		return p.groupUsage(params), nil
 	}
 	return []relay.GroupUsageStat{{GroupID: 101, ActualCost: float64(id - 1000), TotalTokens: id}}, nil
 }
@@ -82,6 +98,9 @@ func (p *previewLatencyProvider) GetUserGroupUsage(ctx context.Context, id int64
 func (p *previewLatencyProvider) GetUserUsageTrend(ctx context.Context, _ int64, _ relay.TeamMemberTrendParams) ([]relay.UsageTrendPoint, error) {
 	if err := p.recordRead(ctx, "hourly trend", 2*p.delay); err != nil {
 		return nil, err
+	}
+	if p.hourlyTrend != nil {
+		return p.hourlyTrend, nil
 	}
 	return []relay.UsageTrendPoint{{Date: "2026-12-20 02:00", Requests: 120}}, nil
 }
@@ -106,7 +125,8 @@ func (p *previewLatencyProvider) ListUserAPIKeys(ctx context.Context, id int64) 
 	return []relay.APIKey{{ID: id + 1000, UserID: id, GroupID: groupID, Status: "active"}}, nil
 }
 
-func TestReplanPreviewOverlapsGlobalRankingWithCandidateReads(t *testing.T) {
+func newPreviewLatencyFixture(t *testing.T) (*Service, *previewLatencyProvider, int, []int, []Assignment) {
+	t.Helper()
 	ctx := context.Background()
 	client := testdb.Open(t)
 	department := "dept-alpha"
@@ -153,12 +173,18 @@ func TestReplanPreviewOverlapsGlobalRankingWithCandidateReads(t *testing.T) {
 	}), nil).WithCache(cache)
 	svc.now = func() time.Time { return time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC) }
 
-	review := func(assignments []Assignment) (*Plan, error) {
-		return svc.Replan(ctx, mapping.ID, managedIDs, assignments, nil, nil, nil, nil)
-	}
 	zero := []Assignment{
 		{Index: 0, TargetGroupID: 101, UserIDs: managedIDs, DesiredAccounts: []AccountIntent{{AccountID: 71, Priority: 1}}},
 		{Index: 1, TargetGroupID: 102, DesiredAccounts: []AccountIntent{{AccountID: 72, Priority: 1}}},
+	}
+	return svc, provider, mapping.ID, managedIDs, zero
+}
+
+func TestReplanPreviewOverlapsGlobalRankingWithCandidateReads(t *testing.T) {
+	ctx := context.Background()
+	svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
+	review := func(assignments []Assignment) (*Plan, error) {
+		return svc.Replan(ctx, mappingID, managedIDs, assignments, nil, nil, nil, nil)
 	}
 	cold, err := review(zero)
 	if err != nil {
@@ -229,7 +255,7 @@ func TestReplanPreviewOverlapsGlobalRankingWithCandidateReads(t *testing.T) {
 
 	beforeConfirm := provider.readCounts()
 	provider.keyGroup = 102
-	_, err = svc.ExecuteReplan(ctx, mapping.ID, ExecuteRequest{
+	_, err = svc.ExecuteReplan(ctx, mappingID, ExecuteRequest{
 		PreviewRequest:                  PreviewRequest{Assignments: zero, SelectedUserIDs: managedIDs},
 		ExpectedRelationshipFingerprint: warm.RelationshipFingerprint,
 		OperationKey:                    "preview-latency-stale",
@@ -252,5 +278,188 @@ func TestReplanPreviewOverlapsGlobalRankingWithCandidateReads(t *testing.T) {
 	provider.keyErr = errors.New("synthetic key failure")
 	if plan, err := review(zero); plan != nil || err == nil || !strings.Contains(err.Error(), "fingerprint relay relationships") {
 		t.Fatalf("API key failure = (%v, %v), want fail-closed fingerprint error", plan != nil, err)
+	}
+}
+
+func TestReplanPreviewChoosesUsageWindowsAfterGlobalRead(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		before, after      time.Time
+		startDate, endDate string
+		wantRPM            int64
+	}{
+		{"completed hour", time.Date(2026, 12, 21, 11, 59, 59, 0, time.UTC), time.Date(2026, 12, 21, 12, 0, 1, 0, time.UTC), "2026-11-22", "2026-12-21", 10},
+		{"new UTC day", time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC), time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC), "2026-11-23", "2026-12-22", 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
+			var clock atomic.Int64
+			clock.Store(tc.before.Unix())
+			svc.now = func() time.Time { return time.Unix(clock.Load(), 0).UTC() }
+			batchGate := make(chan struct{})
+			provider.batchStarted = make(chan struct{})
+			provider.batchGate = batchGate
+			provider.keyStarted = make(chan struct{}, 1)
+			windows := make(chan relay.TeamUsageSummaryParams, len(managedIDs))
+			provider.groupUsage = func(params relay.TeamUsageSummaryParams) []relay.GroupUsageStat {
+				windows <- params
+				if params.StartDate != tc.startDate || params.EndDate != tc.endDate {
+					return []relay.GroupUsageStat{{GroupID: 101, ActualCost: 1, TotalTokens: 60}}
+				}
+				return []relay.GroupUsageStat{{GroupID: 101, ActualCost: 10, TotalTokens: 600}}
+			}
+			provider.hourlyTrend = []relay.UsageTrendPoint{
+				{Date: "2026-12-21 10:00", Requests: 60},
+				{Date: "2026-12-21 11:00", Requests: 600},
+			}
+			type result struct {
+				plan *Plan
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				plan, err := svc.Replan(ctx, mappingID, managedIDs, zero, nil, nil, nil, nil)
+				done <- result{plan, err}
+			}()
+			select {
+			case <-provider.batchStarted:
+			case <-ctx.Done():
+				t.Fatal("global usage did not start")
+			}
+			// The deployed baseline waits for global usage before starting any
+			// candidate read. Let that version proceed even without a key read.
+			select {
+			case <-provider.keyStarted:
+			case <-time.After(100 * time.Millisecond):
+			}
+			clock.Store(tc.after.Unix())
+			close(batchGate)
+			actual := <-done
+			if actual.err != nil {
+				t.Fatal(actual.err)
+			}
+			close(windows)
+			if len(windows) != len(managedIDs) || len(actual.plan.Candidates) != len(managedIDs) {
+				t.Fatalf("got %d Group usage requests and %d candidates for %d managed users", len(windows), len(actual.plan.Candidates), len(managedIDs))
+			}
+			for window := range windows {
+				if window.StartDate != tc.startDate || window.EndDate != tc.endDate {
+					t.Errorf("scoped range %s to %s, want %s to %s", window.StartDate, window.EndDate, tc.startDate, tc.endDate)
+				}
+			}
+			if got := actual.plan.Assignments[0].PeakRpmSum; got != tc.wantRPM*int64(len(managedIDs)) {
+				t.Errorf("PeakRpmSum=%d, want %d", got, tc.wantRPM*int64(len(managedIDs)))
+			}
+			for i, candidate := range actual.plan.Candidates {
+				if candidate.RpmPeak == nil || *candidate.RpmPeak != tc.wantRPM || candidate.RangeCost != 10 || candidate.RangeTokens != 600 || candidate.UserID != managedIDs[i] {
+					t.Errorf("candidate %d usage or equal-cost ordering changed: cost=%v tokens=%v RPM=%v", candidate.UserID, candidate.RangeCost, candidate.RangeTokens, candidate.RpmPeak)
+				}
+			}
+		})
+	}
+}
+
+type previewFallbackProvider struct {
+	*planningFactsTestProvider
+	keys *previewLatencyProvider
+}
+
+func (p previewFallbackProvider) ListUserAPIKeys(ctx context.Context, id int64) ([]relay.APIKey, error) {
+	return p.keys.ListUserAPIKeys(ctx, id)
+}
+
+func (p previewFallbackProvider) GetUsageStats(ctx context.Context, id int64, _, _ time.Time) (*relay.UsageStats, error) {
+	if err := p.keys.recordRead(ctx, "fallback usage", 0); err != nil {
+		return nil, err
+	}
+	return &relay.UsageStats{TotalCost: float64(id - 1000), TotalTokens: id}, nil
+}
+
+type previewTrendFallbackProvider struct {
+	previewFallbackProvider
+}
+
+func (p previewTrendFallbackProvider) GetBatchUserUsageStats(context.Context, []int64, relay.TeamUsageSummaryParams) (map[int64]relay.TeamUserUsageStats, error) {
+	return map[int64]relay.TeamUserUsageStats{}, nil
+}
+
+func (p previewTrendFallbackProvider) GetUsageTrendForUsers(_ context.Context, ids []int64, _ relay.TeamMemberTrendParams) (map[int64][]relay.UsageTrendPoint, error) {
+	out := make(map[int64][]relay.UsageTrendPoint, len(ids))
+	for _, id := range ids {
+		out[id] = []relay.UsageTrendPoint{{TotalTokens: int64Pointer(id), ActualCost: float64(id - 1000)}}
+	}
+	return out, nil
+}
+
+func TestReplanPreviewPreservesUsageWithoutGroupCapability(t *testing.T) {
+	for _, trendFallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("trend fallback=%t", trendFallback), func(t *testing.T) {
+			ctx := context.Background()
+			svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
+			legacy := previewFallbackProvider{planningFactsTestProvider: provider.planningFactsTestProvider, keys: provider}
+			var resolved relay.Provider = legacy
+			if trendFallback {
+				resolved = previewTrendFallbackProvider{previewFallbackProvider: legacy}
+			}
+			svc.resolver = planningFactsTestResolver(func(context.Context, int) (relay.Provider, error) {
+				return resolved, nil
+			})
+			plan, err := svc.Replan(ctx, mappingID, managedIDs, zero, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.Assignments[0].TotalCost != 120 || plan.Assignments[0].PeakRpmSum != 0 || len(plan.Candidates) != 15 {
+				t.Fatalf("fallback totals or candidate count changed: %+v", plan.Assignments[0])
+			}
+			highest := plan.Candidates[0]
+			if !highest.UsageKnown || highest.UserID != managedIDs[14] || highest.RangeCost != 15 || highest.RangeTokens != 1015 || highest.GlobalTokenRank != 1 {
+				t.Fatalf("highest fallback candidate: %+v", highest)
+			}
+			want := 15
+			if trendFallback {
+				want = 0
+			}
+			if got := provider.reads["fallback usage"]; got != want {
+				t.Fatalf("per-user fallback calls=%d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestReplanPreviewCancelsWithoutStartingCandidateUsage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
+	provider.batchStarted = make(chan struct{})
+	provider.batchGate = make(chan struct{})
+	type result struct {
+		plan *Plan
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		plan, err := svc.Replan(ctx, mappingID, managedIDs, zero, nil, nil, nil, nil)
+		done <- result{plan, err}
+	}()
+	select {
+	case <-provider.batchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("global usage did not start")
+	}
+	cancel()
+	select {
+	case actual := <-done:
+		if actual.plan != nil || !errors.Is(actual.err, context.Canceled) {
+			t.Fatalf("canceled Replan = (plan=%v, err=%v)", actual.plan != nil, actual.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Replan did not finish after cancellation")
+	}
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if provider.reads["group usage"] != 0 || provider.reads["hourly trend"] != 0 {
+		t.Fatalf("candidate advisory reads started after cancellation: %v", provider.reads)
 	}
 }

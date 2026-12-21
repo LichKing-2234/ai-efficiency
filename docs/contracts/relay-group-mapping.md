@@ -731,8 +731,9 @@ reads concurrently; upstream read count scales with Relay pagination and
 Provider/Platform count, not managed-mapping count. Provider-wide usage that
 feeds only the global Token rank remains advisory and may use a valid Team Usage
 prewarm full hit. When the Provider exposes per-user Group usage, Preview reads
-global usage concurrently with the bounded candidate workers and joins both
-before ranking candidates and returning the plan. Providers without Group usage
+global usage concurrently with bounded candidate relationship reads. Preview
+uses the UTC time after the global read for the per-user Group-usage and hourly
+trend windows, then completes the bounded usage reads before returning the plan. Providers without Group usage
 use global usage for candidate costs and load it before building candidates. Per-candidate Platform-scoped cost, Token totals, request
 counts, and the peak-hour request rate use the Provider's per-user Group usage
 and hourly trend reads, add one bounded read per candidate inside the existing
