@@ -1,4 +1,6 @@
 """Denials must survive a new CLI invocation and a later review challenge."""
+import copy
+import json
 import time
 
 from delivery_support import Sandbox, sha, step
@@ -7,6 +9,93 @@ from delivery.journal import locked
 
 
 class Review(Sandbox):
+    def duplicate(self, name, data, key, extra):
+        raw, label = json.dumps(data), json.dumps(key) + ":"
+        self.assertEqual(raw.count(label), 1)
+        (self.root / name).write_text(raw.replace(label, label + json.dumps(extra) + "," + label))
+
+    def reject_duplicate_live(self, command, key, extra, marker, target=None):
+        self.save()
+        wrong = copy.deepcopy(self.live)
+        if target is not None:
+            wrong["target"] = target
+        wrong["managed"]["image"] = wrong["running"][0]["image"] = marker
+        self.duplicate("live", wrong, key, extra)
+        refused = self.cli(command, "--repo", "app", "--live", "live", "--export", "export", code=1)
+        self.assertEqual(refused["reason"], "invalid-fields")
+
+    def test_duplicate_plan_target_and_namespace_retain_the_drifted_image(self):
+        self.start()
+        target = self.live["target"]
+        for key, extra in (("namespace", target["namespace"]), ("target", target)):
+            marker = sha("changed-" + key)
+            self.fresh_plan_inputs(key)
+            self.reject_duplicate_live("plan", key, extra, marker)
+            self.fresh_plan_inputs("alias-" + key)
+            self.x["evidence"] = marker
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("new")
+        self.install_instances(self.formal())
+        self.finish(self.take())
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_plans"], 4)
+
+    def test_duplicate_admission_plan_retains_the_actual_projection(self):
+        cutoff = self.plan(admit=False)["admission_after"]
+        ignored, marker = sha("other-projection"), sha("changed-projection")
+        for extra, actual in ((sha("other-plan"), ignored), (self.receipt["plan"], marker)):
+            wrong = copy.deepcopy(self.receipt)
+            wrong.update(observed_at=self.observe_after(cutoff), evidence=sha("receipt-" + actual))
+            wrong["checks"]["security"]["actual"] = actual
+            self.duplicate("receipt", wrong, "plan", extra)
+            refused = self.cli("admission", "--receipt", "receipt", code=1)
+            self.assertEqual(refused["reason"], "invalid-fields")
+            cutoff = refused["admission_after"]
+        self.assertNotIn(ignored.encode(), (self.state / "events").read_bytes())
+        corrected = dict(self.receipt, evidence=marker, observed_at=self.observe_after(cutoff))
+        self.assertEqual(self.admit(corrected, 1)["reason"], "reused-evidence")
+        self.fresh_admission()
+        self.finish(self.take())
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_admissions"], 3)
+
+    def test_duplicate_gate_challenge_retains_the_drifted_image(self):
+        self.plan()
+        self.finish(self.take())
+        self.refresh()
+        ignored = sha("other-release")
+        self.reject_duplicate_live("gate", "challenge", sha("other-challenge"), ignored)
+        self.assertNotIn(ignored.encode(), (self.state / "events").read_bytes())
+        self.refresh()
+        marker = sha("changed-release")
+        self.reject_duplicate_live("gate", "challenge", self.live["challenge"], marker)
+        self.refresh()
+        self.x["evidence"] = marker
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_reviews"], 3)
+
+    def test_conflicting_or_partial_scope_copies_do_not_supply_facts(self):
+        self.start()
+        target = self.live["target"]
+        partial = target.copy()
+        namespace = {"namespace": partial.pop("namespace")}
+        ignored = sha("ambiguous-scope")
+        for n, (key, extra, original) in enumerate((
+            ("namespace", "other", target),
+            ("target", dict(target, namespace="other"), target),
+            ("target", dict(target, unknown="other"), target),
+            ("target", target, partial),
+            ("target", namespace, partial),
+        )):
+            self.fresh_plan_inputs(n)
+            self.reject_duplicate_live("plan", key, extra, ignored, original)
+        self.assertNotIn(ignored.encode(), (self.state / "events").read_bytes())
+        self.fresh_plan_inputs("separate")
+        self.live["evidence"] = ignored
+        self.assertEqual(self.formal()["rejected_plans"], 5)
+
     def test_rejected_image_is_not_an_export_after_restoring_the_release(self):
         self.plan()
         self.finish(self.take())

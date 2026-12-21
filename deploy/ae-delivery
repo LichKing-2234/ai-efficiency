@@ -158,15 +158,18 @@ def selected(data, path):
 
 
 def matches(data, scope):
+    """Attribute facts only. Repeated keys still fail strict receipt decoding."""
     for key, expected in scope.items():
         values = selected(data, key)
-        if len(values) != 1:
+        if not values:
             return False
-        value = values[0]
-        if type(value) is tuple and type(expected) is dict and len(value) == len(expected):
-            value = dict(value)  # The target is a flat object of strings.
-        if value != expected:
-            return False
+        for value in values:
+            if type(value) is tuple and type(expected) is dict:
+                # Each target must stand alone. Never collapse duplicate members.
+                if {k for k, _ in value} != expected.keys() or not matches(value, expected):
+                    return False
+            elif value != expected:
+                return False
     return True
 
 

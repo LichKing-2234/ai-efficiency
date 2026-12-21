@@ -170,14 +170,14 @@ class Distribution(Sandbox):
 
 
 class Admission(Sandbox):
-    def first_receipt(self, offset):
+    def first_receipt(self, offset=None):
         plan = self.plan(admit=False)
         with locked(self.state) as journal:
             at = journal.events[-1]["at"]
         self.assertEqual(plan["admission_after"], at)
         self.assertEqual(self.cli("status")["admission_after"], at)
-        self.assertLessEqual(at + offset, self.receipt["observed_at"])
-        return dict(self.receipt, observed_at=at + offset)
+        self.assertGreater(self.receipt["observed_at"], at)
+        return self.receipt if offset is None else dict(self.receipt, observed_at=at + offset)
 
     def test_first_observation_before_plan_is_rejected(self):
         self.assertEqual(self.admit(self.first_receipt(-1), 1)["reason"], "admission-not-newer")
@@ -185,8 +185,8 @@ class Admission(Sandbox):
     def test_first_observation_in_plan_second_is_rejected_even_with_the_right_head(self):
         self.assertEqual(self.admit(self.first_receipt(0), 1)["reason"], "admission-not-newer")
 
-    def test_first_observation_in_next_second_still_requires_the_right_head(self):
-        first = self.first_receipt(1)
+    def test_first_observation_after_plan_still_requires_the_right_head(self):
+        first = self.first_receipt()
         self.assertEqual(self.admit(first)["admission"]["observed_at"], first["observed_at"])
         other = dict(first, plan=sha("different-plan"), evidence=sha("different-receipt"))
         self.assertEqual(self.admit(other, 1)["reason"], "wrong-admission-scope")
