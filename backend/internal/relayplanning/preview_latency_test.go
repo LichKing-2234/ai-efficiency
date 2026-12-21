@@ -305,9 +305,9 @@ func TestReplanPreviewChoosesUsageWindowsAfterGlobalRead(t *testing.T) {
 		{"new UTC day", time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC), time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC), "2026-11-23", "2026-12-22", 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
 			var clock atomic.Int64
 			clock.Store(tc.before.Unix())
 			svc.now = func() time.Time { return time.Unix(clock.Load(), 0).UTC() }
@@ -480,9 +480,9 @@ func TestReplanPreviewCancelsWithoutStartingCandidateUsage(t *testing.T) {
 }
 
 func TestReplanPreviewOverlapsIndependentCandidatesOnFullPrewarmHit(t *testing.T) {
+	svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
 	stats := make(map[int64]relay.TeamUserUsageStats)
 	for i := range managedIDs {
 		id := 1001 + int64(i)
