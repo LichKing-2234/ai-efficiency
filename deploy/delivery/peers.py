@@ -116,6 +116,31 @@ def admitted(message, source, *, directory=None, role=None, at=None):
     return model
 
 
+def review_content(report, checks):
+    """Compare the checks themselves, separately from the issue ledger."""
+    require(type(report["findings"]) is list, "invalid-findings")
+    require(type(report["checks"]) is dict and report["checks"].keys() == set(checks),
+            "incomplete-review-coverage")
+    ids, flagged, issues, originals, observations = set(), set(), set(), set(), set()
+    for finding in report["findings"]:
+        fields(finding, "id ac detail evidence")
+        key = identifier(finding["id"])
+        require(key not in ids and finding["ac"] in checks, "invalid-finding")
+        ids.add(key)
+        flagged.add(finding["ac"])
+        proof = frozenset(evidence(finding["evidence"]))
+        require(proof not in issues, "duplicate-finding-evidence")
+        issues.add(proof)
+        originals.update(proof)
+        originals.add(review_text(finding["detail"]))
+    for ac, item in report["checks"].items():
+        # IDs, counts and rearrangements of the same text are not new checks.
+        observations.update(evidence(item, review=True))
+        require(item["result"] == ("finding" if ac in flagged else "clear"),
+                "inconsistent-review-result")
+    return ids, observations, originals | observations
+
+
 def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, acceptance=None,
                   started=0, completed=0, renewed=False):
     info = directory.lstat()
@@ -128,7 +153,8 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
             "wrong-review-round")
     sources = fields(index["sources"], " ".join(ROLES))
     shared = instant(index["shared_at"])
-    models, findings, bodies, senders = {}, {}, set(), set()
+    models, senders, bodies = {}, set(), {}
+    findings, originals = set(), set()
     for role in ROLES:
         source = fields(sources[role], "session taskId dispatchId reportPath opened_at sealed_at "
                                       "receipt report", "mapping")
@@ -159,28 +185,16 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         require(source["opened_at"] > sources["implementation"]["sealed_at"]
                 and report["phase"] == "independent" and report["round"] == challenge,
                 "non-independent-review")
-        require(type(report["findings"]) is list, "invalid-findings")
-        flagged, issues, observations = set(), [], []
-        for finding in report["findings"]:
-            fields(finding, "id ac detail evidence")
-            key = (role, identifier(finding["id"]))
-            require(key not in findings and finding["ac"] in checks, "invalid-finding")
-            flagged.add(finding["ac"])
-            findings[key] = evidence(finding["evidence"])
-            issues.append((finding["ac"], review_text(finding["detail"]), findings[key]))
-        require(type(report["checks"]) is dict and report["checks"].keys() == set(checks),
-                "incomplete-review-coverage")
-        for ac, item in report["checks"].items():
-            observations.append((ac, evidence(item, review=True)))
-            require(item["result"] == ("finding" if ac in flagged else "clear"),
-                    "inconsistent-review-result")
-        # IDs and ordering identify records, not independent work.
-        bodies.add(canonical([sorted(observations), sorted(issues)]))
+        ids, bodies[role], proof = review_content(report, checks)
+        findings.update((role, key) for key in ids)
+        originals.update(proof)
 
     for field in ("taskId", "dispatchId", "reportPath", "report", "receipt"):
         require(len({s[field] for s in sources.values()}) == len(ROLES), "reused-review-source")
+    first, second = bodies["first"], bodies["second"]
     require(len({session(s["session"]) for s in sources.values()}) == len(ROLES)
-            and len(senders) == len(ROLES) and len(bodies) == 2, "non-independent-review")
+            and len(senders) == len(ROLES) and not first <= second and not second <= first,
+            "non-independent-review")
     # Two distinct admitted models also imply at least one differs from implementation.
     require(models["first"] != models["second"], "same-review-model")
     decision = original(directory, "decision.json", index["decision"])
@@ -194,6 +208,7 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
             and instant(decision["at"]) >= shared and decision["verdict"] == "accept"
             and type(decision["resolutions"]) is list, "wrong-adjudication")
     evidence(decision["evidence"])
+    procedures, observations = set(), set()
     for result in decision["resolutions"]:
         fields(result, "role finding decision reason rechecked_at evidence")
         key = (result["role"], result["finding"])
@@ -201,7 +216,14 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         require(key in findings and result["decision"] == "dismissed"
                 and shared <= instant(result["rechecked_at"]) <= decision["at"], "unverified-finding")
         identifier(result["reason"])
-        require(evidence(result["evidence"]) != findings.pop(key), "reused-finding-evidence")
+        check, observed = evidence(result["evidence"])
+        # A recheck may repeat a procedure, but it must contribute a fresh
+        # observation, irrespective of issue, reviewer or resolution order.
+        require(observed not in originals and observed not in observations, "reused-finding-evidence")
+        procedures.add(check)
+        observations.add(observed)
+        findings.remove(key)
+    require(procedures.isdisjoint(observations), "reused-finding-evidence")
     require(not findings, "open-finding")
     return {"status": "originals-consistent", "anchor": anchor, "round": challenge,
             "models": models, "criteria_count": len(checks), "resolved": len(decision["resolutions"])}

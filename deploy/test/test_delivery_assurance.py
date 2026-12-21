@@ -7,13 +7,15 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
 import delivery_support as fixtures
 from delivery_support import DEPLOY, Sandbox, sha, step
 from delivery.acceptance import Progress
-from delivery.assurance import CRITERIA, FIXTURES, application_references, validate_criteria
+from delivery.assurance import (CRITERIA, FIXTURES, application_references, check_trial_reuse,
+                                validate_criteria)
 from delivery.common import Blocked, canonical, decode, fingerprint, read, tool_version
 from delivery.experiments import Copy, MUTATIONS, Mutation, experiment
 from delivery.journal import locked
@@ -42,6 +44,11 @@ class Sensitivity(unittest.TestCase):
             lambda s: s["probe"]["cases"].update(extra=s["probe"]["cases"]["both"]),
             lambda s: s["probe"]["cases"]["cpu-only"].update(violations=[]),
             lambda s: s["probe"]["cases"]["strict-second"].update(rules={}),
+            lambda s: s["probe"]["cases"]["strict-second"].update(rules={"example": {"cpu": "1/0"}}),
+            lambda s: s["probe"]["cases"]["multi-cpu"]["violations"].pop(),
+            lambda s: s["probe"]["cases"]["multi-memory"]["violations"].reverse(),
+            lambda s: s["probe"]["cases"]["same-bound"]["violations"].remove("memory"),
+            lambda s: s["probe"]["cases"]["multi-cpu"]["violations"][0].pop(),
             lambda s: s["probe"]["cases"]["strict-first"].update(
                 rules=s["probe"]["cases"]["strict-second"]["rules"]),
             lambda s: s["views"]["cases"]["ordered"].pop("observed"),
@@ -222,7 +229,8 @@ class AssuranceCLI(Sandbox):
         (deploy / "test").mkdir(parents=True)
         self.exe = deploy / "ae-delivery"
         shutil.copy2(DEPLOY / "ae-delivery", self.exe)
-        shutil.copy2(FIXTURES, deploy / "test")
+        for original in (FIXTURES, *FIXTURES.parent.glob("test_delivery*.py")):
+            shutil.copy2(original, deploy / "test")
         shutil.copytree(DEPLOY / "delivery", deploy / "delivery",
                         ignore=shutil.ignore_patterns("__pycache__"))
         self.git("add", "deploy")
@@ -243,6 +251,32 @@ class AssuranceCLI(Sandbox):
         self.assertIs(body["ok"], code == 0)
         return body
 
+    def assert_ratio_matrix(self, controls):
+        # The matrix and arithmetic here do not import the delivery quantity parser.
+        probe = read(CRITERIA)["probe"]
+        self.assertEqual(probe["requests"], {"cpu": "10m", "memory": "64Mi"})
+        by_input = {canonical([case["limits"], case["rules"]]): controls[key]["actual"]
+                    for key, case in probe["cases"].items() if "rules" in case}
+        for key, other in (("cpu", "memory"), ("memory", "cpu")):
+            loose, strict = {key: "2", other: "1.2"}, {key: "1.2"}
+            for a, b in ((loose, strict), (strict, loose)):
+                for cpu, memory in ((12, 76), (13, 76), (12, 77), (20, 128), (100, 256)):
+                    limits = {"cpu": f"{cpu}m", "memory": f"{memory}Mi"}
+                    rules = {"bounds-a": a, "bounds-b": b}
+                    sample = by_input[canonical([limits, rules])]
+                    ratios = {"cpu": Fraction(cpu, 10), "memory": Fraction(memory, 64)}
+                    violations = [
+                        {"scope": "Container", "index": 0, "resource": resource, "rule": "ratio",
+                         "bound": str(Fraction(rule[resource]))}
+                        for resource, value in ratios.items() for rule in (a, b)
+                        if resource in rule and value > Fraction(rule[resource])]
+                    with self.subTest(limits=limits, rules=rules):
+                        self.assertEqual(sample, {
+                            "violations": violations, "ratios": {k: str(v) for k, v in ratios.items()},
+                            "reason": "resource-violations" if violations else None, "effects": []})
+        self.assertEqual(controls["same-bound"]["actual"]["violations"],
+                         [dict(probe["violation"], resource=k) for k in ("cpu", "cpu", "memory", "memory")])
+
     def test_deterministic_check_needs_no_review_files_and_cannot_claim_review(self):
         result = self.run_assure("--offline")
         self.assertEqual(result["quality"], "offline-only")
@@ -251,13 +285,16 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(result["reviews"], {"status": "not-checked"})
         self.assertEqual(result["subject"], self.subject)
         controls = result["trials"]["controls"]
-        self.assertEqual(set(controls), {"edge", "cpu-only", "memory-only", "both", "ordered",
-                                         "transient", "overlap-edge", "strict-first", "strict-second"})
+        spec = read(CRITERIA)
+        self.assertEqual(set(controls), spec["probe"]["cases"].keys() | spec["views"]["cases"].keys())
+        self.assertTrue({"edge", "cpu-only", "memory-only", "both", "ordered", "transient",
+                         "overlap-edge", "strict-first", "strict-second"} <= controls.keys())
+        self.assert_ratio_matrix(controls)
         self.assertEqual(controls["overlap-edge"]["actual"]["violations"], [])
         for name in ("strict-first", "strict-second"):
             self.assertEqual(controls[name]["actual"]["violations"], [
                 {"scope": "Container", "index": 0, "resource": "cpu", "rule": "ratio", "bound": "6/5"}])
-        self.assertEqual(controls["strict-second"]["coverage"]["hits"], 2)
+        self.assertEqual(controls["strict-second"]["coverage"]["by_resource"], {"cpu": 2, "memory": 1})
         killed = result["trials"]["killed"]
         self.assertEqual(killed.keys(), MUTATIONS.keys())
         for name, samples in killed.items():
@@ -267,7 +304,17 @@ class AssuranceCLI(Sandbox):
                 self.assertNotEqual(result["coverage"]["source"], controls[case]["coverage"]["source"])
                 self.assertNotEqual(result["actual"], controls[case]["actual"])
         first = killed["first-ratio-only"]["strict-second"]
-        self.assertEqual(first["coverage"]["hits"], 2)
+        self.assertEqual(first["coverage"]["by_resource"], {"cpu": 2, "memory": 1})
+        for name in ("late-memory", "late-cpu"):
+            missed = killed["first-keys-only"][name]
+            self.assertEqual(missed["actual"]["violations"], [])
+            self.assertEqual(missed["coverage"]["by_resource"], controls[name]["coverage"]["by_resource"])
+            self.assertEqual(missed["coverage"]["hits"], 3)
+        for name in ("multi-cpu", "multi-memory", "same-bound"):
+            lost = killed["one-per-resource"][name]["actual"]
+            self.assertEqual(lost["reason"], "resource-violations")
+            self.assertEqual(len(lost["violations"]), 2)
+            self.assertGreater(len(controls[name]["actual"]["violations"]), 2)
         self.assertEqual(first["actual"]["violations"], [])
         both = killed["skip-cpu"]["both"]["actual"]
         self.assertEqual(both["reason"], controls["both"]["actual"]["reason"])
@@ -280,16 +327,26 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(controls["transient"]["actual"]["stop"], "failed")
 
     def test_tool_which_ignores_later_ratios_fails_its_own_control(self):
-        module = self.exe.parent / "delivery/resources.py"
-        source = module.read_text()
         site = 'ratio = rule.get("maxLimitRequestRatio", {}).get(key)'
+        self.assert_wrong_ratio_tool(site, site + " if rule is rules[0] else None", "strict-second")
+
+    def test_tools_that_drop_later_keys_or_duplicate_resources_fail_their_own_controls(self):
+        site = 'ratio = rule.get("maxLimitRequestRatio", {}).get(key)'
+        self.assert_wrong_ratio_tool(site, site + ' if key in rules[0].get("maxLimitRequestRatio", {})'
+                                     ' else None', "late-memory")
+        self.assert_wrong_ratio_tool("if violated:", 'if violated and not any(v["resource"] == key'
+                                     ' for v in violations):', "multi-cpu")
+
+    def assert_wrong_ratio_tool(self, site, replacement, sample):
+        module = self.exe.parent / "delivery/resources.py"
+        source = (DEPLOY / "delivery/resources.py").read_text()
         self.assertEqual(source.count(site), 1)
-        module.write_text(source.replace(site, site + " if rule is rules[0] else None"))
+        module.write_text(source.replace(site, replacement))
         self.git("add", "deploy/delivery/resources.py")
-        wrong = self.commit("test: ignore subsequent ratio rules")
+        wrong = self.commit("test: omit ratio evidence for " + sample)
         result = self.run_assure("--offline", code=1, commit=wrong, tree=self.git("rev-parse", "HEAD^{tree}"),
                                  tool=tool_version(module.parent))
-        self.assertEqual(result, {"reason": "unexpected-resources", "sample": "strict-second",
+        self.assertEqual(result, {"reason": "unexpected-resources", "sample": sample,
                                   "mutation": False, "executed": 1, "ok": False,
                                   "deployment_authorized": False})
 
@@ -305,6 +362,36 @@ class AssuranceCLI(Sandbox):
             self.assertEqual(self.run_assure("--offline", code=1, **{k: v})["reason"], reason)
         (self.repo / "deploy/test/delivery_support.py").write_text("raise SystemExit(0)")
         self.assertEqual(self.run_assure("--offline", code=1)["reason"], "changed-assurance-source")
+
+    def test_ci_test_sources_are_pinned_even_if_they_are_not_imported(self):
+        directory = self.exe.parent / "test"
+        for path in sorted(directory.glob("test_delivery*.py")):
+            original = path.read_bytes()
+            with self.subTest(name=path.name):
+                path.write_bytes(original + b"\n")
+                self.assertEqual(self.run_assure("--offline", code=1)["reason"], "changed-assurance-source")
+                path.write_bytes(original)
+        (directory / "test_delivery_peers.py").unlink()
+        self.assertEqual(self.run_assure("--offline", code=1)["reason"], "missing-assurance-source")
+
+    def assert_trial_material_excluded(self, trials):
+        # Isolate every identity, including outputs from the changed copies.
+        known = {trials["binding"], fingerprint(trials["controls"]), fingerprint(trials["killed"])}
+        for samples in (trials["controls"], *trials["killed"].values()):
+            for record in samples.values():
+                actual = record["actual"]
+                known.update((record["tool"], record["evidence"], record["input"],
+                              fingerprint(record["calls"]), fingerprint(actual)))
+                if record["coverage"]:
+                    known.update((record["coverage"]["source"], fingerprint(record["coverage"])))
+                for field in ("violations", "observations", "effects"):
+                    if actual.get(field):
+                        known.add(fingerprint(actual[field]))
+        for ref in known:
+            with self.subTest(identity=ref), self.assertRaisesRegex(Blocked, "tool-observation-in-application"):
+                check_trial_reuse({ref}, trials)
+        check_trial_reuse({200, 403, fingerprint([]), fingerprint([1, 2, 3]),
+                           fingerprint({"cpu": "6/5", "memory": "19/16"})}, trials)
 
     def test_synthetic_full_gate_also_runs_every_fresh_deterministic_check(self):
         bundle = self.root / "bundle"
@@ -376,11 +463,48 @@ class AssuranceCLI(Sandbox):
                     report["acceptance"] = receipt.copy()
         return docs
 
+    def set_application_artifacts(self, app, source):
+        target, other = app.o["target"]["platform"], "linux/amd64"
+        if source == "target":
+            app.o["image"] = app.live["build"]["image"] = self.subject["tool"]
+            container = app.o["probe"]["spec"]["containers"][0]
+            container["image"] = app.o["target"]["repository"] + "@" + app.o["image"]
+        child = self.subject["tool"] if source == "acceptance" else sha("business child")
+        mapping = {"index": sha("index"), "build": sha("build"), "evidence": sha("mapping"),
+                   "commit": app.candidate, "repository": app.o["target"]["repository"],
+                   "images": {target: app.o["image"], other: child}}
+        app.o["distribution"] = {"acceptance_platform": other, "mapping": mapping}
+        app.live["build"]["mapping"] = copy.deepcopy(mapping)
+
     def test_tool_observations_do_not_become_application_acceptance(self):
         before, after = [self.run_assure("--offline")["trials"] for _ in range(2)]
         self.assertNotEqual(before["binding"], after["binding"])
+        self.assert_trial_material_excluded(after)
         spec = read(CRITERIA)
-        for source in ("summaries", "vectors", "renamed", "application"):
+
+        def observations(source, index, name):
+            if source == "vectors":
+                return [(fingerprint(v), fingerprint(v), sha(name + str(i)))
+                        for i, v in enumerate(spec["views"]["cases"][name]["observed"])]
+            if source == "violations":
+                name = ("cpu-only", "both")[index]
+            first, second = before["controls"][name], after["controls"][name]
+            if source in ("summaries", "renamed"):
+                return [(fingerprint(first["actual"]), fingerprint(second["actual"]), second["evidence"])]
+            evidence = sha("sample report " + name)
+            if source == "calls":
+                return [(fingerprint(first["calls"]), fingerprint(second["calls"]), evidence)]
+            if source == "violations":
+                return [(fingerprint(first["actual"]["violations"]),
+                         fingerprint(second["actual"]["violations"]), evidence)]
+            value = (200, 403)[index]
+            if source == "ordinary":
+                value = fingerprint(([], {"cpu": "10m", "memory": "64Mi"})[index])
+            return [(value, value, evidence)]
+
+        reused = ("renamed", "calls", "violations")
+        for source in ("summaries", "vectors", "application", "executor", "fixture",
+                       "target", "acceptance", "ordinary", *reused):
             with self.subTest(source=source):
                 app, _, run = self.separate_application()
                 executor = sha("independent application runner")
@@ -389,21 +513,19 @@ class AssuranceCLI(Sandbox):
                     app.o["fixture"] = spec["fixtures"]
                 elif source == "vectors":
                     executor = sha256((DEPLOY / "delivery/trials.py").read_bytes())
+                elif source == "executor":
+                    executor = sha256((DEPLOY / "test/test_delivery_assurance.py").read_bytes())
+                elif source == "fixture":
+                    app.o["fixture"] = sha256((DEPLOY / "test/test_delivery_peers.py").read_bytes())
+                elif source in ("target", "acceptance", "ordinary"):
+                    self.set_application_artifacts(app, source)
                 cases, results = [], []
                 for i, name in enumerate(("ordered", "transient")):
-                    if source == "vectors":
-                        values = spec["views"]["cases"][name]["observed"]
-                        steps = [step(str(j), fingerprint(v)) for j, v in enumerate(values)]
-                        results.extend((fingerprint(v), sha(name + str(j))) for j, v in enumerate(values))
-                    elif source == "application":
-                        steps = [step("read", (200, 403)[i])]
-                        results.append(((200, 403)[i], sha("sample report " + name)))
-                    else:
-                        steps = [step("summary", fingerprint(before["controls"][name]["actual"]))]
-                        actual = after["controls"][name]
-                        results.append((fingerprint(actual["actual"]), actual["evidence"]))
-                    cases.append({"id": str(i) if source == "renamed" else name, "steps": steps})
-                key = "access" if source == "renamed" else "ordered-views"
+                    records = observations(source, i, name)
+                    steps = [step(str(j), record[0]) for j, record in enumerate(records)]
+                    results.extend((actual, evidence) for _, actual, evidence in records)
+                    cases.append({"id": str(i) if source in reused else name, "steps": steps})
+                key = "access" if source in reused else "ordered-views"
                 ac = {"expect": "private rows stay private", "positive": [cases[0]["id"]],
                       "negative": [cases[1]["id"]]}
                 suite = {"version": 1, "start": app.o["start"], "commit": app.candidate,
@@ -418,10 +540,10 @@ class AssuranceCLI(Sandbox):
                     app.put("result", dict(data, outcome="observed", actual=actual, evidence=evidence))
                     app.cli("finish", "--result", "result")
                 docs = self.application_reports(app, suite)
-                if source == "application":
+                if source in ("application", "ordinary"):
                     self.assertEqual(run(docs, code=0)["subject"]["scope"], "application")
                 else:
-                    reason = ("tool-observation-in-application" if source == "renamed"
+                    reason = ("tool-observation-in-application" if source in reused
                               else "tool-input-in-application")
                     self.assertEqual(run(docs)["reason"], reason)
 
@@ -476,6 +598,13 @@ class AssuranceCLI(Sandbox):
             (suite, "executor", sha256((DEPLOY / "delivery/trials.py").read_bytes())),
             (app.o, "fixture", spec["fixtures"]),
             (app.o, "fixture", self.subject["criteria"]),
+            (app.o, "environment", fingerprint(spec["views"]["cases"])),
+            (suite, "executor", fingerprint(spec["probe"]["cases"])),
+            (ac, "expect", fingerprint(spec["probe"]["cases"])),
+            (app.o, "fixture", fingerprint(spec["probe"]["cases"]["both"])),
+            (progress.artifact, "image", self.subject["tool"]),
+            (progress.admission, "evidence", sha256((DEPLOY / "test/test_delivery_resources.py").read_bytes())),
+            (app.o["admission"], "security", sha256((DEPLOY / "test/test_delivery.py").read_bytes())),
             (progress.steps[0][1], "expect", fingerprint(spec["views"]["steps"][0]["expect"])),
             (recorded, "actual", fingerprint(spec["views"]["steps"][1]["expect"])),
         ):
@@ -540,12 +669,27 @@ class AssuranceCLI(Sandbox):
 
 class CombinedScenarios(Sandbox):
     def test_formal_plan_spends_both_inputs_and_rejects_a_later_stricter_ratio(self):
+        self.assert_formal_denial("strict-second", [("cpu", "6/5")])
+
+    def test_formal_plan_detects_the_memory_key_introduced_later(self):
+        self.assert_formal_denial("late-memory", [("memory", "6/5")])
+
+    def test_formal_plan_detects_the_cpu_key_introduced_later(self):
+        self.assert_formal_denial("late-cpu", [("cpu", "6/5")])
+
+    def test_formal_plan_keeps_both_bounds_for_the_same_resource(self):
+        self.assert_formal_denial("multi-cpu", [("cpu", "2"), ("cpu", "6/5"), ("memory", "6/5")])
+
+    def test_formal_plan_keeps_repeated_identical_bounds(self):
+        self.assert_formal_denial("same-bound", [("cpu", "6/5")] * 2 + [("memory", "6/5")] * 2)
+
+    def assert_formal_denial(self, name, expected):
+        case = read(CRITERIA)["probe"]["cases"][name]
         self.o["reserve"] = {}
         self.o["probe"]["spec"]["containers"][0]["resources"] = {
-            "requests": {"cpu": "10m", "memory": "64Mi"}, "limits": {"cpu": "13m", "memory": "76Mi"}}
-        loose = {"type": "Container", "maxLimitRequestRatio": {"cpu": "2", "memory": "1.2"}}
-        strict = {"type": "Container", "maxLimitRequestRatio": {"cpu": "1.2"}}
-        rules = [["bounds-a", None, loose], ["bounds-b", None, strict]]
+            "requests": {"cpu": "10m", "memory": "64Mi"}, "limits": case["limits"]}
+        rules = [[label, None, {"type": "Container", "maxLimitRequestRatio": bound}]
+                 for label, bound in sorted(case["rules"].items())]
         self.x["limits"]["items"] = [fixtures.policy("LimitRange", name, {"limits": [rule]})
                                       for name, _, rule in rules]
         self.x["quotas"]["items"] = []
@@ -555,8 +699,9 @@ class CombinedScenarios(Sandbox):
         single = self.cli("resources", "--export", "export", code=1)
         self.assertEqual(single["reason"], "resource-violations")
         self.assertEqual(single["snapshot"], fingerprint(rules))
-        self.assertEqual(single["violations"], [{"scope": "Container", "index": 0, "resource": "cpu",
-                                                 "rule": "ratio", "bound": "6/5"}])
+        self.assertEqual(single["violations"], [
+            {"scope": "Container", "index": 0, "resource": resource, "rule": "ratio", "bound": bound}
+            for resource, bound in expected])
         with locked(self.state) as journal:
             self.assertEqual(journal.head, challenge)
         planning = int(time.time())

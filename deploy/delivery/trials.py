@@ -121,6 +121,19 @@ class Trial:
             return data[issued]
 
 
+def violation_details(probe, items):
+    """Expand the default bound or an explicit [resource, bound], preserving multiplicity."""
+    require(type(items) is list, "invalid-violations")
+    result = []
+    for item in items:
+        if type(item) is str:
+            item = [item, probe["violation"]["bound"]]
+        require(type(item) is list and len(item) == 2 and item[0] in ("cpu", "memory")
+                and type(item[1]) is str and item[1], "invalid-violations")
+        result.append(dict(probe["violation"], resource=item[0], bound=item[1]))
+    return result
+
+
 def resources(trial, order, export, spec, case, control):
     amounts = {"requests": spec["requests"], "limits": case["limits"]}
     order["probe"]["spec"]["containers"][0]["resources"] = amounts
@@ -142,7 +155,7 @@ def resources(trial, order, export, spec, case, control):
               "snapshot": fingerprint(applied), "order": fingerprint(order)}
 
     def expected(sample):
-        violations = [dict(spec["violation"], resource=k) for k in sample["violations"]]
+        violations = violation_details(spec, sample["violations"])
         return dict(report, violations=violations), spec["reason"] if violations else None
 
     if case != control:
@@ -153,7 +166,9 @@ def resources(trial, order, export, spec, case, control):
         require(canonical(response) != canonical(unchanged), "mutant-survived")
     trial.check(response, *expected(case))
     if trial.coverage:
-        require(trial.coverage["hits"] == len(rules), "mutation-not-exercised")
+        hits = {key: sum(key in rule for rule in rules.values()) for key in spec["requests"]}
+        exact(trial.coverage["by_resource"], {k: v for k, v in hits.items() if v}, "mutation-not-exercised")
+        require(trial.coverage["hits"] == sum(hits.values()), "mutation-not-exercised")
     return {"violations": response["violations"], "ratios": response["containers"][0]["ratios"],
             "reason": response.get("reason")}
 

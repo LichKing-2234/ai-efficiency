@@ -46,6 +46,12 @@ MUTATIONS = {
                                  "(rule is rules[0] and limit > req * ratio)", "violations"),
     "reject-equality": Mutation("resources", "evaluate_limits", RATIO,
                                 "limit >= req * ratio", "violations"),
+    "first-keys-only": Mutation("resources", "evaluate_limits", RATIO,
+                                '(key in rules[0].get("maxLimitRequestRatio", {}) and limit > req * ratio)',
+                                "violations"),
+    "one-per-resource": Mutation("resources", "evaluate_limits", RATIO,
+                                 '(not any(v["resource"] == key for v in violations) and limit > req * ratio)',
+                                 "violations"),
     "last-only": Mutation("acceptance", "finish", 'actual == self.pending["expect"]',
                           'self.position < len(self.steps) - 1 or actual == self.pending["expect"]',
                           "stop"),
@@ -63,6 +69,7 @@ sink, module, function, line = sys.argv[1:5]
 sys.argv = sys.argv[5:]
 path = Path(sys.argv[0]).parent / "delivery" / (module + ".py")
 hits = 0
+by_resource = {}
 def trace(frame, event, arg):
     global hits
     if frame.f_code.co_filename != str(path) or frame.f_code.co_name != function:
@@ -70,7 +77,10 @@ def trace(frame, event, arg):
     if event == "line" and frame.f_lineno == int(line):
         state = frame.f_locals
         if module == "resources":
-            relevant = state["scope"] == "Container" and state["key"] == "cpu" and state["ratio"]
+            relevant = state["scope"] == "Container" and state["ratio"] is not None
+            if relevant:
+                key = state["key"]
+                by_resource[key] = by_resource.get(key, 0) + 1
         else:
             relevant = state["self"].position == 1
         if relevant:
@@ -82,7 +92,7 @@ try:
 finally:
     sys.settrace(None)
     loaded = Path(sys.modules["delivery." + module].__file__)
-    evidence = [str(loaded), hashlib.sha256(loaded.read_bytes()).hexdigest(), hits]
+    evidence = [str(loaded), hashlib.sha256(loaded.read_bytes()).hexdigest(), hits, by_resource]
     os.write(int(sink), json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode())
 """
 
@@ -132,11 +142,14 @@ class Copy:
         coverage = None
         if watch:
             require(trace, "mutation-not-exercised")
-            _, _, hits = decode(trace)
-            require(trace == canonical([str(module), source, hits]) and type(hits) is int and hits > 0,
+            _, _, hits, by_resource = decode(trace)
+            require(trace == canonical([str(module), source, hits, by_resource])
+                    and type(hits) is int and hits > 0,
                     "mutation-not-exercised")
             coverage = {"source": "sha256:" + source, "function": watch.function,
                         "line": line, "hits": hits}
+            if watch.module == "resources":
+                coverage["by_resource"] = by_resource
         return data, coverage
 
 

@@ -1,8 +1,10 @@
 """Check the trusted tool, optionally binding separate application acceptance and reviews."""
 import hashlib
 import os
+import re
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 from .acceptance import Progress
@@ -12,9 +14,11 @@ from .experiments import MUTATIONS, experiment
 from .journal import locked
 from .peers import check_reviews, sha256
 from .provenance import checkout_identity
+from .trials import violation_details
 
 CRITERIA = ROOT / "assurance-v1.json"
 FIXTURES = ROOT.parent / "test" / "delivery_support.py"
+CI_TESTS = "test_delivery*.py"
 
 
 def git(repo, *args):
@@ -29,26 +33,62 @@ def git(repo, *args):
                           stdin=subprocess.DEVNULL).stdout
 
 
+def assurance_files():
+    # Include the complete CI test family without importing or executing it.
+    return [*tool_files(), FIXTURES, *sorted(FIXTURES.parent.glob(CI_TESTS))]
+
+
 def check_source(subject):
-    """Check the exact local tool revision and only the blobs used for these trials."""
+    """Check the exact local revision, runtime, fixtures and delivery test inventory."""
     repo = ROOT.parent.parent
     require(git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
             == [subject["commit"], subject["tree"]], "wrong-assurance-revision")
-    entries = git(repo, "ls-tree", "-rz", subject["tree"], "--", "deploy/ae-delivery",
-                  "deploy/delivery", "deploy/test/delivery_support.py")
+    entries = git(repo, "ls-tree", "-rz", subject["tree"], "--", "deploy/ae-delivery", "deploy/delivery")
+    entries += git(repo, "ls-tree", "-z", subject["tree"], "--", "deploy/test/")
     blobs = {}
     for row in entries.rstrip(b"\0").split(b"\0"):
-        meta, path = row.split(b"\t", 1)
+        meta, name = row.split(b"\t", 1)
+        path = repo / name.decode()
+        if path.parent == FIXTURES.parent and path != FIXTURES and not path.match(CI_TESTS):
+            continue
         mode, kind, oid = meta.decode().split()
         require(kind == "blob", "unexpected-assurance-source")
-        blobs[path.decode()] = (mode, oid)
-    for path in [*tool_files(), FIXTURES]:
+        blobs[path] = (mode, oid)
+    for path in assurance_files():
+        require(path in blobs and not path.is_symlink() and path.is_file(), "changed-assurance-source")
         data = path.read_bytes()
         oid = hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
         mode = "100755" if path.stat().st_mode & 0o100 else "100644"
-        require(not path.is_symlink() and blobs.pop(str(path.relative_to(repo)), None) == (mode, oid),
-                "changed-assurance-source")
+        require(blobs.pop(path) == (mode, oid), "changed-assurance-source")
     require(not blobs, "missing-assurance-source")
+
+
+def validate_probe(probe, case):
+    fields(case, "limits ratios violations", "rules")
+    fields(case["limits"], "cpu memory")
+    fields(case["ratios"], "cpu memory")
+    rules = case.get("rules", {"bounds": probe["maximum"]})
+    require(type(rules) is dict and rules, "missing-probe-rules")
+    for source, maximum in rules.items():
+        label(source)
+        require(fields(maximum, "", "cpu memory"), "missing-probe-rules")
+        require(all(type(v) is str and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", v)
+                    and Fraction(v) >= 1 for v in maximum.values()), "invalid-probe-ratio")
+    # Validate the frozen table before executing any candidate code. This
+    # small oracle only accepts the synthetic integer m/Mi inputs.
+    ordered = [rules[k] for k in sorted(rules)]
+    expected = []
+    for key, suffix in (("cpu", "m"), ("memory", "Mi")):
+        request, limit = (entry[key] for entry in (probe["requests"], case["limits"]))
+        require(all(type(v) is str and re.fullmatch(r"[1-9][0-9]*" + suffix, v)
+                    for v in (request, limit)), "invalid-probe-units")
+        ratio = Fraction(int(limit.removesuffix(suffix)), int(request.removesuffix(suffix)))
+        require(case["ratios"][key] == str(ratio), "conflicting-oracle")
+        for rule in ordered:
+            if key in rule and ratio > Fraction(rule[key]):
+                expected.append(dict(probe["violation"], resource=key, bound=str(Fraction(rule[key]))))
+    require(violation_details(probe, case["violations"]) == expected, "invalid-violations")
+    return bool(expected), [case["limits"], ordered]
 
 
 def validate_criteria(spec):
@@ -56,6 +96,7 @@ def validate_criteria(spec):
     require(type(spec["version"]) is int and spec["version"] == 1, "criteria-version")
     requirements = fields(spec["requirements"], "probe-ratio ordered-views")
     probe = fields(spec["probe"], "requests maximum violation reason effects cases")
+    fields(probe["requests"], "cpu memory")
     views = fields(spec["views"], "steps reasons cases")
     require(probe["effects"] == [] and type(views["steps"]) is list and len(views["steps"]) >= 3
             and type(probe["cases"]) is dict and type(views["cases"]) is dict, "invalid-criteria")
@@ -74,19 +115,7 @@ def validate_criteria(spec):
                 declared.add(name)
                 case = group["cases"][name]
                 if group is probe:
-                    fields(case, "limits ratios violations", "rules")
-                    fields(case["limits"], "cpu memory")
-                    fields(case["ratios"], "cpu memory")
-                    violations = case["violations"]
-                    require(type(violations) is list and len(set(violations)) == len(violations)
-                            and set(violations) <= {"cpu", "memory"}, "invalid-violations")
-                    invalid = bool(violations)
-                    rules = case.get("rules", {"bounds": probe["maximum"]})
-                    require(type(rules) is dict and rules, "missing-probe-rules")
-                    for source, maximum in rules.items():
-                        label(source)
-                        fields(maximum, "cpu", "memory")
-                    data = [case["limits"], [rules[k] for k in sorted(rules)]]
+                    invalid, data = validate_probe(probe, case)
                 else:
                     fields(case, "observed completed_steps stop effects")
                     data = case["observed"]
@@ -111,40 +140,55 @@ def validate_criteria(spec):
         for case, delta in targets.items():
             fields(delta, "stop effects completed_steps" if change.assertion == "stop"
                    else change.assertion)
-            require(canonical(delta[change.assertion]) != canonical(cases[case][change.assertion]),
-                    "mutation-unchanged")
+            original, changed = cases[case][change.assertion], delta[change.assertion]
+            if change.assertion == "violations":
+                original = violation_details(probe, original)
+                changed = violation_details(probe, changed)
+            require(canonical(changed) != canonical(original), "mutation-unchanged")
+
+
+def tool_material(value, field=None):
+    """Index native digests, structured records and complete sequences at any nesting depth."""
+    if type(value) is dict:
+        # Bare quantities and counts also occur in unrelated application data.
+        if value.keys() - {"cpu", "memory"} and (len(value) > 1 or any(value.values())):
+            yield fingerprint(value)
+        for key, child in value.items():
+            yield from tool_material(child, key)
+    elif type(value) is list:
+        # Keep e.g. calls, full violations and journal traces. Do not claim
+        # empty lists, case names or sequences of progress counts as evidence.
+        if value and (field in ("calls", "observations", "effects")
+                      or any(type(v) in (dict, list) for v in value)):
+            yield fingerprint(value)
+        for child in value:
+            yield from tool_material(child, field)
+    elif type(value) is str and value.startswith("sha256:"):
+        yield value
 
 
 def application_references(tool, spec, suite, progress):
-    """Exclude known tool bytes and frozen vectors, independently of AC and case names."""
-    reserved = {tool["tool"], tool["criteria"], spec["fixtures"], fingerprint(tool), fingerprint(spec)}
-    reserved.update(sha256(path.read_bytes()) for path in tool_files())
-    views = spec["views"]
-    reserved.update(fingerprint(section) for section in (views, views["steps"], spec["probe"]))
-    for case in views["cases"].values():
-        reserved.update((fingerprint(case), fingerprint(case["observed"])))
-        reserved.update(fingerprint(value) for value in case["observed"])
-    reserved.update(fingerprint(step["expect"]) for step in views["steps"])
+    """Check declared roles, not labels. Only order.tool is supposed to identify the tool."""
+    reserved = set(tool_material(tool)) | set(tool_material(spec))
+    reserved.update(sha256(path.read_bytes()) for path in assurance_files() if path.stat().st_size)
 
     order = progress.order
-    refs = {suite["executor"], order["fixture"], order["suite"], order["environment"], order["image"]}
+    refs = {suite["executor"], order["fixture"], order["suite"], order["environment"], order["image"],
+            order["previous_release"]["image"], *progress.artifact.values(), *order["admission"].values(),
+            progress.admission["evidence"], *progress.originals}
+    for group in ("containers", "initContainers"):
+        refs.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
+    refs.update(item["expect"] for item in suite["requirements"].values())
     refs.update(step["expect"] for _, step in progress.steps)
     refs.update(result["actual"] for result in progress.results.values())
-    refs.add(progress.admission["evidence"])
-    refs.update(progress.originals)  # Includes instance and finish evidence, even on a retry.
     require(refs.isdisjoint(reserved), "tool-input-in-application")
     return refs
 
 
 def check_trial_reuse(refs, trials):
-    # Real runs include fresh nonces. Compare the stable actual summaries too.
-    for samples in (trials["controls"], *trials["killed"].values()):
-        for sample in samples.values():
-            actual = sample["actual"]
-            known = {sample["tool"], sample["input"], sample["evidence"], fingerprint(actual)}
-            if "observations" in actual:
-                known.add(fingerprint(actual["observations"]))
-            require(refs.isdisjoint(known), "tool-observation-in-application")
+    # This includes loaded module identities of all changed copies. Stable
+    # subrecords can recur even though nonces and the run binding change.
+    require(refs.isdisjoint(tool_material(trials)), "tool-observation-in-application")
 
 
 def application(args, tool, spec):

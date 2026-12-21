@@ -278,6 +278,89 @@ class PeerReview(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "non-independent-review"):
             self.verify(docs)
 
+    def test_initial_checks_stand_on_their_own_regardless_of_findings(self):
+        for kind in ("different-finding", "duplicate", "permuted", "reversed", "extra"):
+            docs = structured(example())
+            first, second = docs["first.report"], docs["second.report"]
+            second["checks"] = {ac: item.copy() for ac, item in reversed(list(first["checks"].items()))}
+            finding = first["findings"][0]
+            if kind == "different-finding":
+                # Even the presence of a finding does not distinguish identical checks.
+                second["checks"]["AC2"]["result"] = "clear"
+            else:
+                second["findings"] = [dict(finding, id="A")]
+                if kind == "duplicate":
+                    second["findings"].append(dict(finding, id="B", detail="another title"))
+                if kind == "extra":
+                    second["findings"].append(dict(finding, id="B", evidence={
+                        "check": "different concern", "observed": "only the auxiliary text changes"}))
+                if kind == "permuted":
+                    a, b = (second["checks"][ac] for ac in ("AC1", "AC4"))
+                    second["checks"].update(AC4=a, AC1=b)
+                if kind == "reversed":
+                    for item in second["checks"].values():
+                        item["check"], item["observed"] = item["observed"] + "  ", item["check"]
+                decisions = docs["decision"]["resolutions"]
+                for item in second["findings"]:
+                    decisions.append(dict(decisions[0], role="second", finding=item["id"],
+                                          evidence={"check": "independent replay", "observed": "new " + item["id"]}))
+            with self.subTest(kind=kind), self.assertRaisesRegex(
+                    Blocked, "non-independent-review|duplicate-finding-evidence"):
+                self.verify(docs)
+
+    def test_duplicate_finding_proof_is_not_distinguished_by_id_or_word_order(self):
+        docs = example()
+        report = docs["first.report"]
+        finding = report["findings"][0]
+        finding["evidence"]["observed"] = "caf\u00e9"
+        report["findings"].append(dict(finding, id="F2", evidence={
+            "check": " cafe\u0301 ", "observed": "inspect   step 2"}))
+        decisions = docs["decision"]["resolutions"]
+        decisions.append(dict(decisions[0], finding="F2", evidence={
+            "check": "independent replay", "observed": "new detail"}))
+        with self.assertRaisesRegex(Blocked, "duplicate-finding-evidence"):
+            self.verify(docs)
+
+    def test_resolutions_need_new_observations_across_both_reports_and_all_issues(self):
+        def reverse(proof):
+            return {"check": proof["observed"], "observed": " " + proof["check"]}
+
+        for kind in ("fresh", "swap", "reverse", "other-check", "same-observed",
+                     "reused", "reversed-reuse", "reused-procedure"):
+            docs = example()
+            second = docs["second.report"]
+            first_proof = docs["first.report"]["findings"][0]["evidence"]
+            second_proof = {"check": "inspect ratios", "observed": "missing memory"}
+            second["findings"] = [{"id": "F1", "ac": "AC1", "detail": "another risk", "evidence": second_proof}]
+            second["checks"]["AC1"]["result"] = "finding"
+            decisions = docs["decision"]["resolutions"]
+            one = decisions[0]
+            two = dict(one, role="second", evidence={"check": "inspect ratios", "observed": "memory reported"})
+            decisions.append(two)
+            if kind == "fresh":
+                # Repeating a check with an independent new observation is legitimate.
+                self.assertEqual(self.verify(docs)["resolved"], 2)
+                continue
+            if kind == "swap":
+                one["evidence"], two["evidence"] = second_proof, first_proof
+            elif kind == "reverse":
+                one["evidence"] = reverse(first_proof)
+            elif kind == "other-check":
+                one["evidence"] = reverse(second["checks"]["AC1"])
+            elif kind == "same-observed":
+                two["evidence"]["observed"] = first_proof["observed"]
+            elif kind == "reused-procedure":
+                two["evidence"]["observed"] = one["evidence"]["check"]
+            elif kind == "reused":
+                two["evidence"] = one["evidence"].copy()
+            else:
+                two["evidence"] = reverse(one["evidence"])
+            for _ in range(2):
+                decisions.reverse()
+                with self.subTest(kind=kind, role=decisions[0]["role"]), self.assertRaisesRegex(
+                        Blocked, "reused-finding-evidence"):
+                    self.verify(docs)
+
     def test_even_resealed_reuse_of_session_dispatch_task_or_content_is_blocked(self):
         for field in ("session", "taskId", "dispatchId", "reportPath"):
             docs = example()
