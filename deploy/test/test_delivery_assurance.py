@@ -17,7 +17,7 @@ from delivery.acceptance import Progress
 from delivery.assurance import (CRITERIA, FIXTURES, application_references, check_trial_reuse,
                                 validate_criteria)
 from delivery.common import Blocked, canonical, decode, fingerprint, read, tool_version
-from delivery.experiments import Copy, MUTATIONS, Mutation, experiment
+from delivery.experiments import Copy, MUTATIONS, Mutation, ResponseIndex, experiment
 from delivery.journal import locked
 from delivery.peers import sha256
 from delivery.trials import Trial, observe
@@ -66,12 +66,15 @@ class Sensitivity(unittest.TestCase):
 
     def test_trial_material_is_captured_before_projection_for_every_copy(self):
         material, expected = set(), set()
+        responses = ResponseIndex(self.subject["tool"])
+        lines = {}
         invoke, call = subprocess.run, Trial.call
 
         def capture(*args, **kwargs):
             result = invoke(*args, **kwargs)
             response = decode(result.stdout)
             expected.update((sha256(result.stdout), fingerprint(response)))
+            lines[sha256(result.stdout)] = fingerprint(response)
             return result
 
         def inspect(trial, *args, **kwargs):
@@ -94,11 +97,20 @@ class Sensitivity(unittest.TestCase):
             return data
 
         with patch("delivery.experiments.subprocess.run", capture), patch.object(Trial, "call", inspect):
-            experiment(self.subject, self.spec, fixtures, material=material)
+            experiment(self.subject, self.spec, fixtures, material=material, responses=responses)
+        for line, body in lines.items():
+            self.assertEqual(responses.identities([line, body]), {body})
         # These whole wire replies are reproducible even outside a captured trial.
         replies = [{"ok": True, "version": 1, "tool": self.subject["tool"]}]
         replies.extend({"ok": False, "reason": reason} for reason in
                        ("plan-required", "merge-required", "usage", "invalid-input-or-unavailable"))
+        replies.extend({"ok": False, "reason": "invalid-fields", "required": keys.split()}
+                       for keys in ("expect positive negative", "check observed", "check observed result",
+                                    "implementation first second", "annotations scheduling security",
+                                    "subject round reports at verdict evidence resolutions acceptance",
+                                    "target observed_at evidence challenge managed replicas running build",
+                                    "challenge reason snapshot", "violations", "stop effects completed_steps",
+                                    "id order suite environment fixture evidence platform image commit index build"))
         for reply in replies:
             full = dict(reply, deployment_authorized=False)
             expected.update((fingerprint(full), sha256(canonical(full) + b"\n")))
@@ -451,6 +463,14 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(result["subject"]["scope"], "tool")
         self.assertIsNone(result["application_receipt"])
         self.assertEqual(result["trials"]["killed"].keys(), MUTATIONS.keys())
+        # Both digests alone are opaque until the current trials measure this response.
+        edge, _ = self.resource_identities(result["trials"], read(CRITERIA), int(time.time()) - 5)
+        duplicate = copy.deepcopy(docs)
+        duplicate["first.report"]["findings"][0]["evidence"]["observed"] = edge[1]
+        duplicate["decision"]["resolutions"][0]["evidence"]["observed"] = edge[0]
+        copied = seal(bundle, duplicate)
+        self.assertEqual(self.run_assure(*opts[:-1], copied, code=1)["reason"], "reused-finding-evidence")
+        self.assertEqual(seal(bundle, docs), anchor)
         mapping = bundle / "second.mapping.json"
         original = mapping.read_bytes()
         mapping.write_bytes(original + b" ")
@@ -624,7 +644,7 @@ class AssuranceCLI(Sandbox):
         ac = {"expect": text, "positive": [cases[0]["id"]],
               "negative": [cases[1]["id"]]}
         suite = {"version": 1, "start": app.o["start"], "commit": app.candidate,
-                 "tree": app.git("rev-parse", "HEAD^{tree}"), "executor": executor,
+                 "tree": app.git("rev-parse", app.candidate + "^{tree}"), "executor": executor,
                  "requirements": {key: ac}, "cases": cases}
         app.put("suite", suite)
         app.o.update(cases=cases, suite=sha256((app.root / "suite").read_bytes()))
@@ -709,6 +729,74 @@ class AssuranceCLI(Sandbox):
                 app, suite, run = self.completed_application(values, proofs)
                 self.assertEqual(run(self.application_reports(app, suite))["reason"],
                                  "tool-observation-in-application")
+
+    def test_required_field_responses_are_tool_material_in_both_encodings(self):
+        app, _, run = self.separate_application()
+        app.put("suite", {})
+        app.o["suite"] = sha256((app.root / "suite").read_bytes())
+        app.save()
+        reply = run(example(self.subject))
+        self.assertEqual(reply, {"reason": "invalid-fields", "ok": False, "deployment_authorized": False,
+                                 "required": "version start commit tree executor requirements cases".split()})
+        raw = canonical(reply)
+        line, wire = sha256(raw), sha256(raw + b"\n")
+        app, suite, run = self.completed_application()
+        docs = self.application_reports(app, suite)
+        for value in (raw.decode(), line, wire):
+            with self.subTest(value=value), patch.dict(docs["decision"]["evidence"], observed=value):
+                self.assertEqual(run(docs)["reason"], "tool-observation-in-application")
+        docs["decision"]["evidence"]["observed"] = canonical(dict(reply, required=["row_id"])).decode()
+        self.assertEqual(run(docs, code=0)["quality"], "evidence-consistent")
+        app, suite, run = self.completed_application((line, wire))
+        self.assertEqual(run(self.application_reports(app, suite))["reason"],
+                         "tool-observation-in-application")
+
+    def test_business_records_resolve_both_proof_and_inspection_identities(self):
+        raw = canonical({"selected": ["public row"]})
+        body, wire = sha256(raw), sha256(raw + b"\n")
+        app, suite, run = self.completed_application(proofs=(wire, sha("other")), text=raw.decode())
+        self.assertEqual(run(self.application_reports(app, suite))["reason"], "reused-evidence")
+        app, suite, run = self.completed_application((body, 403), text=raw.decode())
+        docs = self.application_reports(app, suite)
+        for role, value in (("first", body), ("second", wire)):
+            docs[role + ".report"]["checks"]["access"]["observed"] = value
+        self.assertEqual(run(docs)["reason"], "non-independent-review")
+        docs["second.report"]["checks"]["access"]["check"] = "inspect another access log"
+        self.assertEqual(run(docs, code=0)["quality"], "evidence-consistent")
+
+    def test_application_gitdir_alias_is_not_a_separate_checkout(self):
+        self.assert_checkout_separation(linked=False)
+
+    def test_linked_application_checkout_may_share_objects_and_point_elsewhere(self):
+        self.assert_checkout_separation(linked=True)
+
+    def assert_checkout_separation(self, *, linked):
+        tool = self.repo.rename(self.root / "tool")
+        self.executable = self.exe = tool / "deploy" / "ae-delivery"
+        self.repo.mkdir()
+        if linked:
+            self.git("-C", str(tool), "worktree", "add", "-q", "--detach", str(self.repo), self.base)
+        else:
+            (self.root / "alias").symlink_to(tool / ".git", target_is_directory=True)
+            (self.repo / ".git").write_text("gitdir: ../alias\n")
+        directory = Path(self.git("rev-parse", "--absolute-git-dir"))
+        self.assertEqual(directory.samefile(tool / ".git"), not linked)
+        self.assertTrue((self.repo / self.git("rev-parse", "--git-common-dir")).samefile(tool / ".git"))
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.candidate)
+        self.start(include_source=True)
+        cases = [{"id": name, "steps": [step("read", v)]} for name, v in (("allow", 200), ("deny", 403))]
+        proofs = [(200, sha("accepted")), (403, sha("denied"))]
+        suite = self.install_application(self, cases, proofs, sha("runner"), "visibility")
+        docs = self.application_reports(self, suite)
+        bundle = self.root / "reviews"
+        bundle.mkdir(mode=0o700)
+        result = self.run_assure("--application", "suite", "--repo", "app", "--order", "order",
+                                 "--state", "state", "--reviews", bundle, "--round", docs["index"]["round"],
+                                 "--anchor", seal(bundle, docs), code=0 if linked else 1)
+        if linked:
+            self.assertEqual(result["quality"], "evidence-consistent")
+        else:
+            self.assertEqual(result["reason"], "wrong-application-repo")
 
     def test_complete_tool_responses_and_their_digests_have_one_source(self):
         # Obtain the same whole responses as the ordered and transient trials.

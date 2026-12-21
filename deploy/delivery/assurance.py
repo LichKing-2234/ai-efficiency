@@ -9,10 +9,10 @@ from pathlib import Path
 
 from .acceptance import Progress
 from .common import (ROOT, canonical, commit, decode, digest, fields, fingerprint, identifier, label, read,
-                     require, tool_files, tool_version, validate_order)
-from .experiments import MUTATIONS, experiment
+                     require, sha256, tool_files, tool_version, validate_order)
+from .experiments import MUTATIONS, ResponseIndex, experiment
 from .journal import locked
-from .peers import check_reviews, review_text, sha256
+from .peers import ReviewEvidence, check_reviews, review_text
 from .provenance import checkout_identity
 from .trials import violation_details
 
@@ -31,6 +31,12 @@ def git(repo, *args):
                            "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, *args],
                           cwd=repo, env=env, check=True, capture_output=True, timeout=15,
                           stdin=subprocess.DEVNULL).stdout
+
+
+def checkout_gitdir(repo):
+    # Linked worktrees share a common object store but own their HEAD and index.
+    raw = git(repo, "rev-parse", "--absolute-git-dir")
+    return Path(os.fsdecode(raw.removesuffix(b"\n"))).resolve(strict=True)
 
 
 def assurance_files():
@@ -138,8 +144,7 @@ def validate_criteria(spec):
         require(type(targets) is dict and targets and targets.keys() <= cases.keys(),
                 "invalid-mutation-targets")
         for case, delta in targets.items():
-            fields(delta, "stop effects completed_steps" if change.assertion == "stop"
-                   else change.assertion)
+            fields(delta, change.required_fields)
             original, changed = cases[case][change.assertion], delta[change.assertion]
             if change.assertion == "violations":
                 original = violation_details(probe, original)
@@ -167,7 +172,7 @@ def tool_material(value, field=None):
         yield value
 
 
-def application_references(tool, spec, suite, progress, review_observations=()):
+def application_references(tool, spec, suite, progress, review_observations=(), *, responses=None):
     """Check declared roles, not labels. Only order.tool is supposed to identify the tool."""
     reserved = set(tool_material(tool)) | set(tool_material(spec))
     reserved.update(sha256(path.read_bytes()) for path in assurance_files() if path.stat().st_size)
@@ -177,7 +182,8 @@ def application_references(tool, spec, suite, progress, review_observations=()):
              order["previous_release"]["image"], *progress.artifact.values(), *order["admission"].values()}
     for group in ("containers", "initContainers"):
         facts.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
-    facts.update(review_text(item["expect"]) for item in suite["requirements"].values())
+    responses = responses or ResponseIndex(tool["tool"])
+    facts.update(review_text(item["expect"], responses) for item in suite["requirements"].values())
     facts.update(step["expect"] for _, step in progress.steps)
     facts.update(result["actual"] for result in progress.results.values())
     # A review may corroborate a measured fact. An independent original
@@ -185,8 +191,13 @@ def application_references(tool, spec, suite, progress, review_observations=()):
     facts.update(review_observations)
     originals = progress.check_evidence(facts=facts)
     refs = facts | originals
-    require(refs.isdisjoint(reserved), "tool-input-in-application")
-    return refs
+    contents = responses.identities
+    require(contents(refs).isdisjoint(contents(reserved)), "tool-input-in-application")
+    require(refs.isdisjoint(responses.fixed), "tool-observation-in-application")
+    retained = contents(originals)
+    require(len(retained) == len(originals)
+            and retained.isdisjoint(contents(facts | progress.facts)), "reused-evidence")
+    return refs | contents(refs)
 
 
 def check_trial_reuse(refs, trials, material=()):
@@ -196,7 +207,7 @@ def check_trial_reuse(refs, trials, material=()):
             "tool-observation-in-application")
 
 
-def application(args, tool, spec):
+def application(args, tool, spec, evidence):
     """Bind an independently frozen suite to a completed, formal pre-merge v1 journal."""
     order = validate_order(read(args.order))
     raw = Path(args.application).read_bytes()
@@ -224,7 +235,8 @@ def application(args, tool, spec):
 
     repo = Path(args.repo).resolve(strict=True)
     require(repo.is_dir() and not repo.samefile(ROOT.parent.parent), "wrong-application-repo")
-    gitdir = Path(git(repo, "rev-parse", "--absolute-git-dir").decode().strip()).resolve()
+    gitdir = checkout_gitdir(repo)
+    require(not gitdir.samefile(checkout_gitdir(ROOT.parent.parent)), "wrong-application-repo")
     tree = git(repo, "rev-parse", "--verify", order["candidate"] + "^{tree}").decode().strip()
     require(commit(suite["tree"]) == tree, "wrong-application-tree")
     subject = {"version": 1, "scope": "application", "commit": order["candidate"], "tree": tree,
@@ -252,8 +264,8 @@ def application(args, tool, spec):
         reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round),
                                 checks=requirements, acceptance=receipt,
                                 started=events[0]["at"], completed=events[-1]["at"], renewed=renewed,
-                                review_observations=observations)
-        refs = application_references(tool, spec, suite, progress, observations)
+                                review_observations=observations, evidence=evidence)
+        refs = application_references(tool, spec, suite, progress, observations, responses=evidence.responses)
     return subject, receipt, reviews, refs
 
 
@@ -277,18 +289,23 @@ def assure(args):
     require(spec["fixtures"] == sha256(FIXTURES.read_bytes()), "fixtures-mismatch")
     reviews = {"status": "not-checked"}
     target, receipt = subject, None
+    evidence = None if args.offline else ReviewEvidence(subject["tool"])
     if args.application:
-        target, receipt, reviews, refs = application(args, subject, spec)
+        target, receipt, reviews, refs = application(args, subject, spec, evidence)
     elif not args.offline:
-        reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round))
+        reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round),
+                                evidence=evidence)
 
     # The synthetic builders are independently pinned and imported only for assurance.
     sys.path.insert(0, str(FIXTURES.parent))
     import delivery_support
     require(Path(delivery_support.__file__).resolve() == FIXTURES, "wrong-fixtures")
     material = set()
-    trials = experiment(subject, spec, delivery_support, material=material)
+    trials = experiment(subject, spec, delivery_support, material=material,
+                        responses=evidence.responses if evidence else None)
     check_source(subject)
+    if evidence:
+        evidence.verify()
     if receipt:
         check_trial_reuse(refs, trials, material)
         with locked(args.state) as journal:

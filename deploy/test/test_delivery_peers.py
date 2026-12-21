@@ -391,6 +391,55 @@ class PeerReview(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.verify(docs)["resolved"], 1)
 
+    def test_one_response_does_not_create_independent_checks_or_fresh_proof(self):
+        raw = canonical({"version": 1, "ok": True, "tool": TARGET["tool"],
+                         "deployment_authorized": False})
+        body, line, wire = raw.decode(), sha256(raw), sha256(raw + b"\n")
+        for left, right in ((body, wire), (wire, body), (line, wire), (wire, line)):
+            with self.subTest(left=left, right=right):
+                docs = structured(example())
+                a, b = (docs[role + ".report"]["checks"]["AC1"] for role in ("first", "second"))
+                a.update(observed=left)
+                b.update(check=a["check"], observed=right)
+                with self.assertRaisesRegex(Blocked, "non-independent-review"):
+                    self.verify(docs)
+                b["check"] = "repeat another boundary"
+                self.assertEqual(self.verify(docs)["resolved"], 1)
+                docs["decision"]["resolutions"][0]["evidence"]["observed"] = right
+                docs["first.report"]["findings"][0]["evidence"]["observed"] = left
+                a["observed"], b["observed"] = "expected counts", "other measurement"
+                with self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+                    self.verify(docs)
+                docs["decision"]["resolutions"][0]["evidence"]["observed"] = "new observation"
+                docs["first.report"]["findings"][0]["evidence"]["observed"] = "independent trace"
+                a["check"], docs["decision"]["evidence"]["observed"] = left, right
+                with self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+                    self.verify(docs)
+
+    def test_later_complete_records_resolve_earlier_hashes_in_either_order(self):
+        raw = canonical({"selected": ["two  spaces", 1]})
+        body, wire = sha256(raw), sha256(raw + b"\n")
+        for left, right in ((body, wire), (wire, body)):
+            docs = structured(example())
+            a, b = (docs[role + ".report"]["checks"]["AC1"] for role in ("first", "second"))
+            a["observed"] = left
+            b.update(check=a["check"], observed=right)
+            verdict = docs["decision"]["evidence"]
+            verdict["observed"] = "reported " + raw.decode()
+            self.assertEqual(self.verify(docs)["resolved"], 1)  # Opaque until the full record appears.
+            verdict["observed"] = ' { "selected": ["two  spaces", 1] } '
+            with self.subTest(left=left), self.assertRaisesRegex(Blocked, "non-independent-review"):
+                self.verify(docs)
+            b["check"] = "independent boundary"
+            verdict["observed"] = "adjudicated"
+            docs["decision"]["resolutions"][0]["evidence"]["observed"] = raw.decode()
+            with self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+                self.verify(docs)
+            docs["decision"]["resolutions"][0]["evidence"]["observed"] = "distinct result"
+            a.update(check=wire, observed=raw.decode())
+            with self.assertRaisesRegex(Blocked, "missing-review-evidence"):
+                self.verify(docs)
+
     def test_complete_text_digests_keep_their_identity_without_scanning_prose(self):
         token = sha("measured state")
         raw = token[7:]

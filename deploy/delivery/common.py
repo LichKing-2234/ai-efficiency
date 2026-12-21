@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent
 MAX_AGE = 300
 PLATFORMS = ("linux/amd64", "linux/arm64")
 PROJECTIONS = ("annotations", "scheduling", "security")
+REVIEW_ROLES = ("implementation", "first", "second")
 UNAVAILABLE = "invalid-input-or-unavailable"
 
 
@@ -24,10 +25,14 @@ def require(condition, reason, **details):
         raise Blocked(reason, **details)
 
 
+def invalid_fields(required):
+    return {"reason": "invalid-fields", "required": required.split()}
+
+
 def fields(value, required, optional=""):
     need = set(required.split())
-    require(type(value) is dict and need <= value.keys() <= need | set(optional.split()),
-            "invalid-fields", required=required.split())
+    if type(value) is not dict or not need <= value.keys() <= need | set(optional.split()):
+        raise Blocked(**invalid_fields(required))
     return value
 
 
@@ -95,8 +100,12 @@ def response_bytes(result, ok):
     return canonical(dict(result, ok=ok, deployment_authorized=False)) + b"\n"
 
 
+def sha256(raw):
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 def fingerprint(value):
-    return "sha256:" + hashlib.sha256(canonical(value)).hexdigest()
+    return sha256(canonical(value))
 
 
 def tool_files(root=ROOT):
@@ -226,8 +235,12 @@ def reserved(order, internal=()):
     return result
 
 
+def envelope_fields(extras):
+    return "target observed_at evidence challenge " + extras
+
+
 def envelope(data, order, extras, challenge="initial", since=0):
-    fields(data, "target observed_at evidence challenge " + extras)
+    fields(data, envelope_fields(extras))
     require(data["target"] == order["target"], "wrong-target")
     require(data["challenge"] == challenge, "wrong-challenge")
     now = int(time.time())

@@ -1,5 +1,4 @@
 """Bind local Orca originals to an independently issued review index. No model calls."""
-import hashlib
 import os
 import posixpath
 import re
@@ -8,16 +7,13 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 
-from .common import ROOT, Blocked, canonical, decode, digest, fields, fingerprint, identifier, require
+from .common import (REVIEW_ROLES as ROLES, ROOT, Blocked, canonical, decode, digest, fields,
+                     fingerprint, identifier, require, sha256)
+from .experiments import ResponseIndex
 from .journal import private
 
-ROLES = ("implementation", "first", "second")
 CHECKS = ("AC1", "AC2", "AC3", "AC4")
 UUID = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
-
-
-def sha256(raw):
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
 def original(directory, name, anchor):
@@ -40,7 +36,7 @@ def instant(value):
     return value
 
 
-def review_text(value):
+def review_text(value, responses=None):
     # Parse the complete record before folding prose whitespace. Spaces
     # inside a JSON string are data. Original file bytes are always anchored.
     raw = identifier(value).strip()
@@ -48,7 +44,7 @@ def review_text(value):
         try:
             record = decode(raw.encode())
             if record:
-                return fingerprint(record)
+                return responses.record(canonical(record)) if responses else fingerprint(record)
         except (Blocked, ValueError):
             pass  # Free text can start with a bracket.
     text = unicodedata.normalize("NFC", " ".join(raw.split()))
@@ -58,18 +54,42 @@ def review_text(value):
 
 
 class ReviewEvidence:
-    """Keep the two roles distinct across the entire sealed round."""
-    def __init__(self):
-        self.procedures = set()
-        self.observations = set()
+    """Collect explicit evidence first. A later record can explain two earlier digests."""
+    def __init__(self, tool):
+        self.responses = ResponseIndex(tool)
+        self.pairs = []
+        self.originals, self.bodies, self.issues = {}, {}, {}
+        self.rechecks = []
+        self.verdict = None
 
     def read(self, record, *, review=False):
         fields(record, "check observed result" if review else "check observed")
-        check, observed = review_text(record["check"]), review_text(record["observed"])
-        require(check != observed, "missing-review-evidence")
-        self.procedures.add(check)
-        self.observations.add(observed)
-        return check, observed
+        pair = (review_text(record["check"], self.responses),
+                review_text(record["observed"], self.responses))
+        self.pairs.append(pair)
+        return pair
+
+    def verify(self):
+        # Resolve over the entire round, including observations measured by
+        # the local trials. No file or review is read again.
+        identities = self.responses.identities
+        procedures, observations = set(), set()
+        for check, observed in self.pairs:
+            require(len(identities((check, observed))) == 2, "missing-review-evidence")
+            procedures.add(check)
+            observations.add(observed)
+        for issues in self.issues.values():
+            proofs = {frozenset(identities(pair)) for pair in issues}
+            require(len(proofs) == len(issues), "duplicate-finding-evidence")
+        for role, other in (("first", "second"), ("second", "first")):
+            require(identities(self.bodies[role]) - identities(self.originals[other]),
+                    "non-independent-review")
+        require(identities(procedures).isdisjoint(identities(observations)), "reused-finding-evidence")
+        known = self.originals["first"] | self.originals["second"] | {self.verdict}
+        fresh = identities(self.rechecks)
+        require(len(fresh) == len(self.rechecks) and fresh.isdisjoint(identities(known)),
+                "reused-finding-evidence")
+        return observations
 
 
 def worker_time(value, *, completion):
@@ -136,33 +156,33 @@ def admitted(message, source, *, directory=None, role=None, at=None):
     return model
 
 
-def review_content(report, checks, pairs):
-    """Return the checks that must stand alone and all text the other reviewer could reuse."""
+def review_content(report, checks, pairs, role):
+    """Keep stand-alone checks separate from other text the reviewer could reuse."""
     require(type(report["findings"]) is list, "invalid-findings")
     require(type(report["checks"]) is dict and report["checks"].keys() == set(checks),
             "incomplete-review-coverage")
-    ids, flagged, issues, originals, body = set(), set(), set(), set(), set()
+    ids, flagged, issues, originals, body = set(), set(), [], set(), set()
     for finding in report["findings"]:
         fields(finding, "id ac detail evidence")
         key = identifier(finding["id"])
         require(key not in ids and finding["ac"] in checks, "invalid-finding")
         ids.add(key)
         flagged.add(finding["ac"])
-        proof = frozenset(pairs.read(finding["evidence"]))
-        require(proof not in issues, "duplicate-finding-evidence")
-        issues.add(proof)
+        proof = pairs.read(finding["evidence"])
+        issues.append(proof)
         originals.update(proof)
-        originals.add(review_text(finding["detail"]))
+        originals.add(review_text(finding["detail"], pairs.responses))
     for ac, item in report["checks"].items():
         # IDs, counts and rearrangements of the same text are not new checks.
         body.update(pairs.read(item, review=True))
         require(item["result"] == ("finding" if ac in flagged else "clear"),
                 "inconsistent-review-result")
-    return ids, body, originals | body
+    pairs.bodies[role], pairs.originals[role], pairs.issues[role] = body, originals | body, issues
+    return ids
 
 
 def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, acceptance=None,
-                  started=0, completed=0, renewed=False, review_observations=None):
+                  started=0, completed=0, renewed=False, review_observations=None, evidence=None):
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
             and not directory.resolve().is_relative_to(ROOT.parent.parent), "unsafe-review-directory")
@@ -173,9 +193,8 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
             "wrong-review-round")
     sources = fields(index["sources"], " ".join(ROLES))
     shared = instant(index["shared_at"])
-    models, senders, bodies = {}, set(), {}
-    findings, originals = set(), {}
-    pairs = ReviewEvidence()
+    models, senders, findings = {}, set(), set()
+    pairs = evidence if evidence is not None else ReviewEvidence(subject["tool"])
     for role in ROLES:
         source = fields(sources[role], "session taskId dispatchId reportPath opened_at sealed_at "
                                       "receipt report", "mapping")
@@ -206,16 +225,13 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         require(source["opened_at"] > sources["implementation"]["sealed_at"]
                 and report["phase"] == "independent" and report["round"] == challenge,
                 "non-independent-review")
-        ids, bodies[role], originals[role] = review_content(report, checks, pairs)
+        ids = review_content(report, checks, pairs, role)
         findings.update((role, key) for key in ids)
 
     for field in ("taskId", "dispatchId", "reportPath", "report", "receipt"):
         require(len({s[field] for s in sources.values()}) == len(ROLES), "reused-review-source")
-    # Moving an inspection into the other report's finding or detail adds no evidence.
     require(len({session(s["session"]) for s in sources.values()}) == len(ROLES)
-            and len(senders) == len(ROLES)
-            and bodies["first"] - originals["second"] and bodies["second"] - originals["first"],
-            "non-independent-review")
+            and len(senders) == len(ROLES), "non-independent-review")
     # Two distinct admitted models also imply at least one differs from implementation.
     require(models["first"] != models["second"], "same-review-model")
     decision = original(directory, "decision.json", index["decision"])
@@ -228,8 +244,7 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
             and decision["reports"] == {k: s["report"] for k, s in sources.items()}
             and instant(decision["at"]) >= shared and decision["verdict"] == "accept"
             and type(decision["resolutions"]) is list, "wrong-adjudication")
-    _, verdict = pairs.read(decision["evidence"])
-    known = originals["first"] | originals["second"] | {verdict}
+    _, pairs.verdict = pairs.read(decision["evidence"])
     for result in decision["resolutions"]:
         fields(result, "role finding decision reason rechecked_at evidence")
         key = (result["role"], result["finding"])
@@ -238,14 +253,11 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
                 and shared <= instant(result["rechecked_at"]) <= decision["at"], "unverified-finding")
         identifier(result["reason"])
         _, observed = pairs.read(result["evidence"])
-        # A recheck may repeat a procedure, but it must contribute a fresh
-        # observation, irrespective of issue, reviewer or resolution order.
-        require(observed not in known, "reused-finding-evidence")
-        known.add(observed)
+        pairs.rechecks.append(observed)
         findings.remove(key)
-    require(pairs.procedures.isdisjoint(pairs.observations), "reused-finding-evidence")
+    observations = pairs.verify()
     require(not findings, "open-finding")
     if review_observations is not None:
-        review_observations.update(pairs.observations)
+        review_observations.update(observations)
     return {"status": "originals-consistent", "anchor": anchor, "round": challenge,
             "models": models, "criteria_count": len(checks), "resolved": len(decision["resolutions"])}

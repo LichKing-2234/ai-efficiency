@@ -151,8 +151,8 @@ def check_continuity(start, comparison):
 
 
 def compare(order, repo, live, challenge="initial", since=0, *, starting=False, frozen=None):
-    extras = "managed replicas running" if starting else "managed replicas running build"
-    envelope(live, order, extras, challenge, since)
+    envelope(live, order, "managed replicas running" if starting else "managed replicas running build",
+             challenge, since)
     managed = fields(live["managed"], "commit image")
     actual = commit(managed["commit"])
     require(live["evidence"] != digest(managed["image"]), "reused-evidence")

@@ -109,8 +109,8 @@ class Progress:
         self.originals.add(value)
 
     def use(self, receipt):
-        fields(receipt, "id order suite environment fixture evidence " + " ".join(self.artifact),
-               "platform")
+        fields(receipt, "id order suite environment fixture evidence " +
+               ("platform image commit index build" if "platform" in self.artifact else "image"), "platform")
         key = identifier(receipt["id"])
         expected = {"order": self.binding, **self.artifact}
         if "platform" in receipt:
@@ -322,7 +322,7 @@ class Progress:
         if action in ("claim", "finish", "resume"):
             getattr(self, action)(data)
             return
-        require(action in ("merge", "consume", "collected", "verified", "rejected"), "unknown-event")
+        require(action in self.REVIEW_FIELDS, "unknown-event")
         self.require_complete()
         self.review(action, data, at)
 
@@ -344,10 +344,11 @@ class Progress:
                 and required.isdisjoint(facts), "reused-evidence")
         return required
 
+    REVIEW_FIELDS = {"consume": "challenge order live export facts sources", "collected": "challenge export",
+                     "rejected": "challenge reason snapshot", "merge": "challenge", "verified": "challenge"}
+
     def review(self, action, data, at):
-        extra = {"consume": " order live export facts sources", "collected": " export",
-                 "rejected": " reason snapshot"}
-        fields(data, "challenge" + extra.get(action, ""))
+        fields(data, self.REVIEW_FIELDS[action])
         challenge = digest(data["challenge"])
         if action == "merge":
             self.issue(challenge, "duplicate-challenge")
