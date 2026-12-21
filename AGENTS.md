@@ -173,6 +173,8 @@ ai-efficiency/
 
 ## Release Units
 
+- AE 平台需求按 [交付门禁说明](deploy/ae-delivery.md) 使用受信工具 `deploy/ae-delivery`。下单时分开指定工具指纹与应用仓库、完整候选提交和制品。开发时用 `compare`、`resources` 和 `plan` 固定依据，验收按 `claim`、`finish`、`resume` 记录。发布前必须 `merge` 并以新证据重新 `gate`。离线演练、祖先关系、配额推算和门禁成功均不授予发布权限。
+- 离线回归运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v`。使用仓库外的私有目录存放脱敏输入和收据，不对真实集群运行测试。
 - Platform releases use `v*` tags and cover backend, frontend, deploy assets, GHCR image publishing, and Helm rollout inputs.
 - CLI releases use `ae-cli/v*` tags and publish only `ae-cli` artifacts.
 - Do not create a platform `v*` tag for CLI-only changes.

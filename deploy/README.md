@@ -20,6 +20,14 @@ It also provides two non-production local validation paths inspired by `sub2api`
 - `docker-compose.dev.yml`: source-build local verification
 - `docker-compose.local.yml`: directory-backed local verification
 
+## AE platform delivery checks
+
+Start the [AE delivery workflow](ae-delivery.md) with `deploy/ae-delivery version`.
+Pin the application checkout, commit, image and target separately. Keep the initial
+comparison and acceptance journal in a private directory. Before release, run
+`merge` and supply fresh observations to `gate`. This entry point never deploys,
+grants approval or replaces the runtime checks below.
+
 ## Developer CLI
 
 This guide covers backend deployment only. For the user-level CLI installer, see [`../ae-cli/README.md`](../ae-cli/README.md).

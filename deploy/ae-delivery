@@ -1,0 +1,178 @@
+#!/usr/bin/env -S python3 -IBS
+"""AE platform evidence checks. This command does not deploy or run a probe."""
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery.acceptance import Progress
+from delivery.common import (MAX_AGE, Blocked, canonical, fingerprint, read, require,
+                             tool_version, validate_order)
+from delivery.journal import locked, nonce
+from delivery.provenance import compare
+from delivery.resources import assess, collect, reservations
+from delivery.quantities import pod_resources
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Never echo invalid arguments, paths, raw inputs, or child stderr.
+        raise Blocked("usage")
+
+
+def parse():
+    options = [v.split("=", 1)[0] for v in sys.argv[1:] if v.startswith("--")]
+    require(len(options) == len(set(options)), "usage")
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, description in (
+        ("version", "fingerprint this trusted tool"),
+        ("compare", "compare explicit application Git history and release observations"),
+        ("resources", "check the temporary probe against both namespace lists"),
+        ("plan", "freeze initial facts and the ordered acceptance suite"),
+        ("status", "inspect progress without claiming work"),
+        ("claim", "persist a claim for exactly the next step"),
+        ("finish", "record one claimed observation, including failures"),
+        ("resume", "switch instance or review a stopped read"),
+        ("merge", "verify coverage and issue a one-use recheck challenge"),
+        ("gate", "consume the challenge and recheck all evidence"),
+    ):
+        sub = commands.add_parser(name, help=description, allow_abbrev=False)
+        if name == "version":
+            continue
+        sub.add_argument("--order", required=True)
+        if name not in ("compare", "resources"):
+            sub.add_argument("--state", required=True)
+        if name in ("compare", "plan", "gate"):
+            sub.add_argument("--repo", required=name != "plan")
+            sub.add_argument("--live", required=name != "plan")
+        if name in ("resources", "plan", "gate"):
+            group = sub.add_mutually_exclusive_group(required=name != "plan")
+            group.add_argument("--export", dest="snapshot")
+            group.add_argument("--collect", action="store_true", help="explicit scoped kubectl reads")
+            for option in ("--context", "--namespace", "--kubeconfig"):
+                sub.add_argument(option)
+        if name == "plan":
+            sub.add_argument("--offline", action="store_true", help="practice only, gate always blocks")
+        if name in ("claim", "resume"):
+            sub.add_argument("--instance", required=True)
+        if name == "claim":
+            sub.add_argument("--write-case")
+            sub.add_argument("--write-step")
+        if name == "finish":
+            sub.add_argument("--result", required=True)
+        if name == "resume":
+            sub.add_argument("--proof")
+    return parser.parse_args()
+
+
+def snapshot(args, order, challenge="initial"):
+    if args.collect:
+        pod_resources(order, [])
+        reservations(order["reserve"])
+        return collect(order, args.context, args.namespace, args.kubeconfig, challenge)
+    require(args.snapshot and not any((args.context, args.namespace, args.kubeconfig)), "usage")
+    return read(args.snapshot)
+
+
+def observations(args, order, challenge="initial", since=0):
+    require(args.repo and args.live, "usage")
+    live = read(args.live)
+    comparison = compare(order, args.repo, live, challenge, since)
+    export = snapshot(args, order, challenge)
+    resources = assess(order, export, challenge, since)
+    require(live["evidence"] != export["evidence"], "reused-evidence")
+    return {"comparison": comparison, "resources": resources, "live": live["evidence"],
+            "export": export["evidence"], "observed_at": max(live["observed_at"], export["observed_at"])}
+
+
+def plan(args, order):
+    require(args.state and not os.path.lexists(args.state), "state-already-exists")
+    if args.offline:
+        require(not any((args.repo, args.live, args.snapshot, args.collect,
+                         args.context, args.namespace, args.kubeconfig)), "usage")
+        pod_resources(order, [])
+        reservations(order["reserve"])
+        baseline = None
+    else:
+        baseline = observations(args, order)
+    binding = fingerprint(order)
+    with locked(args.state, create=True) as journal:
+        journal.append("plan", {"order": binding, "baseline": baseline, "run": nonce()})
+        return {"order": binding, "head": journal.head, "baseline": baseline,
+                "planned": len(order["cases"]), "offline": baseline is None}
+
+
+def gate(args, progress):
+    old = progress.baseline
+    require(old is not None, "offline-plan")
+    challenge = progress.challenge
+    require(challenge, "merge-required")
+    require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+    progress.change("consume", {"challenge": challenge})
+    since = max(old["observed_at"] + 1, progress.since)
+    fresh = observations(args, progress.order, challenge, since)
+    require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+    require(old["comparison"] == fresh["comparison"], "release-drift")
+    require(old["resources"] == fresh["resources"], "resource-drift")
+    progress.change("verified", {"challenge": challenge, "live": fresh["live"],
+                                "export": fresh["export"]})
+    return {"review": "evidence-consistent", "acceptance": progress.summary(),
+            "observations": fresh, "head": progress.journal.head}
+
+
+def run(args):
+    command = args.command
+    if command == "version":
+        return {"version": 1, "tool": tool_version()}
+    order = validate_order(read(args.order))
+    if command == "compare":
+        return compare(order, args.repo, read(args.live))
+    if command == "resources":
+        return assess(order, snapshot(args, order))
+    if command == "plan":
+        return plan(args, order)
+    with locked(args.state) as journal:
+        progress = Progress(order, journal)
+        if command == "status":
+            return dict(progress.summary(), head=journal.head, pending=progress.pending,
+                        stopped=progress.stop,
+                        next=progress.current() if progress.position < len(progress.steps)
+                        and not progress.pending and not progress.stop else None)
+        if command == "claim":
+            return progress.take(read(args.instance), args.write_case, args.write_step)
+        if command == "finish":
+            progress.change(command, read(args.result))
+            require(not progress.stop, "step-stopped", stopped=progress.stop,
+                    head=journal.head, **progress.summary())
+        elif command == "resume":
+            progress.change(command, {"instance": read(args.instance),
+                                      "proof": read(args.proof) if args.proof else None})
+        elif command == "merge":
+            progress.change(command, {"challenge": nonce()})
+            return dict(progress.summary(), challenge=progress.challenge, head=journal.head)
+        elif command == "gate":
+            return gate(args, progress)
+        return dict(progress.summary(), head=journal.head)
+
+
+def main():
+    os.umask(0o077)
+    try:
+        result = run(parse())
+        code = 0
+    except Blocked as error:
+        result = dict(error.details, reason=error.reason)
+        code = 2 if error.reason == "usage" else 1
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+        result = {"reason": "invalid-input-or-unavailable"}
+        code = 1
+    sys.stdout.buffer.write(canonical(dict(result, ok=code == 0, deployment_authorized=False)) + b"\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

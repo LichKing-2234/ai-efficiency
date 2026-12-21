@@ -1,0 +1,243 @@
+"""Read-only core/v1 inputs, LimitRange intersections and ResourceQuota headroom."""
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from .common import decode, envelope, fields, fingerprint, identifier, require
+from .quantities import RESOURCES, SIDES, amount, display, pod_resources, quantity, resources
+
+
+def collect(order, context, namespace, kubeconfig, challenge):
+    """The sole live adapter. No discovery, context switching, or raw output."""
+    target = order["target"]
+    require(context == target["context"] and namespace == target["namespace"], "wrong-target")
+    require(kubeconfig and Path(kubeconfig).is_absolute() and Path(kubeconfig).is_file(),
+            "explicit-kubeconfig-required")
+    data = {"target": target, "challenge": challenge, "observed_at": int(time.time())}
+    for key, kind in (("limits", "LimitRange"), ("quotas", "ResourceQuota")):
+        resource = kind.lower() + "s"
+        result = subprocess.run(
+            ["kubectl", "--context=" + context, "--namespace=" + namespace,
+             "--kubeconfig=" + kubeconfig, "--request-timeout=15s", "get",
+             "--raw=/api/v1/namespaces/" + namespace + "/" + resource],
+            env={"PATH": os.environ["PATH"], "KUBECTL_KUBERC": "false"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        require(result.returncode == 0, "collection-failed")
+        data[key] = decode(result.stdout)
+        objects(data[key], kind, namespace)
+    data["evidence"] = fingerprint(data)
+    return data
+
+
+def objects(data, kind, namespace):
+    fields(data, "apiVersion kind metadata items")
+    require(data["kind"] == kind + "List" and data["apiVersion"] == "v1", "wrong-list-type")
+    meta = fields(data["metadata"], "resourceVersion", "continue remainingItemCount selfLink")
+    remaining = meta.get("remainingItemCount", 0)
+    require(identifier(meta["resourceVersion"]) != "0" and meta.get("continue", "") == ""
+            and type(remaining) is int and remaining == 0, "partial-list")
+    require(type(data["items"]) is list, "invalid-list")
+    found = {}
+    for obj in data["items"]:
+        # Embedded objects in a typed raw API list can omit TypeMeta.
+        fields(obj, "metadata spec", "apiVersion kind status" if kind == "ResourceQuota"
+               else "apiVersion kind")
+        require(obj.get("kind", kind) == kind and obj.get("apiVersion", "v1") == "v1",
+                "wrong-item-type")
+        meta = obj["metadata"]
+        require(type(meta) is dict and meta.get("namespace") == namespace
+                and not meta.get("deletionTimestamp"), "wrong-or-unstable-scope")
+        name = identifier(meta.get("name"))
+        require(name not in found, "duplicate-object")
+        found[name] = obj
+    return [found[name] for name in sorted(found)]
+
+
+def limit_rules(items, applied):
+    rules = {"Container": [], "Pod": []}
+    for obj in items:
+        entries = fields(obj["spec"], "limits")["limits"]
+        require(type(entries) is list and entries, "empty-limit-range")
+        for entry in entries:
+            fields(entry, "type", "min max default defaultRequest maxLimitRequestRatio")
+            scope = entry["type"]
+            if scope == "PersistentVolumeClaim":
+                continue
+            require(scope in ("Container", "Pod"), "unknown-limit-scope")
+            rule = {}
+            for key, raw in entry.items():
+                if key == "type":
+                    continue
+                if key == "maxLimitRequestRatio":
+                    fields(raw, "", " ".join(RESOURCES))
+                    values = {k: quantity(v) for k, v in raw.items()}
+                    require(all(v >= 1 for v in values.values()), "invalid-ratio")
+                else:
+                    require(scope == "Container" or key in ("min", "max"), "pod-default")
+                    values = resources(raw)
+                if values:
+                    rule[key] = values
+            require(rule, "empty-limit-rule")
+            rules[scope].append(rule)
+            applied.append((obj["metadata"]["name"], obj["metadata"].get("uid"), entry))
+    return rules
+
+
+def evaluate_limits(scope, index, usage, rules, violations, members=()):
+    result = {s: {k: display(k, v) for k, v in usage[s].items()} for s in SIDES}
+    ratios = {}
+    for key in RESOURCES:
+        req = usage["requests"].get(key)
+        limit = usage["limits"].get(key)
+        unbounded = any(key not in c["limits"] for c in members)
+        if req and limit is not None and not unbounded:
+            ratios[key] = str(limit / req)
+        for rule in rules:
+            minimum = rule.get("min", {}).get(key)
+            maximum = rule.get("max", {}).get(key)
+            ratio = rule.get("maxLimitRequestRatio", {}).get(key)
+            for name, bound, violated in (
+                ("min", minimum, minimum is not None and (req is None or req < minimum)),
+                ("max", maximum, maximum is not None and
+                 (unbounded or limit is None or limit > maximum)),
+                ("ratio", ratio, ratio is not None and
+                 (unbounded or not req or not limit or limit > req * ratio)),
+            ):
+                if violated:
+                    violations.append({"scope": scope, "index": index, "resource": key, "rule": name,
+                                       "bound": str(bound) if name == "ratio" else display(key, bound)})
+    return dict(result, ratios=ratios)
+
+
+def selector_matches(spec, pod, containers):
+    best_effort = not any(c[side].get(key) for c in containers
+                          for side in SIDES for key in ("cpu", "memory"))
+    terminating = "activeDeadlineSeconds" in pod
+    scopes = {"Terminating": terminating, "NotTerminating": not terminating,
+              "BestEffort": best_effort, "NotBestEffort": not best_effort,
+              "CrossNamespacePodAffinity": False}
+    selected = spec.get("scopes", [])
+    require(type(selected) is list, "invalid-quota-scopes")
+    matches = []
+    for scope in selected:
+        require(type(scope) is str and scope in scopes, "unknown-quota-scope")
+        matches.append(scopes[scope])
+    if "scopeSelector" in spec:
+        expressions = fields(spec["scopeSelector"], "matchExpressions")["matchExpressions"]
+        require(type(expressions) is list and expressions, "invalid-selector")
+        for expr in expressions:
+            fields(expr, "scopeName operator", "values")
+            scope, op, values = expr["scopeName"], expr["operator"], expr.get("values", [])
+            require(type(values) is list and all(type(v) is str and v for v in values),
+                    "invalid-selector-values")
+            if scope == "PriorityClass":
+                require("priorityClassName" in pod, "unknown-priority-class")
+                if op in ("In", "NotIn"):
+                    require(values, "empty-selector")
+                    matches.append((pod["priorityClassName"] in values) == (op == "In"))
+                    continue
+                exists = True
+            else:
+                require(type(scope) is str and scope in scopes, "unknown-quota-scope")
+                exists = scopes[scope]
+            require(op in ("Exists", "DoesNotExist") and not values, "unknown-selector")
+            matches.append(exists == (op == "Exists"))
+    return all(matches)
+
+
+QUOTA = {"pods": ("count", "pods"), "count/pods": ("count", "pods")}
+for resource in RESOURCES:
+    QUOTA[resource] = ("requests", resource)
+    for side in SIDES:
+        QUOTA[side + "." + resource] = (side, resource)
+
+
+def pod_keys(hard):
+    require(type(hard) is dict and hard, "empty-quota")
+    for key in hard:
+        if key in QUOTA:
+            yield key
+        elif (key in ("configmaps", "secrets", "replicationcontrollers", "services",
+                      "services.nodeports", "services.loadbalancers", "persistentvolumeclaims",
+                      "requests.storage") or key.startswith("count/") or
+              key.endswith((".storageclass.storage.k8s.io/requests.storage",
+                            ".storageclass.storage.k8s.io/persistentvolumeclaims"))):
+            continue
+        else:
+            require(False, "unknown-quota-resource")
+
+
+def reservations(raw):
+    require(type(raw) is dict and raw.keys() <= QUOTA.keys(), "invalid-reserve")
+    result = {}
+    for key, value in raw.items():
+        pair = QUOTA[key]
+        require(pair not in result, "duplicate-reserve")
+        result[pair] = amount(pair[1], value)
+    return result
+
+
+def evaluate_quota(obj, spec, keys, containers, total, reserve, violations, index):
+    status = fields(obj.get("status"), "hard used")
+    hard, used = status["hard"], status["used"]
+    require(type(hard) is dict and type(used) is dict and
+            hard.keys() == spec["hard"].keys() and set(keys) == used.keys() & QUOTA.keys(),
+            "incomplete-quota")
+    report = {}
+    for key in keys:
+        side, resource = QUOTA[key]
+        cap, taken = amount(resource, hard[key]), amount(resource, used[key])
+        require(cap == amount(resource, spec["hard"][key]), "unobserved-quota-change")
+        reserved = reserve.get((side, resource), 0)
+        if side == "count":
+            cost = 1
+        else:
+            require(all(resource in c[side] for c in containers), "missing-quota-resource",
+                    resource=resource, side=side)
+            cost = total[side][resource]
+        left = cap - taken - reserved - cost
+        if left < 0:
+            violations.append({"scope": "ResourceQuota", "index": index,
+                               "resource": key, "rule": "hard"})
+        report[key] = {k: display(resource, v) for k, v in
+                       (("hard", cap), ("used", taken), ("reserved", reserved),
+                        ("probe", cost), ("remaining", left))}
+    return report
+
+
+def assess(order, data, challenge="initial", since=0):
+    envelope(data, order, "limits quotas", challenge, since)
+    ns = order["target"]["namespace"]
+    limits = objects(data["limits"], "LimitRange", ns)
+    quotas = objects(data["quotas"], "ResourceQuota", ns)
+    applied = []
+    rules = limit_rules(limits, applied)
+    containers, total = pod_resources(order, rules["Container"])
+    reserve = reservations(order["reserve"])
+    violations = []
+    report = {"containers": [evaluate_limits("Container", i, usage, rules["Container"], violations)
+                             for i, usage in enumerate(containers)],
+              "pod": evaluate_limits("Pod", 0, total, rules["Pod"], violations, containers),
+              "quotas": [], "violations": violations}
+    for obj in quotas:
+        spec = fields(obj["spec"], "hard", "scopes scopeSelector")
+        keys = list(pod_keys(spec["hard"]))
+        if not keys and "status" in obj:
+            # A previous Pod quota can still be enforced while a spec change settles.
+            status = fields(obj["status"], "", "hard used")
+            for series in status.values():
+                require(type(series) is dict and not series.keys() & QUOTA.keys(),
+                        "unobserved-quota-change")
+        if keys and selector_matches(spec, order["probe"]["spec"], containers):
+            index = len(report["quotas"])
+            report["quotas"].append(evaluate_quota(obj, spec, keys, containers, total,
+                                                  reserve, violations, index))
+            applied.append((obj["metadata"]["name"], obj["metadata"].get("uid"),
+                            spec.get("scopes"), spec.get("scopeSelector")))
+    # The report already binds effective hard/used. Ignore unrelated objects,
+    # volatile ListMeta, annotations, and changes to non-Pod counters.
+    report["snapshot"] = fingerprint(applied)
+    report["order"] = fingerprint(order)
+    require(not violations, "resource-violations", **report)
+    return report
