@@ -467,6 +467,7 @@ const treeChangeCount = computed(() => {
 })
 
 const treeConfirmLabel = computed(() => {
+	if (confirming.value) return '正在核对预览…'
 	const base = treeSafeMode.value ? '预览改动' : '应用改动'
 	return treeChangeCount.value > 0 ? `${base}（${treeChangeCount.value} 处改动）` : base
 })
@@ -1087,7 +1088,7 @@ async function retryFailedExecution() {
 }
 
 async function requestTreeConfirmation() {
-	if (!plan.value) return false
+	if (!plan.value || confirming.value) return false
 	try {
 		await requestReviewedConfirmation()
 		if (confirmDialogOpen.value) {
@@ -2438,7 +2439,7 @@ onBeforeUnmount(() => {
               <el-button class="mt-2" size="small" type="primary" plain :loading="treeRepairing" :disabled="treeRepairing" @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
             </div>
 
-            <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">{{ treeConfirmLabel }}</el-button>
+            <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming" :aria-busy="confirming" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">{{ treeConfirmLabel }}</el-button>
 
             <details class="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-500">
               <summary class="cursor-pointer select-none py-1 font-medium text-slate-600">更多</summary>
