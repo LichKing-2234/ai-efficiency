@@ -244,6 +244,32 @@ class PodAccounting(Sandbox):
         self.x["quotas"]["items"][0]["status"]["used"]["requests.cpu"] = "1m"
         self.assertEqual(self.resources(1)["violations"][0]["scope"], "ResourceQuota")
 
+    def test_small_init_peak_cannot_mask_regular_pod_max_or_missing_limits(self):
+        self.rule.pop("min")
+        self.rule["max"] = {"cpu": "500m"}
+        self.main["resources"] = {"requests": {"cpu": "1"}, "limits": {"cpu": "1"}}
+        helper = dict(self.main, name="other", resources={"requests": {"memory": "1Mi"}})
+        self.pod["containers"].append(helper)
+        self.resources(1)
+        self.pod["initContainers"] = [dict(self.main, name="init",
+                                           resources={"limits": {"cpu": "10m"}})]
+        denied = self.resources(1)
+        self.assertEqual(denied["pod"]["limits"]["cpu"], "10m")
+        self.assertEqual(denied["quota_usage"]["limits"]["cpu"], "1000m")
+        violation = denied["violations"][0]
+        self.assertTrue(violation["regular_total_exceeds_max"])
+        self.assertTrue(violation["missing_regular_limit"])
+        self.start()
+        self.assertEqual(self.formal(code=1)["reason"], "resource-violations")
+        self.main["resources"] = {"limits": {"cpu": "400m"}}
+        violation = self.resources(1)["violations"][0]
+        self.assertNotIn("regular_total_exceeds_max", violation)
+        self.assertTrue(violation["missing_regular_limit"])
+        helper["resources"]["limits"] = {"cpu": "100m"}
+        self.assertEqual(self.resources()["pod"]["limits"]["cpu"], "500m")
+        helper["resources"]["limits"]["cpu"] = "101m"
+        self.assertTrue(self.resources(1)["violations"][0]["regular_total_exceeds_max"])
+
     def test_incomplete_object_count_names_fail_even_when_otherwise_irrelevant(self):
         self.plan()
         self.finish(self.take())
@@ -333,11 +359,39 @@ print(json.dumps(json.load(open("export"))[kind]))
     def test_reviewing_admission_never_invokes_a_client(self):
         self.plan(admit=False)
         self.admit(dict(self.receipt, status=403, evidence=sha("deny")), 1)
-        self.admit()
+        self.fresh_admission()
         self.finish(self.take())
         self.refresh()
         self.gate()
         self.assertFalse(self.output.exists())
+
+    def test_empty_probe_has_a_specific_error_before_any_collection(self):
+        self.start()
+        for invalid in ({}, [], None, {"spec": None}):
+            self.o["probe"] = invalid
+            self.save()
+            self.assertEqual(self.cli("resources", "--export", "export", code=1)["reason"],
+                             "invalid-probe")
+            self.assertEqual(self.cli("resources", *self.args, code=1)["reason"], "invalid-probe")
+            self.assertEqual(self.formal(code=1)["reason"], "invalid-probe")
+        self.assertFalse(self.output.exists())
+
+    def test_plan_reserves_collected_reference_even_if_assessment_fails(self):
+        self.start()
+        used = self.x["quotas"]["items"][0]["status"]["used"]
+        used["requests.cpu"] = "24"
+        self.save()
+        args = ["--repo", "app", "--live", "live"]
+        self.assertEqual(self.cli("plan", *args, *self.args, code=1)["reason"], "resource-violations")
+        events = [json.loads(line) for line in (self.state / "events").read_text().splitlines()]
+        ref = next(e["data"]["export"] for e in events if e["action"] == "collected")
+        used["requests.cpu"] = "7700m"
+        self.live["evidence"] = ref
+        self.save()
+        self.assertEqual(self.cli("plan", *args, *self.args, code=1)["reason"], "reused-evidence")
+        self.assertEqual(len(self.output.read_text().splitlines()), 2)
+        self.fresh_plan_inputs("new-pair")
+        self.assertEqual(self.formal()["rejected_plans"], 2)
 
     def test_drift_or_wrong_collection_scope_stops_before_the_client(self):
         self.plan()

@@ -5,11 +5,83 @@ import time
 
 from delivery_support import CLI, DEPLOY, Sandbox, sha
 from delivery.common import canonical, fingerprint
+from delivery.journal import locked
 
 
 class Start(Sandbox):
     def denied(self):
         return self.cli("start", "--repo", "app", "--live", "before", code=1)
+
+    def test_known_previous_release_disproves_matching_but_wrong_observations(self):
+        self.live["managed"]["image"] = self.live["running"][0]["image"] = sha("wrong-current")
+        self.before_build(include_source=True)
+        self.assertEqual(self.denied()["field"], "managed_image")
+        self.assertFalse(self.state.exists())
+        start = self.start()  # The graph can be checked without a source receipt.
+        self.assertFalse(start["comparison"]["source_checked"])
+        self.assertIsNone(start["comparison"]["previous_release"])
+        self.assertEqual(self.formal(code=1)["field"], "managed_image")
+        self.cli("merge", code=1)
+        self.gate(1)
+
+    def test_source_at_start_is_frozen_without_future_artifacts(self):
+        self.previous["commit"] = self.candidate
+        self.before_build(include_source=True)
+        self.assertEqual(self.denied()["field"], "live")
+        self.previous["commit"] = self.base
+        self.previous["evidence"] = sha("before")
+        self.before_build(include_source=True)
+        self.assertEqual(self.denied()["reason"], "reused-evidence")
+        self.previous["evidence"] = sha("previous")
+        start = self.start(include_source=True)
+        self.assertTrue(start["comparison"]["source_checked"])
+        self.assertEqual(set(json.loads((self.root / "intent").read_text())),
+                         {"version", "tool", "base", "target", "previous_release"})
+        self.assertNotIn("build", json.loads((self.root / "before").read_text()))
+        self.o["previous_release"] = dict(self.previous, evidence=sha("rebound"))
+        self.assertEqual(self.formal(code=1)["reason"], "start-scope-changed")
+        self.o["previous_release"] = self.previous
+        self.install_instances(self.formal())
+        self.finish(self.take())
+        self.refresh()
+        self.x["evidence"] = self.previous["evidence"]
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertTrue(self.gate()["observations"]["comparison"]["source_checked"])
+
+    def test_formal_plan_requires_an_independent_scoped_original_and_rechecks_it(self):
+        self.start()
+        del self.o["previous_release"]
+        self.assertEqual(self.formal(code=1)["reason"], "previous-release-required")
+        compared = self.cli("compare", "--repo", "app", "--live", "live")
+        self.assertFalse(compared["source_checked"])
+        for target in (dict(self.o["target"], platform="linux/amd64"),
+                       dict(self.o["target"], namespace="other")):
+            self.o["previous_release"] = dict(self.previous, target=target)
+            self.assertEqual(self.formal(code=1)["reason"], "wrong-release-target")
+        for ref in (sha("before"), self.previous["image"], self.o["image"], self.o["admission"]["security"]):
+            self.o["previous_release"] = dict(self.previous, evidence=ref)
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.o["previous_release"] = self.previous
+        self.live["evidence"] = self.previous["evidence"]
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("independent")
+        plan = self.install_instances(self.formal())
+        self.assertTrue(plan["baseline"]["comparison"]["source_checked"])
+        self.finish(self.take())
+        self.refresh()
+        self.o["previous_release"] = dict(self.previous, evidence=sha("another"))
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "order-changed")
+        self.o["previous_release"] = self.previous
+        self.live["managed"]["commit"] = self.live["running"][0]["commit"] = self.candidate
+        self.save()
+        self.assertEqual(self.gate(1)["field"], "live")
+        self.live["managed"]["commit"] = self.live["running"][0]["commit"] = self.base
+        self.refresh()
+        report = self.gate()["observations"]["comparison"]
+        self.assertEqual(report["previous_release"], fingerprint(self.previous))
 
     def test_installed_tool_starts_without_a_build_then_checks_the_real_candidate(self):
         install = self.root / "tools"
@@ -119,11 +191,96 @@ class Start(Sandbox):
         self.live["challenge"] = self.x["challenge"] = head
         self.live["observed_at"] = event["data"]["observed_at"]
         self.assertEqual(self.formal(code=1)["reason"], "stale-or-future-evidence")
-        self.live["observed_at"] = int(time.time())
+        self.fresh_plan_inputs("after-old-observation")
         self.install_instances(self.formal())
         self.finish(self.take())
         self.refresh()
         self.assertEqual(self.gate()["review"], "evidence-consistent")
+
+    def test_failed_plan_spends_both_roles_before_validation_and_through_gate(self):
+        self.start()
+        used = self.x["quotas"]["items"][0]["status"]["used"]
+        used["requests.cpu"] = "24"
+        blocked = self.formal(code=1)
+        self.assertEqual(blocked["reason"], "resource-violations")
+        self.cli("merge", code=1)
+        used["requests.cpu"] = "7700m"
+        pair = self.live["evidence"], self.x["evidence"]
+        self.live["evidence"], self.x["evidence"] = pair[::-1]
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("half")
+        other = self.x["evidence"]
+        self.live["evidence"] = pair[0]
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("other")
+        self.live["evidence"] = other
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("early")
+        self.live["running"][0]["id"] = "drift"
+        self.assertEqual(self.formal(code=1)["reason"], "release-drift")
+        previous = self.x["evidence"]
+        self.live["running"][0]["id"] = "one"
+        self.fresh_plan_inputs("rejected-head")
+        self.x["evidence"] = blocked["head"]
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("new")
+        self.assertEqual(self.install_instances(self.formal())["rejected_plans"], 6)
+        self.finish(self.take())
+        self.refresh()
+        self.live["evidence"] = previous
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_plans"], 6)
+
+    def test_incomplete_or_interrupted_plan_cannot_forget_a_reference(self):
+        self.start()
+        for malformed, survivor in (("live", self.x), ("export", self.live)):
+            self.fresh_plan_inputs(malformed)
+            self.save()
+            (self.root / malformed).write_text("{")
+            self.cli("plan", "--repo", "app", "--live", "live", "--export", "export", code=1)
+            ref = survivor["evidence"]
+            self.fresh_plan_inputs("swap-" + malformed)
+            (self.live if malformed == "live" else self.x)["evidence"] = ref
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        with locked(self.state) as journal:
+            journal.append("consume", {"challenge": self.o["start"], "order": fingerprint(self.o),
+                                       "live": sha("interrupted"), "export": None})
+        self.fresh_plan_inputs("after-interruption")
+        self.x["evidence"] = sha("interrupted")
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("third")
+        self.assertEqual(self.formal()["rejected_plans"], 6)
+
+    def test_policy_fingerprint_and_coverage_cannot_replace_plan_evidence(self):
+        self.start()
+        snapshot = self.cli("resources", "--export", "export")["snapshot"]
+        coverage = fingerprint([case["id"] for case in self.o["cases"]])
+        for index, value in enumerate((snapshot, coverage)):
+            self.fresh_plan_inputs(index)
+            self.live["evidence"] = value
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("good")
+        self.assertEqual(self.formal()["rejected_plans"], 2)
+
+    def test_invalid_number_and_duplicate_keys_do_not_release_parseable_references(self):
+        self.start()
+        used = self.x["quotas"]["items"][0]["status"]["used"]
+        used["requests.cpu"] = 24.5
+        refs = [self.x["evidence"], sha("duplicate-a"), sha("duplicate-b")]
+        self.formal(code=1)
+        used["requests.cpu"] = "7700m"
+        self.fresh_plan_inputs("duplicate")
+        self.save()
+        (self.root / "live").write_text('{"evidence":"%s","evidence":"%s"}' % tuple(refs[1:]))
+        self.cli("plan", "--repo", "app", "--live", "live", "--export", "export", code=1)
+        for i, ref in enumerate(refs):
+            self.fresh_plan_inputs(i)
+            (self.live if i == 0 else self.x)["evidence"] = ref
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("ready")
+        self.assertEqual(self.formal()["rejected_plans"], 5)
 
 
 class Snapshots(Sandbox):
@@ -152,6 +309,7 @@ class Snapshots(Sandbox):
             (self.repo / name).write_bytes(value * 200000)
         self.git("add", ".")
         live = self.commit("several blobs")
+        self.previous["commit"] = live
         self.live["managed"]["commit"] = self.live["running"][0]["commit"] = live
         self.o["candidate"] = self.live["build"]["commit"] = self.commit("same snapshot")
         self.plan()

@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Timer
 
 from .common import (MAX_AGE, ROOT, Blocked, commit, digest, envelope, fields, fingerprint,
-                     identifier, require)
+                     identifier, require, reserved)
 
 
 def verify_blobs(command, root, env, owners):
@@ -120,9 +120,15 @@ def frozen_start(order, journal):
     data = fields(event["data"], "run comparison evidence observed_at")
     report = fields(data["comparison"],
                     "repo left right commit_graph covered live base snapshots order tool "
-                    "target managed_image inventory")
+                    "target managed_image inventory previous_release source_checked")
     intent = {"version": order["version"], "tool": order["tool"], "target": order["target"],
               "base": commit(report["base"])}
+    require(report["source_checked"] is (report["previous_release"] is not None), "invalid-start")
+    if report["source_checked"]:
+        require("previous_release" in order and
+                report["previous_release"] == fingerprint(order["previous_release"]),
+                "start-scope-changed")
+        intent["previous_release"] = order["previous_release"]
     require(report["order"] == fingerprint(intent) and report["tool"] == order["tool"]
             and report["target"] == fingerprint(order["target"]), "start-scope-changed")
     require(type(data["observed_at"]) is int and 0 <= event["at"] - data["observed_at"] <= MAX_AGE
@@ -134,6 +140,7 @@ def frozen_start(order, journal):
 
 
 def check_continuity(start, comparison):
+    require(comparison["source_checked"] is True, "previous-release-required")
     for key in ("repo", "tool", "target", "base", "live", "managed_image", "inventory"):
         require(comparison[key] == start["comparison"][key], "release-drift", field=key)
     require(comparison["base_left"] == 0, "candidate-does-not-extend-base")
@@ -167,6 +174,12 @@ def compare(order, repo, live, challenge="initial", since=0, *, starting=False, 
         replicas.add(replica["id"])
         require(replica["commit"] == actual and replica["image"] == managed["image"],
                 "runtime-mismatch")
+    # Agreement between managed and running is insufficient on its own. The
+    # independently verified previous release is scoped to the exact target.
+    source = order.get("previous_release")
+    if source is not None:
+        require(source["commit"] == actual, "release-drift", field="live")
+        require(source["image"] == managed["image"], "release-drift", field="managed_image")
     origin = frozen["comparison"] if frozen else {}
     try:
         report = graph(repo, actual, order["base" if starting else "candidate"],
@@ -181,8 +194,11 @@ def compare(order, repo, live, challenge="initial", since=0, *, starting=False, 
         report["image"] = order["image"]
         if "distribution" in order:
             report["mapping"] = fingerprint(order["distribution"]["mapping"])
-    report.update(order=fingerprint(order), tool=order["tool"], target=fingerprint(order["target"]),
+    report.update(source_checked=source is not None,
+                  previous_release=fingerprint(source) if source is not None else None,
+                  order=fingerprint(order), tool=order["tool"], target=fingerprint(order["target"]),
                   managed_image=managed["image"], inventory=fingerprint(sorted(replicas)))
+    require(live["evidence"] not in reserved(order, report.values()), "reused-evidence")
     if report["left"]:
         reason = "diverged" if report["right"] else "behind-live"
         raise Blocked(reason, **report)

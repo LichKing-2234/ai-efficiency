@@ -112,7 +112,7 @@ def amounts(usage):
     return {s: {k: display(k, v) for k, v in usage[s].items()} for s in SIDES}
 
 
-def evaluate_limits(scope, index, usage, rules, violations):
+def evaluate_limits(scope, index, usage, rules, violations, regular=()):
     ratios = {}
     for key in RESOURCES:
         req = usage["requests"].get(key)
@@ -123,17 +123,28 @@ def evaluate_limits(scope, index, usage, rules, violations):
             minimum = rule.get("min", {}).get(key)
             maximum = rule.get("max", {}).get(key)
             ratio = rule.get("maxLimitRequestRatio", {}).get(key)
+            # An init peak may restore a key dropped by the common-key sum.
+            # Keep that simulation, but never let it hide an unbounded or
+            # already over-budget set of regular containers. Exclude overhead.
+            unsafe = {}
+            if maximum is not None and regular:
+                if any(key not in c["limits"] for c in regular):
+                    unsafe["missing_regular_limit"] = True
+                if any(sum(c[side].get(key, 0) for c in regular) > maximum for side in SIDES):
+                    unsafe["regular_total_exceeds_max"] = True
             for name, bound, violated in (
                 ("min", minimum, minimum is not None and
                  (req is None or req < minimum or (limit is not None and limit < minimum))),
                 ("max", maximum, maximum is not None and
-                 (limit is None or limit > maximum or (req is not None and req > maximum))),
+                 (unsafe or limit is None or limit > maximum or (req is not None and req > maximum))),
                 ("ratio", ratio, ratio is not None and
                  (not req or not limit or limit > req * ratio)),
             ):
                 if violated:
                     violations.append({"scope": scope, "index": index, "resource": key, "rule": name,
                                        "bound": str(bound) if name == "ratio" else display(key, bound)})
+                    if name == "max":
+                        violations[-1].update(unsafe)
     return dict(amounts(usage), ratios=ratios)
 
 
@@ -248,11 +259,12 @@ def assess(order, data, challenge="initial", since=0):
     applied = []
     rules = limit_rules(limits, applied)
     containers, bounds, cost = pod_resources(order, rules["Container"])
+    regular = containers[:len(order["probe"]["spec"]["containers"])]
     reserve = reservations(order["reserve"])
     violations = []
     report = {"containers": [evaluate_limits("Container", i, usage, rules["Container"], violations)
                              for i, usage in enumerate(containers)],
-              "pod": evaluate_limits("Pod", 0, bounds, rules["Pod"], violations),
+              "pod": evaluate_limits("Pod", 0, bounds, rules["Pod"], violations, regular),
               "quota_usage": amounts(cost),
               "quotas": [], "violations": violations}
     for obj in quotas:

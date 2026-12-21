@@ -310,6 +310,7 @@ class Delivery(Sandbox):
         (self.repo / "file").write_text("current")
         self.git("add", "file")
         live = self.commit("live")
+        self.previous["commit"] = live
         self.live["managed"]["commit"] = self.live["running"][0]["commit"] = live
         (self.repo / "nested").mkdir()
         (self.repo / "nested/file").write_text("new")

@@ -7,6 +7,78 @@ from delivery.journal import locked
 
 
 class Review(Sandbox):
+    def test_heads_cannot_be_results_approvals_admission_or_live_evidence(self):
+        plan = self.plan(admit=False)
+        claim = self.take()
+        result = {k: claim[k] for k in ("token", "instance", "case", "step")}
+        result.update(actual=200, outcome="observed")
+        with locked(self.state) as journal:
+            runs = [e["data"]["run"] for e in journal.events if e["action"] in ("start", "plan")]
+        for ref in (claim["head"], plan["head"], plan["baseline"]["comparison"]["repo"],
+                    plan["baseline"]["resources"]["snapshot"], *runs):
+            self.put("bad", dict(result, evidence=ref))
+            self.assertEqual(self.cli("finish", "--result", "bad", code=1)["reason"], "reused-evidence")
+        held = self.finish(claim, outcome="withheld", code=1)
+        for key in ("approval", "check", "instance"):
+            proof = self.approval(claim, "second", [step()])
+            instance = self.instance("second")
+            source = {"approval": proof, "check": proof["checks"][0], "instance": instance}[key]
+            source["evidence"] = held["head"]
+            self.put("proof", proof)
+            self.put("next", instance)
+            denied = self.cli("resume", "--instance", "next", "--proof", "proof", code=1)
+            self.assertEqual(denied["reason"], "reused-evidence")
+        resumed = self.resume(claim, "second", [step()])
+        second = self.take("second")
+        done = self.finish(second)
+        for ref in (done["head"], resumed["head"], held["head"], claim["token"], done["coverage"]):
+            self.assertEqual(self.admit(dict(self.receipt, evidence=ref), 1)["reason"], "reused-evidence")
+        self.fresh_admission()
+        self.refresh()
+        self.live["evidence"] = self.cli("status")["head"]
+        self.save()
+        rejected = self.gate(1)
+        self.assertEqual(rejected["reason"], "reused-evidence")
+        self.refresh()
+        self.x["evidence"] = rejected["head"]
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        accepted = self.gate()
+        self.refresh()
+        self.live["evidence"] = accepted["head"]
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+
+    def test_replay_rejects_a_validly_chained_head_as_finish_evidence(self):
+        self.plan()
+        claim = self.take()
+        data = {k: claim[k] for k in ("token", "case", "step", "instance")}
+        with locked(self.state) as journal:
+            journal.append("finish", dict(data, outcome="observed", actual=200, evidence=claim["head"]))
+        self.assertEqual(self.cli("merge", code=1)["reason"], "reused-evidence")
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+
+    def test_interrupted_admission_retires_the_previous_success_and_challenge(self):
+        self.plan()
+        self.finish(self.take())
+        self.refresh()
+        with locked(self.state) as journal:
+            journal.append("admission-submitted", {"evidence": sha("interrupted")})
+        status = self.cli("status")
+        self.assertIsNone(status["admission"])
+        self.assertEqual(status["rejected_admissions"], 1)
+        self.assertEqual(self.gate(1)["reason"], "merge-required")
+        self.assertEqual(self.admit(dict(self.receipt, evidence=sha("unused")), 1)["reason"],
+                         "admission-not-newer")
+        self.fresh_admission()
+        self.refresh()
+        self.x["evidence"] = sha("interrupted")
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_admissions"], 2)
+
     def contradict(self, claim):
         result = {k: claim[k] for k in ("token", "instance", "case", "step")}
         self.put("other", dict(result, outcome="observed", actual=503, evidence=sha("other")))
@@ -156,6 +228,63 @@ class Review(Sandbox):
         with locked(self.state) as journal:
             self.assertEqual([event["data"]["reason"] for event in journal.events
                               if event["action"] == "rejected"][0], "resource-drift")
+
+    def test_denied_policy_snapshots_cannot_be_reused_as_external_receipts(self):
+        self.start()
+        minimum = self.x["limits"]["items"][0]["spec"]["limits"][0]["min"]
+        minimum["cpu"] = "11m"
+        denied = self.formal(code=1)
+        self.assertEqual(denied["reason"], "resource-violations")
+        minimum["cpu"] = "10m"
+        self.fresh_plan_inputs("swap-snapshot")
+        self.live["evidence"] = denied["snapshot"]
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("good")
+        self.install_instances(self.formal())
+        self.finish(self.take())
+        for bound, reason in (("13m", "resource-violations"), ("9m", "resource-drift")):
+            minimum["cpu"] = bound
+            self.refresh()
+            self.assertEqual(self.gate(1)["reason"], reason)
+            with locked(self.state) as journal:
+                snapshot = journal.events[-1]["data"]["snapshot"]
+            minimum["cpu"] = "10m"
+            self.refresh()
+            self.x["evidence"] = snapshot
+            self.save()
+            self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_reviews"], 4)
+
+    def test_later_policy_fingerprint_exposes_a_falsely_bound_original(self):
+        minimum = self.x["limits"]["items"][0]["spec"]["limits"][0]["min"]
+        minimum["cpu"] = "11m"
+        self.save()
+        blocked = self.cli("resources", "--export", "export", code=1)
+        self.previous["evidence"] = blocked["snapshot"]
+        self.start()
+        self.assertEqual(self.formal(code=1)["reason"], "resource-violations")
+        minimum["cpu"] = "10m"
+        self.fresh_plan_inputs("new")
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.cli("merge", code=1)
+
+    def test_replacing_an_aliased_admission_keeps_the_review_history(self):
+        self.plan(admit=False)
+        minimum = self.x["limits"]["items"][0]["spec"]["limits"][0]["min"]
+        minimum["cpu"] = "9m"
+        self.save()
+        ref = self.cli("resources", "--export", "export")["snapshot"]
+        self.admit(dict(self.receipt, evidence=ref))
+        self.finish(self.take())
+        self.refresh()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        minimum["cpu"] = "10m"
+        self.refresh()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.fresh_admission()
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_reviews"], 2)
 
     def test_expired_and_invalid_reviews_reserve_every_available_reference(self):
         self.plan()

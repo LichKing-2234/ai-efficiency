@@ -93,6 +93,8 @@ class Sandbox(unittest.TestCase):
         self.base = self.commit("baseline")
         self.candidate = self.commit("new")
         self.o = order(self.cli("version")["tool"], self.candidate)
+        self.previous = {"target": self.o["target"].copy(), "commit": self.base,
+                         "image": sha("managed"), "evidence": sha("release-original")}
         self.x = snapshot(self.o["target"])
         managed = {"commit": self.base, "image": sha("managed")}
         self.live = {"target": self.o["target"].copy(), "observed_at": int(time.time()) - 5,
@@ -144,18 +146,21 @@ class Sandbox(unittest.TestCase):
                         index=mapping["index"], build=mapping["build"], commit=self.o["candidate"])
         return data
 
-    def before_build(self, base=None):
+    def before_build(self, base=None, include_source=False):
         intent = {k: self.o[k] for k in ("version", "tool", "target")}
+        if include_source:
+            intent["previous_release"] = self.previous
         intent["base"] = base or self.live["managed"]["commit"]
         self.put("intent", intent)
         before = {k: v for k, v in self.live.items() if k != "build"}
         before.update(challenge="initial", observed_at=int(time.time()) - 5, evidence=sha("before"))
         self.put("before", before)
 
-    def start(self, base=None, state="state"):
-        self.before_build(base)
+    def start(self, base=None, state="state", include_source=False):
+        self.before_build(base, include_source)
         receipt = self.cli("start", "--repo", "app", "--live", "before", state=state)
         self.o["start"] = receipt["head"]
+        self.o["previous_release"] = self.previous
         for data in (self.live, self.x):
             data.update(challenge=receipt["head"], observed_at=int(time.time()))
         self.save()
@@ -171,6 +176,10 @@ class Sandbox(unittest.TestCase):
     def formal(self, repo="app", code=0):
         self.save()
         return self.cli("plan", "--repo", repo, "--live", "live", "--export", "export", code=code)
+
+    def fresh_plan_inputs(self, attempt):
+        for role, data in (("live", self.live), ("export", self.x)):
+            data.update(evidence=sha(role + "-" + str(attempt)), observed_at=int(time.time()))
 
     def install_instances(self, result, admit=True):
         self.binding = result["order"]
@@ -192,6 +201,13 @@ class Sandbox(unittest.TestCase):
     def admit(self, receipt=None, code=0):
         self.put("receipt", self.receipt if receipt is None else receipt)
         return self.cli("admission", "--receipt", "receipt", code=code)
+
+    def fresh_admission(self):
+        cutoff = self.cli("status")["admission_after"]
+        self.assertLessEqual(cutoff, int(time.time()))
+        time.sleep(max(0, cutoff + 1 - time.time()))
+        return self.admit(dict(self.receipt, evidence=sha("replacement-" + str(cutoff)),
+                               observed_at=int(time.time())))
 
     def take(self, instance="first", code=0):
         return self.cli("claim", "--instance", instance, code=code)

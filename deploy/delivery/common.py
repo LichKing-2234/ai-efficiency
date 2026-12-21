@@ -109,21 +109,19 @@ def acceptance_artifact(order):
             "wrong-mapping-source")
     images = fields(mapping["images"], " ".join(PLATFORMS))
     require(images[target["platform"]] == order["image"], "wrong-target-image")
-    references = [mapping["build"], mapping["index"], mapping["evidence"], *images.values()]
+    references = [mapping["build"], mapping["index"], *images.values()]
     require(len({digest(value) for value in references}) == len(references), "ambiguous-distribution")
-    require(mapping["evidence"] not in {order.get(k) for k in ("tool", "suite", "environment",
-                                                               "fixture", "start")}, "reused-evidence")
     return {"platform": platform, "image": images[platform], "commit": mapping["commit"],
             "index": mapping["index"], "build": mapping["build"]}
 
 
 def validate_order(order, starting=False):
     if starting:
-        fields(order, "version tool target base")
+        fields(order, "version tool target base", "previous_release")
         commit(order["base"])
     else:
         fields(order, "version tool target candidate image suite environment fixture cases probe reserve",
-               "start distribution admission")
+               "start distribution admission previous_release")
         if "start" in order:
             digest(order["start"])
     require(type(order["version"]) is int and order["version"] == 1, "order-version")
@@ -136,7 +134,13 @@ def validate_order(order, starting=False):
     require(target["platform"] in PLATFORMS, "invalid-platform")
     require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)+",
                          identifier(target["repository"])), "invalid-repository")
+    if "previous_release" in order:
+        source = fields(order["previous_release"], "target commit image evidence")
+        require(source["target"] == target, "wrong-release-target")
+        commit(source["commit"])
+        digest(source["image"])
     if starting:
+        reserved(order)
         return order
     commit(order["candidate"])
     for key in ("image", "suite", "environment", "fixture"):
@@ -160,26 +164,48 @@ def validate_order(order, starting=False):
             steps.add(step["id"])
             require(step["mode"] in ("read", "write"), "invalid-mode")
             observation(step["expect"])
+    reserved(order)  # Validate the probe and sources on standalone diagnostics too.
     return order
 
 
-def reserved(order):
+def source_evidence(order):
+    if "previous_release" in order:
+        yield order["previous_release"]["evidence"]
+    if "distribution" in order:
+        yield order["distribution"]["mapping"]["evidence"]
+
+
+def reserved(order, internal=()):
+    """Check each source against all internal roles before reserving its evidence."""
     names = ("tool", "image", "suite", "fixture", "environment", "start")
-    result = {fingerprint(order), fingerprint(order["target"])}
+    result = {fingerprint(order), fingerprint(order["target"]), fingerprint([]), *internal}
     result.update(order[k] for k in names if k in order)
+    result.update(order.get("admission", {}).values())
+    if "cases" in order:
+        result.add(fingerprint([case["id"] for case in order["cases"]]))
+    result.update(step["expect"] for case in order.get("cases", []) for step in case["steps"]
+                  if type(step["expect"]) is str)
     if "probe" in order:
         result.add(fingerprint(order["probe"]))
         # A helper or init image is also an artifact, never independent evidence.
-        spec = order["probe"]["spec"]
-        require(type(spec) is dict, "invalid-probe")
+        pod = order["probe"]
+        require(type(pod) is dict and type(pod.get("spec")) is dict, "invalid-probe")
+        spec = pod["spec"]
         for group in ("containers", "initContainers"):
+            require(type(spec.get(group, [])) is list, "invalid-probe")
             for container in spec.get(group, []):
+                require(type(container) is dict and "image" in container, "invalid-probe")
                 result.add(identifier(container["image"]).partition("@")[2])
+    if "previous_release" in order:
+        source = order["previous_release"]
+        result.update((source["image"], fingerprint(source)))
     if "distribution" in order:
         mapping = order["distribution"]["mapping"]
-        result.update((mapping["index"], mapping["build"], mapping["evidence"],
-                       fingerprint(mapping), *mapping["images"].values()))
-    result.update(order.get("admission", {}).values())
+        result.update((mapping["index"], mapping["build"], fingerprint(mapping),
+                       *mapping["images"].values()))
+    for evidence in source_evidence(order):
+        require(digest(evidence) not in result, "reused-evidence")
+        result.add(evidence)
     return result
 
 

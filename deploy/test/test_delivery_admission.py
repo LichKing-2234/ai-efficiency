@@ -66,6 +66,7 @@ class Distribution(Sandbox):
             self.live["managed"]["image"] = self.live["running"][0]["image"] = bad
             self.assertEqual(self.formal(code=1)["reason"], "wrong-target-image")
         self.live["managed"]["image"] = self.live["running"][0]["image"] = sha("managed")
+        self.fresh_plan_inputs("valid-mapping")
         self.install_instances(self.formal())
         self.finish(self.take())
         for key in ("index", "build", "evidence", "images"):
@@ -82,6 +83,7 @@ class Distribution(Sandbox):
     def test_target_amd64_and_acceptance_arm64_use_distinct_children(self):
         self.o["target"]["platform"] = self.live["target"]["platform"] = self.other
         self.x["target"]["platform"] = self.other
+        self.previous["target"]["platform"] = self.other
         self.o["distribution"]["acceptance_platform"] = self.target
         self.mapping["images"] = {self.target: sha("other"), self.other: self.o["image"]}
         self.live["build"]["mapping"] = copy.deepcopy(self.mapping)
@@ -93,20 +95,46 @@ class Distribution(Sandbox):
         self.assertEqual(report["acceptance"]["acceptance_image"], sha("other"))
         self.assertEqual(report["observations"]["comparison"]["image"], self.o["image"])
 
+    def test_mapping_cannot_use_probe_images_projections_or_case_expectations(self):
+        pod = self.o["probe"]["spec"]
+        main = pod["containers"][0]
+        pod["initContainers"] = [dict(main, name="init", image="example.org/init@" + sha("init"))]
+        pod["containers"].append(dict(main, name="side", image="example.org/side@" + sha("side")))
+        self.o["cases"][0]["steps"][0]["expect"] = sha("expected")
+        start = self.start()
+        for ref in (sha("init"), sha("side"), sha("expected"), self.o["admission"]["security"],
+                    start["comparison"]["inventory"], start["comparison"]["order"],
+                    self.previous["evidence"]):
+            self.mapping["evidence"] = self.live["build"]["mapping"]["evidence"] = ref
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.mapping["evidence"] = self.live["build"]["mapping"]["evidence"] = sha("verified-map")
+        self.fresh_plan_inputs("independent")
+        self.install_instances(self.formal())
+        self.finish(self.take(), actual=sha("expected"))
+        self.refresh()
+        self.assertEqual(self.gate()["review"], "evidence-consistent")
+
     def test_probe_and_admission_never_take_the_index_or_acceptance_image(self):
-        self.start()
         container = self.o["probe"]["spec"]["containers"][0]
         pin = container["image"]
         wrong = (self.mapping["index"], self.mapping["images"][self.other])
-        for image in wrong:
+        for i, image in enumerate(wrong):
+            # Each distinct probe is a separate synthetic order.
+            state = f"wrong-probe-{i}"
+            self.start(state=state)
             container["image"] = self.o["target"]["repository"] + "@" + image
-            self.assertEqual(self.formal(code=1)["reason"], "candidate-probe-mismatch")
+            self.fresh_plan_inputs(i)
+            self.save()
+            result = self.cli("plan", "--repo", "app", "--live", "live", "--export", "export",
+                              state=state, code=1)
+            self.assertEqual(result["reason"], "candidate-probe-mismatch")
         container["image"] = pin
-        self.install_instances(self.formal(), admit=False)
+        self.fresh_plan_inputs("correct-probe")
+        self.plan(admit=False)
         for image in wrong:
             invalid = dict(self.receipt, image=image, evidence=sha("dry-" + image))
             self.assertEqual(self.admit(invalid, 1)["reason"], "wrong-admission-scope")
-        self.admit()
+        self.fresh_admission()
         self.finish(self.take())
         for image in (*wrong, self.mapping["build"], self.mapping["evidence"]):
             self.refresh()
@@ -116,6 +144,26 @@ class Distribution(Sandbox):
 
 
 class Admission(Sandbox):
+    def test_unused_older_and_same_second_success_cannot_revive_a_denial(self):
+        self.plan(admit=False)
+        earlier = self.receipt.copy()
+        time.sleep(max(0, earlier["observed_at"] + 1 - time.time()))
+        denial = dict(earlier, observed_at=int(time.time()), status=403, evidence=sha("denial"))
+        stopped = self.admit(denial, 1)
+        self.assertGreater(stopped["admission_after"], earlier["observed_at"])
+        self.assertEqual(self.admit(earlier, 1)["reason"], "admission-not-newer")
+        cutoff = self.cli("status")["admission_after"]
+        same = dict(earlier, observed_at=cutoff, evidence=sha("same-second"))
+        self.assertEqual(self.admit(same, 1)["reason"], "admission-not-newer")
+        future = dict(earlier, observed_at=cutoff + 3600, evidence=sha("future"))
+        self.assertEqual(self.admit(future, 1)["reason"], "stale-or-future-evidence")
+        self.finish(self.take())
+        self.refresh()
+        self.assertEqual(self.gate(1)["reason"], "admission-required")
+        self.fresh_admission()
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_admissions"], 4)
+
     def test_known_probe_artifacts_are_not_admission_or_review_evidence(self):
         main = self.o["probe"]["spec"]["containers"][0]
         helper = dict(main, name="helper", image="example.org/helper@" + sha("helper"))
@@ -125,7 +173,7 @@ class Admission(Sandbox):
                       self.receipt["plan"], self.o["admission"]["scheduling"]):
             self.assertEqual(self.admit(dict(self.receipt, evidence=value), 1)["reason"],
                              "reused-evidence")
-        self.admit()
+        self.fresh_admission()
         self.finish(self.take())
         self.refresh()
         self.live["evidence"] = sha("helper")
@@ -170,7 +218,7 @@ class Admission(Sandbox):
         self.assertEqual(self.gate(1)["reason"], "admission-required")
         self.assertEqual(self.admit(dict(self.receipt, evidence=sha("bad-0")), 1)["reason"],
                          "reused-evidence")
-        self.admit()
+        self.fresh_admission()
         self.refresh()
         self.assertEqual(self.gate()["review"], "evidence-consistent")
 
@@ -183,7 +231,7 @@ class Admission(Sandbox):
         self.assertEqual(self.gate(1)["reason"], "merge-required")
         self.refresh()
         self.assertEqual(self.gate(1)["reason"], "admission-required")
-        self.admit(dict(self.receipt, evidence=sha("replacement")))
+        self.fresh_admission()
         self.refresh()
         self.live["evidence"] = sha("deny")
         self.save()

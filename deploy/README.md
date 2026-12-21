@@ -25,8 +25,9 @@ It also provides two non-production local validation paths inspired by `sub2api`
 Follow the [AE delivery workflow](ae-delivery.md) before development. Check the
 trusted tool with `deploy/ae-delivery version`, then run `start` on the intended
 base in a separate application checkout. Keep its receipt and private journal.
-After building, use `plan` to check the candidate against that base and fresh
-observations. Pin both platform images from the same build if acceptance runs on
+After building, use `plan` to check the candidate against that base. Supply the
+independently verified previous release and fresh runtime observations.
+Pin both platform images from the same build if acceptance runs on
 a different architecture. Record an approved dry-run receipt with `admission`.
 Before release, run `merge` and supply new evidence to `gate`.
 This entry point never deploys, grants approval or replaces the runtime checks below.

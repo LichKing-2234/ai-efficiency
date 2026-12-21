@@ -1,6 +1,7 @@
 #!/usr/bin/env -S python3 -IBS
 """AE platform evidence checks. This command does not deploy or run a probe."""
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -9,10 +10,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery.acceptance import Progress
-from delivery.common import (MAX_AGE, Blocked, canonical, digest, fingerprint, read, require,
-                             reserved, tool_version, validate_order)
+from delivery.common import (MAX_AGE, Blocked, canonical, decode, digest, fingerprint, read, require,
+                             tool_version, validate_order)
 from delivery.journal import locked, nonce
-from delivery.provenance import check_continuity, compare, frozen_start
+from delivery.provenance import check_continuity, compare
 from delivery.resources import assess, collect, reservations
 from delivery.quantities import pod_resources
 
@@ -96,20 +97,15 @@ def start(args, intent):
         return {"stage": "development-only", "head": journal.head, "comparison": comparison}
 
 
-def observations(args, order, frozen, challenge, since, live, export=None, progress=None):
-    comparison = compare(order, args.repo, live, challenge, since, frozen=frozen)
-    check_continuity(frozen, comparison)
-    protected = {frozen["evidence"], comparison["managed_image"]}
-    require(frozen["evidence"] not in reserved(order) and live["evidence"] not in protected,
-            "reused-evidence")
-    if progress is not None and args.collect:
+def observations(args, progress, challenge, since, live, export):
+    order = progress.order
+    comparison = compare(order, args.repo, live, challenge, since, frozen=progress.start)
+    check_continuity(progress.start, comparison)
+    if args.collect:
         require(not progress.attempt["reused"], "reused-evidence")
-    if progress is None or args.collect:
         export = snapshot(args, order, challenge)
-        if progress is not None:
-            progress.change("collected", {"challenge": challenge, "export": export["evidence"]})
+        progress.change("collected", {"challenge": challenge, "export": export["evidence"]})
     resources = assess(order, export, challenge, since)
-    require(export["evidence"] not in protected | {live["evidence"]}, "reused-evidence")
     return {"comparison": comparison, "resources": resources, "live": live["evidence"],
             "export": export["evidence"], "observed_at": max(live["observed_at"], export["observed_at"])}
 
@@ -123,70 +119,90 @@ def plan(args, order):
     else:
         require(args.repo and args.live and (args.snapshot or args.collect), "usage")
         require(order.get("start") and os.path.isdir(args.state), "start-required")
-    binding = fingerprint(order)
+        require("previous_release" in order, "previous-release-required")
     with locked(args.state, create=args.offline) as journal:
-        baseline = None
-        if not args.offline:
-            require(len(journal.events) == 1, "state-already-planned")
-            frozen = frozen_start(order, journal)
-            baseline = observations(args, order, frozen, order["start"], journal.events[0]["at"],
-                                    read(args.live))
-        journal.append("plan", {"order": binding, "baseline": baseline, "run": nonce()})
-        return {"order": binding, "head": journal.head, "baseline": baseline,
+        progress = Progress(order, journal, planning=True)
+        baseline = None if args.offline else review(args, progress)
+        progress.change("plan", {"order": progress.binding, "baseline": baseline, "run": nonce()})
+        return {"order": progress.binding, "head": journal.head, "baseline": baseline,
+                "rejected_plans": progress.rejected_plans,
                 "probe": fingerprint(order["probe"]), "projections_frozen": "admission" in order,
                 "planned": len(order["cases"]), "offline": baseline is None}
 
 
-def submitted(path):
-    """Extract each available evidence reference even when its peer is malformed."""
+def receipt_digest(value):
     try:
-        data = read(path)
-    except (Blocked, *INPUT_ERRORS):
-        return None, None
-    try:
-        return data, digest(data.get("evidence")) if isinstance(data, dict) else None
+        return digest(value)
     except Blocked:
-        return data, None
+        return None
+
+
+def submitted(path):
+    """Strictly decode once. On rejection only recover top-level IDs for quarantine."""
+    try:
+        raw = Path(path).read_bytes()
+        try:
+            data = decode(raw)
+        except (Blocked, ValueError):
+            # Duplicate keys and unsupported numbers invalidate the entire
+            # receipt. Never validate the fallback object or persist its contents.
+            pairs = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple, parse_int=lambda _: None)
+            if type(pairs) is tuple:
+                return None, [ref for key, item in pairs
+                              if key == "evidence" and (ref := receipt_digest(item))]
+            return None, None
+        return data, receipt_digest(data.get("evidence")) if isinstance(data, dict) else None
+    except INPUT_ERRORS:
+        return None, None
 
 
 def admission(args, progress):
     require(progress.baseline is not None, "offline-plan")
     receipt, reference = submitted(args.receipt)
+    progress.change("admission-submitted", {"evidence": reference})
     try:
         progress.change("admission", receipt)
     except Blocked as error:
-        # Persist only a reason and a digest on denial, never untrusted fields.
-        progress.change("admission-rejected", {"reason": error.reason, "evidence": reference})
-        raise Blocked(error.reason, **error.details, head=progress.journal.head) from None
+        progress.change("admission-rejected", {"reason": error.reason})
+        raise Blocked(error.reason, **error.details, head=progress.journal.head,
+                      admission_after=progress.admission_after) from None
     return dict(progress.summary(), head=progress.journal.head)
 
 
-def gate(args, progress):
+def review(args, progress):
+    """Reserve both evidence IDs before evaluating either side of plan or gate."""
     old = progress.baseline
-    require(old is not None, "offline-plan")
-    challenge = progress.challenge
+    planning = progress.plan is None
+    challenge = progress.order["start"] if planning else progress.challenge
     require(challenge, "merge-required")
     live, live_ref = submitted(args.live)
     export, export_ref = (None, None) if args.collect else submitted(args.snapshot)
-    progress.change("consume", {"challenge": challenge, "live": live_ref, "export": export_ref})
+    progress.change("consume", {"challenge": challenge, "order": progress.binding,
+                                "live": live_ref, "export": export_ref})
+    fresh = None
     try:
-        require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
-        require(progress.admission is not None, "admission-required")
+        if planning:
+            since = progress.journal.events[0]["at"]
+        else:
+            require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+            require(progress.admission is not None, "admission-required")
+            since = max(old["observed_at"] + 1, progress.since)
         require(args.collect or not any((args.context, args.namespace, args.kubeconfig)), "usage")
-        since = max(old["observed_at"] + 1, progress.since)
-        fresh = observations(args, progress.order, progress.start, challenge, since,
-                             live, export, progress)
-        require(not progress.attempt["reused"], "reused-evidence")
+        fresh = observations(args, progress, challenge, since, live, export)
+        progress.check_attempt(fresh["resources"]["snapshot"])
+        if planning:
+            return fresh
         require(old["comparison"] == fresh["comparison"], "release-drift")
         require(old["resources"] == fresh["resources"], "resource-drift")
         require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
     except (Blocked, *INPUT_ERRORS) as error:
         reason = error.reason if isinstance(error, Blocked) else "invalid-input-or-unavailable"
-        progress.change("rejected", {"challenge": challenge, "reason": reason})
-        raise
+        details = error.details if isinstance(error, Blocked) else {}
+        snapshot_id = fresh["resources"]["snapshot"] if fresh else details.get("snapshot")
+        progress.change("rejected", {"challenge": challenge, "reason": reason, "snapshot": snapshot_id})
+        raise Blocked(reason, **details, head=progress.journal.head) from None
     progress.change("verified", {"challenge": challenge})
-    return {"review": "evidence-consistent", "acceptance": progress.summary(),
-            "observations": fresh, "head": progress.journal.head}
+    return fresh
 
 
 def run(args):
@@ -226,7 +242,10 @@ def run(args):
             progress.change(command, {"challenge": nonce()})
             return dict(progress.summary(), challenge=progress.challenge, head=journal.head)
         elif command == "gate":
-            return gate(args, progress)
+            require(progress.baseline is not None, "offline-plan")
+            fresh = review(args, progress)
+            return {"review": "evidence-consistent", "acceptance": progress.summary(),
+                    "observations": fresh, "head": journal.head}
         return dict(progress.summary(), head=journal.head)
 
 
