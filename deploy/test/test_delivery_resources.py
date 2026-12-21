@@ -270,6 +270,61 @@ class PodAccounting(Sandbox):
         helper["resources"]["limits"]["cpu"] = "101m"
         self.assertTrue(self.resources(1)["violations"][0]["regular_total_exceeds_max"])
 
+    def test_init_ratio_does_not_prove_a_partial_regular_cpu_budget(self):
+        self.rule.pop("min")
+        self.rule["maxLimitRequestRatio"] = {"cpu": "2"}
+        self.main["resources"] = {"requests": {"cpu": "100m"}, "limits": {"cpu": "1"}}
+        helper = dict(self.main, name="other", resources={"requests": {"memory": "1Mi"}})
+        self.pod["containers"].append(helper)
+        self.resources(1)
+        self.pod["initContainers"] = [dict(self.main, name="init",
+                                           resources={"limits": {"cpu": "10m"}})]
+        denied = self.resources(1)
+        self.assertEqual(denied["pod"]["ratios"]["cpu"], "1")
+        self.assertEqual(denied["quota_usage"]["requests"]["cpu"], "100m")
+        self.assertEqual(denied["quota_usage"]["limits"]["cpu"], "1000m")
+        violation, = denied["violations"]
+        self.assertEqual((violation["scope"], violation["rule"]), ("Pod", "ratio"))
+        self.assertTrue(violation["missing_regular_request"])
+        self.assertTrue(violation["missing_regular_limit"])
+        self.start()
+        self.assertEqual(self.formal(code=1)["reason"], "resource-violations")
+        helper["resources"]["limits"] = {"cpu": "1m"}
+        complete, = self.resources(1)["violations"]
+        self.assertEqual(complete["rule"], "ratio")
+        self.assertNotIn("missing_regular_request", complete)
+
+    def test_pod_ratios_need_complete_effective_values_after_defaulting(self):
+        amounts = {"cpu": "10m", "memory": "8Mi", "ephemeral-storage": "4Mi"}
+        self.rule.pop("min")
+        self.rule["maxLimitRequestRatio"] = {key: "2" for key in amounts}
+        self.main["resources"] = {"requests": amounts, "limits": amounts}
+        helper = dict(self.main, name="other", resources={})
+        self.pod["containers"].append(helper)
+        self.pod["initContainers"] = [dict(self.main, name="init")]
+        for resources in ({}, {"requests": amounts}):
+            helper["resources"] = resources
+            denied = self.resources(1)
+            self.assertEqual({v["resource"] for v in denied["violations"]}, amounts.keys())
+            for violation in denied["violations"]:
+                self.assertTrue(violation["missing_regular_limit"])
+                self.assertEqual("missing_regular_request" in violation, not resources)
+        # Explicit limits supply requests. Unique Container defaults can
+        # also complete both sides before the Pod ratio is evaluated.
+        helper["resources"] = {"limits": amounts}
+        self.assertEqual(self.resources()["pod"]["ratios"], {key: "1" for key in amounts})
+        helper["resources"] = {}
+        rules = self.x["limits"]["items"][0]["spec"]["limits"]
+        rules.append({"type": "Container", "defaultRequest": amounts, "default": amounts})
+        self.plan()
+        self.finish(self.take())
+        defaults = rules.pop()
+        self.refresh()
+        self.assertEqual(self.gate(1)["reason"], "resource-violations")
+        rules.append(defaults)
+        self.refresh()
+        self.assertEqual(self.gate()["review"], "evidence-consistent")
+
     def test_incomplete_object_count_names_fail_even_when_otherwise_irrelevant(self):
         self.plan()
         self.finish(self.take())
@@ -367,13 +422,15 @@ print(json.dumps(json.load(open("export"))[kind]))
 
     def test_empty_probe_has_a_specific_error_before_any_collection(self):
         self.start()
-        for invalid in ({}, [], None, {"spec": None}):
+        pod = self.o["probe"]
+        for invalid, reason in (([], "empty-probe"), ([pod, pod], "multiple-probes-unsupported"),
+                                ([pod], "invalid-probe"), ({}, "invalid-probe"),
+                                (None, "invalid-probe"), ({"spec": None}, "invalid-probe")):
             self.o["probe"] = invalid
             self.save()
-            self.assertEqual(self.cli("resources", "--export", "export", code=1)["reason"],
-                             "invalid-probe")
-            self.assertEqual(self.cli("resources", *self.args, code=1)["reason"], "invalid-probe")
-            self.assertEqual(self.formal(code=1)["reason"], "invalid-probe")
+            self.assertEqual(self.cli("resources", "--export", "export", code=1)["reason"], reason)
+            self.assertEqual(self.cli("resources", *self.args, code=1)["reason"], reason)
+            self.assertEqual(self.formal(code=1)["reason"], reason)
         self.assertFalse(self.output.exists())
 
     def test_plan_reserves_collected_reference_even_if_assessment_fails(self):

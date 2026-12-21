@@ -10,14 +10,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery.acceptance import Progress
-from delivery.common import (MAX_AGE, Blocked, canonical, decode, digest, fingerprint, read, require,
-                             tool_version, validate_order)
+from delivery.common import (MAX_AGE, PLATFORMS, PROJECTIONS, Blocked, canonical, decode, digest,
+                             fingerprint, read, require, tool_version, validate_order)
 from delivery.journal import locked, nonce
 from delivery.provenance import check_continuity, compare
-from delivery.resources import assess, collect, reservations
+from delivery.resources import admission_scope, assess, collect, reservations
 from delivery.quantities import pod_resources
 
 INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError)
+LIVE_FACTS = ("managed.image", "running.*.image", "build.image", "build.mapping.build",
+              "build.mapping.index", *("build.mapping.images." + p for p in PLATFORMS))
+ADMISSION_FACTS = ("probe", "image", *("checks." + k + ".actual" for k in PROJECTIONS))
 
 
 class Parser(argparse.ArgumentParser):
@@ -125,7 +128,7 @@ def plan(args, order):
         baseline = None if args.offline else review(args, progress)
         progress.change("plan", {"order": progress.binding, "baseline": baseline, "run": nonce()})
         return {"order": progress.binding, "head": journal.head, "baseline": baseline,
-                "rejected_plans": progress.rejected_plans,
+                "rejected_plans": progress.rejected_plans, "admission_after": progress.admission_after,
                 "probe": fingerprint(order["probe"]), "projections_frozen": "admission" in order,
                 "planned": len(order["cases"]), "offline": baseline is None}
 
@@ -137,29 +140,64 @@ def receipt_digest(value):
         return None
 
 
-def submitted(path):
-    """Strictly decode once. On rejection only recover top-level IDs for quarantine."""
+def selected(data, path):
+    """Follow only fixed receipt fields, including repeated keys in a rejected input."""
+    values = [data]
+    for key in path.split("."):
+        found = []
+        for obj in values:
+            if key == "*":
+                if type(obj) is list:
+                    found.extend(obj)
+            elif type(obj) is dict and key in obj:
+                found.append(obj[key])
+            elif type(obj) is tuple:  # object_pairs_hook on malformed submissions
+                found.extend(v for k, v in obj if k == key)
+        values = found
+    return values
+
+
+def matches(data, scope):
+    for key, expected in scope.items():
+        values = selected(data, key)
+        if len(values) != 1:
+            return False
+        value = values[0]
+        if type(value) is tuple and type(expected) is dict and len(value) == len(expected):
+            value = dict(value)  # The target is a flat object of strings.
+        if value != expected:
+            return False
+    return True
+
+
+def submitted(path, scope=None, **roles):
+    """Reserve evidence and scoped facts even when strict validation will fail."""
+    data = parsed = reference = None
     try:
         raw = Path(path).read_bytes()
         try:
-            data = decode(raw)
+            data = parsed = decode(raw)
+            if type(data) is dict:
+                reference = receipt_digest(data.get("evidence"))
         except (Blocked, ValueError):
-            # Duplicate keys and unsupported numbers invalidate the entire
-            # receipt. Never validate the fallback object or persist its contents.
-            pairs = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple, parse_int=lambda _: None)
-            if type(pairs) is tuple:
-                return None, [ref for key, item in pairs
-                              if key == "evidence" and (ref := receipt_digest(item))]
-            return None, None
-        return data, receipt_digest(data.get("evidence")) if isinstance(data, dict) else None
+            # Never validate the fallback object or persist its contents.
+            parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple, parse_int=lambda _: None)
+            reference = [ref for item in selected(parsed, "evidence") if (ref := receipt_digest(item))]
     except INPUT_ERRORS:
-        return None, None
+        pass
+    if scope and not matches(parsed, scope):
+        parsed = None
+    identifiers = {role: sorted({ref for field in paths for item in selected(parsed, field)
+                                 if (ref := receipt_digest(item))})
+                   for role, paths in roles.items()}
+    return data, reference, identifiers
 
 
 def admission(args, progress):
     require(progress.baseline is not None, "offline-plan")
-    receipt, reference = submitted(args.receipt)
-    progress.change("admission-submitted", {"evidence": reference})
+    receipt, reference, roles = submitted(args.receipt, admission_scope(progress.plan),
+                                          facts=ADMISSION_FACTS)
+    progress.change("admission-submitted", {"evidence": reference, **roles})
     try:
         progress.change("admission", receipt)
     except Blocked as error:
@@ -175,10 +213,12 @@ def review(args, progress):
     planning = progress.plan is None
     challenge = progress.order["start"] if planning else progress.challenge
     require(challenge, "merge-required")
-    live, live_ref = submitted(args.live)
-    export, export_ref = (None, None) if args.collect else submitted(args.snapshot)
+    scope = {"target": progress.order["target"], "challenge": challenge}
+    live, live_ref, roles = submitted(args.live, scope, facts=LIVE_FACTS,
+                                      sources=("build.mapping.evidence",))
+    export, export_ref, _ = (None, None, {}) if args.collect else submitted(args.snapshot)
     progress.change("consume", {"challenge": challenge, "order": progress.binding,
-                                "live": live_ref, "export": export_ref})
+                                "live": live_ref, "export": export_ref, **roles})
     fresh = None
     try:
         if planning:

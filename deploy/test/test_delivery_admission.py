@@ -3,6 +3,7 @@ import copy
 import time
 
 from delivery_support import Sandbox, sha, step
+from delivery.journal import locked
 
 
 class Distribution(Sandbox):
@@ -15,6 +16,31 @@ class Distribution(Sandbox):
                         "images": {self.target: self.o["image"], self.other: sha("other")}}
         self.o["distribution"] = {"acceptance_platform": self.other, "mapping": self.mapping}
         self.live["build"]["mapping"] = copy.deepcopy(self.mapping)
+
+    def test_failed_plan_retains_all_scoped_build_and_replica_digests(self):
+        self.start()
+        original = copy.deepcopy(self.live)
+        wrong = [sha(f"changed-{i}") for i in range(8)]
+        self.live["managed"]["image"] = wrong[0]
+        self.live["running"][0]["image"] = wrong[1]
+        self.live["build"]["image"] = wrong[2]
+        self.live["build"]["mapping"].update(build=wrong[3], index=wrong[4], evidence=wrong[7],
+                                             images={self.target: wrong[5], self.other: wrong[6]})
+        self.assertEqual(self.formal(code=1)["reason"], "candidate-build-mismatch")
+        with locked(self.state) as journal:
+            submitted = journal.events[-2]["data"]
+        self.assertEqual(set(submitted["facts"]), set(wrong[:7]))
+        self.assertEqual(submitted["sources"], [wrong[7]])
+        self.live = original
+        for i, marker in enumerate((wrong[1], wrong[2], wrong[6], wrong[7])):
+            self.fresh_plan_inputs(i)
+            (self.x if i % 2 else self.live)["evidence"] = marker
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("independent")
+        self.install_instances(self.formal())
+        self.finish(self.take())
+        self.refresh()
+        self.assertEqual(self.gate()["review"], "evidence-consistent")
 
     def test_cross_platform_handoff_checks_the_actual_acceptance_child(self):
         self.o["cases"].append({"id": "later", "steps": [step()]})
@@ -144,11 +170,80 @@ class Distribution(Sandbox):
 
 
 class Admission(Sandbox):
+    def first_receipt(self, offset):
+        plan = self.plan(admit=False)
+        with locked(self.state) as journal:
+            at = journal.events[-1]["at"]
+        self.assertEqual(plan["admission_after"], at)
+        self.assertEqual(self.cli("status")["admission_after"], at)
+        self.assertLessEqual(at + offset, self.receipt["observed_at"])
+        return dict(self.receipt, observed_at=at + offset)
+
+    def test_first_observation_before_plan_is_rejected(self):
+        self.assertEqual(self.admit(self.first_receipt(-1), 1)["reason"], "admission-not-newer")
+
+    def test_first_observation_in_plan_second_is_rejected_even_with_the_right_head(self):
+        self.assertEqual(self.admit(self.first_receipt(0), 1)["reason"], "admission-not-newer")
+
+    def test_first_observation_in_next_second_still_requires_the_right_head(self):
+        first = self.first_receipt(1)
+        self.assertEqual(self.admit(first)["admission"]["observed_at"], first["observed_at"])
+        other = dict(first, plan=sha("different-plan"), evidence=sha("different-receipt"))
+        self.assertEqual(self.admit(other, 1)["reason"], "wrong-admission-scope")
+
+    def test_denied_projection_cannot_be_the_next_receipt_or_export(self):
+        self.plan(admit=False)
+        refused = copy.deepcopy(self.receipt)
+        marker = sha("unexpected-security")
+        refused["checks"]["security"]["actual"] = marker
+        result = self.admit(refused, 1)
+        self.assertEqual(result["reason"], "unverified-projection")
+        corrected = dict(self.receipt, evidence=marker,
+                         observed_at=self.observe_after(result["admission_after"]))
+        self.assertEqual(self.admit(corrected, 1)["reason"], "reused-evidence")
+        self.fresh_admission()
+        self.finish(self.take())
+        self.refresh()
+        self.x["evidence"] = marker
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_admissions"], 2)
+
+    def test_only_known_fields_of_the_bound_receipt_are_quarantined(self):
+        self.plan(admit=False)
+        ignored = sha("not-a-bound-fact")
+        other = copy.deepcopy(self.receipt)
+        other.update(plan=sha("elsewhere"), evidence=sha("other-receipt"))
+        other["checks"]["annotations"]["actual"] = ignored
+        self.assertEqual(self.admit(other, 1)["reason"], "wrong-admission-scope")
+        refused = copy.deepcopy(self.receipt)
+        markers = [sha(k + "-changed") for k in ("annotations", "scheduling", "security")]
+        for name, marker in zip(("annotations", "scheduling", "security"), markers):
+            refused["checks"][name]["actual"] = marker
+        refused["checks"]["private"] = {"actual": ignored, "note": "never-store-this"}
+        refused.update(status=403, image=sha("unexpected-image"))
+        self.assertEqual(self.admit(refused, 1)["reason"], "wrong-admission-scope")
+        events = (self.state / "events").read_bytes()
+        self.assertNotIn(ignored.encode(), events)
+        self.assertNotIn(b"never-store-this", events)
+        self.fresh_admission()
+        self.finish(self.take())
+        for marker in [*markers, refused["image"]]:
+            self.refresh()
+            self.live["evidence"] = marker
+            self.save()
+            self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.live["evidence"] = ignored
+        self.save()
+        self.assertEqual(self.gate()["review"], "evidence-consistent")
+
     def test_unused_older_and_same_second_success_cannot_revive_a_denial(self):
         self.plan(admit=False)
         earlier = self.receipt.copy()
-        time.sleep(max(0, earlier["observed_at"] + 1 - time.time()))
-        denial = dict(earlier, observed_at=int(time.time()), status=403, evidence=sha("denial"))
+        denial = dict(earlier, observed_at=self.observe_after(earlier["observed_at"]),
+                      status=403, evidence=sha("denial"))
         stopped = self.admit(denial, 1)
         self.assertGreater(stopped["admission_after"], earlier["observed_at"])
         self.assertEqual(self.admit(earlier, 1)["reason"], "admission-not-newer")

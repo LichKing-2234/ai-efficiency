@@ -246,12 +246,14 @@ class Start(Sandbox):
             self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
         with locked(self.state) as journal:
             journal.append("consume", {"challenge": self.o["start"], "order": fingerprint(self.o),
-                                       "live": sha("interrupted"), "export": None})
-        self.fresh_plan_inputs("after-interruption")
-        self.x["evidence"] = sha("interrupted")
-        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+                                       "live": sha("interrupted"), "export": None,
+                                       "facts": [sha("image")], "sources": [sha("mapping")]})
+        for marker in ("interrupted", "image", "mapping"):
+            self.fresh_plan_inputs("after-" + marker)
+            self.x["evidence"] = sha(marker)
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
         self.fresh_plan_inputs("third")
-        self.assertEqual(self.formal()["rejected_plans"], 6)
+        self.assertEqual(self.formal()["rejected_plans"], 8)
 
     def test_policy_fingerprint_and_coverage_cannot_replace_plan_evidence(self):
         self.start()
@@ -281,6 +283,20 @@ class Start(Sandbox):
             self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
         self.fresh_plan_inputs("ready")
         self.assertEqual(self.formal()["rejected_plans"], 5)
+
+    def test_duplicate_image_fields_are_quarantined_without_accepting_the_payload(self):
+        self.start()
+        images = (sha("first-image"), sha("second-image"))
+        raw = json.dumps(self.live).replace(json.dumps(self.live["build"]["image"]),
+                                            '"%s","image":"%s"' % images)
+        (self.root / "live").write_text(raw)
+        self.cli("plan", "--repo", "app", "--live", "live", "--export", "export", code=1)
+        for n, marker in enumerate(images):
+            self.fresh_plan_inputs(n)
+            self.x["evidence"] = marker
+            self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.fresh_plan_inputs("ready")
+        self.assertEqual(self.formal()["rejected_plans"], 3)
 
 
 class Snapshots(Sandbox):

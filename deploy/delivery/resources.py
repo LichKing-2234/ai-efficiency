@@ -9,17 +9,22 @@ from .common import (MAX_AGE, PROJECTIONS, decode, digest, envelope, fields, fin
 from .quantities import RESOURCES, SIDES, amount, display, pod_resources, quantity, resources
 
 
+def admission_scope(plan):
+    return {"order": plan["data"]["order"], "plan": fingerprint(plan),
+            "target": plan["data"]["baseline"]["comparison"]["target"]}
+
+
 def verify_admission(order, plan, receipt, at):
     """Verify a previously authorized, redacted server dry-run. Never submit a Pod."""
     require("admission" in order, "missing-projections")
     fields(receipt, "source order plan target probe image dryRun status observed_at checks evidence")
-    require(receipt["order"] == plan["data"]["order"] and receipt["plan"] == fingerprint(plan)
-            and receipt["target"] == plan["data"]["baseline"]["comparison"]["target"]
+    require(all(receipt[k] == v for k, v in admission_scope(plan).items())
             and receipt["probe"] == fingerprint(order["probe"]) and receipt["image"] == order["image"],
             "wrong-admission-scope")
     observed = receipt["observed_at"]
-    require(type(observed) is int and plan["at"] <= observed <= at and at - observed <= MAX_AGE,
+    require(type(observed) is int and 0 <= at - observed <= MAX_AGE,
             "stale-or-future-evidence")
+    require(observed > plan["at"], "admission-not-newer")
     require(receipt["source"] == "approved-server-dry-run" and receipt["dryRun"] == "All",
             "unapproved-dry-run")
     require(receipt["status"] == 201, "admission-denied")
@@ -119,16 +124,22 @@ def evaluate_limits(scope, index, usage, rules, violations, regular=()):
         limit = usage["limits"].get(key)
         if req and limit is not None:
             ratios[key] = str(limit / req)
+        # Apply this completeness check to effective values, after defaults.
+        # An init peak can restore either side of a missing common key, but
+        # the resulting simulated Pod ratio cannot prove the regular budget.
+        missing = {}
+        if any(key not in c["requests"] for c in regular):
+            missing["missing_regular_request"] = True
+        if any(key not in c["limits"] for c in regular):
+            missing["missing_regular_limit"] = True
         for rule in rules:
             minimum = rule.get("min", {}).get(key)
             maximum = rule.get("max", {}).get(key)
             ratio = rule.get("maxLimitRequestRatio", {}).get(key)
-            # An init peak may restore a key dropped by the common-key sum.
-            # Keep that simulation, but never let it hide an unbounded or
-            # already over-budget set of regular containers. Exclude overhead.
+            # A Pod maximum additionally bounds the known regular sum, without overhead.
             unsafe = {}
             if maximum is not None and regular:
-                if any(key not in c["limits"] for c in regular):
+                if "missing_regular_limit" in missing:
                     unsafe["missing_regular_limit"] = True
                 if any(sum(c[side].get(key, 0) for c in regular) > maximum for side in SIDES):
                     unsafe["regular_total_exceeds_max"] = True
@@ -138,13 +149,15 @@ def evaluate_limits(scope, index, usage, rules, violations, regular=()):
                 ("max", maximum, maximum is not None and
                  (unsafe or limit is None or limit > maximum or (req is not None and req > maximum))),
                 ("ratio", ratio, ratio is not None and
-                 (not req or not limit or limit > req * ratio)),
+                 (missing or not req or not limit or limit > req * ratio)),
             ):
                 if violated:
                     violations.append({"scope": scope, "index": index, "resource": key, "rule": name,
                                        "bound": str(bound) if name == "ratio" else display(key, bound)})
                     if name == "max":
                         violations[-1].update(unsafe)
+                    elif name == "ratio":
+                        violations[-1].update(missing)
     return dict(amounts(usage), ratios=ratios)
 
 

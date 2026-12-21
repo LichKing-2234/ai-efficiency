@@ -22,7 +22,7 @@ class Progress:
         self.attempt = self.conflict = None
         self.rejected = self.rejected_plans = 0
         self.admission = self.admitting = None
-        self.admission_after = 0
+        self.admission_after = None
         self.denials = 0
         self.results = {}
         self.approved = {}
@@ -40,11 +40,13 @@ class Progress:
             next(events)
             internal.add(digest(self.start["run"]))
             internal.update(self.start["comparison"].values())
-        self.evidence = reserved(order, internal)
-        # Track retained originals separately from spent attempts. A policy
-        # fingerprint may only become known after an original was supplied.
+        # Facts may recur as facts. External evidence is single-use. Keep
+        # retained originals apart from unsuccessful attempts so a fact
+        # discovered later can invalidate a dependency without tainting retries.
+        reserved_ids = reserved(order, internal)
         self.originals = set(source_evidence(order))
-        self.denied_policies = set()
+        self.facts = reserved_ids - self.originals
+        self.spent = self.originals.copy()
         if self.start:
             self.record(self.start["evidence"])
         for event in events:
@@ -60,7 +62,7 @@ class Progress:
         require(self.plan is None, "state-already-planned")
         data = fields(plan["data"], "order baseline run")
         require(data["order"] == self.binding, "order-changed")
-        require(not self.spend(digest(data["run"])), "reused-evidence")
+        self.issue(data["run"], "reused-evidence")
         baseline = data["baseline"]
         require((baseline is None) == (self.start is None), "start-required")
         if baseline is not None:
@@ -72,21 +74,34 @@ class Progress:
             require("previous_release" in self.order and
                     baseline["comparison"]["previous_release"] == fingerprint(self.order["previous_release"]),
                     "previous-release-required")
-            self.evidence.add(digest(baseline["resources"]["snapshot"]))
+            self.facts.add(digest(baseline["resources"]["snapshot"]))
             self.originals.update((baseline["live"], baseline["export"]))
+            self.admission_after = plan["at"]
             self.attempt = None
         self.plan, self.baseline = plan, baseline
+
+    def issue(self, value, reason):
+        require(digest(value) not in self.facts and value not in self.spent, reason)
+        self.facts.add(value)
+
+    def register(self, data):
+        # Only the selected digest sets are written before evaluation. Replay
+        # keeps them even after rejection or a crash between journal entries.
+        for refs, known in ((data["facts"], self.facts), (data.get("sources", []), self.spent)):
+            require(type(refs) is list and refs == sorted({digest(v) for v in refs}),
+                    "invalid-receipt-references")
+            known.update(refs)
 
     def spend(self, value):
         """Reserve even a rejected reference, reporting whether it was unavailable."""
         if type(value) is list:
             # A list denotes a malformed submission, never a valid receipt.
-            self.evidence.update(digest(ref) for ref in value)
+            self.spent.update(digest(ref) for ref in value)
             return True
         if value is None:
             return False
-        reused = digest(value) in self.evidence
-        self.evidence.add(value)
+        reused = digest(value) in self.facts or value in self.spent
+        self.spent.add(value)
         return reused
 
     def record(self, value):
@@ -123,7 +138,7 @@ class Progress:
         current = self.current()
         require(all(data[k] == current[k] for k in ("case", "step")), "out-of-order")
         require(data["write"] is (current["mode"] == "write"), "explicit-write-required")
-        require(not self.spend(digest(data["token"])), "duplicate-claim")
+        self.issue(data["token"], "duplicate-claim")
         previous = self.instance
         self.use(data["instance"])
         require(current.get("approved_instance", self.instance) == self.instance, "wrong-step-instance")
@@ -158,7 +173,7 @@ class Progress:
         require(self.pending is not None and all(data[k] == self.pending[k]
                 for k in ("token", "case", "step", "instance")), "wrong-or-finished-claim")
         if type(data["actual"]) is str:
-            self.evidence.add(data["actual"])
+            self.facts.add(data["actual"])
         self.record(data["evidence"])
         self.results[data["token"]] = data
         outcome, actual = data["outcome"], data["actual"]
@@ -172,7 +187,7 @@ class Progress:
             if self.position == len(self.steps) or self.steps[self.position][0] != case:
                 require(case not in self.completed, "duplicate-completion")
                 self.completed[case] = self.instance
-                self.evidence.add(fingerprint(list(self.completed)))
+                self.facts.add(fingerprint(list(self.completed)))
         else:
             self.failures += outcome == "failed"
             self.withheld += outcome == "withheld"
@@ -260,7 +275,7 @@ class Progress:
     def review_admission(self, action, data, at):
         require(self.baseline is not None, "offline-plan")
         if action == "admission-submitted":
-            fields(data, "evidence")
+            self.register(fields(data, "evidence facts"))
             self.admission = self.challenge = None
             self.admitting = {"at": at, "evidence": data["evidence"],
                               "reused": self.spend(data["evidence"])}
@@ -318,15 +333,16 @@ class Progress:
         required = self.originals | {self.attempt["live"], self.attempt["export"]}
         if self.admission:
             required.add(self.admission["evidence"])
-        require(snapshot not in required and self.denied_policies.isdisjoint(required),
+        require(snapshot not in required and self.facts.isdisjoint(required),
                 "reused-evidence")
 
     def review(self, action, data, at):
-        extra = {"consume": " order live export", "collected": " export", "rejected": " reason snapshot"}
+        extra = {"consume": " order live export facts sources", "collected": " export",
+                 "rejected": " reason snapshot"}
         fields(data, "challenge" + extra.get(action, ""))
         challenge = digest(data["challenge"])
         if action == "merge":
-            require(not self.spend(challenge), "duplicate-challenge")
+            self.issue(challenge, "duplicate-challenge")
             if self.attempt is not None:
                 self.rejected += 1  # An interrupted review consumed its evidence.
                 self.attempt = None
@@ -341,6 +357,7 @@ class Progress:
                 require(self.challenge == challenge and self.baseline is not None, "already-consumed")
                 self.challenge = None
             self.attempt = {"challenge": challenge, "reused": False}
+            self.register(data)
             self.reserve_receipt("live", data["live"])
             self.reserve_receipt("export", data["export"])
         else:
@@ -358,8 +375,7 @@ class Progress:
                 # A denied policy can differ from the eventual baseline. Its
                 # fingerprint is still an internal reference after recovery.
                 if data["snapshot"] is not None:
-                    self.evidence.add(digest(data["snapshot"]))
-                    self.denied_policies.add(data["snapshot"])
+                    self.facts.add(digest(data["snapshot"]))
                 if self.plan is None:
                     self.rejected_plans += 1
                 else:
@@ -375,7 +391,7 @@ class Progress:
 
     def change(self, action, data):
         self.journal.append(action, data, validate=self.apply)
-        self.evidence.add(self.journal.head)
+        self.facts.add(self.journal.head)
 
     def take(self, instance, write_case, write_step):
         current = self.current()

@@ -7,6 +7,64 @@ from delivery.journal import locked
 
 
 class Review(Sandbox):
+    def test_rejected_image_is_not_an_export_after_restoring_the_release(self):
+        self.plan()
+        self.finish(self.take())
+        self.refresh()
+        drift = sha("drifted-release")
+        self.live["managed"]["image"] = self.live["running"][0]["image"] = drift
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "release-drift")
+        self.live["managed"]["image"] = self.live["running"][0]["image"] = self.previous["image"]
+        self.refresh()
+        self.x["evidence"] = drift
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_reviews"], 2)
+
+    def test_later_running_image_disqualifies_an_earlier_admission_until_replaced(self):
+        self.plan()
+        self.finish(self.take())
+        self.live["running"][0]["image"] = self.receipt["evidence"]
+        self.refresh()
+        self.assertEqual(self.gate(1)["reason"], "runtime-mismatch")
+        self.live["running"][0]["image"] = self.previous["image"]
+        self.refresh()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.fresh_admission()
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_reviews"], 2)
+
+    def test_bound_original_cannot_double_as_rejected_build_image(self):
+        self.start()
+        self.live["build"]["image"] = self.previous["evidence"]
+        self.assertEqual(self.formal(code=1)["reason"], "candidate-build-mismatch")
+        self.live["build"]["image"] = self.o["image"]
+        self.fresh_plan_inputs("new")
+        self.assertEqual(self.formal(code=1)["reason"], "reused-evidence")
+        self.cli("merge", code=1)
+
+    def test_unrelated_target_and_non_artifact_fields_are_not_facts(self):
+        self.start()
+        marker = sha("other-scope")
+        self.live["target"]["namespace"] = "other"
+        self.live["managed"]["image"] = marker
+        self.assertEqual(self.formal(code=1)["reason"], "wrong-target")
+        self.live["target"] = self.o["target"].copy()
+        self.live["managed"]["image"] = self.previous["image"]
+        self.live["running"][0]["note"] = {"image": marker}
+        self.fresh_plan_inputs("extra")
+        self.formal(code=1)
+        del self.live["running"][0]["note"]
+        self.assertNotIn(marker.encode(), (self.state / "events").read_bytes())
+        self.fresh_plan_inputs("new")
+        self.live["evidence"] = marker
+        self.install_instances(self.formal())
+        self.finish(self.take())
+        self.refresh()
+        self.assertEqual(self.gate()["review"], "evidence-consistent")
+
     def test_heads_cannot_be_results_approvals_admission_or_live_evidence(self):
         plan = self.plan(admit=False)
         claim = self.take()
@@ -64,7 +122,8 @@ class Review(Sandbox):
         self.finish(self.take())
         self.refresh()
         with locked(self.state) as journal:
-            journal.append("admission-submitted", {"evidence": sha("interrupted")})
+            journal.append("admission-submitted", {"evidence": sha("interrupted"),
+                                                   "facts": [sha("interrupted-projection")]})
         status = self.cli("status")
         self.assertIsNone(status["admission"])
         self.assertEqual(status["rejected_admissions"], 1)
@@ -72,10 +131,11 @@ class Review(Sandbox):
         self.assertEqual(self.admit(dict(self.receipt, evidence=sha("unused")), 1)["reason"],
                          "admission-not-newer")
         self.fresh_admission()
-        self.refresh()
-        self.x["evidence"] = sha("interrupted")
-        self.save()
-        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        for ref in (sha("interrupted"), sha("interrupted-projection")):
+            self.refresh()
+            self.x["evidence"] = ref
+            self.save()
+            self.assertEqual(self.gate(1)["reason"], "reused-evidence")
         self.refresh()
         self.assertEqual(self.gate()["acceptance"]["rejected_admissions"], 2)
 

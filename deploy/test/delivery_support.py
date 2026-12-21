@@ -181,16 +181,29 @@ class Sandbox(unittest.TestCase):
         for role, data in (("live", self.live), ("export", self.x)):
             data.update(evidence=sha(role + "-" + str(attempt)), observed_at=int(time.time()))
 
+    def observe_after(self, cutoff):
+        # A timer wake-up does not prove that the wall clock crossed the
+        # boundary. Re-read the clock only, never retry a delivery command.
+        deadline = time.monotonic() + 2
+        while True:
+            now = time.time()
+            self.assertGreaterEqual(now, cutoff)
+            if int(now) > cutoff:
+                return int(now)
+            self.assertLess(time.monotonic(), deadline, "wall clock did not advance")
+            time.sleep(max(0.01, cutoff + 1 - now))
+
     def install_instances(self, result, admit=True):
         self.binding = result["order"]
         self.initial_time = result["baseline"]["observed_at"] if result["baseline"] else 0
         self.put("first", self.instance("first"))
         self.put("second", self.instance("second"))
         if result["baseline"]:
+            observed = self.observe_after(result["admission_after"])
             self.receipt = {"source": "approved-server-dry-run", "order": self.binding,
                             "target": result["baseline"]["comparison"]["target"],
                             "plan": result["head"], "probe": result["probe"], "image": self.o["image"],
-                            "dryRun": "All", "status": 201, "observed_at": int(time.time()),
+                            "dryRun": "All", "status": 201, "observed_at": observed,
                             "checks": {k: {"verified": True, "actual": v}
                                        for k, v in self.o.get("admission", {}).items()},
                             "evidence": sha("admission")}
@@ -204,10 +217,8 @@ class Sandbox(unittest.TestCase):
 
     def fresh_admission(self):
         cutoff = self.cli("status")["admission_after"]
-        self.assertLessEqual(cutoff, int(time.time()))
-        time.sleep(max(0, cutoff + 1 - time.time()))
         return self.admit(dict(self.receipt, evidence=sha("replacement-" + str(cutoff)),
-                               observed_at=int(time.time())))
+                               observed_at=self.observe_after(cutoff)))
 
     def take(self, instance="first", code=0):
         return self.cli("claim", "--instance", instance, code=code)
@@ -228,11 +239,9 @@ class Sandbox(unittest.TestCase):
 
     def refresh(self):
         challenge = self.cli("merge")["challenge"]
-        # Receipts use whole seconds. A recheck must be strictly newer than plan.
-        if int(time.time()) <= self.initial_time:
-            time.sleep(max(0, self.initial_time + 1 - time.time()))
+        observed = self.observe_after(self.initial_time)
         for name, data in [("live", self.live), ("export", self.x)]:
-            data.update(challenge=challenge, observed_at=int(time.time()), evidence=sha(name + challenge))
+            data.update(challenge=challenge, observed_at=observed, evidence=sha(name + challenge))
         self.save()
 
     def gate(self, code=0):

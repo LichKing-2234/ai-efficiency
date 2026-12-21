@@ -186,10 +186,13 @@ def reserved(order, internal=()):
     result.update(step["expect"] for case in order.get("cases", []) for step in case["steps"]
                   if type(step["expect"]) is str)
     if "probe" in order:
-        result.add(fingerprint(order["probe"]))
-        # A helper or init image is also an artifact, never independent evidence.
         pod = order["probe"]
+        if type(pod) is list:
+            require(pod, "empty-probe")
+            require(len(pod) == 1, "multiple-probes-unsupported")
         require(type(pod) is dict and type(pod.get("spec")) is dict, "invalid-probe")
+        result.add(fingerprint(pod))
+        # A helper or init image is also an artifact, never independent evidence.
         spec = pod["spec"]
         for group in ("containers", "initContainers"):
             require(type(spec.get(group, [])) is list, "invalid-probe")
