@@ -1,0 +1,223 @@
+"""Strict, non-echoing input and order validation shared by all gates."""
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+MAX_AGE = 300
+PLATFORMS = ("linux/amd64", "linux/arm64")
+PROJECTIONS = ("annotations", "scheduling", "security")
+
+
+class Blocked(Exception):
+    def __init__(self, reason, **details):
+        super().__init__(reason)
+        self.reason = reason
+        self.details = details
+
+
+def require(condition, reason, **details):
+    if not condition:
+        raise Blocked(reason, **details)
+
+
+def fields(value, required, optional=""):
+    need = set(required.split())
+    require(type(value) is dict and need <= value.keys() <= need | set(optional.split()),
+            "invalid-fields", required=required.split())
+    return value
+
+
+def identifier(value):
+    require(type(value) is str and 0 < len(value) <= 512 and value.strip()
+            and value.isprintable(), "invalid-id")
+    return value
+
+
+def digest(value):
+    require(type(value) is str and re.fullmatch(r"sha256:[a-f0-9]{64}", value)
+            and value != "sha256:" + "0" * 64, "invalid-digest")
+    return value
+
+
+def observation(value):
+    """An HTTP status or the digest of a suite-defined state vector."""
+    if type(value) is str:
+        return digest(value)
+    require(type(value) is int and 100 <= value <= 599, "invalid-observation")
+    return value
+
+
+def commit(value):
+    require(type(value) is str and re.fullmatch(r"[a-f0-9]{40}", value)
+            and value != "0" * 40, "invalid-commit")
+    return value
+
+
+def label(value):
+    require(type(value) is str and len(value) <= 63 and
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", value), "invalid-label")
+    return value
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    require(len(pairs) == len(obj), "duplicate-json-key")
+    return obj
+
+
+def invalid_number(_):
+    raise Blocked("invalid-json-number")
+
+
+def decode(data):
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_float=invalid_number, parse_constant=invalid_number)
+
+
+def read(path):
+    return decode(Path(path).read_bytes())
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def fingerprint(value):
+    return "sha256:" + hashlib.sha256(canonical(value)).hexdigest()
+
+
+def tool_version():
+    # Pin the code that executes, independent of either Git checkout's HEAD.
+    files = [ROOT.parent / "ae-delivery", *sorted(ROOT.glob("*.py"))]
+    return fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+
+
+def acceptance_artifact(order):
+    """Single-platform orders retain the original image-only instance shape."""
+    if "distribution" not in order:
+        return {"image": order["image"]}
+    distribution = fields(order["distribution"], "acceptance_platform mapping")
+    mapping = fields(distribution["mapping"], "repository commit build index images evidence")
+    platform = distribution["acceptance_platform"]
+    target = order["target"]
+    require(platform in PLATFORMS and platform != target["platform"], "invalid-platform-pair")
+    require(mapping["commit"] == order["candidate"] and mapping["repository"] == target["repository"],
+            "wrong-mapping-source")
+    images = fields(mapping["images"], " ".join(PLATFORMS))
+    require(images[target["platform"]] == order["image"], "wrong-target-image")
+    references = [mapping["build"], mapping["index"], *images.values()]
+    require(len({digest(value) for value in references}) == len(references), "ambiguous-distribution")
+    return {"platform": platform, "image": images[platform], "commit": mapping["commit"],
+            "index": mapping["index"], "build": mapping["build"]}
+
+
+def validate_order(order, starting=False):
+    if starting:
+        fields(order, "version tool target base", "previous_release")
+        commit(order["base"])
+    else:
+        fields(order, "version tool target candidate image suite environment fixture cases probe reserve",
+               "start distribution admission previous_release")
+        if "start" in order:
+            digest(order["start"])
+    require(type(order["version"]) is int and order["version"] == 1, "order-version")
+    require(order["tool"] == tool_version(), "tool-mismatch")
+    target = fields(order["target"], "context namespace workload container repository platform")
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:@/-]*", identifier(target["context"])),
+            "invalid-context")
+    for key in ("namespace", "workload", "container"):
+        label(target[key])
+    require(target["platform"] in PLATFORMS, "invalid-platform")
+    require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)+",
+                         identifier(target["repository"])), "invalid-repository")
+    if "previous_release" in order:
+        source = fields(order["previous_release"], "target commit image evidence")
+        require(source["target"] == target, "wrong-release-target")
+        commit(source["commit"])
+        digest(source["image"])
+    if starting:
+        reserved(order)
+        return order
+    commit(order["candidate"])
+    for key in ("image", "suite", "environment", "fixture"):
+        digest(order[key])
+    acceptance_artifact(order)
+    if "admission" in order:
+        expected = fields(order["admission"], " ".join(PROJECTIONS))
+        require(len({digest(value) for value in expected.values()}) == len(PROJECTIONS),
+                "ambiguous-projections")
+    require(type(order["cases"]) is list and order["cases"], "empty-suite")
+    cases = set()
+    for case in order["cases"]:
+        fields(case, "id steps")
+        require(identifier(case["id"]) not in cases, "duplicate-case")
+        cases.add(case["id"])
+        require(type(case["steps"]) is list and case["steps"], "empty-case")
+        steps = set()
+        for step in case["steps"]:
+            fields(step, "id mode expect")
+            require(identifier(step["id"]) not in steps, "duplicate-step")
+            steps.add(step["id"])
+            require(step["mode"] in ("read", "write"), "invalid-mode")
+            observation(step["expect"])
+    reserved(order)  # Validate the probe and sources on standalone diagnostics too.
+    return order
+
+
+def source_evidence(order):
+    if "previous_release" in order:
+        yield order["previous_release"]["evidence"]
+    if "distribution" in order:
+        yield order["distribution"]["mapping"]["evidence"]
+
+
+def reserved(order, internal=()):
+    """Check each source against all internal roles before reserving its evidence."""
+    names = ("tool", "image", "suite", "fixture", "environment", "start")
+    result = {fingerprint(order), fingerprint(order["target"]), fingerprint([]), *internal}
+    result.update(order[k] for k in names if k in order)
+    result.update(order.get("admission", {}).values())
+    if "cases" in order:
+        result.add(fingerprint([case["id"] for case in order["cases"]]))
+    result.update(step["expect"] for case in order.get("cases", []) for step in case["steps"]
+                  if type(step["expect"]) is str)
+    if "probe" in order:
+        pod = order["probe"]
+        if type(pod) is list:
+            require(pod, "empty-probe")
+            require(len(pod) == 1, "multiple-probes-unsupported")
+        require(type(pod) is dict and type(pod.get("spec")) is dict, "invalid-probe")
+        result.add(fingerprint(pod))
+        # A helper or init image is also an artifact, never independent evidence.
+        spec = pod["spec"]
+        for group in ("containers", "initContainers"):
+            require(type(spec.get(group, [])) is list, "invalid-probe")
+            for container in spec.get(group, []):
+                require(type(container) is dict and "image" in container, "invalid-probe")
+                result.add(identifier(container["image"]).partition("@")[2])
+    if "previous_release" in order:
+        source = order["previous_release"]
+        result.update((source["image"], fingerprint(source)))
+    if "distribution" in order:
+        mapping = order["distribution"]["mapping"]
+        result.update((mapping["index"], mapping["build"], fingerprint(mapping),
+                       *mapping["images"].values()))
+    for evidence in source_evidence(order):
+        require(digest(evidence) not in result, "reused-evidence")
+        result.add(evidence)
+    return result
+
+
+def envelope(data, order, extras, challenge="initial", since=0):
+    fields(data, "target observed_at evidence challenge " + extras)
+    require(data["target"] == order["target"], "wrong-target")
+    require(data["challenge"] == challenge, "wrong-challenge")
+    now = int(time.time())
+    observed = data["observed_at"]
+    require(type(observed) is int and max(since, now - MAX_AGE) <= observed <= now,
+            "stale-or-future-evidence")
+    require(digest(data["evidence"]) not in reserved(order) | {challenge}, "reused-evidence")

@@ -1,0 +1,311 @@
+#!/usr/bin/env -S python3 -IBS
+"""AE platform evidence checks. This command does not deploy or run a probe."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery.acceptance import Progress
+from delivery.common import (MAX_AGE, PLATFORMS, PROJECTIONS, Blocked, canonical, decode, digest,
+                             fingerprint, read, require, tool_version, validate_order)
+from delivery.journal import locked, nonce
+from delivery.provenance import check_continuity, compare
+from delivery.resources import admission_scope, assess, collect, reservations
+from delivery.quantities import pod_resources
+
+INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError)
+LIVE_FACTS = ("managed.image", "running.*.image", "build.image", "build.mapping.build",
+              "build.mapping.index", *("build.mapping.images." + p for p in PLATFORMS))
+ADMISSION_FACTS = ("probe", "image", *("checks." + k + ".actual" for k in PROJECTIONS))
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Never echo invalid arguments, paths, raw inputs, or child stderr.
+        raise Blocked("usage")
+
+
+def parse():
+    options = [v.split("=", 1)[0] for v in sys.argv[1:] if v.startswith("--")]
+    require(len(options) == len(set(options)), "usage")
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, description in (
+        ("version", "fingerprint this trusted tool"),
+        ("start", "freeze the pre-build starting commit and current release"),
+        ("compare", "compare explicit application Git history and release observations"),
+        ("resources", "check the temporary probe against both namespace lists"),
+        ("plan", "link the built candidate and acceptance suite to start"),
+        ("admission", "record an independently verified server dry-run receipt"),
+        ("status", "inspect progress without claiming work"),
+        ("claim", "persist a claim for exactly the next step"),
+        ("finish", "record one claimed observation, including failures"),
+        ("resume", "switch instance or review a stopped read"),
+        ("merge", "verify coverage and issue a one-use recheck challenge"),
+        ("gate", "consume the challenge and recheck all evidence"),
+    ):
+        sub = commands.add_parser(name, help=description, allow_abbrev=False)
+        if name == "version":
+            continue
+        sub.add_argument("--order", required=True)
+        if name not in ("compare", "resources"):
+            sub.add_argument("--state", required=True)
+        if name in ("start", "compare", "plan", "gate"):
+            sub.add_argument("--repo", required=name != "plan")
+            sub.add_argument("--live", required=name != "plan")
+        if name in ("resources", "plan", "gate"):
+            group = sub.add_mutually_exclusive_group(required=name != "plan")
+            group.add_argument("--export", dest="snapshot")
+            group.add_argument("--collect", action="store_true", help="explicit scoped kubectl reads")
+            for option in ("--context", "--namespace", "--kubeconfig"):
+                sub.add_argument(option)
+        if name == "plan":
+            sub.add_argument("--offline", action="store_true", help="practice only, gate always blocks")
+        if name == "admission":
+            sub.add_argument("--receipt", required=True)
+        if name in ("claim", "resume"):
+            sub.add_argument("--instance", required=True)
+        if name == "claim":
+            sub.add_argument("--write-case")
+            sub.add_argument("--write-step")
+        if name == "finish":
+            sub.add_argument("--result", required=True)
+        if name == "resume":
+            sub.add_argument("--proof")
+    return parser.parse_args()
+
+
+def snapshot(args, order, challenge):
+    if args.collect:
+        pod_resources(order, [])
+        reservations(order["reserve"])
+        return collect(order, args.context, args.namespace, args.kubeconfig, challenge)
+    require(args.snapshot and not any((args.context, args.namespace, args.kubeconfig)), "usage")
+    return read(args.snapshot)
+
+
+def start(args, intent):
+    require(args.state and not os.path.lexists(args.state), "state-already-exists")
+    live = read(args.live)
+    comparison = compare(intent, args.repo, live, starting=True)
+    at = int(time.time())
+    require(0 <= at - live["observed_at"] <= MAX_AGE, "stale-or-future-evidence")
+    with locked(args.state, create=True) as journal:
+        journal.append("start", {"comparison": comparison, "observed_at": live["observed_at"],
+                                 "evidence": live["evidence"], "run": nonce()}, at)
+        return {"stage": "development-only", "head": journal.head, "comparison": comparison}
+
+
+def observations(args, progress, challenge, since, live, export):
+    order = progress.order
+    comparison = compare(order, args.repo, live, challenge, since, frozen=progress.start)
+    check_continuity(progress.start, comparison)
+    if args.collect:
+        require(not progress.attempt["reused"], "reused-evidence")
+        export = snapshot(args, order, challenge)
+        progress.change("collected", {"challenge": challenge, "export": export["evidence"]})
+    resources = assess(order, export, challenge, since)
+    return {"comparison": comparison, "resources": resources, "live": live["evidence"],
+            "export": export["evidence"], "observed_at": max(live["observed_at"], export["observed_at"])}
+
+
+def plan(args, order):
+    if args.offline:
+        require(not any((order.get("start"), args.repo, args.live, args.snapshot, args.collect,
+                         args.context, args.namespace, args.kubeconfig)), "usage")
+        pod_resources(order, [])
+        reservations(order["reserve"])
+    else:
+        require(args.repo and args.live and (args.snapshot or args.collect), "usage")
+        require(order.get("start") and os.path.isdir(args.state), "start-required")
+        require("previous_release" in order, "previous-release-required")
+    with locked(args.state, create=args.offline) as journal:
+        progress = Progress(order, journal, planning=True)
+        baseline = None if args.offline else review(args, progress)
+        progress.change("plan", {"order": progress.binding, "baseline": baseline, "run": nonce()})
+        return {"order": progress.binding, "head": journal.head, "baseline": baseline,
+                "rejected_plans": progress.rejected_plans, "admission_after": progress.admission_after,
+                "probe": fingerprint(order["probe"]), "projections_frozen": "admission" in order,
+                "planned": len(order["cases"]), "offline": baseline is None}
+
+
+def receipt_digest(value):
+    try:
+        return digest(value)
+    except Blocked:
+        return None
+
+
+def selected(data, path):
+    """Follow only fixed receipt fields, including repeated keys in a rejected input."""
+    values = [data]
+    for key in path.split("."):
+        found = []
+        for obj in values:
+            if key == "*":
+                if type(obj) is list:
+                    found.extend(obj)
+            elif type(obj) is dict and key in obj:
+                found.append(obj[key])
+            elif type(obj) is tuple:  # object_pairs_hook on malformed submissions
+                found.extend(v for k, v in obj if k == key)
+        values = found
+    return values
+
+
+def matches(data, scope):
+    """Attribute facts only. Repeated keys still fail strict receipt decoding."""
+    for key, expected in scope.items():
+        values = selected(data, key)
+        if not values:
+            return False
+        for value in values:
+            if type(value) is tuple and type(expected) is dict:
+                # Each target must stand alone. Never collapse duplicate members.
+                if {k for k, _ in value} != expected.keys() or not matches(value, expected):
+                    return False
+            elif value != expected:
+                return False
+    return True
+
+
+def submitted(path, scope=None, **roles):
+    """Reserve evidence and scoped facts even when strict validation will fail."""
+    data = parsed = reference = None
+    try:
+        raw = Path(path).read_bytes()
+        try:
+            data = parsed = decode(raw)
+            if type(data) is dict:
+                reference = receipt_digest(data.get("evidence"))
+        except (Blocked, ValueError):
+            # Never validate the fallback object or persist its contents.
+            parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple, parse_int=lambda _: None)
+            reference = [ref for item in selected(parsed, "evidence") if (ref := receipt_digest(item))]
+    except INPUT_ERRORS:
+        pass
+    if scope and not matches(parsed, scope):
+        parsed = None
+    identifiers = {role: sorted({ref for field in paths for item in selected(parsed, field)
+                                 if (ref := receipt_digest(item))})
+                   for role, paths in roles.items()}
+    return data, reference, identifiers
+
+
+def admission(args, progress):
+    require(progress.baseline is not None, "offline-plan")
+    receipt, reference, roles = submitted(args.receipt, admission_scope(progress.plan),
+                                          facts=ADMISSION_FACTS)
+    progress.change("admission-submitted", {"evidence": reference, **roles})
+    try:
+        progress.change("admission", receipt)
+    except Blocked as error:
+        progress.change("admission-rejected", {"reason": error.reason})
+        raise Blocked(error.reason, **error.details, head=progress.journal.head,
+                      admission_after=progress.admission_after) from None
+    return dict(progress.summary(), head=progress.journal.head)
+
+
+def review(args, progress):
+    """Reserve both evidence IDs before evaluating either side of plan or gate."""
+    old = progress.baseline
+    planning = progress.plan is None
+    challenge = progress.order["start"] if planning else progress.challenge
+    require(challenge, "merge-required")
+    scope = {"target": progress.order["target"], "challenge": challenge}
+    live, live_ref, roles = submitted(args.live, scope, facts=LIVE_FACTS,
+                                      sources=("build.mapping.evidence",))
+    export, export_ref, _ = (None, None, {}) if args.collect else submitted(args.snapshot)
+    progress.change("consume", {"challenge": challenge, "order": progress.binding,
+                                "live": live_ref, "export": export_ref, **roles})
+    fresh = None
+    try:
+        if planning:
+            since = progress.journal.events[0]["at"]
+        else:
+            require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+            require(progress.admission is not None, "admission-required")
+            since = max(old["observed_at"] + 1, progress.since)
+        require(args.collect or not any((args.context, args.namespace, args.kubeconfig)), "usage")
+        fresh = observations(args, progress, challenge, since, live, export)
+        progress.check_attempt(fresh["resources"]["snapshot"])
+        if planning:
+            return fresh
+        require(old["comparison"] == fresh["comparison"], "release-drift")
+        require(old["resources"] == fresh["resources"], "resource-drift")
+        require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+    except (Blocked, *INPUT_ERRORS) as error:
+        reason = error.reason if isinstance(error, Blocked) else "invalid-input-or-unavailable"
+        details = error.details if isinstance(error, Blocked) else {}
+        snapshot_id = fresh["resources"]["snapshot"] if fresh else details.get("snapshot")
+        progress.change("rejected", {"challenge": challenge, "reason": reason, "snapshot": snapshot_id})
+        raise Blocked(reason, **details, head=progress.journal.head) from None
+    progress.change("verified", {"challenge": challenge})
+    return fresh
+
+
+def run(args):
+    command = args.command
+    if command == "version":
+        return {"version": 1, "tool": tool_version()}
+    order = validate_order(read(args.order), starting=command == "start")
+    if command == "start":
+        return start(args, order)
+    challenge = order.get("start", "initial")
+    if command == "compare":
+        return compare(order, args.repo, read(args.live), challenge)
+    if command == "resources":
+        return assess(order, snapshot(args, order, challenge), challenge)
+    if command == "plan":
+        return plan(args, order)
+    with locked(args.state) as journal:
+        progress = Progress(order, journal)
+        if command == "status":
+            return dict(progress.summary(), head=journal.head, pending=progress.pending,
+                        stopped=progress.stop,
+                        next=progress.current() if progress.position < len(progress.steps)
+                        and not progress.pending and not progress.stop and not progress.conflict else None)
+        require(progress.conflict is None, "receipt-conflict")
+        if command == "admission":
+            return admission(args, progress)
+        if command == "claim":
+            return progress.take(read(args.instance), args.write_case, args.write_step)
+        if command == "finish":
+            progress.submit(read(args.result))
+            require(not progress.stop, "step-stopped", stopped=progress.stop,
+                    head=journal.head, **progress.summary())
+        elif command == "resume":
+            progress.change(command, {"instance": read(args.instance),
+                                      "proof": read(args.proof) if args.proof else None})
+        elif command == "merge":
+            progress.change(command, {"challenge": nonce()})
+            return dict(progress.summary(), challenge=progress.challenge, head=journal.head)
+        elif command == "gate":
+            require(progress.baseline is not None, "offline-plan")
+            fresh = review(args, progress)
+            return {"review": "evidence-consistent", "acceptance": progress.summary(),
+                    "observations": fresh, "head": journal.head}
+        return dict(progress.summary(), head=journal.head)
+
+
+def main():
+    os.umask(0o077)
+    try:
+        result = run(parse())
+        code = 0
+    except Blocked as error:
+        result = dict(error.details, reason=error.reason)
+        code = 2 if error.reason == "usage" else 1
+    except INPUT_ERRORS:
+        result = {"reason": "invalid-input-or-unavailable"}
+        code = 1
+    sys.stdout.buffer.write(canonical(dict(result, ok=code == 0, deployment_authorized=False)) + b"\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
