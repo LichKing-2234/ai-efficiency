@@ -34,22 +34,55 @@ python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
 
 1. 主责独立生成并留存本轮唯一的 `ROUND`，例如 `python3 -IBS -c 'import secrets; print("sha256:" + secrets.token_hex(32))'`。固定下列 `subject`，核实实现者原件并封存。主责在两个不同新会话中分别给出同一目标、轮次和评审范围，双方初审封存前不分享彼此结论。每人使用实际准入的模型标识，努力等级不计入模型差异。
 2. 由主责在工具树外创建独占目录 `B`（0700），文件 0600，无链接。将三个角色 `implementation`、`first`、`second` 的脱敏原生消息对象和报告原件分别按原字节保存为 `角色.done.json`、`角色.report.json`。不重排键、不改变换行。报告路径保留原生 `payload.reportPath` 的绝对路径，工具只读取固定文件名，不打开原件里指定的路径。
-3. 全部时间是正整数 UTC Unix 秒。每个角色满足 `opened_at ≤ 报告 at ≤ sealed_at`，两位评审的开始秒严格晚于实现封存秒。两份初审都封存后才可共享，`shared_at` 严格晚于封存秒。主责按真实时点记录，不能调时间迁就检查。
+3. 索引、报告和裁定中的时间是正整数 UTC Unix 秒。每个角色满足 `opened_at ≤ 报告 at ≤ sealed_at`，两位评审的开始秒严格晚于实现封存秒。两份初审都封存后才可共享，`shared_at` 严格晚于封存秒。主责按真实时点记录，不能调时间迁就检查。
 
-下例是字段模板。完整、可执行的合成形状见 [example 和 seal 测试](test/test_delivery_peers.py)。测试签发逻辑仅用于反例，不能生成真实评审证据。
+下例是字段模板。完整、可执行的合成形状见 [example、structured 和 seal 测试](test/test_delivery_peers.py)。测试签发逻辑仅用于反例，不能生成真实评审证据。
 
 ```json
 {"version":1,"scope":"tool","commit":"C","tree":"T","tool":"Htool","criteria":"Hcriteria"}
 ```
 
-将 `SUBJECT` 替换成上述对象。原生 `worker_done` 消息保留全部字段。检查使用以下字段，`from` 和 `session` 接受规范小写 UUID 或带 `orca_session_id:` 前缀的同一 UUID。
+将 `SUBJECT` 替换成上述对象。主责从本轮原生 `worker_done` 的 `result.messages[]` 按任务和分派唯一选取消息。保留该对象的全部原始字节和报告原件，不能用 `jq` 重排消息、改写 `from` 或把报告另存成不同的 JSON。按角色分别处理两种发件标识。
+
+- `from` 为规范小写 UUID 或 `orca_session_id:<UUID>` 时，仍须与索引及报告的会话一致，不填 `mapping`。
+- `from=structworker_<A>` 是终端句柄。索引与报告仍填真实会话 B（裸 UUID 或 `orca_session_id:<B>`）。该角色须再提交同一分派的 `角色.mapping.json`，在 `index.json` 的 `sources.角色.mapping` 固定其文件字节摘要。必须从下列投影验证 `structured:<B>`，不能用句柄尾部 A 推导 B。三个角色的句柄和会话分别唯一。
+
+以下示例中的 `first` 使用结构化句柄。原生消息可有其他字段。
 
 ```json
-{"type":"worker_done","from":"orca_session_id:00000000-0000-4000-8000-000000000002",
+{"type":"worker_done","from":"structworker_10000000-0000-4000-8000-000000000002",
  "payload":{"taskId":"task_sample2","dispatchId":"ctx_sample2","outcome":"succeeded",
  "reportPath":"/private/sample/first.json",
  "workerSettings":{"runtime":{"source":"admitted","model":"model-a","effort":"high"}}}}
 ```
+
+主责在原生分派完成后，按角色修改 `role`，在已保管原始消息的私有目录 `B` 使用下列只读查询。只把白名单投影写到新文件，无需保存完整 `worker-show` 输出。把输出的摘要加 `sha256:` 前缀后写入该角色的 `mapping`。核验时从独立记录取得索引锚，不能在待验包内自签。
+
+```sh
+(
+  set -eu
+  set -o pipefail
+  umask 077
+  role=first
+  id=$(jq -er 'select(.type == "worker_done" and (.from | startswith("structworker_")))
+      | .payload.dispatchId | strings | select(test("^ctx_[a-z0-9_-]+$"))' "$B/$role.done.json")
+  projection=$("${ORCA_CLI_COMMAND:-orca}" orchestration worker-show \
+    --environment local --dispatch "$id" --full --json | jq -ce --arg id "$id" '
+    .result | select(.dispatch.id == $id and .dispatch.status == "completed")
+    | {dispatch: (.dispatch | {id, taskId, assigneeHandle, processIncarnation,
+                                status, dispatchedAt, completedAt}),
+       worker: (.worker | {agentTerminalHandle, dispatchId,
+                startOptions: {runtime: (.startOptions.runtime | {source, model, effort})}}),
+       terminalResource: (.terminalResource | {terminalHandle, endpointIncarnation})}
+    | select(all((.dispatch[], .worker.agentTerminalHandle, .worker.dispatchId,
+                  .worker.startOptions.runtime[], .terminalResource[]);
+                 type == "string" and length > 0))')
+  ( set -C; printf '%s\n' "$projection" > "$B/$role.mapping.json" )
+  shasum -a 256 < "$B/$role.mapping.json"
+)
+```
+
+只接受上述投影字段。分派、任务、三个句柄、进程与端点标识必须分别吻合，`startOptions.runtime` 中的准入来源、模型及努力等级须与消息逐项相同。`dispatchedAt` 按 UTC 的 `YYYY-MM-DD HH:MM:SS` 解析，`completedAt` 为带 `Z` 或 `+00:00` 的 ISO UTC 时间。两者允许 1 至 9 位小数秒，先核先后，再按 UTC 整秒核对 `opened_at ≤ dispatchedAt ≤ 报告 at ≤ completedAt ≤ sealed_at`。可用原生分派起始秒作为 `opened_at`，`sealed_at` 记录独立核对原件并封存的实际时间。缺映射、错摘要或任一对应关系不明都停止。
 
 实现报告至少含下例前五个字段。初审必须提供完整结构。`AC1` 检查变异，`AC2` 检查判据与行为，`AC3` 检查双审约束，`AC4` 检查入口、兼容性与 CI。每项填写实际检查和观测的简短单行文本。`result` 只能为 `clear` 或 `finding`，并与该项问题清单吻合。第二位评审必须独立产出报告。
 
@@ -87,7 +120,7 @@ python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
    "opened_at":1700000010,"sealed_at":1700000019,"receipt":"HiDone","report":"Hi"},
   "first":{"session":"00000000-0000-4000-8000-000000000002",
    "taskId":"task_sample2","dispatchId":"ctx_sample2","reportPath":"/private/sample/first.json",
-   "opened_at":1700000020,"sealed_at":1700000052,"receipt":"HfDone","report":"Hf"},
+   "opened_at":1700000020,"sealed_at":1700000052,"receipt":"HfDone","report":"Hf","mapping":"HfMapping"},
   "second":{"session":"00000000-0000-4000-8000-000000000003",
    "taskId":"task_sample3","dispatchId":"ctx_sample3","reportPath":"/private/sample/second.json",
    "opened_at":1700000030,"sealed_at":1700000053,"receipt":"HsDone","report":"Hs"}}}

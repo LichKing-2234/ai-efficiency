@@ -4,13 +4,15 @@ import os
 import re
 import stat
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .common import ROOT, canonical, decode, digest, fields, identifier, require
+from .common import ROOT, Blocked, canonical, decode, digest, fields, identifier, require
 from .journal import private
 
 ROLES = ("implementation", "first", "second")
 CHECKS = ("AC1", "AC2", "AC3", "AC4")
+UUID = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 
 
 def sha256(raw):
@@ -28,8 +30,7 @@ def original(directory, name, anchor):
 
 def session(value):
     uid = identifier(value).removeprefix("orca_session_id:")
-    require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", uid),
-            "invalid-review-session")
+    require(re.fullmatch(UUID, uid), "invalid-review-session")
     return uid
 
 
@@ -44,9 +45,52 @@ def evidence(record, *, review=False):
     return canonical([record["check"], record["observed"]])
 
 
-def admitted(message, source):
-    require(message["type"] == "worker_done" and session(message["from"]) == session(source["session"]),
-            "wrong-review-sender")
+def worker_time(value, *, completion):
+    # Orca stores the dispatch in UTC with a space, and completion as ISO UTC.
+    separator = "T" if completion else " "
+    zone = r"(?:Z|\+00:00)" if completion else ""
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}" + separator + r"\d{2}:\d{2}:\d{2})"
+                         r"(?:\.(\d{1,9}))?" + zone, identifier(value), re.ASCII)
+    require(match, "invalid-worker-time")
+    try:
+        at = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise Blocked("invalid-worker-time") from None
+    return int(at.timestamp()), int((match[2] or "").ljust(9, "0"))
+
+
+def structured_sender(directory, role, source, handle, runtime, at):
+    # The terminal handle and session live in different namespaces. Only the
+    # independently pinned worker-show projection connects them.
+    require(re.fullmatch("structworker_" + UUID, handle), "wrong-review-sender")
+    require("mapping" in source and directory is not None and role in ROLES and at is not None,
+            "missing-worker-mapping")
+    try:
+        mapping = original(directory, role + ".mapping.json", source["mapping"])
+    except FileNotFoundError:
+        raise Blocked("missing-worker-mapping") from None
+    fields(mapping, "dispatch worker terminalResource")
+    dispatch = fields(mapping["dispatch"], "id taskId assigneeHandle processIncarnation status "
+                      "dispatchedAt completedAt")
+    incarnation = "structured:" + session(source["session"])
+    require(dispatch["id"] == source["dispatchId"] and dispatch["taskId"] == source["taskId"]
+            and dispatch["status"] == "completed" and dispatch["assigneeHandle"] == handle
+            and dispatch["processIncarnation"] == incarnation, "wrong-worker-dispatch")
+    require(mapping["terminalResource"] == {"terminalHandle": handle,
+                                            "endpointIncarnation": incarnation},
+            "wrong-worker-terminal")
+    actual = {k: runtime[k] for k in ("source", "model", "effort")}
+    require(mapping["worker"] == {"agentTerminalHandle": handle, "dispatchId": source["dispatchId"],
+                                  "startOptions": {"runtime": actual}}, "wrong-worker-runtime")
+    start = worker_time(dispatch["dispatchedAt"], completion=False)
+    end = worker_time(dispatch["completedAt"], completion=True)
+    require(start <= end and source["opened_at"] <= start[0] <= at <= end[0] <= source["sealed_at"],
+            "worker-out-of-order")
+
+
+def admitted(message, source, *, directory=None, role=None, at=None):
+    require(message["type"] == "worker_done", "wrong-review-sender")
+    handle = identifier(message["from"])
     payload = message["payload"]
     require(payload["outcome"] == "succeeded"
             and all(payload[k] == source[k] for k in ("taskId", "dispatchId", "reportPath")),
@@ -57,6 +101,11 @@ def admitted(message, source):
     model = identifier(runtime["model"])
     require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model)
             and model not in ("default", "auto", "unknown"), "unresolved-model")
+    if handle.startswith("structworker_"):
+        structured_sender(directory, role, source, handle, runtime, at)
+    else:
+        require("mapping" not in source and session(handle) == session(source["session"]),
+                "wrong-review-sender")
     return model
 
 
@@ -72,15 +121,14 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
             "wrong-review-round")
     sources = fields(index["sources"], " ".join(ROLES))
     shared = instant(index["shared_at"])
-    models, findings, bodies = {}, {}, set()
+    models, findings, bodies, senders = {}, {}, set(), set()
     for role in ROLES:
         source = fields(sources[role], "session taskId dispatchId reportPath opened_at sealed_at "
-                                      "receipt report")
+                                      "receipt report", "mapping")
         require(re.fullmatch(r"task_[a-z0-9_-]+", identifier(source["taskId"]))
                 and re.fullmatch(r"ctx_[a-z0-9_-]+", identifier(source["dispatchId"]))
                 and Path(identifier(source["reportPath"])).is_absolute(), "invalid-review-source")
         receipt = original(directory, role + ".done.json", source["receipt"])
-        models[role] = admitted(receipt, source)
         report = original(directory, role + ".report.json", source["report"])
         require(canonical(report["subject"]) == canonical(subject)
                 and session(report["session"]) == session(source["session"])
@@ -88,6 +136,8 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
                 "wrong-review-report")
         require(instant(source["opened_at"]) <= instant(report["at"])
                 <= instant(source["sealed_at"]) < shared, "review-out-of-order")
+        models[role] = admitted(receipt, source, directory=directory, role=role, at=report["at"])
+        senders.add(receipt["from"])
         if role == "implementation":
             require(report["at"] >= started, "review-before-start")
             continue
@@ -115,7 +165,7 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
     for field in ("taskId", "dispatchId", "reportPath", "report", "receipt"):
         require(len({s[field] for s in sources.values()}) == len(ROLES), "reused-review-source")
     require(len({session(s["session"]) for s in sources.values()}) == len(ROLES)
-            and len(bodies) == 2, "non-independent-review")
+            and len(senders) == len(ROLES) and len(bodies) == 2, "non-independent-review")
     # Two distinct admitted models also imply at least one differs from implementation.
     require(models["first"] != models["second"], "same-review-model")
     decision = original(directory, "decision.json", index["decision"])

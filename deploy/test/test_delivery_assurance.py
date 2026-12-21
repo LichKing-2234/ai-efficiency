@@ -16,7 +16,7 @@ from delivery.experiments import Copy, MUTATIONS, experiment
 from delivery.journal import locked
 from delivery.peers import sha256
 from delivery.trials import observe
-from test_delivery_peers import example, seal
+from test_delivery_peers import example, seal, structured
 
 
 class Sensitivity(unittest.TestCase):
@@ -222,7 +222,7 @@ class AssuranceCLI(Sandbox):
     def test_synthetic_full_gate_also_runs_every_fresh_deterministic_check(self):
         bundle = self.root / "bundle"
         bundle.mkdir(mode=0o700)
-        docs = example(self.subject)
+        docs = structured(example(self.subject))
         anchor = seal(bundle, docs)
         opts = ["--reviews", bundle, "--round", docs["index"]["round"], "--anchor", anchor]
         result = self.run_assure(*opts)
@@ -231,6 +231,11 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(result["subject"]["scope"], "tool")
         self.assertIsNone(result["application_receipt"])
         self.assertEqual(result["trials"]["killed"].keys(), MUTATIONS.keys())
+        mapping = bundle / "second.mapping.json"
+        original = mapping.read_bytes()
+        mapping.write_bytes(original + b" ")
+        self.assertEqual(self.run_assure(*opts, code=1)["reason"], "unanchored-original")
+        mapping.write_bytes(original)
         (bundle / "first.report.json").write_bytes(canonical({"ok": True}))
         self.assertEqual(self.run_assure(*opts, code=1)["reason"], "unanchored-original")
 

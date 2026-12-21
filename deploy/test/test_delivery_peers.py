@@ -1,5 +1,6 @@
 """Synthetic protocol fixtures only. They carry no independent trust or review authority."""
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -54,6 +55,27 @@ def example(subject=TARGET):
     return docs
 
 
+def structured(docs, roles=ROLES):
+    """Simulate worker-show projections. Handle UUIDs deliberately differ from sessions."""
+    for i, role in enumerate(roles, 1):
+        source = docs["index"]["sources"][role]
+        handle = "structworker_10000000-0000-4000-8000-%012d" % i
+        incarnation = "structured:" + source["session"].removeprefix("orca_session_id:")
+        message = docs[role + ".done"]
+        message["from"] = handle
+        runtime = message["payload"]["workerSettings"]["runtime"]
+        docs[role + ".mapping"] = {
+            "dispatch": {"id": source["dispatchId"], "taskId": source["taskId"],
+                         "assigneeHandle": handle, "processIncarnation": incarnation,
+                         "status": "completed",
+                         "dispatchedAt": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(source["opened_at"])),
+                         "completedAt": time.strftime("%Y-%m-%dT%H:%M:%S.123Z", time.gmtime(source["sealed_at"]))},
+            "worker": {"agentTerminalHandle": handle, "dispatchId": source["dispatchId"],
+                       "startOptions": {"runtime": runtime.copy()}},
+            "terminalResource": {"terminalHandle": handle, "endpointIncarnation": incarnation}}
+    return docs
+
+
 def seal(root, docs):
     """Stand in for an external issuer ONLY in the synthetic tests."""
     def save(key):
@@ -64,6 +86,8 @@ def seal(root, docs):
 
     for role, source in docs["index"]["sources"].items():
         source.update(receipt=save(role + ".done"), report=save(role + ".report"))
+        if role + ".mapping" in docs:
+            source["mapping"] = save(role + ".mapping")
     docs["decision"]["reports"] = {k: s["report"] for k, s in docs["index"]["sources"].items()}
     docs["index"]["decision"] = save("decision")
     return save("index")
@@ -79,9 +103,106 @@ class PeerReview(unittest.TestCase):
     def verify(self, docs):
         return check_reviews(self.root, seal(self.root, docs), TARGET, self.round)
 
+    def test_native_and_mixed_senders_retain_the_original_messages(self):
+        for roles in (ROLES, ("implementation", "second")):
+            docs = structured(example(), roles)
+            docs["first.done"]["payload"]["workerSettings"]["runtime"]["other"] = "ignored"
+            docs["index"]["sources"]["second"]["session"] = docs["second.report"]["session"].split(":")[1]
+            docs["second.mapping"]["dispatch"]["completedAt"] = "2023-11-14T22:14:13+00:00"
+            handle = docs["implementation.done"]["from"]
+            self.assertNotEqual(handle.split("_")[1], docs["implementation.report"]["session"].split(":")[1])
+            anchor = seal(self.root, docs)
+            saved = {p: p.read_bytes() for p in self.root.iterdir()}
+            result = check_reviews(self.root, anchor, TARGET, self.round)
+            self.assertEqual(result["status"], "originals-consistent")
+            self.assertEqual(saved, {p: p.read_bytes() for p in self.root.iterdir()})
+
+    def test_native_sender_needs_its_own_anchored_mapping_even_if_suffix_matches(self):
+        docs = structured(example())
+        anchor = seal(self.root, docs)
+        path = self.root / "first.mapping.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(Blocked, "unanchored-original"):
+            check_reviews(self.root, anchor, TARGET, self.round)
+        path.unlink()
+        with self.assertRaisesRegex(Blocked, "missing-worker-mapping"):
+            check_reviews(self.root, anchor, TARGET, self.round)
+        suffix = docs["first.report"]["session"].split(":")[1]
+        for handle in (docs["first.done"]["from"], "structworker_" + suffix):
+            unmapped = example()
+            unmapped["first.done"]["from"] = handle
+            with self.assertRaisesRegex(Blocked, "missing-worker-mapping"):
+                self.verify(unmapped)
+        docs["first.done"]["from"] = docs["first.report"]["session"]
+        with self.assertRaisesRegex(Blocked, "wrong-review-sender"):
+            self.verify(docs)
+
+    def test_resealed_projection_must_agree_on_every_native_binding(self):
+        for path, wrong in (
+            ("dispatch.id", "ctx_other"), ("dispatch.taskId", "task_other"),
+            ("dispatch.assigneeHandle", "other"), ("dispatch.status", "running"),
+            ("dispatch.processIncarnation", "structured:10000000-0000-4000-8000-000000000002"),
+            ("worker.agentTerminalHandle", "other"), ("worker.dispatchId", "ctx_other"),
+            ("worker.startOptions.runtime.source", "configured"),
+            ("worker.startOptions.runtime.model", "model-c"),
+            ("worker.startOptions.runtime.effort", "medium"),
+            ("terminalResource.terminalHandle", "other"),
+            ("terminalResource.endpointIncarnation", "structured:10000000-0000-4000-8000-000000000002"),
+            ("dispatch.extra", "not-allowed"), ("worker.startOptions.extra", "not-allowed"),
+            ("worker.startOptions.runtime.extra", "not-allowed"), ("terminalResource.extra", True),
+            ("extra", {}), ("dispatch.dispatchedAt", "2023-11-14 22:13:39"),
+            ("dispatch.dispatchedAt", "2023-11-14 22:13:42"),
+            ("dispatch.completedAt", "2023-11-14T22:13:40.999Z"),
+            ("dispatch.completedAt", "2023-11-14T22:14:13Z"),
+            ("dispatch.completedAt", "2023-11-14T22:14:12"),
+            ("dispatch.completedAt", "2023-11-14T22:14:12+01:00"),
+            ("dispatch.completedAt", "2023-02-31T22:14:12Z"),
+        ):
+            docs = structured(example())
+            value = docs["first.mapping"]
+            *keys, key = path.split(".")
+            for k in keys:
+                value = value[k]
+            value[key] = wrong
+            with self.subTest(path=path, wrong=wrong), self.assertRaises(Blocked):
+                self.verify(docs)
+
+    def test_native_dispatch_cannot_end_before_it_starts_within_the_same_second(self):
+        docs = structured(example())
+        dispatch = docs["first.mapping"]["dispatch"]
+        dispatch.update(dispatchedAt="2023-11-14 22:13:41.123456789",
+                        completedAt="2023-11-14T22:13:41.12345679Z")
+        self.assertEqual(self.verify(docs)["status"], "originals-consistent")
+        dispatch["completedAt"] = "2023-11-14T22:13:41.123456788Z"
+        with self.assertRaisesRegex(Blocked, "worker-out-of-order"):
+            self.verify(docs)
+
+    def test_reuse_of_handle_or_session_and_false_native_prefixes_are_blocked(self):
+        for kind, reason in (("handle", "non-independent-review"),
+                             ("session", "non-independent-review"),
+                             ("invalid-handle", "wrong-review-sender"),
+                             ("crossed-mapping", "wrong-worker-dispatch")):
+            docs = structured(example())
+            if kind == "session":
+                source = docs["index"]["sources"]["first"]
+                source["session"] = docs["first.report"]["session"] = docs["second.report"]["session"]
+                structured(docs)
+            elif kind == "crossed-mapping":
+                docs["first.mapping"] = docs["second.mapping"]
+            else:
+                handle = docs["second.done"]["from"] if kind == "handle" else "structworker_invalid"
+                docs["first.done"]["from"] = handle
+                mapping = docs["first.mapping"]
+                mapping["dispatch"]["assigneeHandle"] = handle
+                mapping["worker"]["agentTerminalHandle"] = handle
+                mapping["terminalResource"]["terminalHandle"] = handle
+            with self.subTest(kind=kind), self.assertRaisesRegex(Blocked, reason):
+                self.verify(docs)
+
     def test_independently_sealed_originals_and_explicit_no_finding_case(self):
         self.assertEqual(self.verify(example())["resolved"], 1)
         docs = example()
+        docs["first.done"]["from"] = docs["first.report"]["session"].split(":")[1]
         docs["first.report"]["findings"] = []
         docs["first.report"]["checks"]["AC2"]["result"] = "clear"
         docs["decision"]["resolutions"] = []
