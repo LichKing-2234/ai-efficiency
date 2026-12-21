@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .acceptance import Progress
-from .common import (ROOT, canonical, commit, decode, digest, fields, fingerprint, identifier, read,
+from .common import (ROOT, canonical, commit, decode, digest, fields, fingerprint, identifier, label, read,
                      require, tool_files, tool_version, validate_order)
 from .experiments import MUTATIONS, experiment
 from .journal import locked
@@ -74,14 +74,19 @@ def validate_criteria(spec):
                 declared.add(name)
                 case = group["cases"][name]
                 if group is probe:
-                    fields(case, "limits ratios violations")
+                    fields(case, "limits ratios violations", "rules")
                     fields(case["limits"], "cpu memory")
                     fields(case["ratios"], "cpu memory")
                     violations = case["violations"]
                     require(type(violations) is list and len(set(violations)) == len(violations)
                             and set(violations) <= {"cpu", "memory"}, "invalid-violations")
                     invalid = bool(violations)
-                    data = case["limits"]
+                    rules = case.get("rules", {"bounds": probe["maximum"]})
+                    require(type(rules) is dict and rules, "missing-probe-rules")
+                    for source, maximum in rules.items():
+                        label(source)
+                        fields(maximum, "cpu", "memory")
+                    data = [case["limits"], [rules[k] for k in sorted(rules)]]
                 else:
                     fields(case, "observed completed_steps stop effects")
                     data = case["observed"]
@@ -110,7 +115,39 @@ def validate_criteria(spec):
                     "mutation-unchanged")
 
 
-def application(args, tool):
+def application_references(tool, spec, suite, progress):
+    """Exclude known tool bytes and frozen vectors, independently of AC and case names."""
+    reserved = {tool["tool"], tool["criteria"], spec["fixtures"], fingerprint(tool), fingerprint(spec)}
+    reserved.update(sha256(path.read_bytes()) for path in tool_files())
+    views = spec["views"]
+    reserved.update(fingerprint(section) for section in (views, views["steps"], spec["probe"]))
+    for case in views["cases"].values():
+        reserved.update((fingerprint(case), fingerprint(case["observed"])))
+        reserved.update(fingerprint(value) for value in case["observed"])
+    reserved.update(fingerprint(step["expect"]) for step in views["steps"])
+
+    order = progress.order
+    refs = {suite["executor"], order["fixture"], order["suite"], order["environment"], order["image"]}
+    refs.update(step["expect"] for _, step in progress.steps)
+    refs.update(result["actual"] for result in progress.results.values())
+    refs.add(progress.admission["evidence"])
+    refs.update(progress.originals)  # Includes instance and finish evidence, even on a retry.
+    require(refs.isdisjoint(reserved), "tool-input-in-application")
+    return refs
+
+
+def check_trial_reuse(refs, trials):
+    # Real runs include fresh nonces. Compare the stable actual summaries too.
+    for samples in (trials["controls"], *trials["killed"].values()):
+        for sample in samples.values():
+            actual = sample["actual"]
+            known = {sample["tool"], sample["input"], sample["evidence"], fingerprint(actual)}
+            if "observations" in actual:
+                known.add(fingerprint(actual["observations"]))
+            require(refs.isdisjoint(known), "tool-observation-in-application")
+
+
+def application(args, tool, spec):
     """Bind an independently frozen suite to a completed, formal pre-merge v1 journal."""
     order = validate_order(read(args.order))
     raw = Path(args.application).read_bytes()
@@ -153,11 +190,20 @@ def application(args, tool):
                 and journal.events[-1]["action"] in ("finish", "admission"),
                 "pre-merge-acceptance-required")
         progress.require_complete()
+        refs = application_references(tool, spec, suite, progress)
+        # An admission can revoke a prior challenge. It opens a new review
+        # window only for the next merge, never for a challenge already used.
+        events = journal.events
+        renewed = any(e["action"] == "merge" for e in events)
+        if renewed:
+            previous = max(e["at"] for e in events if e["action"] in ("merge", "verified", "rejected"))
+            require(events[-1]["action"] == "admission"
+                    and progress.admission["observed_at"] > previous, "fresh-admission-required")
         receipt = {"order": progress.binding, "head": journal.head}
         reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round),
                                 checks=requirements, acceptance=receipt,
-                                started=journal.events[0]["at"], completed=journal.events[-1]["at"])
-    return subject, receipt, reviews
+                                started=events[0]["at"], completed=events[-1]["at"], renewed=renewed)
+    return subject, receipt, reviews, refs
 
 
 def assure(args):
@@ -181,7 +227,7 @@ def assure(args):
     reviews = {"status": "not-checked"}
     target, receipt = subject, None
     if args.application:
-        target, receipt, reviews = application(args, subject)
+        target, receipt, reviews, refs = application(args, subject, spec)
     elif not args.offline:
         reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round))
 
@@ -192,6 +238,7 @@ def assure(args):
     trials = experiment(subject, spec, delivery_support)
     check_source(subject)
     if receipt:
+        check_trial_reuse(refs, trials)
         with locked(args.state) as journal:
             require(journal.head == receipt["head"] and fingerprint(read(args.order)) == receipt["order"]
                     and sha256(Path(args.application).read_bytes()) == target["criteria"],

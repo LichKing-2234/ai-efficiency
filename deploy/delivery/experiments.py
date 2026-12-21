@@ -42,6 +42,8 @@ RATIO = "limit > req * ratio"
 MUTATIONS = {
     "skip-cpu": Mutation("resources", "evaluate_limits", RATIO,
                          '(key != "cpu" and limit > req * ratio)', "violations"),
+    "first-ratio-only": Mutation("resources", "evaluate_limits", RATIO,
+                                 "(rule is rules[0] and limit > req * ratio)", "violations"),
     "reject-equality": Mutation("resources", "evaluate_limits", RATIO,
                                 "limit >= req * ratio", "violations"),
     "last-only": Mutation("acceptance", "finish", 'actual == self.pending["expect"]',
@@ -55,7 +57,7 @@ MUTATIONS = {
 # Trace only the selected CLI invocation. Use a fresh -IBS process and a separate
 # channel, so a traceback or an ordinary CLI failure cannot count as coverage.
 TRACE = r"""
-import hashlib, json, runpy, sys
+import hashlib, json, os, runpy, sys
 from pathlib import Path
 sink, module, function, line = sys.argv[1:5]
 sys.argv = sys.argv[5:]
@@ -80,7 +82,8 @@ try:
 finally:
     sys.settrace(None)
     loaded = Path(sys.modules["delivery." + module].__file__)
-    Path(sink).write_text(json.dumps([str(loaded), hashlib.sha256(loaded.read_bytes()).hexdigest(), hits]))
+    evidence = [str(loaded), hashlib.sha256(loaded.read_bytes()).hexdigest(), hits]
+    os.write(int(sink), json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode())
 """
 
 
@@ -108,15 +111,19 @@ class Copy:
             module = self.root / (watch.module + ".py")
             require(module.is_file() and not module.is_symlink(), "mutation-not-loaded")
             source = hashlib.sha256(module.read_bytes()).hexdigest()
-            sink = cwd.parent / "trace"
-            require(not os.path.lexists(sink), "reused-coverage")
-            command.extend(["-c", TRACE, str(sink), watch.module, watch.function, str(line)])
-        try:
-            result = subprocess.run([*command, self.cli, *args], cwd=cwd, stdin=subprocess.DEVNULL,
-                                    env={"HOME": str(cwd), "PATH": os.devnull}, capture_output=True,
-                                    timeout=10)
-        except subprocess.TimeoutExpired:
-            raise Blocked("trial-timeout") from None
+        # The observer uses a separate descriptor, leaving no allowed file
+        # outside the journal that a trial could overwrite or substitute.
+        with tempfile.TemporaryFile() as sink:
+            if watch:
+                command.extend(["-c", TRACE, str(sink.fileno()), watch.module, watch.function, str(line)])
+            try:
+                result = subprocess.run([*command, self.cli, *args], cwd=cwd, stdin=subprocess.DEVNULL,
+                                        env={"HOME": str(cwd), "PATH": os.devnull}, capture_output=True,
+                                        pass_fds=(sink.fileno(),) if watch else (), timeout=10)
+            except subprocess.TimeoutExpired:
+                raise Blocked("trial-timeout") from None
+            sink.seek(0)
+            trace = sink.read()
         require(not result.stderr and result.returncode in (0, 1), "trial-execution-error")
         data = decode(result.stdout)
         require(type(data) is dict and result.stdout == canonical(data) + b"\n"
@@ -124,9 +131,9 @@ class Copy:
                 and data.get("deployment_authorized") is False, "invalid-trial-response")
         coverage = None
         if watch:
-            require(sink.is_file() and not sink.is_symlink(), "mutation-not-exercised")
-            path, digest, hits = decode(sink.read_bytes())
-            require(path == str(module) and digest == source and type(hits) is int and hits > 0,
+            require(trace, "mutation-not-exercised")
+            _, _, hits = decode(trace)
+            require(trace == canonical([str(module), source, hits]) and type(hits) is int and hits > 0,
                     "mutation-not-exercised")
             coverage = {"source": "sha256:" + source, "function": watch.function,
                         "line": line, "hits": hits}

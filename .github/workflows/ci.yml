@@ -106,8 +106,8 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_CONFIG_GLOBAL: /dev/null
-          AE_TOOL: 'sha256:9cbf37f1bb519adf61adf69a43679897bbc4fe38983d3d65b0de8bd8e99ab4de'
-          AE_CRITERIA: 'sha256:1fc90a4a761ffaa651aeffd72ff1807b51ba64963c4c5880c260a8ae7b648579'
+          AE_TOOL: 'sha256:9be89919ac5694cd953d93324efbef85e66a39db8427224138f3e1a574efd16e'
+          AE_CRITERIA: 'sha256:39bfc534aa892c086996a5c4c04e11301059671e51114ffbb22d58d81ade79ca'
         run: |
           tree="$(git -c core.fsmonitor=false rev-parse --verify 'HEAD^{tree}')"
           deploy/ae-delivery assure --offline --commit "$GITHUB_SHA" --tree "$tree" \

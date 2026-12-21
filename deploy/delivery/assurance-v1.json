@@ -2,7 +2,10 @@
   "version": 1,
   "fixtures": "sha256:d66493dcaac7577937fdb930ab4c00778184d1bc89a0c38cabb8c7ad9f9666c2",
   "requirements": {
-    "probe-ratio": {"positive": ["edge"], "negative": ["cpu-only", "memory-only", "both"]},
+    "probe-ratio": {
+      "positive": ["edge", "overlap-edge"],
+      "negative": ["cpu-only", "memory-only", "both", "strict-second", "strict-first"]
+    },
     "ordered-views": {"positive": ["ordered"], "negative": ["transient"]}
   },
   "probe": {
@@ -26,6 +29,24 @@
         "limits": {"cpu": "12m", "memory": "77Mi"},
         "ratios": {"cpu": "6/5", "memory": "77/64"},
         "violations": ["memory"]
+      },
+      "overlap-edge": {
+        "limits": {"cpu": "12m", "memory": "76Mi"},
+        "rules": {"bounds-a": {"cpu": "2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2"}},
+        "ratios": {"cpu": "6/5", "memory": "19/16"},
+        "violations": []
+      },
+      "strict-second": {
+        "limits": {"cpu": "13m", "memory": "76Mi"},
+        "rules": {"bounds-a": {"cpu": "2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2"}},
+        "ratios": {"cpu": "13/10", "memory": "19/16"},
+        "violations": ["cpu"]
+      },
+      "strict-first": {
+        "limits": {"cpu": "13m", "memory": "76Mi"},
+        "rules": {"bounds-a": {"cpu": "1.2"}, "bounds-b": {"cpu": "2", "memory": "1.2"}},
+        "ratios": {"cpu": "13/10", "memory": "19/16"},
+        "violations": ["cpu"]
       },
       "both": {
         "limits": {"cpu": "100m", "memory": "256Mi"},
@@ -66,6 +87,7 @@
   },
   "mutations": {
     "skip-cpu": {"both": {"violations": ["memory"]}, "cpu-only": {"violations": []}},
+    "first-ratio-only": {"strict-second": {"violations": []}},
     "reject-equality": {"edge": {"violations": ["cpu"]}},
     "last-only": {
       "transient": {

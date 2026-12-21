@@ -1,8 +1,10 @@
 """Sensitivity and fail-closed tests for the local software quality command."""
 import copy
+import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -10,9 +12,10 @@ from unittest.mock import patch
 
 import delivery_support as fixtures
 from delivery_support import DEPLOY, Sandbox, sha, step
-from delivery.assurance import CRITERIA, FIXTURES, validate_criteria
+from delivery.acceptance import Progress
+from delivery.assurance import CRITERIA, FIXTURES, application_references, validate_criteria
 from delivery.common import Blocked, canonical, decode, fingerprint, read, tool_version
-from delivery.experiments import Copy, MUTATIONS, experiment
+from delivery.experiments import Copy, MUTATIONS, Mutation, experiment
 from delivery.journal import locked
 from delivery.peers import sha256
 from delivery.trials import observe
@@ -38,6 +41,9 @@ class Sensitivity(unittest.TestCase):
             lambda s: s["probe"]["cases"].pop("cpu-only"),
             lambda s: s["probe"]["cases"].update(extra=s["probe"]["cases"]["both"]),
             lambda s: s["probe"]["cases"]["cpu-only"].update(violations=[]),
+            lambda s: s["probe"]["cases"]["strict-second"].update(rules={}),
+            lambda s: s["probe"]["cases"]["strict-first"].update(
+                rules=s["probe"]["cases"]["strict-second"]["rules"]),
             lambda s: s["views"]["cases"]["ordered"].pop("observed"),
             lambda s: s["views"]["cases"]["transient"].update(
                 observed=s["views"]["cases"]["ordered"]["observed"]),
@@ -131,6 +137,65 @@ class Sensitivity(unittest.TestCase):
             with self.assertRaisesRegex(Blocked, "mutation-not-loaded"):
                 observe(program, self.inputs, self.subject, self.spec, "edge", change)
 
+    def test_exact_cpu_difference_with_any_extra_write_is_blocked(self):
+        skip = MUTATIONS["skip-cpu"]
+        for name in ("cpu-only", "both"):
+            delta = self.spec["mutations"]["skip-cpu"][name]
+            with tempfile.TemporaryDirectory() as temp:
+                observe(Copy(Path(temp).resolve()), self.inputs, self.subject, self.spec, name, skip)
+            for effect in (
+                "(__import__('pathlib').Path(__file__).parent / 'extra-result.json').write_text('{}')",
+                "__import__('os').chmod('order', 0o644)",
+            ):
+                variant = replace(skip, after=f"({effect}, {skip.after})[1]")
+                with self.subTest(name=name, effect=effect), tempfile.TemporaryDirectory() as temp:
+                    program = Copy(Path(temp).resolve(), variant)
+                    with self.assertRaisesRegex(Blocked, "unexpected-side-effect"):
+                        observe(program, self.inputs, self.subject, self.spec, name, variant, delta)
+
+    def test_trial_root_and_journal_only_allow_the_declared_changes(self):
+        def replace_file(path):
+            replacement = path.with_name("replacement")
+            shutil.copy2(path, replacement)
+            replacement.replace(path)
+
+        for command, damage in (
+            ("resources", lambda root, exe: (root.parent / "extra").mkdir()),
+            ("resources", lambda root, exe: (exe.cli.parent / "extra").write_bytes(b"")),
+            ("resources", lambda root, exe: exe.root.chmod(0o711)),
+            ("resources", lambda root, exe: replace_file(root / "order")),
+            ("resources", lambda root, exe: (root / "out").symlink_to("order")),
+            ("resources", lambda root, exe: os.link(root / "order", root / "alias")),
+            ("resources", lambda root, exe: replace_file(exe.cli)),
+            ("claim", lambda root, exe: replace_file(root / "state/events")),
+            ("claim", lambda root, exe: (root / "state/head").chmod(0o644)),
+            ("status", lambda root, exe: replace_file(root / "state/head")),
+        ):
+            with self.subTest(line=damage.__code__.co_firstlineno), tempfile.TemporaryDirectory() as temp:
+                program = Copy(Path(temp).resolve())
+                invoke = program.invoke
+
+                def disturbed(root, args, watch):
+                    result = invoke(root, args, watch)
+                    if args[0] == command:
+                        damage(root, program)
+                    return result
+
+                case = "edge" if command == "resources" else "ordered"
+                with patch.object(program, "invoke", disturbed), self.assertRaisesRegex(
+                        Blocked, "unexpected-side-effect"):
+                    observe(program, self.inputs, self.subject, self.spec, case, None)
+
+    def test_forged_event_times_cannot_hide_behind_correct_progress(self):
+        clock = "int(time.time()) if at is None else at"
+        for value in ("-1", "int(time.time()) - 3600", "int(time.time()) + 3600"):
+            changed = f"({value} if action == 'finish' else ({clock}))"
+            mutation = Mutation("journal", "append", clock, changed, "completed_steps")
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temp:
+                program = Copy(Path(temp).resolve(), mutation)
+                with self.assertRaisesRegex(Blocked, "wrong-event-time"):
+                    observe(program, self.inputs, self.subject, self.spec, "ordered", None)
+
     def test_wrong_reason_detail_effect_or_intermediate_report_is_not_a_match(self):
         with tempfile.TemporaryDirectory() as temp:
             program = Copy(Path(temp).resolve())
@@ -187,7 +252,12 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(result["subject"], self.subject)
         controls = result["trials"]["controls"]
         self.assertEqual(set(controls), {"edge", "cpu-only", "memory-only", "both", "ordered",
-                                         "transient"})
+                                         "transient", "overlap-edge", "strict-first", "strict-second"})
+        self.assertEqual(controls["overlap-edge"]["actual"]["violations"], [])
+        for name in ("strict-first", "strict-second"):
+            self.assertEqual(controls[name]["actual"]["violations"], [
+                {"scope": "Container", "index": 0, "resource": "cpu", "rule": "ratio", "bound": "6/5"}])
+        self.assertEqual(controls["strict-second"]["coverage"]["hits"], 2)
         killed = result["trials"]["killed"]
         self.assertEqual(killed.keys(), MUTATIONS.keys())
         for name, samples in killed.items():
@@ -196,6 +266,9 @@ class AssuranceCLI(Sandbox):
                 self.assertGreater(result["coverage"]["hits"], 0)
                 self.assertNotEqual(result["coverage"]["source"], controls[case]["coverage"]["source"])
                 self.assertNotEqual(result["actual"], controls[case]["actual"])
+        first = killed["first-ratio-only"]["strict-second"]
+        self.assertEqual(first["coverage"]["hits"], 2)
+        self.assertEqual(first["actual"]["violations"], [])
         both = killed["skip-cpu"]["both"]["actual"]
         self.assertEqual(both["reason"], controls["both"]["actual"]["reason"])
         self.assertEqual([v["resource"] for v in both["violations"]], ["memory"])
@@ -205,6 +278,20 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(jump["completed_steps"], [2, 2, 3])
         self.assertEqual(controls["ordered"]["actual"]["completed_steps"], [1, 2, 3])
         self.assertEqual(controls["transient"]["actual"]["stop"], "failed")
+
+    def test_tool_which_ignores_later_ratios_fails_its_own_control(self):
+        module = self.exe.parent / "delivery/resources.py"
+        source = module.read_text()
+        site = 'ratio = rule.get("maxLimitRequestRatio", {}).get(key)'
+        self.assertEqual(source.count(site), 1)
+        module.write_text(source.replace(site, site + " if rule is rules[0] else None"))
+        self.git("add", "deploy/delivery/resources.py")
+        wrong = self.commit("test: ignore subsequent ratio rules")
+        result = self.run_assure("--offline", code=1, commit=wrong, tree=self.git("rev-parse", "HEAD^{tree}"),
+                                 tool=tool_version(module.parent))
+        self.assertEqual(result, {"reason": "unexpected-resources", "sample": "strict-second",
+                                  "mutation": False, "executed": 1, "ok": False,
+                                  "deployment_authorized": False})
 
     def test_no_v1_order_replay_wrong_source_or_cross_version_inputs(self):
         for args in ((), ("--reviews", "dir"), ("--offline", "--order", "order"),
@@ -239,13 +326,107 @@ class AssuranceCLI(Sandbox):
         (bundle / "first.report.json").write_bytes(canonical({"ok": True}))
         self.assertEqual(self.run_assure(*opts, code=1)["reason"], "unanchored-original")
 
-
-    def test_separate_application_requires_its_own_frozen_cases_receipts_and_peers(self):
+    def separate_application(self):
         app = Sandbox()
         self.addCleanup(app.doCleanups)
         app.executable = self.exe
         app.setUp()
         app.start(include_source=True)
+        (app.repo / "sample").write_text("synthetic application candidate")
+        app.git("add", "sample")
+        app.candidate = app.o["candidate"] = app.live["build"]["commit"] = app.commit("fixture")
+        bundle = app.root / "app-reviews"
+        bundle.mkdir(mode=0o700)
+        opts = ["--application", app.root / "suite", "--repo", app.repo,
+                "--order", app.root / "order", "--state", app.state]
+
+        def run(docs, code=1):
+            before = {p: p.read_bytes() for p in app.state.iterdir()}
+            anchor = seal(bundle, docs)
+            result = self.run_assure(*opts, "--reviews", bundle, "--round", docs["index"]["round"],
+                                     "--anchor", anchor, code=code)
+            self.assertEqual(before, {p: p.read_bytes() for p in app.state.iterdir()})
+            return result
+
+        return app, opts, run
+
+    def application_reports(self, app, suite, renewal=0):
+        subject = dict(self.subject, scope="application", commit=app.candidate,
+                       tree=suite["tree"], criteria=app.o["suite"])
+        docs = example(subject, review_offset=renewal * 10)
+        with locked(app.state) as journal:
+            started = journal.events[0]["at"]
+            receipt = {"order": app.binding, "head": journal.head}
+            opened = app.observe_after(journal.events[-1]["at"]) if renewal else started + 1
+        shared = app.observe_after(opened)
+        challenge = sha("synthetic review " + receipt["head"])
+        docs["index"].update(shared_at=shared, round=challenge)
+        docs["decision"].update(at=shared, round=challenge, resolutions=[], acceptance=receipt.copy())
+        for role, source in docs["index"]["sources"].items():
+            stamp = started if role == "implementation" else opened
+            source.update(opened_at=stamp, sealed_at=stamp)
+            report = docs[role + ".report"]
+            report["at"] = stamp
+            if role != "implementation":
+                observation = "checked both results" if role == "first" else "inspected the negative case"
+                checks = {ac: {"check": "inspect recorded steps", "result": "clear", "observed": observation}
+                          for ac in suite["requirements"]}
+                report.update(round=challenge, checks=checks, findings=[])
+                if renewal:
+                    report["acceptance"] = receipt.copy()
+        return docs
+
+    def test_tool_observations_do_not_become_application_acceptance(self):
+        before, after = [self.run_assure("--offline")["trials"] for _ in range(2)]
+        self.assertNotEqual(before["binding"], after["binding"])
+        spec = read(CRITERIA)
+        for source in ("summaries", "vectors", "renamed", "application"):
+            with self.subTest(source=source):
+                app, _, run = self.separate_application()
+                executor = sha("independent application runner")
+                if source == "summaries":
+                    executor = self.subject["tool"]
+                    app.o["fixture"] = spec["fixtures"]
+                elif source == "vectors":
+                    executor = sha256((DEPLOY / "delivery/trials.py").read_bytes())
+                cases, results = [], []
+                for i, name in enumerate(("ordered", "transient")):
+                    if source == "vectors":
+                        values = spec["views"]["cases"][name]["observed"]
+                        steps = [step(str(j), fingerprint(v)) for j, v in enumerate(values)]
+                        results.extend((fingerprint(v), sha(name + str(j))) for j, v in enumerate(values))
+                    elif source == "application":
+                        steps = [step("read", (200, 403)[i])]
+                        results.append(((200, 403)[i], sha("sample report " + name)))
+                    else:
+                        steps = [step("summary", fingerprint(before["controls"][name]["actual"]))]
+                        actual = after["controls"][name]
+                        results.append((fingerprint(actual["actual"]), actual["evidence"]))
+                    cases.append({"id": str(i) if source == "renamed" else name, "steps": steps})
+                key = "access" if source == "renamed" else "ordered-views"
+                ac = {"expect": "private rows stay private", "positive": [cases[0]["id"]],
+                      "negative": [cases[1]["id"]]}
+                suite = {"version": 1, "start": app.o["start"], "commit": app.candidate,
+                         "tree": app.git("rev-parse", "HEAD^{tree}"), "executor": executor,
+                         "requirements": {key: ac}, "cases": cases}
+                app.put("suite", suite)
+                app.o.update(cases=cases, suite=sha256((app.root / "suite").read_bytes()))
+                app.install_instances(app.formal())
+                for actual, evidence in results:
+                    claim = app.take()
+                    data = {k: claim[k] for k in ("token", "instance", "case", "step")}
+                    app.put("result", dict(data, outcome="observed", actual=actual, evidence=evidence))
+                    app.cli("finish", "--result", "result")
+                docs = self.application_reports(app, suite)
+                if source == "application":
+                    self.assertEqual(run(docs, code=0)["subject"]["scope"], "application")
+                else:
+                    reason = ("tool-observation-in-application" if source == "renamed"
+                              else "tool-input-in-application")
+                    self.assertEqual(run(docs)["reason"], reason)
+
+    def test_separate_application_requires_its_own_frozen_cases_receipts_and_peers(self):
+        app, opts, run = self.separate_application()
         cases = [{"id": "allowed", "steps": [step("read", 200)]},
                  {"id": "denied", "steps": [step("read", 403)]}]
         ac = {"expect": "private content visible only to its owner",
@@ -253,15 +434,6 @@ class AssuranceCLI(Sandbox):
         suite = {"version": 1, "start": app.o["start"], "commit": app.candidate,
                  "tree": app.git("rev-parse", app.candidate + "^{tree}"), "executor": sha("runner"),
                  "requirements": {"visibility": ac}, "cases": cases}
-        bundle = self.root / "app-reviews"
-        bundle.mkdir(mode=0o700)
-        opts = ["--application", app.root / "suite", "--repo", app.repo,
-                "--order", app.root / "order", "--state", app.state]
-
-        def run(docs, code=1):
-            anchor = seal(bundle, docs)
-            return self.run_assure(*opts, "--reviews", bundle, "--round", docs["index"]["round"],
-                                   "--anchor", anchor, code=code)
 
         def freeze(source):
             app.put("suite", source)
@@ -294,6 +466,22 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(run(tool)["reason"], "incomplete-suite")
         app.finish(app.take(), actual=403)
         head = app.cli("status")["head"]
+        # Isolate each identity on an otherwise genuine, complete synthetic run.
+        spec = read(CRITERIA)
+        with locked(app.state) as journal:
+            progress = Progress(app.o, journal)
+        recorded = next(iter(progress.results.values()))
+        for container, key, identity in (
+            (suite, "executor", self.subject["tool"]),
+            (suite, "executor", sha256((DEPLOY / "delivery/trials.py").read_bytes())),
+            (app.o, "fixture", spec["fixtures"]),
+            (app.o, "fixture", self.subject["criteria"]),
+            (progress.steps[0][1], "expect", fingerprint(spec["views"]["steps"][0]["expect"])),
+            (recorded, "actual", fingerprint(spec["views"]["steps"][1]["expect"])),
+        ):
+            with self.subTest(key=key, value=identity), patch.dict(container, {key: identity}):
+                with self.assertRaisesRegex(Blocked, "tool-input-in-application"):
+                    application_references(self.subject, spec, suite, progress)
         self.assertEqual(run(tool)["reason"], "wrong-review-round")
         opts[3] = self.repo
         self.assertEqual(run(tool)["reason"], "wrong-application-repo")
@@ -304,23 +492,11 @@ class AssuranceCLI(Sandbox):
         app.commit("later")
         subject = dict(self.subject, scope="application", commit=app.candidate,
                        tree=suite["tree"], criteria=app.o["suite"])
-        docs = example(subject)
-        with locked(app.state) as journal:
-            started = journal.events[0]["at"]
-        shared = app.observe_after(started + 1)
-        docs["index"].update(shared_at=shared, round=sha("business round"))
-        for role, source in docs["index"]["sources"].items():
-            stamp = started if role == "implementation" else started + 1
-            source.update(opened_at=stamp, sealed_at=stamp)
-            docs[role + ".report"]["at"] = stamp
-        docs["decision"].update(at=shared, round=sha("business round"), resolutions=[],
-                                acceptance={"order": app.binding, "head": sha("stale")})
-        for role in ("first", "second"):
-            docs[role + ".report"].update(round=sha("business round"), findings=[])
-        self.assertEqual(run(docs)["reason"], "incomplete-review-coverage")
-        for role, observed in (("first", "read returns 200 and 403"), ("second", "deny has no data")):
-            docs[role + ".report"]["checks"] = {
-                "visibility": {"check": "check both cases", "result": "clear", "observed": observed}}
+        docs = self.application_reports(app, suite)
+        missing = copy.deepcopy(docs)
+        missing["first.report"]["checks"].clear()
+        self.assertEqual(run(missing)["reason"], "incomplete-review-coverage")
+        docs["decision"]["acceptance"]["head"] = sha("stale")
         self.assertEqual(run(docs)["reason"], "wrong-acceptance-receipt")
         docs["decision"]["acceptance"]["head"] = head
         result = run(docs, code=0)
@@ -332,12 +508,74 @@ class AssuranceCLI(Sandbox):
         self.assertEqual(result["application_receipt"], {"head": head, "order": app.binding})
         self.assertEqual(app.cli("status")["head"], head)
         self.assertEqual(app.gate(1)["reason"], "merge-required")
-        app.refresh()
-        self.assertEqual(run(docs)["reason"], "pre-merge-acceptance-required")
-        self.assertEqual(app.gate()["review"], "evidence-consistent")
+        for renewal in (1, 2):
+            app.refresh()
+            self.assertEqual(run(docs)["reason"], "pre-merge-acceptance-required")
+            if renewal == 2:
+                self.assertEqual(app.gate()["review"], "evidence-consistent")
+                self.assertEqual(run(docs)["reason"], "pre-merge-acceptance-required")
+            with locked(app.state) as journal:
+                cutoff = journal.events[-1]["at"]
+            app.admit(dict(app.receipt, evidence=sha("late " + head), observed_at=cutoff))
+            self.assertEqual(run(docs)["reason"], "fresh-admission-required")
+            new = app.admit(dict(app.receipt, evidence=sha("fresh " + head),
+                                 observed_at=app.observe_after(cutoff)))
+            self.assertNotEqual(new["head"], head)
+            # Even a resealed decision cannot carry the last round's reports forward.
+            docs["decision"]["acceptance"]["head"] = new["head"]
+            self.assertEqual(run(docs)["reason"], "stale-acceptance-review")
+            for role in ("first", "second"):
+                docs[role + ".report"]["acceptance"] = docs["decision"]["acceptance"].copy()
+            self.assertEqual(run(docs)["reason"], "stale-acceptance-review")
+            docs = self.application_reports(app, suite, renewal)
+            docs["first.report"]["acceptance"]["head"] = head
+            self.assertEqual(run(docs)["reason"], "stale-acceptance-review")
+            docs["first.report"]["acceptance"]["head"] = new["head"]
+            docs["decision"]["acceptance"]["head"] = head
+            self.assertEqual(run(docs)["reason"], "wrong-acceptance-receipt")
+            head = docs["decision"]["acceptance"]["head"] = new["head"]
+            self.assertEqual(run(docs, code=0)["application_receipt"], {"head": head, "order": app.binding})
+            self.assertEqual(app.gate(1)["reason"], "merge-required")
 
 
 class CombinedScenarios(Sandbox):
+    def test_formal_plan_spends_both_inputs_and_rejects_a_later_stricter_ratio(self):
+        self.o["reserve"] = {}
+        self.o["probe"]["spec"]["containers"][0]["resources"] = {
+            "requests": {"cpu": "10m", "memory": "64Mi"}, "limits": {"cpu": "13m", "memory": "76Mi"}}
+        loose = {"type": "Container", "maxLimitRequestRatio": {"cpu": "2", "memory": "1.2"}}
+        strict = {"type": "Container", "maxLimitRequestRatio": {"cpu": "1.2"}}
+        rules = [["bounds-a", None, loose], ["bounds-b", None, strict]]
+        self.x["limits"]["items"] = [fixtures.policy("LimitRange", name, {"limits": [rule]})
+                                      for name, _, rule in rules]
+        self.x["quotas"]["items"] = []
+        before = int(time.time())
+        challenge = self.start(include_source=True)["head"]
+        started = int(time.time())
+        single = self.cli("resources", "--export", "export", code=1)
+        self.assertEqual(single["reason"], "resource-violations")
+        self.assertEqual(single["snapshot"], fingerprint(rules))
+        self.assertEqual(single["violations"], [{"scope": "Container", "index": 0, "resource": "cpu",
+                                                 "rule": "ratio", "bound": "6/5"}])
+        with locked(self.state) as journal:
+            self.assertEqual(journal.head, challenge)
+        planning = int(time.time())
+        denial = self.formal(code=1)
+        ended = int(time.time())
+        with locked(self.state) as journal:
+            self.assertNotEqual(journal.head, challenge)
+            self.assertEqual(denial, dict(single, head=journal.head))
+            self.assertEqual([e["action"] for e in journal.events], ["start", "consume", "rejected"])
+            start_at, consumed_at, rejected_at = (e["at"] for e in journal.events)
+            self.assertTrue(before <= start_at <= started <= planning <= consumed_at <= rejected_at <= ended)
+            consume = journal.events[1]["data"]
+            self.assertEqual(consume["challenge"], challenge)
+            for key, data in (("live", self.live), ("export", self.x)):
+                self.assertEqual(consume[key], data["evidence"])
+            self.assertEqual(journal.events[2]["data"], {
+                "challenge": challenge, "reason": "resource-violations", "snapshot": fingerprint(rules)})
+        self.assertEqual(self.cli("merge", code=1)["reason"], "plan-required")
+
     def test_denied_probe_spends_inputs_before_any_plan_is_installed(self):
         self.o["probe"]["spec"]["containers"][0]["resources"]["limits"].update(
             cpu="100m", memory="256Mi")

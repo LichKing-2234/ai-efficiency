@@ -1,6 +1,9 @@
 """Independent oracles for real CLI responses and the files each command changes."""
 import copy
+import os
+import stat
 import tempfile
+import time
 from pathlib import Path
 
 from .common import Blocked, canonical, digest, fingerprint, require
@@ -12,36 +15,86 @@ def exact(actual, expected, reason):
     require(canonical(actual) == canonical(expected), reason)
 
 
+def inventory(*roots, allowed=None):
+    """Snapshot both private roots, including the directories themselves. Never follow links."""
+    entries = {}
+
+    def visit(path):
+        require(allowed is None or path in allowed, "unexpected-side-effect")
+        info = path.lstat()
+        identity = (info.st_dev, info.st_ino, info.st_uid, info.st_gid)
+        require(info.st_uid == os.getuid(), "unexpected-side-effect")
+        if stat.S_ISDIR(info.st_mode):
+            entries[path] = (identity, info.st_mode, (info.st_nlink, info.st_ctime_ns, info.st_mtime_ns))
+            for child in path.iterdir():
+                visit(child)
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unexpected-side-effect")
+            contents = (info.st_ctime_ns, info.st_mtime_ns, path.read_bytes())
+            entries[path] = (identity, info.st_mode, contents)
+
+    try:
+        for root in roots:
+            visit(root)
+    except OSError:
+        raise Blocked("unexpected-side-effect") from None
+    return entries
+
+
+def check_files(before, roots, state, append):
+    # Only the first append creates the state directory. Later appends retain
+    # its identity, extend the same events file and atomically replace head.
+    journal = {state: stat.S_IFDIR | 0o700, state / "events": stat.S_IFREG | 0o600,
+               state / "head": stat.S_IFREG | 0o600} if append else {}
+    after = inventory(*roots, allowed=before.keys() | journal.keys())
+    if append and state not in before:
+        # Adding the directory changes its parent's link count and timestamps.
+        require(state.parent in after and before.pop(state.parent)[:2] == after.pop(state.parent)[:2],
+                "unexpected-side-effect")
+    for path, mode in journal.items():
+        require(path in after and after[path][1] == mode, "unexpected-side-effect")
+        current = after.pop(path)
+        if path in before:
+            same = before.pop(path)[0] == current[0]
+            require(same == (path != state / "head"), "unexpected-side-effect")
+    require(before == after, "unexpected-side-effect")
+
+
 class Trial:
     def __init__(self, root, program, watch):
         self.root, self.program, self.watch = root, program, watch
-        self.inputs, self.events, self.commands = {}, [], []
+        self.events, self.commands = [], []
         self.coverage = self.head = None
         self.nonces = set()
 
     def put(self, name, value):
-        self.inputs[name] = canonical(value)
-        (self.root / name).write_bytes(self.inputs[name])
+        path = self.root / name
+        path.write_bytes(canonical(value))
+        path.chmod(0o600)
 
     def call(self, command, *options, append=None, probe=False):
         args = [command, "--order", "order"]
         if command != "resources":
             args.extend(["--state", "state"])
+        roots = self.program.cli.parent, self.root.parent
+        before = inventory(*roots)
+        start = int(time.time())
         data, coverage = self.program.invoke(self.root, [*args, *options],
                                              self.watch if probe else None)
+        end = int(time.time())
+        state = self.root / "state"
+        check_files(before, roots, state, append)
         if coverage:
             self.coverage = coverage
-        expected = set(self.inputs)
         if self.events or append:
-            expected.add("state")
-        require({p.name for p in self.root.iterdir()} == expected and all(
-            not (self.root / k).is_symlink() and (self.root / k).read_bytes() == v
-            for k, v in self.inputs.items()), "unexpected-side-effect")
-        if "state" in expected:
-            with locked(self.root / "state") as journal:
+            with locked(state) as journal:
                 if append:
+                    require(len(journal.events) == len(self.events) + 1, "wrong-history")
                     event = journal.events[-1]
                     require(event["action"] == append, "wrong-event")
+                    require(start <= event["at"] <= end and
+                            (not self.events or self.events[-1]["at"] <= event["at"]),
+                            "wrong-event-time")
                     self.events.append(event)
                 exact(journal.events, self.events, "wrong-history")
                 self.head = journal.head
@@ -72,15 +125,21 @@ def resources(trial, order, export, spec, case, control):
     amounts = {"requests": spec["requests"], "limits": case["limits"]}
     order["probe"]["spec"]["containers"][0]["resources"] = amounts
     order["reserve"] = {}
-    rule = {"type": "Container", "maxLimitRequestRatio": spec["maximum"]}
-    export["limits"]["items"][0]["spec"]["limits"] = [rule]
+    source = export["limits"]["items"][0]
+    rules = case.get("rules", {"bounds": spec["maximum"]})
+    items, applied = [], []
+    for name, maximum in sorted(rules.items()):
+        rule = {"type": "Container", "maxLimitRequestRatio": maximum}
+        items.append(dict(source, metadata=dict(source["metadata"], name=name), spec={"limits": [rule]}))
+        applied.append([name, None, rule])
+    export["limits"]["items"] = items
     export["quotas"]["items"] = []
     trial.put("order", order)
     trial.put("export", export)
     response = trial.call("resources", "--export", "export", probe=True)
     usage = dict(amounts, ratios=case["ratios"])
     report = {"containers": [usage], "pod": usage, "quota_usage": amounts, "quotas": [],
-              "snapshot": fingerprint([["bounds", None, rule]]), "order": fingerprint(order)}
+              "snapshot": fingerprint(applied), "order": fingerprint(order)}
 
     def expected(sample):
         violations = [dict(spec["violation"], resource=k) for k in sample["violations"]]
@@ -93,6 +152,8 @@ def resources(trial, order, export, spec, case, control):
             unchanged["reason"] = reason
         require(canonical(response) != canonical(unchanged), "mutant-survived")
     trial.check(response, *expected(case))
+    if trial.coverage:
+        require(trial.coverage["hits"] == len(rules), "mutation-not-exercised")
     return {"violations": response["violations"], "ratios": response["containers"][0]["ratios"],
             "reason": response.get("reason")}
 
@@ -179,7 +240,7 @@ def observe(program, inputs, subject, criteria, name, watch, difference=None):
     case = dict(control, **(difference or {}))
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve() / "trial"
-        root.mkdir()
+        root.mkdir(mode=0o700)
         trial = Trial(root, program, watch)
         try:
             if is_probe:

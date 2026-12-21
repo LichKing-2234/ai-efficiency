@@ -12,7 +12,7 @@ TARGET = {"version": 1, "scope": "tool", "commit": "a" * 40, "tree": "b" * 40,
           "tool": sha("tool"), "criteria": sha("criteria")}
 
 
-def example(subject=TARGET):
+def example(subject=TARGET, *, review_offset=0):
     """Complete synthetic original shapes for the v1 documentation."""
     challenge = sha("synthetic round")
     index = {"version": 1, "round": challenge, "subject": subject.copy(), "sources": {},
@@ -20,6 +20,8 @@ def example(subject=TARGET):
     docs = {"index": index}
     for i, role in enumerate(ROLES, 1):
         actor = i + 10 if subject["scope"] == "application" else i
+        if role != "implementation":
+            actor += review_offset
         session = "orca_session_id:00000000-0000-4000-8000-%012d" % actor
         address = {"taskId": "task_sample%d" % actor, "dispatchId": "ctx_sample%d" % actor}
         origin = dict(address, reportPath="/private/sample/" + role + str(actor) + ".json")
@@ -240,6 +242,41 @@ class PeerReview(unittest.TestCase):
             damage(docs["first.done"])
             with self.subTest(line=damage.__code__.co_firstlineno), self.assertRaises(Blocked):
                 self.verify(docs)
+
+    def test_report_paths_are_canonical_absolute_names_without_reading_them(self):
+        for alias in ("first2.json", "/", "//private/sample/first2.json", "/private/sample/./first2.json",
+                      "/private//sample/first2.json", "/private/sample/other/../first2.json",
+                      "/private/sample/report/"):
+            docs = structured(example())
+            docs["index"]["sources"]["second"]["reportPath"] = alias
+            docs["second.done"]["payload"]["reportPath"] = alias
+            with self.subTest(alias=alias), self.assertRaisesRegex(Blocked, "invalid-review-source"):
+                self.verify(docs)
+
+    def test_resealing_whitespace_does_not_create_independent_content(self):
+        docs = example()
+        first, second = docs["first.report"], docs["second.report"]
+        first["findings"] = []
+        first["checks"] = {ac: dict(item) for ac, item in second["checks"].items()}
+        first["checks"]["AC4"]["observed"] += " "
+        docs["decision"]["resolutions"] = []
+        with self.assertRaisesRegex(Blocked, "non-independent-review"):
+            self.verify(docs)
+
+        docs = example()
+        evidence = docs["first.report"]["findings"][0]["evidence"]
+        docs["decision"]["resolutions"][0]["evidence"] = dict(
+            evidence, observed=evidence["observed"] + " ", check="  inspect   step 2")
+        with self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+            self.verify(docs)
+
+        docs = example()
+        first, second = docs["first.report"], docs["second.report"]
+        second["checks"] = first["checks"].copy()
+        finding = first["findings"][0]
+        second["findings"] = [dict(finding, id="new-id", detail=" " + finding["detail"])]
+        with self.assertRaisesRegex(Blocked, "non-independent-review"):
+            self.verify(docs)
 
     def test_even_resealed_reuse_of_session_dispatch_task_or_content_is_blocked(self):
         for field in ("session", "taskId", "dispatchId", "reportPath"):

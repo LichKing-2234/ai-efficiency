@@ -1,11 +1,12 @@
 """Bind local Orca originals to an independently issued review index. No model calls."""
 import hashlib
 import os
+import posixpath
 import re
 import stat
 import time
+import unicodedata
 from datetime import datetime, timezone
-from pathlib import Path
 
 from .common import ROOT, Blocked, canonical, decode, digest, fields, identifier, require
 from .journal import private
@@ -39,10 +40,16 @@ def instant(value):
     return value
 
 
+def review_text(value):
+    # Compare meaningfully distinct content separately from raw byte anchors.
+    return unicodedata.normalize("NFC", " ".join(identifier(value).split()))
+
+
 def evidence(record, *, review=False):
     fields(record, "check observed result" if review else "check observed")
-    require(identifier(record["check"]) != identifier(record["observed"]), "missing-review-evidence")
-    return canonical([record["check"], record["observed"]])
+    check, observed = review_text(record["check"]), review_text(record["observed"])
+    require(check != observed, "missing-review-evidence")
+    return check, observed
 
 
 def worker_time(value, *, completion):
@@ -110,7 +117,7 @@ def admitted(message, source, *, directory=None, role=None, at=None):
 
 
 def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, acceptance=None,
-                  started=0, completed=0):
+                  started=0, completed=0, renewed=False):
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
             and not directory.resolve().is_relative_to(ROOT.parent.parent), "unsafe-review-directory")
@@ -125,9 +132,12 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
     for role in ROLES:
         source = fields(sources[role], "session taskId dispatchId reportPath opened_at sealed_at "
                                       "receipt report", "mapping")
+        # Purely lexical. Never stat or resolve a path supplied by a worker.
+        path = identifier(source["reportPath"])
         require(re.fullmatch(r"task_[a-z0-9_-]+", identifier(source["taskId"]))
                 and re.fullmatch(r"ctx_[a-z0-9_-]+", identifier(source["dispatchId"]))
-                and Path(identifier(source["reportPath"])).is_absolute(), "invalid-review-source")
+                and path.startswith("/") and not path.startswith("//") and path != "/"
+                and path == posixpath.normpath(path), "invalid-review-source")
         receipt = original(directory, role + ".done.json", source["receipt"])
         report = original(directory, role + ".report.json", source["report"])
         require(canonical(report["subject"]) == canonical(subject)
@@ -141,26 +151,31 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         if role == "implementation":
             require(report["at"] >= started, "review-before-start")
             continue
-        fields(report, "session taskId dispatchId subject at phase round checks findings")
+        fields(report, "session taskId dispatchId subject at phase round checks findings",
+               "acceptance" if renewed else "")
+        if renewed:
+            require(acceptance is not None and report.get("acceptance") == acceptance
+                    and source["opened_at"] > completed, "stale-acceptance-review")
         require(source["opened_at"] > sources["implementation"]["sealed_at"]
                 and report["phase"] == "independent" and report["round"] == challenge,
                 "non-independent-review")
         require(type(report["findings"]) is list, "invalid-findings")
-        flagged = set()
+        flagged, issues, observations = set(), [], []
         for finding in report["findings"]:
             fields(finding, "id ac detail evidence")
             key = (role, identifier(finding["id"]))
             require(key not in findings and finding["ac"] in checks, "invalid-finding")
-            identifier(finding["detail"])
             flagged.add(finding["ac"])
             findings[key] = evidence(finding["evidence"])
+            issues.append((finding["ac"], review_text(finding["detail"]), findings[key]))
         require(type(report["checks"]) is dict and report["checks"].keys() == set(checks),
                 "incomplete-review-coverage")
         for ac, item in report["checks"].items():
-            evidence(item, review=True)
+            observations.append((ac, evidence(item, review=True)))
             require(item["result"] == ("finding" if ac in flagged else "clear"),
                     "inconsistent-review-result")
-        bodies.add(canonical([report["checks"], report["findings"]]))
+        # IDs and ordering identify records, not independent work.
+        bodies.add(canonical([sorted(observations), sorted(issues)]))
 
     for field in ("taskId", "dispatchId", "reportPath", "report", "receipt"):
         require(len({s[field] for s in sources.values()}) == len(ROLES), "reused-review-source")
