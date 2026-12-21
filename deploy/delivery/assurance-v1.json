@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "fixtures": "sha256:d66493dcaac7577937fdb930ab4c00778184d1bc89a0c38cabb8c7ad9f9666c2",
+  "requirements": {
+    "probe-ratio": {
+      "positive": ["edge", "overlap-edge", "edge-reversed", "memory-edge", "memory-edge-reversed"],
+      "negative": [
+        "cpu-only", "memory-only", "both", "strict-second", "strict-first",
+        "late-memory", "late-cpu", "multi-cpu", "multi-memory", "same-bound",
+        "memory-before", "cpu-loose-edge", "cpu-loose-edge-reversed", "multi-cpu-reversed",
+        "cpu-before", "memory-strict-second", "memory-loose-edge", "memory-strict-first", "memory-loose-edge-reversed", "multi-memory-reversed"
+      ]
+    },
+    "ordered-views": {"positive": ["ordered"], "negative": ["transient"]}
+  },
+  "probe": {
+    "requests": {"cpu": "10m", "memory": "64Mi"},
+    "maximum": {"cpu": "1.2", "memory": "1.2"},
+    "violation": {"scope": "Container", "index": 0, "rule": "ratio", "bound": "6/5"},
+    "reason": "resource-violations",
+    "effects": [],
+    "cases": {
+      "edge": {
+        "limits": {"cpu": "12m", "memory": "76Mi"},
+        "ratios": {"cpu": "6/5", "memory": "19/16"},
+        "violations": []
+      },
+      "cpu-only": {
+        "limits": {"cpu": "13m", "memory": "76Mi"},
+        "ratios": {"cpu": "13/10", "memory": "19/16"},
+        "violations": ["cpu"]
+      },
+      "memory-only": {
+        "limits": {"cpu": "12m", "memory": "77Mi"},
+        "ratios": {"cpu": "6/5", "memory": "77/64"},
+        "violations": ["memory"]
+      },
+      "overlap-edge": {
+        "limits": {"cpu": "12m", "memory": "76Mi"},
+        "rules": {"bounds-a": {"cpu": "2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2"}},
+        "ratios": {"cpu": "6/5", "memory": "19/16"},
+        "violations": []
+      },
+      "strict-second": {
+        "limits": {"cpu": "13m", "memory": "76Mi"},
+        "rules": {"bounds-a": {"cpu": "2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2"}},
+        "ratios": {"cpu": "13/10", "memory": "19/16"},
+        "violations": ["cpu"]
+      },
+      "strict-first": {
+        "limits": {"cpu": "13m", "memory": "76Mi"},
+        "rules": {"bounds-a": {"cpu": "1.2"}, "bounds-b": {"cpu": "2", "memory": "1.2"}},
+        "ratios": {"cpu": "13/10", "memory": "19/16"},
+        "violations": ["cpu"]
+      },
+      "both": {
+        "limits": {"cpu": "100m", "memory": "256Mi"},
+        "ratios": {"cpu": "10", "memory": "4"},
+        "violations": ["cpu", "memory"]
+      },
+      "memory-before": {
+        "limits": {"cpu": "12m", "memory": "77Mi"}, "ratios": {"cpu": "6/5", "memory": "77/64"},
+        "rules": {"bounds-a": {"cpu": "2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2"}},
+        "violations": ["memory"]
+      },
+      "cpu-loose-edge": {
+        "limits": {"cpu": "20m", "memory": "128Mi"}, "ratios": {"cpu": "2", "memory": "2"},
+        "rules": {"bounds-a": {"cpu": "2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2"}},
+        "violations": ["cpu", "memory"]
+      },
+      "multi-cpu": {
+        "limits": {"cpu": "100m", "memory": "256Mi"}, "ratios": {"cpu": "10", "memory": "4"},
+        "rules": {"bounds-a": {"cpu": "2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2"}},
+        "violations": [["cpu", "2"], "cpu", "memory"]
+      },
+      "edge-reversed": {
+        "limits": {"cpu": "12m", "memory": "76Mi"}, "ratios": {"cpu": "6/5", "memory": "19/16"},
+        "rules": {"bounds-a": {"cpu": "1.2"}, "bounds-b": {"cpu": "2", "memory": "1.2"}},
+        "violations": []
+      },
+      "late-memory": {
+        "limits": {"cpu": "12m", "memory": "77Mi"}, "ratios": {"cpu": "6/5", "memory": "77/64"},
+        "rules": {"bounds-a": {"cpu": "1.2"}, "bounds-b": {"cpu": "2", "memory": "1.2"}},
+        "violations": ["memory"]
+      },
+      "cpu-loose-edge-reversed": {
+        "limits": {"cpu": "20m", "memory": "128Mi"}, "ratios": {"cpu": "2", "memory": "2"},
+        "rules": {"bounds-a": {"cpu": "1.2"}, "bounds-b": {"cpu": "2", "memory": "1.2"}},
+        "violations": ["cpu", "memory"]
+      },
+      "multi-cpu-reversed": {
+        "limits": {"cpu": "100m", "memory": "256Mi"}, "ratios": {"cpu": "10", "memory": "4"},
+        "rules": {"bounds-a": {"cpu": "1.2"}, "bounds-b": {"cpu": "2", "memory": "1.2"}},
+        "violations": ["cpu", ["cpu", "2"], "memory"]
+      },
+      "memory-edge": {
+        "limits": {"cpu": "12m", "memory": "76Mi"}, "ratios": {"cpu": "6/5", "memory": "19/16"},
+        "rules": {"bounds-a": {"memory": "2", "cpu": "1.2"}, "bounds-b": {"memory": "1.2"}},
+        "violations": []
+      },
+      "cpu-before": {
+        "limits": {"cpu": "13m", "memory": "76Mi"}, "ratios": {"cpu": "13/10", "memory": "19/16"},
+        "rules": {"bounds-a": {"memory": "2", "cpu": "1.2"}, "bounds-b": {"memory": "1.2"}},
+        "violations": ["cpu"]
+      },
+      "memory-strict-second": {
+        "limits": {"cpu": "12m", "memory": "77Mi"}, "ratios": {"cpu": "6/5", "memory": "77/64"},
+        "rules": {"bounds-a": {"memory": "2", "cpu": "1.2"}, "bounds-b": {"memory": "1.2"}},
+        "violations": ["memory"]
+      },
+      "memory-loose-edge": {
+        "limits": {"cpu": "20m", "memory": "128Mi"}, "ratios": {"cpu": "2", "memory": "2"},
+        "rules": {"bounds-a": {"memory": "2", "cpu": "1.2"}, "bounds-b": {"memory": "1.2"}},
+        "violations": ["cpu", "memory"]
+      },
+      "multi-memory": {
+        "limits": {"cpu": "100m", "memory": "256Mi"}, "ratios": {"cpu": "10", "memory": "4"},
+        "rules": {"bounds-a": {"memory": "2", "cpu": "1.2"}, "bounds-b": {"memory": "1.2"}},
+        "violations": ["cpu", ["memory", "2"], "memory"]
+      },
+      "memory-edge-reversed": {
+        "limits": {"cpu": "12m", "memory": "76Mi"}, "ratios": {"cpu": "6/5", "memory": "19/16"},
+        "rules": {"bounds-a": {"memory": "1.2"}, "bounds-b": {"memory": "2", "cpu": "1.2"}},
+        "violations": []
+      },
+      "late-cpu": {
+        "limits": {"cpu": "13m", "memory": "76Mi"}, "ratios": {"cpu": "13/10", "memory": "19/16"},
+        "rules": {"bounds-a": {"memory": "1.2"}, "bounds-b": {"memory": "2", "cpu": "1.2"}},
+        "violations": ["cpu"]
+      },
+      "memory-strict-first": {
+        "limits": {"cpu": "12m", "memory": "77Mi"}, "ratios": {"cpu": "6/5", "memory": "77/64"},
+        "rules": {"bounds-a": {"memory": "1.2"}, "bounds-b": {"memory": "2", "cpu": "1.2"}},
+        "violations": ["memory"]
+      },
+      "memory-loose-edge-reversed": {
+        "limits": {"cpu": "20m", "memory": "128Mi"}, "ratios": {"cpu": "2", "memory": "2"},
+        "rules": {"bounds-a": {"memory": "1.2"}, "bounds-b": {"memory": "2", "cpu": "1.2"}},
+        "violations": ["cpu", "memory"]
+      },
+      "multi-memory-reversed": {
+        "limits": {"cpu": "100m", "memory": "256Mi"}, "ratios": {"cpu": "10", "memory": "4"},
+        "rules": {"bounds-a": {"memory": "1.2"}, "bounds-b": {"memory": "2", "cpu": "1.2"}},
+        "violations": ["cpu", "memory", ["memory", "2"]]
+      },
+      "same-bound": {
+        "limits": {"cpu": "100m", "memory": "256Mi"}, "ratios": {"cpu": "10", "memory": "4"},
+        "rules": {"bounds-a": {"cpu": "1.2", "memory": "1.2"}, "bounds-b": {"cpu": "1.2", "memory": "1.2"}},
+        "violations": ["cpu", "cpu", "memory", "memory"]
+      }
+    }
+  },
+  "views": {
+    "reasons": {"finish": "step-stopped", "merge": "incomplete-suite", "claim": "unsettled-step", "gate": "offline-plan"},
+    "steps": [
+      {"id": "open", "expect": {"pending": true, "rows": []}},
+      {"id": "filter", "expect": {"pending": false, "rows": ["a"]}},
+      {"id": "clear", "expect": {"pending": false, "rows": ["a", "b"]}}
+    ],
+    "cases": {
+      "ordered": {
+        "observed": [
+          {"pending": true, "rows": []},
+          {"pending": false, "rows": ["a"]},
+          {"pending": false, "rows": ["a", "b"]}
+        ],
+        "completed_steps": [1, 2, 3],
+        "stop": null,
+        "effects": ["plan", "claim", "finish", "claim", "finish", "claim", "finish", "merge"]
+      },
+      "transient": {
+        "observed": [
+          {"pending": true, "rows": []},
+          {"pending": false, "rows": ["a", "b"]},
+          {"pending": false, "rows": ["a", "b"]}
+        ],
+        "completed_steps": [1, 1],
+        "stop": "failed",
+        "effects": ["plan", "claim", "finish", "claim", "finish"]
+      }
+    }
+  },
+  "mutations": {
+    "skip-cpu": {"both": {"violations": ["memory"]}, "cpu-only": {"violations": []}},
+    "first-ratio-only": {"strict-second": {"violations": []}},
+    "reject-equality": {"edge": {"violations": ["cpu"]}},
+    "first-keys-only": {"late-memory": {"violations": []}, "late-cpu": {"violations": []}},
+    "one-per-resource": {
+      "multi-cpu": {"violations": [["cpu", "2"], "memory"]},
+      "multi-memory": {"violations": ["cpu", ["memory", "2"]]},
+      "same-bound": {"violations": ["cpu", "memory"]}
+    },
+    "last-only": {
+      "transient": {
+        "completed_steps": [1, 2, 3], "stop": null,
+        "effects": ["plan", "claim", "finish", "claim", "finish", "claim", "finish", "merge"]
+      }
+    },
+    "early-progress": {"ordered": {"completed_steps": [2, 2, 3]}}
+  }
+}

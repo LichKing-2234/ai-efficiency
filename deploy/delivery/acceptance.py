@@ -67,7 +67,7 @@ class Progress:
         require((baseline is None) == (self.start is None), "start-required")
         if baseline is not None:
             fields(baseline, "comparison resources live export observed_at")
-            self.check_attempt(baseline["resources"]["snapshot"])
+            retained = self.check_attempt(baseline["resources"]["snapshot"])
             require(all(baseline[k] == self.attempt[k] for k in ("live", "export")),
                     "wrong-plan-evidence")
             check_continuity(self.start, baseline["comparison"])
@@ -75,7 +75,7 @@ class Progress:
                     baseline["comparison"]["previous_release"] == fingerprint(self.order["previous_release"]),
                     "previous-release-required")
             self.facts.add(digest(baseline["resources"]["snapshot"]))
-            self.originals.update((baseline["live"], baseline["export"]))
+            self.originals = retained
             self.admission_after = plan["at"]
             self.attempt = None
         self.plan, self.baseline = plan, baseline
@@ -109,8 +109,8 @@ class Progress:
         self.originals.add(value)
 
     def use(self, receipt):
-        fields(receipt, "id order suite environment fixture evidence " + " ".join(self.artifact),
-               "platform")
+        fields(receipt, "id order suite environment fixture evidence " +
+               ("platform image commit index build" if "platform" in self.artifact else "image"), "platform")
         key = identifier(receipt["id"])
         expected = {"order": self.binding, **self.artifact}
         if "platform" in receipt:
@@ -322,24 +322,33 @@ class Progress:
         if action in ("claim", "finish", "resume"):
             getattr(self, action)(data)
             return
-        require(action in ("merge", "consume", "collected", "verified", "rejected"), "unknown-event")
+        require(action in self.REVIEW_FIELDS, "unknown-event")
+        self.require_complete()
+        self.review(action, data, at)
+
+    def require_complete(self):
         require(self.position == len(self.steps) and not self.stop and not self.pending and
                 list(self.completed) == [c["id"] for c in self.order["cases"]], "incomplete-suite")
-        self.review(action, data, at)
 
     def check_attempt(self, snapshot=None):
         require(self.attempt and self.attempt["live"] and self.attempt["export"], "incomplete-review")
         require(not self.attempt["reused"], "reused-evidence")
-        required = self.originals | {self.attempt["live"], self.attempt["export"]}
+        return self.check_evidence((self.attempt["live"], self.attempt["export"]), snapshot)
+
+    def check_evidence(self, additional=(), snapshot=None, *, facts=()):
+        """Return the supporting originals after checking journal and caller-supplied facts."""
+        required = self.originals.union(additional)
         if self.admission:
             required.add(self.admission["evidence"])
-        require(snapshot not in required and self.facts.isdisjoint(required),
-                "reused-evidence")
+        require(snapshot not in required and required.isdisjoint(self.facts)
+                and required.isdisjoint(facts), "reused-evidence")
+        return required
+
+    REVIEW_FIELDS = {"consume": "challenge order live export facts sources", "collected": "challenge export",
+                     "rejected": "challenge reason snapshot", "merge": "challenge", "verified": "challenge"}
 
     def review(self, action, data, at):
-        extra = {"consume": " order live export facts sources", "collected": " export",
-                 "rejected": " reason snapshot"}
-        fields(data, "challenge" + extra.get(action, ""))
+        fields(data, self.REVIEW_FIELDS[action])
         challenge = digest(data["challenge"])
         if action == "merge":
             self.issue(challenge, "duplicate-challenge")
@@ -368,8 +377,11 @@ class Progress:
                 return
             if action == "verified":
                 require(self.admission is not None, "admission-required")
-                self.check_attempt()
+                retained = self.check_attempt()
                 require(0 <= at - self.since <= MAX_AGE, "expired-challenge")
+                # The verified round depended on both inputs and its admission.
+                # Replaced or unsuccessful inputs alone stay in spent.
+                self.originals = retained
             else:
                 identifier(data["reason"])
                 # A denied policy can differ from the eventual baseline. Its

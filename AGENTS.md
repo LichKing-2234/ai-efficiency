@@ -176,6 +176,7 @@ ai-efficiency/
 - AE 平台需求按 [交付门禁说明](deploy/ae-delivery.md) 使用受信工具 `deploy/ae-delivery`。**开发前先运行 `start`**，只提供工具指纹、原目标、独立应用检出、拟用起点完整 SHA 和受管及全部实跑观察。保留首条 `head` 和原私有状态目录。构建后以该回执、新证据、延续起点的完整候选提交和制品执行 `plan`。`compare`、`resources` 仅作单项检查。验收按 `claim`、`finish`、`resume` 记录，冲突即停。发布前必须 `merge` 并以两份新证据重新 `gate`。起点可用、离线演练、祖先关系、配额推算和门禁成功均不授予发布权限。
 - `start` 可提前对照独立的旧发布原件 `previous_release`。正式订单必须提供该原件的目标、旧提交、平台子镜像和原件摘要，并固定注解、调度和安全投影，用 `admission` 核验已有授权的服务端预演回执。跨平台时须核同一构建和 OCI 索引下的目标与验收子摘要，分别用于目标探针和验收实例。预演不能证明实拉和就绪，异平台验收不能证明目标平台业务已验证。
 - 续领停下的只读步骤须有独立核准，核对冻结订单、停点、接替实例及逐步证明。未知结果和写入不重放。离线回归运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v`。使用仓库外的私有目录存放脱敏输入和收据，不对真实集群运行测试。
+- 交付工具自身的[软件质量检查 v1](deploy/ae-assurance-v1.md)使用 `deploy/ae-delivery assure`。保留独立审定的工具和判据摘要。CI 只运行确定性合成场景和反例，真实双审另核原件。工具检查不覆盖新业务。`assure --application` 另核本单候选、冻结业务套件、合并前 v1 记录和独立双审，不签发订单回执。
 - Platform releases use `v*` tags and cover backend, frontend, deploy assets, GHCR image publishing, and Helm rollout inputs.
 - CLI releases use `ae-cli/v*` tags and publish only `ae-cli` artifacts.
 - Do not create a platform `v*` tag for CLI-only changes.

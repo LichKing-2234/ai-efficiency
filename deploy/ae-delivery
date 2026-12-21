@@ -10,8 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery.acceptance import Progress
-from delivery.common import (MAX_AGE, PLATFORMS, PROJECTIONS, Blocked, canonical, decode, digest,
-                             fingerprint, read, require, tool_version, validate_order)
+from delivery.common import (MAX_AGE, PLATFORMS, PROJECTIONS, UNAVAILABLE, Blocked, decode, digest,
+                             fingerprint, read, require, response_bytes, tool_version, validate_order,
+                             version_result)
 from delivery.journal import locked, nonce
 from delivery.provenance import check_continuity, compare
 from delivery.resources import admission_scope, assess, collect, reservations
@@ -36,6 +37,7 @@ def parse():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("version", "fingerprint this trusted tool"),
+        ("assure", "check this tool offline, optionally binding independent review originals"),
         ("start", "freeze the pre-build starting commit and current release"),
         ("compare", "compare explicit application Git history and release observations"),
         ("resources", "check the temporary probe against both namespace lists"),
@@ -50,6 +52,18 @@ def parse():
     ):
         sub = commands.add_parser(name, help=description, allow_abbrev=False)
         if name == "version":
+            continue
+        if name == "assure":
+            for option in ("--commit", "--tree", "--tool", "--criteria"):
+                sub.add_argument(option, required=True)
+            mode = sub.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--offline", action="store_true", help="no external review check")
+            mode.add_argument("--reviews", help="private directory of independently anchored originals")
+            sub.add_argument("--anchor")
+            sub.add_argument("--round")
+            sub.add_argument("--application", help="frozen business suite for a separate v1 order")
+            for option in ("--repo", "--order", "--state"):
+                sub.add_argument(option)
             continue
         sub.add_argument("--order", required=True)
         if name not in ("compare", "resources"):
@@ -239,7 +253,7 @@ def review(args, progress):
         require(old["resources"] == fresh["resources"], "resource-drift")
         require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
     except (Blocked, *INPUT_ERRORS) as error:
-        reason = error.reason if isinstance(error, Blocked) else "invalid-input-or-unavailable"
+        reason = error.reason if isinstance(error, Blocked) else UNAVAILABLE
         details = error.details if isinstance(error, Blocked) else {}
         snapshot_id = fresh["resources"]["snapshot"] if fresh else details.get("snapshot")
         progress.change("rejected", {"challenge": challenge, "reason": reason, "snapshot": snapshot_id})
@@ -251,7 +265,10 @@ def review(args, progress):
 def run(args):
     command = args.command
     if command == "version":
-        return {"version": 1, "tool": tool_version()}
+        return version_result(tool_version())
+    if command == "assure":
+        from delivery.assurance import assure
+        return assure(args)
     order = validate_order(read(args.order), starting=command == "start")
     if command == "start":
         return start(args, order)
@@ -301,9 +318,9 @@ def main():
         result = dict(error.details, reason=error.reason)
         code = 2 if error.reason == "usage" else 1
     except INPUT_ERRORS:
-        result = {"reason": "invalid-input-or-unavailable"}
+        result = {"reason": UNAVAILABLE}
         code = 1
-    sys.stdout.buffer.write(canonical(dict(result, ok=code == 0, deployment_authorized=False)) + b"\n")
+    sys.stdout.buffer.write(response_bytes(result, code == 0))
     return code
 
 

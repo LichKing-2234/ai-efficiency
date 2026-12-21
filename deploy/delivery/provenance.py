@@ -2,6 +2,7 @@
 import hashlib
 import os
 import subprocess
+from enum import Enum
 from pathlib import Path
 from threading import Timer
 
@@ -46,11 +47,31 @@ def verify_blobs(command, root, env, owners):
                 proc.kill()
 
 
+def checkout_identity(root, gitdir):
+    return fingerprint([(str(p), p.stat().st_dev, p.stat().st_ino) for p in (root, gitdir)])
+
+
+class GraphFailure(Enum):
+    """Fixed refusals before there is a graph report. Never guess counts."""
+    CHECKOUT = "explicit-application-checkout-required"
+    ROOT = "invalid-repo-root"
+    UNAVAILABLE = "unavailable-commit-graph"
+    SHALLOW = "shallow-graph"
+    REWRITTEN = "rewritten-graph"
+    NON_COMMIT = "not-a-commit"
+
+    def response(self):
+        return dict(reason=self.value, left=None, right=None, covered=None, commit_graph="unverified")
+
+    def require(self, condition):
+        if not condition:
+            raise Blocked(**self.response())
+
+
 def graph(repo, live, candidate, base=None, expected_repo=None):
-    require(repo and str(repo).strip(), "explicit-application-checkout-required")
+    GraphFailure.CHECKOUT.require(repo and str(repo).strip())
     root = Path(repo).resolve(strict=True)
-    require(root.is_dir() and not root.samefile(ROOT.parent.parent),
-            "explicit-application-checkout-required")
+    GraphFailure.CHECKOUT.require(root.is_dir() and not root.samefile(ROOT.parent.parent))
     # Whitelist the environment. Even a missing promisor commit must stay offline.
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
@@ -61,23 +82,26 @@ def graph(repo, live, candidate, base=None, expected_repo=None):
                "-c", "core.commitGraph=false", "-c", "core.fsmonitor=false",
                "-c", "core.hooksPath=" + os.devnull]
 
-    def git(*args, reason="unavailable-commit-graph"):
+    def git(*args, reason=None):
         result = subprocess.run([*command, *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=60)
-        require(result.returncode == 0, reason)
+        if reason is None:
+            GraphFailure.UNAVAILABLE.require(result.returncode == 0)
+        else:
+            require(result.returncode == 0, reason)
         return result.stdout.decode().strip()
 
-    require(Path(git("rev-parse", "--show-toplevel")).resolve() == root, "invalid-repo-root")
+    GraphFailure.ROOT.require(Path(git("rev-parse", "--show-toplevel")).resolve() == root)
     gitdir = Path(git("rev-parse", "--absolute-git-dir")).resolve()
-    identity = fingerprint([(str(p), p.stat().st_dev, p.stat().st_ino) for p in (root, gitdir)])
+    identity = checkout_identity(root, gitdir)
     require(expected_repo is None or expected_repo == identity, "release-drift", field="repo")
-    require(git("rev-parse", "--is-shallow-repository") == "false", "shallow-graph")
+    GraphFailure.SHALLOW.require(git("rev-parse", "--is-shallow-repository") == "false")
     common = root / git("rev-parse", "--git-common-dir")
-    require(not (common / "info/grafts").exists()
-            and not git("for-each-ref", "--format=%(refname)", "refs/replace"), "rewritten-graph")
+    GraphFailure.REWRITTEN.require(not (common / "info/grafts").exists()
+                                   and not git("for-each-ref", "--format=%(refname)", "refs/replace"))
     endpoints = (live, candidate) if base is None else (live, candidate, commit(base))
     for oid in set(endpoints):
-        require(git("rev-parse", "--verify", oid + "^{commit}") == oid, "not-a-commit")
+        GraphFailure.NON_COMMIT.require(git("rev-parse", "--verify", oid + "^{commit}") == oid)
     # A symmetric difference alone can prune a missing *common* ancestor.
     git("rev-list", "--count", *endpoints, "--")
 
@@ -139,16 +163,19 @@ def frozen_start(order, journal):
     return data
 
 
+CONTINUITY_FIELDS = ("repo", "tool", "target", "base", "live", "managed_image", "inventory")
+
+
 def check_continuity(start, comparison):
     require(comparison["source_checked"] is True, "previous-release-required")
-    for key in ("repo", "tool", "target", "base", "live", "managed_image", "inventory"):
+    for key in CONTINUITY_FIELDS:
         require(comparison[key] == start["comparison"][key], "release-drift", field=key)
     require(comparison["base_left"] == 0, "candidate-does-not-extend-base")
 
 
 def compare(order, repo, live, challenge="initial", since=0, *, starting=False, frozen=None):
-    extras = "managed replicas running" if starting else "managed replicas running build"
-    envelope(live, order, extras, challenge, since)
+    envelope(live, order, "managed replicas running" if starting else "managed replicas running build",
+             challenge, since)
     managed = fields(live["managed"], "commit image")
     actual = commit(managed["commit"])
     require(live["evidence"] != digest(managed["image"]), "reused-evidence")
@@ -181,13 +208,8 @@ def compare(order, repo, live, challenge="initial", since=0, *, starting=False, 
         require(source["commit"] == actual, "release-drift", field="live")
         require(source["image"] == managed["image"], "release-drift", field="managed_image")
     origin = frozen["comparison"] if frozen else {}
-    try:
-        report = graph(repo, actual, order["base" if starting else "candidate"],
-                       origin.get("base"), origin.get("repo"))
-    except Blocked as error:
-        if not error.details:
-            error.details.update(left=None, right=None, covered=None, commit_graph="unverified")
-        raise
+    report = graph(repo, actual, order["base" if starting else "candidate"],
+                   origin.get("base"), origin.get("repo"))
     if starting:
         report["base"] = report.pop("candidate")
     else:
