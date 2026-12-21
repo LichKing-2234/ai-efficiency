@@ -949,7 +949,7 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 			users = filtered
 		}
 	}
-	candidates, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID)
+	candidates, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID, req.bypassFactsCache)
 	if err != nil {
 		return nil, fmt.Errorf("build relay planning candidates: %w", err)
 	}
@@ -5574,7 +5574,7 @@ func validateMemberSourceGroups(memberSources map[string]int64, groups []relay.G
 	return nil
 }
 
-func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string) ([]Candidate, error) {
+func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string, live bool) ([]Candidate, error) {
 	// Resolve every candidate's display department in one candidate-bounded
 	// read. Membership warnings stay on the exact effective-hierarchy
 	// computation, so dangling memberships keep warning exactly as before.
@@ -5586,31 +5586,33 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	if err != nil {
 		return nil, fmt.Errorf("load candidate department memberships: %w", err)
 	}
-	// Candidate relationship reads do not depend on global Usage. Providers
-	// without scoped usage still use the global result for candidate costs.
+	// Preview can start relationship reads while global usage is in flight.
+	// Execution keeps the original sampling order for live relationship facts.
+	_, scoped := p.(relay.TeamUserGroupUsageProvider)
+	overlap := scoped && !live
+	cancel := func() {}
+	if overlap {
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
 	var stats map[int64]relay.TeamUserUsageStats
 	var ranks map[int64]int
 	var usageErr error
 	var now time.Time
+	usageReady := make(chan struct{})
 	loadUsage := func() {
+		defer close(usageReady)
 		ranks, stats, usageErr = s.loadCandidateGlobalUsage(ctx, p, providerID, providerVersion)
-		// As in the sequential Preview, the global read establishes when the
-		// candidate usage windows start. Capture it before joining the workers.
+		if usageErr != nil {
+			cancel()
+			return
+		}
+		// Use the same UTC instant for every candidate, after the global read
+		// and ranking, even if some relationship reads are still in flight.
 		now = s.currentTime()
 	}
-	var usageRead sync.WaitGroup
-	if _, scoped := p.(relay.TeamUserGroupUsageProvider); scoped {
-		candidateCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		ctx = candidateCtx
-		usageRead.Add(1)
-		go func() {
-			defer usageRead.Done()
-			loadUsage()
-			if usageErr != nil {
-				cancel()
-			}
-		}()
+	if overlap {
+		go loadUsage()
 	} else {
 		loadUsage()
 		if usageErr != nil {
@@ -5618,8 +5620,12 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 		}
 	}
 
+	platformGroupIDs := platformGroupIDSet(groups, platform)
 	out := make([]Candidate, len(users))
 	readCandidates(len(users), func(index int) {
+		if ctx.Err() != nil {
+			return
+		}
 		u := users[index]
 		candidateSource := source
 		if sourceID, overridden := memberSources[strconv.Itoa(u.ID)]; overridden {
@@ -5631,25 +5637,30 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 				}
 			}
 		}
-		out[index] = s.buildCandidateRelationships(ctx, p, requestFacts, u, candidateSource, platform, departmentWarnings[u.ID], departmentsByUserID[u.ID])
+		candidate := s.buildCandidateRelationships(ctx, p, requestFacts, u, candidateSource, platform, departmentWarnings[u.ID], departmentsByUserID[u.ID])
+		select {
+		case <-usageReady:
+		case <-ctx.Done():
+			return
+		}
+		loadCandidateUsage(ctx, p, &candidate, platformGroupIDs, stats, ranks, now)
+		out[index] = candidate
 	})
-	usageRead.Wait()
+	<-usageReady
 	if usageErr != nil {
 		return nil, usageErr
 	}
-
-	platformGroupIDs := platformGroupIDSet(groups, platform)
-	readCandidates(len(out), func(index int) {
-		loadCandidateUsage(ctx, p, &out[index], platformGroupIDs, stats, ranks, now)
-	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].RangeCost > out[j].RangeCost || (out[i].RangeCost == out[j].RangeCost && out[i].UserID < out[j].UserID)
 	})
 	return out, nil
 }
 
-// readCandidates runs up to maxCandidateWorkers reads concurrently and joins
-// them before a later phase consumes the per-candidate results.
+// readCandidates bounds concurrent candidate reads and joins the workers
+// before Preview uses the candidate results.
 func readCandidates(count int, read func(int)) {
 	jobs := make(chan int, count)
 	for index := 0; index < count; index++ {
@@ -5769,7 +5780,7 @@ func (s *Service) buildCandidateRelationships(ctx context.Context, p relay.Provi
 }
 
 func loadCandidateUsage(ctx context.Context, p relay.Provider, candidate *Candidate, platformGroupIDs map[int64]struct{}, globalStats map[int64]relay.TeamUserUsageStats, ranks map[int64]int, now time.Time) {
-	if candidate.replanUnavailableReason == replanRosterUnavailableIdentity {
+	if ctx.Err() != nil || candidate.replanUnavailableReason == replanRosterUnavailableIdentity {
 		return
 	}
 	if scoped, ok := p.(relay.TeamUserGroupUsageProvider); ok {
@@ -5787,6 +5798,9 @@ func loadCandidateUsage(ctx context.Context, p relay.Provider, candidate *Candid
 		candidate.UsageKnown = usageKnown
 		candidate.RangeCost = usageCost(stat)
 		candidate.RangeTokens = usageTokens(stat)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	candidate.PeakHourRequests = loadPeakHourlyRequests(ctx, p, candidate.RelayUserID, now)
 	if candidate.PeakHourRequests != nil {
