@@ -185,10 +185,11 @@ def application_references(tool, spec, suite, progress):
     return refs
 
 
-def check_trial_reuse(refs, trials):
+def check_trial_reuse(refs, trials, material=()):
     # This includes loaded module identities of all changed copies. Stable
     # subrecords can recur even though nonces and the run binding change.
-    require(refs.isdisjoint(tool_material(trials)), "tool-observation-in-application")
+    require(refs.isdisjoint(material) and refs.isdisjoint(tool_material(trials)),
+            "tool-observation-in-application")
 
 
 def application(args, tool, spec):
@@ -279,10 +280,11 @@ def assure(args):
     sys.path.insert(0, str(FIXTURES.parent))
     import delivery_support
     require(Path(delivery_support.__file__).resolve() == FIXTURES, "wrong-fixtures")
-    trials = experiment(subject, spec, delivery_support)
+    material = set()
+    trials = experiment(subject, spec, delivery_support, material=material)
     check_source(subject)
     if receipt:
-        check_trial_reuse(refs, trials)
+        check_trial_reuse(refs, trials, material)
         with locked(args.state) as journal:
             require(journal.head == receipt["head"] and fingerprint(read(args.order)) == receipt["order"]
                     and sha256(Path(args.application).read_bytes()) == target["criteria"],

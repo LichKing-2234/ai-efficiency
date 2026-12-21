@@ -117,11 +117,11 @@ def admitted(message, source, *, directory=None, role=None, at=None):
 
 
 def review_content(report, checks):
-    """Compare the checks themselves, separately from the issue ledger."""
+    """Return the checks that must stand alone and all text the other reviewer could reuse."""
     require(type(report["findings"]) is list, "invalid-findings")
     require(type(report["checks"]) is dict and report["checks"].keys() == set(checks),
             "incomplete-review-coverage")
-    ids, flagged, issues, originals, observations = set(), set(), set(), set(), set()
+    ids, flagged, issues, originals, body = set(), set(), set(), set(), set()
     for finding in report["findings"]:
         fields(finding, "id ac detail evidence")
         key = identifier(finding["id"])
@@ -135,10 +135,10 @@ def review_content(report, checks):
         originals.add(review_text(finding["detail"]))
     for ac, item in report["checks"].items():
         # IDs, counts and rearrangements of the same text are not new checks.
-        observations.update(evidence(item, review=True))
+        body.update(evidence(item, review=True))
         require(item["result"] == ("finding" if ac in flagged else "clear"),
                 "inconsistent-review-result")
-    return ids, observations, originals | observations
+    return ids, body, originals | body
 
 
 def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, acceptance=None,
@@ -154,7 +154,7 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
     sources = fields(index["sources"], " ".join(ROLES))
     shared = instant(index["shared_at"])
     models, senders, bodies = {}, set(), {}
-    findings, originals = set(), set()
+    findings, originals = set(), {}
     for role in ROLES:
         source = fields(sources[role], "session taskId dispatchId reportPath opened_at sealed_at "
                                       "receipt report", "mapping")
@@ -185,15 +185,15 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         require(source["opened_at"] > sources["implementation"]["sealed_at"]
                 and report["phase"] == "independent" and report["round"] == challenge,
                 "non-independent-review")
-        ids, bodies[role], proof = review_content(report, checks)
+        ids, bodies[role], originals[role] = review_content(report, checks)
         findings.update((role, key) for key in ids)
-        originals.update(proof)
 
     for field in ("taskId", "dispatchId", "reportPath", "report", "receipt"):
         require(len({s[field] for s in sources.values()}) == len(ROLES), "reused-review-source")
-    first, second = bodies["first"], bodies["second"]
+    # Moving an inspection into the other report's finding or detail adds no evidence.
     require(len({session(s["session"]) for s in sources.values()}) == len(ROLES)
-            and len(senders) == len(ROLES) and not first <= second and not second <= first,
+            and len(senders) == len(ROLES)
+            and bodies["first"] - originals["second"] and bodies["second"] - originals["first"],
             "non-independent-review")
     # Two distinct admitted models also imply at least one differs from implementation.
     require(models["first"] != models["second"], "same-review-model")
@@ -207,8 +207,9 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
             and decision["reports"] == {k: s["report"] for k, s in sources.items()}
             and instant(decision["at"]) >= shared and decision["verdict"] == "accept"
             and type(decision["resolutions"]) is list, "wrong-adjudication")
-    evidence(decision["evidence"])
-    procedures, observations = set(), set()
+    initial = originals["first"] | originals["second"]
+    check, observed = evidence(decision["evidence"])
+    procedures, observations = {check}, {observed}
     for result in decision["resolutions"]:
         fields(result, "role finding decision reason rechecked_at evidence")
         key = (result["role"], result["finding"])
@@ -219,7 +220,7 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         check, observed = evidence(result["evidence"])
         # A recheck may repeat a procedure, but it must contribute a fresh
         # observation, irrespective of issue, reviewer or resolution order.
-        require(observed not in originals and observed not in observations, "reused-finding-evidence")
+        require(observed not in initial and observed not in observations, "reused-finding-evidence")
         procedures.add(check)
         observations.add(observed)
         findings.remove(key)

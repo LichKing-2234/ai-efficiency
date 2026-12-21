@@ -308,6 +308,57 @@ class PeerReview(unittest.TestCase):
                     Blocked, "non-independent-review|duplicate-finding-evidence"):
                 self.verify(docs)
 
+    def test_each_inspection_contributes_content_absent_from_the_other_entire_report(self):
+        for unique in ((), ("first",), ("second",), ("first", "second")):
+            docs = structured(example())
+            first, second = docs["first.report"], docs["second.report"]
+            second["checks"] = {ac: item.copy() for ac, item in first["checks"].items()}
+            inspection = second["checks"]["AC2"]
+            issue = first["findings"][0]
+            proof = {key: inspection[key] for key in ("check", "observed")}
+            inspection.update(issue["evidence"])
+            second["findings"] = [dict(issue, id="other", evidence=proof)]
+            resolutions = docs["decision"]["resolutions"]
+            resolutions.append(dict(resolutions[0], role="second", finding="other",
+                                    evidence={"check": "replay transient", "observed": "later claim blocked"}))
+            # Keep the shared observation in both reports when just one adds text.
+            for report in (first, second):
+                report["checks"]["AC4"]["observed"] = report["checks"]["AC1"]["observed"]
+            for role in unique:
+                docs[role + ".report"]["checks"]["AC1"]["observed"] = role + " independent trace"
+            with self.subTest(unique=unique):
+                if len(unique) == 2:
+                    self.assertEqual(self.verify(docs)["resolved"], 2)
+                else:
+                    with self.assertRaisesRegex(Blocked, "non-independent-review"):
+                        self.verify(docs)
+                    # Moving text to detail or reversing the proof cannot create a new inspection.
+                    inspection["observed"] = " " + issue["detail"]
+                    proof["check"], proof["observed"] = proof["observed"], proof["check"]
+                    with self.assertRaisesRegex(Blocked, "non-independent-review"):
+                        self.verify(docs)
+
+    def test_single_recheck_cannot_recycle_the_adjudication(self):
+        for kind in ("reversed", "procedure", "observation", "other-direction", "fresh"):
+            docs = structured(example())
+            root = docs["decision"]["evidence"]
+            proof = docs["decision"]["resolutions"][0]["evidence"]
+            root["check"] = "replay caf\u00e9"
+            if kind == "reversed":
+                proof.update(check=root["observed"], observed=root["check"])
+            elif kind == "procedure":
+                proof["observed"] = "  replay   cafe\u0301 "
+            elif kind == "observation":
+                proof["observed"] = root["observed"]
+            elif kind == "other-direction":
+                root["observed"] = proof["check"]
+            else:
+                proof["check"] = root["check"]
+                self.assertEqual(self.verify(docs)["resolved"], 1)
+                continue
+            with self.subTest(kind=kind), self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+                self.verify(docs)
+
     def test_duplicate_finding_proof_is_not_distinguished_by_id_or_word_order(self):
         docs = example()
         report = docs["first.report"]

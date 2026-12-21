@@ -51,13 +51,18 @@ def check_files(before, roots, state, append):
         # Adding the directory changes its parent's link count and timestamps.
         require(state.parent in after and before.pop(state.parent)[:2] == after.pop(state.parent)[:2],
                 "unexpected-side-effect")
+    written = []
     for path, mode in journal.items():
         require(path in after and after[path][1] == mode, "unexpected-side-effect")
         current = after.pop(path)
+        if stat.S_ISREG(mode):
+            # Use the bytes already sampled in inventory, without reopening the file.
+            written.append(current[2][-1])
         if path in before:
             same = before.pop(path)[0] == current[0]
             require(same == (path != state / "head"), "unexpected-side-effect")
     require(before == after, "unexpected-side-effect")
+    return written
 
 
 class Trial:
@@ -69,7 +74,9 @@ class Trial:
 
     def put(self, name, value):
         path = self.root / name
-        path.write_bytes(canonical(value))
+        raw = canonical(value)
+        path.write_bytes(raw)
+        self.program.remember(raw)
         path.chmod(0o600)
 
     def call(self, command, *options, append=None, probe=False):
@@ -83,7 +90,8 @@ class Trial:
                                              self.watch if probe else None)
         end = int(time.time())
         state = self.root / "state"
-        check_files(before, roots, state, append)
+        written = check_files(before, roots, state, append)
+        self.program.remember(*written)
         if coverage:
             self.coverage = coverage
         if self.events or append:
@@ -96,11 +104,13 @@ class Trial:
                             (not self.events or self.events[-1]["at"] <= event["at"]),
                             "wrong-event-time")
                     self.events.append(event)
+                    self.program.remember(self.events, event, event["data"])
                 exact(journal.events, self.events, "wrong-history")
                 self.head = journal.head
         self.commands.append({"command": command, "reason": data.get("reason"),
-                              "rc": 0 if data["ok"] else 1, "response": fingerprint(data),
+                              "rc": 0 if data["ok"] else 1, "response": self.program.bind(data),
                               "head": self.head})
+        self.program.remember(self.commands[-1], self.commands)
         return data
 
     def check(self, response, body, reason=None):
@@ -108,6 +118,7 @@ class Trial:
         if reason is not None:
             expected["reason"] = reason
         exact(response, expected, "unexpected-" + self.commands[-1]["command"])
+        self.program.remember(body)
 
     def event(self, data, issued=None):
         actual = self.events[-1]["data"]
@@ -145,14 +156,17 @@ def resources(trial, order, export, spec, case, control):
         rule = {"type": "Container", "maxLimitRequestRatio": maximum}
         items.append(dict(source, metadata=dict(source["metadata"], name=name), spec={"limits": [rule]}))
         applied.append([name, None, rule])
+        trial.program.remember(rule, items[-1], applied[-1])
     export["limits"]["items"] = items
     export["quotas"]["items"] = []
+    trial.program.remember(order["probe"], export["limits"], items)
     trial.put("order", order)
     trial.put("export", export)
     response = trial.call("resources", "--export", "export", probe=True)
     usage = dict(amounts, ratios=case["ratios"])
     report = {"containers": [usage], "pod": usage, "quota_usage": amounts, "quotas": [],
-              "snapshot": fingerprint(applied), "order": fingerprint(order)}
+              "snapshot": trial.program.bind(applied), "order": fingerprint(order)}
+    trial.program.remember(usage, report["containers"], report)
 
     def expected(sample):
         violations = violation_details(spec, sample["violations"])
@@ -164,6 +178,7 @@ def resources(trial, order, export, spec, case, control):
         if reason:
             unchanged["reason"] = reason
         require(canonical(response) != canonical(unchanged), "mutant-survived")
+        trial.program.remember(unchanged)
     trial.check(response, *expected(case))
     if trial.coverage:
         hits = {key: sum(key in rule for rule in rules.values()) for key in spec["requests"]}
@@ -177,6 +192,7 @@ def views(trial, order, spec, case):
     steps = [{"id": item["id"], "expect": fingerprint(item["expect"]), "mode": "read"}
              for item in spec["steps"]]
     order["cases"] = [{"id": "view", "steps": steps}]
+    trial.program.remember(order["cases"], *order["cases"], steps, *steps)
     trial.put("order", order)
     binding = fingerprint(order)
     reasons = spec["reasons"]
@@ -184,9 +200,9 @@ def views(trial, order, spec, case):
     trial.event({"order": binding, "baseline": None}, "run")
     trial.check(plan, {"order": binding, "head": trial.head, "baseline": None, "offline": True,
                        "rejected_plans": 0, "admission_after": None, "planned": 1,
-                       "probe": fingerprint(order["probe"]), "projections_frozen": True})
+                       "probe": trial.program.bind(order["probe"]), "projections_frozen": True})
     instance = {k: order[k] for k in ("image", "suite", "environment", "fixture")}
-    instance.update(order=binding, id="viewer", evidence=fingerprint(["instance", binding]))
+    instance.update(order=binding, id="viewer", evidence=trial.program.bind(["instance", binding]))
     trial.put("instance", instance)
     platform = order["target"]["platform"]
     summary = {"planned": 1, "completed": 0, "target_platform": platform,
@@ -196,9 +212,13 @@ def views(trial, order, spec, case):
                "failed_attempts": 0, "withheld": 0, "by_instance": {}, "conflict": False,
                "rejected_reviews": 0, "coverage": fingerprint([]), "offline": True}
 
+    trial.program.remember(summary)
+
     def step(index):
-        return {"case": "view", "step": steps[index]["id"], "mode": "read",
+        item = {"case": "view", "step": steps[index]["id"], "mode": "read",
                 "expect": steps[index]["expect"]}
+        trial.program.remember(item)
+        return item
 
     counts, stopped = [], None
     for i, count in enumerate(case["completed_steps"]):
@@ -211,7 +231,7 @@ def views(trial, order, spec, case):
         view = case["observed"][i]
         result = {"token": token, "case": "view", "step": steps[i]["id"], "instance": "viewer",
                   "actual": fingerprint(view), "outcome": "observed",
-                  "evidence": fingerprint([token, view])}
+                  "evidence": trial.program.bind([token, view])}
         trial.put("result", result)
         # Probe the first progress report or the second (transient) view, even
         # though the CLI also replays earlier results when it opens the state.
@@ -224,6 +244,7 @@ def views(trial, order, spec, case):
             summary["failed_attempts"] += 1
         elif i + 1 == len(steps):
             summary.update(completed=1, coverage=fingerprint(["view"]), by_instance={"viewer": 1})
+        trial.program.remember(summary, held, stopped)
         body = dict(summary, head=trial.head)
         trial.check(finish, dict(body, stopped=stopped) if stopped else body,
                     reasons["finish"] if stopped else None)
@@ -262,6 +283,7 @@ def observe(program, inputs, subject, criteria, name, watch, difference=None):
                 actual = resources(trial, order, export, spec, case, control)
             else:
                 actual = views(trial, order, spec, case)
+            program.remember(case, actual)
             actual["effects"] = [event["action"] for event in trial.events]
             exact(actual["effects"], spec["effects"] if is_probe else case["effects"],
                   "unexpected-effects")

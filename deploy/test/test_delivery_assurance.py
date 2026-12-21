@@ -20,7 +20,7 @@ from delivery.common import Blocked, canonical, decode, fingerprint, read, tool_
 from delivery.experiments import Copy, MUTATIONS, Mutation, experiment
 from delivery.journal import locked
 from delivery.peers import sha256
-from delivery.trials import observe
+from delivery.trials import Trial, observe
 from test_delivery_peers import example, seal, structured
 
 
@@ -63,6 +63,43 @@ class Sensitivity(unittest.TestCase):
             damage(spec)
             with self.subTest(line=damage.__code__.co_firstlineno), self.assertRaises(Blocked):
                 validate_criteria(spec)
+
+    def test_trial_material_is_captured_before_projection_for_every_copy(self):
+        material, expected = set(), set()
+        invoke, call = subprocess.run, Trial.call
+
+        def capture(*args, **kwargs):
+            result = invoke(*args, **kwargs)
+            response = decode(result.stdout)
+            expected.update((sha256(result.stdout), fingerprint(response)))
+            return result
+
+        def inspect(trial, *args, **kwargs):
+            data = call(trial, *args, **kwargs)
+            expected.update((fingerprint(trial.commands[-1]), fingerprint(trial.commands)))
+            for path in trial.root.iterdir():
+                if path.is_file():
+                    expected.add(sha256(path.read_bytes()))
+                    if path.name in ("result", "instance"):
+                        expected.add(read(path)["evidence"])
+            if trial.events:
+                expected.update((fingerprint(trial.events), fingerprint(trial.events[-1]["data"])))
+                expected.update(sha256(p.read_bytes()) for p in (trial.root / "state").iterdir())
+            if args[0] == "resources":
+                limits = read(trial.root / "export")["limits"]
+                expected.update((data["order"], data["snapshot"], fingerprint(limits),
+                                 fingerprint(limits["items"][0]["spec"]["limits"][0])))
+                report = {k: v for k, v in data.items() if k not in ("reason", "ok", "deployment_authorized")}
+                expected.add(fingerprint(report))
+            return data
+
+        with patch("delivery.experiments.subprocess.run", capture), patch.object(Trial, "call", inspect):
+            experiment(self.subject, self.spec, fixtures, material=material)
+        self.assertTrue(expected)
+        self.assertFalse(expected - material)
+        self.assertTrue(material.isdisjoint({fingerprint([]), fingerprint([1, 2, 3]), fingerprint(403),
+                                             fingerprint(self.spec["probe"]["requests"]), sha("candidate"),
+                                             sha("initial-export")}))
 
     def test_failed_control_never_launches_a_mutant(self):
         self.spec["probe"]["cases"]["edge"]["ratios"]["cpu"] = "7/5"
@@ -476,13 +513,52 @@ class AssuranceCLI(Sandbox):
         app.o["distribution"] = {"acceptance_platform": other, "mapping": mapping}
         app.live["build"]["mapping"] = copy.deepcopy(mapping)
 
+    def resource_identities(self, trials, spec, observed_at):
+        # Use the real resources entrypoint and independently reconstruct the command binding.
+        order = fixtures.order(self.subject["tool"], self.subject["commit"])
+        order.update(suite=self.subject["criteria"], fixture=spec["fixtures"],
+                     environment=fingerprint(self.subject), reserve={})
+        export = fixtures.snapshot(order["target"])
+        export["observed_at"] = observed_at
+        export["quotas"]["items"] = []
+        probe = spec["probe"]
+        rule = {"type": "Container", "maxLimitRequestRatio": probe["maximum"]}
+        export["limits"]["items"][0]["spec"]["limits"] = [rule]
+        self.put("export", export)
+        identities = []
+        for name in ("edge", "cpu-only"):
+            amounts = {"requests": probe["requests"], "limits": probe["cases"][name]["limits"]}
+            order["probe"]["spec"]["containers"][0]["resources"] = amounts
+            self.put("order", order)
+            result = subprocess.run([self.exe, "resources", "--order", "order", "--export", "export"],
+                                    cwd=self.root, env=self.env, capture_output=True, timeout=30)
+            data = decode(result.stdout)
+            self.assertEqual(result.stdout, canonical(data) + b"\n")
+            command = {"command": "resources", "rc": result.returncode, "reason": data.get("reason"),
+                       "response": fingerprint(data), "head": None}
+            binding = fingerprint([self.subject, self.subject["tool"], name, [command]])
+            self.assertEqual(binding, trials["controls"][name]["evidence"])
+            identities.append((command["response"], sha256(result.stdout)))
+        return identities
+
     def test_tool_observations_do_not_become_application_acceptance(self):
         before, after = [self.run_assure("--offline")["trials"] for _ in range(2)]
         self.assertNotEqual(before["binding"], after["binding"])
         self.assert_trial_material_excluded(after)
         spec = read(CRITERIA)
 
+        now = int(time.time())
+        previous = self.resource_identities(before, spec, now - 6)
+        current = self.resource_identities(after, spec, now - 5)
+        self.assertEqual(previous, current)
+
         def observations(source, index, name):
+            if source in ("response", "stdout"):
+                field = int(source == "stdout")
+                return [(previous[index][field], current[index][field], sha("independent " + name))]
+            if source == "external":
+                value = (200, 403)[index]
+                return [(value, value, current[index][1])]
             if source == "vectors":
                 return [(fingerprint(v), fingerprint(v), sha(name + str(i)))
                         for i, v in enumerate(spec["views"]["cases"][name]["observed"])]
@@ -502,7 +578,7 @@ class AssuranceCLI(Sandbox):
                 value = fingerprint(([], {"cpu": "10m", "memory": "64Mi"})[index])
             return [(value, value, evidence)]
 
-        reused = ("renamed", "calls", "violations")
+        reused = ("response", "stdout", "external", "renamed", "calls", "violations")
         for source in ("summaries", "vectors", "application", "executor", "fixture",
                        "target", "acceptance", "ordinary", *reused):
             with self.subTest(source=source):

@@ -98,7 +98,8 @@ finally:
 
 
 class Copy:
-    def __init__(self, directory, change=None):
+    def __init__(self, directory, change=None, *, material=None):
+        self.material = set() if material is None else material
         self.root = directory / "delivery"
         self.root.mkdir()
         self.cli = directory / "ae-delivery"
@@ -110,6 +111,20 @@ class Copy:
             (self.root / (change.module + ".py")).write_text(changed)
         self.tool = tool_version(self.root)
         require((self.tool != tool_version()) == bool(change), "mutation-unchanged")
+
+    def bind(self, record):
+        """Retain a generated proof even when only an aggregate will be published."""
+        identity = fingerprint(record)
+        self.material.add(identity)
+        return identity
+
+    def remember(self, *records):
+        """Index whole trial artifacts. Individual input fields can also be ordinary business facts."""
+        for record in records:
+            if isinstance(record, bytes) and record:
+                self.material.add("sha256:" + hashlib.sha256(record).hexdigest())
+            elif record:
+                self.bind(record)
 
     def site(self, change):
         return change.locate((ROOT / (change.module + ".py")).read_text())
@@ -150,10 +165,11 @@ class Copy:
                         "line": line, "hits": hits}
             if watch.module == "resources":
                 coverage["by_resource"] = by_resource
+        self.remember(args, result.stdout, trace, coverage)
         return data, coverage
 
 
-def experiment(subject, criteria, fixtures):
+def experiment(subject, criteria, fixtures, *, material=None):
     from .trials import observe
     # Each targeted case has one probe in the unmodified group. All controls
     # must complete before ANY changed copy is executed.
@@ -170,7 +186,8 @@ def experiment(subject, criteria, fixtures):
     inputs = (order, fixtures.snapshot(order["target"]))
     controls, kills = {}, {}
     with tempfile.TemporaryDirectory() as private:
-        original = Copy(Path(private).resolve())
+        original = Copy(Path(private).resolve(), material=material)
+        original.remember(inputs, *inputs)
         require(original.tool == subject["tool"], "tool-mismatch")
         for item in criteria["requirements"].values():
             for case in item["positive"] + item["negative"]:
@@ -179,7 +196,7 @@ def experiment(subject, criteria, fixtures):
     for name, changes in criteria["mutations"].items():
         change = MUTATIONS[name]
         with tempfile.TemporaryDirectory() as private:
-            mutant = Copy(Path(private).resolve(), change)
+            mutant = Copy(Path(private).resolve(), change, material=material)
             kills[name] = {}
             for case, difference in changes.items():
                 control = controls[case]
