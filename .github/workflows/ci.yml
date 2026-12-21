@@ -97,7 +97,9 @@ jobs:
           GIT_NO_LAZY_FETCH: '1'
           GIT_NO_REPLACE_OBJECTS: '1'
           GIT_TERMINAL_PROMPT: '0'
-        run: python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
+        run: |
+          python3 -IBS --version
+          python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
       - name: Verify frozen AE delivery controls and targeted mutations offline
         env:
           GIT_ALLOW_PROTOCOL: ''
@@ -106,7 +108,7 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_CONFIG_GLOBAL: /dev/null
-          AE_TOOL: 'sha256:5789e600822ca5482da791798f56a41a4a8bf62868eb5b1bc426c6e490fcbae6'
+          AE_TOOL: 'sha256:cb97d9e261a1707da50aaa1065a408357a9068196cc0e4ed3d944c3f61afc370'
           AE_CRITERIA: 'sha256:d1ef135729a5ca11c87299f9ddd5e182fa1737c3e8ecdde6f3cc9100943d8605'
         run: |
           tree="$(git -c core.fsmonitor=false rev-parse --verify 'HEAD^{tree}')"

@@ -148,8 +148,10 @@ def evaluate_limits(scope, index, usage, rules, violations, regular=()):
                  (req is None or req < minimum or (limit is not None and limit < minimum))),
                 ("max", maximum, maximum is not None and
                  (unsafe or limit is None or limit > maximum or (req is not None and req > maximum))),
+                # Keep the comparison on its own line so a short circuit skips its trace event.
                 ("ratio", ratio, ratio is not None and
-                 (missing or not req or not limit or limit > req * ratio)),
+                 (missing or not req or not limit or
+                  limit > req * ratio)),
             ):
                 if violated:
                     violations.append({"scope": scope, "index": index, "resource": key, "rule": name,

@@ -4,6 +4,8 @@ import os
 import stat
 import tempfile
 import time
+from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 
 from .common import Blocked, canonical, digest, fingerprint, require
@@ -181,9 +183,15 @@ def resources(trial, order, export, spec, case, control):
         trial.program.remember(unchanged)
     trial.check(response, *expected(case))
     if trial.coverage:
-        hits = {key: sum(key in rule for rule in rules.values()) for key in spec["requests"]}
-        exact(trial.coverage["by_resource"], {k: v for k, v in hits.items() if v}, "mutation-not-exercised")
-        require(trial.coverage["hits"] == sum(hits.values()), "mutation-not-exercised")
+        # Verify each decision before projecting to the v1 per-resource counts.
+        expected_hits = sorted([0, key, slot, str(Fraction(bound))]
+                               for slot, name in enumerate(sorted(rules))
+                               for key, bound in rules[name].items())
+        conditions = trial.coverage.pop("conditions", None)
+        exact(conditions, expected_hits, "mutation-not-exercised")
+        require(trial.coverage["hits"] == len(expected_hits), "mutation-not-exercised")
+        trial.coverage["by_resource"] = dict(Counter(key for _, key, _, _ in conditions))
+        trial.program.remember(conditions, trial.coverage)
     return {"violations": response["violations"], "ratios": response["containers"][0]["ratios"],
             "reason": response.get("reason")}
 

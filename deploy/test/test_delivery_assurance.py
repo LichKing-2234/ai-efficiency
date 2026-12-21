@@ -17,7 +17,8 @@ from delivery.acceptance import Progress
 from delivery.assurance import (CRITERIA, FIXTURES, application_references, check_trial_reuse,
                                 validate_criteria)
 from delivery.common import Blocked, canonical, decode, fingerprint, read, tool_version
-from delivery.experiments import Copy, MUTATIONS, Mutation, ResponseIndex, experiment, fixed_rejections
+from delivery.experiments import (MUTATIONS, TRACE, Copy, Mutation, ResponseIndex, experiment,
+                                  fixed_rejections)
 from delivery.journal import locked
 from delivery.peers import sha256
 from delivery.trials import Trial, observe
@@ -159,6 +160,44 @@ class Sensitivity(unittest.TestCase):
                     self.assertEqual(len(result["actual"]["violations"]), 2)
                 with self.assertRaisesRegex(Blocked, reason):
                     observe(program, self.inputs, self.subject, self.spec, "both", variant, delta)
+
+    def test_resource_coverage_counts_decisions_under_repeated_line_events(self):
+        # Deliver every event on the selected line twice, even on interpreters
+        # that do not loop back to the line for any(generator).
+        repeat = """
+def twice(frame, event, arg):
+    if trace(frame, event, arg):
+        if event == "line" and frame.f_lineno == int(line):
+            trace(frame, event, arg)
+        return twice
+sys.settrace(twice)
+"""
+        changed = TRACE.replace("sys.settrace(trace)", repeat)
+        self.assertNotEqual(changed, TRACE)
+        change = MUTATIONS["one-per-resource"]
+        with patch("delivery.experiments.TRACE", changed), tempfile.TemporaryDirectory() as temp:
+            program = Copy(Path(temp).resolve(), change)
+            for name, cpu, memory in (("multi-cpu", 2, 1), ("multi-memory", 1, 2), ("same-bound", 2, 2)):
+                with self.subTest(name=name):
+                    delta = self.spec["mutations"]["one-per-resource"][name]
+                    result = observe(program, self.inputs, self.subject, self.spec, name, change, delta)
+                    self.assertEqual(result["coverage"]["hits"], cpu + memory)
+                    self.assertEqual(result["coverage"]["by_resource"], {"cpu": cpu, "memory": memory})
+
+    def test_resource_coverage_cannot_substitute_rules_or_count_skipped_comparisons(self):
+        # Each broken copy still produces the entire expected control response.
+        lookup = 'rule.get("maxLimitRequestRatio", {}).get(key)'
+        for name, site, replacement in (
+            ("same-bound", "for rule in rules:", "for rule in rules[:1] * 2:"),
+            ("same-bound", "not req or not limit or", "rule is rules[0] or not req or not limit or"),
+            ("overlap-edge", lookup, lookup.replace("rule.", "rules[1 if rule is rules[0] else 0].")),
+            ("overlap-edge", lookup, '3 if key in rule["maxLimitRequestRatio"] else None'),
+        ):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as temp:
+                broken = Mutation("resources", "evaluate_limits", site, replacement, "violations")
+                program = Copy(Path(temp).resolve(), broken)
+                with self.assertRaisesRegex(Blocked, "mutation-not-exercised"):
+                    observe(program, self.inputs, self.subject, self.spec, name, MUTATIONS["one-per-resource"])
 
     def test_wrong_or_absent_coverage_errors_and_timeouts_are_blockers(self):
         change = MUTATIONS["skip-cpu"]

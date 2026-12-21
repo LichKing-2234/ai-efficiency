@@ -80,7 +80,7 @@ sink, module, function, line = sys.argv[1:5]
 sys.argv = sys.argv[5:]
 path = Path(sys.argv[0]).parent / "delivery" / (module + ".py")
 hits = 0
-by_resource = {}
+conditions = set()
 def trace(frame, event, arg):
     global hits
     if frame.f_code.co_filename != str(path) or frame.f_code.co_name != function:
@@ -88,13 +88,12 @@ def trace(frame, event, arg):
     if event == "line" and frame.f_lineno == int(line):
         state = frame.f_locals
         if module == "resources":
-            relevant = state["scope"] == "Container" and state["ratio"] is not None
-            if relevant:
-                key = state["key"]
-                by_resource[key] = by_resource.get(key, 0) + 1
-        else:
-            relevant = state["self"].position == 1
-        if relevant:
+            if state["scope"] == "Container" and state["ratio"] is not None:
+                # A loop inside the expression can revisit this line. Equal
+                # rule dictionaries still occupy distinct slots in the input.
+                slot = next(i for i, rule in enumerate(state["rules"]) if rule is state["rule"])
+                conditions.add((state["index"], state["key"], slot, str(state["ratio"])))
+        elif state["self"].position == 1:
             hits += 1
     return trace
 sys.settrace(trace)
@@ -103,7 +102,9 @@ try:
 finally:
     sys.settrace(None)
     loaded = Path(sys.modules["delivery." + module].__file__)
-    evidence = [str(loaded), hashlib.sha256(loaded.read_bytes()).hexdigest(), hits, by_resource]
+    if module == "resources":
+        hits = len(conditions)
+    evidence = [str(loaded), hashlib.sha256(loaded.read_bytes()).hexdigest(), hits, sorted(conditions)]
     os.write(int(sink), json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode())
 """
 
@@ -267,14 +268,14 @@ class Copy:
         coverage = None
         if watch:
             require(trace, "mutation-not-exercised")
-            _, _, hits, by_resource = decode(trace)
-            require(trace == canonical([str(module), source, hits, by_resource])
+            _, _, hits, conditions = decode(trace)
+            require(trace == canonical([str(module), source, hits, conditions])
                     and type(hits) is int and hits > 0,
                     "mutation-not-exercised")
             coverage = {"source": "sha256:" + source, "function": watch.function,
                         "line": line, "hits": hits}
             if watch.module == "resources":
-                coverage["by_resource"] = by_resource
+                coverage["conditions"] = conditions
         self.responses.record(result.stdout[:-1], self.material)
         self.remember(args, trace, coverage)
         return data, coverage
