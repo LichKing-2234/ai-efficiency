@@ -94,13 +94,17 @@ def tool_version():
     return fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
 
 
-def validate_order(order):
-    fields(order, "version tool target candidate image suite environment fixture cases probe reserve")
+def validate_order(order, starting=False):
+    if starting:
+        fields(order, "version tool target base")
+        commit(order["base"])
+    else:
+        fields(order, "version tool target candidate image suite environment fixture cases probe reserve",
+               "start")
+        if "start" in order:
+            digest(order["start"])
     require(type(order["version"]) is int and order["version"] == 1, "order-version")
     require(order["tool"] == tool_version(), "tool-mismatch")
-    commit(order["candidate"])
-    for key in ("image", "suite", "environment", "fixture"):
-        digest(order[key])
     target = fields(order["target"], "context namespace workload container repository platform")
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:@/-]*", identifier(target["context"])),
             "invalid-context")
@@ -109,6 +113,11 @@ def validate_order(order):
     require(target["platform"] in ("linux/amd64", "linux/arm64"), "invalid-platform")
     require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)+",
                          identifier(target["repository"])), "invalid-repository")
+    if starting:
+        return order
+    commit(order["candidate"])
+    for key in ("image", "suite", "environment", "fixture"):
+        digest(order[key])
     require(type(order["cases"]) is list and order["cases"], "empty-suite")
     cases = set()
     for case in order["cases"]:
@@ -127,8 +136,8 @@ def validate_order(order):
 
 
 def reserved(order):
-    return {fingerprint(order), order["tool"], order["image"], order["suite"],
-            order["fixture"], order["environment"]}
+    names = ("tool", "image", "suite", "fixture", "environment", "start")
+    return {fingerprint(order)} | {order[k] for k in names if k in order}
 
 
 def envelope(data, order, extras, challenge="initial", since=0):

@@ -110,15 +110,23 @@ def pod_resources(order, rules):
                 c["image"] == target["repository"] + "@" + order["image"] for c in main),
             "candidate-probe-mismatch")
     overhead = resources(spec.get("overhead", {}))
-    total = {s: {} for s in SIDES}
-    # Restartable init containers and Pod-level resources are outside this model.
+    # The v1.16 LimitRanger sums only keys common to all regular
+    # containers, then takes the init peak. Overhead cannot satisfy a min.
+    bounds = {s: {} for s in SIDES}
+    # ResourceQuota accounts for the actual sum, init peak and Pod overhead.
+    cost = {s: {} for s in SIDES}
+    regular, startup = usage[:len(main)], usage[len(main):]
     for side in SIDES:
         for key in RESOURCES:
-            regular = sum(c[side].get(key, 0) for c in usage[:len(main)])
-            startup = max((c[side].get(key, 0) for c in usage[len(main):]), default=0)
-            value = max(regular, startup)
+            values = [c[side][key] for c in regular if key in c[side]]
+            peaks = [c[side][key] for c in startup if key in c[side]]
+            total = sum(values)
+            common = [total] if len(values) == len(regular) else []
+            if common or peaks:
+                bounds[side][key] = max(common + peaks)
+            value = max([total] + peaks)
             if side == "requests" or value:
                 value += overhead.get(key, 0)
-            if value or any(key in c[side] for c in usage):
-                total[side][key] = value
-    return usage, total
+            if value or values or peaks:
+                cost[side][key] = value
+    return usage, bounds, cost

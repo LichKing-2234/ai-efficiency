@@ -173,8 +173,8 @@ ai-efficiency/
 
 ## Release Units
 
-- AE 平台需求按 [交付门禁说明](deploy/ae-delivery.md) 使用受信工具 `deploy/ae-delivery`。下单时分开指定工具指纹与应用仓库、完整候选提交和制品。开发时用 `compare`、`resources` 和 `plan` 固定依据，验收按 `claim`、`finish`、`resume` 记录。发布前必须 `merge` 并以新证据重新 `gate`。离线演练、祖先关系、配额推算和门禁成功均不授予发布权限。
-- 离线回归运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v`。使用仓库外的私有目录存放脱敏输入和收据，不对真实集群运行测试。
+- AE 平台需求按 [交付门禁说明](deploy/ae-delivery.md) 使用受信工具 `deploy/ae-delivery`。**开发前先运行 `start`**，只提供工具指纹、原目标、独立应用检出、拟用起点完整 SHA 和受管及全部实跑观察。保留首条 `head` 和原私有状态目录。构建后以该回执、新证据、延续起点的完整候选提交和制品执行 `plan`。`compare`、`resources` 仅作单项检查。验收按 `claim`、`finish`、`resume` 记录，冲突即停。发布前必须 `merge` 并以两份新证据重新 `gate`。起点可用、离线演练、祖先关系、配额推算和门禁成功均不授予发布权限。
+- 续领停下的只读步骤须有独立核准，核对冻结订单、停点、接替实例及逐步证明。未知结果和写入不重放。离线回归运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v`。使用仓库外的私有目录存放脱敏输入和收据，不对真实集群运行测试。
 - Platform releases use `v*` tags and cover backend, frontend, deploy assets, GHCR image publishing, and Helm rollout inputs.
 - CLI releases use `ae-cli/v*` tags and publish only `ae-cli` artifacts.
 - Do not create a platform `v*` tag for CLI-only changes.

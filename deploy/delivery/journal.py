@@ -76,8 +76,9 @@ class Journal:
         with self.file("head", "rb") as stream:
             require(self.events and stream.read() == self.head.encode(), "missing-or-changed-tail")
 
-    def append(self, action, data):
-        event = {"previous": self.head, "at": int(time.time()), "action": action, "data": data}
+    def append(self, action, data, at=None):
+        event = {"previous": self.head, "at": int(time.time()) if at is None else at,
+                 "action": action, "data": data}
         new_head = fingerprint(event)
         # Either both files agree or the next opener must stop. Never trim a
         # torn line, roll back a claim or interpret a missing head as a new plan.

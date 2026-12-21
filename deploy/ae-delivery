@@ -9,12 +9,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery.acceptance import Progress
-from delivery.common import (MAX_AGE, Blocked, canonical, fingerprint, read, require,
-                             tool_version, validate_order)
+from delivery.common import (MAX_AGE, Blocked, canonical, digest, fingerprint, read, require,
+                             reserved, tool_version, validate_order)
 from delivery.journal import locked, nonce
-from delivery.provenance import compare
+from delivery.provenance import check_continuity, compare, frozen_start
 from delivery.resources import assess, collect, reservations
 from delivery.quantities import pod_resources
+
+INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError)
 
 
 class Parser(argparse.ArgumentParser):
@@ -30,9 +32,10 @@ def parse():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("version", "fingerprint this trusted tool"),
+        ("start", "freeze the pre-build starting commit and current release"),
         ("compare", "compare explicit application Git history and release observations"),
         ("resources", "check the temporary probe against both namespace lists"),
-        ("plan", "freeze initial facts and the ordered acceptance suite"),
+        ("plan", "link the built candidate and acceptance suite to start"),
         ("status", "inspect progress without claiming work"),
         ("claim", "persist a claim for exactly the next step"),
         ("finish", "record one claimed observation, including failures"),
@@ -46,7 +49,7 @@ def parse():
         sub.add_argument("--order", required=True)
         if name not in ("compare", "resources"):
             sub.add_argument("--state", required=True)
-        if name in ("compare", "plan", "gate"):
+        if name in ("start", "compare", "plan", "gate"):
             sub.add_argument("--repo", required=name != "plan")
             sub.add_argument("--live", required=name != "plan")
         if name in ("resources", "plan", "gate"):
@@ -69,7 +72,7 @@ def parse():
     return parser.parse_args()
 
 
-def snapshot(args, order, challenge="initial"):
+def snapshot(args, order, challenge):
     if args.collect:
         pod_resources(order, [])
         reservations(order["reserve"])
@@ -78,32 +81,68 @@ def snapshot(args, order, challenge="initial"):
     return read(args.snapshot)
 
 
-def observations(args, order, challenge="initial", since=0):
-    require(args.repo and args.live, "usage")
+def start(args, intent):
+    require(args.state and not os.path.lexists(args.state), "state-already-exists")
     live = read(args.live)
-    comparison = compare(order, args.repo, live, challenge, since)
-    export = snapshot(args, order, challenge)
+    comparison = compare(intent, args.repo, live, starting=True)
+    at = int(time.time())
+    require(0 <= at - live["observed_at"] <= MAX_AGE, "stale-or-future-evidence")
+    with locked(args.state, create=True) as journal:
+        journal.append("start", {"comparison": comparison, "observed_at": live["observed_at"],
+                                 "evidence": live["evidence"], "run": nonce()}, at)
+        return {"stage": "development-only", "head": journal.head, "comparison": comparison}
+
+
+def observations(args, order, frozen, challenge, since, live, export=None, progress=None):
+    comparison = compare(order, args.repo, live, challenge, since, frozen=frozen)
+    check_continuity(frozen, comparison)
+    protected = {frozen["evidence"], comparison["managed_image"]}
+    require(frozen["evidence"] not in reserved(order) and live["evidence"] not in protected,
+            "reused-evidence")
+    if progress is not None and args.collect:
+        require(not progress.attempt["reused"], "reused-evidence")
+    if progress is None or args.collect:
+        export = snapshot(args, order, challenge)
+        if progress is not None:
+            progress.change("collected", {"challenge": challenge, "export": export["evidence"]})
     resources = assess(order, export, challenge, since)
-    require(live["evidence"] != export["evidence"], "reused-evidence")
+    require(export["evidence"] not in protected | {live["evidence"]}, "reused-evidence")
     return {"comparison": comparison, "resources": resources, "live": live["evidence"],
             "export": export["evidence"], "observed_at": max(live["observed_at"], export["observed_at"])}
 
 
 def plan(args, order):
-    require(args.state and not os.path.lexists(args.state), "state-already-exists")
     if args.offline:
-        require(not any((args.repo, args.live, args.snapshot, args.collect,
+        require(not any((order.get("start"), args.repo, args.live, args.snapshot, args.collect,
                          args.context, args.namespace, args.kubeconfig)), "usage")
         pod_resources(order, [])
         reservations(order["reserve"])
-        baseline = None
     else:
-        baseline = observations(args, order)
+        require(args.repo and args.live and (args.snapshot or args.collect), "usage")
+        require(order.get("start") and os.path.isdir(args.state), "start-required")
     binding = fingerprint(order)
-    with locked(args.state, create=True) as journal:
+    with locked(args.state, create=args.offline) as journal:
+        baseline = None
+        if not args.offline:
+            require(len(journal.events) == 1, "state-already-planned")
+            frozen = frozen_start(order, journal)
+            baseline = observations(args, order, frozen, order["start"], journal.events[0]["at"],
+                                    read(args.live))
         journal.append("plan", {"order": binding, "baseline": baseline, "run": nonce()})
         return {"order": binding, "head": journal.head, "baseline": baseline,
                 "planned": len(order["cases"]), "offline": baseline is None}
+
+
+def submitted(path):
+    """Extract each available evidence reference even when its peer is malformed."""
+    try:
+        data = read(path)
+    except (Blocked, *INPUT_ERRORS):
+        return None, None
+    try:
+        return data, digest(data.get("evidence")) if isinstance(data, dict) else None
+    except Blocked:
+        return data, None
 
 
 def gate(args, progress):
@@ -111,15 +150,24 @@ def gate(args, progress):
     require(old is not None, "offline-plan")
     challenge = progress.challenge
     require(challenge, "merge-required")
-    require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
-    progress.change("consume", {"challenge": challenge})
-    since = max(old["observed_at"] + 1, progress.since)
-    fresh = observations(args, progress.order, challenge, since)
-    require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
-    require(old["comparison"] == fresh["comparison"], "release-drift")
-    require(old["resources"] == fresh["resources"], "resource-drift")
-    progress.change("verified", {"challenge": challenge, "live": fresh["live"],
-                                "export": fresh["export"]})
+    live, live_ref = submitted(args.live)
+    export, export_ref = (None, None) if args.collect else submitted(args.snapshot)
+    progress.change("consume", {"challenge": challenge, "live": live_ref, "export": export_ref})
+    try:
+        require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+        require(args.collect or not any((args.context, args.namespace, args.kubeconfig)), "usage")
+        since = max(old["observed_at"] + 1, progress.since)
+        fresh = observations(args, progress.order, progress.start, challenge, since,
+                             live, export, progress)
+        require(not progress.attempt["reused"], "reused-evidence")
+        require(old["comparison"] == fresh["comparison"], "release-drift")
+        require(old["resources"] == fresh["resources"], "resource-drift")
+        require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+    except (Blocked, *INPUT_ERRORS) as error:
+        reason = error.reason if isinstance(error, Blocked) else "invalid-input-or-unavailable"
+        progress.change("rejected", {"challenge": challenge, "reason": reason})
+        raise
+    progress.change("verified", {"challenge": challenge})
     return {"review": "evidence-consistent", "acceptance": progress.summary(),
             "observations": fresh, "head": progress.journal.head}
 
@@ -128,11 +176,14 @@ def run(args):
     command = args.command
     if command == "version":
         return {"version": 1, "tool": tool_version()}
-    order = validate_order(read(args.order))
+    order = validate_order(read(args.order), starting=command == "start")
+    if command == "start":
+        return start(args, order)
+    challenge = order.get("start", "initial")
     if command == "compare":
-        return compare(order, args.repo, read(args.live))
+        return compare(order, args.repo, read(args.live), challenge)
     if command == "resources":
-        return assess(order, snapshot(args, order))
+        return assess(order, snapshot(args, order, challenge), challenge)
     if command == "plan":
         return plan(args, order)
     with locked(args.state) as journal:
@@ -141,11 +192,12 @@ def run(args):
             return dict(progress.summary(), head=journal.head, pending=progress.pending,
                         stopped=progress.stop,
                         next=progress.current() if progress.position < len(progress.steps)
-                        and not progress.pending and not progress.stop else None)
+                        and not progress.pending and not progress.stop and not progress.conflict else None)
+        require(progress.conflict is None, "receipt-conflict")
         if command == "claim":
             return progress.take(read(args.instance), args.write_case, args.write_step)
         if command == "finish":
-            progress.change(command, read(args.result))
+            progress.submit(read(args.result))
             require(not progress.stop, "step-stopped", stopped=progress.stop,
                     head=journal.head, **progress.summary())
         elif command == "resume":
@@ -167,7 +219,7 @@ def main():
     except Blocked as error:
         result = dict(error.details, reason=error.reason)
         code = 2 if error.reason == "usage" else 1
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+    except INPUT_ERRORS:
         result = {"reason": "invalid-input-or-unavailable"}
         code = 1
     sys.stdout.buffer.write(canonical(dict(result, ok=code == 0, deployment_authorized=False)) + b"\n")

@@ -30,10 +30,7 @@ class Delivery(Sandbox):
         self.finish(held, outcome="withheld", code=1)
         self.take("second", code=1)
         self.cli("merge", code=1)
-        proof = {"token": held["token"], "instance": "second", "approval": sha("independent"),
-                 "decision": "not-sent", "checks": [
-                     {"case": held["case"], "step": c["id"], "evidence": sha(c["id"])}
-                     for c in checks]}
+        proof = self.approval(held, "second", checks)
         for invalid in (proof["checks"][:-1], proof["checks"][::-1], [proof["checks"][0]] * 5):
             self.put("proof", dict(proof, checks=invalid))
             self.cli("resume", "--instance", "second", "--proof", "proof", code=1)
@@ -131,14 +128,11 @@ class Delivery(Sandbox):
         self.finish(first, actual=503, code=1)
         self.take(code=1)
         self.cli("resume", "--instance", "first", code=1)
-        self.put("proof", {"token": first["token"], "instance": "second",
-                           "decision": "retry-failed-read", "approval": sha("approval"),
-                           "checks": [{"case": first["case"], "step": first["step"],
-                                       "evidence": sha("review")}]})
+        self.put("proof", self.approval(first, "second", [step()], "retry-failed-read"))
         self.cli("resume", "--instance", "second", "--proof", "proof")
         self.take(code=1)
         second = self.take("second")
-        self.finish(first, code=1)
+        self.assertEqual(self.finish(first, actual=503, code=1)["reason"], "duplicate-finish")
         self.finish(second)
         self.assertEqual(self.cli("merge")["failed_attempts"], 1)
         self.assertIn(b'"actual":503', (self.state / "events").read_bytes())
@@ -160,10 +154,7 @@ class Delivery(Sandbox):
         self.finish(self.take())
         claim = self.take()
         self.finish(claim, outcome="withheld", code=1)
-        check = {"case": claim["case"], "step": claim["step"], "evidence": sha("unsent")}
-        proof = {"token": claim["token"], "instance": "second", "approval": sha("review"),
-                 "decision": "not-sent", "checks": [check]}
-        self.put("proof", proof)
+        self.put("proof", self.approval(claim, "second", [step("check", 403)]))
         self.cli("resume", "--instance", "second", "--proof", "proof")
         self.cli("resume", "--instance", "first", code=1)
         self.take("first", code=1)

@@ -1,8 +1,11 @@
 """Replay the frozen suite, never a directory of result filenames."""
+import time
 from collections import Counter
 
-from .common import digest, fields, fingerprint, identifier, observation, require, reserved
+from .common import (MAX_AGE, Blocked, digest, fields, fingerprint, identifier, observation,
+                     require, reserved)
 from .journal import nonce
+from .provenance import check_continuity, frozen_start
 
 
 class Progress:
@@ -16,17 +19,31 @@ class Progress:
         self.evidence = reserved(order)
         self.tokens = set()
         self.instance = self.pending = self.stop = self.challenge = None
-        self.consumed = None
+        self.attempt = self.conflict = None
+        self.rejected = 0
+        self.results = {}
+        self.approved = {}
+        self.written = set()
         self.awaiting_claim = False
         self.since = 0
-        plan, *events = journal.events
+        events = iter(journal.events)
+        self.start = None
+        if journal.events[0]["action"] == "start":
+            self.start = frozen_start(order, journal)
+            next(events)
+            self.evidence.add(self.start["comparison"]["managed_image"])
+            self.record(self.start["evidence"])
+        plan = next(events, None)
+        require(plan is not None, "plan-required")
         require(plan["action"] == "plan", "missing-plan")
         data = fields(plan["data"], "order baseline run")
         require(data["order"] == self.binding, "order-changed")
         digest(data["run"])
         self.baseline = data["baseline"]
+        require((self.baseline is None) == (self.start is None), "start-required")
         if self.baseline is not None:
             fields(self.baseline, "comparison resources live export observed_at")
+            check_continuity(self.start, self.baseline["comparison"])
             self.record(self.baseline["live"])
             self.record(self.baseline["export"])
         for event in events:
@@ -52,7 +69,10 @@ class Progress:
     def current(self):
         require(self.position < len(self.steps), "suite-complete")
         case, step = self.steps[self.position]
-        return {"case": case, "step": step["id"], "expect": step["expect"], "mode": step["mode"]}
+        info = {"case": case, "step": step["id"], "expect": step["expect"], "mode": step["mode"]}
+        if (case, step["id"]) in self.approved:
+            info["approved_instance"] = self.approved[case, step["id"]]
+        return info
 
     def claim(self, data):
         fields(data, "token case step instance write")
@@ -64,23 +84,46 @@ class Progress:
         self.tokens.add(data["token"])
         previous = self.instance
         self.use(data["instance"])
+        require(current.get("approved_instance", self.instance) == self.instance, "wrong-step-instance")
         require(previous in (None, self.instance), "resume-required")
         self.pending = dict(current, token=data["token"], instance=self.instance)
         self.awaiting_claim = False
 
-    def finish(self, data):
+    @staticmethod
+    def validate_result(data):
         fields(data, "token case step instance evidence outcome actual")
+        digest(data["token"])
+        digest(data["evidence"])
+        if data["outcome"] == "observed":
+            observation(data["actual"])
+        else:
+            require(data["outcome"] in ("failed", "unknown", "withheld") and data["actual"] is None,
+                    "invalid-outcome")
+
+    def submit(self, data):
+        self.validate_result(data)
+        previous = self.results.get(data["token"])
+        if previous:
+            require(previous != data, "duplicate-finish")
+            # A contradiction must survive this failing command, even when
+            # another claim is pending or merge has already issued a challenge.
+            self.change("conflict", data)
+            raise Blocked("receipt-conflict", head=self.journal.head)
+        self.change("finish", data)
+
+    def finish(self, data):
+        self.validate_result(data)
         require(self.pending is not None and all(data[k] == self.pending[k]
                 for k in ("token", "case", "step", "instance")), "wrong-or-finished-claim")
         self.record(data["evidence"])
+        self.results[data["token"]] = data
         outcome, actual = data["outcome"], data["actual"]
         if outcome == "observed":
-            outcome = "passed" if observation(actual) == self.pending["expect"] else "failed"
-        else:
-            require(outcome in ("failed", "unknown", "withheld") and actual is None,
-                    "invalid-outcome")
+            outcome = "passed" if actual == self.pending["expect"] else "failed"
         if outcome == "passed":
             case = self.pending["case"]
+            if self.pending["mode"] == "write":
+                self.written.add(case)
             self.position += 1
             if self.position == len(self.steps) or self.steps[self.position][0] != case:
                 require(case not in self.completed, "duplicate-completion")
@@ -99,18 +142,27 @@ class Progress:
         current = self.current()
         previous = self.instance
         self.use(data["instance"])
+        require(previous == self.instance or current["case"] not in self.written,
+                "write-state-not-transferable")
         proof = data["proof"]
         if self.stop is None:
-            require(proof is None and previous and previous != self.instance and self.position
-                    and self.steps[self.position - 1][0] != current["case"], "not-case-boundary")
+            boundary = self.position and self.steps[self.position - 1][0] != current["case"]
+            returning = current.get("approved_instance") == self.instance
+            require(proof is None and previous and previous != self.instance
+                    and (returning or boundary), "not-case-boundary")
             return
         require(current["mode"] == "read" and self.stop["outcome"] in ("failed", "withheld"),
                 "non-replayable")
         require(proof is not None, "independent-proof-required")
-        fields(proof, "token instance decision approval checks")
+        # The whole statement comes from the independent reviewer. Its order
+        # digest covers the exact candidate, suite and ordered steps, while the
+        # single-use claim token identifies this particular stop within the run.
+        fields(proof, "source order token instance decision checks evidence")
+        require(proof["source"] == "independent-review", "independent-proof-required")
+        require(proof["order"] == self.binding, "wrong-approval-order")
         require(proof["token"] == self.stop["token"] and proof["instance"] == self.instance,
                 "wrong-resume-proof")
-        self.record(proof["approval"])
+        self.record(proof["evidence"])
         # A withheld batch needs independent non-dispatch evidence for *each*
         # remaining read in this case. A known failed read is a different decision.
         withheld = self.stop["outcome"] == "withheld"
@@ -130,6 +182,14 @@ class Progress:
             fields(check, "case step evidence")
             require((check["case"], check["step"]) == pair, "wrong-check")
             self.record(check["evidence"])
+            self.approved[pair] = self.instance
+        if not withheld and previous != self.instance:
+            # A retry can delegate exactly one step. Keep existing approvals,
+            # and return any unassigned remainder of this case to its owner.
+            for case, step in self.steps[self.position + 1:]:
+                if case != current["case"]:
+                    break
+                self.approved.setdefault((case, step["id"]), previous)
         self.stop = None
 
     def summary(self):
@@ -137,34 +197,70 @@ class Progress:
         return {"planned": len(self.order["cases"]), "completed": len(self.completed),
                 "completed_steps": self.position, "failed_attempts": self.failures,
                 "withheld": self.withheld, "by_instance": dict(counts),
+                "conflict": self.conflict is not None, "rejected_reviews": self.rejected,
                 "coverage": fingerprint(list(self.completed)), "offline": self.baseline is None}
 
     def apply(self, action, data, at):
+        require(self.conflict is None, "receipt-conflict")
+        if action == "conflict":
+            self.validate_result(data)
+            original = self.results.get(data["token"])
+            require(original and all(data[k] == original[k] for k in ("instance", "case", "step")),
+                    "wrong-or-finished-claim")
+            require(data != original, "duplicate-finish")
+            self.conflict = data
+            self.challenge = None
+            return
         if action in ("claim", "finish", "resume"):
             getattr(self, action)(data)
             return
-        require(action in ("merge", "consume", "verified"), "unknown-event")
+        require(action in ("merge", "consume", "collected", "verified", "rejected"), "unknown-event")
         require(self.position == len(self.steps) and not self.stop and not self.pending and
                 list(self.completed) == [c["id"] for c in self.order["cases"]], "incomplete-suite")
-        fields(data, "challenge live export" if action == "verified" else "challenge")
+        extra = {"consume": " live export", "collected": " export", "rejected": " reason"}
+        fields(data, "challenge" + extra.get(action, ""))
         challenge = digest(data["challenge"])
         if action == "merge":
             require(challenge not in self.tokens, "duplicate-challenge")
             self.tokens.add(challenge)
-            self.consumed = None
+            if self.attempt is not None:
+                self.rejected += 1  # An interrupted review consumed its evidence.
+                self.attempt = None
             self.challenge, self.since = challenge, at
         elif action == "consume":
-            require(self.challenge == challenge, "already-consumed")
-            self.consumed, self.challenge = challenge, None
+            require(self.challenge == challenge and self.baseline is not None, "already-consumed")
+            self.challenge = None
+            self.attempt = {"challenge": challenge, "reused": False}
+            self.reserve_receipt("live", data["live"])
+            self.reserve_receipt("export", data["export"])
         else:
-            require(self.consumed == challenge and self.baseline is not None, "invalid-review")
-            self.record(data["live"])
-            self.record(data["export"])
-            self.consumed = None
+            require(self.attempt and self.attempt["challenge"] == challenge, "invalid-review")
+            if action == "collected":
+                require(self.attempt["export"] is None, "already-collected")
+                self.reserve_receipt("export", digest(data["export"]))
+                return
+            if action == "verified":
+                require(self.attempt["live"] and self.attempt["export"], "incomplete-review")
+                require(not self.attempt["reused"], "reused-evidence")
+                require(0 <= at - self.since <= MAX_AGE, "expired-challenge")
+            else:
+                identifier(data["reason"])
+                self.rejected += 1
+            self.attempt = None
+
+    def reserve_receipt(self, name, value):
+        # Record both identifiers before checking freshness or comparing facts.
+        # A bad or duplicate first input must not make the other one reusable.
+        if value is not None:
+            if digest(value) in self.evidence or value in self.tokens:
+                self.attempt["reused"] = True
+            self.evidence.add(value)
+        self.attempt[name] = value
 
     def change(self, action, data):
-        self.apply(action, data, 0)
-        self.journal.append(action, data)
+        at = int(time.time())
+        self.apply(action, data, at)
+        self.journal.append(action, data, at)
 
     def take(self, instance, write_case, write_step):
         current = self.current()

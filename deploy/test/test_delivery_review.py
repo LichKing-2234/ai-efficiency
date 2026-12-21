@@ -1,0 +1,222 @@
+"""Denials must survive a new CLI invocation and a later review challenge."""
+import time
+
+from delivery_support import Sandbox, sha, step
+from delivery.common import fingerprint
+from delivery.journal import locked
+
+
+class Review(Sandbox):
+    def contradict(self, claim):
+        result = {k: claim[k] for k in ("token", "instance", "case", "step")}
+        self.put("other", dict(result, outcome="observed", actual=503, evidence=sha("other")))
+        rejected = self.cli("finish", "--result", "other", code=1)
+        self.assertEqual(rejected["reason"], "receipt-conflict")
+
+    def test_duplicate_is_rejected_but_conflict_revokes_an_issued_challenge(self):
+        self.plan()
+        first = self.take()
+        self.finish(first, actual=200)
+        self.assertEqual(self.cli("finish", "--result", "result", code=1)["reason"],
+                         "duplicate-finish")
+        self.refresh()
+        self.contradict(first)
+        status = self.cli("status")
+        self.assertTrue(status["conflict"])
+        self.assertIsNone(status["next"])
+        self.assertEqual(self.gate(1)["reason"], "receipt-conflict")
+        self.cli("resume", "--instance", "second", code=1)
+        self.cli("merge", code=1)
+        self.take(code=1)
+        with locked(self.state) as journal:
+            facts = [e["data"] for e in journal.events if e["action"] in ("finish", "conflict")]
+        self.assertEqual([(f["actual"], f["evidence"]) for f in facts],
+                         [(200, sha(first["token"])), (503, sha("other"))])
+
+    def test_late_conflict_blocks_already_pending_and_subsequent_steps(self):
+        self.o["cases"][0]["steps"].extend([step("second"), step("third")])
+        self.plan()
+        first = self.take()
+        self.finish(first)
+        pending = self.take()
+        self.contradict(first)
+        self.finish(pending, code=1)
+        self.take(code=1)
+        self.assertEqual(self.cli("status")["completed_steps"], 1)
+        self.cli("merge", code=1)
+
+    def resume(self, held, actor, steps, decision="not-sent", code=0):
+        self.put("proof", self.approval(held, actor, steps, decision))
+        return self.cli("resume", "--instance", actor, "--proof", "proof", code=code)
+
+    def test_only_independent_approval_for_this_order_stop_and_checks_can_resume(self):
+        checks = [step(f"deny/{n}", 403) for n in range(5)]
+        self.o["cases"][0]["steps"].extend(checks)
+        self.plan()
+        self.finish(self.take())
+        held = self.take()
+        stopped = self.finish(held, outcome="withheld", code=1)
+        proof = self.approval(held, "second", checks)
+        legacy = {k: proof[k] for k in ("token", "instance", "decision", "checks")}
+        for invalid, reason in (
+            (dict(legacy, approval=sha("bare")), "invalid-fields"),
+            (dict(proof, order=fingerprint(dict(self.o, suite=sha("other")))), "wrong-approval-order"),
+            (dict(proof, order=fingerprint(dict(self.o, candidate=self.base))), "wrong-approval-order"),
+            (dict(proof, source="self"), "independent-proof-required"),
+            (dict(proof, evidence=sha(held["token"])), "reused-evidence"),
+            (dict(proof, token=sha("other-stop")), "wrong-resume-proof"),
+            (dict(proof, instance="first"), "wrong-resume-proof"),
+            (dict(proof, decision="retry-failed-read"), "wrong-decision"),
+            (dict(proof, checks=proof["checks"][::-1]), "wrong-check"),
+        ):
+            self.put("proof", invalid)
+            refused = self.cli("resume", "--instance", "second", "--proof", "proof", code=1)
+            self.assertEqual(refused["reason"], reason)
+        self.assertEqual(self.cli("status")["head"], stopped["head"])
+        self.take("second", code=1)
+        self.resume(held, "second", checks)
+        self.assertEqual(self.take("second")["step"], checks[0]["id"])
+
+    def test_retry_of_one_read_does_not_transfer_the_other_four_approvals(self):
+        checks = [step(f"deny/{n}", 403) for n in range(5)]
+        self.o["cases"][0]["steps"].extend(checks)
+        self.plan()
+        self.put("third", self.instance("third"))
+        self.finish(self.take())
+        held = self.take()
+        self.finish(held, outcome="withheld", code=1)
+        self.resume(held, "second", checks)
+        failed = self.take("second")
+        self.finish(failed, actual=500, code=1)
+        self.resume(failed, "third", checks[:1], "retry-failed-read")
+        self.finish(self.take("third"), actual=403)
+        self.assertEqual(self.take("third", code=1)["reason"], "wrong-step-instance")
+        self.assertEqual(self.cli("status")["next"]["approved_instance"], "second")
+        self.cli("resume", "--instance", "first", code=1)
+        self.cli("merge", code=1)
+        self.cli("resume", "--instance", "second")
+        for check in checks[1:]:
+            current = self.take("second")
+            self.assertEqual(current["step"], check["id"])
+            self.finish(current, actual=403)
+        self.refresh()
+        result = self.gate()["acceptance"]
+        self.assertEqual((result["completed_steps"], result["failed_attempts"]), (6, 1))
+
+    def test_write_then_read_stays_on_the_writing_instance(self):
+        check = step("read", 403)
+        self.o["cases"] = [{"id": "local", "steps": [step("save", mode="write"), check]}]
+        self.plan()
+        write = self.cli("claim", "--instance", "first", "--write-case", "local",
+                         "--write-step", "save")
+        self.finish(write, actual=200)
+        held = self.take()
+        self.finish(held, outcome="withheld", code=1)
+        self.assertEqual(self.resume(held, "second", [check], code=1)["reason"],
+                         "write-state-not-transferable")
+        self.take("second", code=1)
+        self.cli("merge", code=1)
+        self.resume(held, "first", [check])
+        self.finish(self.take(), actual=403)
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["by_instance"], {"first": 1})
+
+    def test_one_failure_retry_does_not_delegate_the_rest_of_the_case(self):
+        steps = [step("one"), step("two")]
+        self.o["cases"][0]["steps"] = steps
+        self.plan()
+        failed = self.take()
+        self.finish(failed, actual=500, code=1)
+        self.resume(failed, "second", steps[:1], "retry-failed-read")
+        self.finish(self.take("second"), actual=200)
+        self.assertEqual(self.take("second", code=1)["reason"], "wrong-step-instance")
+        self.cli("resume", "--instance", "first")
+        self.finish(self.take(), actual=200)
+        self.assertEqual(self.cli("merge")["failed_attempts"], 1)
+
+    def test_rejected_review_spends_both_references_and_rejects_image_aliases(self):
+        self.plan()
+        self.finish(self.take())
+        self.refresh()
+        used = self.x["quotas"]["items"][0]["status"]["used"]
+        used["requests.cpu"] = "8"
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "resource-drift")
+        self.assertEqual(self.gate(1)["reason"], "merge-required")
+        used["requests.cpu"] = "7700m"
+        rejected = [self.live["evidence"], self.x["evidence"]]
+        for i, data in enumerate((self.live, self.x)):
+            for marker in (rejected[i], self.live["managed"]["image"], sha("before")):
+                self.refresh()
+                data["evidence"] = marker
+                self.save()
+                self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_reviews"], 7)
+        with locked(self.state) as journal:
+            self.assertEqual([event["data"]["reason"] for event in journal.events
+                              if event["action"] == "rejected"][0], "resource-drift")
+
+    def test_expired_and_invalid_reviews_reserve_every_available_reference(self):
+        self.plan()
+        self.finish(self.take())
+        challenge = sha("expired")
+        with locked(self.state) as journal:
+            journal.append("merge", {"challenge": challenge}, at=int(time.time()) - 3600)
+        for data, tag in [(self.live, "live"), (self.x, "export")]:
+            data.update(challenge=challenge, evidence=sha("old-" + tag))
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "expired-challenge")
+        self.assertEqual(self.gate(1)["reason"], "merge-required")
+        self.refresh()
+        self.live["evidence"] = sha("old-live")
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        # The second, valid digest of this rejected pair is still consumed.
+        other = self.x["evidence"]
+        self.refresh()
+        self.x["evidence"] = other
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        for malformed, survivor in (("live", self.x), ("export", self.live)):
+            self.refresh()
+            ref = survivor["evidence"]
+            (self.root / malformed).write_text("{")
+            self.gate(1)
+            self.refresh()
+            survivor["evidence"] = ref
+            self.save()
+            self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.live["challenge"] = "wrong"
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "wrong-challenge")
+        ref = self.live["evidence"]
+        self.refresh()
+        self.x["evidence"] = ref
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+
+    def test_early_release_or_resource_failure_cannot_spare_the_peer_or_swap_roles(self):
+        self.plan()
+        self.finish(self.take())
+        used = self.x["quotas"]["items"][0]["status"]["used"]
+        for reason in ("release-drift", "resource-violations"):
+            self.refresh()
+            if reason == "release-drift":
+                self.live["running"][0]["id"] = "changed"
+            else:
+                used["requests.cpu"] = "24"
+            self.save()
+            self.assertEqual(self.gate(1)["reason"], reason)
+            pair = [self.live["evidence"], self.x["evidence"]]
+            self.live["running"][0]["id"] = "one"
+            used["requests.cpu"] = "7700m"
+            for source in (self.live, self.x):
+                for old in pair:
+                    self.refresh()
+                    source["evidence"] = old
+                    self.save()
+                    self.assertEqual(self.gate(1)["reason"], "reused-evidence")
+        self.refresh()
+        self.assertEqual(self.gate()["acceptance"]["rejected_reviews"], 10)

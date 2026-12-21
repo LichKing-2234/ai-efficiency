@@ -72,11 +72,14 @@ class ResourceChecks(unittest.TestCase):
             "limits": {"cpu": "24m", "memory": "153Mi"}})]
         self.pod["overhead"] = {"memory": "1Mi"}
         result = self.check()
-        self.assertEqual(result["pod"]["limits"]["memory"], "154Mi")
-        self.assertEqual(result["pod"]["requests"]["memory"], "129Mi")
+        self.assertEqual(result["pod"]["limits"]["memory"], "153Mi")
+        self.assertEqual(result["pod"]["requests"]["memory"], "128Mi")
+        self.assertEqual(result["quota_usage"]["limits"]["memory"], "154Mi")
+        self.assertEqual(result["quota_usage"]["requests"]["memory"], "129Mi")
+        self.assertEqual(result["quotas"][0]["requests.memory"]["probe"], "129Mi")
         self.assertEqual(result["quotas"][0]["requests.cpu"]["probe"], "20m")
         self.limits.append(policy("LimitRange", "stricter", {"limits": [
-            {"type": "Pod", "max": {"memory": "153Mi"}},
+            {"type": "Pod", "max": {"memory": "152Mi"}},
             {"type": "Container", "min": {"cpu": "11m"}}]}))
         details = self.blocked("resource-violations")
         self.assertEqual([(v["scope"], v["rule"]) for v in details["violations"]],
@@ -194,6 +197,71 @@ class ResourceChecks(unittest.TestCase):
         self.blocked("candidate-probe-mismatch")
 
 
+class PodAccounting(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.pod = self.o["probe"]["spec"]
+        self.main = self.pod["containers"][0]
+        self.rule = {"type": "Pod", "min": {"cpu": "10m"}}
+        self.x["limits"]["items"][0]["spec"]["limits"] = [self.rule]
+        self.x["quotas"]["items"] = []
+
+    def resources(self, code=0):
+        self.save()
+        return self.cli("resources", "--export", "export", code=code)
+
+    def test_pod_min_uses_common_regular_keys_then_init_peak(self):
+        side = dict(self.main, name="helper", resources={"requests": {"memory": "1Mi"}})
+        self.pod["containers"].append(side)
+        result = self.resources(1)
+        self.assertEqual(result["reason"], "resource-violations")
+        self.assertNotIn("cpu", result["pod"]["requests"])
+        self.assertEqual(result["quota_usage"]["requests"]["cpu"], "10m")
+        self.assertEqual(result["violations"][0]["rule"], "min")
+        self.main["resources"]["requests"]["cpu"] = "5m"
+        side["resources"]["requests"]["cpu"] = "5m"
+        self.assertEqual(self.resources()["pod"]["requests"]["cpu"], "10m")
+        side["resources"]["requests"]["cpu"] = "4m"
+        self.resources(1)
+        self.pod["initContainers"] = [dict(self.main, name="init",
+                                           resources={"requests": {"cpu": "11m"}})]
+        self.assertEqual(self.resources()["pod"]["requests"]["cpu"], "11m")
+
+    def test_overhead_never_satisfies_pod_min_but_consumes_quota(self):
+        self.main["resources"]["requests"]["cpu"] = "5m"
+        self.pod["overhead"] = {"cpu": "5m"}
+        failed = self.resources(1)
+        self.assertEqual(failed["pod"]["requests"]["cpu"], "5m")
+        self.assertEqual(failed["quota_usage"]["requests"]["cpu"], "10m")
+        self.rule.update(min={"cpu": "5m"}, max={"cpu": "12m"})
+        self.o["reserve"] = {}
+        self.x["quotas"]["items"] = [quota("bound", {"requests.cpu": "10m", "limits.cpu": "17m"},
+                                           {"requests.cpu": "0", "limits.cpu": "0"})]
+        report = self.resources()
+        self.assertEqual(report["pod"]["limits"]["cpu"], "12m")
+        self.assertEqual(report["quotas"][0]["limits.cpu"]["probe"], "17m")
+        self.assertEqual(report["quotas"][0]["requests.cpu"]["remaining"], "0m")
+        self.x["quotas"]["items"][0]["status"]["used"]["requests.cpu"] = "1m"
+        self.assertEqual(self.resources(1)["violations"][0]["scope"], "ResourceQuota")
+
+    def test_incomplete_object_count_names_fail_even_when_otherwise_irrelevant(self):
+        self.plan()
+        self.finish(self.take())
+        self.refresh()
+        obj = policy("ResourceQuota", "counts", {"hard": {"count/": "0"}})
+        self.x["quotas"]["items"].append(obj)
+        self.save()
+        self.assertEqual(self.gate(1)["reason"], "invalid-quota-name")
+        for name in ("count//pods", "count/pods.", "count/deployments..apps", "count/a/b",
+                     ".storageclass.storage.k8s.io/requests.storage"):
+            obj["spec"]["hard"] = {name: "0"}
+            self.refresh()
+            self.gate(1)
+        obj["spec"]["hard"] = {"count/deployments.apps": "0"}
+        self.refresh()
+        self.assertEqual(self.gate()["review"], "evidence-consistent")
+
+
 class Collector(Sandbox):
     def setUp(self):
         super().setUp()
@@ -251,14 +319,28 @@ print(json.dumps(json.load(open("export"))[kind]))
         self.assertEqual(len(self.output.read_text().splitlines()), 5)
 
     def test_collect_at_plan_and_recheck(self):
-        result = self.cli("plan", "--repo", "app", "--live", "live", *self.args,
-                          state="collected")
-        self.cli("plan", "--repo", "app", "--live", "live", *self.args,
-                 state="collected", code=1)
-        # Use an older equivalent export as the baseline of the second plan.
-        self.assertEqual(result["baseline"]["resources"], self.plan()["baseline"]["resources"])
+        self.start()
+        result = self.install_instances(self.cli("plan", "--repo", "app", "--live", "live", *self.args))
+        self.cli("plan", "--repo", "app", "--live", "live", *self.args, code=1)
+        self.assertEqual(result["baseline"]["resources"],
+                         assess(self.o, self.x, self.o["start"]))
         self.finish(self.take())
         self.refresh()
         checked = self.cli("gate", "--repo", "app", "--live", "live", *self.args)
         self.assertEqual(checked["review"], "evidence-consistent")
         self.assertEqual(len(self.output.read_text().splitlines()), 4)
+
+    def test_drift_or_wrong_collection_scope_stops_before_the_client(self):
+        self.plan()
+        self.finish(self.take())
+        self.refresh()
+        self.live["running"][0]["id"] = "different"
+        self.save()
+        args = ["--repo", "app", "--live", "live"]
+        self.assertEqual(self.cli("gate", *args, *self.args, code=1)["reason"], "release-drift")
+        self.live["running"][0]["id"] = "one"
+        self.refresh()
+        wrong = self.args.copy()
+        wrong[4] = "elsewhere"
+        self.assertEqual(self.cli("gate", *args, *wrong, code=1)["reason"], "wrong-target")
+        self.assertFalse(self.output.exists())

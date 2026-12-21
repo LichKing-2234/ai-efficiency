@@ -4,7 +4,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .common import decode, envelope, fields, fingerprint, identifier, require
+from .common import decode, envelope, fields, fingerprint, identifier, label, require
 from .quantities import RESOURCES, SIDES, amount, display, pod_resources, quantity, resources
 
 
@@ -21,7 +21,8 @@ def collect(order, context, namespace, kubeconfig, challenge):
             ["kubectl", "--context=" + context, "--namespace=" + namespace,
              "--kubeconfig=" + kubeconfig, "--request-timeout=15s", "get",
              "--raw=/api/v1/namespaces/" + namespace + "/" + resource],
-            env={"PATH": os.environ["PATH"], "KUBECTL_KUBERC": "false"},
+            env={"PATH": os.environ["PATH"], "KUBECTL_KUBERC": "false", "GIT_ALLOW_PROTOCOL": "",
+                 "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
         require(result.returncode == 0, "collection-failed")
         data[key] = decode(result.stdout)
@@ -84,30 +85,33 @@ def limit_rules(items, applied):
     return rules
 
 
-def evaluate_limits(scope, index, usage, rules, violations, members=()):
-    result = {s: {k: display(k, v) for k, v in usage[s].items()} for s in SIDES}
+def amounts(usage):
+    return {s: {k: display(k, v) for k, v in usage[s].items()} for s in SIDES}
+
+
+def evaluate_limits(scope, index, usage, rules, violations):
     ratios = {}
     for key in RESOURCES:
         req = usage["requests"].get(key)
         limit = usage["limits"].get(key)
-        unbounded = any(key not in c["limits"] for c in members)
-        if req and limit is not None and not unbounded:
+        if req and limit is not None:
             ratios[key] = str(limit / req)
         for rule in rules:
             minimum = rule.get("min", {}).get(key)
             maximum = rule.get("max", {}).get(key)
             ratio = rule.get("maxLimitRequestRatio", {}).get(key)
             for name, bound, violated in (
-                ("min", minimum, minimum is not None and (req is None or req < minimum)),
+                ("min", minimum, minimum is not None and
+                 (req is None or req < minimum or (limit is not None and limit < minimum))),
                 ("max", maximum, maximum is not None and
-                 (unbounded or limit is None or limit > maximum)),
+                 (limit is None or limit > maximum or (req is not None and req > maximum))),
                 ("ratio", ratio, ratio is not None and
-                 (unbounded or not req or not limit or limit > req * ratio)),
+                 (not req or not limit or limit > req * ratio)),
             ):
                 if violated:
                     violations.append({"scope": scope, "index": index, "resource": key, "rule": name,
                                        "bound": str(bound) if name == "ratio" else display(key, bound)})
-    return dict(result, ratios=ratios)
+    return dict(amounts(usage), ratios=ratios)
 
 
 def selector_matches(spec, pod, containers):
@@ -153,19 +157,26 @@ for resource in RESOURCES:
         QUOTA[side + "." + resource] = (side, resource)
 
 
-def pod_keys(hard):
-    require(type(hard) is dict and hard, "empty-quota")
-    for key in hard:
+def pod_keys(series):
+    require(type(series) is dict, "invalid-quota")
+    for key in series:
         if key in QUOTA:
             yield key
-        elif (key in ("configmaps", "secrets", "replicationcontrollers", "services",
-                      "services.nodeports", "services.loadbalancers", "persistentvolumeclaims",
-                      "requests.storage") or key.startswith("count/") or
-              key.endswith((".storageclass.storage.k8s.io/requests.storage",
-                            ".storageclass.storage.k8s.io/persistentvolumeclaims"))):
+        elif key in ("configmaps", "secrets", "replicationcontrollers", "services",
+                     "services.nodeports", "services.loadbalancers", "persistentvolumeclaims",
+                     "requests.storage"):
             continue
         else:
-            require(False, "unknown-quota-resource")
+            # Validate object-count and PVC class names before excluding them.
+            if key.startswith("count/"):
+                name = key[len("count/"):]
+            else:
+                name, sep, suffix = key.partition(".storageclass.storage.k8s.io/")
+                require(sep and suffix in ("requests.storage", "persistentvolumeclaims"),
+                        "unknown-quota-resource")
+            require(0 < len(name) <= 253, "invalid-quota-name")
+            for part in name.split("."):
+                label(part)
 
 
 def reservations(raw):
@@ -182,7 +193,7 @@ def evaluate_quota(obj, spec, keys, containers, total, reserve, violations, inde
     status = fields(obj.get("status"), "hard used")
     hard, used = status["hard"], status["used"]
     require(type(hard) is dict and type(used) is dict and
-            hard.keys() == spec["hard"].keys() and set(keys) == used.keys() & QUOTA.keys(),
+            hard.keys() == spec["hard"].keys() and set(keys) == set(pod_keys(used)),
             "incomplete-quota")
     report = {}
     for key in keys:
@@ -213,25 +224,26 @@ def assess(order, data, challenge="initial", since=0):
     quotas = objects(data["quotas"], "ResourceQuota", ns)
     applied = []
     rules = limit_rules(limits, applied)
-    containers, total = pod_resources(order, rules["Container"])
+    containers, bounds, cost = pod_resources(order, rules["Container"])
     reserve = reservations(order["reserve"])
     violations = []
     report = {"containers": [evaluate_limits("Container", i, usage, rules["Container"], violations)
                              for i, usage in enumerate(containers)],
-              "pod": evaluate_limits("Pod", 0, total, rules["Pod"], violations, containers),
+              "pod": evaluate_limits("Pod", 0, bounds, rules["Pod"], violations),
+              "quota_usage": amounts(cost),
               "quotas": [], "violations": violations}
     for obj in quotas:
         spec = fields(obj["spec"], "hard", "scopes scopeSelector")
+        require(spec["hard"], "empty-quota")
         keys = list(pod_keys(spec["hard"]))
         if not keys and "status" in obj:
             # A previous Pod quota can still be enforced while a spec change settles.
             status = fields(obj["status"], "", "hard used")
             for series in status.values():
-                require(type(series) is dict and not series.keys() & QUOTA.keys(),
-                        "unobserved-quota-change")
+                require(not list(pod_keys(series)), "unobserved-quota-change")
         if keys and selector_matches(spec, order["probe"]["spec"], containers):
             index = len(report["quotas"])
-            report["quotas"].append(evaluate_quota(obj, spec, keys, containers, total,
+            report["quotas"].append(evaluate_quota(obj, spec, keys, containers, cost,
                                                   reserve, violations, index))
             applied.append((obj["metadata"]["name"], obj["metadata"].get("uid"),
                             spec.get("scopes"), spec.get("scopeSelector")))

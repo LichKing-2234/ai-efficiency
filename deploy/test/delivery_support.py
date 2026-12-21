@@ -65,6 +65,8 @@ def snapshot(target):
 
 
 class Sandbox(unittest.TestCase):
+    executable = CLI
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -77,11 +79,13 @@ class Sandbox(unittest.TestCase):
         (self.bin / "git").symlink_to(shutil.which("git"))
         self.env = {"HOME": str(self.root), "PATH": str(self.bin), "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
-                    "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
+                    "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
+                    "GIT_NO_REPLACE_OBJECTS": "1"}
         self.repo.mkdir()
         hooks = self.root / "empty-hooks"
         hooks.mkdir()
-        self.git("init", "-q", "--template=", "--initial-branch=main")
+        self.git("-c", "core.hooksPath=" + str(hooks), "init", "-q", "--template=",
+                 "--initial-branch=main")
         self.git("config", "core.hooksPath", str(hooks))
         self.git("config", "user.name", "alice")
         self.git("config", "user.email", "alice@example.com")
@@ -97,7 +101,8 @@ class Sandbox(unittest.TestCase):
         self.save()
 
     def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.repo, env=self.env, capture_output=True,
+        return subprocess.run(["git", "--no-lazy-fetch", "--no-replace-objects", *args],
+                              cwd=self.repo, env=self.env, capture_output=True, timeout=30,
                               text=True, check=True).stdout.strip()
 
     def commit(self, message):
@@ -113,9 +118,9 @@ class Sandbox(unittest.TestCase):
         self.put("export", self.x)
 
     def cli(self, command, *args, code=0, state="state"):
-        cmd = [CLI, command]
+        cmd = [self.executable, command]
         if command != "version":
-            cmd += ["--order", "order"]
+            cmd += ["--order", "intent" if command == "start" else "order"]
         if command not in ("version", "compare", "resources"):
             cmd += ["--state", state]
         result = subprocess.run([*cmd, *args], cwd=self.root, env=self.env,
@@ -132,17 +137,50 @@ class Sandbox(unittest.TestCase):
                 "suite": self.o["suite"], "fixture": self.o["fixture"],
                 "environment": self.o["environment"], "evidence": sha("instance-" + name)}
 
-    def plan(self, offline=False):
+    def before_build(self, base=None):
+        intent = {k: self.o[k] for k in ("version", "tool", "target")}
+        intent["base"] = base or self.live["managed"]["commit"]
+        self.put("intent", intent)
+        before = {k: v for k, v in self.live.items() if k != "build"}
+        before.update(challenge="initial", observed_at=int(time.time()) - 5, evidence=sha("before"))
+        self.put("before", before)
+
+    def start(self, base=None, state="state"):
+        self.before_build(base)
+        receipt = self.cli("start", "--repo", "app", "--live", "before", state=state)
+        self.o["start"] = receipt["head"]
+        for data in (self.live, self.x):
+            data.update(challenge=receipt["head"], observed_at=int(time.time()))
         self.save()
-        args = ["--offline"] if offline else ["--repo", "app", "--live", "live", "--export", "export"]
-        result = self.cli("plan", *args)
+        return receipt
+
+    def plan(self, offline=False):
+        if offline:
+            self.save()
+        else:
+            self.start()
+        return self.install_instances(self.cli("plan", "--offline") if offline else self.formal())
+
+    def formal(self, repo="app", code=0):
+        self.save()
+        return self.cli("plan", "--repo", repo, "--live", "live", "--export", "export", code=code)
+
+    def install_instances(self, result):
         self.binding = result["order"]
+        self.initial_time = result["baseline"]["observed_at"] if result["baseline"] else 0
         self.put("first", self.instance("first"))
         self.put("second", self.instance("second"))
         return result
 
     def take(self, instance="first", code=0):
         return self.cli("claim", "--instance", instance, code=code)
+
+    def approval(self, held, actor, steps, decision="not-sent"):
+        return {"source": "independent-review", "order": self.binding,
+                "token": held["token"], "instance": actor, "decision": decision,
+                "evidence": sha("review-" + held["token"]),
+                "checks": [{"case": held["case"], "step": s["id"],
+                            "evidence": sha(held["token"] + s["id"])} for s in steps]}
 
     def finish(self, claim, outcome="observed", actual=None, code=0):
         result = {k: claim[k] for k in ("token", "instance", "case", "step")}
@@ -153,6 +191,9 @@ class Sandbox(unittest.TestCase):
 
     def refresh(self):
         challenge = self.cli("merge")["challenge"]
+        # Receipts use whole seconds. A recheck must be strictly newer than plan.
+        if int(time.time()) <= self.initial_time:
+            time.sleep(max(0, self.initial_time + 1 - time.time()))
         for name, data in [("live", self.live), ("export", self.x)]:
             data.update(challenge=challenge, observed_at=int(time.time()), evidence=sha(name + challenge))
         self.save()

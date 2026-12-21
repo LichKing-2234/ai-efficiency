@@ -22,11 +22,12 @@ It also provides two non-production local validation paths inspired by `sub2api`
 
 ## AE platform delivery checks
 
-Start the [AE delivery workflow](ae-delivery.md) with `deploy/ae-delivery version`.
-Pin the application checkout, commit, image and target separately. Keep the initial
-comparison and acceptance journal in a private directory. Before release, run
-`merge` and supply fresh observations to `gate`. This entry point never deploys,
-grants approval or replaces the runtime checks below.
+Follow the [AE delivery workflow](ae-delivery.md) before development. Check the
+trusted tool with `deploy/ae-delivery version`, then run `start` on the intended
+base in a separate application checkout. Keep its receipt and private journal.
+After building, use `plan` to check the candidate against that base and fresh
+observations. Before release, run `merge` and supply new evidence to `gate`.
+This entry point never deploys, grants approval or replaces the runtime checks below.
 
 ## Developer CLI
 
