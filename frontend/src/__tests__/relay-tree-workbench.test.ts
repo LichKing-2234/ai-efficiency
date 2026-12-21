@@ -554,19 +554,62 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.emitted('remove-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 0 })
   })
 
-  it('emits a reviewed rename for an existing target group', async () => {
+  it('edits only the selected group when two departments share an assignment index', async () => {
+    const productMapping = {
+      ...mapping,
+      id: 10,
+      department_id: 'dept-product',
+      department_name: '产品部',
+      group_ids: [102],
+      member_assignments: {},
+    }
+    const productPlan = {
+      ...plan,
+      department_id: productMapping.department_id,
+      department_name: productMapping.department_name,
+      assignments: [{ ...plan.assignments[0], target_group_id: 102, target_group_name: '基础资源-02' }],
+    }
     const wrapper = mount(RelayTreeWorkbench, {
+      attachTo: document.body,
       props: {
-        mappings: [mapping], providers, plan, activeMappingId: 9,
+        mappings: [mapping, productMapping], providers, plan, activeMappingId: 9,
         selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
         selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
       },
     })
-    await wrapper.find('[data-testid="tree-group-rename-trigger-9-0"]').trigger('click')
-    const input = wrapper.find('[data-testid="tree-group-rename-9-0"]')
+    const firstGroup = wrapper.get('[data-testid="tree-group-9-0"]')
+    const productGroup = wrapper.get('[data-testid="tree-group-10-0"]')
+    await firstGroup.get('[data-testid="tree-group-rename-trigger-9-0"]').trigger('click')
+    const input = firstGroup.get('[data-testid="tree-group-rename-9-0"]')
+    expect(productGroup.find('[data-testid="tree-group-rename-10-0"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(input.element)
+    expect(productGroup.text()).toContain('基础资源-02')
     await input.setValue('基础资源-新')
     await input.trigger('keydown.enter')
-    expect(wrapper.emitted('rename-group')?.[0]).toEqual([0, '基础资源-新'])
+    await input.trigger('blur')
+    expect(wrapper.emitted('rename-group')).toEqual([[{ mappingId: 9, index: 0, name: '基础资源-新' }]])
+
+    await firstGroup.get('[data-testid="tree-group-rename-trigger-9-0"]').trigger('click')
+    await firstGroup.get('[data-testid="tree-group-rename-9-0"]').setValue('切换方案前未提交')
+    await wrapper.setProps({ activeMappingId: 10, plan: productPlan })
+    expect(wrapper.find('input[data-testid^="tree-group-rename-"]').exists()).toBe(false)
+
+    await productGroup.get('[data-testid="tree-group-rename-trigger-10-0"]').trigger('click')
+    const productInput = productGroup.get('[data-testid="tree-group-rename-10-0"]')
+    expect(firstGroup.find('[data-testid="tree-group-rename-9-0"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(productInput.element)
+    await productInput.setValue('产品部-新')
+    await productInput.trigger('keydown.esc')
+    await productInput.trigger('blur')
+    expect(wrapper.emitted('rename-group')).toHaveLength(1)
+    expect(productGroup.text()).toContain('基础资源-02')
+
+    await productGroup.get('[data-testid="tree-group-rename-trigger-10-0"]').trigger('click')
+    const nextInput = productGroup.get('[data-testid="tree-group-rename-10-0"]')
+    await nextInput.setValue('产品部-新')
+    await nextInput.trigger('blur')
+    expect(wrapper.emitted('rename-group')?.[1]).toEqual([{ mappingId: 10, index: 0, name: '产品部-新' }])
+    wrapper.unmount()
   })
 
 })

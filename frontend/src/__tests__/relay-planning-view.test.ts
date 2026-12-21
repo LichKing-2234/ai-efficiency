@@ -2176,6 +2176,45 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
+	it('stages and undoes an existing mapping rename without changing another department', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const productMapping = {
+			...structuredClone(existingMapping),
+			id: 10,
+			department_id: 'dept-product',
+			department_name: '产品部',
+			group_ids: [102],
+			member_assignments: {},
+		}
+		const { wrapper, relayPlanning } = await mountView([structuredClone(existingMapping), productMapping], false)
+		const originalName = plan.assignments[0].target_group_name
+		const replan = structuredClone({
+			...plan,
+			mapping_id: 9,
+			assignments: [{ ...plan.assignments[0], target_group_id: 101, current_target_group_name: originalName }],
+		})
+		relayPlanning.previewRelayReplan.mockResolvedValue({ data: { data: replan } })
+		await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+		await flushPromises()
+		const target = wrapper.get('[data-testid="tree-group-head-9-0"]')
+		const neighbor = wrapper.get('[data-testid="tree-group-head-10-0"]')
+		const neighborBefore = neighbor.text()
+		await target.get('[data-testid="tree-group-rename-trigger-9-0"]').trigger('click')
+		const input = target.get('[data-testid="tree-group-rename-9-0"]')
+		await input.setValue('SDK Framework-openai-renamed')
+		await input.trigger('keydown.enter')
+		expect(target.text()).toContain('SDK Framework-openai-renamed')
+		expect(neighbor.text()).toBe(neighborBefore)
+		expect(wrapper.text()).toContain('预览改动（1 处改动）')
+
+		await wrapper.get('[data-testid="tree-undo"]').trigger('click')
+		expect(target.text()).toContain(originalName)
+		expect(neighbor.text()).toBe(neighborBefore)
+		expect(wrapper.text()).not.toContain('预览改动（1 处改动）')
+		expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
+		window.history.replaceState({}, '', '/')
+	})
+
 	it('moves members and accounts between groups from the tree', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const accountA = { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }
@@ -2283,6 +2322,14 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 		expect(relayPlanning.previewRelayPlan).toHaveBeenCalled()
 		expect(wrapper.find('[data-testid="wizard-group-card"]').exists()).toBe(true)
+		const draftGroup = wrapper.get('[data-testid="tree-group-head-new-0"]')
+		await draftGroup.get('[data-testid="tree-group-rename-trigger-new-0"]').trigger('click')
+		const draftName = draftGroup.get('[data-testid="tree-group-rename-new-0"]')
+		await draftName.setValue('SDK Framework-openai-draft')
+		await draftName.trigger('blur')
+		expect(draftGroup.text()).toContain('SDK Framework-openai-draft')
+		await wrapper.get('[data-testid="tree-undo"]').trigger('click')
+		expect(draftGroup.text()).toContain('SDK Framework-openai-01')
 		const treeAction = wrapper.findAll('button').find((button) => button.text().includes('预览改动（3 处改动）'))
 		expect(treeAction).toBeTruthy()
 		await treeAction!.trigger('click')

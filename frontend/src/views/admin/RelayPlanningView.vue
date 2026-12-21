@@ -777,9 +777,10 @@ function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy
 	moveCandidate(payload.userID, payload.assignmentIndex)
 }
 
-function renameTreeGroup(index: number, name: string) {
+function renameTreeGroup({ mappingId, index, name }: { mappingId: number | null; index: number; name: string }) {
+	if (mappingId !== activeMappingID.value || reviewLocked.value) return
 	const assignment = plan.value?.assignments.find((item) => item.index === index)
-	if (!assignment || reviewLocked.value) return
+	if (!assignment) return
 	const nextName = name.trim()
 	if (!nextName || nextName === assignment.target_group_name) return
 	pushTreeUndo()
