@@ -14,6 +14,9 @@ from .acceptance import Progress
 from .common import (PLATFORMS, PROJECTIONS, REVIEW_ROLES, ROOT, UNAVAILABLE, Blocked, canonical,
                      decode, envelope_fields, fingerprint, invalid_fields, require,
                      response_bytes, sha256, tool_files, tool_version, version_result)
+from .provenance import CONTINUITY_FIELDS, GraphFailure
+from .quantities import RESOURCES
+from .resources import QUOTA
 
 
 @dataclass(frozen=True)
@@ -116,10 +119,39 @@ def declared_text(node):
     return set()
 
 
+def fixed_details(module, keywords):
+    """Expand only the closed field domains used by the corresponding validators."""
+    if all(kw.arg and isinstance(kw.value, ast.Constant) for kw in keywords):
+        yield {kw.arg: kw.value.value for kw in keywords}
+        return
+    if not all(isinstance(kw.value, ast.Name) for kw in keywords):
+        return
+    keys = {kw.arg for kw in keywords}
+    if module == "provenance" and keys == {"field"}:
+        for field in CONTINUITY_FIELDS:
+            yield {"field": field}
+    elif module == "resources" and keys == {"projection"}:
+        for projection in PROJECTIONS:
+            yield {"projection": projection}
+    elif module == "quantities" and keys == {"resource"}:
+        for resource in RESOURCES:
+            yield {"resource": resource}
+    elif module == "resources" and keys == {"resource", "side"}:
+        for side, resource in set(QUOTA.values()):
+            if side != "count":
+                yield {"resource": resource, "side": side}
+
+
 @lru_cache(maxsize=1)
 def fixed_rejections():
-    """Serialize pinned, argument-independent failures using the same schemas as validation."""
+    """Serialize only fixed refusal shapes and closed fields from the pinned validators."""
     replies = {response_bytes({"reason": UNAVAILABLE}, False)}
+    for failure in GraphFailure:
+        replies.add(response_bytes(failure.response(), False))
+        # Keep the reason-only declarations already reserved by v1. The Git
+        # helper's default was never a standalone literal in that index.
+        if failure is not GraphFailure.UNAVAILABLE:
+            replies.add(response_bytes({"reason": failure.value}, False))
     required = {" ".join(keys) for keys in (PLATFORMS, PROJECTIONS, REVIEW_ROLES)}
     required.update(Progress.REVIEW_FIELDS.values())
     required.update(change.required_fields for change in MUTATIONS.values())
@@ -127,18 +159,23 @@ def fixed_rejections():
         if path.suffix == ".json":
             continue
         for node in ast.walk(ast.parse(path.read_bytes())):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            if not isinstance(node, ast.Call):
                 continue
-            name = node.func.id
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+            elif (path.stem == "acceptance" and isinstance(node.func, ast.Attribute)
+                  and node.func.attr == "issue"):
+                name = "issue"  # Progress.issue passes its second argument through to require.
+            else:
+                continue
             if name == "fields":
                 required.update(declared_text(node.args[1]))
             elif name == "envelope":
                 required.update(envelope_fields(extra) for extra in declared_text(node.args[2]))
-            elif len(node.args) == {"require": 2, "Blocked": 1}.get(name) and all(
-                    kw.arg and isinstance(kw.value, ast.Constant) for kw in node.keywords):
-                details = {kw.arg: kw.value.value for kw in node.keywords}
+            elif len(node.args) == {"require": 2, "Blocked": 1, "issue": 2}.get(name):
                 for reason in declared_text(node.args[-1]):
-                    replies.add(response_bytes(dict(details, reason=reason), False))
+                    for details in fixed_details(path.stem, node.keywords):
+                        replies.add(response_bytes(dict(details, reason=reason), False))
     replies.update(response_bytes(invalid_fields(keys), False) for keys in required)
     return frozenset(replies)
 

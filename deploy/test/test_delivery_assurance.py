@@ -17,7 +17,7 @@ from delivery.acceptance import Progress
 from delivery.assurance import (CRITERIA, FIXTURES, application_references, check_trial_reuse,
                                 validate_criteria)
 from delivery.common import Blocked, canonical, decode, fingerprint, read, tool_version
-from delivery.experiments import Copy, MUTATIONS, Mutation, ResponseIndex, experiment
+from delivery.experiments import Copy, MUTATIONS, Mutation, ResponseIndex, experiment, fixed_rejections
 from delivery.journal import locked
 from delivery.peers import sha256
 from delivery.trials import Trial, observe
@@ -656,12 +656,13 @@ class AssuranceCLI(Sandbox):
             app.cli("finish", "--result", "result")
         return suite
 
-    def completed_application(self, values=(200, 403), proofs=None, *, text="private rows stay private"):
+    def completed_application(self, values=(200, 403), proofs=None, *, text="private rows stay private",
+                              executor=sha("business executor")):
         app, _, run = self.separate_application()
         names = ("allowed", "denied")
         cases = [{"id": name, "steps": [step("read", v)]} for name, v in zip(names, values)]
         results = zip(values, proofs or [sha("receipt " + name) for name in names])
-        suite = self.install_application(app, cases, results, sha("business executor"), "access", text)
+        suite = self.install_application(app, cases, results, executor, "access", text)
         return app, suite, run
 
     def test_application_reviews_cannot_borrow_tool_observations(self):
@@ -729,6 +730,125 @@ class AssuranceCLI(Sandbox):
                 app, suite, run = self.completed_application(values, proofs)
                 self.assertEqual(run(self.application_reports(app, suite))["reason"],
                                  "tool-observation-in-application")
+
+    def graph_failure(self, reason, repo, oid=None):
+        self.before_build(oid)
+        self.o["candidate"] = self.live["build"]["commit"] = oid or self.candidate
+        self.save()
+        expected = canonical(dict(ok=False, deployment_authorized=False, reason=reason, left=None,
+                                  right=None, covered=None, commit_graph="unverified")) + b"\n"
+        for command in (["start", "--order", "intent", "--live", "before", "--state", "state"],
+                        ["compare", "--order", "order", "--live", "live"]):
+            result = subprocess.run([self.executable, *command, "--repo", repo], cwd=self.root, env=self.env,
+                                    capture_output=True, timeout=30)
+            self.assertEqual((result.returncode, result.stderr, result.stdout), (1, b"", expected))
+            self.assertFalse(self.state.exists())
+        return result.stdout
+
+    def test_fixed_graph_responses_match_start_and_compare(self):
+        # Valid graphs and refusals with counts belong only to the measured run.
+        index = ResponseIndex(self.subject["tool"])
+        for code, oid in ((0, self.candidate), (1, self.base)):
+            self.o["candidate"] = self.live["build"]["commit"] = oid
+            self.live["managed"]["commit"] = self.live["running"][0]["commit"] = self.candidate
+            self.save()
+            actual = self.cli("compare", "--repo", "app", "--live", "live", code=code)
+            self.assertEqual((actual["commit_graph"], actual["left"]), ("complete", code))
+            self.assertNotIn(fingerprint(actual), index.fixed)
+        sub = self.repo / "subdir"
+        sub.mkdir()
+        tag = self.root / "example"
+        tag.write_text(f"object {self.base}\ntype commit\ntag example\n"
+                       "tagger alice <alice@example.com> 1700000000 +0000\n\nexample\n")
+        # A tag peels to a different commit ID. A tree cannot be peeled at all.
+        oid = self.git("hash-object", "-w", "-t", "tag", str(tag))
+        gitdir = self.repo / ".git"
+        observed = {
+            self.graph_failure("explicit-application-checkout-required", self.root / "order"),
+            self.graph_failure("invalid-repo-root", sub),
+            self.graph_failure("unavailable-commit-graph", self.root),
+            self.graph_failure("unavailable-commit-graph", self.repo, self.git("rev-parse", "HEAD^{tree}")),
+            self.graph_failure("not-a-commit", self.repo, oid),
+        }
+        (gitdir / "shallow").write_text(self.base + "\n")
+        observed.add(self.graph_failure("shallow-graph", self.repo))
+        (gitdir / "shallow").unlink()
+        (gitdir / "info").mkdir(exist_ok=True)
+        (gitdir / "info/grafts").touch()
+        observed.add(self.graph_failure("rewritten-graph", self.repo))
+        self.assertEqual(observed, {raw for raw in fixed_rejections() if "commit_graph" in decode(raw)})
+        for raw in observed:
+            digests = {sha256(raw[:-1]), sha256(raw)}
+            self.assertTrue(digests <= index.fixed)
+            self.assertEqual(index.identities(digests), {sha256(raw[:-1])})
+
+    def test_graph_rejections_cannot_supply_independence_or_a_new_observation(self):
+        # Two digests alone, without an original body in either review.
+        raw = self.graph_failure("unavailable-commit-graph", self.root)
+        body, line = sha256(raw[:-1]), sha256(raw)
+        bundle = self.root / "graph-reviews"
+        bundle.mkdir(mode=0o700)
+
+        def reject(docs, reason):
+            result = self.run_assure("--reviews", bundle, "--round", docs["index"]["round"],
+                                     "--anchor", seal(bundle, docs), code=1)
+            self.assertEqual(result["reason"], reason)
+
+        docs = structured(example(self.subject))
+        first, second = docs["first.report"], docs["second.report"]
+        first["checks"]["AC1"]["observed"] = body
+        second["checks"]["AC1"] = dict(first["checks"]["AC1"], observed=line)
+        reject(docs, "non-independent-review")
+        docs = structured(example(self.subject))
+        docs["first.report"]["findings"][0]["evidence"]["observed"] = line
+        docs["decision"]["resolutions"][0]["evidence"]["observed"] = body
+        reject(docs, "reused-finding-evidence")
+        docs = structured(example(self.subject))
+        docs["second.report"]["checks"]["AC3"]["check"] = body
+        docs["decision"]["evidence"]["observed"] = line
+        reject(docs, "reused-finding-evidence")
+
+    def test_fixed_graph_responses_are_not_application_evidence(self):
+        raw = self.graph_failure("explicit-application-checkout-required", self.root / "order")
+        body, line = sha256(raw[:-1]), sha256(raw)
+        app, suite, run = self.completed_application()
+        docs = self.application_reports(app, suite)
+        for value in (raw[:-1].decode(), body, line):
+            with self.subTest(value=value), patch.dict(docs["decision"]["evidence"], observed=value):
+                self.assertEqual(run(docs)["reason"], "tool-observation-in-application")
+        docs["decision"]["evidence"]["observed"] = "different evidence for " + raw[:-1].decode()
+        self.assertEqual(run(docs, code=0)["quality"], "evidence-consistent")
+        for kwargs in (dict(executor=body), dict(text=raw[:-1].decode()),
+                       dict(values=(body, line)), dict(proofs=(line, body))):
+            with self.subTest(kwargs=kwargs):
+                app, suite, run = self.completed_application(**kwargs)
+                self.assertEqual(run(self.application_reports(app, suite))["reason"],
+                                 "tool-observation-in-application")
+
+    def test_indirect_rejections_use_only_closed_protocol_fields(self):
+        index = ResponseIndex(self.subject["tool"])
+
+        def registered(reason, **details):
+            raw = canonical(dict(details, reason=reason, ok=False, deployment_authorized=False))
+            body, line = sha256(raw), sha256(raw + b"\n")
+            self.assertEqual(index.identities((line, body)), {body})
+            self.assertTrue({line, body} <= index.fixed)
+
+        for reason in ("duplicate-claim", "duplicate-challenge"):
+            registered(reason)
+        for key in ("repo", "tool", "target", "base", "live", "managed_image", "inventory"):
+            registered("release-drift", field=key)
+        for key in ("annotations", "scheduling", "security"):
+            registered("unverified-projection", projection=key)
+        for key in ("cpu", "memory", "ephemeral-storage"):
+            registered("ambiguous-default", resource=key)
+            registered("request-exceeds-limit", resource=key)
+            for side in ("requests", "limits"):
+                registered("missing-quota-resource", resource=key, side=side)
+        for other in (dict(reason="missing-quota-resource", resource="pods", side="count"),
+                      dict(reason="release-drift", field="row_id"),
+                      dict(reason="resource-violations", violations=[])):
+            self.assertNotIn(fingerprint(dict(other, ok=False, deployment_authorized=False)), index.fixed)
 
     def test_required_field_responses_are_tool_material_in_both_encodings(self):
         app, _, run = self.separate_application()
