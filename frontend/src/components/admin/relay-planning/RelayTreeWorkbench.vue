@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { relayPlanningContainment } from '@/api/relayPlanning'
 import type {
   RelayPlanningAccount,
@@ -99,7 +99,7 @@ const emit = defineEmits<{
   'retarget-member-transfer': [payload: PendingMemberRetarget]
   'transfer-account': [payload: PendingAccountTransferPayload]
   'retarget-account-transfer': [payload: PendingAccountRetarget]
-  'rename-group': [index: number, name: string]
+  'rename-group': [payload: { mappingId: number | null; index: number; name: string }]
   'remove-account': [payload: { accountID: number; assignmentIndex: number }]
   'remove-member': [userID: number]
   'set-removal-source': [userID: number, groupID: number]
@@ -132,8 +132,8 @@ const draggingPendingTransferID = ref<string | null>(null)
 const pendingAccountDrag = ref<{ account: RelayPlanningAccount; sourceMappingID: number; sourceGroupIndex: number; transferID: string | null } | null>(null)
 const dragMode = ref<'move' | 'copy'>('move')
 const dragCopy = ref(false)
-const editingGroupIndex = ref<number | null>(null)
-const editingGroupName = ref('')
+const editingGroup = ref<{ key: string; name: string } | null>(null)
+const renameInputs = ref<HTMLInputElement[]>([])
 const pendingExpandIndex = ref<number | null>(null)
 const pendingPlatformKey = ref<string | null>(null)
 
@@ -560,18 +560,21 @@ function isExpanded(platform: TreePlatform, group: TreeGroup): boolean {
   return expandedGroups.value.has(`${platform.key}:${group.index}`)
 }
 
-function beginRename(group: TreeGroup) {
-  editingGroupIndex.value = group.index
-  editingGroupName.value = group.name
+async function beginRename(platform: TreePlatform, group: TreeGroup) {
+  const key = groupKey(platform, group)
+  editingGroup.value = { key, name: group.name }
+  await nextTick()
+  if (editingGroup.value?.key === key) renameInputs.value[0]?.focus()
 }
 
-function commitRename() {
-  const index = editingGroupIndex.value
-  if (index === null) return
-  const name = editingGroupName.value.trim()
-  editingGroupIndex.value = null
-  editingGroupName.value = ''
-  if (name) emit('rename-group', index, name)
+function commitRename(platform: TreePlatform, group: TreeGroup) {
+  const edit = editingGroup.value
+  if (!edit || edit.key !== groupKey(platform, group)) return
+  editingGroup.value = null
+  const name = edit.name.trim()
+  if (name && platform.active && !props.reviewLocked) {
+    emit('rename-group', { mappingId: platform.mapping?.id ?? null, index: group.index, name })
+  }
 }
 
 function toggleGroup(platform: TreePlatform, group: TreeGroup) {
@@ -900,6 +903,10 @@ function handleTreeKeydown(event: KeyboardEvent) {
     pasteEntityClipboard()
   }
 }
+
+watch([selectedGroupKey, () => props.activeMappingId, () => props.reviewLocked], () => {
+  editingGroup.value = null
+})
 
 watch(() => props.activeMappingId, async () => {
   const platformKey = pendingPlatformKey.value ?? (props.activeMappingId ? String(props.activeMappingId) : null)
@@ -1513,12 +1520,21 @@ function reviewLockedMessage() {
               <div class="flex cursor-pointer select-none flex-wrap items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="clickGroupHeader(platform, group)">
                 <button type="button" class="flex h-5 w-4 items-center justify-center rounded text-[9px] text-slate-400 hover:bg-slate-100 hover:text-slate-600" :aria-label="isExpanded(platform, group) ? '收起分组' : '展开分组'" :data-testid="`tree-group-toggle-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">{{ isExpanded(platform, group) ? '▼' : '▶' }}</button>
                 <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
-                <template v-if="editingGroupIndex === group.index">
-                  <input v-model="editingGroupName" class="min-w-0 flex-1 rounded border border-blue-300 px-1 py-0.5 text-xs text-slate-800 outline-none" :data-testid="`tree-group-rename-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="editingGroupIndex = null" @blur="commitRename" />
+                <template v-if="editingGroup && editingGroup.key === groupKey(platform, group)">
+                  <input
+                    ref="renameInputs"
+                    v-model="editingGroup.name"
+                    class="min-w-0 flex-1 rounded border border-blue-300 px-1 py-0.5 text-xs text-slate-800 outline-none"
+                    :data-testid="`tree-group-rename-${platform.mapping?.id ?? 'new'}-${group.index}`"
+                    @click.stop
+                    @keydown.enter.stop.prevent="commitRename(platform, group)"
+                    @keydown.esc.stop.prevent="editingGroup = null"
+                    @blur="commitRename(platform, group)"
+                  />
                 </template>
                 <template v-else>
                   <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
-                  <button v-if="platform.active && !reviewLocked && isSelected(platform, group)" type="button" class="rounded px-1 text-[9px] text-blue-500 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(group)">✎ 重命名</button>
+                  <button v-if="platform.active && !reviewLocked && isSelected(platform, group)" type="button" class="rounded px-1 text-[9px] text-blue-500 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(platform, group)">✎ 重命名</button>
                 </template>
                 <span v-if="!platform.active && pendingPlatformKey === platform.key && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
