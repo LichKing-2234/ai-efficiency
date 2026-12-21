@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent
 MAX_AGE = 300
 PLATFORMS = ("linux/amd64", "linux/arm64")
 PROJECTIONS = ("annotations", "scheduling", "security")
+UNAVAILABLE = "invalid-input-or-unavailable"
 
 
 class Blocked(Exception):
@@ -84,6 +85,14 @@ def read(path):
 def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def version_result(tool):
+    return {"version": 1, "tool": tool}
+
+
+def response_bytes(result, ok):
+    return canonical(dict(result, ok=ok, deployment_authorized=False)) + b"\n"
 
 
 def fingerprint(value):

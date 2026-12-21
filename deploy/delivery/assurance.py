@@ -167,7 +167,7 @@ def tool_material(value, field=None):
         yield value
 
 
-def application_references(tool, spec, suite, progress):
+def application_references(tool, spec, suite, progress, review_observations=()):
     """Check declared roles, not labels. Only order.tool is supposed to identify the tool."""
     reserved = set(tool_material(tool)) | set(tool_material(spec))
     reserved.update(sha256(path.read_bytes()) for path in assurance_files() if path.stat().st_size)
@@ -181,6 +181,8 @@ def application_references(tool, spec, suite, progress):
     refs.update(item["expect"] for item in suite["requirements"].values())
     refs.update(step["expect"] for _, step in progress.steps)
     refs.update(result["actual"] for result in progress.results.values())
+    # Only whole normalized observations, never provenance bindings or prose fragments.
+    refs.update(review_observations)
     require(refs.isdisjoint(reserved), "tool-input-in-application")
     return refs
 
@@ -235,7 +237,7 @@ def application(args, tool, spec):
                 and journal.events[-1]["action"] in ("finish", "admission"),
                 "pre-merge-acceptance-required")
         progress.require_complete()
-        refs = application_references(tool, spec, suite, progress)
+        progress.check_evidence()
         # An admission can revoke a prior challenge. It opens a new review
         # window only for the next merge, never for a challenge already used.
         events = journal.events
@@ -245,9 +247,12 @@ def application(args, tool, spec):
             require(events[-1]["action"] == "admission"
                     and progress.admission["observed_at"] > previous, "fresh-admission-required")
         receipt = {"order": progress.binding, "head": journal.head}
+        observations = set()
         reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round),
                                 checks=requirements, acceptance=receipt,
-                                started=events[0]["at"], completed=events[-1]["at"], renewed=renewed)
+                                started=events[0]["at"], completed=events[-1]["at"], renewed=renewed,
+                                review_observations=observations)
+        refs = application_references(tool, spec, suite, progress, observations)
     return subject, receipt, reviews, refs
 
 

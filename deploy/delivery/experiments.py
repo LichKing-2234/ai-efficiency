@@ -9,7 +9,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .common import ROOT, Blocked, canonical, decode, fingerprint, require, tool_files, tool_version
+from .common import (ROOT, UNAVAILABLE, Blocked, canonical, decode, fingerprint, require,
+                     response_bytes, tool_files, tool_version, version_result)
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,23 @@ finally:
 """
 
 
+def fixed_rejections():
+    """Reason-only wire templates declared directly by the pinned tool, without inferring arguments."""
+    reasons = {UNAVAILABLE}
+    for path in tool_files():
+        if path.suffix == ".json":
+            continue
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            if not isinstance(node, ast.Call) or node.keywords or not isinstance(node.func, ast.Name):
+                continue
+            if len(node.args) != {"require": 2, "Blocked": 1}.get(node.func.id):
+                continue
+            reason = node.args[-1]
+            if isinstance(reason, ast.Constant) and type(reason.value) is str:
+                reasons.add(reason.value)
+    return reasons
+
+
 class Copy:
     def __init__(self, directory, change=None, *, material=None):
         self.material = set() if material is None else material
@@ -111,6 +129,14 @@ class Copy:
             (self.root / (change.module + ".py")).write_text(changed)
         self.tool = tool_version(self.root)
         require((self.tool != tool_version()) == bool(change), "mutation-unchanged")
+        self.remember_response(version_result(self.tool), True)
+        if not change:
+            for reason in fixed_rejections():
+                self.remember_response({"reason": reason}, False)
+
+    def remember_response(self, result, ok):
+        raw = response_bytes(result, ok)
+        self.remember(raw, raw.removesuffix(b"\n"))
 
     def bind(self, record):
         """Retain a generated proof even when only an aggregate will be published."""

@@ -10,8 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery.acceptance import Progress
-from delivery.common import (MAX_AGE, PLATFORMS, PROJECTIONS, Blocked, canonical, decode, digest,
-                             fingerprint, read, require, tool_version, validate_order)
+from delivery.common import (MAX_AGE, PLATFORMS, PROJECTIONS, UNAVAILABLE, Blocked, decode, digest,
+                             fingerprint, read, require, response_bytes, tool_version, validate_order,
+                             version_result)
 from delivery.journal import locked, nonce
 from delivery.provenance import check_continuity, compare
 from delivery.resources import admission_scope, assess, collect, reservations
@@ -252,7 +253,7 @@ def review(args, progress):
         require(old["resources"] == fresh["resources"], "resource-drift")
         require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
     except (Blocked, *INPUT_ERRORS) as error:
-        reason = error.reason if isinstance(error, Blocked) else "invalid-input-or-unavailable"
+        reason = error.reason if isinstance(error, Blocked) else UNAVAILABLE
         details = error.details if isinstance(error, Blocked) else {}
         snapshot_id = fresh["resources"]["snapshot"] if fresh else details.get("snapshot")
         progress.change("rejected", {"challenge": challenge, "reason": reason, "snapshot": snapshot_id})
@@ -264,7 +265,7 @@ def review(args, progress):
 def run(args):
     command = args.command
     if command == "version":
-        return {"version": 1, "tool": tool_version()}
+        return version_result(tool_version())
     if command == "assure":
         from delivery.assurance import assure
         return assure(args)
@@ -317,9 +318,9 @@ def main():
         result = dict(error.details, reason=error.reason)
         code = 2 if error.reason == "usage" else 1
     except INPUT_ERRORS:
-        result = {"reason": "invalid-input-or-unavailable"}
+        result = {"reason": UNAVAILABLE}
         code = 1
-    sys.stdout.buffer.write(canonical(dict(result, ok=code == 0, deployment_authorized=False)) + b"\n")
+    sys.stdout.buffer.write(response_bytes(result, code == 0))
     return code
 
 

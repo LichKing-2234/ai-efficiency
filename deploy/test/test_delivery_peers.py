@@ -338,6 +338,42 @@ class PeerReview(unittest.TestCase):
                     with self.assertRaisesRegex(Blocked, "non-independent-review"):
                         self.verify(docs)
 
+    def test_operations_and_observations_remain_distinct_across_all_review_roles(self):
+        for kind in ("body", "finding", "reverse", "no-finding", "second", "initial", "procedure", "fact"):
+            docs = structured(example())
+            first = docs["first.report"]
+            body = first["checks"]["AC2"]
+            issue = first["findings"][0]["evidence"]
+            other = docs["second.report"]["checks"]["AC1"]
+            decision = docs["decision"]
+            top = decision["evidence"]
+            if kind == "body":
+                body["check"] = "inspect caf\u00e9"
+                top["observed"] = " inspect   cafe\u0301 "
+            elif kind == "finding":
+                top["observed"] = issue["check"]
+            elif kind == "reverse":
+                top.update(check=issue["observed"], observed=issue["check"])
+            elif kind == "no-finding":
+                first["findings"].clear()
+                body["result"] = "clear"
+                decision["resolutions"].clear()
+                top.update(check=body["observed"], observed=body["check"])
+            elif kind == "second":
+                top["observed"] = other["check"]
+            elif kind == "initial":
+                issue["observed"] = other["check"]
+            elif kind == "procedure":
+                top["check"] = other["observed"]
+            else:
+                # The same procedure and an already known fact may support the verdict.
+                top.update(check=body["check"], observed=body["observed"])
+                decision["resolutions"][0]["evidence"]["check"] = body["check"]
+                self.assertEqual(self.verify(docs)["resolved"], 1)
+                continue
+            with self.subTest(kind=kind), self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+                self.verify(docs)
+
     def test_single_recheck_cannot_recycle_the_adjudication(self):
         for kind in ("reversed", "procedure", "observation", "other-direction", "fresh"):
             docs = structured(example())

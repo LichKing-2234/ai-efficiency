@@ -95,6 +95,15 @@ class Sensitivity(unittest.TestCase):
 
         with patch("delivery.experiments.subprocess.run", capture), patch.object(Trial, "call", inspect):
             experiment(self.subject, self.spec, fixtures, material=material)
+        # These whole wire replies are reproducible even outside a captured trial.
+        replies = [{"ok": True, "version": 1, "tool": self.subject["tool"]}]
+        replies.extend({"ok": False, "reason": reason} for reason in
+                       ("plan-required", "merge-required", "usage", "invalid-input-or-unavailable"))
+        for reply in replies:
+            full = dict(reply, deployment_authorized=False)
+            expected.update((fingerprint(full), sha256(canonical(full) + b"\n")))
+            self.assertNotIn(fingerprint(reply), material)
+        self.assertNotIn(fingerprint("plan-required"), material)
         self.assertTrue(expected)
         self.assertFalse(expected - material)
         self.assertTrue(material.isdisjoint({fingerprint([]), fingerprint([1, 2, 3]), fingerprint(403),
@@ -602,19 +611,7 @@ class AssuranceCLI(Sandbox):
                     results.extend((actual, evidence) for _, actual, evidence in records)
                     cases.append({"id": str(i) if source in reused else name, "steps": steps})
                 key = "access" if source in reused else "ordered-views"
-                ac = {"expect": "private rows stay private", "positive": [cases[0]["id"]],
-                      "negative": [cases[1]["id"]]}
-                suite = {"version": 1, "start": app.o["start"], "commit": app.candidate,
-                         "tree": app.git("rev-parse", "HEAD^{tree}"), "executor": executor,
-                         "requirements": {key: ac}, "cases": cases}
-                app.put("suite", suite)
-                app.o.update(cases=cases, suite=sha256((app.root / "suite").read_bytes()))
-                app.install_instances(app.formal())
-                for actual, evidence in results:
-                    claim = app.take()
-                    data = {k: claim[k] for k in ("token", "instance", "case", "step")}
-                    app.put("result", dict(data, outcome="observed", actual=actual, evidence=evidence))
-                    app.cli("finish", "--result", "result")
+                suite = self.install_application(app, cases, results, executor, key)
                 docs = self.application_reports(app, suite)
                 if source in ("application", "ordinary"):
                     self.assertEqual(run(docs, code=0)["subject"]["scope"], "application")
@@ -622,6 +619,104 @@ class AssuranceCLI(Sandbox):
                     reason = ("tool-observation-in-application" if source in reused
                               else "tool-input-in-application")
                     self.assertEqual(run(docs)["reason"], reason)
+
+    def install_application(self, app, cases, results, executor, key):
+        ac = {"expect": "private rows stay private", "positive": [cases[0]["id"]],
+              "negative": [cases[1]["id"]]}
+        suite = {"version": 1, "start": app.o["start"], "commit": app.candidate,
+                 "tree": app.git("rev-parse", "HEAD^{tree}"), "executor": executor,
+                 "requirements": {key: ac}, "cases": cases}
+        app.put("suite", suite)
+        app.o.update(cases=cases, suite=sha256((app.root / "suite").read_bytes()))
+        app.install_instances(app.formal())
+        for actual, evidence in results:
+            claim = app.take()
+            data = {k: claim[k] for k in ("token", "instance", "case", "step")}
+            app.put("result", dict(data, outcome="observed", actual=actual, evidence=evidence))
+            app.cli("finish", "--result", "result")
+        return suite
+
+    def completed_application(self, values=(200, 403), proofs=None):
+        app, _, run = self.separate_application()
+        names = ("allowed", "denied")
+        cases = [{"id": name, "steps": [step("read", v)]} for name, v in zip(names, values)]
+        results = zip(values, proofs or [sha("receipt " + name) for name in names])
+        suite = self.install_application(app, cases, results, sha("business executor"), "access")
+        return app, suite, run
+
+    def test_application_reviews_cannot_borrow_tool_observations(self):
+        app, suite, run = self.completed_application()
+        docs = self.application_reports(app, suite)
+        first, second = (docs[k + ".report"] for k in ("first", "second"))
+        first["checks"]["access"]["result"] = "finding"
+        first["findings"] = [{"id": "denial", "ac": "access", "detail": "check the private read",
+                              "evidence": {"check": "inspect denial", "observed": "owner row missing"}}]
+        top = docs["decision"]
+        top["resolutions"] = [{"role": "first", "finding": "denial", "decision": "dismissed",
+                               "reason": "no private data expected", "rechecked_at": top["at"],
+                               "evidence": {"check": "repeat read", "observed": sha("new business observation")}}]
+        # The real tool binding and prose mentioning a digest are not observations of tool output.
+        first["findings"][0]["detail"] += " " + self.subject["tool"]
+        verified = run(docs, code=0)
+        self.assertEqual(verified["reviews"]["resolved"], 1)
+        spec = read(CRITERIA)
+        edge, cpu = self.resource_identities(verified["trials"], spec, int(time.time()) - 5)
+        for pair, value, static in (
+            (first["checks"]["access"], cpu[1], False),
+            (second["checks"]["access"], self.subject["tool"], True),
+            (first["findings"][0]["evidence"], fingerprint(spec["views"]["cases"]), True),
+            (top["evidence"], edge[0], False),
+            (top["resolutions"][0]["evidence"], cpu[0], False),
+            (top["resolutions"][0]["evidence"], self.subject["criteria"], True),
+        ):
+            with self.subTest(value=value), patch.dict(pair, observed="  " + value + " "):
+                reason = "tool-input-in-application" if static else "tool-observation-in-application"
+                self.assertEqual(run(docs)["reason"], reason)
+
+    def test_fixed_wire_responses_are_not_business_steps_or_originals(self):
+        denied, _, _ = self.separate_application()
+        denied.o["probe"]["spec"]["containers"][0]["resources"]["limits"].update(
+            cpu="100m", memory="256Mi")
+        self.assertEqual(denied.formal(code=1)["reason"], "resource-violations")
+
+        def identity(code, response, *args):
+            result = subprocess.run([self.exe, *args], cwd=denied.root, env=denied.env,
+                                    capture_output=True, timeout=30)
+            expected = dict(response, ok=code == 0, deployment_authorized=False)
+            self.assertEqual((result.returncode, result.stderr), (code, b""))
+            self.assertEqual(result.stdout, canonical(expected) + b"\n")
+            return fingerprint(expected), sha256(result.stdout)
+
+        version = identity(0, {"version": 1, "tool": self.subject["tool"]}, "version")
+        missing = identity(1, {"reason": "plan-required"}, "merge", "--order", "order", "--state", "state")
+        for values, proofs in (((version[0], missing[0]), (version[1], missing[1])),
+                               ((200, 403), version), ((200, missing[1]), None)):
+            with self.subTest(values=values):
+                app, suite, run = self.completed_application(values, proofs)
+                self.assertEqual(run(self.application_reports(app, suite))["reason"],
+                                 "tool-observation-in-application")
+
+    def test_pre_merge_checks_retained_origins_against_facts_even_after_recovery(self):
+        for collision in ("retained", "unrelated", "spent-only"):
+            with self.subTest(collision=collision):
+                app, suite, run = self.completed_application()
+                wrong = copy.deepcopy(app.receipt)
+                wrong["evidence"] = sha("discarded admission")
+                fact = {"retained": sha("receipt allowed"), "unrelated": sha("independent fact"),
+                        "spent-only": wrong["evidence"]}[collision]
+                wrong["checks"]["security"]["actual"] = fact
+                self.assertEqual(app.admit(wrong, code=1)["reason"], "unverified-projection")
+                app.fresh_admission()
+                code = int(collision == "retained")
+                result = run(self.application_reports(app, suite), code=code)
+                app.refresh()
+                gate = app.gate(code=code)
+                if code:
+                    self.assertEqual(result["reason"], "reused-evidence")
+                    self.assertEqual(gate["reason"], result["reason"])
+                else:
+                    self.assertEqual(result["quality"], "evidence-consistent")
+                    self.assertEqual(gate["review"], result["quality"])
 
     def test_separate_application_requires_its_own_frozen_cases_receipts_and_peers(self):
         app, opts, run = self.separate_application()

@@ -333,7 +333,11 @@ class Progress:
     def check_attempt(self, snapshot=None):
         require(self.attempt and self.attempt["live"] and self.attempt["export"], "incomplete-review")
         require(not self.attempt["reused"], "reused-evidence")
-        required = self.originals | {self.attempt["live"], self.attempt["export"]}
+        self.check_evidence((self.attempt["live"], self.attempt["export"]), snapshot)
+
+    def check_evidence(self, additional=(), snapshot=None):
+        """Check retained originals against all known facts, including rejected projections."""
+        required = self.originals.union(additional)
         if self.admission:
             required.add(self.admission["evidence"])
         require(snapshot not in required and self.facts.isdisjoint(required),
