@@ -13,14 +13,17 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/internal/relay"
+	"github.com/ai-efficiency/backend/internal/teamusage"
 	"github.com/ai-efficiency/backend/internal/testdb"
 )
 
 type previewLatencyProvider struct {
-	batchGate    <-chan struct{}
-	batchStarted chan struct{}
-	groupUsage   func(relay.TeamUsageSummaryParams) []relay.GroupUsageStat
-	hourlyTrend  []relay.UsageTrendPoint
+	beforeKey        func(context.Context, int64) error
+	beforeGroupUsage func(context.Context, int64) error
+	batchGate        <-chan struct{}
+	batchStarted     chan struct{}
+	groupUsage       func(relay.TeamUsageSummaryParams) []relay.GroupUsageStat
+	hourlyTrend      []relay.UsageTrendPoint
 	*planningFactsTestProvider
 	mu            sync.Mutex
 	reads         map[string]int
@@ -89,6 +92,11 @@ func (p *previewLatencyProvider) GetUserGroupUsage(ctx context.Context, id int64
 	if err := p.recordRead(ctx, "group usage", p.delay); err != nil {
 		return nil, err
 	}
+	if p.beforeGroupUsage != nil {
+		if err := p.beforeGroupUsage(ctx, id); err != nil {
+			return nil, err
+		}
+	}
 	if p.groupUsage != nil {
 		return p.groupUsage(params), nil
 	}
@@ -114,6 +122,11 @@ func (p *previewLatencyProvider) ListUserAPIKeys(ctx context.Context, id int64) 
 	}
 	if err := p.recordRead(ctx, "API keys", p.delay); err != nil {
 		return nil, err
+	}
+	if p.beforeKey != nil {
+		if err := p.beforeKey(ctx, id); err != nil {
+			return nil, err
+		}
 	}
 	if p.keyErr != nil {
 		return nil, p.keyErr
@@ -289,7 +302,7 @@ func TestReplanPreviewChoosesUsageWindowsAfterGlobalRead(t *testing.T) {
 		wantRPM            int64
 	}{
 		{"completed hour", time.Date(2026, 12, 21, 11, 59, 59, 0, time.UTC), time.Date(2026, 12, 21, 12, 0, 1, 0, time.UTC), "2026-11-22", "2026-12-21", 10},
-		{"new UTC day", time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC), time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC), "2026-11-23", "2026-12-22", 10},
+		{"new UTC day", time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC), time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC), "2026-11-23", "2026-12-22", 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -313,6 +326,8 @@ func TestReplanPreviewChoosesUsageWindowsAfterGlobalRead(t *testing.T) {
 			provider.hourlyTrend = []relay.UsageTrendPoint{
 				{Date: "2026-12-21 10:00", Requests: 60},
 				{Date: "2026-12-21 11:00", Requests: 600},
+				{Date: "2026-12-21 23:00", Requests: 1200},
+				{Date: "2026-12-22 00:00", Requests: 4800},
 			}
 			type result struct {
 				plan *Plan
@@ -461,5 +476,153 @@ func TestReplanPreviewCancelsWithoutStartingCandidateUsage(t *testing.T) {
 	defer provider.mu.Unlock()
 	if provider.reads["group usage"] != 0 || provider.reads["hourly trend"] != 0 {
 		t.Fatalf("candidate advisory reads started after cancellation: %v", provider.reads)
+	}
+}
+
+func TestReplanPreviewOverlapsIndependentCandidatesOnFullPrewarmHit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
+	stats := make(map[int64]relay.TeamUserUsageStats)
+	for i := range managedIDs {
+		id := 1001 + int64(i)
+		stats[id] = relay.TeamUserUsageStats{UserID: id, RangeTotalTokens: int64Pointer(id)}
+	}
+	reader := &prewarmStatsReaderStub{outcome: teamusage.PrewarmReadFullHit, stats: stats}
+	svc.prewarmReader = reader
+	review := func() *Plan {
+		t.Helper()
+		plan, err := svc.Replan(ctx, mappingID, managedIDs, zero, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan.GeneratedAt = time.Time{}
+		return plan
+	}
+
+	baseline := review()
+	for attempt := 0; attempt < 3; attempt++ {
+		keyStarted := make(chan struct{})
+		var keyFinished atomic.Bool
+		var usageOverlapped atomic.Bool
+		provider.beforeKey = func(ctx context.Context, id int64) error {
+			if id != 1001 {
+				return nil
+			}
+			close(keyStarted)
+			defer keyFinished.Store(true)
+			return provider.recordRead(ctx, "slow key", 125*time.Millisecond)
+		}
+		provider.beforeGroupUsage = func(ctx context.Context, id int64) error {
+			if id != 1002 {
+				return nil
+			}
+			select {
+			case <-keyStarted:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			usageOverlapped.Store(!keyFinished.Load())
+			return provider.recordRead(ctx, "slow group usage", 125*time.Millisecond)
+		}
+		start := time.Now()
+		result := review()
+		elapsed := time.Since(start)
+		if !usageOverlapped.Load() {
+			t.Errorf("candidate B's usage was blocked by candidate A's relationship read (sample %d)", attempt+1)
+		}
+		if !reflect.DeepEqual(baseline, result) {
+			t.Fatalf("skewed warm-cache Replan changed the response")
+		}
+		wire, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("warm_skew_ms=%d plan=%s", elapsed.Milliseconds(), wire)
+	}
+	if reader.calls != 4 || provider.reads["batch"] != 0 || provider.reads["global trend"] != 0 {
+		t.Fatalf("expected only full prewarm hits (reader calls=%d, Relay reads=%v)", reader.calls, provider.reads)
+	}
+}
+
+func TestReplanPreviewStopsUsageAfterLateCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
+	groupStarted := make(chan struct{}, 1)
+	provider.beforeGroupUsage = func(ctx context.Context, _ int64) error {
+		select {
+		case groupStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	type result struct {
+		plan *Plan
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		plan, err := svc.Replan(ctx, mappingID, managedIDs, zero, nil, nil, nil, nil)
+		done <- result{plan, err}
+	}()
+	select {
+	case <-groupStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scoped usage did not start")
+	}
+	cancel()
+	select {
+	case actual := <-done:
+		if actual.plan != nil || !errors.Is(actual.err, context.Canceled) {
+			t.Errorf("late canceled Replan = (plan=%v, err=%v)", actual.plan != nil, actual.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Replan did not finish after late cancellation")
+	}
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if got := provider.reads["hourly trend"]; got != 0 {
+		t.Errorf("%d hourly usage reads started after scoped usage was canceled", got)
+	}
+}
+
+func TestExecuteReplanReadsKeysAfterGlobalUsage(t *testing.T) {
+	ctx := context.Background()
+	svc, provider, mappingID, managedIDs, zero := newPreviewLatencyFixture(t)
+	plan, err := svc.Replan(ctx, mappingID, managedIDs, zero, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchGate := make(chan struct{})
+	provider.batchStarted = make(chan struct{})
+	provider.batchGate = batchGate
+	provider.keyStarted = make(chan struct{}, 1)
+	provider.keyGroup = 102
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.ExecuteReplan(ctx, mappingID, ExecuteRequest{
+			PreviewRequest:                  PreviewRequest{Assignments: zero, SelectedUserIDs: managedIDs},
+			ExpectedRelationshipFingerprint: plan.RelationshipFingerprint,
+			OperationKey:                    "live-key-after-global",
+		})
+		done <- err
+	}()
+	select {
+	case <-provider.batchStarted:
+	case <-time.After(2 * time.Second):
+		close(batchGate)
+		t.Fatal("execution did not start its global read")
+	}
+	select {
+	case <-provider.keyStarted:
+		t.Error("execution sampled live API keys before finishing global usage")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(batchGate)
+	var stale *StalePlanError
+	if err := <-done; !errors.As(err, &stale) || !reflect.DeepEqual(stale.Differences, []string{"API Key relationships changed"}) {
+		t.Fatalf("execution should reject changed API key before writing: %v", err)
 	}
 }
