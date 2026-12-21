@@ -35,6 +35,7 @@ def order(tool, candidate):
              "spec": {"restartPolicy": "Never", "containers": [main]}}
     return {"version": 1, "tool": tool, "target": target, "image": image, "candidate": candidate,
             "suite": sha("suite"), "environment": sha("environment"), "fixture": sha("fixture"),
+            "admission": {name: sha(name) for name in ("annotations", "scheduling", "security")},
             "cases": [{"id": "example/ok + v=2,b", "steps": [step()]}], "probe": probe,
             "reserve": {"pods": "1", "requests.cpu": "100m", "requests.memory": "128Mi"}}
 
@@ -133,9 +134,15 @@ class Sandbox(unittest.TestCase):
         return response
 
     def instance(self, name):
-        return {"order": self.binding, "id": name, "image": self.o["image"],
+        data = {"order": self.binding, "id": name, "image": self.o["image"],
                 "suite": self.o["suite"], "fixture": self.o["fixture"],
                 "environment": self.o["environment"], "evidence": sha("instance-" + name)}
+        if "distribution" in self.o:
+            mapping = self.o["distribution"]["mapping"]
+            platform = self.o["distribution"]["acceptance_platform"]
+            data.update(platform=platform, image=mapping["images"][platform],
+                        index=mapping["index"], build=mapping["build"], commit=self.o["candidate"])
+        return data
 
     def before_build(self, base=None):
         intent = {k: self.o[k] for k in ("version", "tool", "target")}
@@ -154,23 +161,37 @@ class Sandbox(unittest.TestCase):
         self.save()
         return receipt
 
-    def plan(self, offline=False):
+    def plan(self, offline=False, admit=True):
         if offline:
             self.save()
         else:
             self.start()
-        return self.install_instances(self.cli("plan", "--offline") if offline else self.formal())
+        return self.install_instances(self.cli("plan", "--offline") if offline else self.formal(), admit)
 
     def formal(self, repo="app", code=0):
         self.save()
         return self.cli("plan", "--repo", repo, "--live", "live", "--export", "export", code=code)
 
-    def install_instances(self, result):
+    def install_instances(self, result, admit=True):
         self.binding = result["order"]
         self.initial_time = result["baseline"]["observed_at"] if result["baseline"] else 0
         self.put("first", self.instance("first"))
         self.put("second", self.instance("second"))
+        if result["baseline"]:
+            self.receipt = {"source": "approved-server-dry-run", "order": self.binding,
+                            "target": result["baseline"]["comparison"]["target"],
+                            "plan": result["head"], "probe": result["probe"], "image": self.o["image"],
+                            "dryRun": "All", "status": 201, "observed_at": int(time.time()),
+                            "checks": {k: {"verified": True, "actual": v}
+                                       for k, v in self.o.get("admission", {}).items()},
+                            "evidence": sha("admission")}
+            if admit:
+                self.admit()
         return result
+
+    def admit(self, receipt=None, code=0):
+        self.put("receipt", self.receipt if receipt is None else receipt)
+        return self.cli("admission", "--receipt", "receipt", code=code)
 
     def take(self, instance="first", code=0):
         return self.cli("claim", "--instance", instance, code=code)

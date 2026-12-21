@@ -4,8 +4,31 @@ import subprocess
 import time
 from pathlib import Path
 
-from .common import decode, envelope, fields, fingerprint, identifier, label, require
+from .common import (MAX_AGE, PROJECTIONS, decode, digest, envelope, fields, fingerprint, identifier,
+                     label, require)
 from .quantities import RESOURCES, SIDES, amount, display, pod_resources, quantity, resources
+
+
+def verify_admission(order, plan, receipt, at):
+    """Verify a previously authorized, redacted server dry-run. Never submit a Pod."""
+    require("admission" in order, "missing-projections")
+    fields(receipt, "source order plan target probe image dryRun status observed_at checks evidence")
+    require(receipt["order"] == plan["data"]["order"] and receipt["plan"] == fingerprint(plan)
+            and receipt["target"] == plan["data"]["baseline"]["comparison"]["target"]
+            and receipt["probe"] == fingerprint(order["probe"]) and receipt["image"] == order["image"],
+            "wrong-admission-scope")
+    observed = receipt["observed_at"]
+    require(type(observed) is int and plan["at"] <= observed <= at and at - observed <= MAX_AGE,
+            "stale-or-future-evidence")
+    require(receipt["source"] == "approved-server-dry-run" and receipt["dryRun"] == "All",
+            "unapproved-dry-run")
+    require(receipt["status"] == 201, "admission-denied")
+    checks = fields(receipt["checks"], " ".join(PROJECTIONS))
+    for key in PROJECTIONS:
+        check = fields(checks[key], "verified actual")
+        require(check["verified"] is True and check["actual"] == order["admission"][key],
+                "unverified-projection", projection=key)
+    return digest(receipt["evidence"])
 
 
 def collect(order, context, namespace, kubeconfig, challenge):

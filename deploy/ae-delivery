@@ -36,6 +36,7 @@ def parse():
         ("compare", "compare explicit application Git history and release observations"),
         ("resources", "check the temporary probe against both namespace lists"),
         ("plan", "link the built candidate and acceptance suite to start"),
+        ("admission", "record an independently verified server dry-run receipt"),
         ("status", "inspect progress without claiming work"),
         ("claim", "persist a claim for exactly the next step"),
         ("finish", "record one claimed observation, including failures"),
@@ -60,6 +61,8 @@ def parse():
                 sub.add_argument(option)
         if name == "plan":
             sub.add_argument("--offline", action="store_true", help="practice only, gate always blocks")
+        if name == "admission":
+            sub.add_argument("--receipt", required=True)
         if name in ("claim", "resume"):
             sub.add_argument("--instance", required=True)
         if name == "claim":
@@ -130,6 +133,7 @@ def plan(args, order):
                                     read(args.live))
         journal.append("plan", {"order": binding, "baseline": baseline, "run": nonce()})
         return {"order": binding, "head": journal.head, "baseline": baseline,
+                "probe": fingerprint(order["probe"]), "projections_frozen": "admission" in order,
                 "planned": len(order["cases"]), "offline": baseline is None}
 
 
@@ -145,6 +149,18 @@ def submitted(path):
         return data, None
 
 
+def admission(args, progress):
+    require(progress.baseline is not None, "offline-plan")
+    receipt, reference = submitted(args.receipt)
+    try:
+        progress.change("admission", receipt)
+    except Blocked as error:
+        # Persist only a reason and a digest on denial, never untrusted fields.
+        progress.change("admission-rejected", {"reason": error.reason, "evidence": reference})
+        raise Blocked(error.reason, **error.details, head=progress.journal.head) from None
+    return dict(progress.summary(), head=progress.journal.head)
+
+
 def gate(args, progress):
     old = progress.baseline
     require(old is not None, "offline-plan")
@@ -155,6 +171,7 @@ def gate(args, progress):
     progress.change("consume", {"challenge": challenge, "live": live_ref, "export": export_ref})
     try:
         require(0 <= int(time.time()) - progress.since <= MAX_AGE, "expired-challenge")
+        require(progress.admission is not None, "admission-required")
         require(args.collect or not any((args.context, args.namespace, args.kubeconfig)), "usage")
         since = max(old["observed_at"] + 1, progress.since)
         fresh = observations(args, progress.order, progress.start, challenge, since,
@@ -194,6 +211,8 @@ def run(args):
                         next=progress.current() if progress.position < len(progress.steps)
                         and not progress.pending and not progress.stop and not progress.conflict else None)
         require(progress.conflict is None, "receipt-conflict")
+        if command == "admission":
+            return admission(args, progress)
         if command == "claim":
             return progress.take(read(args.instance), args.write_case, args.write_step)
         if command == "finish":

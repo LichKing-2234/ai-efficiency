@@ -1,6 +1,6 @@
 # AE 平台交付门禁
 
-使用经评审的 `deploy/ae-delivery`。开发前用 `start` 固定起点，构建后将正式订单和 `plan` 绑定到同一条日志，验收后用 `merge` 和 `gate` 重检。命令只检查证据、记录领取和结果，唯一可选的在线动作是按原范围读取两类资源规则。它不运行探针、不执行用例、不发布。**祖先覆盖、预算足够、验收记录完整都不代表已经获得发布授权。** 保留原有[发布单元合同](../docs/contracts/release-units.md)、实测和人工审批流程。
+使用经评审的 `deploy/ae-delivery`。开发前用 `start` 固定起点，构建后将正式订单和 `plan` 绑定到同一条日志，用 `admission` 验证已有预演回执，验收后用 `merge` 和 `gate` 重检。命令只检查证据、记录领取和结果，唯一可选的在线动作是按原范围读取两类资源规则。它不提交预演、不运行探针、不执行用例、不发布。**祖先覆盖、预算足够、验收记录完整都不代表已经获得发布授权。** 保留原有[发布单元合同](../docs/contracts/release-units.md)、实测和人工审批流程。
 
 ## 先在本地跑通
 
@@ -75,6 +75,7 @@ O="$R/order.json"
   },
   "candidate": "Cnew", "image": "Hnew",
   "suite": "Hsuite", "environment": "Henv", "fixture": "Hfixture",
+  "admission": {"annotations": "Hannotations", "scheduling": "Hscheduling", "security": "Hsecurity"},
   "cases": [
     {"id": "sample/a+b x=1,ok", "steps": [
       {"id": "page", "mode": "read", "expect": "Hvisible"},
@@ -98,6 +99,8 @@ O="$R/order.json"
 
 `expect` 是 HTTP 状态码或按套件约定规范化的页面状态集合摘要。`reserve` 只记尚未包含在 `used` 中且必须先扣除的量，没有时显式写 `{}`。示例内数值仅供离线测试。
 
+正式复核前须在订单 `admission` 中冻结三个**预期**投影摘要。由已核准的目标策略分别定义预期注解与注入、调度约束、安全设置，独立复核方按相同字段集从受信预演响应提取实际投影。每项用 `sha256:` 加规范 JSON 的 SHA-256，规范 JSON 是包含分项名及其投影的单键对象，按键排序、紧凑 UTF-8 编码。例如调度项使用 `{"scheduling":{…}}`。保留字段缺失与空值的区别。原文不交给本工具。无法确定规则、字段集或实际注入结果时停止。单独使用静态检查和旧单平台验收格式时可以省略 `admission`，此时 `plan` 报 `projections_frozen=false`，无法完成 `gate`。
+
 重新观察现有全部实例并核实制品来源，生成 `live.json`。它和 `export.json` 的 `challenge` 都取 `Hstart`，观察时间不得早于 `start`，每份证据都需要新的独立摘要。即使开发耗时很长，原始观察的时效也按首次冻结时判断，正式订单另验新鲜事实。
 
 ```json
@@ -108,6 +111,29 @@ O="$R/order.json"
   "build": {"commit": "Cnew", "image": "Hnew"}
 }
 ```
+
+### 验收与目标架构不同
+
+同平台使用上面的格式。跨平台仅支持 `linux/amd64` 和 `linux/arm64` 这一对，在 `order.json` 顶层增加 `distribution`。下面沿用目标 arm64、验收 amd64 的合成例子，两端也可对调。
+
+```json
+{
+  "distribution": {
+    "acceptance_platform": "linux/amd64",
+    "mapping": {
+      "repository": "example.org/app", "commit": "Cnew",
+      "build": "Hbuild", "index": "Hindex", "evidence": "Hmapping",
+      "images": {"linux/arm64": "Hnew", "linux/amd64": "Haccept"}
+    }
+  }
+}
+```
+
+`Hbuild` 标识同一次构建的不可变来源记录，`Hindex` 是该次构建的受管 OCI 索引，`Hmapping` 是独立核实索引、构建来源与两个平台子清单对应关系的原件摘要。两端各有唯一且不同的子摘要。正式计划和重检的 `live.json` 都要在 `build` 内另带与订单完全相同的 `mapping` 对象，同时保留 `commit` 和目标 `image`。每次独立复核来源，使用新的 `live.evidence`。探针、准入、订单 `image` 及 `build.image` 始终使用目标子摘要 `Hnew`。现有受管和实跑记录也须取目标平台子摘要。禁止用索引、标签或验收端子摘要代填。
+
+工具核对这些对应关系，不拉取 OCI 清单，不从 SHA 推断构建来源或实际架构。原件、平台实测和同一构建的归属由受信取证流程保证。缺少映射时只能在已证实相同平台和相同子摘要的实例上验收。
+
+### 资源检查和正式计划
 
 从同一目标完整导出的 core/v1 列表生成 `export.json`。保留有效的 `metadata.resourceVersion` 和所有条目，拒绝分页残余。下面的空列表示意只适用于已经确认没有对象的情形。实际条目保留 `metadata.name`、`metadata.namespace`、`spec.limits` 或 `spec.hard`、作用域与 `status.hard/used`。导出及运行事实各自使用独立证据。
 
@@ -134,6 +160,29 @@ O="$R/order.json"
 - `resources` 取适用 Container 和 Pod 约束的交集。按目标 v1.16.14 LimitRanger，`pod` 对应用默认值后的普通容器分别按请求和限制取共同资源键求和，再取常规 init 峰值。最低请求缺项即拒绝，overhead 不能补足。`quota_usage` 独立核算普通容器用量、init 峰值和开销。每个适用配额分别计算 `hard − used − reserve − probe`。先检验计数资源名，再排除无关 PVC 或对象。CPU 精确到毫核，内存和临存精确到字节，比例用有理数。默认值歧义、未知适用性、缺监测值、未支持的探针字段或精度会阻断。仅支持上述临时 Pod 资源模型，不推断可调度性、真实准入、拉取或运行结果。
 - 默认只读本地文件。仅在已有授权、已核对原上下文和命名空间时，才可在 `resources`、`plan` 或 `gate` 中将 `--export FILE` 整体换成 `--collect --context "$CTX" --namespace "$NS" --kubeconfig "$CONFIG"`。先在工具外核实 `PATH` 中的受信 kubectl、静态配置绝对路径和上下文到原集群的映射。禁止使用需要登录、执行凭据插件、隐式刷新或跨域代理的配置。工具校验范围参数和返回列表，不解析配置内容，无法证明客户端行为或服务端身份。它只向客户端传递原路径，以 `get --raw` 分别读取 `/api/v1/namespaces/<ns>/limitranges` 和 `resourcequotas`，不发现其他对象、切换上下文、获取凭据、修改权限或输出原文。任何读取不完整即停。
 
+## 验证已获准的服务端预演
+
+只接收已有授权下、针对本计划的脱敏服务端 `dryRun=All` 回执。`plan.json` 中的 `order`、`head`、`probe` 和 `baseline.comparison.target` 分别提供下面的 `Horder`、`Hplan`、`Hprobe` 和 `Htarget`。`image` 取目标平台子摘要。独立复核人从受信原件确认实际请求、响应状态和三项投影，不能用订单的预期值回填 `actual`。`evidence` 绑定本次完整复核原件。
+
+```json
+{
+  "source": "approved-server-dry-run",
+  "order": "Horder", "plan": "Hplan", "target": "Htarget", "probe": "Hprobe", "image": "Hnew",
+  "dryRun": "All", "status": 201, "observed_at": "T", "evidence": "Hreview",
+  "checks": {
+    "annotations": {"verified": true, "actual": "Hannotations"},
+    "scheduling": {"verified": true, "actual": "Hscheduling"},
+    "security": {"verified": true, "actual": "Hsecurity"}
+  }
+}
+```
+
+```sh
+"$D" admission --order "$O" --state "$S" --receipt "$R/dry-run.json" >"$R/admission.json"
+```
+
+原件须在正式计划之后观察，登记时不超过 300 秒。错范围、403、仅有 201、任一投影未核或与冻结预期不符都会拒绝。拒绝会保留原因和可解析的摘要，并撤销先前准入结论。重新登记须有独立的新证据。每次登记都会撤销未用的 `merge` 挑战。`gate` 重放并核对已登记回执，按登记当时判断时效。它只说明预演时的结果，无法证明当前仍可准入。没有回执时不能通过汇总。`dry-run-only` 不证明已实拉、已就绪或业务可用，这些仍须另有实际运行证据和授权。`admission` 不调用客户端、不提交请求。
+
 ## 领取、记录和续跑
 
 由独立实例观察生成 `first.json`，其中 `Horder` 来自 `plan.json` 的 `order`。用实际制品和等价性证据填写实例收据。替代实例用新的 `id` 和 `evidence`，其余约束必须相同。始终使用原机同一目录的串行日志。
@@ -142,6 +191,16 @@ O="$R/order.json"
 {"id":"first","order":"Horder","image":"Hnew","suite":"Hsuite",
  "environment":"Henv","fixture":"Hfixture","evidence":"Hfirst"}
 ```
+
+跨平台时，每个实例收据，包括续领的接替实例，都改用验收平台的实际子摘要并显式提供平台、提交、构建来源和索引。
+
+```json
+{"id":"first","order":"Horder","platform":"linux/amd64","image":"Haccept",
+ "commit":"Cnew","build":"Hbuild","index":"Hindex","suite":"Hsuite",
+ "environment":"Henv","fixture":"Hfixture","evidence":"Hfirst"}
+```
+
+`status`、`merge` 和 `gate` 报告验收平台及子摘要。跨平台时**目标平台业务未在这次验收中实跑**。工具不替代现场验证，`target_business_verified` 始终为 `false`。可运行[跨平台与预演回执的正反例](test/test_delivery_admission.py)核实这些边界。
 
 ```sh
 "$D" status --order "$O" --state "$S"
@@ -192,4 +251,4 @@ O="$R/order.json"
 
 `gate` 在锁内消耗挑战，同时占用两侧所有可解析的证据摘要，再核起点延续、Git、镜像、范围、探针和适用资源事实。即使挑战过期、另一份输入无效、事实漂移或配额不足，本次摘要也不能跨轮或交换角色复用。制品、受管镜像摘要不能充当独立证据。`status` 的 `rejected_reviews` 保留拒绝次数。失败后查明原因，保留历史，重新合并并重新取证。候选、制品、范围或初始事实已变时停止并重新评审。
 
-命令输出单个 JSON。退出码 `0` 表示本次命令完成，`1` 表示阻断、输入或存储错误，`2` 表示命令用法错误。只有 `gate` 输出 `review=evidence-consistent` 才表示三类证据本次一致。所有结果均为 `deployment_authorized=false`。
+命令输出单个 JSON。退出码 `0` 表示本次命令完成，`1` 表示阻断、输入或存储错误，`2` 表示命令用法错误。只有 `gate` 输出 `review=evidence-consistent` 才表示起点与构建来源、资源与预演回执、验收记录本次一致。所有结果均为 `deployment_authorized=false`。

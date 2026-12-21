@@ -7,6 +7,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 MAX_AGE = 300
+PLATFORMS = ("linux/amd64", "linux/arm64")
+PROJECTIONS = ("annotations", "scheduling", "security")
 
 
 class Blocked(Exception):
@@ -94,13 +96,34 @@ def tool_version():
     return fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
 
 
+def acceptance_artifact(order):
+    """Single-platform orders retain the original image-only instance shape."""
+    if "distribution" not in order:
+        return {"image": order["image"]}
+    distribution = fields(order["distribution"], "acceptance_platform mapping")
+    mapping = fields(distribution["mapping"], "repository commit build index images evidence")
+    platform = distribution["acceptance_platform"]
+    target = order["target"]
+    require(platform in PLATFORMS and platform != target["platform"], "invalid-platform-pair")
+    require(mapping["commit"] == order["candidate"] and mapping["repository"] == target["repository"],
+            "wrong-mapping-source")
+    images = fields(mapping["images"], " ".join(PLATFORMS))
+    require(images[target["platform"]] == order["image"], "wrong-target-image")
+    references = [mapping["build"], mapping["index"], mapping["evidence"], *images.values()]
+    require(len({digest(value) for value in references}) == len(references), "ambiguous-distribution")
+    require(mapping["evidence"] not in {order.get(k) for k in ("tool", "suite", "environment",
+                                                               "fixture", "start")}, "reused-evidence")
+    return {"platform": platform, "image": images[platform], "commit": mapping["commit"],
+            "index": mapping["index"], "build": mapping["build"]}
+
+
 def validate_order(order, starting=False):
     if starting:
         fields(order, "version tool target base")
         commit(order["base"])
     else:
         fields(order, "version tool target candidate image suite environment fixture cases probe reserve",
-               "start")
+               "start distribution admission")
         if "start" in order:
             digest(order["start"])
     require(type(order["version"]) is int and order["version"] == 1, "order-version")
@@ -110,7 +133,7 @@ def validate_order(order, starting=False):
             "invalid-context")
     for key in ("namespace", "workload", "container"):
         label(target[key])
-    require(target["platform"] in ("linux/amd64", "linux/arm64"), "invalid-platform")
+    require(target["platform"] in PLATFORMS, "invalid-platform")
     require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)+",
                          identifier(target["repository"])), "invalid-repository")
     if starting:
@@ -118,6 +141,11 @@ def validate_order(order, starting=False):
     commit(order["candidate"])
     for key in ("image", "suite", "environment", "fixture"):
         digest(order[key])
+    acceptance_artifact(order)
+    if "admission" in order:
+        expected = fields(order["admission"], " ".join(PROJECTIONS))
+        require(len({digest(value) for value in expected.values()}) == len(PROJECTIONS),
+                "ambiguous-projections")
     require(type(order["cases"]) is list and order["cases"], "empty-suite")
     cases = set()
     for case in order["cases"]:
@@ -137,7 +165,22 @@ def validate_order(order, starting=False):
 
 def reserved(order):
     names = ("tool", "image", "suite", "fixture", "environment", "start")
-    return {fingerprint(order)} | {order[k] for k in names if k in order}
+    result = {fingerprint(order), fingerprint(order["target"])}
+    result.update(order[k] for k in names if k in order)
+    if "probe" in order:
+        result.add(fingerprint(order["probe"]))
+        # A helper or init image is also an artifact, never independent evidence.
+        spec = order["probe"]["spec"]
+        require(type(spec) is dict, "invalid-probe")
+        for group in ("containers", "initContainers"):
+            for container in spec.get(group, []):
+                result.add(identifier(container["image"]).partition("@")[2])
+    if "distribution" in order:
+        mapping = order["distribution"]["mapping"]
+        result.update((mapping["index"], mapping["build"], mapping["evidence"],
+                       fingerprint(mapping), *mapping["images"].values()))
+    result.update(order.get("admission", {}).values())
+    return result
 
 
 def envelope(data, order, extras, challenge="initial", since=0):

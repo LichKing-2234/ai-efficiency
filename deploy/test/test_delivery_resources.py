@@ -330,6 +330,15 @@ print(json.dumps(json.load(open("export"))[kind]))
         self.assertEqual(checked["review"], "evidence-consistent")
         self.assertEqual(len(self.output.read_text().splitlines()), 4)
 
+    def test_reviewing_admission_never_invokes_a_client(self):
+        self.plan(admit=False)
+        self.admit(dict(self.receipt, status=403, evidence=sha("deny")), 1)
+        self.admit()
+        self.finish(self.take())
+        self.refresh()
+        self.gate()
+        self.assertFalse(self.output.exists())
+
     def test_drift_or_wrong_collection_scope_stops_before_the_client(self):
         self.plan()
         self.finish(self.take())

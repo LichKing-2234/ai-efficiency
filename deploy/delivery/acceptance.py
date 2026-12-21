@@ -2,16 +2,18 @@
 import time
 from collections import Counter
 
-from .common import (MAX_AGE, Blocked, digest, fields, fingerprint, identifier, observation,
-                     require, reserved)
+from .common import (MAX_AGE, Blocked, acceptance_artifact, digest, fields, fingerprint,
+                     identifier, observation, require, reserved)
 from .journal import nonce
 from .provenance import check_continuity, frozen_start
+from .resources import verify_admission
 
 
 class Progress:
     def __init__(self, order, journal):
         self.order, self.journal = order, journal
         self.binding = fingerprint(order)
+        self.artifact = acceptance_artifact(order)
         self.steps = [(case["id"], step) for case in order["cases"] for step in case["steps"]]
         self.position = self.failures = self.withheld = 0
         self.completed = {}
@@ -21,6 +23,8 @@ class Progress:
         self.instance = self.pending = self.stop = self.challenge = None
         self.attempt = self.conflict = None
         self.rejected = 0
+        self.admission = None
+        self.denials = 0
         self.results = {}
         self.approved = {}
         self.written = set()
@@ -36,6 +40,8 @@ class Progress:
         plan = next(events, None)
         require(plan is not None, "plan-required")
         require(plan["action"] == "plan", "missing-plan")
+        self.plan = plan
+        self.evidence.add(fingerprint(plan))
         data = fields(plan["data"], "order baseline run")
         require(data["order"] == self.binding, "order-changed")
         digest(data["run"])
@@ -54,11 +60,14 @@ class Progress:
         self.evidence.add(value)
 
     def use(self, receipt):
-        fields(receipt, "id order image suite environment fixture evidence")
+        fields(receipt, "id order suite environment fixture evidence " + " ".join(self.artifact),
+               "platform")
         key = identifier(receipt["id"])
-        require(receipt["order"] == self.binding and
-                all(receipt[k] == self.order[k] for k in ("image", "suite", "environment", "fixture")),
-                "non-equivalent-instance")
+        expected = {"order": self.binding, **self.artifact}
+        if "platform" in receipt:
+            expected.setdefault("platform", self.order["target"]["platform"])
+        expected.update({k: self.order[k] for k in ("suite", "environment", "fixture")})
+        require(all(receipt[k] == value for k, value in expected.items()), "non-equivalent-instance")
         if key in self.instances:
             require(receipt == self.instances[key], "instance-drift")
         else:
@@ -194,7 +203,11 @@ class Progress:
 
     def summary(self):
         counts = Counter(self.completed.values())
+        target = self.order["target"]["platform"]
         return {"planned": len(self.order["cases"]), "completed": len(self.completed),
+                "target_platform": target, "acceptance_platform": self.artifact.get("platform", target),
+                "acceptance_image": self.artifact["image"], "target_business_verified": False,
+                "admission": self.admission, "rejected_admissions": self.denials,
                 "completed_steps": self.position, "failed_attempts": self.failures,
                 "withheld": self.withheld, "by_instance": dict(counts),
                 "conflict": self.conflict is not None, "rejected_reviews": self.rejected,
@@ -202,6 +215,23 @@ class Progress:
 
     def apply(self, action, data, at):
         require(self.conflict is None, "receipt-conflict")
+        if action in ("admission", "admission-rejected"):
+            require(self.baseline is not None, "offline-plan")
+            if action == "admission":
+                reference = verify_admission(self.order, self.plan, data, at)
+                self.record(reference)
+                self.admission = {"review": "dry-run-only", "evidence": reference,
+                                  "observed_at": data["observed_at"], "pull_verified": False,
+                                  "readiness_verified": False}
+            else:
+                fields(data, "reason evidence")
+                identifier(data["reason"])
+                if data["evidence"] is not None:
+                    self.evidence.add(digest(data["evidence"]))
+                self.admission = None
+                self.denials += 1
+            self.challenge = None
+            return
         if action == "conflict":
             self.validate_result(data)
             original = self.results.get(data["token"])
@@ -240,6 +270,7 @@ class Progress:
                 self.reserve_receipt("export", digest(data["export"]))
                 return
             if action == "verified":
+                require(self.admission is not None, "admission-required")
                 require(self.attempt["live"] and self.attempt["export"], "incomplete-review")
                 require(not self.attempt["reused"], "reused-evidence")
                 require(0 <= at - self.since <= MAX_AGE, "expired-challenge")

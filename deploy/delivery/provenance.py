@@ -146,9 +146,15 @@ def compare(order, repo, live, challenge="initial", since=0, *, starting=False, 
     actual = commit(managed["commit"])
     require(live["evidence"] != digest(managed["image"]), "reused-evidence")
     if not starting:
-        fields(live["build"], "commit image")
-        require(live["build"] == {"commit": order["candidate"], "image": order["image"]},
-                "candidate-build-mismatch")
+        build = {"commit": order["candidate"], "image": order["image"]}
+        if "distribution" in order:
+            distribution = order["distribution"]
+            mapping = distribution["mapping"]
+            build["mapping"] = mapping
+            other = mapping["images"][distribution["acceptance_platform"]]
+            require(managed["image"] not in (mapping["index"], other), "wrong-target-image")
+            require(mapping["evidence"] != managed["image"], "reused-evidence")
+        require(live["build"] == build, "candidate-build-mismatch")
         require(managed["image"] != order["image"] or actual == order["candidate"],
                 "ambiguous-image-source")
     running = live["running"]
@@ -173,6 +179,8 @@ def compare(order, repo, live, challenge="initial", since=0, *, starting=False, 
         report["base"] = report.pop("candidate")
     else:
         report["image"] = order["image"]
+        if "distribution" in order:
+            report["mapping"] = fingerprint(order["distribution"]["mapping"])
     report.update(order=fingerprint(order), tool=order["tool"], target=fingerprint(order["target"]),
                   managed_image=managed["image"], inventory=fingerprint(sorted(replicas)))
     if report["left"]:
