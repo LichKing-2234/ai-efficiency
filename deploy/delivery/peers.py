@@ -8,7 +8,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 
-from .common import ROOT, Blocked, canonical, decode, digest, fields, identifier, require
+from .common import ROOT, Blocked, canonical, decode, digest, fields, fingerprint, identifier, require
 from .journal import private
 
 ROLES = ("implementation", "first", "second")
@@ -41,8 +41,20 @@ def instant(value):
 
 
 def review_text(value):
-    # Compare meaningfully distinct content separately from raw byte anchors.
-    return unicodedata.normalize("NFC", " ".join(identifier(value).split()))
+    # Parse the complete record before folding prose whitespace. Spaces
+    # inside a JSON string are data. Original file bytes are always anchored.
+    raw = identifier(value).strip()
+    if raw.startswith(("{", "[")):
+        try:
+            record = decode(raw.encode())
+            if record:
+                return fingerprint(record)
+        except (Blocked, ValueError):
+            pass  # Free text can start with a bracket.
+    text = unicodedata.normalize("NFC", " ".join(raw.split()))
+    match = re.fullmatch(r"(?:sha-?256(?: ?[:=] ?| ))?([a-f0-9]{64})",
+                         unicodedata.normalize("NFKC", text), re.ASCII | re.IGNORECASE)
+    return "sha256:" + match[1].lower() if match else text
 
 
 class ReviewEvidence:

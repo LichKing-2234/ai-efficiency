@@ -12,7 +12,7 @@ from .common import (ROOT, canonical, commit, decode, digest, fields, fingerprin
                      require, tool_files, tool_version, validate_order)
 from .experiments import MUTATIONS, experiment
 from .journal import locked
-from .peers import check_reviews, sha256
+from .peers import check_reviews, review_text, sha256
 from .provenance import checkout_identity
 from .trials import violation_details
 
@@ -173,16 +173,18 @@ def application_references(tool, spec, suite, progress, review_observations=()):
     reserved.update(sha256(path.read_bytes()) for path in assurance_files() if path.stat().st_size)
 
     order = progress.order
-    refs = {suite["executor"], order["fixture"], order["suite"], order["environment"], order["image"],
-            order["previous_release"]["image"], *progress.artifact.values(), *order["admission"].values(),
-            progress.admission["evidence"], *progress.originals}
+    facts = {suite["executor"], order["fixture"], order["suite"], order["environment"], order["image"],
+             order["previous_release"]["image"], *progress.artifact.values(), *order["admission"].values()}
     for group in ("containers", "initContainers"):
-        refs.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
-    refs.update(item["expect"] for item in suite["requirements"].values())
-    refs.update(step["expect"] for _, step in progress.steps)
-    refs.update(result["actual"] for result in progress.results.values())
-    # Only whole normalized observations, never provenance bindings or prose fragments.
-    refs.update(review_observations)
+        facts.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
+    facts.update(review_text(item["expect"]) for item in suite["requirements"].values())
+    facts.update(step["expect"] for _, step in progress.steps)
+    facts.update(result["actual"] for result in progress.results.values())
+    # A review may corroborate a measured fact. An independent original
+    # cannot itself be a fact, even one only visible to application assurance.
+    facts.update(review_observations)
+    originals = progress.check_evidence(facts=facts)
+    refs = facts | originals
     require(refs.isdisjoint(reserved), "tool-input-in-application")
     return refs
 
@@ -237,7 +239,6 @@ def application(args, tool, spec):
                 and journal.events[-1]["action"] in ("finish", "admission"),
                 "pre-merge-acceptance-required")
         progress.require_complete()
-        progress.check_evidence()
         # An admission can revoke a prior challenge. It opens a new review
         # window only for the next merge, never for a challenge already used.
         events = journal.events

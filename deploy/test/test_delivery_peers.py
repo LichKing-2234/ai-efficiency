@@ -374,6 +374,38 @@ class PeerReview(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
                 self.verify(docs)
 
+    def test_whole_json_observations_share_an_identity_with_their_canonical_digest(self):
+        docs = structured(example())
+        decision = docs["decision"]
+        decision["evidence"]["observed"] = sha256(canonical({"rows": 1, "item": "team  view"}))
+        evidence = decision["resolutions"][0]["evidence"]
+        for text in ('{"item":"team  view","rows":1}', '  { "rows": 1, "item":"team  vi\\u0065w" } '):
+            evidence["observed"] = text
+            with self.subTest(text=text), self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+                self.verify(docs)
+        # Spaces within a JSON string are part of the data. Only a complete
+        # valid object is recognized, with no duplicate keys or trailing text.
+        for text in ('{"item":"team view","rows":1}', '{"rows":0,"rows":1,"item":"team  view"}',
+                     'reported {"item":"team  view","rows":1}'):
+            evidence["observed"] = text
+            with self.subTest(text=text):
+                self.assertEqual(self.verify(docs)["resolved"], 1)
+
+    def test_complete_text_digests_keep_their_identity_without_scanning_prose(self):
+        token = sha("measured state")
+        raw = token[7:]
+        for alternate in (raw, "  " + token + " ", "SHA256:" + raw.upper(), "Sha-256 :  " + raw,
+                          "sha256 = " + raw, "SHA-256 " + raw.upper(), "ＳＨＡ２５６：" + raw):
+            docs = structured(example())
+            decision = docs["decision"]
+            decision["evidence"]["observed"] = token
+            replay = decision["resolutions"][0]["evidence"]
+            replay["observed"] = alternate
+            with self.subTest(alternate=alternate), self.assertRaisesRegex(Blocked, "reused-finding-evidence"):
+                self.verify(docs)
+            replay["observed"] = "inspected output " + alternate
+            self.assertEqual(self.verify(docs)["resolved"], 1)
+
     def test_single_recheck_cannot_recycle_the_adjudication(self):
         for kind in ("reversed", "procedure", "observation", "other-direction", "fresh"):
             docs = structured(example())

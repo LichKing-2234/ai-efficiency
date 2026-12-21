@@ -620,8 +620,8 @@ class AssuranceCLI(Sandbox):
                               else "tool-input-in-application")
                     self.assertEqual(run(docs)["reason"], reason)
 
-    def install_application(self, app, cases, results, executor, key):
-        ac = {"expect": "private rows stay private", "positive": [cases[0]["id"]],
+    def install_application(self, app, cases, results, executor, key, text="private rows stay private"):
+        ac = {"expect": text, "positive": [cases[0]["id"]],
               "negative": [cases[1]["id"]]}
         suite = {"version": 1, "start": app.o["start"], "commit": app.candidate,
                  "tree": app.git("rev-parse", "HEAD^{tree}"), "executor": executor,
@@ -636,12 +636,12 @@ class AssuranceCLI(Sandbox):
             app.cli("finish", "--result", "result")
         return suite
 
-    def completed_application(self, values=(200, 403), proofs=None):
+    def completed_application(self, values=(200, 403), proofs=None, *, text="private rows stay private"):
         app, _, run = self.separate_application()
         names = ("allowed", "denied")
         cases = [{"id": name, "steps": [step("read", v)]} for name, v in zip(names, values)]
         results = zip(values, proofs or [sha("receipt " + name) for name in names])
-        suite = self.install_application(app, cases, results, sha("business executor"), "access")
+        suite = self.install_application(app, cases, results, sha("business executor"), "access", text)
         return app, suite, run
 
     def test_application_reviews_cannot_borrow_tool_observations(self):
@@ -659,6 +659,13 @@ class AssuranceCLI(Sandbox):
         first["findings"][0]["detail"] += " " + self.subject["tool"]
         verified = run(docs, code=0)
         self.assertEqual(verified["reviews"]["resolved"], 1)
+        for pair, proof in ((first["checks"]["access"], sha("receipt allowed")),
+                            (second["checks"]["access"], sha("receipt denied")),
+                            (first["findings"][0]["evidence"], sha("instance-first")),
+                            (top["evidence"], app.receipt["evidence"]),
+                            (top["resolutions"][0]["evidence"], sha("receipt denied")[7:].upper())):
+            with self.subTest(proof=proof), patch.dict(pair, observed=proof):
+                self.assertEqual(run(docs)["reason"], "reused-evidence")
         spec = read(CRITERIA)
         edge, cpu = self.resource_identities(verified["trials"], spec, int(time.time()) - 5)
         for pair, value, static in (
@@ -666,6 +673,8 @@ class AssuranceCLI(Sandbox):
             (second["checks"]["access"], self.subject["tool"], True),
             (first["findings"][0]["evidence"], fingerprint(spec["views"]["cases"]), True),
             (top["evidence"], edge[0], False),
+            (first["findings"][0]["evidence"], canonical(spec["probe"]["cases"]["edge"]).decode(), True),
+            (top["resolutions"][0]["evidence"], canonical(spec["views"]["cases"]["ordered"]).decode(), True),
             (top["resolutions"][0]["evidence"], cpu[0], False),
             (top["resolutions"][0]["evidence"], self.subject["criteria"], True),
         ):
@@ -689,12 +698,164 @@ class AssuranceCLI(Sandbox):
 
         version = identity(0, {"version": 1, "tool": self.subject["tool"]}, "version")
         missing = identity(1, {"reason": "plan-required"}, "merge", "--order", "order", "--state", "state")
+        for value in (version[0], version[1], missing[1]):
+            with self.subTest(text=value):
+                app, suite, run = self.completed_application(text="  " + value + " ")
+                self.assertEqual(run(self.application_reports(app, suite))["reason"],
+                                 "tool-observation-in-application")
         for values, proofs in (((version[0], missing[0]), (version[1], missing[1])),
                                ((200, 403), version), ((200, missing[1]), None)):
             with self.subTest(values=values):
                 app, suite, run = self.completed_application(values, proofs)
                 self.assertEqual(run(self.application_reports(app, suite))["reason"],
                                  "tool-observation-in-application")
+
+    def test_complete_tool_responses_and_their_digests_have_one_source(self):
+        # Obtain the same whole responses as the ordered and transient trials.
+        self.plan(offline=True)
+        self.finish(self.take())
+        self.cli("merge")
+        gate = self.cli("gate", "--repo", "unused", "--live", "unused", "--export", "unused", code=1)
+        stopped = Sandbox()
+        self.addCleanup(stopped.doCleanups)
+        stopped.executable = self.exe
+        stopped.setUp()
+        stopped.plan(offline=True)
+        stopped.finish(stopped.take(), actual=403, code=1)
+        claim, merge = stopped.take(code=1), stopped.cli("merge", code=1)
+        self.assertEqual([r["reason"] for r in (gate, claim, merge)],
+                         ["offline-plan", "unsettled-step", "incomplete-suite"])
+
+        app, suite, run = self.completed_application()
+        docs = self.application_reports(app, suite)
+        top = docs["decision"]["evidence"]
+        text = canonical(gate).decode()
+        with patch.dict(top, observed="compared against " + text):
+            self.assertEqual(run(docs, code=0)["quality"], "evidence-consistent")
+        for value in (fingerprint(gate), text, ' { "reason":"offline-plan", "ok":false, '
+                      '"deployment_authorized":false } '):
+            with self.subTest(value=value), patch.dict(top, observed=value):
+                self.assertEqual(run(docs)["reason"], "tool-observation-in-application")
+        for role, response in (("first", claim), ("second", merge)):
+            docs[role + ".report"]["checks"]["access"]["observed"] = canonical(response).decode()
+        self.assertEqual(run(docs)["reason"], "tool-observation-in-application")
+        app, suite, run = self.completed_application(text="  " + text + "  ")
+        self.assertEqual(run(self.application_reports(app, suite))["reason"],
+                         "tool-observation-in-application")
+
+    def test_frozen_application_facts_are_separate_from_retained_proofs(self):
+        executor = sha("business executor")
+        app, suite, run = self.completed_application(proofs=(executor, sha("separate denial")))
+        self.assertEqual(run(self.application_reports(app, suite))["reason"], "reused-evidence")
+        # The v1 gate has no application suite input.
+        app.refresh()
+        self.assertEqual(app.gate()["review"], "evidence-consistent")
+
+        app, suite, run = self.completed_application()
+        app.admit(dict(app.receipt, evidence=executor))
+        self.assertEqual(run(self.application_reports(app, suite))["reason"], "reused-evidence")
+        self.renew_application(app)
+        self.assertEqual(run(self.application_reports(app, suite), code=0)["subject"]["scope"], "application")
+        with locked(app.state) as journal:
+            progress = Progress(app.o, journal)
+        self.assertEqual(len(progress.results), 2)
+        self.assertIn(executor, progress.spent)
+        self.assertNotIn(executor, progress.originals)
+        spec = read(CRITERIA)
+        ac = suite["requirements"]["access"]
+        for proof in progress.originals | {progress.admission["evidence"]}:
+            for role in ("executor", "expect", "observed"):
+                with self.subTest(proof=proof, role=role), patch.dict(suite), patch.dict(ac):
+                    if role == "executor":
+                        suite["executor"] = proof
+                    elif role == "expect":
+                        ac["expect"] = "  " + proof + " "
+                    observations = {proof} if role == "observed" else set()
+                    with self.assertRaisesRegex(Blocked, "reused-evidence"):
+                        application_references(self.subject, spec, suite, progress, observations)
+
+    def test_business_text_matches_only_whole_digest_identities(self):
+        cases = fingerprint(read(CRITERIA)["probe"]["cases"])
+        for text, reason in ((" " + cases + " ", "tool-input-in-application"),
+                             (cases[7:].upper(), "tool-input-in-application"),
+                             (" SHA256: " + sha("receipt allowed")[7:], "reused-evidence"),
+                             (sha("admission"), "reused-evidence")):
+            with self.subTest(text=text):
+                app, suite, run = self.completed_application(text=text)
+                self.assertEqual(run(self.application_reports(app, suite))["reason"], reason)
+
+        vector = sha("application result")
+        app, suite, run = self.completed_application((vector, 403), text="  " + vector + " ")
+        docs = self.application_reports(app, suite)
+        docs["first.report"]["checks"]["access"]["observed"] = vector
+        docs["decision"]["evidence"]["observed"] = vector
+        docs["second.report"]["checks"]["access"]["observed"] = "compared against " + cases
+        self.assertEqual(run(docs, code=0)["quality"], "evidence-consistent")
+        # A typed step still requires the canonical wire representation.
+        app.o["cases"][0]["steps"][0]["expect"] = " " + vector
+        app.save()
+        self.assertEqual(app.cli("status", code=1)["reason"], "invalid-digest")
+
+    @staticmethod
+    def renew_application(app):
+        with locked(app.state) as journal:
+            cutoff = journal.events[-1]["at"]
+            previous = journal.head
+        return app.admit(dict(app.receipt, observed_at=app.observe_after(cutoff),
+                              evidence=sha("renewed " + previous)))
+
+    def test_only_verified_rounds_retain_their_supporting_originals(self):
+        for side, verified in (("live", True), ("export", True), ("admission", True),
+                               ("live", False), ("export", False)):
+            with self.subTest(side=side, verified=verified):
+                app, suite, run = self.completed_application()
+                app.refresh()
+                old = {"live": app.live, "export": app.x, "admission": app.receipt}[side]["evidence"]
+                if verified:
+                    app.gate()
+                    if side == "export":
+                        app.refresh()
+                        app.gate()
+                else:
+                    app.x["observed_at"] = int(time.time()) - 360
+                    app.save()
+                    self.assertEqual(app.gate(code=1)["reason"], "stale-or-future-evidence")
+                wrong = copy.deepcopy(app.receipt)
+                wrong.update(evidence=sha("rejected"), observed_at=int(time.time()))
+                wrong["checks"]["security"]["actual"] = old
+                self.assertEqual(app.admit(wrong, code=1)["reason"], "unverified-projection")
+                self.renew_application(app)
+                with locked(app.state) as journal:
+                    p = Progress(app.o, journal)
+                self.assertEqual(len(p.results), 2)
+                self.assertIn(old, p.facts & p.spent)
+                self.assertEqual(old in p.originals, verified)
+                result = run(self.application_reports(app, suite, renewal=1), code=int(verified))
+                app.refresh()
+                gate = app.gate(code=int(verified))
+                if verified:
+                    self.assertEqual(result["reason"], "reused-evidence")
+                    self.assertEqual(gate["reason"], result["reason"])
+                else:
+                    self.assertEqual(result["quality"], "evidence-consistent")
+                    self.assertEqual(gate["review"], result["quality"])
+
+    def test_used_proofs_still_have_a_source_after_admission_renewal(self):
+        version = subprocess.check_output([self.exe, "version"], cwd=self.root, env=self.env, timeout=30)
+        for side, marker, reason in (("live", sha256(version), "tool-observation-in-application"),
+                                     ("export", self.subject["criteria"], "tool-input-in-application"),
+                                     ("live", sha("business executor"), "reused-evidence")):
+            with self.subTest(side=side):
+                app, suite, run = self.completed_application()
+                app.refresh()
+                source = app.live if side == "live" else app.x
+                source["evidence"] = marker
+                app.save()
+                app.gate()
+                self.renew_application(app)
+                docs = self.application_reports(app, suite, renewal=1)
+                self.assertEqual(run(docs)["reason"], reason)
+                self.assertEqual(app.cli("status")["completed_steps"], 2)
 
     def test_pre_merge_checks_retained_origins_against_facts_even_after_recovery(self):
         for collision in ("retained", "unrelated", "spent-only"):
