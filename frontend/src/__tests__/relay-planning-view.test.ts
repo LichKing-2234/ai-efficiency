@@ -2215,6 +2215,48 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
+	it('reports an in-flight tree preview and allows a read-only retry after a dependency error', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = structuredClone(existingMapping)
+		const originalName = plan.assignments[0].target_group_name
+		const replan = structuredClone({
+			...plan,
+			mapping_id: mapping.id,
+			assignments: [{ ...plan.assignments[0], target_group_id: 101, current_target_group_name: originalName }],
+		})
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		relayPlanning.previewRelayReplan.mockImplementation(async () => ({ data: { data: structuredClone(replan) } }))
+		await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+		await flushPromises()
+
+		let failPreview!: (error: Error) => void
+		relayPlanning.previewRelayReplan.mockClear().mockImplementationOnce(() => new Promise((_resolve, reject) => {
+			failPreview = reject
+		}))
+		const button = wrapper.findAll('button').find((item) => item.text() === '预览改动')!
+		await button.trigger('click')
+		expect(button.text()).toBe('正在核对预览…')
+		expect(button.attributes('aria-busy')).toBe('true')
+		expect(wrapper.find('[data-testid="relay-plan-diff"]').exists()).toBe(false)
+		await button.trigger('click')
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledTimes(1)
+
+		failPreview(new Error('synthetic Relay dependency failure'))
+		await flushPromises()
+		expect(button.text()).toBe('预览改动')
+		expect(wrapper.find('[data-testid="relay-plan-diff"]').exists()).toBe(false)
+		await button.trigger('click')
+		await flushPromises()
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledTimes(2)
+		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(mapping.id, expect.objectContaining({
+			assignments: [expect.objectContaining({ target_group_id: 101, user_ids: [1] })],
+		}))
+		expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+		expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
+		wrapper.unmount()
+		window.history.replaceState({}, '', '/')
+	})
+
 	it('moves members and accounts between groups from the tree', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const accountA = { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }

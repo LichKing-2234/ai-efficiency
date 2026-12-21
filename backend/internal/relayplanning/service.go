@@ -5586,38 +5586,32 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	if err != nil {
 		return nil, fmt.Errorf("load candidate department memberships: %w", err)
 	}
-	allUsers, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).Order(ent.Asc(user.FieldID)).Limit(maxPlanningUsers).All(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("load users for global token ranking: %w", err)
-	}
-	ids := make([]int64, 0, len(allUsers))
-	for _, u := range allUsers {
-		if u.RelayUserID != nil && *u.RelayUserID > 0 {
-			ids = append(ids, int64(*u.RelayUserID))
+	// A provider with Group usage supplies candidate costs independently of the
+	// global usage read. Start ranking alongside the bounded candidate workers.
+	// Other providers still need the global costs before building candidates.
+	var stats map[int64]relay.TeamUserUsageStats
+	var rankIDs []int64
+	var usageErr error
+	var usageRead sync.WaitGroup
+	var fallbackStats map[int64]relay.TeamUserUsageStats
+	if _, scoped := p.(relay.TeamUserGroupUsageProvider); scoped {
+		candidateCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ctx = candidateCtx
+		usageRead.Add(1)
+		go func() {
+			defer usageRead.Done()
+			rankIDs, stats, usageErr = s.loadCandidateGlobalUsage(candidateCtx, p, providerID, providerVersion)
+			if usageErr != nil {
+				cancel()
+			}
+		}()
+	} else {
+		rankIDs, stats, usageErr = s.loadCandidateGlobalUsage(ctx, p, providerID, providerVersion)
+		if usageErr != nil {
+			return nil, usageErr
 		}
-	}
-	stats, err := s.loadUsageStats(ctx, p, providerID, providerVersion, ids)
-	if err != nil {
-		return nil, fmt.Errorf("load 30-day usage: %w", err)
-	}
-	weekStats := map[int64]relay.TeamUserUsageStats{}
-	globalStats := stats
-	if len(globalStats) == 0 {
-		globalStats = stats
-	}
-	rankIDs := make([]int64, 0, len(ids))
-	for _, id := range ids {
-		if _, ok := stats[id]; ok {
-			rankIDs = append(rankIDs, id)
-		}
-	}
-	sort.Slice(rankIDs, func(i, j int) bool {
-		left, right := stats[rankIDs[i]], stats[rankIDs[j]]
-		return usageTokens(left) > usageTokens(right) || (usageTokens(left) == usageTokens(right) && rankIDs[i] < rankIDs[j])
-	})
-	ranks := make(map[int64]int, len(rankIDs))
-	for i, id := range rankIDs {
-		ranks[id] = i + 1
+		fallbackStats = stats
 	}
 	platformGroupIDs := platformGroupIDSet(groups, platform)
 	now := s.currentTime()
@@ -5653,18 +5647,60 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 						}
 					}
 				}
-				out[job.index] = s.buildCandidate(ctx, p, requestFacts, job.user, candidateSource, platform, departmentWarnings[job.user.ID], platformGroupIDs, departmentsByUserID[job.user.ID], globalStats, weekStats, ranks, now)
+				out[job.index] = s.buildCandidate(ctx, p, requestFacts, job.user, candidateSource, platform, departmentWarnings[job.user.ID], platformGroupIDs, departmentsByUserID[job.user.ID], fallbackStats, now)
 			}
 		}()
 	}
 	workers.Wait()
+	usageRead.Wait()
+	if usageErr != nil {
+		return nil, usageErr
+	}
+	sort.Slice(rankIDs, func(i, j int) bool {
+		left, right := stats[rankIDs[i]], stats[rankIDs[j]]
+		return usageTokens(left) > usageTokens(right) || (usageTokens(left) == usageTokens(right) && rankIDs[i] < rankIDs[j])
+	})
+	ranks := make(map[int64]int, len(rankIDs))
+	for i, id := range rankIDs {
+		ranks[id] = i + 1
+	}
+	for i := range out {
+		if out[i].replanUnavailableReason != replanRosterUnavailableIdentity {
+			out[i].GlobalTokenRank = ranks[out[i].RelayUserID]
+		}
+	}
+
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].RangeCost > out[j].RangeCost || (out[i].RangeCost == out[j].RangeCost && out[i].UserID < out[j].UserID)
 	})
 	return out, nil
 }
 
-func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, platformGroupIDs map[int64]struct{}, departments []*adminusers.Department, globalStats map[int64]relay.TeamUserUsageStats, weekStats map[int64]relay.TeamUserUsageStats, ranks map[int64]int, now time.Time) Candidate {
+func (s *Service) loadCandidateGlobalUsage(ctx context.Context, p relay.Provider, providerID int, providerVersion int64) ([]int64, map[int64]relay.TeamUserUsageStats, error) {
+	allUsers, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).Order(ent.Asc(user.FieldID)).Limit(maxPlanningUsers).All(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load users for global token ranking: %w", err)
+	}
+	ids := make([]int64, 0, len(allUsers))
+	for _, u := range allUsers {
+		if u.RelayUserID != nil && *u.RelayUserID > 0 {
+			ids = append(ids, int64(*u.RelayUserID))
+		}
+	}
+	stats, err := s.loadUsageStats(ctx, p, providerID, providerVersion, ids)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load 30-day usage: %w", err)
+	}
+	rankIDs := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := stats[id]; ok {
+			rankIDs = append(rankIDs, id)
+		}
+	}
+	return rankIDs, stats, nil
+}
+
+func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, platformGroupIDs map[int64]struct{}, departments []*adminusers.Department, globalStats map[int64]relay.TeamUserUsageStats, now time.Time) Candidate {
 	candidate := Candidate{UserID: u.ID, Username: u.Username, Email: u.Email, Eligible: false, Selected: true, replanUnavailableReason: replanRosterUnavailableIdentity}
 	if len(departments) > 0 && departments[0] != nil {
 		candidate.Department = &CandidateDepartment{
@@ -5717,9 +5753,6 @@ func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestF
 		stat, usageKnown := globalStats[candidate.RelayUserID]
 		candidate.UsageKnown = usageKnown
 		candidate.RangeCost = usageCost(stat)
-		if weekStat, ok := weekStats[candidate.RelayUserID]; ok {
-			candidate.WeekCost = usageCost(weekStat)
-		}
 		candidate.RangeTokens = usageTokens(stat)
 	}
 	candidate.PeakHourRequests = loadPeakHourlyRequests(ctx, p, candidate.RelayUserID, now)
@@ -5727,7 +5760,6 @@ func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestF
 		rpm := *candidate.PeakHourRequests / 60
 		candidate.RpmPeak = &rpm
 	}
-	candidate.GlobalTokenRank = ranks[candidate.RelayUserID]
 	candidate.relationshipSubscriptions = facts.relationshipSubscriptions
 	candidate.relationshipAPIKeys = facts.relationshipAPIKeys
 	candidate.relationshipObservedAPIKeys = facts.relationshipObservedAPIKeys

@@ -730,7 +730,10 @@ The full mapping list begins Provider Group, relationship, Account, and Director
 reads concurrently; upstream read count scales with Relay pagination and
 Provider/Platform count, not managed-mapping count. Provider-wide usage that
 feeds only the global Token rank remains advisory and may use a valid Team Usage
-prewarm full hit. Per-candidate Platform-scoped cost, Token totals, request
+prewarm full hit. When the Provider exposes per-user Group usage, Preview reads
+global usage concurrently with the bounded candidate workers and joins both
+before ranking candidates and returning the plan. Providers without Group usage
+use global usage for candidate costs and load it before building candidates. Per-candidate Platform-scoped cost, Token totals, request
 counts, and the peak-hour request rate use the Provider's per-user Group usage
 and hourly trend reads, add one bounded read per candidate inside the existing
 candidate worker fan-out, and never change relationship authority or the
