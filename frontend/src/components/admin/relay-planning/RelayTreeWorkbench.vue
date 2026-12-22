@@ -220,6 +220,8 @@ function selectGroup(platform: TreePlatform, group: TreeGroup) {
     pendingPlatformKey.value = platform.key
     expandGroup(platform, group)
     emit('select-mapping', platform.mapping)
+  } else if (props.planLoading && platform.mapping) {
+    emit('select-mapping', platform.mapping)
   }
 }
 
@@ -234,6 +236,7 @@ function clickGroupHeader(platform: TreePlatform, group: TreeGroup) {
     return
   }
   expandGroup(platform, group)
+  if (props.planLoading && platform.mapping) emit('select-mapping', platform.mapping)
 }
 
 function accountLabel(account: RelayPlanningAccount): string {
@@ -904,13 +907,25 @@ function handleTreeKeydown(event: KeyboardEvent) {
   }
 }
 
+let lastActiveGroupKey: string | null = null
 watch([selectedGroupKey, () => props.activeMappingId, () => props.reviewLocked], () => {
+  const activeKey = props.activeMappingId ?? 'new'
+  if (selectedGroupKey.value?.startsWith(`${activeKey}:`)) lastActiveGroupKey = selectedGroupKey.value
   editingGroup.value = null
 })
 
-watch(() => props.activeMappingId, async () => {
-  const platformKey = pendingPlatformKey.value ?? (props.activeMappingId ? String(props.activeMappingId) : null)
-  const groupIndex = pendingExpandIndex.value ?? 0
+watch(() => props.planLoading, (loading) => {
+  if (loading || !pendingPlatformKey.value) return
+  const activeKey = props.activeMappingId ?? (props.plan ? 'new' : null)
+  selectedGroupKey.value = activeKey === null ? null
+    : lastActiveGroupKey?.startsWith(`${activeKey}:`) ? lastActiveGroupKey : `${activeKey}:0`
+  pendingExpandIndex.value = null
+  pendingPlatformKey.value = null
+})
+
+watch(() => props.activeMappingId, () => {
+  const platformKey = props.activeMappingId ? String(props.activeMappingId) : null
+  const groupIndex = pendingPlatformKey.value === platformKey ? pendingExpandIndex.value ?? 0 : 0
   if (platformKey) {
     const key = `${platformKey}:${groupIndex}`
     const hasActiveExpansion = Array.from(expandedGroups.value).some((item) => item.startsWith(`${platformKey}:`))

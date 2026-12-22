@@ -50,7 +50,10 @@ checks apply independently of that browser setting.
 Leaving the page aborts in-flight workbench Preview, Replan, and tree
 prefetch requests. When the plan review invalidates a foreground preview it
 also aborts that request. Prefetches for other mappings can still finish
-while the workbench is open.
+while the workbench is open. Draft edits wait for the selected mapping to
+load, and a failed selection returns to the current draft. A confirmed
+batch proceeds with its reviewed writes and required preflight reads even
+when the operator selects another mapping or leaves the page.
 
 The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
 local index. Group alignment and account counts are unknown until the full

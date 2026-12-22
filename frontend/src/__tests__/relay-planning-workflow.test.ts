@@ -921,7 +921,7 @@ describe('useRelayPlanningWorkflow', () => {
     workflow.dispose()
   })
 
-  it('ignores a superseded Execute response after reset', async () => {
+  it('keeps the confirmed Execute outcome after reset without changing the next draft', async () => {
     const options = workflowOptions()
     const oldExecution = deferred<RelayPlanningExecution | null>()
     options.executeInitial.mockImplementationOnce(() => oldExecution.promise)
@@ -941,7 +941,7 @@ describe('useRelayPlanningWorkflow', () => {
     oldExecution.resolve({ plan: reviewedPlan({ relationship_fingerprint: 'v2:old-execution' }), groups: [], accounts: [], members: [] })
     const outcome = await pendingExecution
 
-    expect(outcome).toEqual({ kind: 'superseded' })
+    expect(outcome.kind).toBe('success')
     expect(workflow.plan.value).toBeNull()
     expect(workflow.lastExecution.value).toBeNull()
     workflow.dispose()

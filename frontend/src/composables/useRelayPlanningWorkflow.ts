@@ -92,7 +92,6 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     planPreviewController = null
     loading.value = false
     confirming.value = false
-    executing.value = false
     if (closeConfirmation) confirmDialogOpen.value = false
     return planRequestGeneration
   }
@@ -101,6 +100,10 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     const generation = invalidatePlanRequests()
     planPreviewController = new AbortController()
     return { generation, signal: planPreviewController.signal }
+  }
+
+  function cancelPlanPreview() {
+    if (planPreviewController) invalidatePlanRequests()
   }
 
   function finishPlanPreview(generation: number) {
@@ -326,7 +329,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
       const prefetchedPlan = prefetch ? await prefetch : null
       if (!isCurrentPlanRequest(generation)) return null
       const nextPlan = prefetchedPlan ?? await options.previewReplan(mapping.id, retryRequest, signal)
-      if (!isCurrentPlanRequest(generation)) return null
+      if (!isCurrentPlanRequest(generation) || !nextPlan) return null
       applyPlan(nextPlan)
       activeMappingID.value = mapping.id
 		reviewLocked.value = mapping.status === 'needs_retry'
@@ -818,8 +821,10 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
 
   async function executeConfirmed() {
     if (!plan.value) return { kind: 'empty' as const }
+    if (executing.value) return { kind: 'busy' as const }
     if (hasUnreviewedRemovalSources.value) return { kind: 'unreviewed_removal_sources' as const }
     const generation = invalidatePlanRequests(false)
+    const mappingID = activeMappingID.value
     executing.value = true
     const request: RelayPlanningExecuteRequest = {
       provider_id: plan.value.provider_id,
@@ -833,28 +838,28 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
       operation_key: operationKey.value || options.createOperationKey(),
     }
     try {
-      const execution = activeMappingID.value
-        ? await options.executeReplan(activeMappingID.value, request)
+      const execution = mappingID
+        ? await options.executeReplan(mappingID, request)
         : await options.executeInitial(request)
-      if (!isCurrentPlanRequest(generation)) return { kind: 'superseded' as const }
-      lastExecution.value = execution
-      applyPlan(execution?.plan ?? plan.value)
-      operationKey.value = request.operation_key
-      confirmDialogOpen.value = false
+      // The confirmed batch needs the write outcome even if the plan on screen changed.
+      if (isCurrentPlanRequest(generation)) {
+        lastExecution.value = execution
+        applyPlan(execution?.plan ?? plan.value)
+        operationKey.value = request.operation_key
+        confirmDialogOpen.value = false
+      }
       return { kind: 'success' as const, execution }
     } catch (error) {
-      if (!isCurrentPlanRequest(generation)) return { kind: 'superseded' as const }
       const refreshedPlan = staleRefreshedPlan(error)
-      if (refreshedPlan !== undefined) {
+      if (isCurrentPlanRequest(generation)) {
         if (refreshedPlan) applyPlan(refreshedPlan)
         confirmDialogOpen.value = false
-        return { kind: 'stale' as const }
       }
-      confirmDialogOpen.value = false
+      if (refreshedPlan !== undefined) return { kind: 'stale' as const }
       if (isRequestTimeout(error)) return { kind: 'detached' as const }
       throw error
     } finally {
-      if (isCurrentPlanRequest(generation)) executing.value = false
+      executing.value = false
     }
   }
 
@@ -923,6 +928,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     requestConfirmation,
     executeConfirmed,
     closeConfirmation,
+    cancelPlanPreview,
     reset,
     setTargetName,
     toggleTargetRename,

@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { ElDialog, ElDrawer, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
 import { CanceledError } from 'axios'
 import client from '@/api/client'
+import type { RelayPlanningAssignment } from '@/api/relayPlanning'
 import RelayPlanningView from '@/views/admin/RelayPlanningView.vue'
 import { setLocale } from '@/i18n'
 
@@ -273,6 +274,53 @@ async function fillAndPreview(wrapper: ReturnType<typeof mount>) {
   await flushPromises()
   await wrapper.get('[data-testid="preview-allocation"]').trigger('click')
   await flushPromises()
+}
+
+function deferredValue<T>() {
+	let resolve!: (value: T) => void
+	let reject!: (error: Error) => void
+	const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+	return { promise, resolve, reject }
+}
+
+function treeMapping(id: number, name: string) {
+	return {
+		...structuredClone(existingMapping),
+		id,
+		department_id: `dept-${id}`,
+		department_name: name,
+		group_ids: [id + 92],
+		member_assignments: id === 9 ? { '1': 101 } : {},
+	}
+}
+
+function treePlanResponse(mapping: ReturnType<typeof treeMapping>, assignments?: RelayPlanningAssignment[]) {
+	const name = `${mapping.department_name} Group`
+	return { data: { data: structuredClone({
+		...plan,
+		department_id: mapping.department_id,
+		department_name: mapping.department_name,
+		mapping_id: mapping.id,
+		relationship_fingerprint: `fixture-${mapping.id}`,
+		candidates: mapping.id === 9 ? plan.candidates : [],
+		assignments: assignments?.map((item) => ({ ...item, current_target_group_name: item.target_group_id ? name : undefined })) ?? [{
+			...plan.assignments[0], target_group_id: mapping.group_ids[0], target_group_name: name,
+			current_target_group_name: name, user_ids: mapping.id === 9 ? [1] : [],
+		}],
+	}) } }
+}
+
+function treeButton(wrapper: Pick<ReturnType<typeof mount>, 'findAll'>, label: RegExp) {
+	const button = wrapper.findAll('button').find((item) => label.test(item.text()))
+	if (!button) throw new Error(`Missing button ${label}`)
+	return button
+}
+
+async function renameTreeFixtureGroup(wrapper: ReturnType<typeof mount>, mappingID: number, name: string) {
+	await wrapper.get(`[data-testid="tree-group-rename-trigger-${mappingID}-0"]`).trigger('click')
+	const input = wrapper.get(`[data-testid="tree-group-rename-${mappingID}-0"]`)
+	await input.setValue(name)
+	await input.trigger('keydown.enter')
 }
 
 describe('RelayPlanningView', () => {
@@ -2278,6 +2326,174 @@ describe('RelayPlanningView', () => {
 		}
 		expect(canceled.mock.calls.map(([kind]) => kind).sort()).toEqual(['prefetch', 'review'])
 		expect(api.executeRelayReplan).not.toHaveBeenCalled()
+	})
+
+	it.each(['switching to a prefetched mapping', 'leaving the page'])('finishes a confirmed cross-mapping batch despite %s', async (action) => {
+		window.history.replaceState({}, '', '/?view=tree&safe=0')
+		const [a, b] = [treeMapping(9, 'Department Alpha'), treeMapping(10, 'Department Beta')]
+		const heldPrefetch = deferredValue<ReturnType<typeof treePlanResponse>>()
+		const heldExecution = deferredValue<{ data: { data: object } }>()
+		const api = await import('@/api/relayPlanning') as any
+		let bReads = 0
+		api.previewRelayReplan.mockImplementation((id: number, request: { assignments?: RelayPlanningAssignment[] }) => {
+			if (id === b.id && ++bReads === 1) return heldPrefetch.promise
+			return Promise.resolve(treePlanResponse(id === a.id ? a : b, request.assignments))
+		})
+		const { wrapper } = await mountView([a, b])
+		let mounted = true
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await renameTreeFixtureGroup(wrapper, 9, 'Draft Alpha')
+			await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+			await wrapper.get('[data-testid="tree-group-10-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+			await flushPromises()
+			await treeButton(wrapper, /^应用改动/).trigger('click')
+			await flushPromises()
+
+			api.executeRelayReplan.mockImplementation((id: number, request: { assignments?: RelayPlanningAssignment[] }) => id === a.id
+				? heldExecution.promise
+				: Promise.resolve({ data: { data: { plan: treePlanResponse(b, request.assignments).data.data, groups: [], accounts: [], members: [] } } }))
+			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
+			await flushPromises()
+			expect(api.executeRelayReplan.mock.calls.map(([id]: [number]) => id)).toEqual([9])
+			if (action === 'switching to a prefetched mapping') {
+				await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
+				await flushPromises()
+			} else {
+				wrapper.unmount()
+				mounted = false
+			}
+			heldExecution.resolve({ data: { data: { plan: treePlanResponse(a).data.data, groups: [], accounts: [], members: [] } } })
+			await flushPromises()
+
+			expect(api.executeRelayReplan.mock.calls.map(([id]: [number]) => id)).toEqual([9, 10])
+			expect(api.executeRelayReplan).toHaveBeenLastCalledWith(10, expect.objectContaining({
+				member_actions: { '1': { mode: 'move_here', from_mapping_id: 9 } },
+				expected_relationship_fingerprint: treePlanResponse(b).data.data.relationship_fingerprint,
+			}))
+			expect(api.previewRelayReplan).toHaveBeenCalledWith(10, {})
+			expect(api.previewRelayReplan).toHaveBeenCalledWith(10, expect.objectContaining({ member_actions: { '1': { mode: 'move_here', from_mapping_id: 9 } } }))
+			heldPrefetch.resolve(treePlanResponse(b))
+			await flushPromises()
+			if (mounted) expect(wrapper.get('[data-testid="tree-group-10-0"]').element.closest('[data-active="true"]')).not.toBeNull()
+			expect(api.executeRelayReplan).toHaveBeenCalledTimes(2)
+		} finally {
+			if (mounted) wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it.each([true, false])('keeps edits tied to the loaded draft while switching mappings (target succeeds: %s)', async (success) => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const [a, b, c] = [treeMapping(9, 'Department Alpha'), treeMapping(10, 'Department Beta'), treeMapping(11, 'Department Gamma')]
+		const heldB = deferredValue<ReturnType<typeof treePlanResponse>>()
+		const heldC = deferredValue<ReturnType<typeof treePlanResponse>>()
+		const api = await import('@/api/relayPlanning') as any
+		let bReads = 0
+		api.previewRelayReplan.mockImplementation((id: number) => {
+			if (id === b.id) {
+				if (++bReads === 1) return heldB.promise
+				return Promise.reject(new Error('synthetic target preview failure'))
+			}
+			if (id === c.id) return heldC.promise
+			return Promise.resolve(treePlanResponse(a))
+		})
+		const errors = vi.spyOn(ElMessage, 'error')
+		const { wrapper } = await mountView([a, b, c])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await renameTreeFixtureGroup(wrapper, 9, 'Draft Alpha')
+			await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
+			const inspector = wrapper.get('[data-testid="relay-tree-inspector"]')
+			expect(inspector.text()).toContain('Department Beta')
+			const add = treeButton(inspector, /^\+ 新增分组$/)
+			await add.trigger('click')
+			await flushPromises()
+			expect(wrapper.find('[data-testid="tree-group-9-1"]').exists()).toBe(false)
+			expect(add.attributes('disabled')).toBeDefined()
+
+			await wrapper.get('[data-testid="tree-group-head-11-0"]').trigger('click')
+			await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
+			heldC.resolve(treePlanResponse(c))
+			await flushPromises()
+			expect(inspector.text()).toContain('Department Beta')
+			expect(inspector.text()).toContain('正在加载这个方案')
+			expect(wrapper.get('[data-testid="tree-group-head-9-0"]').text()).toContain('Draft Alpha')
+			expect(wrapper.get('[data-testid="tree-group-11-0"]').element.closest('[data-active="true"]')).toBeNull()
+
+			if (success) heldB.resolve(treePlanResponse(b))
+			else heldB.reject(new Error('synthetic background preview failure'))
+			await flushPromises()
+			const activeID = success ? 10 : 9
+			expect(inspector.text()).toContain(success ? 'Department Beta' : 'Department Alpha')
+			expect(inspector.text()).not.toContain('正在加载这个方案')
+			expect(wrapper.get(`[data-testid="tree-group-${activeID}-0"]`).attributes('data-selected')).toBe('true')
+			expect(wrapper.get(`[data-testid="tree-group-${activeID}-0"]`).element.closest('[data-active="true"]')).not.toBeNull()
+			expect(add.attributes('disabled')).toBeUndefined()
+			if (!success) {
+				expect(errors).toHaveBeenCalledWith('synthetic target preview failure')
+				expect(wrapper.get('[data-testid="tree-group-head-9-0"]').text()).toContain('Draft Alpha')
+				expect(wrapper.find('[data-testid="tree-undo"]').exists()).toBe(true)
+			}
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('does not launch another read-only retry preview after leaving the page', async () => {
+		window.history.replaceState({}, '', '/?view=list&safe=0')
+		const mapping = treeMapping(9, 'Department Alpha')
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		const result = () => treePlanResponse(mapping)
+		relayPlanning.previewRelayReplan.mockImplementation(async () => result())
+		relayPlanning.executeRelayReplan.mockResolvedValue({ data: { data: {
+			plan: result().data.data,
+			groups: [{ id: 101, status: 'failed', error: 'synthetic failed group' }], accounts: [], members: [],
+		} } })
+		await wrapper.get('[data-testid="replan-mapping-9"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="open-execution-confirmation"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="confirm-execution"]').trigger('click')
+		await flushPromises()
+
+		const retry = deferredValue<ReturnType<typeof result>>()
+		relayPlanning.previewRelayReplan.mockClear().mockImplementationOnce(() => retry.promise)
+		await treeButton(wrapper, /^重试失败项$/).trigger('click')
+		await flushPromises()
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledTimes(1)
+		wrapper.unmount()
+		window.history.replaceState({}, '', '/')
+		retry.resolve(result())
+		await flushPromises()
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledTimes(1)
+		expect(relayPlanning.executeRelayReplan).toHaveBeenCalledTimes(1)
+	})
+
+	it.each([true, false])('reports a repair preview failure only on the open page (leaving: %s)', async (leaving) => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = { ...treeMapping(10, 'Department Beta'), alignment: 'drifted' as const }
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		const preview = deferredValue<ReturnType<typeof treePlanResponse>>()
+		relayPlanning.previewRelayReplan.mockImplementationOnce(() => preview.promise)
+		const warning = vi.spyOn(ElMessage, 'warning')
+		const errors = vi.spyOn(ElMessage, 'error')
+		await treeButton(wrapper, /^查看并修复$/).trigger('click')
+		await treeButton(wrapper, /^开始修复$/).trigger('click')
+		await flushPromises()
+		if (leaving) wrapper.unmount()
+		preview.reject(new Error('synthetic repair failure'))
+		await flushPromises()
+		expect(warning).not.toHaveBeenCalled()
+		if (leaving) expect(errors).not.toHaveBeenCalled()
+		else {
+			expect(errors).toHaveBeenCalledWith('synthetic repair failure')
+			wrapper.unmount()
+		}
+		window.history.replaceState({}, '', '/')
 	})
 
 	it('reports an in-flight tree preview and allows a read-only retry after a dependency error', async () => {
