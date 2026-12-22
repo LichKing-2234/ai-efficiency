@@ -205,6 +205,7 @@ type PreviewRequest struct {
 	MemberActions                 map[string]MemberAction `json:"member_actions,omitempty"`
 	ExistingMappingID             int                     `json:"existing_mapping_id"`
 	allowUnreviewedRemovalSources map[int]bool
+	omitGlobalRank                bool
 	// bypassFactsCache forces live Relay reads for facts that are otherwise
 	// cached. Execution paths set it so the confirmed relationship
 	// fingerprint always reflects what Relay currently holds.
@@ -356,6 +357,7 @@ type Plan struct {
 	MappingID                 int                   `json:"mapping_id,omitempty"`
 	RelationshipFingerprint   string                `json:"relationship_fingerprint"`
 	AccountsReviewed          bool                  `json:"accounts_reviewed"`
+	GlobalRankOmitted         bool                  `json:"global_rank_omitted,omitempty"`
 	relationshipSnapshot      relationshipSnapshot
 	executionBlockers         []replanRosterBlocker
 	unavailableTargetGroupIDs []int64
@@ -949,7 +951,15 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 			users = filtered
 		}
 	}
-	candidates, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID, req.bypassFactsCache)
+	// The tree displays scoped capacity but does not display global rank.
+	// Other previews and live execution keep the complete usage path.
+	var projectedUsageAt time.Time
+	if req.omitGlobalRank && req.ExistingMappingID > 0 && !req.bypassFactsCache {
+		if _, scoped := p.(relay.TeamUserGroupUsageProvider); scoped {
+			projectedUsageAt = s.currentTime()
+		}
+	}
+	candidates, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID, req.bypassFactsCache, projectedUsageAt)
 	if err != nil {
 		return nil, fmt.Errorf("build relay planning candidates: %w", err)
 	}
@@ -980,7 +990,11 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		if err != nil {
 			return nil, fmt.Errorf("load pending relay planning targets: %w", err)
 		}
-		unmanagedMembers, err = s.loadUnmanagedMembers(ctx, p, facts, providerConfig.ConfigurationVersion, mapping, platformGroupIDSet(groups, req.Platform), s.currentTime())
+		unmanagedUsageAt := projectedUsageAt
+		if unmanagedUsageAt.IsZero() {
+			unmanagedUsageAt = s.currentTime()
+		}
+		unmanagedMembers, err = s.loadUnmanagedMembers(ctx, p, facts, providerConfig.ConfigurationVersion, mapping, platformGroupIDSet(groups, req.Platform), unmanagedUsageAt)
 		if err != nil {
 			return nil, fmt.Errorf("load unmanaged relay members: %w", err)
 		}
@@ -1070,8 +1084,9 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		TemplateGroupID: template.ID, TemplateGroupName: template.Name,
 		SourceGroupID: source.ID, SourceGroupName: source.Name, WeeklyCostTarget: req.WeeklyCostTarget,
 		RecommendedCount: recommended, GroupCount: count, Candidates: candidates, Assignments: assignments, TemplateAccounts: templateAccounts,
-		UnmanagedMembers: unmanagedMembers,
-		Warnings:         uniqueStrings(warnings), GeneratedAt: time.Now().UTC(),
+		UnmanagedMembers:  unmanagedMembers,
+		GlobalRankOmitted: !projectedUsageAt.IsZero(),
+		Warnings:          uniqueStrings(warnings), GeneratedAt: time.Now().UTC(),
 		AccountsReviewed:          mapping == nil || mapping.AccountManagementInitialized || assignmentsReviewAccounts(req.Assignments),
 		executionBlockers:         replanBlockers,
 		unavailableTargetGroupIDs: unavailableTargetGroupIDs,
@@ -3817,21 +3832,60 @@ func (s *Service) departmentSuggestions(ctx context.Context, providerID int, pla
 	return suggestions
 }
 
+// ReplanPreviewRequest is the read-only Replan input. Execution uses its own
+// request and cannot accept this advisory projection.
+type ReplanPreviewRequest struct {
+	DepartmentID      string                  `json:"department_id"`
+	SelectedUserIDs   []int                   `json:"selected_user_ids"`
+	Assignments       []Assignment            `json:"assignments"`
+	MemberSources     map[string]int64        `json:"member_sources"`
+	RemovedUserIDs    []int                   `json:"removed_user_ids"`
+	MemberActions     map[string]MemberAction `json:"member_actions"`
+	AdoptRelayUserIDs []int64                 `json:"adopt_relay_user_ids"`
+	OmitGlobalRank    bool                    `json:"omit_global_rank"`
+}
+
 func (s *Service) Replan(ctx context.Context, mappingID int, selected []int, assignments []Assignment, memberSources map[string]int64, removedUserIDs []int, memberActions map[string]MemberAction, adoptRelayUserIDs []int64, departmentIDs ...string) (*Plan, error) {
+	req := ReplanPreviewRequest{
+		SelectedUserIDs: selected, Assignments: assignments, MemberSources: memberSources,
+		RemovedUserIDs: removedUserIDs, MemberActions: memberActions, AdoptRelayUserIDs: adoptRelayUserIDs,
+	}
+	if len(departmentIDs) > 0 {
+		req.DepartmentID = departmentIDs[0]
+	}
+	return s.PreviewReplan(ctx, mappingID, req)
+}
+
+func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPreviewRequest) (*Plan, error) {
 	row, err := s.client.RelayGroupMapping.Get(ctx, mappingID)
 	if err != nil {
 		return nil, fmt.Errorf("load relay group mapping: %w", err)
 	}
-	memberSources, allowUnreviewedRemovalSources, err := memberSourcesWithRemovalRetries(row.OperationState, memberSources, removedUserIDs)
+	memberSources, allowUnreviewedRemovalSources, err := memberSourcesWithRemovalRetries(row.OperationState, req.MemberSources, req.RemovedUserIDs)
 	if err != nil {
 		return nil, fmt.Errorf("restore removal retry source: %w", err)
 	}
-	memberActions = memberActionsWithRetries(row.OperationState, memberActions)
-	departmentID := row.DepartmentExternalID
-	if len(departmentIDs) > 0 && strings.TrimSpace(departmentIDs[0]) != "" {
-		departmentID = strings.TrimSpace(departmentIDs[0])
+	memberActions := memberActionsWithRetries(row.OperationState, req.MemberActions)
+	departmentID := strings.TrimSpace(req.DepartmentID)
+	if departmentID == "" {
+		departmentID = row.DepartmentExternalID
 	}
-	return s.Preview(ctx, PreviewRequest{ProviderID: row.ProviderID, DepartmentID: departmentID, Platform: row.Platform, TemplateGroupID: row.TemplateGroupID, SourceGroupID: row.SourceGroupID, WeeklyCostTarget: row.WeeklyCostTarget, GroupCount: len(row.GroupIds), SelectedUserIDs: selected, Assignments: assignments, MemberSources: memberSources, RemovedUserIDs: removedUserIDs, MemberActions: memberActions, AdoptRelayUserIDs: adoptRelayUserIDs, ExistingMappingID: mappingID, allowUnreviewedRemovalSources: allowUnreviewedRemovalSources})
+	omitRank := false
+	if req.OmitGlobalRank && row.Status == "active" {
+		owned, ownershipErr := s.client.RelationshipOperationMapping.Query().Where(
+			relationshipoperationmapping.MappingIDEQ(row.ID), relationshipoperationmapping.ActiveEQ(true),
+		).Exist(ctx)
+		omitRank = ownershipErr == nil && !owned
+	}
+	return s.Preview(ctx, PreviewRequest{
+		ProviderID: row.ProviderID, DepartmentID: departmentID, Platform: row.Platform,
+		TemplateGroupID: row.TemplateGroupID, SourceGroupID: row.SourceGroupID,
+		WeeklyCostTarget: row.WeeklyCostTarget, GroupCount: len(row.GroupIds),
+		SelectedUserIDs: req.SelectedUserIDs, Assignments: req.Assignments, MemberSources: memberSources,
+		RemovedUserIDs: req.RemovedUserIDs, MemberActions: memberActions, AdoptRelayUserIDs: req.AdoptRelayUserIDs,
+		ExistingMappingID: mappingID, allowUnreviewedRemovalSources: allowUnreviewedRemovalSources,
+		omitGlobalRank: omitRank,
+	})
 }
 
 func memberSourcesWithRemovalRetries(operationState map[string]map[string]string, memberSources map[string]int64, removedUserIDs []int) (map[string]int64, map[int]bool, error) {
@@ -5574,7 +5628,7 @@ func validateMemberSourceGroups(memberSources map[string]int64, groups []relay.G
 	return nil
 }
 
-func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string, live bool) ([]Candidate, error) {
+func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string, live bool, projectedUsageAt time.Time) ([]Candidate, error) {
 	// Resolve every candidate's display department in one candidate-bounded
 	// read. Membership warnings stay on the exact effective-hierarchy
 	// computation, so dangling memberships keep warning exactly as before.
@@ -5589,7 +5643,7 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	// Preview can start relationship reads while global usage is in flight.
 	// Execution keeps the original sampling order for live relationship facts.
 	_, scoped := p.(relay.TeamUserGroupUsageProvider)
-	overlap := scoped && !live
+	overlap := scoped && !live && projectedUsageAt.IsZero()
 	cancel := func() {}
 	if overlap {
 		ctx, cancel = context.WithCancel(ctx)
@@ -5611,7 +5665,10 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 		// and ranking, even if some relationship reads are still in flight.
 		now = s.currentTime()
 	}
-	if overlap {
+	if !projectedUsageAt.IsZero() {
+		now = projectedUsageAt
+		close(usageReady)
+	} else if overlap {
 		go loadUsage()
 	} else {
 		loadUsage()

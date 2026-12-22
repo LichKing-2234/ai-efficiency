@@ -2215,6 +2215,44 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
+	it.each([
+		['/?view=tree', true],
+		['/?view=tree&safe=0', false],
+		['/?view=list', false],
+	])('requests the rank-free preview only for the read-only tree (%s)', async (url, omitRank) => {
+		window.history.replaceState({}, '', url)
+		const mapping = structuredClone(existingMapping)
+		const replan = structuredClone({
+			...plan,
+			mapping_id: mapping.id,
+			assignments: [{ ...plan.assignments[0], target_group_id: 101 }],
+		})
+		const relayPlanning = await import('@/api/relayPlanning') as any
+		relayPlanning.previewRelayReplan.mockImplementation(async () => ({ data: { data: structuredClone(replan) } }))
+		const { wrapper } = await mountView([mapping])
+		await flushPromises()
+		if (url.includes('view=tree')) {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+		} else {
+			await wrapper.get('[data-testid="replan-mapping-9"]').trigger('click')
+		}
+		await flushPromises()
+		const requests = relayPlanning.previewRelayReplan.mock.calls.filter(([id]: [number]) => id === mapping.id)
+		expect(requests.length).toBeGreaterThan(0)
+		for (const [, request] of requests) expect(request.omit_global_rank).toBe(omitRank ? true : undefined)
+		if (url === '/?view=tree') {
+			await wrapper.findAll('button').find((button) => button.text() === '预览改动')!.trigger('click')
+			await flushPromises()
+			expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(mapping.id, expect.objectContaining({
+				omit_global_rank: true,
+				assignments: [expect.objectContaining({ target_group_id: 101 })],
+			}))
+			expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+		}
+		wrapper.unmount()
+		window.history.replaceState({}, '', '/')
+	})
+
 	it('reports an in-flight tree preview and allows a read-only retry after a dependency error', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const mapping = structuredClone(existingMapping)

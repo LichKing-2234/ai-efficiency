@@ -737,6 +737,19 @@ global usage are ready. All candidates use the UTC instant captured after the
 global read and ranking for those windows. Providers without Group usage use
 global usage for candidate costs and load it before building candidates.
 Execution loads global usage before reading candidate relationships live.
+The read-only tree requests the optional `omit_global_rank` projection on
+Replan. For an active Mapping without an active Relationship Operation and with
+per-user Group usage, Replan skips the provider-wide stats and trend used only
+for the list's Token rank, and marks the response `global_rank_omitted`. It
+captures one UTC time after selecting the candidates and before building their
+relationships or usage. All scoped costs, including unmanaged members, use its
+30-day date window and hourly peaks apply its completed-hour cutoff. The tree
+uses this projection only in its read-only workbench and keeps its prefetch
+separate from the complete review. List, execution and retry still use complete
+plans. Providers without per-user Group usage retain the aggregate usage read
+needed for candidate costs. Mappings with ongoing operations keep their existing
+review path.
+
 Per-candidate Platform-scoped cost, Token totals, request
 counts, and the peak-hour request rate use the Provider's per-user Group usage
 and hourly trend reads, add one bounded read per candidate inside the existing

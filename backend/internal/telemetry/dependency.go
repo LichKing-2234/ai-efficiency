@@ -52,18 +52,19 @@ func (t *dependencyTransport) RoundTrip(request *http.Request) (*http.Response, 
 	}
 
 	startedAt := time.Now()
+	route := relayDependencyRoute(t.dependency, request.Method, request.URL.Path)
 	response, err := t.next.RoundTrip(outbound)
 	if err != nil {
-		t.logEvent(request.Context(), requestID, request.Method, "error", startedAt, err)
+		t.logEvent(request.Context(), requestID, request.Method, "error", route, startedAt, err)
 		return response, err
 	}
 	if response == nil {
-		t.logEvent(request.Context(), requestID, request.Method, "unknown", startedAt, nil)
+		t.logEvent(request.Context(), requestID, request.Method, "unknown", route, startedAt, nil)
 		return nil, nil
 	}
 	statusClass := HTTPStatusClass(response.StatusCode)
 	if response.Body == nil {
-		t.logEvent(request.Context(), requestID, request.Method, statusClass, startedAt, nil)
+		t.logEvent(request.Context(), requestID, request.Method, statusClass, route, startedAt, nil)
 		return response, nil
 	}
 
@@ -74,13 +75,13 @@ func (t *dependencyTransport) RoundTrip(request *http.Request) (*http.Response, 
 			if bodyErr != nil {
 				terminalStatus = "error"
 			}
-			t.logEvent(request.Context(), requestID, request.Method, terminalStatus, startedAt, bodyErr)
+			t.logEvent(request.Context(), requestID, request.Method, terminalStatus, route, startedAt, bodyErr)
 		},
 	}
 	return response, nil
 }
 
-func (t *dependencyTransport) logEvent(ctx context.Context, requestID, method, statusClass string, startedAt time.Time, err error) {
+func (t *dependencyTransport) logEvent(ctx context.Context, requestID, method, statusClass, route string, startedAt time.Time, err error) {
 	duration := time.Since(startedAt)
 	method = HTTPMethod(method)
 	for _, observer := range t.observers {
@@ -100,10 +101,33 @@ func (t *dependencyTransport) logEvent(ctx context.Context, requestID, method, s
 	if requestID != "" {
 		fields = append(fields, zap.String("request_id", requestID))
 	}
+	if route != "" {
+		fields = append(fields, zap.String("relay_route", route))
+	}
 	if err != nil {
 		fields = append(fields, zap.String("error_class", classifyDependencyError(ctx, err)))
 	}
 	t.logger.Info("dependency_request", fields...)
+}
+
+// Only static dashboards used by Relay Planning are named. The route is a
+// fixed log value, and request paths, query strings, and bodies stay private.
+func relayDependencyRoute(dependency, method, path string) string {
+	if dependency != "relay" {
+		return ""
+	}
+	switch {
+	case method == http.MethodGet && path == "/api/v1/admin/dashboard/users-trend":
+		return "dashboard_users_trend"
+	case method == http.MethodPost && path == "/api/v1/admin/dashboard/users-usage":
+		return "dashboard_users_usage"
+	case method == http.MethodGet && path == "/api/v1/admin/dashboard/groups":
+		return "dashboard_groups"
+	case method == http.MethodGet && path == "/api/v1/admin/dashboard/trend":
+		return "dashboard_trend"
+	default:
+		return ""
+	}
 }
 
 type dependencyBody struct {

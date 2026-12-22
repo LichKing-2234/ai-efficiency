@@ -69,6 +69,7 @@ export interface RelayPlanningPlan {
   weekly_cost_target: number
   recommended_group_count: number
   group_count: number
+  global_rank_omitted?: boolean
   candidates: RelayPlanningCandidate[]
   assignments: RelayPlanningAssignment[]
 	template_accounts: RelayPlanningAccount[]
@@ -417,7 +418,7 @@ export function saveRelayDesiredAccounts(id: number, desiredAccounts: Record<str
 	return client.put<ApiResponse<RelayPlanningMapping>>(`/admin/relay-planning/mappings/${id}/accounts`, { desired_accounts: desiredAccounts })
 }
 
-export function previewRelayReplan(id: number, data: { department_id?: string; selected_user_ids?: number[]; assignments?: RelayPlanningAssignment[]; member_sources?: Record<string, number>; removed_user_ids?: number[]; member_actions?: Record<string, RelayPlanningMemberAction>; adopt_relay_user_ids?: number[] }) {
+export function previewRelayReplan(id: number, data: { department_id?: string; selected_user_ids?: number[]; assignments?: RelayPlanningAssignment[]; member_sources?: Record<string, number>; removed_user_ids?: number[]; member_actions?: Record<string, RelayPlanningMemberAction>; adopt_relay_user_ids?: number[]; omit_global_rank?: boolean }) {
   return client.post<ApiResponse<RelayPlanningPlan>>(`/admin/relay-planning/mappings/${id}/replan`, data)
 }
 

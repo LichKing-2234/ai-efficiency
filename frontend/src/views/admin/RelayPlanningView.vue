@@ -153,7 +153,10 @@ const groups = computed(() => (provider.value?.groups ?? []).filter((group) => !
 const platforms = computed(() => Array.from(new Set((provider.value?.groups ?? []).map((group) => group.platform).filter(Boolean))))
 const reviewedPlanWorkflow = useRelayPlanningWorkflow({
 	previewInitial: async (request) => (await previewRelayPlan(request)).data.data ?? null,
-	previewReplan: async (mappingID, request) => (await previewRelayReplan(mappingID, request)).data.data ?? null,
+	previewReplan: async (mappingID, request) => {
+		const mapping = mappings.value.find((item) => item.id === mappingID)
+		return (await previewRelayReplan(mappingID, canOmitTreeGlobalRank(mapping) ? { ...request, omit_global_rank: true } : request)).data.data ?? null
+	},
 	executeInitial: async (request) => (await executeRelayPlan(request)).data.data ?? null,
 	executeReplan: async (mappingID, request) => (await executeRelayReplan(mappingID, request)).data.data ?? null,
 	searchUsers: async (params) => (await searchRelayPlanningUsers(params)).data.data ?? { items: [], total: 0, page: params.page, page_size: params.page_size },
@@ -278,6 +281,11 @@ function platformLabel(value?: string): string {
 
 function containmentMode(mapping: RelayPlanningMapping) {
 	return relayPlanningContainment(mapping).mode
+}
+
+function canOmitTreeGlobalRank(mapping: RelayPlanningMapping | undefined) {
+	return treeMode.value && treeSafeMode.value && mapping?.status === 'active' && !mapping.active_operation
+		&& containmentMode(mapping) === 'none' && mapping.alignment !== 'operating'
 }
 
 function containmentTitle(mapping: RelayPlanningMapping) {
@@ -645,7 +653,7 @@ function prefetchTreeMapping(mapping: RelayPlanningMapping | null | undefined) {
 	if (mapping.status !== 'active' || mapping.active_operation) return
 	const cached = treePrefetchedPlans.get(mapping.id)
 	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL) return
-	const promise = previewRelayReplan(mapping.id, {}).then((response) => {
+	const promise = previewRelayReplan(mapping.id, canOmitTreeGlobalRank(mapping) ? { omit_global_rank: true } : {}).then((response) => {
 		const plan = response.data.data ?? null
 		if (plan) treePrefetchedPlans.set(mapping.id, { plan, at: Date.now() })
 		return plan
@@ -2181,7 +2189,9 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 async function replan(mapping: RelayPlanningMapping, prefetchedPlan: RelayPlanningPlan | null = null) {
 	if (containmentMode(mapping) === 'manual_intervention') return
   try {
-    const openedPlan = await openReviewedReplan(mapping, prefetchedPlan)
+    const currentMapping = mappings.value.find((item) => item.id === mapping.id) ?? mapping
+    const compatiblePrefetch = !prefetchedPlan?.global_rank_omitted || canOmitTreeGlobalRank(currentMapping)
+    const openedPlan = await openReviewedReplan(mapping, compatiblePrefetch ? prefetchedPlan : null)
 		if (!openedPlan) return
     selectedTreeMappingID.value = mapping.id
     form.provider_id = mapping.provider_id
