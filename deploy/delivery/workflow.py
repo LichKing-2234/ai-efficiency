@@ -5,11 +5,12 @@ from typing import NamedTuple
 
 from .assurance import (CRITERIA, application_suite, check_source, checkout_gitdir, git,
                         tool_material)
-from .common import (MAX_AGE, PLATFORMS, ROOT, commit, decode, digest, fields,
-                     fingerprint, identifier, read, require, reserved, sha256, source_evidence, tool_version,
-                     validate_order)
+from .common import (MAX_AGE, PLATFORMS, ROOT, canonical, commit, decode, digest, fields,
+                     fingerprint, identifier, observation, read, require, reserved, sha256,
+                     source_evidence, tool_version, validate_order)
+from .experiments import ResponseIndex
 from .flow_checks import equal, verify_assurance
-from .peers import ReviewEvidence, admitted, check_reviews, review_content, session
+from .peers import ReviewEvidence, admitted, check_reviews, review_content, review_text, session
 from .provenance import graph
 
 
@@ -54,6 +55,51 @@ def manifest(obj, repo):
     return obj
 
 
+def assure(run, options, *, files=None, application=None):
+    # The pinned child generates the index. No peer supplies it. Keep the
+    # journal's exact response intact and verify the usual projection as well.
+    result = run.cli("assure", files=files, options={**options, "trial-digests": True}).copy()
+    retained = result.pop("trial_digests", None)
+    verify_assurance(run, result, application)
+    require(type(retained) is list and retained == sorted({digest(item) for item in retained}),
+            "incomplete-flow-trials")
+    trials = result["trials"]
+    material = set(retained)
+    tools = {row["tool"] for targets in trials["killed"].values() for row in targets.values()}
+    for tool in tools | {run.source["tool"]}:
+        require(ResponseIndex(digest(tool)).fixed <= material, "incomplete-flow-trials")
+    run.fact(*material)
+    run.bind(result, retained)
+    # An application response also cites prior originals (the review index
+    # and round). Only the tool's own material introduces new tool facts.
+    run.fact(*tool_material(trials if application else result, frames=True))
+    if not application:
+        run.fact(*tool_material(read(CRITERIA), frames=True))
+
+
+def original_document(run, path, anchor):
+    """The anchored bytes already have an owner. Neither spelling is a fresh proof."""
+    value = decode(run.track(path, anchor))
+    body = canonical(value)
+    run.fact(*({sha256(body), sha256(body + b"\n")} - {anchor}))
+    return value
+
+
+def reserve_review(run, evidence, *, texts=(), entries=()):
+    # The index relates complete JSON bodies to frames. A later role can
+    # reveal the other encoding of a digest already spent by an earlier one.
+    if entries:
+        # A whole finding or resolution and its proof are also attributable.
+        run.bind(entries, *entries, *(item["evidence"] for item in entries))
+    index = evidence.responses
+    run.fact(*(review_text(text, index) for text in texts))
+    for fields_seen in evidence.originals.values():
+        run.fact(*fields_seen)
+    for pair in evidence.pairs:
+        run.fact(*pair)
+    run.fact(*index.lines, *index.lines.values())
+
+
 def implementation(run):
     r = run.external("implement", {"assurance": run.references["assure"]})
     candidate = fields(r.data, "commit tree session taskId dispatchId")
@@ -87,7 +133,7 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
         if key in source:
             if not retained:
                 run.original(source[key])
-            docs[name] = decode(run.track(directory / (role + "." + name + ".json"), source[key]))
+            docs[name] = original_document(run, directory / (role + "." + name + ".json"), source[key])
     report = docs["report"]
     equal(report["subject"], subject)
     require(session(report["session"]) == session(source["session"])
@@ -114,8 +160,19 @@ def reviews(run, author, previous=None, after=None):
     suite = decode(raw)
     require(suite["commit"] == subject["commit"] and suite["tree"] == subject["tree"]
             and suite["start"] == run.scope["start"], "wrong-application-suite")
+    requirements = suite["requirements"]
+    require(type(requirements) is dict and requirements, "missing-application-criteria")
+    evidence = ReviewEvidence(run.source["tool"])
+    reserve_review(run, evidence, texts=(item["expect"] for item in requirements.values()))
     run.fact(digest(suite["executor"]))
-    run.bind(suite, subject)
+    cases = suite["cases"]
+    require(type(cases) is list and cases, "empty-suite")
+    run.bind(suite, subject, requirements, *requirements.values(), cases)
+    for case in cases:
+        steps = case["steps"]
+        require(type(steps) is list and steps, "empty-case")
+        run.bind(case, steps, *steps)
+        run.fact(*(observation(step["expect"]) for step in steps))
     run.scope.update(suite=suite_hash, round=challenge)
     original = data["implementation"]
     require(all(original[k] == author.data[k] for k in ("session", "taskId", "dispatchId")),
@@ -128,7 +185,6 @@ def reviews(run, author, previous=None, after=None):
     sources, actors, models = {"implementation": original}, {author.actor, frozen.actor}, set()
     if previous:
         actors.update(previous.actors)
-    evidence = ReviewEvidence(run.source["tool"])
     for role in ("first", "second"):
         # Only the common frozen inputs cross the blind-review boundary.
         reply = run.external("review-" + role, {"subject": subject, "freeze": frozen.anchor},
@@ -140,7 +196,9 @@ def reviews(run, author, previous=None, after=None):
         if previous:
             require(src["opened_at"] > after and report.get("acceptance") == args["acceptance"],
                     "stale-acceptance-review")
-        review_content(report, suite["requirements"], evidence, role)
+        review_content(report, requirements, evidence, role)
+        run.bind(report["checks"], *report["checks"].values())
+        reserve_review(run, evidence, entries=report["findings"])
         require(model not in models, "same-review-model")
         models.add(model)
         sources[role] = src
@@ -148,7 +206,7 @@ def reviews(run, author, previous=None, after=None):
     for key in ("taskId", "dispatchId", "reportPath"):
         require(len({identifier(src[key]) for src in sources.values()}) == len(sources),
                 "reused-review-source")
-    run.fact(*evidence.verify())
+    evidence.verify()
     return Reviews(subject, sources, actors, directory, raw, after or 0)
 
 
@@ -306,6 +364,7 @@ def validate(run, order, suite, review, measurements):
 def checks(run, suite, evidence):
     require(type(evidence) is dict and evidence.keys() == suite["requirements"].keys(),
             "incomplete-review-coverage")
+    run.bind(evidence, *evidence.values())
     for ac, spec in suite["requirements"].items():
         observed = fields(evidence[ac], "positive negative evidence")
         for sign in ("positive", "negative"):
@@ -320,22 +379,23 @@ def adjudicate(run, order, suite, review, acceptance, validation):
                             independent=actors | {validation.actor})
     anchor = digest(fields(decision.data, "anchor")["anchor"])
     run.original(anchor)
-    index = decode(run.track(directory / "index.json", anchor))
+    index = original_document(run, directory / "index.json", anchor)
     equal(index["sources"], sources)
     run.original(index["decision"])
-    record = decode(run.track(directory / "decision.json", index["decision"]))
+    record = original_document(run, directory / "decision.json", index["decision"])
     require(decision.sent <= record["at"] <= decision.at, "review-out-of-order")
-    review_facts = set()
+    evidence = ReviewEvidence(run.source["tool"])
     reviews = check_reviews(directory, anchor, subject, run.scope["round"],
                             checks=suite["requirements"], acceptance=acceptance, started=run.opened,
                             completed=after or validation.sent, renewed=bool(after),
-                            review_observations=review_facts)
-    run.fact(*review_facts)
+                            evidence=evidence)
+    run.bind(record["evidence"])
+    resolutions = record["resolutions"]
+    reserve_review(run, evidence, texts=(item["reason"] for item in resolutions), entries=resolutions)
     opts = dict(run.source, application=str(run.root / "suite.json"), reviews=str(directory),
                 anchor=anchor, round=run.scope["round"], repo=str(run.repo), state=str(run.v1))
-    result = run.cli("assure", files={"order": order}, options=opts)
-    verify_assurance(run, result, dict(subject=subject, reviews=reviews, application_receipt=acceptance))
-    run.fact(*tool_material(result["trials"]))
+    assure(run, opts, files={"order": order},
+           application=dict(subject=subject, reviews=reviews, application_receipt=acceptance))
     run.scope.update(application=run.references["assure"])
 
 
@@ -417,7 +477,7 @@ def readiness(run, order, excluded):
     run.original(event["evidence"])
     run.original(runtime["evidence"])
     run.stage = "verify-rollback"
-    old = decode(run.track(run.root / "previous.json", previous["evidence"]))
+    old = original_document(run, run.root / "previous.json", previous["evidence"])
     fields(old, "version target commit image revision tag configuration")
     require(type(old["version"]) is int and old["version"] == 1
             and all(old[k] == previous[k] for k in ("target", "commit", "image"))
@@ -513,9 +573,7 @@ def deliver(run):
     run.original(run.order["before"]["evidence"])
     start = run.cli("start", files={"order": intent, "live": run.order["before"]})
     run.scope.update(start=start["head"])
-    offline = run.cli("assure", options=dict(run.source, offline=True))
-    verify_assurance(run, offline)
-    run.fact(*tool_material(offline), *tool_material(read(CRITERIA)))
+    assure(run, dict(run.source, offline=True))
     author = implementation(run)
     review = reviews(run, author)
     order, suite, excluded = build(run, author, review.raw)

@@ -152,24 +152,29 @@ def validate_criteria(spec):
             require(canonical(changed) != canonical(original), "mutation-unchanged")
 
 
-def tool_material(value, field=None):
-    """Index native digests, structured records and complete sequences at any nesting depth."""
+def tool_material(value, field=None, *, frames=False):
+    """Index native digests and whole tool records. Flow also retains their wire encodings."""
     if type(value) is dict:
         # Bare quantities and counts also occur in unrelated application data.
-        if value.keys() - {"cpu", "memory"} and (len(value) > 1 or any(value.values())):
-            yield fingerprint(value)
-        for key, child in value.items():
-            yield from tool_material(child, key)
+        whole = value.keys() - {"cpu", "memory"} and (len(value) > 1 or any(value.values()))
+        children = value.items()
     elif type(value) is list:
         # Keep e.g. calls, full violations and journal traces. Do not claim
         # empty lists, case names or sequences of progress counts as evidence.
-        if value and (field in ("calls", "observations", "effects")
-                      or any(type(v) in (dict, list) for v in value)):
-            yield fingerprint(value)
-        for child in value:
-            yield from tool_material(child, field)
-    elif type(value) is str and value.startswith("sha256:"):
-        yield value
+        whole = value and (field in ("calls", "observations", "effects")
+                           or any(type(v) in (dict, list) for v in value))
+        children = ((field, child) for child in value)
+    else:
+        if type(value) is str and value.startswith("sha256:"):
+            yield value
+        return
+    if whole:
+        body = canonical(value)
+        yield sha256(body)
+        if frames:
+            yield sha256(body + b"\n")
+    for key, child in children:
+        yield from tool_material(child, key, frames=frames)
 
 
 def application_references(tool, spec, suite, progress, review_observations=(), *, responses=None):
@@ -316,7 +321,12 @@ def assure(args):
             require(journal.head == receipt["head"] and fingerprint(read(args.order)) == receipt["order"]
                     and sha256(Path(args.application).read_bytes()) == target["criteria"],
                     "acceptance-changed")
-    return {"subject": target, "tool_source": subject, "application_receipt": receipt,
-            "quality": "offline-only" if args.offline else "evidence-consistent",
-            "tool_requirements": spec["requirements"], "trials": trials, "reviews": reviews,
-            "issuer_authenticated": False, "application_executed": False}
+    result = {"subject": target, "tool_source": subject, "application_receipt": receipt,
+              "quality": "offline-only" if args.offline else "evidence-consistent",
+              "tool_requirements": spec["requirements"], "trials": trials, "reviews": reviews,
+              "issuer_authenticated": False, "application_executed": False}
+    if args.trial_digests:
+        # Share only identities from this invocation, including replies that
+        # disappeared in the projection to controls and killed mutations.
+        result["trial_digests"] = sorted(material)
+    return result

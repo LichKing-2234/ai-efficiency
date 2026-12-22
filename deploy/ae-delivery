@@ -74,6 +74,8 @@ def parse():
             sub.add_argument("--anchor")
             sub.add_argument("--round")
             sub.add_argument("--application", help="frozen business suite for a separate v1 order")
+            sub.add_argument("--trial-digests", action="store_true",
+                             help="include the local experiment's evidence digests for flow")
             for option in ("--repo", "--order", "--state"):
                 sub.add_argument(option)
             continue

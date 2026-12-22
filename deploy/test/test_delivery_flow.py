@@ -62,6 +62,7 @@ class LocalChain(unittest.TestCase):
         self.docs = example(dict(source, version=1, scope="application"))
         self.pause = self.approval = self.drop = self.alter = None
         self.lookups = []
+        self.expectation, self.observations, self.with_finding = "owner access", {}, False
         self.instance = "first"
         self.writes = 0
         self.renewal = None
@@ -180,8 +181,10 @@ class LocalChain(unittest.TestCase):
         report = self.docs[role + ".report"]
         report.update(at=stamp, subject=self.subject)
         if role != "implementation":
-            report.update(round=self.round, findings=[], checks={"visibility": {
-                "result": "clear", "check": "verify " + role, "observed": "observation " + role}})
+            findings = report["findings"] if self.with_finding and role == "first" else []
+            report.update(round=self.round, findings=findings, checks={"visibility": {
+                "result": "finding" if findings else "clear", "check": "verify " + role,
+                "observed": self.observations.get(role, "observation " + role)}})
             if self.renewal:
                 report.update(acceptance=self.renewal)
         for kind, key in (("report", "report"), ("done", "receipt")):
@@ -222,7 +225,7 @@ class LocalChain(unittest.TestCase):
             self.reviews.mkdir(mode=0o700)
             cases = [{"id": "self +/=, view", "steps": [step("owner")]},
                      {"id": "other", "steps": [step("guest", 403, "write")]}]
-            self.requirements = {"visibility": {"expect": "owner access",
+            self.requirements = {"visibility": {"expect": self.expectation,
                                                 "positive": [cases[0]["id"]], "negative": ["other"]}}
             suite = dict(version=1, commit=self.commit, tree=self.tree, executor=sha("reader"),
                          requirements=self.requirements, cases=cases, start=scope["start"])
@@ -298,7 +301,10 @@ class LocalChain(unittest.TestCase):
             index = self.docs["index"]
             when = app.observe_after(max(src["sealed_at"] for src in index["sources"].values()))
             verdict = self.docs["decision"]
-            verdict.update(subject=self.subject, round=self.round, at=when, resolutions=[],
+            resolutions = verdict["resolutions"] if self.with_finding else []
+            for resolution in resolutions:
+                resolution["rechecked_at"] = when
+            verdict.update(subject=self.subject, round=self.round, at=when, resolutions=resolutions,
                            acceptance=args["acceptance"],
                            reports={k: src["report"] for k, src in index["sources"].items()})
             index.update(subject=self.subject, round=self.round, shared_at=when,
@@ -541,6 +547,7 @@ class LocalChain(unittest.TestCase):
                 record["data"]["valid_until"] = record["at"] + 6
 
         self.alter, self.pause = short_window, "publish"
+        self.observations["first"] = '["original review"]'
         first = self.invoke(connected=True, code=1)
         self.assertEqual((first["stage"], first["pending"]), ("publish", "approval"))
         old = self.permit(first["request"])
@@ -558,8 +565,12 @@ class LocalChain(unittest.TestCase):
         reply = self.peer("adapter", dict(op="perform", request=req, approval=self.approval))
         next_round = self.submit(sent, reply)
         self.assertEqual(next_round["stage"], "renew-round")
+        self.observations["first"] = '["new review"]'
+        publication = self.invoke("--head", next_round["head"], connected=True, code=1)
+        self.assertEqual(publication["stage"], "publish")
+        self.refuse_approvals(publication, [sha256(line([v])) for v in ("original review", "new review")])
         self.pause = None
-        closed = self.invoke("--head", next_round["head"], connected=True)
+        closed = self.invoke("--head", publication["head"], connected=True)
         self.assertEqual((closed["result"], self.writes), ("test-complete", 1))
         self.assertEqual([e["data"] for e in self.events() if e["action"] == "expired"], [old["request"]])
         self.assertNotIn(old["request"], self.results)
@@ -590,6 +601,134 @@ class LocalChain(unittest.TestCase):
         self.assertEqual(self.requests[-1]["action"], stage)
         self.assertEqual(self.lookups, [])
         self.assertNotIn("publish", self.calls)
+
+    def offline(self):
+        return next(e["data"]["response"] for e in self.events()
+                    if e["action"] == "returned" and "trials" in e["data"]["response"])
+
+    def mutant_versions(self):
+        versions = {case["tool"] for targets in self.offline()["trials"]["killed"].values()
+                    for case in targets.values()}
+        self.assertEqual(len(versions), 7)
+        return [dict(tool=tool, version=1, ok=True, deployment_authorized=False) for tool in sorted(versions)]
+
+    def refuse_approvals(self, at, known):
+        before = self.events()
+        for digest in known:
+            refused = self.submit(at, dict(self.permit(at["request"]), evidence=digest))
+            self.assertEqual((refused["reason"], refused.get("head")), ("reused-evidence", at["head"]), digest)
+        self.assertEqual(before, self.events())
+
+    def test_trial_versions_cannot_authorize_implementation(self):
+        at = self.invoke(code=1)
+        self.refuse_approvals(at, [h for v in self.mutant_versions() for h in (fingerprint(v), sha256(line(v)))])
+        sent = self.submit(at, self.permit(at["request"]))
+        self.assertEqual((sent["pending"], self.calls), ("original", []))
+
+    def test_trial_responses_cannot_authorize_implementation(self):
+        at = self.invoke(code=1)
+        offline = self.offline()
+        # Reproduce both a passing and a failing full resource response. The
+        # fixture checks their command bindings against this order's trials.
+        spec = decode(assurance.CRITERIA.read_bytes())
+        replies = self.tools.resource_identities(offline["trials"], spec, int(time.time()))
+        known = [digest for pair in replies for digest in pair]
+        self.assertTrue(set(known) <= set(offline["trial_digests"]))
+        self.refuse_approvals(at, known)
+        sent = self.submit(at, self.permit(at["request"]))
+        self.assertEqual((sent["pending"], self.calls), ("original", []))
+
+    def test_incomplete_trial_index_stops_before_handoff(self):
+        path = self.tools.exe.parent / "delivery/assurance.py"
+        changed = 'sorted(material - ResponseIndex(subject["tool"]).fixed)'
+        path.write_text(path.read_text().replace("sorted(material)", changed))
+        self.tools.git("add", "deploy/delivery/assurance.py")
+        tool = tool_version(path.parent)
+        self.manifest["source"].update(tool=tool, commit=self.tools.commit("fault injection"),
+                                       tree=self.tools.git("rev-parse", "HEAD^{tree}"))
+        self.manifest["intent"]["tool"] = tool
+        self.anchor = put(self.order, self.manifest)
+        denied = self.invoke(connected=True, code=1)
+        self.assertEqual((denied["stage"], denied["reason"]), ("assure", "incomplete-flow-trials"))
+        self.assertTrue(self.offline()["ok"])
+        self.assertEqual(self.invoke("--status", code=1)["head"], denied["head"])
+        self.assertEqual((self.requests, self.calls), ([], []))
+
+    def test_trial_version_cannot_certify_main(self):
+        self.pause = "main-ci"
+        at = self.invoke(connected=True, code=1)
+        self.assertEqual(at["stage"], self.pause)
+        version = self.mutant_versions()[0]
+
+        def alter(action, record):
+            if action == "main-ci":
+                record["data"]["jobs"]["deploy-static"]["evidence"] = sha256(line(version))
+
+        self.pause, self.alter = None, alter
+        refused = self.invoke("--head", at["head"], connected=True, code=1)
+        self.assertEqual((refused["stage"], refused["reason"]), ("main-ci", "reused-evidence"))
+        self.assertEqual(self.invoke("--status", code=1)["head"], refused["head"])
+        self.assertEqual(self.calls[-1], "main-ci")
+        self.assertNotIn("publish", self.calls)
+
+    def test_requirement_cannot_supply_an_independent_check(self):
+        expected = fingerprint({"roles": ["owner", "guest"], "visible": [True, False]})
+        self.expectation = " SHA-256 = " + expected[7:].upper()
+
+        def replace(data, request):
+            data["checks"]["visibility"]["evidence"] = expected
+
+        self.reject_internal_reference("independent-check", replace, "merge")
+        self.assertNotIn("adjudicate", self.calls)
+
+    def test_freeze_detects_a_previous_original_used_as_an_expectation(self):
+        self.expectation = ' [ "owner", { "other": 403 } ] '
+        self.manifest["before"]["evidence"] = sha256(line(["owner", {"other": 403}]))
+        self.anchor = put(self.order, self.manifest)
+        refused = self.invoke(connected=True, code=1)
+        self.assertEqual((refused["stage"], refused["reason"]), ("freeze", "reused-evidence"))
+        self.assertEqual(self.calls, ["implement", "freeze"])
+
+    def test_first_review_reveals_an_earlier_alias_before_the_second_review(self):
+        self.observations["first"] = '{"message":"a  b", "status": 200}'
+        self.manifest["before"]["evidence"] = sha256(line({"status": 200, "message": "a  b"}))
+        self.anchor = put(self.order, self.manifest)
+        refused = self.invoke(connected=True, code=1)
+        self.assertEqual((refused["stage"], refused["reason"]), ("review-first", "reused-evidence"))
+        self.assertEqual(self.requests[-1]["action"], "review-first")
+        self.assertEqual(self.invoke("--status", code=1)["head"], refused["head"])
+
+    def test_material_aliases_cannot_approve_publication_after_restart(self):
+        self.expectation = sha("access outcomes")
+        self.observations.update(first='{"text":"a  b","ids": [2, 3]}', second='[ "self", 200 ]')
+        self.with_finding = True
+        issue = self.docs["first.report"]["findings"][0]
+        issue.update(ac="visibility", detail='["denied"]')
+        issue["evidence"]["check"] = '{"check":"first"}'
+        decision = self.docs["decision"]
+        decision["evidence"]["observed"] = '{"accepted":true}'
+        decision["resolutions"][0]["evidence"]["observed"] = '["rechecked"]'
+        self.pause = "publish"
+        at = self.invoke(connected=True, code=1)
+        self.assertEqual(at["stage"], "publish")
+        known = [self.expectation, fingerprint(self.docs["second.report"])]
+        resolution = decision["resolutions"][0]
+        for record in (self.mutant_versions()[-1], {"ids": [2, 3], "text": "a  b"},
+                       ["self", 200], {"accepted": True}, ["denied"], {"check": "first"}, ["rechecked"],
+                       self.requirements["visibility"], self.docs["second.report"]["checks"]["visibility"],
+                       issue, issue["evidence"], decision["evidence"], resolution, resolution["evidence"],
+                       self.checks("independent-check")["visibility"]):
+            known.extend((fingerprint(record), sha256(line(record))))
+        self.refuse_approvals(at, known)
+        self.assertNotIn("publish", self.calls)
+        # Whitespace inside a string changes the content of this independent record.
+        self.approval = dict(self.permit(at["request"]), evidence=sha256(line({"ids": [2, 3], "text": "a b"})))
+        sent = self.submit(at, self.approval)
+        self.assertEqual(sent["pending"], "original")
+        result = self.peer("adapter", dict(op="perform", request=at["request"], approval=self.approval))
+        accepted = self.submit(sent, result)
+        self.assertEqual(accepted["stage"], "read-runtime")
+        self.assertEqual((self.writes, self.calls.count("publish")), (1, 1))
 
     def test_checkout_identity_is_not_a_pr_job_original(self):
         def replace(data, request):
@@ -811,7 +950,7 @@ class LocalChain(unittest.TestCase):
 
     def test_interrupted_local_call_cannot_be_inferred_from_the_old_head(self):
         result = self.invoke("--max-steps", "1", code=1)
-        opts = dict(self.manifest["source"], offline=True)
+        opts = {**self.manifest["source"], "offline": True, "trial-digests": True}
         with locked(self.state / "flow") as journal:
             journal.append("invoke", dict(command="assure", inputs=fingerprint([{}, opts]),
                                           before=result["v1_head"]))
