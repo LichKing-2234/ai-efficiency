@@ -22,8 +22,6 @@ import (
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorydepartment"
-	"github.com/ai-efficiency/backend/ent/directorymember"
-	"github.com/ai-efficiency/backend/ent/directorymemberdepartment"
 	"github.com/ai-efficiency/backend/ent/predicate"
 	entteamaccount "github.com/ai-efficiency/backend/ent/teamaccount"
 	entteamaccountmanager "github.com/ai-efficiency/backend/ent/teamaccountmanager"
@@ -787,13 +785,13 @@ func (s *Service) SearchUserOptions(ctx context.Context, actorUserID int, includ
 		return nil, fmt.Errorf("search users: %w", err)
 	}
 
-	var allowed map[string]bool
+	var allowed map[int]bool
 	if !includeAll && purpose == "transfer" {
 		account, err := s.loadAccount(ctx, accountID)
 		if err != nil {
 			return nil, err
 		}
-		allowed, err = s.departmentMemberEmails(ctx, account.DepartmentExternalID)
+		allowed, err = s.transferDepartmentMembers(ctx, account.DepartmentExternalID, users)
 		if err != nil {
 			return nil, err
 		}
@@ -812,7 +810,7 @@ func (s *Service) SearchUserOptions(ctx context.Context, actorUserID int, includ
 			identities[strings.ToLower(strings.TrimSpace(user.Email))] {
 			continue
 		}
-		if allowed != nil && !allowed[strings.ToLower(strings.TrimSpace(user.Email))] {
+		if allowed != nil && !allowed[user.ID] {
 			continue
 		}
 		out = append(out, UserOption{ID: user.ID, Username: user.Username, Email: user.Email})
@@ -823,33 +821,43 @@ func (s *Service) SearchUserOptions(ctx context.Context, actorUserID int, includ
 	return out, nil
 }
 
-// departmentMemberEmails collects the normalized emails of everyone in the
-// department, using both the primary department and additional memberships.
-func (s *Service) departmentMemberEmails(ctx context.Context, departmentID string) (map[string]bool, error) {
-	out := map[string]bool{}
-	if strings.TrimSpace(departmentID) == "" {
-		return out, nil
+// transferDepartmentMembers checks the exact account department against a
+// single current snapshot. An empty result must still restrict transfers.
+func (s *Service) transferDepartmentMembers(ctx context.Context, departmentID string, users []*ent.User) (map[int]bool, error) {
+	allowed := make(map[int]bool)
+	departmentID = strings.TrimSpace(departmentID)
+	if departmentID == "" || len(users) == 0 {
+		return allowed, nil
 	}
-	members, err := s.client.DirectoryMember.Query().
-		Where(directorymember.DepartmentExternalIDEQ(departmentID)).
-		All(ctx)
+	view, ok, err := directoryfacts.New(s.client).Current(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load department members: %w", err)
+		return nil, fmt.Errorf("resolve transfer directory: %w", err)
 	}
-	for _, member := range members {
-		out[strings.ToLower(strings.TrimSpace(member.EmailNormalized))] = true
+	if !ok {
+		return allowed, nil
 	}
-	memberships, err := s.client.DirectoryMemberDepartment.Query().
-		Where(directorymemberdepartment.DepartmentExternalIDEQ(departmentID)).
-		All(ctx)
+	query := directoryfacts.Query{IncludeMemberships: true, MatchUsersForMembers: true}
+	for _, user := range users {
+		query.MemberUserIDs = append(query.MemberUserIDs, user.ID)
+		query.MemberEmails = append(query.MemberEmails, user.Email)
+		query.KnownUsers = append(query.KnownUsers, directoryfacts.User{ID: user.ID, Email: user.Email})
+	}
+	facts, err := view.Load(ctx, query)
 	if err != nil {
-		return nil, fmt.Errorf("load department memberships: %w", err)
+		return nil, fmt.Errorf("load transfer memberships: %w", err)
 	}
-	for _, membership := range memberships {
-		out[strings.ToLower(strings.TrimSpace(membership.MemberEmailNormalized))] = true
+	department := map[string]struct{}{departmentID: {}}
+	for _, user := range users {
+		member := facts.MemberForUser(user.ID)
+		if member == nil || !facts.MemberBelongsToAnyDepartment(*member, department) {
+			continue
+		}
+		// An email fallback cannot claim a member matched to another user.
+		if matched := facts.UserForMember(*member); matched != nil && matched.ID == user.ID {
+			allowed[user.ID] = true
+		}
 	}
-	delete(out, "")
-	return out, nil
+	return allowed, nil
 }
 
 // organizationIdentity is the set of relay names and mailboxes owned by team
@@ -905,11 +913,11 @@ func (s *Service) assertPersonInDepartment(ctx context.Context, departmentID str
 		}
 		return fmt.Errorf("load user: %w", err)
 	}
-	allowed, err := s.departmentMemberEmails(ctx, departmentID)
+	allowed, err := s.transferDepartmentMembers(ctx, departmentID, []*ent.User{user})
 	if err != nil {
 		return err
 	}
-	if !allowed[strings.ToLower(strings.TrimSpace(user.Email))] {
+	if !allowed[user.ID] {
 		return &PermissionError{Message: "user is not a member of this department"}
 	}
 	return nil

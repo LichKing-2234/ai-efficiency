@@ -123,6 +123,14 @@ func seedUsers(t *testing.T, client *ent.Client) (int, int) {
 	return owner.ID, other.ID
 }
 
+func seedSuccessfulRun(client *ent.Client, sourceID int) int {
+	ctx := context.Background()
+	run := client.DirectorySyncRun.Create().SetSourceID(sourceID).SetMode("apply").
+		SetStatus("completed").SetPhase("completed").SetCompletedAt(time.Now()).SaveX(ctx)
+	client.DirectorySource.UpdateOneID(sourceID).SetLastSuccessfulRunID(run.ID).ExecX(ctx)
+	return run.ID
+}
+
 func seedDepartmentMember(t *testing.T, client *ent.Client, departmentID, email string) {
 	t.Helper()
 	ctx := context.Background()
@@ -133,13 +141,16 @@ func seedDepartmentMember(t *testing.T, client *ent.Client, departmentID, email 
 	if err != nil {
 		t.Fatalf("seed directory source: %v", err)
 	}
+	runID := seedSuccessfulRun(client, source.ID)
+	client.DirectoryDepartment.Create().SetSourceID(source.ID).SetLastSeenRunID(runID).
+		SetExternalID(departmentID).SetName(departmentID).SaveX(ctx)
 	if _, err := client.DirectoryMember.Create().
 		SetSourceID(source.ID).
 		SetExternalID(email).
 		SetEmailNormalized(email).
 		SetDepartmentExternalID(departmentID).
 		SetStatus("active").
-		SetLastSeenRunID(1).
+		SetLastSeenRunID(runID).
 		Save(ctx); err != nil {
 		t.Fatalf("seed department member: %v", err)
 	}
@@ -274,6 +285,149 @@ func TestTransferRemovesPreviousOwner(t *testing.T) {
 	}
 	if _, err := service.Get(context.Background(), ownerID, false, account.ID); err == nil {
 		t.Fatal("previous owner must lose access immediately")
+	}
+}
+
+func seedTransferAccount(client *ent.Client, ownerID int) (*Service, *ent.TeamAccount) {
+	ctx := context.Background()
+	account := client.TeamAccount.Create().SetName("Alpha").SetDepartmentExternalID("department-alpha").
+		SetRelayProviderID(1).SetRelayUserID(77).SetRelayUsername("team-alpha").
+		SetRelayEmail("team-alpha@invalid.account").SetOwnerUserID(ownerID).SaveX(ctx)
+	client.TeamAccountManager.Create().SetTeamAccountID(account.ID).SetUserID(ownerID).SetRole("owner").SaveX(ctx)
+	return New(client, fakeResolver{newFakeProvider()}, fakeScope{}, "", nil), account
+}
+
+func TestTransferUsesCurrentDepartment(t *testing.T) {
+	ctx := context.Background()
+	const team, outside = "department-alpha", "department-beta"
+	membership := func(client *ent.Client, member *ent.DirectoryMember, department string) {
+		if department != member.DepartmentExternalID {
+			client.DirectoryDepartment.Create().SetSourceID(member.SourceID).SetLastSeenRunID(member.LastSeenRunID).
+				SetExternalID(department).SetName(department).SaveX(ctx)
+		}
+		client.DirectoryMemberDepartment.Create().SetSourceID(member.SourceID).SetLastSeenRunID(member.LastSeenRunID).
+			SetDirectoryMemberID(member.ID).SetMemberExternalID(member.ExternalID).
+			SetMemberEmailNormalized(member.EmailNormalized).SetDepartmentExternalID(department).SaveX(ctx)
+	}
+	for _, tc := range []struct {
+		name    string
+		primary string
+		prepare func(*testing.T, *ent.Client, *ent.DirectoryMember)
+		allowed bool
+	}{
+		{name: "primary fallback", primary: team, allowed: true},
+		{name: "outside department", primary: outside},
+		{name: "previous successful source", primary: team, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			seedDepartmentMember(t, client, outside, member.EmailNormalized)
+		}},
+		{name: "no published snapshot", primary: team, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			client.DirectorySource.UpdateOneID(member.SourceID).ClearLastSuccessfulRunID().ExecX(ctx)
+		}},
+		{name: "previous run membership", primary: outside, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			membership(client, member, team)
+			runID := seedSuccessfulRun(client, member.SourceID)
+			client.DirectoryMember.UpdateOne(member).SetLastSeenRunID(runID).ExecX(ctx)
+		}},
+		{name: "previous run member", primary: team, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			seedSuccessfulRun(client, member.SourceID)
+		}},
+		{name: "matched user changed email", primary: team, allowed: true, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			other := client.User.Query().Where(entuser.UsernameEQ("other")).OnlyX(ctx)
+			client.DirectoryMember.UpdateOne(member).SetMatchedUserID(other.ID).SetEmailNormalized("earlier@example.com").ExecX(ctx)
+		}},
+		{name: "email matches a different user", primary: team, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			ownerID := client.User.Query().Where(entuser.UsernameEQ("owner")).OnlyIDX(ctx)
+			client.DirectoryMember.UpdateOne(member).SetMatchedUserID(ownerID).ExecX(ctx)
+		}},
+		{name: "membership replaces primary", primary: team, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			membership(client, member, outside)
+		}},
+		{name: "additional department", primary: outside, allowed: true, prepare: func(t *testing.T, client *ent.Client, member *ent.DirectoryMember) {
+			membership(client, member, outside)
+			membership(client, member, team)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := testdb.Open(t)
+			ownerID, otherID := seedUsers(t, client)
+			seedDepartmentMember(t, client, tc.primary, "other@example.com")
+			member := client.DirectoryMember.Query().OnlyX(ctx)
+			if tc.prepare != nil {
+				tc.prepare(t, client, member)
+			}
+			service, account := seedTransferAccount(client, ownerID)
+			owner := client.TeamAccountManager.Query().OnlyX(ctx)
+			options, err := service.SearchUserOptions(ctx, ownerID, false, account.ID, "other", "transfer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.allowed && (len(options) != 1 || options[0].ID != otherID) {
+				t.Errorf("transfer candidates = %+v, want user %d", options, otherID)
+			}
+			if !tc.allowed && len(options) != 0 {
+				t.Errorf("unexpected transfer candidates: %+v", options)
+			}
+			err = service.Transfer(ctx, ownerID, false, account.ID, otherID)
+			if !tc.allowed {
+				var denied *PermissionError
+				if !errors.As(err, &denied) {
+					t.Errorf("Transfer() = %v, want permission error", err)
+				}
+				role := client.TeamAccountManager.Query().OnlyX(ctx)
+				if client.TeamAccount.GetX(ctx, account.ID).OwnerUserID != ownerID ||
+					role.ID != owner.ID || role.UserID != ownerID || role.Role != "owner" ||
+					client.TeamAccountEvent.Query().ExistX(ctx) {
+					t.Fatal("denial changed owner, access or audit")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			role := client.TeamAccountManager.Query().OnlyX(ctx)
+			if client.TeamAccount.GetX(ctx, account.ID).OwnerUserID != otherID ||
+				role.UserID != otherID || role.Role != "owner" ||
+				client.TeamAccountEvent.Query().OnlyX(ctx).Action != "owner_transferred" {
+				t.Fatal("transfer did not replace ownership and record one event")
+			}
+		})
+	}
+}
+
+func TestManagerGrantsAndAdminTransfersAllowPeopleAcrossDepartments(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	ownerID, otherID := seedUsers(t, client)
+	seedDepartmentMember(t, client, "department-beta", "other@example.com")
+	service, account := seedTransferAccount(client, ownerID)
+	admin := client.User.Create().SetUsername("admin").SetEmail("admin@example.com").SetAuthSource("ldap").SetRole("admin").SaveX(ctx)
+	shadow := client.User.Create().SetUsername("shadow").SetEmail("shadow@example.com").
+		SetAuthSource("relay_sso").SetLoginPolicy(entuser.LoginPolicySSOOnly).SaveX(ctx)
+
+	managers, err := service.SearchUserOptions(ctx, ownerID, false, account.ID, "other", "manager")
+	if err != nil || len(managers) != 1 || managers[0].ID != otherID {
+		t.Fatalf("manager candidates = %+v, %v", managers, err)
+	}
+	if added, err := service.AddManager(ctx, ownerID, false, account.ID, otherID); err != nil || !added {
+		t.Fatalf("AddManager() = %t, %v", added, err)
+	}
+	options, err := service.SearchUserOptions(ctx, admin.ID, true, account.ID, "shadow", "transfer")
+	if err != nil || len(options) != 0 {
+		t.Fatalf("SSO-only transfer candidates = %+v, %v", options, err)
+	}
+	var invalid *ValidationError
+	if err := service.Transfer(ctx, admin.ID, true, account.ID, shadow.ID); !errors.As(err, &invalid) {
+		t.Fatalf("transfer to SSO-only user = %v, want validation error", err)
+	}
+	options, err = service.SearchUserOptions(ctx, admin.ID, true, account.ID, "other", "transfer")
+	if err != nil || len(options) != 1 || options[0].ID != otherID {
+		t.Fatalf("admin transfer candidates = %+v, %v", options, err)
+	}
+	if err := service.Transfer(ctx, admin.ID, true, account.ID, otherID); err != nil {
+		t.Fatal(err)
+	}
+	if role := client.TeamAccountManager.Query().OnlyX(ctx); role.UserID != otherID || role.Role != "owner" {
+		t.Fatal("admin transfer must promote the manager to sole owner")
 	}
 }
 
