@@ -4,14 +4,16 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .assurance import (CRITERIA, application_artifacts, application_suite, check_source,
-                        checkout_gitdir, git, tool_material)
+                        checkout_gitdir, frozen_suite, git, tool_material, trial_projection)
 from .common import (MAX_AGE, PLATFORMS, ROOT, acceptance_artifact, canonical, commit, decode,
                      digest, fields, fingerprint, identifier, observation, read, require,
-                     reserved, sha256, source_evidence, tool_version, validate_order)
+                     record_digests, reserved, sha256, source_evidence, tool_version, validate_order)
 from .experiments import ResponseIndex
 from .flow_checks import equal, verify_assurance
-from .peers import ReviewEvidence, admitted, check_reviews, review_content, review_text, session
+from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_reviews,
+                    check_source_record, distinct_sources, review_content, review_text, session)
 from .provenance import graph
+from .resources import resource_records
 
 
 def platform_tag(tag):
@@ -72,15 +74,21 @@ def assure(run, options, *, files=None, application=None):
     # Rebuild the union from every checked response, including earlier
     # rounds. Never attribute the application's own review anchors to a trial.
     run.bind(response, result, retained, origin=run.tool_facts)
-    material.update(tool_material(trials if application else result, frames=True))
+    require(material.issuperset(trial_projection(result["tool_source"], trials)), "incomplete-flow-trials")
+    if not application:
+        material.update(tool_material(result, frames=True))
     run.fact(*material, origin=run.tool_facts)
 
 
 def original_document(run, path, anchor):
     """The anchored bytes already have an owner. Neither spelling is a fresh proof."""
+    retained = anchor in run.files.values()
     value = decode(run.track(path, anchor))
-    body = canonical(value)
-    run.fact(*({sha256(body), sha256(body + b"\n")} - {anchor}))
+    if not retained:
+        # The raw anchor was spent at source intake. The same document may
+        # be cited again on renewal, but neither encoding can change roles.
+        for alias in set(record_digests(canonical(value))) - {anchor}:
+            run.original(alias)
     return value
 
 
@@ -102,6 +110,7 @@ def reserve_review(run, evidence, *, texts=(), entries=()):
 def implementation(run):
     r = run.external("implement", {"assurance": run.references["assure"]})
     candidate = fields(r.data, "commit tree session taskId dispatchId")
+    check_dispatch(candidate)
     repo, intent = run.repo, run.order["intent"]
     head = commit(candidate["commit"])
     require(head not in (intent["base"], run.source["commit"])
@@ -123,7 +132,7 @@ class Reviews(NamedTuple):
 
 
 def review_source(run, directory, role, source, subject, actor, sent, at, retained=False):
-    fields(source, "session taskId dispatchId reportPath opened_at sealed_at receipt report", "mapping")
+    check_source_record(source)
     require(actor == fingerprint(session(source["session"])), "wrong-review-sender")
     require(type(source["opened_at"]) is type(source["sealed_at"]) is int
             and sent <= source["opened_at"] <= source["sealed_at"] <= at, "review-out-of-order")
@@ -135,10 +144,7 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
                 run.original(source[key])
             docs[name] = original_document(run, directory / (role + "." + name + ".json"), source[key])
     report = docs["report"]
-    equal(report["subject"], subject)
-    require(session(report["session"]) == session(source["session"])
-            and all(report[k] == source[k] for k in ("taskId", "dispatchId"))
-            and source["opened_at"] <= report["at"] <= source["sealed_at"], "wrong-review-report")
+    check_report(report, source, subject)
     model = admitted(docs["done"], source, directory=directory, role=role, at=report["at"])
     payload = docs["done"]["payload"]
     settings = payload["workerSettings"]
@@ -147,7 +153,7 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
         mapping = docs["mapping"]
         options = mapping["worker"]["startOptions"]
         run.bind(mapping["dispatch"], mapping["worker"], mapping["terminalResource"], options, options["runtime"])
-    return report, model
+    return report, model, docs["done"]["from"]
 
 
 def reviews(run, author, previous=None, after=None):
@@ -164,20 +170,16 @@ def reviews(run, author, previous=None, after=None):
     subject = dict(version=1, scope="application", criteria=suite_hash, tool=run.source["tool"],
                    commit=run.scope["candidate"], tree=run.scope["tree"])
     directory = run.root / ("reviews-" + challenge[7:])
-    suite = decode(raw)
-    require(suite["commit"] == subject["commit"] and suite["tree"] == subject["tree"]
-            and suite["start"] == run.scope["start"], "wrong-application-suite")
+    suite = frozen_suite(raw, suite_hash, run.source, start=run.scope["start"],
+                         candidate=subject["commit"], tree=subject["tree"])
     requirements = suite["requirements"]
-    require(type(requirements) is dict and requirements, "missing-application-criteria")
     evidence = ReviewEvidence(run.source["tool"])
     reserve_review(run, evidence, texts=(item["expect"] for item in requirements.values()))
     run.fact(digest(suite["executor"]), origin=run.application_facts)
     cases = suite["cases"]
-    require(type(cases) is list and cases, "empty-suite")
     run.bind(suite, subject, requirements, *requirements.values(), cases, origin=run.application_facts)
     for case in cases:
         steps = case["steps"]
-        require(type(steps) is list and steps, "empty-case")
         run.bind(case, steps, *steps, origin=run.application_facts)
         run.fact(*(observation(step["expect"]) for step in steps), origin=run.application_facts)
     run.scope.update(suite=suite_hash, round=challenge)
@@ -187,9 +189,10 @@ def reviews(run, author, previous=None, after=None):
     if previous:
         equal(subject, previous.subject)
         equal(original, previous.sources["implementation"])
-    review_source(run, directory, "implementation", original, subject, author.actor,
-                  author.sent, frozen.at, retained=bool(previous))
-    sources, actors, models = {"implementation": original}, {author.actor, frozen.actor}, set()
+    _, _, sender = review_source(run, directory, "implementation", original, subject, author.actor,
+                                 author.sent, frozen.at, retained=bool(previous))
+    sources, actors = {"implementation": original}, {author.actor, frozen.actor}
+    senders, models = {sender}, set()
     if previous:
         actors.update(previous.actors)
     for role in ("first", "second"):
@@ -197,23 +200,20 @@ def reviews(run, author, previous=None, after=None):
         reply = run.external("review-" + role, {"subject": subject, "freeze": frozen.anchor},
                              independent=actors)
         src = fields(reply.data, "source")["source"]
-        report, model = review_source(run, directory, role, src, subject, reply.actor, reply.sent, reply.at)
-        require(src["opened_at"] > original["sealed_at"] and report["phase"] == "independent"
-                and report["round"] == challenge, "non-independent-review")
-        if previous:
-            require(src["opened_at"] > after and report.get("acceptance") == args["acceptance"],
-                    "stale-acceptance-review")
+        report, model, sender = review_source(run, directory, role, src, subject, reply.actor,
+                                              reply.sent, reply.at)
+        sources[role] = src
+        senders.add(sender)
+        distinct_sources(sources, senders)
+        check_initial(report, src, original, challenge, renewed=bool(previous),
+                      acceptance=args.get("acceptance"), completed=after)
         review_content(report, requirements, evidence, role)
         run.bind(report["checks"], *report["checks"].values(), origin=run.application_facts)
         reserve_review(run, evidence, entries=report["findings"])
         require(model not in models, "same-review-model")
         models.add(model)
-        sources[role] = src
         actors.add(reply.actor)
-    for key in ("taskId", "dispatchId", "reportPath"):
-        require(len({identifier(src[key]) for src in sources.values()}) == len(sources),
-                "reused-review-source")
-    evidence.verify()
+        evidence.verify(partial=role == "first")
     run.bind(sources)
     return Reviews(subject, sources, actors, directory, raw, after or 0)
 
@@ -244,10 +244,7 @@ def build(run, author, raw):
     require(("distribution" in order) == (len(images) == 2), "wrong-distribution")
     # v1 reserves both facts and sources. The previous release is already
     # bound at start. Only the registry mapping introduces a new original.
-    spec = order["probe"]["spec"]
-    run.bind(order, order["admission"], order["probe"], spec)
-    for group in ("containers", "initContainers"):
-        run.bind_rows(spec.get(group))
+    run.bind(order, order["admission"], *resource_records(order["probe"]))
     run.fact(*(reserved(order) - set(source_evidence(order))))
     run.fact(*application_artifacts(order, acceptance_artifact(order)), origin=run.application_facts)
     if len(images) == 2:
@@ -271,12 +268,7 @@ def live_proofs(run, live):
 def observations(run, r):
     data = fields(r.data, "live export")
     live_proofs(run, data["live"])
-    export = data["export"]
-    run.bind(export)
-    for name in ("limits", "quotas"):
-        collection = export[name]
-        run.bind(collection)
-        run.bind_rows(collection["items"])
+    run.bind(*resource_records(data["export"]))
     for record in data.values():
         run.original(record["evidence"])
     return data
@@ -295,10 +287,6 @@ def plan(run, order):
     common = {"order": order}
     compare = run.cli("compare", files=dict(common, live=data["live"]))
     resources = run.cli("resources", files=dict(common, export=data["export"]))
-    # The complete assessments have identities. Individual quantities don't.
-    run.bind(resources["pod"], resources["quota_usage"])
-    run.bind_rows(resources["containers"])
-    run.bind_rows(resources["quotas"])
     install = run.cli("plan", files=dict(common, **data))
     baseline = install["baseline"]
     equal(dict(baseline["resources"], ok=True, deployment_authorized=False), resources)

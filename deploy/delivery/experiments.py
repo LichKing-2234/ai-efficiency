@@ -12,11 +12,11 @@ from pathlib import Path
 
 from .acceptance import Progress
 from .common import (PLATFORMS, PROJECTIONS, REVIEW_ROLES, ROOT, UNAVAILABLE, Blocked, canonical,
-                     decode, envelope_fields, fingerprint, invalid_fields, require,
-                     response_bytes, sha256, tool_files, tool_version, version_result)
+                     decode, envelope_fields, fingerprint, invalid_fields, proof_rows,
+                     record_digests, require, response_bytes, sha256, tool_files, tool_version, version_result)
 from .provenance import CONTINUITY_FIELDS, GraphFailure
 from .quantities import RESOURCES
-from .resources import QUOTA
+from .resources import QUOTA, resource_records
 
 
 @dataclass(frozen=True)
@@ -193,7 +193,7 @@ class ResponseIndex:
     def record(self, body, source=None):
         # The CLI writes canonical JSON followed by exactly one LF. A supplied
         # review record establishes equivalence, never tool provenance.
-        identity, line = sha256(body), sha256(body + b"\n")
+        identity, line = record_digests(body)
         self.lines[line] = identity
         if source is not None:
             source.update((identity, line))
@@ -245,6 +245,13 @@ class Copy:
             elif record:
                 self.bind(record)
 
+    def project(self, *records):
+        """Export both encodings of complete subrecords to flow, without claiming scalar leaves."""
+        if self.frames is not None:
+            for value in records:
+                if value:
+                    self.frames.update(record_digests(canonical(value)))
+
     def site(self, change):
         return change.locate((ROOT / (change.module + ".py")).read_text())
 
@@ -262,7 +269,9 @@ class Copy:
                 command.extend(["-c", TRACE, str(sink.fileno()), watch.module, watch.function, str(line)])
             try:
                 result = subprocess.run([*command, self.cli, *args], cwd=cwd, stdin=subprocess.DEVNULL,
-                                        env={"HOME": str(cwd), "PATH": os.devnull}, capture_output=True,
+                                        env={"HOME": str(cwd), "PATH": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+                                             "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+                                             "GIT_TERMINAL_PROMPT": "0"}, capture_output=True,
                                         pass_fds=(sink.fileno(),) if watch else (), timeout=10)
             except subprocess.TimeoutExpired:
                 raise Blocked("trial-timeout") from None
@@ -309,6 +318,10 @@ def experiment(subject, criteria, fixtures, *, material=None, responses=None, fr
     with tempfile.TemporaryDirectory() as private:
         original = Copy(Path(private).resolve(), material=material, responses=responses, frames=frames)
         original.remember(inputs, *inputs)
+        original.project(order["target"], order["admission"], *proof_rows(order["cases"]),
+                         *resource_records(order["probe"]), *resource_records(inputs[1]))
+        for sample in order["cases"]:
+            original.project(*proof_rows(sample["steps"]))
         require(original.tool == subject["tool"], "tool-mismatch")
         for item in criteria["requirements"].values():
             for case in item["positive"] + item["negative"]:

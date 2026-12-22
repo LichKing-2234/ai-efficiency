@@ -682,6 +682,129 @@ class LocalChain(unittest.TestCase):
         self.assertEqual(self.events(), before)
         self.assertEqual((self.calls, self.lookups), (calls, []))
 
+    def stopped_at_intake(self, stage, reason, last):
+        stopped = self.invoke(connected=True, code=1)
+        self.assertEqual((stopped["stage"], stopped["reason"]), (stage, reason))
+        events, calls, issued = self.events(), list(self.calls), list(self.requests)
+        self.assertEqual((calls[-1], issued[-1]["action"]), (last, last))
+        self.assertNotIn("publish", calls)
+        for again in (self.invoke("--status", code=1),
+                      self.invoke("--head", stopped["head"], connected=True, code=1)):
+            self.assertEqual((again["stage"], again["reason"], again["head"]), (stage, reason, stopped["head"]))
+        self.assertEqual((self.events(), self.calls, self.requests, self.lookups), (events, calls, issued, []))
+
+    def test_freeze_requires_complete_coverage_before_review(self):
+        def alter(action, record):
+            if action == "freeze":
+                path = self.root / "suite.json"
+                suite = decode(path.read_bytes())
+                suite["requirements"]["visibility"]["negative"] = ["missing"]
+                data = record["data"]
+                data["suite"] = self.subject["criteria"] = self.app.o["suite"] = put(path, suite)
+                data["implementation"] = self.original("implementation", data["implementation"]["sealed_at"])
+
+        self.alter = alter
+        self.stopped_at_intake("freeze", "unmapped-sample", "freeze")
+        self.assertEqual((self.calls, self.writes), (["implement", "freeze"], 0))
+
+    def test_invalid_review_path_stops_before_second_request(self):
+        self.docs["index"]["sources"]["first"]["reportPath"] = "relative/first.json"
+        self.docs["first.done"]["payload"]["reportPath"] = "relative/first.json"
+        self.stopped_at_intake("review-first", "invalid-review-source", "review-first")
+        self.assertEqual((self.writes, self.events("v1")[-1]["action"]), (0, "start"))
+
+    def test_renewal_rechecks_dispatch_identity_at_intake(self):
+        def alter(action, record):
+            if action == "recheck" and not self.renewal:
+                record["data"]["live"]["observed_at"] -= 600
+            if action == "review-first" and self.renewal:
+                src = record["data"]["source"]
+                src["taskId"] = self.docs["first.report"]["taskId"] = "other"
+                self.docs["first.done"]["payload"]["taskId"] = src["taskId"]
+                src["receipt"] = put(self.reviews / "first.done.json", self.docs["first.done"])
+                src["report"] = put(self.reviews / "first.report.json", self.docs["first.report"])
+
+        self.alter = alter
+        self.stopped_at_intake("review-first", "invalid-review-source", "review-first")
+        self.assertEqual((self.writes, self.calls.count("review-first"), self.calls.count("review-second")), (1, 2, 1))
+        self.assertEqual([self.calls.count(name) for name in ("build", "integrate", "independent-check")], [1, 1, 1])
+
+    def test_anchored_report_body_cannot_be_a_later_observation(self):
+        def alter(action, record):
+            if action == "review-first":
+                first = self.docs["first.report"]
+                self.assertEqual(record["data"]["source"]["report"], sha256(line(first)))
+                self.observations["second"] = fingerprint(first)
+
+        self.alter = alter
+        self.stopped_at_intake("review-second", "reused-evidence", "review-second")
+        self.assertNotIn("build", self.calls)
+
+    def test_later_release_document_exposes_earlier_fixture_alias(self):
+        path = self.root / "previous.json"
+        path.write_bytes(canonical(self.old))
+        self.app.previous["evidence"] = fingerprint(self.old)
+        self.anchor = put(self.order, self.manifest)
+        self.app.o["fixture"] = sha256(line(self.old))
+        self.stopped_at_intake("verify-rollback", "reused-evidence", "verify-pull")
+        self.assertEqual((self.writes, self.calls.count("integrate")), (1, 1))
+
+    def test_earlier_external_evidence_cannot_use_a_later_limit_rule(self):
+        rule = self.app.x["limits"]["items"][0]["spec"]["limits"][0]
+        rule["min"]["memory"] = "7Mi"
+        self.manifest["before"]["evidence"] = fingerprint(rule)
+        self.anchor = put(self.order, self.manifest)
+        self.stopped_at_intake("observe", "reused-evidence", "observe")
+        self.assertNotIn("dry-run", self.calls)
+        self.assertEqual(self.events("v1")[-1]["action"], "start")
+
+    def test_resource_rows_cannot_approve_publication(self):
+        spec = self.app.o["probe"]["spec"]
+        helper = copy.deepcopy(spec["containers"][0])
+        helper.update(name="helper", image="example.org/aux@" + sha("helper"))
+        helper["resources"]["limits"]["memory"] = "75Mi"
+        spec["containers"].append(helper)
+        rules = self.app.x["limits"]["items"][0]["spec"]["limits"]
+        rules[0]["min"]["memory"] = "7Mi"
+        quota = self.app.x["quotas"]["items"][0]
+        quota["status"]["used"]["requests.cpu"] = "7021m"
+        at = self.stop_at("publish")
+        report = self.events("v1")[2]["data"]["baseline"]["resources"]
+        row = report["quotas"][0]["requests.cpu"]
+        self.assertEqual(row["probe"], "20m")
+        self.assertNotEqual(helper["resources"], report["quota_usage"])
+        proofs = [rules, rules[0], quota["status"], helper["resources"], row, report["quotas"][0]["count/pods"]]
+        self.refuse_approvals(at, [value for item in proofs for value in (fingerprint(item), sha256(line(item)))])
+        self.assertEqual((self.events()[-1]["action"], self.calls.count("publish")), ("request", 0))
+        self.assertEqual(self.invoke("--head", at["head"], connected=True)["result"], "test-complete")
+        self.assertEqual((self.writes, self.calls.count("publish")), (1, 1))
+
+    def test_trial_subrecords_and_initial_scope_cannot_authorize_implementation(self):
+        from delivery_support import order
+
+        at = self.invoke(code=1)
+        result = self.offline()
+        source = result["tool_source"]
+        probe = order(source["tool"], source["commit"])["probe"]
+        containers = probe["spec"]["containers"]
+        trials = result["trials"]
+        binding = [source, trials["controls"], trials["killed"]]
+        self.assertEqual(fingerprint(binding), trials["binding"])
+        rows = [probe["spec"], containers, containers[0], [0, "cpu", 0, "6/5"], binding]
+        known = {h for item in rows for h in (fingerprint(item), sha256(line(item)))}
+        self.assertTrue(known.issubset(result["trial_digests"]))
+        initial = self.events()[0]["data"]["scope"]
+        self.refuse_approvals(at, known | {fingerprint(initial), sha256(line(initial))})
+        self.assertEqual(self.submit(at, self.permit(at["request"]))["pending"], "original")
+        self.assertEqual(self.calls, [])
+
+    def test_checked_trial_condition_cannot_define_the_application_oracle(self):
+        at = self.stop_at("freeze")
+        row = [0, "cpu", 0, "6/5"]
+        self.assertIn(sha256(line(row)), self.offline()["trial_digests"])
+        self.expectation = canonical(row).decode()
+        self.reject_trial(at, "freeze")
+
     def test_tool_trial_cannot_define_a_step(self):
         at = self.stop_at("freeze")
         self.owner_expect = self.offline()["trials"]["controls"]["ordered"]["evidence"]
@@ -1231,6 +1354,33 @@ class ReleaseProofs(unittest.TestCase):
         run.fact(sha256(line({"text": "a b", "result": [200, 403]})), origin=run.tool_facts)
         with self.assertRaisesRegex(Blocked, "tool-observation-in-application"):
             run.fact(sha256(line({"text": "a  b", "result": [200, 403]})), origin=run.tool_facts)
+
+    def test_frozen_cases_share_the_formal_order_grammar(self):
+        from delivery.assurance import frozen_suite
+        from delivery.common import Blocked
+
+        cases = [dict(id="allowed", steps=[step()]), dict(id="denied", steps=[step(expect=403)])]
+        rule = dict(expect="authorization", positive=["allowed"], negative=["denied"])
+        source = dict(version=1, start=sha("start"), tree="a" * 40, commit="b" * 40,
+                      executor=sha("executor"), requirements={"access": rule}, cases=cases)
+
+        def check(value):
+            return frozen_suite(line(value), sha256(line(value)), {"criteria": sha("tool")},
+                                start=source["start"], candidate=source["commit"], tree=source["tree"])
+
+        self.assertEqual(check(source), source)
+        for key in ("commit", "tree", "start"):
+            with self.subTest(key=key), self.assertRaisesRegex(Blocked, "wrong-application-suite"):
+                check(dict(source, **{key: sha("other") if key == "start" else "c" * 40}))
+        for wrong, reason in ((dict(negative=[]), "missing-polarity"),
+                              (dict(negative=["allowed"]), "conflicting-coverage"),
+                              (dict(negative=["unknown"]), "unmapped-sample")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(Blocked, reason):
+                check(dict(source, requirements={"access": dict(rule, **wrong)}))
+        for steps, reason in (([], "empty-case"), ([step(), step()], "duplicate-step"),
+                              ([step(mode="other")], "invalid-mode"), ([step(expect=600)], "invalid-observation")):
+            with self.subTest(steps=steps), self.assertRaisesRegex(Blocked, reason):
+                check(dict(source, cases=[dict(cases[0], steps=steps), cases[1]]))
 
     def test_idle_check_preserves_queued_bytes_and_detects_eof(self):
         from delivery.common import Blocked

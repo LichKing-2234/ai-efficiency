@@ -13,11 +13,11 @@ from typing import NamedTuple
 
 from .assurance import assurance_files, checkout_gitdir, git
 from .common import (MAX_AGE, ROOT, UNAVAILABLE, Blocked, canonical, decode, digest, fields,
-                     fingerprint, require, sha256)
+                     fingerprint, proof_rows, record_digests, require, sha256)
 from .experiments import ResponseIndex
 from .journal import locked, nonce, private
 from .provenance import checkout_identity
-from .flow_checks import verify_v1
+from .flow_checks import verify_resources, verify_v1
 
 LIMIT = 4 * 1024 * 1024
 CLI = ROOT.parent / "ae-delivery"
@@ -141,7 +141,7 @@ class Flow:
         empty = sha256(b"")
         self.fact(args.anchor, sha256(args.anchor.encode()), order["authority"], order["workspace"],
                   self.checkout, self.location, empty, order["id"], order["node"], self.scope["target"]["context"])
-        self.bind(order, self.source)
+        self.bind(order, self.source, self.scope)
         # Neither the tool's own wire records nor its source bytes are approvals.
         self.fact(self.source["tool"], self.source["criteria"], *ResponseIndex(self.source["tool"]).fixed,
                   *(anchor for _, anchor in self.inventory.values() if anchor != empty),
@@ -309,14 +309,11 @@ class Flow:
     def bind(self, *records, origin=None):
         """Neither canonical JSON nor its LF-terminated frame is new evidence."""
         for value in records:
-            raw = canonical(value)
-            self.fact(sha256(raw), sha256(raw + b"\n"), origin=origin)
+            self.fact(*record_digests(canonical(value)), origin=origin)
 
     def bind_rows(self, rows):
         """A named set of proofs and each complete record are already known."""
-        if type(rows) in (dict, list) and rows:
-            entries = rows.values() if type(rows) is dict else rows
-            self.bind(rows, *(row for row in entries if type(row) is dict and row))
+        self.bind(*proof_rows(rows))
 
     def original(self, value):
         require(digest(value) not in self.spent and value not in self.facts, "reused-evidence")
@@ -502,7 +499,10 @@ class Flow:
         if command not in ("resources", "compare", "assure"):
             options["state"] = str(self.v1)
         spec = dict(command=command, inputs=fingerprint([files, options]), before=self.head)
-        self.bind([files, options], *files.values())
+        self.bind([files, options])
+        self.bind_rows(files)
+        if options:
+            self.bind(options)
         invoking = self.peek() is None
         if invoking:
             self.ready()
@@ -546,8 +546,10 @@ class Flow:
         if command not in ("resources", "compare", "assure"):
             self.head = digest(response["head"])
             self.fact(self.head)
+        if command == "resources":
+            verify_resources(self, files, response, replay=not invoking)
         if invoking:
-            if command != "assure":
+            if command not in ("assure", "resources"):
                 verify_v1(self, command, files, response, spec["before"])
             self.guard()
             self.append("checked", record["stdout"])

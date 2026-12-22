@@ -1,10 +1,10 @@
 """Meaning of a successful child process, independent of its exit code."""
 from .acceptance import Progress
 from .assurance import CRITERIA
-from .common import (canonical, digest, fields, fingerprint, read, require, response_bytes)
+from .common import canonical, digest, envelope, fields, fingerprint, read, require, response_bytes
 from .experiments import MUTATIONS
 from .journal import locked
-from .resources import assess
+from .resources import assessment, resource_records
 
 
 def equal(observed, expected):
@@ -40,13 +40,20 @@ def verify_assurance(run, result, application=None):
     equal(result, dict(expected, ok=True, deployment_authorized=False))
 
 
+def verify_resources(run, files, result, *, replay):
+    order, export = files["order"], files["export"]
+    if not replay:
+        envelope(export, order, "limits quotas", order["start"])
+    report, applied = assessment(order, export)
+    equal(result, dict(report, ok=True, deployment_authorized=False))
+    run.bind(*resource_records(report))
+    if applied:
+        run.bind(applied, *applied)
+
+
 def verify_v1(run, command, files, result, before):
     """Cross-check the state on disk while the flow still owns the order."""
     order = files["order"]
-    if command == "resources":
-        equal(result, dict(assess(order, files["export"], order["start"]),
-                           ok=True, deployment_authorized=False))
-        return
     if command == "compare":
         require(result["commit_graph"] == result["snapshots"] == "complete"
                 and result["covered"] is True and result["left"] == 0

@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .common import (MAX_AGE, PROJECTIONS, decode, digest, envelope, fields, fingerprint, identifier,
-                     label, require)
+                     label, proof_rows, require)
 from .quantities import RESOURCES, SIDES, amount, display, pod_resources, quantity, resources
 
 
@@ -266,8 +266,37 @@ def evaluate_quota(obj, spec, keys, containers, total, reserve, violations, inde
     return report
 
 
+def resource_records(value):
+    """Walk only typed probe, resource export and assessment records.
+
+    Neither metadata, individual amount maps nor lists of scope names are
+    independent proofs. A quota assessment is a table keyed by resource.
+    """
+    if type(value) is not dict or not value:
+        return
+    yield value
+    for key in ("spec", "resources", "scopeSelector", "status", "quota_usage", "pod"):
+        yield from resource_records(value.get(key))
+    for key in ("containers", "initContainers", "items", "matchExpressions", "limits", "quotas", "violations"):
+        rows = value.get(key)
+        if type(rows) is dict and "items" in rows:  # LimitRangeList or ResourceQuotaList
+            yield from resource_records(rows)
+        if type(rows) is list and rows:
+            yield rows
+            for row in rows:
+                if key == "quotas":
+                    yield from proof_rows(row)
+                else:
+                    yield from resource_records(row)
+
+
 def assess(order, data, challenge="initial", since=0):
     envelope(data, order, "limits quotas", challenge, since)
+    return assessment(order, data)[0]
+
+
+def assessment(order, data):
+    """The deterministic calculation and the exact preimage of its rules snapshot."""
     ns = order["target"]["namespace"]
     limits = objects(data["limits"], "LimitRange", ns)
     quotas = objects(data["quotas"], "ResourceQuota", ns)
@@ -302,4 +331,4 @@ def assess(order, data, challenge="initial", since=0):
     report["snapshot"] = fingerprint(applied)
     report["order"] = fingerprint(order)
     require(not violations, "resource-violations", **report)
-    return report
+    return report, applied

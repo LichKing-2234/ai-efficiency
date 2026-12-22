@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .acceptance import Progress
 from .common import (ROOT, canonical, commit, decode, digest, fields, fingerprint, identifier, label, read,
-                     require, sha256, tool_files, tool_version, validate_order)
+                     record_digests, require, sha256, tool_files, tool_version, validate_cases, validate_order)
 from .experiments import MUTATIONS, ResponseIndex, experiment
 from .journal import locked
 from .peers import ReviewEvidence, check_reviews, review_text
@@ -169,12 +169,18 @@ def tool_material(value, field=None, *, frames=False):
             yield value
         return
     if whole:
-        body = canonical(value)
-        yield sha256(body)
         if frames:
-            yield sha256(body + b"\n")
+            yield from record_digests(canonical(value))
+        else:
+            yield fingerprint(value)
     for key, child in children:
         yield from tool_material(child, key, frames=frames)
+
+
+def trial_projection(subject, trials):
+    """Trial records and the preimage of their binding, shared by issuer and verifier."""
+    yield from tool_material(trials, frames=True)
+    yield from record_digests(canonical([subject, trials["controls"], trials["killed"]]))
 
 
 def application_artifacts(order, artifact):
@@ -218,15 +224,18 @@ def check_trial_reuse(refs, trials, material=()):
             "tool-observation-in-application")
 
 
-def application_suite(raw, order, tool):
-    """Check the same business oracle before running a step and at final assurance."""
-    require(order["suite"] == sha256(raw) and order["suite"] != tool["criteria"],
-            "wrong-application-suite")
+def frozen_suite(raw, anchor, tool, *, start, candidate, tree=None, cases=None):
+    """Check the oracle before review. The formal order also binds the exact case sequence."""
+    require(anchor == sha256(raw) and anchor != tool["criteria"], "wrong-application-suite")
     suite = fields(decode(raw), "version start commit tree executor requirements cases")
+    if tree is not None:
+        require(suite["commit"] == candidate and suite["tree"] == tree and suite["start"] == start,
+                "wrong-application-suite")
     require(type(suite["version"]) is int and suite["version"] == 1
-            and digest(suite["start"]) == order.get("start") and suite["commit"] == order["candidate"]
-            and canonical(suite["cases"]) == canonical(order["cases"]), "wrong-application-order")
+            and digest(suite["start"]) == start and suite["commit"] == candidate
+            and (cases is None or canonical(suite["cases"]) == canonical(cases)), "wrong-application-order")
     digest(suite["executor"])
+    declared = validate_cases(suite["cases"])
     requirements = suite["requirements"]
     require(type(requirements) is dict and requirements, "missing-application-criteria")
     mapped = set()
@@ -235,13 +244,18 @@ def application_suite(raw, order, tool):
         fields(item, "expect positive negative")
         identifier(item["expect"])
         for sign in ("positive", "negative"):
-            cases = item[sign]
-            require(type(cases) is list and cases, "missing-polarity")
-            for case in cases:
+            covered = item[sign]
+            require(type(covered) is list and covered, "missing-polarity")
+            for case in covered:
                 require(identifier(case) not in mapped, "conflicting-coverage")
                 mapped.add(case)
-    require(mapped == {c["id"] for c in order["cases"]}, "unmapped-sample")
+    require(mapped == declared, "unmapped-sample")
     return suite
+
+
+def application_suite(raw, order, tool):
+    return frozen_suite(raw, order["suite"], tool, start=order.get("start"), candidate=order["candidate"],
+                        cases=order["cases"])
 
 
 def application(args, tool, spec, evidence):
@@ -336,5 +350,6 @@ def assure(args):
         # Share only identities from this invocation, including replies that
         # disappeared in the projection to controls and killed mutations.
         material.update(frames)
+        material.update(trial_projection(subject, trials))
         result["trial_digests"] = sorted(material)
     return result
