@@ -91,15 +91,20 @@ jobs:
         run: bash test/documentation-path-policy-test.sh
       - name: Validate release workflow contracts
         run: bash test/release-workflow-contract-test.sh
-      - name: Test AE delivery from pre-build start through gate offline
+      - name: Test AE delivery gates and complete local flow offline
         env:
           GIT_ALLOW_PROTOCOL: ''
           GIT_NO_LAZY_FETCH: '1'
           GIT_NO_REPLACE_OBJECTS: '1'
           GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
         run: |
+          set -eo pipefail
+          umask 077
           python3 -IBS --version
-          python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
+          python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v 2>&1 | tee "$RUNNER_TEMP/ae-delivery.log"
+          grep -E '^test_full_chain .*test_delivery_flow\.LocalChain\.test_full_chain.* ok$' "$RUNNER_TEMP/ae-delivery.log"
       - name: Verify frozen AE delivery controls and targeted mutations offline
         env:
           GIT_ALLOW_PROTOCOL: ''
@@ -108,7 +113,7 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_CONFIG_GLOBAL: /dev/null
-          AE_TOOL: 'sha256:cb97d9e261a1707da50aaa1065a408357a9068196cc0e4ed3d944c3f61afc370'
+          AE_TOOL: 'sha256:0bea5befe68e222d32dc4717cd7eaff686d7d325297884a0b0dcd3e0dd9eb34a'
           AE_CRITERIA: 'sha256:d1ef135729a5ca11c87299f9ddd5e182fa1737c3e8ecdde6f3cc9100943d8605'
         run: |
           tree="$(git -c core.fsmonitor=false rev-parse --verify 'HEAD^{tree}')"

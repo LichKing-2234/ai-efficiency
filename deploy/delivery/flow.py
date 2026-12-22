@@ -1,0 +1,523 @@
+"""Single-writer delivery driver. Only the pinned v1 CLI and two local data channels."""
+import os
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from typing import NamedTuple
+
+from .assurance import assurance_files, checkout_gitdir, git
+from .common import (MAX_AGE, ROOT, UNAVAILABLE, Blocked, canonical, decode, digest, fields,
+                     fingerprint, require, sha256)
+from .experiments import ResponseIndex
+from .journal import locked, nonce, private
+from .provenance import checkout_identity
+from .flow_checks import verify_v1
+
+LIMIT = 4 * 1024 * 1024
+CLI = ROOT.parent / "ae-delivery"
+COMMANDS = {"start", "assure", "compare", "resources", "plan", "admission", "status",
+            "claim", "finish", "resume", "merge", "gate"}
+STALE_GATE = {"expired-challenge", "stale-or-future-evidence"}
+
+
+def raw_file(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        require(private(f.fileno(), stat.S_ISREG).st_size <= LIMIT, "flow-input-too-large")
+        raw = f.read(LIMIT + 1)
+        require(len(raw) <= LIMIT, "flow-input-too-large")
+        return raw
+
+
+def directory(path):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077, "unsafe-flow-directory")
+    return fingerprint([str(path.resolve()), info.st_dev, info.st_ino])
+
+
+def inventory():
+    # check_source validated the Git blobs, modes and file set at entry. Preserve
+    # those bytes across each handoff without spawning two ls-tree processes per guard.
+    result = {}
+    for path in assurance_files():
+        mode = path.lstat().st_mode
+        require(stat.S_ISREG(mode), "changed-assurance-source")
+        result[path] = (mode, sha256(path.read_bytes()))
+    return result
+
+
+def wire(data):
+    return canonical(data) + b"\n"
+
+
+def frame(raw):
+    data = decode(raw)
+    require(type(data) is dict and wire(data) == raw, "invalid-flow-frame")
+    return data
+
+
+def check_receipt(record, key, permit, actor):
+    # Bind the envelope only. A failed or unknown result still belongs to this action.
+    fields(record, "request approval actor started_at at evidence outcome data")
+    require(record["request"] == key and record["approval"] == permit
+            and record["actor"] == actor, "wrong-flow-receipt")
+
+
+def expire(_signal, _frame):
+    raise Blocked("flow-time-limit")
+
+
+def channels(args, stack):
+    pair = (args.authority_fd, args.adapter_fd)
+    manual = args.record is not None
+    require(manual == (args.seal is not None) and 1 <= args.max_steps <= 256
+            and 1 <= args.timeout <= 900, "usage")
+    if pair == (None, None):
+        require(not (args.status and manual), "usage")
+        return None, None
+    require(not (manual or args.status) and all(n is not None and 2 < n < 2**31 for n in pair)
+            and pair[0] != pair[1], "usage")
+    sockets = []
+    for fd in pair:
+        sock = stack.enter_context(socket.socket(fileno=os.dup(fd)))
+        require(sock.family == socket.AF_UNIX and sock.type == socket.SOCK_STREAM,
+                "local-channel-required")
+        sock.getpeername()
+        sockets.append(sock)
+    require(not os.path.samestat(*(os.fstat(fd) for fd in pair)), "distinct-channels-required")
+    return sockets
+
+
+class Receipt(NamedTuple):
+    data: dict
+    actor: str
+    anchor: str
+    sent: int
+    at: int
+
+
+class Flow:
+    """Walk the same dependency sequence on restart. Never run a recorded action again."""
+
+    def __init__(self, args, journal, root, repo, order, deadline, sockets):
+        self.args, self.journal, self.root, self.repo = args, journal, root, repo
+        self.order, self.deadline = order, deadline
+        self.authority, self.adapter = sockets
+        self.source = order["source"]
+        self.state = root / "state"
+        self.v1 = self.state / "v1"
+        self.location = directory(self.state)
+        self.gitdir = checkout_gitdir(repo)
+        self.checkout = checkout_identity(repo, self.gitdir)
+        self.link = (repo / ".git").lstat()
+        self.inventory = inventory()
+        self.scope = {k: order[k] for k in ("version", "lane", "id", "source", "release", "main",
+                                           "authority", "scm", "node")}
+        self.scope.update(anchor=args.anchor, target=order["intent"]["target"],
+                          base=order["intent"]["base"], repo=self.checkout)
+        self.files = {root / "flow.json": args.anchor}
+        self.cursor = self.steps = 0
+        self.head = self.request = self.pending = None
+        self.stage = "open"
+        self.record = None
+        self.spent, self.facts = set(), {args.anchor, fingerprint(order), order["authority"], order["workspace"]}
+        # Neither the tool's own wire records nor its source bytes are approvals.
+        self.facts.update(ResponseIndex(self.source["tool"]).fixed)
+        self.facts.update(anchor for _, anchor in self.inventory.values())
+        self.references = {}
+        data = dict(scope=self.scope.copy(), location=self.location)
+        if not journal.events:
+            journal.append("open", data)
+        self.consume("open", data)
+        self.opened = journal.events[0]["at"]
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        require(remaining > 0, "flow-time-limit")
+        return remaining
+
+    def exchange(self, sock, obj):
+        request = wire(obj)
+        require(len(request) <= LIMIT, "flow-input-too-large")
+        sock.settimeout(self.remaining())
+        sock.sendall(request)
+        raw = bytearray()
+        while len(raw) <= LIMIT:
+            sock.settimeout(self.remaining())
+            chunk = sock.recv(65536)
+            require(chunk, "channel-closed")
+            raw.extend(chunk)
+            if b"\n" in chunk:
+                break
+        require(len(raw) <= LIMIT and raw.endswith(b"\n") and raw.count(b"\n") == 1,
+                "invalid-flow-frame")
+        return bytes(raw)
+
+    def track(self, path, anchor):
+        require(path.parent == self.root or path.parent.parent == self.root, "unsafe-flow-input")
+        directory(path.parent)
+        raw = raw_file(path)
+        require(sha256(raw) == digest(anchor) == self.files.setdefault(path, anchor),
+                "unanchored-original")
+        return raw
+
+    def guard(self):
+        require(directory(self.state) == self.location, "flow-moved")
+        require(raw_file(self.root / "opened") == self.args.anchor.encode(), "missing-flow-state")
+        require(self.checkout == checkout_identity(self.repo, self.gitdir)
+                and os.path.samestat(self.link, (self.repo / ".git").lstat())
+                and (not stat.S_ISREG(self.link.st_mode) or checkout_gitdir(self.repo) == self.gitdir),
+                "wrong-application-repo")
+        require(git(ROOT.parent.parent, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+                == [self.source["commit"], self.source["tree"]] and inventory() == self.inventory,
+                "changed-assurance-source")
+        for path, anchor in self.files.items():
+            self.track(path, anchor)
+        if self.head is None:
+            require(not os.path.lexists(self.v1), "unexpected-v1-state")
+        else:
+            with locked(self.v1) as log:
+                require(log.events[-1]["action"] != "conflict", "receipt-conflict")
+                require(log.head == self.head, "v1-head-changed")
+                self.fact(*(e["previous"] for e in log.events))
+        self.remaining()
+
+    def input(self):
+        """An authenticated contradiction must survive this and all later calls."""
+        events = self.journal.events
+        require(events[-1]["action"] != "conflict", "receipt-conflict")
+        if self.args.record is None:
+            return
+        path = Path(self.args.record).absolute()
+        require(path.parent == self.root, "unsafe-flow-input")
+        raw = raw_file(path)
+        require(sha256(raw) == digest(self.args.seal), "unanchored-original")
+        record = frame(raw)
+        if "approval" in record:
+            for event in events:
+                old = event["data"]
+                if event["action"] != "received" or record.get("request") != old["request"]:
+                    continue
+                check_receipt(record, old["request"], old["approval"], old["actor"])
+                require(wire(old) != raw, "duplicate-receipt")
+                self.journal.append("conflict", dict(request=old["request"], anchor=sha256(raw)))
+                raise Blocked("receipt-conflict")
+        require(events[-1]["action"] in ("request", "sent", "seen"), "unexpected-flow-input")
+        self.record = record
+
+    def peek(self):
+        if self.cursor < len(self.journal.events):
+            return self.journal.events[self.cursor]["action"]
+        return None
+
+    def consume(self, action, expected=None):
+        require(self.peek() == action, "flow-history-conflict")
+        event = self.journal.events[self.cursor]
+        data = event["data"]
+        require(expected is None or canonical(expected) == canonical(data), "flow-history-conflict")
+        require(self.cursor == 0 or event["at"] >= self.journal.events[self.cursor - 1]["at"],
+                "flow-clock-regressed")
+        self.fact(event["previous"], fingerprint(event))
+        self.cursor += 1
+        return data, event["at"]
+
+    def append(self, action, data):
+        require(self.peek() is None and not self.args.status, "flow-history-conflict")
+        self.journal.append(action, data)
+
+    def ready(self):
+        self.guard()
+        require(not self.args.status, "flow-paused")
+        require(self.steps < self.args.max_steps, "flow-step-limit")
+        self.steps += 1
+
+    def fact(self, *values):
+        require(self.spent.isdisjoint(values), "reused-evidence")
+        self.facts.update(values)
+
+    def original(self, value):
+        require(digest(value) not in self.spent and value not in self.facts, "reused-evidence")
+        self.spent.add(value)
+
+    def manual(self):
+        require(self.record is not None,
+                "approval-required" if self.pending == "approval" else "original-required")
+        record, self.record = self.record, None
+        return record
+
+    def authorize(self, approval, request, requested, human, at):
+        fields(approval, "request actor issuer method decision issued_at expires_at evidence")
+        methods = {"fixture"} if self.order["lane"] == "test" else (
+            {"human"} if human else {"policy", "human"})
+        require(approval["request"] == request and approval["decision"] == "authorize"
+                and approval["method"] in methods
+                and digest(approval["actor"]) != approval["issuer"] == self.scope["authority"],
+                "wrong-flow-approval")
+        start, end = approval["issued_at"], approval["expires_at"]
+        require(type(start) is type(end) is int and requested <= start <= at < end <= start + MAX_AGE,
+                "expired-flow-approval")
+        self.fact(approval["actor"])
+        return approval
+
+    def expired(self, key, until):
+        # Only an *unissued* handoff can expire. Never replace a sent action,
+        # even if the operator comes back after the challenge window.
+        if until is None:
+            return False
+        if self.peek() is None and time.time() >= until:
+            self.append("expired", key)
+        if self.peek() != "expired":
+            return False
+        _, at = self.consume("expired", key)
+        require(at >= until, "flow-history-conflict")
+        self.request = self.pending = self.record = None
+        return True
+
+    def external(self, action, arguments, *, human=False, independent=(), until=None):
+        self.stage, self.pending, self.request = action, "approval", None
+        body = {"action": action, "scope": self.scope.copy(), "v1": self.head,
+                "arguments": arguments, "manual": human, "until": until}
+        fresh = not self.peek()
+        if fresh:
+            self.ready()
+            self.append("request", dict(body, nonce=nonce(), previous=self.journal.head))
+        request, requested = self.consume("request")
+        expected = dict(body, nonce=digest(request["nonce"]),
+                        previous=self.journal.events[self.cursor - 1]["previous"])
+        require(canonical(request) == canonical(expected), "flow-history-conflict")
+        self.request = request
+        key = fingerprint(request)
+        self.fact(key, sha256(wire(request)), request["nonce"])
+        if self.peek() == "expired" and self.expired(key, until):
+            return None
+        dispatch = self.peek() is None
+        if dispatch:
+            if not fresh:
+                self.ready()
+            if self.expired(key, until):
+                return None
+            if self.authority:
+                approval = frame(self.exchange(self.authority, {"op": "authorize", "request": request}))
+                require(approval != {"waiting": key}, "approval-required")
+            else:
+                approval = self.manual()
+            self.guard()
+            now = int(time.time())
+            if self.expired(key, until):
+                return None
+            self.authorize(approval, key, requested, human, now)
+            require(approval["actor"] not in independent, "non-independent-actor")
+            require(digest(approval["evidence"]) not in self.spent | self.facts, "reused-evidence")
+            # The durable send fence precedes the first byte to the executor.
+            self.append("sent", approval)
+        approval, sent = self.consume("sent")
+        require(until is None or sent < until, "expired-challenge")
+        self.authorize(approval, key, requested, human, sent)
+        require(approval["actor"] not in independent, "non-independent-actor")
+        self.original(approval["evidence"])
+        permit = sha256(wire(approval))
+        self.fact(permit, fingerprint(approval))
+        self.pending = "original"
+        if self.peek() == "seen":
+            anchor, _ = self.consume("seen")
+        else:
+            anchor = None
+        if self.peek() is None:
+            if dispatch:
+                require(self.adapter, "original-required")
+                # Fence the executor's direct reply even if it cannot be decoded.
+                raw = self.exchange(self.adapter, {"op": "perform", "request": request,
+                                                   "approval": approval})
+            else:
+                self.ready()
+                if self.adapter:
+                    record = frame(self.exchange(self.adapter, {"op": "original", "request": key,
+                                                                "approval": permit}))
+                    require(record != {"waiting": key}, "original-required")
+                else:
+                    record = self.manual()
+                # A misdirected file or lookup must not occupy this action's slot.
+                check_receipt(record, key, permit, approval["actor"])
+                raw = wire(record)
+            if anchor is None:
+                self.append("seen", sha256(raw))
+                anchor, _ = self.consume("seen")
+            require(sha256(raw) == anchor, "receipt-conflict")
+            if dispatch:
+                record = frame(raw)
+                check_receipt(record, key, permit, approval["actor"])
+            if self.authority:
+                # Never offer the alleged digest to the independent custodian.
+                seal = frame(self.exchange(self.authority, {"op": "seal", "request": key,
+                                                            "approval": permit}))
+                require(seal == {"request": key, "anchor": anchor}, "unanchored-original")
+            self.append("received", record)
+        record, received = self.consume("received")
+        require(sha256(wire(record)) == anchor, "receipt-conflict")
+        check_receipt(record, key, permit, approval["actor"])
+        started, at = record["started_at"], record["at"]
+        require(type(started) is type(at) is int and sent <= started <= at <= received <= at + MAX_AGE
+                and started < approval["expires_at"] and (until is None or started < until),
+                "stale-flow-receipt")
+        self.original(record["evidence"])
+        self.fact(anchor, fingerprint(record), fingerprint(record["data"]))
+        self.pending = self.request = None
+        require(record["outcome"] == "done" and type(record["data"]) is dict,
+                "unknown-action-result" if record["outcome"] == "unknown" else "action-failed")
+        self.references[action] = anchor
+        return Receipt(record["data"], record["actor"], anchor, started, at)
+
+    def invoke(self, command, files, options):
+        require(command in COMMANDS, "invalid-flow-command")
+        with tempfile.TemporaryDirectory(dir=self.state) as workspace:
+            argv = [sys.executable, "-IBS", str(CLI), command]
+            for name, value in files.items():
+                path = Path(workspace) / name
+                path.write_bytes(wire(value))
+                argv.extend(("--" + name, str(path)))
+            for name, value in options.items():
+                argv.append("--" + name if value is True else "--" + name + "=" + str(value))
+            env = {"HOME": workspace, "TMPDIR": workspace, "PATH": os.environ["PATH"],
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+                   "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+            with subprocess.Popen(argv, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  start_new_session=True) as child:
+                try:
+                    out, err = child.communicate(timeout=self.remaining())
+                except BaseException:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.communicate()
+                    raise
+        return child.returncode, out, err
+
+    def cli(self, command, *, files=None, options=None):
+        self.stage, self.pending, self.request = command, "local", None
+        files, options = files or {}, dict(options or {})
+        if command in ("start", "plan", "compare", "gate"):
+            options["repo"] = str(self.repo)
+        if command not in ("resources", "compare", "assure"):
+            options["state"] = str(self.v1)
+        spec = dict(command=command, inputs=fingerprint([files, options]), before=self.head)
+        invoking = self.peek() is None
+        if invoking:
+            self.ready()
+            self.append("invoke", spec)
+            self.consume("invoke", spec)
+            self.pending = "uncertain"
+            code, out, err = self.invoke(command, files, options)
+            try:
+                body = decode(out)
+            except (ValueError, Blocked, RecursionError):
+                body = None
+            self.append("returned", dict(code=code, stdout=sha256(out), stderr=sha256(err),
+                                         response=body))
+        else:
+            self.consume("invoke", spec)
+        self.pending = "uncertain"
+        require(self.peek() == "returned", "uncertain-command")
+        record, self.at = self.consume("returned")
+        response, code = record["response"], record["code"]
+        require(type(code) is int and code in (0, 1) and type(response) is dict
+                and response.get("ok") is (code == 0) and response.get("deployment_authorized") is False
+                and record["stdout"] == sha256(wire(response)) and record["stderr"] == sha256(b""),
+                "invalid-flow-response")
+        self.pending = None
+        self.fact(record["stdout"], fingerprint(response))
+        if code and not ((command == "finish" and response.get("reason") == "step-stopped")
+                         or (command == "gate" and response.get("reason") in STALE_GATE)):
+            if "head" in response:
+                self.head = digest(response["head"])
+            raise Blocked(response["reason"])
+        if command not in ("resources", "compare", "assure"):
+            self.head = digest(response["head"])
+            self.fact(self.head)
+        if invoking:
+            if command != "assure":
+                verify_v1(self, command, files, response, spec["before"])
+            self.guard()
+            self.append("checked", record["stdout"])
+        require(self.peek() == "checked", "uncertain-command")
+        self.consume("checked", record["stdout"])
+        self.references[command] = record["stdout"]
+        return response
+
+    def summary(self):
+        info = dict(stage=self.stage, pending=self.pending, head=self.journal.head, v1_head=self.head,
+                    steps=self.steps, lane=self.scope["lane"], start=self.scope.get("start"),
+                    order=self.scope.get("order"), issuer_authenticated=False)
+        if self.request and self.pending in ("approval", "original"):
+            info.update(request=self.request, request_hash=fingerprint(self.request))
+        return info
+
+
+def advance(args):
+    from .workflow import deliver, manifest
+    with ExitStack() as stack:
+        sockets = channels(args, stack)
+        deadline = time.monotonic() + args.timeout
+        previous = signal.signal(signal.SIGALRM, expire)
+        stack.callback(signal.signal, signal.SIGALRM, previous)
+        signal.setitimer(signal.ITIMER_REAL, args.timeout)
+        stack.callback(signal.setitimer, signal.ITIMER_REAL, 0)
+        path = Path(args.order).absolute()
+        root = path.parent
+        repo = Path(args.repo).resolve(strict=True)
+        state = root / "state"
+        require(path.name == "flow.json" and root.resolve() == root and Path(args.state).absolute() == state
+                and not any(root.is_relative_to(r) for r in (repo, ROOT.parent.parent)),
+                "unsafe-flow-directory")
+        directory(root)
+        raw = raw_file(path)
+        require(sha256(raw) == digest(args.anchor), "unanchored-order")
+        order = manifest(decode(raw), repo)
+        require(order["workspace"] == sha256(os.fsencode(root)), "flow-moved")
+        create = not os.path.lexists(state)
+        if create:
+            require(not args.status and args.head is None and args.record is None, "missing-flow-state")
+            # A lost state directory must not turn the original invocation into
+            # permission to open the same order a second time.
+            require(not os.path.lexists(root / "opened"), "missing-flow-state")
+            with (root / "opened").open("xb") as marker:
+                marker.write(args.anchor.encode())
+                marker.flush()
+                os.fsync(marker.fileno())
+            state.mkdir(mode=0o700)
+            parent = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        directory(state)
+        require(raw_file(root / "opened") == args.anchor.encode(), "unanchored-order")
+        try:
+            journal = stack.enter_context(locked(state / "flow", create=create))
+        except BlockingIOError:
+            raise Blocked("flow-busy") from None
+        require(create or (args.status and args.head is None) or journal.head == args.head,
+                "wrong-flow-head")
+        run = Flow(args, journal, root, repo, order, deadline, sockets)
+        try:
+            run.input()
+            outcome = deliver(run)
+            require(run.peek() is None and run.record is None, "flow-history-conflict")
+            run.guard()
+            return dict(run.summary(), **outcome)
+        except (Blocked, OSError, ValueError, KeyError, TypeError, RecursionError,
+                subprocess.SubprocessError) as error:
+            reason = error.reason if isinstance(error, Blocked) else UNAVAILABLE
+            if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+                reason = "flow-time-limit"
+            if args.status and reason == "flow-paused":
+                return run.summary()
+            raise Blocked(reason, **run.summary()) from None

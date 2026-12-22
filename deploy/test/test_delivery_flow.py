@@ -1,0 +1,859 @@
+"""Only synthetic peers. No model, registry, remote, account, or deployment capability."""
+import copy
+import os
+import selectors
+import socket
+import subprocess
+import time
+import unittest
+import zipfile
+from contextlib import ExitStack
+
+import test_delivery_assurance as assurance
+from delivery_support import Sandbox, sha, step
+from delivery.common import PLATFORMS, canonical, decode, fingerprint, sha256, tool_version
+from delivery.journal import locked
+from delivery.peers import session
+from test_delivery_peers import example
+
+
+def line(data):
+    return canonical(data) + b"\n"
+
+
+def put(path, value):
+    path.write_bytes(line(value))
+    path.chmod(0o600)
+    return sha256(path.read_bytes())
+
+
+class LocalChain(unittest.TestCase):
+    def setUp(self):
+        self.tools = assurance.AssuranceCLI()
+        self.app = app = Sandbox()
+        for box in (self.tools, app):
+            self.addCleanup(box.doCleanups)
+            box.setUp()
+        self.root = app.root / "sample"
+        self.root.mkdir(mode=0o700)
+        self.state = self.root / "state"
+        main = app.candidate
+        app.git("checkout", "-q", "--detach", app.base)
+        previous = app.commit("previous")
+        tree = app.git("rev-parse", main + "^{tree}")
+        self.base = app.git("commit-tree", tree, "-p", main, "-p", previous, "-m", "continuation")
+        app.git("checkout", "-q", "--detach", self.base)
+        app.previous["commit"] = previous
+        app.live["managed"]["commit"] = app.live["running"][0]["commit"] = previous
+        self.old = dict(version=1, target=app.previous["target"], commit=previous, image=app.previous["image"],
+                        revision="prior", tag="v1.0.0-preview.0", configuration=sha("restore configuration"))
+        app.previous["evidence"] = put(self.root / "previous.json", self.old)
+        source = {k: self.tools.subject[k] for k in ("commit", "tree", "criteria", "tool")}
+        intent = dict(version=1, tool=source["tool"], target=app.o["target"], base=self.base,
+                      previous_release=app.previous)
+        before = {k: v for k, v in app.live.items() if k != "build"}
+        self.manifest = dict(version=1, id="isolated", source=source, intent=intent, main=main,
+                             workspace=sha256(os.fsencode(self.root)), authority=sha("approver"),
+                             scm="example/project", node="original-node",
+                             release="v1.0.0-preview.1", lane="test", before=before)
+        self.order = self.root / "flow.json"
+        self.anchor = put(self.order, self.manifest)
+        self.requests, self.calls, self.results, self.measured = [], [], {}, []
+        self.docs = example(dict(source, version=1, scope="application"))
+        self.pause = self.approval = self.drop = self.alter = None
+        self.lookups = []
+        self.instance = "first"
+        self.writes = 0
+        self.renewal = None
+
+    def events(self, which="flow"):
+        with locked(self.state / which) as log:
+            return log.events
+
+    def invoke(self, *args, connected=False, code=0, encode=None):
+        cmd = [self.tools.exe, "flow", "--order", self.order, "--anchor", self.anchor,
+               "--repo", self.app.repo, "--state", self.state, *args]
+        if "--timeout" not in args:
+            cmd.extend(("--timeout", "600"))
+        with ExitStack() as stack:
+            channels, inherited = {}, []
+            if connected:
+                selector = stack.enter_context(selectors.DefaultSelector())
+                for ent in ("authority", "adapter"):
+                    local, peer = socket.socketpair()
+                    stack.enter_context(peer)
+                    inherited.append(local)
+                    stack.callback(local.close)
+                    cmd += ["--" + ent + "-fd", str(local.fileno())]
+                    channels[peer] = stack.enter_context(peer.makefile("rb"))
+                    selector.register(peer, selectors.EVENT_READ, ent)
+            process = stack.enter_context(subprocess.Popen(
+                cmd, cwd=self.root, env=self.app.env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=[s.fileno() for s in inherited]))
+            try:
+                for sock in inherited:
+                    sock.close()
+                while channels:
+                    ready = selector.select(timeout=620)
+                    self.assertTrue(ready, "delivery exceeded test budget")
+                    for key, _ in ready:
+                        peer = key.fileobj
+                        raw = channels[peer].readline()
+                        if not raw:
+                            selector.unregister(peer)
+                            del channels[peer]
+                            continue
+                        msg = decode(raw)
+                        self.assertEqual(raw, line(msg))
+                        response = self.peer(key.data, msg)
+                        if response is None:
+                            peer.shutdown(socket.SHUT_WR)
+                        else:
+                            peer.sendall(encode(msg, response) if encode else line(response))
+                stdout, stderr = process.communicate(timeout=620)
+            except BaseException:
+                process.kill()
+                process.communicate()
+                raise
+            self.assertEqual(stderr, b"")
+            result = decode(stdout)
+            self.assertIs(result["deployment_authorized"], False)
+            self.assertEqual(process.returncode, code, (self.calls, result))
+            self.assertIs(result["ok"], code == 0)
+            return result
+
+    def actor(self, action):
+        role = {"implement": "implementation", "review-first": "first", "review-second": "second"}
+        if action in role:
+            return fingerprint(session(self.docs["index"]["sources"][role[action]]["session"]))
+        return sha("actor-" + action)
+
+    def permit(self, request):
+        key, now = fingerprint(request), int(time.time())
+        return dict(request=key, actor=self.actor(request["action"]), issuer=sha("approver"), decision="authorize",
+                    method="fixture", issued_at=now, expires_at=now + 180, evidence=sha("permit-" + key))
+
+    def peer(self, kind, msg):
+        if msg["op"] == "original":
+            self.assertEqual(kind, "adapter")
+            self.lookups.append(msg["request"])
+            return self.results[msg["request"]]
+        if msg["op"] == "seal":
+            self.assertEqual(kind, "authority")
+            self.assertEqual(set(msg), {"op", "approval", "request"})
+            record = self.results[msg["request"]]
+            self.assertEqual(record["approval"], msg["approval"])
+            if self.drop == self.calls[-1] or (self.drop == "write" and self.writes == 1):
+                return None
+            return {"request": msg["request"], "anchor": sha256(line(record))}
+        request = msg["request"]
+        action, key = request["action"], fingerprint(request)
+        self.assertEqual(request["scope"]["lane"], "test")
+        if msg["op"] == "authorize":
+            self.assertEqual(kind, "authority")
+            self.requests.append(copy.deepcopy(request))
+            if self.pause == action:
+                return {"waiting": key}
+            self.approval = self.permit(request)
+            return self.approval
+        self.assertEqual((kind, msg["op"]), ("adapter", "perform"))
+        self.assertEqual(msg["approval"], self.approval)
+        self.assertNotIn(key, self.results)
+        self.calls.append(action)
+        started = int(time.time())
+        payload = self.perform(action, request["scope"], request["arguments"])
+        record = dict(request=key, approval=sha256(line(self.approval)), data=payload,
+                      actor=self.actor(action), started_at=started, at=int(time.time()), evidence=sha("proof-" + key),
+                      outcome="done")
+        if self.alter:
+            self.alter(action, record)
+        self.results[key] = record
+        if action == "measure":
+            self.measured.append(sha256(line(record)))
+        if self.drop == "reply-" + action:
+            return None
+        return record
+
+    def original(self, role, stamp):
+        src = self.docs["index"]["sources"][role]
+        src.update(opened_at=stamp, sealed_at=stamp)
+        report = self.docs[role + ".report"]
+        report.update(at=stamp, subject=self.subject)
+        if role != "implementation":
+            report.update(round=self.round, findings=[], checks={"visibility": {
+                "result": "clear", "check": "verify " + role, "observed": "observation " + role}})
+            if self.renewal:
+                report.update(acceptance=self.renewal)
+        for kind, key in (("report", "report"), ("done", "receipt")):
+            src[key] = put(self.reviews / (role + "." + kind + ".json"), self.docs[role + "." + kind])
+        return src
+
+    def artifact(self, build):
+        """Build bytes from the selected Git object, then inspect them independently."""
+        images = {}
+        for platform in PLATFORMS:
+            path = self.root / platform.split("/")[1]
+            if build:
+                with zipfile.ZipFile(path, "x") as z:
+                    z.writestr(zipfile.ZipInfo("policy"), self.app.git("show", self.commit + ":policy"))
+                    z.writestr(zipfile.ZipInfo("platform"), platform)
+            with zipfile.ZipFile(path) as z:
+                self.assertEqual(z.read("platform").decode(), platform)
+                self.assertEqual(z.read("policy").decode(), self.app.git("show", self.commit + ":policy"))
+            images[platform] = sha256(path.read_bytes())
+        return dict(repository=self.app.o["target"]["repository"], commit=self.commit, tree=self.tree,
+                    build=fingerprint([self.commit, images]), index=fingerprint(images), images=images)
+
+    def perform(self, action, scope, args):
+        app, o = self.app, self.app.o
+        now = int(time.time())
+        if action == "implement":
+            self.assertIn("start", scope)
+            self.assertNotIn("candidate", scope)
+            (app.repo / "policy").write_bytes(canonical({"owner": 200, "guest": 403}))
+            app.git("add", "policy")
+            self.commit = app.commit("application")
+            self.tree = app.git("rev-parse", self.commit + "^{tree}")
+            return dict(commit=self.commit, tree=self.tree, **{
+                k: self.docs["implementation.report"][k] for k in ("session", "taskId", "dispatchId")})
+        if action == "freeze":
+            self.round = sha("round " + scope["start"])
+            self.reviews = self.root / ("reviews-" + self.round[7:])
+            self.reviews.mkdir(mode=0o700)
+            cases = [{"id": "self +/=, view", "steps": [step("owner")]},
+                     {"id": "other", "steps": [step("guest", 403, "write")]}]
+            self.requirements = {"visibility": {"expect": "owner access",
+                                                "positive": [cases[0]["id"]], "negative": ["other"]}}
+            suite = dict(version=1, commit=self.commit, tree=self.tree, executor=sha("reader"),
+                         requirements=self.requirements, cases=cases, start=scope["start"])
+            digest = put(self.root / "suite.json", suite)
+            self.subject = dict(version=1, scope="application", commit=self.commit,
+                                tree=self.tree, criteria=digest, tool=o["tool"])
+            o.update(start=scope["start"], previous_release=app.previous, suite=digest, cases=cases,
+                     candidate=self.commit)
+            return dict(suite=digest, round=self.round, implementation=self.original("implementation", now))
+        if action == "renew-round":
+            self.renewal = args["acceptance"]
+            self.round = sha("another " + self.renewal["head"])
+            self.reviews = self.root / ("reviews-" + self.round[7:])
+            self.reviews.mkdir(mode=0o700)
+            self.docs = example(self.subject, review_offset=10)
+            first = next(record["data"]["implementation"] for record in self.results.values()
+                         if "implementation" in record["data"])
+            self.renewed_at = now
+            return dict(suite=o["suite"], round=self.round,
+                        implementation=self.original("implementation", first["sealed_at"]))
+        if action in ("review-first", "review-second"):
+            self.assertEqual(set(args), {"subject", "freeze"})
+            self.assertEqual(args["subject"], self.subject)
+            opened = app.observe_after(self.renewed_at if self.renewal else
+                                       self.docs["index"]["sources"]["implementation"]["sealed_at"])
+            return {"source": self.original(action.split("-")[1], opened)}
+        if action == "build":
+            return self.artifact(True)
+        if action == "inspect-artifact":
+            artifact = self.artifact(False)
+            mapping = {k: v for k, v in artifact.items() if k != "tree"}
+            mapping.update(evidence=sha("registry-original"))
+            o.update(image=mapping["images"][o["target"]["platform"]],
+                     distribution=dict(acceptance_platform="linux/amd64", mapping=mapping))
+            o["probe"]["spec"]["containers"][0]["image"] = mapping["repository"] + "@" + o["image"]
+            app.live["build"].update(image=o["image"], commit=self.commit, mapping=mapping)
+            app.binding = fingerprint(o)
+            return {"artifact": artifact, "order": o}
+        if action in ("observe", "recheck"):
+            pair = dict(live=copy.deepcopy(app.live), export=copy.deepcopy(app.x))
+            for key, doc in pair.items():
+                doc.update(observed_at=now, challenge=args["challenge"], evidence=sha(action + key + self.round))
+            return pair
+        if action in ("dry-run", "renew-dry-run"):
+            return dict(source="approved-server-dry-run", order=app.binding, target=fingerprint(o["target"]),
+                        plan=args["plan"], probe=args["probe"], image=o["image"], dryRun="All", status=201,
+                        observed_at=app.observe_after(args["after"]), evidence=sha(action),
+                        checks={k: {"verified": True, "actual": v} for k, v in o["admission"].items()})
+        if action == "resume-read":
+            self.instance = "second"
+            proof = app.approval(args["stopped"], self.instance, o["cases"][0]["steps"])
+            return dict(instance=app.instance(self.instance), proof=proof)
+        if action == "assign":
+            return dict(instance=app.instance(self.instance))
+        if action == "measure":
+            self.assertNotIn("expect", args)
+            result = {k: args[k] for k in ("case", "step", "instance", "token")}
+            actual, outcome = None, "withheld"
+            if self.instance == "second":
+                with zipfile.ZipFile(self.root / "amd64") as artifact:
+                    actual, outcome = decode(artifact.read("policy"))[args["step"]], "observed"
+                if args["mode"] == "write":
+                    with (self.root / "issued").open("xb") as f:
+                        f.write(line(result))
+                    self.writes += 1
+            return dict(result, actual=actual, outcome=outcome, evidence=sha(args["token"]))
+        if action == "independent-check":
+            self.assertEqual(self.measured, args["measurements"])
+            self.assertEqual(self.writes, 1)
+            return dict(acceptance=args["acceptance"], measurements=fingerprint(self.measured),
+                        checks=self.checks(action))
+        if action == "adjudicate":
+            index = self.docs["index"]
+            when = app.observe_after(max(src["sealed_at"] for src in index["sources"].values()))
+            verdict = self.docs["decision"]
+            verdict.update(subject=self.subject, round=self.round, at=when, resolutions=[],
+                           acceptance=args["acceptance"],
+                           reports={k: src["report"] for k, src in index["sources"].items()})
+            index.update(subject=self.subject, round=self.round, shared_at=when,
+                         decision=put(self.reviews / "decision.json", verdict))
+            return dict(anchor=put(self.reviews / "index.json", index))
+        if action == "open-pr":
+            self.change = dict(args, number=1)
+            return self.change
+        if action in ("pr-ci", "main-ci"):
+            tested = (app.git("commit-tree", self.tree, "-p", self.change["base"], "-p", self.commit,
+                              "-m", "test PR") if action == "pr-ci" else self.squash)
+            run = "sample-" + action
+            return dict(trigger=args["trigger"], workflow=".github/workflows/ci.yml", run=run,
+                        started_at=now, completed_at=now, tested=tested,
+                        jobs={name: dict(run=run, conclusion="success", tested=tested, evidence=sha(run + name))
+                              for name in ("backend", "ae-cli", "frontend", "deploy-static")})
+        if action == "integrate":
+            self.squash = app.git("commit-tree", self.tree, "-p", self.change["base"], "-m", "integrate")
+            return dict(change=self.change, method="squash", commit=self.squash)
+        if action == "read-main":
+            return dict(change=self.change, method="squash", commit=self.squash)
+        if action == "verify-pull":
+            raw = (self.root / "arm64").read_bytes()
+            ref = dict(node="original-node", pod_uid="sample-probe", container="main")
+            event = dict(ref, result="Successfully pulled", evidence=sha("pulled-" + self.round))
+            runtime = dict(ref, platform="linux/arm64", image=sha256(raw), evidence=sha("pod-" + self.round))
+            return dict(subject=args, source="target-runtime-pull", pod_uid=ref["pod_uid"],
+                        observed_at=now, event=event, runtime=runtime)
+        if action == "verify-rollback":
+            return dict(release=self.old, resolved=self.old["image"], configuration=self.old["configuration"],
+                        observed_at=now, valid_until=now + 240, registry_evidence=sha("old-child" + self.round),
+                        restore_evidence=sha("old-configuration" + self.round))
+        if action == "publish":
+            self.release = dict(args, revision="sample-revision")
+            return self.release
+        if action == "read-runtime":
+            with zipfile.ZipFile(self.root / "arm64") as z:
+                self.assertEqual(z.read("platform").decode(), "linux/arm64")
+            image = sha256((self.root / "arm64").read_bytes())
+            return dict(managed=self.release, observed_at=now, replicas=1, running=[
+                dict(id="new", commit=self.commit, image=image, ready=200, evidence=sha("runtime"))])
+        if action == "accept":
+            with zipfile.ZipFile(self.root / "arm64") as z:
+                self.assertEqual(decode(z.read("policy")), {"owner": 200, "guest": 403})
+            return dict(release=self.release, runtime=args["runtime"], checks=self.checks(action))
+        self.assertEqual(action, "close")
+        return args
+
+    def checks(self, action):
+        return {"visibility": dict(positive=["self +/=, view"], negative=["other"],
+                                   evidence=sha("check-" + action + self.round))}
+
+    def test_full_chain(self):
+        result = self.invoke(connected=True)
+        self.assertEqual(result["result"], "test-complete")
+        self.assertEqual((result["candidate"], result["integrated"]), (self.commit, self.squash))
+        self.assertNotEqual(self.squash, self.commit)
+        self.assertEqual(self.writes, 1)
+        self.assertEqual([e["action"] for e in self.events("v1")], [
+            "start", "consume", "plan", "admission-submitted", "admission",
+            "claim", "finish", "resume", "claim", "finish", "claim", "finish",
+            "merge", "consume", "verified"])
+        assurances = [e["data"]["response"] for e in self.events()
+                      if e["action"] == "returned" and "trials" in e["data"]["response"]]
+        self.assertEqual([r["subject"]["scope"] for r in assurances], ["tool", "application"])
+        for assurance_result in assurances:
+            trials = assurance_result["trials"]
+            self.assertEqual((len(trials["controls"]), len(trials["killed"]),
+                              sum(map(len, trials["killed"].values()))), (27, 7, 11))
+        self.assertEqual(self.calls, [
+            "implement", "freeze", "review-first", "review-second", "build", "inspect-artifact",
+            "observe", "dry-run", "assign", "measure", "resume-read", "measure", "assign", "measure",
+            "independent-check", "adjudicate", "open-pr", "pr-ci", "integrate", "read-main", "main-ci",
+            "verify-pull", "verify-rollback",
+            "recheck", "publish", "read-runtime", "accept", "close"])
+        previous = self.events()
+        again = self.invoke("--head", result["head"], connected=True)
+        self.assertEqual(again, dict(result, steps=0))
+        self.assertEqual(previous, self.events())
+        # An independently anchored late contradiction is sticky, including after close.
+        old = self.results[fingerprint(self.requests[-1])]
+        self.assertEqual(self.submit(result, old)["reason"], "duplicate-receipt")
+        contradiction = self.submit(result, dict(old, outcome="unknown"))
+        self.assertEqual(contradiction["reason"], "receipt-conflict")
+        self.assertEqual(self.invoke("--status", code=1)["reason"], "receipt-conflict")
+        self.assertEqual(self.calls.count("publish"), 1)
+
+    def submit(self, cursor, data, **kwargs):
+        path = self.root / "record.json"
+        seal = put(path, data)
+        return self.invoke("--head", cursor["head"], "--record", path, "--seal", seal,
+                           code=1, **kwargs)
+
+    def test_misdirected_files_cannot_consume_the_pending_original(self):
+        def implement():
+            cursor = self.invoke(code=1)
+            request = cursor["request"]
+            self.approval = self.permit(request)
+            sent = self.submit(cursor, self.approval)
+            self.assertEqual((sent["stage"], sent["pending"]), ("implement", "original"))
+            return sent, self.peer("adapter", dict(op="perform", request=request, approval=self.approval))
+
+        donor, other = implement()
+        # A second real order on the very same application and with the same actor.
+        self.root = self.app.root / "second"
+        self.root.mkdir(mode=0o700)
+        self.order, self.state = self.root / "flow.json", self.root / "state"
+        self.manifest.update(id="second", workspace=sha256(os.fsencode(self.root)))
+        self.anchor = put(self.order, self.manifest)
+        put(self.root / "previous.json", self.old)
+        sent, own = implement()
+        self.assertEqual(donor["request"]["scope"]["repo"], sent["request"]["scope"]["repo"])
+        self.assertEqual(other["actor"], own["actor"])
+        self.assertNotEqual(other["request"], own["request"])
+        before = self.events()
+        for name, wrong, reason in (
+                ("cross-file", other, "wrong-flow-receipt"),
+                ("misdirected-file", dict(own, actor=sha("another")), "wrong-flow-receipt"),
+                ("other-approval", dict(own, approval=other["approval"]), "wrong-flow-receipt"),
+                ("repeated-approval", self.approval, "invalid-fields")):
+            with self.subTest(name=name):
+                rejected = self.submit(sent, wrong)
+                self.assertEqual((rejected["reason"], rejected["head"]), (reason, sent["head"]))
+                status = self.invoke("--status")
+                self.assertEqual((status["pending"], status["request_hash"]), ("original", own["request"]))
+                self.assertEqual(self.events(), before)
+        correct = self.submit(sent, own)
+        self.assertEqual((correct["stage"], correct["reason"]), ("freeze", "approval-required"))
+        self.pause = "freeze"
+        resumed = self.invoke("--head", correct["head"], connected=True, code=1)
+        self.assertEqual((resumed["stage"], resumed["head"]), ("freeze", correct["head"]))
+        self.assertEqual(self.calls, ["implement", "implement"])
+        self.assertEqual([e["data"] for e in self.events() if e["action"] == "received"], [own])
+        # A result for the right action is binding even when its outcome is unknown.
+        self.approval = self.permit(correct["request"])
+        sent = self.submit(correct, self.approval)
+        reply = self.peer("adapter", dict(op="perform", request=correct["request"], approval=self.approval))
+        unknown = self.submit(sent, dict(reply, outcome="unknown"))
+        self.assertEqual((unknown["reason"], self.events()[-1]["action"]), ("unknown-action-result", "received"))
+        self.assertEqual(self.submit(unknown, reply)["reason"], "receipt-conflict")
+        self.assertEqual(self.invoke("--status", code=1)["reason"], "receipt-conflict")
+        self.assertEqual(self.calls.count("freeze"), 1)
+
+    def test_noncanonical_seal_stops_before_next_authorization(self):
+        self.pause = "freeze"
+        args = []
+        for name, change, reason in (
+                ("seal-whitespace", lambda s: b" " + line(s), "invalid-flow-frame"),
+                ("seal-reordered", lambda s: b'{"request":' + canonical(s["request"]) +
+                 b',"anchor":' + canonical(s["anchor"]) + b'}\n', "invalid-flow-frame"),
+                ("bad-seal", lambda s: line(dict(s, anchor=sha("other"))), "unanchored-original"),
+                ("wrong-seal-request", lambda s: line(dict(s, request=sha("other"))), "unanchored-original")):
+            with self.subTest(name=name):
+                def encode(msg, data):
+                    return change(data) if msg["op"] == "seal" else line(data)
+
+                stopped = self.invoke(*args, connected=True, code=1, encode=encode)
+                self.assertEqual((stopped["stage"], stopped["pending"], stopped["reason"]),
+                                 ("implement", "original", reason))
+                self.assertEqual([r["action"] for r in self.requests], ["implement"])
+                self.assertEqual(self.calls, ["implement"])
+                self.assertEqual(self.events()[-1]["action"], "seen")
+                self.assertEqual(self.invoke("--status")["head"], stopped["head"])
+                if args:
+                    self.assertEqual(stopped["head"], args[1])
+                args = ["--head", stopped["head"]]
+        resumed = self.invoke(*args, connected=True, code=1)
+        self.assertEqual((resumed["stage"], resumed["reason"]), ("freeze", "approval-required"))
+        self.assertEqual([r["action"] for r in self.requests], ["implement", "freeze"])
+        self.assertEqual(self.lookups, [stopped["request_hash"]] * 4)
+        self.assertEqual(self.calls, ["implement"])
+        self.assertEqual(sum(e["action"] == "received" for e in self.events()), 1)
+
+    def test_approval_and_waiting_frames_do_not_reserve_results(self):
+        args = []
+        for pause in ("implement", "freeze"):
+            self.pause = pause
+            stopped = self.invoke(*args, connected=True, code=1, encode=lambda msg, data: b" " + line(data))
+            self.assertEqual((stopped["reason"], self.events()[-1]["action"]), ("invalid-flow-frame", "request"))
+            self.assertEqual(self.calls, [])
+            args = ["--head", stopped["head"]]
+        self.drop = "reply-implement"
+        sent = self.invoke(*args, connected=True, code=1)
+        self.assertEqual((sent["reason"], self.events()[-1]["action"]), ("channel-closed", "sent"))
+        self.drop = None
+        for prefix, expected in ((b" ", "invalid-flow-frame"), (b"", "original-required")):
+            def waiting(msg, data):
+                self.assertEqual(msg["op"], "original")
+                return prefix + line({"waiting": msg["request"]})
+
+            paused = self.invoke("--head", sent["head"], connected=True, code=1, encode=waiting)
+            self.assertEqual((paused["reason"], paused["head"]), (expected, sent["head"]))
+        self.assertEqual(self.invoke("--head", sent["head"], connected=True, code=1)["stage"], "freeze")
+        self.assertEqual(self.calls, ["implement"])
+        self.assertEqual(self.lookups, [sent["request_hash"]] * 3)
+
+    def test_malformed_executor_reply_stays_bound_to_original_bytes(self):
+        def malformed(msg, data):
+            return b" " + line(data) if msg["op"] == "perform" else line(data)
+
+        self.pause = "freeze"
+        failed = self.invoke(connected=True, code=1, encode=malformed)
+        self.assertEqual((failed["stage"], failed["reason"]), ("implement", "invalid-flow-frame"))
+        self.assertEqual(self.events()[-1]["action"], "seen")
+        again = self.invoke("--head", failed["head"], connected=True, code=1)
+        self.assertEqual((again["head"], again["reason"]), (failed["head"], "receipt-conflict"))
+        self.assertEqual(self.calls, ["implement"])
+        self.assertEqual(self.lookups, [failed["request_hash"]])
+
+    def test_restart_and_lost_write_receipt_never_repeat_the_action(self):
+        first = self.invoke("--max-steps", "1", code=1)
+        self.assertEqual((first["reason"], first["stage"]), ("flow-step-limit", "assure"))
+        self.assertIsNotNone(first["start"])
+        self.assertEqual(len(self.events("v1")), 1)
+        self.assertEqual(self.invoke("--status")["head"], first["head"])
+        self.assertEqual(self.invoke("--head", sha("old"), code=1)["reason"], "wrong-flow-head")
+        with locked(self.state / "flow"):
+            self.assertEqual(self.invoke("--head", first["head"], code=1)["reason"], "flow-busy")
+        cursor = self.invoke("--head", first["head"], code=1)
+        self.assertEqual((cursor["stage"], cursor["reason"]), ("implement", "approval-required"))
+        request = cursor["request"]
+        expired = dict(self.permit(request), issued_at=1, expires_at=10)
+        self.assertEqual(self.submit(cursor, expired)["reason"], "expired-flow-approval")
+        self.assertEqual(self.submit(cursor, dict(self.permit(request), request=sha("other")))["reason"],
+                         "wrong-flow-approval")
+        for field, value in (("issuer", sha("self")), ("decision", "hold"), ("method", "policy"),
+                             ("actor", sha("approver"))):
+            with self.subTest(field=field):
+                invalid = dict(self.permit(request), **{field: value})
+                self.assertEqual(self.submit(cursor, invalid)["reason"], "wrong-flow-approval")
+        self.assertEqual(self.submit(cursor, dict(self.permit(request), command="invalid"))["reason"],
+                         "invalid-fields")
+        version = line(dict(version=1, tool=self.manifest["source"]["tool"], ok=True,
+                            deployment_authorized=False))
+        for reused in (cursor["head"], cursor["v1_head"], self.actor("implement"), self.anchor,
+                       self.old["image"], self.app.previous["evidence"], self.manifest["before"]["evidence"],
+                       sha256(line(request)), sha256(version), sha256(version[:-1]), sha256(self.tools.exe.read_bytes())):
+            with self.subTest(reused=reused):
+                blocked = self.submit(cursor, dict(self.permit(request), evidence=reused))
+                self.assertEqual((blocked["reason"], blocked["head"]), ("reused-evidence", cursor["head"]))
+        self.approval = self.permit(request)
+        sent = self.submit(cursor, self.approval)
+        self.assertEqual(sent["reason"], "original-required")
+        self.assertEqual(self.calls, [])
+        record = self.peer("adapter", dict(op="perform", request=request, approval=self.approval))
+        cursor = self.submit(sent, record)
+        self.assertEqual(cursor["stage"], "freeze")
+        self.drop = "reply-build"
+        lost_build = self.invoke("--head", cursor["head"], connected=True, code=1)
+        self.assertEqual((lost_build["stage"], lost_build["pending"]), ("build", "original"))
+        self.assertEqual(self.events()[-1]["action"], "sent")
+        self.drop, self.pause = None, "dry-run"
+        cursor = self.invoke("--head", lost_build["head"], connected=True, code=1)
+        self.assertEqual(cursor["reason"], "approval-required")
+        self.assertNotIn("dry-run", self.calls)
+        path = self.root / "suite.json"
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+        self.assertEqual(self.invoke("--head", cursor["head"], connected=True, code=1)["reason"],
+                         "unanchored-original")
+        path.write_bytes(original)
+        self.drop, self.pause = "write", None
+        lost = self.invoke("--head", cursor["head"], connected=True, code=1)
+        self.assertEqual((lost["stage"], lost["pending"], lost["reason"]),
+                         ("measure", "original", "channel-closed"))
+        self.assertEqual(self.events()[-1]["action"], "seen")
+        self.assertEqual(self.events("v1")[-1]["action"], "claim")
+        self.assertEqual(self.writes, 1)
+        self.assertEqual(self.invoke("--head", lost["head"], code=1)["reason"], "original-required")
+        different = dict(self.results[lost["request_hash"]], evidence=sha("other"))
+        self.assertEqual(self.submit(lost, different)["reason"], "receipt-conflict")
+        self.drop, self.pause = None, "publish"
+        cursor = self.invoke("--head", lost["head"], connected=True, code=1)
+        self.assertEqual(self.lookups, [lost_build["request_hash"], lost["request_hash"]])
+        self.assertEqual(self.calls.count("build"), 1)
+        self.assertEqual((cursor["stage"], cursor["reason"]), ("publish", "approval-required"))
+        self.assertEqual(self.writes, 1)
+        self.assertEqual(self.calls.count("measure"), 3)
+        # A v1 contradiction arriving after gate invalidates even a previously admitted flow.
+        app = self.app
+        app.executable = self.tools.exe
+        app.save()
+        result = self.results[lost["request_hash"]]["data"]
+        app.put("result", dict(result, actual=200, evidence=sha("contradiction")))
+        self.assertEqual(app.cli("finish", "--result", "result", state=self.state / "v1",
+                                 code=1)["reason"], "receipt-conflict")
+        self.pause = None
+        self.assertEqual(self.invoke("--head", cursor["head"], connected=True,
+                                     code=1)["reason"], "receipt-conflict")
+        self.assertNotIn("publish", self.calls)
+
+    def test_unknown_write_is_a_durable_v1_stop(self):
+        def unknown(action, record):
+            if action == "measure" and self.writes:
+                record["data"].update(outcome="unknown", actual=None)
+
+        self.alter = unknown
+        stopped = self.invoke(connected=True, code=1)
+        self.assertEqual(stopped["reason"], "non-replayable")
+        self.assertEqual(self.events("v1")[-1]["data"]["outcome"], "unknown")
+        again = self.invoke("--head", stopped["head"], connected=True, code=1)
+        self.assertEqual((again["reason"], again["head"]), ("non-replayable", stopped["head"]))
+        self.assertEqual(self.writes, 1)
+        self.assertEqual(self.calls[-1], "measure")
+
+    def test_gate_consumes_both_originals_on_resource_drift(self):
+        def drift(action, record):
+            if action == "recheck":
+                if not self.renewal:
+                    record["data"]["live"]["observed_at"] -= 600
+                else:
+                    q = record["data"]["export"]["quotas"]["items"][0]
+                    q["status"]["used"]["requests.cpu"] = "8"
+
+        self.alter = drift
+        stopped = self.invoke(connected=True, code=1)
+        self.assertEqual(stopped["reason"], "resource-drift")
+        consume, rejected = self.events("v1")[-2:]
+        self.assertEqual((consume["action"], rejected["action"]), ("consume", "rejected"))
+        for key in ("live", "export"):
+            self.assertEqual(consume["data"][key], sha("recheck" + key + self.round))
+        self.assertEqual([e["data"]["reason"] for e in self.events("v1") if e["action"] == "rejected"],
+                         ["stale-or-future-evidence", "resource-drift"])
+        for name in ("review-first", "review-second", "adjudicate", "verify-pull", "verify-rollback"):
+            self.assertEqual(self.calls.count(name), 2)
+        for name in ("implement", "build", "open-pr", "integrate", "main-ci", "renew-dry-run"):
+            self.assertEqual(self.calls.count(name), 1)
+        self.assertEqual(self.writes, 1)
+        self.assertNotIn("publish", self.calls)
+
+    def test_wrong_source_unsafe_input_and_same_tree_without_real_parents(self):
+        for number in ("-1", "2", str(2**63)):
+            refused = self.invoke("--authority-fd", number, "--adapter-fd", "4", code=2)
+            self.assertEqual(refused["reason"], "usage")
+            self.assertFalse(self.state.exists())
+        saved = copy.deepcopy(self.manifest)
+        for key, value, reason in (
+                ("source", dict(saved["source"], tool=sha("old")), "tool-mismatch"),
+                ("source", dict(saved["source"], commit=self.app.base), "wrong-assurance-revision"),
+                ("workspace", sha("other"), "flow-moved"),
+                ("release", "ae-cli/v1.0.0", "invalid-flow-release"),
+                ("intent", dict(saved["intent"], base=self.app.base), "wrong-continuation"),
+                ("command", "invalid", "invalid-fields")):
+            with self.subTest(reason=reason):
+                self.anchor = put(self.order, dict(saved, **{key: value}))
+                self.assertEqual(self.invoke(code=1)["reason"], reason)
+                self.assertFalse(self.state.exists())
+        self.anchor = put(self.order, saved)
+        self.order.write_bytes(self.order.read_bytes() + b" ")
+        self.assertEqual(self.invoke(code=1)["reason"], "unanchored-order")
+        self.assertFalse(self.state.exists())
+        self.anchor = put(self.order, dict(saved, intent=dict(saved["intent"], base=saved["main"])))
+        # The previous release and main have equal trees but divergent ancestry.
+        self.assertEqual(self.invoke(code=1)["reason"], "diverged")
+        self.assertFalse((self.state / "v1").exists())
+
+    def test_zero_exit_with_a_false_start_report_is_not_success(self):
+        path = self.tools.exe
+        raw = path.read_text()
+        path.write_text(raw.replace('"stage": "development-only"', '"stage": "verified"'))
+        self.tools.git("add", "deploy/ae-delivery")
+        tool = tool_version(path.parent / "delivery")
+        self.manifest["source"].update(tool=tool, commit=self.tools.commit("fault injection"),
+                                       tree=self.tools.git("rev-parse", "HEAD^{tree}"))
+        self.manifest["intent"]["tool"] = tool
+        self.anchor = put(self.order, self.manifest)
+        refused = self.invoke(code=1)
+        self.assertEqual(refused["reason"], "inconsistent-flow-result")
+        self.assertEqual(self.events()[-1]["data"]["code"], 0)
+        self.assertEqual(self.invoke("--head", refused["head"], code=1)["reason"], "uncertain-command")
+        self.assertEqual(len(self.events("v1")), 1)
+
+    def test_interrupted_local_call_cannot_be_inferred_from_the_old_head(self):
+        result = self.invoke("--max-steps", "1", code=1)
+        opts = dict(self.manifest["source"], offline=True)
+        with locked(self.state / "flow") as journal:
+            journal.append("invoke", dict(command="assure", inputs=fingerprint([{}, opts]),
+                                          before=result["v1_head"]))
+            head = journal.head
+        for flags in (("--head", head), ("--status",)):
+            stopped = self.invoke(*flags, code=1)
+            self.assertEqual((stopped["reason"], stopped["head"]), ("uncertain-command", head))
+        self.assertEqual(self.events()[-1]["action"], "invoke")
+        self.assertEqual(len(self.events("v1")), 1)
+        self.state.rename(self.root / "lost")
+        self.assertEqual(self.invoke(code=1)["reason"], "missing-flow-state")
+        self.assertFalse(self.state.exists())
+
+    def test_same_tree_with_reversed_or_extra_parents_cannot_start(self):
+        app, main = self.app, self.manifest["main"]
+        tree = app.git("rev-parse", main + "^{tree}")
+        previous = app.previous["commit"]
+        for parents in ((previous, main), (main, previous, app.base)):
+            args = [word for oid in parents for word in ("-p", oid)]
+            fake = app.git("commit-tree", tree, *args, "-m", "same tree")
+            self.manifest["intent"]["base"] = fake
+            self.anchor = put(self.order, self.manifest)
+            self.assertEqual(self.invoke(code=1)["reason"], "wrong-continuation")
+            self.assertFalse(self.state.exists())
+
+
+class ReleaseProofs(unittest.TestCase):
+    """Focused validator negatives, separate from the real CLI chain above."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from delivery.flow import Flow
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.runbook = run = object.__new__(Flow)
+        run.root = Path(temp.name).resolve()
+        run.scope = dict(admission=sha("dry"), probe=sha("probe"), node="original-node")
+        run.spent, run.facts, run.files = set(), set(), {}
+        self.post = dict(event="push", ref="refs/heads/main", repository="example/project",
+                         before="a" * 40, after="b" * 40, tree="c" * 40)
+        self.report = dict(trigger=self.post, workflow=".github/workflows/ci.yml", run="new-run",
+                           tested=self.post["after"], started_at=100, completed_at=120, jobs={
+                               name: dict(run="new-run", conclusion="success", tested=self.post["after"],
+                                          evidence=sha(name))
+                               for name in ("backend", "ae-cli", "frontend", "deploy-static")})
+        self.window = SimpleNamespace(at=125, data=self.report)
+
+    def test_canonical_frame_requires_literal_utf8_and_one_lf(self):
+        from delivery.common import Blocked
+        from delivery.flow import frame
+
+        packet = {"waiting": "原件"}
+        raw = line(packet)
+        self.assertEqual(frame(raw), packet)
+        for wrong in (raw[:-1], raw + b"\n", raw[:-1] + b"\r\n", raw[:-1] + b" \n",
+                      b'{"waiting":"\\u539f\\u4ef6"}\n', b'{"n":1,"n":1}\n', b'{"n":1.0}\n',
+                      raw + raw, b'{"n":"\xff"}\n'):
+            with self.subTest(frame=wrong), self.assertRaises((Blocked, ValueError)):
+                frame(wrong)
+
+    def test_handoff_requires_a_real_independent_authority_and_bounded_wait(self):
+        from delivery.common import Blocked
+        run = self.runbook
+        run.order = {"lane": "handoff"}
+        run.scope["authority"] = sha("issuer")
+        key = sha("request")
+        approval = dict(request=key, actor=sha("actor"), issuer=sha("issuer"), decision="authorize",
+                        method="human", issued_at=100, expires_at=200, evidence=sha("approval"))
+        run.authorize(approval, key, 99, True, 101)
+        for wrong in (dict(method="fixture"), dict(method="policy"), dict(issued_at=98),
+                      dict(expires_at=101), dict(issuer=sha("another")), dict(decision="denied")):
+            with self.subTest(wrong=wrong), self.assertRaises(Blocked):
+                run.authorize(dict(approval, **wrong), key, 99, True, 101)
+        a, b = socket.socketpair()
+        with a, b:
+            run.deadline = time.monotonic() + 0.1
+            with self.assertRaises((Blocked, TimeoutError)):
+                run.exchange(a, {"op": "authorize"})
+
+    def test_push_ci_requires_its_own_fresh_four_jobs(self):
+        from delivery.common import Blocked
+        from delivery.workflow import ci_report
+        run = self.runbook
+        for problem in ("pull_request", "wrong-branch", "stale", "wrong-commit", "other-repo",
+                        "wrong-tree", "old-run", "shared-proof", "wrong-workflow"):
+            data = copy.deepcopy(self.report)
+            if problem == "pull_request":
+                data["trigger"]["event"] = "pull_request"
+            elif problem == "wrong-branch":
+                data["trigger"]["ref"] = "refs/heads/sample"
+            elif problem == "stale":
+                data["started_at"] -= 1
+            elif problem == "wrong-commit":
+                data["tested"] = self.post["before"]
+            elif problem == "other-repo":
+                data["trigger"]["repository"] = "another/project"
+            elif problem == "wrong-tree":
+                data["trigger"]["tree"] = self.post["before"]
+            elif problem == "old-run":
+                data["run"] = "pr-run"
+            elif problem == "shared-proof":
+                data["jobs"]["deploy-static"]["evidence"] = sha("frontend")
+            else:
+                data["workflow"] = "manual"
+            self.window.data = data
+            run.spent.clear()
+            with self.subTest(problem=problem), self.assertRaises(Blocked):
+                ci_report(run, self.window, self.post, 100, "pr-run")
+        for job in self.report["jobs"]:
+            for wrong in (None, {"run": "pr-run"}, {"conclusion": "failure"},
+                          {"conclusion": "skipped"}, {"tested": self.post["before"]}):
+                data = copy.deepcopy(self.report)
+                if wrong is None:
+                    del data["jobs"][job]
+                else:
+                    data["jobs"][job].update(wrong)
+                self.window.data = data
+                run.spent.clear()
+                with self.subTest(job=job, wrong=wrong), self.assertRaises(Blocked):
+                    ci_report(run, self.window, self.post, 100, "pr-run")
+        run.spent.clear()
+        self.window.data = self.report
+        self.assertEqual(ci_report(run, self.window, self.post, 100, "pr-run"), "new-run")
+
+    def test_real_pull_and_available_rollback_are_distinct_from_dry_run(self):
+        from delivery.common import Blocked
+        from delivery.flow import Receipt
+        from delivery.workflow import readiness
+        run = self.runbook
+        target = dict(platform="linux/arm64", namespace="sample", repository="example.org/app", container="main")
+        release = dict(version=1, target=target, commit="a" * 40, image=sha("old-image"), revision="previous",
+                       tag="v1.0.0", configuration=sha("configuration"))
+        run.scope.update(release="v1.1.0")
+        original = run.root / "previous.json"
+        old = {k: release[k] for k in ("target", "image", "commit")}
+        old["evidence"] = put(original, release)
+        order = dict(target=target, image=sha("child"), candidate="b" * 40, previous_release=old)
+        subject = dict(target=target, node=run.scope["node"], image=order["image"], commit=order["candidate"],
+                       admission=run.scope["admission"], probe=run.scope["probe"])
+        ref = dict(node=run.scope["node"], pod_uid="sample", container="main")
+        event = dict(ref, result="Successfully pulled", evidence=sha("pull"))
+        runtime = dict(ref, platform=target["platform"], image=order["image"], evidence=sha("running"))
+        pull = dict(subject=subject, source="target-runtime-pull", pod_uid=ref["pod_uid"],
+                    observed_at=100, event=event, runtime=runtime)
+        rollback = dict(release=release, resolved=release["image"], configuration=release["configuration"],
+                        observed_at=100, valid_until=160, registry_evidence=sha("registry"),
+                        restore_evidence=sha("restore"))
+        for wrong, other in (
+                ({"status": 201}, {}), ({"verified": True}, {}), ({"runtime": dict(runtime, platform="linux/amd64")}, {}),
+                ({"subject": dict(subject, target=dict(target, namespace="other"))}, {}),
+                ({"observed_at": 99}, {}), ({"runtime": dict(runtime, image=sha("index"))}, {}),
+                ({"subject": dict(subject, node="elsewhere")}, {}), ({"pod_uid": "other"}, {}),
+                ({"event": dict(event, pod_uid="other")}, {}), ({"runtime": dict(runtime, pod_uid="other")}, {}),
+                ({"event": dict(event, node="other")}, {}), ({"runtime": dict(runtime, node="other")}, {}),
+                ({"event": dict(event, container="helper")}, {}), ({"runtime": dict(runtime, container="helper")}, {}),
+                ({"event": dict(event, result="Image already present on machine")}, {}),
+                ({"event": dict(event, result="Pulled")}, {}), ({"event": dict(event, result="cached")}, {}),
+                ({"event": dict(event, result=1)}, {}), ({"event": {"received_bytes": 10}}, {}),
+                ({}, {"confirmed": True}), ({}, {"valid_until": 101}),
+                ({}, {"release": dict(release, target=dict(target, platform="linux/amd64"))}),
+                ({}, {"release": dict(release, target=dict(target, namespace="other"))}),
+                ({}, {"configuration": sha("other")}), ({}, {"resolved": order["image"]}),
+                ({}, {"registry_evidence": sha("pull")}), ({}, {"restore_evidence": sha("registry")})):
+            claims = {"verify-pull": dict(pull, **wrong), "verify-rollback": dict(rollback, **other)}
+            run.external = lambda name, *_args, **_kw: Receipt(claims[name], sha(name), sha(name+"a"), 100, 101)
+            run.spent.clear()
+            with self.subTest(pull=wrong, rollback=other), self.assertRaises(Blocked):
+                readiness(run, order, set())
+        claims = {"verify-pull": pull, "verify-rollback": rollback}
+        run.spent.clear()
+        original.unlink()
+        with self.assertRaises(FileNotFoundError):
+            readiness(run, order, set())
+        run.spent.clear()
+        put(original, dict(release, tag="v0.9.0"))
+        with self.assertRaisesRegex(Blocked, "unanchored-original"):
+            readiness(run, order, set())
+        run.spent.clear()
+        put(original, release)
+        self.assertEqual(readiness(run, order, set())[0], 160)

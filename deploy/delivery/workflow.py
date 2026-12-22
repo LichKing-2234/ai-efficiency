@@ -1,0 +1,510 @@
+"""Order of work. Local steps call v1, external steps consume separately sealed originals."""
+import re
+from pathlib import Path
+from typing import NamedTuple
+
+from .assurance import (CRITERIA, application_suite, check_source, checkout_gitdir, git,
+                        tool_material)
+from .common import (MAX_AGE, PLATFORMS, ROOT, commit, decode, digest, fields,
+                     fingerprint, identifier, read, require, reserved, sha256, tool_version,
+                     validate_order)
+from .flow_checks import equal, verify_assurance
+from .peers import ReviewEvidence, admitted, check_reviews, review_content, session
+from .provenance import graph
+
+
+def platform_tag(tag):
+    return (re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?",
+                         identifier(tag)) and "-cli." not in tag)
+
+
+def revision(repo, oid):
+    parts = git(repo, "show", "--no-patch", "--no-show-signature", "--format=%H %T %P",
+                commit(oid), "--").decode().split()
+    require(parts[0] == oid, "not-a-commit")
+    return parts[1], parts[2:]
+
+
+def manifest(obj, repo):
+    fields(obj, "version id lane release workspace authority scm node source main intent before")
+    digest(obj["authority"])
+    identifier(obj["node"])
+    require(type(obj["version"]) is int and obj["version"] == 1, "order-version")
+    require(obj["lane"] in ("test", "handoff") and identifier(obj["id"])
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identifier(obj["scm"]))
+            and platform_tag(obj["release"]), "invalid-flow-release")
+    source = fields(obj["source"], "commit tree tool criteria")
+    commit(source["commit"])
+    commit(source["tree"])
+    require(source["tool"] == tool_version() and source["criteria"] == sha256(CRITERIA.read_bytes()),
+            "tool-mismatch")
+    check_source(source)
+    require(repo.is_dir() and not repo.samefile(ROOT.parent.parent)
+            and not checkout_gitdir(repo).samefile(checkout_gitdir(ROOT.parent.parent)),
+            "wrong-application-repo")
+    intent = validate_order(obj["intent"], starting=True)
+    require("previous_release" in intent, "previous-release-required")
+    base, main = intent["base"], commit(obj["main"])
+    if base != main:
+        # An independently admitted continuation has *real* parents. Tree equality
+        # is an extra constraint, never an alternate ancestry test.
+        tree, parents = revision(repo, base)
+        require(parents == [main, intent["previous_release"]["commit"]]
+                and tree == revision(repo, main)[0], "wrong-continuation")
+    return obj
+
+
+def implementation(run):
+    r = run.external("implement", {"assurance": run.references["assure"]})
+    candidate = fields(r.data, "commit tree session taskId dispatchId")
+    repo, intent = run.repo, run.order["intent"]
+    head = commit(candidate["commit"])
+    require(head not in (intent["base"], run.source["commit"])
+            and revision(repo, head)[0] == commit(candidate["tree"]), "wrong-application-tree")
+    history = graph(repo, intent["previous_release"]["commit"], head, intent["base"], run.checkout)
+    require(history["covered"] and history["base_right"] > 0, "candidate-does-not-extend-base")
+    require(r.actor == fingerprint(session(candidate["session"])), "wrong-flow-actor")
+    run.scope.update(candidate=head, tree=candidate["tree"])
+    return r
+
+
+class Reviews(NamedTuple):
+    subject: dict
+    sources: dict
+    actors: set
+    directory: Path
+    raw: bytes
+    after: int
+
+
+def review_source(run, directory, role, source, subject, actor, sent, at, retained=False):
+    fields(source, "session taskId dispatchId reportPath opened_at sealed_at receipt report", "mapping")
+    require(actor == fingerprint(session(source["session"])), "wrong-review-sender")
+    require(type(source["opened_at"]) is type(source["sealed_at"]) is int
+            and sent <= source["opened_at"] <= source["sealed_at"] <= at, "review-out-of-order")
+    docs = {}
+    for name, key in (("done", "receipt"), ("report", "report"), ("mapping", "mapping")):
+        if key in source:
+            if not retained:
+                run.original(source[key])
+            docs[name] = decode(run.track(directory / (role + "." + name + ".json"), source[key]))
+    report = docs["report"]
+    equal(report["subject"], subject)
+    require(session(report["session"]) == session(source["session"])
+            and all(report[k] == source[k] for k in ("taskId", "dispatchId"))
+            and source["opened_at"] <= report["at"] <= source["sealed_at"], "wrong-review-report")
+    model = admitted(docs["done"], source, directory=directory, role=role, at=report["at"])
+    return report, model
+
+
+def reviews(run, author, previous=None, after=None):
+    args = {"implementation": author.anchor}
+    if previous:
+        args["acceptance"] = dict(order=run.scope["order"], head=run.head)
+    frozen = run.external("renew-round" if previous else "freeze", args,
+                          independent={author.actor}, human=bool(previous))
+    data = fields(frozen.data, "suite round implementation")
+    suite_hash, challenge = digest(data["suite"]), digest(data["round"])
+    run.original(challenge)
+    run.fact(suite_hash)
+    raw = run.track(run.root / "suite.json", suite_hash)
+    subject = dict(version=1, scope="application", criteria=suite_hash, tool=run.source["tool"],
+                   commit=run.scope["candidate"], tree=run.scope["tree"])
+    directory = run.root / ("reviews-" + challenge[7:])
+    suite = decode(raw)
+    require(suite["commit"] == subject["commit"] and suite["tree"] == subject["tree"]
+            and suite["start"] == run.scope["start"], "wrong-application-suite")
+    run.scope.update(suite=suite_hash, round=challenge)
+    original = data["implementation"]
+    require(all(original[k] == author.data[k] for k in ("session", "taskId", "dispatchId")),
+            "wrong-review-source")
+    if previous:
+        equal(subject, previous.subject)
+        equal(original, previous.sources["implementation"])
+    review_source(run, directory, "implementation", original, subject, author.actor,
+                  author.sent, frozen.at, retained=bool(previous))
+    sources, actors, models = {"implementation": original}, {author.actor, frozen.actor}, set()
+    if previous:
+        actors.update(previous.actors)
+    evidence = ReviewEvidence(run.source["tool"])
+    for role in ("first", "second"):
+        # Only the common frozen inputs cross the blind-review boundary.
+        reply = run.external("review-" + role, {"subject": subject, "freeze": frozen.anchor},
+                             independent=actors)
+        src = fields(reply.data, "source")["source"]
+        report, model = review_source(run, directory, role, src, subject, reply.actor, reply.sent, reply.at)
+        require(src["opened_at"] > original["sealed_at"] and report["phase"] == "independent"
+                and report["round"] == challenge, "non-independent-review")
+        if previous:
+            require(src["opened_at"] > after and report.get("acceptance") == args["acceptance"],
+                    "stale-acceptance-review")
+        review_content(report, suite["requirements"], evidence, role)
+        require(model not in models, "same-review-model")
+        models.add(model)
+        sources[role] = src
+        actors.add(reply.actor)
+    for key in ("taskId", "dispatchId", "reportPath"):
+        require(len({identifier(src[key]) for src in sources.values()}) == len(sources),
+                "reused-review-source")
+    evidence.verify()
+    return Reviews(subject, sources, actors, directory, raw, after or 0)
+
+
+def build(run, author, raw):
+    target = run.scope["target"]
+    builder = run.external("build", {"implementation": author.anchor,
+                                     "repository": target["repository"]})
+    artifact = fields(builder.data, "repository commit tree build index images")
+    images = artifact["images"]
+    require(artifact["repository"] == target["repository"] and artifact["commit"] == run.scope["candidate"]
+            and artifact["tree"] == run.scope["tree"] and type(images) is dict
+            and images.keys() in ({target["platform"]}, set(PLATFORMS)), "wrong-build-source")
+    ids = [artifact["build"], artifact["index"], *images.values()]
+    require(len({digest(v) for v in ids}) == len(ids), "ambiguous-distribution")
+    inspector = run.external("inspect-artifact", {"build": builder.anchor},
+                             independent={builder.actor, author.actor})
+    data = fields(inspector.data, "artifact order")
+    equal(data["artifact"], artifact)
+    order = validate_order(data["order"])
+    require(order["target"] == target and order["candidate"] == artifact["commit"]
+            and order["previous_release"] == run.order["intent"]["previous_release"]
+            and order["image"] == images[target["platform"]] and order["suite"] == run.scope["suite"]
+            and order["start"] == run.scope["start"] and "admission" in order,
+            "wrong-application-order")
+    require(("distribution" in order) == (len(images) == 2), "wrong-distribution")
+    if len(images) == 2:
+        mapping = order["distribution"]["mapping"]
+        equal({k: mapping[k] for k in artifact if k != "tree"},
+              {k: v for k, v in artifact.items() if k != "tree"})
+    suite = application_suite(raw, order, run.source)
+    run.fact(*ids, *reserved(order), suite["executor"])
+    run.scope.update(order=fingerprint(order), image=order["image"], artifact=inspector.anchor)
+    return order, suite, {author.actor, builder.actor, inspector.actor}
+
+
+def observations(run, r):
+    data = fields(r.data, "live export")
+    for record in data.values():
+        require(type(record["observed_at"]) is int and r.sent <= record["observed_at"] <= r.at,
+                "stale-flow-observation")
+        run.original(record["evidence"])
+    return data
+
+
+def plan(run, order):
+    data = observations(run, run.external("observe", {"challenge": order["start"]}))
+    common = {"order": order}
+    compare = run.cli("compare", files=dict(common, live=data["live"]))
+    resources = run.cli("resources", files=dict(common, export=data["export"]))
+    install = run.cli("plan", files=dict(common, **data))
+    baseline = install["baseline"]
+    equal(dict(baseline["resources"], ok=True, deployment_authorized=False), resources)
+    comparison = {k: v for k, v in baseline["comparison"].items()
+                  if k not in ("base", "base_left", "base_right")}
+    equal(dict(comparison, ok=True, deployment_authorized=False), compare)
+    require(not install["offline"] and baseline["live"] == data["live"]["evidence"]
+            and baseline["export"] == data["export"]["evidence"]
+            and install["order"] == run.scope["order"], "wrong-plan-evidence")
+    run.fact(resources["snapshot"])
+    return dict(plan=install["head"], probe=install["probe"], after=install["admission_after"])
+
+
+def admission(run, order, request, renewed=False):
+    dry = run.external("renew-dry-run" if renewed else "dry-run", request, human=True)
+    require(dry.sent <= dry.data["observed_at"] <= dry.at, "stale-flow-observation")
+    run.original(dry.data["evidence"])
+    run.cli("admission", files=dict(order=order, receipt=dry.data))
+    run.scope.update(admission=dry.data["evidence"], probe=request["probe"])
+    return dry.actor
+
+
+def exercise(run, order, suite, independent):
+    stopped, previous, operator = None, None, None
+    measured, testers = [], set()
+    for case in order["cases"]:
+        for step in case["steps"]:
+            item = {"case": case["id"], "step": step["id"], "mode": step["mode"]}
+            write = step["mode"] == "write"
+            while True:
+                if stopped:
+                    assignment = run.external("resume-read", dict(item, stopped=stopped),
+                                              human=True, independent={operator})
+                    fields(assignment.data, "instance proof")
+                    proof = assignment.data["proof"]
+                    run.original(proof["evidence"])
+                    for check in proof["checks"]:
+                        run.original(check["evidence"])
+                else:
+                    assignment = run.external("assign", item, human=write)
+                    fields(assignment.data, "instance")
+                instance = assignment.data["instance"]
+                run.fact(instance["evidence"])
+                if stopped or (previous is not None and previous != instance["id"]):
+                    run.cli("resume", files=dict(order=order, **assignment.data))
+                options = {"write-case": case["id"], "write-step": step["id"]} if write else {}
+                claim = run.cli("claim", files=dict(order=order, instance=instance), options=options)
+                require(all(claim[k] == value for k, value in item.items())
+                        and claim["instance"] == instance["id"], "wrong-or-finished-claim")
+                run.fact(claim["token"])
+                # The executor gets a claim, never the answer from the oracle.
+                task = dict(item, instance=claim["instance"], token=claim["token"],
+                            executor=suite["executor"], assignment=assignment.anchor)
+                result = run.external("measure", task, human=write,
+                                      independent=independent | {assignment.actor})
+                previous, operator = instance["id"], result.actor
+                testers.add(operator)
+                run.fact(result.data["actual"])
+                run.original(result.data["evidence"])
+                measured.append(result.anchor)
+                end = run.cli("finish", files=dict(order=order, result=result.data))
+                if end["ok"]:
+                    stopped = None
+                    break
+                stopped = end["stopped"]
+                require(not write and stopped["outcome"] in ("failed", "withheld"), "non-replayable")
+    return measured, testers
+
+
+def validate(run, order, suite, review, measurements):
+    measured, testers = measurements
+    status = run.cli("status", files={"order": order})
+    require(status["completed"] == status["planned"] == len(order["cases"])
+            and status["completed_steps"] == sum(len(c["steps"]) for c in order["cases"])
+            and not any(status[k] for k in ("stopped", "pending", "next", "conflict", "offline")),
+            "incomplete-suite")
+    acceptance = dict(order=run.scope["order"], head=run.head)
+    proof = run.external("independent-check", {"acceptance": acceptance, "measurements": measured},
+                         independent=review.actors | testers)
+    data = fields(proof.data, "acceptance measurements checks")
+    equal(data["acceptance"], acceptance)
+    require(data["measurements"] == fingerprint(measured), "wrong-acceptance-receipt")
+    checks(run, suite, data["checks"])
+    adjudicate(run, order, suite, review, acceptance, proof)
+
+
+def checks(run, suite, evidence):
+    require(type(evidence) is dict and evidence.keys() == suite["requirements"].keys(),
+            "incomplete-review-coverage")
+    for ac, spec in suite["requirements"].items():
+        observed = fields(evidence[ac], "positive negative evidence")
+        for sign in ("positive", "negative"):
+            equal(observed[sign], spec[sign])
+        run.original(observed["evidence"])
+
+
+def adjudicate(run, order, suite, review, acceptance, validation):
+    subject, sources, actors, directory, _, after = review
+    decision = run.external("adjudicate", {"acceptance": acceptance, "validation": validation.anchor,
+                                            "sources": sources}, human=True,
+                            independent=actors | {validation.actor})
+    anchor = digest(fields(decision.data, "anchor")["anchor"])
+    run.original(anchor)
+    index = decode(run.track(directory / "index.json", anchor))
+    equal(index["sources"], sources)
+    run.original(index["decision"])
+    record = decode(run.track(directory / "decision.json", index["decision"]))
+    require(decision.sent <= record["at"] <= decision.at, "review-out-of-order")
+    reviews = check_reviews(directory, anchor, subject, run.scope["round"],
+                            checks=suite["requirements"], acceptance=acceptance, started=run.opened,
+                            completed=after or validation.sent, renewed=bool(after))
+    opts = dict(run.source, application=str(run.root / "suite.json"), reviews=str(directory),
+                anchor=anchor, round=run.scope["round"], repo=str(run.repo), state=str(run.v1))
+    result = run.cli("assure", files={"order": order}, options=opts)
+    verify_assurance(run, result, dict(subject=subject, reviews=reviews, application_receipt=acceptance))
+    run.fact(*tool_material(result["trials"]))
+    run.scope.update(application=run.references["assure"])
+
+
+def ci_report(run, receipt, trigger, since, previous=None):
+    result = fields(receipt.data, "trigger workflow run tested started_at completed_at jobs")
+    equal(result["trigger"], trigger)
+    require(result["workflow"] == ".github/workflows/ci.yml"
+            and identifier(result["run"]) != previous, "wrong-ci-run")
+    start, end = result["started_at"], result["completed_at"]
+    require(type(start) is type(end) is int and since <= start <= end <= receipt.at, "stale-ci-run")
+    tested = commit(result["tested"])
+    if trigger["event"] == "push":
+        require(tested == trigger["after"], "wrong-ci-revision")
+    elif tested != trigger["head"]:
+        tree, parents = revision(run.repo, tested)
+        require(tree == trigger["tree"] and parents == [trigger["base"], trigger["head"]],
+                "wrong-ci-revision")
+    jobs = fields(result["jobs"], "backend ae-cli frontend deploy-static")
+    for row in jobs.values():
+        fields(row, "run conclusion tested evidence")
+        require(row["run"] == result["run"] and row["conclusion"] == "success"
+                and row["tested"] == tested, "ci-not-green")
+        run.original(row["evidence"])
+    return result["run"]
+
+
+def integrate(run, author):
+    scope = run.scope
+    source = dict(repository=scope["scm"], base=scope["main"], head=scope["candidate"], tree=scope["tree"])
+    pr = run.external("open-pr", source, human=True)
+    number = pr.data["number"]
+    require(type(number) is int and number > 0, "wrong-flow-pr")
+    change = dict(source, number=number)
+    equal(pr.data, change)
+    pull = dict(event="pull_request", **change)
+    ci = run.external("pr-ci", dict(pr=pr.anchor, trigger=pull), independent={author.actor, pr.actor})
+    pr_run = ci_report(run, ci, pull, pr.sent)
+    merge = run.external("integrate", dict(pr=pr.anchor, ci=ci.anchor, **change), human=True,
+                         independent={author.actor, ci.actor})
+    landed = fields(merge.data, "change commit method")
+    equal(landed["change"], change)
+    current = run.external("read-main", {"integration": merge.anchor, "number": number},
+                           independent={author.actor, merge.actor})
+    equal(current.data, landed)
+    tree, parents = revision(run.repo, landed["commit"])
+    require(tree == source["tree"] and
+            ((landed["method"] == "squash" and parents == [source["base"]]) or
+             (landed["method"] == "fast-forward" and landed["commit"] == source["head"])),
+            "wrong-integration")
+    push = dict(event="push", ref="refs/heads/main", repository=scope["scm"],
+                before=source["base"], after=landed["commit"], tree=tree)
+    post = run.external("main-ci", dict(main=current.anchor, trigger=push),
+                        independent={author.actor, merge.actor})
+    ci_report(run, post, push, merge.sent, pr_run)
+    run.scope.update(integrated=landed["commit"], main_receipt=current.anchor,
+                     pr_ci=ci.anchor, main_ci=post.anchor)
+
+
+def readiness(run, order, excluded):
+    """A real target-child pull and a still usable retained release are separate originals."""
+    target, previous = order["target"], order["previous_release"]
+    wanted = dict(target=target, node=run.scope["node"], image=order["image"], commit=order["candidate"],
+                  probe=run.scope["probe"], admission=run.scope["admission"])
+    pull = run.external("verify-pull", wanted, independent=excluded)
+    data = fields(pull.data, "subject source pod_uid event runtime observed_at")
+    equal(data["subject"], wanted)
+    # Pulled also occurs for a cached image. Match the explicit success event
+    # and the running child's digest to the same probe and target container.
+    event = fields(data["event"], "node pod_uid container result evidence")
+    runtime = fields(data["runtime"], "node pod_uid container platform image evidence")
+    ref = dict(node=wanted["node"], pod_uid=identifier(data["pod_uid"]), container=target["container"])
+    require(data["source"] == "target-runtime-pull" and event["result"] == "Successfully pulled"
+            and all(item[k] == v for item in (event, runtime) for k, v in ref.items())
+            and runtime["platform"] == target["platform"] and runtime["image"] == order["image"]
+            and type(data["observed_at"]) is int and pull.sent <= data["observed_at"] <= pull.at,
+            "target-pull-required")
+    run.original(event["evidence"])
+    run.original(runtime["evidence"])
+    run.stage = "verify-rollback"
+    old = decode(run.track(run.root / "previous.json", previous["evidence"]))
+    fields(old, "version target commit image revision tag configuration")
+    require(type(old["version"]) is int and old["version"] == 1
+            and all(old[k] == previous[k] for k in ("target", "commit", "image"))
+            and identifier(old["revision"]) and platform_tag(old["tag"]) and old["tag"] != run.scope["release"],
+            "wrong-rollback-release")
+    run.fact(digest(old["configuration"]))
+    rollback = run.external("verify-rollback", {"previous_release": previous},
+                            independent=excluded | {pull.actor})
+    proof = fields(rollback.data, "release resolved configuration observed_at valid_until "
+                                  "registry_evidence restore_evidence")
+    equal(proof["release"], old)
+    observed, expires = proof["observed_at"], proof["valid_until"]
+    require(proof["resolved"] == old["image"] and proof["configuration"] == old["configuration"]
+            and type(observed) is type(expires) is int and rollback.sent <= observed <= rollback.at < expires,
+            "rollback-unavailable")
+    run.original(proof["registry_evidence"])
+    run.original(proof["restore_evidence"])
+    run.scope.update(pull=pull.anchor, rollback=rollback.anchor, previous_revision=old["revision"])
+    return min(expires, data["observed_at"] + MAX_AGE, observed + MAX_AGE), {pull.actor, rollback.actor}
+
+
+def gate(run, order, expires):
+    merge = run.cli("merge", files={"order": order})
+    challenge = digest(merge["challenge"])
+    until = min(expires, run.at + MAX_AGE)
+    run.fact(challenge)
+    reply = run.external("recheck", {"challenge": challenge}, until=until)
+    if reply is None:
+        return None
+    # Let v1 consume both originals, even if either is stale or has drifted.
+    observed = fields(reply.data, "live export")
+    result = run.cli("gate", files=dict(order=order, **observed))
+    if not result["ok"]:
+        for original in observed.values():
+            run.original(original["evidence"])
+        return None  # Only a checked v1 time rejection can reach this branch.
+    observations(run, reply)
+    require(result["review"] == "evidence-consistent" and result["acceptance"]["conflict"] is False,
+            "invalid-flow-gate")
+    run.scope.update(gate=run.references["gate"])
+    return until
+
+
+def publish(run, author, order, suite, until, excluded):
+    # The platform tag and image name the built commit, even on squash-only main.
+    expected = dict(tag=run.scope["release"], commit=order["candidate"], image=order["image"],
+                    target=order["target"])
+    release = run.external("publish", expected, human=True, independent=excluded | {author.actor}, until=until)
+    if release is None:
+        return None
+    revision_id = identifier(release.data["revision"])
+    require(revision_id != run.scope["previous_revision"], "wrong-runtime-receipt")
+    published = dict(expected, revision=revision_id)
+    equal(release.data, published)
+    runtime = run.external("read-runtime", {"publication": release.anchor},
+                           independent={author.actor, release.actor})
+    live = fields(runtime.data, "managed running replicas observed_at")
+    equal(live["managed"], published)
+    require(type(live["observed_at"]) is int and runtime.sent <= live["observed_at"] <= runtime.at
+            and type(live["running"]) is list and type(live["replicas"]) is int
+            and len(live["running"]) == live["replicas"] > 0, "incomplete-replicas")
+    seen = set()
+    for instance in live["running"]:
+        fields(instance, "id commit image ready evidence")
+        require(identifier(instance["id"]) not in seen and instance["commit"] == order["candidate"]
+                and instance["image"] == order["image"] and instance["ready"] == 200,
+                "runtime-mismatch")
+        seen.add(instance["id"])
+        run.original(instance["evidence"])
+    acceptance = run.external("accept", {"publication": release.anchor, "runtime": runtime.anchor},
+                              human=True, independent={author.actor, release.actor, runtime.actor})
+    data = fields(acceptance.data, "release runtime checks")
+    equal(data["release"], published)
+    require(data["runtime"] == runtime.anchor, "wrong-runtime-receipt")
+    checks(run, suite, data["checks"])
+    handoff = dict(publication=release.anchor, runtime=runtime.anchor, acceptance=acceptance.anchor,
+                   main=run.scope["main_receipt"], application=run.scope["application"],
+                   gate=run.scope["gate"], pr_ci=run.scope["pr_ci"], main_ci=run.scope["main_ci"],
+                   pull=run.scope["pull"], rollback=run.scope["rollback"])
+    closure = run.external("close", handoff, human=True, independent={author.actor, release.actor})
+    equal(closure.data, handoff)
+    run.stage = "closed"
+    return dict(result="test-complete" if run.scope["lane"] == "test" else "handoffs-verified",
+                receipts=dict(handoff, close=closure.anchor), candidate=order["candidate"],
+                integrated=run.scope["integrated"], image=order["image"])
+
+
+def deliver(run):
+    intent = run.order["intent"]
+    start = run.cli("start", files={"order": intent, "live": run.order["before"]})
+    run.scope.update(start=start["head"])
+    run.fact(*reserved(intent), run.order["before"]["evidence"], run.source["criteria"])
+    offline = run.cli("assure", options=dict(run.source, offline=True))
+    verify_assurance(run, offline)
+    run.fact(*tool_material(offline), *tool_material(read(CRITERIA)))
+    author = implementation(run)
+    review = reviews(run, author)
+    order, suite, excluded = build(run, author, review.raw)
+    request = plan(run, order)
+    excluded.add(admission(run, order, request))
+    measurements = exercise(run, order, suite, review.actors)
+    validate(run, order, suite, review, measurements)
+    integrate(run, author)
+    while True:
+        expires, observers = readiness(run, order, excluded)
+        until = gate(run, order, expires)
+        if until:
+            result = publish(run, author, order, suite, until, observers)
+            if result:
+                return result
+        # Keep the order and all measured actions. Renew the authorization
+        # window with a new admission, two new reviews and another real assure.
+        run.scope.pop("gate", None)
+        excluded.add(admission(run, order, dict(request, after=run.at), renewed=True))
+        review = reviews(run, author, review, after=run.at)
+        validate(run, order, suite, review, measurements)

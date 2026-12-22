@@ -207,10 +207,8 @@ def check_trial_reuse(refs, trials, material=()):
             "tool-observation-in-application")
 
 
-def application(args, tool, spec, evidence):
-    """Bind an independently frozen suite to a completed, formal pre-merge v1 journal."""
-    order = validate_order(read(args.order))
-    raw = Path(args.application).read_bytes()
+def application_suite(raw, order, tool):
+    """Check the same business oracle before running a step and at final assurance."""
     require(order["suite"] == sha256(raw) and order["suite"] != tool["criteria"],
             "wrong-application-suite")
     suite = fields(decode(raw), "version start commit tree executor requirements cases")
@@ -232,7 +230,13 @@ def application(args, tool, spec, evidence):
                 require(identifier(case) not in mapped, "conflicting-coverage")
                 mapped.add(case)
     require(mapped == {c["id"] for c in order["cases"]}, "unmapped-sample")
+    return suite
 
+
+def application(args, tool, spec, evidence):
+    """Bind an independently frozen suite to a completed, formal pre-merge v1 journal."""
+    order = validate_order(read(args.order))
+    suite = application_suite(Path(args.application).read_bytes(), order, tool)
     repo = Path(args.repo).resolve(strict=True)
     require(repo.is_dir() and not repo.samefile(ROOT.parent.parent), "wrong-application-repo")
     gitdir = checkout_gitdir(repo)
@@ -262,7 +266,7 @@ def application(args, tool, spec, evidence):
         receipt = {"order": progress.binding, "head": journal.head}
         observations = set()
         reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round),
-                                checks=requirements, acceptance=receipt,
+                                checks=suite["requirements"], acceptance=receipt,
                                 started=events[0]["at"], completed=events[-1]["at"], renewed=renewed,
                                 review_observations=observations, evidence=evidence)
         refs = application_references(tool, spec, suite, progress, observations, responses=evidence.responses)
