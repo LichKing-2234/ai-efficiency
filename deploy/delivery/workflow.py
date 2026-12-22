@@ -6,7 +6,7 @@ from typing import NamedTuple
 from .assurance import (CRITERIA, application_suite, check_source, checkout_gitdir, git,
                         tool_material)
 from .common import (MAX_AGE, PLATFORMS, ROOT, commit, decode, digest, fields,
-                     fingerprint, identifier, read, require, reserved, sha256, tool_version,
+                     fingerprint, identifier, read, require, reserved, sha256, source_evidence, tool_version,
                      validate_order)
 from .flow_checks import equal, verify_assurance
 from .peers import ReviewEvidence, admitted, check_reviews, review_content, session
@@ -114,6 +114,8 @@ def reviews(run, author, previous=None, after=None):
     suite = decode(raw)
     require(suite["commit"] == subject["commit"] and suite["tree"] == subject["tree"]
             and suite["start"] == run.scope["start"], "wrong-application-suite")
+    run.fact(digest(suite["executor"]))
+    run.bind(suite, subject)
     run.scope.update(suite=suite_hash, round=challenge)
     original = data["implementation"]
     require(all(original[k] == author.data[k] for k in ("session", "taskId", "dispatchId")),
@@ -146,7 +148,7 @@ def reviews(run, author, previous=None, after=None):
     for key in ("taskId", "dispatchId", "reportPath"):
         require(len({identifier(src[key]) for src in sources.values()}) == len(sources),
                 "reused-review-source")
-    evidence.verify()
+    run.fact(*evidence.verify())
     return Reviews(subject, sources, actors, directory, raw, after or 0)
 
 
@@ -161,6 +163,7 @@ def build(run, author, raw):
             and images.keys() in ({target["platform"]}, set(PLATFORMS)), "wrong-build-source")
     ids = [artifact["build"], artifact["index"], *images.values()]
     require(len({digest(v) for v in ids}) == len(ids), "ambiguous-distribution")
+    run.fact(*ids)
     inspector = run.external("inspect-artifact", {"build": builder.anchor},
                              independent={builder.actor, author.actor})
     data = fields(inspector.data, "artifact order")
@@ -172,12 +175,15 @@ def build(run, author, raw):
             and order["start"] == run.scope["start"] and "admission" in order,
             "wrong-application-order")
     require(("distribution" in order) == (len(images) == 2), "wrong-distribution")
+    # v1 reserves both facts and sources. The previous release is already
+    # bound at start. Only the registry mapping introduces a new original.
+    run.fact(*(reserved(order) - set(source_evidence(order))))
     if len(images) == 2:
         mapping = order["distribution"]["mapping"]
         equal({k: mapping[k] for k in artifact if k != "tree"},
               {k: v for k, v in artifact.items() if k != "tree"})
+        run.original(mapping["evidence"])
     suite = application_suite(raw, order, run.source)
-    run.fact(*ids, *reserved(order), suite["executor"])
     run.scope.update(order=fingerprint(order), image=order["image"], artifact=inspector.anchor)
     return order, suite, {author.actor, builder.actor, inspector.actor}
 
@@ -185,14 +191,20 @@ def build(run, author, raw):
 def observations(run, r):
     data = fields(r.data, "live export")
     for record in data.values():
-        require(type(record["observed_at"]) is int and r.sent <= record["observed_at"] <= r.at,
-                "stale-flow-observation")
         run.original(record["evidence"])
     return data
 
 
+def check_observation_time(r):
+    for record in r.data.values():
+        require(type(record["observed_at"]) is int and r.sent <= record["observed_at"] <= r.at,
+                "stale-flow-observation")
+
+
 def plan(run, order):
-    data = observations(run, run.external("observe", {"challenge": order["start"]}))
+    reply = run.external("observe", {"challenge": order["start"]})
+    data = observations(run, reply)
+    check_observation_time(reply)
     common = {"order": order}
     compare = run.cli("compare", files=dict(common, live=data["live"]))
     resources = run.cli("resources", files=dict(common, export=data["export"]))
@@ -220,7 +232,7 @@ def admission(run, order, request, renewed=False):
 
 def exercise(run, order, suite, independent):
     stopped, previous, operator = None, None, None
-    measured, testers = [], set()
+    measured, testers, instances = [], set(), {}
     for case in order["cases"]:
         for step in case["steps"]:
             item = {"case": case["id"], "step": step["id"], "mode": step["mode"]}
@@ -238,7 +250,15 @@ def exercise(run, order, suite, independent):
                     assignment = run.external("assign", item, human=write)
                     fields(assignment.data, "instance")
                 instance = assignment.data["instance"]
-                run.fact(instance["evidence"])
+                # An existing instance may be cited again only as the exact
+                # retained receipt. Each new instance needs its own original.
+                name = identifier(instance["id"])
+                run.fact(name)
+                if name in instances:
+                    require(instances[name] == instance, "instance-drift")
+                else:
+                    run.original(instance["evidence"])
+                    instances[name] = instance
                 if stopped or (previous is not None and previous != instance["id"]):
                     run.cli("resume", files=dict(order=order, **assignment.data))
                 options = {"write-case": case["id"], "write-step": step["id"]} if write else {}
@@ -273,6 +293,7 @@ def validate(run, order, suite, review, measurements):
             and not any(status[k] for k in ("stopped", "pending", "next", "conflict", "offline")),
             "incomplete-suite")
     acceptance = dict(order=run.scope["order"], head=run.head)
+    run.bind(acceptance, measured)
     proof = run.external("independent-check", {"acceptance": acceptance, "measurements": measured},
                          independent=review.actors | testers)
     data = fields(proof.data, "acceptance measurements checks")
@@ -304,9 +325,12 @@ def adjudicate(run, order, suite, review, acceptance, validation):
     run.original(index["decision"])
     record = decode(run.track(directory / "decision.json", index["decision"]))
     require(decision.sent <= record["at"] <= decision.at, "review-out-of-order")
+    review_facts = set()
     reviews = check_reviews(directory, anchor, subject, run.scope["round"],
                             checks=suite["requirements"], acceptance=acceptance, started=run.opened,
-                            completed=after or validation.sent, renewed=bool(after))
+                            completed=after or validation.sent, renewed=bool(after),
+                            review_observations=review_facts)
+    run.fact(*review_facts)
     opts = dict(run.source, application=str(run.root / "suite.json"), reviews=str(directory),
                 anchor=anchor, round=run.scope["round"], repo=str(run.repo), state=str(run.v1))
     result = run.cli("assure", files={"order": order}, options=opts)
@@ -330,6 +354,7 @@ def ci_report(run, receipt, trigger, since, previous=None):
         require(tree == trigger["tree"] and parents == [trigger["base"], trigger["head"]],
                 "wrong-ci-revision")
     jobs = fields(result["jobs"], "backend ae-cli frontend deploy-static")
+    run.fact(result["run"])
     for row in jobs.values():
         fields(row, "run conclusion tested evidence")
         require(row["run"] == result["run"] and row["conclusion"] == "success"
@@ -383,6 +408,7 @@ def readiness(run, order, excluded):
     event = fields(data["event"], "node pod_uid container result evidence")
     runtime = fields(data["runtime"], "node pod_uid container platform image evidence")
     ref = dict(node=wanted["node"], pod_uid=identifier(data["pod_uid"]), container=target["container"])
+    run.fact(ref["pod_uid"])
     require(data["source"] == "target-runtime-pull" and event["result"] == "Successfully pulled"
             and all(item[k] == v for item in (event, runtime) for k, v in ref.items())
             and runtime["platform"] == target["platform"] and runtime["image"] == order["image"]
@@ -397,7 +423,7 @@ def readiness(run, order, excluded):
             and all(old[k] == previous[k] for k in ("target", "commit", "image"))
             and identifier(old["revision"]) and platform_tag(old["tag"]) and old["tag"] != run.scope["release"],
             "wrong-rollback-release")
-    run.fact(digest(old["configuration"]))
+    run.fact(old["revision"], digest(old["configuration"]))
     rollback = run.external("verify-rollback", {"previous_release": previous},
                             independent=excluded | {pull.actor})
     proof = fields(rollback.data, "release resolved configuration observed_at valid_until "
@@ -421,14 +447,13 @@ def gate(run, order, expires):
     reply = run.external("recheck", {"challenge": challenge}, until=until)
     if reply is None:
         return None
-    # Let v1 consume both originals, even if either is stale or has drifted.
-    observed = fields(reply.data, "live export")
+    # Reject role collisions before gate. Let v1 consume both originals
+    # before considering a renewal for stale or drifting observations.
+    observed = observations(run, reply)
     result = run.cli("gate", files=dict(order=order, **observed))
     if not result["ok"]:
-        for original in observed.values():
-            run.original(original["evidence"])
         return None  # Only a checked v1 time rejection can reach this branch.
-    observations(run, reply)
+    check_observation_time(reply)
     require(result["review"] == "evidence-consistent" and result["acceptance"]["conflict"] is False,
             "invalid-flow-gate")
     run.scope.update(gate=run.references["gate"])
@@ -443,6 +468,7 @@ def publish(run, author, order, suite, until, excluded):
     if release is None:
         return None
     revision_id = identifier(release.data["revision"])
+    run.fact(revision_id)
     require(revision_id != run.scope["previous_revision"], "wrong-runtime-receipt")
     published = dict(expected, revision=revision_id)
     equal(release.data, published)
@@ -460,6 +486,7 @@ def publish(run, author, order, suite, until, excluded):
                 and instance["image"] == order["image"] and instance["ready"] == 200,
                 "runtime-mismatch")
         seen.add(instance["id"])
+        run.fact(instance["id"])
         run.original(instance["evidence"])
     acceptance = run.external("accept", {"publication": release.anchor, "runtime": runtime.anchor},
                               human=True, independent={author.actor, release.actor, runtime.actor})
@@ -481,9 +508,11 @@ def publish(run, author, order, suite, until, excluded):
 
 def deliver(run):
     intent = run.order["intent"]
+    run.fact(*(reserved(intent) - set(source_evidence(intent))))
+    run.original(intent["previous_release"]["evidence"])
+    run.original(run.order["before"]["evidence"])
     start = run.cli("start", files={"order": intent, "live": run.order["before"]})
     run.scope.update(start=start["head"])
-    run.fact(*reserved(intent), run.order["before"]["evidence"], run.source["criteria"])
     offline = run.cli("assure", options=dict(run.source, offline=True))
     verify_assurance(run, offline)
     run.fact(*tool_material(offline), *tool_material(read(CRITERIA)))

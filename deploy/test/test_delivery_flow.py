@@ -508,6 +508,137 @@ class LocalChain(unittest.TestCase):
         self.assertEqual(self.calls, ["implement"])
         self.assertEqual(self.lookups, [failed["request_hash"]])
 
+    def test_unknown_write_with_an_extra_lf_cannot_be_replaced(self):
+        bad = []
+
+        def encode(msg, data):
+            if msg["op"] == "perform" and self.writes == 1:
+                self.assertEqual(msg["request"]["arguments"]["mode"], "write")
+                result = dict(data["data"], outcome="unknown", actual=None)
+                bad.append(line(dict(data, outcome="unknown", data=result)) + b"\n")
+                return bad[-1]
+            return line(data)
+
+        stopped = self.invoke(connected=True, code=1, encode=encode)
+        key = stopped["request_hash"]
+        self.assertEqual((stopped["stage"], stopped["reason"]), ("measure", "invalid-flow-frame"))
+        log = self.events()
+        self.assertEqual([e["action"] for e in log[-3:]], ["sent", "receiving", "seen"])
+        self.assertEqual((log[-2]["data"], log[-1]["data"]), (key, sha256(bad[0])))
+        self.assertEqual(self.invoke("--status")["head"], stopped["head"])
+        # The custodian has a different done/observed receipt for this same request.
+        self.assertEqual(self.results[key]["outcome"], "done")
+        self.assertEqual(self.submit(stopped, self.results[key])["reason"], "receipt-conflict")
+        retry = self.invoke("--head", stopped["head"], connected=True, code=1)
+        self.assertEqual((retry["reason"], self.lookups), ("receipt-conflict", [key]))
+        self.assertEqual(log, self.events())
+        self.assertEqual((self.writes, self.calls[-1]), (1, "measure"))
+        self.assertEqual(self.events("v1")[-1]["action"], "claim")
+
+    def test_expired_publication_does_not_discard_a_new_file_approval(self):
+        def short_window(action, record):
+            if action == "verify-rollback" and not self.renewal:
+                record["data"]["valid_until"] = record["at"] + 6
+
+        self.alter, self.pause = short_window, "publish"
+        first = self.invoke(connected=True, code=1)
+        self.assertEqual((first["stage"], first["pending"]), ("publish", "approval"))
+        old = self.permit(first["request"])
+        delay = first["request"]["until"] - time.time()
+        self.assertLessEqual(delay, 6)
+        time.sleep(max(0, delay + 0.05))
+        renew = self.submit(first, old)
+        self.assertEqual((renew["stage"], renew["pending"]), ("renew-dry-run", "approval"))
+        self.assertEqual(self.submit(renew, old)["reason"], "wrong-flow-approval")
+        self.assertEqual(self.invoke("--status")["head"], renew["head"])
+        req = renew["request"]
+        self.approval = self.permit(req)
+        sent = self.submit(renew, self.approval)
+        self.assertEqual((sent["pending"], sent["request_hash"]), ("original", fingerprint(req)))
+        reply = self.peer("adapter", dict(op="perform", request=req, approval=self.approval))
+        next_round = self.submit(sent, reply)
+        self.assertEqual(next_round["stage"], "renew-round")
+        self.pause = None
+        closed = self.invoke("--head", next_round["head"], connected=True)
+        self.assertEqual((closed["result"], self.writes), ("test-complete", 1))
+        self.assertEqual([e["data"] for e in self.events() if e["action"] == "expired"], [old["request"]])
+        self.assertNotIn(old["request"], self.results)
+        for action in ("implement", "build", "integrate", "renew-dry-run", "renew-round", "publish"):
+            self.assertEqual(self.calls.count(action), 1)
+        for action in ("review-first", "review-second", "independent-check", "adjudicate",
+                       "verify-pull", "verify-rollback", "recheck"):
+            self.assertEqual(self.calls.count(action), 2)
+        self.assertEqual(sum(e["action"] == "invoke" and e["data"]["command"] == "assure"
+                             for e in self.events()), 3)
+
+    def reject_internal_reference(self, stage, replace, forbidden):
+        def alter(action, record):
+            if action == stage:
+                replace(record["data"], self.requests[-1])
+
+        self.alter = alter
+        refused = self.invoke(connected=True, code=1)
+        self.assertEqual((refused["stage"], refused["reason"]), (stage, "reused-evidence"))
+        self.assertEqual(self.calls[-1], stage)
+        self.assertNotIn(forbidden, [e["action"] for e in self.events("v1")])
+        before = self.events()
+        self.assertEqual(before[-1]["action"], "received")
+        for args in (("--status",), ("--head", refused["head"])):
+            repeated = self.invoke(*args, connected=args[0] == "--head", code=1)
+            self.assertEqual((repeated["stage"], repeated["reason"]), (stage, "reused-evidence"))
+        self.assertEqual(self.events(), before)
+        self.assertEqual(self.requests[-1]["action"], stage)
+        self.assertEqual(self.lookups, [])
+        self.assertNotIn("publish", self.calls)
+
+    def test_checkout_identity_is_not_a_pr_job_original(self):
+        def replace(data, request):
+            data["jobs"]["deploy-static"]["evidence"] = request["scope"]["repo"]
+
+        self.reject_internal_reference("pr-ci", replace, "merge")
+        self.assertNotIn("integrate", self.calls)
+
+    def test_mapping_cannot_use_a_flow_head(self):
+        def replace(data, request):
+            data["order"]["distribution"]["mapping"]["evidence"] = request["previous"]
+            self.app.binding = fingerprint(data["order"])
+
+        self.reject_internal_reference("inspect-artifact", replace, "plan")
+
+    def test_first_assignment_cannot_use_the_authority(self):
+        def replace(data, request):
+            data["instance"]["evidence"] = request["scope"]["authority"]
+
+        self.reject_internal_reference("assign", replace, "claim")
+
+    def test_resume_instance_cannot_use_the_request(self):
+        def replace(data, request):
+            data["instance"]["evidence"] = fingerprint(request)
+
+        self.reject_internal_reference("resume-read", replace, "resume")
+        self.assertEqual(self.writes, 0)
+
+    def test_recheck_export_cannot_use_the_request_frame(self):
+        def replace(data, request):
+            data["export"]["evidence"] = sha256(line(request))
+
+        self.reject_internal_reference("recheck", replace, "verified")
+        self.assertEqual(self.events("v1")[-1]["action"], "merge")
+
+    def test_an_original_cannot_later_supply_the_executor_identity(self):
+        self.manifest["before"]["evidence"] = sha("reader")
+        self.anchor = put(self.order, self.manifest)
+        blocked = self.invoke(connected=True, code=1)
+        self.assertEqual((blocked["stage"], blocked["reason"]), ("freeze", "reused-evidence"))
+        self.assertEqual(self.invoke("--status", code=1)["reason"], "reused-evidence")
+        self.assertEqual(self.calls, ["implement", "freeze"])
+
+    def test_previous_release_cannot_double_as_authority(self):
+        self.manifest["authority"] = self.app.previous["evidence"]
+        self.anchor = put(self.order, self.manifest)
+        self.assertEqual(self.invoke(code=1)["reason"], "reused-evidence")
+        self.assertFalse((self.state / "v1").exists())
+
     def test_restart_and_lost_write_receipt_never_repeat_the_action(self):
         first = self.invoke("--max-steps", "1", code=1)
         self.assertEqual((first["reason"], first["stage"]), ("flow-step-limit", "assure"))
@@ -534,6 +665,10 @@ class LocalChain(unittest.TestCase):
         version = line(dict(version=1, tool=self.manifest["source"]["tool"], ok=True,
                             deployment_authorized=False))
         for reused in (cursor["head"], cursor["v1_head"], self.actor("implement"), self.anchor,
+                       request["scope"]["repo"], fingerprint(request["scope"]),
+                       sha256(line({"op": "authorize", "request": request})),
+                       self.events()[0]["data"]["location"], self.events()[1]["data"]["inputs"],
+                       self.events("v1")[0]["data"]["run"], sha256(line(self.events("v1")[0])),
                        self.old["image"], self.app.previous["evidence"], self.manifest["before"]["evidence"],
                        sha256(line(request)), sha256(version), sha256(version[:-1]), sha256(self.tools.exe.read_bytes())):
             with self.subTest(reused=reused):
@@ -577,6 +712,9 @@ class LocalChain(unittest.TestCase):
         self.assertEqual((cursor["stage"], cursor["reason"]), ("publish", "approval-required"))
         self.assertEqual(self.writes, 1)
         self.assertEqual(self.calls.count("measure"), 3)
+        bad = dict(self.permit(cursor["request"]), evidence=request["scope"]["repo"])
+        self.assertEqual(self.submit(cursor, bad)["reason"], "reused-evidence")
+        self.assertEqual(self.invoke("--status")["head"], cursor["head"])
         # A v1 contradiction arriving after gate invalidates even a previously admitted flow.
         app = self.app
         app.executable = self.tools.exe
@@ -736,6 +874,29 @@ class ReleaseProofs(unittest.TestCase):
                       raw + raw, b'{"n":"\xff"}\n'):
             with self.subTest(frame=wrong), self.assertRaises((Blocked, ValueError)):
                 frame(wrong)
+
+    def test_direct_framing_errors_retain_a_bounded_digest(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from delivery.common import Blocked
+
+        run = self.runbook
+        run.args = SimpleNamespace(status=False)
+        request = {"op": "perform", "request": {"action": "measure"}}
+        for i, raw in enumerate((b"{}\n\n", b"{}\nx", b"{}\n{}\n", b"x" * 256, b"{", b"")):
+            a, b = socket.socketpair()
+            with self.subTest(i=i), a, b, locked(run.root / str(i), create=True) as log, \
+                    patch("delivery.flow.LIMIT", 128):
+                run.journal, run.cursor, run.deadline = log, 0, time.monotonic() + 2
+                b.sendall(raw)
+                b.shutdown(socket.SHUT_WR)
+                with self.assertRaises(Blocked):
+                    run.exchange(a, request)
+                if raw:
+                    self.assertEqual([e["action"] for e in log.events], ["receiving", "seen"])
+                    self.assertEqual(log.events[-1]["data"], sha256(raw[:129]))
+                else:
+                    self.assertEqual(log.events, [])
 
     def test_handoff_requires_a_real_independent_authority_and_bounded_wait(self):
         from delivery.common import Blocked

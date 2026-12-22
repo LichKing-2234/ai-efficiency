@@ -122,11 +122,15 @@ class Flow:
         self.scope.update(anchor=args.anchor, target=order["intent"]["target"],
                           base=order["intent"]["base"], repo=self.checkout)
         self.files = {root / "flow.json": args.anchor}
-        self.cursor = self.steps = 0
+        self.cursor = self.steps = self.v1_count = 0
         self.head = self.request = self.pending = None
         self.stage = "open"
         self.record = None
-        self.spent, self.facts = set(), {args.anchor, fingerprint(order), order["authority"], order["workspace"]}
+        self.spent, self.facts = set(), set()
+        self.fact(args.anchor, sha256(args.anchor.encode()), order["authority"], order["workspace"],
+                  self.checkout, self.location, self.source["criteria"], sha256(b""), order["id"],
+                  order["node"], self.scope["target"]["context"])
+        self.bind(order, self.source)
         # Neither the tool's own wire records nor its source bytes are approvals.
         self.facts.update(ResponseIndex(self.source["tool"]).fixed)
         self.facts.update(anchor for _, anchor in self.inventory.values())
@@ -147,14 +151,35 @@ class Flow:
         require(len(request) <= LIMIT, "flow-input-too-large")
         sock.settimeout(self.remaining())
         sock.sendall(request)
-        raw = bytearray()
-        while len(raw) <= LIMIT:
+        direct = obj["op"] == "perform"
+        if direct:
+            # Distinguish zero bytes from an interrupted read. Do not consume
+            # even the first byte until a crash would leave a durable stop.
             sock.settimeout(self.remaining())
-            chunk = sock.recv(65536)
-            require(chunk, "channel-closed")
-            raw.extend(chunk)
-            if b"\n" in chunk:
-                break
+            require(sock.recv(1, socket.MSG_PEEK), "channel-closed")
+            key = fingerprint(obj["request"])
+            self.append("receiving", key)
+            self.consume("receiving", key)
+        raw = bytearray()
+        try:
+            while len(raw) <= LIMIT:
+                sock.settimeout(self.remaining())
+                chunk = sock.recv(min(65536, LIMIT + 1 - len(raw)))
+                require(chunk, "channel-closed")
+                raw.extend(chunk)
+                if b"\n" in chunk:
+                    # One request at a time. Already queued bytes after a
+                    # receive boundary cannot be a reply to a later request.
+                    if raw.endswith(b"\n") and len(raw) <= LIMIT:
+                        sock.setblocking(False)
+                        try:
+                            raw.extend(sock.recv(min(65536, LIMIT + 1 - len(raw))))
+                        except BlockingIOError:
+                            pass
+                    break
+        finally:
+            if direct and raw:
+                self.append("seen", sha256(raw))
         require(len(raw) <= LIMIT and raw.endswith(b"\n") and raw.count(b"\n") == 1,
                 "invalid-flow-frame")
         return bytes(raw)
@@ -166,6 +191,22 @@ class Flow:
         require(sha256(raw) == digest(anchor) == self.files.setdefault(path, anchor),
                 "unanchored-original")
         return raw
+
+    def v1_facts(self, log):
+        # Keep v1's internal identities separate from its retained originals.
+        for event in log.events[self.v1_count:]:
+            data = event["data"]
+            require(type(data) is dict, "unexpected-v1-event")
+            self.bind(event, data)
+            self.fact(event["previous"], *data.get("facts", ()))
+            if event["action"] in ("start", "plan"):
+                self.fact(data["run"])
+                source = data if event["action"] == "start" else data["baseline"]
+                require(type(source["comparison"]) is dict, "unexpected-v1-event")
+                self.fact(*source["comparison"].values())
+            if event["action"] == "rejected":
+                self.fact(data["snapshot"])
+        self.v1_count = len(log.events)
 
     def guard(self):
         require(directory(self.state) == self.location, "flow-moved")
@@ -185,7 +226,7 @@ class Flow:
             with locked(self.v1) as log:
                 require(log.events[-1]["action"] != "conflict", "receipt-conflict")
                 require(log.head == self.head, "v1-head-changed")
-                self.fact(*(e["previous"] for e in log.events))
+                self.v1_facts(log)
         self.remaining()
 
     def input(self):
@@ -223,7 +264,8 @@ class Flow:
         require(expected is None or canonical(expected) == canonical(data), "flow-history-conflict")
         require(self.cursor == 0 or event["at"] >= self.journal.events[self.cursor - 1]["at"],
                 "flow-clock-regressed")
-        self.fact(event["previous"], fingerprint(event))
+        self.fact(event["previous"])
+        self.bind(event, data)
         self.cursor += 1
         return data, event["at"]
 
@@ -240,6 +282,12 @@ class Flow:
     def fact(self, *values):
         require(self.spent.isdisjoint(values), "reused-evidence")
         self.facts.update(values)
+
+    def bind(self, *records):
+        """Neither canonical JSON nor its LF-terminated frame is new evidence."""
+        for value in records:
+            raw = canonical(value)
+            self.fact(sha256(raw), sha256(raw + b"\n"))
 
     def original(self, value):
         require(digest(value) not in self.spent and value not in self.facts, "reused-evidence")
@@ -272,11 +320,12 @@ class Flow:
             return False
         if self.peek() is None and time.time() >= until:
             self.append("expired", key)
+            self.record = None  # Only an input for this newly expired request.
         if self.peek() != "expired":
             return False
         _, at = self.consume("expired", key)
         require(at >= until, "flow-history-conflict")
-        self.request = self.pending = self.record = None
+        self.request = self.pending = None
         return True
 
     def external(self, action, arguments, *, human=False, independent=(), until=None):
@@ -293,7 +342,9 @@ class Flow:
         require(canonical(request) == canonical(expected), "flow-history-conflict")
         self.request = request
         key = fingerprint(request)
-        self.fact(key, sha256(wire(request)), request["nonce"])
+        authorize = {"op": "authorize", "request": request}
+        self.fact(request["nonce"])
+        self.bind(request["scope"], arguments, authorize, {"waiting": key})
         if self.peek() == "expired" and self.expired(key, until):
             return None
         dispatch = self.peek() is None
@@ -303,7 +354,7 @@ class Flow:
             if self.expired(key, until):
                 return None
             if self.authority:
-                approval = frame(self.exchange(self.authority, {"op": "authorize", "request": request}))
+                approval = frame(self.exchange(self.authority, authorize))
                 require(approval != {"waiting": key}, "approval-required")
             else:
                 approval = self.manual()
@@ -322,8 +373,16 @@ class Flow:
         require(approval["actor"] not in independent, "non-independent-actor")
         self.original(approval["evidence"])
         permit = sha256(wire(approval))
-        self.fact(permit, fingerprint(approval))
+        perform = {"op": "perform", "request": request, "approval": approval}
+        lookup = {"op": "original", "request": key, "approval": permit}
+        sealing = dict(lookup, op="seal")
+        self.bind(perform, lookup, sealing)
         self.pending = "original"
+        if self.peek() == "receiving":
+            self.consume("receiving", key)
+            if self.peek() != "seen":
+                self.pending = "uncertain"
+                raise Blocked("incomplete-flow-reply")
         if self.peek() == "seen":
             anchor, _ = self.consume("seen")
         else:
@@ -332,13 +391,11 @@ class Flow:
             if dispatch:
                 require(self.adapter, "original-required")
                 # Fence the executor's direct reply even if it cannot be decoded.
-                raw = self.exchange(self.adapter, {"op": "perform", "request": request,
-                                                   "approval": approval})
+                raw = self.exchange(self.adapter, perform)
             else:
                 self.ready()
                 if self.adapter:
-                    record = frame(self.exchange(self.adapter, {"op": "original", "request": key,
-                                                                "approval": permit}))
+                    record = frame(self.exchange(self.adapter, lookup))
                     require(record != {"waiting": key}, "original-required")
                 else:
                     record = self.manual()
@@ -346,7 +403,8 @@ class Flow:
                 check_receipt(record, key, permit, approval["actor"])
                 raw = wire(record)
             if anchor is None:
-                self.append("seen", sha256(raw))
+                if not dispatch:
+                    self.append("seen", sha256(raw))
                 anchor, _ = self.consume("seen")
             require(sha256(raw) == anchor, "receipt-conflict")
             if dispatch:
@@ -354,8 +412,7 @@ class Flow:
                 check_receipt(record, key, permit, approval["actor"])
             if self.authority:
                 # Never offer the alleged digest to the independent custodian.
-                seal = frame(self.exchange(self.authority, {"op": "seal", "request": key,
-                                                            "approval": permit}))
+                seal = frame(self.exchange(self.authority, sealing))
                 require(seal == {"request": key, "anchor": anchor}, "unanchored-original")
             self.append("received", record)
         record, received = self.consume("received")
@@ -366,7 +423,7 @@ class Flow:
                 and started < approval["expires_at"] and (until is None or started < until),
                 "stale-flow-receipt")
         self.original(record["evidence"])
-        self.fact(anchor, fingerprint(record), fingerprint(record["data"]))
+        self.bind(record["data"], {"request": key, "anchor": anchor})
         self.pending = self.request = None
         require(record["outcome"] == "done" and type(record["data"]) is dict,
                 "unknown-action-result" if record["outcome"] == "unknown" else "action-failed")
@@ -409,6 +466,7 @@ class Flow:
         if command not in ("resources", "compare", "assure"):
             options["state"] = str(self.v1)
         spec = dict(command=command, inputs=fingerprint([files, options]), before=self.head)
+        self.bind([files, options], *files.values())
         invoking = self.peek() is None
         if invoking:
             self.ready()
@@ -433,7 +491,9 @@ class Flow:
                 and record["stdout"] == sha256(wire(response)) and record["stderr"] == sha256(b""),
                 "invalid-flow-response")
         self.pending = None
-        self.fact(record["stdout"], fingerprint(response))
+        self.bind(response)
+        if "coverage" in response:
+            self.fact(response["coverage"])
         if code and not ((command == "finish" and response.get("reason") == "step-stopped")
                          or (command == "gate" and response.get("reason") in STALE_GATE)):
             if "head" in response:
@@ -449,6 +509,10 @@ class Flow:
             self.append("checked", record["stdout"])
         require(self.peek() == "checked", "uncertain-command")
         self.consume("checked", record["stdout"])
+        if not invoking and command == "start":
+            # Restore the v1 identities before replaying any external evidence.
+            with locked(self.v1) as log:
+                self.v1_facts(log)
         self.references[command] = record["stdout"]
         return response
 
