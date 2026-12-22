@@ -47,6 +47,11 @@ retrying failed operations. The administrator can explicitly select
 `?safe=0` for the confirmation workflow. Server authorization and relationship
 checks apply independently of that browser setting.
 
+Leaving the page aborts in-flight workbench Preview, Replan, and tree
+prefetch requests. When the plan review invalidates a foreground preview it
+also aborts that request. Prefetches for other mappings can still finish
+while the workbench is open.
+
 The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
 local index. Group alignment and account counts are unknown until the full
 mapping read completes. The summary response starts a background warm-up of

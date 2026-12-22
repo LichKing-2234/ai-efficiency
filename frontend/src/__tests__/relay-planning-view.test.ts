@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { ElDialog, ElDrawer, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
+import { CanceledError } from 'axios'
+import client from '@/api/client'
 import RelayPlanningView from '@/views/admin/RelayPlanningView.vue'
 import { setLocale } from '@/i18n'
 
@@ -966,7 +968,7 @@ describe('RelayPlanningView', () => {
 
     await fillAndPreview(wrapper)
 
-    expect(relayPlanning.previewRelayPlan).toHaveBeenCalledWith(expect.not.objectContaining({ group_count: expect.anything() }))
+    expect(relayPlanning.previewRelayPlan).toHaveBeenCalledWith(expect.not.objectContaining({ group_count: expect.anything() }), expect.any(AbortSignal))
 		expect(wrapper.text()).toContain('SDK Framework-openai-01')
 	})
 
@@ -987,7 +989,7 @@ describe('RelayPlanningView', () => {
 		await fillAndPreview(wrapper)
 
 		expect(relayPlanning.previewRelayPlan).not.toHaveBeenCalled()
-		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {})
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {}, expect.any(AbortSignal))
 		expect(wrapper.get('[data-testid="suggested-group-0"]').text()).toContain('alice')
 		expect(wrapper.get('[data-testid="suggested-group-0"]').text()).not.toContain('bob')
 		expect((wrapper.get('[data-testid="candidate-target-2"]').element as HTMLSelectElement).value).toBe('')
@@ -1041,13 +1043,13 @@ describe('RelayPlanningView', () => {
 		await picker.get('[data-testid="admin-department-picker-option-dept-beta"]').trigger('click')
 		await flushPromises()
 
-		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({ department_id: 'dept-beta' }))
+		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({ department_id: 'dept-beta' }), expect.any(AbortSignal))
 		expect(wrapper.find('[data-testid="suggested-group-0"]').exists()).toBe(true)
 		expect(wrapper.get('[data-testid="department-select"]').text()).toContain('SDK Runtime')
 
 		await wrapper.get('[data-testid="open-execution-confirmation"]').trigger('click')
 		await flushPromises()
-		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({ department_id: 'dept-beta' }))
+		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({ department_id: 'dept-beta' }), expect.any(AbortSignal))
 
 		await wrapper.get('[data-testid="confirm-execution"]').trigger('click')
 		await flushPromises()
@@ -1069,7 +1071,7 @@ describe('RelayPlanningView', () => {
 		await fillAndPreview(wrapper)
 
 		expect(relayPlanning.listRelayGroupMappings).toHaveBeenCalledTimes(2)
-		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {})
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {}, expect.any(AbortSignal))
 		expect(wrapper.get('[data-testid="suggested-group-0"]').text()).toContain('alice')
 	})
 
@@ -1090,7 +1092,7 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 
 		expect(relayPlanning.listRelayGroupMappings).toHaveBeenCalledTimes(2)
-		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {})
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {}, expect.any(AbortSignal))
 		expect(wrapper.find('[data-testid="apply-all-target-names"]').exists()).toBe(true)
 	})
 
@@ -1114,7 +1116,7 @@ describe('RelayPlanningView', () => {
 
 		expect(relayPlanning.executeRelayPlan).toHaveBeenCalledTimes(1)
 		expect(relayPlanning.listRelayGroupMappings).toHaveBeenCalledTimes(2)
-		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {})
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {}, expect.any(AbortSignal))
 		expect(wrapper.find('[data-testid="apply-all-target-names"]').exists()).toBe(true)
 	})
 
@@ -1163,7 +1165,7 @@ describe('RelayPlanningView', () => {
 		await wrapper.get('[data-testid="preview-allocation"]').trigger('click')
 		await flushPromises()
 
-		expect(relayPlanning.previewRelayPlan).toHaveBeenCalledWith(expect.objectContaining({ department_id: 'dept-101' }))
+		expect(relayPlanning.previewRelayPlan).toHaveBeenCalledWith(expect.objectContaining({ department_id: 'dept-101' }), expect.any(AbortSignal))
 	})
 
 	it('restores and searches the selected department in Rebind without mutation before confirmation', async () => {
@@ -1230,7 +1232,7 @@ describe('RelayPlanningView', () => {
 
 		expect(relayPlanning.previewRelayPlan).toHaveBeenLastCalledWith(expect.objectContaining({
 			assignments: [expect.objectContaining({ target_group_name: 'Custom Target' })],
-		}))
+		}), expect.any(AbortSignal))
 	})
 
 	it('blocks confirmation when a reviewed Target name is already occupied', async () => {
@@ -1304,7 +1306,7 @@ describe('RelayPlanningView', () => {
 				expect.objectContaining({ target_group_id: 101, target_group_name: 'SDK Framework-openai-01', rename_selected: true }),
 				expect.objectContaining({ target_group_id: 102, target_group_name: 'Custom B', rename_selected: true }),
 			],
-		}))
+		}), expect.any(AbortSignal))
 		expect(wrapper.text()).toContain('Legacy A -> SDK Framework-openai-01')
 		expect(wrapper.text()).toContain('Legacy B -> Custom B')
 		await wrapper.get('[data-testid="confirm-execution"]').trigger('click')
@@ -1384,7 +1386,7 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({
 			assignments: [expect.objectContaining({ target_group_id: 101, target_group_name: '', rename_selected: false })],
-		}))
+		}), expect.any(AbortSignal))
 		expect(wrapper.findAllComponents(ElDialog).some((dialog) => dialog.props('modelValue') === true)).toBe(true)
 	})
 
@@ -1411,7 +1413,7 @@ describe('RelayPlanningView', () => {
         expect.objectContaining({ index: 0, user_ids: [1], desired_accounts: [{ account_id: 11, priority: 1 }] }),
         expect.objectContaining({ index: 1, user_ids: [], desired_accounts: [{ account_id: 11, priority: 1 }] }),
       ],
-    }))
+    }), expect.any(AbortSignal))
 	})
 
 	it('confirms a rendered managed-member removal with Source, Target, and API Key effects', async () => {
@@ -1472,7 +1474,7 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({
 			removed_user_ids: [1],
 			assignments: [expect.objectContaining({ target_group_id: 101, user_ids: [] })],
-		}))
+		}), expect.any(AbortSignal))
 		expect(wrapper.text()).toContain('Remove user #1 from Group #101')
 		expect(wrapper.text()).toContain('Add Group #42 subscription for user #1')
 		expect(wrapper.text()).toContain('Remove Group #101 subscription for user #1')
@@ -1560,7 +1562,7 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({
 			removed_user_ids: [1],
 			member_sources: { '1': 42 },
-		}))
+		}), expect.any(AbortSignal))
 		expect(wrapper.text()).toContain('Add Group #42 subscription for user #1')
 		expect(wrapper.text()).toContain('Remove Group #101 subscription for user #1')
 		expect(wrapper.text()).toContain('Move 1 API Key(s) from Group #101 to Group #42 for user #1')
@@ -1709,7 +1711,7 @@ describe('RelayPlanningView', () => {
     await wrapper.get('[data-testid="preview-allocation"]').trigger('click')
     await flushPromises()
 
-    expect(relayPlanning.previewRelayPlan).toHaveBeenNthCalledWith(1, expect.objectContaining({ source_group_id: 0 }))
+    expect(relayPlanning.previewRelayPlan).toHaveBeenNthCalledWith(1, expect.objectContaining({ source_group_id: 0 }), expect.any(AbortSignal))
 
     const search = wrapper.get('[data-testid="target-user-search-0"]')
     await search.setValue('bob')
@@ -1725,7 +1727,7 @@ describe('RelayPlanningView', () => {
       selected_user_ids: [1, 2],
       member_sources: expect.objectContaining({ '2': 0 }),
       assignments: [expect.objectContaining({ index: 0, user_ids: [1, 2] })],
-    }))
+    }), expect.any(AbortSignal))
 	})
 
 	it('keeps a stale user search response out of the rendered results', async () => {
@@ -1777,7 +1779,7 @@ describe('RelayPlanningView', () => {
 
 			expect(relayPlanning.previewRelayPlan).toHaveBeenLastCalledWith(expect.objectContaining({
 				assignments: [expect.objectContaining({ desired_accounts: [{ account_id: 12, priority: 1 }] })],
-			}))
+			}), expect.any(AbortSignal))
 			} finally {
 				vi.useRealTimers()
 			}
@@ -1943,7 +1945,7 @@ describe('RelayPlanningView', () => {
 
 			expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({
 				member_actions: { '2': { mode: 'move_here', from_mapping_id: 8 } },
-			}))
+			}), expect.any(AbortSignal))
 			expect(wrapper.text()).toContain('Move here')
 			expect(wrapper.text()).toContain('Add additionally')
 			expect(wrapper.text()).not.toContain('multiple managed Account pools')
@@ -1985,7 +1987,7 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {
 			removed_user_ids: [1],
 			member_actions: { '2': { mode: 'move_here', from_mapping_id: 8 } },
-		})
+		}, expect.any(AbortSignal))
 		expect(wrapper.text()).toContain('Move here')
 		expect(wrapper.get('[data-testid="legacy-review-lock"]').text()).toContain('Exact operation can continue')
 		expect(wrapper.get('fieldset[aria-disabled="true"]').attributes('disabled')).toBeDefined()
@@ -2034,7 +2036,7 @@ describe('RelayPlanningView', () => {
 		expect(wrapper.text().match(/Target Group #101 \(Group Beta\) has multiple Accounts/g)).toHaveLength(1)
 		await button.trigger('click')
 		await flushPromises()
-		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {})
+		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledWith(9, {}, expect.any(AbortSignal))
 	})
 
 	it('renders only the last confirmed Replan roster as selected', async () => {
@@ -2215,6 +2217,69 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
+	it.each([
+		{ action: 'leaving the page', switchMapping: false },
+		{ action: 'switching mappings', switchMapping: true },
+	])('cancels the in-flight tree review when $action', async ({ switchMapping }) => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = structuredClone(existingMapping)
+		const otherMapping = { ...mapping, id: 10, department_id: 'dept-beta', department_name: 'Department Beta', group_ids: [102] }
+		const replan = structuredClone({
+			...plan,
+			mapping_id: mapping.id,
+			assignments: [{ ...plan.assignments[0], target_group_id: 101 }],
+		})
+		const api = await import('@/api/relayPlanning')
+		const realAPI = await vi.importActual<typeof api>('@/api/relayPlanning')
+		vi.mocked(api.previewRelayReplan).mockImplementation(realAPI.previewRelayReplan)
+		const originalAdapter = client.defaults.adapter
+		const dispatched = vi.fn()
+		const canceled = vi.fn()
+		client.defaults.adapter = async (config) => {
+			const review = config.url?.endsWith('/9/replan') && JSON.parse(config.data).assignments
+			const prefetch = config.url?.endsWith('/10/replan')
+			if (review || prefetch) {
+				const kind = review ? 'review' : 'prefetch'
+				dispatched(kind)
+				return new Promise((_resolve, reject) => {
+					config.signal?.addEventListener?.('abort', () => {
+						canceled(kind)
+						reject(new CanceledError())
+					}, { once: true })
+				})
+			}
+			return {
+				config, status: 200, statusText: 'OK', headers: {},
+				data: { data: config.url?.endsWith('/9/replan') ? replan : {} },
+			}
+		}
+
+		const { wrapper } = await mountView([mapping, otherMapping])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			const button = wrapper.findAll('button').find((item) => item.text() === '预览改动')!
+			await button.trigger('click')
+			await flushPromises()
+			expect(button.attributes('aria-busy')).toBe('true')
+			expect(dispatched).toHaveBeenCalledWith('review')
+			expect(dispatched).toHaveBeenCalledWith('prefetch')
+			expect(canceled).not.toHaveBeenCalled()
+			if (switchMapping) {
+				await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
+				await flushPromises()
+				expect(canceled.mock.calls).toEqual([['review']])
+			}
+		} finally {
+			wrapper.unmount()
+			await flushPromises()
+			client.defaults.adapter = originalAdapter
+			window.history.replaceState({}, '', '/')
+		}
+		expect(canceled.mock.calls.map(([kind]) => kind).sort()).toEqual(['prefetch', 'review'])
+		expect(api.executeRelayReplan).not.toHaveBeenCalled()
+	})
+
 	it('reports an in-flight tree preview and allows a read-only retry after a dependency error', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const mapping = structuredClone(existingMapping)
@@ -2250,7 +2315,7 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.previewRelayReplan).toHaveBeenCalledTimes(2)
 		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(mapping.id, expect.objectContaining({
 			assignments: [expect.objectContaining({ target_group_id: 101, user_ids: [1] })],
-		}))
+		}), expect.any(AbortSignal))
 		expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
 		expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
 		wrapper.unmount()

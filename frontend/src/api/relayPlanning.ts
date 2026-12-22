@@ -355,8 +355,8 @@ export function applyRelayAccountConfiguration(data: { provider_id: number; plat
   return client.post<ApiResponse<RelayPlanningAccountConfigurationApplyResponse>>('/admin/relay-planning/account-configurations/apply', data)
 }
 
-export function previewRelayPlan(data: RelayPlanningRequest) {
-  return client.post<ApiResponse<RelayPlanningPlan>>('/admin/relay-planning/preview', data)
+export function previewRelayPlan(data: RelayPlanningRequest, signal?: AbortSignal) {
+  return client.post<ApiResponse<RelayPlanningPlan>>('/admin/relay-planning/preview', data, { signal })
 }
 
 export function searchRelayPlanningUsers(params: { provider_id: number; platform: string; q?: string; page?: number; page_size?: number }) {
@@ -417,8 +417,8 @@ export function saveRelayDesiredAccounts(id: number, desiredAccounts: Record<str
 	return client.put<ApiResponse<RelayPlanningMapping>>(`/admin/relay-planning/mappings/${id}/accounts`, { desired_accounts: desiredAccounts })
 }
 
-export function previewRelayReplan(id: number, data: { department_id?: string; selected_user_ids?: number[]; assignments?: RelayPlanningAssignment[]; member_sources?: Record<string, number>; removed_user_ids?: number[]; member_actions?: Record<string, RelayPlanningMemberAction>; adopt_relay_user_ids?: number[] }) {
-  return client.post<ApiResponse<RelayPlanningPlan>>(`/admin/relay-planning/mappings/${id}/replan`, data)
+export function previewRelayReplan(id: number, data: { department_id?: string; selected_user_ids?: number[]; assignments?: RelayPlanningAssignment[]; member_sources?: Record<string, number>; removed_user_ids?: number[]; member_actions?: Record<string, RelayPlanningMemberAction>; adopt_relay_user_ids?: number[] }, signal?: AbortSignal) {
+  return client.post<ApiResponse<RelayPlanningPlan>>(`/admin/relay-planning/mappings/${id}/replan`, data, { signal })
 }
 
 export function executeRelayReplan(id: number, data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string }) {

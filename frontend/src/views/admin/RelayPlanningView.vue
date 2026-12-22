@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ArrowDown, ArrowRight, Calendar, Check, Delete, Plus, Refresh, Setting, Switch } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
@@ -76,8 +76,9 @@ interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_
 interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }
 const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
 const treeGroupHealth = ref<Record<number, number>>({})
-const treePlanLoading = ref(false)
-const pendingTreeMappingID = ref<number | null>(null)
+const pendingTreeSelection = shallowRef<{ mappingID: number } | null>(null)
+const treePlanLoading = computed(() => pendingTreeSelection.value !== null)
+const pagePreviewController = new AbortController()
 const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number }>()
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
 const TREE_PLAN_PREFETCH_TTL = 30_000
@@ -152,8 +153,8 @@ const provider = computed(() => providers.value.find((item) => item.id === form.
 const groups = computed(() => (provider.value?.groups ?? []).filter((group) => !form.platform || group.platform === form.platform))
 const platforms = computed(() => Array.from(new Set((provider.value?.groups ?? []).map((group) => group.platform).filter(Boolean))))
 const reviewedPlanWorkflow = useRelayPlanningWorkflow({
-	previewInitial: async (request) => (await previewRelayPlan(request)).data.data ?? null,
-	previewReplan: async (mappingID, request) => (await previewRelayReplan(mappingID, request)).data.data ?? null,
+	previewInitial: async (request, signal) => (await previewRelayPlan(request, signal)).data.data ?? null,
+	previewReplan: async (mappingID, request, signal) => (await previewRelayReplan(mappingID, request, signal)).data.data ?? null,
 	executeInitial: async (request) => (await executeRelayPlan(request)).data.data ?? null,
 	executeReplan: async (mappingID, request) => (await executeRelayReplan(mappingID, request)).data.data ?? null,
 	searchUsers: async (params) => (await searchRelayPlanningUsers(params)).data.data ?? { items: [], total: 0, page: params.page, page_size: params.page_size },
@@ -516,29 +517,25 @@ function focusTreeMapping(mapping: RelayPlanningMapping) {
 
 async function selectTreeMapping(mapping: RelayPlanningMapping) {
 	selectedTreeMappingID.value = mapping.id
-	if (activeMappingID.value === mapping.id || pendingTreeMappingID.value === mapping.id) return
+	if (activeMappingID.value === mapping.id || pendingTreeSelection.value?.mappingID === mapping.id) return
 	if (replanLocked(mapping)) {
 		ElMessage.warning(containmentTitle(mapping))
 		return
 	}
-	pendingTreeMappingID.value = mapping.id
-	treePlanLoading.value = true
+	const selection = { mappingID: mapping.id }
+	pendingTreeSelection.value = selection
 	try {
 		const cached = treePrefetchedPlans.get(mapping.id)
-		let prefetchedPlan = cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL ? cached.plan : null
-		if (!prefetchedPlan) {
-			const pending = treePrefetchPromises.get(mapping.id)
-			if (pending) prefetchedPlan = await pending
+		const prefetch = cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL
+			? cached.plan
+			: treePrefetchPromises.get(mapping.id)
+		await replan(mapping, prefetch)
+		if (pendingTreeSelection.value === selection) {
+			treePrefetchedPlans.delete(mapping.id)
+			if (activeMappingID.value === mapping.id) void loadTreeWeekUsage()
 		}
-		if (pendingTreeMappingID.value !== mapping.id) return
-		treePrefetchedPlans.delete(mapping.id)
-		await replan(mapping, prefetchedPlan)
-		if (plan.value && pendingTreeMappingID.value === mapping.id) void loadTreeWeekUsage()
 	} finally {
-		if (pendingTreeMappingID.value === mapping.id) {
-			pendingTreeMappingID.value = null
-			treePlanLoading.value = false
-		}
+		if (pendingTreeSelection.value === selection) pendingTreeSelection.value = null
 	}
 }
 
@@ -641,11 +638,11 @@ function prefetchFirstTreeMappings(limit = 3) {
 }
 
 function prefetchTreeMapping(mapping: RelayPlanningMapping | null | undefined) {
-	if (!mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchPromises.has(mapping.id)) return
+	if (pagePreviewController.signal.aborted || !mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchPromises.has(mapping.id)) return
 	if (mapping.status !== 'active' || mapping.active_operation) return
 	const cached = treePrefetchedPlans.get(mapping.id)
 	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL) return
-	const promise = previewRelayReplan(mapping.id, {}).then((response) => {
+	const promise = previewRelayReplan(mapping.id, {}, pagePreviewController.signal).then((response) => {
 		const plan = response.data.data ?? null
 		if (plan) treePrefetchedPlans.set(mapping.id, { plan, at: Date.now() })
 		return plan
@@ -2178,10 +2175,10 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 	}
 }
 
-async function replan(mapping: RelayPlanningMapping, prefetchedPlan: RelayPlanningPlan | null = null) {
-	if (containmentMode(mapping) === 'manual_intervention') return
+async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPlan | Promise<RelayPlanningPlan | null>) {
+	if (pagePreviewController.signal.aborted || containmentMode(mapping) === 'manual_intervention') return
   try {
-    const openedPlan = await openReviewedReplan(mapping, prefetchedPlan)
+    const openedPlan = await openReviewedReplan(mapping, prefetch)
 		if (!openedPlan) return
     selectedTreeMappingID.value = mapping.id
     form.provider_id = mapping.provider_id
@@ -2259,7 +2256,9 @@ onBeforeUnmount(() => {
 		window.clearTimeout(operationPollTimer)
 		operationPollTimer = null
 	}
+	pendingTreeSelection.value = null
 	disposeReviewedPlan()
+	pagePreviewController.abort()
 	clearManagedAccountSearchState()
 })
 </script>
