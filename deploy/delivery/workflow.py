@@ -83,7 +83,12 @@ def assure(run, options, *, files=None, application=None):
 def original_document(run, path, anchor):
     """The anchored bytes already have an owner. Neither spelling is a fresh proof."""
     retained = anchor in run.files.values()
-    value = decode(run.track(path, anchor))
+    return decode_original(run, run.track(path, anchor), anchor, retained)
+
+
+def decode_original(run, raw, anchor, retained=False):
+    """Only called with the raw bytes returned by Flow.track."""
+    value = decode(raw)
     if not retained:
         # The raw anchor was spent at source intake. The same document may
         # be cited again on renewal, but neither encoding can change roles.
@@ -103,8 +108,10 @@ def reserve_review(run, evidence, *, texts=(), entries=()):
     values.update(*evidence.originals.values(), *evidence.pairs)
     # The index also contains fixed tool responses. Only associate aliases
     # of records actually used in the suite or the review with the application.
+    values.update(index.identities(values))
     aliases = {line for line, body in index.lines.items() if body in values}
     run.fact(*values, *aliases, origin=run.application_facts)
+    run.recheck_reviews()  # A whole JSON field can also explain earlier digests.
 
 
 def implementation(run):
@@ -173,7 +180,7 @@ def reviews(run, author, previous=None, after=None):
     suite = frozen_suite(raw, suite_hash, run.source, start=run.scope["start"],
                          candidate=subject["commit"], tree=subject["tree"])
     requirements = suite["requirements"]
-    evidence = ReviewEvidence(run.source["tool"])
+    evidence = ReviewEvidence(run.source["tool"], responses=run.responses)
     reserve_review(run, evidence, texts=(item["expect"] for item in requirements.values()))
     run.fact(digest(suite["executor"]), origin=run.application_facts)
     cases = suite["cases"]
@@ -184,7 +191,8 @@ def reviews(run, author, previous=None, after=None):
         run.fact(*(observation(step["expect"]) for step in steps), origin=run.application_facts)
     run.scope.update(suite=suite_hash, round=challenge)
     original = data["implementation"]
-    require(all(original[k] == author.data[k] for k in ("session", "taskId", "dispatchId")),
+    require(session(original["session"]) == session(author.data["session"])
+            and all(original[k] == author.data[k] for k in ("taskId", "dispatchId")),
             "wrong-review-source")
     if previous:
         equal(subject, previous.subject)
@@ -209,11 +217,11 @@ def reviews(run, author, previous=None, after=None):
                       acceptance=args.get("acceptance"), completed=after)
         review_content(report, requirements, evidence, role)
         run.bind(report["checks"], *report["checks"].values(), origin=run.application_facts)
+        run.review_rounds[challenge] = evidence
         reserve_review(run, evidence, entries=report["findings"])
         require(model not in models, "same-review-model")
         models.add(model)
         actors.add(reply.actor)
-        evidence.verify(partial=role == "first")
     run.bind(sources)
     return Reviews(subject, sources, actors, directory, raw, after or 0)
 
@@ -409,11 +417,12 @@ def adjudicate(run, order, suite, review, acceptance, validation):
     run.original(index["decision"])
     record = original_document(run, directory / "decision.json", index["decision"])
     require(decision.sent <= record["at"] <= decision.at, "review-out-of-order")
-    evidence = ReviewEvidence(run.source["tool"])
+    evidence = ReviewEvidence(run.source["tool"], responses=run.responses)
     reviews = check_reviews(directory, anchor, subject, run.scope["round"],
                             checks=suite["requirements"], acceptance=acceptance, started=run.opened,
                             completed=after or validation.sent, renewed=bool(after),
                             evidence=evidence)
+    run.review_rounds[run.scope["round"]] = evidence
     run.bind(record["reports"], reviews, reviews["models"])
     run.bind(record["evidence"], origin=run.application_facts)
     resolutions = record["resolutions"]
@@ -483,6 +492,21 @@ def integrate(run, author):
                      pr_ci=ci.anchor, main_ci=post.anchor)
 
 
+def previous_release(run, previous, *, received=None):
+    """Validate static release identity separately from fresh proof of recoverability."""
+    anchor = previous["evidence"]
+    old = (original_document(run, run.root / "previous.json", anchor) if received is None
+           else decode_original(run, received, anchor))
+    fields(old, "version target commit image revision tag configuration")
+    require(type(old["version"]) is int and old["version"] == 1
+            and all(old[k] == previous[k] for k in ("target", "commit", "image"))
+            and identifier(old["revision"]) and platform_tag(old["tag"]) and old["tag"] != run.scope["release"],
+            "wrong-rollback-release")
+    run.fact(old["revision"])
+    run.fact(digest(old["configuration"]), origin=run.application_facts)
+    return old
+
+
 def readiness(run, order, excluded):
     """A real target-child pull and a still usable retained release are separate originals."""
     target, previous = order["target"], order["previous_release"]
@@ -506,14 +530,7 @@ def readiness(run, order, excluded):
     run.original(event["evidence"])
     run.original(runtime["evidence"])
     run.stage = "verify-rollback"
-    old = original_document(run, run.root / "previous.json", previous["evidence"])
-    fields(old, "version target commit image revision tag configuration")
-    require(type(old["version"]) is int and old["version"] == 1
-            and all(old[k] == previous[k] for k in ("target", "commit", "image"))
-            and identifier(old["revision"]) and platform_tag(old["tag"]) and old["tag"] != run.scope["release"],
-            "wrong-rollback-release")
-    run.fact(old["revision"])
-    run.fact(digest(old["configuration"]), origin=run.application_facts)
+    old = previous_release(run, previous)
     rollback = run.external("verify-rollback", {"previous_release": previous},
                             independent=excluded | {pull.actor})
     proof = fields(rollback.data, "release resolved configuration observed_at valid_until "
@@ -605,6 +622,10 @@ def deliver(run):
     run.bind(intent, intent["target"], intent["previous_release"])
     live_proofs(run, run.order["before"])
     run.original(intent["previous_release"]["evidence"])
+    if run.previous_at_open:
+        previous_release(run, intent["previous_release"])
+    else:
+        run.receive_previous()
     run.original(run.order["before"]["evidence"])
     start = run.cli("start", files={"order": intent, "live": run.order["before"]})
     run.scope.update(start=start["head"])

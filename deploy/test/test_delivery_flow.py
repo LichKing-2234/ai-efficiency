@@ -63,6 +63,7 @@ class LocalChain(unittest.TestCase):
         self.pause = self.approval = self.drop = self.alter = None
         self.lookups = []
         self.expectation, self.observations, self.with_finding = "owner access", {}, False
+        self.procedures = {}
         self.owner_expect = 200
         self.instance = "first"
         self.writes = 0
@@ -187,7 +188,7 @@ class LocalChain(unittest.TestCase):
         if role != "implementation":
             findings = report["findings"] if self.with_finding and role == "first" else []
             report.update(round=self.round, findings=findings, checks={"visibility": {
-                "result": "finding" if findings else "clear", "check": "verify " + role,
+                "result": "finding" if findings else "clear", "check": self.procedures.get(role, "verify " + role),
                 "observed": self.observations.get(role, "observation " + role)}})
             if self.renewal:
                 report.update(acceptance=self.renewal)
@@ -682,8 +683,8 @@ class LocalChain(unittest.TestCase):
         self.assertEqual(self.events(), before)
         self.assertEqual((self.calls, self.lookups), (calls, []))
 
-    def stopped_at_intake(self, stage, reason, last):
-        stopped = self.invoke(connected=True, code=1)
+    def stopped_at_intake(self, stage, reason, last, *args):
+        stopped = self.invoke(*args, connected=True, code=1)
         self.assertEqual((stopped["stage"], stopped["reason"]), (stage, reason))
         events, calls, issued = self.events(), list(self.calls), list(self.requests)
         self.assertEqual((calls[-1], issued[-1]["action"]), (last, last))
@@ -692,6 +693,29 @@ class LocalChain(unittest.TestCase):
                       self.invoke("--head", stopped["head"], connected=True, code=1)):
             self.assertEqual((again["stage"], again["reason"], again["head"]), (stage, reason, stopped["head"]))
         self.assertEqual((self.events(), self.calls, self.requests, self.lookups), (events, calls, issued, []))
+
+    def test_implementation_session_prefix_can_differ_at_freeze(self):
+        def alter(action, record):
+            if action == "implement":
+                record["data"]["session"] = session(record["data"]["session"])
+
+        self.alter = alter
+        stop = self.stop_at("review-first")
+        self.assertEqual(self.calls, ["implement", "freeze"])
+        self.assertNotEqual(self.payload("implement")["session"],
+                            self.payload("freeze")["implementation"]["session"])
+        self.assertEqual(self.invoke("--status")["head"], stop["head"])
+        self.assertEqual(self.invoke("--head", stop["head"], connected=True)["result"], "test-complete")
+        self.assertEqual([self.calls.count(name) for name in ("implement", "freeze", "publish")], [1, 1, 1])
+
+    def test_freeze_cannot_change_the_implementation_session(self):
+        def change_session(action, record):
+            if action == "freeze":
+                record["data"]["implementation"]["session"] = self.docs["first.report"]["session"]
+
+        self.alter = change_session
+        self.stopped_at_intake("freeze", "wrong-review-source", "freeze")
+        self.assertEqual((self.calls, self.writes), (["implement", "freeze"], 0))
 
     def test_freeze_requires_complete_coverage_before_review(self):
         def alter(action, record):
@@ -729,6 +753,80 @@ class LocalChain(unittest.TestCase):
         self.assertEqual((self.writes, self.calls.count("review-first"), self.calls.count("review-second")), (1, 2, 1))
         self.assertEqual([self.calls.count(name) for name in ("build", "integrate", "independent-check")], [1, 1, 1])
 
+    def share_review_record(self, record):
+        self.procedures = dict.fromkeys(("first", "second"), "inspect the same record")
+        self.observations.update(first=fingerprint(record), second=sha256(line(record)))
+
+    def test_start_body_and_frame_do_not_make_two_independent_reviews(self):
+        at = self.stop_at("review-first")
+        start = next(e["data"]["response"] for e in self.events() if e["action"] == "returned")
+        self.share_review_record(start)
+        self.stopped_at_intake("review-second", "non-independent-review", "review-second", "--head", at["head"])
+        self.assertEqual(self.writes, 0)
+
+    def test_dry_run_reveals_aliases_used_in_earlier_reviews(self):
+        self.share_review_record(dict(verified=True, actual=self.app.o["admission"]["scheduling"]))
+        self.stopped_at_intake("dry-run", "non-independent-review", "dry-run")
+        self.assertEqual(self.writes, 0)
+        self.assertNotIn("assign", self.calls)
+
+    def test_different_checks_can_confirm_the_same_step(self):
+        at = self.stop_at("review-first")
+        step = self.app.o["cases"][0]["steps"][0]
+        self.observations.update(first=sha256(line(step)), second=fingerprint(step))
+        self.assertEqual(self.invoke("--head", at["head"], connected=True)["result"], "test-complete")
+        self.assertEqual((self.writes, self.calls.count("publish")), (1, 1))
+
+    def test_check_cannot_be_its_own_observation_in_another_encoding(self):
+        at = self.stop_at("review-first")
+        step = self.app.o["cases"][0]["steps"][0]
+        self.procedures["first"] = sha256(line(step))
+        self.observations["first"] = fingerprint(step)
+        self.stopped_at_intake("review-first", "missing-review-evidence", "review-first", "--head", at["head"])
+        self.assertNotIn("review-second", self.calls)
+
+    def test_late_pr_job_invalidates_the_initial_reviews_before_integration(self):
+        def alter(action, record):
+            if action == "implement":
+                self.share_review_record(dict(run="sample-pr-ci", conclusion="success", tested=self.commit,
+                                              evidence=sha("sample-pr-cifrontend")))
+            if action == "pr-ci":
+                data = record["data"]
+                data["tested"] = self.commit
+                for job in data["jobs"].values():
+                    job["tested"] = self.commit
+
+        self.alter = alter
+        self.stopped_at_intake("pr-ci", "non-independent-review", "pr-ci")
+        self.assertEqual((self.writes, self.calls.count("integrate")), (1, 0))
+
+    def test_pull_event_reveals_a_recheck_reusing_the_verdict(self):
+        at = self.stop_at("review-first")
+        self.with_finding = True
+        self.docs["first.report"]["findings"][0]["ac"] = "visibility"
+        event = dict(node="original-node", pod_uid="sample-probe", container="main",
+                     result="Successfully pulled", evidence=sha("pulled-" + self.round))
+        decision = self.docs["decision"]
+        decision["evidence"]["observed"] = fingerprint(event)
+        decision["resolutions"][0]["evidence"]["observed"] = sha256(line(event))
+        self.stopped_at_intake("verify-pull", "reused-finding-evidence", "verify-pull", "--head", at["head"])
+        self.assertEqual((self.writes, self.calls.count("integrate"), self.calls.count("verify-rollback")), (1, 1, 0))
+
+    def test_renewal_can_explain_digests_in_a_previous_round(self):
+        record = {"status": 200, "note": "two  spaces"}
+        self.share_review_record(record)
+
+        def renew(action, reply):
+            if action == "recheck" and not self.renewal:
+                reply["data"]["live"]["observed_at"] -= 600
+            if action == "renew-round":
+                self.observations["first"] = canonical(record).decode()
+
+        self.alter = renew
+        self.stopped_at_intake("review-first", "non-independent-review", "review-first")
+        self.assertEqual([self.calls.count(k) for k in ("review-first", "review-second", "integrate")], [2, 1, 1])
+        self.assertEqual(self.writes, 1)
+
     def test_anchored_report_body_cannot_be_a_later_observation(self):
         def alter(action, record):
             if action == "review-first":
@@ -746,8 +844,88 @@ class LocalChain(unittest.TestCase):
         self.app.previous["evidence"] = fingerprint(self.old)
         self.anchor = put(self.order, self.manifest)
         self.app.o["fixture"] = sha256(line(self.old))
-        self.stopped_at_intake("verify-rollback", "reused-evidence", "verify-pull")
-        self.assertEqual((self.writes, self.calls.count("integrate")), (1, 1))
+        self.stopped_at_intake("inspect-artifact", "reused-evidence", "inspect-artifact")
+        self.assertEqual(self.writes, 0)
+        self.assertTrue({"open-pr", "integrate", "publish"}.isdisjoint(self.calls))
+
+    def test_release_frame_cannot_supply_the_fixture_body(self):
+        self.app.o["fixture"] = fingerprint(self.old)
+        self.stopped_at_intake("inspect-artifact", "reused-evidence", "inspect-artifact")
+        self.assertEqual(self.writes, 0)
+        self.assertTrue({"open-pr", "integrate", "publish"}.isdisjoint(self.calls))
+
+    def test_anchored_release_is_reserved_before_start(self):
+        self.manifest["before"]["evidence"] = fingerprint(self.old)
+        self.anchor = put(self.order, self.manifest)
+        stopped = self.invoke(connected=True, code=1)
+        self.assertEqual((stopped["stage"], stopped["reason"]), ("open", "reused-evidence"))
+        self.assertFalse((self.state / "v1").exists())
+        self.assertEqual(self.invoke("--head", stopped["head"], connected=True, code=1), stopped)
+        self.assertEqual((self.requests, self.calls, self.writes), ([], [], 0))
+
+    def test_anchored_release_must_match_the_target_at_open(self):
+        old = dict(self.old, target=dict(self.old["target"], namespace="elsewhere"))
+        self.app.previous["evidence"] = put(self.root / "previous.json", old)
+        self.anchor = put(self.order, self.manifest)
+        stopped = self.invoke(connected=True, code=1)
+        self.assertEqual((stopped["stage"], stopped["reason"]), ("open", "wrong-rollback-release"))
+        self.assertFalse((self.state / "v1").exists())
+        self.assertEqual(self.requests, [])
+
+    def test_late_release_original_checks_the_accepted_order_before_dispatch(self):
+        path = self.root / "previous.json"
+        path.rename(self.root / "held")
+        self.app.o["fixture"] = fingerprint(self.old)
+        at = self.stop_at("observe")
+        calls = list(self.calls)
+        (self.root / "held").rename(path)
+        stopped = self.invoke("--head", at["head"], connected=True, code=1)
+        self.assertEqual((stopped["stage"], stopped["reason"]), ("observe", "reused-evidence"))
+        self.assertNotEqual(stopped["head"], at["head"])
+        path.rename(self.root / "held")
+        self.assertFalse(self.invoke("--head", stopped["head"], connected=True, code=1)["ok"])
+        (self.root / "held").rename(path)
+        self.assertEqual(self.invoke("--status", code=1)["reason"], "reused-evidence")
+        self.assertEqual(self.invoke("--head", stopped["head"], connected=True, code=1)["head"], stopped["head"])
+        self.assertEqual((self.calls, self.writes), (calls, 0))
+
+    def test_late_release_does_not_resend_a_pending_action(self):
+        path = self.root / "previous.json"
+        path.rename(self.root / "held")
+        self.drop = "reply-implement"
+        sent = self.invoke(connected=True, code=1)
+        self.assertEqual((sent["stage"], sent["pending"]), ("implement", "original"))
+        (self.root / "held").rename(path)
+        self.drop = None
+        waiting = self.invoke("--head", sent["head"], code=1)
+        self.assertEqual(waiting["request_hash"], sent["request_hash"])
+        self.assertNotEqual(waiting["head"], sent["head"])
+        result = self.submit(waiting, self.results[sent["request_hash"]])
+        self.assertEqual((result["stage"], result["pending"]), ("freeze", "approval"))
+        self.assertEqual(self.invoke("--status")["head"], result["head"])
+        self.assertEqual((self.calls, self.lookups), (["implement"], []))
+
+    def test_status_does_not_intake_a_late_release_or_lose_the_request(self):
+        path = self.root / "previous.json"
+        path.rename(self.root / "held")
+        at = self.stop_at("implement")
+        (self.root / "held").rename(path)
+        permit = dict(self.permit(at["request"]), evidence=fingerprint(self.old))
+        put(path, dict(self.old, revision="changed"))
+        self.assertEqual(self.invoke("--status")["head"], at["head"])
+        put(path, self.old)
+        refused = self.submit(at, permit)
+        self.assertEqual((refused["stage"], refused["pending"], refused["reason"]),
+                         ("implement", "approval", "reused-evidence"))
+        self.assertNotEqual(refused["head"], at["head"])
+        self.assertEqual(refused["request_hash"], at["request_hash"])
+        self.assertEqual(self.calls, [])
+        put(path, dict(self.old, revision="changed"))
+        self.assertEqual(self.invoke("--head", refused["head"], connected=True, code=1)["reason"],
+                         "unanchored-original")
+        put(path, self.old)
+        self.assertEqual(self.invoke("--head", refused["head"], connected=True)["result"], "test-complete")
+        self.assertEqual([self.calls.count(k) for k in ("implement", "integrate", "publish")], [1, 1, 1])
 
     def test_earlier_external_evidence_cannot_use_a_later_limit_rule(self):
         rule = self.app.x["limits"]["items"][0]["spec"]["limits"][0]
@@ -1325,6 +1503,7 @@ class ReleaseProofs(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from types import SimpleNamespace
+        from delivery.experiments import ResponseIndex
         from delivery.flow import Flow
 
         temp = tempfile.TemporaryDirectory()
@@ -1332,6 +1511,8 @@ class ReleaseProofs(unittest.TestCase):
         self.runbook = run = object.__new__(Flow)
         run.root = Path(temp.name).resolve()
         run.scope = dict(admission=sha("dry"), probe=sha("probe"), node="original-node")
+        run.responses = ResponseIndex(sha("tool"))
+        run.review_rounds = {}
         run.spent, run.facts, run.files = set(), set(), {}
         run.tool_facts, run.application_facts = set(), set()
         self.post = dict(event="push", ref="refs/heads/main", repository="example/project",

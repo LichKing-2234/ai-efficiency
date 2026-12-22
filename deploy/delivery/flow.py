@@ -136,6 +136,8 @@ class Flow:
         self.head = self.request = self.pending = None
         self.stage = "open"
         self.record = None
+        self.responses = ResponseIndex(self.source["tool"])
+        self.review_rounds = {}
         self.spent, self.facts = set(), set()
         self.tool_facts, self.application_facts = set(), set()
         empty = sha256(b"")
@@ -143,11 +145,17 @@ class Flow:
                   self.checkout, self.location, empty, order["id"], order["node"], self.scope["target"]["context"])
         self.bind(order, self.source, self.scope)
         # Neither the tool's own wire records nor its source bytes are approvals.
-        self.fact(self.source["tool"], self.source["criteria"], *ResponseIndex(self.source["tool"]).fixed,
+        self.fact(self.source["tool"], self.source["criteria"], *self.responses.fixed,
                   *(anchor for _, anchor in self.inventory.values() if anchor != empty),
                   origin=self.tool_facts)
         self.references = {}
         data = dict(scope=self.scope.copy(), location=self.location)
+        # Pin presence at open. A later arrival is recorded separately so
+        # replay checks it against exactly the evidence accepted by that point.
+        self.previous_at_open = ("previous" in journal.events[0]["data"] if journal.events
+                                 else os.path.lexists(root / "previous.json"))
+        if self.previous_at_open:
+            data["previous"] = order["intent"]["previous_release"]["evidence"]
         if not journal.events:
             journal.append("open", data)
         self.consume("open", data)
@@ -205,6 +213,29 @@ class Flow:
         require(sha256(raw) == digest(anchor) == self.files.setdefault(path, anchor),
                 "unanchored-original")
         return raw
+
+    def receive_previous(self):
+        """Acquire only the pinned, fixed-name original, at its actual position on replay."""
+        from .workflow import previous_release
+        path = self.root / "previous.json"
+        pending = self.peek()
+        replay = pending == "previous"
+        if path in self.files or (not replay and (pending is not None or self.args.status)):
+            return
+        previous = self.order["intent"]["previous_release"]
+        anchor = previous["evidence"]
+        try:
+            raw = self.track(path, anchor)
+        except FileNotFoundError:
+            if replay:
+                raise
+            return
+        # Record anchored arrival before checking against already spent evidence.
+        # A missing file on the next run must not erase an observed conflict.
+        if not replay:
+            self.append("previous", anchor)
+        self.consume("previous", anchor)
+        previous_release(self, previous, received=raw)
 
     def v1_facts(self, log):
         # Keep v1's internal identities separate from its retained originals.
@@ -267,7 +298,9 @@ class Flow:
                 require(wire(old) != raw, "duplicate-receipt")
                 self.journal.append("conflict", dict(request=old["request"], anchor=sha256(raw)))
                 raise Blocked("receipt-conflict")
-        require(events[-1]["action"] in ("request", "sent", "seen"), "unexpected-flow-input")
+        # A late static original doesn't settle or replace the pending action.
+        tail = events[-2] if events[-1]["action"] == "previous" else events[-1]
+        require(tail["action"] in ("request", "sent", "seen"), "unexpected-flow-input")
         self.record = record
 
     def peek(self):
@@ -308,8 +341,23 @@ class Flow:
 
     def bind(self, *records, origin=None):
         """Neither canonical JSON nor its LF-terminated frame is new evidence."""
+        aliases = set()
         for value in records:
-            self.fact(*record_digests(canonical(value)), origin=origin)
+            body = canonical(value)
+            if value and type(value) in (dict, list):
+                self.responses.record(body, aliases)
+            else:
+                self.fact(*record_digests(body), origin=origin)
+        self.fact(*aliases, origin=origin)
+        # Only aliases referenced by the application could change a review.
+        if not aliases.isdisjoint(self.application_facts):
+            self.recheck_reviews()
+
+    def recheck_reviews(self):
+        # A later record may identify two earlier digests as one. Preserve
+        # every round, including adjudication, across renewals and replay.
+        for evidence in self.review_rounds.values():
+            evidence.verify(partial="second" not in evidence.bodies)
 
     def bind_rows(self, rows):
         """A named set of proofs and each complete record are already known."""
@@ -373,6 +421,7 @@ class Flow:
         self.bind(request["scope"], arguments, authorize, {"waiting": key})
         # Structured request arguments (e.g. the CI trigger) precede approval.
         self.bind(*(value for value in arguments.values() if type(value) is dict and value))
+        self.receive_previous()
         if self.peek() == "expired" and self.expired(key, until):
             return None
         dispatch = self.peek() is None
@@ -387,6 +436,7 @@ class Flow:
             else:
                 approval = self.manual()
             self.guard()
+            self.receive_previous()
             now = int(time.time())
             if self.expired(key, until):
                 return None
@@ -411,6 +461,8 @@ class Flow:
         sealing = dict(lookup, op="seal")
         self.bind(perform, lookup, sealing)
         self.pending = "original"
+        if not dispatch:
+            self.receive_previous()
         if self.peek() == "receiving":
             self.consume("receiving", key)
             if self.peek() != "seen":
@@ -418,6 +470,7 @@ class Flow:
                 raise Blocked("incomplete-flow-reply")
         if self.peek() == "seen":
             anchor, _ = self.consume("seen")
+            self.receive_previous()
         else:
             anchor = None
         if self.peek() is None:
@@ -461,6 +514,7 @@ class Flow:
         require(record["outcome"] == "done" and type(record["data"]) is dict,
                 "unknown-action-result" if record["outcome"] == "unknown" else "action-failed")
         self.references[action] = anchor
+        self.receive_previous()
         return Receipt(record["data"], record["actor"], anchor, started, at)
 
     def invoke(self, command, files, options):
@@ -560,6 +614,7 @@ class Flow:
             with locked(self.v1) as log:
                 self.v1_facts(log)
         self.references[command] = record["stdout"]
+        self.receive_previous()
         return response
 
     def summary(self):

@@ -95,6 +95,8 @@ advance_ae_delivery --head "$FLOW_HEAD" --record "$R/original-01.json" --seal "$
 - 订单仍须引用受信工具版本。业务预期与独立实测可以一致，也可以使用普通 HTTP 状态码。独验、业务步骤及交接仍需各自的独立证明。
 - 整条验收条件、业务步骤、独验检查、两份初审的检查与发现、裁决和逐项复核记录也不能拆出来当作新证明。预期、检查、观察、问题详情和处置理由按 v1 整字段规则核对。完整摘要按同一身份处理，非空 JSON 对象或数组同时登记规范正文和帧摘要，保留字符串内部空格。续核保留先前轮次的约束。
 
+独立评审与调度共用本单已核记录的内容索引。同一条完整记录的规范正文与单 LF 帧只算一份内容，不能分充同一项的检查与观察、两份初审各自唯一的新内容或新的逐项复核。若稍后的预演检查、CI 作业、实拉事件或续核原件才揭示两个摘要同源，收到时立即复核已受理各轮的独立性和复核证据，冲突时停止后续交接。按原头重入会恢复这些关系。两位评审仍可用不同的独立检查确认相同业务事实。
+
 本机只能比对已知内容及可还原的形式，无法识别任意改写的散文或推断不透明摘要的来源。持有人仍须核验原件、签发人、权限、受理和实际结果。
 
 ~~~json
@@ -115,7 +117,7 @@ advance_ae_delivery --head "$FLOW_HEAD" --record "$R/original-01.json" --seal "$
 | --- | --- |
 | `implement` | 起点及本次工具对照、变异通过后才交接。返回 `commit tree session taskId dispatchId`，收件时核任务、派发和会话标识，核候选实际树及起点祖先覆盖。 |
 | `freeze` | 独立提供 `suite round implementation`。`$R/suite.json` 是[本单冻结套件](ae-assurance-v1.md#开发前和构建后)，`suite` 为其字节摘要，`round` 为新轮次，`implementation` 为 v1 索引中的实现来源。首次冻结和每次 `renew-round` 都先核套件归属、用例和步骤格式、验收条件正反映射与完整覆盖，再派发评审。正式订单仍逐项核对，并绑定同一份套件原始字节。 |
-| `review-first`、`review-second` | 两者只取相同的冻结输入。各自返回 `source`，先封存再分享。实现者、评审的 `actor` 是去掉 `orca_session_id:` 前缀后 UUID 字符串的 `fingerprint`。原件放在 `$R/reviews-<round 去前缀后的 64 位>`，沿用[双审格式](ae-assurance-v1.md#独立双审)。实现和每份初审来源在收到时即核任务、会话、绝对原件路径格式、准入模型、映射、时序和报告。每增加一份就核对已知来源及内容的独立性，两种评审模型须不同。裁决时再核全套原件。 |
+| `review-first`、`review-second` | 两者只取相同的冻结输入。各自返回 `source`，先封存再分享。实现者、评审的 `actor` 是去掉 `orca_session_id:` 前缀后 UUID 字符串的 `fingerprint`。比对实施与冻结来源时，同一 UUID 可带或不带此前缀。`taskId`、`dispatchId` 须逐字相同。续核仍绑定原实现来源和原件字节。原件放在 `$R/reviews-<round 去前缀后的 64 位>`，沿用[双审格式](ae-assurance-v1.md#独立双审)。实现和每份初审来源在收到时即核任务、会话、绝对原件路径格式、准入模型、映射、时序和报告。每增加一份就核对已知来源及内容的独立性，两种评审模型须不同。裁决时再核全套原件。 |
 | `build`、`inspect-artifact` | 构建返回 `repository commit tree build index images`。`images` 按平台列子摘要。独立检查者从制品原件复核，返回 `artifact order`，前者逐项核构建，后者是正式 v1 订单。异平台验收固定同一构建、OCI 索引和两个子摘要。 |
 | `observe`、`dry-run` | 取得新 `live export`，运行 `compare resources plan`。再独立核准预演交接，`data` 直接用 [v1 预演回执](ae-delivery.md#验证已获准的服务端预演)，实际调用 `admission`。 |
 | `assign`、`measure`、`resume-read` | 按原顺序核每步 `instance`，再 `claim`。执行器只收本步标识、领取编号、实例及执行器摘要，不给答案。`measure` 返回 [v1 result](ae-delivery.md#领取记录和续跑)，以 `finish` 记录实测、失败、未发或未知。写入的指派与执行都须精确人工核准。仅已知失败或未发的只读停点可经独立核准取得 `instance proof`，由原 `resume` 续领。未知、写入、缺证明或不等价均停。 |
@@ -139,7 +141,11 @@ advance_ae_delivery --head "$FLOW_HEAD" --record "$R/original-01.json" --seal "$
             "platform":"linux/arm64","image":"HtargetChild","evidence":"Hruntime"}}
 ~~~
 
-`previous.json` 是上版保留的发布原件，含 `version=1`、完整 `target`、`commit image revision tag configuration`。`configuration` 为留存的回退配置摘要。`verify-rollback` 返回 `release`（相同原件内容）、`resolved`（当前可用的旧目标平台子摘要）、`configuration observed_at valid_until registry_evidence restore_evidence`。独立核有效期、实际可取制品及可用恢复材料。旧标签或过去的观察不能代替当前批准。
+`previous.json` 是上版保留的发布原件，含 `version=1`、完整 `target`、`commit image revision tag configuration`。`configuration` 为留存的回退配置摘要。
+
+- 开单时若已有 `$R/previous.json`，`open` 记录待核的独立字节锚。在 `start` 前核对文件、上版身份和已知材料。后续订单的夹具或环境若借用同一内容，收取订单时即停。
+- 可先按 `intent.previous_release.evidence` 固定上版，稍后将原文件补到这个固定位置。推进时在交接边界核对，首次匹配锚后记入 `previous`，立即与先交材料核对。收件会更新调度头，保管最新头再续跑。只读 `--status` 不登记新文件。已登记的文件须一直保留，缺失、替换或冲突均停。补件不结清未决操作，不允许补发。
+- 最迟到独立回退核验前必须有上版原件。静态原件不能证明当前可回退。`verify-rollback` 返回 `release`（相同原件内容）、`resolved`（当前可用的旧目标平台子摘要）、`configuration observed_at valid_until registry_evidence restore_evidence`。独立核有效期、实际可取制品及可用恢复材料。旧标签或过去的观察不能代替当前批准。
 
 ## 失败、恢复与边界
 

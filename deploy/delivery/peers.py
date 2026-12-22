@@ -55,8 +55,8 @@ def review_text(value, responses=None):
 
 class ReviewEvidence:
     """Collect explicit evidence first. A later record can explain two earlier digests."""
-    def __init__(self, tool):
-        self.responses = ResponseIndex(tool)
+    def __init__(self, tool, *, responses=None):
+        self.responses = responses if responses is not None else ResponseIndex(tool)
         self.pairs = []
         self.originals, self.bodies, self.issues = {}, {}, {}
         self.rechecks = []
