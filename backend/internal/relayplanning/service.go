@@ -3871,7 +3871,8 @@ func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPr
 		departmentID = row.DepartmentExternalID
 	}
 	omitRank := false
-	if req.OmitGlobalRank && row.Status == "active" {
+	// Legacy retries may still be recorded on an active Mapping row.
+	if req.OmitGlobalRank && row.Status == "active" && operationStatus(row.OperationState) == "active" {
 		owned, ownershipErr := s.client.RelationshipOperationMapping.Query().Where(
 			relationshipoperationmapping.MappingIDEQ(row.ID), relationshipoperationmapping.ActiveEQ(true),
 		).Exist(ctx)
