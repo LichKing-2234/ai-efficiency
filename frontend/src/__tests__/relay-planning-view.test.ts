@@ -2524,7 +2524,8 @@ describe('RelayPlanningView', () => {
 		aSuccess.data.data.plan.assignments[0].current_target_group_name = 'Department Alpha Group'
 		const bFreshPlan = () => {
 			const response = treePlanResponse(latestB)
-			response.data.data.candidates = bWrites ? [{ ...plan.candidates[0], source_group_id: 42 }] : []
+			const transferred = { ...plan.candidates[0], source_group_id: 42 }
+			response.data.data.candidates = bWrites ? [transferred] : []
 			const firstGroup = response.data.data.assignments[0]
 			firstGroup.user_ids = bWrites ? [1] : []
 			if (state === 'available') {
