@@ -169,6 +169,30 @@ func TestRelayRuntimeCreatesUncachedUserScopedProvidersThroughConfiguredFactory(
 	}
 }
 
+func TestAutoWonderInferenceUsesOnlyDedicatedFactory(t *testing.T) {
+	client := testdb.Open(t)
+	row := createProviderRow(t, client)
+	manager, err := NewManager(client, testEncryptionKey, zap.NewNop(), Options{
+		Factory: func(row *ent.RelayProvider, key string) (relay.Provider, error) {
+			return &taggedProvider{tag: "normal/" + key + "/" + row.DefaultModel}, nil
+		},
+		AutoWonderInferenceFactory: func(row *ent.RelayProvider, key string) (relay.Provider, error) {
+			return &taggedProvider{tag: "task/" + key + "/" + row.DefaultModel}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credit, err := manager.NewUserScopedProvider(row, "employee-key", "approved-model")
+	if err != nil || credit.(*taggedProvider).tag != "normal/employee-key/approved-model" {
+		t.Fatalf("normal scoped provider changed: %T %v", credit, err)
+	}
+	inference, err := manager.NewAutoWonderInferenceProvider(row, "employee-key", "approved-model")
+	if err != nil || inference.(*taggedProvider).tag != "task/employee-key/approved-model" {
+		t.Fatalf("task provider did not bind the exact employee key and approved model: %T %v", inference, err)
+	}
+}
+
 func TestRelayRuntimeRevalidatesPersistedVersionAfterMissedInvalidation(t *testing.T) {
 	client := testdb.Open(t)
 	row := createProviderRow(t, client)

@@ -124,6 +124,7 @@ async function submit() {
           :disabled="transferring"
           :mode="mode === 'admin' ? 'admin' : 'account'"
           :account-id="account?.id ?? null"
+          purpose="transfer"
         />
       </label>
 

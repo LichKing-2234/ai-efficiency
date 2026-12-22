@@ -47,6 +47,9 @@ type Options struct {
 	ReleaseTimeout time.Duration
 	Now            func() time.Time
 	Factory        ProviderFactory
+	// AutoWonderInferenceFactory creates the uncached inference transport after
+	// the employee's existing short-deadline eligibility checks succeed.
+	AutoWonderInferenceFactory ProviderFactory
 	// LongRunningFactory builds the provider used only by owner-account account
 	// operations, which hold one upstream call for up to a minute. It is separate
 	// from Factory so those calls cannot starve the shared runtime client pool.
@@ -129,6 +132,9 @@ func NewManager(client *ent.Client, encryptionKey string, logger *zap.Logger, op
 		options.Factory = func(row *ent.RelayProvider, adminAPIKey string) (relay.Provider, error) {
 			return relay.NewSub2apiProvider(client, row.BaseURL, adminAPIKey, row.DefaultModel, logger), nil
 		}
+	}
+	if options.AutoWonderInferenceFactory == nil {
+		options.AutoWonderInferenceFactory = options.Factory
 	}
 	if options.DirectoryLoadTimeout <= 0 || options.DirectoryLoadTimeout > ownerAccountDirectoryLoadDeadline {
 		options.DirectoryLoadTimeout = ownerAccountDirectoryLoadDeadline
@@ -282,6 +288,19 @@ func (m *Manager) NewUserScopedProvider(row *ent.RelayProvider, apiKey, model st
 	if m == nil {
 		return nil, fmt.Errorf("relay runtime is not configured")
 	}
+	return newUserScopedProvider(row, apiKey, model, m.options.Factory)
+}
+
+// NewAutoWonderInferenceProvider obtains only the validated employee's
+// uncached task inference transport, with its dedicated streaming deadline.
+func (m *Manager) NewAutoWonderInferenceProvider(row *ent.RelayProvider, apiKey, model string) (relay.Provider, error) {
+	if m == nil {
+		return nil, fmt.Errorf("relay runtime is not configured")
+	}
+	return newUserScopedProvider(row, apiKey, model, m.options.AutoWonderInferenceFactory)
+}
+
+func newUserScopedProvider(row *ent.RelayProvider, apiKey, model string, factory ProviderFactory) (relay.Provider, error) {
 	if row == nil || row.ID <= 0 || row.ConfigurationVersion <= 0 {
 		return nil, fmt.Errorf("valid relay provider row is required")
 	}
@@ -291,7 +310,7 @@ func (m *Manager) NewUserScopedProvider(row *ent.RelayProvider, apiKey, model st
 
 	scopedRow := *row
 	scopedRow.DefaultModel = strings.TrimSpace(model)
-	created, err := m.options.Factory(&scopedRow, apiKey)
+	created, err := factory(&scopedRow, apiKey)
 	if err != nil {
 		return nil, fmt.Errorf("create user-scoped relay provider %d version %d: %w", row.ID, row.ConfigurationVersion, err)
 	}

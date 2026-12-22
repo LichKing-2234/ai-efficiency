@@ -169,10 +169,10 @@ export interface TeamAccountUserOption {
   email: string
 }
 
-export function listTeamAccountUserOptions(id: number, q: string) {
+export function listTeamAccountUserOptions(id: number, q: string, purpose: 'manager' | 'transfer' = 'manager') {
   return client.get<ApiResponse<{ items: TeamAccountUserOption[] }>>(
     accountPath(USER_BASE, id, '/user-options'),
-    { params: { q } },
+    { params: { q, purpose } },
   )
 }
 

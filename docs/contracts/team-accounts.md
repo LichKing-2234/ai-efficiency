@@ -20,6 +20,11 @@ department id. People never own the account: they are recorded in
 - The owner may add and remove managers, transfer ownership, and manage keys.
 - Managers may manage keys and reveal credentials, but may not change owners or
   the manager list.
+- Any individual user may be granted the manager role by the account owner,
+  without a department or representative-scope restriction. Candidate search
+  for manager grants follows the same rule. Organization accounts, including
+  their SSO-only local identities, remain ineligible. Ownership transfer by a
+  non-administrator still requires a member of the account's department.
 - Administrators may perform every operation, including taking over a handover
   the previous owner never completed.
 - Handover is manual. Directory sync never mutates ownership; a representative

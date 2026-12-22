@@ -96,9 +96,11 @@ func TestNewSub2apiProviderNormalizesInferenceBaseURL(t *testing.T) {
 
 func TestProtocolProbeReturnsCompleteUpstreamError(t *testing.T) {
 	const upstreamBody = `{"error":{"message":"upstream failed","code":"terminal_event_missing","details":{"reason":"response.completed was not received"}}}`
+	const clientRequestID = "b21390b8-84f9-43bb-8b8b-a14d477fccc5"
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/responses", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Client-Request-ID", clientRequestID)
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(upstreamBody))
 	})
@@ -113,6 +115,95 @@ func TestProtocolProbeReturnsCompleteUpstreamError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), upstreamBody) {
 		t.Fatalf("CompletionForProtocol() error = %q, want complete upstream body %q", err, upstreamBody)
+	}
+	if got := relay.CompletionClientRequestID(nil, err); got != clientRequestID {
+		t.Fatalf("CompletionClientRequestID() = %q, want %q", got, clientRequestID)
+	}
+}
+
+func TestProtocolProbeCorrelatesOnlyOneValidRelayResponseHeader(t *testing.T) {
+	const terminal = `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}`
+	const clientRequestID = "08de2fbe-9826-416a-8e29-e031989fa890"
+	for _, tc := range []struct {
+		name      string
+		headers   []string
+		body      string
+		wantID    string
+		wantError string
+	}{
+		{name: "malformed response", headers: []string{clientRequestID}, body: "{", wantID: clientRequestID, wantError: "decode"},
+		{name: "no header", body: terminal},
+		{name: "invalid characters", headers: []string{"invalid id"}, body: terminal},
+		{name: "arbitrary token", headers: []string{"test-admin-key"}, body: terminal},
+		{name: "non-canonical uuid", headers: []string{strings.ToUpper(clientRequestID)}, body: terminal},
+		{name: "other uuid version", headers: []string{"08de2fbe-9826-716a-8e29-e031989fa890"}, body: terminal},
+		{name: "too long", headers: []string{strings.Repeat("x", 65)}, body: terminal},
+		{name: "repeated header", headers: []string{clientRequestID, clientRequestID}, body: terminal},
+		{name: "coalesced header", headers: []string{clientRequestID + ", second"}, body: terminal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Header.Get("X-Client-Request-ID") != "" {
+					t.Error("unexpected caller-supplied Relay Client Request ID")
+				}
+				w.Header().Set("X-Request-ID", "an-unrelated-request-id")
+				for _, value := range tc.headers {
+					w.Header().Add("X-Client-Request-ID", value)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})).(relay.ProtocolCompleter)
+			response, err := provider.CompletionForProtocol(context.Background(), "openai", relay.ProtocolResponses, relay.ChatCompletionRequest{})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("CompletionForProtocol() error = %v, want %q", err, tc.wantError)
+				}
+			} else if err != nil || response == nil || response.Content != "OK" {
+				t.Fatalf("CompletionForProtocol() = %v, %v, want OK", response, err)
+			}
+			if got := relay.CompletionClientRequestID(response, err); got != tc.wantID {
+				t.Fatalf("CompletionClientRequestID() = %q, want %q", got, tc.wantID)
+			}
+		})
+	}
+}
+
+func TestProtocolProbeHasNoCorrelationBeforeRelayResponds(t *testing.T) {
+	provider := newTestProvider(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("canceled request unexpectedly reached Relay")
+	})).(relay.ProtocolCompleter)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	response, err := provider.CompletionForProtocol(ctx, "openai", relay.ProtocolResponses, relay.ChatCompletionRequest{})
+	if !errors.Is(err, context.Canceled) || relay.CompletionClientRequestID(response, err) != "" {
+		t.Fatalf("CompletionForProtocol() = %v, %v, want cancellation without a Relay ID", response, err)
+	}
+}
+
+func TestProtocolProbeDoesNotFollowRedirectsWithPersonalKeys(t *testing.T) {
+	var destinationRequests atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		destinationRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+	provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Client-Request-ID", "34f85b2f-ab63-416c-84f2-800cd9e60d36")
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	})).(relay.ProtocolCompleter)
+
+	for _, probe := range []struct{ platform, protocol string }{
+		{"anthropic", relay.ProtocolMessages},
+		{"gemini", relay.ProtocolGenerateContent},
+	} {
+		result, err := provider.CompletionForProtocol(context.Background(), probe.platform, probe.protocol,
+			relay.ChatCompletionRequest{})
+		if err == nil || !strings.Contains(err.Error(), "unexpected status 307") ||
+			relay.CompletionClientRequestID(result, err) != "" {
+			t.Fatalf("%s result = %v, %v, want redirect error without correlation", probe.protocol, result, err)
+		}
+	}
+	if calls := destinationRequests.Load(); calls != 0 {
+		t.Fatalf("redirect target received %d requests, want none", calls)
 	}
 }
 
@@ -345,6 +436,7 @@ func TestProtocolCompleterScopesCodexIdentityToOpenAIResponses(t *testing.T) {
 }
 
 func TestProtocolCompleterUsesStableRoutes(t *testing.T) {
+	const clientRequestID = "46e4be04-ba34-4d2f-b73d-e0f81360359e"
 	tests := []struct {
 		name     string
 		platform string
@@ -406,6 +498,7 @@ func TestProtocolCompleterUsesStableRoutes(t *testing.T) {
 					}
 				}
 				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Client-Request-ID", clientRequestID)
 				switch tt.protocol {
 				case relay.ProtocolResponses:
 					_, _ = io.WriteString(w, `{"id":"resp_test","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"total_tokens":3}}`)
@@ -430,6 +523,9 @@ func TestProtocolCompleterUsesStableRoutes(t *testing.T) {
 			}
 			if response.Content != "OK" {
 				t.Fatalf("CompletionForProtocol() content = %q, want OK", response.Content)
+			}
+			if got := relay.CompletionClientRequestID(response, err); got != clientRequestID {
+				t.Fatalf("CompletionClientRequestID() = %q, want %q", got, clientRequestID)
 			}
 		})
 	}
@@ -2963,6 +3059,68 @@ func TestListUserAPIKeysFetchesAllPages(t *testing.T) {
 	}
 }
 
+func TestListUserAPIKeysRejectsUnverifiedOwner(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		pages []string
+	}{
+		{
+			name:  "foreign owner in legacy envelope",
+			pages: []string{`{"success":true,"data":[{"id":9,"user_id":8,"key":"fixture-foreign-key"}]}`},
+		},
+		{
+			name:  "missing owner in paginated envelope",
+			pages: []string{`{"code":0,"data":{"items":[{"id":9,"key":"fixture-unverified-key"}],"page":1,"pages":1}}`},
+		},
+		{
+			name:  "null owner in legacy envelope",
+			pages: []string{`{"success":true,"data":[{"id":9,"user_id":null,"key":"fixture-unverified-key"}]}`},
+		},
+		{
+			name: "foreign owner after a valid page",
+			pages: []string{
+				`{"code":0,"data":{"items":[{"id":8,"user_id":7,"key":"fixture-own-key"}],"page":1,"pages":2}}`,
+				`{"code":0,"data":{"items":[{"id":9,"user_id":8,"key":"fixture-foreign-key"}],"page":2,"pages":2}}`,
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/admin/users/7/api-keys", func(w http.ResponseWriter, r *http.Request) {
+				page, err := strconv.Atoi(r.URL.Query().Get("page"))
+				if r.Method != http.MethodGet || err != nil || page < 1 || page > len(tt.pages) {
+					t.Error("unexpected Relay key list request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.pages[page-1])
+			})
+
+			keys, err := newTestProvider(t, mux).ListUserAPIKeys(context.Background(), 7)
+			if err == nil || err.Error() != "relay: list api keys: key owner does not match requested user" {
+				t.Errorf("expected a sanitized owner validation error, got %v", err)
+			}
+			if keys != nil {
+				t.Errorf("unexpected partial or unverified key result, length %d", len(keys))
+			}
+		})
+	}
+}
+
+func TestListUserAPIKeysRejectsInvalidRequestedOwnerBeforeRelayRead(t *testing.T) {
+	provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("Relay contacted with an invalid requested owner")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	for _, userID := range []int64{0, -1} {
+		keys, err := provider.ListUserAPIKeys(context.Background(), userID)
+		if keys != nil || err == nil || err.Error() != "relay: list api keys: requested user ID must be positive" {
+			t.Errorf("expected invalid owner rejection for user ID %d, got %d keys and error %v", userID, len(keys), err)
+		}
+	}
+}
+
 func TestFindUserByUsernameAcceptsCodeEnvelope(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/admin/users", func(w http.ResponseWriter, r *http.Request) {
@@ -3684,6 +3842,7 @@ func TestListUsageLogsByAPIKeyExact(t *testing.T) {
 						"output_tokens":     20,
 						"cache_read_tokens": 3,
 						"total_cost":        0.12,
+						"actual_cost":       0.03,
 					},
 				},
 			},
@@ -3701,6 +3860,10 @@ func TestListUsageLogsByAPIKeyExact(t *testing.T) {
 	if logs[0].RequestID != "req-1" {
 		t.Fatalf("expected RequestID=req-1, got %q", logs[0].RequestID)
 	}
+	if logs[0].TotalCost != 0.12 || logs[0].ActualCost != 0.03 {
+		t.Fatalf("total_cost = %v, actual_cost = %v; want 0.12 and 0.03", logs[0].TotalCost, logs[0].ActualCost)
+	}
+
 	if logs[0].APIKeyID != 99 || logs[0].UserID != 3 || logs[0].AccountID != "152" || logs[0].GroupID != "7" {
 		t.Fatalf("unexpected ids: %+v", logs[0])
 	}
@@ -3710,8 +3873,32 @@ func TestListUsageLogsByAPIKeyExact(t *testing.T) {
 	if logs[0].TotalTokens != 33 {
 		t.Fatalf("expected TotalTokens=33, got %d", logs[0].TotalTokens)
 	}
-	if logs[0].TotalCost != 0.12 {
-		t.Fatalf("expected TotalCost=0.12, got %v", logs[0].TotalCost)
+}
+
+func TestListUsageLogsByAPIKeyExactPreservesZeroActualCost(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/usage", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"success":true,"data":{"total":3,"items":[
+			{"request_id":"missing","total_cost":0.12},
+			{"request_id":"null","total_cost":0.12,"actual_cost":null},
+			{"request_id":"zero","total_cost":0.12,"actual_cost":0}
+		]}}`)
+	})
+	from := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	logs, err := newTestProvider(t, mux).ListUsageLogsByAPIKeyExact(context.Background(), 99, from, from.AddDate(0, 0, 1))
+	if err != nil {
+		t.Fatalf("ListUsageLogsByAPIKeyExact() unexpected error: %v", err)
+	}
+	requestIDs := []string{"missing", "null", "zero"}
+	if len(logs) != len(requestIDs) {
+		t.Fatalf("expected %d logs, got %d", len(requestIDs), len(logs))
+	}
+	for i, entry := range logs {
+		if entry.RequestID != requestIDs[i] || entry.TotalCost != 0.12 || entry.ActualCost != 0 {
+			t.Errorf("expected request %q with total_cost=0.12 and actual_cost=0, got %q, %v, %v",
+				requestIDs[i], entry.RequestID, entry.TotalCost, entry.ActualCost)
+		}
 	}
 }
 

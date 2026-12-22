@@ -77,6 +77,9 @@ func newHTTPServer(addr string, handler http.Handler, cfg config.ServerConfig) *
 type runtimeHTTPClients struct {
 	runtimeRelay  *http.Client
 	providerRelay *http.Client
+	// AutoWonder inference streams may outlive the shared browser deadline.
+	// Eligibility and catalog checks continue to use providerRelay.
+	autoWonderInference *http.Client
 	// accountOperations serves only owner-account account operations, which hold
 	// one upstream call for up to a minute. It keeps its own transport so those
 	// calls cannot exhaust the shared runtime pool.
@@ -119,17 +122,22 @@ func newRuntimeHTTPClients(cfg config.HTTPClientConfig, relayWrappers ...httpcli
 	accountOperationsOptions.OverallTimeout = 60 * time.Second
 	accountOperationsOptions.ResponseHeaderTimeout = 55 * time.Second
 	accountOperations := httpclient.New(accountOperationsOptions, relayWrappers...)
+	taskInferenceOptions := downstreamOptions
+	taskInferenceOptions.OverallTimeout = 75 * time.Second
+	taskInferenceOptions.ResponseHeaderTimeout = 60 * time.Second
+	autoWonderInference := httpclient.New(taskInferenceOptions, relayWrappers...)
 
 	return runtimeHTTPClients{
-		runtimeRelay:      relayClient,
-		providerRelay:     relayClient,
-		accountOperations: accountOperations,
-		directory:         generalClient,
-		settings:          relayClient,
-		scm:               generalClient,
-		version:           version,
-		webhook:           webhook,
-		oidc:              generalClient,
+		runtimeRelay:        relayClient,
+		providerRelay:       relayClient,
+		autoWonderInference: autoWonderInference,
+		accountOperations:   accountOperations,
+		directory:           generalClient,
+		settings:            relayClient,
+		scm:                 generalClient,
+		version:             version,
+		webhook:             webhook,
+		oidc:                generalClient,
 	}
 }
 
@@ -340,6 +348,15 @@ func main() {
 				httpClients.providerRelay,
 				row.BaseURL,
 				adminAPIKey,
+				row.DefaultModel,
+				logger,
+			), nil
+		},
+		AutoWonderInferenceFactory: func(row *ent.RelayProvider, employeeAPIKey string) (relay.Provider, error) {
+			return relay.NewSub2apiProvider(
+				httpClients.autoWonderInference,
+				row.BaseURL,
+				employeeAPIKey,
 				row.DefaultModel,
 				logger,
 			), nil
@@ -657,6 +674,10 @@ func main() {
 	versionCheckService := versioncheck.NewService(versionInfo, releaseSource)
 	healthHandler := handler.NewHealthHandler(healthService, versionCheckService)
 	webVitalsHandler := handler.NewWebVitalsHandler(metrics, handler.WebVitalsOptions{})
+	autoWonderTasks, err := handler.NewAutoWonderTaskHandler(cfg.AutoWonder, providerHandler, entClient, cfg.Auth.JWTSecret, authStateStore)
+	if err != nil {
+		logger.Fatal("configure AutoWonder task inference", zap.Error(err))
+	}
 
 	r, err := handler.SetupRouter(
 		entClient,
@@ -675,6 +696,7 @@ func main() {
 		checkpointHandler,
 		healthHandler,
 		handler.RouterOptions{
+			AutoWonderTasks:          autoWonderTasks,
 			TeamAccounts:             teamaccount.New(entClient, providerHandler, representativescope.NewWithCache(entClient, representativeScopeCache), cfg.Encryption.Key, logger),
 			DirectoryService:         directoryService,
 			PersonalUsageCache:       personalUsageCache,

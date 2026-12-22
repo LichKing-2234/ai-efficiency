@@ -12,19 +12,36 @@ import (
 )
 
 type Config struct {
-	Server       ServerConfig       `mapstructure:"server"`
-	Metrics      MetricsConfig      `mapstructure:"metrics"`
-	HTTPClient   HTTPClientConfig   `mapstructure:"http_client"`
-	DB           DBConfig           `mapstructure:"db"`
-	Redis        RedisConfig        `mapstructure:"redis"`
-	Prewarmer    PrewarmerConfig    `mapstructure:"prewarmer"`
-	Auth         AuthConfig         `mapstructure:"auth"`
-	Encryption   EncryptionConfig   `mapstructure:"encryption"`
-	Relay        RelayConfig        `mapstructure:"relay"`
-	Attribution  AttributionConfig  `mapstructure:"attribution"`
-	VersionCheck VersionCheckConfig `mapstructure:"version_check"`
-	Guides       GuidesConfig       `mapstructure:"guides"`
-	Directory    DirectoryConfig    `mapstructure:"directory"`
+	Server       ServerConfig         `mapstructure:"server"`
+	Metrics      MetricsConfig        `mapstructure:"metrics"`
+	HTTPClient   HTTPClientConfig     `mapstructure:"http_client"`
+	DB           DBConfig             `mapstructure:"db"`
+	Redis        RedisConfig          `mapstructure:"redis"`
+	Prewarmer    PrewarmerConfig      `mapstructure:"prewarmer"`
+	Auth         AuthConfig           `mapstructure:"auth"`
+	Encryption   EncryptionConfig     `mapstructure:"encryption"`
+	Relay        RelayConfig          `mapstructure:"relay"`
+	Attribution  AttributionConfig    `mapstructure:"attribution"`
+	VersionCheck VersionCheckConfig   `mapstructure:"version_check"`
+	Guides       GuidesConfig         `mapstructure:"guides"`
+	Directory    DirectoryConfig      `mapstructure:"directory"`
+	AutoWonder   AutoWonderTaskConfig `mapstructure:"autowonder"`
+}
+
+// AutoWonderTaskConfig binds one reviewed Relay billing policy to a trusted
+// AutoWonder deployment. Cost figures use millionths of the Relay billing unit.
+type AutoWonderTaskConfig struct {
+	Enabled                bool   `mapstructure:"enabled"`
+	IntegrationID          string `mapstructure:"integration_id"`
+	SigningSecret          string `mapstructure:"signing_secret"`
+	ProviderID             int    `mapstructure:"provider_id"`
+	ProviderOrigin         string `mapstructure:"provider_origin"`
+	GroupID                int64  `mapstructure:"group_id"`
+	Platform               string `mapstructure:"platform"`
+	Protocol               string `mapstructure:"protocol"`
+	Model                  string `mapstructure:"model"`
+	OperationMaximumMicros int64  `mapstructure:"operation_maximum_micros"`
+	GrantMaximumMicros     int64  `mapstructure:"grant_maximum_micros"`
 }
 
 // DirectoryConfig controls organization-directory sync behavior.
@@ -207,6 +224,17 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("relay.model", "claude-sonnet-4-20250514")
 	v.SetDefault("relay.default_group_id", "")
 	v.SetDefault("relay.owner_account_mutations_enabled", false)
+	v.SetDefault("autowonder.enabled", false)
+	v.SetDefault("autowonder.integration_id", "")
+	v.SetDefault("autowonder.signing_secret", "")
+	v.SetDefault("autowonder.provider_id", 0)
+	v.SetDefault("autowonder.provider_origin", "")
+	v.SetDefault("autowonder.group_id", 0)
+	v.SetDefault("autowonder.platform", "")
+	v.SetDefault("autowonder.protocol", "")
+	v.SetDefault("autowonder.model", "")
+	v.SetDefault("autowonder.operation_maximum_micros", 0)
+	v.SetDefault("autowonder.grant_maximum_micros", 0)
 	v.SetDefault("directory.auto_disable.enabled", false)
 	v.SetDefault("relay.owner_account_impersonation_enabled", false)
 	v.SetDefault("attribution.ledger_epoch", "shadow_v2")

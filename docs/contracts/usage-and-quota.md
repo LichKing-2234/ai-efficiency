@@ -10,6 +10,11 @@ Performance caches and prewarm generation are separate contracts. They may
 accelerate these responses but cannot change authorization or business
 semantics.
 
+Sub2API's admin usage lookup for a specific API key maps both `total_cost`
+and `actual_cost` into the relay usage row. Values come from their respective
+upstream fields. A missing or `null` `actual_cost` retains the numeric zero
+used by the existing usage row contract.
+
 ## Shared AI Usage Window
 
 Personal, Team, and selected-member AI Usage share one browser-profile

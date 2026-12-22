@@ -27,6 +27,12 @@ type AttributionUsagePool func(*sql.Selector)
 // AttributionUsagePoolCommit is the predicate function for attributionusagepoolcommit builders.
 type AttributionUsagePoolCommit func(*sql.Selector)
 
+// AutoWonderTaskGrant is the predicate function for autowondertaskgrant builders.
+type AutoWonderTaskGrant func(*sql.Selector)
+
+// AutoWonderTaskOperation is the predicate function for autowondertaskoperation builders.
+type AutoWonderTaskOperation func(*sql.Selector)
+
 // CommitCheckpoint is the predicate function for commitcheckpoint builders.
 type CommitCheckpoint func(*sql.Selector)
 

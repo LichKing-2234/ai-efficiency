@@ -310,6 +310,80 @@ var (
 			},
 		},
 	}
+	// AutoWonderTaskGrantsColumns holds the columns for the "auto_wonder_task_grants" table.
+	AutoWonderTaskGrantsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "public_id", Type: field.TypeString, Unique: true, Size: 36},
+		{Name: "integration_id", Type: field.TypeString, Size: 80},
+		{Name: "root_dispatch", Type: field.TypeString, Size: 19},
+		{Name: "user_id", Type: field.TypeInt},
+		{Name: "oidc_issuer", Type: field.TypeString, Size: 512},
+		{Name: "oidc_subject", Type: field.TypeString, Size: 255},
+		{Name: "token_valid_after", Type: field.TypeTime, Nullable: true},
+		{Name: "user_updated_at", Type: field.TypeTime},
+		{Name: "provider_id", Type: field.TypeInt},
+		{Name: "provider_version", Type: field.TypeInt64},
+		{Name: "provider_origin", Type: field.TypeString, Size: 255},
+		{Name: "relay_user_id", Type: field.TypeInt64},
+		{Name: "group_id", Type: field.TypeInt64},
+		{Name: "key_id", Type: field.TypeInt64},
+		{Name: "billing_bucket", Type: field.TypeEnum, Enums: []string{"wallet", "subscription"}},
+		{Name: "subscription_id", Type: field.TypeInt64},
+		{Name: "platform", Type: field.TypeString, Size: 80},
+		{Name: "protocol", Type: field.TypeString, Size: 80},
+		{Name: "model", Type: field.TypeString, Size: 255},
+		{Name: "budget_micros", Type: field.TypeInt64},
+		{Name: "operation_maximum_micros", Type: field.TypeInt64},
+		{Name: "reserved_micros", Type: field.TypeInt64, Default: 0},
+		{Name: "expires_at", Type: field.TypeTime},
+		{Name: "revoked_at", Type: field.TypeTime, Nullable: true},
+		{Name: "approved_at", Type: field.TypeTime},
+	}
+	// AutoWonderTaskGrantsTable holds the schema information for the "auto_wonder_task_grants" table.
+	AutoWonderTaskGrantsTable = &schema.Table{
+		Name:       "auto_wonder_task_grants",
+		Columns:    AutoWonderTaskGrantsColumns,
+		PrimaryKey: []*schema.Column{AutoWonderTaskGrantsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "autowondertaskgrant_integration_id_root_dispatch",
+				Unique:  true,
+				Columns: []*schema.Column{AutoWonderTaskGrantsColumns[2], AutoWonderTaskGrantsColumns[3]},
+			},
+		},
+	}
+	// AutoWonderTaskOperationsColumns holds the columns for the "auto_wonder_task_operations" table.
+	AutoWonderTaskOperationsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "operation_key", Type: field.TypeString, Size: 36},
+		{Name: "relay_operation_id", Type: field.TypeString, Unique: true, Size: 36},
+		{Name: "request_sha256", Type: field.TypeString, Size: 64},
+		{Name: "reserved_micros", Type: field.TypeInt64},
+		{Name: "admitted_at", Type: field.TypeTime},
+		{Name: "first_relay_request_id", Type: field.TypeString, Nullable: true, Size: 36},
+		{Name: "grant_id", Type: field.TypeInt},
+	}
+	// AutoWonderTaskOperationsTable holds the schema information for the "auto_wonder_task_operations" table.
+	AutoWonderTaskOperationsTable = &schema.Table{
+		Name:       "auto_wonder_task_operations",
+		Columns:    AutoWonderTaskOperationsColumns,
+		PrimaryKey: []*schema.Column{AutoWonderTaskOperationsColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "auto_wonder_task_operations_auto_wonder_task_grants_operations",
+				Columns:    []*schema.Column{AutoWonderTaskOperationsColumns[7]},
+				RefColumns: []*schema.Column{AutoWonderTaskGrantsColumns[0]},
+				OnDelete:   schema.NoAction,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "autowondertaskoperation_grant_id_operation_key",
+				Unique:  true,
+				Columns: []*schema.Column{AutoWonderTaskOperationsColumns[7], AutoWonderTaskOperationsColumns[1]},
+			},
+		},
+	}
 	// CommitCheckpointsColumns holds the columns for the "commit_checkpoints" table.
 	CommitCheckpointsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeInt, Increment: true},
@@ -1936,6 +2010,8 @@ var (
 		AttributionRequestClaimsTable,
 		AttributionUsagePoolsTable,
 		AttributionUsagePoolCommitsTable,
+		AutoWonderTaskGrantsTable,
+		AutoWonderTaskOperationsTable,
 		CommitCheckpointsTable,
 		CommitRewritesTable,
 		CredentialsTable,
@@ -1977,6 +2053,7 @@ var (
 )
 
 func init() {
+	AutoWonderTaskOperationsTable.ForeignKeys[0].RefTable = AutoWonderTaskGrantsTable
 	CommitCheckpointsTable.ForeignKeys[0].RefTable = RepoConfigsTable
 	CommitCheckpointsTable.ForeignKeys[1].RefTable = UsersTable
 	CommitRewritesTable.ForeignKeys[0].RefTable = RepoConfigsTable

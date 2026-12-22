@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
+	entuser "github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/representativescope"
 	"github.com/ai-efficiency/backend/internal/testdb"
@@ -352,7 +353,7 @@ func TestRepresentativeCannotTransferOutsideDepartment(t *testing.T) {
 	}
 }
 
-func TestRepresentativeCannotAddManagerOutsideDepartment(t *testing.T) {
+func TestRepresentativeCanAddManagerOutsideDepartment(t *testing.T) {
 	client := testdb.Open(t)
 	ownerID, otherID := seedUsers(t, client)
 	provider := newFakeProvider()
@@ -364,10 +365,105 @@ func TestRepresentativeCannotAddManagerOutsideDepartment(t *testing.T) {
 		t.Fatalf("Create() error = %v", err)
 	}
 
-	_, err = service.AddManager(context.Background(), ownerID, false, account.ID, otherID)
+	added, err := service.AddManager(context.Background(), ownerID, false, account.ID, otherID)
+	if err != nil || !added {
+		t.Fatalf("AddManager() = %v, %v, want added", added, err)
+	}
+	detail, err := service.Get(context.Background(), otherID, false, account.ID)
+	if err != nil {
+		t.Fatalf("new manager cannot read the account: %v", err)
+	}
+	found := false
+	for _, manager := range detail.Managers {
+		if manager.UserID == otherID && manager.Role == "manager" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("outside-department manager missing from %+v", detail.Managers)
+	}
+}
+
+func TestManagerSearchIsOpenButTransferSearchStaysDepartmentScoped(t *testing.T) {
+	client := testdb.Open(t)
+	ownerID, otherID := seedUsers(t, client)
+	provider := newFakeProvider()
+	seedProvider(t, client)
+	seedDepartmentMember(t, client, "department-alpha", "owner@example.com")
+	service := New(client, fakeResolver{provider}, fakeScope{departments: []string{"department-alpha"}}, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", nil)
+	account, err := createTestAccount(t, service, provisionRequest{name: "Alpha", actorUserID: ownerID})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	managers, err := service.SearchUserOptions(context.Background(), ownerID, false, account.ID, "other", "manager")
+	if err != nil || len(managers) != 1 || managers[0].ID != otherID {
+		t.Fatalf("manager candidates = %+v, %v; want outside-department user", managers, err)
+	}
+	transfer, err := service.SearchUserOptions(context.Background(), ownerID, false, account.ID, "other", "transfer")
+	if err != nil {
+		t.Fatalf("transfer candidates error = %v", err)
+	}
+	for _, candidate := range transfer {
+		if candidate.ID == otherID {
+			t.Fatalf("transfer candidates must stay department-scoped: %+v", transfer)
+		}
+	}
+}
+
+func TestManagerSearchRequiresOwner(t *testing.T) {
+	client := testdb.Open(t)
+	ownerID, otherID := seedUsers(t, client)
+	provider := newFakeProvider()
+	seedProvider(t, client)
+	service := New(client, fakeResolver{provider}, fakeScope{departments: []string{"department-alpha"}}, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", nil)
+	account, err := createTestAccount(t, service, provisionRequest{name: "Alpha", actorUserID: ownerID})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := service.AddManager(context.Background(), ownerID, false, account.ID, otherID); err != nil {
+		t.Fatalf("AddManager() error = %v", err)
+	}
+	_, err = service.SearchUserOptions(context.Background(), otherID, false, account.ID, "owner", "manager")
 	var permission *PermissionError
 	if !errors.As(err, &permission) {
-		t.Fatalf("AddManager() error = %v, want PermissionError", err)
+		t.Fatalf("SearchUserOptions() error = %v, want PermissionError", err)
+	}
+}
+
+func TestOrganizationAccountRemainsIneligibleAsManager(t *testing.T) {
+	client := testdb.Open(t)
+	ownerID, _ := seedUsers(t, client)
+	orgAccount, err := client.User.Create().
+		SetUsername("org-shadow").
+		SetEmail("org-shadow@invalid.account").
+		SetAuthSource("relay_sso").
+		SetLoginPolicy(entuser.LoginPolicySSOOnly).
+		Save(context.Background())
+	if err != nil {
+		t.Fatalf("create organization account identity: %v", err)
+	}
+	provider := newFakeProvider()
+	seedProvider(t, client)
+	service := New(client, fakeResolver{provider}, fakeScope{departments: []string{"department-alpha"}}, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", nil)
+	account, err := createTestAccount(t, service, provisionRequest{name: "Alpha", actorUserID: ownerID})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	_, err = service.AddManager(context.Background(), ownerID, false, account.ID, orgAccount.ID)
+	var validation *ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("AddManager() error = %v, want ValidationError", err)
+	}
+	options, err := service.SearchUserOptions(context.Background(), ownerID, false, account.ID, "org-shadow", "manager")
+	if err != nil {
+		t.Fatalf("SearchUserOptions() error = %v", err)
+	}
+	for _, candidate := range options {
+		if candidate.ID == orgAccount.ID {
+			t.Fatalf("organization account appeared as a manager candidate: %+v", options)
+		}
 	}
 }
 

@@ -34,6 +34,7 @@ describe('TeamAccountTransferDialog', () => {
     })
     await flushPromises()
 
+    expect(wrapper.findComponent(TeamAccountUserPicker).props('purpose')).toBe('transfer')
     wrapper.findComponent(TeamAccountUserPicker).vm.$emit('update:modelValue', 448)
     await flushPromises()
     await body().get('[data-testid="team-account-transfer-confirm-input"]').setValue('wrong')

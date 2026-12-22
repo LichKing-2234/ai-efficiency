@@ -750,14 +750,26 @@ type UserOption struct {
 	Email    string `json:"email"`
 }
 
-// SearchUserOptions finds people an account member may add as a manager. The
-// caller must already manage the account (administrators skip that check).
-func (s *Service) SearchUserOptions(ctx context.Context, actorUserID int, includeAll bool, accountID int, query string) ([]UserOption, error) {
+// SearchUserOptions finds people an account owner may pick for a manager grant
+// or an ownership transfer. Non-administrators must own the account. Manager
+// candidates are not limited by department; transfer candidates retain the
+// represented-department boundary for non-administrators. Administrators may
+// search without restriction.
+func (s *Service) SearchUserOptions(ctx context.Context, actorUserID int, includeAll bool, accountID int, query string, purposeArg ...string) ([]UserOption, error) {
+	purpose := "manager"
+	if len(purposeArg) > 0 {
+		purpose = strings.TrimSpace(purposeArg[0])
+	}
+	switch purpose {
+	case "", "manager", "transfer":
+	default:
+		return nil, &ValidationError{Message: "invalid user-options purpose"}
+	}
 	if _, err := s.loadAccount(ctx, accountID); err != nil {
 		return nil, err
 	}
 	if !includeAll {
-		if err := s.assertMember(ctx, actorUserID, accountID); err != nil {
+		if err := s.assertOwner(ctx, actorUserID, false, accountID); err != nil {
 			return nil, err
 		}
 	}
@@ -776,7 +788,7 @@ func (s *Service) SearchUserOptions(ctx context.Context, actorUserID int, includ
 	}
 
 	var allowed map[string]bool
-	if !includeAll {
+	if !includeAll && purpose == "transfer" {
 		account, err := s.loadAccount(ctx, accountID)
 		if err != nil {
 			return nil, err
@@ -883,9 +895,8 @@ func (s *Service) assertPersonUser(ctx context.Context, userID int) error {
 	return nil
 }
 
-// assertPersonInDepartment rejects targets outside the account's department for
-// non-administrators, so a representative cannot hand the account to someone
-// they do not represent.
+// assertPersonInDepartment limits non-administrator ownership transfers to the
+// account's department. Manager grants are not subject to this boundary.
 func (s *Service) assertPersonInDepartment(ctx context.Context, departmentID string, userID int) error {
 	user, err := s.client.User.Get(ctx, userID)
 	if err != nil {
@@ -1473,7 +1484,8 @@ func (s *Service) Credentials(ctx context.Context, actorUserID int, includeAll b
 	return &Credentials{Username: row.RelayUsername, Email: email, Password: password}, nil
 }
 
-// AddManager grants one user management access.
+// AddManager grants one user management access. Any individual account may be
+// added by the owner, regardless of directory department.
 func (s *Service) AddManager(ctx context.Context, actorUserID int, includeAll bool, accountID, userID int) (bool, error) {
 	if _, err := s.loadAccount(ctx, accountID); err != nil {
 		return false, err
@@ -1486,15 +1498,6 @@ func (s *Service) AddManager(ctx context.Context, actorUserID int, includeAll bo
 	}
 	if err := s.assertPersonUser(ctx, userID); err != nil {
 		return false, err
-	}
-	if !includeAll {
-		account, err := s.loadAccount(ctx, accountID)
-		if err != nil {
-			return false, err
-		}
-		if err := s.assertPersonInDepartment(ctx, account.DepartmentExternalID, userID); err != nil {
-			return false, err
-		}
 	}
 	exists, err := s.client.TeamAccountManager.Query().
 		Where(teamAccountManagerAccountID(accountID), teamAccountManagerUserID(userID)).

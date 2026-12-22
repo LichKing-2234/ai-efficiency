@@ -279,6 +279,7 @@ func TestAdminRelayProviderTestRouteRemoved(t *testing.T) {
 }
 
 func TestUserRelayProviderTestAllowsRegularUserOwnAPIKey(t *testing.T) {
+	const relayClientRequestID = "ea03ea85-3458-4171-8660-0ae445f4a074"
 	var responsesAuth string
 	var responsesModel string
 	var responsesPrompt string
@@ -325,6 +326,10 @@ func TestUserRelayProviderTestAllowsRegularUserOwnAPIKey(t *testing.T) {
 					"pages": 1,
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/groups/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"id": 5, "name": "Group Alpha", "platform": "openai",
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/responses":
 			responsesAuth = r.Header.Get("Authorization")
 			var body struct {
@@ -349,6 +354,7 @@ func TestUserRelayProviderTestAllowsRegularUserOwnAPIKey(t *testing.T) {
 				responsesPrompt = body.Input[0].Content[0].Text
 			}
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Client-Request-ID", relayClientRequestID)
 			json.NewEncoder(w).Encode(map[string]any{
 				"id":     "resp_test",
 				"object": "response",
@@ -404,7 +410,7 @@ func TestUserRelayProviderTestAllowsRegularUserOwnAPIKey(t *testing.T) {
 	}
 	resp := parseResponse(t, w)
 	data := resp["data"].(map[string]any)
-	if data["success"] != true || data["response"] != "pong" {
+	if data["success"] != true || data["response"] != "pong" || data["relay_client_request_id"] != relayClientRequestID {
 		t.Fatalf("unexpected response data: %#v", data)
 	}
 	if responsesAuth != "Bearer sk-user-openai" {
@@ -424,7 +430,8 @@ func TestUserRelayProviderTestAllowsRegularUserOwnAPIKey(t *testing.T) {
 		"model":    "gpt-5.4",
 	})
 	data = parseResponse(t, w)["data"].(map[string]any)
-	if data["success"] != false || !strings.Contains(fmt.Sprint(data["message"]), "empty assistant text") {
+	if data["success"] != false || !strings.Contains(fmt.Sprint(data["message"]), "empty assistant text") ||
+		data["relay_client_request_id"] != relayClientRequestID {
 		t.Fatalf("empty response data = %#v", data)
 	}
 
@@ -436,7 +443,8 @@ func TestUserRelayProviderTestAllowsRegularUserOwnAPIKey(t *testing.T) {
 		"model":    "gpt-5.4",
 	})
 	data = parseResponse(t, w)["data"].(map[string]any)
-	if data["success"] != false || !strings.Contains(fmt.Sprint(data["message"]), "terminal status") {
+	if data["success"] != false || !strings.Contains(fmt.Sprint(data["message"]), "terminal status") ||
+		data["relay_client_request_id"] != relayClientRequestID {
 		t.Fatalf("incomplete response data = %#v", data)
 	}
 
@@ -498,6 +506,10 @@ func TestUserRelayProviderTestUsesAnthropicMessagesEndpoint(t *testing.T) {
 					"pages": 1,
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/groups/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"id": 5, "name": "Group Alpha", "platform": "anthropic", "status": "active",
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/messages":
 			messagesAuth = r.Header.Get("Authorization")
 			messagesAPIKey = r.Header.Get("x-api-key")
@@ -854,6 +866,10 @@ func TestUserRelayProviderTestRequiresSelectedGroupAPIKey(t *testing.T) {
 					"pages": 1,
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/groups/6":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"id": 6, "name": "Group Beta", "platform": "openai", "status": "active",
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
 			chatCalled = true
 			w.Header().Set("Content-Type", "application/json")

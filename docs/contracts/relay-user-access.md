@@ -9,6 +9,134 @@ probes, or administrator subscription jobs.
 Authentication, local identity reconciliation, JWTs, and OAuth grants are
 defined in [`auth-and-oauth.md`](./auth-and-oauth.md).
 
+## AutoWonder Task Inference
+
+Setting `autowonder.enabled` registers the integration. Its deployment policy
+selects one reviewed Relay origin, provider, group, platform, protocol and
+model. It configures a conservative ceiling for any permitted request and a
+maximum employee grant amount. Amounts use millionths of Relay's billing
+unit. The ceiling must cover the model, group rates, supported request
+features and upstream routing. The operation claim is owned by AE and shared
+through its PostgreSQL database. Relay uses its ordinary text inference API
+and native request-correlation response header, with no AutoWonder-specific
+admission extension.
+
+An employee authenticates to AE and explicitly confirms
+`POST /api/v1/autowonder/task-grants` with the signed `intent`,
+`confirmed: true`, `budget_micros` and `expires_at`. The trusted AutoWonder
+server signs the integration, root dispatch and expected company OIDC issuer
+and subject. AE compares both OIDC values to the authenticated employee and
+resolves their current group, eligible personal Key and billing source. The
+grant keeps the exact AE employee, Relay user, provider version, origin,
+group, Key, model, protocol and wallet or subscription ID. A root dispatch has
+one immutable payer binding. Revocation through
+`DELETE /api/v1/autowonder/task-grants/:id` belongs to that AE employee. The
+maximum grant lifetime is 24 hours. The existing direct approval endpoint
+remains supported.
+
+The browser review flow uses the same authenticated employee session. Send
+`intent`, `budget_micros` and RFC3339 `expires_at` in the body of
+`POST /api/v1/autowonder/task-grants/preview`. AE reads current eligibility and
+returns a no-store response with the root dispatch, provider, group and Key IDs,
+the billing bucket and subscription ID (null for a wallet), model, protocol,
+budget, per-operation maximum and grant expiry. Preview creates no grant and
+sends no inference.
+
+The response also returns an opaque `preview_binding` and
+`preview_expires_at`. Its validity is at most two minutes and ends no later
+than the intent or requested grant. The signing key is derived from AE's
+server-only auth secret, independently from the shared AutoWonder assertion
+key. Send the same intent, budget and expiry with `confirmed: true` and the
+`preview_binding` to
+`POST /api/v1/autowonder/task-grants/approve-preview`. AE revalidates the
+current billing identity and grant terms before writing. A missing, expired
+or changed preview returns `409 TASK_GRANT_PREVIEW_CHANGED` when the intent
+and employee are otherwise eligible. The reviewed endpoint returns the same
+grant and receipt fields as direct approval. While the same review and grant
+are active, a repeated confirmation returns the original grant.
+
+### Browser handoff
+
+The trusted AutoWonder server posts `{"intent":"…"}` to
+`POST /api/v1/autowonder/task-reviews/start`. AE verifies the signed consent
+intent and returns `201` with a random `review_code` and `expires_at`. The
+43-character base64url review code is the only handoff value the browser
+needs. Each code expires after at most ten minutes. AE uses the shared
+Redis auth-state store to keep the integration, root dispatch, employee
+OIDC identity and review deadline under a digest of the code. The signed
+intent and employee Key are absent from the browser handoff and Redis
+review state.
+
+The employee uses their authenticated AE session for these endpoints:
+
+- `POST /api/v1/autowonder/task-reviews/resolve` takes `review_code` and
+  returns `root_dispatch`, `review_expires_at`, `operation_maximum_micros`
+  and `grant_maximum_micros`. AE checks the current employee's OIDC issuer
+  and subject before showing task details.
+- `POST /api/v1/autowonder/task-reviews/preview` takes `review_code`,
+  `budget_micros` and RFC3339 `expires_at` and returns the same billing
+  terms and proof as direct grant preview. Its proof also expires by the
+  review code deadline. The requested grant can outlive the review.
+- `POST /api/v1/autowonder/task-reviews/approve` takes those exact inputs
+  with `confirmed: true` and `preview_binding`. It rechecks the employee
+  and Relay eligibility and returns `{"status":"approved"}` only after
+  the reviewed grant commits. The browser response carries no receipt.
+
+The trusted AutoWonder server posts `intent` and `review_code` to
+`POST /api/v1/autowonder/task-reviews/result`. The intent must be valid
+and cover the same integration, root dispatch and employee. Before
+PostgreSQL commits the exact confirmed terms, the result is
+`{"status":"pending"}`. After commit, AE returns `status: "approved"`
+with a fresh `binding_receipt`. A new code can recover an active, previously
+approved grant for the same integration, root and current OIDC employee
+after a lost response. If the new code already has confirmation terms, they
+must match that grant. The result endpoint reads the committed grant and
+signs its current receipt.
+These APIs return no-store responses. Expired or mismatched codes return
+404, and changed preview terms return 409.
+
+AE returns a `binding_receipt` only in its authenticated, `no-store` approval
+response. AutoWonder verifies the receipt before binding the approved grant to
+its persisted root dispatch. The receipt uses HS256 and the integration
+signing key, with issuer set to that integration ID, audience
+`autowonder:ae-task-grant`, the decimal root dispatch in `sub`, and
+`kind=grant`. Its remaining claims are the verified `employee_issuer` and
+`employee_subject`, canonical UUIDv4 `grant_id`, `model`, `protocol`,
+`budget_micros`, and the integer epoch seconds `grant_expires_at`, `iat`,
+and `exp`. The receipt expires within five minutes and expires no later
+than the grant. An exact, still-active approval replay returns the same
+immutable grant and signs a fresh receipt. The receipt does not grant
+inference access or contain Relay credentials.
+
+The AutoWonder server calls `POST /api/v1/autowonder/inference` with a
+dedicated signed Bearer assertion and the verbatim model JSON. Assertions use
+HS256, a configured integration issuer, the exact audience
+`ai-efficiency:autowonder-task`, root dispatch in `sub`, `iat`, `exp`, and at
+most five minutes of validity. A consent assertion has `kind=consent`,
+`employee_issuer` and `employee_subject`. An inference assertion has
+`kind=execute`, the grant UUIDv4 in `grant_id`, a stable UUIDv4 in
+`operation_key`, and `request_sha256` for the exact request body.
+AutoWonder's server keeps the assertion signing secret and execution
+identity mapping. AE keeps the employee's Relay Key.
+
+Before sending, AE rechecks the employee, provider version, Key, group,
+model and billing source. PostgreSQL reserves the configured ceiling and
+records one UUIDv7 for the logical operation in the same transaction. Only
+the claimant that commits the new operation sends a single HTTP POST. AE uses
+the canonical Relay text paths, disables redirects and does not retransmit
+an admitted operation. Its stored UUIDv7 is also sent as `X-Request-ID` for
+best-effort tracing, as an ingress proxy can rewrite this header. AE stores
+the native Relay-generated UUIDv4 `X-Client-Request-ID` before returning JSON
+or streaming events. The existing AE-to-AutoWonder operation and replay
+headers remain compatible. A repeated operation returns the original Relay
+request ID when known, or an outcome requiring reconciliation otherwise;
+the reservation remains held. The Relay usage ledger supplies the final
+charge and billing source. Lack of a response or usage row does not establish
+that the operation never executed. AE prevents multiple submissions of the
+same logical operation across replicas and restarts; Relay may manage its own
+upstream attempts internally. Revocation prevents subsequent admissions.
+Requests admitted before revocation can complete.
+
 ## Provider Authority and Runtime
 
 DB-backed Relay Provider rows are the normal source for user-facing provider
@@ -59,8 +187,10 @@ without a Relay binding receives an empty provider list and an explanatory
 message rather than invented access.
 
 For each enabled provider, AI Efficiency reads the current Relay user's API
-keys and allowed Access Groups. A group is exposed only when it has a stable ID
-and platform. Each group summary contains:
+keys and allowed Access Groups. Every returned key must declare the requested
+Relay user as its owner. A missing or different owner fails the entire key
+read, including when it appears on a later page. A group is exposed only when
+it has a stable ID and platform. Each group summary contains:
 
 - Stable ID, display name, and platform.
 - Current supported protocols and one recommended protocol.
@@ -263,11 +393,20 @@ A Connection Test result is bound to exactly this identity:
 provider + Access Group + current personal key + model + protocol
 ```
 
-The backend revalidates current group membership, protocol support, and the
-active group-scoped personal key for every request. Omitting protocol selects
-the current recommendation; an explicitly unsupported protocol is rejected.
-The test sends one small non-streaming `Reply with OK` request through the
-selected protocol with no retry and no fallback.
+Before sending the test, the backend checks the local employee's Relay status
+and the provider's enabled state. It checks the current Relay identity,
+membership, and selected group's status and protocol capabilities through
+the upstream reads. The provider's admin credential must be able to read the
+selected Group by ID. It skips disabled, expired, malformed, or wrong-group
+personal keys. Older responses can omit lifecycle status or a Key's top-level
+group ID. A missing Key owner or contradictory group evidence is rejected.
+Local account and provider authorization are checked again immediately
+before building the user-scoped client. Relay still enforces changes after
+these reads, including credential revocation, quota, and network policy at
+request admission. Omitting protocol selects the current recommendation.
+An explicitly unsupported protocol is rejected. The test sends one small
+non-streaming `Reply with OK` request using the selected protocol with no
+retry and no fallback.
 
 Success requires all of these facts:
 
@@ -282,7 +421,19 @@ Success requires all of these facts:
 HTTP success without valid terminal evidence or assistant text is failure.
 The Relay adapter owns protocol endpoint selection, payload/headers, terminal
 parsing, and a bounded upstream error body. AI Efficiency performs no protocol
-retry or automatic fallback.
+retry or automatic fallback. The connection probe also refuses HTTP redirects
+so a personal key is sent only to the configured Relay endpoint.
+
+The Connection Test API and page show the optional `relay_client_request_id`
+when the configured Relay returns one canonical UUIDv4 in the
+`X-Client-Request-ID` response header. It is omitted on redirects. The field
+remains available on other HTTP errors and failures to read or
+validate the response body. It carries only the server's correlation value.
+Relay operators can use it to locate the corresponding request and check
+settlement separately. If the connection ends before Relay provides this
+identifier, settlement can remain unknown and must be reconciled before
+replaying the same work. The Connection Test continues to use one fixed probe
+with the selected personal key.
 
 Claude/Anthropic Messages and OpenAI Responses probes may carry the exact
 official-client-compatible identity profile currently required by Relay
