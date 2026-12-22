@@ -1951,6 +1951,40 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
 	})
 
+	it('closes the account draft when the refreshed mapping is locked and reopens with the new target', async () => {
+		const account = { ...plan.assignments[0].accounts[0], id: 77, name: 'Account Delta' }
+		const pool = (id: number) => ({
+			target_group_id: id, current: [account], desired: [{ account_id: account.id, priority: 1 }], drift: false,
+		})
+		const mapping = { ...treeMapping(9, 'Department Alpha'), account_pools: [pool(101)] }
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			await wrapper.get('[data-testid="manage-accounts-9"]').trigger('click')
+			const oldSave = wrapper.get('[data-testid="save-desired-accounts-9"]')
+			relayPlanning.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [{ ...mapping, alignment: 'operating' }] } } })
+			await treeButton(wrapper, /^Refresh mappings$/).trigger('click')
+			await flushPromises()
+			expect(wrapper.find('#relay-account-panel').exists()).toBe(false)
+			await oldSave.trigger('click')
+			expect(relayPlanning.saveRelayDesiredAccounts).not.toHaveBeenCalled()
+			expect(wrapper.get('[data-testid="manage-accounts-9"]').attributes('disabled')).toBeDefined()
+
+			const recovered = { ...mapping, group_ids: [102], account_pools: [pool(102)] }
+			relayPlanning.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [recovered] } } })
+			relayPlanning.saveRelayDesiredAccounts.mockResolvedValue({ data: { data: recovered } })
+			await treeButton(wrapper, /^Refresh mappings$/).trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="manage-accounts-9"]').trigger('click')
+			await wrapper.get('[data-testid="save-desired-accounts-9"]').trigger('click')
+			await flushPromises()
+			expect(relayPlanning.saveRelayDesiredAccounts).toHaveBeenCalledExactlyOnceWith(9, {
+				'102': [{ account_id: 77, priority: 1 }],
+			})
+		} finally {
+			wrapper.unmount()
+		}
+	})
+
 	it('defaults an existing managed user to Move Here and exposes Add Additionally', async () => {
 		const mapping = {
 			id: 9,
@@ -2498,14 +2532,15 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
-	it.each(['available', 'locked', 'removed', 'preview fails', 'list unavailable', 'late details', 'write fails'])('uses the write refresh for queued tree selections (%s)', async (state) => {
+	it.each(['available', 'locked', 'removed', 'preview fails', 'list unavailable', 'list unavailable with a drawer', 'late details', 'write fails', 'cancel queued selection'])('uses the write refresh for queued tree selections (%s)', async (state) => {
 		window.history.replaceState({}, '', '/?view=tree&safe=0')
-		const movesAccount = state === 'available' || state === 'list unavailable' || state === 'late details'
+		const listFails = state === 'list unavailable' || state === 'list unavailable with a drawer'
+		const movesAccount = state === 'available' || listFails || state === 'late details'
 		const a = treeMapping(9, 'Department Alpha')
 		const account = { ...plan.assignments[0].accounts[0], id: 88, name: 'Account Beta' }
 		const accountPools = (moved: boolean) => [
-			{ target_group_id: 102, current: moved ? [] : [account], desired: [], drift: false },
-			{ target_group_id: 103, current: moved ? [account] : [], desired: [], drift: false },
+			{ target_group_id: 102, current: moved ? [] : [account], desired: moved ? [] : [{ account_id: account.id, priority: 1 }], drift: false },
+			{ target_group_id: 103, current: moved ? [account] : [], desired: moved ? [{ account_id: account.id, priority: 1 }] : [], drift: false },
 		]
 		const b = {
 			...treeMapping(10, 'Department Beta'),
@@ -2516,6 +2551,8 @@ describe('RelayPlanningView', () => {
 		const prefetchB = deferredValue<ReturnType<typeof treePlanResponse>>()
 		let bPrefetchStarted = false
 		let aWritten = false
+		let refreshSignal: AbortSignal | undefined
+		const refreshA = deferredValue<ReturnType<typeof treePlanResponse>>()
 		let bWrites = 0
 		const latestB = { ...b, member_assignments: { '1': 102 }, member_sources: { '1': 42 } }
 		const afterRename = treePlanResponse(a)
@@ -2542,8 +2579,12 @@ describe('RelayPlanningView', () => {
 			}
 			return response
 		}
-		api.previewRelayReplan.mockImplementation(async (id: number, request: { assignments?: RelayPlanningAssignment[] }) => {
+		api.previewRelayReplan.mockImplementation(async (id: number, request: { assignments?: RelayPlanningAssignment[] }, signal?: AbortSignal) => {
 			if (id === a.id) {
+				if (aWritten && state === 'cancel queued selection') {
+					refreshSignal = signal
+					return refreshA.promise
+				}
 				if (aWritten) return structuredClone(afterRename)
 				return treePlanResponse(a, request.assignments)
 			}
@@ -2578,6 +2619,10 @@ describe('RelayPlanningView', () => {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
 			await renameTreeFixtureGroup(wrapper, 9, 'Committed Alpha')
+			if (state === 'list unavailable with a drawer') {
+				await treeButton(wrapper.get('[data-testid="relay-tree-inspector"]'), /^账号$/).trigger('click')
+				expect(wrapper.find('[data-testid="save-desired-accounts-9"]').exists()).toBe(true)
+			}
 			await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
 			await wrapper.get('[data-testid="tree-group-10-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
 			if (movesAccount) {
@@ -2589,7 +2634,7 @@ describe('RelayPlanningView', () => {
 
 			api.executeRelayReplan.mockImplementation(async (id: number) => {
 				if (id === a.id) {
-					mappingReadUnavailable = state === 'list unavailable'
+					mappingReadUnavailable = listFails
 					return writeA.promise
 				}
 				bWrites += 1
@@ -2621,18 +2666,41 @@ describe('RelayPlanningView', () => {
 			await flushPromises()
 
 			expect(api.executeRelayReplan.mock.calls.map(([id]: [number]) => id)).toEqual(movesAccount ? [9, 10, 10] : [9, 10])
+			if (state === 'cancel queued selection') {
+				expect(refreshSignal).toBeInstanceOf(AbortSignal)
+				await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+				expect(refreshSignal?.aborted).toBe(false)
+				refreshA.resolve(afterRename)
+				await flushPromises()
+				expect(wrapper.get('[data-testid="tree-group-9-0"]').element.closest('[data-active="true"]')).not.toBeNull()
+				expect(treeButton(inspector, /^应用改动$/).attributes('disabled')).toBeUndefined()
+				return
+			}
 			if (state === 'late details') {
 				oldDetails.resolve({ data: { data: { items: [a, b] } } })
 				await flushPromises()
 			}
-			if (state === 'list unavailable') {
+			if (listFails) {
 				expect(wrapper.get('[data-testid="tree-baseline-retry"]').text()).toContain('重试')
+				expect(wrapper.find('#relay-account-panel').exists()).toBe(false)
+				const accountsButton = treeButton(inspector, /^账号$/)
+				await accountsButton.trigger('click')
+				expect(accountsButton.attributes('disabled')).toBeDefined()
+				expect(wrapper.find('#relay-account-panel').exists()).toBe(false)
+				expect(api.saveRelayDesiredAccounts).not.toHaveBeenCalled()
 				expect(api.previewRelayReplan.mock.calls.filter(([id, , signal]: [number, object, AbortSignal?]) => id === 10 && signal)).toHaveLength(1)
 				expect(treeButton(inspector, /^\+ 新增分组$/).attributes('disabled')).toBeDefined()
 				mappingReadUnavailable = false
 				await wrapper.get('[data-testid="tree-baseline-retry"]').trigger('click')
 				await flushPromises()
 				expect(wrapper.find('[data-testid="tree-baseline-retry"]').exists()).toBe(false)
+				await treeButton(inspector, /^账号$/).trigger('click')
+				api.saveRelayDesiredAccounts.mockResolvedValue({ data: { data: null } })
+				await wrapper.get('[data-testid="save-desired-accounts-10"]').trigger('click')
+				await flushPromises()
+				expect(api.saveRelayDesiredAccounts).toHaveBeenCalledExactlyOnceWith(10, {
+					'102': [], '103': [{ account_id: 88, priority: 1 }],
+				})
 			}
 			if (movesAccount) {
 				expect(inspector.text()).toContain('Department Beta')
@@ -2660,6 +2728,7 @@ describe('RelayPlanningView', () => {
 		} finally {
 			wrapper.unmount()
 			prefetchB.resolve(treePlanResponse(b))
+			refreshA.resolve(afterRename)
 			oldDetails.resolve({ data: { data: { items: [a, b] } } })
 			await flushPromises()
 			window.history.replaceState({}, '', '/')
@@ -2683,6 +2752,27 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 		expect(toast).not.toHaveBeenCalled()
 		expect(relayPlanning.previewRelayReplan).not.toHaveBeenCalled()
+	})
+
+	it('suppresses a detached execution notice if the refresh returns after unmount', async () => {
+		window.history.replaceState({}, '', '/?view=list')
+		const { wrapper, relayPlanning } = await mountView()
+		await fillAndPreview(wrapper)
+		await wrapper.get('[data-testid="open-execution-confirmation"]').trigger('click')
+		await flushPromises()
+		const refresh = deferredValue<{ data: { data: { items: [] } } }>()
+		relayPlanning.executeRelayPlan.mockRejectedValueOnce(Object.assign(new Error('synthetic request timeout'), { code: 'ETIMEDOUT' }))
+		relayPlanning.listRelayGroupMappings.mockClear().mockImplementationOnce(() => refresh.promise)
+		const info = vi.spyOn(ElMessage, 'info')
+		await wrapper.get('[data-testid="confirm-execution"]').trigger('click')
+		await flushPromises()
+		expect(relayPlanning.listRelayGroupMappings).toHaveBeenCalledTimes(1)
+		wrapper.unmount()
+		window.history.replaceState({}, '', '/')
+		refresh.resolve({ data: { data: { items: [] } } })
+		await flushPromises()
+		expect(info).not.toHaveBeenCalled()
+		expect(relayPlanning.executeRelayPlan).toHaveBeenCalledTimes(1)
 	})
 
 	it.each(['operating', 'retry', 'legacy retry'])('revalidates a shared tree prefetch when the selected mapping becomes %s', async (state) => {

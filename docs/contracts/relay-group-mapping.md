@@ -56,7 +56,9 @@ batch proceeds with its reviewed writes and required preflight reads even
 when the operator selects another mapping or leaves the page. A queued
 selection uses the refreshed mapping after the batch. If the post-write
 mapping read fails, the workbench keeps the draft locked and offers a refresh
-from the latest baseline before edits can resume.
+from the latest baseline before edits can resume. A confirmed tree batch
+closes the independent account editor when it affects that mapping. Reopening it initializes a draft
+from the current unlocked mapping, and saving requires that same baseline.
 
 The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
 local index. Group alignment and account counts are unknown until the full
