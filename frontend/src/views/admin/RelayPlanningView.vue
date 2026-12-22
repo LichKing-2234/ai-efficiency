@@ -26,6 +26,7 @@ import {
   searchRelayPlanningAccounts,
 	searchRelayPlanningUsers,
 	relayPlanningContainment,
+	relayPlanningHasLegacyRetry,
 	type RelayPlanningAccount,
 	type RelayPlanningAccountIntent,
 	type RelayPlanningCandidate,
@@ -290,11 +291,11 @@ function containmentMode(mapping: RelayPlanningMapping) {
 
 function canOmitTreeGlobalRank(mapping: RelayPlanningMapping | undefined) {
 	return treeMode.value && treeSafeMode.value && mapping?.status === 'active' && !mapping.active_operation
-		&& containmentMode(mapping) === 'none' && mapping.alignment !== 'operating'
+		&& !relayPlanningHasLegacyRetry(mapping) && mapping.alignment !== 'operating'
 }
 
 function matchesTreePrefetchBaseline(mapping: RelayPlanningMapping, current: RelayPlanningMapping) {
-	return current.status === 'active' && !current.active_operation
+	return current.status === 'active' && !current.active_operation && !relayPlanningHasLegacyRetry(current)
 		&& current.baseline_revision === mapping.baseline_revision && current.updated_at === mapping.updated_at
 }
 

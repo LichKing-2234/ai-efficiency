@@ -170,6 +170,12 @@ function operationEntryNeedsRetry(entry: Record<string, string>): boolean {
 	return Boolean(entry.error || entry.status === 'failed' || entry.subscription === 'failed' || entry.source_removal === 'failed' || entry.api_keys?.includes(':failed:'))
 }
 
+export function relayPlanningHasLegacyRetry(mapping: RelayPlanningMapping): boolean {
+	const state = mapping.operation_state ?? {}
+	return state.operation?.status === 'needs_retry'
+		|| Object.entries(state).some(([key, entry]) => key !== 'operation' && operationEntryNeedsRetry(entry))
+}
+
 export function relayPlanningContainment(mapping: RelayPlanningMapping): RelayPlanningContainment {
 	if (mapping.status !== 'needs_retry') return { mode: 'none' }
 	const state = mapping.operation_state ?? {}

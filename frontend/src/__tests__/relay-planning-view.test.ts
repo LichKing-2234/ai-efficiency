@@ -2637,7 +2637,7 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.previewRelayReplan).not.toHaveBeenCalled()
 	})
 
-	it.each(['operating', 'retry'])('revalidates a shared tree prefetch when the selected mapping becomes %s', async (state) => {
+	it.each(['operating', 'retry', 'legacy retry'])('revalidates a shared tree prefetch when the selected mapping becomes %s', async (state) => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const [a, b, c] = [treeMapping(9, 'Department Alpha'), treeMapping(10, 'Department Beta'), treeMapping(11, 'Department Gamma')]
 		const heldB = deferredValue<ReturnType<typeof treePlanResponse>>()
@@ -2660,7 +2660,7 @@ describe('RelayPlanningView', () => {
 				? { ...b, alignment: 'operating', active_operation: { ...interruptedOperation, lifecycle: 'applying' } }
 				: {
 					...b,
-					status: 'needs_retry',
+					status: state === 'legacy retry' ? 'active' : 'needs_retry',
 					member_assignments: { '2': 102 },
 					member_sources: { '2': 42 },
 					operation_state: {
