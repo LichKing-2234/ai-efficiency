@@ -84,7 +84,7 @@ advance_ae_delivery --head "$FLOW_HEAD" --record "$R/original-01.json" --seal "$
 
 本机按角色核对证据。应用检出、状态位置、执行主体、日志头、请求与回执（含规范正文和整帧摘要）、v1 运行编号和已知制品等事实不能充当新审批或新外证。首次提交的旧发布、起点观察、跨平台映射、验收实例及逐步证明也必须各有独立原件。后续按同一订单引用已冻结的旧发布和映射、再次使用完全相同的实例，沿用原件。调度回放时恢复这些约束。
 
-以下材料自本单可知时起保留原来的用途。若早先已把它们用作外证，发现冲突的当关即停。已知冲突的批准不会写入 `sent`。
+以下材料自本单可知时起保留原来的用途。若早先已把它们用作外证，发现冲突的当关即停。已知冲突的批准不会写入 `sent`。同一停点的 `flow --status` 成功回包也是本单已知记录。调度按当时的头和 `steps=0` 还原完整正文及单 LF 帧，覆盖步数用完时尚未发出请求、等待批准、已发待补件和已见原件的阶段。补齐旧发行原件后仍保留补件前的状态。读取状态本身不写日志。
 
 - 完整证明记录及其集合都按规范正文和单 LF 帧登记。例如两轮 CI 的触发信息、作业表及每项作业，实拉事件和运行观察，只读续领和服务端预演的逐项证明，实跑副本清单和每个副本的记录。即使来自同一回执，事件也不能给对应的运行观察作证。审批、外部回执、内部逐项证明都适用，文件和双通道规则相同。旧发布原件仍保留自己的锚。逐项检查只登记完整记录，不给数量、名称、空列表或单个 HTTP 状态码新增限制。v1 已保留的身份（含空列表的规范正文摘要）仍按原规则核对。
 - 首次登记完整的起始 `scope`、请求输入、资源导出和评估结果。探针按规格、容器组、单个容器和每个容器的请求与上限组合核对。资源规则按规则组、每条规则、适用范围和配额状态核对。核算表逐项比对上限、使用量、保留量、探针用量和余额。重读历史时按当时的导出复算，新的观察仍按当前时间检查。单个计量值和普通名称列表不会单独占用证明。
@@ -116,9 +116,9 @@ advance_ae_delivery --head "$FLOW_HEAD" --record "$R/original-01.json" --seal "$
 | 动作 | 依赖与原件 |
 | --- | --- |
 | `implement` | 起点及本次工具对照、变异通过后才交接。返回 `commit tree session taskId dispatchId`，收件时核任务、派发和会话标识，核候选实际树及起点祖先覆盖。 |
-| `freeze` | 独立提供 `suite round implementation`。`$R/suite.json` 是[本单冻结套件](ae-assurance-v1.md#开发前和构建后)，`suite` 为其字节摘要，`round` 为新轮次，`implementation` 为 v1 索引中的实现来源。首次冻结和每次 `renew-round` 都先核套件归属、用例和步骤格式、验收条件正反映射与完整覆盖，再派发评审。正式订单仍逐项核对，并绑定同一份套件原始字节。 |
-| `review-first`、`review-second` | 两者只取相同的冻结输入。各自返回 `source`，先封存再分享。实现者、评审的 `actor` 是去掉 `orca_session_id:` 前缀后 UUID 字符串的 `fingerprint`。比对实施与冻结来源时，同一 UUID 可带或不带此前缀。`taskId`、`dispatchId` 须逐字相同。续核仍绑定原实现来源和原件字节。原件放在 `$R/reviews-<round 去前缀后的 64 位>`，沿用[双审格式](ae-assurance-v1.md#独立双审)。实现和每份初审来源在收到时即核任务、会话、绝对原件路径格式、准入模型、映射、时序和报告。每增加一份就核对已知来源及内容的独立性，两种评审模型须不同。裁决时再核全套原件。 |
-| `build`、`inspect-artifact` | 构建返回 `repository commit tree build index images`。`images` 按平台列子摘要。独立检查者从制品原件复核，返回 `artifact order`，前者逐项核构建，后者是正式 v1 订单。异平台验收固定同一构建、OCI 索引和两个子摘要。 |
+| `freeze` | 独立提供 `suite round implementation`。`$R/suite.json` 是[本单冻结套件](ae-assurance-v1.md#开发前和构建后)，`suite` 为其字节摘要，`round` 为新轮次，`implementation` 为 v1 索引中的实现来源。首次冻结和每次 `renew-round` 都先核套件归属、用例和步骤格式、验收条件正反映射与完整覆盖，再派发评审。按冻结顺序取全部用例 ID 组成数组，保留 v1 的 `coverage` 摘要及该完整数组的单 LF 帧摘要。其他名称列表和用例数量不受这项检查影响。正式订单仍逐项核对，并绑定同一份套件原始字节。 |
+| `review-first`、`review-second` | 两者只取相同的冻结输入。各自返回 `source`，先封存再分享。实现者、评审的 `actor` 是去掉 `orca_session_id:` 前缀后 UUID 字符串的 `fingerprint`。比对实施与冻结来源时，同一 UUID 可带或不带此前缀。`taskId`、`dispatchId` 须逐字相同。续核仍绑定原实现来源和原件字节。跨轮核对每个已完成的 `dispatchId`，对应任务、会话和已锚定的进程不得改变。原件放在 `$R/reviews-<round 去前缀后的 64 位>`，沿用[双审格式](ae-assurance-v1.md#独立双审)。实现和每份初审来源在收到时即核任务、会话、绝对原件路径格式、准入模型、映射、时序和报告。每增加一份就核对已知来源及内容的独立性，两种评审模型须不同。裁决时再核全套原件。 |
+| `build`、`inspect-artifact` | 构建返回 `repository commit tree build index images`。`images` 按平台列子摘要。独立检查者从制品原件复核，返回 `artifact order`，前者逐项核构建，后者是正式 v1 订单。异平台验收固定同一构建、OCI 索引和两个子摘要。首轮 `observe` 和每次 `recheck` 都须复引正式订单的完整映射及其原证，单平台订单不得添映射。即使观察过期，增删或改变映射也在收件时以 `candidate-build-mismatch` 停止。回放按各命令当时的 v1 头逐段核对 `consume.sources`，拒绝记录仍保留原件的用途。 |
 | `observe`、`dry-run` | 取得新 `live export`，运行 `compare resources plan`。再独立核准预演交接，`data` 直接用 [v1 预演回执](ae-delivery.md#验证已获准的服务端预演)，实际调用 `admission`。 |
 | `assign`、`measure`、`resume-read` | 按原顺序核每步 `instance`，再 `claim`。执行器只收本步标识、领取编号、实例及执行器摘要，不给答案。`measure` 返回 [v1 result](ae-delivery.md#领取记录和续跑)，以 `finish` 记录实测、失败、未发或未知。写入的指派与执行都须精确人工核准。仅已知失败或未发的只读停点可经独立核准取得 `instance proof`，由原 `resume` 续领。未知、写入、缺证明或不等价均停。 |
 | `independent-check`、`adjudicate` | 独验方与实施、评审、实测方分离，核原始测量及副作用。返回 `acceptance`（订单摘要、v1 头）、`measurements`（有序回执摘要列的 `fingerprint`）和 `checks`。逐 AC 给 `positive negative evidence`，保持冻结用例集合和顺序。独立人工裁定后交回 `anchor`，核 `index.json`、`decision.json` 和三方原件，实跑 `assure --application`。 |
@@ -151,6 +151,7 @@ advance_ae_delivery --head "$FLOW_HEAD" --record "$R/original-01.json" --seal "$
 
 - 原子写入沿用 [v1 日志](delivery/journal.py)。`state/flow` 锁住整单，含请求、审批、受理与回执链。`state/v1` 独立记录原门禁。每个本地动作先记录输入绑定，再核退出码、完整响应、业务含义与 v1 实际头。交接前后复核版本与原件。禁止截尾、复制日志、换目录、改锚或重领已有动作。
 - 发布受本轮实拉、回退外证和挑战的 300 秒窗口及更早的回退截止限制。仅在尚未发出且窗口过期，或 `gate` 已明确拒绝过期观察时进入续核。新 `renew-dry-run` 和 `renew-round` 都要独立人工核准。原实现和套件不变，新轮次、新头、新双审原件按[重检要求](ae-assurance-v1.md#已领取挑战或已完成重检)再走独验、裁定、业务检查、实拉、回退、`merge` 和 `gate`，不重做业务写入、构建、PR 或合入。
+- v1 的 `stale-or-future-evidence` 同时表示过期、未来或时间类型错误。调度保留原始拒绝及两侧消耗记录，按原回执和 v1 日志中的合并、消耗与拒绝时点确认过期。重启不会把当时的未来时间改判为过期。仅对超过 300 秒的观察或挑战确认过期。两侧时间都须为正整数且不晚于该次回执。仍在有效期内的观察须晚于初始事实，并在本次观察开始后取得（允许同秒）。即使挑战已过期，也须核对目标、挑战、受管与实跑清单、构建和有效资源规则。时间错误、范围错误或漂移时不发起续核。
 - 未发出的 `recheck` 或 `publish` 到期时，工具记录 `expired`，丢弃本次针对旧请求的文件。保管新调度头，按新请求摘要取得新审批及锚，再用上面的 `--head --record --seal` 方式续交。可继续走文件或切换到双通道。历史到期记录不影响当前请求，旧批准不能批准新请求。
 - `flow-busy`、头不一致、原件冲突、候选或资源漂移、子进程结果不确定、超时均停止。先保留现场和已有证据。`invoke` 没有可核验完成记录时不可自动重试。已受理的外部动作只取原回执。若状态和原件不能相互证明，由持有人独立处理，不重置状态。
 - `--status` 成功只说明读到当前状态。执行成功区分 `test-complete` 与 `handoffs-verified`。所有响应都是 `deployment_authorized=false`。工具使用显式受信通道或独立文件锚，不认证真实签发身份，不能防御同时控制原件、两条通道和本机状态的人。`lane=test` 只认 `fixture`，`lane=handoff` 拒绝这种审批。普通 CI 只运行合成替身，不调用真实模型、SCM 或发布设施。

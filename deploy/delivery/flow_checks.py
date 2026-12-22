@@ -1,7 +1,8 @@
 """Meaning of a successful child process, independent of its exit code."""
 from .acceptance import Progress
 from .assurance import CRITERIA
-from .common import canonical, digest, envelope, fields, fingerprint, read, require, response_bytes
+from .common import (MAX_AGE, canonical, digest, envelope, envelope_fields, fields, fingerprint, read,
+                     require, response_bytes)
 from .experiments import MUTATIONS
 from .journal import locked
 from .resources import assessment, resource_records
@@ -49,6 +50,40 @@ def verify_resources(run, files, result, *, replay):
     run.bind(*resource_records(report))
     if applied:
         run.bind(applied, *applied)
+
+
+def verify_expiry(run, order, initial, reply, merged, reason):
+    """A v1 time rejection alone does not distinguish stale from invalid."""
+    consume, rejected = run.v1_tail
+    challenge, since, now = merged["data"]["challenge"], merged["at"], rejected["at"]
+    require(merged["action"] == "merge" and consume["action"] == "consume" and rejected["action"] == "rejected"
+            and consume["previous"] == fingerprint(merged) and rejected["previous"] == fingerprint(consume)
+            and consume["data"]["challenge"] == rejected["data"]["challenge"] == challenge
+            and rejected["data"]["reason"] == reason and since <= reply.sent <= reply.at <= consume["at"] <= now
+            and now <= run.at and all(consume["data"][k] == v["evidence"] for k, v in reply.data.items()),
+            "unexpected-v1-event")
+    # Use the original receipt and gate clocks on replay. An invalid second
+    # input cannot be hidden behind expiry of the first or of the challenge.
+    times = [doc["observed_at"] for doc in reply.data.values()]
+    after = max(doc["observed_at"] for doc in initial.values()) + 1
+    oldest = now - MAX_AGE
+    # A recent observation from before this call was never in scope.
+    require(all(type(t) is int and 0 < t <= reply.at and (t < oldest or t >= max(after, reply.sent))
+                for t in times), reason)
+    require(since < oldest if reason == "expired-challenge" else min(times) < oldest, reason)
+    live = fields(reply.data["live"], envelope_fields("managed replicas running build"))
+    export = fields(reply.data["export"], envelope_fields("limits quotas"))
+    for item in (live, export):
+        require(item["target"] == order["target"], "wrong-target")
+        require(item["challenge"] == challenge, "wrong-challenge")
+
+    def deployment(record):
+        return canonical([record["managed"], record["build"], record["replicas"],
+                          sorted(record["running"], key=canonical)])
+
+    # Preserve v1's unordered inventory and its effective quota/limit rules.
+    require(deployment(live) == deployment(initial["live"]), "release-drift")
+    require(assessment(order, export)[0] == assessment(order, initial["export"])[0], "resource-drift")
 
 
 def verify_v1(run, command, files, result, before):

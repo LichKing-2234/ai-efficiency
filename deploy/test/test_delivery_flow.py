@@ -731,6 +731,26 @@ class LocalChain(unittest.TestCase):
         self.stopped_at_intake("freeze", "unmapped-sample", "freeze")
         self.assertEqual((self.calls, self.writes), (["implement", "freeze"], 0))
 
+    def test_frozen_coverage_checks_earlier_evidence_at_intake(self):
+        self.manifest["before"]["evidence"] = fingerprint(["self +/=, view", "other"])
+        self.anchor = put(self.order, self.manifest)
+        self.stopped_at_intake("freeze", "reused-evidence", "freeze")
+        self.assertEqual(self.calls, ["implement", "freeze"])
+
+    def test_frozen_coverage_cannot_approve_reviews_or_build(self):
+        review = self.stop_at("review-first")
+        ids = [case["id"] for case in decode((self.root / "suite.json").read_bytes())["cases"]]
+        self.refuse_approvals(review, [fingerprint(ids), sha256(line(ids))])
+        self.pause = "build"
+        build = self.invoke("--head", review["head"], connected=True, code=1)
+        self.assertEqual((build["stage"], self.calls[-1]), ("build", "review-second"))
+        self.refuse_approvals(build, [fingerprint(ids)])
+        # An arbitrary permutation is not v1's coverage identity.
+        self.approval = dict(self.permit(build["request"]), evidence=fingerprint(ids[::-1]))
+        sent = self.submit(build, self.approval)
+        self.assertEqual(sent["pending"], "original")
+        self.assertNotIn("build", self.calls)
+
     def test_invalid_review_path_stops_before_second_request(self):
         self.docs["index"]["sources"]["first"]["reportPath"] = "relative/first.json"
         self.docs["first.done"]["payload"]["reportPath"] = "relative/first.json"
@@ -752,6 +772,25 @@ class LocalChain(unittest.TestCase):
         self.stopped_at_intake("review-first", "invalid-review-source", "review-first")
         self.assertEqual((self.writes, self.calls.count("review-first"), self.calls.count("review-second")), (1, 2, 1))
         self.assertEqual([self.calls.count(name) for name in ("build", "integrate", "independent-check")], [1, 1, 1])
+
+    def test_renewal_cannot_reassign_a_completed_dispatch(self):
+        first = self.docs["index"]["sources"]["first"]
+
+        def reuse(action, record):
+            if action == "recheck" and not self.renewal:
+                record["data"]["live"]["observed_at"] -= 600
+            if action == "review-first" and self.renewal:
+                source = record["data"]["source"]
+                for row in (source, self.docs["first.report"], self.docs["first.done"]["payload"]):
+                    row["dispatchId"] = first["dispatchId"]
+                source["report"] = put(self.reviews / "first.report.json", self.docs["first.report"])
+                source["receipt"] = put(self.reviews / "first.done.json", self.docs["first.done"])
+
+        self.alter = reuse
+        at = self.stop_at("renew-round")
+        self.stopped_at_intake("review-first", "wrong-worker-dispatch", "review-first", "--head", at["head"])
+        self.assertEqual([self.calls.count(k) for k in ("review-first", "review-second", "integrate")], [2, 1, 1])
+        self.assertEqual(self.writes, 1)
 
     def share_review_record(self, record):
         self.procedures = dict.fromkeys(("first", "second"), "inspect the same record")
@@ -926,6 +965,62 @@ class LocalChain(unittest.TestCase):
         put(path, self.old)
         self.assertEqual(self.invoke("--head", refused["head"], connected=True)["result"], "test-complete")
         self.assertEqual([self.calls.count(k) for k in ("implement", "integrate", "publish")], [1, 1, 1])
+
+    def test_step_limit_status_survives_a_late_release_before_the_request(self):
+        path = self.root / "previous.json"
+        path.rename(self.root / "held")
+        paused = self.invoke("--max-steps", "2", connected=True, code=1)
+        self.assertEqual((paused["stage"], paused["reason"]), ("implement", "flow-step-limit"))
+        status = self.invoke("--status")
+        self.assertNotIn("request", status)
+        (self.root / "held").rename(path)
+        self.assertEqual(self.invoke("--status"), status)
+        pending = self.invoke("--head", paused["head"], code=1)
+        self.assertEqual([e["action"] for e in self.events()[-2:]], ["previous", "request"])
+        self.refuse_approvals(pending, [fingerprint(status), sha256(line(status))])
+        self.assertEqual(self.calls, [])
+
+    def test_pending_status_cannot_authorize_publication(self):
+        at = self.stop_at("publish")
+        status = self.invoke("--status")
+        self.assertEqual((status["head"], status["steps"]), (at["head"], 0))
+        self.refuse_approvals(at, [fingerprint(status)])
+        permit = self.permit
+        self.permit = lambda req: dict(permit(req), evidence=sha256(line(status)))
+        denied = self.invoke("--head", at["head"], connected=True, code=1)
+        self.assertEqual((denied["reason"], denied["head"]), ("reused-evidence", at["head"]))
+        self.assertEqual(self.invoke("--status"), status)
+        self.assertNotIn("publish", self.calls)
+        self.permit = permit
+        self.assertEqual(self.invoke("--head", at["head"], connected=True)["result"], "test-complete")
+        self.assertEqual((self.writes, self.calls.count("publish")), (1, 1))
+
+    def test_sent_status_cannot_certify_the_original(self):
+        at = self.invoke(code=1)
+        self.approval = self.permit(at["request"])
+        sent = self.submit(at, self.approval)
+        status = self.invoke("--status")
+        self.assertEqual((status["head"], status["pending"]), (sent["head"], "original"))
+        receipt = self.peer("adapter", dict(op="perform", request=at["request"], approval=self.approval))
+        blocked = self.submit(sent, dict(receipt, evidence=sha256(line(status))))
+        self.assertEqual((blocked["stage"], blocked["reason"]), ("implement", "reused-evidence"))
+        events = self.events()
+        self.assertEqual(events[-1]["action"], "received")
+        for retry in (self.invoke("--status", code=1),
+                      self.invoke("--head", blocked["head"], connected=True, code=1)):
+            self.assertEqual((retry["reason"], retry["head"]), ("reused-evidence", blocked["head"]))
+        self.assertEqual((self.events(), self.calls, self.lookups), (events, ["implement"], []))
+
+    def test_seen_status_remains_reserved_after_sealing(self):
+        self.drop = "implement"
+        seen = self.invoke(connected=True, code=1)
+        self.assertEqual(self.events()[-1]["action"], "seen")
+        status = self.invoke("--status")
+        self.drop = None
+        at = self.submit(seen, self.results[seen["request_hash"]])
+        self.assertEqual(at["stage"], "freeze")
+        self.refuse_approvals(at, [fingerprint(status), sha256(line(status))])
+        self.assertEqual((self.calls, self.lookups), (["implement"], []))
 
     def test_earlier_external_evidence_cannot_use_a_later_limit_rule(self):
         rule = self.app.x["limits"]["items"][0]["spec"]["limits"][0]
@@ -1399,6 +1494,79 @@ class LocalChain(unittest.TestCase):
         self.assertEqual((again["reason"], again["head"]), ("non-replayable", stopped["head"]))
         self.assertEqual(self.writes, 1)
         self.assertEqual(self.calls[-1], "measure")
+
+    def test_changed_mapping_cannot_reach_the_initial_plan(self):
+        def change(action, record):
+            if action == "observe":
+                record["data"]["live"]["build"]["mapping"]["evidence"] = sha("other registry proof")
+        self.alter = change
+        self.stopped_at_intake("observe", "candidate-build-mismatch", "observe")
+        self.assertEqual((self.events("v1")[-1]["action"], self.writes), ("start", 0))
+
+    def test_recheck_mapping_drift_cannot_trigger_renewal(self):
+        def change(action, record):
+            if action == "recheck" and not self.renewal:
+                live = record["data"]["live"]
+                live["observed_at"] -= 600
+                live["build"]["mapping"]["evidence"] = sha("other registry proof")
+        self.alter = change
+        self.stopped_at_intake("recheck", "candidate-build-mismatch", "recheck")
+        self.assertNotIn("renew-dry-run", self.calls)
+        self.assertEqual(self.writes, 1)
+
+    def rejected_recheck(self, alter, reason):
+        def change(action, record):
+            if action == "recheck" and not self.renewal:
+                alter(record["data"]["live"], record["data"]["export"])
+        self.alter = change
+        self.stopped_at_intake("gate", reason, "recheck")
+        consume, rejected = self.events("v1")[-2:]
+        self.assertEqual((consume["action"], rejected["action"]), ("consume", "rejected"))
+        self.assertEqual(rejected["data"]["reason"], "stale-or-future-evidence")
+        self.assertEqual(consume["data"]["sources"], [self.app.o["distribution"]["mapping"]["evidence"]])
+        for k in ("live", "export"):
+            self.assertEqual(consume["data"][k], self.payload("recheck")[k]["evidence"])
+        self.assertEqual(self.writes, 1)
+        self.assertNotIn("renew-dry-run", self.calls)
+
+    def test_future_recheck_cannot_trigger_renewal(self):
+        def change(live, export):
+            live["observed_at"] += 600
+        self.rejected_recheck(change, "stale-or-future-evidence")
+
+    def test_stale_live_cannot_mask_a_non_integer_export_time(self):
+        def change(live, export):
+            live["observed_at"] -= 600
+            export["observed_at"] = str(export["observed_at"])
+        self.rejected_recheck(change, "stale-or-future-evidence")
+
+    def test_stale_live_cannot_mask_a_fresh_export_from_before_dispatch(self):
+        permit = self.permit
+
+        def wait_to_approve(request):
+            if request["action"] == "recheck":
+                self.before_dispatch = int(time.time())
+                self.app.observe_after(self.before_dispatch)
+            return permit(request)
+
+        def change(live, export):
+            live["observed_at"] -= 600
+            export["observed_at"] = self.before_dispatch
+
+        self.permit = wait_to_approve
+        self.rejected_recheck(change, "stale-or-future-evidence")
+
+    def test_stale_live_cannot_mask_release_drift(self):
+        def change(live, export):
+            live["observed_at"] -= 600
+            live["managed"]["image"] = sha("unexpected managed child")
+        self.rejected_recheck(change, "release-drift")
+
+    def test_stale_export_cannot_mask_resource_drift(self):
+        def change(live, export):
+            export["observed_at"] -= 600
+            export["quotas"]["items"][0]["status"]["used"]["requests.cpu"] = "8"
+        self.rejected_recheck(change, "resource-drift")
 
     def test_gate_consumes_both_originals_on_resource_drift(self):
         def drift(action, record):

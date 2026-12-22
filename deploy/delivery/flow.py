@@ -133,11 +133,13 @@ class Flow:
                           base=order["intent"]["base"], repo=self.checkout)
         self.files = {root / "flow.json": args.anchor}
         self.cursor = self.steps = self.v1_count = 0
+        self.mapping_source = None
         self.head = self.request = self.pending = None
         self.stage = "open"
         self.record = None
         self.responses = ResponseIndex(self.source["tool"])
         self.review_rounds = {}
+        self.review_dispatches = {}
         self.spent, self.facts = set(), set()
         self.tool_facts, self.application_facts = set(), set()
         empty = sha256(b"")
@@ -236,10 +238,15 @@ class Flow:
             self.append("previous", anchor)
         self.consume("previous", anchor)
         previous_release(self, previous, received=raw)
+        if self.request is not None:
+            self.bind_status()
 
-    def v1_facts(self, log):
-        # Keep v1's internal identities separate from its retained originals.
-        for event in log.events[self.v1_count:]:
+    def v1_facts(self, events):
+        # Replay only through this command's actual head. The mapping must
+        # have been admitted before a consume can cite its source, even on
+        # rejection. A later round cannot establish that ownership for us.
+        while self.v1_count < len(events) and events[self.v1_count]["previous"] != self.head:
+            event = events[self.v1_count]
             data = event["data"]
             require(type(data) is dict, "unexpected-v1-event")
             self.bind(event, data)
@@ -248,6 +255,9 @@ class Flow:
                 if data.get(name):
                     # Bind the journal's list, not the originals it cites.
                     self.bind(data[name])
+            if event["action"] == "consume":
+                require(all(ref == self.mapping_source and ref in self.spent for ref in data["sources"]),
+                        "unexpected-v1-event")
             if event["action"] in ("start", "plan"):
                 self.fact(data["run"])
                 source = data if event["action"] == "start" else data["baseline"]
@@ -255,7 +265,9 @@ class Flow:
                 self.fact(*source["comparison"].values())
             if event["action"] == "rejected":
                 self.fact(data["snapshot"])
-        self.v1_count = len(log.events)
+            self.v1_count += 1
+        require(self.v1_count and fingerprint(events[self.v1_count - 1]) == self.head, "v1-head-changed")
+        self.v1_tail = events[max(0, self.v1_count - 2):self.v1_count]
 
     def guard(self):
         require(directory(self.state) == self.location, "flow-moved")
@@ -275,7 +287,7 @@ class Flow:
             with locked(self.v1) as log:
                 require(log.events[-1]["action"] != "conflict", "receipt-conflict")
                 require(log.head == self.head, "v1-head-changed")
-                self.v1_facts(log)
+                self.v1_facts(log.events)
         self.remaining()
 
     def input(self):
@@ -323,6 +335,17 @@ class Flow:
     def append(self, action, data):
         require(self.peek() is None and not self.args.status, "flow-history-conflict")
         self.journal.append(action, data)
+
+    def bind_status(self):
+        """Reconstruct the read-only response at this cursor, even on a later replay."""
+        head = self.journal.events[self.cursor]["previous"] if self.peek() else self.journal.head
+        status = dict(self.summary(), head=head, steps=0, ok=True, deployment_authorized=False)
+        self.bind(status)
+        # A late prior release may have moved the head between a step limit
+        # and the next request. The pre-request status also existed before it.
+        last = self.journal.events[self.cursor - 1]
+        if self.request is None and last["action"] == "previous":
+            self.bind(dict(status, head=last["previous"]))
 
     def ready(self):
         self.guard()
@@ -406,6 +429,7 @@ class Flow:
         self.stage, self.pending, self.request = action, "approval", None
         body = {"action": action, "scope": self.scope.copy(), "v1": self.head,
                 "arguments": arguments, "manual": human, "until": until}
+        self.bind_status()  # A step limit can stop before the request.
         fresh = not self.peek()
         if fresh:
             self.ready()
@@ -415,6 +439,7 @@ class Flow:
                         previous=self.journal.events[self.cursor - 1]["previous"])
         require(canonical(request) == canonical(expected), "flow-history-conflict")
         self.request = request
+        self.bind_status()
         key = fingerprint(request)
         authorize = {"op": "authorize", "request": request}
         self.fact(request["nonce"])
@@ -461,6 +486,7 @@ class Flow:
         sealing = dict(lookup, op="seal")
         self.bind(perform, lookup, sealing)
         self.pending = "original"
+        self.bind_status()
         if not dispatch:
             self.receive_previous()
         if self.peek() == "receiving":
@@ -470,6 +496,7 @@ class Flow:
                 raise Blocked("incomplete-flow-reply")
         if self.peek() == "seen":
             anchor, _ = self.consume("seen")
+            self.bind_status()
             self.receive_previous()
         else:
             anchor = None
@@ -492,6 +519,7 @@ class Flow:
                 if not dispatch:
                     self.append("seen", sha256(raw))
                 anchor, _ = self.consume("seen")
+                self.bind_status()
             require(sha256(raw) == anchor, "receipt-conflict")
             if dispatch:
                 record = frame(raw)
@@ -550,13 +578,15 @@ class Flow:
         files, options = files or {}, dict(options or {})
         if command in ("start", "plan", "compare", "gate"):
             options["repo"] = str(self.repo)
-        if command not in ("resources", "compare", "assure"):
+        stateful = command not in ("resources", "compare", "assure")
+        if stateful:
             options["state"] = str(self.v1)
         spec = dict(command=command, inputs=fingerprint([files, options]), before=self.head)
         self.bind([files, options])
         self.bind_rows(files)
         if options:
             self.bind(options)
+        self.bind_status()
         invoking = self.peek() is None
         if invoking:
             self.ready()
@@ -597,7 +627,7 @@ class Flow:
             if "head" in response:
                 self.head = digest(response["head"])
             raise Blocked(response["reason"])
-        if command not in ("resources", "compare", "assure"):
+        if stateful:
             self.head = digest(response["head"])
             self.fact(self.head)
         if command == "resources":
@@ -609,10 +639,11 @@ class Flow:
             self.append("checked", record["stdout"])
         require(self.peek() == "checked", "uncertain-command")
         self.consume("checked", record["stdout"])
-        if not invoking and command == "start":
-            # Restore the v1 identities before replaying any external evidence.
-            with locked(self.v1) as log:
-                self.v1_facts(log)
+        if not invoking and stateful:
+            if command == "start":
+                with locked(self.v1) as log:
+                    self.v1_history = log.events
+            self.v1_facts(self.v1_history)
         self.references[command] = record["stdout"]
         self.receive_previous()
         return response

@@ -9,7 +9,7 @@ from .common import (MAX_AGE, PLATFORMS, ROOT, acceptance_artifact, canonical, c
                      digest, fields, fingerprint, identifier, observation, read, require,
                      record_digests, reserved, sha256, source_evidence, tool_version, validate_order)
 from .experiments import ResponseIndex
-from .flow_checks import equal, verify_assurance
+from .flow_checks import equal, verify_assurance, verify_expiry
 from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_reviews,
                     check_source_record, distinct_sources, review_content, review_text, session)
 from .provenance import graph
@@ -160,7 +160,13 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
         mapping = docs["mapping"]
         options = mapping["worker"]["startOptions"]
         run.bind(mapping["dispatch"], mapping["worker"], mapping["terminalResource"], options, options["runtime"])
-    return report, model, docs["done"]["from"]
+    # A renewal can cite the implementation again, but a completed
+    # dispatch still names the same task, session and admitted process.
+    sender = docs["done"]["from"]
+    worker = session(source["session"])
+    identity = (source["taskId"], worker, sender if "mapping" in docs else None)
+    require(run.review_dispatches.setdefault(source["dispatchId"], identity) == identity, "wrong-worker-dispatch")
+    return report, model, sender
 
 
 def reviews(run, author, previous=None, after=None):
@@ -184,6 +190,8 @@ def reviews(run, author, previous=None, after=None):
     reserve_review(run, evidence, texts=(item["expect"] for item in requirements.values()))
     run.fact(digest(suite["executor"]), origin=run.application_facts)
     cases = suite["cases"]
+    # The ordered coverage reserved by v1 is already fixed by this suite.
+    run.bind([case["id"] for case in cases])
     run.bind(suite, subject, requirements, *requirements.values(), cases, origin=run.application_facts)
     for case in cases:
         steps = case["steps"]
@@ -259,8 +267,9 @@ def build(run, author, raw):
         mapping = order["distribution"]["mapping"]
         equal({k: mapping[k] for k in artifact if k != "tree"},
               {k: v for k, v in artifact.items() if k != "tree"})
-        run.bind(order["distribution"], mapping)
+        run.bind(order["distribution"], mapping, mapping["images"])
         run.original(mapping["evidence"])
+        run.mapping_source = mapping["evidence"]
     suite = application_suite(raw, order, run.source)
     run.scope.update(order=fingerprint(order), image=order["image"], artifact=inspector.anchor)
     return order, suite, {author.actor, builder.actor, inspector.actor}
@@ -273,9 +282,15 @@ def live_proofs(run, live):
         run.bind(live["build"])
 
 
-def observations(run, r):
+def observations(run, order, r):
     data = fields(r.data, "live export")
     live_proofs(run, data["live"])
+    # Reuse only the complete mapping admitted with the order. A time
+    # rejection in v1 can otherwise hide a source or child substitution.
+    build = data["live"]["build"]
+    require(type(build) is dict and ("mapping" in build) == ("distribution" in order)
+            and ("mapping" not in build or build["mapping"] == order["distribution"]["mapping"]),
+            "candidate-build-mismatch")
     run.bind(*resource_records(data["export"]))
     for record in data.values():
         run.original(record["evidence"])
@@ -290,7 +305,7 @@ def check_observation_time(r):
 
 def plan(run, order):
     reply = run.external("observe", {"challenge": order["start"]})
-    data = observations(run, reply)
+    data = observations(run, order, reply)
     check_observation_time(reply)
     common = {"order": order}
     compare = run.cli("compare", files=dict(common, live=data["live"]))
@@ -305,7 +320,7 @@ def plan(run, order):
             and baseline["export"] == data["export"]["evidence"]
             and install["order"] == run.scope["order"], "wrong-plan-evidence")
     run.fact(resources["snapshot"])
-    return dict(plan=install["head"], probe=install["probe"], after=install["admission_after"])
+    return dict(plan=install["head"], probe=install["probe"], after=install["admission_after"]), data
 
 
 def admission(run, order, request, renewed=False):
@@ -546,20 +561,22 @@ def readiness(run, order, excluded):
     return min(expires, data["observed_at"] + MAX_AGE, observed + MAX_AGE), {pull.actor, rollback.actor}
 
 
-def gate(run, order, expires):
+def gate(run, order, expires, initial):
     merge = run.cli("merge", files={"order": order})
+    merged = run.v1_tail[-1]
     challenge = digest(merge["challenge"])
-    until = min(expires, run.at + MAX_AGE)
+    until = min(expires, merged["at"] + MAX_AGE)
     run.fact(challenge)
     reply = run.external("recheck", {"challenge": challenge}, until=until)
     if reply is None:
         return None
     # Reject role collisions before gate. Let v1 consume both originals
     # before considering a renewal for stale or drifting observations.
-    observed = observations(run, reply)
+    observed = observations(run, order, reply)
     result = run.cli("gate", files=dict(order=order, **observed))
     if not result["ok"]:
-        return None  # Only a checked v1 time rejection can reach this branch.
+        verify_expiry(run, order, initial, reply, merged, result["reason"])
+        return None
     check_observation_time(reply)
     require(result["review"] == "evidence-consistent" and result["acceptance"]["conflict"] is False,
             "invalid-flow-gate")
@@ -633,14 +650,14 @@ def deliver(run):
     author = implementation(run)
     review = reviews(run, author)
     order, suite, excluded = build(run, author, review.raw)
-    request = plan(run, order)
+    request, initial = plan(run, order)
     excluded.add(admission(run, order, request))
     measurements = exercise(run, order, suite, review.actors)
     validate(run, order, suite, review, measurements)
     integrate(run, author)
     while True:
         expires, observers = readiness(run, order, excluded)
-        until = gate(run, order, expires)
+        until = gate(run, order, expires, initial)
         if until:
             result = publish(run, author, order, suite, until, observers)
             if result:
