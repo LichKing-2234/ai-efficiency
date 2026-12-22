@@ -137,6 +137,7 @@ const accountSearchErrors = reactive<Record<string, string>>({})
 const accountSearchPages = reactive<Record<string, { total: number; page: number; page_size: number }>>({})
 const accountSearchTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const accountSearchRequestIDs = new Map<string, number>()
+let accountSearchSequence = 0
 const searchDelayMS = 300
 const providers = ref<Array<{ id: number; name: string; display_name: string; groups: Array<{ group_id: string; group_name: string; platform: string }> }>>([])
 const recoveryDialogOpen = ref(false)
@@ -2019,7 +2020,7 @@ function managedAccountBaseline(mapping: RelayPlanningMapping) {
 		mapping.baseline_revision, mapping.updated_at, mapping.group_ids, mapping.account_management_initialized,
 		(mapping.account_pools ?? []).map((pool) => [
 			pool.target_group_id,
-			pool.desired.map((account) => [account.account_id, account.priority]),
+			(pool.desired ?? []).map((account) => [account.account_id, account.priority]),
 			pool.current.map((account) => [account.id, account.priority]),
 		]),
 	])
@@ -2051,7 +2052,7 @@ function initializeAccountDraft(mapping: RelayPlanningMapping) {
 	for (const pool of mapping.account_pools ?? []) {
 		const currentByID = new Map(pool.current.map((account) => [account.id, account]))
 		const desired = mapping.account_management_initialized
-			? pool.desired.map((intent) => ({
+			? (pool.desired ?? []).map((intent) => ({
 				...(currentByID.get(intent.account_id) ?? { id: intent.account_id, name: `Account #${intent.account_id}`, platform: mapping.platform, type: 'unknown', status: 'unknown', schedulable: false }),
 				priority: intent.priority,
 			}))
@@ -2094,19 +2095,17 @@ function scheduleAccountSearch(key: string, providerID: number, platform: string
 	accountSearchErrors[key] = ''
 	const previous = accountSearchTimers.get(key)
 	if (previous) clearTimeout(previous)
-	const requestID = (accountSearchRequestIDs.get(key) ?? 0) + 1
+	const requestID = ++accountSearchSequence
 	accountSearchRequestIDs.set(key, requestID)
-	if (!query) {
-		accountSearchResults[key] = []
-		accountSearchLoading[key] = false
-		delete accountSearchPages[key]
-		return
-	}
+	accountSearchResults[key] = []
+	accountSearchLoading[key] = false
+	delete accountSearchPages[key]
+	if (!query) return
 	accountSearchTimers.set(key, setTimeout(() => void runAccountSearch(key, providerID, platform, query, 1, requestID), searchDelayMS))
 }
 
 function scheduleManagedAccountSearch(mapping: RelayPlanningMapping | null, targetGroupID: number, value: string | number) {
-	if (!mapping || mappingLocked(mapping)) return
+	if (!mapping || mapping.id !== accountMappingID.value || !accountDraftEditable.value) return
 	scheduleAccountSearch(accountSearchKey(mapping.id, targetGroupID), mapping.provider_id, mapping.platform, value)
 }
 
@@ -2115,17 +2114,18 @@ function searchAccountPage(key: string, providerID: number, platform: string, pa
 	if (!query) return
 	const previous = accountSearchTimers.get(key)
 	if (previous) clearTimeout(previous)
-	const requestID = (accountSearchRequestIDs.get(key) ?? 0) + 1
+	const requestID = ++accountSearchSequence
 	accountSearchRequestIDs.set(key, requestID)
 	void runAccountSearch(key, providerID, platform, query, page, requestID)
 }
 
 function searchManagedAccountPage(mapping: RelayPlanningMapping | null, targetGroupID: number, page: number) {
-	if (!mapping || mappingLocked(mapping)) return
+	if (!mapping || mapping.id !== accountMappingID.value || !accountDraftEditable.value) return
 	searchAccountPage(accountSearchKey(mapping.id, targetGroupID), mapping.provider_id, mapping.platform, page)
 }
 
 async function runAccountSearch(key: string, providerID: number, platform: string, query: string, page: number, requestID: number) {
+	if (accountSearchRequestIDs.get(key) !== requestID) return
 	accountSearchLoading[key] = true
 	accountSearchErrors[key] = ''
 	try {
@@ -2146,9 +2146,12 @@ function addAccountToTarget(mappingID: number, targetGroupID: number, account: R
 	if (accountMappingID.value !== mappingID || !accountDraftEditable.value) return
 	const groupKey = String(targetGroupID)
 	const items = accountDrafts[mappingID]?.[groupKey]
-	if (!items || items.some((item) => item.id === account.id)) return
-	items.push({ ...account, priority: ACCOUNT_PRIORITY })
 	const searchKey = accountSearchKey(mappingID, targetGroupID)
+	const current = accountSearchResults[searchKey]?.find((option) => option.id === account.id)
+	if (!items || !current || items.some((item) => item.id === account.id)) return
+	items.push({ ...current, priority: ACCOUNT_PRIORITY })
+	accountSearchRequestIDs.delete(searchKey)
+	accountSearchLoading[searchKey] = false
 	accountSearchQueries[searchKey] = ''
 	accountSearchResults[searchKey] = []
 	delete accountSearchPages[searchKey]
@@ -2248,9 +2251,11 @@ async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
 		if (outcome.kind !== 'success' && outcome.kind !== 'detached' && outcome.kind !== 'stale') return false
 		if (pagePreviewController.signal.aborted) return outcome.kind === 'success'
 		if (outcome.kind === 'detached') {
-			// The durable operation outlived the browser request; its Mapping stays
-			// `operating` until the poller sees a terminal lifecycle.
-			await loadMappings().catch(() => {})
+			// A lost response may hide committed changes. Reuse the same
+			// post-write baseline check before allowing any more draft edits.
+			closeManagedAccountDraft()
+			treeBaselineOutdated.value = true
+			await refreshTreeBaseline()
 			if (!pagePreviewController.signal.aborted) ElMessage.info(t('relayPlanning.operationStillRunning'))
 			return false
 		}

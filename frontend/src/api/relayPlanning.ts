@@ -254,7 +254,7 @@ export interface RelayPlanningAccount {
 export interface RelayPlanningTargetAccountPool {
 	target_group_id: number
 	current: RelayPlanningAccount[]
-	desired: RelayPlanningAccountIntent[]
+	desired: RelayPlanningAccountIntent[] | null
 	drift: boolean
 }
 
