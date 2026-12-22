@@ -79,8 +79,10 @@ const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
 const treeGroupHealth = ref<Record<number, number>>({})
 const pendingTreeSelection = shallowRef<{ mappingID: number } | null>(null)
 const treePlanLoading = computed(() => pendingTreeSelection.value !== null)
-const treeApplication = shallowRef<Promise<void> | null>(null)
-const treeDraftBusy = computed(() => treePlanLoading.value || treeApplication.value !== null)
+const treeApplication = shallowRef<Promise<boolean> | null>(null)
+const treeBaselineOutdated = ref(false)
+const treeBaselineRefreshing = ref(false)
+const treeDraftBusy = computed(() => treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
 const pagePreviewController = new AbortController()
 const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number; mapping: RelayPlanningMapping }>()
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
@@ -94,6 +96,7 @@ const treeDetailsLoading = ref(false)
 const treeDetailsError = ref('')
 const treeAccountMetricsLoading = ref(false)
 let treeDetailsRequest = 0
+let mappingsRequest = 0
 const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
 const copyDialogOpen = ref(false)
 const copyUserID = ref<number | null>(null)
@@ -538,6 +541,7 @@ function focusTreeMapping(mapping: RelayPlanningMapping) {
 
 async function selectTreeMapping(mapping: RelayPlanningMapping) {
 	selectedTreeMappingID.value = mapping.id
+	if (treeBaselineOutdated.value && !treeApplication.value) return
 	if (activeMappingID.value === mapping.id) {
 		if (pendingTreeSelection.value) {
 			pendingTreeSelection.value = null
@@ -558,8 +562,8 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 	try {
 		const application = treeApplication.value
 		// The confirmed batch refreshes the baseline before this selection is opened.
-		if (application) await application
-		if (pendingTreeSelection.value !== selection) return
+		if (application && !await application) return
+		if (pendingTreeSelection.value !== selection || treeBaselineOutdated.value) return
 		const currentMapping = mappings.value.find((item) => item.id === selection.mappingID)
 		if (!currentMapping) {
 			ElMessage.warning('所选方案已不存在。')
@@ -579,7 +583,7 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 		if (opened) void loadTreeWeekUsage()
 	} finally {
 		if (pendingTreeSelection.value === selection) {
-			if (!opened) {
+			if (!opened && !treeBaselineOutdated.value) {
 				const previous = mappings.value.find((item) => item.id === previousMappingID)
 				selectedTreeMappingID.value = activeMappingID.value ?? previous?.id ?? null
 			}
@@ -686,7 +690,7 @@ function prefetchFirstTreeMappings(limit = 3) {
 }
 
 function prefetchTreeMapping(mapping: RelayPlanningMapping | null | undefined) {
-	if (pagePreviewController.signal.aborted || treeApplication.value || !mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchPromises.has(mapping.id)) return
+	if (pagePreviewController.signal.aborted || treeApplication.value || treeBaselineOutdated.value || !mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchPromises.has(mapping.id)) return
 	if (mapping.status !== 'active' || mapping.active_operation) return
 	const cached = treePrefetchedPlans.get(mapping.id)
 	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, mapping)) return
@@ -1171,6 +1175,7 @@ async function executeTreeConfirmation() {
 		await application
 	} finally {
 		treeApplication.value = null
+		scheduleOperationPoll()
 	}
 }
 
@@ -1178,17 +1183,16 @@ async function applyTreeConfirmation() {
 	const pending = [...pendingTransfers.value]
 	const pendingAccounts = [...pendingAccountTransfers.value]
 	const hasPlanChanges = treeHasPlanChanges.value
-	const confirmedMappingID = activeMappingID.value
 	treeConfirmOpen.value = false
 	treePrefetchedPlans.clear()
 	treePrefetchPromises.clear()
 	if (!hasPlanChanges && !pending.length && !pendingAccounts.length) {
 		ElMessage.info('没有需要应用的改动')
-		return
+		return true
 	}
 	if (hasPlanChanges) {
-		const applied = await executeConfirmed()
-		if (!applied) return
+		const applied = await executeConfirmed(false)
+		if (!applied) return false
 		treeUndoStack.value = []
 		selectedUnmanagedRelayIDs.value = new Set()
 		removedUserIDs.value = new Set()
@@ -1197,22 +1201,46 @@ async function applyTreeConfirmation() {
 	}
 	if (pending.length) await applyPendingMemberTransfers(pending)
 	if (pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
-	const batchFinished = !pendingTransfers.value.length && !pendingAccountTransfers.value.length
-	if (batchFinished) treeUndoStack.value = []
-	if (pagePreviewController.signal.aborted) return
-
-	const active = activeMapping.value
-	const activeWasAffected = active && (
-		pending.some((item) => item.sourceMappingID === active.id || item.targetMappingID === active.id)
-		|| pendingAccounts.some((item) => item.mappingID === active.id)
-	)
-	if ((hasPlanChanges && confirmedMappingID !== null) || (batchFinished && activeWasAffected)) {
-		// A reviewed response can still contain pre-write baseline fields. Refresh
-		// the committed plan without taking focus from the queued selection.
-		if (active && await replan(active, undefined, false)) return
-		// An old baseline must not be available for another confirmation.
-		if (!pagePreviewController.signal.aborted) resetReviewedPlan()
+	if (pendingTransfers.value.length < pending.length || pendingAccountTransfers.value.length < pendingAccounts.length) {
+		treeUndoStack.value = []
 	}
+	if (pagePreviewController.signal.aborted) return false
+	treeBaselineOutdated.value = true
+	return refreshTreeBaseline()
+}
+
+async function refreshTreeBaseline() {
+	if (pagePreviewController.signal.aborted || treeBaselineRefreshing.value) return false
+	treeBaselineRefreshing.value = true
+	try {
+		// Keep the previous draft visible but locked until the list and the
+		// editable plan have been reconciled against a post-write baseline.
+		const read = await loadMappings({ full: true })
+		if (read === null || pagePreviewController.signal.aborted) return false
+		const active = activeMapping.value
+		const reloaded = active && !replanLocked(active) && await replan(active, undefined, false)
+		if (read !== mappingsRequest || pagePreviewController.signal.aborted) return false
+		if (!reloaded && activeMappingID.value !== null) resetReviewedPlan()
+		treeBaselineOutdated.value = false
+		return true
+	} catch {
+		// loadMappings retains the error and the operator can retry the read.
+		return false
+	} finally {
+		treeBaselineRefreshing.value = false
+		scheduleOperationPoll()
+	}
+}
+
+async function refreshPageMappings() {
+	if (pagePreviewController.signal.aborted || treeApplication.value || treeBaselineRefreshing.value) return
+	if (!treeBaselineOutdated.value) {
+		await loadMappings({ refresh: true }).catch(() => {})
+		return
+	}
+	if (!await refreshTreeBaseline()) return
+	const selected = mappings.value.find((mapping) => mapping.id === selectedTreeMappingID.value)
+	if (selected && selected.id !== activeMappingID.value) await selectTreeMapping(selected)
 }
 
 async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {
@@ -1269,12 +1297,10 @@ async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {
 			})
 			pendingTransfers.value = pendingTransfers.value.filter((item) => item.targetMappingID !== targetMappingID)
 		}
-		if (!pagePreviewController.signal.aborted) await loadMappings().catch(() => {})
 		if (!pagePreviewController.signal.aborted) ElMessage.success('跨方案成员改动已全部应用')
 	} catch (err: any) {
 		if (!pagePreviewController.signal.aborted) {
 			ElMessage.error(err.response?.data?.message || err.message || '跨方案成员改动应用失败')
-			await loadMappings().catch(() => {})
 		}
 	} finally {
 		loading?.close()
@@ -1655,12 +1681,13 @@ async function loadTreeWeekUsage() {
 }
 
 async function loadFullMappings() {
+  if (pagePreviewController.signal.aborted || treeBaselineOutdated.value) return
   const requestID = ++treeDetailsRequest
   treeDetailsLoading.value = true
   treeDetailsError.value = ''
   try {
     const response = await listRelayGroupMappings(form.provider_id || undefined, false)
-    if (!treeMode.value || requestID !== treeDetailsRequest) return
+    if (pagePreviewController.signal.aborted || !treeMode.value || requestID !== treeDetailsRequest) return
     mappings.value = response.data.data?.items ?? []
     prefetchFirstTreeMappings()
     scheduleOperationPoll()
@@ -1675,14 +1702,22 @@ async function loadFullMappings() {
   }
 }
 
-async function loadMappings(options: { refresh?: boolean } = {}) {
+async function loadMappings(options: { refresh?: boolean; full?: boolean } = {}) {
+  if (pagePreviewController.signal.aborted) return null
+  const request = ++mappingsRequest
+  treeDetailsRequest++
+  treeDetailsLoading.value = false
+  treeDetailsError.value = ''
   mappingsLoading.value = true
   mappingsError.value = ''
   const refresh = options.refresh === true
   try {
-    const summary = treeMode.value
+    const summary = treeMode.value && !options.full
     const response = await listRelayGroupMappings(form.provider_id || undefined, summary, refresh)
-    mappings.value = response.data.data?.items ?? []
+    if (request !== mappingsRequest || pagePreviewController.signal.aborted) return null
+    const items = response.data.data?.items
+    if (options.full && !Array.isArray(items)) throw new Error('方案列表未返回完整数据')
+    mappings.value = items ?? []
     mappingPage.value = Math.min(mappingPage.value, Math.max(1, Math.ceil(mappings.value.length / mappingPageSize)))
     if (treeMode.value && selectedTreeMappingID.value === null) selectedTreeMappingID.value = mappings.value[0]?.id ?? null
     if (summary) {
@@ -1690,11 +1725,13 @@ async function loadMappings(options: { refresh?: boolean } = {}) {
       void loadFullMappings()
     }
     scheduleOperationPoll()
+    return request
   } catch (err: any) {
+    if (request !== mappingsRequest || pagePreviewController.signal.aborted) return null
     mappingsError.value = err.response?.data?.message || err.message || '分组映射加载失败'
     throw err
   } finally {
-    mappingsLoading.value = false
+    if (request === mappingsRequest) mappingsLoading.value = false
   }
 }
 
@@ -1707,13 +1744,14 @@ function isOperatingMapping(mapping: RelayPlanningMapping): boolean {
 }
 
 function scheduleOperationPoll() {
-  if (pagePreviewController.signal.aborted || operationPollTimer !== null) return
+  if (pagePreviewController.signal.aborted || operationPollTimer !== null || treeApplication.value || treeBaselineOutdated.value) return
   if (!mappings.value.some(isOperatingMapping)) return
   operationPollTimer = window.setTimeout(pollOperatingMappings, operationPollIntervalMs)
 }
 
 async function pollOperatingMappings() {
   operationPollTimer = null
+  if (treeApplication.value || treeBaselineOutdated.value) return
   if (operationPollInFlight) {
     scheduleOperationPoll()
     return
@@ -2147,7 +2185,7 @@ async function requestExecution() {
   }
 }
 
-async function executeConfirmed(): Promise<boolean> {
+async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
   if (!plan.value) return false
 	try {
 		const outcome = await executeReviewedPlan()
@@ -2164,7 +2202,7 @@ async function executeConfirmed(): Promise<boolean> {
       ElMessage.warning(t('relayPlanning.stalePlan'))
       return false
     }
-    await loadMappings().catch(() => {})
+    if (refreshAfterWrite) await loadMappings().catch(() => {})
 		if (!pagePreviewController.signal.aborted) ElMessage.success(t('relayPlanning.executionFinished'))
 		return true
   } catch (err: any) {
@@ -2234,12 +2272,10 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 			})
 			pendingAccountTransfers.value = pendingAccountTransfers.value.filter((item) => item.mappingID !== mappingID)
 		}
-		if (!pagePreviewController.signal.aborted) await loadMappings().catch(() => {})
 		if (!pagePreviewController.signal.aborted) ElMessage.success('账号改动已全部应用')
 	} catch (err: any) {
 		if (!pagePreviewController.signal.aborted) {
 			ElMessage.error(err.response?.data?.message || err.message || '账号改动应用失败')
-			await loadMappings().catch(() => {})
 		}
 	} finally {
 		loading?.close()
@@ -2325,6 +2361,7 @@ onMounted(async () => {
   } catch (err: any) {
     error.value = err.response?.data?.message || err.message || t('relayPlanning.loadFailed')
   }
+  if (pagePreviewController.signal.aborted) return
   // Read-only enrichment: account emails and weekly usage may arrive after the
   // tree itself, so a slow Relay read never blocks selecting or expanding groups.
   void loadTreeAccountMetrics()
@@ -2357,7 +2394,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <el-button v-if="treeMode" data-testid="tree-new-plan" :disabled="treeDraftBusy" @click="openNewPlan">+ 新建方案</el-button>
-          <el-button :icon="Refresh" :loading="loading || mappingsLoading" @click="loadMappings({ refresh: true })">{{ t('relayPlanning.refreshMappings') }}</el-button>
+          <el-button :icon="Refresh" :loading="loading || mappingsLoading" :disabled="treeApplication !== null || treeBaselineRefreshing" @click="refreshPageMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
         </div>
       </header>
 
@@ -2485,6 +2522,12 @@ onBeforeUnmount(() => {
         />
 
         <aside class="space-y-3" data-testid="relay-tree-inspector">
+          <el-alert v-if="treeBaselineOutdated" type="warning" :closable="false" show-icon title="刷新方案后可继续编辑">
+            <template #default>
+              <span>{{ mappingsError || '正在核对已应用改动。' }}</span>
+              <el-button v-if="!treeApplication && !treeBaselineRefreshing" data-testid="tree-baseline-retry" size="small" @click="refreshPageMappings">重试刷新</el-button>
+            </template>
+          </el-alert>
           <div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
@@ -2903,7 +2946,7 @@ onBeforeUnmount(() => {
 			</div>
 			<template #footer>
 	          <el-button :disabled="executing" @click="closeConfirmation">{{ t('relayPlanning.cancel') }}</el-button>
-          <el-button data-testid="confirm-execution" type="danger" :loading="executing" @click="executeConfirmed">{{ t(activeMappingID ? 'relayPlanning.applyReviewedChanges' : 'relayPlanning.createAndMigrate') }}</el-button>
+          <el-button data-testid="confirm-execution" type="danger" :loading="executing" @click="executeConfirmed()">{{ t(activeMappingID ? 'relayPlanning.applyReviewedChanges' : 'relayPlanning.createAndMigrate') }}</el-button>
 			</template>
 		</el-dialog>
 
