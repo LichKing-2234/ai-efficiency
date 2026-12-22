@@ -14,6 +14,7 @@ type User struct {
 	Email         string  `json:"email"`
 	Username      string  `json:"username"`
 	Role          string  `json:"role"`
+	Status        string  `json:"status,omitempty"`
 	Notes         string  `json:"notes,omitempty"`
 	Concurrency   int     `json:"concurrency,omitempty"`
 	AllowedGroups []Group `json:"allowed_groups,omitempty"`
@@ -64,6 +65,7 @@ type APIKey struct {
 	Status     string     `json:"status"`
 	Quota      float64    `json:"quota"`
 	QuotaUsed  float64    `json:"quota_used"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 	LastUsedAt *time.Time `json:"last_used_at"`
 	Group      *Group     `json:"group"`
@@ -301,6 +303,7 @@ func (u *User) UnmarshalJSON(data []byte) error {
 		Email         string          `json:"email"`
 		Username      string          `json:"username"`
 		Role          string          `json:"role"`
+		Status        string          `json:"status,omitempty"`
 		Notes         string          `json:"notes,omitempty"`
 		Concurrency   int             `json:"concurrency,omitempty"`
 		AllowedGroups json.RawMessage `json:"allowed_groups"`
@@ -313,6 +316,7 @@ func (u *User) UnmarshalJSON(data []byte) error {
 	u.Email = raw.Email
 	u.Username = raw.Username
 	u.Role = raw.Role
+	u.Status = raw.Status
 	u.Notes = raw.Notes
 	u.Concurrency = raw.Concurrency
 	u.AllowedGroups = nil
@@ -400,6 +404,8 @@ type ChatMessage struct {
 type ChatCompletionResponse struct {
 	Content    string `json:"content"`
 	TokensUsed int    `json:"tokens_used"`
+
+	clientRequestID string
 }
 
 type ModelOption struct {

@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ai-efficiency/backend/ent"
 	authpkg "github.com/ai-efficiency/backend/internal/auth"
@@ -436,7 +438,11 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		pkg.Error(c, http.StatusInternalServerError, "failed to get user")
 		return
 	}
-	if user.RelayUserID == nil {
+	if user.RelayDisabledAt != nil {
+		pkg.Success(c, gin.H{"success": false, "message": "current account is disabled for Relay"})
+		return
+	}
+	if user.RelayUserID == nil || *user.RelayUserID <= 0 {
 		pkg.Success(c, gin.H{
 			"success": false,
 			"message": "current account is not linked to a relay user",
@@ -451,6 +457,10 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 			return
 		}
 		pkg.Error(c, http.StatusInternalServerError, "failed to get provider")
+		return
+	}
+	if !provider.Enabled {
+		pkg.Success(c, gin.H{"success": false, "message": "provider is disabled"})
 		return
 	}
 
@@ -490,7 +500,8 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		pkg.Error(c, http.StatusInternalServerError, "failed to resolve provider")
 		return
 	}
-	allowedGroups, err := h.runtime.ListAllowedGroupsForUser(ctx, provider.ID, provider.ConfigurationVersion, int64(*user.RelayUserID))
+	relayUserID := int64(*user.RelayUserID)
+	allowedGroups, err := h.runtime.ListAllowedGroupsForInference(ctx, provider.ID, provider.ConfigurationVersion, relayUserID)
 	if err != nil {
 		pkg.Success(c, gin.H{"success": false, "message": fmt.Sprintf("list current allowed groups: %v", err)})
 		return
@@ -500,7 +511,26 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		pkg.Success(c, gin.H{"success": false, "message": fmt.Sprintf("group %s is not currently allowed for platform %s", groupID, platform)})
 		return
 	}
-	capabilities := relay.StableProtocolCapabilities(*selectedGroup)
+	groupReader, ok := rp.(relay.GroupReader)
+	if !ok {
+		pkg.Success(c, gin.H{"success": false, "message": "relay provider does not support current group validation"})
+		return
+	}
+	currentGroup, err := groupReader.GetGroup(ctx, selectedGroup.ID)
+	if err != nil || currentGroup == nil || currentGroup.ID != selectedGroup.ID ||
+		!strings.EqualFold(strings.TrimSpace(currentGroup.Platform), platform) {
+		pkg.Success(c, gin.H{"success": false, "message": "could not verify current Relay group"})
+		return
+	}
+	status := strings.TrimSpace(currentGroup.Status)
+	if status == "" {
+		status = strings.TrimSpace(selectedGroup.Status)
+	}
+	if status != "" && !strings.EqualFold(status, "active") {
+		pkg.Success(c, gin.H{"success": false, "message": "access group is not open yet"})
+		return
+	}
+	capabilities := relay.StableProtocolCapabilities(*currentGroup)
 	if capabilities.Recommended == "" || len(capabilities.Supported) == 0 {
 		pkg.Error(c, http.StatusBadRequest, fmt.Sprintf("group %s does not expose a stable test protocol", groupID))
 		return
@@ -513,7 +543,7 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		pkg.Error(c, http.StatusBadRequest, fmt.Sprintf("protocol %s is not supported for group %s", protocol, groupID))
 		return
 	}
-	keys, err := rp.ListUserAPIKeys(ctx, int64(*user.RelayUserID))
+	keys, err := rp.ListUserAPIKeys(ctx, relayUserID)
 	if err != nil {
 		pkg.Success(c, gin.H{
 			"success": false,
@@ -522,12 +552,16 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		return
 	}
 
+	now := time.Now()
+	keys = slices.DeleteFunc(keys, func(key relay.APIKey) bool {
+		return !eligiblePersonalProbeKey(key, relayUserID, currentGroup.ID, now)
+	})
 	name := preferredRelayTestKeyName(strings.TrimSpace(user.Username), strings.TrimSpace(user.Email))
 	selected := pickRelayTestKey(filterRelayTestKeys(keys, platform, groupID, name))
 	if selected == nil {
 		selected = pickRelayTestKey(filterRelayTestKeys(keys, platform, groupID, ""))
 	}
-	if selected == nil || strings.TrimSpace(selected.Key) == "" {
+	if selected == nil {
 		pkg.Success(c, gin.H{
 			"success": false,
 			"message": fmt.Sprintf("no active API key found for group %s and platform %s", groupID, platform),
@@ -535,8 +569,25 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		return
 	}
 
+	// Remote group and Key reads take time. Recheck the local revocable facts
+	// before the model call instead of sending from a stale provider or user.
+	confirmedUser, userErr := h.entClient.User.Get(ctx, user.ID)
+	confirmedProvider, providerErr := h.entClient.RelayProvider.Get(ctx, provider.ID)
+	if userErr != nil || providerErr != nil {
+		pkg.Success(c, gin.H{"success": false, "message": "could not verify current Relay authorization"})
+		return
+	}
+	if confirmedUser.RelayDisabledAt != nil || confirmedUser.RelayUserID == nil ||
+		int64(*confirmedUser.RelayUserID) != relayUserID || !confirmedProvider.Enabled ||
+		confirmedProvider.ConfigurationVersion != provider.ConfigurationVersion ||
+		confirmedProvider.BaseURL != provider.BaseURL || confirmedProvider.ServiceType != provider.ServiceType ||
+		(selected.ExpiresAt != nil && !selected.ExpiresAt.After(time.Now())) {
+		pkg.Success(c, gin.H{"success": false, "message": "Relay authorization changed before the connection test"})
+		return
+	}
+
 	maxTokens := 64
-	testProvider, err := h.runtime.NewUserScopedProvider(provider, selected.Key, model)
+	testProvider, err := h.runtime.NewUserScopedProvider(confirmedProvider, selected.Key, model)
 	if err != nil {
 		pkg.Success(c, gin.H{"success": false, "message": err.Error()})
 		return
@@ -557,27 +608,27 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 		return
 	}
 	resp, err := protocolCompleter.CompletionForProtocol(ctx, platform, protocol, testReq)
-	if err != nil {
-		pkg.Success(c, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
+	data := gin.H{"success": false}
+	if correlation := relay.CompletionClientRequestID(resp, err); correlation != "" {
+		data["relay_client_request_id"] = correlation
 	}
-	if resp == nil || strings.TrimSpace(resp.Content) == "" {
-		pkg.Success(c, gin.H{
-			"success": false,
-			"message": fmt.Sprintf("relay: %s returned empty assistant text", protocol),
-		})
-		return
+	switch {
+	case err != nil:
+		data["message"] = err.Error()
+	case resp == nil || strings.TrimSpace(resp.Content) == "":
+		data["message"] = fmt.Sprintf("relay: %s returned empty assistant text", protocol)
+	default:
+		data["success"] = true
+		data["message"] = "Connection successful"
+		data["response"] = strings.TrimSpace(resp.Content)
 	}
-
-	data := gin.H{
-		"success": true,
-		"message": "Connection successful",
-	}
-	data["response"] = strings.TrimSpace(resp.Content)
 	pkg.Success(c, data)
+}
+
+func eligiblePersonalProbeKey(key relay.APIKey, relayUserID, groupID int64, now time.Time) bool {
+	return key.ID > 0 && key.UserID == relayUserID && (key.GroupID == 0 || key.GroupID == groupID) &&
+		(key.ExpiresAt == nil || key.ExpiresAt.After(now)) &&
+		key.Key != "" && !strings.ContainsFunc(key.Key, func(r rune) bool { return r < '!' || r > '~' })
 }
 
 // Models handles GET /api/v1/user/providers/:id/groups/:group_id/models.

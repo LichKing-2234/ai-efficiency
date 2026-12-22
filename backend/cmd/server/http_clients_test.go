@@ -113,6 +113,23 @@ func TestNewRuntimeHTTPClientsBoundsTheAccountOperationsClientSeparately(t *test
 	t.Cleanup(clients.webhook.CloseIdleConnections)
 }
 
+func TestAutoWonderInferenceHasItsOwnLongerStreamingClient(t *testing.T) {
+	clients := newRuntimeHTTPClients(config.HTTPClientConfig{
+		ConnectTimeoutSeconds: 5, TLSHandshakeTimeoutSeconds: 5,
+		ResponseHeaderTimeoutSeconds: 15, OverallTimeoutSeconds: 30,
+		IdleConnTimeoutSeconds: 90, MaxIdleConns: 100,
+		MaxIdleConnsPerHost: 20, MaxConnsPerHost: 50,
+	})
+	t.Cleanup(clients.autoWonderInference.CloseIdleConnections)
+	transport, ok := clients.autoWonderInference.Transport.(*http.Transport)
+	if !ok || transport.ResponseHeaderTimeout != 60*time.Second || clients.autoWonderInference.Timeout != 75*time.Second {
+		t.Fatal("AutoWonder inference client must have a 60s header and 75s total budget")
+	}
+	if clients.autoWonderInference.Transport == clients.providerRelay.Transport || clients.providerRelay.Timeout != 30*time.Second {
+		t.Fatal("AutoWonder inference must not extend the shared provider client")
+	}
+}
+
 func TestNewRuntimeHTTPClientsPreservesTimeoutOrderAtLowestValidConfiguration(t *testing.T) {
 	for key, value := range map[string]string{
 		"AE_SERVER_READ_HEADER_TIMEOUT_SECONDS":          "1",

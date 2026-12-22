@@ -42,6 +42,7 @@ var ginDefaultNotFoundBody = []byte("404 page not found")
 
 // RouterOptions supplies the runtime dependencies required by the production router.
 type RouterOptions struct {
+	AutoWonderTasks               *AutoWonderTaskHandler
 	DirectoryService              DirectoryAdminService
 	PersonalUsageCache            *personalusage.Cache
 	KiroCredits                   *kirocredits.Service
@@ -148,6 +149,21 @@ func SetPRUsageService(service prUsageRefresher) {
 	prUsageService = service
 }
 
+// Inference requests originate from the signed AutoWonder server integration,
+// whose streaming deadline differs from that of first-party browser requests.
+// The employee review routes keep the shared request timeout.
+func requestTimeoutMiddleware(timeout time.Duration, autoWonderEnabled bool) gin.HandlerFunc {
+	regular := middleware.RequestTimeout(timeout)
+	taskInference := middleware.RequestTimeout(85 * time.Second)
+	return func(c *gin.Context) {
+		if autoWonderEnabled && c.Request.Method == http.MethodPost && c.FullPath() == "/api/v1/autowonder/inference" {
+			taskInference(c)
+			return
+		}
+		regular(c)
+	}
+}
+
 // SetupRouter validates production dependencies and configures all route groups.
 func SetupRouter(
 	entClient *ent.Client,
@@ -235,7 +251,7 @@ func setupRouter(
 	r.Use(middleware.RequestTelemetry(options.RequestLogger, options.Release, options.RequestObserver))
 	r.Use(middleware.Recovery(options.RequestLogger, options.Release))
 	if options.RequestTimeout > 0 {
-		r.Use(middleware.RequestTimeout(options.RequestTimeout))
+		r.Use(requestTimeoutMiddleware(options.RequestTimeout, options.AutoWonderTasks != nil))
 	}
 	r.Use(corsMiddleware)
 	r.Use(web.RedirectCanonicalBrowserPath())
@@ -388,6 +404,19 @@ func setupRouter(
 	// Protected routes
 	protected := api.Group("")
 	protected.Use(auth.RequireAuth(authService))
+
+	if taskHandler := options.AutoWonderTasks; taskHandler != nil {
+		protected.POST("/autowonder/task-grants", taskHandler.Approve)
+		protected.POST("/autowonder/task-grants/preview", taskHandler.Preview)
+		protected.POST("/autowonder/task-grants/approve-preview", taskHandler.ApprovePreview)
+		protected.POST("/autowonder/task-reviews/resolve", taskHandler.ResolveBrowserReview)
+		protected.POST("/autowonder/task-reviews/preview", taskHandler.PreviewBrowserReview)
+		protected.POST("/autowonder/task-reviews/approve", taskHandler.ApproveBrowserReview)
+		api.POST("/autowonder/task-reviews/start", taskHandler.StartBrowserReview)
+		api.POST("/autowonder/task-reviews/result", taskHandler.BrowserReviewResult)
+		protected.DELETE("/autowonder/task-grants/:id", taskHandler.Revoke)
+		api.POST("/autowonder/inference", taskHandler.Execute)
+	}
 
 	if healthHandler != nil {
 		systemGroup := protected.Group("/system")

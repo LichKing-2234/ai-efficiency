@@ -18,6 +18,8 @@ import (
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
 	"github.com/ai-efficiency/backend/ent/attributionusagepoolcommit"
+	"github.com/ai-efficiency/backend/ent/autowondertaskgrant"
+	"github.com/ai-efficiency/backend/ent/autowondertaskoperation"
 	"github.com/ai-efficiency/backend/ent/commitcheckpoint"
 	"github.com/ai-efficiency/backend/ent/commitrewrite"
 	"github.com/ai-efficiency/backend/ent/credential"
@@ -74,6 +76,8 @@ const (
 	TypeAttributionRequestClaim       = "AttributionRequestClaim"
 	TypeAttributionUsagePool          = "AttributionUsagePool"
 	TypeAttributionUsagePoolCommit    = "AttributionUsagePoolCommit"
+	TypeAutoWonderTaskGrant           = "AutoWonderTaskGrant"
+	TypeAutoWonderTaskOperation       = "AutoWonderTaskOperation"
 	TypeCommitCheckpoint              = "CommitCheckpoint"
 	TypeCommitRewrite                 = "CommitRewrite"
 	TypeCredential                    = "Credential"
@@ -10826,6 +10830,2857 @@ func (m *AttributionUsagePoolCommitMutation) ClearEdge(name string) error {
 // It returns an error if the edge is not defined in the schema.
 func (m *AttributionUsagePoolCommitMutation) ResetEdge(name string) error {
 	return fmt.Errorf("unknown AttributionUsagePoolCommit edge %s", name)
+}
+
+// AutoWonderTaskGrantMutation represents an operation that mutates the AutoWonderTaskGrant nodes in the graph.
+type AutoWonderTaskGrantMutation struct {
+	config
+	op                          Op
+	typ                         string
+	id                          *int
+	public_id                   *string
+	integration_id              *string
+	root_dispatch               *string
+	user_id                     *int
+	adduser_id                  *int
+	oidc_issuer                 *string
+	oidc_subject                *string
+	token_valid_after           *time.Time
+	user_updated_at             *time.Time
+	provider_id                 *int
+	addprovider_id              *int
+	provider_version            *int64
+	addprovider_version         *int64
+	provider_origin             *string
+	relay_user_id               *int64
+	addrelay_user_id            *int64
+	group_id                    *int64
+	addgroup_id                 *int64
+	key_id                      *int64
+	addkey_id                   *int64
+	billing_bucket              *autowondertaskgrant.BillingBucket
+	subscription_id             *int64
+	addsubscription_id          *int64
+	platform                    *string
+	protocol                    *string
+	model                       *string
+	budget_micros               *int64
+	addbudget_micros            *int64
+	operation_maximum_micros    *int64
+	addoperation_maximum_micros *int64
+	reserved_micros             *int64
+	addreserved_micros          *int64
+	expires_at                  *time.Time
+	revoked_at                  *time.Time
+	approved_at                 *time.Time
+	clearedFields               map[string]struct{}
+	operations                  map[int]struct{}
+	removedoperations           map[int]struct{}
+	clearedoperations           bool
+	done                        bool
+	oldValue                    func(context.Context) (*AutoWonderTaskGrant, error)
+	predicates                  []predicate.AutoWonderTaskGrant
+}
+
+var _ ent.Mutation = (*AutoWonderTaskGrantMutation)(nil)
+
+// autowondertaskgrantOption allows management of the mutation configuration using functional options.
+type autowondertaskgrantOption func(*AutoWonderTaskGrantMutation)
+
+// newAutoWonderTaskGrantMutation creates new mutation for the AutoWonderTaskGrant entity.
+func newAutoWonderTaskGrantMutation(c config, op Op, opts ...autowondertaskgrantOption) *AutoWonderTaskGrantMutation {
+	m := &AutoWonderTaskGrantMutation{
+		config:        c,
+		op:            op,
+		typ:           TypeAutoWonderTaskGrant,
+		clearedFields: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
+}
+
+// withAutoWonderTaskGrantID sets the ID field of the mutation.
+func withAutoWonderTaskGrantID(id int) autowondertaskgrantOption {
+	return func(m *AutoWonderTaskGrantMutation) {
+		var (
+			err   error
+			once  sync.Once
+			value *AutoWonderTaskGrant
+		)
+		m.oldValue = func(ctx context.Context) (*AutoWonderTaskGrant, error) {
+			once.Do(func() {
+				if m.done {
+					err = errors.New("querying old values post mutation is not allowed")
+				} else {
+					value, err = m.Client().AutoWonderTaskGrant.Get(ctx, id)
+				}
+			})
+			return value, err
+		}
+		m.id = &id
+	}
+}
+
+// withAutoWonderTaskGrant sets the old AutoWonderTaskGrant of the mutation.
+func withAutoWonderTaskGrant(node *AutoWonderTaskGrant) autowondertaskgrantOption {
+	return func(m *AutoWonderTaskGrantMutation) {
+		m.oldValue = func(context.Context) (*AutoWonderTaskGrant, error) {
+			return node, nil
+		}
+		m.id = &node.ID
+	}
+}
+
+// Client returns a new `ent.Client` from the mutation. If the mutation was
+// executed in a transaction (ent.Tx), a transactional client is returned.
+func (m AutoWonderTaskGrantMutation) Client() *Client {
+	client := &Client{config: m.config}
+	client.init()
+	return client
+}
+
+// Tx returns an `ent.Tx` for mutations that were executed in transactions;
+// it returns an error otherwise.
+func (m AutoWonderTaskGrantMutation) Tx() (*Tx, error) {
+	if _, ok := m.driver.(*txDriver); !ok {
+		return nil, errors.New("ent: mutation is not running in a transaction")
+	}
+	tx := &Tx{config: m.config}
+	tx.init()
+	return tx, nil
+}
+
+// ID returns the ID value in the mutation. Note that the ID is only available
+// if it was provided to the builder or after it was returned from the database.
+func (m *AutoWonderTaskGrantMutation) ID() (id int, exists bool) {
+	if m.id == nil {
+		return
+	}
+	return *m.id, true
+}
+
+// IDs queries the database and returns the entity ids that match the mutation's predicate.
+// That means, if the mutation is applied within a transaction with an isolation level such
+// as sql.LevelSerializable, the returned ids match the ids of the rows that will be updated
+// or updated by the mutation.
+func (m *AutoWonderTaskGrantMutation) IDs(ctx context.Context) ([]int, error) {
+	switch {
+	case m.op.Is(OpUpdateOne | OpDeleteOne):
+		id, exists := m.ID()
+		if exists {
+			return []int{id}, nil
+		}
+		fallthrough
+	case m.op.Is(OpUpdate | OpDelete):
+		return m.Client().AutoWonderTaskGrant.Query().Where(m.predicates...).IDs(ctx)
+	default:
+		return nil, fmt.Errorf("IDs is not allowed on %s operations", m.op)
+	}
+}
+
+// SetPublicID sets the "public_id" field.
+func (m *AutoWonderTaskGrantMutation) SetPublicID(s string) {
+	m.public_id = &s
+}
+
+// PublicID returns the value of the "public_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) PublicID() (r string, exists bool) {
+	v := m.public_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldPublicID returns the old "public_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldPublicID(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldPublicID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldPublicID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldPublicID: %w", err)
+	}
+	return oldValue.PublicID, nil
+}
+
+// ResetPublicID resets all changes to the "public_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetPublicID() {
+	m.public_id = nil
+}
+
+// SetIntegrationID sets the "integration_id" field.
+func (m *AutoWonderTaskGrantMutation) SetIntegrationID(s string) {
+	m.integration_id = &s
+}
+
+// IntegrationID returns the value of the "integration_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) IntegrationID() (r string, exists bool) {
+	v := m.integration_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldIntegrationID returns the old "integration_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldIntegrationID(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldIntegrationID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldIntegrationID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldIntegrationID: %w", err)
+	}
+	return oldValue.IntegrationID, nil
+}
+
+// ResetIntegrationID resets all changes to the "integration_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetIntegrationID() {
+	m.integration_id = nil
+}
+
+// SetRootDispatch sets the "root_dispatch" field.
+func (m *AutoWonderTaskGrantMutation) SetRootDispatch(s string) {
+	m.root_dispatch = &s
+}
+
+// RootDispatch returns the value of the "root_dispatch" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) RootDispatch() (r string, exists bool) {
+	v := m.root_dispatch
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRootDispatch returns the old "root_dispatch" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldRootDispatch(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRootDispatch is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRootDispatch requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRootDispatch: %w", err)
+	}
+	return oldValue.RootDispatch, nil
+}
+
+// ResetRootDispatch resets all changes to the "root_dispatch" field.
+func (m *AutoWonderTaskGrantMutation) ResetRootDispatch() {
+	m.root_dispatch = nil
+}
+
+// SetUserID sets the "user_id" field.
+func (m *AutoWonderTaskGrantMutation) SetUserID(i int) {
+	m.user_id = &i
+	m.adduser_id = nil
+}
+
+// UserID returns the value of the "user_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) UserID() (r int, exists bool) {
+	v := m.user_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUserID returns the old "user_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldUserID(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUserID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUserID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUserID: %w", err)
+	}
+	return oldValue.UserID, nil
+}
+
+// AddUserID adds i to the "user_id" field.
+func (m *AutoWonderTaskGrantMutation) AddUserID(i int) {
+	if m.adduser_id != nil {
+		*m.adduser_id += i
+	} else {
+		m.adduser_id = &i
+	}
+}
+
+// AddedUserID returns the value that was added to the "user_id" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedUserID() (r int, exists bool) {
+	v := m.adduser_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetUserID resets all changes to the "user_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetUserID() {
+	m.user_id = nil
+	m.adduser_id = nil
+}
+
+// SetOidcIssuer sets the "oidc_issuer" field.
+func (m *AutoWonderTaskGrantMutation) SetOidcIssuer(s string) {
+	m.oidc_issuer = &s
+}
+
+// OidcIssuer returns the value of the "oidc_issuer" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) OidcIssuer() (r string, exists bool) {
+	v := m.oidc_issuer
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldOidcIssuer returns the old "oidc_issuer" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldOidcIssuer(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldOidcIssuer is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldOidcIssuer requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldOidcIssuer: %w", err)
+	}
+	return oldValue.OidcIssuer, nil
+}
+
+// ResetOidcIssuer resets all changes to the "oidc_issuer" field.
+func (m *AutoWonderTaskGrantMutation) ResetOidcIssuer() {
+	m.oidc_issuer = nil
+}
+
+// SetOidcSubject sets the "oidc_subject" field.
+func (m *AutoWonderTaskGrantMutation) SetOidcSubject(s string) {
+	m.oidc_subject = &s
+}
+
+// OidcSubject returns the value of the "oidc_subject" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) OidcSubject() (r string, exists bool) {
+	v := m.oidc_subject
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldOidcSubject returns the old "oidc_subject" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldOidcSubject(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldOidcSubject is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldOidcSubject requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldOidcSubject: %w", err)
+	}
+	return oldValue.OidcSubject, nil
+}
+
+// ResetOidcSubject resets all changes to the "oidc_subject" field.
+func (m *AutoWonderTaskGrantMutation) ResetOidcSubject() {
+	m.oidc_subject = nil
+}
+
+// SetTokenValidAfter sets the "token_valid_after" field.
+func (m *AutoWonderTaskGrantMutation) SetTokenValidAfter(t time.Time) {
+	m.token_valid_after = &t
+}
+
+// TokenValidAfter returns the value of the "token_valid_after" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) TokenValidAfter() (r time.Time, exists bool) {
+	v := m.token_valid_after
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldTokenValidAfter returns the old "token_valid_after" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldTokenValidAfter(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldTokenValidAfter is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldTokenValidAfter requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldTokenValidAfter: %w", err)
+	}
+	return oldValue.TokenValidAfter, nil
+}
+
+// ClearTokenValidAfter clears the value of the "token_valid_after" field.
+func (m *AutoWonderTaskGrantMutation) ClearTokenValidAfter() {
+	m.token_valid_after = nil
+	m.clearedFields[autowondertaskgrant.FieldTokenValidAfter] = struct{}{}
+}
+
+// TokenValidAfterCleared returns if the "token_valid_after" field was cleared in this mutation.
+func (m *AutoWonderTaskGrantMutation) TokenValidAfterCleared() bool {
+	_, ok := m.clearedFields[autowondertaskgrant.FieldTokenValidAfter]
+	return ok
+}
+
+// ResetTokenValidAfter resets all changes to the "token_valid_after" field.
+func (m *AutoWonderTaskGrantMutation) ResetTokenValidAfter() {
+	m.token_valid_after = nil
+	delete(m.clearedFields, autowondertaskgrant.FieldTokenValidAfter)
+}
+
+// SetUserUpdatedAt sets the "user_updated_at" field.
+func (m *AutoWonderTaskGrantMutation) SetUserUpdatedAt(t time.Time) {
+	m.user_updated_at = &t
+}
+
+// UserUpdatedAt returns the value of the "user_updated_at" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) UserUpdatedAt() (r time.Time, exists bool) {
+	v := m.user_updated_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUserUpdatedAt returns the old "user_updated_at" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldUserUpdatedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUserUpdatedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUserUpdatedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUserUpdatedAt: %w", err)
+	}
+	return oldValue.UserUpdatedAt, nil
+}
+
+// ResetUserUpdatedAt resets all changes to the "user_updated_at" field.
+func (m *AutoWonderTaskGrantMutation) ResetUserUpdatedAt() {
+	m.user_updated_at = nil
+}
+
+// SetProviderID sets the "provider_id" field.
+func (m *AutoWonderTaskGrantMutation) SetProviderID(i int) {
+	m.provider_id = &i
+	m.addprovider_id = nil
+}
+
+// ProviderID returns the value of the "provider_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) ProviderID() (r int, exists bool) {
+	v := m.provider_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldProviderID returns the old "provider_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldProviderID(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldProviderID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldProviderID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldProviderID: %w", err)
+	}
+	return oldValue.ProviderID, nil
+}
+
+// AddProviderID adds i to the "provider_id" field.
+func (m *AutoWonderTaskGrantMutation) AddProviderID(i int) {
+	if m.addprovider_id != nil {
+		*m.addprovider_id += i
+	} else {
+		m.addprovider_id = &i
+	}
+}
+
+// AddedProviderID returns the value that was added to the "provider_id" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedProviderID() (r int, exists bool) {
+	v := m.addprovider_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetProviderID resets all changes to the "provider_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetProviderID() {
+	m.provider_id = nil
+	m.addprovider_id = nil
+}
+
+// SetProviderVersion sets the "provider_version" field.
+func (m *AutoWonderTaskGrantMutation) SetProviderVersion(i int64) {
+	m.provider_version = &i
+	m.addprovider_version = nil
+}
+
+// ProviderVersion returns the value of the "provider_version" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) ProviderVersion() (r int64, exists bool) {
+	v := m.provider_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldProviderVersion returns the old "provider_version" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldProviderVersion(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldProviderVersion is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldProviderVersion requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldProviderVersion: %w", err)
+	}
+	return oldValue.ProviderVersion, nil
+}
+
+// AddProviderVersion adds i to the "provider_version" field.
+func (m *AutoWonderTaskGrantMutation) AddProviderVersion(i int64) {
+	if m.addprovider_version != nil {
+		*m.addprovider_version += i
+	} else {
+		m.addprovider_version = &i
+	}
+}
+
+// AddedProviderVersion returns the value that was added to the "provider_version" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedProviderVersion() (r int64, exists bool) {
+	v := m.addprovider_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetProviderVersion resets all changes to the "provider_version" field.
+func (m *AutoWonderTaskGrantMutation) ResetProviderVersion() {
+	m.provider_version = nil
+	m.addprovider_version = nil
+}
+
+// SetProviderOrigin sets the "provider_origin" field.
+func (m *AutoWonderTaskGrantMutation) SetProviderOrigin(s string) {
+	m.provider_origin = &s
+}
+
+// ProviderOrigin returns the value of the "provider_origin" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) ProviderOrigin() (r string, exists bool) {
+	v := m.provider_origin
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldProviderOrigin returns the old "provider_origin" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldProviderOrigin(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldProviderOrigin is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldProviderOrigin requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldProviderOrigin: %w", err)
+	}
+	return oldValue.ProviderOrigin, nil
+}
+
+// ResetProviderOrigin resets all changes to the "provider_origin" field.
+func (m *AutoWonderTaskGrantMutation) ResetProviderOrigin() {
+	m.provider_origin = nil
+}
+
+// SetRelayUserID sets the "relay_user_id" field.
+func (m *AutoWonderTaskGrantMutation) SetRelayUserID(i int64) {
+	m.relay_user_id = &i
+	m.addrelay_user_id = nil
+}
+
+// RelayUserID returns the value of the "relay_user_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) RelayUserID() (r int64, exists bool) {
+	v := m.relay_user_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRelayUserID returns the old "relay_user_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldRelayUserID(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRelayUserID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRelayUserID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRelayUserID: %w", err)
+	}
+	return oldValue.RelayUserID, nil
+}
+
+// AddRelayUserID adds i to the "relay_user_id" field.
+func (m *AutoWonderTaskGrantMutation) AddRelayUserID(i int64) {
+	if m.addrelay_user_id != nil {
+		*m.addrelay_user_id += i
+	} else {
+		m.addrelay_user_id = &i
+	}
+}
+
+// AddedRelayUserID returns the value that was added to the "relay_user_id" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedRelayUserID() (r int64, exists bool) {
+	v := m.addrelay_user_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetRelayUserID resets all changes to the "relay_user_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetRelayUserID() {
+	m.relay_user_id = nil
+	m.addrelay_user_id = nil
+}
+
+// SetGroupID sets the "group_id" field.
+func (m *AutoWonderTaskGrantMutation) SetGroupID(i int64) {
+	m.group_id = &i
+	m.addgroup_id = nil
+}
+
+// GroupID returns the value of the "group_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) GroupID() (r int64, exists bool) {
+	v := m.group_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldGroupID returns the old "group_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldGroupID(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldGroupID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldGroupID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldGroupID: %w", err)
+	}
+	return oldValue.GroupID, nil
+}
+
+// AddGroupID adds i to the "group_id" field.
+func (m *AutoWonderTaskGrantMutation) AddGroupID(i int64) {
+	if m.addgroup_id != nil {
+		*m.addgroup_id += i
+	} else {
+		m.addgroup_id = &i
+	}
+}
+
+// AddedGroupID returns the value that was added to the "group_id" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedGroupID() (r int64, exists bool) {
+	v := m.addgroup_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetGroupID resets all changes to the "group_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetGroupID() {
+	m.group_id = nil
+	m.addgroup_id = nil
+}
+
+// SetKeyID sets the "key_id" field.
+func (m *AutoWonderTaskGrantMutation) SetKeyID(i int64) {
+	m.key_id = &i
+	m.addkey_id = nil
+}
+
+// KeyID returns the value of the "key_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) KeyID() (r int64, exists bool) {
+	v := m.key_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldKeyID returns the old "key_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldKeyID(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldKeyID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldKeyID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldKeyID: %w", err)
+	}
+	return oldValue.KeyID, nil
+}
+
+// AddKeyID adds i to the "key_id" field.
+func (m *AutoWonderTaskGrantMutation) AddKeyID(i int64) {
+	if m.addkey_id != nil {
+		*m.addkey_id += i
+	} else {
+		m.addkey_id = &i
+	}
+}
+
+// AddedKeyID returns the value that was added to the "key_id" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedKeyID() (r int64, exists bool) {
+	v := m.addkey_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetKeyID resets all changes to the "key_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetKeyID() {
+	m.key_id = nil
+	m.addkey_id = nil
+}
+
+// SetBillingBucket sets the "billing_bucket" field.
+func (m *AutoWonderTaskGrantMutation) SetBillingBucket(ab autowondertaskgrant.BillingBucket) {
+	m.billing_bucket = &ab
+}
+
+// BillingBucket returns the value of the "billing_bucket" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) BillingBucket() (r autowondertaskgrant.BillingBucket, exists bool) {
+	v := m.billing_bucket
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBillingBucket returns the old "billing_bucket" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldBillingBucket(ctx context.Context) (v autowondertaskgrant.BillingBucket, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBillingBucket is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBillingBucket requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBillingBucket: %w", err)
+	}
+	return oldValue.BillingBucket, nil
+}
+
+// ResetBillingBucket resets all changes to the "billing_bucket" field.
+func (m *AutoWonderTaskGrantMutation) ResetBillingBucket() {
+	m.billing_bucket = nil
+}
+
+// SetSubscriptionID sets the "subscription_id" field.
+func (m *AutoWonderTaskGrantMutation) SetSubscriptionID(i int64) {
+	m.subscription_id = &i
+	m.addsubscription_id = nil
+}
+
+// SubscriptionID returns the value of the "subscription_id" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) SubscriptionID() (r int64, exists bool) {
+	v := m.subscription_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSubscriptionID returns the old "subscription_id" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldSubscriptionID(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSubscriptionID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSubscriptionID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSubscriptionID: %w", err)
+	}
+	return oldValue.SubscriptionID, nil
+}
+
+// AddSubscriptionID adds i to the "subscription_id" field.
+func (m *AutoWonderTaskGrantMutation) AddSubscriptionID(i int64) {
+	if m.addsubscription_id != nil {
+		*m.addsubscription_id += i
+	} else {
+		m.addsubscription_id = &i
+	}
+}
+
+// AddedSubscriptionID returns the value that was added to the "subscription_id" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedSubscriptionID() (r int64, exists bool) {
+	v := m.addsubscription_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetSubscriptionID resets all changes to the "subscription_id" field.
+func (m *AutoWonderTaskGrantMutation) ResetSubscriptionID() {
+	m.subscription_id = nil
+	m.addsubscription_id = nil
+}
+
+// SetPlatform sets the "platform" field.
+func (m *AutoWonderTaskGrantMutation) SetPlatform(s string) {
+	m.platform = &s
+}
+
+// Platform returns the value of the "platform" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) Platform() (r string, exists bool) {
+	v := m.platform
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldPlatform returns the old "platform" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldPlatform(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldPlatform is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldPlatform requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldPlatform: %w", err)
+	}
+	return oldValue.Platform, nil
+}
+
+// ResetPlatform resets all changes to the "platform" field.
+func (m *AutoWonderTaskGrantMutation) ResetPlatform() {
+	m.platform = nil
+}
+
+// SetProtocol sets the "protocol" field.
+func (m *AutoWonderTaskGrantMutation) SetProtocol(s string) {
+	m.protocol = &s
+}
+
+// Protocol returns the value of the "protocol" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) Protocol() (r string, exists bool) {
+	v := m.protocol
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldProtocol returns the old "protocol" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldProtocol(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldProtocol is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldProtocol requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldProtocol: %w", err)
+	}
+	return oldValue.Protocol, nil
+}
+
+// ResetProtocol resets all changes to the "protocol" field.
+func (m *AutoWonderTaskGrantMutation) ResetProtocol() {
+	m.protocol = nil
+}
+
+// SetModel sets the "model" field.
+func (m *AutoWonderTaskGrantMutation) SetModel(s string) {
+	m.model = &s
+}
+
+// Model returns the value of the "model" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) Model() (r string, exists bool) {
+	v := m.model
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldModel returns the old "model" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldModel(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldModel is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldModel requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldModel: %w", err)
+	}
+	return oldValue.Model, nil
+}
+
+// ResetModel resets all changes to the "model" field.
+func (m *AutoWonderTaskGrantMutation) ResetModel() {
+	m.model = nil
+}
+
+// SetBudgetMicros sets the "budget_micros" field.
+func (m *AutoWonderTaskGrantMutation) SetBudgetMicros(i int64) {
+	m.budget_micros = &i
+	m.addbudget_micros = nil
+}
+
+// BudgetMicros returns the value of the "budget_micros" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) BudgetMicros() (r int64, exists bool) {
+	v := m.budget_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBudgetMicros returns the old "budget_micros" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldBudgetMicros(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBudgetMicros is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBudgetMicros requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBudgetMicros: %w", err)
+	}
+	return oldValue.BudgetMicros, nil
+}
+
+// AddBudgetMicros adds i to the "budget_micros" field.
+func (m *AutoWonderTaskGrantMutation) AddBudgetMicros(i int64) {
+	if m.addbudget_micros != nil {
+		*m.addbudget_micros += i
+	} else {
+		m.addbudget_micros = &i
+	}
+}
+
+// AddedBudgetMicros returns the value that was added to the "budget_micros" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedBudgetMicros() (r int64, exists bool) {
+	v := m.addbudget_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetBudgetMicros resets all changes to the "budget_micros" field.
+func (m *AutoWonderTaskGrantMutation) ResetBudgetMicros() {
+	m.budget_micros = nil
+	m.addbudget_micros = nil
+}
+
+// SetOperationMaximumMicros sets the "operation_maximum_micros" field.
+func (m *AutoWonderTaskGrantMutation) SetOperationMaximumMicros(i int64) {
+	m.operation_maximum_micros = &i
+	m.addoperation_maximum_micros = nil
+}
+
+// OperationMaximumMicros returns the value of the "operation_maximum_micros" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) OperationMaximumMicros() (r int64, exists bool) {
+	v := m.operation_maximum_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldOperationMaximumMicros returns the old "operation_maximum_micros" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldOperationMaximumMicros(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldOperationMaximumMicros is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldOperationMaximumMicros requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldOperationMaximumMicros: %w", err)
+	}
+	return oldValue.OperationMaximumMicros, nil
+}
+
+// AddOperationMaximumMicros adds i to the "operation_maximum_micros" field.
+func (m *AutoWonderTaskGrantMutation) AddOperationMaximumMicros(i int64) {
+	if m.addoperation_maximum_micros != nil {
+		*m.addoperation_maximum_micros += i
+	} else {
+		m.addoperation_maximum_micros = &i
+	}
+}
+
+// AddedOperationMaximumMicros returns the value that was added to the "operation_maximum_micros" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedOperationMaximumMicros() (r int64, exists bool) {
+	v := m.addoperation_maximum_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetOperationMaximumMicros resets all changes to the "operation_maximum_micros" field.
+func (m *AutoWonderTaskGrantMutation) ResetOperationMaximumMicros() {
+	m.operation_maximum_micros = nil
+	m.addoperation_maximum_micros = nil
+}
+
+// SetReservedMicros sets the "reserved_micros" field.
+func (m *AutoWonderTaskGrantMutation) SetReservedMicros(i int64) {
+	m.reserved_micros = &i
+	m.addreserved_micros = nil
+}
+
+// ReservedMicros returns the value of the "reserved_micros" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) ReservedMicros() (r int64, exists bool) {
+	v := m.reserved_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldReservedMicros returns the old "reserved_micros" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldReservedMicros(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldReservedMicros is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldReservedMicros requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldReservedMicros: %w", err)
+	}
+	return oldValue.ReservedMicros, nil
+}
+
+// AddReservedMicros adds i to the "reserved_micros" field.
+func (m *AutoWonderTaskGrantMutation) AddReservedMicros(i int64) {
+	if m.addreserved_micros != nil {
+		*m.addreserved_micros += i
+	} else {
+		m.addreserved_micros = &i
+	}
+}
+
+// AddedReservedMicros returns the value that was added to the "reserved_micros" field in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedReservedMicros() (r int64, exists bool) {
+	v := m.addreserved_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetReservedMicros resets all changes to the "reserved_micros" field.
+func (m *AutoWonderTaskGrantMutation) ResetReservedMicros() {
+	m.reserved_micros = nil
+	m.addreserved_micros = nil
+}
+
+// SetExpiresAt sets the "expires_at" field.
+func (m *AutoWonderTaskGrantMutation) SetExpiresAt(t time.Time) {
+	m.expires_at = &t
+}
+
+// ExpiresAt returns the value of the "expires_at" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) ExpiresAt() (r time.Time, exists bool) {
+	v := m.expires_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldExpiresAt returns the old "expires_at" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldExpiresAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldExpiresAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldExpiresAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldExpiresAt: %w", err)
+	}
+	return oldValue.ExpiresAt, nil
+}
+
+// ResetExpiresAt resets all changes to the "expires_at" field.
+func (m *AutoWonderTaskGrantMutation) ResetExpiresAt() {
+	m.expires_at = nil
+}
+
+// SetRevokedAt sets the "revoked_at" field.
+func (m *AutoWonderTaskGrantMutation) SetRevokedAt(t time.Time) {
+	m.revoked_at = &t
+}
+
+// RevokedAt returns the value of the "revoked_at" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) RevokedAt() (r time.Time, exists bool) {
+	v := m.revoked_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRevokedAt returns the old "revoked_at" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldRevokedAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRevokedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRevokedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRevokedAt: %w", err)
+	}
+	return oldValue.RevokedAt, nil
+}
+
+// ClearRevokedAt clears the value of the "revoked_at" field.
+func (m *AutoWonderTaskGrantMutation) ClearRevokedAt() {
+	m.revoked_at = nil
+	m.clearedFields[autowondertaskgrant.FieldRevokedAt] = struct{}{}
+}
+
+// RevokedAtCleared returns if the "revoked_at" field was cleared in this mutation.
+func (m *AutoWonderTaskGrantMutation) RevokedAtCleared() bool {
+	_, ok := m.clearedFields[autowondertaskgrant.FieldRevokedAt]
+	return ok
+}
+
+// ResetRevokedAt resets all changes to the "revoked_at" field.
+func (m *AutoWonderTaskGrantMutation) ResetRevokedAt() {
+	m.revoked_at = nil
+	delete(m.clearedFields, autowondertaskgrant.FieldRevokedAt)
+}
+
+// SetApprovedAt sets the "approved_at" field.
+func (m *AutoWonderTaskGrantMutation) SetApprovedAt(t time.Time) {
+	m.approved_at = &t
+}
+
+// ApprovedAt returns the value of the "approved_at" field in the mutation.
+func (m *AutoWonderTaskGrantMutation) ApprovedAt() (r time.Time, exists bool) {
+	v := m.approved_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldApprovedAt returns the old "approved_at" field's value of the AutoWonderTaskGrant entity.
+// If the AutoWonderTaskGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskGrantMutation) OldApprovedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldApprovedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldApprovedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldApprovedAt: %w", err)
+	}
+	return oldValue.ApprovedAt, nil
+}
+
+// ResetApprovedAt resets all changes to the "approved_at" field.
+func (m *AutoWonderTaskGrantMutation) ResetApprovedAt() {
+	m.approved_at = nil
+}
+
+// AddOperationIDs adds the "operations" edge to the AutoWonderTaskOperation entity by ids.
+func (m *AutoWonderTaskGrantMutation) AddOperationIDs(ids ...int) {
+	if m.operations == nil {
+		m.operations = make(map[int]struct{})
+	}
+	for i := range ids {
+		m.operations[ids[i]] = struct{}{}
+	}
+}
+
+// ClearOperations clears the "operations" edge to the AutoWonderTaskOperation entity.
+func (m *AutoWonderTaskGrantMutation) ClearOperations() {
+	m.clearedoperations = true
+}
+
+// OperationsCleared reports if the "operations" edge to the AutoWonderTaskOperation entity was cleared.
+func (m *AutoWonderTaskGrantMutation) OperationsCleared() bool {
+	return m.clearedoperations
+}
+
+// RemoveOperationIDs removes the "operations" edge to the AutoWonderTaskOperation entity by IDs.
+func (m *AutoWonderTaskGrantMutation) RemoveOperationIDs(ids ...int) {
+	if m.removedoperations == nil {
+		m.removedoperations = make(map[int]struct{})
+	}
+	for i := range ids {
+		delete(m.operations, ids[i])
+		m.removedoperations[ids[i]] = struct{}{}
+	}
+}
+
+// RemovedOperations returns the removed IDs of the "operations" edge to the AutoWonderTaskOperation entity.
+func (m *AutoWonderTaskGrantMutation) RemovedOperationsIDs() (ids []int) {
+	for id := range m.removedoperations {
+		ids = append(ids, id)
+	}
+	return
+}
+
+// OperationsIDs returns the "operations" edge IDs in the mutation.
+func (m *AutoWonderTaskGrantMutation) OperationsIDs() (ids []int) {
+	for id := range m.operations {
+		ids = append(ids, id)
+	}
+	return
+}
+
+// ResetOperations resets all changes to the "operations" edge.
+func (m *AutoWonderTaskGrantMutation) ResetOperations() {
+	m.operations = nil
+	m.clearedoperations = false
+	m.removedoperations = nil
+}
+
+// Where appends a list predicates to the AutoWonderTaskGrantMutation builder.
+func (m *AutoWonderTaskGrantMutation) Where(ps ...predicate.AutoWonderTaskGrant) {
+	m.predicates = append(m.predicates, ps...)
+}
+
+// WhereP appends storage-level predicates to the AutoWonderTaskGrantMutation builder. Using this method,
+// users can use type-assertion to append predicates that do not depend on any generated package.
+func (m *AutoWonderTaskGrantMutation) WhereP(ps ...func(*sql.Selector)) {
+	p := make([]predicate.AutoWonderTaskGrant, len(ps))
+	for i := range ps {
+		p[i] = ps[i]
+	}
+	m.Where(p...)
+}
+
+// Op returns the operation name.
+func (m *AutoWonderTaskGrantMutation) Op() Op {
+	return m.op
+}
+
+// SetOp allows setting the mutation operation.
+func (m *AutoWonderTaskGrantMutation) SetOp(op Op) {
+	m.op = op
+}
+
+// Type returns the node type of this mutation (AutoWonderTaskGrant).
+func (m *AutoWonderTaskGrantMutation) Type() string {
+	return m.typ
+}
+
+// Fields returns all fields that were changed during this mutation. Note that in
+// order to get all numeric fields that were incremented/decremented, call
+// AddedFields().
+func (m *AutoWonderTaskGrantMutation) Fields() []string {
+	fields := make([]string, 0, 25)
+	if m.public_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldPublicID)
+	}
+	if m.integration_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldIntegrationID)
+	}
+	if m.root_dispatch != nil {
+		fields = append(fields, autowondertaskgrant.FieldRootDispatch)
+	}
+	if m.user_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldUserID)
+	}
+	if m.oidc_issuer != nil {
+		fields = append(fields, autowondertaskgrant.FieldOidcIssuer)
+	}
+	if m.oidc_subject != nil {
+		fields = append(fields, autowondertaskgrant.FieldOidcSubject)
+	}
+	if m.token_valid_after != nil {
+		fields = append(fields, autowondertaskgrant.FieldTokenValidAfter)
+	}
+	if m.user_updated_at != nil {
+		fields = append(fields, autowondertaskgrant.FieldUserUpdatedAt)
+	}
+	if m.provider_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldProviderID)
+	}
+	if m.provider_version != nil {
+		fields = append(fields, autowondertaskgrant.FieldProviderVersion)
+	}
+	if m.provider_origin != nil {
+		fields = append(fields, autowondertaskgrant.FieldProviderOrigin)
+	}
+	if m.relay_user_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldRelayUserID)
+	}
+	if m.group_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldGroupID)
+	}
+	if m.key_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldKeyID)
+	}
+	if m.billing_bucket != nil {
+		fields = append(fields, autowondertaskgrant.FieldBillingBucket)
+	}
+	if m.subscription_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldSubscriptionID)
+	}
+	if m.platform != nil {
+		fields = append(fields, autowondertaskgrant.FieldPlatform)
+	}
+	if m.protocol != nil {
+		fields = append(fields, autowondertaskgrant.FieldProtocol)
+	}
+	if m.model != nil {
+		fields = append(fields, autowondertaskgrant.FieldModel)
+	}
+	if m.budget_micros != nil {
+		fields = append(fields, autowondertaskgrant.FieldBudgetMicros)
+	}
+	if m.operation_maximum_micros != nil {
+		fields = append(fields, autowondertaskgrant.FieldOperationMaximumMicros)
+	}
+	if m.reserved_micros != nil {
+		fields = append(fields, autowondertaskgrant.FieldReservedMicros)
+	}
+	if m.expires_at != nil {
+		fields = append(fields, autowondertaskgrant.FieldExpiresAt)
+	}
+	if m.revoked_at != nil {
+		fields = append(fields, autowondertaskgrant.FieldRevokedAt)
+	}
+	if m.approved_at != nil {
+		fields = append(fields, autowondertaskgrant.FieldApprovedAt)
+	}
+	return fields
+}
+
+// Field returns the value of a field with the given name. The second boolean
+// return value indicates that this field was not set, or was not defined in the
+// schema.
+func (m *AutoWonderTaskGrantMutation) Field(name string) (ent.Value, bool) {
+	switch name {
+	case autowondertaskgrant.FieldPublicID:
+		return m.PublicID()
+	case autowondertaskgrant.FieldIntegrationID:
+		return m.IntegrationID()
+	case autowondertaskgrant.FieldRootDispatch:
+		return m.RootDispatch()
+	case autowondertaskgrant.FieldUserID:
+		return m.UserID()
+	case autowondertaskgrant.FieldOidcIssuer:
+		return m.OidcIssuer()
+	case autowondertaskgrant.FieldOidcSubject:
+		return m.OidcSubject()
+	case autowondertaskgrant.FieldTokenValidAfter:
+		return m.TokenValidAfter()
+	case autowondertaskgrant.FieldUserUpdatedAt:
+		return m.UserUpdatedAt()
+	case autowondertaskgrant.FieldProviderID:
+		return m.ProviderID()
+	case autowondertaskgrant.FieldProviderVersion:
+		return m.ProviderVersion()
+	case autowondertaskgrant.FieldProviderOrigin:
+		return m.ProviderOrigin()
+	case autowondertaskgrant.FieldRelayUserID:
+		return m.RelayUserID()
+	case autowondertaskgrant.FieldGroupID:
+		return m.GroupID()
+	case autowondertaskgrant.FieldKeyID:
+		return m.KeyID()
+	case autowondertaskgrant.FieldBillingBucket:
+		return m.BillingBucket()
+	case autowondertaskgrant.FieldSubscriptionID:
+		return m.SubscriptionID()
+	case autowondertaskgrant.FieldPlatform:
+		return m.Platform()
+	case autowondertaskgrant.FieldProtocol:
+		return m.Protocol()
+	case autowondertaskgrant.FieldModel:
+		return m.Model()
+	case autowondertaskgrant.FieldBudgetMicros:
+		return m.BudgetMicros()
+	case autowondertaskgrant.FieldOperationMaximumMicros:
+		return m.OperationMaximumMicros()
+	case autowondertaskgrant.FieldReservedMicros:
+		return m.ReservedMicros()
+	case autowondertaskgrant.FieldExpiresAt:
+		return m.ExpiresAt()
+	case autowondertaskgrant.FieldRevokedAt:
+		return m.RevokedAt()
+	case autowondertaskgrant.FieldApprovedAt:
+		return m.ApprovedAt()
+	}
+	return nil, false
+}
+
+// OldField returns the old value of the field from the database. An error is
+// returned if the mutation operation is not UpdateOne, or the query to the
+// database failed.
+func (m *AutoWonderTaskGrantMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
+	switch name {
+	case autowondertaskgrant.FieldPublicID:
+		return m.OldPublicID(ctx)
+	case autowondertaskgrant.FieldIntegrationID:
+		return m.OldIntegrationID(ctx)
+	case autowondertaskgrant.FieldRootDispatch:
+		return m.OldRootDispatch(ctx)
+	case autowondertaskgrant.FieldUserID:
+		return m.OldUserID(ctx)
+	case autowondertaskgrant.FieldOidcIssuer:
+		return m.OldOidcIssuer(ctx)
+	case autowondertaskgrant.FieldOidcSubject:
+		return m.OldOidcSubject(ctx)
+	case autowondertaskgrant.FieldTokenValidAfter:
+		return m.OldTokenValidAfter(ctx)
+	case autowondertaskgrant.FieldUserUpdatedAt:
+		return m.OldUserUpdatedAt(ctx)
+	case autowondertaskgrant.FieldProviderID:
+		return m.OldProviderID(ctx)
+	case autowondertaskgrant.FieldProviderVersion:
+		return m.OldProviderVersion(ctx)
+	case autowondertaskgrant.FieldProviderOrigin:
+		return m.OldProviderOrigin(ctx)
+	case autowondertaskgrant.FieldRelayUserID:
+		return m.OldRelayUserID(ctx)
+	case autowondertaskgrant.FieldGroupID:
+		return m.OldGroupID(ctx)
+	case autowondertaskgrant.FieldKeyID:
+		return m.OldKeyID(ctx)
+	case autowondertaskgrant.FieldBillingBucket:
+		return m.OldBillingBucket(ctx)
+	case autowondertaskgrant.FieldSubscriptionID:
+		return m.OldSubscriptionID(ctx)
+	case autowondertaskgrant.FieldPlatform:
+		return m.OldPlatform(ctx)
+	case autowondertaskgrant.FieldProtocol:
+		return m.OldProtocol(ctx)
+	case autowondertaskgrant.FieldModel:
+		return m.OldModel(ctx)
+	case autowondertaskgrant.FieldBudgetMicros:
+		return m.OldBudgetMicros(ctx)
+	case autowondertaskgrant.FieldOperationMaximumMicros:
+		return m.OldOperationMaximumMicros(ctx)
+	case autowondertaskgrant.FieldReservedMicros:
+		return m.OldReservedMicros(ctx)
+	case autowondertaskgrant.FieldExpiresAt:
+		return m.OldExpiresAt(ctx)
+	case autowondertaskgrant.FieldRevokedAt:
+		return m.OldRevokedAt(ctx)
+	case autowondertaskgrant.FieldApprovedAt:
+		return m.OldApprovedAt(ctx)
+	}
+	return nil, fmt.Errorf("unknown AutoWonderTaskGrant field %s", name)
+}
+
+// SetField sets the value of a field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *AutoWonderTaskGrantMutation) SetField(name string, value ent.Value) error {
+	switch name {
+	case autowondertaskgrant.FieldPublicID:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetPublicID(v)
+		return nil
+	case autowondertaskgrant.FieldIntegrationID:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetIntegrationID(v)
+		return nil
+	case autowondertaskgrant.FieldRootDispatch:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRootDispatch(v)
+		return nil
+	case autowondertaskgrant.FieldUserID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUserID(v)
+		return nil
+	case autowondertaskgrant.FieldOidcIssuer:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetOidcIssuer(v)
+		return nil
+	case autowondertaskgrant.FieldOidcSubject:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetOidcSubject(v)
+		return nil
+	case autowondertaskgrant.FieldTokenValidAfter:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetTokenValidAfter(v)
+		return nil
+	case autowondertaskgrant.FieldUserUpdatedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUserUpdatedAt(v)
+		return nil
+	case autowondertaskgrant.FieldProviderID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetProviderID(v)
+		return nil
+	case autowondertaskgrant.FieldProviderVersion:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetProviderVersion(v)
+		return nil
+	case autowondertaskgrant.FieldProviderOrigin:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetProviderOrigin(v)
+		return nil
+	case autowondertaskgrant.FieldRelayUserID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRelayUserID(v)
+		return nil
+	case autowondertaskgrant.FieldGroupID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetGroupID(v)
+		return nil
+	case autowondertaskgrant.FieldKeyID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetKeyID(v)
+		return nil
+	case autowondertaskgrant.FieldBillingBucket:
+		v, ok := value.(autowondertaskgrant.BillingBucket)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBillingBucket(v)
+		return nil
+	case autowondertaskgrant.FieldSubscriptionID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSubscriptionID(v)
+		return nil
+	case autowondertaskgrant.FieldPlatform:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetPlatform(v)
+		return nil
+	case autowondertaskgrant.FieldProtocol:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetProtocol(v)
+		return nil
+	case autowondertaskgrant.FieldModel:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetModel(v)
+		return nil
+	case autowondertaskgrant.FieldBudgetMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBudgetMicros(v)
+		return nil
+	case autowondertaskgrant.FieldOperationMaximumMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetOperationMaximumMicros(v)
+		return nil
+	case autowondertaskgrant.FieldReservedMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetReservedMicros(v)
+		return nil
+	case autowondertaskgrant.FieldExpiresAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetExpiresAt(v)
+		return nil
+	case autowondertaskgrant.FieldRevokedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRevokedAt(v)
+		return nil
+	case autowondertaskgrant.FieldApprovedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetApprovedAt(v)
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskGrant field %s", name)
+}
+
+// AddedFields returns all numeric fields that were incremented/decremented during
+// this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedFields() []string {
+	var fields []string
+	if m.adduser_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldUserID)
+	}
+	if m.addprovider_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldProviderID)
+	}
+	if m.addprovider_version != nil {
+		fields = append(fields, autowondertaskgrant.FieldProviderVersion)
+	}
+	if m.addrelay_user_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldRelayUserID)
+	}
+	if m.addgroup_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldGroupID)
+	}
+	if m.addkey_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldKeyID)
+	}
+	if m.addsubscription_id != nil {
+		fields = append(fields, autowondertaskgrant.FieldSubscriptionID)
+	}
+	if m.addbudget_micros != nil {
+		fields = append(fields, autowondertaskgrant.FieldBudgetMicros)
+	}
+	if m.addoperation_maximum_micros != nil {
+		fields = append(fields, autowondertaskgrant.FieldOperationMaximumMicros)
+	}
+	if m.addreserved_micros != nil {
+		fields = append(fields, autowondertaskgrant.FieldReservedMicros)
+	}
+	return fields
+}
+
+// AddedField returns the numeric value that was incremented/decremented on a field
+// with the given name. The second boolean return value indicates that this field
+// was not set, or was not defined in the schema.
+func (m *AutoWonderTaskGrantMutation) AddedField(name string) (ent.Value, bool) {
+	switch name {
+	case autowondertaskgrant.FieldUserID:
+		return m.AddedUserID()
+	case autowondertaskgrant.FieldProviderID:
+		return m.AddedProviderID()
+	case autowondertaskgrant.FieldProviderVersion:
+		return m.AddedProviderVersion()
+	case autowondertaskgrant.FieldRelayUserID:
+		return m.AddedRelayUserID()
+	case autowondertaskgrant.FieldGroupID:
+		return m.AddedGroupID()
+	case autowondertaskgrant.FieldKeyID:
+		return m.AddedKeyID()
+	case autowondertaskgrant.FieldSubscriptionID:
+		return m.AddedSubscriptionID()
+	case autowondertaskgrant.FieldBudgetMicros:
+		return m.AddedBudgetMicros()
+	case autowondertaskgrant.FieldOperationMaximumMicros:
+		return m.AddedOperationMaximumMicros()
+	case autowondertaskgrant.FieldReservedMicros:
+		return m.AddedReservedMicros()
+	}
+	return nil, false
+}
+
+// AddField adds the value to the field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *AutoWonderTaskGrantMutation) AddField(name string, value ent.Value) error {
+	switch name {
+	case autowondertaskgrant.FieldUserID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddUserID(v)
+		return nil
+	case autowondertaskgrant.FieldProviderID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddProviderID(v)
+		return nil
+	case autowondertaskgrant.FieldProviderVersion:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddProviderVersion(v)
+		return nil
+	case autowondertaskgrant.FieldRelayUserID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddRelayUserID(v)
+		return nil
+	case autowondertaskgrant.FieldGroupID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddGroupID(v)
+		return nil
+	case autowondertaskgrant.FieldKeyID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddKeyID(v)
+		return nil
+	case autowondertaskgrant.FieldSubscriptionID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddSubscriptionID(v)
+		return nil
+	case autowondertaskgrant.FieldBudgetMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBudgetMicros(v)
+		return nil
+	case autowondertaskgrant.FieldOperationMaximumMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddOperationMaximumMicros(v)
+		return nil
+	case autowondertaskgrant.FieldReservedMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddReservedMicros(v)
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskGrant numeric field %s", name)
+}
+
+// ClearedFields returns all nullable fields that were cleared during this
+// mutation.
+func (m *AutoWonderTaskGrantMutation) ClearedFields() []string {
+	var fields []string
+	if m.FieldCleared(autowondertaskgrant.FieldTokenValidAfter) {
+		fields = append(fields, autowondertaskgrant.FieldTokenValidAfter)
+	}
+	if m.FieldCleared(autowondertaskgrant.FieldRevokedAt) {
+		fields = append(fields, autowondertaskgrant.FieldRevokedAt)
+	}
+	return fields
+}
+
+// FieldCleared returns a boolean indicating if a field with the given name was
+// cleared in this mutation.
+func (m *AutoWonderTaskGrantMutation) FieldCleared(name string) bool {
+	_, ok := m.clearedFields[name]
+	return ok
+}
+
+// ClearField clears the value of the field with the given name. It returns an
+// error if the field is not defined in the schema.
+func (m *AutoWonderTaskGrantMutation) ClearField(name string) error {
+	switch name {
+	case autowondertaskgrant.FieldTokenValidAfter:
+		m.ClearTokenValidAfter()
+		return nil
+	case autowondertaskgrant.FieldRevokedAt:
+		m.ClearRevokedAt()
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskGrant nullable field %s", name)
+}
+
+// ResetField resets all changes in the mutation for the field with the given name.
+// It returns an error if the field is not defined in the schema.
+func (m *AutoWonderTaskGrantMutation) ResetField(name string) error {
+	switch name {
+	case autowondertaskgrant.FieldPublicID:
+		m.ResetPublicID()
+		return nil
+	case autowondertaskgrant.FieldIntegrationID:
+		m.ResetIntegrationID()
+		return nil
+	case autowondertaskgrant.FieldRootDispatch:
+		m.ResetRootDispatch()
+		return nil
+	case autowondertaskgrant.FieldUserID:
+		m.ResetUserID()
+		return nil
+	case autowondertaskgrant.FieldOidcIssuer:
+		m.ResetOidcIssuer()
+		return nil
+	case autowondertaskgrant.FieldOidcSubject:
+		m.ResetOidcSubject()
+		return nil
+	case autowondertaskgrant.FieldTokenValidAfter:
+		m.ResetTokenValidAfter()
+		return nil
+	case autowondertaskgrant.FieldUserUpdatedAt:
+		m.ResetUserUpdatedAt()
+		return nil
+	case autowondertaskgrant.FieldProviderID:
+		m.ResetProviderID()
+		return nil
+	case autowondertaskgrant.FieldProviderVersion:
+		m.ResetProviderVersion()
+		return nil
+	case autowondertaskgrant.FieldProviderOrigin:
+		m.ResetProviderOrigin()
+		return nil
+	case autowondertaskgrant.FieldRelayUserID:
+		m.ResetRelayUserID()
+		return nil
+	case autowondertaskgrant.FieldGroupID:
+		m.ResetGroupID()
+		return nil
+	case autowondertaskgrant.FieldKeyID:
+		m.ResetKeyID()
+		return nil
+	case autowondertaskgrant.FieldBillingBucket:
+		m.ResetBillingBucket()
+		return nil
+	case autowondertaskgrant.FieldSubscriptionID:
+		m.ResetSubscriptionID()
+		return nil
+	case autowondertaskgrant.FieldPlatform:
+		m.ResetPlatform()
+		return nil
+	case autowondertaskgrant.FieldProtocol:
+		m.ResetProtocol()
+		return nil
+	case autowondertaskgrant.FieldModel:
+		m.ResetModel()
+		return nil
+	case autowondertaskgrant.FieldBudgetMicros:
+		m.ResetBudgetMicros()
+		return nil
+	case autowondertaskgrant.FieldOperationMaximumMicros:
+		m.ResetOperationMaximumMicros()
+		return nil
+	case autowondertaskgrant.FieldReservedMicros:
+		m.ResetReservedMicros()
+		return nil
+	case autowondertaskgrant.FieldExpiresAt:
+		m.ResetExpiresAt()
+		return nil
+	case autowondertaskgrant.FieldRevokedAt:
+		m.ResetRevokedAt()
+		return nil
+	case autowondertaskgrant.FieldApprovedAt:
+		m.ResetApprovedAt()
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskGrant field %s", name)
+}
+
+// AddedEdges returns all edge names that were set/added in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.operations != nil {
+		edges = append(edges, autowondertaskgrant.EdgeOperations)
+	}
+	return edges
+}
+
+// AddedIDs returns all IDs (to other nodes) that were added for the given edge
+// name in this mutation.
+func (m *AutoWonderTaskGrantMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case autowondertaskgrant.EdgeOperations:
+		ids := make([]ent.Value, 0, len(m.operations))
+		for id := range m.operations {
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	return nil
+}
+
+// RemovedEdges returns all edge names that were removed in this mutation.
+func (m *AutoWonderTaskGrantMutation) RemovedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.removedoperations != nil {
+		edges = append(edges, autowondertaskgrant.EdgeOperations)
+	}
+	return edges
+}
+
+// RemovedIDs returns all IDs (to other nodes) that were removed for the edge with
+// the given name in this mutation.
+func (m *AutoWonderTaskGrantMutation) RemovedIDs(name string) []ent.Value {
+	switch name {
+	case autowondertaskgrant.EdgeOperations:
+		ids := make([]ent.Value, 0, len(m.removedoperations))
+		for id := range m.removedoperations {
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	return nil
+}
+
+// ClearedEdges returns all edge names that were cleared in this mutation.
+func (m *AutoWonderTaskGrantMutation) ClearedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.clearedoperations {
+		edges = append(edges, autowondertaskgrant.EdgeOperations)
+	}
+	return edges
+}
+
+// EdgeCleared returns a boolean which indicates if the edge with the given name
+// was cleared in this mutation.
+func (m *AutoWonderTaskGrantMutation) EdgeCleared(name string) bool {
+	switch name {
+	case autowondertaskgrant.EdgeOperations:
+		return m.clearedoperations
+	}
+	return false
+}
+
+// ClearEdge clears the value of the edge with the given name. It returns an error
+// if that edge is not defined in the schema.
+func (m *AutoWonderTaskGrantMutation) ClearEdge(name string) error {
+	switch name {
+	}
+	return fmt.Errorf("unknown AutoWonderTaskGrant unique edge %s", name)
+}
+
+// ResetEdge resets all changes to the edge with the given name in this mutation.
+// It returns an error if the edge is not defined in the schema.
+func (m *AutoWonderTaskGrantMutation) ResetEdge(name string) error {
+	switch name {
+	case autowondertaskgrant.EdgeOperations:
+		m.ResetOperations()
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskGrant edge %s", name)
+}
+
+// AutoWonderTaskOperationMutation represents an operation that mutates the AutoWonderTaskOperation nodes in the graph.
+type AutoWonderTaskOperationMutation struct {
+	config
+	op                     Op
+	typ                    string
+	id                     *int
+	operation_key          *string
+	relay_operation_id     *string
+	request_sha256         *string
+	reserved_micros        *int64
+	addreserved_micros     *int64
+	admitted_at            *time.Time
+	first_relay_request_id *string
+	clearedFields          map[string]struct{}
+	grant                  *int
+	clearedgrant           bool
+	done                   bool
+	oldValue               func(context.Context) (*AutoWonderTaskOperation, error)
+	predicates             []predicate.AutoWonderTaskOperation
+}
+
+var _ ent.Mutation = (*AutoWonderTaskOperationMutation)(nil)
+
+// autowondertaskoperationOption allows management of the mutation configuration using functional options.
+type autowondertaskoperationOption func(*AutoWonderTaskOperationMutation)
+
+// newAutoWonderTaskOperationMutation creates new mutation for the AutoWonderTaskOperation entity.
+func newAutoWonderTaskOperationMutation(c config, op Op, opts ...autowondertaskoperationOption) *AutoWonderTaskOperationMutation {
+	m := &AutoWonderTaskOperationMutation{
+		config:        c,
+		op:            op,
+		typ:           TypeAutoWonderTaskOperation,
+		clearedFields: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
+}
+
+// withAutoWonderTaskOperationID sets the ID field of the mutation.
+func withAutoWonderTaskOperationID(id int) autowondertaskoperationOption {
+	return func(m *AutoWonderTaskOperationMutation) {
+		var (
+			err   error
+			once  sync.Once
+			value *AutoWonderTaskOperation
+		)
+		m.oldValue = func(ctx context.Context) (*AutoWonderTaskOperation, error) {
+			once.Do(func() {
+				if m.done {
+					err = errors.New("querying old values post mutation is not allowed")
+				} else {
+					value, err = m.Client().AutoWonderTaskOperation.Get(ctx, id)
+				}
+			})
+			return value, err
+		}
+		m.id = &id
+	}
+}
+
+// withAutoWonderTaskOperation sets the old AutoWonderTaskOperation of the mutation.
+func withAutoWonderTaskOperation(node *AutoWonderTaskOperation) autowondertaskoperationOption {
+	return func(m *AutoWonderTaskOperationMutation) {
+		m.oldValue = func(context.Context) (*AutoWonderTaskOperation, error) {
+			return node, nil
+		}
+		m.id = &node.ID
+	}
+}
+
+// Client returns a new `ent.Client` from the mutation. If the mutation was
+// executed in a transaction (ent.Tx), a transactional client is returned.
+func (m AutoWonderTaskOperationMutation) Client() *Client {
+	client := &Client{config: m.config}
+	client.init()
+	return client
+}
+
+// Tx returns an `ent.Tx` for mutations that were executed in transactions;
+// it returns an error otherwise.
+func (m AutoWonderTaskOperationMutation) Tx() (*Tx, error) {
+	if _, ok := m.driver.(*txDriver); !ok {
+		return nil, errors.New("ent: mutation is not running in a transaction")
+	}
+	tx := &Tx{config: m.config}
+	tx.init()
+	return tx, nil
+}
+
+// ID returns the ID value in the mutation. Note that the ID is only available
+// if it was provided to the builder or after it was returned from the database.
+func (m *AutoWonderTaskOperationMutation) ID() (id int, exists bool) {
+	if m.id == nil {
+		return
+	}
+	return *m.id, true
+}
+
+// IDs queries the database and returns the entity ids that match the mutation's predicate.
+// That means, if the mutation is applied within a transaction with an isolation level such
+// as sql.LevelSerializable, the returned ids match the ids of the rows that will be updated
+// or updated by the mutation.
+func (m *AutoWonderTaskOperationMutation) IDs(ctx context.Context) ([]int, error) {
+	switch {
+	case m.op.Is(OpUpdateOne | OpDeleteOne):
+		id, exists := m.ID()
+		if exists {
+			return []int{id}, nil
+		}
+		fallthrough
+	case m.op.Is(OpUpdate | OpDelete):
+		return m.Client().AutoWonderTaskOperation.Query().Where(m.predicates...).IDs(ctx)
+	default:
+		return nil, fmt.Errorf("IDs is not allowed on %s operations", m.op)
+	}
+}
+
+// SetGrantID sets the "grant_id" field.
+func (m *AutoWonderTaskOperationMutation) SetGrantID(i int) {
+	m.grant = &i
+}
+
+// GrantID returns the value of the "grant_id" field in the mutation.
+func (m *AutoWonderTaskOperationMutation) GrantID() (r int, exists bool) {
+	v := m.grant
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldGrantID returns the old "grant_id" field's value of the AutoWonderTaskOperation entity.
+// If the AutoWonderTaskOperation object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskOperationMutation) OldGrantID(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldGrantID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldGrantID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldGrantID: %w", err)
+	}
+	return oldValue.GrantID, nil
+}
+
+// ResetGrantID resets all changes to the "grant_id" field.
+func (m *AutoWonderTaskOperationMutation) ResetGrantID() {
+	m.grant = nil
+}
+
+// SetOperationKey sets the "operation_key" field.
+func (m *AutoWonderTaskOperationMutation) SetOperationKey(s string) {
+	m.operation_key = &s
+}
+
+// OperationKey returns the value of the "operation_key" field in the mutation.
+func (m *AutoWonderTaskOperationMutation) OperationKey() (r string, exists bool) {
+	v := m.operation_key
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldOperationKey returns the old "operation_key" field's value of the AutoWonderTaskOperation entity.
+// If the AutoWonderTaskOperation object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskOperationMutation) OldOperationKey(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldOperationKey is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldOperationKey requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldOperationKey: %w", err)
+	}
+	return oldValue.OperationKey, nil
+}
+
+// ResetOperationKey resets all changes to the "operation_key" field.
+func (m *AutoWonderTaskOperationMutation) ResetOperationKey() {
+	m.operation_key = nil
+}
+
+// SetRelayOperationID sets the "relay_operation_id" field.
+func (m *AutoWonderTaskOperationMutation) SetRelayOperationID(s string) {
+	m.relay_operation_id = &s
+}
+
+// RelayOperationID returns the value of the "relay_operation_id" field in the mutation.
+func (m *AutoWonderTaskOperationMutation) RelayOperationID() (r string, exists bool) {
+	v := m.relay_operation_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRelayOperationID returns the old "relay_operation_id" field's value of the AutoWonderTaskOperation entity.
+// If the AutoWonderTaskOperation object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskOperationMutation) OldRelayOperationID(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRelayOperationID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRelayOperationID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRelayOperationID: %w", err)
+	}
+	return oldValue.RelayOperationID, nil
+}
+
+// ResetRelayOperationID resets all changes to the "relay_operation_id" field.
+func (m *AutoWonderTaskOperationMutation) ResetRelayOperationID() {
+	m.relay_operation_id = nil
+}
+
+// SetRequestSha256 sets the "request_sha256" field.
+func (m *AutoWonderTaskOperationMutation) SetRequestSha256(s string) {
+	m.request_sha256 = &s
+}
+
+// RequestSha256 returns the value of the "request_sha256" field in the mutation.
+func (m *AutoWonderTaskOperationMutation) RequestSha256() (r string, exists bool) {
+	v := m.request_sha256
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRequestSha256 returns the old "request_sha256" field's value of the AutoWonderTaskOperation entity.
+// If the AutoWonderTaskOperation object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskOperationMutation) OldRequestSha256(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRequestSha256 is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRequestSha256 requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRequestSha256: %w", err)
+	}
+	return oldValue.RequestSha256, nil
+}
+
+// ResetRequestSha256 resets all changes to the "request_sha256" field.
+func (m *AutoWonderTaskOperationMutation) ResetRequestSha256() {
+	m.request_sha256 = nil
+}
+
+// SetReservedMicros sets the "reserved_micros" field.
+func (m *AutoWonderTaskOperationMutation) SetReservedMicros(i int64) {
+	m.reserved_micros = &i
+	m.addreserved_micros = nil
+}
+
+// ReservedMicros returns the value of the "reserved_micros" field in the mutation.
+func (m *AutoWonderTaskOperationMutation) ReservedMicros() (r int64, exists bool) {
+	v := m.reserved_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldReservedMicros returns the old "reserved_micros" field's value of the AutoWonderTaskOperation entity.
+// If the AutoWonderTaskOperation object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskOperationMutation) OldReservedMicros(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldReservedMicros is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldReservedMicros requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldReservedMicros: %w", err)
+	}
+	return oldValue.ReservedMicros, nil
+}
+
+// AddReservedMicros adds i to the "reserved_micros" field.
+func (m *AutoWonderTaskOperationMutation) AddReservedMicros(i int64) {
+	if m.addreserved_micros != nil {
+		*m.addreserved_micros += i
+	} else {
+		m.addreserved_micros = &i
+	}
+}
+
+// AddedReservedMicros returns the value that was added to the "reserved_micros" field in this mutation.
+func (m *AutoWonderTaskOperationMutation) AddedReservedMicros() (r int64, exists bool) {
+	v := m.addreserved_micros
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetReservedMicros resets all changes to the "reserved_micros" field.
+func (m *AutoWonderTaskOperationMutation) ResetReservedMicros() {
+	m.reserved_micros = nil
+	m.addreserved_micros = nil
+}
+
+// SetAdmittedAt sets the "admitted_at" field.
+func (m *AutoWonderTaskOperationMutation) SetAdmittedAt(t time.Time) {
+	m.admitted_at = &t
+}
+
+// AdmittedAt returns the value of the "admitted_at" field in the mutation.
+func (m *AutoWonderTaskOperationMutation) AdmittedAt() (r time.Time, exists bool) {
+	v := m.admitted_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldAdmittedAt returns the old "admitted_at" field's value of the AutoWonderTaskOperation entity.
+// If the AutoWonderTaskOperation object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskOperationMutation) OldAdmittedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldAdmittedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldAdmittedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldAdmittedAt: %w", err)
+	}
+	return oldValue.AdmittedAt, nil
+}
+
+// ResetAdmittedAt resets all changes to the "admitted_at" field.
+func (m *AutoWonderTaskOperationMutation) ResetAdmittedAt() {
+	m.admitted_at = nil
+}
+
+// SetFirstRelayRequestID sets the "first_relay_request_id" field.
+func (m *AutoWonderTaskOperationMutation) SetFirstRelayRequestID(s string) {
+	m.first_relay_request_id = &s
+}
+
+// FirstRelayRequestID returns the value of the "first_relay_request_id" field in the mutation.
+func (m *AutoWonderTaskOperationMutation) FirstRelayRequestID() (r string, exists bool) {
+	v := m.first_relay_request_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldFirstRelayRequestID returns the old "first_relay_request_id" field's value of the AutoWonderTaskOperation entity.
+// If the AutoWonderTaskOperation object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AutoWonderTaskOperationMutation) OldFirstRelayRequestID(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldFirstRelayRequestID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldFirstRelayRequestID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldFirstRelayRequestID: %w", err)
+	}
+	return oldValue.FirstRelayRequestID, nil
+}
+
+// ClearFirstRelayRequestID clears the value of the "first_relay_request_id" field.
+func (m *AutoWonderTaskOperationMutation) ClearFirstRelayRequestID() {
+	m.first_relay_request_id = nil
+	m.clearedFields[autowondertaskoperation.FieldFirstRelayRequestID] = struct{}{}
+}
+
+// FirstRelayRequestIDCleared returns if the "first_relay_request_id" field was cleared in this mutation.
+func (m *AutoWonderTaskOperationMutation) FirstRelayRequestIDCleared() bool {
+	_, ok := m.clearedFields[autowondertaskoperation.FieldFirstRelayRequestID]
+	return ok
+}
+
+// ResetFirstRelayRequestID resets all changes to the "first_relay_request_id" field.
+func (m *AutoWonderTaskOperationMutation) ResetFirstRelayRequestID() {
+	m.first_relay_request_id = nil
+	delete(m.clearedFields, autowondertaskoperation.FieldFirstRelayRequestID)
+}
+
+// ClearGrant clears the "grant" edge to the AutoWonderTaskGrant entity.
+func (m *AutoWonderTaskOperationMutation) ClearGrant() {
+	m.clearedgrant = true
+	m.clearedFields[autowondertaskoperation.FieldGrantID] = struct{}{}
+}
+
+// GrantCleared reports if the "grant" edge to the AutoWonderTaskGrant entity was cleared.
+func (m *AutoWonderTaskOperationMutation) GrantCleared() bool {
+	return m.clearedgrant
+}
+
+// GrantIDs returns the "grant" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// GrantID instead. It exists only for internal usage by the builders.
+func (m *AutoWonderTaskOperationMutation) GrantIDs() (ids []int) {
+	if id := m.grant; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetGrant resets all changes to the "grant" edge.
+func (m *AutoWonderTaskOperationMutation) ResetGrant() {
+	m.grant = nil
+	m.clearedgrant = false
+}
+
+// Where appends a list predicates to the AutoWonderTaskOperationMutation builder.
+func (m *AutoWonderTaskOperationMutation) Where(ps ...predicate.AutoWonderTaskOperation) {
+	m.predicates = append(m.predicates, ps...)
+}
+
+// WhereP appends storage-level predicates to the AutoWonderTaskOperationMutation builder. Using this method,
+// users can use type-assertion to append predicates that do not depend on any generated package.
+func (m *AutoWonderTaskOperationMutation) WhereP(ps ...func(*sql.Selector)) {
+	p := make([]predicate.AutoWonderTaskOperation, len(ps))
+	for i := range ps {
+		p[i] = ps[i]
+	}
+	m.Where(p...)
+}
+
+// Op returns the operation name.
+func (m *AutoWonderTaskOperationMutation) Op() Op {
+	return m.op
+}
+
+// SetOp allows setting the mutation operation.
+func (m *AutoWonderTaskOperationMutation) SetOp(op Op) {
+	m.op = op
+}
+
+// Type returns the node type of this mutation (AutoWonderTaskOperation).
+func (m *AutoWonderTaskOperationMutation) Type() string {
+	return m.typ
+}
+
+// Fields returns all fields that were changed during this mutation. Note that in
+// order to get all numeric fields that were incremented/decremented, call
+// AddedFields().
+func (m *AutoWonderTaskOperationMutation) Fields() []string {
+	fields := make([]string, 0, 7)
+	if m.grant != nil {
+		fields = append(fields, autowondertaskoperation.FieldGrantID)
+	}
+	if m.operation_key != nil {
+		fields = append(fields, autowondertaskoperation.FieldOperationKey)
+	}
+	if m.relay_operation_id != nil {
+		fields = append(fields, autowondertaskoperation.FieldRelayOperationID)
+	}
+	if m.request_sha256 != nil {
+		fields = append(fields, autowondertaskoperation.FieldRequestSha256)
+	}
+	if m.reserved_micros != nil {
+		fields = append(fields, autowondertaskoperation.FieldReservedMicros)
+	}
+	if m.admitted_at != nil {
+		fields = append(fields, autowondertaskoperation.FieldAdmittedAt)
+	}
+	if m.first_relay_request_id != nil {
+		fields = append(fields, autowondertaskoperation.FieldFirstRelayRequestID)
+	}
+	return fields
+}
+
+// Field returns the value of a field with the given name. The second boolean
+// return value indicates that this field was not set, or was not defined in the
+// schema.
+func (m *AutoWonderTaskOperationMutation) Field(name string) (ent.Value, bool) {
+	switch name {
+	case autowondertaskoperation.FieldGrantID:
+		return m.GrantID()
+	case autowondertaskoperation.FieldOperationKey:
+		return m.OperationKey()
+	case autowondertaskoperation.FieldRelayOperationID:
+		return m.RelayOperationID()
+	case autowondertaskoperation.FieldRequestSha256:
+		return m.RequestSha256()
+	case autowondertaskoperation.FieldReservedMicros:
+		return m.ReservedMicros()
+	case autowondertaskoperation.FieldAdmittedAt:
+		return m.AdmittedAt()
+	case autowondertaskoperation.FieldFirstRelayRequestID:
+		return m.FirstRelayRequestID()
+	}
+	return nil, false
+}
+
+// OldField returns the old value of the field from the database. An error is
+// returned if the mutation operation is not UpdateOne, or the query to the
+// database failed.
+func (m *AutoWonderTaskOperationMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
+	switch name {
+	case autowondertaskoperation.FieldGrantID:
+		return m.OldGrantID(ctx)
+	case autowondertaskoperation.FieldOperationKey:
+		return m.OldOperationKey(ctx)
+	case autowondertaskoperation.FieldRelayOperationID:
+		return m.OldRelayOperationID(ctx)
+	case autowondertaskoperation.FieldRequestSha256:
+		return m.OldRequestSha256(ctx)
+	case autowondertaskoperation.FieldReservedMicros:
+		return m.OldReservedMicros(ctx)
+	case autowondertaskoperation.FieldAdmittedAt:
+		return m.OldAdmittedAt(ctx)
+	case autowondertaskoperation.FieldFirstRelayRequestID:
+		return m.OldFirstRelayRequestID(ctx)
+	}
+	return nil, fmt.Errorf("unknown AutoWonderTaskOperation field %s", name)
+}
+
+// SetField sets the value of a field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *AutoWonderTaskOperationMutation) SetField(name string, value ent.Value) error {
+	switch name {
+	case autowondertaskoperation.FieldGrantID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetGrantID(v)
+		return nil
+	case autowondertaskoperation.FieldOperationKey:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetOperationKey(v)
+		return nil
+	case autowondertaskoperation.FieldRelayOperationID:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRelayOperationID(v)
+		return nil
+	case autowondertaskoperation.FieldRequestSha256:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRequestSha256(v)
+		return nil
+	case autowondertaskoperation.FieldReservedMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetReservedMicros(v)
+		return nil
+	case autowondertaskoperation.FieldAdmittedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetAdmittedAt(v)
+		return nil
+	case autowondertaskoperation.FieldFirstRelayRequestID:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetFirstRelayRequestID(v)
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskOperation field %s", name)
+}
+
+// AddedFields returns all numeric fields that were incremented/decremented during
+// this mutation.
+func (m *AutoWonderTaskOperationMutation) AddedFields() []string {
+	var fields []string
+	if m.addreserved_micros != nil {
+		fields = append(fields, autowondertaskoperation.FieldReservedMicros)
+	}
+	return fields
+}
+
+// AddedField returns the numeric value that was incremented/decremented on a field
+// with the given name. The second boolean return value indicates that this field
+// was not set, or was not defined in the schema.
+func (m *AutoWonderTaskOperationMutation) AddedField(name string) (ent.Value, bool) {
+	switch name {
+	case autowondertaskoperation.FieldReservedMicros:
+		return m.AddedReservedMicros()
+	}
+	return nil, false
+}
+
+// AddField adds the value to the field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *AutoWonderTaskOperationMutation) AddField(name string, value ent.Value) error {
+	switch name {
+	case autowondertaskoperation.FieldReservedMicros:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddReservedMicros(v)
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskOperation numeric field %s", name)
+}
+
+// ClearedFields returns all nullable fields that were cleared during this
+// mutation.
+func (m *AutoWonderTaskOperationMutation) ClearedFields() []string {
+	var fields []string
+	if m.FieldCleared(autowondertaskoperation.FieldFirstRelayRequestID) {
+		fields = append(fields, autowondertaskoperation.FieldFirstRelayRequestID)
+	}
+	return fields
+}
+
+// FieldCleared returns a boolean indicating if a field with the given name was
+// cleared in this mutation.
+func (m *AutoWonderTaskOperationMutation) FieldCleared(name string) bool {
+	_, ok := m.clearedFields[name]
+	return ok
+}
+
+// ClearField clears the value of the field with the given name. It returns an
+// error if the field is not defined in the schema.
+func (m *AutoWonderTaskOperationMutation) ClearField(name string) error {
+	switch name {
+	case autowondertaskoperation.FieldFirstRelayRequestID:
+		m.ClearFirstRelayRequestID()
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskOperation nullable field %s", name)
+}
+
+// ResetField resets all changes in the mutation for the field with the given name.
+// It returns an error if the field is not defined in the schema.
+func (m *AutoWonderTaskOperationMutation) ResetField(name string) error {
+	switch name {
+	case autowondertaskoperation.FieldGrantID:
+		m.ResetGrantID()
+		return nil
+	case autowondertaskoperation.FieldOperationKey:
+		m.ResetOperationKey()
+		return nil
+	case autowondertaskoperation.FieldRelayOperationID:
+		m.ResetRelayOperationID()
+		return nil
+	case autowondertaskoperation.FieldRequestSha256:
+		m.ResetRequestSha256()
+		return nil
+	case autowondertaskoperation.FieldReservedMicros:
+		m.ResetReservedMicros()
+		return nil
+	case autowondertaskoperation.FieldAdmittedAt:
+		m.ResetAdmittedAt()
+		return nil
+	case autowondertaskoperation.FieldFirstRelayRequestID:
+		m.ResetFirstRelayRequestID()
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskOperation field %s", name)
+}
+
+// AddedEdges returns all edge names that were set/added in this mutation.
+func (m *AutoWonderTaskOperationMutation) AddedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.grant != nil {
+		edges = append(edges, autowondertaskoperation.EdgeGrant)
+	}
+	return edges
+}
+
+// AddedIDs returns all IDs (to other nodes) that were added for the given edge
+// name in this mutation.
+func (m *AutoWonderTaskOperationMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case autowondertaskoperation.EdgeGrant:
+		if id := m.grant; id != nil {
+			return []ent.Value{*id}
+		}
+	}
+	return nil
+}
+
+// RemovedEdges returns all edge names that were removed in this mutation.
+func (m *AutoWonderTaskOperationMutation) RemovedEdges() []string {
+	edges := make([]string, 0, 1)
+	return edges
+}
+
+// RemovedIDs returns all IDs (to other nodes) that were removed for the edge with
+// the given name in this mutation.
+func (m *AutoWonderTaskOperationMutation) RemovedIDs(name string) []ent.Value {
+	return nil
+}
+
+// ClearedEdges returns all edge names that were cleared in this mutation.
+func (m *AutoWonderTaskOperationMutation) ClearedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.clearedgrant {
+		edges = append(edges, autowondertaskoperation.EdgeGrant)
+	}
+	return edges
+}
+
+// EdgeCleared returns a boolean which indicates if the edge with the given name
+// was cleared in this mutation.
+func (m *AutoWonderTaskOperationMutation) EdgeCleared(name string) bool {
+	switch name {
+	case autowondertaskoperation.EdgeGrant:
+		return m.clearedgrant
+	}
+	return false
+}
+
+// ClearEdge clears the value of the edge with the given name. It returns an error
+// if that edge is not defined in the schema.
+func (m *AutoWonderTaskOperationMutation) ClearEdge(name string) error {
+	switch name {
+	case autowondertaskoperation.EdgeGrant:
+		m.ClearGrant()
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskOperation unique edge %s", name)
+}
+
+// ResetEdge resets all changes to the edge with the given name in this mutation.
+// It returns an error if the edge is not defined in the schema.
+func (m *AutoWonderTaskOperationMutation) ResetEdge(name string) error {
+	switch name {
+	case autowondertaskoperation.EdgeGrant:
+		m.ResetGrant()
+		return nil
+	}
+	return fmt.Errorf("unknown AutoWonderTaskOperation edge %s", name)
 }
 
 // CommitCheckpointMutation represents an operation that mutates the CommitCheckpoint nodes in the graph.

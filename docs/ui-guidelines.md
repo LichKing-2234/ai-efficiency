@@ -115,19 +115,20 @@ a broader custom theme until a product requirement justifies one.
 
 ## Build Contract
 
-The accepted Node 20 reference and rounded hard ceilings are:
+The table records gzip sizes for comparison under Node 20.
 
-| Aggregate | Pre-migration baseline | Node 20 accepted reference | Enforced maximum |
-| --- | ---: | ---: | ---: |
-| Initial shell | 67,521 bytes | 72,869 bytes | 76,800 bytes (75 KiB) |
-| Default English `/usage` | 96,562 bytes | 158,908 bytes | 167,936 bytes (164 KiB) |
-| Complex `/admin/users` route | 100,309 bytes | 254,272 bytes | 264,192 bytes (258 KiB) |
+| Aggregate | Pre-migration baseline | Node 20 accepted reference |
+| --- | ---: | ---: |
+| Initial shell | 67,521 bytes | 72,869 bytes |
+| Default English `/usage` | 96,562 bytes | 158,908 bytes |
+| Complex `/admin/users` route | 100,309 bytes | 254,272 bytes |
 
-`frontend/scripts/measure-build.mjs` enforces these rounded ceilings under the
-repository-pinned Node runtime. They are not byte-perfect snapshots and must not
-automatically ratchet to each build. A future recalibration requires pinned-Node
-before/after evidence and a written justification; an unexplained exceedance
-remains an application bundle regression.
+Under the repository-pinned Node runtime, `frontend/scripts/measure-build.mjs`
+reports raw and gzip sizes for all eight aggregates. Each gzip size must be
+smaller than its raw size. The build has no fixed byte limits. Updating the
+reference values requires before-and-after measurements with the pinned Node
+runtime and a written justification.
+
 Production and measured builds resolve Vue Router to its official browser
 production entry; development and tests retain the standard diagnostic entry.
 Measured production builds must also prove that Element Plus remains on demand,

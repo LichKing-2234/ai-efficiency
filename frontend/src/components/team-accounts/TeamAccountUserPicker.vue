@@ -16,12 +16,14 @@ const props = withDefaults(defineProps<{
   departmentId?: string
   mode?: 'admin' | 'account'
   accountId?: number | null
+  purpose?: 'manager' | 'transfer'
 }>(), {
   placeholder: '',
   disabled: false,
   departmentId: '',
   mode: 'admin',
   accountId: null,
+  purpose: 'manager',
 })
 
 const emit = defineEmits<{
@@ -79,7 +81,7 @@ async function search(keyword: string) {
     if (props.mode === 'account' && props.accountId) {
       // Account members may search people through the account-scoped endpoint;
       // the admin directory is not available to them.
-      const response = await listTeamAccountUserOptions(props.accountId, keyword.trim())
+      const response = await listTeamAccountUserOptions(props.accountId, keyword.trim(), props.purpose)
       apply((response.data.data?.items ?? []).map((item: { id: number; username: string; email: string }) => ({
         id: item.id,
         username: item.username,

@@ -208,7 +208,24 @@ describe('team account pickers', () => {
     await new Promise((resolve) => setTimeout(resolve, 250))
     await flushPromises()
 
-    expect(api.listTeamAccountUserOptions).toHaveBeenCalledWith(3, 'mem')
+    expect(api.listTeamAccountUserOptions).toHaveBeenCalledWith(3, 'mem', 'manager')
+  })
+
+  it('keeps transfer candidate search department-scoped', async () => {
+    const api = await import('@/api/teamAccounts')
+    vi.mocked(api.listTeamAccountUserOptions).mockResolvedValue(response({ items: [] }) as any)
+    const wrapper = mount(TeamAccountUserPicker, {
+      props: { modelValue: null, mode: 'account', accountId: 3, purpose: 'transfer' },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    const input = wrapper.get('[data-testid="team-account-user-input"]')
+    await input.trigger('focus')
+    await input.setValue('mem')
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    await flushPromises()
+
+    expect(api.listTeamAccountUserOptions).toHaveBeenCalledWith(3, 'mem', 'transfer')
   })
 
   it('Escape restores the committed user instead of clearing it', async () => {

@@ -388,7 +388,7 @@ func (h *TeamAccountHandler) UserOptions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	options, err := h.service.SearchUserOptions(c.Request.Context(), userID, isAdmin, id, c.Query("q"))
+	options, err := h.service.SearchUserOptions(c.Request.Context(), userID, isAdmin, id, c.Query("q"), c.Query("purpose"))
 	if err != nil {
 		h.respondError(c, err)
 		return
