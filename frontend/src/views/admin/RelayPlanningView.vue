@@ -81,7 +81,7 @@ const treePlanLoading = computed(() => pendingTreeSelection.value !== null)
 const treeApplication = shallowRef<Promise<void> | null>(null)
 const treeDraftBusy = computed(() => treePlanLoading.value || treeApplication.value !== null)
 const pagePreviewController = new AbortController()
-const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number }>()
+const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number; mapping: RelayPlanningMapping }>()
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
 const TREE_PLAN_PREFETCH_TTL = 30_000
 const treeWeekUsage = ref<Record<number, number>>({})
@@ -156,7 +156,11 @@ const groups = computed(() => (provider.value?.groups ?? []).filter((group) => !
 const platforms = computed(() => Array.from(new Set((provider.value?.groups ?? []).map((group) => group.platform).filter(Boolean))))
 const reviewedPlanWorkflow = useRelayPlanningWorkflow({
 	previewInitial: async (request, signal) => (await previewRelayPlan(request, signal)).data.data ?? null,
-	previewReplan: async (mappingID, request, signal) => (await previewRelayReplan(mappingID, request, signal)).data.data ?? null,
+	previewReplan: async (mappingID, request, signal) => {
+		const mapping = mappings.value.find((item) => item.id === mappingID)
+		const input = canOmitTreeGlobalRank(mapping) ? { ...request, omit_global_rank: true } : request
+		return (await previewRelayReplan(mappingID, input, signal)).data.data ?? null
+	},
 	executeInitial: async (request) => (await executeRelayPlan(request)).data.data ?? null,
 	executeReplan: async (mappingID, request) => (await executeRelayReplan(mappingID, request)).data.data ?? null,
 	searchUsers: async (params) => (await searchRelayPlanningUsers(params)).data.data ?? { items: [], total: 0, page: params.page, page_size: params.page_size },
@@ -282,6 +286,16 @@ function platformLabel(value?: string): string {
 
 function containmentMode(mapping: RelayPlanningMapping) {
 	return relayPlanningContainment(mapping).mode
+}
+
+function canOmitTreeGlobalRank(mapping: RelayPlanningMapping | undefined) {
+	return treeMode.value && treeSafeMode.value && mapping?.status === 'active' && !mapping.active_operation
+		&& containmentMode(mapping) === 'none' && mapping.alignment !== 'operating'
+}
+
+function matchesTreePrefetchBaseline(mapping: RelayPlanningMapping, current: RelayPlanningMapping) {
+	return current.status === 'active' && !current.active_operation
+		&& current.baseline_revision === mapping.baseline_revision && current.updated_at === mapping.updated_at
 }
 
 function containmentTitle(mapping: RelayPlanningMapping) {
@@ -536,23 +550,40 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 		return
 	}
 	const selection = { mappingID: mapping.id }
+	const previousMappingID = activeMappingID.value
 	pendingTreeSelection.value = selection
 	treeConfirmOpen.value = false
+	let opened = false
 	try {
 		const application = treeApplication.value
-		// A confirmed batch owns its writes. Open a fresh plan after it finishes.
+		// The confirmed batch refreshes the baseline before this selection is opened.
 		if (application) await application
 		if (pendingTreeSelection.value !== selection) return
-		const cached = treePrefetchedPlans.get(mapping.id)
-		const cachedPlan = cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL ? cached.plan : undefined
-		const prefetch = application ? undefined : cachedPlan ?? treePrefetchPromises.get(mapping.id)
-		const opened = await replan(mapping, prefetch)
+		const currentMapping = mappings.value.find((item) => item.id === selection.mappingID)
+		if (!currentMapping) {
+			ElMessage.warning('所选方案已不存在。')
+			return
+		}
+		if (replanLocked(currentMapping)) {
+			ElMessage.warning(currentMapping.alignment === 'operating' ? alignmentText(currentMapping) : containmentTitle(currentMapping))
+			return
+		}
+		const cached = treePrefetchedPlans.get(currentMapping.id)
+		const cachedPlan = cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, currentMapping)
+			? cached.plan : undefined
+		const prefetch = application ? undefined : cachedPlan ?? treePrefetchPromises.get(currentMapping.id)
+		opened = await replan(currentMapping, prefetch)
 		if (pendingTreeSelection.value !== selection) return
-		treePrefetchedPlans.delete(mapping.id)
+		treePrefetchedPlans.delete(currentMapping.id)
 		if (opened) void loadTreeWeekUsage()
-		else selectedTreeMappingID.value = activeMappingID.value
 	} finally {
-		if (pendingTreeSelection.value === selection) pendingTreeSelection.value = null
+		if (pendingTreeSelection.value === selection) {
+			if (!opened) {
+				const previous = mappings.value.find((item) => item.id === previousMappingID)
+				selectedTreeMappingID.value = activeMappingID.value ?? previous?.id ?? null
+			}
+			pendingTreeSelection.value = null
+		}
 	}
 }
 
@@ -657,11 +688,14 @@ function prefetchTreeMapping(mapping: RelayPlanningMapping | null | undefined) {
 	if (pagePreviewController.signal.aborted || treeApplication.value || !mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchPromises.has(mapping.id)) return
 	if (mapping.status !== 'active' || mapping.active_operation) return
 	const cached = treePrefetchedPlans.get(mapping.id)
-	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL) return
-	const promise = previewRelayReplan(mapping.id, {}, pagePreviewController.signal).then((response) => {
+	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, mapping)) return
+	const input = canOmitTreeGlobalRank(mapping) ? { omit_global_rank: true } : {}
+	const promise = previewRelayReplan(mapping.id, input, pagePreviewController.signal).then((response) => {
 		if (treePrefetchPromises.get(mapping.id) !== promise) return null
+		const currentMapping = mappings.value.find((item) => item.id === mapping.id)
+		if (!currentMapping || !matchesTreePrefetchBaseline(mapping, currentMapping)) return null
 		const plan = response.data.data ?? null
-		if (plan) treePrefetchedPlans.set(mapping.id, { plan, at: Date.now() })
+		if (plan) treePrefetchedPlans.set(mapping.id, { plan, mapping, at: Date.now() })
 		return plan
 	}).catch(() => {
 		// Prefetch is an optimization; selecting the mapping still retries synchronously.
@@ -1143,6 +1177,7 @@ async function applyTreeConfirmation() {
 	const pending = [...pendingTransfers.value]
 	const pendingAccounts = [...pendingAccountTransfers.value]
 	const hasPlanChanges = treeHasPlanChanges.value
+	const confirmedMappingID = activeMappingID.value
 	treeConfirmOpen.value = false
 	treePrefetchedPlans.clear()
 	treePrefetchPromises.clear()
@@ -1161,24 +1196,21 @@ async function applyTreeConfirmation() {
 	}
 	if (pending.length) await applyPendingMemberTransfers(pending)
 	if (pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
-	if (!pendingTransfers.value.length && !pendingAccountTransfers.value.length) {
-		treeUndoStack.value = []
-		const affected = new Set<number>()
-		for (const item of pending) {
-			affected.add(item.sourceMappingID)
-			affected.add(item.targetMappingID)
-		}
-		for (const item of pendingAccounts) affected.add(item.mappingID)
-		const active = activeMapping.value
-		if (active && !treePlanLoading.value && (hasPlanChanges || affected.has(active.id))) {
-			// Applying changes leaves the editable plan holding pre-apply baseline
-			// facts (renamed groups still have their old current name, pending
-			// members/accounts are absent, adopted unmanaged members are not yet
-			// in assignments). Reload the affected plan so the tree reflects the
-			// just-applied state instead of looking unchanged again.
-			treePrefetchedPlans.clear()
-			await replan(active)
-		}
+	const batchFinished = !pendingTransfers.value.length && !pendingAccountTransfers.value.length
+	if (batchFinished) treeUndoStack.value = []
+	if (pagePreviewController.signal.aborted) return
+
+	const active = activeMapping.value
+	const activeWasAffected = active && (
+		pending.some((item) => item.sourceMappingID === active.id || item.targetMappingID === active.id)
+		|| pendingAccounts.some((item) => item.mappingID === active.id)
+	)
+	if ((hasPlanChanges && confirmedMappingID !== null) || (batchFinished && activeWasAffected)) {
+		// A reviewed response can still contain pre-write baseline fields. Refresh
+		// the committed plan without taking focus from the queued selection.
+		if (active && await replan(active, undefined, false)) return
+		// An old baseline must not be available for another confirmation.
+		if (!pagePreviewController.signal.aborted) resetReviewedPlan()
 	}
 }
 
@@ -2109,7 +2141,7 @@ async function requestExecution() {
   try {
     await requestReviewedConfirmation()
   } catch (err: any) {
-		if (await recoverExistingMapping(err)) return
+		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return
     ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.refreshPlanFailed'))
   }
 }
@@ -2213,18 +2245,25 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 	}
 }
 
-async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPlan | Promise<RelayPlanningPlan | null>) {
+async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPlan | Promise<RelayPlanningPlan | null>, focus = true) {
 	if (pagePreviewController.signal.aborted || containmentMode(mapping) === 'manual_intervention') return false
   try {
-    const openedPlan = await openReviewedReplan(mapping, prefetch)
-		if (!openedPlan || pagePreviewController.signal.aborted) return false
-    selectedTreeMappingID.value = mapping.id
-    form.provider_id = mapping.provider_id
-    form.department_id = mapping.department_id
-    form.platform = mapping.platform
-    form.template_group_id = mapping.template_group_id || mapping.source_group_id
-    form.source_group_id = mapping.source_group_id
-    form.weekly_cost_target = mapping.weekly_cost_target
+    const baseline = prefetch ? Promise.resolve(prefetch).then((prefetchedPlan) => {
+      const currentMapping = mappings.value.find((item) => item.id === mapping.id)
+      if (!currentMapping || replanLocked(currentMapping)) return null
+      const canReuse = matchesTreePrefetchBaseline(mapping, currentMapping)
+        && (!prefetchedPlan?.global_rank_omitted || canOmitTreeGlobalRank(currentMapping))
+      return { mapping: currentMapping, plan: canReuse ? prefetchedPlan : null }
+    }) : undefined
+    const openedMapping = await openReviewedReplan(mapping, baseline)
+    if (!openedMapping || pagePreviewController.signal.aborted) return false
+    if (focus) selectedTreeMappingID.value = openedMapping.id
+    form.provider_id = openedMapping.provider_id
+    form.department_id = openedMapping.department_id
+    form.platform = openedMapping.platform
+    form.template_group_id = openedMapping.template_group_id || openedMapping.source_group_id
+    form.source_group_id = openedMapping.source_group_id
+    form.weekly_cost_target = openedMapping.weekly_cost_target
     void loadTreeAccountMetrics()
     return true
   } catch (err: any) {

@@ -312,43 +312,47 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     }
   }
 
-  async function openReplan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPlan | Promise<RelayPlanningPlan | null>) {
+  async function openReplan(
+    mapping: RelayPlanningMapping,
+    prefetchedBaseline?: Promise<{ mapping: RelayPlanningMapping; plan: RelayPlanningPlan | null } | null>,
+  ) {
     const { generation, signal } = startPlanPreview()
     lastExecution.value = null
-    const retryRemovedUserIDs = retryRemovalUserIDs(mapping)
-    const lockedRetryRemovedUserIDs = retryRemovedUserIDs.filter((userID) => {
-      const entry = mapping.operation_state?.[`member:${userID}`]
-      return entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined
-    })
-    const retryActions = retryMemberActions(mapping)
-    const retryRequest: RelayPlanningReviewedPreviewRequest = {
-      ...(retryRemovedUserIDs.length ? { removed_user_ids: retryRemovedUserIDs } : {}),
-      ...(Object.keys(retryActions).length ? { member_actions: retryActions } : {}),
-    }
     try {
-      const prefetchedPlan = prefetch ? await prefetch : null
-      if (!isCurrentPlanRequest(generation)) return null
-      const nextPlan = prefetchedPlan ?? await options.previewReplan(mapping.id, retryRequest, signal)
+      const baseline = prefetchedBaseline ? await prefetchedBaseline : { mapping, plan: null }
+      if (!baseline || !isCurrentPlanRequest(generation)) return null
+      const currentMapping = baseline.mapping
+      const retryRemovedUserIDs = retryRemovalUserIDs(currentMapping)
+      const lockedRetryRemovedUserIDs = retryRemovedUserIDs.filter((userID) => {
+        const entry = currentMapping.operation_state?.[`member:${userID}`]
+        return entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined
+      })
+      const retryActions = retryMemberActions(currentMapping)
+      const retryRequest: RelayPlanningReviewedPreviewRequest = {
+        ...(retryRemovedUserIDs.length ? { removed_user_ids: retryRemovedUserIDs } : {}),
+        ...(Object.keys(retryActions).length ? { member_actions: retryActions } : {}),
+      }
+      const nextPlan = baseline.plan ?? await options.previewReplan(currentMapping.id, retryRequest, signal)
       if (!isCurrentPlanRequest(generation) || !nextPlan) return null
       applyPlan(nextPlan)
-      activeMappingID.value = mapping.id
-		reviewLocked.value = mapping.status === 'needs_retry'
-      activeMappingMemberAssignments.value = { ...(mapping.member_assignments ?? {}) }
-      activeMappingMemberSources.value = { ...(mapping.member_sources ?? {}) }
+      activeMappingID.value = currentMapping.id
+      reviewLocked.value = currentMapping.status === 'needs_retry'
+      activeMappingMemberAssignments.value = { ...(currentMapping.member_assignments ?? {}) }
+      activeMappingMemberSources.value = { ...(currentMapping.member_sources ?? {}) }
       selectedUnmanagedRelayIDs.value = new Set()
       removedUserIDs.value = new Set(retryRemovedUserIDs)
       lockedRemovalSourceUserIDs.value = new Set(lockedRetryRemovedUserIDs)
-		removalSources.value = Object.fromEntries(retryRemovedUserIDs.map((userID) => {
+      removalSources.value = Object.fromEntries(retryRemovedUserIDs.map((userID) => {
         const key = String(userID)
-        const entry = mapping.operation_state?.[`member:${key}`]
-			if (Object.prototype.hasOwnProperty.call(mapping.member_sources ?? {}, key)) return [key, Number(mapping.member_sources?.[key] ?? 0)]
-			if (entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined) return [key, Number(entry.source_group_id || 0)]
-			return [key, null]
-		}))
+        const entry = currentMapping.operation_state?.[`member:${key}`]
+        if (Object.prototype.hasOwnProperty.call(currentMapping.member_sources ?? {}, key)) return [key, Number(currentMapping.member_sources?.[key] ?? 0)]
+        if (entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined) return [key, Number(entry.source_group_id || 0)]
+        return [key, null]
+      }))
       memberActions.value = retryActions
       managedAssignmentsByUser.value = {}
       operationKey.value = options.createOperationKey()
-      return nextPlan
+      return currentMapping
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
       return null

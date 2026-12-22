@@ -387,20 +387,12 @@ func (h *RelayPlanningHandler) Replan(c *gin.Context) {
 		pkg.Error(c, http.StatusBadRequest, "invalid mapping id")
 		return
 	}
-	var req struct {
-		DepartmentID      string                                `json:"department_id"`
-		SelectedUserIDs   []int                                 `json:"selected_user_ids"`
-		Assignments       []relayplanning.Assignment            `json:"assignments"`
-		MemberSources     map[string]int64                      `json:"member_sources"`
-		RemovedUserIDs    []int                                 `json:"removed_user_ids"`
-		MemberActions     map[string]relayplanning.MemberAction `json:"member_actions"`
-		AdoptRelayUserIDs []int64                               `json:"adopt_relay_user_ids"`
-	}
+	var req relayplanning.ReplanPreviewRequest
 	if err := c.ShouldBindJSON(&req); err != nil && err != io.EOF {
 		pkg.Error(c, http.StatusBadRequest, "invalid replan request")
 		return
 	}
-	plan, err := h.service.Replan(c.Request.Context(), id, req.SelectedUserIDs, req.Assignments, req.MemberSources, req.RemovedUserIDs, req.MemberActions, req.AdoptRelayUserIDs, req.DepartmentID)
+	plan, err := h.service.PreviewReplan(c.Request.Context(), id, req)
 	if err != nil {
 		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
 		return

@@ -626,3 +626,102 @@ func TestExecuteReplanReadsKeysAfterGlobalUsage(t *testing.T) {
 		t.Fatalf("execution should reject changed API key before writing: %v", err)
 	}
 }
+
+func TestReplanScopedProjectionCancelsWithoutStartingMoreReads(t *testing.T) {
+	for _, phase := range []string{"keys", "scoped usage"} {
+		t.Run(phase, func(t *testing.T) {
+			svc, provider, mappingID, users, assignments := newPreviewLatencyFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			candidateReadStarted := make(chan struct{}, 1)
+			block := func(ctx context.Context, _ int64) error {
+				select {
+				case candidateReadStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if phase == "keys" {
+				provider.beforeKey = block
+			} else {
+				provider.beforeGroupUsage = block
+			}
+			result := make(chan error, 1)
+			go func() {
+				plan, err := svc.PreviewReplan(ctx, mappingID, ReplanPreviewRequest{
+					SelectedUserIDs: users, Assignments: assignments, OmitGlobalRank: true,
+				})
+				if plan != nil {
+					result <- errors.New("canceled request returned a preview")
+					return
+				}
+				result <- err
+			}()
+			select {
+			case <-candidateReadStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("candidate read did not start")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("projection cancellation error = %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("projected Replan did not finish after cancellation")
+			}
+			if phase == "keys" && provider.reads["group usage"] != 0 {
+				t.Fatal("cancellation in the relationship phase must not start Group usage")
+			}
+			if provider.reads["hourly trend"] != 0 || provider.reads["batch"] != 0 || provider.reads["global trend"] != 0 {
+				t.Fatalf("unexpected advisory reads after projection cancellation: %#v", provider.reads)
+			}
+		})
+	}
+}
+
+func TestReplanScopedProjectionUsesOneUTCWindowThroughMidnight(t *testing.T) {
+	ctx := context.Background()
+	svc, provider, mappingID, users, assignments := newPreviewLatencyFixture(t)
+	provider.setRelationships(append(provider.relationships, relay.UserRelationship{
+		User:          relay.User{ID: 4091, Username: "relay-only", Email: "relay-only@example.org"},
+		Subscriptions: []relay.UserSubscription{{UserID: 4091, GroupID: 101, Status: "active"}},
+	}), nil)
+	var clock atomic.Int64
+	clock.Store(time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC).Unix())
+	svc.now = func() time.Time { return time.Unix(clock.Load(), 0) }
+	var advance sync.Once
+	windows := make(chan relay.TeamUsageSummaryParams, len(users)+1)
+	provider.groupUsage = func(params relay.TeamUsageSummaryParams) []relay.GroupUsageStat {
+		windows <- params
+		advance.Do(func() { clock.Store(time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC).Unix()) })
+		return []relay.GroupUsageStat{{GroupID: 101, ActualCost: 10, TotalTokens: 600}}
+	}
+	provider.hourlyTrend = []relay.UsageTrendPoint{
+		{Date: "2026-12-21 22:00", Requests: 600},
+		{Date: "2026-12-21 23:00", Requests: 1200},
+	}
+	plan, err := svc.PreviewReplan(ctx, mappingID, ReplanPreviewRequest{
+		SelectedUserIDs: users, Assignments: assignments, OmitGlobalRank: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(windows)
+	if !plan.GlobalRankOmitted || len(plan.UnmanagedMembers) != 1 || len(windows) != len(users)+1 {
+		t.Fatal("the fixture must check the reduced view and both scoped member paths")
+	}
+	for window := range windows {
+		if window.StartDate != "2026-11-22" || window.EndDate != "2026-12-21" || window.Timezone != "UTC" {
+			t.Fatalf("managed and unmanaged usage must stay on the same UTC date, got %+v", window)
+		}
+	}
+	if got := plan.Assignments[0].PeakRpmSum; got != 150 {
+		t.Fatalf("peak RPM from the last completed hour = %d, want 150", got)
+	}
+	if got := plan.Assignments[0].TotalCost; got != 160 {
+		t.Fatalf("group cost including unmanaged usage = %v, want 160", got)
+	}
+}
