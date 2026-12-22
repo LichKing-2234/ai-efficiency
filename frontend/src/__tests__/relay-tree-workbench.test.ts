@@ -76,6 +76,41 @@ const plan = {
 }
 
 describe('RelayTreeWorkbench', () => {
+  it('keeps Relay bindings distinct from the plan across a delayed selection', async () => {
+    const current = Array.from({ length: 13 }, (_, i) => ({ ...accounts[0], id: 11 + i, name: 'Account-' + (11 + i) }))
+    const desired = [{ account_id: 11, priority: 1 }]
+    const saved = {
+      ...mapping,
+      desired_accounts: { '101': desired },
+      account_pools: [{ target_group_id: 101, current, desired, drift: true }],
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [saved], providers, plan: null, activeMappingId: null,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    const header = () => wrapper.get('[data-testid="tree-group-head-9-0"]')
+    await header().trigger('click')
+    await wrapper.setProps({ planLoading: true })
+    expect(header().text()).toContain('加载中')
+    expect(header().text()).toContain('2 人')
+    expect(header().text()).toContain('方案账号 1')
+    expect(header().text()).toContain('Relay 关联 13')
+    expect(wrapper.get('[data-testid="tree-group-9-0"]').text()).toContain('方案账号明细加载中')
+    expect(wrapper.find('[data-testid="tree-account-12"]').exists()).toBe(false)
+    const preview = { ...plan, assignments: [{ ...plan.assignments[0], accounts: [current[0]], desired_accounts: desired }] }
+    await wrapper.setProps({ plan: preview, activeMappingId: 9, planLoading: false })
+    expect(header().text()).toContain('方案账号 1')
+    expect(header().text()).toContain('Relay 关联 13')
+    expect(wrapper.get('[data-testid="tree-group-9-0"]').text()).toContain('上游账号 · 方案')
+    expect(wrapper.findAll('[data-testid^="tree-account-"]').filter(row => /tree-account-\d+$/.test(row.attributes('data-testid')!))).toHaveLength(1)
+    expect(wrapper.emitted('confirm')).toBeUndefined()
+    expect(wrapper.emitted('remove-account')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('renders department, platform, group, accounts, members and trays', () => {
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
@@ -96,7 +131,7 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.text()).toContain('基础资源-01')
     expect(wrapper.text()).toContain('Account-A')
     expect(wrapper.text()).toContain('张三')
-    expect(wrapper.text()).toContain('本周 $2.50')
+    expect(wrapper.text()).toContain('近7天 $2.50')
     expect(wrapper.text()).toContain('未分配')
     expect(wrapper.text()).toContain('已移出')
     expect(wrapper.text()).toContain('未纳管')

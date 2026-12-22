@@ -6166,11 +6166,22 @@ func sevenDayUsageParams(now time.Time) relay.TeamUsageSummaryParams {
 // WeekUsage returns advisory 7-day member spend for the tree. It is a separate
 // bounded read so normal plan previews never wait on the slow usage provider.
 func (s *Service) WeekUsage(ctx context.Context, providerID int) (map[int64]float64, error) {
+	return s.weekUsage(ctx, providerID, false)
+}
+
+// MemberWeekUsage uses the local IDs in member_assignments. A missing range
+// is unknown, including when the provider only returned an all-time total.
+func (s *Service) MemberWeekUsage(ctx context.Context, providerID int) (map[int64]float64, error) {
+	return s.weekUsage(ctx, providerID, true)
+}
+
+func (s *Service) weekUsage(ctx context.Context, providerID int, byMember bool) (map[int64]float64, error) {
 	p, err := s.resolver.Resolve(ctx, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve relay provider: %w", err)
 	}
-	users, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).Limit(maxPlanningUsers).All(ctx)
+	users, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).
+		Select(user.FieldID, user.FieldRelayUserID).Order(ent.Asc(user.FieldID)).Limit(maxPlanningUsers).All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load users for weekly usage: %w", err)
 	}
@@ -6182,14 +6193,27 @@ func (s *Service) WeekUsage(ctx context.Context, providerID int) (map[int64]floa
 	}
 	stats := loadWeekUsageStats(ctx, p, ids)
 	out := make(map[int64]float64, len(stats))
+	if byMember {
+		for _, member := range users {
+			if member.RelayUserID == nil || *member.RelayUserID <= 0 {
+				continue
+			}
+			id := int64(*member.RelayUserID)
+			stat, ok := stats[id]
+			if ok && (stat.UserID == 0 || stat.UserID == id) && stat.RangeActualCost != nil {
+				out[int64(member.ID)] = *stat.RangeActualCost
+			}
+		}
+		return out, nil
+	}
 	for id, stat := range stats {
 		out[id] = usageCost(stat)
 	}
 	return out, nil
 }
 
-// loadWeekUsageStats is advisory tree metadata. It uses one bounded batch read
-// and degrades to zero when the provider cannot batch or the read fails.
+// loadWeekUsageStats returns an empty map when the bounded batch read fails.
+// Absence of a value is distinct from a successful observation of zero.
 func loadWeekUsageStats(ctx context.Context, p relay.Provider, ids []int64) map[int64]relay.TeamUserUsageStats {
 	result := make(map[int64]relay.TeamUserUsageStats)
 	batch, ok := p.(relay.TeamUsageSummaryProvider)

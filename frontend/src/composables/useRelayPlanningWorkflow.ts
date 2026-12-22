@@ -315,6 +315,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
   async function openReplan(
     mapping: RelayPlanningMapping,
     prefetchedBaseline?: Promise<{ mapping: RelayPlanningMapping; plan: RelayPlanningPlan | null } | null>,
+    canInstall?: (source: RelayPlanningMapping, result: RelayPlanningPlan) => boolean,
   ) {
     const { generation, signal } = startPlanPreview()
     lastExecution.value = null
@@ -334,6 +335,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
       }
       const nextPlan = baseline.plan ?? await options.previewReplan(currentMapping.id, retryRequest, signal)
       if (!isCurrentPlanRequest(generation) || !nextPlan) return null
+      if (canInstall && !canInstall(currentMapping, nextPlan)) return null
       applyPlan(nextPlan)
       activeMappingID.value = currentMapping.id
       reviewLocked.value = currentMapping.status === 'needs_retry'

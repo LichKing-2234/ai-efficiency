@@ -7,15 +7,14 @@ import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
 import { useI18n } from '@/i18n'
 import { relayPlanningMessages } from '@/locales/relayPlanning'
 import { listAdminUserSubscriptionOptions } from '@/api/adminUsers'
-import { listAccountQuotas } from '@/api/accountQuota'
-import { getOpsMonitoringGroupAccounts, getOpsMonitoringGroups } from '@/api/opsMonitoring'
+import { useRelayTreeWeekUsage } from '@/composables/useRelayTreeWeekUsage'
+import { useRelayTreeMetrics } from '@/composables/useRelayTreeMetrics'
 import {
 	adoptCurrentRelayAccounts,
 	confirmRelayPlanningRecovery,
   executeRelayMappingRenewal,
   executeRelayPlan,
   executeRelayReplan,
-  getRelayPlanningWeekUsage,
   listRelayGroupMappings,
 	previewRelayMappingRenewal,
 	previewRelayPlanningRecovery,
@@ -49,6 +48,7 @@ import { useMediaQuery, useWideContentLayout } from '@/composables/useMediaQuery
 import { useRelayPlanningWorkflow } from '@/composables/useRelayPlanningWorkflow'
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
+import { treeAccountPools } from '@/components/admin/relay-planning/treeAccountPools'
 import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
 import type { PendingAccountRetarget, PendingAccountTransfer, PendingAccountTransferPayload, PendingMemberRetarget, PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
 
@@ -74,9 +74,10 @@ const treeSafeMode = ref(typeof window !== 'undefined' && new URLSearchParams(wi
 const selectedTreeMappingID = ref<number | null>(null)
 const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[]; pendingAccounts: PendingAccountTransfer[]; unmanaged: Set<number>; groupCount: number }>>([])
 interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_rpm_sum?: number; user_ids: number[]; target_group_id?: number; target_group_name?: string; rename_selected?: boolean; desired_accounts: RelayPlanningAccountIntent[]; accounts: RelayPlanningAccount[] }
-interface TreeAccountMetric { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }
-const treeAccountMetrics = ref<Record<number, TreeAccountMetric>>({})
-const treeGroupHealth = ref<Record<number, number>>({})
+const {
+	accounts: treeAccountMetrics, health: treeGroupHealth, provider: treeMetricsProvider,
+	loading: treeAccountMetricsLoading, load: loadTreeAccountMetrics, clear: clearTreeMetrics,
+} = useRelayTreeMetrics()
 const pendingTreeSelection = shallowRef<{ mappingID: number; previewStarted: boolean } | null>(null)
 const treePlanLoading = computed(() => pendingTreeSelection.value !== null)
 const treeApplication = shallowRef<Promise<boolean> | null>(null)
@@ -84,17 +85,17 @@ const treeBaselineOutdated = ref(false)
 const treeBaselineRefreshing = ref(false)
 const treeDraftBusy = computed(() => treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
 const pagePreviewController = new AbortController()
+let prefetchController = new AbortController()
 const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number; mapping: RelayPlanningMapping }>()
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
 const TREE_PLAN_PREFETCH_TTL = 30_000
-const treeWeekUsage = ref<Record<number, number>>({})
-const treeWeekUsageLoading = ref(false)
-let treeWeekUsageRequest = 0
+const {
+	usage: treeWeekUsage, provider: treeWeekUsageProvider, loading: treeWeekUsageLoading, load: loadWeekUsage,
+} = useRelayTreeWeekUsage()
 const pendingTransfers = ref<PendingMemberTransfer[]>([])
 const pendingAccountTransfers = ref<PendingAccountTransfer[]>([])
 const treeDetailsLoading = ref(false)
 const treeDetailsError = ref('')
-const treeAccountMetricsLoading = ref(false)
 let treeDetailsRequest = 0
 let mappingsRequest = 0
 const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
@@ -271,26 +272,32 @@ const targetNameErrors = computed(() => Object.fromEntries(Object.entries(review
 ])))
 const failedRenewalMembers = computed(() => renewalExecution.value?.members.filter((member) => member.status === 'failed') ?? [])
 const activeMapping = computed(() => mappings.value.find((mapping) => mapping.id === activeMappingID.value) ?? null)
-const selectedTreeMapping = computed(() => mappings.value.find((mapping) => mapping.id === selectedTreeMappingID.value) ?? activeMapping.value)
-const treeInspectorMapping = computed(() => selectedTreeMapping.value ?? activeMapping.value)
+const treeInspectorMapping = computed(() => {
+	if (plan.value && activeMappingID.value === null && !pendingTreeSelection.value) return null
+	return mappings.value.find(mapping => mapping.id === selectedTreeMappingID.value) ?? activeMapping.value
+})
+function sumKnown(values: (number | undefined)[]) {
+	let total = 0
+	for (const value of values) {
+		if (value === undefined) return undefined
+		total += value
+	}
+	return total
+}
+
 const treeStats = computed(() => {
 	const mapping = treeInspectorMapping.value
-	const assignments = plan.value?.assignments ?? []
-	const usePlan = Boolean(plan.value) && (!mapping || activeMappingID.value === mapping.id)
-	if (usePlan) {
-		return {
-			groups: assignments.length,
-			members: assignments.reduce((sum, assignment) => sum + (assignment.user_ids?.length ?? 0), 0),
-			accounts: assignments.reduce((sum, assignment) => sum + (assignment.accounts?.length ?? 0), 0),
-			accountsKnown: true,
-		}
-	}
-	if (!mapping) return { groups: 0, members: 0, accounts: 0, accountsKnown: true }
+	const assignments = !mapping || activeMappingID.value === mapping.id ? plan.value?.assignments : undefined
+	const pools = mapping ? [...treeAccountPools(mapping).values()] : undefined
 	return {
-		groups: mapping.group_ids.length,
-		members: Object.keys(mapping.member_assignments ?? {}).length,
-		accounts: (mapping.account_pools ?? []).reduce((sum, pool) => sum + pool.current.length, 0),
-		accountsKnown: mapping.account_pools != null,
+		groups: assignments?.length ?? mapping?.group_ids.length,
+		members: assignments
+			? assignments.reduce((sum, assignment) => sum + (assignment.user_ids?.length ?? 0), 0)
+			: mapping ? Object.keys(mapping.member_assignments ?? {}).length : undefined,
+		planned: assignments
+			? sumKnown(assignments.map(assignment => assignment.accounts?.length))
+			: pools && sumKnown(pools.map(pool => pool.planned)),
+		linked: pools && sumKnown(pools.map(pool => pool.current?.length)),
 	}
 })
 const treeIssue = computed(() => {
@@ -316,9 +323,25 @@ function canOmitTreeGlobalRank(mapping: RelayPlanningMapping | undefined) {
 		&& !relayPlanningHasLegacyRetry(mapping) && mapping.alignment !== 'operating'
 }
 
+function sameTreeBaseline(mapping: RelayPlanningMapping, current: RelayPlanningMapping) {
+	return current.id === mapping.id && current.provider_id === mapping.provider_id && current.platform === mapping.platform
+		&& current.status === mapping.status && current.baseline_revision === mapping.baseline_revision
+		&& current.updated_at === mapping.updated_at && relayPlanningHasLegacyRetry(current) === relayPlanningHasLegacyRetry(mapping)
+}
+
 function matchesTreePrefetchBaseline(mapping: RelayPlanningMapping, current: RelayPlanningMapping) {
-	return current.status === 'active' && !current.active_operation && !relayPlanningHasLegacyRetry(current)
-		&& current.baseline_revision === mapping.baseline_revision && current.updated_at === mapping.updated_at
+	return sameTreeBaseline(mapping, current) && current.status === 'active' && !current.active_operation
+		&& !replanLocked(current) && !relayPlanningHasLegacyRetry(current)
+}
+
+// A manual refresh or operation poll can replace the selected mapping even
+// while a foreground read (without a shared prefetch) is still in flight.
+function canInstallTreeSelection(mapping: RelayPlanningMapping, next: RelayPlanningPlan) {
+	const current = mappings.value.find(item => item.id === mapping.id)
+	if (current && sameTreeBaseline(mapping, current) && !replanLocked(current)
+		&& (!next.global_rank_omitted || canOmitTreeGlobalRank(current))) return true
+	ElMessage.warning('加载期间方案已更新，请重新打开。')
+	return false
 }
 
 function containmentTitle(mapping: RelayPlanningMapping) {
@@ -330,7 +353,7 @@ function mappingLocked(mapping: RelayPlanningMapping) {
 }
 
 function alignmentText(mapping: RelayPlanningMapping) {
-	if (!mapping.alignment || mapping.alignment === 'unknown') return '状态加载中'
+	if (!mapping.alignment || mapping.alignment === 'unknown') return treeDetailsLoading.value ? '状态加载中' : '状态未知'
 	return t(mapping.alignment === 'operating' ? 'relayPlanning.alignmentOperating' : mapping.alignment === 'drifted' ? 'relayPlanning.alignmentDrifted' : 'relayPlanning.alignmentAligned')
 }
 
@@ -601,7 +624,7 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 		opened = await replan(currentMapping, prefetch)
 		if (pendingTreeSelection.value !== selection) return
 		treePrefetchedPlans.delete(currentMapping.id)
-		if (opened) void loadTreeWeekUsage()
+		if (opened) void loadWeekUsage(form.provider_id)
 	} finally {
 		if (pendingTreeSelection.value === selection) {
 			if (!opened && !treeBaselineOutdated.value) {
@@ -703,20 +726,30 @@ async function startTreeRepair() {
 	}
 }
 
-function prefetchFirstTreeMappings(limit = 3) {
-	const candidates = [...mappings.value]
-		.filter((mapping) => mapping.status === 'active' && !mapping.active_operation && mapping.platform.toLowerCase() === 'openai')
-		.sort((left, right) => String(left.department_name || '').localeCompare(String(right.department_name || ''), 'zh-CN'))
-	for (const mapping of candidates.slice(0, limit)) prefetchTreeMapping(mapping)
+function invalidateTreePrefetch() {
+	prefetchController.abort()
+	prefetchController = new AbortController()
+	treePrefetchPromises.clear()
+	treePrefetchedPlans.clear()
 }
 
-function prefetchTreeMapping(mapping: RelayPlanningMapping | null | undefined) {
-	if (pagePreviewController.signal.aborted || treeApplication.value || treeBaselineOutdated.value || !mapping || !treeMode.value || activeMappingID.value === mapping.id || treePrefetchPromises.has(mapping.id)) return
-	if (mapping.status !== 'active' || mapping.active_operation) return
+function prefetchFirstTreeMapping() {
+	// One visible plan gets a head start. Other departments wait for intent.
+	const first = mappings.value.filter(mapping => mapping.platform.toLowerCase() === 'openai')
+		.sort((left, right) => left.department_name.localeCompare(right.department_name, 'zh-CN'))[0]
+	if (first) prefetchTreeMapping(first)
+}
+
+function prefetchTreeMapping(target: RelayPlanningMapping) {
+	if (!treeMode.value || pagePreviewController.signal.aborted || treeApplication.value || treeBaselineOutdated.value) return
+	if (activeMappingID.value === target.id || pendingTreeSelection.value?.mappingID === target.id) return
+	if (treePrefetchPromises.has(target.id) || treePrefetchPromises.size >= 2) return
+	const mapping = mappings.value.find(item => item.id === target.id)
+	if (!mapping || mapping.status !== 'active' || mapping.active_operation || replanLocked(mapping) || relayPlanningHasLegacyRetry(mapping)) return
 	const cached = treePrefetchedPlans.get(mapping.id)
 	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, mapping)) return
 	const input = canOmitTreeGlobalRank(mapping) ? { omit_global_rank: true } : {}
-	const promise = previewRelayReplan(mapping.id, input, pagePreviewController.signal).then((response) => {
+	const promise = previewRelayReplan(mapping.id, input, prefetchController.signal).then((response) => {
 		if (treePrefetchPromises.get(mapping.id) !== promise) return null
 		const currentMapping = mappings.value.find((item) => item.id === mapping.id)
 		if (!currentMapping || !matchesTreePrefetchBaseline(mapping, currentMapping)) return null
@@ -730,72 +763,6 @@ function prefetchTreeMapping(mapping: RelayPlanningMapping | null | undefined) {
 		if (treePrefetchPromises.get(mapping.id) === promise) treePrefetchPromises.delete(mapping.id)
 	})
 	treePrefetchPromises.set(mapping.id, promise)
-}
-
-async function loadTreeAccountMetrics() {
-	if (!treeMode.value) return
-	const mapping = treeInspectorMapping.value
-	const providerID = Number(mapping?.provider_id || plan.value?.provider_id || form.provider_id)
-	const platform = String(mapping?.platform || plan.value?.platform || form.platform || '').toLowerCase()
-	if (!providerID) return
-	const groupIDs = Array.from(new Set([
-		...(mapping?.group_ids ?? []),
-		...(plan.value?.assignments ?? []).map((assignment) => Number(assignment.target_group_id || 0)).filter(Boolean),
-	]))
-	const requestID = (loadTreeAccountMetrics as unknown as { seq?: number }).seq = ((loadTreeAccountMetrics as unknown as { seq?: number }).seq ?? 0) + 1
-	treeAccountMetricsLoading.value = true
-	const next: Record<number, TreeAccountMetric> = {}
-	const health: Record<number, number> = {}
-	try {
-		const [quotaResult, groupsResult] = await Promise.all([
-			platform === 'openai' ? listAccountQuotas({ provider_id: providerID, platform: 'openai' }) : Promise.resolve(null),
-			groupIDs.length ? getOpsMonitoringGroups({ provider_id: providerID, window: '1h' }) : Promise.resolve(null),
-		])
-		if (quotaResult) {
-			for (const item of quotaResult.data.data?.items ?? []) {
-				const observation = item.observation
-				const metric: TreeAccountMetric = {}
-				const email = String(item.account.email || '').trim()
-				if (email) metric.email = email
-				const accountName = String(item.account.name || '').trim()
-				if (accountName) metric.name = accountName
-				for (const window of observation?.windows ?? []) {
-					const remaining = Math.max(0, Math.min(100, 100 - Number(window.used_percent ?? 0)))
-					if (Number(window.window_seconds) === 18000) metric.used5h = remaining
-					if (Number(window.window_seconds) === 604800) metric.used7d = remaining
-				}
-				if (observation?.reset_credits) metric.reset = Number(observation.reset_credits.available || 0)
-				next[Number(item.account.id)] = metric
-			}
-		}
-		if (groupsResult) {
-			for (const group of groupsResult.data.data?.groups ?? []) {
-				const score = group.overview?.health_score
-				if (typeof score === 'number') health[Number(group.group_id)] = score
-			}
-		}
-		if (platform === 'openai' && groupIDs.length) {
-			const accountResults = await Promise.all(groupIDs.map((groupID) => getOpsMonitoringGroupAccounts(groupID, { provider_id: providerID }).catch(() => null)))
-			for (const result of accountResults) {
-				for (const account of result?.data.data?.accounts ?? []) {
-					const metric = next[Number(account.account_id)] ?? {}
-					if (typeof account.current_concurrency === 'number') metric.current = account.current_concurrency
-					if (typeof account.concurrency === 'number') metric.max = account.concurrency
-					next[Number(account.account_id)] = metric
-				}
-			}
-		}
-		if ((loadTreeAccountMetrics as unknown as { seq?: number }).seq === requestID) {
-			treeAccountMetrics.value = next
-			treeGroupHealth.value = health
-		}
-	} catch {
-		// Metrics are advisory; a failed read must not block the tree or editing.
-	} finally {
-		if ((loadTreeAccountMetrics as unknown as { seq?: number }).seq === requestID) {
-			treeAccountMetricsLoading.value = false
-		}
-	}
 }
 
 function cloneJsonState<T>(value: T): T {
@@ -1211,8 +1178,7 @@ async function applyTreeConfirmation() {
 		|| pendingAccounts.some((item) => item.mappingID === draftMappingID)
 	)
 	treeConfirmOpen.value = false
-	treePrefetchedPlans.clear()
-	treePrefetchPromises.clear()
+	invalidateTreePrefetch()
 	if (!hasPlanChanges && !pending.length && !pendingAccounts.length) {
 		ElMessage.info('没有需要应用的改动')
 		return true
@@ -1263,6 +1229,7 @@ async function refreshTreeBaseline() {
 async function refreshPageMappings() {
 	if (pagePreviewController.signal.aborted || treeApplication.value || treeBaselineRefreshing.value) return
 	if (!treeBaselineOutdated.value) {
+		if (treeMode.value) void loadWeekUsage(form.provider_id, true)
 		await loadMappings({ refresh: true }).catch(() => {})
 		return
 	}
@@ -1577,6 +1544,7 @@ function toggleCandidateSection(key: string) {
 }
 
 watch(plan, () => {
+	if (!plan.value) clearTreeMetrics()
 	collapsedCandidateSections.value = new Set()
 })
 
@@ -1688,25 +1656,9 @@ async function loadOptions() {
   }
 }
 
-async function loadTreeWeekUsage() {
-	if (!treeMode.value || !form.provider_id) return
-	const requestID = ++treeWeekUsageRequest
-	treeWeekUsageLoading.value = true
-	try {
-		const response = await getRelayPlanningWeekUsage(form.provider_id)
-		if (requestID !== treeWeekUsageRequest) return
-		const items = response.data.data?.items ?? {}
-		treeWeekUsage.value = Object.fromEntries(Object.entries(items).map(([key, value]) => [Number(key), Number(value)]))
-		for (const candidate of plan.value?.candidates ?? []) {
-			const value = treeWeekUsage.value[candidate.user_id]
-			if (value !== undefined) candidate.week_cost = value
-		}
-	} catch {
-		// Weekly usage is advisory; the tree remains usable without it.
-	} finally {
-		if (requestID === treeWeekUsageRequest) treeWeekUsageLoading.value = false
-	}
-}
+// The provider options may resolve after the summary request starts. Use the
+// same provider filter for the detail read and its retries.
+let detailProviderID: number | undefined
 
 async function loadFullMappings() {
   if (pagePreviewController.signal.aborted || treeBaselineOutdated.value) return
@@ -1714,10 +1666,12 @@ async function loadFullMappings() {
   treeDetailsLoading.value = true
   treeDetailsError.value = ''
   try {
-    const response = await listRelayGroupMappings(form.provider_id || undefined, false)
+    const response = await listRelayGroupMappings(detailProviderID, false)
     if (pagePreviewController.signal.aborted || !treeMode.value || requestID !== treeDetailsRequest) return
-    mappings.value = response.data.data?.items ?? []
-    prefetchFirstTreeMappings()
+    const items = response.data.data?.items
+    if (!Array.isArray(items)) throw new Error('方案详情未返回完整数据')
+    mappings.value = items
+    prefetchFirstTreeMapping()
     scheduleOperationPoll()
   } catch (err: any) {
     // The summary tree remains usable when the full relationship read fails,
@@ -1741,15 +1695,23 @@ async function loadMappings(options: { refresh?: boolean; full?: boolean } = {})
   const refresh = options.refresh === true
   try {
     const summary = treeMode.value && !options.full
-    const response = await listRelayGroupMappings(form.provider_id || undefined, summary, refresh)
+    const providerID = form.provider_id || undefined
+    const response = await listRelayGroupMappings(providerID, summary, refresh)
     if (request !== mappingsRequest || pagePreviewController.signal.aborted) return null
     const items = response.data.data?.items
-    if (options.full && !Array.isArray(items)) throw new Error('方案列表未返回完整数据')
-    mappings.value = items ?? []
+    if (!Array.isArray(items)) throw new Error('方案列表未返回完整数据')
+    mappings.value = items
     mappingPage.value = Math.min(mappingPage.value, Math.max(1, Math.ceil(mappings.value.length / mappingPageSize)))
     if (treeMode.value && selectedTreeMappingID.value === null) selectedTreeMappingID.value = mappings.value[0]?.id ?? null
     if (summary) {
-      prefetchFirstTreeMappings()
+      // A provider-only change does not advance the local mapping revision.
+      // An explicit refresh must therefore invalidate speculative reads too.
+      if (refresh) {
+        invalidateTreePrefetch()
+        if (activeMapping.value) loadTreeAccountMetrics(activeMapping.value)
+      }
+      detailProviderID = providerID
+      prefetchFirstTreeMapping()
       void loadFullMappings()
     }
     scheduleOperationPoll()
@@ -2353,7 +2315,8 @@ async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPla
         && (!prefetchedPlan?.global_rank_omitted || canOmitTreeGlobalRank(currentMapping))
       return { mapping: currentMapping, plan: canReuse ? prefetchedPlan : null }
     }) : undefined
-    const openedMapping = await openReviewedReplan(mapping, baseline)
+    const guard = pendingTreeSelection.value?.mappingID === mapping.id ? canInstallTreeSelection : undefined
+    const openedMapping = await openReviewedReplan(mapping, baseline, guard)
     if (!openedMapping || pagePreviewController.signal.aborted) return false
     if (focus) selectedTreeMappingID.value = openedMapping.id
     form.provider_id = openedMapping.provider_id
@@ -2362,7 +2325,7 @@ async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPla
     form.template_group_id = openedMapping.template_group_id || openedMapping.source_group_id
     form.source_group_id = openedMapping.source_group_id
     form.weekly_cost_target = openedMapping.weekly_cost_target
-    void loadTreeAccountMetrics()
+    if (treeMode.value) loadTreeAccountMetrics(openedMapping)
     return true
   } catch (err: any) {
     if (!pagePreviewController.signal.aborted) ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.replanFailed'))
@@ -2423,10 +2386,8 @@ onMounted(async () => {
     error.value = err.response?.data?.message || err.message || t('relayPlanning.loadFailed')
   }
   if (pagePreviewController.signal.aborted) return
-  // Read-only enrichment: account emails and weekly usage may arrive after the
-  // tree itself, so a slow Relay read never blocks selecting or expanding groups.
-  void loadTreeAccountMetrics()
-  void loadTreeWeekUsage()
+  // Account metrics are only needed once the user opens a plan.
+  if (treeMode.value) void loadWeekUsage(form.provider_id)
 })
 
 onBeforeUnmount(() => {
@@ -2437,6 +2398,7 @@ onBeforeUnmount(() => {
 	pendingTreeSelection.value = null
 	disposeReviewedPlan()
 	pagePreviewController.abort()
+	prefetchController.abort()
 	clearManagedAccountSearchState()
 })
 </script>
@@ -2551,6 +2513,7 @@ onBeforeUnmount(() => {
           :review-locked="reviewLocked || treeDraftBusy"
           :loading="loading || mappingsLoading"
           :account-metrics="treeAccountMetrics"
+          :metrics-provider-id="treeMetricsProvider"
           :group-health="treeGroupHealth"
           :can-undo="!treeDraftBusy && treeUndoStack.length > 0"
           :plan-loading="treePlanLoading"
@@ -2558,6 +2521,7 @@ onBeforeUnmount(() => {
           :account-metrics-loading="treeAccountMetricsLoading"
           :week-usage-loading="treeWeekUsageLoading"
           :week-usage="treeWeekUsage"
+          :week-usage-provider-id="treeWeekUsageProvider"
           :pending-transfers="pendingTransfers"
           :pending-account-transfers="pendingAccountTransfers"
           @select-mapping="selectTreeMapping"
@@ -2597,10 +2561,11 @@ onBeforeUnmount(() => {
               </div>
               <el-tag v-if="treeInspectorMapping" :type="treeInspectorMapping.alignment === 'drifted' ? 'danger' : treeInspectorMapping.alignment === 'operating' ? 'warning' : treeInspectorMapping.alignment === 'unknown' ? 'info' : 'success'" size="small">{{ alignmentText(treeInspectorMapping) }}</el-tag>
             </div>
-            <div class="mt-3 grid grid-cols-3 gap-2 text-center">
-              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">分组</div><div class="text-lg font-semibold">{{ treeStats.groups }}</div></div>
-              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">成员</div><div class="text-lg font-semibold">{{ treeStats.members }}</div></div>
-              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">账号</div><div class="text-lg font-semibold">{{ treeStats.accountsKnown ? treeStats.accounts : '—' }}</div></div>
+            <div class="mt-3 grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
+              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">分组</div><div class="text-lg font-semibold">{{ treeStats.groups ?? '—' }}</div></div>
+              <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">成员</div><div class="text-lg font-semibold">{{ treeStats.members ?? '—' }}</div></div>
+              <div class="rounded bg-slate-50 p-2" title="各分组方案账号数之和"><div class="text-[10px] text-slate-500">方案账号</div><div class="text-lg font-semibold">{{ treeStats.planned ?? '—' }}</div></div>
+              <div class="rounded bg-slate-50 p-2" title="各分组最近读取的 Relay 关联数之和，包含不可调度账号"><div class="text-[10px] text-slate-500">Relay 关联</div><div class="text-lg font-semibold">{{ treeStats.linked ?? (treeDetailsLoading ? '…' : '—') }}</div></div>
             </div>
 
             <div class="mt-3 space-y-2">

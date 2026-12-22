@@ -378,8 +378,10 @@ export function executeRelayPlan(data: RelayPlanningRequest & { operation_key: s
   return client.post<ApiResponse<RelayPlanningExecution>>('/admin/relay-planning/execute', data)
 }
 
-export function getRelayPlanningWeekUsage(providerID: number) {
-  return client.get<ApiResponse<{ items: Record<string, number> }>>('/admin/relay-planning/week-usage', { params: { provider_id: providerID }, timeout: 60000 })
+export function getRelayPlanningWeekUsage(providerID: number, signal?: AbortSignal) {
+  return client.get<ApiResponse<{ key_by: 'user_id'; items: Record<string, number> }>>('/admin/relay-planning/week-usage', {
+    params: { provider_id: providerID, key_by: 'user_id' }, timeout: 60000, signal,
+  })
 }
 
 export function listRelayGroupMappings(providerId?: number, summary = false, refresh = false) {

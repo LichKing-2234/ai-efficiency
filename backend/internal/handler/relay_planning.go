@@ -169,12 +169,24 @@ func (h *RelayPlanningHandler) WeekUsage(c *gin.Context) {
 		pkg.Error(c, http.StatusBadRequest, "provider_id is required")
 		return
 	}
-	usage, err := h.service.WeekUsage(c.Request.Context(), providerID)
+	read := h.service.WeekUsage
+	keyBy := c.Query("key_by")
+	if keyBy == "user_id" {
+		read = h.service.MemberWeekUsage
+	} else if keyBy != "" {
+		pkg.Error(c, http.StatusBadRequest, "unsupported week usage key")
+		return
+	}
+	usage, err := read(c.Request.Context(), providerID)
 	if err != nil {
 		pkg.Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	pkg.Success(c, gin.H{"items": usage})
+	result := gin.H{"items": usage}
+	if keyBy != "" {
+		result["key_by"] = keyBy
+	}
+	pkg.Success(c, result)
 }
 
 func (h *RelayPlanningHandler) AuditLegacyMigration(c *gin.Context) {

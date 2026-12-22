@@ -316,6 +316,18 @@ function treeButton(wrapper: Pick<ReturnType<typeof mount>, 'findAll'>, label: R
 	return button
 }
 
+// Exercise the same in-flight requests as a deliberate hover, independently
+// of how many other mappings the workbench warms up automatically.
+async function hoverTreeFixtureGroup(wrapper: ReturnType<typeof mount>, mappingID: number) {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+	try {
+		await wrapper.get(`[data-testid="tree-group-${mappingID}-0"]`).trigger('mouseenter')
+		await vi.advanceTimersByTimeAsync(250)
+	} finally {
+		vi.useRealTimers()
+	}
+}
+
 async function renameTreeFixtureGroup(wrapper: ReturnType<typeof mount>, mappingID: number, name: string) {
 	await wrapper.get(`[data-testid="tree-group-rename-trigger-${mappingID}-0"]`).trigger('click')
 	const input = wrapper.get(`[data-testid="tree-group-rename-${mappingID}-0"]`)
@@ -2397,6 +2409,31 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
+	it('does not total partial Relay details as zero or replace the saved counts on open', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const saved = {
+			...existingMapping, group_ids: [101, 102],
+			desired_accounts: { '101': [{ account_id: 11, priority: 1 }], '102': [] },
+			account_pools: [{ target_group_id: 101, current: [], desired: null, drift: true }],
+		}
+		const { wrapper } = await mountView([saved])
+		try {
+			const inspector = wrapper.get('[data-testid="relay-tree-inspector"]')
+			expect(inspector.text()).toContain('方案账号1')
+			expect(inspector.text()).toContain('Relay 关联—')
+			const first = wrapper.get('[data-testid="tree-group-head-9-0"]')
+			const second = wrapper.get('[data-testid="tree-group-head-9-1"]')
+			expect(first.text()).toContain('Relay 关联 0')
+			expect(second.text()).toContain('方案账号 0')
+			expect(second.text()).toContain('Relay 账号 —')
+			await wrapper.get('[data-testid="tree-group-toggle-9-1"]').trigger('click')
+			expect(wrapper.get('[data-testid="tree-group-9-1"]').text()).toContain('账号信息暂不可用')
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
 	it('stages and undoes an existing mapping rename without changing another department', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const productMapping = {
@@ -2474,6 +2511,7 @@ describe('RelayPlanningView', () => {
 		}
 
 		const { wrapper } = await mountView([mapping, otherMapping])
+		await hoverTreeFixtureGroup(wrapper, 10)
 		try {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
@@ -2511,6 +2549,7 @@ describe('RelayPlanningView', () => {
 			return Promise.resolve(treePlanResponse(id === a.id ? a : b, request.assignments))
 		})
 		const { wrapper } = await mountView([a, b])
+		await hoverTreeFixtureGroup(wrapper, 10)
 		let mounted = true
 		try {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
@@ -2574,6 +2613,8 @@ describe('RelayPlanningView', () => {
 		})
 		const errors = vi.spyOn(ElMessage, 'error')
 		const { wrapper } = await mountView([a, b, c])
+		await hoverTreeFixtureGroup(wrapper, 10)
+		await hoverTreeFixtureGroup(wrapper, 11)
 		try {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
@@ -2734,6 +2775,7 @@ describe('RelayPlanningView', () => {
 			return bFreshPlan()
 		})
 		const { wrapper } = await mountView([a, b])
+		await hoverTreeFixtureGroup(wrapper, 10)
 		const errors = vi.spyOn(ElMessage, 'error')
 		const oldDetails = deferredValue<{ data: { data: { items: (typeof a | typeof b)[] } } }>()
 		let holdDetails = state === 'late details'
@@ -2925,6 +2967,8 @@ describe('RelayPlanningView', () => {
 			return treePlanResponse(a)
 		})
 		const { wrapper } = await mountView([a, b, c])
+		await hoverTreeFixtureGroup(wrapper, 10)
+		await hoverTreeFixtureGroup(wrapper, 11)
 		try {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
@@ -3137,9 +3181,10 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
-	it('opens the new-plan wizard and previews a generated plan', async () => {
+	it.each([false, true])('opens a new plan without borrowing another mapping in the inspector (existing: %s)', async hasOther => {
 		window.history.replaceState({}, '', '/?view=tree')
-		const { wrapper, relayPlanning } = await mountView([], false)
+		const other = { ...treeMapping(10, 'Other unit'), department_id: 'dept-other' }
+		const { wrapper, relayPlanning } = await mountView(hasOther ? [other] : [], false)
 		await flushPromises()
 		await wrapper.get('[data-testid="tree-new-plan"]').trigger('click')
 		await flushPromises()
@@ -3157,6 +3202,11 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 		expect(relayPlanning.previewRelayPlan).toHaveBeenCalled()
 		expect(wrapper.find('[data-testid="wizard-group-card"]').exists()).toBe(true)
+		const inspector = wrapper.get('[data-testid="relay-tree-inspector"]')
+		expect(inspector.text()).toContain('SDK Framework')
+		expect(inspector.text()).not.toContain('Other unit')
+		expect(inspector.text()).toContain('方案账号1')
+		expect(inspector.text()).toContain('Relay 关联—')
 		const draftGroup = wrapper.get('[data-testid="tree-group-head-new-0"]')
 		await draftGroup.get('[data-testid="tree-group-rename-trigger-new-0"]').trigger('click')
 		const draftName = draftGroup.get('[data-testid="tree-group-rename-new-0"]')

@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { relayPlanningContainment } from '@/api/relayPlanning'
+import { treeAccountPools } from './treeAccountPools'
+import RelayTreeGroupMetrics from './RelayTreeGroupMetrics.vue'
+import type { TreeAccountMetric } from '@/composables/useRelayTreeMetrics'
 import type {
   RelayPlanningAccount,
   RelayPlanningCandidate,
@@ -20,8 +23,7 @@ interface GroupMember {
   id: number
   name: string
   email: string
-  cost: number
-  weekCost: number
+  weekCost?: number
   pendingTransfer?: PendingMemberTransfer
 }
 
@@ -34,6 +36,9 @@ interface TreeGroup {
   members: GroupMember[]
   accounts: TreeAccount[]
   accountsKnown: boolean
+  linkedCount?: number
+  plannedCount?: number
+  hasPendingAccounts?: boolean
 }
 
 interface TreePlatform {
@@ -74,7 +79,8 @@ const props = defineProps<{
   selectedUnmanagedRelayIds: Set<number>
   reviewLocked: boolean
   loading: boolean
-  accountMetrics?: Record<number, { current?: number; max?: number; used5h?: number; used7d?: number; reset?: number; email?: string; name?: string }>
+  accountMetrics?: Record<number, TreeAccountMetric>
+  metricsProviderId?: number
   groupHealth?: Record<number, number>
   canUndo?: boolean
   planLoading?: boolean
@@ -82,6 +88,7 @@ const props = defineProps<{
   accountMetricsLoading?: boolean
   weekUsageLoading?: boolean
   weekUsage?: Record<number, number>
+  weekUsageProviderId?: number
   pendingTransfers?: PendingMemberTransfer[]
   pendingAccountTransfers?: PendingAccountTransfer[]
 }>()
@@ -138,13 +145,9 @@ const pendingExpandIndex = ref<number | null>(null)
 const pendingPlatformKey = ref<string | null>(null)
 
 const provider = computed(() => props.providers.find((item) => item.id === props.plan?.provider_id) ?? props.providers[0])
-const groupNames = computed(() => {
-  const names = new Map<number, string>()
-  for (const item of provider.value?.groups ?? []) {
-    names.set(Number(item.group_id), item.group_name)
-  }
-  return names
-})
+const groupNames = computed(() => new Map(props.providers.map(item => [
+  item.id, new Map((item.groups ?? []).map(group => [Number(group.group_id), group.group_name])),
+])))
 
 const candidateByID = computed(() => {
   const map = new Map<number, RelayPlanningCandidate>()
@@ -179,20 +182,25 @@ function memberIdentityPending(userID: number): boolean {
     && !memberProfiles.value.has(userID)
 }
 
-function accountIdentityPending(account: RelayPlanningAccount): boolean {
+function accountIdentityPending(account: RelayPlanningAccount, platform: TreePlatform): boolean {
   if (!props.accountMetricsLoading) return false
-  const metric = metricFor(account.id)
+  const metric = metricFor(account.id, platform)
   if (metric?.email || metric?.name && !/^\d+$/.test(String(metric.name).trim())) return false
-  return /^账号 #/.test(accountLabel(account))
+  return /^账号 #/.test(accountLabel(account, platform))
 }
 
-function memberCost(userID: number): number {
-  const candidate = candidateByID.value.get(userID)
-  return Number(props.weekUsage?.[userID] ?? candidate?.week_cost ?? 0)
+function memberCost(userID: number, providerID?: number): number | undefined {
+  if (props.weekUsageProviderId !== undefined && props.weekUsageProviderId !== providerID) return undefined
+  const cost = props.weekUsage === undefined ? candidateByID.value.get(userID)?.week_cost : props.weekUsage[userID]
+  return typeof cost === 'number' && Number.isFinite(cost) ? cost : undefined
 }
 
 function selectionKey(platform: TreePlatform, group: TreeGroup): string {
   return `${platform.key}:${group.index}`
+}
+
+function openingPlan(platform: TreePlatform) {
+  return props.planLoading && !platform.active && pendingPlatformKey.value === platform.key
 }
 
 function isSelected(platform: TreePlatform, group: TreeGroup): boolean {
@@ -213,6 +221,7 @@ function expandGroup(platform: TreePlatform, group: TreeGroup) {
 }
 
 function selectGroup(platform: TreePlatform, group: TreeGroup) {
+  cancelHover()
   selectedGroupKey.value = selectionKey(platform, group)
   focusTree()
   if (!platform.active && platform.mapping) {
@@ -225,7 +234,23 @@ function selectGroup(platform: TreePlatform, group: TreeGroup) {
   }
 }
 
+let hoverTimer: ReturnType<typeof setTimeout> | undefined
+
+function cancelHover() {
+  clearTimeout(hoverTimer)
+  hoverTimer = undefined
+}
+
+function scheduleHover(platform: TreePlatform) {
+  cancelHover()
+  const mapping = platform.mapping
+  if (!mapping || platform.active) return
+  hoverTimer = setTimeout(() => emit('prefetch-mapping', mapping), 180)
+}
+onBeforeUnmount(cancelHover)
+
 function clickGroupHeader(platform: TreePlatform, group: TreeGroup) {
+  cancelHover()
   selectedGroupKey.value = selectionKey(platform, group)
   focusTree()
   if (!platform.active) {
@@ -239,8 +264,8 @@ function clickGroupHeader(platform: TreePlatform, group: TreeGroup) {
   if (props.planLoading && platform.mapping) emit('select-mapping', platform.mapping)
 }
 
-function accountLabel(account: RelayPlanningAccount): string {
-  const metric = props.accountMetrics?.[account.id]
+function accountLabel(account: RelayPlanningAccount, platform: TreePlatform): string {
+  const metric = metricFor(account.id, platform)
   const name = String(metric?.name || account.name || '').trim()
   if (name) return /^\d+$/.test(name) ? `账号 #${name}` : name
   const email = String(metric?.email || '').trim()
@@ -252,53 +277,40 @@ function platformLabel(value: string): string {
   return value.toLowerCase() === 'openai' ? 'OpenAI' : value
 }
 
-function metricFor(accountID: number) {
+function metricFor(accountID: number, platform: TreePlatform) {
+  const providerID = platform.mapping?.provider_id ?? props.plan?.provider_id
+  if (props.metricsProviderId !== undefined && props.metricsProviderId !== providerID) return undefined
   return props.accountMetrics?.[accountID]
 }
 
-function groupMetric(group: TreeGroup) {
-  const metrics = group.accounts.map((account) => metricFor(account.id)).filter(Boolean) as Array<{ current?: number; max?: number; used5h?: number; used7d?: number; reset?: number }>
-  const current = metrics.reduce((sum, item) => sum + Number(item.current ?? 0), 0)
-  const max = metrics.reduce((sum, item) => sum + Number(item.max ?? 0), 0)
-  const used5h = metrics.map((item) => item.used5h).filter((value): value is number => typeof value === 'number')
-  const used7d = metrics.map((item) => item.used7d).filter((value): value is number => typeof value === 'number')
-  const reset = metrics.reduce((sum, item) => sum + Number(item.reset ?? 0), 0)
-  const health = group.targetGroupID ? props.groupHealth?.[group.targetGroupID] : undefined
-  return {
-    hasData: metrics.length > 0 || typeof health === 'number',
-    current,
-    max,
-    used5h: used5h.length ? Math.min(...used5h) : undefined,
-    used7d: used7d.length ? Math.min(...used7d) : undefined,
-    reset,
-    health,
+function groupWeekCost(group: TreeGroup): string | undefined {
+  if (!group.members.length) return undefined
+  let total = 0
+  for (const member of group.members) {
+    if (member.weekCost === undefined) return undefined
+    total += member.weekCost
   }
-}
-
-function groupWeekCost(group: TreeGroup): number {
-  return group.members.reduce((sum, member) => sum + Number(member.weekCost || 0), 0)
+  return total.toFixed(2)
 }
 
 function groupTotalCost(group: TreeGroup, platform: TreePlatform): number | undefined {
   if (!platform.active || !props.plan) return undefined
   const assignment = props.plan.assignments.find((item) => item.index === group.index)
-  return assignment ? Number(assignment.total_cost || 0) : undefined
+  if (!assignment || !Number.isFinite(assignment.total_cost)) return undefined
+  if (assignment.user_ids?.some(id => candidateByID.value.get(id)?.usage_known === false)) return undefined
+  return assignment.total_cost
 }
 
-function groupDisplayName(id: number | undefined, fallback?: string): string {
+function groupDisplayName(providerID: number, id: number | undefined, fallback?: string): string {
   if (fallback) return fallback
-  if (id) return groupNames.value.get(id) ?? `分组 #${id}`
+  if (id) return groupNames.value.get(providerID)?.get(id) ?? `分组 #${id}`
   return '新分组'
 }
 
-function accountsForMapping(mapping: RelayPlanningMapping, targetGroupID: number | undefined): RelayPlanningAccount[] {
-  if (!targetGroupID) return []
-  const pool = (mapping.account_pools ?? []).find((item) => Number(item.target_group_id) === Number(targetGroupID))
-  return pool?.current ?? []
-}
-
-function withPendingMembers(members: GroupMember[], mappingID: number, groupIndex: number): GroupMember[] {
-  let list = members.map((member) => ({ ...member }))
+function withPendingMembers(members: GroupMember[], mapping: RelayPlanningMapping, groupIndex: number): GroupMember[] {
+  const mappingID = mapping.id
+  if (!props.pendingTransfers?.length) return members
+  let list = [...members]
   // A pending move behaves like moving a file: the row leaves its source and
   // lives in the target until the operation is applied or moved elsewhere.
   for (const transfer of props.pendingTransfers ?? []) {
@@ -312,8 +324,7 @@ function withPendingMembers(members: GroupMember[], mappingID: number, groupInde
         id: transfer.userID,
         name: memberName(transfer.userID),
         email: memberEmail(transfer.userID),
-        cost: memberCost(transfer.userID),
-        weekCost: memberCost(transfer.userID),
+        weekCost: memberCost(transfer.userID, mapping.provider_id),
         pendingTransfer: transfer,
       })
     }
@@ -322,7 +333,8 @@ function withPendingMembers(members: GroupMember[], mappingID: number, groupInde
 }
 
 function withPendingAccounts(accounts: TreeAccount[], mappingID: number, groupIndex: number): TreeAccount[] {
-  let list = accounts.map((account) => ({ ...account }))
+  if (!props.pendingAccountTransfers?.length) return accounts
+  let list = [...accounts]
   for (const transfer of props.pendingAccountTransfers ?? []) {
     if (transfer.mode === 'move' && transfer.mappingID === mappingID && transfer.sourceGroupIndex === groupIndex) {
       list = list.filter((account) => account.id !== transfer.accountID)
@@ -410,40 +422,44 @@ function emitMemberTransfer(
   })
 }
 
+function treeMember(id: number, providerID: number): GroupMember {
+  return { id, name: memberName(id), email: memberEmail(id), weekCost: memberCost(id, providerID) }
+}
+
+function planGroups(plan: RelayPlanningPlan, pools?: ReturnType<typeof treeAccountPools>): TreeGroup[] {
+  return plan.assignments.map(assignment => ({
+    index: assignment.index,
+    targetGroupID: assignment.target_group_id,
+    name: groupDisplayName(plan.provider_id, assignment.target_group_id, assignment.target_group_name),
+    members: (assignment.user_ids ?? []).map(id => treeMember(id, plan.provider_id)),
+    accounts: assignment.accounts ?? [],
+    accountsKnown: Array.isArray(assignment.accounts),
+    linkedCount: assignment.target_group_id ? pools?.get(assignment.target_group_id)?.current?.length : undefined,
+    plannedCount: assignment.accounts?.length,
+  }))
+}
+
 function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
-  if (mapping.id === props.activeMappingId && props.plan) {
-    return props.plan.assignments.map((assignment) => ({
-      index: assignment.index,
-      targetGroupID: assignment.target_group_id,
-      name: groupDisplayName(assignment.target_group_id, assignment.target_group_name),
-      members: (assignment.user_ids ?? []).map((userID) => ({
-        id: userID,
-        name: memberName(userID),
-        email: memberEmail(userID),
-        cost: memberCost(userID),
-        weekCost: memberCost(userID),
-      })),
-      accounts: assignment.accounts ?? accountsForMapping(mapping, assignment.target_group_id),
-      accountsKnown: true,
-    }))
+  const pools = treeAccountPools(mapping)
+  if (mapping.id === props.activeMappingId && props.plan) return planGroups(props.plan, pools)
+
+  const membersByGroup = new Map<number, GroupMember[]>()
+  for (const [userID, groupID] of Object.entries(mapping.member_assignments ?? {})) {
+    const members = membersByGroup.get(Number(groupID)) ?? []
+    members.push(treeMember(Number(userID), mapping.provider_id))
+    membersByGroup.set(Number(groupID), members)
   }
   return mapping.group_ids.map((id, index) => {
-    const memberIDs = Object.entries(mapping.member_assignments ?? {})
-      .filter(([, groupID]) => Number(groupID) === Number(id))
-      .map(([userID]) => Number(userID))
+    const pool = pools.get(id)
     return {
       index,
       targetGroupID: id,
-      name: groupDisplayName(id),
-      members: memberIDs.map((userID) => ({
-        id: userID,
-        name: memberName(userID),
-        email: memberEmail(userID),
-        cost: memberCost(userID),
-        weekCost: memberCost(userID),
-      })),
-      accounts: accountsForMapping(mapping, id),
-      accountsKnown: mapping.account_pools != null,
+      name: groupDisplayName(mapping.provider_id, id),
+      members: membersByGroup.get(id) ?? [],
+      accounts: pool?.current ?? [],
+      accountsKnown: pool?.current !== undefined,
+      linkedCount: pool?.current?.length,
+      plannedCount: pool?.planned,
     }
   })
 }
@@ -458,20 +474,7 @@ const departments = computed<TreeDepartment[]>(() => {
         platform: props.plan.platform,
         mapping: null,
         active: true,
-        groups: props.plan.assignments.map((assignment) => ({
-          index: assignment.index,
-          targetGroupID: assignment.target_group_id,
-          name: groupDisplayName(assignment.target_group_id, assignment.target_group_name),
-          members: (assignment.user_ids ?? []).map((userID) => ({
-            id: userID,
-            name: memberName(userID),
-            email: memberEmail(userID),
-            cost: memberCost(userID),
-            weekCost: memberCost(userID),
-          })),
-          accounts: assignment.accounts ?? [],
-          accountsKnown: true,
-        })),
+        groups: planGroups(props.plan),
       }],
     }]
   }
@@ -490,8 +493,10 @@ const departments = computed<TreeDepartment[]>(() => {
       active: mapping.id === props.activeMappingId,
       groups: groupsFor(mapping).map((group) => ({
         ...group,
-        members: withPendingMembers(group.members, mapping.id, group.index),
+        members: withPendingMembers(group.members, mapping, group.index),
         accounts: withPendingAccounts(group.accounts, mapping.id, group.index),
+        hasPendingAccounts: props.pendingAccountTransfers?.some(item => item.mappingID === mapping.id &&
+          (item.targetGroupIndex === group.index || (item.mode === 'move' && item.sourceGroupIndex === group.index))),
       })),
     })
   }
@@ -612,7 +617,7 @@ function selectEntity(kind: 'account' | 'member', platform: TreePlatform, group:
 
 function selectAccount(platform: TreePlatform, group: TreeGroup, account: RelayPlanningAccount) {
   if ((account as TreeAccount).pendingAccountTransfer) return
-  selectEntity('account', platform, group, account.id, accountLabel(account))
+  selectEntity('account', platform, group, account.id, accountLabel(account, platform))
 }
 
 function selectMember(platform: TreePlatform, group: TreeGroup, member: GroupMember) {
@@ -706,7 +711,7 @@ function copySelectedEntity(mode: 'copy' | 'cut') {
       emit('notify', '这个账号已经不在当前方案里，请重新选择。')
       return
     }
-    const name = accountLabel(found.account)
+    const name = accountLabel(found.account, found.platform)
     entityClipboard.value = {
       kind: 'account',
       id: selected.id,
@@ -850,7 +855,7 @@ function removeSelectedEntity() {
       return
     }
     emit('remove-account', { accountID: selected.id, assignmentIndex: selected.groupIndex })
-    emit('notify', `已从分组移除账号 ${accountLabel(found.account)}（待确认）`)
+    emit('notify', `已从分组移除账号 ${accountLabel(found.account, found.platform)}（待确认）`)
     clearEntityClipboard()
     return
   }
@@ -1326,7 +1331,7 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
       emit('transfer-account', {
         mode: dragCopy.value ? 'copy' : 'move',
         accountID: drag.account.id,
-        accountName: accountLabel(drag.account),
+        accountName: accountLabel(drag.account, platform),
         account: drag.account,
         mappingID: targetMapping.id,
         mappingName: targetInfo.mappingName,
@@ -1525,7 +1530,8 @@ function reviewLockedMessage() {
               :data-selected="isSelected(platform, group) ? 'true' : undefined"
               :data-drag-over="dragOverGroup === groupKey(platform, group) && platform.active ? 'true' : undefined"
               @click="selectGroup(platform, group)"
-              @mouseenter="platform.mapping && emit('prefetch-mapping', platform.mapping)"
+              @mouseenter="scheduleHover(platform)"
+              @mouseleave="cancelHover"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
               @dragenter.prevent="enterGroup($event, platform, group)"
               @dragover.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy()"
@@ -1551,48 +1557,54 @@ function reviewLockedMessage() {
                   <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
                   <button v-if="platform.active && !reviewLocked && isSelected(platform, group)" type="button" class="rounded px-1 text-[9px] text-blue-500 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(platform, group)">✎ 重命名</button>
                 </template>
-                <span v-if="!platform.active && pendingPlatformKey === platform.key && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
+                <span v-if="openingPlan(platform) && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
-                <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.accountsKnown ? `${group.accounts.length} 账号` : (detailsLoading ? '账号 加载中…' : '账号 —') }}</span>
-                <span v-if="groupWeekCost(group) > 0" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">本周 ${{ groupWeekCost(group).toFixed(2) }}</span>
+                <span v-if="group.plannedCount !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-600 ring-1 ring-slate-200">方案账号 {{ group.plannedCount }}</span>
+                <span v-if="group.targetGroupID" class="rounded px-1.5 py-0.5 text-[9px] ring-1" :class="group.linkedCount !== undefined && group.plannedCount !== undefined && group.linkedCount !== group.plannedCount ? 'bg-amber-50 text-amber-800 ring-amber-200' : 'bg-white text-slate-500 ring-slate-200'" title="Relay 最近一次读取的关联数量，包含不可调度账号">
+                  {{ group.linkedCount !== undefined ? `Relay 关联 ${group.linkedCount}` : (detailsLoading ? 'Relay 账号 加载中…' : 'Relay 账号 —') }}
+                </span>
+                <span v-if="groupWeekCost(group) !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">近7天 ${{ groupWeekCost(group) }}</span>
               </div>
-              <div v-if="platform.active && groupMetric(group).hasData" class="flex flex-wrap gap-3 px-2 pb-1 text-[9px] text-slate-500" data-testid="tree-group-metrics">
-                <span>并发 <b class="text-slate-700">{{ groupMetric(group).current }}/{{ groupMetric(group).max }}</b></span>
-                <span v-if="groupMetric(group).used7d !== undefined">7d 余 <b class="text-slate-700">{{ groupMetric(group).used7d }}%</b></span>
-                <span v-if="groupMetric(group).used5h !== undefined">5h 余 <b class="text-slate-700">{{ groupMetric(group).used5h }}%</b></span>
-                <span>券 <b class="text-slate-700">{{ groupMetric(group).reset }}</b></span>
-                <span v-if="groupMetric(group).health !== undefined">组健康 <b class="text-slate-700">{{ groupMetric(group).health }}</b> · 1h</span>
-                <span v-if="groupTotalCost(group, platform) !== undefined">30天 <b class="text-slate-700">${{ groupTotalCost(group, platform)!.toFixed(2) }}</b><template v-if="Number(props.plan?.weekly_cost_target || 0) > 0">/{{ Number(props.plan?.weekly_cost_target).toFixed(2) }}</template></span>
-              </div>
+              <RelayTreeGroupMetrics
+                v-if="platform.active"
+                :accounts="group.accounts"
+                :metrics="accountMetrics"
+                :health="group.targetGroupID ? groupHealth?.[group.targetGroupID] : undefined"
+                :cost="groupTotalCost(group, platform)"
+                :target="plan?.weekly_cost_target"
+              />
 
               <div v-if="isExpanded(platform, group)" class="border-t border-slate-100 bg-white px-2 py-1.5">
-                <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
-                  <span class="shrink-0 whitespace-nowrap">上游账号</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : '…' }}</span>
-                  <span v-if="!platform.active" class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">只读 · 编辑请点分组加载</span>
-                </div>
-                <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
-                  <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5" @click="selectAccount(platform, group, account)">
-                    <div class="flex select-none items-center gap-2 rounded px-1 text-[11px] transition-opacity" :class="accountRowClass(platform, group, account)" :draggable="!reviewLocked && (platform.active || Boolean(platform.mapping))" :data-testid="`tree-account-${account.id}`" @dragstart="account.pendingAccountTransfer ? startPendingAccountTransferDrag($event, account.pendingAccountTransfer) : platform.active ? startAccountDrag($event, account.id, groupKey(platform, group), group.index) : startPendingAccountDrag($event, platform, group, account)" @dragend="clearDragState()">
-                      <span v-if="!reviewLocked && (platform.active || Boolean(platform.mapping))" class="cursor-grab text-[10px] text-slate-300">⠿</span>
-                      <span v-else class="w-2.5"></span>
-                      <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
-                      <span class="min-w-0 truncate font-medium text-slate-700">{{ accountLabel(account) }}</span>
-                      <span v-if="accountIdentityPending(account)" class="shrink-0 rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
-                      <span class="shrink-0 whitespace-nowrap text-slate-400">{{ account.type }} · {{ account.status }}</span>
-                      <span class="ml-auto shrink-0 whitespace-nowrap text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
-                    </div>
-                    <div v-if="metricFor(account.id)" class="ml-6 flex flex-wrap gap-2 text-[9px] text-slate-400" data-testid="tree-account-metrics">
-                      <span>并发 {{ metricFor(account.id)?.current ?? '—' }}/{{ metricFor(account.id)?.max ?? '—' }}</span>
-                      <span v-if="metricFor(account.id)?.used7d !== undefined">7d 余 {{ metricFor(account.id)?.used7d }}%</span>
-                      <span v-if="metricFor(account.id)?.used5h !== undefined">5h 余 {{ metricFor(account.id)?.used5h }}%</span>
-                      <span>券 {{ metricFor(account.id)?.reset ?? '—' }}</span>
+                <div v-if="openingPlan(platform)" role="status" class="mb-2 py-1 text-[10px] text-slate-500">方案账号明细加载中…</div>
+                <template v-else>
+                  <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
+                    <span class="shrink-0 whitespace-nowrap">上游账号 · {{ group.hasPendingAccounts ? '含待应用改动' : platform.active ? '方案' : 'Relay 关联' }}</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : (detailsLoading ? '…' : '—') }}</span>
+                    <span v-if="!platform.active" class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">只读 · 编辑请点分组加载</span>
+                  </div>
+                  <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
+                    <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5" @click="selectAccount(platform, group, account)">
+                      <div class="flex select-none items-center gap-2 rounded px-1 text-[11px] transition-opacity" :class="accountRowClass(platform, group, account)" :draggable="!reviewLocked && (platform.active || Boolean(platform.mapping))" :data-testid="`tree-account-${account.id}`" @dragstart="account.pendingAccountTransfer ? startPendingAccountTransferDrag($event, account.pendingAccountTransfer) : platform.active ? startAccountDrag($event, account.id, groupKey(platform, group), group.index) : startPendingAccountDrag($event, platform, group, account)" @dragend="clearDragState()">
+                        <span v-if="!reviewLocked && (platform.active || Boolean(platform.mapping))" class="cursor-grab text-[10px] text-slate-300">⠿</span>
+                        <span v-else class="w-2.5"></span>
+                        <span class="flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-[8px] font-bold text-amber-700">A</span>
+                        <span class="min-w-0 truncate font-medium text-slate-700">{{ accountLabel(account, platform) }}</span>
+                        <span v-if="accountIdentityPending(account, platform)" class="shrink-0 rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
+                        <span class="shrink-0 whitespace-nowrap text-slate-400">{{ account.type }} · {{ account.status }}</span>
+                        <span class="ml-auto shrink-0 whitespace-nowrap text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
+                      </div>
+                      <div v-if="metricFor(account.id, platform)" class="ml-6 flex flex-wrap gap-2 text-[9px] text-slate-400" data-testid="tree-account-metrics">
+                        <span>并发 {{ metricFor(account.id, platform)?.current ?? '—' }}/{{ metricFor(account.id, platform)?.max ?? '—' }}</span>
+                        <span v-if="metricFor(account.id, platform)?.used7d !== undefined">7d 余 {{ metricFor(account.id, platform)?.used7d }}%</span>
+                        <span v-if="metricFor(account.id, platform)?.used5h !== undefined">5h 余 {{ metricFor(account.id, platform)?.used5h }}%</span>
+                        <span>券 {{ metricFor(account.id, platform)?.reset ?? '—' }}</span>
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div v-else class="mb-2 flex items-center gap-1.5 text-[10px] text-slate-400">
-                  <span v-if="!group.accountsKnown && detailsLoading" class="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-slate-300"></span>
-                  {{ group.accountsKnown ? '还没有账号' : (detailsLoading ? '账号信息加载中…' : '账号信息暂不可用') }}
-                </div>
+                  <div v-else class="mb-2 flex items-center gap-1.5 text-[10px] text-slate-400">
+                    <span v-if="!group.accountsKnown && detailsLoading" class="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-slate-300"></span>
+                    {{ group.accountsKnown ? '还没有账号' : (detailsLoading ? '账号信息加载中…' : '账号信息暂不可用') }}
+                  </div>
+                </template>
 
                 <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span class="shrink-0 whitespace-nowrap">成员</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
@@ -1616,7 +1628,7 @@ function reviewLockedMessage() {
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
                     <span v-if="memberIdentityPending(member.id)" class="rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
-                    <span class="ml-auto text-[9px] text-slate-400" title="本周用量">{{ weekUsageLoading && !member.weekCost ? '本周 加载中' : `本周 ${member.weekCost ? `$${member.weekCost.toFixed(2)}` : '—'}` }}</span>
+                    <span class="ml-auto text-[9px] text-slate-400" title="近 7 个 UTC 日的用量">近7天 {{ member.weekCost !== undefined ? `$${member.weekCost.toFixed(2)}` : (weekUsageLoading ? '加载中…' : '—') }}</span>
                   </div>
                 </div>
                 <div v-else class="text-[10px] text-slate-400">还没有成员</div>
