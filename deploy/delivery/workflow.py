@@ -3,11 +3,11 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from .assurance import (CRITERIA, application_suite, check_source, checkout_gitdir, git,
-                        tool_material)
-from .common import (MAX_AGE, PLATFORMS, ROOT, canonical, commit, decode, digest, fields,
-                     fingerprint, identifier, observation, read, require, reserved, sha256,
-                     source_evidence, tool_version, validate_order)
+from .assurance import (CRITERIA, application_artifacts, application_suite, check_source,
+                        checkout_gitdir, git, tool_material)
+from .common import (MAX_AGE, PLATFORMS, ROOT, acceptance_artifact, canonical, commit, decode,
+                     digest, fields, fingerprint, identifier, observation, read, require,
+                     reserved, sha256, source_evidence, tool_version, validate_order)
 from .experiments import ResponseIndex
 from .flow_checks import equal, verify_assurance
 from .peers import ReviewEvidence, admitted, check_reviews, review_content, review_text, session
@@ -58,7 +58,8 @@ def manifest(obj, repo):
 def assure(run, options, *, files=None, application=None):
     # The pinned child generates the index. No peer supplies it. Keep the
     # journal's exact response intact and verify the usual projection as well.
-    result = run.cli("assure", files=files, options={**options, "trial-digests": True}).copy()
+    response = run.cli("assure", files=files, options={**options, "trial-digests": True})
+    result = response.copy()
     retained = result.pop("trial_digests", None)
     verify_assurance(run, result, application)
     require(type(retained) is list and retained == sorted({digest(item) for item in retained}),
@@ -68,13 +69,11 @@ def assure(run, options, *, files=None, application=None):
     tools = {row["tool"] for targets in trials["killed"].values() for row in targets.values()}
     for tool in tools | {run.source["tool"]}:
         require(ResponseIndex(digest(tool)).fixed <= material, "incomplete-flow-trials")
-    run.fact(*material)
-    run.bind(result, retained)
-    # An application response also cites prior originals (the review index
-    # and round). Only the tool's own material introduces new tool facts.
-    run.fact(*tool_material(trials if application else result, frames=True))
-    if not application:
-        run.fact(*tool_material(read(CRITERIA), frames=True))
+    # Rebuild the union from every checked response, including earlier
+    # rounds. Never attribute the application's own review anchors to a trial.
+    run.bind(response, result, retained, origin=run.tool_facts)
+    material.update(tool_material(trials if application else result, frames=True))
+    run.fact(*material, origin=run.tool_facts)
 
 
 def original_document(run, path, anchor):
@@ -90,14 +89,14 @@ def reserve_review(run, evidence, *, texts=(), entries=()):
     # reveal the other encoding of a digest already spent by an earlier one.
     if entries:
         # A whole finding or resolution and its proof are also attributable.
-        run.bind(entries, *entries, *(item["evidence"] for item in entries))
+        run.bind(entries, *entries, *(item["evidence"] for item in entries), origin=run.application_facts)
     index = evidence.responses
-    run.fact(*(review_text(text, index) for text in texts))
-    for fields_seen in evidence.originals.values():
-        run.fact(*fields_seen)
-    for pair in evidence.pairs:
-        run.fact(*pair)
-    run.fact(*index.lines, *index.lines.values())
+    values = {review_text(text, index) for text in texts}
+    values.update(*evidence.originals.values(), *evidence.pairs)
+    # The index also contains fixed tool responses. Only associate aliases
+    # of records actually used in the suite or the review with the application.
+    aliases = {line for line, body in index.lines.items() if body in values}
+    run.fact(*values, *aliases, origin=run.application_facts)
 
 
 def implementation(run):
@@ -152,7 +151,7 @@ def reviews(run, author, previous=None, after=None):
     data = fields(frozen.data, "suite round implementation")
     suite_hash, challenge = digest(data["suite"]), digest(data["round"])
     run.original(challenge)
-    run.fact(suite_hash)
+    run.fact(suite_hash, origin=run.application_facts)
     raw = run.track(run.root / "suite.json", suite_hash)
     subject = dict(version=1, scope="application", criteria=suite_hash, tool=run.source["tool"],
                    commit=run.scope["candidate"], tree=run.scope["tree"])
@@ -164,15 +163,15 @@ def reviews(run, author, previous=None, after=None):
     require(type(requirements) is dict and requirements, "missing-application-criteria")
     evidence = ReviewEvidence(run.source["tool"])
     reserve_review(run, evidence, texts=(item["expect"] for item in requirements.values()))
-    run.fact(digest(suite["executor"]))
+    run.fact(digest(suite["executor"]), origin=run.application_facts)
     cases = suite["cases"]
     require(type(cases) is list and cases, "empty-suite")
-    run.bind(suite, subject, requirements, *requirements.values(), cases)
+    run.bind(suite, subject, requirements, *requirements.values(), cases, origin=run.application_facts)
     for case in cases:
         steps = case["steps"]
         require(type(steps) is list and steps, "empty-case")
-        run.bind(case, steps, *steps)
-        run.fact(*(observation(step["expect"]) for step in steps))
+        run.bind(case, steps, *steps, origin=run.application_facts)
+        run.fact(*(observation(step["expect"]) for step in steps), origin=run.application_facts)
     run.scope.update(suite=suite_hash, round=challenge)
     original = data["implementation"]
     require(all(original[k] == author.data[k] for k in ("session", "taskId", "dispatchId")),
@@ -197,7 +196,7 @@ def reviews(run, author, previous=None, after=None):
             require(src["opened_at"] > after and report.get("acceptance") == args["acceptance"],
                     "stale-acceptance-review")
         review_content(report, requirements, evidence, role)
-        run.bind(report["checks"], *report["checks"].values())
+        run.bind(report["checks"], *report["checks"].values(), origin=run.application_facts)
         reserve_review(run, evidence, entries=report["findings"])
         require(model not in models, "same-review-model")
         models.add(model)
@@ -221,7 +220,7 @@ def build(run, author, raw):
             and images.keys() in ({target["platform"]}, set(PLATFORMS)), "wrong-build-source")
     ids = [artifact["build"], artifact["index"], *images.values()]
     require(len({digest(v) for v in ids}) == len(ids), "ambiguous-distribution")
-    run.fact(*ids)
+    run.fact(*ids, origin=run.application_facts)
     inspector = run.external("inspect-artifact", {"build": builder.anchor},
                              independent={builder.actor, author.actor})
     data = fields(inspector.data, "artifact order")
@@ -236,6 +235,7 @@ def build(run, author, raw):
     # v1 reserves both facts and sources. The previous release is already
     # bound at start. Only the registry mapping introduces a new original.
     run.fact(*(reserved(order) - set(source_evidence(order))))
+    run.fact(*application_artifacts(order, acceptance_artifact(order)), origin=run.application_facts)
     if len(images) == 2:
         mapping = order["distribution"]["mapping"]
         equal({k: mapping[k] for k in artifact if k != "tree"},
@@ -331,7 +331,7 @@ def exercise(run, order, suite, independent):
                                       independent=independent | {assignment.actor})
                 previous, operator = instance["id"], result.actor
                 testers.add(operator)
-                run.fact(result.data["actual"])
+                run.fact(result.data["actual"], origin=run.application_facts)
                 run.original(result.data["evidence"])
                 measured.append(result.anchor)
                 end = run.cli("finish", files=dict(order=order, result=result.data))
@@ -364,7 +364,7 @@ def validate(run, order, suite, review, measurements):
 def checks(run, suite, evidence):
     require(type(evidence) is dict and evidence.keys() == suite["requirements"].keys(),
             "incomplete-review-coverage")
-    run.bind(evidence, *evidence.values())
+    run.bind(evidence, *evidence.values(), origin=run.application_facts)
     for ac, spec in suite["requirements"].items():
         observed = fields(evidence[ac], "positive negative evidence")
         for sign in ("positive", "negative"):
@@ -389,7 +389,7 @@ def adjudicate(run, order, suite, review, acceptance, validation):
                             checks=suite["requirements"], acceptance=acceptance, started=run.opened,
                             completed=after or validation.sent, renewed=bool(after),
                             evidence=evidence)
-    run.bind(record["evidence"])
+    run.bind(record["evidence"], origin=run.application_facts)
     resolutions = record["resolutions"]
     reserve_review(run, evidence, texts=(item["reason"] for item in resolutions), entries=resolutions)
     opts = dict(run.source, application=str(run.root / "suite.json"), reviews=str(directory),
@@ -483,7 +483,8 @@ def readiness(run, order, excluded):
             and all(old[k] == previous[k] for k in ("target", "commit", "image"))
             and identifier(old["revision"]) and platform_tag(old["tag"]) and old["tag"] != run.scope["release"],
             "wrong-rollback-release")
-    run.fact(old["revision"], digest(old["configuration"]))
+    run.fact(old["revision"])
+    run.fact(digest(old["configuration"]), origin=run.application_facts)
     rollback = run.external("verify-rollback", {"previous_release": previous},
                             independent=excluded | {pull.actor})
     proof = fields(rollback.data, "release resolved configuration observed_at valid_until "
@@ -568,7 +569,9 @@ def publish(run, author, order, suite, until, excluded):
 
 def deliver(run):
     intent = run.order["intent"]
+    run.fact(*tool_material(read(CRITERIA), frames=True), origin=run.tool_facts)
     run.fact(*(reserved(intent) - set(source_evidence(intent))))
+    run.fact(intent["previous_release"]["image"], origin=run.application_facts)
     run.original(intent["previous_release"]["evidence"])
     run.original(run.order["before"]["evidence"])
     start = run.cli("start", files={"order": intent, "live": run.order["before"]})

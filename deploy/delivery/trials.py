@@ -302,7 +302,7 @@ def observe(program, inputs, subject, criteria, name, watch, difference=None):
         # Only the tool fingerprint varies between the two copies. Generated
         # tokens are checked within each run against the corresponding journal.
         normalized = [dict(order, tool=subject["tool"]), export if is_probe else case["observed"]]
-        return {"input": fingerprint(normalized), "actual": actual, "coverage": trial.coverage,
+        return {"input": program.bind(normalized), "actual": actual, "coverage": trial.coverage,
                 "tool": program.tool, "assertion": watch.assertion if watch else None,
                 "calls": [[c["command"], c["rc"], c["reason"]] for c in trial.commands],
-                "evidence": fingerprint([subject, program.tool, name, trial.commands])}
+                "evidence": program.bind([subject, program.tool, name, trial.commands])}

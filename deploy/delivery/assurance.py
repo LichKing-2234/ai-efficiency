@@ -177,16 +177,22 @@ def tool_material(value, field=None, *, frames=False):
         yield from tool_material(child, key, frames=frames)
 
 
+def application_artifacts(order, artifact):
+    """Business identities shared by flow and assurance. order.tool binds the tool revision."""
+    facts = {order["fixture"], order["suite"], order["environment"], order["image"],
+             order["previous_release"]["image"], *artifact.values(), *order["admission"].values()}
+    for group in ("containers", "initContainers"):
+        facts.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
+    return facts
+
+
 def application_references(tool, spec, suite, progress, review_observations=(), *, responses=None):
     """Check declared roles, not labels. Only order.tool is supposed to identify the tool."""
     reserved = set(tool_material(tool)) | set(tool_material(spec))
     reserved.update(sha256(path.read_bytes()) for path in assurance_files() if path.stat().st_size)
 
-    order = progress.order
-    facts = {suite["executor"], order["fixture"], order["suite"], order["environment"], order["image"],
-             order["previous_release"]["image"], *progress.artifact.values(), *order["admission"].values()}
-    for group in ("containers", "initContainers"):
-        facts.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
+    facts = application_artifacts(progress.order, progress.artifact)
+    facts.add(suite["executor"])
     responses = responses or ResponseIndex(tool["tool"])
     facts.update(review_text(item["expect"], responses) for item in suite["requirements"].values())
     facts.update(step["expect"] for _, step in progress.steps)
@@ -310,7 +316,8 @@ def assure(args):
     import delivery_support
     require(Path(delivery_support.__file__).resolve() == FIXTURES, "wrong-fixtures")
     material = set()
-    trials = experiment(subject, spec, delivery_support, material=material,
+    frames = set() if args.trial_digests else None
+    trials = experiment(subject, spec, delivery_support, material=material, frames=frames,
                         responses=evidence.responses if evidence else None)
     check_source(subject)
     if evidence:
@@ -328,5 +335,6 @@ def assure(args):
     if args.trial_digests:
         # Share only identities from this invocation, including replies that
         # disappeared in the projection to controls and killed mutations.
+        material.update(frames)
         result["trial_digests"] = sorted(material)
     return result

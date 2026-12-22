@@ -127,13 +127,15 @@ class Flow:
         self.stage = "open"
         self.record = None
         self.spent, self.facts = set(), set()
+        self.tool_facts, self.application_facts = set(), set()
+        empty = sha256(b"")
         self.fact(args.anchor, sha256(args.anchor.encode()), order["authority"], order["workspace"],
-                  self.checkout, self.location, self.source["criteria"], sha256(b""), order["id"],
-                  order["node"], self.scope["target"]["context"])
+                  self.checkout, self.location, empty, order["id"], order["node"], self.scope["target"]["context"])
         self.bind(order, self.source)
         # Neither the tool's own wire records nor its source bytes are approvals.
-        self.facts.update(ResponseIndex(self.source["tool"]).fixed)
-        self.facts.update(anchor for _, anchor in self.inventory.values())
+        self.fact(self.source["tool"], self.source["criteria"], *ResponseIndex(self.source["tool"]).fixed,
+                  *(anchor for _, anchor in self.inventory.values() if anchor != empty),
+                  origin=self.tool_facts)
         self.references = {}
         data = dict(scope=self.scope.copy(), location=self.location)
         if not journal.events:
@@ -279,15 +281,20 @@ class Flow:
         require(self.steps < self.args.max_steps, "flow-step-limit")
         self.steps += 1
 
-    def fact(self, *values):
+    def fact(self, *values, origin=None):
         require(self.spent.isdisjoint(values), "reused-evidence")
         self.facts.update(values)
+        # Facts may corroborate one another within a domain. Never let a
+        # later trial or a later business observation cross that boundary.
+        if origin is not None:
+            origin.update(values)
+            require(self.tool_facts.isdisjoint(self.application_facts), "tool-observation-in-application")
 
-    def bind(self, *records):
+    def bind(self, *records, origin=None):
         """Neither canonical JSON nor its LF-terminated frame is new evidence."""
         for value in records:
             raw = canonical(value)
-            self.fact(sha256(raw), sha256(raw + b"\n"))
+            self.fact(sha256(raw), sha256(raw + b"\n"), origin=origin)
 
     def original(self, value):
         require(digest(value) not in self.spent and value not in self.facts, "reused-evidence")

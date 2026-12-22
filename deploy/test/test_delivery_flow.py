@@ -63,6 +63,7 @@ class LocalChain(unittest.TestCase):
         self.pause = self.approval = self.drop = self.alter = None
         self.lookups = []
         self.expectation, self.observations, self.with_finding = "owner access", {}, False
+        self.owner_expect = 200
         self.instance = "first"
         self.writes = 0
         self.renewal = None
@@ -223,7 +224,7 @@ class LocalChain(unittest.TestCase):
             self.round = sha("round " + scope["start"])
             self.reviews = self.root / ("reviews-" + self.round[7:])
             self.reviews.mkdir(mode=0o700)
-            cases = [{"id": "self +/=, view", "steps": [step("owner")]},
+            cases = [{"id": "self +/=, view", "steps": [step("owner", self.owner_expect)]},
                      {"id": "other", "steps": [step("guest", 403, "write")]}]
             self.requirements = {"visibility": {"expect": self.expectation,
                                                 "positive": [cases[0]["id"]], "negative": ["other"]}}
@@ -619,6 +620,116 @@ class LocalChain(unittest.TestCase):
             self.assertEqual((refused["reason"], refused.get("head")), ("reused-evidence", at["head"]), digest)
         self.assertEqual(before, self.events())
 
+    def stop_at(self, action):
+        self.pause = action
+        at = self.invoke(connected=True, code=1)
+        self.assertEqual((at["stage"], at["pending"]), (action, "approval"))
+        self.pause = None
+        return at
+
+    def reject_trial(self, at, stage):
+        blocked = self.invoke("--head", at["head"], connected=True, code=1)
+        calls, requests = list(self.calls), [r["action"] for r in self.requests]
+        self.assertEqual((calls[-1], requests[-1]), (stage, stage))
+        self.assertNotIn("publish", requests)
+        self.assertNotIn("open-pr", requests)
+        before = self.events()
+        for result in (blocked, self.invoke("--status", code=1),
+                       self.invoke("--head", blocked["head"], connected=True, code=1)):
+            self.assertEqual((result["stage"], result["head"], result["reason"]),
+                             (stage, blocked["head"], "tool-observation-in-application"))
+        self.assertEqual(self.events(), before)
+        self.assertEqual((self.calls, self.lookups), (calls, []))
+
+    def test_tool_trial_cannot_define_a_step(self):
+        at = self.stop_at("freeze")
+        self.owner_expect = self.offline()["trials"]["controls"]["ordered"]["evidence"]
+        self.reject_trial(at, "freeze")
+        self.assertEqual(self.calls, ["implement", "freeze"])
+
+    def test_tool_trial_frame_cannot_define_an_ac(self):
+        at = self.stop_at("freeze")
+        known = self.offline()["trials"]["controls"]["ordered"]["actual"]
+        self.expectation = " SHA-256 = " + sha256(line(known))[7:].upper()
+        self.reject_trial(at, "freeze")
+
+    def test_tool_trial_cannot_substitute_for_a_measurement(self):
+        at = self.stop_at("measure")
+        proof = self.offline()["trials"]["controls"]["ordered"]["evidence"]
+
+        def alter(action, record):
+            if action == "measure" and record["data"]["outcome"] == "observed":
+                record["data"]["actual"] = proof
+                self.pause = "resume-read"
+
+        self.alter = alter
+        self.reject_trial(at, "measure")
+        self.assertEqual((self.events("v1")[-1]["action"], self.writes), ("claim", 0))
+
+    def test_tool_trial_input_cannot_supply_a_review_after_restart(self):
+        at = self.stop_at("review-first")
+        offline = self.offline()
+        # Reconstruct this trial's resource input from the tested fixture,
+        # bounded by the real command timestamps. The summary omits this file.
+        spec = decode(assurance.CRITERIA.read_bytes())
+        self.tools.resource_identities(offline["trials"], spec, int(time.time()))
+        export = decode((self.tools.root / "export").read_bytes())
+        events = self.events()
+        pos = next(i for i, e in enumerate(events) if e["action"] == "invoke" and e["data"]["command"] == "assure")
+        begin, end = events[pos]["at"], events[pos + 1]["at"]
+        # delivery_support.snapshot timestamps the observation five seconds earlier.
+        inputs = {fingerprint(dict(export, observed_at=t - 5)): t - 5 for t in range(begin, end + 1)}
+        hits = inputs.keys() & set(offline["trial_digests"])
+        self.assertEqual(len(hits), 1)
+        export["observed_at"] = inputs[hits.pop()]
+        frame = sha256(line(export))
+        self.assertIn(frame, offline["trial_digests"])
+        self.observations["first"] = frame
+        self.reject_trial(at, "review-first")
+
+    def test_tool_trial_cannot_supply_a_resolution(self):
+        self.with_finding = True
+        self.docs["first.report"]["findings"][0]["ac"] = "visibility"
+        at = self.stop_at("adjudicate")
+        actual = self.offline()["trials"]["controls"]["ordered"]["actual"]
+        self.docs["decision"]["resolutions"][0]["evidence"]["observed"] = canonical(actual).decode()
+        self.reject_trial(at, "adjudicate")
+        self.assertEqual(sum(e["action"] == "invoke" and e["data"]["command"] == "assure"
+                             for e in self.events()), 1)
+
+    def test_application_trial_cannot_supply_a_renewed_review(self):
+        def shorten(action, record):
+            if action == "verify-rollback" and not self.renewal:
+                record["data"]["valid_until"] = record["at"] + 6
+
+        self.alter = shorten
+        at = self.stop_at("publish")
+        responses = (e["data"]["response"] for e in self.events() if e["action"] == "returned")
+        first, application = [r["trials"]["controls"]["ordered"]["evidence"] for r in responses if "trials" in r]
+        self.assertNotEqual(first, application)
+        self.observations["first"] = application
+        delay = at["request"]["until"] - time.time()
+        self.assertLessEqual(delay, 6)
+        time.sleep(max(0, delay + 0.05))
+        denied = self.invoke("--head", at["head"], connected=True, code=1)
+        self.assertEqual((denied["stage"], denied["reason"]), ("review-first", "tool-observation-in-application"))
+        self.assertEqual(self.invoke("--status", code=1)["head"], denied["head"])
+        self.assertEqual((self.calls.count("review-first"), self.calls.count("review-second")), (2, 1))
+        self.assertEqual((self.writes, self.calls.count("integrate"), self.calls.count("publish")), (1, 1, 0))
+
+    def test_independent_application_can_corroborate_its_own_vector(self):
+        def vector(action, record):
+            if action == "measure" and record["data"]["actual"] == 200:
+                record["data"]["actual"] = fingerprint(["owner", record["data"]["actual"]])
+
+        at = self.stop_at("freeze")
+        self.alter = vector
+        self.expectation = self.owner_expect = fingerprint(["owner", 200])
+        self.observations["first"] = '["owner", 200]'
+        self.observations["second"] = "Separate check, tool " + self.manifest["source"]["tool"]
+        result = self.invoke("--head", at["head"], connected=True)
+        self.assertEqual((result["result"], self.writes), ("test-complete", 1))
+
     def test_trial_versions_cannot_authorize_implementation(self):
         at = self.invoke(code=1)
         self.refuse_approvals(at, [h for v in self.mutant_versions() for h in (fingerprint(v), sha256(line(v)))])
@@ -992,6 +1103,7 @@ class ReleaseProofs(unittest.TestCase):
         run.root = Path(temp.name).resolve()
         run.scope = dict(admission=sha("dry"), probe=sha("probe"), node="original-node")
         run.spent, run.facts, run.files = set(), set(), {}
+        run.tool_facts, run.application_facts = set(), set()
         self.post = dict(event="push", ref="refs/heads/main", repository="example/project",
                          before="a" * 40, after="b" * 40, tree="c" * 40)
         self.report = dict(trigger=self.post, workflow=".github/workflows/ci.yml", run="new-run",
@@ -1000,6 +1112,18 @@ class ReleaseProofs(unittest.TestCase):
                                           evidence=sha(name))
                                for name in ("backend", "ae-cli", "frontend", "deploy-static")})
         self.window = SimpleNamespace(at=125, data=self.report)
+
+    def test_later_tool_material_conflicts_with_an_earlier_application_fact(self):
+        from delivery.common import Blocked
+        from delivery.peers import ReviewEvidence
+        from delivery.workflow import reserve_review
+
+        run = self.runbook
+        facts = ReviewEvidence(sha("tool"))
+        reserve_review(run, facts, texts=('{"result": [ 200, 403 ], "text": "a  b"}',))
+        run.fact(sha256(line({"text": "a b", "result": [200, 403]})), origin=run.tool_facts)
+        with self.assertRaisesRegex(Blocked, "tool-observation-in-application"):
+            run.fact(sha256(line({"text": "a  b", "result": [200, 403]})), origin=run.tool_facts)
 
     def test_canonical_frame_requires_literal_utf8_and_one_lf(self):
         from delivery.common import Blocked
