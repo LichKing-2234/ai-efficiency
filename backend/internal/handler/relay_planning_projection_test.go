@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/relationshipoperation"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -169,11 +170,45 @@ func TestRelayPlanningTreePreviewProjectionKeepsReviewedRelationships(t *testing
 		t.Fatalf("unmanaged usage failure must retain its error response, got %d", got.Code)
 	}
 	provider.groupErrors = nil
-	client.RelayGroupMapping.UpdateOneID(mapping.ID).SetStatus("needs_retry").SaveX(ctx)
-	if retry := read(`{"omit_global_rank":true,` + zero + "}"); retry["global_rank_omitted"] != nil {
-		t.Fatal("retry review must keep the complete projection")
+	assertFullPreview := func(scenario string) {
+		t.Helper()
+		full := read("{" + zero + "}")
+		batchBefore, trendBefore := provider.batchCalls.Load(), provider.trendCalls.Load()
+		requestedProjection := read(`{"omit_global_rank":true,` + zero + "}")
+		rank := requestedProjection["candidates"].([]any)[0].(map[string]any)["global_token_rank"]
+		batch, trend := provider.batchCalls.Load()-batchBefore, provider.trendCalls.Load()-trendBefore
+		if !reflect.DeepEqual(requestedProjection, full) || requestedProjection["global_rank_omitted"] != nil ||
+			rank != float64(1) || batch != 1 || trend != 1 {
+			t.Errorf("%s must keep the full preview: marker=%v rank=%v batch=%d trend=%d",
+				scenario, requestedProjection["global_rank_omitted"], rank, batch, trend)
+		}
 	}
-	client.RelayGroupMapping.UpdateOneID(mapping.ID).SetStatus("active").SaveX(ctx)
+	client.RelayGroupMapping.UpdateOneID(mapping.ID).SetStatus("needs_retry").SaveX(ctx)
+	assertFullPreview("mapping status needs_retry")
+
+	for _, tc := range []struct {
+		name  string
+		state map[string]map[string]string
+	}{
+		{"legacy operation status needs_retry", map[string]map[string]string{"operation": {"status": "needs_retry"}}},
+		{"legacy step error", map[string]map[string]string{"target:0": {"error": "test failure"}}},
+		{"legacy account step failed", map[string]map[string]string{"account:7:101": {"status": "failed"}}},
+		{"legacy member subscription failed", map[string]map[string]string{"member:" + strconv.Itoa(alice.ID): {"subscription": "failed"}}},
+		{"legacy member source removal failed", map[string]map[string]string{"member:" + strconv.Itoa(alice.ID): {"source_removal": "failed"}}},
+	} {
+		client.RelayGroupMapping.UpdateOneID(mapping.ID).SetStatus("active").SetOperationState(tc.state).SaveX(ctx)
+		assertFullPreview(tc.name)
+	}
+	client.RelayGroupMapping.UpdateOneID(mapping.ID).SetOperationState(map[string]map[string]string{
+		"operation":                        {"status": "active", "intent_hash": "completed-intent"},
+		"member:" + strconv.Itoa(alice.ID): {"status": "succeeded", "subscription": "succeeded", "source_removal": "succeeded", "api_keys": "73:succeeded"},
+	}).SaveX(ctx)
+	batchBeforeSuccess, trendBeforeSuccess := provider.batchCalls.Load(), provider.trendCalls.Load()
+	if successful := read(`{"omit_global_rank":true,` + zero + "}"); successful["global_rank_omitted"] != true || provider.batchCalls.Load() != batchBeforeSuccess ||
+		provider.trendCalls.Load() != trendBeforeSuccess {
+		t.Error("completed legacy metadata must still allow projection")
+	}
+	client.RelayGroupMapping.UpdateOneID(mapping.ID).SetOperationState(map[string]map[string]string{}).SaveX(ctx)
 
 	operation := client.RelationshipOperation.Create().
 		SetOperationKey("tree-projection-active-operation").SetProviderID(config.ID).
@@ -184,10 +219,21 @@ func TestRelayPlanningTreePreviewProjectionKeepsReviewedRelationships(t *testing
 	owner := client.RelationshipOperationMapping.Create().SetOperationID(operation.ID).SetMappingID(mapping.ID).
 		SetRole(relationshipoperationmapping.RolePrimary).SetBaselineRevision(1).
 		SetBaselineSnapshot(map[string]any{}).SaveX(ctx)
-	if owned := read(`{"omit_global_rank":true,` + zero + "}"); owned["global_rank_omitted"] != nil {
-		t.Fatal("an active Relationship Operation must keep the complete preview")
-	}
+	assertFullPreview("active durable ownership")
 	client.RelationshipOperationMapping.UpdateOneID(owner.ID).SetActive(false).SaveX(ctx)
+
+	var ownershipReadUnavailable atomic.Bool
+	client.RelationshipOperationMapping.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+		return ent.QuerierFunc(func(ctx context.Context, query ent.Query) (ent.Value, error) {
+			if ownershipReadUnavailable.Load() {
+				return nil, errors.New("synthetic ownership read error")
+			}
+			return next.Query(ctx, query)
+		})
+	}))
+	ownershipReadUnavailable.Store(true)
+	assertFullPreview("ownership lookup error")
+	ownershipReadUnavailable.Store(false)
 
 	resolved = backing
 	fullFallback := read("{" + zero + "}")
