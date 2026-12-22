@@ -999,7 +999,7 @@ func TestLoadUsageStatsUsesPrewarmFullHitWithoutRelayFallback(t *testing.T) {
 	}}
 	service := &Service{prewarmReader: reader}
 
-	got, err := service.loadUsageStats(context.Background(), nil, 7, 11, []int64{101})
+	got, err := service.loadUsageStatsAt(context.Background(), nil, 7, 11, []int64{101}, time.Now().UTC(), nil)
 	if err != nil {
 		t.Fatalf("loadUsageStats() error = %v", err)
 	}
@@ -1016,7 +1016,7 @@ func TestLoadUsageStatsFallsBackWhenPrewarmMisses(t *testing.T) {
 	reader := &prewarmStatsReaderStub{outcome: teamusage.PrewarmReadMiss}
 	service := &Service{prewarmReader: reader}
 
-	got, err := service.loadUsageStats(context.Background(), provider, 7, 11, []int64{101})
+	got, err := service.loadUsageStatsAt(context.Background(), provider, 7, 11, []int64{101}, time.Now().UTC(), nil)
 	if err != nil {
 		t.Fatalf("loadUsageStats() fallback error = %v", err)
 	}

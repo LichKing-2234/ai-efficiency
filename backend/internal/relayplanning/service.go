@@ -949,7 +949,7 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 			users = filtered
 		}
 	}
-	candidates, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID, req.bypassFactsCache)
+	candidates, usageAt, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID, req.bypassFactsCache)
 	if err != nil {
 		return nil, fmt.Errorf("build relay planning candidates: %w", err)
 	}
@@ -980,7 +980,7 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		if err != nil {
 			return nil, fmt.Errorf("load pending relay planning targets: %w", err)
 		}
-		unmanagedMembers, err = s.loadUnmanagedMembers(ctx, p, facts, providerConfig.ConfigurationVersion, mapping, platformGroupIDSet(groups, req.Platform), s.currentTime())
+		unmanagedMembers, err = s.loadUnmanagedMembers(ctx, p, facts, providerConfig.ConfigurationVersion, mapping, platformGroupIDSet(groups, req.Platform), usageAt)
 		if err != nil {
 			return nil, fmt.Errorf("load unmanaged relay members: %w", err)
 		}
@@ -5574,17 +5574,17 @@ func validateMemberSourceGroups(memberSources map[string]int64, groups []relay.G
 	return nil
 }
 
-func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string, live bool) ([]Candidate, error) {
+func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string, live bool) ([]Candidate, time.Time, error) {
 	// Resolve every candidate's display department in one candidate-bounded
 	// read. Membership warnings stay on the exact effective-hierarchy
 	// computation, so dangling memberships keep warning exactly as before.
 	departmentsByUserID, err := s.users.DepartmentsForUsers(ctx, users)
 	if err != nil {
-		return nil, fmt.Errorf("load candidate department memberships: %w", err)
+		return nil, time.Time{}, fmt.Errorf("load candidate department memberships: %w", err)
 	}
 	departmentWarnings, err := s.departmentMembershipWarnings(ctx, users, departmentID)
 	if err != nil {
-		return nil, fmt.Errorf("load candidate department memberships: %w", err)
+		return nil, time.Time{}, fmt.Errorf("load candidate department memberships: %w", err)
 	}
 	// Preview can start relationship reads while global usage is in flight.
 	// Execution keeps the original sampling order for live relationship facts.
@@ -5598,30 +5598,42 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	var stats map[int64]relay.TeamUserUsageStats
 	var ranks map[int64]int
 	var usageErr error
-	var now time.Time
+	var usageAt, earlyUsageAt time.Time
+	earlyUsageReady := make(chan struct{})
 	usageReady := make(chan struct{})
+	var onBatchReady func()
+	if overlap {
+		onBatchReady = func() {
+			earlyUsageAt = s.currentTime()
+			close(earlyUsageReady)
+		}
+	}
 	loadUsage := func() {
 		defer close(usageReady)
-		ranks, stats, usageErr = s.loadCandidateGlobalUsage(ctx, p, providerID, providerVersion)
+		globalAt := s.currentTime()
+		ranks, stats, usageErr = s.loadCandidateGlobalUsage(ctx, p, providerID, providerVersion, globalAt, onBatchReady)
+		usageAt = s.currentTime()
+		// Freeze one UTC date for the whole read-only plan. A ranking read
+		// that began yesterday cannot supply today's candidate usage window.
+		if usageErr == nil && !live && usageAt.Truncate(24*time.Hour) != globalAt.Truncate(24*time.Hour) {
+			ranks, stats, usageErr = s.loadCandidateGlobalUsage(ctx, p, providerID, providerVersion, usageAt, nil)
+		}
 		if usageErr != nil {
 			cancel()
-			return
 		}
-		// Use the same UTC instant for every candidate, after the global read
-		// and ranking, even if some relationship reads are still in flight.
-		now = s.currentTime()
 	}
 	if overlap {
 		go loadUsage()
 	} else {
 		loadUsage()
 		if usageErr != nil {
-			return nil, usageErr
+			return nil, time.Time{}, usageErr
 		}
 	}
 
 	platformGroupIDs := platformGroupIDSet(groups, platform)
 	out := make([]Candidate, len(users))
+	usedFinalWindow := make([]bool, len(users))
 	readCandidates(len(users), func(index int) {
 		if ctx.Err() != nil {
 			return
@@ -5638,25 +5650,57 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 			}
 		}
 		candidate := s.buildCandidateRelationships(ctx, p, requestFacts, u, candidateSource, platform, departmentWarnings[u.ID], departmentsByUserID[u.ID])
-		select {
-		case <-usageReady:
-		case <-ctx.Done():
-			return
+		if overlap {
+			// Once the batch succeeds, the optional global trend may still be
+			// in flight. Scoped candidates can read their own usage meanwhile.
+			select {
+			case <-earlyUsageReady:
+				loadCandidateRangeUsage(ctx, p, &candidate, platformGroupIDs, nil, earlyUsageAt)
+				loadCandidatePeakUsage(ctx, p, &candidate, earlyUsageAt)
+			case <-usageReady:
+				loadCandidateRangeUsage(ctx, p, &candidate, platformGroupIDs, nil, usageAt)
+				loadCandidatePeakUsage(ctx, p, &candidate, usageAt)
+				usedFinalWindow[index] = true
+			case <-ctx.Done():
+				return
+			}
+		} else {
+			loadCandidateUsage(ctx, p, &candidate, platformGroupIDs, stats, ranks, usageAt)
 		}
-		loadCandidateUsage(ctx, p, &candidate, platformGroupIDs, stats, ranks, now)
 		out[index] = candidate
 	})
 	<-usageReady
 	if usageErr != nil {
-		return nil, usageErr
+		return nil, time.Time{}, usageErr
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, time.Time{}, ctx.Err()
+	}
+	if overlap {
+		dateChanged := !earlyUsageAt.IsZero() && earlyUsageAt.Truncate(24*time.Hour) != usageAt.Truncate(24*time.Hour)
+		hourChanged := !earlyUsageAt.IsZero() && earlyUsageAt.Truncate(time.Hour) != usageAt.Truncate(time.Hour)
+		if hourChanged {
+			readCandidates(len(out), func(index int) {
+				if usedFinalWindow[index] {
+					return
+				}
+				if dateChanged {
+					loadCandidateRangeUsage(ctx, p, &out[index], platformGroupIDs, nil, usageAt)
+				}
+				loadCandidatePeakUsage(ctx, p, &out[index], usageAt)
+			})
+		}
+		if ctx.Err() != nil {
+			return nil, time.Time{}, ctx.Err()
+		}
+		for index := range out {
+			summarizeCandidateUsage(&out[index], ranks)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].RangeCost > out[j].RangeCost || (out[i].RangeCost == out[j].RangeCost && out[i].UserID < out[j].UserID)
 	})
-	return out, nil
+	return out, usageAt, nil
 }
 
 // readCandidates bounds concurrent candidate reads and joins the workers
@@ -5681,7 +5725,7 @@ func readCandidates(count int, read func(int)) {
 	workers.Wait()
 }
 
-func (s *Service) loadCandidateGlobalUsage(ctx context.Context, p relay.Provider, providerID int, providerVersion int64) (map[int64]int, map[int64]relay.TeamUserUsageStats, error) {
+func (s *Service) loadCandidateGlobalUsage(ctx context.Context, p relay.Provider, providerID int, providerVersion int64, now time.Time, onBatchReady func()) (map[int64]int, map[int64]relay.TeamUserUsageStats, error) {
 	allUsers, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).Order(ent.Asc(user.FieldID)).Limit(maxPlanningUsers).All(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load users for global token ranking: %w", err)
@@ -5692,7 +5736,7 @@ func (s *Service) loadCandidateGlobalUsage(ctx context.Context, p relay.Provider
 			ids = append(ids, int64(*u.RelayUserID))
 		}
 	}
-	stats, err := s.loadUsageStats(ctx, p, providerID, providerVersion, ids)
+	stats, err := s.loadUsageStatsAt(ctx, p, providerID, providerVersion, ids, now, onBatchReady)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load 30-day usage: %w", err)
 	}
@@ -5780,12 +5824,19 @@ func (s *Service) buildCandidateRelationships(ctx context.Context, p relay.Provi
 }
 
 func loadCandidateUsage(ctx context.Context, p relay.Provider, candidate *Candidate, platformGroupIDs map[int64]struct{}, globalStats map[int64]relay.TeamUserUsageStats, ranks map[int64]int, now time.Time) {
+	loadCandidateRangeUsage(ctx, p, candidate, platformGroupIDs, globalStats, now)
+	loadCandidatePeakUsage(ctx, p, candidate, now)
+	summarizeCandidateUsage(candidate, ranks)
+}
+
+func loadCandidateRangeUsage(ctx context.Context, p relay.Provider, candidate *Candidate, platformGroupIDs map[int64]struct{}, globalStats map[int64]relay.TeamUserUsageStats, now time.Time) {
 	if ctx.Err() != nil || candidate.replanUnavailableReason == replanRosterUnavailableIdentity {
 		return
 	}
 	if scoped, ok := p.(relay.TeamUserGroupUsageProvider); ok {
 		if rows, usageErr := scoped.GetUserGroupUsage(ctx, candidate.RelayUserID, thirtyDayUsageParams(now)); usageErr != nil {
 			candidate.UsageKnown = false
+			candidate.RangeCost, candidate.RangeTokens, candidate.RangeRequests = 0, 0, 0
 		} else {
 			totals := platformGroupUsage(rows, platformGroupIDs)
 			candidate.RangeCost = totals.Cost
@@ -5799,13 +5850,23 @@ func loadCandidateUsage(ctx context.Context, p relay.Provider, candidate *Candid
 		candidate.RangeCost = usageCost(stat)
 		candidate.RangeTokens = usageTokens(stat)
 	}
-	if ctx.Err() != nil {
+}
+
+func loadCandidatePeakUsage(ctx context.Context, p relay.Provider, candidate *Candidate, now time.Time) {
+	if ctx.Err() != nil || candidate.replanUnavailableReason == replanRosterUnavailableIdentity {
 		return
 	}
+	candidate.RpmPeak = nil
 	candidate.PeakHourRequests = loadPeakHourlyRequests(ctx, p, candidate.RelayUserID, now)
 	if candidate.PeakHourRequests != nil {
 		rpm := *candidate.PeakHourRequests / 60
 		candidate.RpmPeak = &rpm
+	}
+}
+
+func summarizeCandidateUsage(candidate *Candidate, ranks map[int64]int) {
+	if candidate.replanUnavailableReason == replanRosterUnavailableIdentity {
+		return
 	}
 	candidate.GlobalTokenRank = ranks[candidate.RelayUserID]
 	if candidate.relationshipGroupErr == nil && !candidate.UsageKnown {
@@ -6011,8 +6072,7 @@ func (s *Service) departmentMembershipWarnings(ctx context.Context, users []*ent
 	}
 	return warnings, nil
 }
-func (s *Service) loadUsageStats(ctx context.Context, p relay.Provider, providerID int, providerVersion int64, ids []int64) (map[int64]relay.TeamUserUsageStats, error) {
-	now := time.Now().UTC()
+func (s *Service) loadUsageStatsAt(ctx context.Context, p relay.Provider, providerID int, providerVersion int64, ids []int64, now time.Time, onBatchReady func()) (map[int64]relay.TeamUserUsageStats, error) {
 	params := thirtyDayUsageParams(now)
 	if s.prewarmReader != nil && providerID > 0 && providerVersion > 0 {
 		stats, outcome, err := s.prewarmReader.ReadAuthorizedStats(ctx, teamusage.PrewarmReadRequest{
@@ -6027,14 +6087,14 @@ func (s *Service) loadUsageStats(ctx context.Context, p relay.Provider, provider
 			return stats, nil
 		}
 	}
-	return usageStatsAt(ctx, p, ids, now)
+	return usageStatsAt(ctx, p, ids, now, onBatchReady)
 }
 
 func usageStats(ctx context.Context, p relay.Provider, ids []int64) (map[int64]relay.TeamUserUsageStats, error) {
-	return usageStatsAt(ctx, p, ids, time.Now().UTC())
+	return usageStatsAt(ctx, p, ids, time.Now().UTC(), nil)
 }
 
-func usageStatsAt(ctx context.Context, p relay.Provider, ids []int64, now time.Time) (map[int64]relay.TeamUserUsageStats, error) {
+func usageStatsAt(ctx context.Context, p relay.Provider, ids []int64, now time.Time, onBatchReady func()) (map[int64]relay.TeamUserUsageStats, error) {
 	result := make(map[int64]relay.TeamUserUsageStats, len(ids))
 	if len(ids) == 0 {
 		return result, nil
@@ -6045,8 +6105,10 @@ func usageStatsAt(ctx context.Context, p relay.Provider, ids []int64, now time.T
 		var trendErr error
 		trendDone := make(chan struct{})
 		if trendProvider, trendOK := p.(relay.TeamMemberTrendProvider); trendOK {
+			trendCtx, cancelTrend := context.WithCancel(ctx)
+			defer cancelTrend()
 			go func() {
-				trend, trendErr = trendProvider.GetUsageTrendForUsers(ctx, ids, relay.TeamMemberTrendParams{
+				trend, trendErr = trendProvider.GetUsageTrendForUsers(trendCtx, ids, relay.TeamMemberTrendParams{
 					StartDate: params.StartDate, EndDate: params.EndDate, Granularity: params.Granularity, Timezone: params.Timezone,
 				})
 				close(trendDone)
@@ -6066,6 +6128,9 @@ func usageStatsAt(ctx context.Context, p relay.Provider, ids []int64, now time.T
 			for id, stat := range stats {
 				result[id] = stat
 			}
+		}
+		if onBatchReady != nil {
+			onBatchReady()
 		}
 		<-trendDone
 		if trendErr == nil {
@@ -7212,7 +7277,7 @@ func (s *Service) loadUnmanagedMembers(ctx context.Context, provider relay.Provi
 			out[index].RangeCost = platformGroupUsage(rows, platformGroupIDs).Cost
 		}
 	} else {
-		stats, statsErr := s.loadUsageStats(ctx, provider, mapping.ProviderID, providerVersion, relayIDs)
+		stats, statsErr := s.loadUsageStatsAt(ctx, provider, mapping.ProviderID, providerVersion, relayIDs, now, nil)
 		if statsErr != nil {
 			return nil, fmt.Errorf("load unmanaged member usage: %w", statsErr)
 		}

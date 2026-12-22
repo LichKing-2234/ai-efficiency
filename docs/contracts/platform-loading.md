@@ -176,7 +176,9 @@ Each request accepts a bounded valid `X-Request-ID` or generates one, returns it
 to the caller, and propagates it to instrumented dependency requests. Request
 telemetry records normalized route, method, status class, duration, response
 bytes, in-flight work, and release. Dependency telemetry records bounded
-dependency/operation, method, status/error class, duration, and release.
+dependency/operation, method, status/error class, duration, and release. Relay
+dashboards used by Planning also log an allowlisted route name. The operation
+label, metric dimensions, and privacy boundary apply as before.
 
 Metrics separately expose database-pool, Redis-pool, application-cache, request,
 dependency, and browser behavior. Cache metrics use a stable cache name and a

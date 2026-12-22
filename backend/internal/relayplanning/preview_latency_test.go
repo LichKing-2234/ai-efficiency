@@ -18,12 +18,17 @@ import (
 )
 
 type previewLatencyProvider struct {
-	beforeKey        func(context.Context, int64) error
-	beforeGroupUsage func(context.Context, int64) error
-	batchGate        <-chan struct{}
-	batchStarted     chan struct{}
-	groupUsage       func(relay.TeamUsageSummaryParams) []relay.GroupUsageStat
-	hourlyTrend      []relay.UsageTrendPoint
+	beforeKey         func(context.Context, int64) error
+	beforeGlobalTrend func(context.Context) error
+	beforeBatch       func(context.Context, relay.TeamUsageSummaryParams) error
+	beforeHourlyUsage func(relay.TeamMemberTrendParams)
+	batchTokens       func(relay.TeamUsageSummaryParams, int64) int64
+	beforeGroupUsage  func(context.Context, int64) error
+	batchGate         <-chan struct{}
+	batchStarted      chan struct{}
+	batchStartedOnce  sync.Once
+	groupUsage        func(relay.TeamUsageSummaryParams) []relay.GroupUsageStat
+	hourlyTrend       []relay.UsageTrendPoint
 	*planningFactsTestProvider
 	mu            sync.Mutex
 	reads         map[string]int
@@ -50,7 +55,7 @@ func (p *previewLatencyProvider) recordRead(ctx context.Context, kind string, du
 	}
 }
 
-func (p *previewLatencyProvider) GetBatchUserUsageStats(ctx context.Context, users []int64, _ relay.TeamUsageSummaryParams) (map[int64]relay.TeamUserUsageStats, error) {
+func (p *previewLatencyProvider) GetBatchUserUsageStats(ctx context.Context, users []int64, params relay.TeamUsageSummaryParams) (map[int64]relay.TeamUserUsageStats, error) {
 	if err := p.recordRead(ctx, "batch", 12*p.delay); err != nil {
 		return nil, err
 	}
@@ -64,7 +69,7 @@ func (p *previewLatencyProvider) GetBatchUserUsageStats(ctx context.Context, use
 		}
 	}
 	if p.batchStarted != nil {
-		close(p.batchStarted)
+		p.batchStartedOnce.Do(func() { close(p.batchStarted) })
 		select {
 		case <-p.batchGate:
 		case <-ctx.Done():
@@ -74,9 +79,18 @@ func (p *previewLatencyProvider) GetBatchUserUsageStats(ctx context.Context, use
 	if p.batchErr != nil {
 		return nil, p.batchErr
 	}
+	if p.beforeBatch != nil {
+		if err := p.beforeBatch(ctx, params); err != nil {
+			return nil, err
+		}
+	}
 	out := make(map[int64]relay.TeamUserUsageStats)
 	for _, id := range users {
-		out[id] = relay.TeamUserUsageStats{UserID: id, RangeTotalTokens: int64Pointer(id)}
+		tokens := id
+		if p.batchTokens != nil {
+			tokens = p.batchTokens(params, id)
+		}
+		out[id] = relay.TeamUserUsageStats{UserID: id, RangeTotalTokens: int64Pointer(tokens)}
 	}
 	return out, nil
 }
@@ -84,6 +98,9 @@ func (p *previewLatencyProvider) GetBatchUserUsageStats(ctx context.Context, use
 func (p *previewLatencyProvider) GetUsageTrendForUsers(ctx context.Context, _ []int64, _ relay.TeamMemberTrendParams) (map[int64][]relay.UsageTrendPoint, error) {
 	if err := p.recordRead(ctx, "global trend", 15*p.delay); err != nil {
 		return nil, err
+	}
+	if p.beforeGlobalTrend != nil {
+		return nil, p.beforeGlobalTrend(ctx)
 	}
 	return nil, errors.New("synthetic advisory timeout")
 }
@@ -103,9 +120,12 @@ func (p *previewLatencyProvider) GetUserGroupUsage(ctx context.Context, id int64
 	return []relay.GroupUsageStat{{GroupID: 101, ActualCost: float64(id - 1000), TotalTokens: id}}, nil
 }
 
-func (p *previewLatencyProvider) GetUserUsageTrend(ctx context.Context, _ int64, _ relay.TeamMemberTrendParams) ([]relay.UsageTrendPoint, error) {
+func (p *previewLatencyProvider) GetUserUsageTrend(ctx context.Context, _ int64, params relay.TeamMemberTrendParams) ([]relay.UsageTrendPoint, error) {
 	if err := p.recordRead(ctx, "hourly trend", 2*p.delay); err != nil {
 		return nil, err
+	}
+	if p.beforeHourlyUsage != nil {
+		p.beforeHourlyUsage(params)
 	}
 	if p.hourlyTrend != nil {
 		return p.hourlyTrend, nil
@@ -624,5 +644,132 @@ func TestExecuteReplanReadsKeysAfterGlobalUsage(t *testing.T) {
 	var stale *StalePlanError
 	if err := <-done; !errors.As(err, &stale) || !reflect.DeepEqual(stale.Differences, []string{"API Key relationships changed"}) {
 		t.Fatalf("execution should reject changed API key before writing: %v", err)
+	}
+}
+
+func TestReplanReadsScopedUsageDuringSlowGlobalTrend(t *testing.T) {
+	svc, provider, mappingID, users, assignments := newPreviewLatencyFixture(t)
+	for _, cacheState := range []string{"cold", "warm"} {
+		t.Run(cacheState, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			allScopedStarted := make(chan struct{})
+			var started atomic.Int32
+			provider.beforeGroupUsage = func(context.Context, int64) error {
+				if started.Add(1) == int32(len(users)) {
+					close(allScopedStarted)
+				}
+				return nil
+			}
+			var timedOutDespiteReadyBatch atomic.Bool
+			provider.beforeGlobalTrend = func(ctx context.Context) error {
+				select {
+				case <-allScopedStarted:
+				case <-time.After(250 * time.Millisecond):
+					timedOutDespiteReadyBatch.Store(true)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return context.DeadlineExceeded
+			}
+			plan, err := svc.Replan(ctx, mappingID, users, assignments, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if timedOutDespiteReadyBatch.Load() {
+				t.Error("scoped usage for all 15 candidates did not start while the slow global trend ran")
+			}
+			if len(plan.Candidates) != 15 || plan.Candidates[0].GlobalTokenRank != 1 ||
+				plan.Assignments[0].TotalCost != 120 || plan.Assignments[0].PeakRpmSum != 30 ||
+				plan.RelationshipFingerprint == "" {
+				t.Fatal("trend timeout should preserve batch rank, scoped capacity, and relationship fingerprint")
+			}
+		})
+	}
+}
+
+func TestReplanRefreshesOnlyChangedUsageWindowsAfterSlowTrend(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		before      time.Time
+		after       time.Time
+		wantBatches int
+		wantGroup   int
+		wantRPM     int64
+		wantRank    int
+	}{
+		{"hour", time.Date(2026, 12, 21, 11, 59, 59, 0, time.UTC), time.Date(2026, 12, 21, 12, 0, 1, 0, time.UTC), 1, 15, 10, 15},
+		{"UTC day", time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC), time.Date(2026, 12, 22, 0, 0, 1, 0, time.UTC), 2, 30, 20, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, provider, mappingID, users, assignments := newPreviewLatencyFixture(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			var clock atomic.Int64
+			clock.Store(tc.before.Unix())
+			svc.now = func() time.Time { return time.Unix(clock.Load(), 0) }
+			allEarlyHourly := make(chan struct{})
+			var hourlyStarted atomic.Int32
+			provider.beforeHourlyUsage = func(relay.TeamMemberTrendParams) {
+				if hourlyStarted.Add(1) == int32(len(users)) {
+					close(allEarlyHourly)
+				}
+			}
+			var trendCalls atomic.Int32
+			provider.beforeGlobalTrend = func(ctx context.Context) error {
+				if trendCalls.Add(1) == 1 {
+					select {
+					case <-allEarlyHourly:
+					case <-time.After(200 * time.Millisecond):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					clock.Store(tc.after.Unix())
+				}
+				return context.DeadlineExceeded
+			}
+			provider.hourlyTrend = []relay.UsageTrendPoint{
+				{Date: "2026-12-21 10:00", Requests: 60},
+				{Date: "2026-12-21 11:00", Requests: 600},
+				{Date: "2026-12-21 23:00", Requests: 1200},
+				{Date: "2026-12-22 00:00", Requests: 2400},
+			}
+			var batchDays []string
+			provider.beforeBatch = func(_ context.Context, params relay.TeamUsageSummaryParams) error {
+				batchDays = append(batchDays, params.EndDate)
+				return nil
+			}
+			provider.batchTokens = func(params relay.TeamUsageSummaryParams, id int64) int64 {
+				if params.EndDate == "2026-12-22" {
+					return 2000 - id
+				}
+				return id
+			}
+			wantDay := tc.after.Format(time.DateOnly)
+			provider.groupUsage = func(params relay.TeamUsageSummaryParams) []relay.GroupUsageStat {
+				if params.EndDate != wantDay {
+					return []relay.GroupUsageStat{{GroupID: 101, ActualCost: 1, TotalTokens: 60}}
+				}
+				return []relay.GroupUsageStat{{GroupID: 101, ActualCost: 10, TotalTokens: 600}}
+			}
+			plan, err := svc.Replan(ctx, mappingID, users, assignments, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(batchDays) != tc.wantBatches || batchDays[len(batchDays)-1] != wantDay {
+				t.Fatalf("global batch dates = %v, want %d reads ending %s", batchDays, tc.wantBatches, wantDay)
+			}
+			if provider.reads["group usage"] != tc.wantGroup || provider.reads["hourly trend"] != 30 {
+				t.Fatalf("boundary advisory calls: group=%d hourly=%d", provider.reads["group usage"], provider.reads["hourly trend"])
+			}
+			first := plan.Candidates[0]
+			if first.UserID != users[0] || first.GlobalTokenRank != tc.wantRank || first.RangeCost != 10 ||
+				first.RangeTokens != 600 || first.RpmPeak == nil || *first.RpmPeak != tc.wantRPM {
+				t.Fatalf("final usage or rank used the wrong UTC window: %+v", first)
+			}
+			if plan.Assignments[0].TotalCost != 150 || plan.Assignments[0].PeakRpmSum != tc.wantRPM*15 {
+				t.Fatal("group totals did not use the final UTC window")
+			}
+		})
 	}
 }
