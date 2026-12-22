@@ -127,6 +127,7 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
     require(actor == fingerprint(session(source["session"])), "wrong-review-sender")
     require(type(source["opened_at"]) is type(source["sealed_at"]) is int
             and sent <= source["opened_at"] <= source["sealed_at"] <= at, "review-out-of-order")
+    run.bind(source)
     docs = {}
     for name, key in (("done", "receipt"), ("report", "report"), ("mapping", "mapping")):
         if key in source:
@@ -139,6 +140,13 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
             and all(report[k] == source[k] for k in ("taskId", "dispatchId"))
             and source["opened_at"] <= report["at"] <= source["sealed_at"], "wrong-review-report")
     model = admitted(docs["done"], source, directory=directory, role=role, at=report["at"])
+    payload = docs["done"]["payload"]
+    settings = payload["workerSettings"]
+    run.bind(payload, settings, settings["runtime"])
+    if "mapping" in docs:
+        mapping = docs["mapping"]
+        options = mapping["worker"]["startOptions"]
+        run.bind(mapping["dispatch"], mapping["worker"], mapping["terminalResource"], options, options["runtime"])
     return report, model
 
 
@@ -206,6 +214,7 @@ def reviews(run, author, previous=None, after=None):
         require(len({identifier(src[key]) for src in sources.values()}) == len(sources),
                 "reused-review-source")
     evidence.verify()
+    run.bind(sources)
     return Reviews(subject, sources, actors, directory, raw, after or 0)
 
 
@@ -220,6 +229,7 @@ def build(run, author, raw):
             and images.keys() in ({target["platform"]}, set(PLATFORMS)), "wrong-build-source")
     ids = [artifact["build"], artifact["index"], *images.values()]
     require(len({digest(v) for v in ids}) == len(ids), "ambiguous-distribution")
+    run.bind(images)
     run.fact(*ids, origin=run.application_facts)
     inspector = run.external("inspect-artifact", {"build": builder.anchor},
                              independent={builder.actor, author.actor})
@@ -234,20 +244,39 @@ def build(run, author, raw):
     require(("distribution" in order) == (len(images) == 2), "wrong-distribution")
     # v1 reserves both facts and sources. The previous release is already
     # bound at start. Only the registry mapping introduces a new original.
+    spec = order["probe"]["spec"]
+    run.bind(order, order["admission"], order["probe"], spec)
+    for group in ("containers", "initContainers"):
+        run.bind_rows(spec.get(group))
     run.fact(*(reserved(order) - set(source_evidence(order))))
     run.fact(*application_artifacts(order, acceptance_artifact(order)), origin=run.application_facts)
     if len(images) == 2:
         mapping = order["distribution"]["mapping"]
         equal({k: mapping[k] for k in artifact if k != "tree"},
               {k: v for k, v in artifact.items() if k != "tree"})
+        run.bind(order["distribution"], mapping)
         run.original(mapping["evidence"])
     suite = application_suite(raw, order, run.source)
     run.scope.update(order=fingerprint(order), image=order["image"], artifact=inspector.anchor)
     return order, suite, {author.actor, builder.actor, inspector.actor}
 
 
+def live_proofs(run, live):
+    run.bind(live, live["managed"])
+    run.bind_rows(live["running"])
+    if "build" in live:
+        run.bind(live["build"])
+
+
 def observations(run, r):
     data = fields(r.data, "live export")
+    live_proofs(run, data["live"])
+    export = data["export"]
+    run.bind(export)
+    for name in ("limits", "quotas"):
+        collection = export[name]
+        run.bind(collection)
+        run.bind_rows(collection["items"])
     for record in data.values():
         run.original(record["evidence"])
     return data
@@ -266,6 +295,10 @@ def plan(run, order):
     common = {"order": order}
     compare = run.cli("compare", files=dict(common, live=data["live"]))
     resources = run.cli("resources", files=dict(common, export=data["export"]))
+    # The complete assessments have identities. Individual quantities don't.
+    run.bind(resources["pod"], resources["quota_usage"])
+    run.bind_rows(resources["containers"])
+    run.bind_rows(resources["quotas"])
     install = run.cli("plan", files=dict(common, **data))
     baseline = install["baseline"]
     equal(dict(baseline["resources"], ok=True, deployment_authorized=False), resources)
@@ -282,6 +315,7 @@ def plan(run, order):
 def admission(run, order, request, renewed=False):
     dry = run.external("renew-dry-run" if renewed else "dry-run", request, human=True)
     require(dry.sent <= dry.data["observed_at"] <= dry.at, "stale-flow-observation")
+    run.bind_rows(dry.data["checks"])
     run.original(dry.data["evidence"])
     run.cli("admission", files=dict(order=order, receipt=dry.data))
     run.scope.update(admission=dry.data["evidence"], probe=request["probe"])
@@ -301,6 +335,8 @@ def exercise(run, order, suite, independent):
                                               human=True, independent={operator})
                     fields(assignment.data, "instance proof")
                     proof = assignment.data["proof"]
+                    run.bind(proof)
+                    run.bind_rows(proof["checks"])
                     run.original(proof["evidence"])
                     for check in proof["checks"]:
                         run.original(check["evidence"])
@@ -310,6 +346,7 @@ def exercise(run, order, suite, independent):
                 instance = assignment.data["instance"]
                 # An existing instance may be cited again only as the exact
                 # retained receipt. Each new instance needs its own original.
+                run.bind(instance)
                 name = identifier(instance["id"])
                 run.fact(name)
                 if name in instances:
@@ -389,6 +426,7 @@ def adjudicate(run, order, suite, review, acceptance, validation):
                             checks=suite["requirements"], acceptance=acceptance, started=run.opened,
                             completed=after or validation.sent, renewed=bool(after),
                             evidence=evidence)
+    run.bind(record["reports"], reviews, reviews["models"])
     run.bind(record["evidence"], origin=run.application_facts)
     resolutions = record["resolutions"]
     reserve_review(run, evidence, texts=(item["reason"] for item in resolutions), entries=resolutions)
@@ -415,6 +453,8 @@ def ci_report(run, receipt, trigger, since, previous=None):
                 "wrong-ci-revision")
     jobs = fields(result["jobs"], "backend ae-cli frontend deploy-static")
     run.fact(result["run"])
+    run.bind(trigger)
+    run.bind_rows(jobs)
     for row in jobs.values():
         fields(row, "run conclusion tested evidence")
         require(row["run"] == result["run"] and row["conclusion"] == "success"
@@ -474,6 +514,7 @@ def readiness(run, order, excluded):
             and runtime["platform"] == target["platform"] and runtime["image"] == order["image"]
             and type(data["observed_at"]) is int and pull.sent <= data["observed_at"] <= pull.at,
             "target-pull-required")
+    run.bind(wanted, event, runtime)
     run.original(event["evidence"])
     run.original(runtime["evidence"])
     run.stage = "verify-rollback"
@@ -540,6 +581,7 @@ def publish(run, author, order, suite, until, excluded):
     require(type(live["observed_at"]) is int and runtime.sent <= live["observed_at"] <= runtime.at
             and type(live["running"]) is list and type(live["replicas"]) is int
             and len(live["running"]) == live["replicas"] > 0, "incomplete-replicas")
+    live_proofs(run, live)
     seen = set()
     for instance in live["running"]:
         fields(instance, "id commit image ready evidence")
@@ -572,6 +614,8 @@ def deliver(run):
     run.fact(*tool_material(read(CRITERIA), frames=True), origin=run.tool_facts)
     run.fact(*(reserved(intent) - set(source_evidence(intent))))
     run.fact(intent["previous_release"]["image"], origin=run.application_facts)
+    run.bind(intent, intent["target"], intent["previous_release"])
+    live_proofs(run, run.order["before"])
     run.original(intent["previous_release"]["evidence"])
     run.original(run.order["before"]["evidence"])
     start = run.cli("start", files={"order": intent, "live": run.order["before"]})

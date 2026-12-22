@@ -72,13 +72,13 @@ class LocalChain(unittest.TestCase):
         with locked(self.state / which) as log:
             return log.events
 
-    def invoke(self, *args, connected=False, code=0, encode=None):
+    def invoke(self, *args, connected=False, code=0, encode=None, before_reply=None):
         cmd = [self.tools.exe, "flow", "--order", self.order, "--anchor", self.anchor,
                "--repo", self.app.repo, "--state", self.state, *args]
         if "--timeout" not in args:
             cmd.extend(("--timeout", "600"))
         with ExitStack() as stack:
-            channels, inherited = {}, []
+            channels, inherited, peers = {}, [], {}
             if connected:
                 selector = stack.enter_context(selectors.DefaultSelector())
                 for ent in ("authority", "adapter"):
@@ -87,6 +87,7 @@ class LocalChain(unittest.TestCase):
                     inherited.append(local)
                     stack.callback(local.close)
                     cmd += ["--" + ent + "-fd", str(local.fileno())]
+                    peers[ent] = peer
                     channels[peer] = stack.enter_context(peer.makefile("rb"))
                     selector.register(peer, selectors.EVENT_READ, ent)
             process = stack.enter_context(subprocess.Popen(
@@ -108,6 +109,8 @@ class LocalChain(unittest.TestCase):
                         msg = decode(raw)
                         self.assertEqual(raw, line(msg))
                         response = self.peer(key.data, msg)
+                        if before_reply:
+                            before_reply(msg, peers)
                         if response is None:
                             peer.shutdown(socket.SHUT_WR)
                         else:
@@ -448,6 +451,44 @@ class LocalChain(unittest.TestCase):
         self.assertEqual(self.submit(unknown, reply)["reason"], "receipt-conflict")
         self.assertEqual(self.invoke("--status", code=1)["reason"], "receipt-conflict")
         self.assertEqual(self.calls.count("freeze"), 1)
+
+    def delayed_reply(self, stage, old, *args):
+        def delay(msg, peers):
+            if msg["op"] == "authorize" and msg["request"]["action"] == stage:
+                last = self.results[next(reversed(self.results))]
+                peers["adapter"].sendall(line(last) if old else b"\n")
+
+        stopped = self.invoke(*args, connected=True, code=1, before_reply=delay)
+        self.assertEqual((stopped["stage"], stopped["reason"], stopped["pending"]),
+                         (stage, "invalid-flow-frame", "approval"))
+        self.assertEqual(self.events()[-1]["action"], "request")
+        self.assertNotIn(stage, self.calls)
+        self.assertNotIn(stopped["request_hash"], self.results)
+        self.assertEqual(self.invoke("--status")["head"], stopped["head"])
+        return stopped
+
+    def test_delayed_executor_frames_stop_before_freeze_and_publication(self):
+        first = self.delayed_reply("freeze", False)
+        last = self.delayed_reply("publish", True, "--head", first["head"])
+        self.assertEqual(self.writes, 1)
+        self.assertEqual(self.invoke("--head", last["head"], connected=True)["result"], "test-complete")
+        for pending in (first, last):
+            self.assertEqual(self.requests.count(pending["request"]), 2)
+            self.assertEqual(self.calls.count(pending["stage"]), 1)
+        self.assertEqual(self.lookups, [])
+
+    def test_dirty_seal_channel_preserves_the_seen_original(self):
+        def delay(msg, peers):
+            if msg["op"] == "perform":
+                peers["authority"].sendall(b"\n")
+
+        stopped = self.invoke(connected=True, code=1, before_reply=delay)
+        key = stopped["request_hash"]
+        self.assertEqual((stopped["reason"], stopped["pending"]), ("invalid-flow-frame", "original"))
+        self.assertEqual(self.events()[-1]["data"], sha256(line(self.results[key])))
+        self.pause = "freeze"
+        self.assertEqual(self.invoke("--head", stopped["head"], connected=True, code=1)["stage"], "freeze")
+        self.assertEqual((self.calls, self.lookups), (["implement"], [key]))
 
     def test_noncanonical_seal_stops_before_next_authorization(self):
         self.pause = "freeze"
@@ -841,6 +882,72 @@ class LocalChain(unittest.TestCase):
         self.assertEqual(accepted["stage"], "read-runtime")
         self.assertEqual((self.writes, self.calls.count("publish")), (1, 1))
 
+    def payload(self, action):
+        request = next(req for req in self.requests if req["action"] == action)
+        return self.results[fingerprint(request)]["data"]
+
+    def test_pr_job_body_cannot_certify_push(self):
+        def replace(data, request):
+            row = self.payload("pr-ci")["jobs"]["frontend"]
+            data["jobs"]["frontend"]["evidence"] = fingerprint(row)
+
+        self.reject_internal_reference("main-ci", replace, "merge")
+        self.assertNotIn("verify-pull", self.calls)
+
+    def test_pull_event_cannot_verify_runtime_in_the_same_receipt(self):
+        def replace(data, request):
+            data["runtime"]["evidence"] = sha256(line(data["event"]))
+
+        self.reject_internal_reference("verify-pull", replace, "merge")
+        self.assertNotIn("verify-rollback", self.calls)
+
+    def test_pull_runtime_cannot_certify_rollback(self):
+        def replace(data, request):
+            data["registry_evidence"] = sha256(line(self.payload("verify-pull")["runtime"]))
+
+        self.reject_internal_reference("verify-rollback", replace, "merge")
+
+    def test_later_job_exposes_an_earlier_evidence_collision(self):
+        def alter(action, record):
+            if action == "read-main":
+                row = dict(run="sample-main-ci", tested=self.squash, conclusion="success",
+                           evidence=sha("sample-main-cifrontend"))
+                record["evidence"] = fingerprint(row)
+
+        self.alter = alter
+        blocked = self.invoke(connected=True, code=1)
+        self.assertEqual((blocked["stage"], blocked["reason"]), ("main-ci", "reused-evidence"))
+        self.assertEqual(self.invoke("--status", code=1)["head"], blocked["head"])
+        self.assertNotIn("verify-pull", self.calls)
+
+    def test_named_proofs_cannot_authorize_publication(self):
+        at = self.stop_at("publish")
+        jobs = self.payload("pr-ci")["jobs"]
+        checks = self.payload("resume-read")["proof"]["checks"]
+        admission = self.payload("dry-run")["checks"]
+        known = (jobs, jobs["frontend"], checks, checks[0], admission, admission["security"],
+                 self.payload("review-first")["source"], self.payload("build")["images"],
+                 self.payload("observe")["live"]["running"][0], self.manifest["intent"]["previous_release"])
+        self.refuse_approvals(at, (digest for row in known for digest in (fingerprint(row), sha256(line(row)))))
+        self.assertEqual(self.events()[-1]["action"], "request")
+        self.assertNotIn("publish", self.calls)
+        self.assertEqual(self.invoke("--head", at["head"], connected=True)["result"], "test-complete")
+        self.assertEqual((self.writes, self.calls.count("publish")), (1, 1))
+
+    def test_running_record_cannot_certify_acceptance(self):
+        at = self.stop_at("accept")
+        self.approval = self.permit(at["request"])
+        sent = self.submit(at, self.approval)
+        record = self.peer("adapter", dict(op="perform", request=at["request"], approval=self.approval))
+        row = self.payload("read-runtime")["running"][0]
+        record["data"]["checks"]["visibility"]["evidence"] = sha256(line(row))
+        blocked = self.submit(sent, record)
+        self.assertEqual((blocked["stage"], blocked["reason"]), ("accept", "reused-evidence"))
+        again = self.invoke("--head", blocked["head"], connected=True, code=1)
+        self.assertEqual((again["head"], again["reason"]), (blocked["head"], "reused-evidence"))
+        self.assertEqual((self.writes, self.calls.count("publish"), self.calls.count("accept")), (1, 1, 1))
+        self.assertNotIn("close", self.calls)
+
     def test_checkout_identity_is_not_a_pr_job_original(self):
         def replace(data, request):
             data["jobs"]["deploy-static"]["evidence"] = request["scope"]["repo"]
@@ -1124,6 +1231,21 @@ class ReleaseProofs(unittest.TestCase):
         run.fact(sha256(line({"text": "a b", "result": [200, 403]})), origin=run.tool_facts)
         with self.assertRaisesRegex(Blocked, "tool-observation-in-application"):
             run.fact(sha256(line({"text": "a  b", "result": [200, 403]})), origin=run.tool_facts)
+
+    def test_idle_check_preserves_queued_bytes_and_detects_eof(self):
+        from delivery.common import Blocked
+        from delivery.flow import check_idle
+
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            check_idle(reader)
+            writer.sendall(b"\n")
+            with self.assertRaisesRegex(Blocked, "invalid-flow-frame"):
+                check_idle(reader)
+            self.assertEqual(reader.recv(1), b"\n")
+            writer.shutdown(socket.SHUT_WR)
+            with self.assertRaisesRegex(Blocked, "channel-closed"):
+                check_idle(reader)
 
     def test_canonical_frame_requires_literal_utf8_and_one_lf(self):
         from delivery.common import Blocked

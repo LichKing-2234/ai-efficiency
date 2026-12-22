@@ -69,6 +69,16 @@ def check_receipt(record, key, permit, actor):
             and record["actor"] == actor, "wrong-flow-receipt")
 
 
+def check_idle(sock):
+    """An unsolicited byte or a known EOF is not a reply to the next request."""
+    sock.setblocking(False)
+    try:
+        queued = sock.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return
+    raise Blocked("invalid-flow-frame" if queued else "channel-closed")
+
+
 def expire(_signal, _frame):
     raise Blocked("flow-time-limit")
 
@@ -151,9 +161,11 @@ class Flow:
     def exchange(self, sock, obj):
         request = wire(obj)
         require(len(request) <= LIMIT, "flow-input-too-large")
+        direct = obj["op"] == "perform"
+        if not direct:
+            check_idle(sock)
         sock.settimeout(self.remaining())
         sock.sendall(request)
-        direct = obj["op"] == "perform"
         if direct:
             # Distinguish zero bytes from an interrupted read. Do not consume
             # even the first byte until a crash would leave a durable stop.
@@ -201,6 +213,10 @@ class Flow:
             require(type(data) is dict, "unexpected-v1-event")
             self.bind(event, data)
             self.fact(event["previous"], *data.get("facts", ()))
+            for name in ("facts", "sources"):
+                if data.get(name):
+                    # Bind the journal's list, not the originals it cites.
+                    self.bind(data[name])
             if event["action"] in ("start", "plan"):
                 self.fact(data["run"])
                 source = data if event["action"] == "start" else data["baseline"]
@@ -296,6 +312,12 @@ class Flow:
             raw = canonical(value)
             self.fact(sha256(raw), sha256(raw + b"\n"), origin=origin)
 
+    def bind_rows(self, rows):
+        """A named set of proofs and each complete record are already known."""
+        if type(rows) in (dict, list) and rows:
+            entries = rows.values() if type(rows) is dict else rows
+            self.bind(rows, *(row for row in entries if type(row) is dict and row))
+
     def original(self, value):
         require(digest(value) not in self.spent and value not in self.facts, "reused-evidence")
         self.spent.add(value)
@@ -352,6 +374,8 @@ class Flow:
         authorize = {"op": "authorize", "request": request}
         self.fact(request["nonce"])
         self.bind(request["scope"], arguments, authorize, {"waiting": key})
+        # Structured request arguments (e.g. the CI trigger) precede approval.
+        self.bind(*(value for value in arguments.values() if type(value) is dict and value))
         if self.peek() == "expired" and self.expired(key, until):
             return None
         dispatch = self.peek() is None
@@ -372,6 +396,11 @@ class Flow:
             self.authorize(approval, key, requested, human, now)
             require(approval["actor"] not in independent, "non-independent-actor")
             require(digest(approval["evidence"]) not in self.spent | self.facts, "reused-evidence")
+            # Approval can take time. Check both channels at the last point
+            # where we can still stop without creating an issued action.
+            if self.adapter:
+                check_idle(self.authority)
+                check_idle(self.adapter)
             # The durable send fence precedes the first byte to the executor.
             self.append("sent", approval)
         approval, sent = self.consume("sent")
@@ -429,8 +458,8 @@ class Flow:
         require(type(started) is type(at) is int and sent <= started <= at <= received <= at + MAX_AGE
                 and started < approval["expires_at"] and (until is None or started < until),
                 "stale-flow-receipt")
-        self.original(record["evidence"])
         self.bind(record["data"], {"request": key, "anchor": anchor})
+        self.original(record["evidence"])
         self.pending = self.request = None
         require(record["outcome"] == "done" and type(record["data"]) is dict,
                 "unknown-action-result" if record["outcome"] == "unknown" else "action-failed")
@@ -499,6 +528,14 @@ class Flow:
                 "invalid-flow-response")
         self.pending = None
         self.bind(response)
+        # Retain the named CLI results on replay as well, omitting counters.
+        for key in ("comparison", "stopped", "admission", "acceptance", "reviews", "application_receipt"):
+            if type(response.get(key)) is dict and response[key]:
+                self.bind(response[key])
+        for key in ("baseline", "observations"):
+            if key in response:
+                report = response[key]
+                self.bind(report, report["comparison"], report["resources"])
         if "coverage" in response:
             self.fact(response["coverage"])
         if code and not ((command == "finish" and response.get("reason") == "step-stopped")
