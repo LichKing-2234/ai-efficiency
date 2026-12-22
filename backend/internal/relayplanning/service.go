@@ -3872,7 +3872,7 @@ func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPr
 	}
 	omitRank := false
 	// Legacy retries may still be recorded on an active Mapping row.
-	if req.OmitGlobalRank && row.Status == "active" && operationStatus(row.OperationState) == "active" {
+	if req.OmitGlobalRank && row.Status == "active" && !replanHasLegacyRetry(row.OperationState) {
 		owned, ownershipErr := s.client.RelationshipOperationMapping.Query().Where(
 			relationshipoperationmapping.MappingIDEQ(row.ID), relationshipoperationmapping.ActiveEQ(true),
 		).Exist(ctx)
@@ -3887,6 +3887,18 @@ func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPr
 		ExistingMappingID: mappingID, allowUnreviewedRemovalSources: allowUnreviewedRemovalSources,
 		omitGlobalRank: omitRank,
 	})
+}
+
+func replanHasLegacyRetry(state map[string]map[string]string) bool {
+	if state["operation"]["status"] == "needs_retry" {
+		return true
+	}
+	for key := range state {
+		if key != "operation" && operationStateNeedsRetry(state, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func memberSourcesWithRemovalRetries(operationState map[string]map[string]string, memberSources map[string]int64, removedUserIDs []int) (map[string]int64, map[int]bool, error) {

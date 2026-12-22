@@ -195,20 +195,31 @@ func TestRelayPlanningTreePreviewProjectionKeepsReviewedRelationships(t *testing
 		{"legacy account step failed", map[string]map[string]string{"account:7:101": {"status": "failed"}}},
 		{"legacy member subscription failed", map[string]map[string]string{"member:" + strconv.Itoa(alice.ID): {"subscription": "failed"}}},
 		{"legacy member source removal failed", map[string]map[string]string{"member:" + strconv.Itoa(alice.ID): {"source_removal": "failed"}}},
+		{"legacy member Key binding failed", map[string]map[string]string{"member:" + strconv.Itoa(alice.ID): {"api_keys": "73:failed:bind timeout"}}},
 	} {
 		client.RelayGroupMapping.UpdateOneID(mapping.ID).SetStatus("active").SetOperationState(tc.state).SaveX(ctx)
 		assertFullPreview(tc.name)
 	}
-	client.RelayGroupMapping.UpdateOneID(mapping.ID).SetOperationState(map[string]map[string]string{
-		"operation":                        {"status": "active", "intent_hash": "completed-intent"},
-		"member:" + strconv.Itoa(alice.ID): {"status": "succeeded", "subscription": "succeeded", "source_removal": "succeeded", "api_keys": "73:succeeded"},
-	}).SaveX(ctx)
-	batchBeforeSuccess, trendBeforeSuccess := provider.batchCalls.Load(), provider.trendCalls.Load()
-	if successful := read(`{"omit_global_rank":true,` + zero + "}"); successful["global_rank_omitted"] != true || provider.batchCalls.Load() != batchBeforeSuccess ||
-		provider.trendCalls.Load() != trendBeforeSuccess {
-		t.Error("completed legacy metadata must still allow projection")
+	for _, tc := range []struct {
+		name  string
+		state map[string]map[string]string
+	}{
+		{"completed legacy metadata", map[string]map[string]string{
+			"operation":                        {"status": "active", "intent_hash": "completed-intent"},
+			"member:" + strconv.Itoa(alice.ID): {"status": "succeeded", "subscription": "succeeded", "source_removal": "succeeded", "api_keys": "73:succeeded"},
+		}},
+		{"successful Key binding alone", map[string]map[string]string{
+			"member:" + strconv.Itoa(alice.ID): {"api_keys": "73:succeeded"},
+		}},
+		{"empty operation state", map[string]map[string]string{}},
+	} {
+		client.RelayGroupMapping.UpdateOneID(mapping.ID).SetOperationState(tc.state).SaveX(ctx)
+		batchBefore, trendBefore := provider.batchCalls.Load(), provider.trendCalls.Load()
+		if projected := read(`{"omit_global_rank":true,` + zero + "}"); projected["global_rank_omitted"] != true || provider.batchCalls.Load() != batchBefore ||
+			provider.trendCalls.Load() != trendBefore {
+			t.Errorf("%s must still allow projection", tc.name)
+		}
 	}
-	client.RelayGroupMapping.UpdateOneID(mapping.ID).SetOperationState(map[string]map[string]string{}).SaveX(ctx)
 
 	operation := client.RelationshipOperation.Create().
 		SetOperationKey("tree-projection-active-operation").SetProviderID(config.ID).
