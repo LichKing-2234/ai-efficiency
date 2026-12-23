@@ -10,7 +10,8 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from .assurance import git
-from .common import ROOT, Blocked, canonical, commit, decode, require
+from .billing import RUNNER
+from .common import ROOT, Blocked, canonical, commit, decode, require, sha256
 from .flow import wire
 from .native_process import invoke, program
 from .private_order import JOBS, WORKFLOW, natural, prefix_of
@@ -64,7 +65,7 @@ def identity(ctx):
     require(repo["full_name"] == ctx.order["scm"] and natural(repo["id"]) == ctx.config["repository_id"]
             and repo["private"] is True and natural(repo["owner"]["id"]) == ctx.config["owner_id"]
             and repo["visibility"] == "private"
-            and repo["archived"] is False and repo["disabled"] is False
+            and repo["archived"] is False and repo["disabled"] is False and repo["delete_branch_on_merge"] is False
             and repo["default_branch"] == default["ref"] and repo["allow_squash_merge"] is True,
             "wrong-private-repository")
     branch = repo_api(ctx, "/branches/" + quote(default["ref"], safe=""))
@@ -79,9 +80,19 @@ def vacant(ctx):
     for name in (ctx.config["branch"], ctx.config["integration"]):
         query = urlencode(dict(ref="refs/heads/" + name, per_page=1))
         require(repo_api(ctx, "/activity?" + query) == [], "previous-branch-activity")
-        for selector in (dict(head=ctx.order["scm"].split("/")[0] + ":" + name), dict(base=name)):
-            query = urlencode(dict(state="all", per_page=1, **selector))
-            require(repo_api(ctx, "/pulls?" + query) == [], "existing-github-pr")
+    related_pulls(lambda path: repo_api(ctx, path), ctx)
+
+
+def related_pulls(get, ctx, number=None):
+    """Check both roles of both refs, including closed PRs and older heads."""
+    owner = ctx.order["scm"].split("/")[0]
+    for ref in (ctx.config["branch"], ctx.config["integration"]):
+        for key, value in (("head", owner + ":" + ref), ("base", ref)):
+            query = urlencode(dict(state="all", per_page=2, **{key: value}))
+            rows = get("/pulls?" + query)
+            ours = number and (key == "head") == (ref == ctx.config["branch"])
+            expected = [number] if ours else []
+            require(type(rows) is list and [row["number"] for row in rows] == expected, "existing-github-pr")
 
 
 def creation_guard(hooks, head, branch):
@@ -195,7 +206,8 @@ def validate_run(ctx, trigger, run, workflow_id, since):
 
 def job_record(job):
     return {k: job.get(k) for k in ("id", "name", "run_id", "run_attempt", "head_sha", "head_branch",
-                                    "started_at", "completed_at", "conclusion", "status", "steps")}
+                                    "started_at", "completed_at", "conclusion", "status", "steps",
+                                    "labels", "runner_group_name")}
 
 
 def ci_data(op, run, jobs, trigger):
@@ -218,13 +230,28 @@ def ci_data(op, run, jobs, trigger):
     for job in jobs:
         require(job["status"] == "completed" and job["conclusion"] == "success"
                 and job["run_id"] == run["id"] and natural(job["run_attempt"]) == 1
+                and job["labels"] == [RUNNER] and job["runner_group_name"] == "GitHub Actions"
                 and job["head_sha"] == run["head_sha"] and job["head_branch"] == run["head_branch"]
                 and start <= timestamp(job["started_at"]) <= timestamp(job["completed_at"]) <= end,
                 "ci-not-green")
         proof = op.proof("job-" + job["name"], job_record(job))
         result[job["name"]] = dict(run=name, tested=oid, conclusion="success", evidence=proof)
     return dict(trigger=trigger, workflow=WORKFLOW, run=name, tested=oid, started_at=start,
-                completed_at=end, jobs=result)
+                completed_at=max(timestamp(job["completed_at"]) for job in jobs), jobs=result)
+
+
+def confirm_landing(op):
+    """Immediately before promotion, re-read the integrated ref, PR and push jobs."""
+    identity(op.ctx)
+    read = op.prior(op.scope["main_receipt"], {"read-main"})
+    push = op.prior(op.scope["main_ci"], {"main-ci"})
+    require(read.terminal["data"]["commit"] == op.scope["integrated"]
+            and push.args["main"] == op.scope["main_receipt"]
+            and push.terminal["data"]["tested"] == op.scope["integrated"], "wrong-integration")
+    for original in (read, push):
+        actual = Github(original).observe(verify=True)
+        require(canonical(actual) == canonical({key: value for key, value in original.terminal.items()
+                                                if key not in ("request", "actor", "approval")}), "ci-drift")
 
 
 class Github:
@@ -242,6 +269,8 @@ class Github:
         identity(ctx)
         vacant(ctx)
         transfer(ctx, ctx.config["default"]["commit"], inspect=True)
+        require(sha256(git(ctx.repo, "show", ctx.order["main"] + ":" + WORKFLOW))
+                == ctx.config["budget"]["workflow"], "wrong-ci-workflow")
         # Do not depend on the default branch having any AE workflows.
         for path in (".github/workflows", "deploy/ae-delivery", "deploy/delivery", "deploy/test"):
             pinned = git(ROOT.parent.parent, "ls-tree", "-rz", ctx.order["source"]["commit"], "--", path)
@@ -273,7 +302,8 @@ class Github:
         rows = self.get("/activity?" + query)
         matches = [r for r in rows if r["ref"] == ref and r["activity_type"] == kind
                    and timestamp(r["timestamp"]) >= since]
-        require(matches, "native-read-unavailable")
+        require(rows, "native-read-unavailable")
+        require(matches, "wrong-github-activity")
         if kind == "pr_merge":
             initial = decode(self.op.previous("seed-integration").read("seed.json"))
             require(len(rows) == 2 and sum(r["id"] == initial["id"] and r["ref"] == initial["ref"]
@@ -292,7 +322,7 @@ class Github:
         pr = self.get("/pulls/" + str(natural(number)))
         opened = self.op if self.op.action == "open-pr" else self.op.previous("open-pr")
         require(pr["number"] == number and pr["head"]["sha"] == self.head
-                and pr["body"] == "AE private change " + opened.key[7:]
+                and pr["body"] == self.body(opened)
                 and opened.issued["open"] <= timestamp(pr["created_at"]) <= int(time.time())
                 and pr["base"]["ref"] == self.integration and pr["head"]["ref"] == self.branch
                 and all(pr[side]["repo"]["id"] == self.config["repository_id"] for side in ("head", "base"))
@@ -300,6 +330,14 @@ class Github:
                 and pr["state"] == ("closed" if merged else "open") and pr["merged"] is merged
                 and (merged or pr["base"]["sha"] == self.main), "wrong-flow-pr")
         return pr
+
+    def body(self, opened):
+        source = self.ctx.order["source"]
+        return "\n".join(("AE private change " + opened.key[7:], "",
+                          "Candidate commit " + self.head, "Candidate tree " + self.tree,
+                          "Base commit " + self.main, "Application suite " + opened.scope["suite"], "",
+                          "Tool commit " + source["commit"], "Tool tree " + source["tree"],
+                          "AE_TOOL=" + source["tool"], "AE_CRITERIA=" + source["criteria"]))
 
     def seed(self):
         op = self.op
@@ -316,7 +354,23 @@ class Github:
                                  self.main, op.issued["seed"])
         check_revision(self.ctx, self.main, tree, parents)
         protection(self.ctx, self.main)
-        return op.result(proposed, op.proof("seed", activity))
+        return op.result(proposed, op.proof("seed", activity), completed_at=timestamp(activity["at"]))
+
+    def before_push(self, seeded):
+        # A creation followed by a deletion can be invisible in matching-refs.
+        # Recheck all observable history *before* consuming the write fence.
+        identity(self.ctx)
+        protection(self.ctx, self.main)
+        require(self.refs(seed=True) and not self.refs(), "existing-github-branch")
+        rows = self.get("/git/matching-refs/heads/" + prefix_of(self.branch))
+        require(len(rows) == 1 and rows[0]["ref"] == "refs/heads/" + self.integration
+                and rows[0]["object"]["sha"] == self.main, "github-base-drift")
+        related_pulls(self.get, self.ctx)
+        original = self.activity("branch_creation", "refs/heads/" + self.integration,
+                                 "0" * 40, self.main, seeded.issued["seed"])
+        require(wire(original) == seeded.read("seed.json"), "wrong-github-activity")
+        query = urlencode(dict(ref="refs/heads/" + self.branch, per_page=1))
+        require(self.get("/activity?" + query) == [], "previous-branch-activity")
 
     def push(self):
         op = self.op
@@ -324,33 +378,30 @@ class Github:
         seeded = op.prior(op.scope["seed"], {"seed-integration"})
         require(op.args == proposed and seeded.terminal["data"]["branch"] == self.integration
                 and seeded.terminal["data"]["base"] == self.main, "unapproved-ref")
-        protection(self.ctx, self.main)
         if "push" not in op.issued:
-            require(not self.refs() and not self.pulls(), "existing-github-branch")
-            identity(self.ctx)
-            protection(self.ctx, self.main)
+            self.before_push(seeded)
             if op.issue("push"):
                 transfer(self.ctx, self.head, branch=self.branch)
+        protection(self.ctx, self.main)
         require(self.refs(), "unconfirmed-effect")
         # An equal ref alone cannot attribute a lost push to this request.
-        proof = op.proof("push", self.activity("branch_creation", "refs/heads/" + self.branch,
-                                               "0" * 40, self.head, op.issued["push"]))
+        activity = self.activity("branch_creation", "refs/heads/" + self.branch, "0" * 40, self.head,
+                                 op.issued["push"])
+        proof = op.proof("push", activity)
         self.check_head()
-        return op.result(proposed, proof)
+        return op.result(proposed, proof, completed_at=timestamp(activity["at"]))
 
     def open(self):
         op = self.op
         pushed = op.prior(op.scope["push"], {"push-branch"})
         require(op.args == self.change and pushed.terminal["data"] == dict(self.change, branch=self.branch),
                 "wrong-flow-pr")
-        self.check_head()
-        protection(self.ctx, self.main)
-        marker = "AE private change " + op.key[7:]
+        marker = self.body(op)
         if "open" not in op.issued:
-            require(not self.pulls(), "existing-github-pr")
             identity(self.ctx)
             self.check_head()
             protection(self.ctx, self.main)
+            related_pulls(self.get, self.ctx)
             if op.issue("open"):
                 repo_api(self.ctx, "/pulls", method="POST", data=dict(title="Apply the reviewed change",
                          body=marker, head=self.branch, base=self.integration, draft=False, maintainer_can_modify=False))
@@ -358,14 +409,16 @@ class Github:
         require(matches, "unconfirmed-effect")
         require(len(matches) == 1, "ambiguous-github-pr")
         pr = self.pull(matches[0]["number"])
+        related_pulls(self.get, self.ctx, pr["number"])
+        protection(self.ctx, self.main)
         self.check_head()
         data = dict(self.change, number=pr["number"])
         proof = op.proof("pull", dict(data, id=natural(pr["id"]), created_at=pr["created_at"],
                                       author=pr["user"]["id"], body=pr["body"]))
-        return op.result(data, proof)
+        return op.result(data, proof, completed_at=timestamp(pr["created_at"]))
 
     def check_head(self):
-        require(self.refs(), "github-head-drift")
+        require(self.refs() and self.refs(seed=True), "github-head-drift")
         revision_tree, parents = revision(self.ctx.repo, self.head)
         require(revision_tree == self.tree, "wrong-application-tree")
         check_revision(self.ctx, self.head, self.tree, parents)
@@ -406,7 +459,7 @@ class Github:
             require(landed.terminal["data"]["commit"] == trigger["after"], "wrong-ci-revision")
             protection(self.ctx, trigger["after"])
         op.issue("observe")
-        run = self.run(trigger, parent.terminal["started_at"])
+        run = self.run(trigger, parent.terminal["at"])
         if run is None:
             require("run.json" not in op.items, "missing-ci-run")
             return None
@@ -435,7 +488,7 @@ class Github:
             require({j["id"] for j in previous["jobs"]}.isdisjoint(j["id"] for j in jobs["jobs"]),
                     "reused-ci-job")
         data = ci_data(op, run, jobs["jobs"], trigger)
-        return op.result(data, evidence)
+        return op.result(data, evidence, completed_at=data["completed_at"])
 
     def wait(self, seconds):
         op = self.op
@@ -493,6 +546,7 @@ class Github:
             protection(self.ctx, self.main)
             pr = self.pull(number)
             require(pr["mergeable"] is True and pr["mergeable_state"] == "clean", "github-merge-blocked")
+            related_pulls(self.get, self.ctx, number)
             if op.issue("merge"):
                 reply = repo_api(self.ctx, "/pulls/" + str(number) + "/merge", method="PUT",
                                  data=dict(sha=self.head, merge_method="squash",
@@ -505,7 +559,7 @@ class Github:
             require(decode(op.read("merge-response.json"))["sha"] == data["commit"], "wrong-integration")
         evidence = op.proof("merge", dict(number=number, merged_at=pr["merged_at"],
                                           actor=pr["merged_by"]["id"], sha=data["commit"]))
-        return op.result(data, evidence)
+        return op.result(data, evidence, completed_at=timestamp(pr["merged_at"]))
 
     def observe(self, *, verify):
         identity(self.ctx)
@@ -523,6 +577,8 @@ class Github:
         self.op.issue("read")
         operation = self.op.prior(self.op.args["integration"], {"integrate"})
         data, _ = self.integrated(natural(self.op.args["number"]), operation)
+        # read-main is a new read, independent of the earlier merge clock.
+        observed = (decode(self.op.read("ref.json"))["at"] if "ref.json" in self.op.items else int(time.time()))
         proof = self.op.proof("ref", dict(ref="refs/heads/" + self.integration, head=data["commit"], tree=self.tree,
-                                           repository=self.scm, parents=[self.main]))
-        return self.op.result(data, proof)
+                                           repository=self.scm, parents=[self.main], at=observed))
+        return self.op.result(data, proof, completed_at=observed)

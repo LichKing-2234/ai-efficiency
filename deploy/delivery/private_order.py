@@ -4,27 +4,27 @@ import re
 from pathlib import Path
 
 from .assurance import checkout_gitdir, git, validate_oracle
+from .billing import JOBS, WORKFLOW, projected, validate_budget, verify_sources
 from .common import (ROOT, canonical, commit, decode, digest, fields, fingerprint, identifier,
                      require, sha256)
-from .field_port import FIELD_ACTIONS
+from .field_port import FIELD_ACTIONS, POST_ACTIONS
 from .flow import directory, raw_file
+from .local_acceptance import capacity, local_target
 from .native_process import program
 from .peers import UUID, session
 from .provenance import checkout_identity
 from .workflow import manifest
 
 WORKERS = {"implement": "implementation", "repair": "implementation", "review-first": "first",
-           "review-second": "second", "independent-check": "validator", "adjudicate": "judge"}
+           "review-second": "second", "independent-check": "validator", "adjudicate": "judge",
+           "independent-site-check": "validator"}
 SCM = frozenset({"seed-integration", "push-branch", "open-pr", "pr-ci", "integrate", "read-main", "main-ci"})
-ACTIONS = FIELD_ACTIONS | SCM | WORKERS.keys() | {"freeze"}
-# Upper bounds for the private jobs in the pinned CI workflow, in hosted minutes.
-CI_MINUTES = {"backend": 60, "ae-cli": 20, "frontend": 30, "deploy-static": 90}
-JOBS = frozenset(CI_MINUTES)
-WORKFLOW = ".github/workflows/ci.yml"
-BRANCH_SCOPE = ("repository_id", "owner_id", "github_actor", "default", "integration", "branch", "protection")
+ACTIONS = FIELD_ACTIONS | SCM | WORKERS.keys() | {"freeze", "share-reviews"}
+BRANCH_SCOPE = ("repository_id", "owner_id", "github_actor", "default", "integration", "branch",
+                "protection", "budget")
 ISOLATION_SCOPE = (*BRANCH_SCOPE, "scm", "main", "source", "order", "target", "local")
 INVESTIGATIONS = ("idle", "applications", "billing")
-REVIEWERS = ("first", "second", "validator")
+REVIEWERS = ("implementation", "first", "second", "validator")
 
 
 def prefix_of(branch):
@@ -78,14 +78,12 @@ def natural(value):
 def validate_control(control, scm):
     fields(control, "version repository_id owner_id github_actor branch integration default protection "
                     "paths repairs run generation coordinator "
-                    "workers binaries requirement field field_actors local", "proxy")
+                    "workers binaries requirement field field_actors local capacity budget", "proxy")
     if "proxy" in control:
         digest(control["proxy"])
-    local = fields(control["local"], "runtime name volume network data")
-    name = identifier(local["name"])
-    require(re.fullmatch("ae-private-[a-z0-9][a-z0-9-]{7,39}", name)
-            and local == dict(runtime="colima", name=name, volume=name + "-data",
-                              network=name + "-net", data="synthetic"), "unapproved-local-target")
+    local_target(control["local"])
+    validate_budget(control["budget"])
+    capacity(control["capacity"], control["capacity"])
     require(natural(control["version"]) == 1 and
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", scm)
             and not scm.endswith((".", ".git")), "wrong-native-repository")
@@ -114,6 +112,13 @@ def validate_control(control, scm):
             "invalid-field-roles")
     for actor in control["field_actors"].values():
         digest(actor)
+    actors = control["field_actors"]
+    for writer, observer in (("provision", "preflight"), ("build", "inspect-artifact"),
+                             ("build", "verify-local"), ("assign", "measure"), ("measure", "resume-read"),
+                             ("promote", "prepare-promotion"), ("promote", "inspect-promotion"),
+                             ("build", "inspect-promotion"),
+                             ("restore", "inspect-restore"), ("close", "inspect-close")):
+        require(actors[writer] != actors[observer], "non-independent-actor")
     for value in fields(control["binaries"], "orca git gh").values():
         digest(value)
     workers = fields(control["workers"], "implementation first second validator judge")
@@ -134,10 +139,11 @@ def verify_grant(grant, order, anchor):
     """An independent, byte-anchored capability, never inferred from an issue or a session."""
     fields(grant, "version mode method issuer decision order scm repository_id owner_id github_actor "
                   "branch integration default "
-                  "protection isolation main target source issued_at expires_at actions rounds local")
+                  "protection isolation main target source issued_at expires_at actions rounds local post_merge budget")
     c = order["control"]
     require(natural(grant["version"]) == 1 and grant["mode"] == "private-rehearsal"
             and grant["method"] == "policy" and grant["issuer"] == order["authority"]
+            and grant["post_merge"] == "same-digest-verify-restore-close"
             and grant["decision"] == "authorize" and grant["order"] == anchor
             and all(canonical(grant[k]) == canonical(order[k]) for k in ("scm", "main", "source"))
             and all(canonical(grant[k]) == canonical(c[k]) for k in (*BRANCH_SCOPE, "local"))
@@ -185,15 +191,7 @@ def verify_investigation(record, kind, index):
                 == data["other_workflows"] == [], "unverified-external-effects")
     else:
         require(kind == "billing", "wrong-isolation-source")
-        fields(data, "owner_id period_start period_end runner included used reserved by_job paid_overage extra_cost")
-        jobs = fields(data["by_job"], " ".join(sorted(JOBS)))
-        require(all(natural(jobs[k]) >= minutes for k, minutes in CI_MINUTES.items()), "understated-ci-budget")
-        needed = 2 * sum(jobs.values())
-        require(natural(data["owner_id"]) == index["owner_id"] and data["runner"] == "ubuntu-latest"
-                and natural(data["period_start"]) <= record["at"] and natural(data["period_end"]) >= index["expires_at"]
-                and data["paid_overage"] is False and type(data["extra_cost"]) is int and data["extra_cost"] == 0
-                and all(type(data[k]) is int and data[k] >= 0 for k in ("included", "used", "reserved"))
-                and data["included"] - data["used"] - data["reserved"] >= needed, "unverified-free-allowance")
+        projected(data, index, record["at"])
 
 
 def suite_for(requirement, start, candidate, tree):
@@ -216,7 +214,9 @@ class PrivateOrder:
         validate_control(c, incoming["scm"])
         program(self, "git")
         self.order = order = manifest(incoming, repo, private=True)
-        require(order["before"] is None, "unapproved-local-target")
+        require(order["before"] is None and order["intent"]["target"]["context"] == c["local"]["name"],
+                "unapproved-local-target")
+        self.site = {key: c[key] for key in ("local", "field", "capacity")}
         require(order["workspace"] == sha256(os.fsencode(root)), "flow-moved")
         self.checkout = checkout_identity(repo, checkout_gitdir(repo))
         self.policy = anchored(root / "grant.json", self.grant)
@@ -238,6 +238,7 @@ class PrivateOrder:
                     for k in ("reference", "original"))
                 and not set(self.inputs.values()).intersection(r["original"] for r in self.investigations.values()),
                 "reused-evidence")
+        verify_sources(self.investigations["billing"], self.isolation, self.billing_source)
         self.requirement = fields(anchored(root / "requirement.json", c["requirement"]), "description oracle")
         text = self.requirement["description"]
         require(type(text) is str and 0 < len(text.strip()) <= 32768, "invalid-private-requirement")
@@ -247,6 +248,13 @@ class PrivateOrder:
         require(type(self.field) is dict and self.field, "missing-field-configuration")
         require(len(set(self.inputs.values())) == len(self.inputs), "reused-evidence")
         self.guard()
+
+    def billing_source(self, name, anchor):
+        require(name not in self.inputs, "reused-evidence")
+        raw = raw_file(self.root / name)
+        require(sha256(raw) == digest(anchor), "unanchored-original")
+        self.inputs[name] = anchor
+        return raw
 
     def guard(self):
         program(self, "git")
@@ -273,7 +281,7 @@ class PrivateOrder:
             return fingerprint(["github.com", c["github_actor"]])
         if action in ("pr-ci", "main-ci"):
             return fingerprint(["github.com", "actions", 15368])
-        require(action in ("read-main", "freeze"), "unsupported-native-action")
+        require(action in ("read-main", "freeze", "share-reviews"), "unsupported-native-action")
         return fingerprint([action, self.anchor])
 
     def check(self, request):
@@ -288,17 +296,31 @@ class PrivateOrder:
                 and all(scope[k] == self.order[k] for k in ("version", "source", "id", "node", "scm",
                                                            "authority", "release", "main"))
                 and type(scope["attempt"]) is int and 0 <= scope["attempt"] <= self.config["repairs"]
-                and (type(request["until"]) is int if action == "provision"
+                and (type(request["until"]) is int if action in ("provision", "promote")
                      else request["until"] is None), "unapproved-native-request")
         for key in ("previous", "nonce"):
             digest(request[key])
         if action in ("preflight", "provision"):
             require(self.order["before"] is None and request["v1"] is None and "start" not in scope
                     and request["arguments"]["local"] == self.config["local"]
+                    and request["arguments"]["required"] == self.site["capacity"]
                     and request["arguments"]["target"] == self.policy["target"], "unapproved-local-target")
         else:
             digest(request["v1"])
             digest(scope["start"])
+        if action in ("preflight", "provision", "prepare-promotion", "restore"):
+            require(request["arguments"]["previous_release"] == self.order["intent"]["previous_release"],
+                    "wrong-rollback-release")
+        if action in POST_ACTIONS or action == "independent-site-check":
+            from .promotion import subject
+            requested = "subject" if action in POST_ACTIONS else "acceptance"
+            require(self.policy["post_merge"] == "same-digest-verify-restore-close"
+                    and scope["site"] == self.site
+                    and canonical(request["arguments"][requested]) == canonical(subject(scope))
+                    and commit(scope["integrated"]) != scope["candidate"]
+                    and all(digest(scope[k]) for k in ("application", "pr_ci", "main_receipt", "main_ci",
+                                                       "build", "artifact", "index", "image", "environment")),
+                    "unapproved-local-target")
         require(self.actor(action) not in (self.order["authority"], self.isolation["inspector"]),
                 "non-independent-actor")
         return fingerprint(request)

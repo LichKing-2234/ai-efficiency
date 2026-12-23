@@ -1,13 +1,17 @@
 """A fixed, versioned interface to an independently reviewed private field adapter."""
+import inspect
 from pathlib import Path
 from typing import NamedTuple
 
-from .common import ROOT, digest, fields, require
+from .common import ROOT, Blocked, digest, fields, fingerprint, require, sha256
 
 
 # The controller never chooses a module, a binary or a command from the order.
-FIELD_ACTIONS = frozenset({"preflight", "provision", "build", "inspect-artifact", "observe", "dry-run",
-                           "assign", "measure", "resume-read"})
+PROTOCOL = "ae-private-field-v2"
+POST_ACTIONS = frozenset({"prepare-promotion", "promote", "inspect-promotion",
+                          "restore", "inspect-restore", "close", "inspect-close"})
+FIELD_ACTIONS = POST_ACTIONS | {"preflight", "provision", "build", "inspect-artifact", "observe",
+                               "verify-local", "assign", "measure", "resume-read"}
 
 
 class FieldJob(NamedTuple):
@@ -21,12 +25,24 @@ class FieldJob(NamedTuple):
 
 def field_adapter():
     # Only code installed in the pinned tool inventory may service these jobs.
-    require((ROOT / "private_field.py").is_file(), "private-field-unavailable")
+    path = ROOT / "private_field.py"
+    require(path.is_file() and not path.is_symlink(), "private-field-unavailable")
     from . import private_field
-    require(getattr(private_field, "PROTOCOL", None) == "ae-private-field-v1"
-            and all(callable(getattr(private_field, name, None))
-                    for name in ("perform", "original", "wait", "verify")), "wrong-field-version")
+    require(Path(private_field.__file__).resolve() == path, "wrong-field-version")
+    check_interface(private_field)
     return private_field
+
+
+def check_interface(module):
+    require(getattr(module, "PROTOCOL", None) == PROTOCOL
+            and getattr(module, "ACTIONS", None) == FIELD_ACTIONS, "wrong-field-version")
+    for name, count in (("validate", 3), ("perform", 1), ("original", 1), ("wait", 2), ("verify", 1)):
+        handler = getattr(module, name, None)
+        require(callable(handler) and not inspect.iscoroutinefunction(handler), "wrong-field-version")
+        try:
+            inspect.signature(handler).bind(*([None] * count))
+        except (TypeError, ValueError):
+            raise Blocked("wrong-field-version") from None
 
 
 def field_result(job, result):
@@ -34,10 +50,20 @@ def field_result(job, result):
     require(job.request["action"] in FIELD_ACTIONS, "unsupported-field-action")
     if result is None:
         return None
-    fields(result, "outcome started_at at evidence data")
+    from .flow import directory, raw_file, wire
+    fields(result, "request approval operation actor outcome started_at at evidence data")
+    require(result["request"] == fingerprint(job.request)
+            and result["approval"] == sha256(wire(job.approval))
+            and all(result[k] == job.accepted[k] for k in ("request", "approval", "operation", "actor")),
+            "wrong-field-original")
     require(result["outcome"] in ("done", "failed", "unknown") and type(result["data"]) is dict
             and type(result["started_at"]) is type(result["at"]) is int
             and job.accepted["at"] <= result["started_at"] <= result["at"]
             and result["started_at"] < job.approval["expires_at"], "wrong-field-receipt")
-    digest(result["evidence"])
-    return result
+    root = job.root / "field"
+    directory(root)
+    source = root / result["request"][7:]
+    directory(source)
+    raw = raw_file(source / "original")
+    require(raw and sha256(raw) == digest(result["evidence"]), "wrong-field-original")
+    return {k: result[k] for k in ("outcome", "started_at", "at", "evidence", "data")}

@@ -11,10 +11,10 @@ from contextlib import contextmanager
 from .common import (MAX_AGE, UNAVAILABLE, Blocked, canonical, fingerprint, record_digests,
                      require, sha256)
 from .field_port import FIELD_ACTIONS, field_adapter
-from .flow import LIMIT, advance, directory, frame, wire
+from .flow import LIMIT, advance, directory, frame, initial_scope, raw_file, wire
 from .journal import Journal, locked
-from .operations import Queue, ledger, validate_permit
-from .private_order import PrivateOrder, folder
+from .operations import Queue, header, ledger, validate_permit
+from .private_order import PrivateOrder, folder, put
 
 ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError)
 RECONNECT = {"native-read-unavailable", "native-event-unavailable", "channel-closed"}
@@ -201,7 +201,7 @@ def checkpoint(ctx, earlier):
                 for op in queue.jobs.values():
                     if op.issued:
                         ctx.internal.update(record_digests(op.fence()[:-1]))
-                    for key in ("spec", "dispatch.json", "launch.json"):
+                    for key in ("spec", "dispatch.json", "launch.json", "field-receipt.json"):
                         if key in op.items:
                             ctx.internal.add(op.items[key])
             if name in ("authority", "executor"):
@@ -309,6 +309,82 @@ def drive(ctx, args, log):
         current.head = tips["flow"]
 
 
+def bootstrap(ctx, args):
+    """Only the deterministic, pre-effect opening can be completed on resume.
+
+    Hold the order lock throughout. 'ready' commits the directory identities
+    before drive can append anything. Never reconstruct a running ledger.
+    """
+    root, home, state = ctx.root, ctx.home, ctx.root / "state"
+    start, ready = root / "initializing.json", root / "ready.json"
+    binding = wire(dict(order=ctx.anchor, grant=ctx.grant, repo=ctx.checkout, location=ctx.location))
+    fresh = not (args.status or args.resume)
+    if fresh:
+        require(not any(os.path.lexists(p) for p in (start, ready, home, state, root / "opened")),
+                "state-already-exists")
+    else:
+        require(os.path.lexists(start) and raw_file(start) == binding, "missing-native-history")
+    active = os.path.lexists(ready)
+    if not active:
+        require(not args.status and args.head is None, "missing-flow-state")
+        ctx.active(int(time.time()))
+        from .github import Github
+        from .orca import Orca
+        Orca.preflight(ctx)
+        require(field_adapter().validate(ctx.field, ctx.site, ctx.config["field_actors"]) is True,
+                "invalid-field-configuration")
+        Github.preflight(ctx)
+        ctx.guard()
+        ctx.active(int(time.time()))
+        if fresh:
+            put(start, binding, exclusive=True)
+        # No accepted job, v1 work or operational event is an initial prefix.
+        for path, allowed in ((home, {"jobs", "authority", "executor", "driver"}),
+                              (home / "jobs", set()), (state, {"flow", "stops"})):
+            if os.path.lexists(path):
+                directory(path)
+                require(set(os.listdir(path)) <= allowed, "native-history-conflict")
+        folder(home)
+        folder(home / "jobs")
+        put(root / "opened", ctx.anchor.encode())
+        folder(state)
+    elif not args.status:
+        ctx.runner()
+    require(raw_file(root / "opened") == ctx.anchor.encode(), "unanchored-order")
+    at = int(start.lstat().st_mtime)
+    ctx.active(at)
+    locations = dict(native=directory(home), jobs=directory(home / "jobs"), state=directory(state))
+
+    def opening(path, data):
+        if not active:
+            folder(path)
+        location = directory(path)
+        event = dict(previous=location, at=at, action="open", data=data)
+        tip = fingerprint(event)
+        if not active:
+            names = set(os.listdir(path))
+            require(names in (set(), {"events"}, {"events", "head"}), "native-history-conflict")
+            # Compare complete originals byte for byte. A torn line or an
+            # unexplained second event is never truncated or overwritten.
+            put(path / "events", wire(event))
+            put(path / "head", tip.encode())
+        with locked(path) as log:
+            require(canonical(log.events[0]) == canonical(event), "native-history-conflict")
+        locations[path.name] = tip
+        return tip
+
+    for name in ("authority", "executor", "driver"):
+        opening(home / name, header(ctx))
+    stops = opening(state / "stops", ctx.anchor)
+    opening(state / "flow", dict(scope=initial_scope(ctx.order, ctx.anchor, ctx.checkout, ctx),
+                                  location=locations["state"], stops=stops,
+                                  previous=ctx.order["intent"]["previous_release"]["evidence"]))
+    if active:
+        require(raw_file(ready) == wire(locations), "native-history-conflict")
+    else:
+        put(ready, wire(locations), exclusive=True)
+
+
 def control(args):
     require(args.grant and args.record is args.seal is args.authority_fd is args.adapter_fd is None
             and (args.head is None or args.resume or args.status)
@@ -317,29 +393,8 @@ def control(args):
     fd = os.open(ctx.root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        create = not (args.resume or args.status)
-        if create:
-            require(not any(os.path.lexists(ctx.root / name) for name in ("state", "opened", "native")),
-                    "state-already-exists")
-            ctx.active(int(time.time()))
-            from .github import Github
-            from .orca import Orca
-            # No field creation or dispatch before independent repository
-            # identity, private visibility, branch vacancy and placement checks.
-            field_adapter()
-            Orca.preflight(ctx)
-            Github.preflight(ctx)
-            folder(ctx.home)
-            folder(ctx.home / "jobs")
-            for name in ("authority", "executor"):
-                with ledger(ctx, name, create=True):
-                    pass
-        else:
-            directory(ctx.home)
-            directory(ctx.home / "jobs")
-            if not args.status:
-                ctx.runner()
-        with ledger(ctx, "driver", create=create) as log:
+        bootstrap(ctx, args)
+        with ledger(ctx, "driver") as log:
             return drive(ctx, args, log)
     except BlockingIOError:
         raise Blocked("flow-busy") from None

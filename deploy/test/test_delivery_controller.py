@@ -7,18 +7,20 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, quote
 
-from delivery_support import sha, step
+from delivery_support import order as application_order, sha, step
 import test_delivery_flow as existing
-from delivery import controller, github, native_process, operations, orca, private_order
-from delivery.common import Blocked, decode, fingerprint, sha256
+from delivery import billing, controller, field_port, github, native_process, operations, orca, private_order, promotion
+from delivery.common import Blocked, decode, fingerprint, sha256, tool_version, validate_order
 from delivery.field_port import FIELD_ACTIONS, field_result
 from delivery.flow import wire
 from delivery.journal import locked
+from delivery.local_acceptance import LocalProgress, capacity
 from delivery.private_order import ACTIONS, JOBS, WORKFLOW, PrivateOrder, folder, put
 
 
@@ -31,10 +33,13 @@ def iso(at):
 
 
 def config():
+    workflow = (Path(__file__).resolve().parents[2] / WORKFLOW).read_bytes()
+    budget = dict(workflow=sha256(workflow), by_job=billing.workflow_limits(workflow),
+                  max_microusd=420000, additional_microusd=0)
     workers = {role: dict(worktree="sample::/example/" + role, instance=uid(i), agent="codex",
                           model="model-" + role, effort="high")
                for i, role in enumerate(("implementation", "first", "second", "validator", "judge"), 1)}
-    return dict(version=1, repository_id=100, github_actor=101, owner_id=102,
+    return dict(version=1, repository_id=100, github_actor=101, owner_id=102, budget=budget,
                 branch="ae-private/sample-request/candidate",
                 integration="ae-private/sample-request/integration", protection="server",
                 default=dict(ref="trunk", commit="f" * 40),
@@ -42,6 +47,7 @@ def config():
                 coordinator="orca_session_id:" + uid(100), workers=workers,
                 binaries={k: sha("program " + k) for k in ("gh", "git", "orca")},
                 requirement=sha("requirement"), field=sha("field"),
+                capacity=dict(cpu_millis=200, memory_bytes=1024, disk_bytes=4096),
                 field_actors={k: sha("field role " + k) for k in FIELD_ACTIONS},
                 local=dict(runtime="colima", name="ae-private-example1", volume="ae-private-example1-data",
                            network="ae-private-example1-net", data="synthetic"))
@@ -50,8 +56,9 @@ def config():
 def grant(order, anchor):
     c = order["control"]
     return dict(version=1, mode="private-rehearsal", method="policy", issuer=order["authority"],
+                post_merge="same-digest-verify-restore-close",
                 decision="authorize", order=anchor, scm=order["scm"], repository_id=c["repository_id"],
-                owner_id=c["owner_id"], github_actor=c["github_actor"],
+                owner_id=c["owner_id"], github_actor=c["github_actor"], budget=c["budget"],
                 branch=c["branch"], default=c["default"], integration=c["integration"], isolation=sha("isolation"),
                 protection=c["protection"], main=order["main"], target=order["intent"]["target"],
                 source=order["source"], local=c["local"], issued_at=int(time.time()) - 60,
@@ -71,12 +78,42 @@ def investigations(index):
                              exclusive_actor=101, through=index["expires_at"]),
                    applications=dict(complete=True, events="all",
                                      effective_apps=[], repository_hooks=[], organization_hooks=[], other_workflows=[]),
-                   billing=dict(owner_id=102, period_start=index["checked_at"] - 3600, period_end=index["expires_at"],
-                                runner="ubuntu-latest", included=600, used=100, reserved=50,
-                                by_job=dict(private_order.CI_MINUTES), paid_overage=False, extra_cost=0))
+                   billing=dict(owner_id=102, period_start=index["checked_at"] - 86400, period_end=index["expires_at"],
+                                runner="ubuntu-latest", included=600000, used=100000, reserved=50000,
+                                by_job=dict(index["budget"]["by_job"]), paid_overage=False, extra_cost=0,
+                                price_microusd=1000))
     return {k: dict(version=1, kind=k, source="github.com", scope=fingerprint(scope), inspector=index["inspector"],
                     at=index["checked_at"], reference="sample-" + k, original=sha("private " + k), data=v)
             for k, v in samples.items()}
+
+
+def billing_sources(record, index):
+    files = {"approved-ci.yml": (Path(__file__).resolve().parents[2] / WORKFLOW).read_bytes()}
+    data = record["data"]
+    shared = {key: data[key] for key in ("owner_id", "period_start", "period_end")}
+    sources = {}
+    def save(kind, **fields):
+        reference = "sample-entry-" + kind
+        raw = wire(dict(shared, reference=reference, facts=fields))
+        files["billing-" + kind + ".evidence"] = raw
+        row = wire(dict(shared, capture=sha256(raw), values=fields, reference=reference, at=record["at"],
+                        source="reservation-ledger" if kind == "reservations" else "github.com", kind=kind))
+        files["billing-" + kind + ".json"] = row
+        sources[kind] = sha256(row)
+    save("allowance", included_microusd=data["included"])
+    save("rate", runner=data["runner"], price_microusd=data["price_microusd"])
+    save("limits", effective_since=data["period_start"], paid_limit_microusd=0,
+         stop_usage=True, storage_overage=False, registry_overage=False)
+    save("reservations", order=index["order"], scope=record["scope"], through=index["expires_at"],
+         amount_microusd=index["budget"]["max_microusd"], other_microusd=data["reserved"])
+    date = iso(index["checked_at"])[:10]
+    files["billing-usage.csv"] = ("date,product,sku,gross_amount\n" + date + ",Actions,Linux,0.1\n").encode()
+    sources["usage"] = sha256(files["billing-usage.csv"])
+    source = {k: record[k] for k in ("scope", "reference", "inspector", "at")}
+    files["billing-original.json"] = wire(dict(source, owner_id=index["owner_id"], through=index["expires_at"],
+                                               usage_rows=1, sources=sources))
+    record["original"] = sha256(files["billing-original.json"])
+    return files
 
 
 def request(ctx, action="pr-ci"):
@@ -113,6 +150,8 @@ class Controls(unittest.TestCase):
         folder(ctx.home / "jobs")
         ctx.order = simple_order()
         ctx.config = ctx.order["control"]
+        ctx.field = dict(sample="isolated")
+        ctx.site = {k: ctx.config[k] for k in ("local", "field", "capacity")}
         ctx.anchor, ctx.grant, ctx.checkout = sha("anchor"), sha("grant"), sha("checkout")
         ctx.policy = grant(ctx.order, ctx.anchor)
         ctx.isolation = isolation(ctx.policy)
@@ -121,6 +160,213 @@ class Controls(unittest.TestCase):
         self.req = request(ctx)
         self.auth = permit(ctx, self.req)
 
+    def test_all_four_approved_models_must_be_distinct(self):
+        for left, right in combinations(("implementation", "first", "second", "validator"), 2):
+            c = config()
+            c["workers"][left]["model"] = c["workers"][right]["model"]
+            with self.subTest(left=left, right=right), self.assertRaisesRegex(Blocked, "non-independent-worker"):
+                private_order.validate_control(c, self.ctx.order["scm"])
+
+    def test_interrupted_initialization_can_only_continue_before_acceptance(self):
+        ctx = self.ctx
+        ctx.order["lane"] = "private"
+        ctx.order["intent"]["previous_release"] = dict(evidence=sha("previous release"))
+        (ctx.home / "jobs").rmdir()
+        ctx.home.rmdir()
+        args = SimpleNamespace(grant=ctx.grant, anchor=ctx.anchor, resume=False, status=False, head=None,
+                               max_steps=1, timeout=120, record=None, seal=None, authority_fd=None, adapter_fd=None)
+        def crash(path):
+            if path == ctx.home / "jobs":
+                raise InterruptedError
+            return folder(path)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(controller, "PrivateOrder", return_value=ctx))
+            field = stack.enter_context(patch.object(controller, "field_adapter"))
+            field.return_value.validate.return_value = True
+            stack.enter_context(patch.object(orca.Orca, "preflight"))
+            stack.enter_context(patch.object(github.Github, "preflight"))
+            stack.enter_context(patch.object(controller, "drive", side_effect=lambda c, a, log: log.head))
+            with patch.object(controller, "folder", crash), self.assertRaises(InterruptedError):
+                controller.control(args)
+            self.assertTrue(ctx.home.is_dir())
+            self.assertFalse((ctx.home / "jobs").exists())
+            args.resume = True
+            with patch.object(ctx, "grant", sha("other")), self.assertRaisesRegex(Blocked, "missing-native-history"):
+                controller.control(args)
+            self.assertFalse((ctx.home / "jobs").exists())
+            def interrupt_open(path, raw, **kwargs):
+                if path == ctx.root / "state/flow/head":
+                    raise InterruptedError
+                put(path, raw, **kwargs)
+            with patch.object(controller, "put", interrupt_open), self.assertRaises(InterruptedError):
+                controller.control(args)
+            events = (ctx.root / "state/flow/events").read_bytes()
+            args.status = True
+            with self.assertRaisesRegex(Blocked, "missing-flow-state"):
+                controller.control(args)
+            self.assertFalse((ctx.root / "ready.json").exists())
+            args.status = False
+            head = controller.control(args)
+            self.assertEqual(events, (ctx.root / "state/flow/events").read_bytes())
+            self.assertEqual(head, controller.control(args))
+            (ctx.home / "jobs").rmdir()
+            with self.assertRaises((Blocked, FileNotFoundError)):
+                controller.control(args)
+            self.assertFalse((ctx.home / "jobs").exists())
+
+    def test_model_catalog_is_checked_even_when_field_adapter_is_not_installed(self):
+        ctx = self.ctx
+        (ctx.home / "jobs").rmdir()
+        ctx.home.rmdir()
+        ctx.check_app = lambda head: None
+        args = SimpleNamespace(grant=ctx.grant, anchor=ctx.anchor, resume=False, status=False, head=None,
+                               max_steps=1, timeout=120, record=None, seal=None, authority_fd=None, adapter_fd=None)
+        catalog = [dict(id=spec["model"]) for spec in ctx.config["workers"].values()]
+        def models(c, verb, *args, **kwargs):
+            self.assertEqual((kwargs["group"], verb), ("agent", "models"))
+            self.assertEqual(args[:3], ("--agent", "codex", "--worktree"))
+            return dict(models=catalog)
+        with patch.object(controller, "PrivateOrder", return_value=ctx), patch.object(orca, "binding"), \
+                patch.object(orca, "placement", side_effect=lambda c, r: (r, "id:" + r)), \
+                patch.object(orca, "call", side_effect=models), patch.object(github.Github, "preflight") as gh, \
+                patch.object(controller, "field_adapter", side_effect=Blocked("private-field-unavailable")) as field:
+            for i in range(4):
+                model = catalog.pop(i)
+                with self.subTest(model=model), self.assertRaisesRegex(Blocked, "unavailable-native-model"):
+                    controller.control(args)
+                catalog.insert(i, model)
+            field.assert_not_called()
+            with self.assertRaisesRegex(Blocked, "private-field-unavailable"):
+                controller.control(args)
+            field.assert_called_once()
+            gh.assert_not_called()
+            self.assertFalse(ctx.home.exists())
+
+    def test_field_protocol_requires_the_post_merge_and_recovery_ports(self):
+        interface = dict(PROTOCOL=field_port.PROTOCOL, ACTIONS=FIELD_ACTIONS, perform=lambda job: None,
+                         validate=lambda config, site, actors: True, wait=lambda job, seconds: None,
+                         verify=lambda job: None, original=lambda job: None)
+        field_port.check_interface(SimpleNamespace(**interface))
+        for change in (dict(PROTOCOL="ae-private-field-v1"), dict(ACTIONS=FIELD_ACTIONS - {"restore"}),
+                       dict(verify=None), dict(original=None), dict(wait=lambda job: None),
+                       dict(validate=lambda config: True)):
+            with self.subTest(change=change), self.assertRaisesRegex(Blocked, "wrong-field-version"):
+                field_port.check_interface(SimpleNamespace(**dict(interface, **change)))
+
+    def test_post_merge_scope_binds_the_real_landing_and_every_prior_receipt(self):
+        ctx = self.ctx
+        req = request(ctx, "promote")
+        scope = req["scope"]
+        scope.update(site=ctx.site, number=42, integrated="b"*40)
+        keys = ("build", "build_id", "image", "index", "environment", "fixture", "artifact", "application",
+                "round", "suite", "provision", "pr", "pr_ci", "main_receipt", "main_ci", "merge")
+        scope.update({k: sha("scope " + k) for k in keys})
+        req.update(until=int(time.time()) + 200, arguments=dict(prepared=sha("ready"), subject=promotion.subject(scope)))
+        self.assertEqual(ctx.check(req), fingerprint(req))
+        for key in (*keys, "integrated", "target", "site", "number", "tree", "candidate"):
+            with self.subTest(key=key), self.assertRaises(Blocked):
+                ctx.check(dict(req, scope=dict(scope, **{key: sha("substituted")})))
+        with patch.dict(ctx.policy, post_merge="publish"), self.assertRaises(Blocked):
+            ctx.check(req)
+
+    def test_promotion_rechecks_the_inspected_digest_and_preceding_action(self):
+        ctx = self.ctx
+        scope = request(ctx)["scope"]
+        site = self.ctx.site
+        scope.update(site=site, target=dict(platform="linux/arm64", repository="example.org/app"))
+        keys = ("environment", "fixture", "provision", "suite", "round", "build", "build_id", "artifact",
+                "index", "image", "application", "number", "pr", "pr_ci", "merge", "integrated",
+                "main_receipt", "main_ci")
+        scope.update({k: sha(k) for k in keys})
+        artifact = dict(repository=scope["target"]["repository"], images={"linux/arm64": scope["image"]},
+                        commit=scope["candidate"], tree=scope["tree"], build=scope["build_id"], index=scope["index"])
+        order = dict(image=scope["image"])
+        scope["order"] = fingerprint(order)
+        inspection = dict(actor=sha("inspector"), data=dict(artifact=copy.deepcopy(artifact), order=order))
+        observed = dict(local=site["local"], target=scope["target"], environment=scope["environment"],
+                        fixture=scope["fixture"])
+        jobs = {
+            scope["build"]: SimpleNamespace(action="build", terminal=dict(actor=sha("builder"), data=artifact)),
+            scope["artifact"]: SimpleNamespace(action="inspect-artifact", terminal=inspection,
+                                                args=dict(build=scope["build"])),
+            scope["provision"]: SimpleNamespace(action="provision", terminal=dict(data=observed)),
+            sha("ready"): SimpleNamespace(action="prepare-promotion", scope=scope.copy()),
+        }
+        def prior(anchor, allowed):
+            self.assertIn(jobs[anchor].action, allowed)
+            return jobs[anchor]
+        operation = SimpleNamespace(action="promote", scope=scope, prior=prior, args=dict(prepared=sha("ready")))
+        promotion.check_handoff(operation)
+        for target, key in ((scope, "image"), (scope, "index"), (scope, "build_id"), (scope, "candidate"),
+                            (scope, "integrated"), (artifact, "tree"), (observed, "environment"),
+                            (inspection["data"]["order"], "image")):
+            with self.subTest(key=key), patch.dict(target, {key: sha("elsewhere")}), self.assertRaises(Blocked):
+                promotion.check_handoff(operation)
+        with patch.dict(inspection, actor=sha("builder")), self.assertRaises(Blocked):
+            promotion.check_handoff(operation)
+
+    def test_local_and_server_receipts_are_not_interchangeable(self):
+        site = self.ctx.site
+        app = application_order(tool_version(), "c"*40)
+        app["target"]["context"] = site["local"]["name"]
+        local = {k: v for k, v in app.items() if k not in ("probe", "reserve", "admission")}
+        local.update(start=sha("start"), colima=site, previous_release=dict(target=app["target"],
+                     image=sha("old"), commit="f"*40, evidence=sha("old release")))
+        self.assertEqual(validate_order(local, colima=True), local)
+        with self.assertRaises(Blocked):
+            validate_order(local)
+        with self.assertRaises(Blocked):
+            validate_order(app, colima=True)
+        for changes in (dict(context="other"), dict(context="production")):
+            with self.assertRaises(Blocked):
+                validate_order(dict(local, target=dict(app["target"], **changes)), colima=True)
+        for bad in (0, True, -1, site["capacity"]["disk_bytes"] - 1):
+            with self.assertRaises(Blocked):
+                capacity(site["capacity"], dict(site["capacity"], disk_bytes=bad))
+        progress = object.__new__(LocalProgress)
+        for action in ("merge", "admission", "verified"):
+            with self.assertRaisesRegex(Blocked, "unsupported-local-action"):
+                progress.apply(dict(action=action))
+        progress.plan = dict(sample="plan")
+        progress.admission, progress.conflict, progress.order = None, None, local
+        with self.assertRaises(Blocked):
+            progress.apply(dict(action="colima-ready", data=dict(source="approved-server-dry-run")))
+
+    def test_six_minutes_late_worker_is_never_retimestamped(self):
+        ctx, now = self.ctx, int(time.time())
+        completed = now - 360
+        op = SimpleNamespace(ctx=ctx, action="implement", scope=self.req["scope"], args={},
+                             issued={"dispatch": completed - 1200}, terminal=None, retain=lambda *a: None)
+        op.result = operations.Operation.result.__get__(op)
+        instance = orca.Orca(op)
+        task = dict(status="completed", completed_at=iso(completed))
+        show = dict(dispatch=dict(status="completed", completedAt=iso(completed)))
+        with patch.object(orca, "binding"), patch.object(orca, "placement", return_value=(None, "address")), \
+                patch.object(instance, "task_input"), patch.object(instance, "dispatch"), \
+                patch.object(instance, "task", return_value=task), \
+                patch.object(instance, "identify", return_value=(show, uid(1), completed - 1200)), \
+                patch.object(instance, "originals", return_value=({}, {}, sha("proof"))), \
+                patch.object(instance, "project", return_value={}):
+            with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+                instance.observe(verify=False)
+            task["completed_at"] = show["dispatch"]["completedAt"] = iso(now - 20)
+            self.assertEqual(instance.observe(verify=False)["at"], now - 20)
+
+    def test_source_completion_is_fixed_across_discovery_and_verification(self):
+        for action in ("pr-ci", "main-ci", "seed-integration", "push-branch", "open-pr", "integrate"):
+            op = SimpleNamespace(action=action, issued={"effect": 100}, terminal=None)
+            def result(at):
+                return operations.Operation.result(op, {}, sha("proof"), completed_at=at)
+            with self.subTest(action=action), patch.object(operations.time, "time", return_value=500):
+                self.assertEqual(result(200)["at"], 200)
+                for changed in (199, 501):
+                    with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+                        result(changed)
+                op.terminal = result(200)
+                with self.assertRaisesRegex(Blocked, "native-original-conflict"):
+                    result(499)
+                self.assertEqual(result(200), op.terminal)
+
     def test_exact_private_grant_and_local_scope(self):
         c, ctx = self.ctx.config, self.ctx
         private_order.validate_control(c, ctx.order["scm"])
@@ -128,6 +374,7 @@ class Controls(unittest.TestCase):
         for key, bad in (("mode", "production"), ("method", "human"), ("decision", "reject"),
                          ("repository_id", 999), ("branch", "main"), ("issuer", sha("someone")),
                          ("integration", "trunk"), ("protection", "ignore"), ("default", {}),
+                         ("post_merge", "production"),
                          ("source", {}), ("main", "b" * 40), ("order", sha("other")),
                          ("local", {}), ("target", {}), ("actions", ["publish"]), ("actions", ["exec"]),
                          ("actions", sorted(ACTIONS - {"main-ci"})),
@@ -183,12 +430,47 @@ class Controls(unittest.TestCase):
                 ("applications", dict(organization_hooks=["pending"])), ("applications", dict(events=["push"])),
                 ("applications", dict(other_workflows=["external"])), ("billing", dict(included=0)),
                 ("billing", dict(used=None)), ("billing", dict(extra_cost=1)), ("billing", dict(owner_id=99)),
-                ("billing", dict(reserved=101)), ("billing", dict(paid_overage=True)), ("billing", dict(by_job={})),
+                ("billing", dict(reserved=100001)), ("billing", dict(paid_overage=True)), ("billing", dict(by_job={})),
+                ("billing", dict(price_microusd=0)), ("billing", dict(price_microusd=1100)),
                 ("billing", dict(by_job=dict.fromkeys(JOBS, 1))),
                 ("billing", dict(period_end=index["expires_at"]-1))):
             with self.subTest(k=k, changes=changes), self.assertRaises(Blocked):
                 receipt = samples[k]
                 private_order.verify_investigation(dict(receipt, data=dict(receipt["data"], **changes)), k, index)
+
+    def test_actual_usage_export_and_charge_limits_are_bound_before_writing(self):
+        ctx = self.ctx
+        index = ctx.isolation
+        record = investigations(index)["billing"]
+        files = billing_sources(record, index)
+        for name, body in files.items():
+            put(ctx.root / name, body)
+        def verify():
+            ctx.inputs = {}
+            billing.verify_sources(record, index, ctx.billing_source)
+        verify()
+        self.assertEqual(len(ctx.inputs), len(files))
+        for key, value in (("used", 0), ("included", 600001), ("reserved", 1), ("price_microusd", 1)):
+            with self.subTest(key=key), patch.dict(record["data"], {key: value}), self.assertRaises(Blocked):
+                verify()
+        with patch.dict(index["budget"], max_microusd=399999), self.assertRaises(Blocked):
+            verify()
+        with patch.dict(index["budget"], additional_microusd=1), self.assertRaises(Blocked):
+            verify()
+        with patch.dict(index["budget"], by_job=dict.fromkeys(JOBS, 1)), \
+                patch.dict(record["data"], by_job=dict.fromkeys(JOBS, 1)), self.assertRaises(Blocked):
+            verify()
+        for name in files:
+            path = ctx.root / name
+            path.write_bytes(b"changed")
+            with self.subTest(name=name), self.assertRaisesRegex(Blocked, "unanchored-original"):
+                verify()
+            path.write_bytes(files[name])
+        for name in ("billing-limits.evidence", "billing-usage.csv"):
+            (ctx.root / name).unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify()
+            put(ctx.root / name, files[name])
 
     def test_fence_survives_crash_duplicate_and_out_of_order(self):
         ctx, req, approval = self.ctx, self.req, self.auth
@@ -246,14 +528,26 @@ class Controls(unittest.TestCase):
             operations.validate_permit(ctx, self.req, self.auth, self.auth["expires_at"])
 
     def test_terminal_after_900_seconds_keeps_actual_start(self):
-        at = self.auth["issued_at"]
-        job = SimpleNamespace(request=dict(action="build"), accepted=dict(at=at), approval=self.auth)
-        original = dict(outcome="done", started_at=at, at=at + 2000, evidence=sha("field"), data={})
-        self.assertEqual(field_result(job, original), original)
+        at = int(time.time()) - 2000
+        request_data = request(self.ctx, "build")
+        approved = dict(permit(self.ctx, request_data), issued_at=at, expires_at=at + 180)
+        identifiers = dict(request=fingerprint(request_data), approval=sha256(wire(approved)),
+                           actor=approved["actor"], operation=sha("field operation"))
+        job = SimpleNamespace(request=request_data, accepted=dict(identifiers, at=at),
+                              approval=approved, root=self.ctx.root)
+        path = folder(folder(job.root / "field") / identifiers["request"][7:]) / "original"
+        put(path, b"field")
+        body = dict(outcome="done", started_at=at, at=at + 2000, evidence=sha("field"), data={})
+        original = dict(body, **identifiers)
+        self.assertEqual(field_result(job, original), body)
         self.assertIsNone(field_result(job, None))
-        for changes in (dict(started_at=at + 300), dict(outcome="accepted"), dict(command="id")):
+        for changes in (dict(started_at=at + 300), dict(outcome="accepted"), dict(command="id"),
+                        dict(evidence=sha("other")), *({k: sha("other")} for k in identifiers)):
             with self.assertRaises(Blocked):
                 field_result(job, dict(original, **changes))
+        path.write_bytes(b"tampered")
+        with self.assertRaisesRegex(Blocked, "wrong-field-original"):
+            field_result(job, original)
 
     def test_controller_cannot_mix_external_channels_files_or_fixtures(self):
         args = dict(grant=sha("independent"), head=None, status=False, resume=False,
@@ -316,7 +610,7 @@ class Controls(unittest.TestCase):
                     terminalResource=dict(terminalHandle=sender, endpointIncarnation=inc, worktreeId=settings["worktree"]))
         previous = dict(taskId="task_old", dispatchId="ctx_old", session=uid(56))
         old_runtime = dict(native, model="model-first")
-        old = SimpleNamespace(action="review-first", scope=dict(round=sha("round")), items={"source.json"},
+        old = SimpleNamespace(action="review-first", scope=dict(round=sha("round"), attempt=1), items={"source.json"},
                               read=lambda key: wire(previous if key == "source.json" else dict(runtime=old_runtime)))
         op = SimpleNamespace(ctx=ctx, action="independent-check", scope=old.scope, args={}, issued=dict(dispatch=now),
                              queue=SimpleNamespace(jobs={"first": old}), proof=lambda *args: None)
@@ -330,6 +624,10 @@ class Controls(unittest.TestCase):
                     provider.identify(task, settings)
             options["runtime"] = runtime
             old_runtime.update(native)
+            with self.assertRaisesRegex(Blocked, "same-review-model"):
+                provider.identify(task, settings)
+            old.action = "repair"
+            old.scope = dict(attempt=1, round=sha("previous-round"))
             with self.assertRaisesRegex(Blocked, "same-review-model"):
                 provider.identify(task, settings)
             previous["session"] = uid(78)
@@ -382,11 +680,45 @@ class CI(unittest.TestCase):
                         created_at=iso(self.now - 1800), run_started_at=iso(self.now - 1799),
                         updated_at=iso(self.now), pull_requests=[])
         self.jobs = [dict(id=i, name=job, head_sha=self.row["head_sha"], run_id=44,
+                          labels=["ubuntu-latest"], runner_group_name="GitHub Actions",
                           head_branch=self.row["head_branch"], run_attempt=1, status="completed",
                           conclusion="success", started_at=iso(self.now - 1700), completed_at=iso(self.now - 1),
                           steps=[dict(status="completed", conclusion="success",
                                       name="AE checkout " + "e"*40 + " pull_request 12 " + "a"*40 + " " + "c"*40)])
                      for i, job in enumerate(sorted(JOBS), 1)]
+
+    def test_deleted_candidate_history_blocks_before_any_candidate_write(self):
+        ctx, now = self.ctx, self.now
+        seed = dict(id=44, type="branch_creation", ref="refs/heads/" + ctx.config["integration"],
+                    before="0"*40, after="a"*40, actor=101, at=iso(now))
+        seeded = SimpleNamespace(issued=dict(seed=now), read=lambda name: wire(seed),
+                                 terminal=dict(data=dict(branch=ctx.config["integration"], base=seed["after"])))
+        op = SimpleNamespace(ctx=ctx, action="push-branch", issued={},
+                             scope=dict(scm=ctx.order["scm"], candidate="c"*40, tree="d"*40, main="a"*40,
+                                        seed=sha("seed")), prior=lambda *args: seeded, previous=lambda *args: seeded)
+        service = github.Github(op)
+        op.args = dict(service.change, branch=service.branch)
+        def issue(effect):
+            op.issued[effect] = now
+            return True
+        op.issue = issue
+        def reply(path):
+            if path.startswith("/activity?"):
+                ref = parse_qs(path.split("?")[1])["ref"][0]
+                if ref == seed["ref"]:
+                    return [dict(seed, activity_type=seed["type"], timestamp=seed["at"], actor=dict(id=101))]
+                return [dict(ref=ref, activity_type="branch_deletion", timestamp=iso(now), id=46),
+                        dict(ref=ref, activity_type="branch_creation", timestamp=iso(now), id=45)]
+            if path.startswith("/git/matching-refs/heads/") and not path.endswith("/candidate"):
+                return [dict(ref=seed["ref"], object=dict(type="commit", sha=seed["after"],
+                       url="https://api.github.com/repos/example/project/git/commits/" + seed["after"]))]
+            return []
+        with patch.object(github, "protection"), patch.object(github, "identity"), \
+                patch.object(github, "transfer") as transfer, patch.object(service, "get", side_effect=reply):
+            with self.assertRaises(Blocked):
+                service.push()
+            self.assertEqual(transfer.call_count, 0)
+            self.assertEqual(op.issued, {})
 
     def test_authoritative_ci_requires_event_checkout_and_four_distinct_jobs(self):
         validate = lambda row: github.validate_run(self.ctx, self.event, row, 77, self.now - 1900)
@@ -405,7 +737,8 @@ class CI(unittest.TestCase):
             check.assert_called_once_with(self.ctx, "e" * 40, "d" * 40, ["a" * 40, "c" * 40])
             for changes in (dict(id=2), dict(conclusion="skipped"), dict(status="in_progress"),
                             dict(run_attempt=2), dict(run_id=99), dict(head_sha="e" * 40),
-                            dict(steps=[]), dict(name="other")):
+                            dict(steps=[]), dict(name="other"), dict(labels=["self-hosted"]),
+                            dict(runner_group_name="other")):
                 with self.assertRaises(Blocked):
                     github.ci_data(op, self.row, [dict(self.jobs[0], **changes), *self.jobs[1:]], self.event)
             with self.assertRaises(Blocked):
@@ -418,7 +751,7 @@ class CI(unittest.TestCase):
     def test_private_ci_caps_and_checkout_receipts_match_the_approved_workflow(self):
         text = (Path(__file__).resolve().parents[2] / WORKFLOW).read_text()
         self.assertIn("      - 'ae-private/*/integration'\n", text)
-        for name, minutes in private_order.CI_MINUTES.items():
+        for name, minutes in billing.workflow_limits(text.encode()).items():
             job = text.split("\n  " + name + ":\n", 1)[1].split("\n\n", 1)[0]
             self.assertIn("github.event.repository.private && startsWith(github.base_ref || github.ref_name, "
                           "'ae-private/') && " + str(minutes) + " || 360", job)
@@ -466,10 +799,11 @@ class CI(unittest.TestCase):
 
     def test_default_old_pr_and_old_branch_cannot_be_write_targets(self):
         repo = dict(id=100, owner=dict(id=102), full_name="example/project", private=True, visibility="private",
-                    archived=False, disabled=False, default_branch="trunk", allow_squash_merge=True)
+                    archived=False, disabled=False, default_branch="trunk", allow_squash_merge=True,
+                    delete_branch_on_merge=False)
         default = dict(name="trunk", commit=dict(sha="f" * 40))
         for changes in (dict(id=80), dict(owner=dict(id=103)), dict(private=False),
-                        dict(default_branch=self.ctx.config["integration"])):
+                        dict(default_branch=self.ctx.config["integration"]), dict(delete_branch_on_merge=True)):
             with patch.object(github, "repo_api", return_value=dict(repo, **changes)), self.assertRaises(Blocked):
                 github.identity(self.ctx)
         with patch.object(github, "repo_api", side_effect=[repo, dict(default, commit=dict(sha="b"*40))]):
@@ -525,6 +859,11 @@ class SyntheticProviders:
         self.events = []
         self.started = {}
         self.implementations = 0
+        self.field_wake = []
+
+    def validate(self, configuration, site, actors):
+        return (configuration == {"sample": "fixture"} and site["local"] == self.c["local"]
+                and actors == self.c["field_actors"])
 
     def git(self, *args):
         return subprocess.run(["git", "--no-lazy-fetch", "--no-replace-objects", *args], cwd=self.repo,
@@ -538,38 +877,65 @@ class SyntheticProviders:
         at = int(time.time())
         target = self.manifest["intent"]["target"]
         if action == "preflight":
-            data = dict(local=args["local"], target=target, capacity=True, isolated=True, vacant=True,
+            data = dict(local=args["local"], target=target, available=self.c["capacity"], isolated=True, vacant=True,
                         observed_at=at)
         elif action == "provision":
             previous = self.manifest["intent"]["previous_release"]
             managed = {k: previous[k] for k in ("commit", "image")}
             self.before = dict(managed=managed, replicas=1, running=[dict(managed, id="local")],
                                target=target, evidence=sha("prior-live"), observed_at=at, challenge="initial")
-            data = dict(local=args["local"], target=target, before=self.before, observed_at=at)
+            data = dict(local=args["local"], target=target, before=self.before, observed_at=at,
+                        environment=sha("environment"), fixture=sha("fixture"))
         elif action == "build":
             self.artifact = data = dict(repository=target["repository"], commit=scope["candidate"],
                                         tree=scope["tree"], build=sha("build"), index=sha("index"),
                                         images={target["platform"]: sha("image")})
         elif action == "inspect-artifact":
-            from delivery_support import order
-            self.order = o = order(scope["source"]["tool"], scope["candidate"])
             suite = decode((self.root / ("reviews-" + scope["round"][7:]) / "suite.json").read_bytes())
-            o.update(start=scope["start"], suite=scope["suite"], image=sha("image"), cases=suite["cases"],
-                     previous_release=self.manifest["intent"]["previous_release"])
-            o["probe"]["spec"]["containers"][0]["image"] = target["repository"] + "@" + o["image"]
+            self.order = o = dict(version=1, tool=scope["source"]["tool"], target=target,
+                                  candidate=scope["candidate"], colima=scope["site"], start=scope["start"],
+                                  suite=scope["suite"], image=sha("image"), cases=suite["cases"],
+                                  environment=scope["environment"], fixture=scope["fixture"],
+                                  previous_release=self.manifest["intent"]["previous_release"])
             data = dict(artifact=self.artifact, order=o)
         elif action == "observe":
-            from delivery_support import snapshot
             data = dict(live=dict(self.before, observed_at=at, evidence=sha("observation"),
                                   challenge=args["challenge"], build=dict(commit=scope["candidate"],
                                                                           image=scope["image"])),
-                        export=dict(snapshot(target), observed_at=at, challenge=args["challenge"]))
-        elif action == "dry-run":
+                        export=dict(source="colima-capacity", local=self.c["local"], target=target,
+                                    available=self.c["capacity"], environment=scope["environment"],
+                                    evidence=sha("host-observation"), observed_at=at, challenge=args["challenge"]))
+        elif action == "verify-local":
             orca.after(args["after"])
-            data = dict(source="approved-server-dry-run", order=scope["order"], target=fingerprint(target),
-                        plan=args["plan"], probe=args["probe"], image=scope["image"], dryRun="All",
-                        status=201, observed_at=int(time.time()), evidence=sha("dry-run"),
-                        checks={k: dict(verified=True, actual=v) for k, v in self.order["admission"].items()})
+            data = dict(source="colima-inspect", order=scope["order"], local=self.c["local"],
+                        plan=args["plan"], environment=scope["environment"], image=scope["image"],
+                        platform=target["platform"], isolated=True, fixture=scope["fixture"],
+                        running=True, observed_at=int(time.time()), evidence=sha("local-inspect"))
+        elif action in private_order.POST_ACTIONS:
+            assert self.events == [10, 11] and scope["integrated"] == self.main
+            assert scope["image"] == self.artifact["images"][target["platform"]]
+            subject = args["subject"]
+            assert subject["index"] == self.artifact["index"] and subject["build_id"] == self.artifact["build"]
+            prior = self.before["managed"]
+            current = dict(commit=self.head, image=scope["image"])
+            data = dict(subject=subject, observed_at=at)
+            if action == "prepare-promotion":
+                data.update(active=prior, candidate=current, available=self.c["capacity"], isolated=True)
+            elif action == "promote":
+                data.update(active=current)
+            elif action == "inspect-promotion":
+                data.update(active=current, ready=True, isolated=True,
+                            checks=dict(visibility=dict(positive=sha("new-positive"), negative=sha("new-negative"),
+                                                        side_effects=sha("new-side-effects"))))
+            elif action == "restore":
+                data.update(active=prior)
+            elif action == "inspect-restore":
+                data.update(active=prior, ready=True, isolated=True)
+            elif action == "close":
+                data.update(closed=True)
+            else:
+                assert action == "inspect-close"
+                data.update(environment_absent=True, volume_absent=True, network_absent=True, others_unchanged=True)
         elif action == "assign":
             assert args["mode"] == "read"
             data = dict(instance=dict(id="sample-instance", order=scope["order"], image=scope["image"],
@@ -580,9 +946,22 @@ class SyntheticProviders:
             data = {k: args[k] for k in ("case", "step", "token", "instance")}
             actual = decode(self.git("show", scope["candidate"] + ":docs/sample").encode())[args["step"]]
             data.update(outcome="observed", actual=actual, evidence=sha("measurement-" + args["step"]))
-        self.field[key] = dict(outcome="done", data=data, evidence=sha("result-" + key),
+        source = folder(folder(job.root / "field") / key[7:]) / "original"
+        put(source, ("result-" + key).encode())
+        self.field[key] = dict(job.accepted, outcome="done", data=data, evidence=sha("result-" + key),
                                started_at=at, at=int(time.time()))
+        if action == "promote":
+            # The effect has happened, the terminal receipt is not yet indexed.
+            return None
         return self.field[key]
+
+    def wait(self, job, seconds):
+        assert job.request["action"] == "promote" and 0 < seconds <= 300
+        self.field_wake.append(job.accepted["request"])
+
+    def original(self, job):
+        assert self.field_wake == [job.accepted["request"]]
+        return self.field[job.accepted["request"]]
 
     def verify(self, job):
         return self.field[job.accepted["request"]]
@@ -603,6 +982,7 @@ class SyntheticProviders:
                         request=spec["request"], verification="checked fixture")
         if role in ("first", "second"):
             assert "originals" not in spec and "findings" not in spec
+            assert not list((self.root / ("reviews-" + spec["round"][7:])).glob("first.*"))
             findings = []
             if role == "first" and self.implementations == 1:
                 findings = [dict(id="F1", ac="visibility", detail="guest status",
@@ -612,11 +992,15 @@ class SyntheticProviders:
             return dict(subject=spec["subject"], phase="independent", round=spec["round"],
                         checks=checks, findings=findings)
         if role == "validator":
-            assert [r["data"]["actual"] for r in spec["receipts"]] == [200, 403]
+            if spec["stage"] == "pre-merge":
+                assert [r["data"]["actual"] for r in spec["receipts"]] == [200, 403]
+            else:
+                assert spec["stage"] == "promoted-site" and len(spec["receipts"]) == 1
+                assert spec["promotion"]["data"]["active"] == spec["receipts"][0]["data"]["active"]
             return dict(request=spec["request"], subject=spec["subject"], round=spec["round"],
                         verdict="accept", acceptance=spec["acceptance"], measurements=spec["measurements"],
                         checks=dict(visibility=dict(positive=["owner"], negative=["guest"],
-                                                    check="read statuses", observed="200 then 403",
+                                                    check="read statuses " + spec["stage"], observed="200 then 403",
                                                     side_effects="unchanged")))
         assert role == "judge" and spec["validation"]["verdict"] == "accept"
         return dict(request=spec["request"], subject=spec["subject"], decision=dict(
@@ -716,7 +1100,8 @@ class SyntheticProviders:
         path = endpoint[len(base):]
         if not path:
             return dict(id=100, owner=dict(id=102), full_name="example/project", private=True, visibility="private",
-                        archived=False, disabled=False, default_branch="trunk", allow_squash_merge=True)
+                        archived=False, disabled=False, default_branch="trunk", allow_squash_merge=True,
+                        delete_branch_on_merge=False)
         if path == "/branches/trunk":
             assert method == "GET"
             return dict(name="trunk", protected=False, commit=dict(sha="f" * 40))
@@ -727,7 +1112,7 @@ class SyntheticProviders:
             return dict(enforce_admins=dict(enabled=True),
                         required_status_checks=dict(strict=True, checks=[dict(context=k, app_id=15368) for k in JOBS]))
         if path.startswith("/git/matching-refs/heads/"):
-            if path.endswith("/integration") and self.seeded:
+            if not path.endswith("/candidate") and self.seeded:
                 return [dict(ref="refs/heads/" + self.c["integration"], object=dict(type="commit", sha=self.main,
                              url="https://api.github.com/repos/example/project/git/commits/" + self.main))]
             return ([dict(ref="refs/heads/" + self.branch, object=dict(type="commit", sha=self.head,
@@ -755,9 +1140,14 @@ class SyntheticProviders:
             return dict(sha=oid, tree=dict(sha=tree), parents=[dict(sha=p) for p in parents],
                         message=self.git("show", "-s", "--format=%B", oid))
         if path.startswith("/pulls?"):
-            return [self.pr] if self.pr else []
+            query = parse_qs(path.split("?")[1])
+            matches = (query.get("head") == ["example:" + self.c["branch"]]
+                       or query.get("base") == [self.c["integration"]])
+            return [self.pr] if self.pr and matches else []
         if path == "/pulls":
             assert method == "POST" and self.branch == data["head"] and data["base"] == self.c["integration"]
+            assert all(value in data["body"] for value in (self.head, self.tree, self.manifest["source"]["tool"],
+                                                           self.manifest["source"]["criteria"]))
             self.writes.append("pr")
             self.merge = self.git("commit-tree", self.tree, "-p", self.main, "-p", self.head, "-m", "PR")
             self.started[10] = iso(int(time.time()))
@@ -787,6 +1177,7 @@ class SyntheticProviders:
         prefix = self.merge + " pull_request 5 " if n == 10 else self.main + " push 0 "
         label = "AE checkout " + prefix + self.manifest["main"] + " " + row["head_sha"]
         return dict(total_count=4, jobs=[dict(name=k, id=i, run_id=n, run_attempt=1, status="completed",
+                    labels=["ubuntu-latest"], runner_group_name="GitHub Actions",
                     conclusion="success", head_branch=row["head_branch"], head_sha=row["head_sha"],
                     started_at=row["created_at"], completed_at=row["updated_at"],
                     steps=[dict(name=label, status="completed", conclusion="success")])
@@ -842,22 +1233,26 @@ def exercise(root, repo, anchor, approval):
         except Blocked as error:
             print("unexpected stop", error.reason, error.details.get("stage"), flush=True)
             raise
-        assert result["result"] == "private-integration-verified" and result["integrated"] == s.main
+        assert result["result"] == "private-restored-and-closed" and result["integrated"] == s.main
         assert result["integration_ref"] == fingerprint(s.c["integration"]) and result["protection"] == "server"
         assert result["candidate"] == s.head and s.head != s.main
         assert s.events == [10, 11] and s.writes == ["seed", "push", "pr", "merge"]
+        assert len(s.field_wake) == 1
         assert s.actions == ["preflight", "provision", "implementation", "first", "second",
                              "implementation", "first", "second", "build", "inspect-artifact",
-                             "observe", "dry-run", "assign", "measure", "assign", "measure", "validator", "judge"]
+                             "observe", "verify-local", "assign", "measure", "assign", "measure", "validator", "judge",
+                             "prepare-promotion", "promote", "inspect-promotion", "validator", "restore",
+                             "inspect-restore", "close", "inspect-close"]
         replay = controller.control(args)
         assert replay["head"] == result["head"] and replay["controller"] == result["controller"]
-        assert len(s.tasks) == 8 and s.writes == ["seed", "push", "pr", "merge"]
+        assert len(s.tasks) == 9 and s.writes == ["seed", "push", "pr", "merge"]
         with locked(args.state / "flow") as log:
             expected = ["preflight", "provision", "implement", "freeze", "review-first", "review-second",
-                        "repair", "freeze", "review-first", "review-second", "build", "inspect-artifact",
-                        "observe", "dry-run", "assign", "measure", "assign", "measure",
+                        "share-reviews", "repair", "freeze", "review-first", "review-second", "share-reviews",
+                        "build", "inspect-artifact", "observe", "verify-local", "assign", "measure", "assign", "measure",
                         "independent-check", "adjudicate", "seed-integration", "push-branch", "open-pr", "pr-ci",
-                        "integrate", "read-main", "main-ci"]
+                        "integrate", "read-main", "main-ci", "prepare-promotion", "promote", "inspect-promotion",
+                        "independent-site-check", "restore", "inspect-restore", "close", "inspect-close"]
             requests = [e["data"] for e in log.events if e["action"] == "request"]
             assert [r["action"] for r in requests] == expected
             for name in ("sent", "accepted", "received"):
@@ -865,8 +1260,8 @@ def exercise(root, repo, anchor, approval):
                 assert keys == [fingerprint(r) for r in requests]
             assert all(e["data"]["method"] == "policy" for e in log.events if e["action"] == "sent")
         with locked(args.state / "v1") as log:
-            assert [e["action"] for e in log.events] == ["start", "consume", "plan", "admission-submitted",
-                                                        "admission", "claim", "finish", "claim", "finish"]
+            assert [e["action"] for e in log.events] == ["start", "consume", "plan", "colima-ready",
+                                                        "claim", "finish", "claim", "finish"]
         print("synthetic-chain-complete", flush=True)
 
 
@@ -884,11 +1279,19 @@ class ControllerChain(unittest.TestCase):
                            cases=[dict(id=k, steps=[step(k, n)]) for k, n in (("owner", 200), ("guest", 403))]))
         c["requirement"] = existing.put(root / "requirement.json", requirement)
         c["field"] = existing.put(root / "field.json", dict(sample="fixture"))
+        sample.manifest["intent"]["target"]["context"] = c["local"]["name"]
+        sample.old["target"] = sample.manifest["intent"]["target"]
+        previous = sample.manifest["intent"]["previous_release"]
+        previous["target"] = sample.old["target"]
+        previous["evidence"] = existing.put(root / "previous.json", sample.old)
         order = dict(sample.manifest, lane="private", control=c, before=None)
         anchor = existing.put(root / "flow.json", order)
         policy = grant(order, anchor)
         index = isolation(policy)
         for k, record in investigations(index).items():
+            if k == "billing":
+                for name, body in billing_sources(record, index).items():
+                    put(root / name, body)
             index["originals"][k] = existing.put(root / ("isolation-" + k + ".json"), record)
         policy["isolation"] = existing.put(root / "isolation.json", index)
         approved = existing.put(root / "grant.json", policy)

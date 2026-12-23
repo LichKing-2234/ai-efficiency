@@ -52,6 +52,9 @@ def parse():
         ("gate", "consume the challenge and recheck all evidence"),
     ):
         sub = commands.add_parser(name, help=description, allow_abbrev=False)
+        if name in ("plan", "admission", "status", "claim", "finish", "resume", "assure"):
+            sub.add_argument("--private-colima", action="store_true",
+                             help="isolated local evidence only, never a server admission or deployment gate")
         if name == "version":
             continue
         if name == "flow":
@@ -294,7 +297,14 @@ def run(args):
     if command == "assure":
         from delivery.assurance import assure
         return assure(args)
-    order = validate_order(read(args.order), starting=command == "start")
+    local = getattr(args, "private_colima", False)
+    order = validate_order(read(args.order), starting=command == "start", colima=local)
+    progress_type = Progress
+    if local:
+        from delivery.local_acceptance import LocalProgress, local_plan
+        progress_type = LocalProgress
+        if command == "plan":
+            return local_plan(args, order)
     if command == "start":
         return start(args, order)
     challenge = order.get("start", "initial")
@@ -305,7 +315,7 @@ def run(args):
     if command == "plan":
         return plan(args, order)
     with locked(args.state) as journal:
-        progress = Progress(order, journal)
+        progress = progress_type(order, journal)
         if command == "status":
             return dict(progress.summary(), head=journal.head, pending=progress.pending,
                         stopped=progress.stop,
@@ -313,6 +323,9 @@ def run(args):
                         and not progress.pending and not progress.stop and not progress.conflict else None)
         require(progress.conflict is None, "receipt-conflict")
         if command == "admission":
+            if local:
+                progress.change("colima-ready", read(args.receipt))
+                return dict(progress.summary(), head=journal.head)
             return admission(args, progress)
         if command == "claim":
             return progress.take(read(args.instance), args.write_case, args.write_step)

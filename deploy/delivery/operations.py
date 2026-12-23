@@ -3,15 +3,16 @@ import time
 from contextlib import contextmanager
 
 from .assurance import check_source
-from .common import Blocked, canonical, digest, fields, fingerprint, require, sha256
-from .field_port import FIELD_ACTIONS, FieldJob, field_adapter, field_result
+from .common import MAX_AGE, Blocked, canonical, digest, fields, fingerprint, require, sha256
+from .field_port import FIELD_ACTIONS, POST_ACTIONS, FieldJob, field_adapter, field_result
 from .flow import check_receipt, directory, raw_file, wire
 from .journal import locked, nonce
 from .private_order import SCM, WORKERS, folder, put
 
 
 EFFECTS = {**dict.fromkeys(FIELD_ACTIONS, "field"), **dict.fromkeys(WORKERS, "dispatch"),
-           "freeze": "freeze", "seed-integration": "seed", "push-branch": "push", "open-pr": "open",
+           "freeze": "freeze", "share-reviews": "share",
+           "seed-integration": "seed", "push-branch": "push", "open-pr": "open",
            "integrate": "merge",
            "pr-ci": "observe", "main-ci": "observe", "read-main": "read"}
 
@@ -116,6 +117,9 @@ class Operation:
         self.ctx.runner()
         if self.action in {"seed-integration", "push-branch", "open-pr", "integrate"}:
             self.ctx.check_app(self.scope["candidate"])
+        if self.action == "promote":
+            from .github import confirm_landing
+            confirm_landing(self)
         # An incomplete journal append or a restored log prefix cannot
         # silently turn an old effect into a fresh write.
         validate_permit(self.ctx, self.request, self.approval, int(time.time()))
@@ -152,11 +156,16 @@ class Operation:
     def proof(self, name, record):
         return self.retain(name + ".json", wire(record))
 
-    def result(self, data, evidence, *, worker=None, outcome="done"):
-        # A verifier obtains the proof anew. The completion clock is the
-        # executor's original observation time, never reset on restart.
-        at = self.terminal["at"] if self.terminal else int(time.time())
-        answer = dict(started_at=min(self.issued.values()), at=at, outcome=outcome,
+    def result(self, data, evidence, *, completed_at, worker=None, outcome="done"):
+        # Never move the provider's clock forward on discovery, restart or
+        # verification. CI can finish before we start observing the run.
+        started, now = min(self.issued.values()), int(time.time())
+        require(type(completed_at) is int and completed_at <= now
+                and (completed_at >= started or self.action in ("pr-ci", "main-ci"))
+                and (self.terminal or now <= completed_at + MAX_AGE), "stale-flow-receipt")
+        at = max(started, completed_at)
+        require(not self.terminal or at == self.terminal["at"], "native-original-conflict")
+        answer = dict(started_at=started, at=at, outcome=outcome,
                       data=data, evidence=evidence)
         if worker is not None:
             answer["worker"] = worker
@@ -178,6 +187,9 @@ class Operation:
         """No arbitrary command, entry point, URL or user-supplied event stream."""
         self.ctx.guard()
         if self.action in FIELD_ACTIONS:
+            if self.action in POST_ACTIONS:
+                from .promotion import check_handoff
+                check_handoff(self)
             field = field_adapter()
             job = FieldJob(self.ctx.root, self.ctx.repo, self.request, self.approval, self.ack, self.ctx.field)
             if verify:
@@ -186,13 +198,15 @@ class Operation:
                 result = field.perform(job)
             else:
                 result = field.original(job)
+            if result is not None:
+                self.proof("field-receipt", result)
             result = field_result(job, result)
         elif self.action in SCM:
             from .github import Github
             result = Github(self).observe(verify=verify)
         else:
             from .orca import Orca
-            require(self.action in WORKERS or self.action == "freeze", "unsupported-native-action")
+            require(self.action in WORKERS or self.action in ("freeze", "share-reviews"), "unsupported-native-action")
             result = Orca(self).observe(verify=verify)
         if result is None:
             return None

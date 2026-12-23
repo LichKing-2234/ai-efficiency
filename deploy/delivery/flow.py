@@ -112,6 +112,15 @@ class Receipt(NamedTuple):
     at: int
 
 
+def initial_scope(order, anchor, checkout, native):
+    scope = {k: order[k] for k in ("version", "lane", "id", "source", "release", "main",
+                                    "authority", "scm", "node")}
+    scope.update(anchor=anchor, target=order["intent"]["target"], base=order["intent"]["base"], repo=checkout)
+    if native:
+        scope.update(control=fingerprint(order["control"]), grant=native.grant, attempt=0)
+    return scope
+
+
 class Flow:
     """Walk the same dependency sequence on restart. Never run a recorded action again."""
 
@@ -130,12 +139,7 @@ class Flow:
         self.checkout = checkout_identity(repo, self.gitdir)
         self.link = (repo / ".git").lstat()
         self.inventory = inventory()
-        self.scope = {k: order[k] for k in ("version", "lane", "id", "source", "release", "main",
-                                           "authority", "scm", "node")}
-        self.scope.update(anchor=args.anchor, target=order["intent"]["target"],
-                          base=order["intent"]["base"], repo=self.checkout)
-        if self.native:
-            self.scope.update(control=fingerprint(order["control"]), grant=self.native.grant, attempt=0)
+        self.scope = initial_scope(order, args.anchor, self.checkout, self.native)
         self.files = {root / "flow.json": args.anchor}
         self.cursor = self.steps = self.v1_count = 0
         self.mapping_source = None
@@ -155,6 +159,8 @@ class Flow:
             self.fact(self.native.grant, self.native.policy["isolation"], self.native.isolation["inspector"],
                       self.scope["control"], *self.native.config["binaries"].values(),
                       self.native.config["requirement"], self.native.config["field"], *self.native.internal)
+            self.fact(*(anchor for name, anchor in self.native.inputs.items()
+                        if name.startswith(("approved-ci", "billing-"))))
             self.bind(self.native.config, self.native.policy, self.native.requirement, self.native.field,
                       self.native.isolation, self.native.config["default"])
             for kind, record in self.native.investigations.items():
@@ -670,6 +676,10 @@ class Flow:
         actor = record["actor"]
         if self.native:
             require(ack["at"] <= started and at <= self.native.policy["expires_at"], "stale-flow-receipt")
+            if action in ("pr-ci", "main-ci"):
+                completed = record["data"]["completed_at"]
+                require(type(completed) is int and completed <= received <= completed + MAX_AGE,
+                        "stale-flow-receipt")
             if worker:
                 from .peers import session
                 actor = fingerprint(session(record["worker"]))
@@ -715,6 +725,10 @@ class Flow:
     def cli(self, command, *, files=None, options=None):
         self.stage, self.pending, self.request = command, "local", None
         files, options = files or {}, dict(options or {})
+        if self.native and "order" in files and command != "start":
+            require(command in ("plan", "admission", "status", "claim", "finish", "resume", "assure"),
+                    "unsupported-native-action")
+            options["private-colima"] = True
         if command in ("start", "plan", "compare", "gate"):
             options["repo"] = str(self.repo)
         stateful = command not in ("resources", "compare", "assure")

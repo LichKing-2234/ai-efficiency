@@ -244,12 +244,13 @@ def distinct_sources(sources, senders):
 
 
 def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, acceptance=None,
-                  started=0, completed=0, renewed=False, review_observations=None, evidence=None):
+                  started=0, completed=0, renewed=False, review_observations=None, evidence=None,
+                  private_order=False):
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
             and not directory.resolve().is_relative_to(ROOT.parent.parent), "unsafe-review-directory")
     index = original(directory, "index.json", anchor)
-    fields(index, "version subject round sources shared_at decision")
+    fields(index, "version subject round sources shared_at decision" + (" validator" if private_order else ""))
     require(type(index["version"]) is int and index["version"] == 1
             and canonical(index["subject"]) == canonical(subject) and index["round"] == challenge,
             "wrong-review-round")
@@ -259,6 +260,7 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
     pairs = evidence if evidence is not None else ReviewEvidence(subject["tool"])
     for role in ROLES:
         source = check_source_record(sources[role])
+        require(not private_order or "mapping" in source, "missing-worker-mapping")
         receipt = original(directory, role + ".done.json", source["receipt"])
         report = original(directory, role + ".report.json", source["report"])
         check_report(report, source, subject)
@@ -274,14 +276,38 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         findings.update((role, key) for key in ids)
 
     distinct_sources(sources, senders)
-    # Two distinct admitted models also imply at least one differs from implementation.
+    # The ordinary v1 index has three sources. A private order independently
+    # reopens the fourth worker's native message, process mapping and report.
     require(models["first"] != models["second"], "same-review-model")
+    if private_order:
+        validator = check_source_record(index["validator"])
+        require("mapping" in validator and acceptance is not None, "missing-worker-mapping")
+        receipt = original(directory, "validator.done.json", validator["receipt"])
+        report = original(directory, "validator.report.json", validator["report"])
+        fields(report, "session taskId dispatchId subject at request round acceptance measurements verdict checks")
+        check_report(report, validator, subject)
+        require(validator["opened_at"] >= max(shared, completed) and report["round"] == challenge
+                and canonical(report["acceptance"]) == canonical(acceptance)
+                and digest(report["request"]) and digest(report["measurements"]) and report["verdict"] == "accept"
+                and type(report["checks"]) is dict and report["checks"].keys() == set(checks),
+                "wrong-acceptance-receipt")
+        for key, item in report["checks"].items():
+            fields(item, "positive negative check observed side_effects")
+            require(all(item[sign] == checks[key][sign] for sign in ("positive", "negative"))
+                    and len({review_text(item[k]) for k in ("check", "observed", "side_effects")}) == 3,
+                    "wrong-acceptance-receipt")
+        models["validator"] = admitted(receipt, validator, directory=directory, role="validator", at=report["at"])
+        senders.add(worker_message(receipt)[0])
+        distinct_sources(dict(sources, validator=validator), senders)
+        require(len(set(models.values())) == 4, "same-review-model")
     decision = original(directory, "decision.json", index["decision"])
     fields(decision, "subject round reports at verdict evidence resolutions" +
            (" acceptance" if acceptance is not None else ""))
     if acceptance is not None:
         require(decision["acceptance"] == acceptance and instant(decision["at"]) >= completed,
                 "wrong-acceptance-receipt")
+    if private_order:
+        require(validator["sealed_at"] <= decision["at"], "review-out-of-order")
     require(canonical(decision["subject"]) == canonical(subject) and decision["round"] == challenge
             and decision["reports"] == {k: s["report"] for k, s in sources.items()}
             and instant(decision["at"]) >= shared and decision["verdict"] == "accept"

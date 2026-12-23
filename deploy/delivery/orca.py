@@ -6,12 +6,12 @@ import time
 from pathlib import Path
 
 from .assurance import frozen_suite, git
-from .common import (Blocked, canonical, commit, decode, fields, fingerprint, identifier,
+from .common import (MAX_AGE, Blocked, canonical, commit, decode, fields, fingerprint, identifier,
                      require, sha256)
-from .flow import raw_file, wire
+from .flow import directory as private_directory, raw_file, wire
 from .native_process import invoke
-from .peers import (admitted, check_dispatch, check_report, check_source_record,
-                    review_text, session, worker_message, worker_time)
+from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_source_record,
+                    review_content, review_text, session, worker_message, worker_time)
 from .private_order import REVIEWERS, WORKERS, folder, put, suite_for
 
 
@@ -165,7 +165,16 @@ class Orca:
     @staticmethod
     def preflight(ctx):
         binding(ctx)
-        roots = {placement(ctx, role)[0] for role in ctx.config["workers"]}
+        roots = set()
+        for role, spec in ctx.config["workers"].items():
+            root, address = placement(ctx, role)
+            roots.add(root)
+            # Availability in the worktree catalog is necessary, but only
+            # worker-show and the matching worker_done prove actual admission.
+            catalog = call(ctx, "models", "--agent", spec["agent"], "--worktree", address,
+                           group="agent", full=False)
+            require(sum(row["id"] == spec["model"] for row in catalog["models"]) == 1,
+                    "unavailable-native-model")
         require(len(roots) == len(ctx.config["workers"]), "non-independent-worker")
         ctx.check_app(ctx.order["intent"]["base"])
 
@@ -188,7 +197,38 @@ class Orca:
             self.install(directory, name, implementation.read(name))
         proof = op.proof("freeze", dict(round=challenge, grant=self.ctx.grant, requirement=self.config["requirement"],
                                         source=source, suite=anchor, candidate=scope["candidate"]))
-        return op.result(dict(round=challenge, suite=anchor, implementation=source), proof)
+        return op.result(dict(round=challenge, suite=anchor, implementation=source), proof,
+                         completed_at=op.issued["freeze"])
+
+    def share(self):
+        """Release neither report to the common directory until both are sealed."""
+        op = self.op
+        jobs = {r: op.prior(self.args[r], {"review-" + r}) for r in ("first", "second")}
+        require(all(job.scope == self.scope for job in jobs.values()), "wrong-review-round")
+        sources = {r: j.terminal["data"]["source"] for r, j in jobs.items()}
+        sealed = max(src["sealed_at"] for src in sources.values())
+        if "share" not in op.issued:
+            self.check_blind()
+            after(sealed)
+            op.issue("share")
+        require(sealed < op.issued["share"], "review-out-of-order")
+        for role, job in jobs.items():
+            for kind in ("done", "mapping", "report"):
+                name = role + "." + kind + ".json"
+                self.install(self.directory, name, job.read(name))
+        # Publish a durable handoff only once both sets of bytes are present.
+        # A later judge dispatch cannot move the sharing clock forward.
+        marker = dict(round=self.scope["round"], sources=sources, released=op.issued["share"])
+        self.install(self.directory, "shared.json", wire(marker))
+        shared = int((self.directory / "shared.json").lstat().st_mtime)
+        require(op.issued["share"] <= shared <= int(time.time()), "review-out-of-order")
+        proof = op.proof("release", dict(marker, shared_at=shared))
+        return op.result(dict(shared_at=shared, **self.args), proof, completed_at=shared)
+
+    def check_blind(self):
+        private_directory(self.directory)
+        require(all(not name.startswith(("first.", "second.", "shared."))
+                    for name in os.listdir(self.directory)), "premature-review-release")
 
     def install(self, directory, name, raw):
         if self.op.queue.read_only:
@@ -209,10 +249,15 @@ class Orca:
             data.update(subject=subject(scope, scope["suite"]), round=scope["round"],
                         suite=suite_for(self.ctx.requirement, scope["start"], scope["candidate"], scope["tree"]))
         if role == "validator":
-            receipts = [op.prior(anchor, {"measure"}).terminal for anchor in self.args["measurements"]]
+            site = op.action == "independent-site-check"
+            source = "inspect-promotion" if site else "measure"
+            receipts = [op.prior(anchor, {source}).terminal for anchor in self.args["measurements"]]
             data.update(acceptance=self.args["acceptance"], receipts=receipts,
+                        stage="promoted-site" if site else "pre-merge",
                         measurements=fingerprint(self.args["measurements"]),
                         evidence=str(self.ctx.root / "field"))
+            if site:
+                data.update(promotion=op.previous("promote").terminal)
         if role == "judge":
             sources = self.args["sources"]
             evidence = {role: decode(raw_file(self.directory / (role + ".report.json"))) for role in sources}
@@ -221,7 +266,11 @@ class Orca:
                         validation=decode(validator.read("validator.report.json")),
                         reports={r: source["report"] for r, source in sources.items()})
         instructions = INSTRUCTIONS["review" if role in ("first", "second") else role]
-        return (BASE + "\n" + instructions + "\n").encode() + wire(data)
+        if op.action == "independent-site-check":
+            instructions += """\nCheck the actual restored-from-baseline site now running the promoted image.
+Check immutable image identity, the real integration commit, all separate read-only site observations
+and the side effects. Never reissue a measurement or write. Reject missing or pre-merge evidence."""
+        return (BASE + "\n" + instructions + "\n").encode() + canonical(data)
 
     @property
     def directory(self):
@@ -292,7 +341,10 @@ class Orca:
                 require(previous["taskId"] != task["id"] and previous["dispatchId"] != dispatch["id"]
                         and session(previous["session"]) != actor, "non-independent-worker")
                 if (self.role in REVIEWERS and WORKERS[old.action] in REVIEWERS
-                        and self.scope["round"] == old.scope["round"]):
+                        and WORKERS[old.action] != self.role
+                        and self.scope["attempt"] == old.scope["attempt"]):
+                    # A repair request still names the rejected round. The
+                    # attempt binds its new implementer to the next two reviews.
                     # Use the admitted, retained runtime for the earlier role,
                     # even if two agents had different configured names.
                     prior = decode(old.read("dispatch.json"))["runtime"]
@@ -321,14 +373,18 @@ class Orca:
                    mapping=op.proof(role + ".mapping", mapping(show)))
         check_source_record(src)
         admitted(row, src, directory=op.path, role=role, at=report["at"])
-        when = worker_time(row["created_at"], completion=True)[0]
-        require(opened <= report["at"] <= when <= sealed, "worker-out-of-order")
+        when = worker_time(row["created_at"], completion="T" in row["created_at"])[0]
+        end = worker_time(show["dispatch"]["completedAt"], completion=True)[0]
+        finished = worker_time(task["completed_at"], completion="T" in task["completed_at"])[0]
+        require(opened <= report["at"] <= min(when, finished, end)
+                and max(when, finished, end) <= sealed, "worker-out-of-order")
         op.proof("source", src)
         if not op.queue.read_only:
             op.event("orca", identifier(row["id"]), dict(dispatch=src["dispatchId"], receipt=done))
         proof = op.proof("task", dict(id=task["id"], dispatch=task["dispatch_id"], run=task["run_id"],
                                       spec=sha256(task["spec"].encode()), created_at=task["created_at"],
                                       completed_at=task["completed_at"], status=task["status"]))
+        require(sealed <= min(when, finished, end) + MAX_AGE, "stale-flow-receipt")
         return report, src, proof
 
     def project(self, report, source):
@@ -347,10 +403,14 @@ class Orca:
             return data
         check_report(report, source, subject(scope, scope["suite"]))
         if role in ("first", "second"):
-            require(report["round"] == scope["round"], "wrong-review-round")
-            for kind in ("done", "mapping", "report"):
-                name = role + "." + kind + ".json"
-                self.install(self.directory, name, op.read(name))
+            frozen = op.prior(self.args["freeze"], {"freeze"}).terminal["data"]
+            require(frozen["round"] == scope["round"] and frozen["suite"] == scope["suite"],
+                    "wrong-review-round")
+            check_initial(report, source, frozen["implementation"], scope["round"],
+                          renewed=False, acceptance=None, completed=None)
+            evidence = ReviewEvidence(scope["source"]["tool"])
+            review_content(report, self.ctx.requirement["oracle"]["requirements"], evidence, role)
+            evidence.verify(partial=True)
             return dict(source=source)
         require(report["request"] == op.key, "wrong-worker-spec")
         if role == "validator":
@@ -365,13 +425,24 @@ class Orca:
                         "missing-review-evidence")
                 proof = op.proof("ac-" + fingerprint(key)[7:], dict(ac=key, **item))
                 checks[key] = dict(positive=item["positive"], negative=item["negative"], evidence=proof)
-            return dict(acceptance=report["acceptance"], measurements=report["measurements"], checks=checks)
+            data = dict(acceptance=report["acceptance"], measurements=report["measurements"], checks=checks,
+                        model=decode(op.read("dispatch.json"))["runtime"]["model"])
+            if op.action == "independent-check":
+                for kind in ("done", "mapping", "report"):
+                    name = "validator." + kind + ".json"
+                    self.install(self.directory, name, op.read(name))
+                data["source"] = source
+            return data
         fields(report, "session taskId dispatchId subject at request decision")
         decision = report["decision"]
         require(decision["verdict"] == "accept" and decision["resolutions"] == []
                 and decision["at"] == report["at"], "independent-rejection")
+        release = op.previous("share-reviews")
+        require(release.scope["round"] == scope["round"], "wrong-review-round")
+        validation = op.prior(self.args["validation"], {"independent-check"})
         index = dict(version=1, subject=report["subject"], round=scope["round"], sources=self.args["sources"],
-                     shared_at=op.issued["dispatch"], decision=sha256(wire(decision)))
+                     shared_at=release.terminal["at"], validator=validation.terminal["data"]["source"],
+                     decision=sha256(wire(decision)))
         self.install(self.directory, "decision.json", wire(decision))
         self.install(self.directory, "index.json", wire(index))
         return dict(anchor=sha256(wire(index)))
@@ -379,8 +450,12 @@ class Orca:
     def observe(self, *, verify):
         if self.op.action == "freeze":
             return self.freeze()
+        if self.op.action == "share-reviews":
+            return self.share()
         binding(self.ctx)
         _, address = placement(self.ctx, self.role)
+        if self.role in ("first", "second"):
+            self.check_blind()
         spec = self.task_input()
         self.op.retain("spec", spec)
         settings = self.config["workers"][self.role]
@@ -392,7 +467,8 @@ class Orca:
             return None
         require(show["dispatch"]["status"] == task["status"] == "completed", "worker-rejected")
         report, source, proof = self.originals(task, show, actor, opened)
-        return self.op.result(self.project(report, source), proof, worker=actor)
+        end = worker_time(show["dispatch"]["completedAt"], completion=True)[0]
+        return self.op.result(self.project(report, source), proof, worker=actor, completed_at=end)
 
     def wait(self, seconds):
         # A peek never takes the coordinator's mail. Delayed, duplicate or

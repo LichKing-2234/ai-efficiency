@@ -152,10 +152,18 @@ def acceptance_artifact(order):
             "index": mapping["index"], "build": mapping["build"]}
 
 
-def validate_order(order, starting=False):
+def validate_order(order, starting=False, *, colima=False):
     if starting:
         fields(order, "version tool target base", "previous_release")
         commit(order["base"])
+    elif colima:
+        # This grammar is never admitted by a normal v1 command or its
+        # merge/gate. In particular there is no synthetic Pod or admission.
+        fields(order, "version tool target candidate image suite environment fixture cases start "
+                      "previous_release colima")
+        digest(order["start"])
+        from .local_acceptance import validate_site
+        validate_site(order)
     else:
         fields(order, "version tool target candidate image suite environment fixture cases probe reserve",
                "start distribution admission previous_release")
@@ -224,6 +232,9 @@ def reserved(order, internal=()):
     result = {fingerprint(order), fingerprint(order["target"]), fingerprint([]), *internal}
     result.update(order[k] for k in names if k in order)
     result.update(order.get("admission", {}).values())
+    if "colima" in order:
+        result.update((fingerprint(order["colima"]), order["colima"]["field"],
+                       fingerprint(order["colima"]["capacity"])))
     if "cases" in order:
         result.add(fingerprint([case["id"] for case in order["cases"]]))
     result.update(step["expect"] for case in order.get("cases", []) for step in case["steps"]

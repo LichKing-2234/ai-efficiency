@@ -186,7 +186,10 @@ def trial_projection(subject, trials):
 def application_artifacts(order, artifact):
     """Business identities shared by flow and assurance. order.tool binds the tool revision."""
     facts = {order["fixture"], order["suite"], order["environment"], order["image"],
-             order["previous_release"]["image"], *artifact.values(), *order["admission"].values()}
+             order["previous_release"]["image"], *artifact.values()}
+    if "colima" in order:
+        return facts | {fingerprint(order["colima"]), order["colima"]["field"]}
+    facts.update(order["admission"].values())
     for group in ("containers", "initContainers"):
         facts.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
     return facts
@@ -265,7 +268,8 @@ def application_suite(raw, order, tool):
 
 def application(args, tool, spec, evidence):
     """Bind an independently frozen suite to a completed, formal pre-merge v1 journal."""
-    order = validate_order(read(args.order))
+    local = getattr(args, "private_colima", False)
+    order = validate_order(read(args.order), colima=local)
     suite = application_suite(Path(args.application).read_bytes(), order, tool)
     repo = Path(args.repo).resolve(strict=True)
     require(repo.is_dir() and not repo.samefile(ROOT.parent.parent), "wrong-application-repo")
@@ -276,7 +280,11 @@ def application(args, tool, spec, evidence):
     subject = {"version": 1, "scope": "application", "commit": order["candidate"], "tree": tree,
                "criteria": order["suite"], "tool": tool["tool"]}
     with locked(args.state) as journal:
-        progress = Progress(order, journal)
+        if local:
+            from .local_acceptance import LocalProgress
+            progress = LocalProgress(order, journal)
+        else:
+            progress = Progress(order, journal)
         require(progress.baseline is not None and progress.admission is not None,
                 "formal-acceptance-required")
         require(checkout_identity(repo, gitdir) == progress.start["comparison"]["repo"],
@@ -298,12 +306,13 @@ def application(args, tool, spec, evidence):
         reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round),
                                 checks=suite["requirements"], acceptance=receipt,
                                 started=events[0]["at"], completed=events[-1]["at"], renewed=renewed,
-                                review_observations=observations, evidence=evidence)
+                                review_observations=observations, evidence=evidence, private_order=local)
         refs = application_references(tool, spec, suite, progress, observations, responses=evidence.responses)
     return subject, receipt, reviews, refs
 
 
 def assure(args):
+    require(not getattr(args, "private_colima", False) or args.application, "usage")
     business = (args.application, args.repo, args.order, args.state)
     if any(value is not None for value in business):
         require(all(business), "usage")
@@ -351,6 +360,8 @@ def assure(args):
               "quality": "offline-only" if args.offline else "evidence-consistent",
               "tool_requirements": spec["requirements"], "trials": trials, "reviews": reviews,
               "issuer_authenticated": False, "application_executed": False}
+    if getattr(args, "private_colima", False):
+        result["quality"] = "private-colima-evidence-consistent"
     if args.trial_digests:
         # Share only identities from this invocation, including replies that
         # disappeared in the projection to controls and killed mutations.
