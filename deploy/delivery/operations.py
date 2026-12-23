@@ -156,10 +156,9 @@ class Operation:
                     "wrong-native-receipt")
             if self.action == "read-main":
                 self.check_activity_deadline(at)
-            if self.action in SCM:
-                require(at <= value["at"] + MAX_AGE, "stale-flow-receipt")
-                if self.action in ("pr-ci", "main-ci") and "completed.json" in self.items:
-                    require(at <= value["data"]["completed_at"] + MAX_AGE, "stale-flow-receipt")
+            require(at <= value["at"] + MAX_AGE, "stale-flow-receipt")
+            if self.action in ("pr-ci", "main-ci") and "completed.json" in self.items:
+                require(at <= value["data"]["completed_at"] + MAX_AGE, "stale-flow-receipt")
             validate_permit(self.ctx, self.request, self.approval, value["started_at"])
             if self.action in WORKERS:
                 require(wire(value["data"]["source"]) == self.read("source.json")
@@ -184,6 +183,10 @@ class Operation:
     def write(self, name, value):
         require(not self.queue.read_only and self is self.queue.last, "native-read-only")
         at = int(time.time())
+        if name == "terminal":
+            # A provider read can cross the order boundary. Keep its evidence
+            # and issuance fence, but do not journal a late terminal.
+            self.ctx.active(at)
         self.apply(name, value, at)
         self.queue.log.append(name, dict(request=self.key, operation=self.operation, value=value), at)
 

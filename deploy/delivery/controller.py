@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from .common import (MAX_AGE, UNAVAILABLE, Blocked, canonical, digest, fields, fingerprint,
                      record_digests, require, sha256)
 from .field_port import FIELD_ACTIONS, field_adapter
-from .flow import LIMIT, advance, directory, frame, initial_scope, raw_file, wire
+from .flow import LIMIT, advance, clock_refusal, directory, frame, initial_scope, raw_file, wire
 from .journal import Journal, locked
 from .operations import Queue, header, ledger, seal_record, validate_permit
 from .private_order import PrivateOrder, folder, put
@@ -220,7 +220,9 @@ def authority(ctx, message):
                 with deciding(log, key, permit, job):
                     # Do not contact the provider again after the original
                     # receipt window. A slow read is checked again below.
-                    require(int(time.time()) <= receipt_deadline(job), "stale-flow-receipt")
+                    now = int(time.time())
+                    ctx.active(now)
+                    require(now <= receipt_deadline(job), "stale-flow-receipt")
                     original = seal_original(job)
                     require(canonical(original) == canonical(job.terminal), "unanchored-original")
                     # Sample the authority clock only after its own complete provider read.
@@ -351,6 +353,10 @@ def checkpoint(ctx, earlier):
                     for key in ("spec", "dispatch.json", "launch.json", "field-receipt.json"):
                         if key in op.items:
                             ctx.internal.add(op.items[key])
+            elif name == "stops":
+                # Flow may have synced its rejection after both peers succeeded
+                # but before the driver could record its own stop.
+                failure = failure or clock_refusal(log, tips.get("flow"))
             if name in ("authority", "executor"):
                 retain_internal(ctx, log)
             tips[name] = log.head
@@ -464,7 +470,7 @@ def drive(ctx, args, log):
         require(prior == tips, "native-history-conflict")
     require(current.head is None or current.head == tips.get("flow"), "wrong-flow-head")
     current.head = tips.get("flow")
-    # A peer may have synced its decision just before losing the reply or
+    # A peer or flow may have synced its decision just before losing the reply or
     # the driver. Never reopen either channel or append a second stop for it.
     if refused and not args.status:
         raise Blocked(refused, **summary(dict(head=current.head), ctx, log))
