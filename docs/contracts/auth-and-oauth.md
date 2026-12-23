@@ -316,7 +316,9 @@ explicit loopback or private IP and a port distinct from public HTTP and
 metrics. Startup with the flag enabled requires a usable TLS certificate and
 key, the trust and credential mounts below, a fixed tenant, Bot and issuer,
 and a configured directory source and snapshot age. Startup exits if the
-enabled listener cannot be configured or bound. The listener drains on the
+enabled listener cannot be configured or bound. The listener uses a separate,
+bounded pool with the existing PostgreSQL identity and requires a UTF8
+database. The private lookup adds no schema requirement. The listener drains on the
 same shutdown signal as the other AE listeners. TLS key pairs are loaded at
 start and rotated by restarting the configured instance.
 
@@ -365,7 +367,10 @@ persists for 125 seconds, covering the maximum reissue window, assertion
 lifetime and five seconds of deployment clock-skew budget. All replicas
 must use the same namespace and preserve markers over that interval.
 Redis errors and duplicate reservations deny access. A reissue carries the
-same reference even when its `jti` changes. The service returns
+same reference even when its `jti` changes. Each replica admits up to two
+concurrent private lookups without queuing and limits new lookups to four
+per second with a burst of two. Saturation fails as `503 unavailable` before
+reserving the callback. The service returns
 `Cache-Control: no-store` without issuing an AE session or opening a Relay
 session. Optional usage requests return an unavailable status after successful
 identity verification. Credentials, assertions,

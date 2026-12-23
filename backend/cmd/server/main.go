@@ -742,7 +742,14 @@ func main() {
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
 	srv := newHTTPServer(addr, r, cfg.Server)
 	metricsSrv := newMetricsServer(cfg.Metrics.ListenAddress, metrics.Handler(), cfg.Server)
-	privateSrv, err := newTiboIdentityServer(cfg, entClient, authStateStore)
+	tiboClient, err := newTiboIdentityClient(cfg)
+	if err != nil {
+		logger.Fatal("configure Tibo identity database pool", zap.Error(err))
+	}
+	if tiboClient != nil {
+		defer tiboClient.Close()
+	}
+	privateSrv, err := newTiboIdentityServer(cfg, tiboClient, authStateStore)
 	if err != nil {
 		logger.Fatal("configure Tibo identity private listener", zap.Error(err))
 	}

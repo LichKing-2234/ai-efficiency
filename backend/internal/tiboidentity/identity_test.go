@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directoryoffboardingaction"
+	"github.com/ai-efficiency/backend/ent/directorysource"
 	"github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/authstate"
 	"github.com/ai-efficiency/backend/internal/directoryfacts"
@@ -24,6 +27,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -36,6 +40,7 @@ type fixture struct {
 	t      *testing.T
 	cfg    Config
 	db     *ent.Client
+	dsn    string
 	store  *authstate.RedisStore
 	redis  *miniredis.Miniredis
 	key    *rsa.PrivateKey
@@ -47,18 +52,19 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	ctx := context.Background()
-	db := testdb.Open(t)
+	db, dsn := testdb.OpenWithDSN(t)
 	dir := t.TempDir()
 	cfg := Config{
 		Enabled: true, Tenant: "test-tenant", BotID: "test-bot", Issuer: "urn:example:staticspaces:synthetic",
 		BearerFile: filepath.Join(dir, "quota-token"), JWKSFile: filepath.Join(dir, "issuer.jwks"),
 		KeyTrustUntil: time.Now().Add(time.Hour), SnapshotMaxAge: time.Hour,
+		lookupLimiter: rate.NewLimiter(rate.Inf, 0),
 	}
 	if err := os.WriteFile(cfg.BearerFile, []byte(fixtureBearer), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	server := miniredis.RunT(t)
-	f := &fixture{t: t, cfg: cfg, db: db, redis: server, key: fixtureKey(t)}
+	f := &fixture{t: t, cfg: cfg, db: db, dsn: dsn, redis: server, key: fixtureKey(t)}
 	f.store = f.replayStore(t)
 	f.setKeys(jwk("old", f.key))
 	source := db.DirectorySource.Create().SetName("Synthetic Company").SetEnabled(true).SetDsl("{}").SaveX(ctx)
@@ -405,14 +411,35 @@ func TestIdentityReconcilesCurrentAccount(t *testing.T) {
 	call("inactive-directory-member", 403, "inactive")
 	f.db.DirectoryMember.UpdateOneID(f.member.ID).SetStatus("active").SetMatchedUserID(f.user.ID + 10).ExecX(ctx)
 	call("conflicting-directory-binding", 409, "conflict")
-	// With competing case variants the sync writer withholds a unique ID.
-	f.db.User.Create().SetUsername("alice-variant").SetEmail("Alice@example.com").SetAuthSource(user.AuthSourceOidc).ExecX(ctx)
+	f.db.DirectoryMember.UpdateOneID(f.member.ID).SetMatchedUserID(f.user.ID).ExecX(ctx)
+	// A new case variant can appear after Directory Sync recorded an exact match.
+	variant := f.db.User.Create().SetUsername("alice-variant").SetEmail("Alice@example.com").SetAuthSource(user.AuthSourceOidc).SaveX(ctx)
+	call("duplicate-with-still-exact-snapshot-pointer", 409, "conflict")
 	f.db.DirectoryMember.UpdateOneID(f.member.ID).ClearMatchedUserID().ExecX(ctx)
 	call("duplicate-directory-account", 409, "conflict")
+	f.db.User.DeleteOneID(variant.ID).ExecX(ctx)
 	f.db.DirectoryMember.UpdateOneID(f.member.ID).SetMatchedUserID(f.user.ID).ExecX(ctx)
-	f.db.User.UpdateOneID(f.user.ID).SetEmail("renamed@example.com").ExecX(ctx)
-	call("exact-email-mismatch", 409, "conflict")
+	f.db.User.UpdateOneID(f.user.ID).SetEmail("Alice@example.com").ExecX(ctx)
+	call("normalized-email-is-not-an-exact-match", 409, "conflict")
 	f.db.User.UpdateOneID(f.user.ID).SetEmail(fixtureEmail).ExecX(ctx)
+	call("unique-exact-email-restored", 200, "verified")
+	padded := f.db.User.Create().SetUsername("alice-padded").SetEmail(" Alice@example.com ").SetAuthSource(user.AuthSourceOidc).SaveX(ctx)
+	call("duplicate-with-normalized-space-and-case", 409, "conflict")
+	f.db.User.DeleteOneID(padded.ID).ExecX(ctx)
+	for index, alias := range []string{"\tAlice@example.com\t", "\u00a0Alice@example.com\u00a0", "\u2003Alice@example.com\u202f"} {
+		padded = f.db.User.Create().SetUsername("alice-unicode-space").SetEmail(alias).SetAuthSource(user.AuthSourceOidc).SaveX(ctx)
+		call(fmt.Sprintf("duplicate-unicode-whitespace-%d", index), 409, "conflict")
+		f.db.User.DeleteOneID(padded.ID).ExecX(ctx)
+	}
+	otherSource := f.db.DirectorySource.Create().SetName("other synthetic source").
+		SetScope(directorysource.ScopeFullCompany).SetEnabled(true).SetDsl("{}").SaveX(ctx)
+	f.db.DirectorySource.UpdateOneID(otherSource.ID).SetLastSuccessfulRunID(f.run.ID).ExecX(ctx)
+	call("same-snapshot-claimed-by-two-sources", 409, "conflict")
+	otherRun := f.db.DirectorySyncRun.Create().SetSourceID(otherSource.ID).SetMode("apply").
+		SetStatus("completed").SetCompletedAt(time.Now()).SaveX(ctx)
+	f.db.DirectorySource.UpdateOneID(otherSource.ID).SetLastSuccessfulRunID(otherRun.ID).ExecX(ctx)
+	call("new-current-source-conflicts-with-fixed-source", 409, "conflict")
+	f.db.DirectorySource.UpdateOneID(otherSource.ID).SetDeleted(true).ExecX(ctx)
 	f.db.DirectoryMember.UpdateOneID(f.member.ID).SetEmailNormalized("bob@example.org").ExecX(ctx)
 	call("missing-member", 404, "missing")
 	f.db.DirectoryMember.UpdateOneID(f.member.ID).SetEmailNormalized(fixtureEmail).ExecX(ctx)
@@ -427,4 +454,106 @@ func TestIdentityReconcilesCurrentAccount(t *testing.T) {
 	f.db.DirectorySource.UpdateOneID(f.cfg.DirectorySource).SetEnabled(true).ExecX(ctx)
 	f.db.DirectorySyncRun.Create().SetSourceID(f.cfg.DirectorySource).SetMode("apply").SetStatus("failed").SaveX(ctx)
 	call("newer-failed-apply", 503, "unavailable")
+}
+
+func TestPrivateLookupRejectsQueueAndBoundsBlockedReads(t *testing.T) {
+	f := newFixture(t)
+	mux := f.mux(t, f.cfg, f.store)
+	control, err := sql.Open("postgres", f.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	lock, err := control.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.ExecContext(context.Background(), `LOCK TABLE users IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+
+	request := func(ref string) *http.Request {
+		raw := sign(t, f.claims(ref), assertionType, "old", jwt.SigningMethodRS256, f.key)
+		r := httptest.NewRequest(http.MethodPost, "https://ae.example.test"+Path, bytes.NewReader(requestBody(f.cfg.Tenant, fixtureUser, raw)))
+		r.Header.Set("Authorization", "Bearer "+fixtureBearer)
+		r.Header.Set("Content-Type", "application/json")
+		return r
+	}
+	slowA, slowB, excess := request("slow-a"), request("slow-b"), request("excess")
+	type result struct {
+		code    int
+		elapsed time.Duration
+	}
+	done := make(chan result, LookupConcurrency)
+	for _, r := range []*http.Request{slowA, slowB} {
+		go func(r *http.Request) {
+			start := time.Now()
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			done <- result{w.Code, time.Since(start)}
+		}(r)
+	}
+
+	// Wait until both lookups are blocked on the Users relation.
+	deadline := time.Now().Add(180 * time.Millisecond)
+	for {
+		var waiting int
+		err := control.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+   AND wait_event_type='Lock' AND query LIKE '%CASE WHEN pg_catalog.octet_length%'`).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting == LookupConcurrency {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected blocked lookups, saw %d", waiting)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	w := httptest.NewRecorder()
+	start := time.Now()
+	mux.ServeHTTP(w, excess)
+	if w.Code != http.StatusServiceUnavailable || time.Since(start) >= 120*time.Millisecond {
+		t.Fatalf("overload was not rejected without queuing: %d in %v", w.Code, time.Since(start))
+	}
+	var available int
+	if err := control.QueryRow(`SELECT id FROM directory_sources WHERE id=$1`, f.cfg.DirectorySource).Scan(&available); err != nil || available != f.cfg.DirectorySource {
+		t.Fatalf("unrelated query failed with both private slots blocked: %d %v", available, err)
+	}
+	for range LookupConcurrency {
+		select {
+		case got := <-done:
+			if got.code != http.StatusServiceUnavailable || got.elapsed < 200*time.Millisecond || got.elapsed >= 650*time.Millisecond {
+				t.Fatalf("blocked request did not fail in its SQL/transaction budget: %+v", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked request did not return")
+		}
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	// An overload rejection does not reserve the callback. A subsequent retry is safe.
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, request("excess"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("lookup did not recover after releasing both slots: %d", w.Code)
+	}
+}
+
+func TestPrivateLookupRateLimitIsSeparateFromConcurrency(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.cfg
+	cfg.lookupLimiter = rate.NewLimiter(0, 1)
+	limited := f.mux(t, cfg, f.store)
+	open := f.mux(t, f.cfg, f.store)
+	proof := func(ref string) []byte {
+		return requestBody(cfg.Tenant, fixtureUser, sign(t, f.claims(ref), assertionType, "old", jwt.SigningMethodRS256, f.key))
+	}
+	issue(t, limited, fixtureBearer, proof("first-rate"), 200, "verified")
+	retry := proof("throttled-rate")
+	issue(t, limited, fixtureBearer, retry, 503, "unavailable")
+	issue(t, open, fixtureBearer, retry, 200, "verified")
 }

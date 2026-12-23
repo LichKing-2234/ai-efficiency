@@ -17,12 +17,15 @@ import (
 
 	"github.com/ai-efficiency/backend/internal/authstate"
 	"github.com/ai-efficiency/backend/internal/directoryfacts"
+	"golang.org/x/time/rate"
 )
 
 const (
-	Path            = "/api/v1/identity/wecom/resolve"
-	maxRequestBytes = 8192
-	maxAssertionAge = time.Minute
+	LookupConcurrency = 2
+	lookupRate        = 4
+	Path              = "/api/v1/identity/wecom/resolve"
+	maxRequestBytes   = 8192
+	maxAssertionAge   = time.Minute
 	// Cover the issuer's last permitted reissue, the verifier's maximum
 	// assertion lifetime, and the deployment clock-skew budget.
 	replayRetention = time.Minute + maxAssertionAge + 5*time.Second
@@ -42,12 +45,15 @@ type Config struct {
 	DirectorySource int
 	SnapshotMaxAge  time.Duration
 	UsageLocation   *time.Location
+	lookupLimiter   *rate.Limiter
 }
 
 type endpoint struct {
 	config    Config
 	directory *directoryfacts.Store
 	replay    *authstate.RedisStore
+	slots     chan struct{}
+	limiter   *rate.Limiter
 }
 
 // Register mounts one route on a dedicated private TLS listener's mux.
@@ -70,7 +76,11 @@ func Register(private *http.ServeMux, cfg Config, directory *directoryfacts.Stor
 	if _, err := cfg.publicKeys(now); err != nil {
 		return err
 	}
-	h := &endpoint{config: cfg, directory: directory, replay: replay}
+	limiter := cfg.lookupLimiter
+	if limiter == nil {
+		limiter = rate.NewLimiter(lookupRate, LookupConcurrency)
+	}
+	h := &endpoint{config: cfg, directory: directory, replay: replay, slots: make(chan struct{}, LookupConcurrency), limiter: limiter}
 	private.HandleFunc("POST "+Path, h.resolve)
 	return nil
 }
@@ -171,6 +181,18 @@ func (h *endpoint) resolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeStatus(w, http.StatusForbidden, "unauthorized")
+		return
+	}
+
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		writeStatus(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+	if !h.limiter.Allow() {
+		writeStatus(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
 

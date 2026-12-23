@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -11,6 +14,7 @@ import (
 	"strconv"
 	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/internal/authstate"
 	"github.com/ai-efficiency/backend/internal/config"
@@ -81,4 +85,31 @@ func newTiboIdentityServer(cfg *config.Config, client *ent.Client, replay *auths
 	server.ReadTimeout = time.Duration(cfg.Server.RequestTimeoutSeconds) * time.Second
 	server.WriteTimeout = server.ReadTimeout
 	return server, nil
+}
+
+// Use the existing application identity with a separate bounded pool so an
+// admitted private lookup cannot take an ordinary API database slot.
+func newTiboIdentityClient(cfg *config.Config) (*ent.Client, error) {
+	if !cfg.TiboIdentity.Enabled {
+		return nil, nil
+	}
+	db, err := sql.Open("postgres", cfg.DB.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("open private lookup pool: %w", err)
+	}
+	db.SetMaxOpenConns(tiboidentity.LookupConcurrency)
+	db.SetMaxIdleConns(tiboidentity.LookupConcurrency)
+	db.SetConnMaxLifetime(time.Duration(cfg.DB.ConnMaxLifetime) * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var encoding string
+	if err := db.QueryRowContext(ctx, "SHOW server_encoding").Scan(&encoding); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("read private lookup database encoding: %w", err)
+	}
+	if encoding != "UTF8" {
+		db.Close()
+		return nil, errors.New("private identity lookup requires UTF8")
+	}
+	return ent.NewClient(ent.Driver(entsql.OpenDB("postgres", db))), nil
 }

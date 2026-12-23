@@ -148,6 +148,15 @@ for lookup failures. It returns `400 invalid_request` for invalid input,
 for out-of-scope identity or invalid proof. Replay returns `409 conflict`.
 Each request uses fresh proof and snapshot reads.
 
+The private lookup checks the normalized email against current local accounts
+inside the same read-only repeatable-read transaction. PostgreSQL returns at
+most two records containing the account ID, email and login policy. The key
+matches Directory Sync's Unicode simple lowercase and whitespace trimming
+independently of the database locale. A verified identity still requires
+exact signed email bytes, the sole account ID to match the snapshot binding,
+and the configured source to be current and unambiguous. The transaction has
+a short statement and request deadline. A timeout returns `503 unavailable`.
+
 An authenticated Quota request with `include_usage: true` receives
 `usage.status=unavailable` after successful identity verification. AE retains
 the verified identity and omits `total_requests`. If an IANA `usage_timezone`

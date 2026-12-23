@@ -6,6 +6,8 @@ import (
 	"errors"
 	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
+
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorymember"
 	"github.com/ai-efficiency/backend/ent/directoryoffboardingaction"
@@ -22,6 +24,8 @@ var (
 	errTiboSnapshotUnavailable = errors.New("Tibo directory snapshot unavailable")
 )
 
+const tiboAccountTimeout = 350 * time.Millisecond
+
 type TiboAccount struct {
 	Snapshot Snapshot
 	UserID   int
@@ -33,11 +37,21 @@ func (s *Store) ResolveTiboAccount(ctx context.Context, sourceID int, maxAge tim
 	if s == nil || s.client == nil {
 		return TiboAccount{}, errTiboSnapshotUnavailable
 	}
+	ctx, cancel := context.WithTimeout(ctx, tiboAccountTimeout)
+	defer cancel()
 	tx, err := s.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return TiboAccount{}, err
 	}
 	defer tx.Rollback()
+
+	_, err = tx.Client().DirectorySource.Query().Where(directorysource.IDEQ(sourceID)).
+		Aggregate(func(*entsql.Selector) string {
+			return "pg_catalog.set_config('statement_timeout', '250ms', true)"
+		}).String(ctx)
+	if err != nil {
+		return TiboAccount{}, errTiboSnapshotUnavailable
+	}
 
 	account, err := New(tx.Client()).resolveTiboAccount(ctx, sourceID, maxAge, email)
 	if err != nil {
@@ -54,14 +68,28 @@ func (s *Store) resolveTiboAccount(ctx context.Context, sourceID int, maxAge tim
 	if err != nil {
 		return TiboAccount{}, err
 	}
-	if !ok || view.Snapshot().SourceID != sourceID {
+	if !ok {
 		return TiboAccount{}, errTiboSnapshotUnavailable
 	}
 	snapshot := view.Snapshot()
+	if snapshot.SourceID != sourceID {
+		return TiboAccount{}, ErrTiboConflict
+	}
 	enabled, err := s.client.DirectorySource.Query().
 		Where(directorysource.IDEQ(sourceID), directorysource.EnabledEQ(true)).Exist(ctx)
 	if err != nil || !enabled {
 		return TiboAccount{}, errTiboSnapshotUnavailable
+	}
+
+	conflictingSource, err := s.client.DirectorySource.Query().Where(
+		directorysource.IDNEQ(sourceID), directorysource.EnabledEQ(true), directorysource.DeletedEQ(false),
+		directorysource.ScopeEQ(directorysource.ScopeFullCompany), directorysource.LastSuccessfulRunIDEQ(snapshot.RunID),
+	).Exist(ctx)
+	if err != nil {
+		return TiboAccount{}, err
+	}
+	if conflictingSource {
+		return TiboAccount{}, ErrTiboConflict
 	}
 	run, err := s.client.DirectorySyncRun.Query().
 		Where(directorysyncrun.SourceIDEQ(sourceID), directorysyncrun.ModeEQ(directorysyncrun.ModeApply)).
@@ -92,21 +120,24 @@ func (s *Store) resolveTiboAccount(ctx context.Context, sourceID int, maxAge tim
 		return TiboAccount{}, ErrTiboInactive
 	}
 
-	account, err := s.client.User.Query().Where(user.EmailEQ(email)).Select(user.FieldLoginPolicy).Only(ctx)
-	if ent.IsNotFound(err) && member.MatchedUserID == nil {
-		return TiboAccount{}, ErrTiboMissing
-	}
-	if ent.IsNotFound(err) || ent.IsNotSingular(err) {
-		return TiboAccount{}, ErrTiboConflict
-	}
+	// Match the local directory's normalization to detect competing
+	// subjects without treating a normalized spelling as proof of identity.
+	accounts, err := s.client.User.Query().Where(func(users *entsql.Selector) {
+		users.Where(entsql.P(func(b *entsql.Builder) {
+			b.WriteString(tiboEmailKeySQL(users.C(user.FieldEmail))).WriteOp(entsql.OpEQ).Arg(NormalizeEmail(email))
+		}))
+	}).Select(user.FieldEmail, user.FieldLoginPolicy).Limit(2).All(ctx)
 	if err != nil {
 		return TiboAccount{}, err
 	}
-	// The sync writer sets this pointer only after a unique case-insensitive
-	// match. Never promote a new exact-email account over a missing or stale binding.
-	if member.MatchedUserID == nil || *member.MatchedUserID != account.ID {
+	if len(accounts) == 0 && member.MatchedUserID == nil {
+		return TiboAccount{}, ErrTiboMissing
+	}
+	if len(accounts) != 1 || accounts[0].Email != email ||
+		member.MatchedUserID == nil || *member.MatchedUserID != accounts[0].ID {
 		return TiboAccount{}, ErrTiboConflict
 	}
+	account := accounts[0]
 
 	person, err := s.client.User.Query().Where(user.IDEQ(account.ID), notOrganizationAccountIdentity()).Exist(ctx)
 	if err != nil {
