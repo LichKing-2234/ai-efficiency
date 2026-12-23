@@ -15,7 +15,7 @@ from .billing import RUNNER
 from .common import ROOT, Blocked, canonical, commit, decode, fingerprint, require, sha256
 from .flow import wire
 from .native_process import github_status, invoke, program, temporary_github_read
-from .operations import pending_original
+from .operations import original_deadline, pending_original
 from .private_order import JOBS, WORKFLOW, natural, prefix_of
 from .public_order import RED, RED_TREE, REPOSITORY, REPOSITORY_ID, TITLE, public, validate_baseline, verify_checks
 from .workflow import revision
@@ -36,7 +36,14 @@ def activity_record(row):
 def github_command(ctx, name, args, **options):
     """Enforce access stops before any endpoint-specific fallback or retry."""
     result = invoke(ctx, name, args, **options)
-    return result, github_status(name, result) if result.returncode else set()
+    watch = name == "gh" and args[:2] == ["run", "watch"]
+    return result, github_status(name, result, watch=watch) if result.returncode or name == "gh" else set()
+
+
+def check_read(result, codes):
+    if result.returncode:
+        require(temporary_github_read(result, codes), "github-read-failed")
+        raise Blocked("native-read-unavailable")
 
 
 def api(ctx, endpoint, *, method="GET", data=None):
@@ -47,10 +54,10 @@ def api(ctx, endpoint, *, method="GET", data=None):
     if data is not None:
         args += ["--input", "-"]
     result, codes = github_command(ctx, "gh", args, data=wire(data) if data is not None else None)
-    if result.returncode:
-        if method == "GET" or endpoint == "graphql":  # fixed branch protection query
-            require(temporary_github_read(result, codes), "github-read-failed")
-        elif codes.intersection({b"400", b"404", b"405", b"409", b"422"}):
+    if method == "GET" or endpoint == "graphql":  # fixed branch protection query
+        check_read(result, codes)
+    elif result.returncode:
+        if any(code.startswith(b"4") for code in codes):
             raise Blocked("github-write-denied")
         raise Blocked("native-read-unavailable")
     return decode(result.stdout)
@@ -77,10 +84,10 @@ def verify_red_build(ctx):
             == [("completed", "success")], "missing-red-build")
     # The job log contains terminal escapes. Capture in a private pipe only
     # and extract a single digest group. No log streaming, echo or storage.
-    record, _ = github_command(ctx, "gh", ["api", "--hostname", "github.com", "--allow-escape-sequences",
-                                           "repos/" + REPOSITORY + path + "/logs"])
-    require(not record.returncode and public_baseline.build_index(record.stdout) == ctx.baseline["index"],
-            "wrong-red-digest")
+    record, codes = github_command(ctx, "gh", ["api", "--hostname", "github.com", "--allow-escape-sequences",
+                                               "repos/" + REPOSITORY + path + "/logs"])
+    check_read(record, codes)
+    require(public_baseline.build_index(record.stdout) == ctx.baseline["index"], "wrong-red-digest")
 
 
 def protection(ctx, expected):
@@ -332,15 +339,19 @@ def observed_jobs(op):
             if "job-" + name + ".json" in op.items]
 
 
-def pending_ci(op):
+def ci_completion(op):
     # A completed run can appear before the job index. All four validated
     # clocks take precedence even after interruption before terminal append.
     if op.terminal:
-        pending_original(op.terminal["data"]["completed_at"])
+        return op.terminal["data"]["completed_at"]
     known = observed_jobs(op)
     if len(known) == len(JOBS):
-        pending_original(max(timestamp(j["completed_at"]) for j in known))
-    pending_original(timestamp(decode(op.read("completed.json"))["updated_at"]))
+        return max(timestamp(j["completed_at"]) for j in known)
+    return timestamp(decode(op.read("completed.json"))["updated_at"])
+
+
+def pending_ci(op):
+    pending_original(ci_completion(op))
 
 
 def ci_data(op, run, jobs, trigger, *, partial=False, known=()):
@@ -459,22 +470,24 @@ class Github:
         query = urlencode(dict(ref=ref, per_page=100))
         rows = self.get("/activity?" + query)
         require(type(rows) is list and len(rows) <= 2, "wrong-github-activity")
-        if not rows and kind == "pr_merge" and self.op.action in ("integrate", "read-main"):
-            pending_original(since)
-        require(rows, "native-read-unavailable")
         rows = [activity_record(r) for r in rows]
         if kind == "pr_merge":
+            require(self.op.action in ("integrate", "read-main"), "wrong-github-activity")
             initial = decode(self.op.previous("seed-integration").read("seed.json"))
-            require(initial == dict(id=initial["id"], ref=ref, type="branch_creation", before="0"*40,
-                                    after=before, actor=self.config["github_actor"], at=initial["at"])
-                    and rows.count(initial) == 1, "wrong-github-activity")
-            rows.remove(initial)
+            if rows:
+                require(initial == dict(id=initial["id"], ref=ref, type="branch_creation", before="0"*40,
+                                        after=before, actor=self.config["github_actor"], at=initial["at"])
+                        and rows.count(initial) == 1, "wrong-github-activity")
+                rows.remove(initial)
             if not rows:
-                # Only the exact, previously sealed prefix can be incomplete.
-                # A later read must still match any retained original byte for byte.
-                require(self.op.action in ("integrate", "read-main"), "wrong-github-activity")
+                # A separate read can start much later with complete history.
+                # Once it needs the missing merge index, keep the original
+                # merge cutoff even if the next process sees a complete list.
+                if self.op.action == "read-main" and not self.op.terminal and self.op.activity_until is None:
+                    self.op.write("activity-wait", self.op.activity_wait())
                 pending_original(since)
             require(rows[0]["id"] != initial["id"], "wrong-github-activity")
+        require(rows, "native-read-unavailable")
         require(len(rows) == 1, "wrong-github-activity")
         row = rows[0]
         require(row["ref"] == ref and row["type"] == kind
@@ -760,17 +773,18 @@ class Github:
         pinned = decode(op.read("run.json"))
         number = natural(pinned["id"])
         try:
-            r, _ = github_command(self.ctx, "gh", ["run", "watch", str(number), "--repo", self.scm,
-                                                  "--interval", "45", "--compact", "--exit-status"], timeout=seconds)
+            # Keep the workflow conclusion separate from a CLI failure. A
+            # completed red run wakes us too. Only its exact detail decides.
+            r, codes = github_command(self.ctx, "gh", ["run", "watch", str(number), "--repo", self.scm,
+                                                      "--interval", "45", "--compact", "--exit-status=false"],
+                                      timeout=seconds)
         except Blocked as exc:
             if exc.reason == "native-read-unavailable":
                 return  # bounded watch ended, reconcile before reattaching
             raise
-        require(r.returncode in (0, 1), "native-event-unavailable")
-        if r.returncode:
-            # A failed watch can be an API failure or an actual negative CI event.
-            run = self.detail(op.args["trigger"], timestamp(pinned["created_at"]), number, pinned["workflow_id"])
-            require(self.retain_run(run), "native-event-unavailable")
+        check_read(r, codes)
+        run = self.detail(op.args["trigger"], timestamp(pinned["created_at"]), number, pinned["workflow_id"])
+        require(self.retain_run(run), "native-event-unavailable")
         # Exit is a wake-up, not success. Read all four jobs and the commit again.
         op.event("github-actions", str(number), dict(run=number, exit=r.returncode))
 
@@ -861,6 +875,18 @@ class Github:
         return self.write_receipt(data, op.items["merge.json"], pr["merged_at"])
 
     def observe(self, *, verify):
+        # Reopening an unfinished operation cannot reset a known deadline.
+        # A later promotion compares already sealed originals without signing again.
+        op = self.op
+        if not op.terminal:
+            if op.action == "read-main":
+                op.check_activity_deadline(int(time.time()))
+                if "main-activity.json" in op.items:
+                    original_deadline(op.retained_at["main-activity.json"])
+            elif op.action == "integrate" and "merge.json" in op.items:
+                original_deadline(timestamp(decode(op.read("merge.json"))["merged_at"]))
+            elif op.action in ("pr-ci", "main-ci") and "completed.json" in op.items:
+                original_deadline(ci_completion(op))
         identity(self.ctx)
         if self.op.action == "seed-integration":
             return self.seed()
@@ -876,8 +902,11 @@ class Github:
         self.op.issue("read")
         operation = self.op.prior(self.op.args["integration"], {"integrate"})
         data, _ = self.integrated(natural(self.op.args["number"]), operation)
-        # read-main is a new read, independent of the earlier merge clock.
-        observed = (decode(self.op.read("ref.json"))["at"] if "ref.json" in self.op.items else int(time.time()))
+        if not self.op.terminal:
+            self.op.check_activity_deadline(int(time.time()))
+        # The first full independent version check is complete when the
+        # matching activity is retained. A crash before ref.json cannot redate it.
+        observed = self.op.retained_at["main-activity.json"]
         proof = self.op.proof("ref", dict(ref="refs/heads/" + self.integration, head=data["commit"], tree=self.tree,
                                            repository=self.scm, parents=[self.main], at=observed))
         return self.op.result(data, proof, completed_at=observed)

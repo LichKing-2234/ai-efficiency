@@ -50,14 +50,18 @@ def transport_environment(ctx):
     return {"HTTPS_PROXY": route, "https_proxy": route}
 
 
-def github_status(name, result):
-    """Classify a failed GitHub command or its partial output on timeout.
+def github_status(name, result, *, watch=False):
+    """Classify GitHub diagnostics, including partial output on timeout.
 
-    A successful response can be arbitrary application data or a build log.
-    Never scan it for error strings or forward process output to a caller.
+    Only watch produces progress instead of a payload. Never scan successful
+    API data or build logs for errors or forward process output to a caller.
     """
-    error = ((getattr(result, "stderr", None) or b"") + b"\n" +
-             (getattr(result, "stdout", None) or b"")).lower()
+    stderr = (getattr(result, "stderr", None) or b"").strip()
+    stdout = getattr(result, "stdout", None) or b""
+    code = getattr(result, "returncode", None)
+    error = stderr.lower()
+    if watch or code != 0:
+        error += b"\n" + stdout.lower()
     codes = set(re.findall(rb"\bhttp(?:/[\d.]+)?(?: (?:status(?: code)?|error))?[:\s]+(\d{3})\b", error))
     codes.update(re.findall(rb'"status"\s*:\s*"?(\d{3})\b', error))
     if name == "git":
@@ -70,9 +74,15 @@ def github_status(name, result):
               b"access denied", b"unauthorized", b"not authorized", b"insufficient permission",
               b"insufficient_scope", b"insufficient scope", b"required scopes", b"gh auth login",
               b"access to repository not granted", b"terminal prompts disabled")
-    if ((name == "gh" and getattr(result, "returncode", None) == 4)
+    if ((name == "gh" and code == 4)
             or codes.intersection({b"401", b"403", b"407"}) or any(s in error for s in denied)):
         raise Blocked("github-auth") from None
+    # A zero exit with contradictory diagnostics isn't a clean response.
+    # A watch can interleave CLI diagnostics and progress on the same pipe.
+    if name == "gh" and code == 0 and (codes or stderr):
+        raise Blocked("github-read-failed") from None
+    if watch and code in (0, None) and re.search(rb"(?im)^\s*(?:gh|error|fatal):", stdout):
+        raise Blocked("github-read-failed") from None
     return codes
 
 
@@ -83,15 +93,15 @@ def temporary_github_read(result, codes):
         return False
     if codes:
         return len(codes) == 1 and codes <= {b"404", b"500", b"502", b"503", b"504"}
-    if timeout:
+    if timeout and not (result.stderr or b"").strip():
         return True
     # No HTTP response. Only accept a single recognizable network diagnostic
     # from gh, never a body, an arbitrary error or an ambiguous partial read.
-    return not result.stdout and re.fullmatch(
+    return not getattr(result, "stdout", None) and re.fullmatch(
         rb'(?:gh: )?(?:(?:get|post) "https://api\.github\.com/[^"\s]*": )?'
         rb'(?:(?:read|write|dial) tcp \S+: )?(?:(?:read|write): )?'
         rb'(?:connection reset(?: by peer)?|connection timed out|i/o timeout|net/http: tls handshake timeout)',
-        result.stderr.strip().lower()) is not None
+        (getattr(result, "stderr", None) or b"").strip().lower()) is not None
 
 
 def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
@@ -107,8 +117,9 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
                                 capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         if name in ("gh", "git"):
-            codes = github_status(name, error)
-            if not temporary_github_read(error, codes):
+            codes = github_status(name, error, watch=name == "gh" and args[:2] == ["run", "watch"])
+            # A git transport can emit ordinary transfer progress on stderr.
+            if (name == "gh" or codes) and not temporary_github_read(error, codes):
                 raise Blocked("github-read-failed") from None
         raise Blocked("native-read-unavailable") from None
     except OSError:
@@ -116,6 +127,6 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
             raise Blocked("native-program-unavailable") from None
         raise Blocked("native-read-unavailable") from None
     # Even a direct caller must never receive an access-denied response.
-    if result.returncode and name in ("gh", "git"):
-        github_status(name, result)
+    if name == "gh" or (name == "git" and result.returncode):
+        github_status(name, result, watch=name == "gh" and args[:2] == ["run", "watch"])
     return result

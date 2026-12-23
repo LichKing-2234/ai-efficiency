@@ -45,11 +45,16 @@ def validate_permit(ctx, request, approval, at):
             and (request["until"] is None or at < request["until"]), "expired-or-unapproved-effect")
 
 
-def pending_original(completed):
-    """Only a known completion can open a bounded wait for a missing corroborating read."""
+def original_deadline(completed):
+    """A later successful read must satisfy the same clock as a missing one."""
     now = int(time.time())
     require(type(completed) is int and completed <= now <= completed + MAX_AGE, "stale-flow-receipt")
-    raise Blocked("native-evidence-pending", until=completed + MAX_AGE)
+    return completed + MAX_AGE
+
+
+def pending_original(completed):
+    """Only a known completion can open a bounded wait for a missing corroborating read."""
+    raise Blocked("native-evidence-pending", until=original_deadline(completed))
 
 
 def seal_record(terminal, at):
@@ -97,10 +102,21 @@ class Operation:
         directory(self.path)
         self.issued, self.items, self.events, self.retained_at = {}, {}, {}, {}
         self.terminal = self.finished = self.failure = None
+        self.activity_until = None
 
     def check_failure(self):
         if self.failure:
             raise Blocked(self.failure)
+
+    def activity_wait(self):
+        """Only a missing merge activity constrains a separate read to the merge window."""
+        require(self.action == "read-main" and "read" in self.issued, "native-history-conflict")
+        merge = self.prior(self.args["integration"], {"integrate"})
+        return dict(request=self.key, operation=self.operation, approval=self.permit,
+                    integration=self.args["integration"], until=merge.terminal["at"] + MAX_AGE)
+
+    def check_activity_deadline(self, at):
+        require(self.activity_until is None or at <= self.activity_until, "stale-flow-receipt")
 
     def fence(self):
         return wire(dict(request=self.key, operation=self.operation, approval=self.permit,
@@ -121,6 +137,10 @@ class Operation:
                     and sha256(raw_file(self.path / key)) == anchor, "native-original-conflict")
             self.items[key] = anchor
             self.retained_at[key] = at
+        elif name == "activity-wait":
+            require(self.activity_until is None and canonical(value) == canonical(self.activity_wait()),
+                    "native-history-conflict")
+            self.activity_until = value["until"]
         elif name == "event":
             # A hint never changes a request, a target or a terminal result.
             fields(value, "source id observed")
@@ -134,6 +154,12 @@ class Operation:
                     and type(value["started_at"]) is type(value["at"]) is int
                     and min(self.issued.values()) <= value["started_at"] <= value["at"] <= at,
                     "wrong-native-receipt")
+            if self.action == "read-main":
+                self.check_activity_deadline(at)
+            if self.action in SCM:
+                require(at <= value["at"] + MAX_AGE, "stale-flow-receipt")
+                if self.action in ("pr-ci", "main-ci") and "completed.json" in self.items:
+                    require(at <= value["data"]["completed_at"] + MAX_AGE, "stale-flow-receipt")
             validate_permit(self.ctx, self.request, self.approval, value["started_at"])
             if self.action in WORKERS:
                 require(wire(value["data"]["source"]) == self.read("source.json")

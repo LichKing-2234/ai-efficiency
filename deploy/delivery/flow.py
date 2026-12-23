@@ -661,7 +661,16 @@ class Flow:
                 # Never offer the alleged digest to the independent custodian.
                 seal = frame(self.exchange(self.authority, sealing))
                 require(seal == {"request": key, "anchor": anchor}, "unanchored-original")
-            self.append("received", record)
+            if self.native and action in ("integrate", "read-main", "pr-ci", "main-ci"):
+                from .controller import sealed_window
+                sealed, deadline = sealed_window(self.native, action, record)
+
+                def check_window(event):
+                    require(sealed <= event["at"] <= deadline, "stale-flow-receipt")
+
+                self.append("received", record, validate=check_window)
+            else:
+                self.append("received", record)
         record, received = self.consume("received")
         require(sha256(wire(record)) == anchor, "receipt-conflict")
         check_receipt(record, key, permit, approval["actor"], worker=worker)

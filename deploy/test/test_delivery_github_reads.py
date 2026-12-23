@@ -33,6 +33,12 @@ class ReadFailures(unittest.TestCase):
                  "actions/runs/44/jobs?filter=all&per_page=100", "actions/jobs/45", "graphql")
         failures = (
             (self.reply(4), "github-auth"),
+            (self.reply(stderr=b"gh: HTTP 418"), "github-read-failed"),
+            (self.reply(0, stdout=b'{}', stderr=b"gh: HTTP 418"), "github-read-failed"),
+            (self.reply(0, stdout=b'{}', stderr=b"gh: HTTP 403"), "github-auth"),
+            (self.reply(0, stdout=b'{}', stderr=b"gh: HTTP 429"), "github-quota"),
+            (self.reply(0, stdout=b'{}', stderr=b"gh: HTTP 503"), "github-read-failed"),
+            (self.reply(0, stdout=b'{}', stderr=b"gh: private-response"), "github-read-failed"),
             (self.reply(stderr=b"gh: HTTP 401"), "github-auth"),
             (self.reply(stderr=b"gh: Forbidden (HTTP 403)"), "github-auth"),
             (self.reply(stdout=b'{"status": "403","message":"private-response"}'), "github-auth"),
@@ -60,6 +66,7 @@ class ReadFailures(unittest.TestCase):
         errors = ((subprocess.TimeoutExpired("offline", 1, stderr=b"HTTP 403"), "github-auth"),
                   (subprocess.TimeoutExpired("offline", 1, output=b'{"status":"429"}'), "github-quota"),
                   (subprocess.TimeoutExpired("offline", 1, stderr=b"HTTP 410"), "github-read-failed"),
+                  (subprocess.TimeoutExpired("offline", 1, stderr=b"gh: unknown error"), "github-read-failed"),
                   (subprocess.TimeoutExpired("offline", 1), "native-read-unavailable"),
                   (FileNotFoundError("private-response"), "native-program-unavailable"),
                   (PermissionError("private-response"), "native-program-unavailable"))
@@ -95,9 +102,13 @@ class ReadFailures(unittest.TestCase):
         self.child.return_value = self.reply(stderr=b"HTTP 404\nHTTP 403")
         with self.assertRaisesRegex(Blocked, "github-auth"):
             github.repo_api(self.ctx, "/activity?ref=sample")
-        self.child.return_value = self.reply(stderr=b"HTTP 409")
-        with self.assertRaisesRegex(Blocked, "github-write-denied"):
-            github.repo_api(self.ctx, "/pulls/9/merge", method="PUT", data={})
+        for code, reason in ((409, "github-write-denied"), (418, "github-write-denied"),
+                             (503, "native-read-unavailable")):
+            self.child.reset_mock()
+            self.child.return_value = self.reply(stderr=f"HTTP {code}".encode())
+            with self.assertRaisesRegex(Blocked, reason):
+                github.repo_api(self.ctx, "/pulls/9/merge", method="PUT", data={})
+            self.child.assert_called_once()
 
     def test_only_recognizable_transport_diagnostics_are_temporary_without_http(self):
         reset = b"read: connection reset by peer"
@@ -139,13 +150,17 @@ class ReadFailures(unittest.TestCase):
                 return log
             return self.reply(0, stdout=wire(provider.api(ctx, endpoint)))
         self.child.side_effect = read
-        for code, reason in ((403, "github-auth"), (429, "github-quota")):
+        for code, reason in ((403, "github-auth"), (429, "github-quota"), (418, "github-read-failed"),
+                             (503, "native-read-unavailable")):
             log = self.reply(stdout=b"private-response", stderr=f"gh: HTTP {code}".encode())
             with self.assertRaises(Blocked) as denied:
                 github.verify_red_build(ctx)
             self.assertEqual((str(denied.exception), denied.exception.details), (reason, {}))
-        log = self.reply(0, stdout=b"test output: HTTP 403 and rate limit\n" +
-                         public_samples.build_log(ctx.baseline["index"]))
+        raw = b"test output: HTTP 403, HTTP 418 and rate limit\n" + public_samples.build_log(ctx.baseline["index"])
+        log = self.reply(0, stdout=raw, stderr=b"gh: HTTP 418")
+        with self.assertRaisesRegex(Blocked, "github-read-failed"):
+            github.verify_red_build(ctx)
+        log = self.reply(0, stdout=raw)
         github.verify_red_build(ctx)
 
     def test_git_reads_also_stop_on_explicit_access_failures(self):

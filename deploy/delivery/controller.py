@@ -63,8 +63,12 @@ def authority_refusal(log):
         require(not any(e["action"] == "approved" and e["data"]["request"] == key for e in log.events),
                 "native-history-conflict")
     else:
-        require(log.events[-2]["action"] == "approved" and log.events[-2]["data"]["request"] == key,
-                "native-history-conflict")
+        prior = log.events[-2]
+        if prior["action"] == "activity-wait":
+            require(data["phase"] == "seal" and all(prior["data"][k] == data[k]
+                    for k in ("request", "operation", "approval")), "native-history-conflict")
+            prior = log.events[-3]
+        require(prior["action"] == "approved" and prior["data"]["request"] == key, "native-history-conflict")
         approved(log, key, digest(data["approval"]))
     if data["phase"] == "seal":
         require(data["approval"] and digest(data["operation"]), "native-history-conflict")
@@ -97,7 +101,13 @@ def deciding(log, key, permit, job=None):
         with reading_original():
             yield
     except Blocked as error:
-        if error.reason not in RECOVERABLE:
+        if error.reason == "native-evidence-pending" and job and job.action == "read-main":
+            # This peer never changes the executor's terminal or evidence.
+            wait = job.activity_wait()
+            require(wait["until"] == error.details["until"], "native-history-conflict")
+            if log.events[-1]["action"] != "activity-wait":
+                log.append("activity-wait", wait)
+        elif error.reason not in RECOVERABLE:
             log.append("refused", dict(phase="seal" if job else "authorize", request=key,
                                        approval=permit, operation=job.operation if job else None,
                                        reason=error.reason))
@@ -141,7 +151,31 @@ def receipt_deadline(job):
     # nor the provider's subsequent run update extends the last job's window.
     terminal = job.terminal
     completed = terminal["data"]["completed_at"] if job.action in ("pr-ci", "main-ci") else terminal["at"]
-    return completed + MAX_AGE
+    until = completed + MAX_AGE
+    if job.action == "read-main":
+        if job.activity_until is not None:
+            until = min(until, job.activity_until)
+        auth = job.queue.authority
+        if auth:
+            last = auth.events[-1]
+            if last["action"] == "sealed":
+                last = auth.events[-2]  # the same cutoff still binds flow receipt
+            if last["action"] == "activity-wait":
+                wait = job.activity_wait()
+                require(canonical(last["data"]) == canonical(wait), "native-history-conflict")
+                until = min(until, wait["until"])
+    return until
+
+
+def sealed_window(ctx, action, terminal):
+    """A lost seal reply cannot reset the deadline for the first flow receipt."""
+    with ledger(ctx, "authority") as auth, ledger(ctx, "executor") as exe:
+        job = Queue(ctx, exe, read_only=True, authority=auth).last
+        seal = auth.events[-1]
+        require(job and job.action == action and canonical(job.terminal) == canonical(terminal)
+                and seal["action"] == "sealed" and job.finished <= seal["at"]
+                and seal["data"] == seal_record(terminal, seal["at"]), "missing-independent-seal")
+        return seal["at"], receipt_deadline(job)
 
 
 def authority(ctx, message):
@@ -171,6 +205,9 @@ def authority(ctx, message):
                         "missing-independent-seal")
             else:
                 with deciding(log, key, permit, job):
+                    # Do not contact the provider again after the original
+                    # receipt window. A slow read is checked again below.
+                    require(int(time.time()) <= receipt_deadline(job), "stale-flow-receipt")
                     original = job.obtain(verify=True)
                     require(original is not None, "native-evidence-pending")
                     require(canonical(original) == canonical(job.terminal), "unanchored-original")
@@ -420,8 +457,8 @@ def drive(ctx, args, log):
             # No delay inside the flow alarm and no clock supplied by the peer.
             key = output["request_hash"]
             require(output["head"] == tips["flow"], "wrong-flow-head")
-            with ledger(ctx, "executor") as exe:
-                job = Queue(ctx, exe, read_only=True).last
+            with ledger(ctx, "authority") as auth, ledger(ctx, "executor") as exe:
+                job = Queue(ctx, exe, read_only=True, authority=auth).last
                 require(job and job.key == key and job.terminal, "missing-native-original")
                 until = receipt_deadline(job)
             log.append("waiting", dict(tips=tips, request=key))
