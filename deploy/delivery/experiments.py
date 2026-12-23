@@ -12,11 +12,11 @@ from pathlib import Path
 
 from .acceptance import Progress
 from .common import (PLATFORMS, PROJECTIONS, REVIEW_ROLES, ROOT, UNAVAILABLE, Blocked, canonical,
-                     decode, envelope_fields, fingerprint, invalid_fields, require,
-                     response_bytes, sha256, tool_files, tool_version, version_result)
+                     decode, envelope_fields, fingerprint, invalid_fields, proof_rows,
+                     record_digests, require, response_bytes, sha256, tool_files, tool_version, version_result)
 from .provenance import CONTINUITY_FIELDS, GraphFailure
 from .quantities import RESOURCES
-from .resources import QUOTA
+from .resources import QUOTA, resource_records
 
 
 @dataclass(frozen=True)
@@ -193,7 +193,7 @@ class ResponseIndex:
     def record(self, body, source=None):
         # The CLI writes canonical JSON followed by exactly one LF. A supplied
         # review record establishes equivalence, never tool provenance.
-        identity, line = sha256(body), sha256(body + b"\n")
+        identity, line = record_digests(body)
         self.lines[line] = identity
         if source is not None:
             source.update((identity, line))
@@ -204,7 +204,8 @@ class ResponseIndex:
 
 
 class Copy:
-    def __init__(self, directory, change=None, *, material=None, responses=None):
+    def __init__(self, directory, change=None, *, material=None, responses=None, frames=None):
+        self.frames = frames
         self.material = set() if material is None else material
         self.root = directory / "delivery"
         self.root.mkdir()
@@ -223,19 +224,33 @@ class Copy:
         else:
             self.material.update(self.responses.fixed)
 
+    def retain(self, raw):
+        identity = sha256(raw)
+        self.material.add(identity)
+        # A trial writes canonical records, raw journal bytes and head
+        # digests. Only complete record bodies have a second wire spelling.
+        if self.frames is not None and raw.startswith((b"{", b"[")) and b"\n" not in raw:
+            self.frames.add(sha256(raw + b"\n"))
+        return identity
+
     def bind(self, record):
         """Retain a generated proof even when only an aggregate will be published."""
-        identity = fingerprint(record)
-        self.material.add(identity)
-        return identity
+        return self.retain(canonical(record))
 
     def remember(self, *records):
         """Index whole trial artifacts. Individual input fields can also be ordinary business facts."""
         for record in records:
             if isinstance(record, bytes) and record:
-                self.material.add(sha256(record))
+                self.retain(record)
             elif record:
                 self.bind(record)
+
+    def project(self, *records):
+        """Export both encodings of complete subrecords to flow, without claiming scalar leaves."""
+        if self.frames is not None:
+            for value in records:
+                if value:
+                    self.frames.update(record_digests(canonical(value)))
 
     def site(self, change):
         return change.locate((ROOT / (change.module + ".py")).read_text())
@@ -254,7 +269,9 @@ class Copy:
                 command.extend(["-c", TRACE, str(sink.fileno()), watch.module, watch.function, str(line)])
             try:
                 result = subprocess.run([*command, self.cli, *args], cwd=cwd, stdin=subprocess.DEVNULL,
-                                        env={"HOME": str(cwd), "PATH": os.devnull}, capture_output=True,
+                                        env={"HOME": str(cwd), "PATH": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+                                             "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+                                             "GIT_TERMINAL_PROMPT": "0"}, capture_output=True,
                                         pass_fds=(sink.fileno(),) if watch else (), timeout=10)
             except subprocess.TimeoutExpired:
                 raise Blocked("trial-timeout") from None
@@ -281,7 +298,7 @@ class Copy:
         return data, coverage
 
 
-def experiment(subject, criteria, fixtures, *, material=None, responses=None):
+def experiment(subject, criteria, fixtures, *, material=None, responses=None, frames=None):
     from .trials import observe
     responses = responses or ResponseIndex(subject["tool"])
     # Each targeted case has one probe in the unmodified group. All controls
@@ -299,8 +316,12 @@ def experiment(subject, criteria, fixtures, *, material=None, responses=None):
     inputs = (order, fixtures.snapshot(order["target"]))
     controls, kills = {}, {}
     with tempfile.TemporaryDirectory() as private:
-        original = Copy(Path(private).resolve(), material=material, responses=responses)
+        original = Copy(Path(private).resolve(), material=material, responses=responses, frames=frames)
         original.remember(inputs, *inputs)
+        original.project(order["target"], order["admission"], *proof_rows(order["cases"]),
+                         *resource_records(order["probe"]), *resource_records(inputs[1]))
+        for sample in order["cases"]:
+            original.project(*proof_rows(sample["steps"]))
         require(original.tool == subject["tool"], "tool-mismatch")
         for item in criteria["requirements"].values():
             for case in item["positive"] + item["negative"]:
@@ -309,7 +330,7 @@ def experiment(subject, criteria, fixtures, *, material=None, responses=None):
     for name, changes in criteria["mutations"].items():
         change = MUTATIONS[name]
         with tempfile.TemporaryDirectory() as private:
-            mutant = Copy(Path(private).resolve(), change, material=material, responses=responses)
+            mutant = Copy(Path(private).resolve(), change, material=material, responses=responses, frames=frames)
             kills[name] = {}
             for case, difference in changes.items():
                 control = controls[case]

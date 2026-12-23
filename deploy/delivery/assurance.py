@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .acceptance import Progress
 from .common import (ROOT, canonical, commit, decode, digest, fields, fingerprint, identifier, label, read,
-                     require, sha256, tool_files, tool_version, validate_order)
+                     record_digests, require, sha256, tool_files, tool_version, validate_cases, validate_order)
 from .experiments import MUTATIONS, ResponseIndex, experiment
 from .journal import locked
 from .peers import ReviewEvidence, check_reviews, review_text
@@ -152,24 +152,44 @@ def validate_criteria(spec):
             require(canonical(changed) != canonical(original), "mutation-unchanged")
 
 
-def tool_material(value, field=None):
-    """Index native digests, structured records and complete sequences at any nesting depth."""
+def tool_material(value, field=None, *, frames=False):
+    """Index native digests and whole tool records. Flow also retains their wire encodings."""
     if type(value) is dict:
         # Bare quantities and counts also occur in unrelated application data.
-        if value.keys() - {"cpu", "memory"} and (len(value) > 1 or any(value.values())):
-            yield fingerprint(value)
-        for key, child in value.items():
-            yield from tool_material(child, key)
+        whole = value.keys() - {"cpu", "memory"} and (len(value) > 1 or any(value.values()))
+        children = value.items()
     elif type(value) is list:
         # Keep e.g. calls, full violations and journal traces. Do not claim
         # empty lists, case names or sequences of progress counts as evidence.
-        if value and (field in ("calls", "observations", "effects")
-                      or any(type(v) in (dict, list) for v in value)):
+        whole = value and (field in ("calls", "observations", "effects")
+                           or any(type(v) in (dict, list) for v in value))
+        children = ((field, child) for child in value)
+    else:
+        if type(value) is str and value.startswith("sha256:"):
+            yield value
+        return
+    if whole:
+        if frames:
+            yield from record_digests(canonical(value))
+        else:
             yield fingerprint(value)
-        for child in value:
-            yield from tool_material(child, field)
-    elif type(value) is str and value.startswith("sha256:"):
-        yield value
+    for key, child in children:
+        yield from tool_material(child, key, frames=frames)
+
+
+def trial_projection(subject, trials):
+    """Trial records and the preimage of their binding, shared by issuer and verifier."""
+    yield from tool_material(trials, frames=True)
+    yield from record_digests(canonical([subject, trials["controls"], trials["killed"]]))
+
+
+def application_artifacts(order, artifact):
+    """Business identities shared by flow and assurance. order.tool binds the tool revision."""
+    facts = {order["fixture"], order["suite"], order["environment"], order["image"],
+             order["previous_release"]["image"], *artifact.values(), *order["admission"].values()}
+    for group in ("containers", "initContainers"):
+        facts.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
+    return facts
 
 
 def application_references(tool, spec, suite, progress, review_observations=(), *, responses=None):
@@ -177,11 +197,8 @@ def application_references(tool, spec, suite, progress, review_observations=(), 
     reserved = set(tool_material(tool)) | set(tool_material(spec))
     reserved.update(sha256(path.read_bytes()) for path in assurance_files() if path.stat().st_size)
 
-    order = progress.order
-    facts = {suite["executor"], order["fixture"], order["suite"], order["environment"], order["image"],
-             order["previous_release"]["image"], *progress.artifact.values(), *order["admission"].values()}
-    for group in ("containers", "initContainers"):
-        facts.update(c["image"].partition("@")[2] for c in order["probe"]["spec"].get(group, []))
+    facts = application_artifacts(progress.order, progress.artifact)
+    facts.add(suite["executor"])
     responses = responses or ResponseIndex(tool["tool"])
     facts.update(review_text(item["expect"], responses) for item in suite["requirements"].values())
     facts.update(step["expect"] for _, step in progress.steps)
@@ -207,17 +224,18 @@ def check_trial_reuse(refs, trials, material=()):
             "tool-observation-in-application")
 
 
-def application(args, tool, spec, evidence):
-    """Bind an independently frozen suite to a completed, formal pre-merge v1 journal."""
-    order = validate_order(read(args.order))
-    raw = Path(args.application).read_bytes()
-    require(order["suite"] == sha256(raw) and order["suite"] != tool["criteria"],
-            "wrong-application-suite")
+def frozen_suite(raw, anchor, tool, *, start, candidate, tree=None, cases=None):
+    """Check the oracle before review. The formal order also binds the exact case sequence."""
+    require(anchor == sha256(raw) and anchor != tool["criteria"], "wrong-application-suite")
     suite = fields(decode(raw), "version start commit tree executor requirements cases")
+    if tree is not None:
+        require(suite["commit"] == candidate and suite["tree"] == tree and suite["start"] == start,
+                "wrong-application-suite")
     require(type(suite["version"]) is int and suite["version"] == 1
-            and digest(suite["start"]) == order.get("start") and suite["commit"] == order["candidate"]
-            and canonical(suite["cases"]) == canonical(order["cases"]), "wrong-application-order")
+            and digest(suite["start"]) == start and suite["commit"] == candidate
+            and (cases is None or canonical(suite["cases"]) == canonical(cases)), "wrong-application-order")
     digest(suite["executor"])
+    declared = validate_cases(suite["cases"])
     requirements = suite["requirements"]
     require(type(requirements) is dict and requirements, "missing-application-criteria")
     mapped = set()
@@ -226,13 +244,24 @@ def application(args, tool, spec, evidence):
         fields(item, "expect positive negative")
         identifier(item["expect"])
         for sign in ("positive", "negative"):
-            cases = item[sign]
-            require(type(cases) is list and cases, "missing-polarity")
-            for case in cases:
+            covered = item[sign]
+            require(type(covered) is list and covered, "missing-polarity")
+            for case in covered:
                 require(identifier(case) not in mapped, "conflicting-coverage")
                 mapped.add(case)
-    require(mapped == {c["id"] for c in order["cases"]}, "unmapped-sample")
+    require(mapped == declared, "unmapped-sample")
+    return suite
 
+
+def application_suite(raw, order, tool):
+    return frozen_suite(raw, order["suite"], tool, start=order.get("start"), candidate=order["candidate"],
+                        cases=order["cases"])
+
+
+def application(args, tool, spec, evidence):
+    """Bind an independently frozen suite to a completed, formal pre-merge v1 journal."""
+    order = validate_order(read(args.order))
+    suite = application_suite(Path(args.application).read_bytes(), order, tool)
     repo = Path(args.repo).resolve(strict=True)
     require(repo.is_dir() and not repo.samefile(ROOT.parent.parent), "wrong-application-repo")
     gitdir = checkout_gitdir(repo)
@@ -262,7 +291,7 @@ def application(args, tool, spec, evidence):
         receipt = {"order": progress.binding, "head": journal.head}
         observations = set()
         reviews = check_reviews(Path(args.reviews), digest(args.anchor), subject, digest(args.round),
-                                checks=requirements, acceptance=receipt,
+                                checks=suite["requirements"], acceptance=receipt,
                                 started=events[0]["at"], completed=events[-1]["at"], renewed=renewed,
                                 review_observations=observations, evidence=evidence)
         refs = application_references(tool, spec, suite, progress, observations, responses=evidence.responses)
@@ -301,7 +330,8 @@ def assure(args):
     import delivery_support
     require(Path(delivery_support.__file__).resolve() == FIXTURES, "wrong-fixtures")
     material = set()
-    trials = experiment(subject, spec, delivery_support, material=material,
+    frames = set() if args.trial_digests else None
+    trials = experiment(subject, spec, delivery_support, material=material, frames=frames,
                         responses=evidence.responses if evidence else None)
     check_source(subject)
     if evidence:
@@ -312,7 +342,14 @@ def assure(args):
             require(journal.head == receipt["head"] and fingerprint(read(args.order)) == receipt["order"]
                     and sha256(Path(args.application).read_bytes()) == target["criteria"],
                     "acceptance-changed")
-    return {"subject": target, "tool_source": subject, "application_receipt": receipt,
-            "quality": "offline-only" if args.offline else "evidence-consistent",
-            "tool_requirements": spec["requirements"], "trials": trials, "reviews": reviews,
-            "issuer_authenticated": False, "application_executed": False}
+    result = {"subject": target, "tool_source": subject, "application_receipt": receipt,
+              "quality": "offline-only" if args.offline else "evidence-consistent",
+              "tool_requirements": spec["requirements"], "trials": trials, "reviews": reviews,
+              "issuer_authenticated": False, "application_executed": False}
+    if args.trial_digests:
+        # Share only identities from this invocation, including replies that
+        # disappeared in the projection to controls and killed mutations.
+        material.update(frames)
+        material.update(trial_projection(subject, trials))
+        result["trial_digests"] = sorted(material)
+    return result

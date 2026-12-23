@@ -55,8 +55,8 @@ def review_text(value, responses=None):
 
 class ReviewEvidence:
     """Collect explicit evidence first. A later record can explain two earlier digests."""
-    def __init__(self, tool):
-        self.responses = ResponseIndex(tool)
+    def __init__(self, tool, *, responses=None):
+        self.responses = responses if responses is not None else ResponseIndex(tool)
         self.pairs = []
         self.originals, self.bodies, self.issues = {}, {}, {}
         self.rechecks = []
@@ -69,9 +69,9 @@ class ReviewEvidence:
         self.pairs.append(pair)
         return pair
 
-    def verify(self):
-        # Resolve over the entire round, including observations measured by
-        # the local trials. No file or review is read again.
+    def verify(self, *, partial=False):
+        # Check available observations at intake and repeat over the complete
+        # round, including the local trials. No file or review is read again.
         identities = self.responses.identities
         procedures, observations = set(), set()
         for check, observed in self.pairs:
@@ -81,10 +81,13 @@ class ReviewEvidence:
         for issues in self.issues.values():
             proofs = {frozenset(identities(pair)) for pair in issues}
             require(len(proofs) == len(issues), "duplicate-finding-evidence")
-        for role, other in (("first", "second"), ("second", "first")):
-            require(identities(self.bodies[role]) - identities(self.originals[other]),
-                    "non-independent-review")
+        if not partial:
+            for role, other in (("first", "second"), ("second", "first")):
+                require(identities(self.bodies[role]) - identities(self.originals[other]),
+                        "non-independent-review")
         require(identities(procedures).isdisjoint(identities(observations)), "reused-finding-evidence")
+        if partial:
+            return
         known = self.originals["first"] | self.originals["second"] | {self.verdict}
         fresh = identities(self.rechecks)
         require(len(fresh) == len(self.rechecks) and fresh.isdisjoint(identities(known)),
@@ -181,6 +184,48 @@ def review_content(report, checks, pairs, role):
     return ids
 
 
+def check_dispatch(source):
+    require(re.fullmatch(r"task_[a-z0-9_-]+", identifier(source["taskId"]))
+            and re.fullmatch(r"ctx_[a-z0-9_-]+", identifier(source["dispatchId"])), "invalid-review-source")
+
+
+def check_source_record(source):
+    fields(source, "session taskId dispatchId reportPath opened_at sealed_at receipt report", "mapping")
+    # Purely lexical. Never stat or resolve a path supplied by a worker.
+    path = identifier(source["reportPath"])
+    check_dispatch(source)
+    require(path.startswith("/") and not path.startswith("//") and path != "/"
+            and path == posixpath.normpath(path), "invalid-review-source")
+    return source
+
+
+def check_report(report, source, subject):
+    require(canonical(report["subject"]) == canonical(subject)
+            and session(report["session"]) == session(source["session"])
+            and all(report[k] == source[k] for k in ("taskId", "dispatchId")),
+            "wrong-review-report")
+    require(instant(source["opened_at"]) <= instant(report["at"])
+            <= instant(source["sealed_at"]), "review-out-of-order")
+
+
+def check_initial(report, source, implementation, challenge, *, renewed, acceptance, completed):
+    fields(report, "session taskId dispatchId subject at phase round checks findings",
+           "acceptance" if renewed else "")
+    if renewed:
+        require(acceptance is not None and report.get("acceptance") == acceptance
+                and source["opened_at"] > completed, "stale-acceptance-review")
+    require(source["opened_at"] > implementation["sealed_at"]
+            and report["phase"] == "independent" and report["round"] == challenge,
+            "non-independent-review")
+
+
+def distinct_sources(sources, senders):
+    for field in ("taskId", "dispatchId", "reportPath", "report", "receipt"):
+        require(len({s[field] for s in sources.values()}) == len(sources), "reused-review-source")
+    require(len({session(s["session"]) for s in sources.values()}) == len(sources)
+            and len(senders) == len(sources), "non-independent-review")
+
+
 def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, acceptance=None,
                   started=0, completed=0, renewed=False, review_observations=None, evidence=None):
     info = directory.lstat()
@@ -196,42 +241,22 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
     models, senders, findings = {}, set(), set()
     pairs = evidence if evidence is not None else ReviewEvidence(subject["tool"])
     for role in ROLES:
-        source = fields(sources[role], "session taskId dispatchId reportPath opened_at sealed_at "
-                                      "receipt report", "mapping")
-        # Purely lexical. Never stat or resolve a path supplied by a worker.
-        path = identifier(source["reportPath"])
-        require(re.fullmatch(r"task_[a-z0-9_-]+", identifier(source["taskId"]))
-                and re.fullmatch(r"ctx_[a-z0-9_-]+", identifier(source["dispatchId"]))
-                and path.startswith("/") and not path.startswith("//") and path != "/"
-                and path == posixpath.normpath(path), "invalid-review-source")
+        source = check_source_record(sources[role])
         receipt = original(directory, role + ".done.json", source["receipt"])
         report = original(directory, role + ".report.json", source["report"])
-        require(canonical(report["subject"]) == canonical(subject)
-                and session(report["session"]) == session(source["session"])
-                and all(report[k] == source[k] for k in ("taskId", "dispatchId")),
-                "wrong-review-report")
-        require(instant(source["opened_at"]) <= instant(report["at"])
-                <= instant(source["sealed_at"]) < shared, "review-out-of-order")
+        check_report(report, source, subject)
+        require(source["sealed_at"] < shared, "review-out-of-order")
         models[role] = admitted(receipt, source, directory=directory, role=role, at=report["at"])
         senders.add(receipt["from"])
         if role == "implementation":
             require(report["at"] >= started, "review-before-start")
             continue
-        fields(report, "session taskId dispatchId subject at phase round checks findings",
-               "acceptance" if renewed else "")
-        if renewed:
-            require(acceptance is not None and report.get("acceptance") == acceptance
-                    and source["opened_at"] > completed, "stale-acceptance-review")
-        require(source["opened_at"] > sources["implementation"]["sealed_at"]
-                and report["phase"] == "independent" and report["round"] == challenge,
-                "non-independent-review")
+        check_initial(report, source, sources["implementation"], challenge, renewed=renewed,
+                      acceptance=acceptance, completed=completed)
         ids = review_content(report, checks, pairs, role)
         findings.update((role, key) for key in ids)
 
-    for field in ("taskId", "dispatchId", "reportPath", "report", "receipt"):
-        require(len({s[field] for s in sources.values()}) == len(ROLES), "reused-review-source")
-    require(len({session(s["session"]) for s in sources.values()}) == len(ROLES)
-            and len(senders) == len(ROLES), "non-independent-review")
+    distinct_sources(sources, senders)
     # Two distinct admitted models also imply at least one differs from implementation.
     require(models["first"] != models["second"], "same-review-model")
     decision = original(directory, "decision.json", index["decision"])

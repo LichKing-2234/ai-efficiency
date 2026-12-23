@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .common import Blocked, canonical, digest, fingerprint, require
 from .journal import locked
+from .resources import resource_records
 
 
 def exact(actual, expected, reason):
@@ -162,6 +163,7 @@ def resources(trial, order, export, spec, case, control):
     export["limits"]["items"] = items
     export["quotas"]["items"] = []
     trial.program.remember(order["probe"], export["limits"], items)
+    trial.program.project(*resource_records(order["probe"]), *resource_records(export))
     trial.put("order", order)
     trial.put("export", export)
     response = trial.call("resources", "--export", "export", probe=True)
@@ -169,9 +171,11 @@ def resources(trial, order, export, spec, case, control):
     report = {"containers": [usage], "pod": usage, "quota_usage": amounts, "quotas": [],
               "snapshot": trial.program.bind(applied), "order": fingerprint(order)}
     trial.program.remember(usage, report["containers"], report)
+    trial.program.project(*resource_records(report))
 
     def expected(sample):
         violations = violation_details(spec, sample["violations"])
+        trial.program.project(*(row for row in sample["violations"] if type(row) is list), violations, *violations)
         return dict(report, violations=violations), spec["reason"] if violations else None
 
     if case != control:
@@ -192,6 +196,9 @@ def resources(trial, order, export, spec, case, control):
         require(trial.coverage["hits"] == len(expected_hits), "mutation-not-exercised")
         trial.coverage["by_resource"] = dict(Counter(key for _, key, _, _ in conditions))
         trial.program.remember(conditions, trial.coverage)
+        # A single checked hit (container, resource, rule, bound) is a
+        # complete judgment even though the public report only gives counts.
+        trial.program.project(*conditions)
     return {"violations": response["violations"], "ratios": response["containers"][0]["ratios"],
             "reason": response.get("reason")}
 
@@ -302,7 +309,7 @@ def observe(program, inputs, subject, criteria, name, watch, difference=None):
         # Only the tool fingerprint varies between the two copies. Generated
         # tokens are checked within each run against the corresponding journal.
         normalized = [dict(order, tool=subject["tool"]), export if is_probe else case["observed"]]
-        return {"input": fingerprint(normalized), "actual": actual, "coverage": trial.coverage,
+        return {"input": program.bind(normalized), "actual": actual, "coverage": trial.coverage,
                 "tool": program.tool, "assertion": watch.assertion if watch else None,
                 "calls": [[c["command"], c["rc"], c["reason"]] for c in trial.commands],
-                "evidence": fingerprint([subject, program.tool, name, trial.commands])}
+                "evidence": program.bind([subject, program.tool, name, trial.commands])}

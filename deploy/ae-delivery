@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -IBS
-"""AE platform evidence checks. This command does not deploy or run a probe."""
+"""AE delivery checks and bounded local handoffs. No deployment credentials."""
 import argparse
 import json
 import os
@@ -37,6 +37,7 @@ def parse():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("version", "fingerprint this trusted tool"),
+        ("flow", "advance one anchored delivery through the v1 gates and approved handoffs"),
         ("assure", "check this tool offline, optionally binding independent review originals"),
         ("start", "freeze the pre-build starting commit and current release"),
         ("compare", "compare explicit application Git history and release observations"),
@@ -53,6 +54,17 @@ def parse():
         sub = commands.add_parser(name, help=description, allow_abbrev=False)
         if name == "version":
             continue
+        if name == "flow":
+            for option in ("--order", "--anchor", "--state", "--repo"):
+                sub.add_argument(option, required=True)
+            for option in ("--head", "--record", "--seal"):
+                sub.add_argument(option)
+            sub.add_argument("--status", action="store_true")
+            sub.add_argument("--max-steps", type=int, default=64)
+            sub.add_argument("--timeout", type=int, default=180)
+            sub.add_argument("--authority-fd", type=int)
+            sub.add_argument("--adapter-fd", type=int)
+            continue
         if name == "assure":
             for option in ("--commit", "--tree", "--tool", "--criteria"):
                 sub.add_argument(option, required=True)
@@ -62,6 +74,8 @@ def parse():
             sub.add_argument("--anchor")
             sub.add_argument("--round")
             sub.add_argument("--application", help="frozen business suite for a separate v1 order")
+            sub.add_argument("--trial-digests", action="store_true",
+                             help="include the local experiment's evidence digests for flow")
             for option in ("--repo", "--order", "--state"):
                 sub.add_argument(option)
             continue
@@ -266,6 +280,9 @@ def run(args):
     command = args.command
     if command == "version":
         return version_result(tool_version())
+    if command == "flow":
+        from delivery.flow import advance
+        return advance(args)
     if command == "assure":
         from delivery.assurance import assure
         return assure(args)

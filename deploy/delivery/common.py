@@ -108,6 +108,20 @@ def fingerprint(value):
     return sha256(canonical(value))
 
 
+def record_digests(body):
+    """The canonical JSON bytes and the same complete record on the wire."""
+    return sha256(body), sha256(body + b"\n")
+
+
+def proof_rows(rows):
+    """A declared record collection and its rows, never individual field values."""
+    if type(rows) in (dict, list) and rows:
+        yield rows
+        for item in rows.values() if type(rows) is dict else rows:
+            if type(item) is dict and item:
+                yield item
+
+
 def tool_files(root=ROOT):
     return [root.parent / "ae-delivery", *sorted(root.glob("*.py")),
             *sorted(root.glob("assurance-v*.json"))]
@@ -173,9 +187,16 @@ def validate_order(order, starting=False):
         expected = fields(order["admission"], " ".join(PROJECTIONS))
         require(len({digest(value) for value in expected.values()}) == len(PROJECTIONS),
                 "ambiguous-projections")
-    require(type(order["cases"]) is list and order["cases"], "empty-suite")
+    validate_cases(order["cases"])
+    reserved(order)  # Validate the probe and sources on standalone diagnostics too.
+    return order
+
+
+def validate_cases(records):
+    """The frozen suite and the formal order share the same case/step grammar."""
+    require(type(records) is list and records, "empty-suite")
     cases = set()
-    for case in order["cases"]:
+    for case in records:
         fields(case, "id steps")
         require(identifier(case["id"]) not in cases, "duplicate-case")
         cases.add(case["id"])
@@ -187,8 +208,7 @@ def validate_order(order, starting=False):
             steps.add(step["id"])
             require(step["mode"] in ("read", "write"), "invalid-mode")
             observation(step["expect"])
-    reserved(order)  # Validate the probe and sources on standalone diagnostics too.
-    return order
+    return cases
 
 
 def source_evidence(order):
