@@ -458,6 +458,17 @@ def settle(ctx, key):
                 raise
 
 
+def driver_expiry(ctx, tips):
+    """Anchor the order stop to an actual acceptance, never to caller-supplied data."""
+    with ledger(ctx, "authority") as auth, ledger(ctx, "executor") as exe:
+        require(auth.head == tips["authority"] and exe.head == tips["executor"], "native-history-conflict")
+        job = Queue(ctx, exe, read_only=True, authority=auth).last
+        if job is None:
+            return None
+        require(approved(auth, job.key, job.permit) == job.approval, "wrong-flow-approval")
+        return dict(tips=tips, reason="expired-private-grant", last_accepted=job.ack)
+
+
 def drive(ctx, args, log):
     current = copy.copy(args)
     current.native = ctx
@@ -468,6 +479,11 @@ def drive(ctx, args, log):
     tips, refused = checkpoint(ctx, prior)
     if previous["action"] == "stop":
         require(prior == tips, "native-history-conflict")
+        if "last_accepted" in previous["data"]:
+            require(not refused and previous["at"] >= ctx.policy["expires_at"]
+                    and canonical(previous["data"]) == canonical(driver_expiry(ctx, tips)),
+                    "native-history-conflict")
+            refused = previous["data"]["reason"]
     require(current.head is None or current.head == tips.get("flow"), "wrong-flow-head")
     current.head = tips.get("flow")
     # A peer or flow may have synced its decision just before losing the reply or
@@ -483,8 +499,16 @@ def drive(ctx, args, log):
             raise Blocked(error.reason, **summary(error.details, ctx, log)) from None
     reconnects, seal_waits = 0, {}
     while True:
-        ctx.active(int(time.time()))
-        log.append("advance", dict(tips=tips))
+        now = int(time.time())
+        if now >= ctx.policy["expires_at"]:
+            # Between calls neither peer nor flow has observed this refusal.
+            # Preserve their originals and commit our own decision before returning.
+            stop = driver_expiry(ctx, tips)
+            if stop is not None:
+                log.append("stop", stop, now)
+                raise Blocked(stop["reason"], **summary(dict(head=current.head), ctx, log))
+        ctx.active(now)
+        log.append("advance", dict(tips=tips), now)
         retain_internal(ctx, log)
         try:
             with connected(ctx) as (current.authority_fd, current.adapter_fd):
