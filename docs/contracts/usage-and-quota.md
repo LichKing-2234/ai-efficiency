@@ -344,12 +344,12 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
   whose response-header timeout matches, while the shared client keeps its
   stricter limits.
 
-### Pool tooltip group health
+### Pool tooltip group metrics
 
-The managed OAuth pool tooltip shows the pool group's Sub2API ops overview
-subset. Health is group-scoped upstream, so the tooltip shows the same
-`health_score` the admin Ops Monitoring surface shows rather than a derived
-per-account score.
+The managed OAuth pool tooltip shows the group's upstream error rate and
+TTFT p99 for the last hour. It omits the health score even when the response
+contains `health_score`. The owner account and Ops Monitoring pages retain
+their group health scores.
 
 The Relay adapter calls `/admin/ops/dashboard/overview?group_id=...` over the
 last hour per pooled group and keeps only the display subset: `health_score`,
@@ -359,8 +359,7 @@ absent rather than becoming a zero.
 
 The read is best-effort and bounded (5s total, 2s per group, 4 concurrent): a
 failed group simply has no `group_ops` and the rest of the pool snapshot still
-renders. Because the score includes the whole group's TTFT and infrastructure,
-the tooltip states that it is not an account-level metric.
+renders.
 
 Two live concurrency figures are attached to the pool response, both copied
 verbatim and read on every request (never cached — a cached load figure would
