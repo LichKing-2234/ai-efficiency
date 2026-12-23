@@ -755,3 +755,41 @@ target or an inaccessible account in the saved selection prevents an edit.
 Successful saves log the actor, provider, group and selected account IDs and
 reload through the scoped read. Relay Planning administrator Confirm still
 owns the actual Relay write.
+
+
+### Direct creation with a restricted Relay key
+
+A representative can create an API-key account on OpenAI, Anthropic or Gemini
+in the selected concrete group when the server has a configured scoped Relay
+creation key for that group. The request sends a name and upstream API key.
+AE derives the platform and sole destination group from the active mapping
+and verifies current direct grants and the actual Relay group. The outbound
+command supplies one explicit group, concurrency 1, and priority 50. The
+restricted Relay creation path authorizes the fields, disables default-group
+assignment, and commits the new account and its binding in one transaction.
+
+Operators provision a dedicated **restricted** Relay admin key, with no global
+permissions, full access, or ungrouped access. The key's single rule grants
+`accounts.create`, `accounts.credentials` and `accounts.schedule` for the
+listed concrete platform and group IDs, with account type `apikey`.
+Relay treats the initial concurrency and priority as schedule fields.
+Use a key per group if the groups have different representative grants.
+Changing a key policy requires a new enrollment and revocation of the old key.
+
+Mount a server-only JSON array whose entries contain `provider_id`, `origin`,
+`platform`, `group_ids`, and `create_key`, then point
+`AE_RELAY_REPRESENTATIVE_ACCOUNT_WRITERS_FILE` at the mounted file. The
+HTTPS origin must match the AE Provider's configured origin. A provider/group
+pair can appear only once. AE enables creation only for a representative with
+current grants to all groups of the configured key. The existing general admin
+key remains the credential for pre-existing read surfaces and administrator
+operations. The creation route sends only the dedicated key, stops on
+redirects, and uses the regular scoped account pool to verify the result.
+An uncertain outcome calls for a pool refresh before another attempt.
+
+Representative creation relies on the upstream restricted transaction and
+standard group-based scheduling. The deployed Relay profile is verified during
+enrollment. Use an independently provisioned group in a standard-mode Relay
+instance. The key file and provisioning checks are server-side deployment
+inputs. The browser receives only the availability flag and a verified new
+account ID.

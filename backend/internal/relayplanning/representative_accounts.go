@@ -43,10 +43,11 @@ type RepresentativeAccount struct {
 }
 
 type RepresentativeAccountPool struct {
-	GroupName string                  `json:"group_name"`
-	Revision  time.Time               `json:"revision"`
-	Editable  bool                    `json:"editable"`
-	Accounts  []RepresentativeAccount `json:"accounts"`
+	GroupName           string                  `json:"group_name"`
+	Revision            time.Time               `json:"revision"`
+	Editable            bool                    `json:"editable"`
+	Accounts            []RepresentativeAccount `json:"accounts"`
+	CreateAPIKeyAccount bool                    `json:"create_api_key_account"`
 }
 
 type RepresentativeAccountDetail struct {
@@ -72,6 +73,7 @@ type representativeGroups struct {
 	options          []RepresentativeAccountGroup
 	mappings         map[representativeGroupKey]*ent.RelayGroupMapping
 	providerVersions map[int]int64
+	providerOrigins  map[int]string
 }
 
 func resolveRepresentativeGroups(ctx context.Context, client *ent.Client, actorID, providerID int) (representativeGroups, error) {
@@ -79,6 +81,7 @@ func resolveRepresentativeGroups(ctx context.Context, client *ent.Client, actorI
 		options:          make([]RepresentativeAccountGroup, 0),
 		mappings:         make(map[representativeGroupKey]*ent.RelayGroupMapping),
 		providerVersions: make(map[int]int64),
+		providerOrigins:  make(map[int]string),
 	}
 	providers, err := client.RelayProvider.Query().Where(relayprovider.EnabledEQ(true), relayprovider.ServiceTypeEQ("sub2api")).All(ctx)
 	if err != nil {
@@ -89,6 +92,7 @@ func resolveRepresentativeGroups(ctx context.Context, client *ent.Client, actorI
 		if providerID == 0 || provider.ID == providerID {
 			providerNames[provider.ID] = provider.DisplayName
 			out.providerVersions[provider.ID] = provider.ConfigurationVersion
+			out.providerOrigins[provider.ID] = provider.BaseURL
 		}
 	}
 	if len(providerNames) == 0 {
@@ -272,6 +276,8 @@ func (s *Service) RepresentativeAccountPool(ctx context.Context, req Representat
 		GroupName: facts.name, Revision: facts.row.UpdatedAt,
 		Editable: editable, Accounts: make([]RepresentativeAccount, 0, len(facts.visible)),
 	}
+	writer := s.representativeAccountWriter(req, facts)
+	pool.CreateAPIKeyAccount = writer != nil && writer.CanCreate()
 	for _, account := range facts.visible {
 		attached := belongsToAccountGroup(account, req.GroupID)
 		pool.Accounts = append(pool.Accounts, RepresentativeAccount{

@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
 import {
+  createRepresentativeRelayAccount,
   getRepresentativeRelayPool,
   getRepresentativeRelayAccountDetail,
   listRepresentativeRelayGroups,
@@ -20,6 +21,12 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   search: '搜索账号名称、ID 或类型',
   account: '账号',
   details: '账号配置',
+  create: '新建 API Key 账号',
+  accountName: '账号名称',
+  apiKey: '上游 API Key',
+  apply: '应用到 Relay',
+  applied: 'Relay 账号已更新',
+  directFailed: '未能验证 Relay 更新，请刷新并核对后再试。',
   schedulable: '可调度',
   resetCredits: '重置券',
   yes: '是',
@@ -44,6 +51,12 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   search: 'Search by account name, ID, or type',
   account: 'Account',
   details: 'Account configuration',
+  create: 'Create API key account',
+  accountName: 'Account name',
+  apiKey: 'Upstream API key',
+  apply: 'Apply to Relay',
+  applied: 'Relay account updated',
+  directFailed: 'Could not verify the Relay change. Refresh and check before trying again.',
   schedulable: 'Schedulable',
   resetCredits: 'Reset credits',
   yes: 'Yes',
@@ -76,6 +89,10 @@ const detailOpen = ref(false)
 const detailLoading = ref(false)
 const detailError = ref(false)
 const detail = ref<RepresentativeRelayAccountDetail | null>(null)
+const directOpen = ref(false)
+const directSaving = ref(false)
+const createName = ref('')
+const createKey = ref('')
 let request = 0
 let detailRequest = 0
 
@@ -91,6 +108,7 @@ async function loadPool() {
   const captured = ++request
   const target = group.value
   detailOpen.value = false
+  directOpen.value = false
   ++detailRequest
   pool.value = null
   selected.value = []
@@ -136,6 +154,35 @@ const configurationEntries = computed(() => Object.entries({
   ...(detail.value?.configuration.model_mapping && { model_mapping: detail.value.configuration.model_mapping }),
   ...detail.value?.configuration.extra,
 }))
+
+const directValid = computed(() => Boolean(createName.value.trim() && createKey.value.trim()))
+
+function openDirect() {
+  createName.value = ''
+  createKey.value = ''
+  directOpen.value = true
+}
+
+async function applyDirect() {
+  const target = group.value
+  if (!target || !directValid.value || directSaving.value) return
+  const captured = request
+  directSaving.value = true
+  try {
+    const apiKey = createKey.value
+    createKey.value = ''
+    await createRepresentativeRelayAccount(target, createName.value, apiKey)
+    if (captured !== request) return
+    await loadPool()
+    if (pool.value) ElMessage.success(copy.value.applied)
+  } catch {
+    if (captured !== request) return
+    await loadPool()
+    error.value = copy.value.directFailed
+  } finally {
+    directSaving.value = false
+  }
+}
 
 async function save() {
   if (!group.value || !pool.value?.editable || !dirty.value || saving.value) return
@@ -192,6 +239,7 @@ onUnmounted(() => {
           </el-select>
         </label>
         <el-button :disabled="loading || saving" @click="loadPool">{{ copy.refresh }}</el-button>
+        <el-button v-if="pool?.create_api_key_account" type="primary" @click="openDirect">{{ copy.create }}</el-button>
       </div>
       <template v-if="pool">
         <div class="space-y-1">
@@ -224,6 +272,25 @@ onUnmounted(() => {
           {{ copy.save }}
         </el-button>
       </template>
+      <el-dialog
+        v-model="directOpen" :title="copy.create" width="min(36rem, 92vw)"
+        :close-on-click-modal="!directSaving" :close-on-press-escape="!directSaving" :show-close="!directSaving"
+        destroy-on-close @closed="createKey = ''"
+      >
+        <div class="space-y-3">
+          <label class="flex flex-col gap-1">
+            {{ copy.accountName }}
+            <el-input v-model="createName" :maxlength="100" :disabled="directSaving" />
+          </label>
+          <label class="flex flex-col gap-1">
+            {{ copy.apiKey }}
+            <el-input v-model="createKey" type="password" autocomplete="new-password" :disabled="directSaving" />
+          </label>
+        </div>
+        <template #footer>
+          <el-button type="primary" :loading="directSaving" :disabled="!directValid" @click="applyDirect">{{ copy.apply }}</el-button>
+        </template>
+      </el-dialog>
       <el-dialog v-model="detailOpen" :title="detail?.name || copy.details" width="min(36rem, 92vw)" destroy-on-close>
         <div v-loading="detailLoading" class="min-h-16">
           <el-alert v-if="detailError" :title="copy.unavailable" type="error" :closable="false" />

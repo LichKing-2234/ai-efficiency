@@ -26,6 +26,7 @@ export interface RepresentativeRelayPool {
   revision: string
   editable: boolean
   accounts: RepresentativeRelayAccount[]
+  create_api_key_account: boolean
 }
 
 export async function listRepresentativeRelayGroups() {
@@ -60,4 +61,10 @@ export async function getRepresentativeRelayAccountDetail(group: RepresentativeR
     { params: { provider_id: group.provider_id } },
   )
   return response.data.data ?? null
+}
+
+export function createRepresentativeRelayAccount(group: RepresentativeRelayGroup, name: string, apiKey: string) {
+  return client.post(`${path}/groups/${group.group_id}/accounts`, { name, api_key: apiKey }, {
+    params: { provider_id: group.provider_id },
+  })
 }

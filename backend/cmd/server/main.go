@@ -225,6 +225,11 @@ func main() {
 	)
 	defer httpClients.runtimeRelay.CloseIdleConnections()
 	defer httpClients.accountOperations.CloseIdleConnections()
+	representativeWriters, err := relay.LoadScopedAccountWriters(cfg.Relay.RepresentativeAccountWritersFile, httpClients.accountOperations)
+	if err != nil {
+		logger.Fatal("initialize scoped Relay account writers", zap.Error(err))
+	}
+
 	defer httpClients.directory.CloseIdleConnections()
 	defer httpClients.version.CloseIdleConnections()
 	defer httpClients.webhook.CloseIdleConnections()
@@ -696,22 +701,23 @@ func main() {
 		checkpointHandler,
 		healthHandler,
 		handler.RouterOptions{
-			AutoWonderTasks:          autoWonderTasks,
-			TeamAccounts:             teamaccount.New(entClient, providerHandler, representativescope.NewWithCache(entClient, representativeScopeCache), cfg.Encryption.Key, logger),
-			DirectoryService:         directoryService,
-			PersonalUsageCache:       personalUsageCache,
-			KiroCredits:              kiroCreditsService,
-			WorkItemsCache:           workItemsCache,
-			WorkItemsRevisionStore:   workItemsRevisionStore,
-			RepresentativeScopeCache: representativeScopeCache,
-			TeamUsageSnapshotCache:   teamUsageSnapshotCache,
-			TeamUsageOriginCache:     teamUsageOriginCache,
-			TeamUsagePrewarmReader:   teamUsagePrewarmReader,
-			TeamUsageCursorSecret:    cfg.Encryption.Key,
-			WebhookHTTPClient:        httpClients.webhook,
-			RequestLogger:            logger,
-			RequestObserver:          metrics.RequestObserver(),
-			WebVitalsHandler:         webVitalsHandler,
+			AutoWonderTasks:              autoWonderTasks,
+			TeamAccounts:                 teamaccount.New(entClient, providerHandler, representativescope.NewWithCache(entClient, representativeScopeCache), cfg.Encryption.Key, logger),
+			DirectoryService:             directoryService,
+			PersonalUsageCache:           personalUsageCache,
+			KiroCredits:                  kiroCreditsService,
+			WorkItemsCache:               workItemsCache,
+			WorkItemsRevisionStore:       workItemsRevisionStore,
+			RepresentativeScopeCache:     representativeScopeCache,
+			RepresentativeAccountWriters: representativeWriters,
+			TeamUsageSnapshotCache:       teamUsageSnapshotCache,
+			TeamUsageOriginCache:         teamUsageOriginCache,
+			TeamUsagePrewarmReader:       teamUsagePrewarmReader,
+			TeamUsageCursorSecret:        cfg.Encryption.Key,
+			WebhookHTTPClient:            httpClients.webhook,
+			RequestLogger:                logger,
+			RequestObserver:              metrics.RequestObserver(),
+			WebVitalsHandler:             webVitalsHandler,
 			AttributionProtocol: attributionledger.ProtocolContract{
 				LedgerEpoch: cfg.Attribution.LedgerEpoch, V1WritePolicy: cfg.Attribution.V1WritePolicy, MinimumCLIVersion: cfg.Attribution.MinimumCLIVersion,
 			},

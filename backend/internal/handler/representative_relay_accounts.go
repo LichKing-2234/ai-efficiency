@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/pkg"
+	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -58,6 +59,29 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 		}
 		pkg.Success(c, detail)
 	})
+	routes.POST("/groups/:group_id/accounts", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		var input struct {
+			Name   string `json:"name"`
+			APIKey string `json:"api_key"`
+		}
+		if !decodeRepresentativeAccountJSON(c, &input) {
+			return
+		}
+		id, err := service.CreateRepresentativeAPIKeyAccount(c.Request.Context(), req, input.Name, input.APIKey)
+		logger.Info("representative requested Relay account creation",
+			zap.Int("actor_id", req.ActorID), zap.Int("provider_id", req.ProviderID), zap.Int64("group_id", req.GroupID),
+			zap.Int64("account_id", id), zap.String("result", representativeWriteResult(err)))
+		if err != nil {
+			writeRepresentativeAccountError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, gin.H{"account_id": id})
+	})
 	routes.PUT("/groups/:group_id/draft", func(c *gin.Context) {
 		req, ok := representativeAccountPoolRequest(c)
 		if !ok {
@@ -67,10 +91,7 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 			Revision   time.Time `json:"revision"`
 			AccountIDs []int64   `json:"account_ids"`
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 8192))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&draft); err != nil || decoder.Decode(new(any)) != io.EOF {
-			pkg.Error(c, http.StatusBadRequest, "invalid account draft")
+		if !decodeRepresentativeAccountJSON(c, &draft) {
 			return
 		}
 		err := service.SaveRepresentativeAccountDraft(c.Request.Context(), req, draft.Revision, draft.AccountIDs)
@@ -83,6 +104,27 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 			zap.Int64("group_id", req.GroupID), zap.Int64s("account_ids", draft.AccountIDs))
 		c.Status(http.StatusNoContent)
 	})
+}
+
+func decodeRepresentativeAccountJSON(c *gin.Context, dest any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 8192))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dest); err != nil || decoder.Decode(new(any)) != io.EOF {
+		pkg.Error(c, http.StatusBadRequest, "invalid Relay account request")
+		return false
+	}
+	return true
+}
+
+func representativeWriteResult(err error) string {
+	switch {
+	case err == nil:
+		return "verified"
+	case errors.Is(err, relay.ErrUpstreamOutcomeUnknown):
+		return "unverified"
+	default:
+		return "rejected"
+	}
 }
 
 func representativeAccountPoolRequest(c *gin.Context) (relayplanning.RepresentativeAccountPoolRequest, bool) {
@@ -108,6 +150,12 @@ func writeRepresentativeAccountError(c *gin.Context, err error) {
 		pkg.Error(c, http.StatusConflict, relayplanning.ErrRepresentativeAccountDraft.Error())
 	case errors.Is(err, relayplanning.ErrRepresentativeAccountSelection):
 		pkg.Error(c, http.StatusBadRequest, relayplanning.ErrRepresentativeAccountSelection.Error())
+	case errors.Is(err, relayplanning.ErrRepresentativeAccountWriterUnavailable):
+		pkg.Error(c, http.StatusServiceUnavailable, relayplanning.ErrRepresentativeAccountWriterUnavailable.Error())
+	case errors.Is(err, relay.ErrScopedAccountWriteRejected):
+		pkg.Error(c, http.StatusUnprocessableEntity, "Relay rejected this scoped account change")
+	case errors.Is(err, relay.ErrUpstreamOutcomeUnknown):
+		pkg.Error(c, http.StatusBadGateway, "Relay may have applied the change; refresh before trying again")
 	default:
 		pkg.Error(c, http.StatusBadGateway, "Relay account data is temporarily unavailable")
 	}

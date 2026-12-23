@@ -60,11 +60,12 @@ type subscriptionRemover interface {
 }
 
 type Service struct {
-	client        *ent.Client
-	resolver      ProviderResolver
-	users         *adminusers.Service
-	prewarmReader prewarmUsageReader
-	now           func() time.Time
+	representativeAccountWriters *relay.ScopedAccountWriters
+	client                       *ent.Client
+	resolver                     ProviderResolver
+	users                        *adminusers.Service
+	prewarmReader                prewarmUsageReader
+	now                          func() time.Time
 }
 
 type providerRelationshipSnapshot struct {
