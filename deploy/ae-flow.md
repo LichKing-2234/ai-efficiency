@@ -4,7 +4,7 @@
 
 默认入口只执行固定 Git 读取和本版本 CLI。外部实施、模型评审、构建、业务操作、SCM 和平台动作由持有人接入的受控对端负责。默认入口不安装依赖、不读取账号、不直接连接外部服务，也不授予操作权限。无授权或缺原件即停。
 
-独立核准的新单可用 [私有模式](ae-private-controller.md) 或显式签名的[公开演练模式](ae-public-controller.md)运行 `flow --controller`。它自带本机核准与执行对端，使用原生 Orca、GitHub 和[固定现场端口](ae-private-field.md)。一次受理后由前台控制器等原操作的事件、查原件。新隔离集成分支的合后 CI 通过后，仅按原单授权在本机专属 Colima 环境晋级同一制品、独验、恢复和收口。下面的 `handoff` 与 `test` 合同、人工批准和发布门禁保持原样，不同模式的订单和状态不能互换。
+独立核准的新单可用 [私有模式](ae-private-controller.md) 或显式签名的[公开演练模式](ae-public-controller.md)运行 `flow --controller`。它自带本机核准与执行对端，使用原生 Orca、GitHub 和[固定现场端口](ae-private-field.md)。一次受理后由前台控制器持锁等原操作的事件、查原件。持锁时 `--status` 返回 `flow-busy`，释放锁后才可[只读回放](ae-private-controller.md#原地恢复)。新隔离集成分支的合后 CI 通过后，仅按原单授权在本机专属 Colima 环境晋级同一制品、独验、恢复和收口。下面的 `handoff` 与 `test` 合同、人工批准和发布门禁保持原样，不同模式的订单和状态不能互换。
 
 ## 从无新制品的起点下单
 

@@ -240,6 +240,11 @@ class PrivateOrder:
         verify_grant(self.policy, order, self.anchor)
         self.isolation = anchored(root / "isolation.json", self.policy["isolation"])
         verify_isolation(self.isolation, self.policy)
+        if public:
+            principals = {self.actor(action) for action in self.policy["actions"]}
+            principals.add(fingerprint(session(c["coordinator"])))
+            require(principals.isdisjoint((self.policy["issuer"], self.isolation["inspector"])),
+                    "non-independent-actor")
         self.inputs = {"flow.json": self.anchor, "grant.json": self.grant,
                        "isolation.json": self.policy["isolation"],
                        "requirement.json": c["requirement"], "field.json": c["field"],

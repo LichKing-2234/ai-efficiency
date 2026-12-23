@@ -4,9 +4,9 @@ import re
 import stat
 import subprocess
 
-from .assurance import git
+from .assurance import assurance_files, git
 from .billing import RUNNER, WORKFLOW, workflow_limits
-from .common import ROOT, canonical, commit, decode, digest, fields, fingerprint, require, sha256
+from .common import ROOT, canonical, commit, decode, digest, fields, fingerprint, require, sha256, tool_version
 from .flow import raw_file
 from .workflow import revision
 
@@ -21,9 +21,10 @@ CHANGE_MESSAGE = "fix(rehearsal): apply the reviewed change"
 IDENTITY = "AE Rehearsal <ae-rehearsal@example.org>"
 # The only overlays on the red tree are the approved CI, command, modules
 # and their actual offline tests. Never overlay the approved tool's whole tree.
-CONTROLS = (WORKFLOW, "deploy/ae-delivery", "deploy/delivery")
+CONTROLS = (WORKFLOW, "deploy/ae-delivery", "deploy/delivery", "deploy/isolated")
 EVENTS = ["create", "push", "pull_request", "pull_request_target", "workflow_run",
           "workflow_job", "check_suite", "check_run", "status"]
+PUBLIC_PR_EVENTS = ["pull_request.opened", "pull_request.closed-merged"]
 # A green job alone does not prove that the actual checks ran. Post-action
 # cache housekeeping, on the other hand, may be absent in the public lane.
 CHECKS = {
@@ -100,15 +101,66 @@ def verify_investigation(kind, data, index):
                 "unverified-branch-exclusivity")
     elif kind == "applications":
         fields(data, "workflows hooks external_apps reviewed_events shared_writes paid_reviews")
+        writes = data["shared_writes"]
         require(digest(data["workflows"]) and digest(data["hooks"]) and digest(data["external_apps"])
-                and data["reviewed_events"] == EVENTS
-                and data["shared_writes"] is False and data["paid_reviews"] is False, "unverified-external-effects")
+                and data["reviewed_events"] == EVENTS and data["paid_reviews"] is False
+                and type(writes) is list and "platform/notifications" in writes
+                and all(type(key) is str for key in writes) and writes == sorted(set(writes)),
+                "unverified-external-effects")
     else:
         fields(data, "repository_id visibility runner storage_microusd compute_microusd other_microusd")
         require(kind == "billing" and data["visibility"] == "public" and data["runner"] == RUNNER
                 and data["repository_id"] == index["repository_id"] == REPOSITORY_ID
                 and all(type(data[k]) is int and data[k] == 0 for k in
                         ("storage_microusd", "compute_microusd", "other_microusd")), "unapproved-public-cost")
+
+
+def receiver_effect(inventory, group, ref, effect, read, references):
+    """A notification or an existing passive record is a write, with an independent cost source."""
+    fields(effect, "mode receiver purpose events behavior cost")
+    platform = group == "platform"
+    if platform:
+        require(ref == "notifications" and effect["mode"] == "platform-notification"
+                and effect["receiver"] == "github.com" and effect["purpose"] == "notify-subscribers",
+                "unverified-external-effects")
+    else:
+        require(group in ("hooks", "applications", "organization_hooks") and digest(effect["receiver"])
+                and effect["mode"] == "passive-retention" and effect["purpose"] == "public-pr-statistics",
+                "unverified-external-effects")
+        if group == "hooks":
+            matched = [row for row in inventory[group] if str(row["id"]) == ref]
+            require(len(matched) == 1 and matched[0]["active"] is True
+                    and set(matched[0]["events"]).intersection(("pull_request", "*")),
+                    "unverified-external-effects")
+    events = effect["events"]
+    require(type(events) is list and events and events == [e for e in PUBLIC_PR_EVENTS if e in events],
+            "unverified-external-effects")
+    subject = {k: inventory[k] for k in ("scope", "inspector", "at", "through")}
+    subject.update(group=group, id=ref, **{k: effect[k] for k in ("mode", "receiver", "purpose", "events")})
+    for kind in ("behavior", "cost"):
+        # group and ID are closed domains. No caller-supplied path or URL is opened.
+        raw = read(f"isolation-{group}-{ref}-{kind}.evidence", digest(effect[kind]))
+        record = fields(decode(raw), "scope inspector at through group id mode receiver purpose events "
+                        "source reference facts")
+        reference = record["reference"]
+        require(canonical({k: record[k] for k in subject}) == canonical(subject)
+                and type(reference) is str and re.fullmatch("[a-zA-Z0-9_-]{8,128}", reference)
+                and reference not in references, "wrong-isolation-source")
+        references.add(reference)
+        facts = record["facts"]
+        if kind == "behavior":
+            fields(facts, "effective_since configuration payload writes business_writes follow_ups other_events")
+            require(record["source"] == ("github.com" if platform else "receiver-policy")
+                    and type(facts["effective_since"]) is int and 0 < facts["effective_since"] < record["at"]
+                    and digest(facts["configuration"]) and facts["payload"] == "public-pr-metadata"
+                    and facts["writes"] == ["notification" if platform else "public-event-record"]
+                    and facts["business_writes"] == facts["follow_ups"] == facts["other_events"] == [],
+                    "unverified-external-effects")
+        else:
+            fields(facts, "account tariff additional_microusd paid_actions")
+            require(record["source"] == "billing" and digest(facts["account"]) and digest(facts["tariff"])
+                    and type(facts["additional_microusd"]) is int and facts["additional_microusd"] == 0
+                    and facts["paid_actions"] == [], "unapproved-public-cost")
 
 
 def verify_sources(investigations, index, read):
@@ -132,7 +184,10 @@ def verify_sources(investigations, index, read):
                     for k in ("workflows", "hooks")), "unverified-external-effects")
     # Every known workflow other than the approved CI, every repository
     # hook, and all additional effective integrations need a disposition.
-    effects = fields(inventory["effects"], "workflows hooks applications organization_hooks")
+    effects = fields(inventory["effects"], "workflows hooks applications organization_hooks platform")
+    fields(effects["platform"], "notifications")
+    references = {r["reference"] for r in investigations.values()}
+    writes = []
     for key, entries in effects.items():
         require(type(entries) is dict, "unverified-external-effects")
         if key in ("workflows", "hooks"):
@@ -140,8 +195,13 @@ def verify_sources(investigations, index, read):
                     if key == "hooks" or item["id"] != index["budget"]["workflow_id"]},
                     "unverified-external-effects")
         for ref, result in entries.items():
-            require(re.fullmatch(r"[1-9][0-9]*", ref) and result in ("not-applicable", "read-only"),
-                    "unverified-external-effects")
+            if key != "platform":
+                require(re.fullmatch(r"[1-9][0-9]{0,19}", ref), "unverified-external-effects")
+                if result in ("not-applicable", "read-only"):
+                    continue
+            receiver_effect(inventory, key, ref, result, read, references)
+            writes.append(key + "/" + ref)
+    require(sorted(writes) == data["shared_writes"], "unverified-external-effects")
 
 
 def check_commit(repo, oid, parent, message):
@@ -201,7 +261,8 @@ def validate_baseline(ctx):
             result[name] = meta
         return result
     approved = controls(ROOT.parent.parent, source["commit"])
-    require(WORKFLOW in approved and "deploy/ae-delivery" in approved and "deploy/test/delivery_support.py" in approved
+    listed = {str(path.relative_to(ROOT.parent.parent)) for path in assurance_files(ROOT)}
+    require(set(approved) == listed | {WORKFLOW} and tool_version(ROOT) == source["tool"]
             and approved == controls(repo, seed) and changed(repo, RED, seed) == sorted(approved),
             "unapproved-public-overlay")
     raw = git(repo, "show", seed + ":" + WORKFLOW)

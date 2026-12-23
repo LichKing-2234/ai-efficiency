@@ -357,7 +357,7 @@ class Controls(unittest.TestCase):
         ctx, now = self.ctx, int(time.time())
         completed = now - 360
         op = SimpleNamespace(ctx=ctx, action="implement", scope=self.req["scope"], args={},
-                             issued={"dispatch": completed - 1200}, terminal=None, retain=lambda *a: None)
+                             issued={"dispatch": completed - 1200}, terminal=None, items={}, retain=lambda *a: None)
         op.result = operations.Operation.result.__get__(op)
         instance = orca.Orca(op)
         task = dict(status="completed", completed_at=iso(completed))
@@ -662,7 +662,7 @@ class Controls(unittest.TestCase):
     def test_worker_receipt_uses_original_dispatch_not_fence_time(self):
         ctx, now = self.ctx, int(time.time())
         op = SimpleNamespace(ctx=ctx, action="implement", scope=self.req["scope"], args={},
-                             issued={"dispatch": now-19}, terminal=None, retain=lambda *a: None)
+                             issued={"dispatch": now-19}, terminal=None, items={}, retain=lambda *a: None)
         op.result = operations.Operation.result.__get__(op)
         service = orca.Orca(op)
         show = dict(dispatch=dict(status="completed", completedAt=iso(now-5)))
@@ -1429,6 +1429,7 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
     s = providers(root, repo)
     exposed = signers is not None
     adapter, authority = controller.adapter, controller.authority
+    parent_pid = os.getpid()
 
     def lose_ack(ctx, message):
         answer = adapter(ctx, message)
@@ -1442,6 +1443,27 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
             put(root / "lost-seal", wire(answer))
             os._exit(0)
         return answer
+
+    def github_read(ctx, endpoint, **kw):
+        rows = s.api(ctx, endpoint, **kw)
+        # The pre-merge check re-reads an already completed run before it
+        # can issue the merge. An empty replica cannot authorize a write.
+        seen, waiting = root / "checked-pr-jobs", root / "lagging-pr-run"
+        if os.getpid() == parent_pid and "/actions/runs/10/jobs?" in endpoint and not seen.exists():
+            put(seen, wire(rows))
+        if (os.getpid() == parent_pid and "/actions/runs?" in endpoint and "event=pull_request" in endpoint
+                and seen.exists() and not waiting.exists()):
+            assert s.writes == ["seed", "push", "pr"]
+            put(waiting, wire(rows))
+            return dict(total_count=0, workflow_runs=[])
+        # The executor already saw both rows. The independent verification
+        # can reach an older replica. It must wait outside flow and not write.
+        lag = root / "lagging-activity"
+        if (os.getpid() != parent_pid and "/activity?" in endpoint and len(rows) == 2
+                and rows[0]["activity_type"] == "pr_merge" and not lag.exists()):
+            put(lag, wire(rows[0]))
+            return rows[1:]
+        return rows
     args = SimpleNamespace(order=root / "flow.json", state=root / "state", repo=repo, anchor=anchor,
                            grant=approval, resume=False, status=False, timeout=180, max_steps=64,
                            head=None, authority_fd=None, adapter_fd=None, record=None, seal=None,
@@ -1453,7 +1475,7 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
                 (controller, "adapter", lose_ack), (controller, "authority", lose_seal),
                 (orca.Orca, "preflight", staticmethod(lambda ctx: None)),
                 (orca, "binding", lambda ctx: None), (orca, "placement", lambda ctx, role: (repo, "id:sample")),
-                (orca, "call", s.call), (orca, "invoke", s.inbox), (github, "api", s.api),
+                (orca, "call", s.call), (orca, "invoke", s.inbox), (github, "api", github_read),
                 (github, "transfer", s.transfer), (github, "invoke", s.wake),
                 (controller, "field_adapter", lambda: s), (operations, "field_adapter", lambda: s)):
             stack.enter_context(patch.object(module, name, value))
@@ -1491,6 +1513,8 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
             assert result["integration_ref"] == fingerprint(s.c["integration"])
         assert result["candidate"] == s.head and s.head != s.main
         assert s.events == [10, 11] and s.writes == ["seed", "push", "pr", "merge"]
+        assert decode((root / "lagging-activity").read_bytes())["after"] == s.main
+        assert decode((root / "lagging-pr-run").read_bytes())["workflow_runs"][0]["id"] == 10
         assert s.field_wake == [s.promoting] * 4 and s.elapsed == 960
         assert s.actions == ["preflight", "provision", "implementation", "first", "second",
                              "implementation", "first", "second", "build", "inspect-artifact",
@@ -1524,7 +1548,20 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
             terminals = [e["data"]["value"] for e in exe.events if e["action"] == "terminal"]
             assert len(seals) == len(terminals) == len(requests)
             for i, (receipt, seal) in enumerate(zip(terminals, seals)):
-                assert seal["data"] == dict(request=receipt["request"], anchor=sha256(wire(receipt)))
+                assert seal["data"] == operations.seal_record(receipt, seal["at"])
+                if "worker" in receipt:
+                    raw = receipt["data"]["source"]
+                    source = seal["data"]["source"]
+                    assert receipt["at"] <= raw["received_at"] <= source["sealed_at"] == seal["at"]
+                    assert "received_at" not in source and "sealed_at" not in raw
+                    role = private_order.WORKERS[requests[i]["action"]]
+                    if role in ("first", "second", "validator") and requests[i]["action"] != "independent-site-check":
+                        path = root / ("reviews-" + requests[i]["scope"]["round"][7:])
+                        if role != "validator":
+                            assert decode((path / "shared.json").read_bytes())["sources"][role] == source
+                        if (path / "index.json").exists():
+                            index = decode((path / "index.json").read_bytes())
+                            assert (index["validator"] if role == "validator" else index["sources"][role]) == source
                 if "worker" in receipt or requests[i]["action"] == "share-reviews":
                     assert seals[i-1]["at"] < receipt["started_at"]
         with locked(args.state / "v1") as log:

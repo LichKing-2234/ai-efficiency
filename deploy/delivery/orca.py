@@ -10,7 +10,7 @@ from .common import (MAX_AGE, Blocked, canonical, commit, decode, fields, finger
                      require, sha256)
 from .flow import directory as private_directory, raw_file, wire
 from .native_process import invoke
-from .operations import validate_permit
+from .operations import pending_original, validate_permit
 from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_source_record,
                     review_content, review_text, session, worker_message, worker_time)
 from .private_order import REVIEWERS, WORKERS, folder, put, suite_for
@@ -102,6 +102,8 @@ def completed(ctx, task, dispatch):
                 and row["run_id"] == run and row["to_handle"] == "run:" + run
                 and sender == dispatch["assigneeHandle"], "wrong-worker-dispatch")
         found.append((row, original))
+    if not found:
+        pending_original(worker_time(dispatch["completedAt"], completion=True)[0])
     require(len(found) == 1, "missing-or-conflicting-worker-done")
     return found[0]
 
@@ -189,7 +191,7 @@ class Orca:
         op, scope = self.op, self.scope
         op.issue("freeze")
         implementation = op.prior(self.args["implementation"], {"implement", "repair"})
-        source = decode(implementation.read("source.json"))
+        source = implementation.sealed_source()
         challenge = self.ctx.policy["rounds"][scope["attempt"]]
         directory = folder(self.ctx.root / ("reviews-" + challenge[7:]))
         suite = suite_for(self.ctx.requirement, scope["start"], scope["candidate"], scope["tree"])
@@ -212,7 +214,7 @@ class Orca:
         op = self.op
         jobs = {r: op.prior(self.args[r], {"review-" + r}) for r in ("first", "second")}
         require(all(job.scope == self.scope for job in jobs.values()), "wrong-review-round")
-        sources = {r: j.terminal["data"]["source"] for r, j in jobs.items()}
+        sources = {r: j.sealed_source() for r, j in jobs.items()}
         sealed = max(op.seal_floor(), *(src["sealed_at"] for src in sources.values()))
         if "share" not in op.issued:
             self.check_blind()
@@ -394,6 +396,12 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
 
     def originals(self, task, show, actor, opened):
         op, role = self.op, self.role
+        # Pin completion clocks and runtime before the mailbox can lag behind
+        # the completed task. A later read may fill a gap, never change it.
+        proof = op.proof("task", dict(id=task["id"], dispatch=task["dispatch_id"], run=task["run_id"],
+                                      spec=sha256(task["spec"].encode()), created_at=task["created_at"],
+                                      completed_at=task["completed_at"], status=task["status"]))
+        mapped = op.proof(role + ".mapping", mapping(show))
         row, raw = completed(self.ctx, task["id"], show["dispatch"])
         _, payload = worker_message(row)
         done = op.retain(role + ".done.json", raw)
@@ -401,27 +409,27 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
         name = role + ".report.json"
         report_path = op.path / name
         require(payload["reportPath"] == str(report_path), "wrong-review-source")
-        body = raw_file(report_path)
+        try:
+            body = raw_file(report_path)
+        except FileNotFoundError:
+            require(name not in op.items, "native-original-conflict")
+            pending_original(worker_time(show["dispatch"]["completedAt"], completion=True)[0])
         report = decode(body)
-        sealed = (decode(op.read("source.json"))["sealed_at"] if "source.json" in op.items
-                  else int(time.time()))
+        received = op.retained_at[role + ".done.json"]
         src = dict(taskId=task["id"], dispatchId=task["dispatch_id"], session=actor, opened_at=opened,
-                   sealed_at=sealed, receipt=done, report=op.retain(name, body), reportPath=str(report_path),
-                   mapping=op.proof(role + ".mapping", mapping(show)))
-        check_source_record(src)
-        admitted(row, src, directory=op.path, role=role, at=report["at"])
+                   received_at=received, receipt=done, report=op.retain(name, body), reportPath=str(report_path),
+                   mapping=mapped)
+        check_source_record(src, intake=True)
+        admitted(row, src, directory=op.path, role=role, at=report["at"], intake=True)
         when = worker_time(row["created_at"], completion="T" in row["created_at"])[0]
         end = worker_time(show["dispatch"]["completedAt"], completion=True)[0]
         finished = worker_time(task["completed_at"], completion="T" in task["completed_at"])[0]
         require(opened <= report["at"] <= min(when, finished, end)
-                and max(when, finished, end) <= sealed, "worker-out-of-order")
+                and max(when, finished, end) <= received, "worker-out-of-order")
         op.proof("source", src)
         if not op.queue.read_only:
             op.event("orca", identifier(row["id"]), dict(dispatch=src["dispatchId"], receipt=done))
-        proof = op.proof("task", dict(id=task["id"], dispatch=task["dispatch_id"], run=task["run_id"],
-                                      spec=sha256(task["spec"].encode()), created_at=task["created_at"],
-                                      completed_at=task["completed_at"], status=task["status"]))
-        require(sealed <= min(when, finished, end) + MAX_AGE, "stale-flow-receipt")
+        require(received <= min(when, finished, end) + MAX_AGE, "stale-flow-receipt")
         return report, src, proof
 
     def project(self, report, source):
@@ -435,10 +443,10 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
             self.ctx.check_app(data["commit"])
             anchor = sha256(wire(suite_for(self.ctx.requirement, scope["start"], data["commit"], data["tree"])))
             expected = subject(dict(scope, candidate=data["commit"], tree=data["tree"]), anchor)
-            check_report(report, source, expected)
+            check_report(report, source, expected, intake=True)
             require(report["request"] == op.key and identifier(report["verification"]), "wrong-worker-spec")
             return data
-        check_report(report, source, subject(scope, scope["suite"]))
+        check_report(report, source, subject(scope, scope["suite"]), intake=True)
         if role in ("first", "second"):
             frozen = op.prior(self.args["freeze"], {"freeze"}).terminal["data"]
             require(frozen["round"] == scope["round"] and frozen["suite"] == scope["suite"],
@@ -448,7 +456,7 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
             evidence = ReviewEvidence(scope["source"]["tool"])
             review_content(report, self.ctx.requirement["oracle"]["requirements"], evidence, role)
             evidence.verify(partial=True)
-            return dict(source=source)
+            return {}
         require(report["request"] == op.key, "wrong-worker-spec")
         if role == "validator":
             fields(report, "session taskId dispatchId subject at request round acceptance measurements verdict checks")
@@ -468,7 +476,6 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
                 for kind in ("done", "mapping", "report"):
                     name = "validator." + kind + ".json"
                     self.install(self.directory, name, op.read(name))
-                data["source"] = source
             return data
         public = public_order.public(self.ctx)
         fields(report, "session taskId dispatchId subject at request decision" + (" publication" if public else ""))
@@ -482,7 +489,7 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
         require(release.scope["round"] == scope["round"], "wrong-review-round")
         validation = op.prior(self.args["validation"], {"independent-check"})
         index = dict(version=1, subject=report["subject"], round=scope["round"], sources=self.args["sources"],
-                     shared_at=release.terminal["at"], validator=validation.terminal["data"]["source"],
+                     shared_at=release.terminal["at"], validator=validation.sealed_source(),
                      decision=sha256(wire(decision)))
         self.install(self.directory, "decision.json", wire(decision))
         self.install(self.directory, "index.json", wire(index))
@@ -503,13 +510,27 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
         self.dispatch(spec, settings, address)
         task = self.task(spec)
         show, actor, opened = self.identify(task, settings)
-        if show["dispatch"]["status"] == "dispatched":
-            require(task["status"] == "dispatched", "wrong-worker-dispatch")
+        dispatch = show["dispatch"]
+        states = {task["status"], dispatch["status"]}
+        require(states <= {"completed", "dispatched"}, "worker-rejected")
+        if "completion.json" in self.op.items:
+            first = decode(self.op.read("completion.json"))
+            record, key = (task, "completed_at") if first["source"] == "task" else (dispatch, "completedAt")
+            require(record["status"] == "completed" and record[key] == first["clock"], "native-original-conflict")
+        if len(states) == 2:
+            if task["status"] == "completed":
+                source, clock = "task", task["completed_at"]
+            else:
+                source, clock = "dispatch", dispatch["completedAt"]
+            self.op.proof("completion", dict(source=source, clock=clock))
+            pending_original(worker_time(clock, completion="T" in clock)[0])
+        if dispatch["status"] == "dispatched":
+            require("task.json" not in self.op.items, "wrong-worker-dispatch")
             return None
-        require(show["dispatch"]["status"] == task["status"] == "completed", "worker-rejected")
         report, source, proof = self.originals(task, show, actor, opened)
         end = worker_time(show["dispatch"]["completedAt"], completion=True)[0]
-        return self.op.result(self.project(report, source), proof, worker=actor, started_at=opened, completed_at=end)
+        data = dict(self.project(report, source), source=source)
+        return self.op.result(data, proof, worker=actor, started_at=opened, completed_at=end)
 
     def wait(self, seconds):
         # A peek never takes the coordinator's mail. Delayed, duplicate or

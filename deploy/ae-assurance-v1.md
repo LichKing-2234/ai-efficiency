@@ -6,6 +6,7 @@
 
 1. 持有人在执行前核对完整候选提交、树、`deploy/ae-delivery version` 的 `tool` 和[判据原件](delivery/assurance-v1.json)的**文件字节**摘要。在受信记录中独立留存这四项。下文的 `C`、`T` 是 40 位小写 Git ID，`H…` 是 `sha256:` 加 64 位小写十六进制。核实的四项分别填入 `C`、`T`、`AE_TOOL`、`AE_CRITERIA`。不要用待验输出自填受信值。
 2. 在经核对的工具仓库根目录运行。`assure` 对照本机 HEAD、树及相关文件，检查工具指纹、判据版本和合成夹具摘要。使用干净的受信 Python、Git、源码和隔离环境，不安装包。保留 `deploy/test/delivery_support.py` 及同级全部 `test_delivery*.py`。入口按受信树逐件核对这些文件的 Git 对象、可执行位和文件集合。仅合成输入构造器会被导入，测试脚本由 CI 另跑。旧订单继续用原受信版本的入口和整个 `delivery/` 目录，不能改订单指纹续跑。
+   含现场依赖的版本还须按[受信交付文件](ae-public-controller.md#受信交付文件)保留同树的 `deploy/isolated`、依赖清单和 `test_delivery_isolated*.py`。运行副本按原相对路径保持 Python 与 SQL 字节。缺件、混版、链接或额外文件即停。
 3. 在仓库外的本机私有目录保存原始输出和失败记录。先跑下列命令。退出码沿用原入口，非零即停。
 
 ```sh
@@ -93,6 +94,8 @@ python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
 ```
 
 只接受上述投影字段。分派、任务、三个句柄、进程与端点标识必须分别吻合，`startOptions.runtime` 中的准入来源、模型及努力等级须与消息逐项相同。`dispatchedAt` 按 UTC 的 `YYYY-MM-DD HH:MM:SS` 解析，`completedAt` 为带 `Z` 或 `+00:00` 的 ISO UTC 时间。两者允许 1 至 9 位小数秒，先核先后，再按 UTC 整秒核对 `opened_at ≤ dispatchedAt ≤ 报告 at ≤ completedAt ≤ sealed_at`。可用原生分派起始秒作为 `opened_at`，`sealed_at` 记录独立核对原件并封存的实际时间。缺映射、错摘要或任一对应关系不明都停止。
+
+控制器受理的应用单另有[执行端首次收件与独立封印原件](ae-private-controller.md#原生原件和封印时点)。仅封印后的来源可进入本索引。执行端 `received_at` 不能填作 `sealed_at`，也不是 v1 索引可选字段。
 
 实现报告至少含下例前五个字段。初审必须提供完整结构。`AC1` 检查变异，`AC2` 检查判据与行为，`AC3` 检查双审约束，`AC4` 检查入口、兼容性与 CI。每项填写实际检查和观测的简短单行文本。`result` 只能为 `clear` 或 `finding`，并与该项问题清单吻合。第二位评审必须独立产出报告。原始字节始终直接核摘要。另在比较正文、发现、裁定与复核证据时，对检查内容、观察和问题详情做 Unicode NFC 归一、去两端空白、合并连续空白。整字段的 SHA-256 和 JSON 按下述[文本规则](#业务凭据与事实)比较。每份初审的 `checks` 都须至少有一项检查或观察，在对方整份初审的 `checks`、`findings[].evidence` 和 `detail` 中从未出现。两方可以执行相同的步骤，分别提供独立观察。仅一方有新内容、改编号和顺序、重复证据或在正文和问题间对调同一段文字都不能过关。同一初审中，两个问题也不能重复同一对检查与观察，调换字段仍视为重复。不同文本本身不能证明独立性。
 

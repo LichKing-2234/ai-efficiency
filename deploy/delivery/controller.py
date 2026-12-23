@@ -13,7 +13,7 @@ from .common import (MAX_AGE, UNAVAILABLE, Blocked, canonical, fingerprint, reco
 from .field_port import FIELD_ACTIONS, field_adapter
 from .flow import LIMIT, advance, directory, frame, initial_scope, raw_file, wire
 from .journal import Journal, locked
-from .operations import Queue, header, ledger, validate_permit
+from .operations import Queue, header, ledger, seal_record, validate_permit
 from .private_order import PrivateOrder, folder, put
 
 ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError)
@@ -83,20 +83,28 @@ def authority(ctx, message):
                 "invalid-native-protocol")
         key, permit = message["request"], message["approval"]
         approval = approved(log, key, permit)
-        for event in reversed(log.events):
-            if event["action"] == "sealed" and event["data"]["request"] == key:
-                return event["data"]
+        existing = [e for e in log.events if e["action"] == "sealed" and e["data"]["request"] == key]
         # Do not accept a digest supplied by the caller. Independently read
         # the provider and reconstruct the result before releasing its seal.
         with ledger(ctx, "executor") as exe:
             job = Queue(ctx, exe, read_only=True, authority=log).last
             require(job and job.key == key and job.approval == approval and job.terminal,
                     "missing-native-original")
-            original = job.obtain(verify=True)
-            require(original and canonical(original) == canonical(job.terminal), "unanchored-original")
-            seal = dict(request=key, anchor=sha256(wire(original)))
-        log.append("sealed", seal)
-        return seal
+            if existing:
+                event = existing[0]
+                require(len(existing) == 1 and event is log.events[-1] and job.finished <= event["at"]
+                        and canonical(event["data"]) == canonical(seal_record(job.terminal, event["at"])),
+                        "missing-independent-seal")
+            else:
+                original = job.obtain(verify=True)
+                require(original is not None, "native-evidence-pending")
+                require(canonical(original) == canonical(job.terminal), "unanchored-original")
+                # Sample the authority clock only after its own complete provider read.
+                at = int(time.time())
+                ctx.active(at)
+                require(job.finished <= at <= original["at"] + MAX_AGE, "stale-flow-receipt")
+                log.append("sealed", seal_record(original, at), at)
+        return dict(request=key, anchor=sha256(wire(job.terminal)))
 
 
 def adapter(ctx, message):
@@ -224,6 +232,16 @@ def summary(output, ctx, log):
     return result
 
 
+def wait_for_evidence(ctx, until, slept):
+    """Bound both wall time across restarts and total sleeps if the clock stalls."""
+    deadline = min(until, ctx.policy["expires_at"] - 1)
+    remaining = min(MAX_AGE - slept, deadline - int(time.time()))
+    require(remaining > 0, "stale-flow-receipt")
+    pause = min(remaining, 30, slept + 2)
+    time.sleep(pause)
+    return slept + pause
+
+
 def settle(ctx, key):
     """Run an accepted job outside the timed flow call. Only events and reads can wake it."""
     with ledger(ctx, "executor") as log:
@@ -233,6 +251,7 @@ def settle(ctx, key):
         if job.failure:
             raise Blocked(job.failure)
         retries = 0
+        slept = 0
         while not job.terminal:
             ctx.active(int(time.time()))
             try:
@@ -245,6 +264,18 @@ def settle(ctx, key):
                 job.wait(min(300, remaining))
                 retries = 0
             except Blocked as error:
+                if error.reason == "native-evidence-pending":
+                    # The original provider clock and policy bound this wait
+                    # across restarts. No permission or write is renewed.
+                    until = error.details["until"]
+                    if not job.issued:
+                        # Merge and promotion first re-read their sealed prerequisites.
+                        # Waiting for these reads cannot extend the unspent write permit.
+                        require(job.action in ("integrate", "promote"), "wrong-native-acceptance")
+                        validate_permit(ctx, job.request, job.approval, int(time.time()))
+                        until = min(until, job.approval["expires_at"] - 1)
+                    slept = wait_for_evidence(ctx, until, slept)
+                    continue
                 if error.reason in TRANSIENT and retries < 3:
                     retries += 1
                     time.sleep(2 ** retries)
@@ -273,7 +304,7 @@ def drive(ctx, args, log):
             return summary(advance(current), ctx, log)
         except Blocked as error:
             raise Blocked(error.reason, **summary(error.details, ctx, log)) from None
-    reconnects = 0
+    reconnects, seal_waits = 0, {}
     while True:
         ctx.active(int(time.time()))
         log.append("advance", dict(tips=tips))
@@ -285,6 +316,24 @@ def drive(ctx, args, log):
             output = dict(error.details, reason=error.reason)
         tips = checkpoint(ctx, tips)
         reason = output.get("reason")
+        if reason == "native-evidence-pending":
+            # The independent service can also encounter a lagging replica.
+            # No delay inside the flow alarm and no clock supplied by the peer.
+            key = output["request_hash"]
+            require(output["head"] == tips["flow"], "wrong-flow-head")
+            with ledger(ctx, "executor") as exe:
+                job = Queue(ctx, exe, read_only=True).last
+                require(job and job.key == key and job.terminal, "missing-native-original")
+                completed = (job.terminal["data"]["completed_at"] if job.action in ("pr-ci", "main-ci")
+                             else job.terminal["at"])
+            log.append("waiting", dict(tips=tips, request=key))
+            try:
+                seal_waits[key] = wait_for_evidence(ctx, completed + MAX_AGE, seal_waits.get(key, 0))
+            except Blocked as error:
+                reason = error.reason
+            else:
+                current.head = tips["flow"]
+                continue
         if reason in RECONNECT and reconnects < 2 and "flow" in tips:
             # Re-open the local channels, never redispatch an issued request.
             # A partial or conflicting frame will still fail the flow's byte fence.

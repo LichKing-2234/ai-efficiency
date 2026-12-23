@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote
 
 from delivery_support import sha
 from delivery import github, private_order, public_baseline as baseline, public_order as public
-from delivery.common import Blocked, decode, fingerprint, sha256
+from delivery.common import Blocked, decode, fingerprint, sha256, tool_version
 from delivery.flow import wire
 from delivery.private_order import JOBS, WORKFLOW, put
 import test_delivery_controller as fixtures
@@ -52,11 +52,34 @@ def inventory():
     return rows, hooks
 
 
-def external_apps(index, scope):
+def external_apps(index, scope, files=None):
     rows, hooks = inventory()
+    def effect(group, ref, platform):
+        projection = dict(mode="platform-notification" if platform else "passive-retention",
+                          receiver="github.com" if platform else sha("existing-public-stats"),
+                          purpose="notify-subscribers" if platform else "public-pr-statistics",
+                          events=["pull_request.opened", "pull_request.closed-merged"])
+        expected = dict(projection, scope=scope, inspector=index["inspector"], group=group, id=ref,
+                        at=index["checked_at"], through=index["expires_at"])
+        for kind in ("behavior", "cost"):
+            if kind == "behavior":
+                source = "github.com" if platform else "receiver-policy"
+                facts = dict(effective_since=index["checked_at"]-3600, configuration=sha(group+"-configuration"),
+                             payload="public-pr-metadata", writes=["notification" if platform else "public-event-record"],
+                             business_writes=[], follow_ups=[], other_events=[])
+            else:
+                source = "billing"
+                facts = dict(account=sha(group+"-account"), tariff=sha(group+"-tariff"),
+                             additional_microusd=0, paid_actions=[])
+            raw = wire(dict(expected, source=source, reference="sample-"+group+"-"+kind, facts=facts))
+            if files is not None:
+                files[f"isolation-{group}-{ref}-{kind}.evidence"] = raw
+            projection[kind] = sha256(raw)
+        return projection
     return dict(scope=scope, inspector=index["inspector"], at=index["checked_at"], through=index["expires_at"],
                 workflows=rows, hooks=hooks, effects=dict(workflows={"79": "not-applicable"},
-                hooks={"51": "read-only"}, applications={}, organization_hooks={}))
+                hooks={"51": effect("hooks", "51", False)}, applications={}, organization_hooks={},
+                platform=dict(notifications=effect("platform", "notifications", True))))
 
 
 def projections(index, scope=None):
@@ -64,7 +87,8 @@ def projections(index, scope=None):
     return dict(idle=dict(refs=[index["branch"], index["integration"]], competing_writers=[],
                           competing_runs=[], retargeters=[], exclusive_actor=101, through=index["expires_at"]),
                 applications=dict(reviewed_events=list(public.EVENTS),
-                                  shared_writes=False, paid_reviews=False, workflows=fingerprint(rows),
+                                  shared_writes=["hooks/51", "platform/notifications"], paid_reviews=False,
+                                  workflows=fingerprint(rows),
                                   hooks=fingerprint(hooks), external_apps=sha256(wire(external_apps(index, scope)))),
                 billing=dict(repository_id=public.REPOSITORY_ID, visibility="public", runner="ubuntu-latest",
                              storage_microusd=0, compute_microusd=0, other_microusd=0))
@@ -300,7 +324,10 @@ def prepare(sample, order):
     policy = dict(fixtures.grant(order, anchor), version=2, mode=public.LANE)
     index = dict(fixtures.isolation(policy), version=2)
     scope = fingerprint({k: index[k] for k in private_order.ISOLATION_SCOPE})
-    put(root / "isolation-external-apps.evidence", wire(external_apps(index, scope)))
+    receiver_files = {}
+    put(root / "isolation-external-apps.evidence", wire(external_apps(index, scope, receiver_files)))
+    for name, raw in receiver_files.items():
+        put(root / name, raw)
     for kind, data in projections(index, scope).items():
         raw = wire(dict(kind=kind, scope=scope, facts=data, at=index["checked_at"],
                         reference="sample-public-" + kind, inspector=index["inspector"]))
@@ -327,6 +354,138 @@ class PublicDelivery(unittest.TestCase):
             test.assertEqual(process.returncode, 0, (process.stdout, process.stderr))
             test.assertIn(b"synthetic-chain-complete", process.stdout)
         fixtures.ControllerChain.chain(self, run)
+
+
+class SeedImports(unittest.TestCase):
+    def seed(self, sample, order, *, isolated):
+        tools, app = sample.tools, sample.app
+        deploy = tools.repo / "deploy"
+        if isolated:
+            runtime, tests = deploy / "isolated", deploy / "test"
+            manifest = deploy / "delivery/isolated-v1.json"
+            files = decode(manifest.read_bytes()) if manifest.exists() else dict(version=1, runtime={}, tests={})
+            runtime.mkdir(exist_ok=True)
+            modules = {
+                "sample_probe.py": b"from pathlib import Path\nSQL = Path(__file__).with_suffix('.sql').read_text()\n",
+                "sample_probe.sql": b"SELECT 23;\n",
+            }
+            if "__init__.py" not in files["runtime"]:
+                modules["__init__.py"] = b""
+            checks = {"test_delivery_isolated_sample.py": b"import delivery_support\n"
+                      b"from isolated.sample_probe import SQL\nassert SQL.strip() == 'SELECT 23;'\n"}
+            for group, root, rows in (("runtime", runtime, modules), ("tests", tests, checks)):
+                for name, raw in rows.items():
+                    (root / name).write_bytes(raw)
+                    files[group][name] = sha256(raw)
+            manifest.write_bytes(wire(files))
+            tools.git("add", "deploy")
+            order["source"]["tool"] = tool_version(deploy / "delivery")
+        prepare(sample, order)
+        red = sample.old["commit"]
+        ctx = SimpleNamespace(root=sample.root, repo=app.repo, order=order, config=order["control"])
+        with patch.object(public, "ROOT", deploy / "delivery"), patch.object(public, "RED", red), \
+                patch.object(public, "RED_TREE", app.git("rev-parse", red+"^{tree}")):
+            public.validate_baseline(ctx)
+            self.assertEqual(app.git("status", "--porcelain", "--untracked-files=all"), "")
+            self.assertEqual(app.git("diff", "--name-only", red, "HEAD", "--", "frontend", "backend"), "")
+            script = """
+import importlib, pathlib, sys, sysconfig
+root = pathlib.Path(sys.argv[1]).resolve()
+tests = root / "deploy/test"
+sys.path.insert(0, str(tests))
+for path in sorted(tests.glob("test_delivery*.py")):
+    assert pathlib.Path(importlib.import_module(path.stem).__file__).resolve() == path
+stdlib = pathlib.Path(sysconfig.get_path("stdlib")).resolve()
+for module in tuple(sys.modules.values()):
+    if getattr(module, "__file__", None):
+        path = pathlib.Path(module.__file__).resolve()
+        assert path.is_relative_to(root) or path.is_relative_to(stdlib), path
+from delivery.assurance import check_source
+from delivery.common import tool_version
+assert tool_version() == sys.argv[2]
+check_source(dict(commit=sys.argv[3], tree=sys.argv[4]))
+if (root / "deploy/isolated").is_dir():
+    import tempfile
+    from delivery.experiments import Copy
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Copy(pathlib.Path(folder).resolve())
+        assert copy.tool == tool_version()
+        for path in (root / "deploy/isolated").iterdir():
+            assert (copy.root.parent / "isolated" / path.name).read_bytes() == path.read_bytes()
+"""
+            result = subprocess.run([sys.executable, "-IBS", "-c", script, app.repo, order["source"]["tool"],
+                                     order["main"], app.git("rev-parse", "HEAD^{tree}")],
+                                    env=app.env, cwd=sample.root, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if not isolated:
+                return
+            sql = "deploy/isolated/sample_probe.sql"
+            for change in ("missing", "mixed", "link", "extra", "other"):
+                with self.subTest(change=change):
+                    app.git("read-tree", order["main"])
+                    if change == "missing":
+                        app.git("update-index", "--force-remove", sql)
+                    else:
+                        name = dict(extra="deploy/isolated/extra.py", other="deploy/unapproved.sql").get(change, sql)
+                        mode = "120000" if change == "link" else "100644"
+                        blob = app.git("rev-parse", "HEAD:deploy/isolated/sample_probe.py")
+                        app.git("update-index", "--add", "--cacheinfo", mode, blob, name)
+                    with patch.dict(app.env, public_identity()):
+                        altered = app.git("commit-tree", app.git("write-tree"), "-p", red, "-m", public.BASE_MESSAGE)
+                    with patch.dict(order, main=altered), patch.dict(order["intent"], base=altered), \
+                            self.assertRaises(Blocked):
+                        public.validate_baseline(ctx)
+
+    def test_all_delivery_modules_import_in_a_clean_seed(self):
+        fixtures.ControllerChain.chain(self, lambda _, s, o: self.seed(s, o, isolated=False))
+
+    def test_reviewed_python_and_sql_travel_together_or_are_rejected(self):
+        fixtures.ControllerChain.chain(self, lambda _, s, o: self.seed(s, o, isolated=True))
+
+    def test_extra_unpinned_or_linked_runtime_fails_before_use(self):
+        with tempfile.TemporaryDirectory() as home:
+            deploy = Path(home).resolve()
+            root, runtime = deploy / "delivery", deploy / "isolated"
+            root.mkdir()
+            (deploy / "ae-delivery").write_bytes(b"# sample")
+            before = tool_version(root)
+            runtime.mkdir()
+            path = runtime / "probe.sql"
+            path.write_bytes(b"SELECT 1;")
+            with self.assertRaises(Blocked):
+                tool_version(root)
+            index = dict(version=1, runtime={"probe.sql": sha256(path.read_bytes()), "__init__.py": sha256(b"")},
+                         tests={"test_delivery_isolated.py": sha("probe")})
+            (runtime / "__init__.py").write_bytes(b"")
+            manifest = root / "isolated-v1.json"
+            manifest.write_bytes(wire(index))
+            pinned = tool_version(root)
+            self.assertNotEqual(before, pinned)
+            path.write_bytes(b"SELECT 2;")
+            with self.assertRaises(Blocked):
+                tool_version(root)
+            index["runtime"]["probe.sql"] = sha256(path.read_bytes())
+            manifest.write_bytes(wire(index))
+            self.assertNotEqual(tool_version(root), pinned)
+            for name in ("secret", "extra.py", ".hidden", "cache.sql"):
+                with self.subTest(name=name), self.assertRaises(Blocked):
+                    (runtime / name).write_bytes(b"unexpected")
+                    tool_version(root)
+                (runtime / name).unlink()
+            path.rename(deploy / "other")
+            path.symlink_to(deploy / "other")
+            with self.assertRaises(Blocked):
+                tool_version(root)
+            path.unlink()
+            os.link(deploy / "other", path)
+            with self.assertRaises(Blocked):
+                tool_version(root)
+            path.unlink()
+            (deploy / "other").rename(path)
+            for name in ("../probe.sql", "probe.sh", "nested/probe.sql", ".probe.sql", "probe.so"):
+                with self.subTest(name=name), self.assertRaises(Blocked):
+                    manifest.write_bytes(wire(dict(index, runtime={name: sha256(path.read_bytes())})))
+                    tool_version(root)
 
 
 class PublicControls(unittest.TestCase):
@@ -399,6 +558,7 @@ class PublicControls(unittest.TestCase):
                               ("idle", dict(retargeters=[101])), ("idle", dict(competing_writers=[123])),
                               ("idle", dict(through=self.index["expires_at"]-1)),
                               ("applications", dict(paid_reviews=True)), ("applications", dict(shared_writes=True)),
+                              ("applications", dict(shared_writes=False)), ("applications", dict(shared_writes=[])),
                               ("applications", dict(reviewed_events=["push"])),
                               ("billing", dict(visibility="private")), ("billing", dict(runner="self-hosted")),
                               ("billing", dict(storage_microusd=1)), ("billing", dict(compute_microusd=True)),
@@ -409,8 +569,10 @@ class PublicControls(unittest.TestCase):
     def test_external_effects_need_the_exact_scoped_capture_and_disposition_for_every_receiver(self):
         index = self.index
         scope = fingerprint({k: index[k] for k in private_order.ISOLATION_SCOPE})
-        def verify(inventory, wrong_scope=False):
-            files, records = {}, {}
+        originals = {}
+        def verify(inventory, wrong_scope=False, extra=None):
+            files, records = dict(originals), {}
+            files.update(extra or {})
             files["isolation-external-apps.evidence"] = wire(inventory)
             for kind, data in projections(index, scope).items():
                 if kind == "applications":
@@ -421,10 +583,11 @@ class PublicControls(unittest.TestCase):
                 files["isolation-" + kind + ".evidence"] = raw
                 records[kind] = dict(attrs, data=data, original=sha256(raw))
             def read(name, anchor):
-                self.assertEqual(sha256(files[name]), anchor)
+                if sha256(files[name]) != anchor:
+                    raise Blocked("unanchored-original")
                 return files[name]
             public.verify_sources(records, index, read)
-        inventory = external_apps(index, scope)
+        inventory = external_apps(index, scope, originals)
         verify(inventory)
         with self.assertRaises(Blocked):
             verify(inventory, wrong_scope=True)
@@ -433,9 +596,35 @@ class PublicControls(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(Blocked):
                 verify(dict(inventory, **change))
         for change in (dict(hooks={}), dict(hooks={"51": "unknown"}), dict(workflows={}),
-                       dict(workflows={"79": "paid-review"}), dict(applications={"45": "shared-write"})):
+                       dict(hooks={"51": "read-only"}), dict(hooks={"51": "not-applicable"}),
+                       dict(workflows={"79": "paid-review"}), dict(applications={"45": "shared-write"}),
+                       dict(platform={}), dict(platform={"notifications": "read-only"})):
             with self.subTest(change=change), self.assertRaises(Blocked):
                 verify(dict(inventory, effects=dict(inventory["effects"], **change)))
+        for group, ref in (("hooks", "51"), ("platform", "notifications")):
+            effect = inventory["effects"][group][ref]
+            def modified(**change):
+                return dict(inventory, effects=dict(inventory["effects"], **{group: {ref: dict(effect, **change)}}))
+            for change in (dict(events=["push"]), dict(events=["pull_request.edited"]), dict(events=[]),
+                           dict(events=["pull_request.opened"]*2), dict(receiver="someone"),
+                           dict(mode="active-sync"), dict(purpose="open-task")):
+                with self.subTest(group=group, change=change), self.assertRaises(Blocked):
+                    verify(modified(**change))
+            for kind, changes in (("behavior", [dict(follow_ups=["sync"]), dict(other_events=["create"]),
+                                                dict(business_writes=["insert"]), dict(writes=["start-task"]),
+                                                dict(payload="private-order"), dict(effective_since=index["expires_at"])]),
+                                  ("cost", [dict(additional_microusd=1), dict(additional_microusd=False),
+                                            dict(paid_actions=["review"])])):
+                name = f"isolation-{group}-{ref}-{kind}.evidence"
+                record = decode(originals[name])
+                with self.assertRaises(Blocked):
+                    verify(inventory, extra={name: b"{}"})
+                for change in [dict(facts=dict(record["facts"], **item)) for item in changes] + [
+                        dict(inspector=sha("other")), dict(scope=sha("other")), dict(through=index["checked_at"]),
+                        dict(source="self"), dict(receiver=sha("substitute")), dict(events=["pull_request.edited"])]:
+                    altered = wire(dict(record, **change))
+                    with self.subTest(group=group, kind=kind, change=change), self.assertRaises(Blocked):
+                        verify(modified(**{kind: sha256(altered)}), extra={name: altered})
 
     def test_github_preflight_refuses_rules_new_hooks_or_a_different_workflow(self):
         ctx, rows, hooks = self.ctx, *inventory()

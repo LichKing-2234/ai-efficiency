@@ -109,7 +109,7 @@ def worker_time(value, *, completion):
     return int(at.timestamp()), int((match[2] or "").ljust(9, "0"))
 
 
-def structured_sender(directory, role, source, handle, runtime, at):
+def structured_sender(directory, role, source, handle, runtime, at, *, intake=False):
     # The terminal handle and session live in different namespaces. Only the
     # independently pinned worker-show projection connects them.
     require(re.fullmatch("structworker_" + UUID, handle), "wrong-review-sender")
@@ -135,7 +135,8 @@ def structured_sender(directory, role, source, handle, runtime, at):
                                   "startOptions": {"runtime": actual}}, "wrong-worker-runtime")
     start = worker_time(dispatch["dispatchedAt"], completion=False)
     end = worker_time(dispatch["completedAt"], completion=True)
-    require(start <= end and source["opened_at"] <= start[0] <= at <= end[0] <= source["sealed_at"],
+    bound = source["received_at" if intake else "sealed_at"]
+    require(start <= end and source["opened_at"] <= start[0] <= at <= end[0] <= bound,
             "worker-out-of-order")
 
 
@@ -154,7 +155,7 @@ def worker_message(message):
     return handle, decode(payload.encode()) if type(payload) is str else payload
 
 
-def admitted(message, source, *, directory=None, role=None, at=None):
+def admitted(message, source, *, directory=None, role=None, at=None, intake=False):
     require(message["type"] == "worker_done", "wrong-review-sender")
     handle, payload = worker_message(message)
     require(payload["outcome"] == "succeeded"
@@ -169,7 +170,7 @@ def admitted(message, source, *, directory=None, role=None, at=None):
     require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model)
             and model not in ("default", "auto", "unknown"), "unresolved-model")
     if handle.startswith("structworker_"):
-        structured_sender(directory, role, source, handle, runtime, at)
+        structured_sender(directory, role, source, handle, runtime, at, intake=intake)
     else:
         require("mapping" not in source and session(handle) == session(source["session"]),
                 "wrong-review-sender")
@@ -206,8 +207,11 @@ def check_dispatch(source):
             and re.fullmatch(r"ctx_[a-z0-9_-]+", identifier(source["dispatchId"])), "invalid-review-source")
 
 
-def check_source_record(source):
-    fields(source, "session taskId dispatchId reportPath opened_at sealed_at receipt report", "mapping")
+def check_source_record(source, *, intake=False):
+    if intake:
+        fields(source, "session taskId dispatchId reportPath opened_at received_at receipt report mapping")
+    else:
+        fields(source, "session taskId dispatchId reportPath opened_at sealed_at receipt report", "mapping")
     # Purely lexical. Never stat or resolve a path supplied by a worker.
     path = identifier(source["reportPath"])
     check_dispatch(source)
@@ -216,13 +220,13 @@ def check_source_record(source):
     return source
 
 
-def check_report(report, source, subject):
+def check_report(report, source, subject, *, intake=False):
     require(canonical(report["subject"]) == canonical(subject)
             and session(report["session"]) == session(source["session"])
             and all(report[k] == source[k] for k in ("taskId", "dispatchId")),
             "wrong-review-report")
     require(instant(source["opened_at"]) <= instant(report["at"])
-            <= instant(source["sealed_at"]), "review-out-of-order")
+            <= instant(source["received_at" if intake else "sealed_at"]), "review-out-of-order")
 
 
 def check_initial(report, source, implementation, challenge, *, renewed, acceptance, completed):

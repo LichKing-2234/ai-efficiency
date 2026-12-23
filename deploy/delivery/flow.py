@@ -160,8 +160,8 @@ class Flow:
                       self.scope["control"], *self.native.config["binaries"].values(),
                       self.native.config["requirement"], self.native.config["field"], *self.native.internal)
             self.fact(*(anchor for name, anchor in self.native.inputs.items()
-                        if name.startswith(("approved-ci", "billing-"))
-                        or name in ("grant.sig", "isolation-external-apps.evidence")))
+                        if name.startswith(("approved-ci", "billing-")) or name == "grant.sig"
+                        or (name.startswith("isolation-") and name.endswith(".evidence"))))
             self.bind(self.native.config, self.native.policy, self.native.requirement, self.native.field,
                       self.native.isolation, self.native.config["default"])
             for kind, record in self.native.investigations.items():
@@ -674,7 +674,7 @@ class Flow:
         self.pending = self.request = None
         require(record["outcome"] == "done" and type(record["data"]) is dict,
                 "unknown-action-result" if record["outcome"] == "unknown" else "action-failed")
-        actor = record["actor"]
+        actor, data = record["actor"], record["data"]
         if self.native:
             require(ack["at"] <= started and at <= self.native.policy["expires_at"], "stale-flow-receipt")
             if action in ("pr-ci", "main-ci"):
@@ -682,7 +682,15 @@ class Flow:
                 require(type(completed) is int and completed <= received <= completed + MAX_AGE,
                         "stale-flow-receipt")
             if worker:
+                from .operations import sealed_source
                 from .peers import session
+                # Keep the exact executor bytes under the original anchor.
+                # Downstream review records use the independent seal projection.
+                source = sealed_source(self.native, record, through=received)
+                data = dict(data)
+                self.bind(data.pop("source"), source)
+                if action in ("review-first", "review-second", "independent-check"):
+                    data["source"] = source
                 actor = fingerprint(session(record["worker"]))
                 require(actor not in independent and actor not in self.native_sessions
                         and actor != self.native.isolation["inspector"]
@@ -693,7 +701,7 @@ class Flow:
                 self.fact(actor)
         self.references[action] = anchor
         self.receive_previous()
-        return Receipt(record["data"], actor, anchor, started, at)
+        return Receipt(data, actor, anchor, started, at)
 
     def invoke(self, command, files, options):
         require(command in COMMANDS, "invalid-flow-command")

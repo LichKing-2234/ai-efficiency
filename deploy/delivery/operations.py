@@ -45,6 +45,42 @@ def validate_permit(ctx, request, approval, at):
             and (request["until"] is None or at < request["until"]), "expired-or-unapproved-effect")
 
 
+def pending_original(completed):
+    """Only a known completion can open a bounded wait for a missing corroborating read."""
+    now = int(time.time())
+    require(type(completed) is int and completed <= now <= completed + MAX_AGE, "stale-flow-receipt")
+    raise Blocked("native-evidence-pending", until=completed + MAX_AGE)
+
+
+def seal_record(terminal, at):
+    """Project a worker's first receipt into a review source only at independent seal time."""
+    seal = dict(request=terminal["request"], anchor=sha256(wire(terminal)))
+    if "worker" in terminal:
+        from .peers import check_source_record, session
+        source = dict(check_source_record(terminal["data"]["source"], intake=True))
+        received = source.pop("received_at")
+        require(session(source["session"]) == session(terminal["worker"])
+                and source["opened_at"] == terminal["started_at"] and type(received) is int
+                and terminal["at"] <= received <= at <= terminal["at"] + MAX_AGE, "worker-out-of-order")
+        seal["source"] = dict(source, sealed_at=at)
+    return seal
+
+
+def sealed_source(ctx, terminal, *, authority=None, through=None):
+    from .controller import approved
+    with (nullcontext(authority) if authority is not None else ledger(ctx, "authority")) as log:
+        key = terminal["request"]
+        permit = approved(log, key, terminal["approval"])
+        events = [e for e in log.events if e["action"] == "sealed" and e["data"]["request"] == key]
+        require(len(events) == 1 and permit["actor"] == terminal["actor"], "missing-independent-seal")
+        event = events[0]
+        expected = seal_record(terminal, event["at"])
+        require(canonical(event["data"]) == canonical(expected)
+                and event["at"] <= (int(time.time()) if through is None else through),
+                "missing-independent-seal")
+        return expected["source"]
+
+
 class Operation:
     def __init__(self, queue, row):
         self.queue, self.ctx = queue, queue.ctx
@@ -59,7 +95,7 @@ class Operation:
         validate_permit(self.ctx, self.request, self.approval, self.ack["at"])
         self.path = self.ctx.home / "jobs" / self.key[7:]
         directory(self.path)
-        self.issued, self.items, self.events = {}, {}, {}
+        self.issued, self.items, self.events, self.retained_at = {}, {}, {}, {}
         self.terminal = self.finished = self.failure = None
 
     def fence(self):
@@ -80,6 +116,7 @@ class Operation:
             require(key not in self.items and "/" not in key and key not in (".", "..")
                     and sha256(raw_file(self.path / key)) == anchor, "native-original-conflict")
             self.items[key] = anchor
+            self.retained_at[key] = at
         elif name == "event":
             # A hint never changes a request, a target or a terminal result.
             fields(value, "source id observed")
@@ -94,6 +131,10 @@ class Operation:
                     and min(self.issued.values()) <= value["started_at"] <= value["at"] <= at,
                     "wrong-native-receipt")
             validate_permit(self.ctx, self.request, self.approval, value["started_at"])
+            if self.action in WORKERS:
+                require(wire(value["data"]["source"]) == self.read("source.json")
+                        and value["data"]["source"]["received_at"] ==
+                        self.retained_at[WORKERS[self.action] + ".done.json"] <= at, "native-original-conflict")
             if self.scope.get("lane") == "public-rehearsal" and self.action in FIELD_ACTIONS:
                 from .public_baseline import ACTIONS
                 if self.action in ACTIONS:
@@ -164,9 +205,13 @@ class Operation:
                     "missing-independent-seal")
             for job, event in zip(prior, seals):
                 require(job.terminal and job.terminal["outcome"] == "done" and job.finished <= event["at"]
-                        and event["data"] == dict(request=job.key, anchor=sha256(wire(job.terminal))),
+                        and canonical(event["data"]) == canonical(seal_record(job.terminal, event["at"])),
                         "missing-independent-seal")
             return seals[-1]["at"]
+
+    def sealed_source(self):
+        require(self.action in WORKERS and self.terminal, "missing-independent-seal")
+        return sealed_source(self.ctx, self.terminal, authority=self.queue.authority)
 
     def event(self, source, identity, observed):
         encoded = fingerprint(observed)

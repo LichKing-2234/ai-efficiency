@@ -39,9 +39,10 @@ def checkout_gitdir(repo):
     return Path(os.fsdecode(raw.removesuffix(b"\n"))).resolve(strict=True)
 
 
-def assurance_files():
+def assurance_files(root=ROOT):
     # Include the complete CI test family without importing or executing it.
-    return [*tool_files(), FIXTURES, *sorted(FIXTURES.parent.glob(CI_TESTS))]
+    tests = root.parent / "test"
+    return [*tool_files(root, tests=True), tests / FIXTURES.name, *sorted(tests.glob(CI_TESTS))]
 
 
 def check_source(subject):
@@ -49,7 +50,8 @@ def check_source(subject):
     repo = ROOT.parent.parent
     require(git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
             == [subject["commit"], subject["tree"]], "wrong-assurance-revision")
-    entries = git(repo, "ls-tree", "-rz", subject["tree"], "--", "deploy/ae-delivery", "deploy/delivery")
+    entries = git(repo, "ls-tree", "-rz", subject["tree"], "--",
+                  "deploy/ae-delivery", "deploy/delivery", "deploy/isolated")
     entries += git(repo, "ls-tree", "-z", subject["tree"], "--", "deploy/test/")
     blobs = {}
     for row in entries.rstrip(b"\0").split(b"\0"):

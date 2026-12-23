@@ -1,7 +1,9 @@
 """Strict, non-echoing input and order validation shared by all gates."""
 import hashlib
 import json
+import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -122,15 +124,58 @@ def proof_rows(rows):
                 yield item
 
 
-def tool_files(root=ROOT):
+def isolated_files(root, *, tests=False):
+    """Only an explicit, reviewed, same-tree inventory can add field dependencies."""
+    index, runtime = root / "isolated-v1.json", root.parent / "isolated"
+    test_root = root.parent / "test"
+    test_files = set(test_root.glob("test_delivery_isolated*.py")) if tests else set()
+    if not os.path.lexists(index):
+        require(not os.path.lexists(runtime) and not test_files, "missing-isolated-inventory")
+        return []
+
+    def content(path):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o111
+                and path.resolve() == path, "unsafe-isolated-file")
+        raw = path.read_bytes()
+        require(b"\0" not in raw, "unsafe-isolated-file")
+        raw.decode("utf-8")
+        return raw
+
+    inventory = fields(decode(content(index)), "version runtime tests")
+    require(type(inventory["version"]) is int and inventory["version"] == 1
+            and runtime.is_dir() and not runtime.is_symlink(), "missing-isolated-inventory")
+    result = [index]
+    for group, directory, pattern in (
+            ("runtime", runtime, r"(?:__init__\.py|[a-z][a-z0-9_]*\.(?:py|sql))"),
+            ("tests", test_root, r"test_delivery_isolated[a-z0-9_]*\.py")):
+        entries = inventory[group]
+        require(type(entries) is dict and entries and (group != "runtime" or any(p.endswith(".py") for p in entries))
+                and all(re.fullmatch(pattern, name) and digest(anchor) for name, anchor in entries.items()),
+                "invalid-isolated-inventory")
+        if group == "tests" and not tests:
+            continue  # runtime-only mutation copies deliberately carry no tests
+        actual = test_files if group == "tests" else set(directory.iterdir())
+        require(actual == {directory / name for name in entries}, "wrong-isolated-inventory")
+        for path in sorted(actual):
+            require(sha256(content(path)) == entries[path.name],
+                    "changed-assurance-source" if group == "tests" else "changed-isolated-file")
+            if group == "runtime":
+                result.append(path)
+    return result
+
+
+def tool_files(root=ROOT, *, tests=False):
     return [root.parent / "ae-delivery", *sorted(root.glob("*.py")),
-            *sorted(root.glob("assurance-v*.json"))]
+            *sorted(root.glob("assurance-v*.json")), *isolated_files(root, tests=tests)]
 
 
 def tool_version(root=ROOT):
     # Pin the code that executes, independent of either Git checkout's HEAD.
     files = tool_files(root)
-    return fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+    # Keep legacy keys and distinguish e.g. delivery/__init__.py from isolated/__init__.py.
+    return fingerprint({(p.name if p.parent in (root, root.parent) else str(p.relative_to(root.parent))):
+                        hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
 
 
 def acceptance_artifact(order):
