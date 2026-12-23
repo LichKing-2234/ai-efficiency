@@ -10,9 +10,11 @@ from .common import (MAX_AGE, Blocked, canonical, commit, decode, fields, finger
                      require, sha256)
 from .flow import directory as private_directory, raw_file, wire
 from .native_process import invoke
+from .operations import validate_permit
 from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_source_record,
                     review_content, review_text, session, worker_message, worker_time)
 from .private_order import REVIEWERS, WORKERS, folder, put, suite_for
+from . import public_order
 
 
 def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=True):
@@ -33,8 +35,11 @@ def binding(ctx):
     c = ctx.config
     require(session(os.environ.get("ORCA_AGENT_SESSION_ID")) == session(c["coordinator"]),
             "wrong-orca-coordinator")
+    # Only the calling coordinator's own binding is authoritative. A worker
+    # with a dispatch on someone else's run normally sees {"run": null}.
     bound = call(ctx, "run-current", "--from", c["coordinator"])["run"]
-    require(bound and bound["id"] == c["run"] and bound["consumer_generation"] == c["generation"],
+    require(type(bound) is dict and bound["id"] == c["run"]
+            and type(bound["consumer_generation"]) is int and bound["consumer_generation"] == c["generation"],
             "wrong-orca-run")
 
 
@@ -173,7 +178,9 @@ class Orca:
             # worker-show and the matching worker_done prove actual admission.
             catalog = call(ctx, "models", "--agent", spec["agent"], "--worktree", address,
                            group="agent", full=False)
-            require(sum(row["id"] == spec["model"] for row in catalog["models"]) == 1,
+            matches = [row for row in catalog["models"] if row["id"] == spec["model"]]
+            require(len(matches) == 1 and spec["effort"] in
+                    {effort["value"] for effort in matches[0].get("efforts", [])},
                     "unavailable-native-model")
         require(len(roots) == len(ctx.config["workers"]), "non-independent-worker")
         ctx.check_app(ctx.order["intent"]["base"])
@@ -206,7 +213,7 @@ class Orca:
         jobs = {r: op.prior(self.args[r], {"review-" + r}) for r in ("first", "second")}
         require(all(job.scope == self.scope for job in jobs.values()), "wrong-review-round")
         sources = {r: j.terminal["data"]["source"] for r, j in jobs.items()}
-        sealed = max(src["sealed_at"] for src in sources.values())
+        sealed = max(op.seal_floor(), *(src["sealed_at"] for src in sources.values()))
         if "share" not in op.issued:
             self.check_blind()
             after(sealed)
@@ -258,6 +265,8 @@ class Orca:
                         evidence=str(self.ctx.root / "field"))
             if site:
                 data.update(promotion=op.previous("promote").terminal)
+            if public_order.public(self.ctx):
+                data.update(baseline=op.previous("provision").terminal)
         if role == "judge":
             sources = self.args["sources"]
             evidence = {role: decode(raw_file(self.directory / (role + ".report.json"))) for role in sources}
@@ -266,10 +275,31 @@ class Orca:
                         validation=decode(validator.read("validator.report.json")),
                         reports={r: source["report"] for r, source in sources.items()})
         instructions = INSTRUCTIONS["review" if role in ("first", "second") else role]
+        if public_order.public(self.ctx):
+            instructions += """\nOnly the resulting source change may be public. Keep all local evidence, keys,
+orders, image details, identifiers, data, reports and machine paths out of commits and CI output."""
+            if role == "implementation":
+                data.update(parent=scope["base"], previous=scope.get("candidate"), identity=public_order.IDENTITY,
+                            message=public_order.CHANGE_MESSAGE)
+                instructions += """\nUse the exact supplied message. Both Git identities must match identity,
+with one current UTC second (+0000). No signatures, trailers or extra headers. Work locally in detached HEAD.
+On repair retain the rejected object and use its tree as the working input, but make the new single commit
+directly on parent using git write-tree and git commit-tree. Leave a clean detached checkout at this result."""
+            if role in ("first", "second", "judge"):
+                data["publication"] = public_order.publication(self.ctx, scope["candidate"], scope["tree"])
+                instructions += """\nIndependently read the entire proposed public diff and commit metadata.
+Reject any disclosure, external effect, altered checks, unrelated change or data in CI logs."""
+                if role == "judge":
+                    instructions += """\nOnly after verifying public suitability, add the exact publication object
+at the top level of your report. Never authorize an unverified change."""
         if op.action == "independent-site-check":
             instructions += """\nCheck the actual restored-from-baseline site now running the promoted image.
 Check immutable image identity, the real integration commit, all separate read-only site observations
 and the side effects. Never reissue a measurement or write. Reject missing or pre-merge evidence."""
+        if role == "validator" and public_order.public(self.ctx):
+            instructions += """\nVerify the baseline failure on the original image and compare the same read-only
+case against the candidate. Check the runtime, probe and business save audit originals for each comparison.
+Reject a saved change, a missing original, an unrelated instance or a reused observation."""
         return (BASE + "\n" + instructions + "\n").encode() + canonical(data)
 
     @property
@@ -283,10 +313,7 @@ and the side effects. Never reissue a measurement or write. Reject missing or pr
         if self.role == "implementation":
             parent = self.scope.get("candidate", self.scope["base"])
             self.ctx.check_app(parent)
-        elif self.role in ("first", "second"):
-            after(op.previous("freeze").terminal["data"]["implementation"]["sealed_at"])
-        elif self.role == "judge":
-            after(max(item["sealed_at"] for item in self.args["sources"].values()))
+        after(op.seal_floor())
         if op.issue("dispatch"):
             code, launch = call(self.ctx, "worker-start", "--run", self.config["run"],
                                 "--from", self.config["coordinator"], "--agent", settings["agent"],
@@ -333,8 +360,21 @@ and the side effects. Never reissue a measurement or write. Reject missing or pr
         require(actor != session(self.config["coordinator"])
                 and fingerprint(actor) not in (self.ctx.order["authority"], self.ctx.isolation["inspector"],
                                                *self.config["field_actors"].values()), "non-independent-actor")
-        opened = worker_time(dispatch["dispatchedAt"], completion=False)[0]
-        require(self.op.issued["dispatch"] <= opened <= int(time.time()), "worker-out-of-order")
+        dispatched = worker_time(dispatch["dispatchedAt"], completion=False)
+        opened = dispatched[0]
+        created = worker_time(task["created_at"], completion="T" in task["created_at"])
+        floor = self.op.seal_floor()
+        # Keep the first observed native clock even for a late launch.
+        # Orca may report dispatch at second precision and creation as ISO
+        # milliseconds. Never infer an earlier subsecond from a missing one.
+        self.op.proof("dispatch", dict(session=actor, task=task["id"], dispatch=dispatch["id"], opened=opened,
+                                       dispatched_at=dispatch["dispatchedAt"], created_at=task["created_at"],
+                                       previous_seal=floor,
+                                       sender=dispatch["assigneeHandle"], runtime=runtime,
+                                       instance=settings["instance"], worktree=settings["worktree"]))
+        require(floor < self.op.issued["dispatch"] <= created[0] <= opened <= int(time.time())
+                and ("." not in dispatch["dispatchedAt"] or created <= dispatched), "worker-out-of-order")
+        validate_permit(self.ctx, self.op.request, self.op.approval, opened)
         for old in self.op.queue.jobs.values():
             if old is not self.op and "source.json" in old.items:
                 previous = decode(old.read("source.json"))
@@ -350,9 +390,6 @@ and the side effects. Never reissue a measurement or write. Reject missing or pr
                     prior = decode(old.read("dispatch.json"))["runtime"]
                     require(prior["source"] == "admitted" and prior["model"] != runtime["model"],
                             "same-review-model")
-        self.op.proof("dispatch", dict(session=actor, task=task["id"], dispatch=dispatch["id"], opened=opened,
-                                       sender=dispatch["assigneeHandle"], runtime=runtime,
-                                       instance=settings["instance"], worktree=settings["worktree"]))
         return show, actor, opened
 
     def originals(self, task, show, actor, opened):
@@ -433,7 +470,11 @@ and the side effects. Never reissue a measurement or write. Reject missing or pr
                     self.install(self.directory, name, op.read(name))
                 data["source"] = source
             return data
-        fields(report, "session taskId dispatchId subject at request decision")
+        public = public_order.public(self.ctx)
+        fields(report, "session taskId dispatchId subject at request decision" + (" publication" if public else ""))
+        if public:
+            require(report["publication"] == public_order.publication(self.ctx, scope["candidate"], scope["tree"]),
+                    "unapproved-publication")
         decision = report["decision"]
         require(decision["verdict"] == "accept" and decision["resolutions"] == []
                 and decision["at"] == report["at"], "independent-rejection")
@@ -468,7 +509,7 @@ and the side effects. Never reissue a measurement or write. Reject missing or pr
         require(show["dispatch"]["status"] == task["status"] == "completed", "worker-rejected")
         report, source, proof = self.originals(task, show, actor, opened)
         end = worker_time(show["dispatch"]["completedAt"], completion=True)[0]
-        return self.op.result(self.project(report, source), proof, worker=actor, completed_at=end)
+        return self.op.result(self.project(report, source), proof, worker=actor, started_at=opened, completed_at=end)
 
     def wait(self, seconds):
         # A peek never takes the coordinator's mail. Delayed, duplicate or

@@ -66,4 +66,7 @@ def field_result(job, result):
     directory(source)
     raw = raw_file(source / "original")
     require(raw and sha256(raw) == digest(result["evidence"]), "wrong-field-original")
+    if job.request.get("scope", {}).get("lane") == "public-rehearsal":
+        from .public_baseline import verify_field
+        verify_field(job, result, source)
     return {k: result[k] for k in ("outcome", "started_at", "at", "evidence", "data")}

@@ -34,7 +34,7 @@ def manifest(obj, repo, *, private=False):
     digest(obj["authority"])
     identifier(obj["node"])
     require(type(obj["version"]) is int and obj["version"] == 1, "order-version")
-    require(obj["lane"] in (("private",) if private else ("test", "handoff")) and identifier(obj["id"])
+    require(obj["lane"] in (("private", "public-rehearsal") if private else ("test", "handoff")) and identifier(obj["id"])
             and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identifier(obj["scm"]))
             and platform_tag(obj["release"]), "invalid-flow-release")
     source = fields(obj["source"], "commit tree tool criteria")
@@ -127,8 +127,11 @@ def implementation(run, repair=None):
     history = graph(repo, intent["previous_release"]["commit"], head, intent["base"], run.checkout)
     require(history["covered"] and history["base_right"] > 0, "candidate-does-not-extend-base")
     if repair:
+        # Public retries keep rejected commits local. Only the newly reviewed
+        # tree directly above the authorized control overlay can be published.
+        parent = intent["base"] if run.native and run.order["lane"] == "public-rehearsal" else repair["previous"]
         require(head != repair["previous"] and candidate["tree"] != repair["tree"]
-                and revision(run.repo, head)[1] == [repair["previous"]], "wrong-repair")
+                and revision(run.repo, head)[1] == [parent], "wrong-repair")
     require(r.actor == fingerprint(session(candidate["session"])), "wrong-flow-actor")
     run.scope.update(candidate=head, tree=candidate["tree"])
     return r
@@ -733,8 +736,13 @@ def starting_observation(run, intent):
         return run.order["before"]
     args = dict(local=run.order["control"]["local"], target=intent["target"],
                 previous_release=intent["previous_release"], required=run.native.site["capacity"])
+    public = run.order["lane"] == "public-rehearsal"
+    if public:
+        args["baseline"] = run.native.baseline
     check = run.external("preflight", args)
-    proof = fields(check.data, "local target observed_at available isolated vacant")
+    proof = fields(check.data, "local target observed_at available isolated vacant" + (" baseline" if public else ""))
+    if public:
+        equal(proof["baseline"], args["baseline"])
     from .local_acceptance import capacity
     capacity(args["required"], proof["available"])
     run.bind(proof["available"])
@@ -745,7 +753,8 @@ def starting_observation(run, intent):
     result = run.external("provision", dict(args, preflight=check.anchor),
                           independent={check.actor}, until=proof["observed_at"] + MAX_AGE)
     require(result is not None, "expired-local-preflight")
-    observed = fields(result.data, "local target observed_at before environment fixture")
+    observed = fields(result.data, "local target observed_at before environment fixture" +
+                      (" comparison" if public else ""))
     require(observed["local"] == args["local"] and observed["target"] == args["target"]
             and type(observed["observed_at"]) is int and result.sent <= observed["observed_at"] <= result.at
             and observed["before"]["observed_at"] == observed["observed_at"], "wrong-local-environment")
@@ -753,6 +762,14 @@ def starting_observation(run, intent):
     require(environment != fixture, "wrong-local-environment")
     run.fact(environment, fixture, origin=run.application_facts)
     run.scope.update(provision=result.anchor, site=run.native.site, environment=environment, fixture=fixture)
+    if public:
+        from .public_baseline import compare
+        expected = {k: args["baseline"][k] for k in ("commit", "image")}
+        before = observed["before"]
+        require(before["managed"] == expected and before["running"]
+                and all(all(row[k] == v for k, v in expected.items()) for row in before["running"]),
+                "wrong-red-runtime")
+        compare(run, observed)
     return observed["before"]
 
 

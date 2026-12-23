@@ -211,7 +211,7 @@ APP_T=$(git --no-lazy-fetch --no-replace-objects -c core.fsmonitor=false \
 
 ### 业务双审和合并前核对
 
-下文是普通 v1。独立授权的[私有控制器](ae-private-controller.md)另用 `assure --application --private-colima`，只接本机订单和 `colima-ready` 日志。该索引在原三份 `sources` 之外必须另含 `validator` 来源，独验的原生消息、进程映射和报告分别存为 `validator.done.json`、`validator.mapping.json`、`validator.report.json`。四方都必须给出原生准入映射，四个实际模型两两不同。核对原件、候选、轮次、合并前验收头、正反例覆盖和裁定时间后，结果为 `private-colima-evidence-consistent`。它不认证签发人或授予部署权限。
+下文是普通 v1。独立授权的[私有控制器](ae-private-controller.md)和[公开演练](ae-public-controller.md)在本机另用 `assure --application --private-colima`，只接本机订单和 `colima-ready` 日志。该索引在原三份 `sources` 之外必须另含 `validator` 来源，独验的原生消息、进程映射和报告分别存为 `validator.done.json`、`validator.mapping.json`、`validator.report.json`。四方都必须给出原生准入映射，四个实际模型两两不同。核对原件、候选、轮次、合并前验收头、正反例覆盖和裁定时间后，结果为 `private-colima-evidence-consistent`。它不认证签发人或授予部署权限。
 
 主责取本次业务实现者和两次全新独立评审的原件，按上节重新签发轮次及锚。三方 `subject` 改为 `{"version":1,"scope":"application","commit":"Capp","tree":"Tapp","tool":"Htool","criteria":"Hsuite"}`。实现报告时间不得早于本单起点。初审 `checks` 必须逐项覆盖业务 `requirements` 的全部键（例中为 `visibility`），问题的 `ac` 也用这些键。裁定须在本单实测完成后核对执行器、实际证据与副作用，在 `decision.json` 额外加入 `"acceptance":{"order":"Horder","head":"Hhead"}`。两值分别来自本单 `plan.json` 的 `order` 和合并前 `status.json` 的 `head`。从业务独立受信记录取得 `APP_ROUND`、`APP_ANCHOR`，`APP_REVIEWS` 为新原件目录。
 

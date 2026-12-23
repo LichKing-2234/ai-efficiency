@@ -14,6 +14,7 @@ from .native_process import program
 from .peers import UUID, session
 from .provenance import checkout_identity
 from .workflow import manifest
+from . import public_baseline, public_order
 
 WORKERS = {"implement": "implementation", "repair": "implementation", "review-first": "first",
            "review-second": "second", "independent-check": "validator", "adjudicate": "judge",
@@ -28,7 +29,8 @@ REVIEWERS = ("implementation", "first", "second", "validator")
 
 
 def prefix_of(branch):
-    match = re.fullmatch(r"(ae-private/[a-z0-9][a-z0-9-]{7,62})/(candidate|integration)", identifier(branch))
+    match = re.fullmatch(r"(ae-(?:private|rehearsal)/[a-z0-9][a-z0-9-]{7,62})/(candidate|integration)",
+                         identifier(branch))
     require(match, "unapproved-ref")
     return match[1]
 
@@ -75,16 +77,18 @@ def natural(value):
     return value
 
 
-def validate_control(control, scm):
+def validate_control(control, scm, *, public=False):
     fields(control, "version repository_id owner_id github_actor branch integration default protection "
                     "paths repairs run generation coordinator "
-                    "workers binaries requirement field field_actors local capacity budget", "proxy")
+                    "workers binaries requirement field field_actors local capacity budget" + (" red" if public else ""),
+                    "proxy")
     if "proxy" in control:
         digest(control["proxy"])
     local_target(control["local"])
-    validate_budget(control["budget"])
+    if not public:
+        validate_budget(control["budget"])
     capacity(control["capacity"], control["capacity"])
-    require(natural(control["version"]) == 1 and
+    require(natural(control["version"]) == (2 if public else 1) and
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", scm)
             and not scm.endswith((".", ".git")), "wrong-native-repository")
     for key in ("repository_id", "owner_id", "github_actor", "generation"):
@@ -96,8 +100,11 @@ def validate_control(control, scm):
     require(re.fullmatch("[A-Za-z0-9_][A-Za-z0-9_./-]*", ref) and commit(default["commit"])
             and ".." not in ref and "//" not in ref and not ref.endswith(("/", "."))
             and not ref.casefold().startswith("ae-private/")
-            and control["branch"] == prefix + "/candidate" and control["integration"] == prefix + "/integration"
-            and control["protection"] in ("server", "private-policy"), "unapproved-ref")
+            and control["branch"] == prefix + "/candidate" and control["integration"] == prefix + "/integration",
+            "unapproved-ref")
+    if not public:
+        require(prefix.startswith("ae-private/") and control["protection"] in ("server", "private-policy"),
+                "unapproved-ref")
     require(re.fullmatch(r"run_[a-z0-9_-]+", identifier(control["run"]))
             and control["coordinator"] == "orca_session_id:" + session(control["coordinator"])
             and type(control["repairs"]) is int and 0 <= control["repairs"] <= 2, "invalid-private-scope")
@@ -108,6 +115,9 @@ def validate_control(control, scm):
         require(parts[0] in ("frontend", "backend", "ae-cli", "docs") and len(parts) > 1
                 and all(p and not p.startswith(".") and p not in ("AGENTS.md", "CLAUDE.md")
                         and re.fullmatch(r"[a-zA-Z0-9_@.+ -]+", p) for p in parts), "invalid-path-allowlist")
+    if public:
+        public_order.validate_target(control, scm)
+        public_baseline.validate(control["red"])
     require(type(control["field_actors"]) is dict and control["field_actors"].keys() == FIELD_ACTIONS,
             "invalid-field-roles")
     for actor in control["field_actors"].values():
@@ -141,7 +151,9 @@ def verify_grant(grant, order, anchor):
                   "branch integration default "
                   "protection isolation main target source issued_at expires_at actions rounds local post_merge budget")
     c = order["control"]
-    require(natural(grant["version"]) == 1 and grant["mode"] == "private-rehearsal"
+    public = order.get("lane") == public_order.LANE
+    require(natural(grant["version"]) == (2 if public else 1)
+            and grant["mode"] == (public_order.LANE if public else "private-rehearsal")
             and grant["method"] == "policy" and grant["issuer"] == order["authority"]
             and grant["post_merge"] == "same-digest-verify-restore-close"
             and grant["decision"] == "authorize" and grant["order"] == anchor
@@ -161,7 +173,7 @@ def verify_grant(grant, order, anchor):
 def verify_isolation(record, policy):
     fields(record, "version inspector checked_at expires_at originals " + " ".join(ISOLATION_SCOPE))
     originals = fields(record["originals"], " ".join(INVESTIGATIONS))
-    require(natural(record["version"]) == 1 and digest(record["inspector"]) != policy["issuer"]
+    require(natural(record["version"]) == policy["version"] and digest(record["inspector"]) != policy["issuer"]
             and all(canonical(record[k]) == canonical(policy[k]) for k in ISOLATION_SCOPE)
             and len({digest(v) for v in originals.values()}) == len(INVESTIGATIONS)
             and natural(record["checked_at"]) <= policy["issued_at"] < policy["expires_at"]
@@ -172,14 +184,16 @@ def verify_investigation(record, kind, index):
     """Independent, redacted source projections. Never follow a locator or fetch a supplied URL."""
     fields(record, "version source kind scope inspector at reference original data")
     scope = {k: index[k] for k in ISOLATION_SCOPE}
-    require(natural(record["version"]) == 1 and record["source"] == "github.com"
+    require(natural(record["version"]) == index["version"] and record["source"] == "github.com"
             and record["kind"] == kind and record["inspector"] == index["inspector"]
             and record["scope"] == fingerprint(scope) and digest(record["original"])
             and re.fullmatch("[a-zA-Z0-9_-]{8,128}", identifier(record["reference"]))
             and index["expires_at"] - 86400 <= natural(record["at"]) <= index["checked_at"],
             "wrong-isolation-source")
     data = record["data"]
-    if kind == "idle":
+    if index["version"] == 2:
+        public_order.verify_investigation(kind, data, index)
+    elif kind == "idle":
         fields(data, "default active_writers active_runs exclusive_actor through")
         require(data["default"] == index["default"] and data["active_writers"] == data["active_runs"] == []
                 and natural(data["exclusive_actor"]) == index["github_actor"]
@@ -211,7 +225,10 @@ class PrivateOrder:
         self.anchor, self.grant = digest(args.anchor), digest(args.grant)
         incoming = anchored(path, self.anchor)
         self.config = c = incoming["control"]
-        validate_control(c, incoming["scm"])
+        public = incoming["lane"] == public_order.LANE
+        signer = getattr(args, "public_rehearsal", None)
+        require((signer is not None) == public, "wrong-rehearsal-mode")
+        validate_control(c, incoming["scm"], public=public)
         program(self, "git")
         self.order = order = manifest(incoming, repo, private=True)
         require(order["before"] is None and order["intent"]["target"]["context"] == c["local"]["name"],
@@ -227,6 +244,11 @@ class PrivateOrder:
                        "isolation.json": self.policy["isolation"],
                        "requirement.json": c["requirement"], "field.json": c["field"],
                        "previous.json": order["intent"]["previous_release"]["evidence"]}
+        if public:
+            self.signers = Path(signer)
+            self.inputs["grant.sig"] = sha256(raw_file(root / "grant.sig"))
+            public_order.verify_signature(self)
+            public_order.validate_baseline(self)
         self.investigations = {}
         for kind in INVESTIGATIONS:
             name = "isolation-" + kind + ".json"
@@ -238,12 +260,18 @@ class PrivateOrder:
                     for k in ("reference", "original"))
                 and not set(self.inputs.values()).intersection(r["original"] for r in self.investigations.values()),
                 "reused-evidence")
-        verify_sources(self.investigations["billing"], self.isolation, self.billing_source)
+        if public:
+            public_order.verify_sources(self.investigations, self.isolation, self.billing_source)
+        else:
+            verify_sources(self.investigations["billing"], self.isolation, self.billing_source)
         self.requirement = fields(anchored(root / "requirement.json", c["requirement"]), "description oracle")
         text = self.requirement["description"]
         require(type(text) is str and 0 < len(text.strip()) <= 32768, "invalid-private-requirement")
         fields(self.requirement["oracle"], "executor requirements cases")
         validate_oracle(self.requirement["oracle"])
+        if public:
+            prior = anchored(root / "previous.json", self.inputs["previous.json"])
+            self.baseline, self.green = public_baseline.subject(self, prior)
         self.field = anchored(root / "field.json", c["field"])
         require(type(self.field) is dict and self.field, "missing-field-configuration")
         require(len(set(self.inputs.values())) == len(self.inputs), "reused-evidence")
@@ -287,7 +315,7 @@ class PrivateOrder:
     def check(self, request):
         fields(request, "action scope arguments v1 previous nonce manual until")
         scope, action = request["scope"], request["action"]
-        require(action in self.policy["actions"] and scope["lane"] == "private"
+        require(action in self.policy["actions"] and scope["lane"] == self.order.get("lane", "private")
                 and request["manual"] is False
                 and scope["anchor"] == self.anchor and scope["grant"] == self.grant
                 and scope["control"] == fingerprint(self.config)
@@ -311,6 +339,9 @@ class PrivateOrder:
         if action in ("preflight", "provision", "prepare-promotion", "restore"):
             require(request["arguments"]["previous_release"] == self.order["intent"]["previous_release"],
                     "wrong-rollback-release")
+        if public_order.public(self) and action in public_baseline.ACTIONS:
+            require(canonical(request["arguments"]["baseline"]) == canonical(self.baseline),
+                    "wrong-red-comparison")
         if action in POST_ACTIONS or action == "independent-site-check":
             from .promotion import subject
             requested = "subject" if action in POST_ACTIONS else "acceptance"
@@ -328,6 +359,8 @@ class PrivateOrder:
     def candidate(self, scope, head, tree):
         """Only a linear, exactly allowlisted application change can reach GitHub."""
         from .workflow import revision
+        if public_order.public(self):
+            return public_order.publication(self, head, tree)["paths"]
         base = scope.get("candidate", scope["base"])
         require(revision(self.repo, head) == (tree, [base]), "wrong-native-candidate")
         changed = git(self.repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",

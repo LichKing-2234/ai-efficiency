@@ -6,16 +6,19 @@ import subprocess
 import tempfile
 import time
 from datetime import datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from .assurance import git
 from .billing import RUNNER
-from .common import ROOT, Blocked, canonical, commit, decode, require, sha256
+from .common import ROOT, Blocked, canonical, commit, decode, fingerprint, require, sha256
 from .flow import wire
 from .native_process import invoke, program
 from .private_order import JOBS, WORKFLOW, natural, prefix_of
+from .public_order import RED, RED_TREE, REPOSITORY, REPOSITORY_ID, TITLE, public, validate_baseline, verify_checks
 from .workflow import revision
+from . import public_baseline
 
 
 def timestamp(value):
@@ -26,6 +29,9 @@ def timestamp(value):
 
 def api(ctx, endpoint, *, method="GET", data=None):
     args = ["api", "--hostname", "github.com", "--method", method, endpoint]
+    if endpoint == "repos/" + REPOSITORY + "/hooks?per_page=100":
+        # Never bring hook URLs or configuration into the controller.
+        args += ["--jq", "[.[]|{id,updated_at,active,events:(.events|sort)}]|sort_by(.id)"]
     if data is not None:
         args += ["--input", "-"]
     result = invoke(ctx, "gh", args, data=wire(data) if data is not None else None)
@@ -40,14 +46,37 @@ def repo_api(ctx, path="", **kw):
     return api(ctx, "repos/" + ctx.order["scm"] + path, **kw)
 
 
+def verify_red_build(ctx):
+    """Read the original public build. A mutable version label is never an image identity."""
+    run = repo_api(ctx, "/actions/runs/" + str(public_baseline.RUN))
+    path = "/actions/jobs/" + str(public_baseline.JOB)
+    job = repo_api(ctx, path)
+    require(run["repository"]["id"] == run["head_repository"]["id"] == REPOSITORY_ID
+            and run["event"] == "push" and run["path"] == ".github/workflows/release.yml"
+            and run["id"] == job["run_id"] == public_baseline.RUN and job["id"] == public_baseline.JOB
+            and run["head_branch"] == job["head_branch"] == public_baseline.TAG
+            and run["head_sha"] == job["head_sha"] == RED
+            and natural(run["run_attempt"]) == natural(job["run_attempt"]) == 1
+            and run["status"] == job["status"] == "completed" and run["conclusion"] == job["conclusion"] == "success"
+            and job["name"] == "release / GHCR image"
+            and [(s["status"], s["conclusion"]) for s in job["steps"] if s["name"] == "Build and push GHCR image"]
+            == [("completed", "success")], "missing-red-build")
+    # The job log contains terminal escapes. Capture in a private pipe only
+    # and extract a single digest group. No log streaming, echo or storage.
+    record = invoke(ctx, "gh", ["api", "--hostname", "github.com", "--allow-escape-sequences",
+                                 "repos/" + REPOSITORY + path + "/logs"])
+    require(not record.returncode and public_baseline.build_index(record.stdout) == ctx.baseline["index"],
+            "wrong-red-digest")
+
+
 def protection(ctx, expected):
     name = ctx.config["integration"]
     path = "/branches/" + quote(name, safe="")
     branch = repo_api(ctx, path)
     require(branch["name"] == name and branch["commit"]["sha"] == expected, "github-base-drift")
-    # Never bypass or change a server rule. An independently attested,
-    # single-writer private branch may instead require the policy gate only.
-    if ctx.config["protection"] == "private-policy":
+    # Never bypass or change a server rule. The two policy-only modes are
+    # distinct and require an independently attested single writer.
+    if ctx.config["protection"] == ("public-exclusive" if public(ctx) else "private-policy"):
         require(branch["protected"] is False, "github-protection-drift")
         return
     require(branch["protected"] is True and ctx.config["protection"] == "server", "unprotected-integration")
@@ -59,12 +88,63 @@ def protection(ctx, expected):
             and not rules.get("allow_deletions", {}).get("enabled"), "unprotected-integration")
 
 
+def public_inventory(ctx):
+    """Compare current GitHub metadata with the independently inspected surface.
+
+    Metadata can detect later changes. It cannot attest to a webhook receiver's
+    behavior or grant exclusive use of a ref. Those need separate originals.
+    """
+    c = ctx.config
+    approved = ctx.investigations["applications"]["data"]
+    page = repo_api(ctx, "/actions/workflows?per_page=100")
+    rows = sorted(({k: row[k] for k in ("id", "path", "state")} for row in page["workflows"]),
+                  key=lambda row: row["id"])
+    hooks = repo_api(ctx, "/hooks?per_page=100")
+    require(len(rows) == page["total_count"] < 100 and type(hooks) is list and len(hooks) < 100
+            and fingerprint(rows) == approved["workflows"] and fingerprint(hooks) == approved["hooks"]
+            and [row for row in rows if row["path"] == WORKFLOW] ==
+            [dict(id=c["budget"]["workflow_id"], path=WORKFLOW, state="active")],
+            "unverified-external-effects")
+    # Rulesets apply even before the branch exists. Classic rules are listed
+    # separately. Do not assume a protected default also protects a new ref.
+    query = ('query { repository(owner:"LichKing-2234",name:"ai-efficiency") { databaseId '
+             'branchProtectionRules(first:100) { totalCount nodes { pattern isAdminEnforced '
+             'allowsForcePushes allowsDeletions requiresStatusChecks requiresStrictStatusChecks '
+             'requiredStatusChecks { context app { databaseId } } } } } }')
+    response = api(ctx, "graphql", method="POST", data=dict(query=query))
+    require(not response.get("errors"), "github-protection-drift")
+    repo = response["data"]["repository"]
+    rules = repo["branchProtectionRules"]
+    patterns = [row["pattern"] for row in rules["nodes"]]
+    require(repo["databaseId"] == REPOSITORY_ID and len(patterns) == rules["totalCount"]
+            and "main" in patterns, "github-protection-drift")
+    for name in (c["branch"], c["integration"]):
+        # fnmatchcase deliberately overmatches '*' across slashes. Do not
+        # guess the precedence of overlapping patterns or unknown rulesets.
+        require(not any("[" in p or "\\" in p for p in patterns)
+                and repo_api(ctx, "/rules/branches/" + quote(name, safe="")) == [], "github-protection-drift")
+        matching = [row for row in rules["nodes"] if fnmatchcase(name, row["pattern"])]
+        if name == c["integration"] and c["protection"] == "server":
+            require(len(matching) == 1 and matching[0]["pattern"] == name, "unprotected-integration")
+            rule = matching[0]
+            require(rule["isAdminEnforced"] is rule["requiresStatusChecks"] is rule["requiresStrictStatusChecks"] is True
+                    and rule["allowsForcePushes"] is rule["allowsDeletions"] is False
+                    and JOBS <= {r["context"] for r in rule["requiredStatusChecks"]
+                                 if (r["app"] or {}).get("databaseId") == 15368}, "unprotected-integration")
+        else:
+            require(not matching, "github-protection-drift")
+
+
 def identity(ctx):
     repo = repo_api(ctx)
     default = ctx.config["default"]
+    exposed = public(ctx)
+    if exposed:
+        require(ctx.order["scm"] == REPOSITORY and ctx.config["repository_id"] == REPOSITORY_ID
+                and default["ref"] == "main" and repo["allow_auto_merge"] is False, "wrong-public-target")
     require(repo["full_name"] == ctx.order["scm"] and natural(repo["id"]) == ctx.config["repository_id"]
-            and repo["private"] is True and natural(repo["owner"]["id"]) == ctx.config["owner_id"]
-            and repo["visibility"] == "private"
+            and repo["private"] is (not exposed) and natural(repo["owner"]["id"]) == ctx.config["owner_id"]
+            and repo["visibility"] == ("public" if exposed else "private")
             and repo["archived"] is False and repo["disabled"] is False and repo["delete_branch_on_merge"] is False
             and repo["default_branch"] == default["ref"] and repo["allow_squash_merge"] is True,
             "wrong-private-repository")
@@ -72,6 +152,12 @@ def identity(ctx):
     require(branch["name"] == default["ref"] and branch["commit"]["sha"] == default["commit"],
             "github-default-drift")
     require(natural(api(ctx, "user")["id"]) == ctx.config["github_actor"], "wrong-github-principal")
+    if exposed:
+        rules = repo_api(ctx, "/branches/main/protection")
+        checks = rules["required_status_checks"]["checks"]
+        require(branch["protected"] is True and rules["enforce_admins"]["enabled"] is True
+                and not rules["allow_force_pushes"]["enabled"] and not rules["allow_deletions"]["enabled"]
+                and JOBS <= {r["context"] for r in checks if r["app_id"] == 15368}, "github-protection-drift")
 
 
 def vacant(ctx):
@@ -80,7 +166,14 @@ def vacant(ctx):
     for name in (ctx.config["branch"], ctx.config["integration"]):
         query = urlencode(dict(ref="refs/heads/" + name, per_page=1))
         require(repo_api(ctx, "/activity?" + query) == [], "previous-branch-activity")
+        if public(ctx):
+            require(empty_runs(ctx, name), "previous-branch-activity")
     related_pulls(lambda path: repo_api(ctx, path), ctx)
+
+
+def empty_runs(ctx, ref):
+    page = repo_api(ctx, "/actions/runs?" + urlencode(dict(branch=ref, per_page=1)))
+    return page["total_count"] == 0 and page["workflow_runs"] == []
 
 
 def related_pulls(get, ctx, number=None):
@@ -195,6 +288,9 @@ def validate_run(ctx, trigger, run, workflow_id, since):
             and run["actor"]["id"] == run["triggering_actor"]["id"] == ctx.config["github_actor"]
             and natural(run["run_attempt"]) == 1
             and since <= timestamp(run["created_at"]) <= int(time.time()), "wrong-ci-run")
+    if public(ctx):
+        require(workflow_id == ctx.config["budget"]["workflow_id"] and oid != ctx.order["main"]
+                and (not pr or run["pull_requests"]), "wrong-ci-run")
     if run["pull_requests"]:
         refs = run["pull_requests"]
         require(pr and len(refs) == 1 and refs[0]["number"] == trigger["number"]
@@ -228,6 +324,8 @@ def ci_data(op, run, jobs, trigger):
     name = str(run["id"])
     result = {}
     for job in jobs:
+        if public(op.ctx):
+            verify_checks(job)
         require(job["status"] == "completed" and job["conclusion"] == "success"
                 and job["run_id"] == run["id"] and natural(job["run_attempt"]) == 1
                 and job["labels"] == [RUNNER] and job["runner_group_name"] == "GitHub Actions"
@@ -243,6 +341,8 @@ def ci_data(op, run, jobs, trigger):
 def confirm_landing(op):
     """Immediately before promotion, re-read the integrated ref, PR and push jobs."""
     identity(op.ctx)
+    if public(op.ctx):
+        public_inventory(op.ctx)
     read = op.prior(op.scope["main_receipt"], {"read-main"})
     push = op.prior(op.scope["main_ci"], {"main-ci"})
     require(read.terminal["data"]["commit"] == op.scope["integrated"]
@@ -267,6 +367,16 @@ class Github:
     @staticmethod
     def preflight(ctx):
         identity(ctx)
+        if public(ctx):
+            public_inventory(ctx)
+            validate_baseline(ctx)
+            verify_red_build(ctx)
+            red = repo_api(ctx, "/git/commits/" + RED)
+            require(red["sha"] == RED and red["tree"]["sha"] == RED_TREE, "wrong-public-start")
+            source = ctx.order["source"]
+            approved = repo_api(ctx, "/git/commits/" + source["commit"])
+            require(approved["sha"] == source["commit"] and approved["tree"]["sha"] == source["tree"],
+                    "wrong-ci-workflow")
         vacant(ctx)
         transfer(ctx, ctx.config["default"]["commit"], inspect=True)
         require(sha256(git(ctx.repo, "show", ctx.order["main"] + ":" + WORKFLOW))
@@ -329,10 +439,19 @@ class Github:
                 and pr["user"]["id"] == self.config["github_actor"] and pr["draft"] is False
                 and pr["state"] == ("closed" if merged else "open") and pr["merged"] is merged
                 and (merged or pr["base"]["sha"] == self.main), "wrong-flow-pr")
+        if public(self.ctx):
+            require(pr["title"] == TITLE and pr["auto_merge"] is None and pr["number"] not in (348, 608)
+                    and ("pull.json" not in opened.items or decode(opened.read("pull.json"))["id"] == pr["id"]),
+                    "wrong-flow-pr")
         return pr
 
     def body(self, opened):
         source = self.ctx.order["source"]
+        if public(self.ctx):
+            return "\n".join(("Isolated public rehearsal.", "", "Candidate " + self.head, "Tree " + self.tree,
+                              "Integration base " + self.main, "Tool commit " + source["commit"],
+                              "Tool tree " + source["tree"], "AE_TOOL=" + source["tool"],
+                              "AE_CRITERIA=" + source["criteria"]))
         return "\n".join(("AE private change " + opened.key[7:], "",
                           "Candidate commit " + self.head, "Candidate tree " + self.tree,
                           "Base commit " + self.main, "Application suite " + opened.scope["suite"], "",
@@ -354,7 +473,13 @@ class Github:
                                  self.main, op.issued["seed"])
         check_revision(self.ctx, self.main, tree, parents)
         protection(self.ctx, self.main)
-        return op.result(proposed, op.proof("seed", activity), completed_at=timestamp(activity["at"]))
+        return self.write_receipt(proposed, op.proof("seed", activity), activity["at"])
+
+    def write_receipt(self, data, proof, clock):
+        # Public writes have a provider timestamp. An earlier client fence
+        # cannot make an action after expiry appear authorized.
+        at = timestamp(clock)
+        return self.op.result(data, proof, completed_at=at, started_at=at if public(self.ctx) else None)
 
     def before_push(self, seeded):
         # A creation followed by a deletion can be invisible in matching-refs.
@@ -371,6 +496,9 @@ class Github:
         require(wire(original) == seeded.read("seed.json"), "wrong-github-activity")
         query = urlencode(dict(ref="refs/heads/" + self.branch, per_page=1))
         require(self.get("/activity?" + query) == [], "previous-branch-activity")
+        if public(self.ctx):
+            public_inventory(self.ctx)
+            require(empty_runs(self.ctx, self.branch), "previous-branch-activity")
 
     def push(self):
         op = self.op
@@ -389,7 +517,7 @@ class Github:
                                  op.issued["push"])
         proof = op.proof("push", activity)
         self.check_head()
-        return op.result(proposed, proof, completed_at=timestamp(activity["at"]))
+        return self.write_receipt(proposed, proof, activity["at"])
 
     def open(self):
         op = self.op
@@ -399,11 +527,15 @@ class Github:
         marker = self.body(op)
         if "open" not in op.issued:
             identity(self.ctx)
+            if public(self.ctx):
+                public_inventory(self.ctx)
+                require(empty_runs(self.ctx, self.branch), "previous-branch-activity")
             self.check_head()
             protection(self.ctx, self.main)
             related_pulls(self.get, self.ctx)
             if op.issue("open"):
-                repo_api(self.ctx, "/pulls", method="POST", data=dict(title="Apply the reviewed change",
+                title = TITLE if public(self.ctx) else "Apply the reviewed change"
+                repo_api(self.ctx, "/pulls", method="POST", data=dict(title=title,
                          body=marker, head=self.branch, base=self.integration, draft=False, maintainer_can_modify=False))
         matches = self.pulls()
         require(matches, "unconfirmed-effect")
@@ -415,10 +547,12 @@ class Github:
         data = dict(self.change, number=pr["number"])
         proof = op.proof("pull", dict(data, id=natural(pr["id"]), created_at=pr["created_at"],
                                       author=pr["user"]["id"], body=pr["body"]))
-        return op.result(data, proof, completed_at=timestamp(pr["created_at"]))
+        return self.write_receipt(data, proof, pr["created_at"])
 
     def check_head(self):
         require(self.refs() and self.refs(seed=True), "github-head-drift")
+        if public(self.ctx):
+            self.public_candidate()
         revision_tree, parents = revision(self.ctx.repo, self.head)
         require(revision_tree == self.tree, "wrong-application-tree")
         check_revision(self.ctx, self.head, self.tree, parents)
@@ -428,6 +562,18 @@ class Github:
                  "push", self.branch, self.head)):
             original = self.activity("branch_creation", "refs/heads/" + branch, "0" * 40, head, op.issued[effect])
             require(wire(original) == op.read(effect + ".json"), "wrong-github-activity")
+
+    def public_candidate(self, number=None):
+        candidate = self.get("/branches/" + quote(self.branch, safe=""))
+        require(candidate["protected"] is False and candidate["name"] == self.branch
+                and candidate["commit"]["sha"] == self.head, "github-head-drift")
+        if number is not None:
+            # After the squash only the integration ref may have moved.
+            pushed = self.op.previous("push-branch")
+            original = self.activity("branch_creation", "refs/heads/" + self.branch,
+                                     "0" * 40, self.head, pushed.issued["push"])
+            require(wire(original) == pushed.read("push.json"), "wrong-github-activity")
+            related_pulls(self.get, self.ctx, number)
 
     def run(self, trigger, since):
         event = trigger["event"]
@@ -457,6 +603,10 @@ class Github:
             parent = op.previous("integrate")
             landed = op.prior(args["main"], {"read-main"})
             require(landed.terminal["data"]["commit"] == trigger["after"], "wrong-ci-revision")
+            if public(self.ctx):
+                number = natural(parent.args["number"])
+                require(self.pull(number, merged=True)["merge_commit_sha"] == trigger["after"], "wrong-integration")
+                self.public_candidate(number)
             protection(self.ctx, trigger["after"])
         op.issue("observe")
         run = self.run(trigger, parent.terminal["at"])
@@ -525,8 +675,34 @@ class Github:
                                  operation.issued["merge"])
         self.op.proof("main-activity", activity)
         obj = check_revision(self.ctx, landed, self.tree, [self.main])
-        require(obj["message"].splitlines()[-1] == "AE integration " + operation.key[7:], "wrong-integration")
+        if public(self.ctx):
+            self.public_candidate(number)
+            require(obj["message"].rstrip("\n") == TITLE + "\n\n" + self.merge_message(operation),
+                    "wrong-integration")
+        else:
+            require(obj["message"].splitlines()[-1] == self.merge_message(operation), "wrong-integration")
         return dict(change=dict(self.change, number=number), commit=landed, method="squash"), pr
+
+    def merge_message(self, op):
+        if public(self.ctx):
+            return "Rehearsal PR " + str(natural(op.args["number"])) + "\nCandidate " + self.head
+        return "AE integration " + op.key[7:]
+
+    def public_merge_guard(self):
+        """Last read before the fence. GitHub's merge API only locks the PR head."""
+        number = natural(self.op.args["number"])
+        ci = self.op.prior(self.op.args["ci"], {"pr-ci"})
+        verified = ci.terminal["data"]
+        run = self.get("/actions/runs/" + verified["run"])
+        require(str(validate_run(self.ctx, verified["trigger"], run, self.config["budget"]["workflow_id"],
+                                 self.op.previous("open-pr").terminal["at"])) == verified["run"]
+                and run["status"] == "completed" and run["conclusion"] == "success"
+                and run["check_suite_id"] == decode(ci.read("run.json"))["check_suite_id"],
+                "ci-drift")
+        require(self.refs() and self.refs(seed=True), "github-head-drift")
+        pr = self.pull(number)
+        require(pr["mergeable"] is True and pr["mergeable_state"] == "clean"
+                and pr["merge_commit_sha"] == verified["tested"], "github-merge-blocked")
 
     def integrate(self):
         op = self.op
@@ -542,16 +718,20 @@ class Github:
             require(canonical(Github(ci).ci()) == canonical({k: v for k, v in ci.terminal.items()
                     if k not in ("request", "actor", "approval")}), "ci-drift")
             identity(self.ctx)
+            if public(self.ctx):
+                public_inventory(self.ctx)
             self.check_head()
             protection(self.ctx, self.main)
             pr = self.pull(number)
             require(pr["mergeable"] is True and pr["mergeable_state"] == "clean", "github-merge-blocked")
             related_pulls(self.get, self.ctx, number)
+            if public(self.ctx):
+                require(pr["merge_commit_sha"] == ci.terminal["data"]["tested"], "wrong-ci-revision")
             if op.issue("merge"):
                 reply = repo_api(self.ctx, "/pulls/" + str(number) + "/merge", method="PUT",
                                  data=dict(sha=self.head, merge_method="squash",
-                                           commit_title="Apply the reviewed change",
-                                           commit_message="AE integration " + op.key[7:]))
+                                           commit_title=TITLE if public(self.ctx) else "Apply the reviewed change",
+                                           commit_message=self.merge_message(op)))
                 require(reply["merged"] is True, "github-merge-blocked")
                 op.proof("merge-response", dict(sha=commit(reply["sha"]), merged=True))
         data, pr = self.integrated(number, op)
@@ -559,7 +739,7 @@ class Github:
             require(decode(op.read("merge-response.json"))["sha"] == data["commit"], "wrong-integration")
         evidence = op.proof("merge", dict(number=number, merged_at=pr["merged_at"],
                                           actor=pr["merged_by"]["id"], sha=data["commit"]))
-        return op.result(data, evidence, completed_at=timestamp(pr["merged_at"]))
+        return self.write_receipt(data, evidence, pr["merged_at"])
 
     def observe(self, *, verify):
         identity(self.ctx)

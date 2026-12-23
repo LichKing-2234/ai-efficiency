@@ -167,6 +167,24 @@ class Controls(unittest.TestCase):
             with self.subTest(left=left, right=right), self.assertRaisesRegex(Blocked, "non-independent-worker"):
                 private_order.validate_control(c, self.ctx.order["scm"])
 
+    def test_controller_only_uses_callers_bound_run_never_a_workers_dispatch(self):
+        ctx = self.ctx
+        caller = ctx.config["coordinator"]
+        bound = dict(id=ctx.config["run"], consumer_generation=ctx.config["generation"])
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=caller), patch.object(orca, "call") as api:
+            for run in (None, dict(bound, id="run_other"), dict(bound, consumer_generation=1)):
+                api.return_value = dict(run=run)
+                with self.assertRaisesRegex(Blocked, "wrong-orca-run"):
+                    orca.binding(ctx)
+            api.return_value = dict(run=bound)
+            orca.binding(ctx)
+            self.assertTrue(all(c.args == (ctx, "run-current", "--from", caller) for c in api.call_args_list))
+            api.reset_mock()
+            with patch.dict(os.environ, ORCA_AGENT_SESSION_ID="orca_session_id:" + uid(333)), \
+                    self.assertRaisesRegex(Blocked, "wrong-orca-coordinator"):
+                orca.binding(ctx)
+            api.assert_not_called()
+
     def test_interrupted_initialization_can_only_continue_before_acceptance(self):
         ctx = self.ctx
         ctx.order["lane"] = "private"
@@ -221,7 +239,8 @@ class Controls(unittest.TestCase):
         ctx.check_app = lambda head: None
         args = SimpleNamespace(grant=ctx.grant, anchor=ctx.anchor, resume=False, status=False, head=None,
                                max_steps=1, timeout=120, record=None, seal=None, authority_fd=None, adapter_fd=None)
-        catalog = [dict(id=spec["model"]) for spec in ctx.config["workers"].values()]
+        catalog = [dict(id=spec["model"], efforts=[dict(value=spec["effort"])])
+                   for spec in ctx.config["workers"].values()]
         def models(c, verb, *args, **kwargs):
             self.assertEqual((kwargs["group"], verb), ("agent", "models"))
             self.assertEqual(args[:3], ("--agent", "codex", "--worktree"))
@@ -235,6 +254,8 @@ class Controls(unittest.TestCase):
                 with self.subTest(model=model), self.assertRaisesRegex(Blocked, "unavailable-native-model"):
                     controller.control(args)
                 catalog.insert(i, model)
+            with patch.dict(catalog[0], efforts=[]), self.assertRaisesRegex(Blocked, "unavailable-native-model"):
+                controller.control(args)
             field.assert_not_called()
             with self.assertRaisesRegex(Blocked, "private-field-unavailable"):
                 controller.control(args)
@@ -527,6 +548,209 @@ class Controls(unittest.TestCase):
         with self.assertRaises(Blocked):
             operations.validate_permit(ctx, self.req, self.auth, self.auth["expires_at"])
 
+    def test_real_authority_ledger_seal_is_strict_and_binds_the_terminal(self):
+        ctx = self.ctx
+        now = self.auth["issued_at"]
+        req = request(ctx, "review-first")
+        with patch.object(time, "time", return_value=now), patch.object(operations, "check_source"), \
+                operations.ledger(ctx, "authority", create=True) as auth, \
+                operations.ledger(ctx, "executor", create=True) as log:
+            queue = operations.Queue(ctx, log, authority=auth)
+            ack = queue.enqueue(self.req, self.auth)
+            queue.last.issue("observe")
+            receipt = dict(request=ack["request"], approval=ack["approval"], actor=ack["actor"],
+                           data={}, started_at=now, at=now, outcome="done", evidence=sha("CI"))
+            queue.last.write("terminal", receipt)
+            with patch.object(time, "time", return_value=now+1), patch.object(controller, "flow_tail", return_value=
+                    dict(action="request", previous=req["previous"], data=req)):
+                auth.append("sealed", dict(request=ack["request"], anchor=sha256(wire(receipt))))
+                approval = controller.authorize(ctx, auth, req)
+                queue.enqueue(req, approval)
+                self.assertEqual(queue.last.seal_floor(), now+1)
+                with self.assertRaisesRegex(Blocked, "worker-out-of-order"):
+                    queue.last.issue("dispatch")
+                self.assertFalse((queue.last.path / "issued.json").exists())
+            with patch.object(time, "time", return_value=now+2):
+                self.assertTrue(queue.last.issue("dispatch"))
+                self.assertFalse(queue.last.issue("dispatch"))
+                # A re-read cannot substitute another receipt under the same order.
+                with patch.dict(auth.events[-2]["data"], anchor=sha("other")):
+                    with self.assertRaisesRegex(Blocked, "missing-independent-seal"):
+                        queue.last.seal_floor()
+        with operations.ledger(ctx, "executor") as log:
+            restored = operations.Queue(ctx, log)
+            self.assertEqual(restored.last.seal_floor(), now+1)
+            self.assertFalse(restored.last.issue("dispatch"))
+            service = orca.Orca(restored.last)
+            settings = ctx.config["workers"]["first"]
+            sender, inc = "structworker_" + uid(88), "structured:" + uid(79)
+            task = dict(id="task_new", dispatch_id="ctx_new", assignee_handle=sender, created_at=iso(now+2))
+            deadline = approval["expires_at"]
+            clock = iso(deadline)[:-1].replace("T", " ")
+            show = dict(coordinatedFrom=None,
+                        dispatch=dict(id="ctx_new", taskId="task_new", runId=ctx.config["run"],
+                                      assigneeHandle=sender, processIncarnation=inc, dispatchedAt=clock,
+                                      hostScope=dict(kind="local", hostId="local")),
+                        worker=dict(startOptions=dict(agent=settings["agent"], runtime=dict(
+                            source="admitted", model=settings["model"], effort=settings["effort"])),
+                            dispatchId="ctx_new", agentTerminalHandle=sender, worktreeId=settings["worktree"]),
+                        terminalResource=dict(terminalHandle=sender, endpointIncarnation=inc,
+                                              worktreeId=settings["worktree"]))
+            with patch.object(orca, "call", return_value=show) as call, \
+                    patch.object(time, "time", return_value=deadline+1):
+                with self.assertRaisesRegex(Blocked, "expired-or-unapproved-effect"):
+                    service.identify(task, settings)
+                service.dispatch(b"same operation", settings, "id:sample")
+                self.assertEqual(call.call_count, 1)
+                self.assertEqual(call.call_args.args[1], "worker-show")
+                self.assertEqual(decode(restored.last.read("dispatch.json"))["dispatched_at"], clock)
+                show["dispatch"]["dispatchedAt"] = iso(deadline-1)[:-1].replace("T", " ")
+                with self.assertRaisesRegex(Blocked, "native-original-conflict"):
+                    service.identify(task, settings)
+
+    def test_native_start_cannot_outlive_approval_or_share_a_seal_second(self):
+        ctx, now = self.ctx, int(time.time())
+        for action in ("implement", "repair", "review-first", "review-second", "adjudicate",
+                       "independent-check", "independent-site-check"):
+            role = private_order.WORKERS[action]
+            settings = ctx.config["workers"][role]
+            runtime = dict(source="admitted", model=settings["model"], effort=settings["effort"])
+            sender, inc = "structworker_" + uid(88), "structured:" + uid(79)
+            task = dict(id="task_new", dispatch_id="ctx_new", assignee_handle=sender,
+                        created_at=iso(now)[:-1].replace("T", " "))
+            show = dict(coordinatedFrom=None,
+                        dispatch=dict(id="ctx_new", taskId="task_new", runId=ctx.config["run"],
+                                      assigneeHandle=sender, processIncarnation=inc,
+                                      hostScope=dict(kind="local", hostId="local")),
+                        worker=dict(startOptions=dict(agent=settings["agent"], runtime=runtime),
+                                    dispatchId="ctx_new", agentTerminalHandle=sender, worktreeId=settings["worktree"]),
+                        terminalResource=dict(terminalHandle=sender, endpointIncarnation=inc,
+                                              worktreeId=settings["worktree"]))
+            req = request(ctx, action)
+            if action == "independent-site-check":
+                scope = req["scope"]
+                scope.update(site=ctx.site, integrated="f"*40, number=42)
+                for k in ("provision", "environment", "fixture", "suite", "round", "build", "build_id",
+                          "artifact", "index", "image", "application", "pr", "pr_ci", "merge", "main_receipt", "main_ci"):
+                    scope[k] = sha("bound " + k)
+                req["arguments"]["acceptance"] = promotion.subject(scope)
+            approval = dict(permit(ctx, req), issued_at=now - 5, expires_at=now + 1)
+            op = SimpleNamespace(ctx=ctx, action=action, scope=req["scope"], args={}, request=req,
+                                 issued={"dispatch": now}, approval=approval, queue=SimpleNamespace(jobs={}),
+                                 proof=lambda *args: None, seal_floor=lambda: floor)
+            with patch.object(orca, "call", return_value=show), patch.object(time, "time", return_value=now+2):
+                service = orca.Orca(op)
+                for delta, floor in ((0, now-1), (0, now), (1, now-1), (2, now-1)):
+                    show["dispatch"]["dispatchedAt"] = iso(now+delta)[:-1].replace("T", " ")
+                    with self.subTest(action=action, delta=delta, floor=floor):
+                        if not delta and floor < now:
+                            self.assertEqual(service.identify(task, settings)[2], now)
+                        else:
+                            with self.assertRaises(Blocked):
+                                service.identify(task, settings)
+                floor = now-1
+                show["dispatch"]["dispatchedAt"] = iso(now)[:-1].replace("T", " ")
+                task["created_at"] = iso(now)[:-1] + ".123Z"
+                self.assertEqual(service.identify(task, settings)[2], now)
+                show["dispatch"]["dispatchedAt"] += ".122"
+                with self.assertRaisesRegex(Blocked, "worker-out-of-order"):
+                    service.identify(task, settings)
+                task["created_at"] = iso(now-1)
+                with self.assertRaisesRegex(Blocked, "worker-out-of-order"):
+                    service.identify(task, settings)
+
+    def test_worker_receipt_uses_original_dispatch_not_fence_time(self):
+        ctx, now = self.ctx, int(time.time())
+        op = SimpleNamespace(ctx=ctx, action="implement", scope=self.req["scope"], args={},
+                             issued={"dispatch": now-19}, terminal=None, retain=lambda *a: None)
+        op.result = operations.Operation.result.__get__(op)
+        service = orca.Orca(op)
+        show = dict(dispatch=dict(status="completed", completedAt=iso(now-5)))
+        with patch.object(orca, "binding"), patch.object(orca, "placement", return_value=(None, "address")), \
+                patch.object(service, "task_input"), patch.object(service, "dispatch"), \
+                patch.object(service, "task", return_value=dict(status="completed")), \
+                patch.object(service, "identify", return_value=(show, uid(1), now-15)), \
+                patch.object(service, "originals", return_value=({}, {}, sha("proof"))), \
+                patch.object(service, "project", return_value={}):
+            op.terminal = service.observe(verify=False)
+            self.assertEqual(op.terminal["started_at"], now-15)
+            self.assertEqual(service.observe(verify=True), op.terminal)
+            with patch.object(service, "identify", return_value=(show, uid(1), now-14)), self.assertRaises(Blocked):
+                service.observe(verify=True)
+
+    def test_dispatch_waits_for_independent_seal_and_never_relaunches(self):
+        ctx, now = self.ctx, int(time.time())
+        clock, calls = [now], []
+        earlier = SimpleNamespace(terminal=dict(data=dict(implementation=dict(sealed_at=now-1))))
+        def issue(effect):
+            op.issued[effect] = int(clock[0])
+            return True
+        def launch(*args, **kwargs):
+            calls.append(clock[0])
+            raise OSError("lost response")
+        op = SimpleNamespace(ctx=ctx, action="review-first", scope=self.req["scope"], args={},
+                             key=sha("key"), issued={}, previous=lambda name: earlier,
+                             seal_floor=lambda: now, issue=issue)
+        service = orca.Orca(op)
+        with patch.object(time, "time", side_effect=lambda: clock[0]), \
+                patch.object(time, "sleep", side_effect=lambda n: clock.__setitem__(0, clock[0]+n)), \
+                patch.object(orca, "call", side_effect=launch):
+            args = b"spec", ctx.config["workers"]["first"], "id:sample"
+            with self.assertRaises(OSError):
+                service.dispatch(*args)
+            service.dispatch(*args)
+        self.assertEqual(calls, [now+1])
+
+    def test_long_accepted_operation_waits_and_recovers_without_reissue(self):
+        ctx, start = self.ctx, int(time.time())
+        ctx.repo = ctx.root
+        clock = [start]
+        executed, waits, lookups = [], [], []
+        req = request(ctx, "build")
+        approval = dict(permit(ctx, req), issued_at=start, expires_at=start + 180)
+        key = fingerprint(req)
+        def perform(job):
+            executed.append(job.accepted)
+            return None
+        def wait(job, seconds):
+            self.assertEqual(job.accepted, ack)
+            self.assertTrue(0 < seconds <= 300)
+            waits.append((job.accepted["request"], seconds))
+            clock[0] += min(seconds, start+960-clock[0])
+            if len(waits) == 2:
+                raise InterruptedError("process stopped before event")
+        def original(job):
+            self.assertEqual(job.accepted, ack)
+            lookups.append(clock[0])
+            if clock[0] < start+930:
+                return None
+            put(folder(folder(ctx.root / "field") / key[7:]) / "original", b"provider source")
+            return dict(ack, outcome="done", data=dict(built=True), evidence=sha("provider source"),
+                        started_at=start, at=start+930)
+        provider = SimpleNamespace(perform=perform, wait=wait, original=original, verify=original)
+        with patch.object(time, "time", side_effect=lambda: clock[0]), \
+                patch.object(operations, "check_source"), patch.object(operations, "field_adapter", return_value=provider):
+            with operations.ledger(ctx, "executor", create=True) as log:
+                ack = operations.Queue(ctx, log).enqueue(req, approval)
+            with self.assertRaises(InterruptedError):
+                controller.settle(ctx, key)
+            with operations.ledger(ctx, "executor") as log:
+                queue = operations.Queue(ctx, log)
+                self.assertEqual(queue.lookup(key, ack["approval"]), ack)
+                self.assertEqual(queue.enqueue(req, approval), ack)
+                self.assertEqual(queue.last.issued, {"field": start})
+            controller.settle(ctx, key)
+            controller.settle(ctx, key)
+            with operations.ledger(ctx, "executor") as log:
+                queue = operations.Queue(ctx, log, read_only=True)
+                terminal = queue.lookup(key, ack["approval"])
+                self.assertEqual(queue.last.obtain(verify=True), terminal)
+                self.assertEqual([e["action"] for e in log.events].count("terminal"), 1)
+            self.assertEqual((terminal["started_at"], terminal["at"], clock[0]), (start, start+930, start+960))
+            self.assertEqual(waits, [(key, 300)] * 4)
+            self.assertEqual(lookups, [start+n for n in (300, 600, 900, 960, 960)])
+            self.assertEqual(executed, [ack])
+
     def test_terminal_after_900_seconds_keeps_actual_start(self):
         at = int(time.time()) - 2000
         request_data = request(self.ctx, "build")
@@ -600,7 +824,7 @@ class Controls(unittest.TestCase):
         runtime = dict(native)
         options = dict(agent=settings["agent"], runtime=runtime)
         sender, inc = "structworker_" + uid(87), "structured:" + uid(78)
-        task = dict(id="task_new", dispatch_id="ctx_new", assignee_handle=sender)
+        task = dict(id="task_new", dispatch_id="ctx_new", assignee_handle=sender, created_at=iso(now))
         show = dict(coordinatedFrom=None,
                     dispatch=dict(id="ctx_new", taskId="task_new", runId=ctx.config["run"],
                                   assigneeHandle=sender, processIncarnation=inc,
@@ -612,7 +836,9 @@ class Controls(unittest.TestCase):
         old_runtime = dict(native, model="model-first")
         old = SimpleNamespace(action="review-first", scope=dict(round=sha("round"), attempt=1), items={"source.json"},
                               read=lambda key: wire(previous if key == "source.json" else dict(runtime=old_runtime)))
+        req = request(ctx, "independent-check")
         op = SimpleNamespace(ctx=ctx, action="independent-check", scope=old.scope, args={}, issued=dict(dispatch=now),
+                             request=req, approval=dict(permit(ctx, req), issued_at=now-1), seal_floor=lambda: now-1,
                              queue=SimpleNamespace(jobs={"first": old}), proof=lambda *args: None)
         provider = orca.Orca(op)
         with patch.object(orca, "call", return_value=show):
@@ -860,6 +1086,7 @@ class SyntheticProviders:
         self.started = {}
         self.implementations = 0
         self.field_wake = []
+        self.elapsed = 0
 
     def validate(self, configuration, site, actors):
         return (configuration == {"sample": "fixture"} and site["local"] == self.c["local"]
@@ -944,23 +1171,31 @@ class SyntheticProviders:
         else:
             assert action == "measure" and "expect" not in args
             data = {k: args[k] for k in ("case", "step", "token", "instance")}
-            actual = decode(self.git("show", scope["candidate"] + ":docs/sample").encode())[args["step"]]
+            actual = decode(self.git("show", scope["candidate"] + ":" + self.c["paths"][0]).encode())[args["step"]]
             data.update(outcome="observed", actual=actual, evidence=sha("measurement-" + args["step"]))
         source = folder(folder(job.root / "field") / key[7:]) / "original"
         put(source, ("result-" + key).encode())
         self.field[key] = dict(job.accepted, outcome="done", data=data, evidence=sha("result-" + key),
                                started_at=at, at=int(time.time()))
         if action == "promote":
-            # The effect has happened, the terminal receipt is not yet indexed.
+            # Retain the start. The actual terminal receipt only appears after
+            # four event waits, an interrupt and a restart of the same order.
+            self.promoting = key
+            self.field[key]["at"] = self.field[key]["data"]["observed_at"] = at + 930
             return None
         return self.field[key]
 
     def wait(self, job, seconds):
-        assert job.request["action"] == "promote" and 0 < seconds <= 300
+        assert job.request["action"] == "promote" and seconds == 300
         self.field_wake.append(job.accepted["request"])
+        self.elapsed += min(960 - self.elapsed, seconds)
+        if self.elapsed == 600:
+            raise InterruptedError("lost event connection")
 
     def original(self, job):
-        assert self.field_wake == [job.accepted["request"]]
+        assert self.field_wake == [job.accepted["request"]] * len(self.field_wake)
+        if self.elapsed < 930:
+            return None
         return self.field[job.accepted["request"]]
 
     def verify(self, job):
@@ -1093,7 +1328,7 @@ class SyntheticProviders:
         return SimpleNamespace(returncode=0)
 
     def api(self, ctx, endpoint, *, method="GET", data=None):
-        base = "repos/example/project"
+        base = "repos/" + self.manifest["scm"]
         if endpoint == "user":
             return dict(id=101)
         assert endpoint.startswith(base)
@@ -1114,9 +1349,9 @@ class SyntheticProviders:
         if path.startswith("/git/matching-refs/heads/"):
             if not path.endswith("/candidate") and self.seeded:
                 return [dict(ref="refs/heads/" + self.c["integration"], object=dict(type="commit", sha=self.main,
-                             url="https://api.github.com/repos/example/project/git/commits/" + self.main))]
+                             url="https://api.github.com/" + base + "/git/commits/" + self.main))]
             return ([dict(ref="refs/heads/" + self.branch, object=dict(type="commit", sha=self.head,
-                     url="https://api.github.com/repos/example/project/git/commits/" + self.head))]
+                     url="https://api.github.com/" + base + "/git/commits/" + self.head))]
                     if self.branch else [])
         if path.startswith("/activity?"):
             ref = parse_qs(path.split("?")[1])["ref"][0]
@@ -1141,7 +1376,7 @@ class SyntheticProviders:
                         message=self.git("show", "-s", "--format=%B", oid))
         if path.startswith("/pulls?"):
             query = parse_qs(path.split("?")[1])
-            matches = (query.get("head") == ["example:" + self.c["branch"]]
+            matches = (query.get("head") == [self.manifest["scm"].split("/")[0] + ":" + self.c["branch"]]
                        or query.get("base") == [self.c["integration"]])
             return [self.pr] if self.pr and matches else []
         if path == "/pulls":
@@ -1152,8 +1387,9 @@ class SyntheticProviders:
             self.merge = self.git("commit-tree", self.tree, "-p", self.main, "-p", self.head, "-m", "PR")
             self.started[10] = iso(int(time.time()))
             self.pr = dict(id=909, number=5, state="open", draft=False, merged=False, body=data["body"],
-                           user=dict(id=101), head=dict(sha=self.head, repo=dict(id=100), ref=self.branch),
-                           base=dict(sha=self.main, ref=self.c["integration"], repo=dict(id=100)),
+                           user=dict(id=101), head=dict(sha=self.head, repo=dict(id=self.c["repository_id"]), ref=self.branch),
+                           base=dict(sha=self.main, ref=self.c["integration"], repo=dict(id=self.c["repository_id"])),
+                           auto_merge=None, title=data["title"], merge_commit_sha=self.merge,
                            created_at=self.started[10],
                            mergeable=True, mergeable_state="clean")
             raise Blocked("native-read-unavailable")
@@ -1162,7 +1398,8 @@ class SyntheticProviders:
         if path == "/pulls/5/merge":
             assert method == "PUT" and data["sha"] == self.head and self.events == [10]
             self.writes.append("merge")
-            self.main = self.git("commit-tree", self.tree, "-p", self.main, "-m", data["commit_message"])
+            self.main = self.git("commit-tree", self.tree, "-p", self.main, "-m", data["commit_title"],
+                                 "-m", data["commit_message"])
             self.started[11] = iso(int(time.time()))
             self.pr.update(state="closed", merged=True, merge_commit_sha=self.main,
                            merged_by=dict(id=101), merged_at=self.started[11])
@@ -1184,12 +1421,13 @@ class SyntheticProviders:
                     for i, k in enumerate(sorted(JOBS), n*10)])
 
 
-def exercise(root, repo, anchor, approval):
+def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, signers=None):
     """In-process doubles exist only in this test's unnetworked subprocess."""
     os.umask(0o077)
     assert os.environ["GIT_ALLOW_PROTOCOL"] == ""
     root, repo = Path(root), Path(repo)
-    s = SyntheticProviders(root, repo)
+    s = providers(root, repo)
+    exposed = signers is not None
     adapter, authority = controller.adapter, controller.authority
 
     def lose_ack(ctx, message):
@@ -1206,17 +1444,21 @@ def exercise(root, repo, anchor, approval):
         return answer
     args = SimpleNamespace(order=root / "flow.json", state=root / "state", repo=repo, anchor=anchor,
                            grant=approval, resume=False, status=False, timeout=180, max_steps=64,
-                           head=None, authority_fd=None, adapter_fd=None, record=None, seal=None)
+                           head=None, authority_fd=None, adapter_fd=None, record=None, seal=None,
+                           public_rehearsal=signers)
     with ExitStack() as stack:
+        wall_clock = time.time
+        stack.enter_context(patch.object(time, "time", lambda: wall_clock() + s.elapsed))
         for module, name, value in (
                 (controller, "adapter", lose_ack), (controller, "authority", lose_seal),
-                (github.Github, "preflight", staticmethod(github.vacant)),
                 (orca.Orca, "preflight", staticmethod(lambda ctx: None)),
                 (orca, "binding", lambda ctx: None), (orca, "placement", lambda ctx, role: (repo, "id:sample")),
                 (orca, "call", s.call), (orca, "invoke", s.inbox), (github, "api", s.api),
                 (github, "transfer", s.transfer), (github, "invoke", s.wake),
                 (controller, "field_adapter", lambda: s), (operations, "field_adapter", lambda: s)):
             stack.enter_context(patch.object(module, name, value))
+        if not exposed:
+            stack.enter_context(patch.object(github.Github, "preflight", staticmethod(github.vacant)))
         try:
             controller.control(args)
             raise AssertionError("executor interruption did not stop")
@@ -1229,22 +1471,37 @@ def exercise(root, repo, anchor, approval):
         assert status["pending"] == "original" and "request" not in status
         args.status = False
         try:
+            controller.control(args)
+            raise AssertionError("promotion interruption did not stop")
+        except Blocked as error:
+            assert error.reason == "invalid-input-or-unavailable" and error.details["stage"] == "promote", error
+            assert s.elapsed == 600
+            assert ("request_hash" not in error.details if exposed else error.details["request_hash"] == s.promoting)
+        try:
             result = controller.control(args)
         except Blocked as error:
             print("unexpected stop", error.reason, error.details.get("stage"), flush=True)
             raise
-        assert result["result"] == "private-restored-and-closed" and result["integrated"] == s.main
-        assert result["integration_ref"] == fingerprint(s.c["integration"]) and result["protection"] == "server"
+        assert result["integrated"] == s.main and result["protection"] == s.c["protection"]
+        if exposed:
+            assert result["result"] == "public-rehearsal-restored-and-closed"
+            assert not {"head", "order", "image", "receipts", "grant", "controller", "request_hash"} & result.keys()
+        else:
+            assert result["result"] == "private-restored-and-closed"
+            assert result["integration_ref"] == fingerprint(s.c["integration"])
         assert result["candidate"] == s.head and s.head != s.main
         assert s.events == [10, 11] and s.writes == ["seed", "push", "pr", "merge"]
-        assert len(s.field_wake) == 1
+        assert s.field_wake == [s.promoting] * 4 and s.elapsed == 960
         assert s.actions == ["preflight", "provision", "implementation", "first", "second",
                              "implementation", "first", "second", "build", "inspect-artifact",
                              "observe", "verify-local", "assign", "measure", "assign", "measure", "validator", "judge",
                              "prepare-promotion", "promote", "inspect-promotion", "validator", "restore",
                              "inspect-restore", "close", "inspect-close"]
         replay = controller.control(args)
-        assert replay["head"] == result["head"] and replay["controller"] == result["controller"]
+        if exposed:
+            assert replay["integrated"] == result["integrated"]
+        else:
+            assert replay["head"] == result["head"] and replay["controller"] == result["controller"]
         assert len(s.tasks) == 9 and s.writes == ["seed", "push", "pr", "merge"]
         with locked(args.state / "flow") as log:
             expected = ["preflight", "provision", "implement", "freeze", "review-first", "review-second",
@@ -1258,7 +1515,18 @@ def exercise(root, repo, anchor, approval):
             for name in ("sent", "accepted", "received"):
                 keys = [e["data"]["request"] for e in log.events if e["action"] == name]
                 assert keys == [fingerprint(r) for r in requests]
+            received, = [e for e in log.events if e["action"] == "received" and e["data"]["request"] == s.promoting]
+            assert received["data"]["at"] == received["data"]["started_at"] + 930
+            assert 30 <= received["at"] - received["data"]["at"] <= 300
             assert all(e["data"]["method"] == "policy" for e in log.events if e["action"] == "sent")
+        with locked(root / "native" / "authority") as authority_log, locked(root / "native" / "executor") as exe:
+            seals = [e for e in authority_log.events if e["action"] == "sealed"]
+            terminals = [e["data"]["value"] for e in exe.events if e["action"] == "terminal"]
+            assert len(seals) == len(terminals) == len(requests)
+            for i, (receipt, seal) in enumerate(zip(terminals, seals)):
+                assert seal["data"] == dict(request=receipt["request"], anchor=sha256(wire(receipt)))
+                if "worker" in receipt or requests[i]["action"] == "share-reviews":
+                    assert seals[i-1]["at"] < receipt["started_at"]
         with locked(args.state / "v1") as log:
             assert [e["action"] for e in log.events] == ["start", "consume", "plan", "colima-ready",
                                                         "claim", "finish", "claim", "finish"]
@@ -1267,6 +1535,9 @@ def exercise(root, repo, anchor, approval):
 
 class ControllerChain(unittest.TestCase):
     def test_private_chain_repair_launch_loss_merge_loss_and_terminal_replay(self):
+        self.chain()
+
+    def chain(self, public_setup=None):
         sample = existing.LocalChain()
         self.addCleanup(sample.doCleanups)
         sample.setUp()
@@ -1285,6 +1556,8 @@ class ControllerChain(unittest.TestCase):
         previous["target"] = sample.old["target"]
         previous["evidence"] = existing.put(root / "previous.json", sample.old)
         order = dict(sample.manifest, lane="private", control=c, before=None)
+        if public_setup:
+            return public_setup(self, sample, order)
         anchor = existing.put(root / "flow.json", order)
         policy = grant(order, anchor)
         index = isolation(policy)

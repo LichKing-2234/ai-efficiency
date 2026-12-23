@@ -1,9 +1,9 @@
 """One append-only executor queue. Every outbound effect has its own durable fence."""
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from .assurance import check_source
-from .common import MAX_AGE, Blocked, canonical, digest, fields, fingerprint, require, sha256
+from .common import MAX_AGE, Blocked, canonical, decode, digest, fields, fingerprint, require, sha256
 from .field_port import FIELD_ACTIONS, POST_ACTIONS, FieldJob, field_adapter, field_result
 from .flow import check_receipt, directory, raw_file, wire
 from .journal import locked, nonce
@@ -60,7 +60,7 @@ class Operation:
         self.path = self.ctx.home / "jobs" / self.key[7:]
         directory(self.path)
         self.issued, self.items, self.events = {}, {}, {}
-        self.terminal = self.failure = None
+        self.terminal = self.finished = self.failure = None
 
     def fence(self):
         return wire(dict(request=self.key, operation=self.operation, approval=self.permit,
@@ -94,6 +94,15 @@ class Operation:
                     and min(self.issued.values()) <= value["started_at"] <= value["at"] <= at,
                     "wrong-native-receipt")
             validate_permit(self.ctx, self.request, self.approval, value["started_at"])
+            if self.scope.get("lane") == "public-rehearsal" and self.action in FIELD_ACTIONS:
+                from .public_baseline import ACTIONS
+                if self.action in ACTIONS:
+                    job = FieldJob(self.ctx.root, self.ctx.repo, self.request, self.approval, self.ack, self.ctx.field)
+                    observed = field_result(job, decode(self.read("field-receipt.json")))
+                    require(observed and canonical(observed) == canonical(
+                        {k: value[k] for k in ("outcome", "started_at", "at", "evidence", "data")}),
+                        "wrong-field-original")
+            self.finished = at
             self.terminal = value
         elif name == "blocked":
             self.failure = value
@@ -117,16 +126,47 @@ class Operation:
         self.ctx.runner()
         if self.action in {"seed-integration", "push-branch", "open-pr", "integrate"}:
             self.ctx.check_app(self.scope["candidate"])
+            from .public_order import public, verify_publication
+            if public(self.ctx):
+                verify_publication(self)
+                if self.action == "integrate":
+                    from .github import Github
+                    Github(self).public_merge_guard()
         if self.action == "promote":
             from .github import confirm_landing
             confirm_landing(self)
         # An incomplete journal append or a restored log prefix cannot
         # silently turn an old effect into a fresh write.
         validate_permit(self.ctx, self.request, self.approval, int(time.time()))
+        if effect in ("dispatch", "share"):
+            require(self.seal_floor() < int(time.time()), "worker-out-of-order")
         put(self.path / "issued.json", self.fence(), exclusive=True)
         self.write("issued", effect)
         validate_permit(self.ctx, self.request, self.approval, int(time.time()))
         return True
+
+    def seal_floor(self):
+        """Require the authority's actual independent seal of every preceding operation.
+
+        The worker's own source projection predates independent verification. It
+        cannot establish when a later dispatch or disclosure became permissible.
+        """
+        from .controller import approved
+        prior = list(self.queue.jobs.values())[:-1]
+        require(self is self.queue.last and prior, "missing-native-dependency")
+        # During independent re-read the authority already holds this lock.
+        log = self.queue.authority
+        with (nullcontext(log) if log is not None else ledger(self.ctx, "authority")) as auth:
+            seals = [e for e in auth.events if e["action"] == "sealed"]
+            require(len(seals) == len(prior) and auth.events[-1]["action"] == "approved"
+                    and auth.events[-1]["data"]["request"] == self.key
+                    and approved(auth, self.key, self.permit) == self.approval,
+                    "missing-independent-seal")
+            for job, event in zip(prior, seals):
+                require(job.terminal and job.terminal["outcome"] == "done" and job.finished <= event["at"]
+                        and event["data"] == dict(request=job.key, anchor=sha256(wire(job.terminal))),
+                        "missing-independent-seal")
+            return seals[-1]["at"]
 
     def event(self, source, identity, observed):
         encoded = fingerprint(observed)
@@ -156,15 +196,19 @@ class Operation:
     def proof(self, name, record):
         return self.retain(name + ".json", wire(record))
 
-    def result(self, data, evidence, *, completed_at, worker=None, outcome="done"):
+    def result(self, data, evidence, *, completed_at, started_at=None, worker=None, outcome="done"):
         # Never move the provider's clock forward on discovery, restart or
         # verification. CI can finish before we start observing the run.
-        started, now = min(self.issued.values()), int(time.time())
+        fence, now = min(self.issued.values()), int(time.time())
+        started = fence if started_at is None else started_at
+        require(type(started) is int and fence <= started and (worker is None or started_at is not None),
+                "wrong-native-receipt")
         require(type(completed_at) is int and completed_at <= now
                 and (completed_at >= started or self.action in ("pr-ci", "main-ci"))
                 and (self.terminal or now <= completed_at + MAX_AGE), "stale-flow-receipt")
         at = max(started, completed_at)
-        require(not self.terminal or at == self.terminal["at"], "native-original-conflict")
+        require(not self.terminal or (at == self.terminal["at"] and started == self.terminal["started_at"]),
+                "native-original-conflict")
         answer = dict(started_at=started, at=at, outcome=outcome,
                       data=data, evidence=evidence)
         if worker is not None:
@@ -227,8 +271,9 @@ class Operation:
 
 
 class Queue:
-    def __init__(self, ctx, log, *, read_only=False):
+    def __init__(self, ctx, log, *, read_only=False, authority=None):
         self.ctx, self.log, self.read_only = ctx, log, read_only
+        self.authority = authority
         self.jobs, self.last = {}, None
         unique = set()
         for event in log.events[1:]:

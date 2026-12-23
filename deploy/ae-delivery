@@ -68,7 +68,9 @@ def parse():
             sub.add_argument("--authority-fd", type=int)
             sub.add_argument("--adapter-fd", type=int)
             sub.add_argument("--controller", action="store_true",
-                             help="use the two native peers for one authorized private rehearsal")
+                             help="use the two native peers for one authorized rehearsal")
+            sub.add_argument("--public-rehearsal", metavar="TRUSTED_SIGNERS",
+                             help="explicit public lane with an independent OpenSSH allowed-signers file")
             sub.add_argument("--grant", help="independent byte anchor of grant.json")
             sub.add_argument("--resume", action="store_true", help="resume the original controller journal")
             continue
@@ -291,7 +293,7 @@ def run(args):
         if args.controller:
             from delivery.controller import control
             return control(args)
-        require(args.grant is None and not args.resume, "usage")
+        require(args.grant is None and args.public_rehearsal is None and not args.resume, "usage")
         from delivery.flow import advance
         return advance(args)
     if command == "assure":

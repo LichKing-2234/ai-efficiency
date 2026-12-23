@@ -89,7 +89,7 @@ def authority(ctx, message):
         # Do not accept a digest supplied by the caller. Independently read
         # the provider and reconstruct the result before releasing its seal.
         with ledger(ctx, "executor") as exe:
-            job = Queue(ctx, exe, read_only=True).last
+            job = Queue(ctx, exe, read_only=True, authority=log).last
             require(job and job.key == key and job.approval == approval and job.terminal,
                     "missing-native-original")
             original = job.obtain(verify=True)
@@ -215,6 +215,10 @@ def checkpoint(ctx, earlier):
 def summary(output, ctx, log):
     # Native callers do not have to carry requests by hand. Keep the order,
     # worker findings, targets and other request data in the private journal.
+    if ctx.order.get("lane") == "public-rehearsal":
+        # Order, job, image and evidence identifiers stay in the local journals.
+        return {k: output[k] for k in ("result", "stage", "pending", "steps", "lane", "issuer_authenticated",
+                                       "protection", "candidate", "integrated") if k in output}
     result = dict(output, controller=log.head, grant=ctx.grant)
     result.pop("request", None)
     return result

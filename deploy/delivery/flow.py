@@ -160,7 +160,8 @@ class Flow:
                       self.scope["control"], *self.native.config["binaries"].values(),
                       self.native.config["requirement"], self.native.config["field"], *self.native.internal)
             self.fact(*(anchor for name, anchor in self.native.inputs.items()
-                        if name.startswith(("approved-ci", "billing-"))))
+                        if name.startswith(("approved-ci", "billing-"))
+                        or name in ("grant.sig", "isolation-external-apps.evidence")))
             self.bind(self.native.config, self.native.policy, self.native.requirement, self.native.field,
                       self.native.isolation, self.native.config["default"])
             for kind, record in self.native.investigations.items():

@@ -60,6 +60,12 @@ def finish_private(run, order, suite, independent):
                                          "merge", "main_receipt", "main_ci")}
 
     def observed(action, arguments, expected, *, extra="", distinct=(), until=None):
+        public = run.order["lane"] == "public-rehearsal"
+        comparison = public and action in ("inspect-promotion", "inspect-restore")
+        if comparison or (public and action == "restore"):
+            arguments["baseline"] = run.native.baseline
+        if comparison:
+            extra += " comparison"
         result = run.external(action, dict(arguments, subject=wanted), independent=set(distinct), until=until)
         require(result is not None, "expired-local-preflight")
         data = fields(result.data, "subject observed_at " + " ".join(expected) + " " + extra)
@@ -67,6 +73,9 @@ def finish_private(run, order, suite, independent):
         require(type(data["observed_at"]) is int and result.sent <= data["observed_at"] <= result.at,
                 "stale-flow-observation")
         equal({k: data[k] for k in expected}, expected)
+        if comparison:
+            from .public_baseline import compare
+            compare(run, data, green=action == "inspect-promotion")
         receipts[action] = result.anchor
         return result
 
@@ -106,6 +115,8 @@ def finish_private(run, order, suite, independent):
              dict(environment_absent=True, volume_absent=True, network_absent=True, others_unchanged=True),
              distinct={closed.actor})
     run.stage = "private-closed"
-    return dict(result="private-restored-and-closed", candidate=scope["candidate"],
+    result = ("public-rehearsal-restored-and-closed" if run.order["lane"] == "public-rehearsal"
+              else "private-restored-and-closed")
+    return dict(result=result, candidate=scope["candidate"],
                 integration_ref=fingerprint(policy["integration"]), protection=policy["protection"],
                 integrated=scope["integrated"], image=scope["image"], receipts=receipts)

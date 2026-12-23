@@ -1,6 +1,6 @@
 # 私有现场适配合同 v2
 
-[私有控制器](ae-private-controller.md)只装入同一受信工具树中的 `deploy/delivery/private_field.py`。交接点是[固定接口](delivery/field_port.py)。入口、现场模块和 CI 必须重新核定同一提交、树、工具指纹与判据。接口本身不提供构建、制品存取、现场操作或验收能力。缺少模块、动作、可信原件或授权时停在原单。
+[私有控制器](ae-private-controller.md)和[公开演练](ae-public-controller.md)只装入同一受信工具树中的 `deploy/delivery/private_field.py`。交接点是[固定接口](delivery/field_port.py)。入口、现场模块和 CI 必须重新核定同一提交、树、工具指纹与判据。接口本身不提供构建、制品存取、现场操作或验收能力。缺少模块、动作、可信原件或授权时停在原单。
 
 ## 调用和原件
 
@@ -12,7 +12,7 @@
 - `wait(job, seconds)` 有界等待原操作事件。返回值只唤醒，随后重查 `original`。禁止新建定时器、后台服务或自动化。
 - `verify(job)` 由授权方另行只读重查实际来源，独立重建同一结果。它不接收拟签回包或摘要，不能照抄执行日志或只验证执行端自报。
 
-`FieldJob` 包含 `root repo request approval accepted config`。前两者是仓外私有目录和独立应用检出。请求、批准和受理记录完整传入。配置取本单预先固定的 `field.json`。使用 `scope.anchor grant source target repo`、请求摘要和操作标识归属本单。现场端不得改写授权、控制器、调度及 v1 日志。
+`FieldJob` 包含 `root repo request approval accepted config`。前两者是仓外私有目录和独立应用检出。请求、批准和受理记录完整传入。配置取本单预先固定的 `field.json`。使用 `scope.anchor grant source target repo`、请求摘要和操作标识归属本单。`scope.lane` 为 `private` 或 `public-rehearsal`。公开模式只改变代码和检查的可见性，现场始终私有。公开模式的前版为固定红版，起点是仅附加获准控制文件的本机单亲提交。现场端不得改写授权、控制器、调度及 v1 日志。
 
 设 `K=fingerprint(request)`，`P=sha256(wire(approval))`。持久受理含 `request=K approval=P actor operation at`。终态精确包含以下字段。
 
@@ -46,6 +46,37 @@ request approval actor operation outcome started_at at evidence data
 - `observe.live` 沿用带实际构建映射的全量运行观察。`export` 精确含 `source="colima-capacity" target local environment available observed_at evidence challenge`。两个观察均核本次 `challenge=start` 和独立来源。工具对比起点连续性、完整提交图及真实容量。`verify-local` 独立实查验收实例，`source="colima-inspect"`，回填计划头、订单摘要及真实身份，`running=isolated=true`，时间严格晚于 `after`。本机证据使用单独的 `--private-colima` 校验与 `colima-ready` 事件，不能流入普通 `merge`、`gate` 或服务端预演。
 - 指派、测量和只读续领沿用[原动作表](ae-flow.md#动作与原件)。只向测量端交当前步骤和认领令牌，不交预期。写入只执行一次，失败或结果未知不可重放。独验、裁定、GitHub 操作和 CI 核对由控制器完成。
 
+## 公开模式的三次现场对照
+
+`scope.lane=public-rehearsal` 时，以下字段和阶段**全部必需**。私有策略沿用原表。五个动作在原 `arguments` 中增加同一 `baseline`，按[红版核定来源](ae-public-controller.md#先核真实起点)取值。动作集合与调用签名仍为 v2。只有独立核准方复查来源、`verify(job)` 重建原收据并封印后，才可进入下一步。
+
+| baseline 字段 | 唯一来源 |
+| --- | --- |
+| `run job tag commit` | [preview.225 原构建](https://github.com/LichKing-2234/ai-efficiency/actions/runs/50019814678/job/154194865117)的运行 ID、作业 ID（整数）、`v0.1.0-preview.225` 和原提交。 |
+| `index image platform configuration` | 签准的原 OCI 索引、前版平台子摘要、目标平台和 `previous.json` 中固定的恢复配置摘要。 |
+| `executor case step` | 冻结测量器、用例和只读步骤标识。控制器不下发红版缺陷值或修复预期。 |
+
+1. `preflight` 在创建现场前从授权制品源按摘要只读实取，核来源、平台、原配置和可恢复性。`data` 增加 `baseline` 原样回填。在本动作 `root/field/<K 去前缀>/` 内保留 `previous-index.oci` 和 `previous-manifest.oci` 的未重编码原始字节。控制器核二者的 SHA-256、唯一目标平台、描述符摘要和长度。来源不明、内容缺失或平台不符即停。
+2. `provision` 只在新建专属环境按上一步验过的子摘要和配置启动红版。实查 `before.managed` 和全部 `before.running`，实测原缺陷，核零业务保存。`data` 增加下表 `comparison`。控制器核原件、缺陷值及实际运行身份后才可 `start` 和派实施。制品检查或容器就绪单独通过均不够。
+3. 候选只构建一次，仍走原 `inspect-artifact`、完整正反例、独验、裁定、普通 PR、两轮自然 CI 和真实读回。`inspect-promotion` 除原要求外，在同一专属环境、同一数据集对已晋级的候选摘要执行同一只读对照，`data` 增加 `comparison`。必须达到该步骤的修复预期。独验者另取初始红版及本次晋级原件，核对可比性、行为和副作用。
+4. `restore` 使用 `baseline` 中同一红版索引、子摘要和配置，禁止按标签解析或重新构建。`inspect-restore` 在原 `data` 中增加 `comparison`，独立重查实际运行状态，按同一只读步骤重新复现原缺陷，确认零业务保存。缺任一原件均不得 `close`。
+
+`comparison` 精确含 `actual runtime probe saves`。`actual` 是本次观测的 HTTP 状态码或约定状态向量摘要。后三项为各自同名 `.json` 文件的原始字节摘要。文件放在**本动作** `root/field/<K 去前缀>/`，与 `original` 分开。三次对照分别提供新原件，不得复用。每份文件含以下公共字段及表内字段。
+
+~~~text
+request operation environment fixture source at instance
+~~~
+
+`request operation` 取本动作持久受理，`environment fixture` 始终绑定同一次 `provision`。`instance` 是这次实际容器实例的身份摘要，三个文件必须一致。`at` 取原观察 UTC 整秒，满足本次 `started_at ≤ saves.since ≤ runtime.at ≤ probe.at ≤ saves.at ≤ observed_at ≤ at`，末尾 `at` 为本动作真实完成时间。
+
+| 文件 | source | 额外字段及检查 |
+| --- | --- | --- |
+| `runtime.json` | `colima-inspect` | `platform commit index image`。两次红版另含 `configuration`。核实拉取的不可变子摘要与运行中容器的真实对应关系。候选取原构建的 `candidate index image`，另由合后 `subject` 绑定同树集成提交。 |
+| `probe.json` | `read-only-probe` | `executor case step actual`。取实际读回，不可用预期值、封印或 HTTP 请求成功代替判据约定的状态。 |
+| `saves.json` | `business-save-audit` | `since attempts committed before after`。从观测前起采集隔离目标的保存请求和实际提交，前后对同范围业务数据取摘要。两个计数均为整数零且摘要相同。禁止只比较末态推断没有中间保存。 |
+
+实际提供方须从独立运行时、探针和审计后端取得上述脱敏投影，并在 `original` 保留来源索引与原始依据。`verify` 必须按原事件标识和时刻重查外部来源，不能因为三个本地文件相符就通过。所有镜像信息、数据、日志、请求标识和原件仅在本机受控范围内保管。控制器在恢复回放时再次核对这些原件。上面各阶段复用现有动作的同一 `K` 和 `operation`。现场端须给动作内每次写入留持久意图，中断后只通过 `original` 和 `wait` 接原操作。不可再建环境、重做保存、补跑探针或第二次恢复。
+
 ## 合后授权和恢复
 
 一次受理中的独立策略必须预先明确 `post_merge="same-digest-verify-restore-close"` 并逐项列出合后动作。仅在自然 PR 四项、真实 squash 合入、集成分支读回和对应 push 四项全部核实后，才由授权通道按实际收据逐次签发短期 `policy`。不代写 `human`。合后每个现场动作均在表内字段外附加相同的 `subject` 参数，结果也须原样返回 `subject` 和本次 `observed_at`。
@@ -64,4 +95,4 @@ request approval actor operation outcome started_at at evidence data
 
 `prepared promotion validation restoration restored closure` 依次引用前一步回执。`promote` 在准备观察后 300 秒内起动，写前重查集成提交和原推送作业。`inspect-promotion` 为每个需求返回 `positive negative side_effects` 三个独立的现场外证摘要。只做本次新读观察，不重放先前写入。控制器另派全新原生 `independent-site-check` 独验会话核实本次晋级与现场原件，其回执才可用于恢复。恢复前版并实查后，仅收口本次新建的专属资源，保留原件并核对既有资源未变。
 
-中断时由[同一控制器原地恢复](ae-private-controller.md#原地恢复)。已执行但回执未索引时，`wait` 只等待原事件，`original` 只查原操作。任何已归属的失败、拒签、变更或未知结果都停止后续动作。现场可能仍存在，不能宣称已恢复、自动清理或换单重试。全部成功才有 `private-restored-and-closed`。不签发正式发布、生产准入或生产验收。
+中断时由[同一控制器原地恢复](ae-private-controller.md#原地恢复)。已执行但回执未索引时，`wait` 只等待原事件，`original` 只查原操作。任何已归属的失败、拒签、变更或未知结果都停止后续动作。现场可能仍存在，不能宣称已恢复、自动清理或换单重试。全部成功才有 `private-restored-and-closed` 或 `public-rehearsal-restored-and-closed`。不签发正式发布、生产准入或生产验收。
