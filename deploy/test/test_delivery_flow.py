@@ -1124,6 +1124,26 @@ class LocalChain(unittest.TestCase):
             self.assertEqual(self.invoke("--head", first["head"], code=1), later)
         self.assertEqual(self.events("stops"), replies)
 
+    def test_channel_timeout_returns_the_persisted_stop(self):
+        at = self.invoke(code=1)
+        before = self.events()
+        authority, custodian = socket.socketpair()
+        adapter, executor = socket.socketpair()
+        with authority, custodian, adapter, executor:
+            # Hold the approval open across the socket and process deadlines.
+            call = subprocess.run(
+                [self.tools.exe, "flow", "--order", self.order, "--anchor", self.anchor,
+                 "--repo", self.app.repo, "--state", self.state, "--head", at["head"], "--timeout", "6",
+                 "--authority-fd", str(authority.fileno()), "--adapter-fd", str(adapter.fileno())],
+                pass_fds=(authority.fileno(), adapter.fileno()), cwd=self.root, env=self.app.env,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            self.assertEqual((call.returncode, call.stderr), (1, b""))
+            self.assertEqual(call.stdout, line(dict(at, steps=1, reason="flow-time-limit")))
+            self.assertEqual(line(self.events("stops")[-1]["data"]), call.stdout)
+            self.assertEqual(self.events(), before)
+        self.assertEqual(self.invoke("--status")["head"], at["head"])
+        self.refuse_approvals(at, [sha256(call.stdout)])
+
     def test_incomplete_reply_journal_stops_before_any_handoff(self):
         at = self.invoke(code=1)
         before = self.events()

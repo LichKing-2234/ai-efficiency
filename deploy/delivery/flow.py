@@ -738,11 +738,16 @@ def advance(args):
         stops = stack.enter_context(locked(state / "stops", create=create))
         run = Flow(args, journal, stops, root, repo, order, deadline, sockets)
         try:
-            run.input()
-            outcome = deliver(run)
-            require(run.peek() is None and run.record is None, "flow-history-conflict")
-            run.guard()
-            return dict(run.summary(), **outcome)
+            try:
+                run.input()
+                outcome = deliver(run)
+                require(run.peek() is None and run.record is None, "flow-history-conflict")
+                run.guard()
+                return dict(run.summary(), **outcome)
+            finally:
+                # A socket timeout can win the race with SIGALRM. Stop the
+                # work timer before persisting or returning the same reply.
+                signal.setitimer(signal.ITIMER_REAL, 0)
         except (Blocked, OSError, ValueError, KeyError, TypeError, RecursionError,
                 subprocess.SubprocessError) as error:
             reason = error.reason if isinstance(error, Blocked) else UNAVAILABLE
