@@ -98,6 +98,10 @@ class Operation:
         self.issued, self.items, self.events, self.retained_at = {}, {}, {}, {}
         self.terminal = self.finished = self.failure = None
 
+    def check_failure(self):
+        if self.failure:
+            raise Blocked(self.failure)
+
     def fence(self):
         return wire(dict(request=self.key, operation=self.operation, approval=self.permit,
                          effect=EFFECTS[self.action], location=directory(self.path)))
@@ -146,6 +150,7 @@ class Operation:
             self.finished = at
             self.terminal = value
         elif name == "blocked":
+            require(type(value) is str and value, "native-history-conflict")
             self.failure = value
         else:
             raise Blocked("native-history-conflict")
@@ -158,6 +163,7 @@ class Operation:
 
     def issue(self, effect):
         """True exactly once. A crash even one instruction later permits lookup only."""
+        self.check_failure()
         if effect in self.issued:
             return False
         require(not self.queue.read_only, "native-read-only")
@@ -274,6 +280,7 @@ class Operation:
 
     def obtain(self, *, verify=False):
         """No arbitrary command, entry point, URL or user-supplied event stream."""
+        self.check_failure()
         self.ctx.guard()
         if self.action in FIELD_ACTIONS:
             if self.action in POST_ACTIONS:
@@ -302,6 +309,7 @@ class Operation:
         return dict(result, request=self.key, approval=self.permit, actor=self.approval["actor"])
 
     def wait(self, seconds):
+        self.check_failure()
         if self.action in FIELD_ACTIONS:
             job = FieldJob(self.ctx.root, self.ctx.repo, self.request, self.approval, self.ack, self.ctx.field)
             field_adapter().wait(job, seconds)
@@ -341,6 +349,7 @@ class Queue:
         if key in self.jobs:
             job = self.jobs[key]
             require(canonical(job.approval) == canonical(approval), "wrong-flow-approval")
+            job.check_failure()
             return job.ack
         require(not self.read_only and (not self.last or self.last.terminal
                 and self.last.terminal["outcome"] == "done"), "native-operation-pending")
@@ -359,5 +368,5 @@ class Queue:
             return {"waiting": key}
         job = self.jobs[key]
         require(job.permit == permit, "wrong-flow-approval")
-        require(not job.failure, job.failure or "native-operation-blocked")
+        job.check_failure()
         return job.terminal or job.ack

@@ -8,17 +8,19 @@ import subprocess
 import time
 from contextlib import contextmanager
 
-from .common import (MAX_AGE, UNAVAILABLE, Blocked, canonical, fingerprint, record_digests,
-                     require, sha256)
+from .common import (MAX_AGE, UNAVAILABLE, Blocked, canonical, digest, fields, fingerprint,
+                     record_digests, require, sha256)
 from .field_port import FIELD_ACTIONS, field_adapter
 from .flow import LIMIT, advance, directory, frame, initial_scope, raw_file, wire
 from .journal import Journal, locked
 from .operations import Queue, header, ledger, seal_record, validate_permit
 from .private_order import PrivateOrder, folder, put
 
-ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError)
+INVALID_ORIGINAL = (ValueError, KeyError, TypeError, RecursionError)
+ERRORS = (OSError, *INVALID_ORIGINAL, subprocess.SubprocessError)
 RECONNECT = {"native-read-unavailable", "native-event-unavailable", "channel-closed"}
 TRANSIENT = {"native-read-unavailable", "native-event-unavailable", "unconfirmed-effect"}
+RECOVERABLE = TRANSIENT | RECONNECT | {"native-evidence-pending"}
 
 
 def flow_tail(ctx):
@@ -47,30 +49,89 @@ def approved(log, key, permit):
     raise Blocked("missing-private-approval")
 
 
+def authority_refusal(log):
+    """A refusal ends this serial lane, without replacing an approval or a terminal."""
+    refused = [e for e in log.events if e["action"] == "refused"]
+    if not refused:
+        return None
+    require(len(refused) == 1 and refused[0] is log.events[-1], "native-history-conflict")
+    data = fields(refused[0]["data"], "phase request approval operation reason")
+    key = digest(data["request"])
+    require(type(data["reason"]) is str and data["reason"] and data["reason"] not in RECOVERABLE
+            and data["phase"] in ("authorize", "seal"), "native-history-conflict")
+    if data["approval"] is None:
+        require(not any(e["action"] == "approved" and e["data"]["request"] == key for e in log.events),
+                "native-history-conflict")
+    else:
+        require(log.events[-2]["action"] == "approved" and log.events[-2]["data"]["request"] == key,
+                "native-history-conflict")
+        approved(log, key, digest(data["approval"]))
+    if data["phase"] == "seal":
+        require(data["approval"] and digest(data["operation"]), "native-history-conflict")
+    else:
+        require(data["operation"] is None, "native-history-conflict")
+    return data
+
+
+def check_authority(log):
+    refusal = authority_refusal(log)
+    if refusal:
+        raise Blocked(refusal["reason"])
+
+
+@contextmanager
+def reading_original():
+    # Once bound, malformed JSON or a structurally invalid provider record
+    # is evidence of a bad response. A lost frame or interrupted read is not.
+    try:
+        yield
+    except INVALID_ORIGINAL:
+        raise Blocked("invalid-native-original") from None
+
+
+@contextmanager
+def deciding(log, key, permit, job=None):
+    # Only enter after the actual request or accepted operation is bound.
+    # Commit the decision under the authority lock before replying to the peer.
+    try:
+        with reading_original():
+            yield
+    except Blocked as error:
+        if error.reason not in RECOVERABLE:
+            log.append("refused", dict(phase="seal" if job else "authorize", request=key,
+                                       approval=permit, operation=job.operation if job else None,
+                                       reason=error.reason))
+        raise
+
+
 def authorize(ctx, log, request):
+    check_authority(log)
     key = ctx.check(request)
     latest = flow_tail(ctx)
     require(latest["action"] == "request" and latest["previous"] == request["previous"]
             and canonical(latest["data"]) == canonical(request), "out-of-order-native-request")
-    ctx.guard()
-    ctx.runner()
-    if request["action"] in FIELD_ACTIONS:
-        field_adapter()
-    now = int(time.time())
-    ctx.active(now)
-    for e in log.events:
-        if e["action"] == "approved" and e["data"]["request"] == key:
-            approval = e["data"]["approval"]
+    prior = [e for e in log.events if e["action"] == "approved" and e["data"]["request"] == key]
+    require(not prior or len(prior) == 1 and prior[0] is log.events[-1], "native-history-conflict")
+    permit = sha256(wire(prior[0]["data"]["approval"])) if prior else None
+    with deciding(log, key, permit):
+        ctx.guard()
+        ctx.runner()
+        if request["action"] in FIELD_ACTIONS:
+            field_adapter()
+        now = int(time.time())
+        ctx.active(now)
+        if prior:
+            approval = approved(log, key, permit)
             validate_permit(ctx, request, approval, now)
             return approval
-    actor = ctx.actor(request["action"])
-    # Private policy grants are separate originals, never human decisions.
-    proof = dict(grant=ctx.grant, issuer=ctx.policy["issuer"], method="policy", action=request["action"],
-                 actor=actor, order=ctx.anchor, request=key, at=now, previous=log.head)
-    approval = dict(request=key, actor=actor, issuer=proof["issuer"], method="policy", decision="authorize",
-                    issued_at=now, expires_at=min(ctx.policy["expires_at"], now + MAX_AGE),
-                    evidence=sha256(wire(proof)))
-    validate_permit(ctx, request, approval, now)
+        actor = ctx.actor(request["action"])
+        # Private policy grants are separate originals, never human decisions.
+        proof = dict(grant=ctx.grant, issuer=ctx.policy["issuer"], method="policy", action=request["action"],
+                     actor=actor, order=ctx.anchor, request=key, at=now, previous=log.head)
+        approval = dict(request=key, actor=actor, issuer=proof["issuer"], method="policy", decision="authorize",
+                        issued_at=now, expires_at=min(ctx.policy["expires_at"], now + MAX_AGE),
+                        evidence=sha256(wire(proof)))
+        validate_permit(ctx, request, approval, now)
     log.append("approved", dict(request=key, proof=proof, approval=approval), now)
     return approval
 
@@ -86,9 +147,13 @@ def receipt_deadline(job):
 def authority(ctx, message):
     with ledger(ctx, "authority") as log:
         if message["op"] == "authorize":
+            with ledger(ctx, "executor") as exe:
+                if exe.events[-1]["action"] == "blocked":
+                    Queue(ctx, exe, read_only=True, authority=log).last.check_failure()
             return authorize(ctx, log, message["request"])
         require(set(message) == {"op", "request", "approval"} and message["op"] == "seal",
                 "invalid-native-protocol")
+        check_authority(log)
         key, permit = message["request"], message["approval"]
         approval = approved(log, key, permit)
         existing = [e for e in log.events if e["action"] == "sealed" and e["data"]["request"] == key]
@@ -96,22 +161,25 @@ def authority(ctx, message):
         # the provider and reconstruct the result before releasing its seal.
         with ledger(ctx, "executor") as exe:
             job = Queue(ctx, exe, read_only=True, authority=log).last
-            require(job and job.key == key and job.approval == approval and job.terminal,
-                    "missing-native-original")
+            require(job and job.key == key and job.approval == approval, "missing-native-original")
+            job.check_failure()
+            require(job.terminal, "missing-native-original")
             if existing:
                 event = existing[0]
                 require(len(existing) == 1 and event is log.events[-1] and job.finished <= event["at"]
                         and canonical(event["data"]) == canonical(seal_record(job.terminal, event["at"])),
                         "missing-independent-seal")
             else:
-                original = job.obtain(verify=True)
-                require(original is not None, "native-evidence-pending")
-                require(canonical(original) == canonical(job.terminal), "unanchored-original")
-                # Sample the authority clock only after its own complete provider read.
-                at = int(time.time())
-                ctx.active(at)
-                require(job.finished <= at <= receipt_deadline(job), "stale-flow-receipt")
-                log.append("sealed", seal_record(original, at), at)
+                with deciding(log, key, permit, job):
+                    original = job.obtain(verify=True)
+                    require(original is not None, "native-evidence-pending")
+                    require(canonical(original) == canonical(job.terminal), "unanchored-original")
+                    # Sample the authority clock only after its own complete provider read.
+                    at = int(time.time())
+                    ctx.active(at)
+                    require(job.finished <= at <= receipt_deadline(job), "stale-flow-receipt")
+                    record = seal_record(original, at)
+                log.append("sealed", record, at)
         return dict(request=key, anchor=sha256(wire(job.terminal)))
 
 
@@ -121,6 +189,7 @@ def adapter(ctx, message):
         if message["op"] == "perform":
             request, approval = message["request"], message["approval"]
             with ledger(ctx, "authority") as auth:
+                check_authority(auth)
                 require(approved(auth, fingerprint(request), sha256(wire(approval))) == approval,
                         "wrong-flow-approval")
             latest = flow_tail(ctx)
@@ -202,6 +271,7 @@ def retain_internal(ctx, log):
 def checkpoint(ctx, earlier):
     """Accept only an extension of the last durable checkpoint after a crash."""
     tips = {}
+    refusal = failure = None
     for name in ("authority", "executor", "flow", "stops", "v1"):
         if name in ("authority", "executor"):
             source = ledger(ctx, name)
@@ -212,8 +282,20 @@ def checkpoint(ctx, earlier):
                 continue
             source = locked(path)
         with source as log:
-            if name == "executor":
+            if name == "authority":
+                refusal = authority_refusal(log)
+            elif name == "executor":
                 queue = Queue(ctx, log, read_only=True)
+                job = queue.last
+                failure = job.failure if job else None
+                if refusal:
+                    require(not failure, "native-history-conflict")
+                    if refusal["phase"] == "seal":
+                        require(job and job.terminal and job.key == refusal["request"]
+                                and job.operation == refusal["operation"] and job.permit == refusal["approval"],
+                                "native-history-conflict")
+                    else:
+                        require(refusal["request"] not in queue.jobs, "native-history-conflict")
                 for op in queue.jobs.values():
                     if op.issued:
                         ctx.internal.update(record_digests(op.fence()[:-1]))
@@ -225,7 +307,7 @@ def checkpoint(ctx, earlier):
             tips[name] = log.head
             require(name not in earlier or log.head == earlier[name]
                     or any(e["previous"] == earlier[name] for e in log.events), "native-history-conflict")
-    return tips
+    return tips, refusal["reason"] if refusal else failure
 
 
 def summary(output, ctx, log):
@@ -256,20 +338,25 @@ def settle(ctx, key):
         queue = Queue(ctx, log)
         job = queue.last
         require(job and job.key == key, "wrong-native-acceptance")
-        if job.failure:
-            raise Blocked(job.failure)
+        job.check_failure()
         retries = 0
         slept = 0
         while not job.terminal:
             ctx.active(int(time.time()))
             try:
-                result = job.obtain()
+                # Only an already issued operation can outlive the permit
+                # while waiting for its original. Never resume a fresh effect.
+                if not job.issued:
+                    validate_permit(ctx, job.request, job.approval, int(time.time()))
+                with reading_original():
+                    result = job.obtain()
                 if result is not None:
                     job.write("terminal", result)
                     return
                 remaining = ctx.policy["expires_at"] - int(time.time())
                 require(remaining > 0, "expired-private-grant")
-                job.wait(min(300, remaining))
+                with reading_original():
+                    job.wait(min(300, remaining))
                 retries = 0
             except Blocked as error:
                 if error.reason == "native-evidence-pending":
@@ -288,7 +375,7 @@ def settle(ctx, key):
                     retries += 1
                     time.sleep(2 ** retries)
                     continue
-                if error.reason not in TRANSIENT | {"github-quota", "github-auth"}:
+                if error.reason not in RECOVERABLE:
                     job.write("blocked", error.reason)
                 raise
 
@@ -300,11 +387,15 @@ def drive(ctx, args, log):
     retain_internal(ctx, log)
     previous = log.events[-1]
     prior = {} if previous["action"] == "open" else previous["data"]["tips"]
-    tips = checkpoint(ctx, prior)
+    tips, refused = checkpoint(ctx, prior)
     if previous["action"] == "stop":
         require(prior == tips, "native-history-conflict")
     require(current.head is None or current.head == tips.get("flow"), "wrong-flow-head")
     current.head = tips.get("flow")
+    # A peer may have synced its decision just before losing the reply or
+    # the driver. Never reopen either channel or append a second stop for it.
+    if refused and not args.status:
+        raise Blocked(refused, **summary(dict(head=current.head), ctx, log))
     if args.status or (previous["action"] == "stop" and previous["data"]["reason"] is None):
         current.status = True
         require(current.head is not None, "missing-flow-state")
@@ -322,8 +413,8 @@ def drive(ctx, args, log):
                 output = advance(current)
         except Blocked as error:
             output = dict(error.details, reason=error.reason)
-        tips = checkpoint(ctx, tips)
-        reason = output.get("reason")
+        tips, refused = checkpoint(ctx, tips)
+        reason = refused or output.get("reason")
         if reason == "native-evidence-pending":
             # The independent service can also encounter a lagging replica.
             # No delay inside the flow alarm and no clock supplied by the peer.
@@ -357,7 +448,8 @@ def drive(ctx, args, log):
                 settle(ctx, key)
             except (Blocked, *ERRORS) as error:
                 reason = error.reason if isinstance(error, Blocked) else UNAVAILABLE
-            tips = checkpoint(ctx, tips)
+            tips, refused = checkpoint(ctx, tips)
+            reason = refused or reason
         if reason not in ("operation-accepted", "flow-step-limit"):
             log.append("stop", dict(tips=tips, reason=reason, reply=fingerprint(output)))
             status = summary(output, ctx, log)

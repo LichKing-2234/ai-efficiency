@@ -1582,11 +1582,63 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
         print("synthetic-chain-complete", flush=True)
 
 
+def refused_control(root, repo, anchor, grant, mode):
+    """One preflight, never provision. Exercise the real two peers and flow journal."""
+    assert os.environ["GIT_ALLOW_PROTOCOL"] == ""
+    os.umask(0o077)
+    root, repo = Path(root), Path(repo)
+    def record(action):
+        with (root / "calls").open("ab") as calls:
+            calls.write(action.encode() + b"\n")
+
+    class Provider(SyntheticProviders):
+        def perform(self, job):
+            record(job.request["action"])
+            assert job.request["action"] == "preflight"
+            return super().perform(job)
+
+        def verify(self, job):
+            record("verify")
+            if mode == "start":
+                raise Blocked("github-auth")
+            # On restart even a byte-identical successful response cannot be used.
+            return decode((root / "native/jobs" / job.accepted["request"][7:] / "field-receipt.json").read_bytes())
+
+    original = controller.authority
+    def drop_refusal(ctx, request):
+        try:
+            return original(ctx, request)
+        except Blocked as error:
+            if error.reason == "github-auth" and request["op"] == "seal":
+                os._exit(73)  # the driver will see a closed channel
+            raise
+
+    provider = Provider(root, repo)
+    args = SimpleNamespace(order=root / "flow.json", state=root / "state", repo=repo, anchor=anchor,
+                           grant=grant, resume=mode == "resume", status=mode == "status", timeout=30,
+                           max_steps=2, head=None, authority_fd=None, adapter_fd=None, record=None, seal=None)
+    with patch.object(controller, "authority", drop_refusal), patch.object(orca, "binding", lambda ctx: None), \
+            patch.object(orca.Orca, "preflight", staticmethod(lambda ctx: None)), \
+            patch.object(github.Github, "preflight", staticmethod(lambda ctx: None)), \
+            patch.object(controller, "field_adapter", lambda: provider), \
+            patch.object(operations, "field_adapter", lambda: provider):
+        if args.status:
+            status = controller.control(args)
+            assert status["stage"] == "preflight" and status["pending"] == "original"
+        else:
+            try:
+                controller.control(args)
+            except Blocked as error:
+                assert error.reason == "github-auth", error.reason
+            else:
+                raise AssertionError("admitted an explicitly refused preflight")
+
+
 class ControllerChain(unittest.TestCase):
     def test_private_chain_repair_launch_loss_merge_loss_and_terminal_replay(self):
         self.chain()
 
-    def chain(self, public_setup=None):
+    def prepare_order(self, public_setup=None):
         sample = existing.LocalChain()
         self.addCleanup(sample.doCleanups)
         sample.setUp()
@@ -1617,6 +1669,39 @@ class ControllerChain(unittest.TestCase):
             index["originals"][k] = existing.put(root / ("isolation-" + k + ".json"), record)
         policy["isolation"] = existing.put(root / "isolation.json", index)
         approved = existing.put(root / "grant.json", policy)
+        return sample, anchor, approved
+
+    def test_refusal_survives_lost_reply_status_and_resume_in_fresh_interpreters(self):
+        sample, anchor, approved = self.prepare_order()
+        root = sample.root
+        script = ("import sys; sys.path.insert(0,sys.argv[1]);"
+                  "from test_delivery_controller import refused_control;refused_control(*sys.argv[2:])")
+        first = None
+        for mode in ("start", "status", "resume"):
+            command = [sys.executable, "-IBS", "-c", script, sample.tools.repo / "deploy/test",
+                       root, sample.app.repo, anchor, approved, mode]
+            run = subprocess.run(command, cwd=root, env=sample.app.env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=45)
+            self.assertEqual(run.returncode, 0, (mode, run.stdout, run.stderr))
+            self.assertEqual((root / "calls").read_text().splitlines(), ["preflight", "verify"])
+            with locked(root / "native/authority") as auth, locked(root / "native/driver") as log:
+                self.assertEqual([e["action"] for e in auth.events], ["open", "approved", "refused"])
+                self.assertEqual([e["action"] for e in log.events], ["open", "advance", "waiting", "advance", "stop"])
+                self.assertEqual(log.events[-1]["data"]["reason"], "github-auth")
+            with locked(root / "state/flow") as flow:
+                self.assertNotIn("received", [e["action"] for e in flow.events])
+                self.assertEqual(sum(e["action"] == "accepted" for e in flow.events), 1)
+            snapshot = {p: sha256(p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+            if first is None:
+                first = snapshot
+            self.assertEqual(snapshot, first)
+
+    def chain(self, public_setup=None):
+        prepared = ControllerChain.prepare_order(self, public_setup)
+        if public_setup:
+            return prepared
+        sample, anchor, approved = prepared
+        root = sample.root
         script = ("import sys; sys.path.insert(0,sys.argv[1]);"
                   "from test_delivery_controller import exercise;exercise(*sys.argv[2:])")
         command = [sys.executable, "-IBS", "-c", script, sample.tools.repo / "deploy/test",

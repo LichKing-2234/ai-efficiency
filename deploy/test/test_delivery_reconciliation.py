@@ -105,7 +105,7 @@ class Reconciliation(unittest.TestCase):
         self.assertTrue(path.startswith("/branches/"), path)
         return dict(name=ctx.config["integration"], protected=True, commit=dict(sha=self.landed))
 
-    def child_read(self, success, failure):
+    def child_read(self, success, failure, invalid=b""):
         """A real, offline child fails once, then has a valid reply ready."""
         root = self.ctx.root
         child = root / "gh"
@@ -118,11 +118,17 @@ if test -s failure; then
     : > failure
     exit 1
 fi
+if test -s invalid; then
+    /bin/cat invalid
+    : > invalid
+    exit 0
+fi
 /bin/cat success
 """)
         child.chmod(0o700)
         (root / "success").write_bytes(wire(success))
         (root / "failure").write_bytes(failure)
+        (root / "invalid").write_bytes(invalid)
         self.stack.enter_context(patch.object(native_process, "program", return_value=str(child)))
         return root / "observations"
 
@@ -132,12 +138,13 @@ fi
             return github.api(ctx, "repos/" + ctx.order["scm"] + path)
         return self.get(ctx, path)
 
-    def drive_accepted(self, sleep):
+    def drive_accepted(self, sleep, *, resume=False):
         """Enter at the original request. Use the actual driver, ledgers and authority frames."""
         ctx = self.ctx
-        (ctx.root / "state").mkdir(mode=0o700)
-        with locked(ctx.root / "state/flow", create=True) as log:
-            log.append("open", ctx.anchor)
+        if not resume:
+            (ctx.root / "state").mkdir(mode=0o700)
+            with locked(ctx.root / "state/flow", create=True) as log:
+                log.append("open", ctx.anchor)
         self.replies_sent = []
         def advance(args):
             reply = controller.adapter(ctx, self.lookup)
@@ -153,12 +160,12 @@ fi
         # A real child can cause subprocess.wait to sleep while reaping it.
         # Record only the controller's retry decisions.
         clock = SimpleNamespace(time=lambda: self.clock, sleep=sleep)
-        with operations.ledger(ctx, "driver", create=True) as driver, \
+        with operations.ledger(ctx, "driver", create=not resume) as driver, \
                 patch.object(controller, "connected", return_value=nullcontext((None, None))), \
                 patch.object(controller, "advance", side_effect=advance), patch.object(controller, "time", clock):
-            return controller.drive(ctx, SimpleNamespace(status=False, head=None), driver)
+            return controller.drive(ctx, SimpleNamespace(status=False, resume=resume, head=None), driver)
 
-    def denied_landing(self, target, *, read_main=False, verify=False):
+    def prepare_landing(self, read_main, verify):
         self.landing(response=False)
         self.history = [self.merged, self.seed]
         ctx = self.ctx
@@ -171,6 +178,10 @@ fi
         if verify:
             controller.settle(ctx, self.key)
         self.lookup = dict(op="original", request=self.key, approval=self.ack["approval"])
+
+    def denied_landing(self, target, *, read_main=False, verify=False):
+        self.prepare_landing(read_main, verify)
+        ctx = self.ctx
         before = controller.adapter(ctx, self.lookup)
         self.target = target
         reads = self.child_read(self.pr if target == "/pulls/9" else self.history,
@@ -186,14 +197,22 @@ fi
         with operations.ledger(ctx, "authority") as auth, operations.ledger(ctx, "executor") as log:
             job = operations.Queue(ctx, log, read_only=True).last
             result = (reason, len(reads.read_text().splitlines()), waits, auth.events[-1]["action"])
-            self.assertEqual(result, ("github-auth", 1, [], "approved"))
+            self.assertEqual(result, ("github-auth", 1, [], "refused" if verify else "approved"))
+            self.assertEqual(job.terminal or job.ack, before)
             self.assertEqual(bool(job.terminal), verify)
             self.assertEqual(job.issued, {"read": self.start + 1} if read_main else {"merge": self.start})
             merged = job.previous("integrate") if read_main else job
             self.assertNotIn("merge-response.json", merged.items)
             if target == "/activity?":
                 self.assertEqual(decode(merged.read("merge.json"))["sha"], self.landed)
-        self.assertEqual(controller.adapter(ctx, self.lookup), before)
+        if verify:
+            self.assertEqual(controller.adapter(ctx, self.lookup), before)
+            with self.assertRaisesRegex(Blocked, "github-auth"):
+                controller.authority(ctx, dict(self.lookup, op="seal"))
+        else:
+            with self.assertRaisesRegex(Blocked, "github-auth"):
+                controller.adapter(ctx, self.lookup)
+        self.assertEqual(len(reads.read_text().splitlines()), 1)
         self.assertEqual(self.replies_sent, [wire(dict(refused="github-auth"))] if verify else [])
         for path in ctx.home.rglob("*"):
             if path.is_file():
@@ -216,6 +235,304 @@ fi
 
     def test_authority_pull_detail_denial_cannot_use_a_later_success(self):
         self.denied_landing("/pulls/9", verify=True)
+
+    def test_reopening_same_merge_after_executor_refusal_cannot_seal_a_later_success(self):
+        self.reopen_denied_merge(verify=False)
+
+    def test_reopening_same_merge_after_authority_refusal_cannot_seal_a_later_success(self):
+        self.reopen_denied_merge(verify=True)
+
+    def test_exit_after_executor_refusal_before_driver_stop_never_reopens_the_channels(self):
+        self.reopen_denied_merge(verify=False, crash=True)
+
+    def test_exit_after_authority_refusal_before_peer_reply_never_reopens_the_channels(self):
+        self.reopen_denied_merge(verify=True, crash=True)
+
+    def reopen_denied_merge(self, *, verify, crash=False, read_main=False, invalid=False):
+        self.prepare_landing(read_main, verify)
+        self.target = "/pulls/9" if read_main else "/activity?"
+        reads = self.child_read(self.pr if read_main else self.history,
+                                b"" if invalid else b"gh: Forbidden (HTTP 403)\n",
+                                b'{"private-response":' if invalid else b"")
+        with patch.object(github, "repo_api", side_effect=self.read_landing):
+            job = self.assert_stopped_after_restart("invalid-native-original" if invalid else "github-auth",
+                                                    reads, verify, crash=crash)
+        self.assertEqual(job.issued, {"read": self.start + 1} if read_main else {"merge": self.start})
+        merge = job.previous("integrate") if read_main else job
+        self.assertEqual(decode(merge.read("merge.json"))["sha"], self.landed)
+        self.assertNotIn("merge-response.json", merge.items)
+
+    def assert_stopped_after_restart(self, expected, reads, verify, *, crash=False):
+        failed_at = self.clock
+        result = self.ctx.root / "first-reason"
+        pid = os.fork()
+        if pid == 0:
+            try:
+                if crash:
+                    append = controller.Journal.append
+                    def interrupt(log, action, *args, **kwargs):
+                        append(log, action, *args, **kwargs)
+                        if action in ("blocked", "refused"):
+                            os._exit(76)
+                    controller.Journal.append = interrupt
+                self.drive_accepted(self.tick)
+            except Blocked as error:
+                result.write_text(error.reason)
+                os._exit(73)
+            finally:
+                os._exit(75)
+        self.assertEqual(os.waitpid(pid, 0)[1], (76 if crash else 73) << 8)
+        originals = {p: sha256(p.read_bytes()) for p in self.ctx.home.rglob("*") if p.is_file()}
+        with operations.ledger(self.ctx, "driver") as driver:
+            self.assertEqual(driver.events[-1]["action"], ("advance" if verify else "waiting") if crash else "stop")
+        self.clock += 1
+        try:
+            self.drive_accepted(self.tick, resume=True)
+        except Blocked as error:
+            reason = error.reason
+        else:
+            reason = "completed"
+        with operations.ledger(self.ctx, "executor") as log, operations.ledger(self.ctx, "authority") as auth:
+            job = operations.Queue(self.ctx, log, read_only=True).last
+            self.assertEqual(job.ack, self.ack)
+            self.assertEqual((reason, len(reads.read_text().splitlines()), bool(job.terminal),
+                              any(e["action"] == "sealed" and e["data"]["request"] == self.key for e in auth.events)),
+                             (expected, 1, verify, False))
+            event = (auth if verify else log).events[-1]
+            self.assertEqual(event["action"], "refused" if verify else "blocked")
+            self.assertEqual(event["at"], failed_at)
+            data = event["data"]
+            self.assertEqual((data["request"], data["operation"]), (self.key, self.ack["operation"]))
+            self.assertEqual(data["reason" if verify else "value"], expected)
+            if verify:
+                self.assertEqual((data["phase"], data["approval"]), ("seal", job.permit))
+            else:
+                self.assertEqual(job.failure, expected)
+        if not crash:
+            self.assertEqual(result.read_text(), expected)
+        self.assertEqual({p: sha256(p.read_bytes()) for p in self.ctx.home.rglob("*") if p.is_file()}, originals)
+        self.assertFalse(any(b"private-response" in p.read_bytes() for p in originals))
+        self.assertEqual(self.replies_sent, [])
+        return job
+
+    def test_torn_refusal_is_never_repaired_into_a_success(self):
+        self.prepare_landing(False, True)
+        self.target = "/activity?"
+        reads = self.child_read(self.history, b"gh: HTTP 403\n")
+        append = controller.Journal.append
+        def tear(log, action, *args, **kwargs):
+            if action == "refused":
+                with patch.object(os, "replace", side_effect=InterruptedError):
+                    return append(log, action, *args, **kwargs)
+            return append(log, action, *args, **kwargs)
+        path = self.ctx.home / "authority"
+        with patch.object(github, "repo_api", side_effect=self.read_landing):
+            with patch.object(controller.Journal, "append", tear), self.assertRaisesRegex(Blocked, "incomplete-state"):
+                self.drive_accepted(self.tick)
+            raw = {p.name: p.read_bytes() for p in path.iterdir()}
+            self.assertIn("pending", raw)
+            event = decode(raw["events"].splitlines()[-1])
+            self.assertEqual((event["action"], event["data"]["reason"]), ("refused", "github-auth"))
+            with self.assertRaisesRegex(Blocked, "incomplete-state"):
+                self.drive_accepted(self.tick, resume=True)
+        self.assertEqual({p.name: p.read_bytes() for p in path.iterdir()}, raw)
+        self.assertEqual(len(reads.read_text().splitlines()), 1)
+
+    def test_executor_rejects_invalid_activity_json_across_restart(self):
+        self.reopen_denied_merge(verify=False, invalid=True)
+
+    def test_authority_rejects_invalid_activity_json_across_restart(self):
+        self.reopen_denied_merge(verify=True, invalid=True)
+
+    def test_executor_rejects_denied_postmerge_pr_across_restart(self):
+        self.reopen_denied_merge(verify=False, read_main=True)
+
+    def test_authority_rejects_denied_postmerge_pr_across_restart(self):
+        self.reopen_denied_merge(verify=True, read_main=True)
+
+    def reopen_ci(self, *, verify, jobs=False, invalid=False):
+        failure = b"gh: HTTP 429" if jobs else b"gh: HTTP 403"
+        reads, endpoint = self.pinned_read(b"" if invalid else failure, verify=verify, push=jobs, jobs=jobs,
+                                           invalid=b'{"private-response":' if invalid else b"")
+        expected = "invalid-ci-response" if invalid else ("github-quota" if jobs else "github-auth")
+        job = self.assert_stopped_after_restart(expected, reads, verify)
+        self.assertEqual(reads.read_text().splitlines(), [endpoint])
+        self.assertEqual(job.issued, {"observe": self.began})
+        self.assertEqual(decode(job.read("completed.json"))["id"], self.run_id)
+
+    def test_executor_rejects_pr_detail_403_across_restart(self):
+        self.reopen_ci(verify=False)
+
+    def test_authority_rejects_pr_detail_403_across_restart(self):
+        self.reopen_ci(verify=True)
+
+    def test_executor_rejects_push_jobs_429_across_restart(self):
+        self.reopen_ci(verify=False, jobs=True)
+
+    def test_authority_rejects_push_jobs_429_across_restart(self):
+        self.reopen_ci(verify=True, jobs=True)
+
+    def test_executor_rejects_invalid_pr_run_json_across_restart(self):
+        self.reopen_ci(verify=False, invalid=True)
+
+    def test_authority_rejects_invalid_pr_run_json_across_restart(self):
+        self.reopen_ci(verify=True, invalid=True)
+
+    def authorization(self):
+        req = samples.request(self.ctx)
+        self.stack.enter_context(patch.object(controller, "flow_tail", return_value=dict(
+            action="request", previous=req["previous"], data=req)))
+        return dict(op="authorize", request=req)
+
+    def test_bound_authorization_denial_survives_reopen_without_issuing_a_permit(self):
+        message = self.authorization()
+        first = self.clock
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=self.ctx.config["coordinator"]), \
+                patch.object(orca, "call", return_value=dict(run=None)) as call, \
+                patch.object(self.ctx, "runner", side_effect=lambda: orca.binding(self.ctx)), \
+                self.assertRaisesRegex(Blocked, "wrong-orca-run"):
+            controller.authority(self.ctx, message)
+        call.assert_called_once_with(self.ctx, "run-current", "--from", self.ctx.config["coordinator"])
+        self.clock += 1
+        with patch.object(self.ctx, "runner") as verify, self.assertRaisesRegex(Blocked, "wrong-orca-run"):
+            controller.authority(self.ctx, message)
+        verify.assert_not_called()
+        with operations.ledger(self.ctx, "authority") as log:
+            self.assertEqual(log.events[-1]["at"], first)
+            self.assertEqual(controller.authority_refusal(log), dict(
+                phase="authorize", request=self.ctx.check(message["request"]), approval=None,
+                operation=None, reason="wrong-orca-run"))
+        with patch.object(self.ctx, "grant", sha("another-grant")), \
+                self.assertRaisesRegex(Blocked, "native-history-conflict"):
+            controller.authority(self.ctx, message)
+
+    def test_clean_authorization_retry_cannot_replace_a_lost_or_expired_permit(self):
+        message = self.authorization()
+        with patch.object(self.ctx, "runner", side_effect=Blocked("native-read-unavailable")), \
+                self.assertRaisesRegex(Blocked, "native-read-unavailable"):
+            controller.authority(self.ctx, message)
+        permit = controller.authority(self.ctx, message)
+        self.clock = permit["expires_at"] - 1
+        self.assertEqual(controller.authority(self.ctx, message), permit)
+        for _ in range(2):
+            self.clock += 1
+            with self.assertRaisesRegex(Blocked, "expired-or-unapproved-effect"):
+                controller.authority(self.ctx, message)
+        with operations.ledger(self.ctx, "authority") as log:
+            self.assertEqual([e["action"] for e in log.events if e["data"].get("request") == permit["request"]],
+                             ["approved", "refused"])
+            self.assertEqual(log.events[-1]["at"], permit["expires_at"])
+            self.assertEqual(controller.authority_refusal(log)["approval"], sha256(wire(permit)))
+
+    def test_expired_unissued_approval_cannot_reenter_the_provider(self):
+        ack = self.accept("integrate", issue=False, number=9)
+        self.clock += 300
+        cutoff = self.clock
+        with patch.object(github.Github, "observe", side_effect=Blocked("provider-called")) as observe:
+            for _ in range(2):
+                with self.assertRaisesRegex(Blocked, "expired-or-unapproved-effect"):
+                    controller.settle(self.ctx, ack["request"])
+                self.clock += 1
+            observe.assert_not_called()
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual((job.failure, log.events[-1]["at"]), ("expired-or-unapproved-effect", cutoff))
+            self.assertFalse(job.issued)
+            self.assertFalse((job.path / "issued.json").exists())
+
+    def test_denial_before_merge_fence_forbids_issuance_and_reapproval(self):
+        ctx = self.ctx
+        ack = self.accept("integrate", issue=False, number=9)
+        reads = self.child_read({}, b"gh: HTTP 403\n")
+        with patch.object(github, "identity"), self.assertRaisesRegex(Blocked, "github-auth"):
+            controller.settle(ctx, ack["request"])
+        self.clock += 1
+        with operations.ledger(ctx, "executor") as log:
+            queue = operations.Queue(ctx, log)
+            job = queue.last
+            with self.assertRaisesRegex(Blocked, "github-auth"):
+                queue.enqueue(job.request, job.approval)
+            with self.assertRaisesRegex(Blocked, "github-auth"):
+                job.issue("merge")
+            self.assertFalse(job.issued)
+            self.assertFalse((job.path / "issued.json").exists())
+        with self.assertRaisesRegex(Blocked, "github-auth"):
+            controller.authority(ctx, dict(op="authorize", request=job.request))
+        with self.assertRaisesRegex(Blocked, "github-auth"):
+            controller.settle(ctx, ack["request"])
+        self.assertEqual(reads.read_text().splitlines(), ["repos/" + ctx.order["scm"] + "/pulls/9"])
+
+    def test_unknown_merge_only_reconciles_when_the_same_pr_reports_success(self):
+        self.prepare_landing(False, False)
+        with patch.dict(self.pr, merged=False, state="open"), self.assertRaisesRegex(Blocked, "unconfirmed-effect"):
+            self.drive_accepted(self.tick)
+        self.assertEqual(self.clock, self.start + 2 + 4 + 8)
+        with operations.ledger(self.ctx, "executor") as log:
+            pending = operations.Queue(self.ctx, log).last
+            self.assertEqual(pending.issued, {"merge": self.start})
+            self.assertNotIn("merge.json", pending.items)
+            self.assertIsNone(pending.failure)
+            self.assertIsNone(pending.terminal)
+        self.drive_accepted(self.tick, resume=True)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual(job.issued, pending.issued)
+            self.assertEqual(job.ack, pending.ack)
+            self.assertEqual(job.terminal["data"]["commit"], self.landed)
+            self.assertEqual(job.terminal["at"], self.start)
+            self.assertNotIn("merge-response.json", job.items)
+
+    def test_lost_merge_reply_and_interrupted_lookup_only_reread_the_original(self):
+        self.prepare_landing(False, False)
+        self.target = "/activity?"
+        reads = self.child_read(self.history, b"gh: connection reset by peer\n")
+        def interrupt(seconds):
+            self.tick(seconds)
+            raise InterruptedError
+        with patch.object(github, "repo_api", side_effect=self.read_landing):
+            with self.assertRaisesRegex(Blocked, controller.UNAVAILABLE):
+                self.drive_accepted(interrupt)
+            with operations.ledger(self.ctx, "executor") as log:
+                job = operations.Queue(self.ctx, log).last
+                merged = job.read("merge.json")
+                self.assertEqual(decode(merged)["sha"], self.landed)
+                self.assertNotIn("merge-response.json", job.items)
+                self.assertIsNone(job.failure)
+            self.clock += 27
+            self.drive_accepted(self.tick, resume=True)
+            controller.authority(self.ctx, dict(self.lookup, op="seal"))
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual(job.issued, {"merge": self.start})
+            self.assertEqual(job.read("merge.json"), merged)
+            self.assertEqual(job.terminal["at"], self.start)
+            self.assertEqual(job.terminal["data"]["commit"], self.landed)
+        observed = reads.read_text().splitlines()
+        self.assertEqual(observed, [observed[0]] * 3)  # reset, executor, independent reread
+
+    def test_watch_quota_stops_the_same_request_after_a_later_success_becomes_visible(self):
+        self.start_ci()
+        running = dict(self.row, status="in_progress", conclusion=None)
+        def invoke(ctx, program, args, **kwargs):
+            if args[:2] == ["run", "watch"]:
+                self.assertEqual(args[2], str(self.run_id))
+                self.clock += 5
+                return subprocess.CompletedProcess([], 1, b"", b"HTTP 429")
+            return self.github_get(ctx, program, args, **kwargs)
+        with patch.object(github, "invoke", side_effect=invoke), \
+                patch.dict(self.replies, index=dict(total_count=1, workflow_runs=[running]), detail=running), \
+                self.assertRaisesRegex(Blocked, "github-quota"):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(self.reads, ["index", "detail"])
+        self.clock += 1
+        with self.assertRaisesRegex(Blocked, "github-quota"):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(self.reads, ["index", "detail"])
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual((job.failure, log.events[-1]["at"]), ("github-quota", self.began + 5))
+            self.assertNotIn("completed.json", job.items)
+            self.assertIsNone(job.terminal)
 
     def test_confirmed_merge_waits_through_interruption_on_same_request(self):
         self.landing()
@@ -282,7 +599,8 @@ fi
         with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
             controller.authority(self.ctx, dict(op="seal", request=self.key, approval=self.ack["approval"]))
         with operations.ledger(self.ctx, "authority") as log:
-            self.assertEqual(log.events[-1]["action"], "approved")
+            self.assertEqual([e["action"] for e in log.events[-2:]], ["approved", "refused"])
+            self.assertEqual(log.events[-1]["data"]["reason"], "stale-flow-receipt")
 
     def test_delayed_merge_requires_the_unchanged_original_within_its_real_window(self):
         self.landing(response=False)
@@ -419,14 +737,25 @@ fi
             SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=dict(messages=self.mail))))))
         return dict(op="seal", request=self.key, approval=self.ack["approval"])
 
+    def test_replaced_worker_original_cannot_be_healed_by_a_later_matching_read(self):
+        message = self.implementation()
+        controller.settle(self.ctx, self.key)
+        self.clock += 11
+        with patch.dict(self.row, id="msg_replacement"), self.assertRaises(Blocked) as first:
+            controller.authority(self.ctx, message)
+        self.clock += 3
+        with self.assertRaises(Blocked) as reopened:
+            controller.authority(self.ctx, message)
+        self.assertEqual(first.exception.reason, reopened.exception.reason)
+        with operations.ledger(self.ctx, "authority") as log:
+            self.assertEqual([e["action"] for e in log.events[-2:]], ["approved", "refused"])
+            self.assertEqual(log.events[-1]["at"], self.clock - 3)
+
     def test_authority_seals_only_after_reread_and_preserves_both_times_on_resume(self):
         message = self.implementation()
         controller.settle(self.ctx, self.key)
         received = self.clock
-        self.clock += 11
-        with patch.dict(self.row, id="msg_replacement"), self.assertRaises(Blocked):
-            controller.authority(self.ctx, message)
-        self.clock += 3
+        self.clock += 14
         reread = orca.completed
         def delayed(*args):
             result = reread(*args)
@@ -731,7 +1060,8 @@ fi
         with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
             controller.authority(self.ctx, self.seal)
         with operations.ledger(self.ctx, "authority") as log:
-            self.assertEqual(log.events[-1]["action"], "approved")
+            self.assertEqual([e["action"] for e in log.events[-2:]], ["approved", "refused"])
+            self.assertEqual(log.events[-1]["data"]["reason"], "stale-flow-receipt")
 
     def test_completed_original_cannot_be_retracted_replaced_or_retimed(self):
         self.start_ci()
@@ -820,38 +1150,48 @@ fi
                 job.obtain()
 
     def test_both_ci_phases_stop_on_the_denied_get_without_reissuing_or_sealing(self):
-        for push in (False, True):
-            self.start_ci(push=push)
-            original = dict(self.seal, op="original")
-            for verify in (False, True):
-                before = controller.adapter(self.ctx, original)
-                read_order = ["index", "detail", "jobs"]
-                failures = ((b"gh: HTTP 403", "github-auth"), (b"gh: HTTP 429", "github-quota"))
-                for (i, name), (denial, reason) in product(enumerate(read_order), failures):
-                    self.reads.clear()
-                    with self.subTest(push=push, verify=verify, endpoint=name, reason=reason), \
-                            patch.dict(self.replies, {name: denial}), patch.object(time, "sleep") as wait, \
-                            self.assertRaisesRegex(Blocked, reason):
-                        if verify:
-                            controller.authority(self.ctx, self.seal)
-                        else:
-                            controller.settle(self.ctx, self.key)
+        # Give every refusal its own order. Restore a healthy provider only
+        # after that order's first decision and then reopen both ledgers.
+        reads = ["index", "detail", "jobs"]
+        failures = ((b"gh: HTTP 403", "github-auth"), (b"gh: HTTP 429", "github-quota"))
+        for push, verify, name, (denial, reason) in product((False, True), (False, True), reads, failures):
+            with self.subTest(push=push, verify=verify, endpoint=name, reason=reason), ExitStack() as setup:
+                case = Reconciliation()
+                setup.callback(case.doCleanups)
+                case.setUp()
+                case.prepare_ci(push, verify)
+                lookup = dict(case.seal, op="original")
+                before = controller.adapter(case.ctx, lookup)
+                case.reads.clear()
+                def run():
+                    if verify:
+                        controller.authority(case.ctx, case.seal)
+                    else:
+                        controller.settle(case.ctx, case.key)
+                with patch.object(time, "sleep") as wait:
+                    with patch.dict(case.replies, {name: denial}), self.assertRaisesRegex(Blocked, reason):
+                        run()
+                    case.clock += 4
+                    with self.assertRaisesRegex(Blocked, reason):
+                        run()
                     wait.assert_not_called()
-                    self.assertEqual(self.reads, read_order[:i + 1])
-                    self.assertEqual(controller.adapter(self.ctx, original), before)
-                with operations.ledger(self.ctx, "authority") as auth:
-                    self.assertEqual(auth.events[-1]["action"], "approved")
-                if not verify:
-                    controller.settle(self.ctx, self.key)
-            controller.authority(self.ctx, self.seal)
-            with operations.ledger(self.ctx, "executor") as log:
-                job = operations.Queue(self.ctx, log).last
-                self.assertEqual(job.issued, {"observe": self.began})
-                self.assertEqual(job.ack, self.ack)
-                self.assertEqual(job.terminal["approval"], self.ack["approval"])
+                self.assertEqual(case.reads, reads[:reads.index(name) + 1])
+                with operations.ledger(case.ctx, "authority") as auth, operations.ledger(case.ctx, "executor") as log:
+                    job = operations.Queue(case.ctx, log, read_only=True).last
+                    self.assertEqual(job.issued, {"observe": case.began})
+                    self.assertEqual(job.ack, case.ack)
+                    self.assertEqual(job.terminal or job.ack, before)
+                    self.assertEqual([e["action"] for e in auth.events if e["data"].get("request") == case.key],
+                                     ["approved", "refused"] if verify else ["approved"])
+                    self.assertEqual((auth if verify else log).events[-1]["at"], case.began)
+                if verify:
+                    self.assertEqual(controller.adapter(case.ctx, lookup), before)
+                    self.assertEqual(before["approval"], case.ack["approval"])
+                else:
+                    with self.assertRaisesRegex(Blocked, reason):
+                        controller.adapter(case.ctx, lookup)
 
-    def pinned_detail(self, failure, *, verify, push=False):
-        """Route only the exact run detail through an offline gh subprocess."""
+    def prepare_ci(self, push, verify):
         self.start_ci()
         if push:
             controller.settle(self.ctx, self.key)
@@ -859,9 +1199,15 @@ fi
             self.start_ci(push=True)
         if verify:
             controller.settle(self.ctx, self.key)
+
+    def pinned_read(self, failure, *, verify, push=False, jobs=False, invalid=b""):
+        """Route only the exact run detail or jobs through an offline gh subprocess."""
+        self.prepare_ci(push, verify)
         self.lookup = dict(self.seal, op="original")
-        reads = self.child_read(self.replies["detail"], failure)
+        reads = self.child_read(self.replies["jobs" if jobs else "detail"], failure, invalid)
         endpoint = "repos/" + self.ctx.order["scm"] + "/actions/runs/" + str(self.run_id)
+        if jobs:
+            endpoint += "/jobs?filter=all&per_page=100"
         def route(ctx, program, args, **kwargs):
             if args[-1] == endpoint:
                 return native_process.invoke(ctx, program, args, **kwargs)
@@ -871,7 +1217,7 @@ fi
 
     def reset_detail(self, *, verify, push, expire=False):
         reset = b'gh: Get "https://api.github.com/": read: connection reset by peer\n'
-        reads, endpoint = self.pinned_detail(reset, verify=verify, push=push)
+        reads, endpoint = self.pinned_read(reset, verify=verify, push=push)
         waits = []
         def wait(seconds):
             self.tick(seconds)
@@ -917,14 +1263,15 @@ fi
         self.reset_detail(verify=True, push=False, expire=True)
 
     def stop_detail(self, failure, reason, *, verify):
-        reads, endpoint = self.pinned_detail(failure, verify=verify)
+        reads, endpoint = self.pinned_read(failure, verify=verify)
         waits = []
         with self.assertRaisesRegex(Blocked, reason):
             self.drive_accepted(waits.append)
         self.assertEqual(waits, [])
         self.assertEqual(reads.read_text().splitlines(), [endpoint])
         with operations.ledger(self.ctx, "authority") as auth:
-            self.assertEqual(auth.events[-1]["action"], "approved")
+            self.assertEqual([e["action"] for e in auth.events if e["data"].get("request") == self.key],
+                             ["approved", "refused"] if verify else ["approved"])
         with operations.ledger(self.ctx, "executor") as log:
             job = operations.Queue(self.ctx, log, read_only=True).last
             self.assertEqual(job.issued, {"observe": self.began})
