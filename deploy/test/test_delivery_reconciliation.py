@@ -392,6 +392,21 @@ fi
         self.assertEqual(job.issued, {"observe": self.began})
         self.assertEqual(job.terminal["evidence"], sha256(job.read("completed.json")))
 
+    def test_executor_never_retries_a_mixed_detail_after_reopen(self):
+        reads, endpoint = self.pinned_read(b"gh: HTTP 503\nx509: certificate error", verify=False)
+        job = self.assert_stopped_after_restart("github-read-failed", reads, False)
+        self.assertEqual(reads.read_text().splitlines(), [endpoint])
+        self.assertEqual(job.issued, {"observe": self.began})
+        self.assertEqual(decode(job.read("completed.json"))["updated_at"], self.row["updated_at"])
+        self.assertNotIn("jobs.json", job.items)
+
+    def test_authority_never_seals_after_a_mixed_push_jobs_response(self):
+        reads, endpoint = self.pinned_read(b"gh: private-response (HTTP 502)", verify=True, push=True, jobs=True)
+        job = self.assert_stopped_after_restart("github-read-failed", reads, True)
+        self.assertEqual(reads.read_text().splitlines(), [endpoint])
+        self.assertEqual(job.issued, {"observe": self.began})
+        self.assertEqual(job.terminal["evidence"], sha256(job.read("completed.json")))
+
     def authorization(self):
         req = samples.request(self.ctx)
         self.stack.enter_context(patch.object(controller, "flow_tail", return_value=dict(
@@ -697,6 +712,16 @@ fi
 
     def test_watch_contradictory_success_is_not_an_event(self):
         self.watch_error(0, b"", "github-read-failed", stdout=b"refreshing\ngh: unknown error\n")
+
+    def test_watch_mixed_transport_and_http_cannot_reopen_on_a_green_result(self):
+        self.watch_error(1, b"gh: HTTP 503\nx509: certificate signed by unknown authority", "github-read-failed")
+
+    def test_watch_certificate_before_service_error_is_also_terminal(self):
+        self.watch_error(1, b"x509: certificate signed by unknown authority\ngh: HTTP 503",
+                         "github-read-failed", push=True)
+
+    def test_watch_mixed_stdout_cannot_reopen_on_a_green_result(self):
+        self.watch_error(1, b"gh: Not Found (HTTP 404)", "github-read-failed", stdout=b"private-response", push=True)
 
     def watch_error(self, code, diagnostic, reason, *, stdout=b"", push=False):
         """A real offline watch child. Every GET after it would be green."""
@@ -1668,6 +1693,78 @@ exit "$(/bin/cat watch-exit)"
             self.assertIn("completed.json", job.items)
             self.assertNotIn("jobs.json", job.items)
             self.assertEqual(job.obtain()["evidence"], sha256(job.read("completed.json")))
+
+    def test_completed_watch_detail_is_pinned_before_the_next_list_after_restart(self):
+        self.start_ci()
+        self.lookup = dict(self.seal, op="original")
+        queued = dict(self.row, status="queued", conclusion=None)
+        awake = []
+        def invoke(ctx, name, args, **kwargs):
+            if args[:2] == ["run", "watch"]:
+                self.assertEqual(args[2], str(self.run_id))
+                awake.append(True)
+                return subprocess.CompletedProcess([], 0, b"", b"")
+            if not awake:
+                with patch.dict(self.replies, index=dict(total_count=1, workflow_runs=[queued]), detail=queued):
+                    return self.github_get(ctx, name, args, **kwargs)
+            if "/actions/runs?" in args[-1]:
+                os._exit(71)  # first list after the good detail, before its response
+            return self.github_get(ctx, name, args, **kwargs)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with patch.object(github, "invoke", side_effect=invoke):
+                    controller.settle(self.ctx, self.key)
+            finally:
+                os._exit(72)
+        self.assertEqual(os.waitpid(pid, 0)[1], 71 << 8)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log, read_only=True).last
+            original = job.read("completed.json")
+            self.assertEqual(decode(original)["updated_at"], self.row["updated_at"])
+            self.assertEqual(job.retained_at["completed.json"], self.began)
+            self.assertEqual(set(job.events), {("github-actions", str(self.run_id))})
+            self.assertIsNone(job.terminal)
+        self.clock += 20
+        with patch.dict(self.row, updated_at=samples.iso(self.clock)):
+            job = self.assert_no_new_terminal_or_seal("native-original-conflict")
+        self.assertEqual(job.read("completed.json"), original)
+        self.assertEqual(self.reads, ["index"])
+        self.assertNotIn("jobs.json", job.items)
+
+    def test_watch_progress_timeout_and_temporary_errors_have_distinct_budgets(self):
+        self.start_ci()
+        queued = dict(self.row, status="queued", conclusion=None)
+        progress = b"Refreshing run status every 45 seconds. Press Ctrl+C to quit.\n"
+        watches = []
+        def invoke(ctx, name, args, **kwargs):
+            if args[:2] == ["run", "watch"]:
+                watches.append(args[2])
+                self.assertLessEqual(len(watches), 5)
+                error = subprocess.TimeoutExpired("offline", 1, output=progress,
+                                                  stderr=b"gh: HTTP 502" if len(watches) > 1 else b"")
+                with patch.object(native_process, "program", return_value="/offline/gh"), \
+                        patch.object(subprocess, "run", side_effect=error):
+                    return native_process.invoke(ctx, name, args, **kwargs)
+            with patch.dict(self.replies, index=dict(total_count=1, workflow_runs=[queued]), detail=queued):
+                return self.github_get(ctx, name, args, **kwargs)
+        with patch.object(github, "invoke", side_effect=invoke), patch.object(time, "sleep", side_effect=self.tick), \
+                self.assertRaisesRegex(Blocked, "native-event-unavailable"):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(watches, [str(self.run_id)]*5)
+        self.assertEqual(self.clock, self.began + 2 + 4 + 8)
+        self.assertEqual(self.reads, ["index", "detail"]*5)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertNotIn("completed.json", job.items)
+            self.assertEqual((job.events, job.failure, job.terminal), ({}, None, None))
+        controller.settle(self.ctx, self.key)
+        controller.authority(self.ctx, self.seal)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual(job.ack, self.ack)
+            self.assertEqual(job.issued, {"observe": self.began})
+            self.assertEqual(job.terminal["evidence"], sha256(job.read("completed.json")))
 
     def test_watch_reset_reconciles_the_same_run_without_inventing_an_event(self):
         self.start_ci()

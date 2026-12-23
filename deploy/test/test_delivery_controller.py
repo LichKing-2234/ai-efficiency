@@ -1444,16 +1444,52 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
             os._exit(0)
         return answer
 
+    # Both natural triggers start queued. After a clean watch the PR detail
+    # arrives first. Lose the push detail so its next list completes first.
+    queued, woken, listed = {}, {}, {}
+
+    def completion(ctx, row):
+        paths = [p for p in (ctx.home / "jobs").glob("*/run.json")
+                 if decode(p.read_bytes())["id"] == row["id"]]
+        path, = paths
+        run = decode(path.read_bytes())
+        assert all(run[k] == row[k] for k in ("id", "event", "head_sha", "workflow_id", "run_attempt"))
+        original = path.with_name("completed.json")
+        if not original.exists():
+            return None
+        fields = ("status", "conclusion", "created_at", "run_started_at", "updated_at")
+        expected = dict(run, **{k: row[k] for k in fields})
+        assert original.read_bytes() == wire(expected)
+        return expected
+
     def github_read(ctx, endpoint, **kw):
         rows = s.api(ctx, endpoint, **kw)
-        # In both lanes, lose the first detail response after the natural
-        # PR and push completions. Their list facts must already be durable.
+        if os.getpid() == parent_pid and "/actions/runs?" in endpoint and rows["workflow_runs"]:
+            row, = rows["workflow_runs"]
+            n = row["id"]
+            if row["status"] == "queued":
+                assert n not in queued
+                queued[n] = row
+            elif n not in listed:
+                assert row == woken[n] and row["status"] == "completed"
+                # A returned detail must already be pinned before the next
+                # list. A lost response cannot have created a completion.
+                assert (completion(ctx, row) is not None) == (n == 10)
+                listed[n] = row
         if (os.getpid() == parent_pid and endpoint.endswith(("/actions/runs/10", "/actions/runs/11"))
                 and rows["status"] == "completed"):
-            delayed = root / ("lagging-detail-" + str(rows["id"]))
+            n = rows["id"]
+            if n not in listed:
+                assert n in queued and n in s.events and n not in woken and completion(ctx, rows) is None
+                woken[n] = rows
+                if n == 11:
+                    raise Blocked("native-read-unavailable")
+                return rows
+            # In both lanes lose the first detail after the completed
+            # list. Check the exact original before allowing that GET.
+            delayed = root / ("lagging-detail-" + str(n))
             if not delayed.exists():
-                pins = [decode(p.read_bytes()) for p in (ctx.home / "jobs").glob("*/completed.json")]
-                assert [p["updated_at"] for p in pins if p["id"] == rows["id"]] == [rows["updated_at"]]
+                assert listed[n] == rows and completion(ctx, rows)["updated_at"] == rows["updated_at"]
                 put(delayed, wire(rows))
                 raise Blocked("native-read-unavailable")
         # The pre-merge check re-reads an already completed run before it
@@ -1523,6 +1559,7 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
             assert result["integration_ref"] == fingerprint(s.c["integration"])
         assert result["candidate"] == s.head and s.head != s.main
         assert s.events == [10, 11] and s.writes == ["seed", "push", "pr", "merge"]
+        assert list(queued) == list(woken) == list(listed) == s.events
         assert [decode((root / ("lagging-detail-" + str(n))).read_bytes())["event"]
                 for n in s.events] == ["pull_request", "push"]
         assert decode((root / "lagging-activity").read_bytes())["after"] == s.main

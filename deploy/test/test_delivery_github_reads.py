@@ -110,6 +110,87 @@ class ReadFailures(unittest.TestCase):
                 github.repo_api(self.ctx, "/pulls/9/merge", method="PUT", data={})
             self.child.assert_called_once()
 
+    def test_mixed_diagnostics_cannot_be_reduced_to_an_http_code(self):
+        bad = "github-read-failed"
+        pairs = (
+            (b"gh: HTTP 503\nx509: certificate signed by unknown authority", b"", bad),
+            (b"gh: x509: certificate error\nHTTP 502", b"", bad),
+            (b"gh: HTTP 500: unknown error", b"", bad),
+            (b"unknown failure (HTTP 404)", b"", bad),
+            (b"gh: Gateway Timeout (HTTP 504)", b"gh: other failure", bad),
+            (b"gh: HTTP 503", b'{"status":"503","message":"unknown error"}', bad),
+            (b"gh: HTTP 502", b'{"status":502,"status":502}', bad),
+            (b"HTTP 404", b'{"message":"Not Found","errors":[]}', bad),
+            (b"HTTP 500", b'{"status":', bad),
+            (b"HTTP 503", b"private-response", bad),
+            (b"HTTP 504\nHTTP 504", b"", bad),
+            (b"HTTP 502", b"HTTP 503", bad),
+            (b"HTTP 503", b"gh: Forbidden (HTTP 403)", "github-auth"),
+            (b"gh: Bad credentials\nHTTP 500", b"", "github-auth"),
+            (b"HTTP 502\nAPI rate limit exceeded", b"", "github-quota"),
+            (b"HTTP 503", b'{"status":429}', "github-quota"),
+        )
+        for index, (error, output, reason) in enumerate(pairs):
+            for result in (self.reply(stderr=error, stdout=output), self.reply(0, stderr=error, stdout=output),
+                           subprocess.TimeoutExpired("offline", 1, output=output, stderr=error)):
+                with self.subTest(index=index, code=getattr(result, "returncode", "timeout")):
+                    self.child.reset_mock()
+                    self.child.side_effect = [result, self.reply(0, stdout=b"{}")]
+                    with self.assertRaises(Blocked) as stopped:
+                        github.repo_api(self.ctx, "/actions/runs/44")
+                    self.assertEqual((str(stopped.exception), stopped.exception.details), (reason, {}))
+                    self.child.assert_called_once()
+
+    def test_unambiguous_http_failure_and_matching_api_envelope_are_temporary(self):
+        missing = b'{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
+        pure = (self.reply(stderr=b"gh: Not Found (HTTP 404)", stdout=missing),
+                self.reply(stderr=b"gh: HTTP 500: Internal Server Error"),
+                self.reply(stderr=b"HTTP/2 502 Bad Gateway"),
+                self.reply(stderr=b"gh: Unavailable (HTTP 503)"),
+                self.reply(stderr=b"HTTP 504", stdout=b'{"status":504,"message":"Gateway Timeout"}'),
+                subprocess.TimeoutExpired("offline", 1, stderr=b"HTTP 502"))
+        for result in pure:
+            self.child.side_effect = [result]
+            with self.subTest(result=result), self.assertRaisesRegex(Blocked, "native-read-unavailable"):
+                github.repo_api(self.ctx, "/actions/runs/44")
+
+    def test_watch_progress_and_timeout_are_not_authoritative_results(self):
+        progress = (b"Refreshing run status every 45 seconds. Press Ctrl+C to quit.\n\n"
+                    b"* example CI #9 \xc2\xb7 44\nTriggered via pull_request 2 minutes ago\n\n"
+                    b"JOBS\n* backend (ID 100)\n  * Run tests\n")
+        args = ["run", "watch", "44", "--compact", "--exit-status=false"]
+        cases = ((progress, b"", None), (progress, b"HTTP 418", "github-read-failed"),
+                 (progress + b"gh: unknown failure", b"HTTP 503", "github-read-failed"),
+                 (progress, b"HTTP 502\nbad response", "github-read-failed"),
+                 (progress + b"HTTP 401", b"HTTP 503", "github-auth"),
+                 (progress + b"gh: HTTP 429", b"HTTP 503", "github-quota"))
+        for index, (output, error, reason) in enumerate(cases):
+            for result in (self.reply(0, stdout=output, stderr=error),
+                           subprocess.TimeoutExpired("offline", 1, output=output, stderr=error)):
+                with self.subTest(index=index, timed_out=isinstance(result, subprocess.TimeoutExpired)):
+                    self.child.side_effect = [result]
+                    if not reason and not isinstance(result, subprocess.TimeoutExpired):
+                        self.assertEqual(github.github_command(self.ctx, "gh", args), (result, set()))
+                    else:
+                        with self.assertRaisesRegex(Blocked, reason or "native-read-unavailable"):
+                            github.github_command(self.ctx, "gh", args)
+
+    def test_temporary_watch_must_not_hide_diagnostics_inside_progress(self):
+        progress = (b"* branch CI \xc2\xb7 44\nTriggered via push about 1 minute ago\nJOBS\n"
+                    b"\xe2\x9c\x93 backend in 43s (ID 100)\n* deploy-static (ID 101)\n  * Run tests\n")
+        args = ["run", "watch", "44", "--compact", "--exit-status=false"]
+        for suffix in (b"", b"! unexpected failure", b"* gh: invalid response", b"* backend (ID 100) gh: bad data",
+                       b"Triggered via push 3 minutes ago: transport failed", b"  * test\x00"):
+            for timed_out in (False, True):
+                result = (subprocess.TimeoutExpired("offline", 1, output=progress + suffix, stderr=b"gh: HTTP 502")
+                          if timed_out else self.reply(stderr=b"gh: HTTP 502", stdout=progress + suffix))
+                reason = ("github-read-failed" if suffix else
+                          "native-event-unavailable" if timed_out else "native-read-unavailable")
+                with self.subTest(suffix=suffix, timed_out=timed_out), self.assertRaisesRegex(Blocked, reason):
+                    self.child.side_effect = [result]
+                    reply, codes = github.github_command(self.ctx, "gh", args)
+                    github.check_read(reply, codes, watch=True)
+
     def test_only_recognizable_transport_diagnostics_are_temporary_without_http(self):
         reset = b"read: connection reset by peer"
         failures = (
@@ -151,11 +232,14 @@ class ReadFailures(unittest.TestCase):
             return self.reply(0, stdout=wire(provider.api(ctx, endpoint)))
         self.child.side_effect = read
         for code, reason in ((403, "github-auth"), (429, "github-quota"), (418, "github-read-failed"),
-                             (503, "native-read-unavailable")):
+                             (503, "github-read-failed")):
             log = self.reply(stdout=b"private-response", stderr=f"gh: HTTP {code}".encode())
             with self.assertRaises(Blocked) as denied:
                 github.verify_red_build(ctx)
             self.assertEqual((str(denied.exception), denied.exception.details), (reason, {}))
+        log = self.reply(stderr=b"gh: HTTP 503")
+        with self.assertRaisesRegex(Blocked, "native-read-unavailable"):
+            github.verify_red_build(ctx)
         raw = b"test output: HTTP 403, HTTP 418 and rate limit\n" + public_samples.build_log(ctx.baseline["index"])
         log = self.reply(0, stdout=raw, stderr=b"gh: HTTP 418")
         with self.assertRaisesRegex(Blocked, "github-read-failed"):

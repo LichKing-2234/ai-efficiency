@@ -151,12 +151,12 @@ run_public_rehearsal() {
 1. 先核[新引用适用规则](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch)、经典保护、真实默认头和两条引用的活动、双向历史 PR 与运行。`main` 必须保留管理员约束、四项 Actions 检查和禁止强推、删除。现有主线保护不能推定适用于新分支。候选必须无适用保护。`server` 要求集成分支已有精确的经典严格保护及四项 Actions 检查。歧义模式、额外有效规则集或保护漂移即停。不更改任何规则。
 2. 实跑前核独占、工作流、费用、制品和现场。先按签准摘要实测红版。经原生实施、独立评审、一次构建、独立验物、验收与裁定后，才可把控制起点推到集成分支和最终候选推到候选分支。两名初审分别检查全部公开差异，裁定人另在本机报告绑定 `publication={commit,tree,base,paths,diff}`，每次 GitHub 写前重取。路径、提交和新增内容检查只能辅助审查，不能自动证明没有泄密。PR 与合入消息只使用固定文本及公开版本信息。
 3. 创建集成分支的初始化推送单独按创建活动核对，作业会跳过，绝不能当作合后检查。仅本单普通 PR 的[测试合并提交](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)可用于首轮。须双亲为控制起点和候选、树与候选相同。合入前复核两条引用、PR、运行、检查套件和真实检出。只调用[锁定头提交的普通 squash](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)。GitHub 不提供基线原子比较，最后一次读取和写入仍有竞争窗口。不能独立排除其他写入者或重定向 PR 时不得签发或执行。
-4. `read-main` 在本模式读真实演练集成头，核 PR、操作者、候选未动、完整活动、唯一父提交为控制起点且树与候选相同。已确认合入但[活动索引](https://docs.github.com/en/rest/repos/repos#list-repository-activities)暂缺时，只在原收件窗口内按同一请求只读对账。必须等到原创建记录和唯一不同 ID 的 `pr_merge` 同时匹配。`main-ci` 只接此次 squash 后的独立自然 push。两轮各自核首次运行、工作流 ID、版本、顺序、操作者、四个标准作业及其必需步骤。按[自然 CI 原件迟到](ae-private-controller.md#自然-ci-原件迟到)规则，先固定列表中首见的可信完成记录，详情或 `backend ae-cli frontend deploy-static` 暂缺时仅在原时窗内自动重查。四项齐全后以最后作业完成时间核收件和独立封印。逾期、跳过、重跑、红灯、漂移或复用即停。
+4. `read-main` 在本模式读真实演练集成头，核 PR、操作者、候选未动、完整活动、唯一父提交为控制起点且树与候选相同。已确认合入但[活动索引](https://docs.github.com/en/rest/repos/repos#list-repository-activities)暂缺时，只在原收件窗口内按同一请求只读对账。必须等到原创建记录和唯一不同 ID 的 `pr_merge` 同时匹配。`main-ci` 只接此次 squash 后的独立自然 push。两轮各自核首次运行、工作流 ID、版本、顺序、操作者、四个标准作业及其必需步骤。按[自然 CI 原件迟到](ae-private-controller.md#自然-ci-原件迟到)规则，在下一次读取前固定列表或详情中最先核实的完成记录。排队和监听唤醒本身都不能证明完成。运行索引、详情或 `backend ae-cli frontend deploy-static` 暂缺时仅在原时窗内自动重查。四项齐全后以最后作业完成时间核收件和独立封印。逾期、跳过、重跑、红灯、漂移或复用即停。
 5. 仅两轮都通过后，才在原单内晋级同一候选摘要、按原探针实测、另派独验、恢复同一红版摘要和配置并复验，最后核收口及其他资源不变。成功结果为 `public-rehearsal-restored-and-closed`。失败、拒签或写入结果未知时保留现场，只查原操作，不重放、不自动删除公开引用，不代表已恢复或取得部署权限。
 
 公开模式沿用[合入、读回和推送的时钟](ae-private-controller.md#合入读回和推送的时钟)。活动秒可晚于 `merged_at`。同一 `read-main` 任一端等过活动，原合入时间加 300 秒的上界即固定，补齐、重启和重取封印均不能延期。首次即读到完整历史的独立读回按本次核完原件的时刻起算。运行很久的自然 push 仍按本轮最后作业完成时间核验。
 
-两端共用[GitHub 读取失败规则](ae-private-controller.md#github-读取失败)。权限拒绝、认证失败、限流或无法分类的错误立即停止。`gh run watch` 即使退出 0 也要核诊断，未知 HTTP 错误不能改查详情后放行。干净唤醒须重核同一运行的真实结论。已固定完成事实的运行遇到可辨认的连接重置时，两端仅能在原窗口内核对同一 ID。
+两端共用[GitHub 读取失败规则](ae-private-controller.md#github-读取失败)。权限拒绝、认证失败、限流或无法分类的错误立即停止。`gh run watch` 即使退出 0 或超时也要核对两路输出，临时 HTTP 状态与证书错误或不明诊断并存时不得重查放行。干净唤醒须重核同一运行的真实结论。已固定完成事实的运行遇到单一可辨的短时读取故障时，两端仅能在原窗口内核对同一 ID。
 
 执行和独立批准都遵守[同一请求的停止与恢复](ae-private-controller.md#同一请求的停止与恢复)。已记录拒绝或无效原件后，`--resume` 不能再次查询以改判、继续写入或补签。合入事实、原始终态和拒绝时刻分别留在私有日志。仅丢回包或干净中断时，按原身份、版本、时窗和写意图核对原件。不得把日志、订单或授权信息放入公开材料。
 

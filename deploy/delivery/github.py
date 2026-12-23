@@ -40,9 +40,9 @@ def github_command(ctx, name, args, **options):
     return result, github_status(name, result, watch=watch) if result.returncode or name == "gh" else set()
 
 
-def check_read(result, codes):
+def check_read(result, codes, *, watch=False):
     if result.returncode:
-        require(temporary_github_read(result, codes), "github-read-failed")
+        require(temporary_github_read(result, codes, watch=watch), "github-read-failed")
         raise Blocked("native-read-unavailable")
 
 
@@ -782,7 +782,7 @@ class Github:
             if exc.reason == "native-read-unavailable":
                 return  # bounded watch ended, reconcile before reattaching
             raise
-        check_read(r, codes)
+        check_read(r, codes, watch=True)
         run = self.detail(op.args["trigger"], timestamp(pinned["created_at"]), number, pinned["workflow_id"])
         require(self.retain_run(run), "native-event-unavailable")
         # Exit is a wake-up, not success. Read all four jobs and the commit again.

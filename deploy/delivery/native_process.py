@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .common import Blocked, require, sha256
+from .common import Blocked, decode, require, sha256
 
 
 def program(ctx, name):
@@ -60,7 +60,9 @@ def github_status(name, result, *, watch=False):
     stdout = getattr(result, "stdout", None) or b""
     code = getattr(result, "returncode", None)
     error = stderr.lower()
-    if watch or code != 0:
+    # A contradictory zero exit can include an explicit denial in the
+    # companion gh error response. Clean API data and build logs stay opaque.
+    if watch or code != 0 or (stderr and re.match(rb"(?i)\s*(?:gh:|http[ /]|\{)", stdout)):
         error += b"\n" + stdout.lower()
     codes = set(re.findall(rb"\bhttp(?:/[\d.]+)?(?: (?:status(?: code)?|error))?[:\s]+(\d{3})\b", error))
     codes.update(re.findall(rb'"status"\s*:\s*"?(\d{3})\b', error))
@@ -81,31 +83,95 @@ def github_status(name, result, *, watch=False):
     # A watch can interleave CLI diagnostics and progress on the same pipe.
     if name == "gh" and code == 0 and (codes or stderr):
         raise Blocked("github-read-failed") from None
-    if watch and code in (0, None) and re.search(rb"(?im)^\s*(?:gh|error|fatal):", stdout):
+    if watch and code == 0 and re.search(rb"(?im)^\s*(?:gh:|error:|fatal:|[\w./-]+:[ \t]+\S)", stdout):
         raise Blocked("github-read-failed") from None
     return codes
 
 
-def temporary_github_read(result, codes):
+TEMPORARY_HTTP = {
+    b"404": (b"not found",),
+    b"500": (b"internal server error", b"server error"),
+    b"502": (b"bad gateway",),
+    b"503": (b"service unavailable", b"unavailable"),
+    b"504": (b"gateway timeout",),
+}
+
+
+def http_diagnostic(line, code):
+    """Match the whole gh diagnostic. A status anywhere in a message isn't sufficient."""
+    line = line.lower().removeprefix(b"gh: ")
+    line = re.sub(rb"^failed to (?:get|fetch) (?:run|jobs): ", b"", line)
+    line = re.sub(rb" \(https://api\.github\.com/[^()\s]+\)$", b"", line)
+    reasons = TEMPORARY_HTTP[code]
+    if any(line == reason + b" (http " + code + b")" for reason in reasons):
+        return True
+    match = re.fullmatch(rb"http(?:/\d+(?:\.\d+)?)?(?: (?:status(?: code)?|error))?[: ]+(\d{3})(?::? (.+))?", line)
+    return bool(match and match[1] == code and (not match[2] or match[2] in reasons))
+
+
+def api_error_body(raw, code):
+    """gh api can emit both a diagnostic and the corresponding JSON response."""
+    try:
+        obj = decode(raw)
+        return (type(obj) is dict and set(obj) <= {"message", "status", "documentation_url"}
+                and ("message" in obj or "status" in obj)
+                and str(obj.get("status", code.decode())) == code.decode()
+                and ("message" not in obj or type(obj["message"]) is str
+                     and obj["message"].lower().encode() in TEMPORARY_HTTP[code])
+                and ("documentation_url" not in obj or type(obj["documentation_url"]) is str
+                     and re.fullmatch(r"https://docs\.github\.com/[\w./#-]+", obj["documentation_url"]) is not None))
+    except (Blocked, ValueError, RecursionError):
+        return False
+
+
+def watch_progress(raw):
+    """Only compact progress may accompany a watch timeout or a temporary HTTP error."""
+    try:
+        rows = raw.decode("utf-8").splitlines()
+    except UnicodeError:
+        return False
+    # A leading symbol alone does not distinguish progress from a warning.
+    # Match run and job identifiers, indented steps and ordinary refresh lines.
+    return all(not row or row.isprintable() and re.fullmatch(
+        r"Refreshing run status every \d+ seconds?\. Press Ctrl\+C to quit\."
+        r"|Triggered via (?:pull_request|push) [a-z0-9 ]+|JOBS|ANNOTATIONS"
+        r"|[*X✓!-] [^:]+ (?:· \d+|\(ID \d+\))|  [*X✓!-] [^:]+", row) for row in rows)
+
+
+def temporary_github_read(result, codes, *, watch=False):
     """A failure needs affirmative evidence of a missing or transient read."""
     timeout = isinstance(result, subprocess.TimeoutExpired)
     if not timeout and result.returncode != 1:
         return False
+    stderr = (getattr(result, "stderr", None) or b"").strip()
+    stdout = (getattr(result, "stdout", None) or b"").strip()
     if codes:
-        return len(codes) == 1 and codes <= {b"404", b"500", b"502", b"503", b"504"}
-    if timeout and not (result.stderr or b"").strip():
-        return True
+        if len(codes) != 1 or not codes <= TEMPORARY_HTTP.keys():
+            return False
+        code, = codes
+        if stderr and not http_diagnostic(stderr, code):
+            return False
+        if not stdout:
+            return bool(stderr)
+        if not stderr and http_diagnostic(stdout, code):
+            return True
+        if watch:
+            return bool(stderr) and watch_progress(stdout)
+        return api_error_body(stdout, code)
+    if timeout and not stderr:
+        return not stdout or watch and watch_progress(stdout)
     # No HTTP response. Only accept a single recognizable network diagnostic
     # from gh, never a body, an arbitrary error or an ambiguous partial read.
     return not getattr(result, "stdout", None) and re.fullmatch(
         rb'(?:gh: )?(?:(?:get|post) "https://api\.github\.com/[^"\s]*": )?'
         rb'(?:(?:read|write|dial) tcp \S+: )?(?:(?:read|write): )?'
         rb'(?:connection reset(?: by peer)?|connection timed out|i/o timeout|net/http: tls handshake timeout)',
-        (getattr(result, "stderr", None) or b"").strip().lower()) is not None
+        stderr.lower()) is not None
 
 
 def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
     env = environment(name)
+    watch = name == "gh" and args[:2] == ["run", "watch"]
     if name in ("gh", "git"):
         env.update(transport_environment(ctx))
     if transport:
@@ -117,10 +183,14 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
                                 capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         if name in ("gh", "git"):
-            codes = github_status(name, error, watch=name == "gh" and args[:2] == ["run", "watch"])
+            codes = github_status(name, error, watch=watch)
             # A git transport can emit ordinary transfer progress on stderr.
-            if (name == "gh" or codes) and not temporary_github_read(error, codes):
+            if (name == "gh" or codes) and not temporary_github_read(error, codes, watch=watch):
                 raise Blocked("github-read-failed") from None
+            if watch and (codes or (error.stderr or b"").strip()):
+                # Transport failures consume the bounded retry budget. Only a
+                # plain timeout ends the watch interval without spending it.
+                raise Blocked("native-event-unavailable") from None
         raise Blocked("native-read-unavailable") from None
     except OSError:
         if name in ("gh", "git"):
@@ -128,5 +198,5 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
         raise Blocked("native-read-unavailable") from None
     # Even a direct caller must never receive an access-denied response.
     if name == "gh" or (name == "git" and result.returncode):
-        github_status(name, result, watch=name == "gh" and args[:2] == ["run", "watch"])
+        github_status(name, result, watch=watch)
     return result
