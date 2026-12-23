@@ -1955,7 +1955,9 @@ class ReleaseProofs(unittest.TestCase):
 
         run = self.runbook
         run.args = SimpleNamespace(status=False)
-        request = {"op": "perform", "request": {"action": "measure"}}
+        now = int(time.time())
+        request = {"op": "perform", "request": {"action": "measure", "until": None},
+                   "approval": {"issued_at": now, "expires_at": now + 60}}
         for i, raw in enumerate((b"{}\n\n", b"{}\nx", b"{}\n{}\n", b"x" * 256, b"{", b"")):
             a, b = socket.socketpair()
             with self.subTest(i=i), a, b, locked(run.root / str(i), create=True) as log, \
@@ -1989,6 +1991,80 @@ class ReleaseProofs(unittest.TestCase):
             run.deadline = time.monotonic() + 0.1
             with self.assertRaises((Blocked, TimeoutError)):
                 run.exchange(a, {"op": "authorize"})
+
+    def timed_handoff(self, step, until, now, *, persist=None, record=None, reason=None):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from delivery.common import Blocked
+
+        run = copy.deepcopy(self.runbook)
+        run.scope.update(lane="test", authority=sha("issuer"))
+        run.order = {"lane": "test"}
+        run.head, run.steps, run.cursor = sha("v1"), 0, 0
+        run.args = SimpleNamespace(status=False, max_steps=1)
+        run.authority = run.adapter = None
+        run.record = record
+        run.guard = run.receive_previous = lambda: None
+        path = run.root / step
+        # Advance only when the journal builds the event, after preflight.
+        with locked(path, create=not path.exists()) as log, \
+                patch("delivery.flow.time.time", return_value=now), \
+                patch("delivery.journal.time") as clock:
+            clock.time.return_value = now if persist is None else persist
+            run.journal = log
+            if not log.events:
+                log.append("open", {}, at=90)
+            run.consume("open")
+            try:
+                result = run.external(step, {}, until=until, human=True)
+            except Blocked as error:
+                self.assertEqual(error.reason, reason)
+            else:
+                self.assertIsNone(reason)
+                self.assertIsNone(result)
+            return log.events
+
+    def test_challenge_expires_at_issue_before_sent(self):
+        for step in ("recheck", "publish"):
+            with self.subTest(step=step):
+                initial = self.timed_handoff(step, 100, 99, reason="approval-required")
+                key = fingerprint(initial[-1]["data"])
+                permit = dict(request=key, actor=sha("actor"), issuer=sha("issuer"), decision="authorize",
+                              method="fixture", issued_at=99, expires_at=120, evidence=sha("permission"))
+                events = self.timed_handoff(step, 100, 99, persist=100, record=permit)
+                self.assertEqual(events, [*initial, dict(previous=fingerprint(initial[-1]), action="expired",
+                                                       at=100, data=key)])
+                self.assertEqual(self.timed_handoff(step, 100, 150), events)
+
+    def test_approval_expires_at_issue_and_can_be_replaced_before_sent(self):
+        for step, until in (("recheck", 110), ("publish", 110), ("measure", None)):
+            with self.subTest(step=step):
+                initial = self.timed_handoff(step, until, 99, reason="approval-required")
+                key = fingerprint(initial[-1]["data"])
+                old = dict(request=key, actor=sha("actor"), issuer=sha("issuer"), decision="authorize",
+                           method="fixture", issued_at=99, expires_at=100, evidence=sha("old"))
+                self.assertEqual(self.timed_handoff(step, until, 99, persist=100, record=old,
+                                                    reason="expired-flow-approval"), initial)
+                new = dict(old, issued_at=100, expires_at=110, evidence=sha("new"))
+                sent = self.timed_handoff(step, until, 100, persist=109, record=new, reason="original-required")
+                self.assertEqual(sent, [*initial, dict(previous=fingerprint(initial[-1]), action="sent",
+                                                      at=109, data=new)])
+                self.assertEqual(self.timed_handoff(step, until, 111, reason="original-required"), sent)
+
+    def test_expiry_during_sent_sync_never_transmits_a_late_perform(self):
+        from unittest.mock import patch
+        from delivery.common import Blocked
+
+        for until, end, reason in ((100, 110, "expired-challenge"), (None, 100, "expired-flow-approval")):
+            local, peer = socket.socketpair()
+            with self.subTest(until=until), local, peer, patch("delivery.flow.time.time", return_value=100):
+                self.runbook.deadline = time.monotonic() + 1
+                perform = dict(op="perform", request=dict(until=until), approval=dict(issued_at=99, expires_at=end))
+                with self.assertRaisesRegex(Blocked, reason):
+                    self.runbook.exchange(local, perform)
+                peer.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(1)
 
     def test_push_ci_requires_its_own_fresh_four_jobs(self):
         from delivery.common import Blocked

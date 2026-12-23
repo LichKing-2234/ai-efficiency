@@ -184,6 +184,13 @@ class Flow:
         if not direct:
             check_idle(sock)
         sock.settimeout(self.remaining())
+        if direct:
+            # A durable sent fence survives even if syncing it took the
+            # remaining window. Never send a late perform or retry that fence.
+            now = int(time.time())
+            until, approval = obj["request"]["until"], obj["approval"]
+            require(until is None or now < until, "expired-challenge")
+            require(approval["issued_at"] <= now < approval["expires_at"], "expired-flow-approval")
         sock.sendall(request)
         if direct:
             # Distinguish zero bytes from an interrupted read. Do not consume
@@ -354,9 +361,9 @@ class Flow:
         require(self.peek() or self.stop_cursor == len(self.stops.events), "flow-history-conflict")
         return data, event["at"]
 
-    def append(self, action, data):
+    def append(self, action, data, *, at=None, validate=None):
         require(self.peek() is None and not self.args.status, "flow-history-conflict")
-        self.journal.append(action, data)
+        self.journal.append(action, data, at=at, validate=validate)
 
     def current_head(self):
         return self.journal.events[self.cursor]["previous"] if self.peek() else self.journal.head
@@ -448,8 +455,8 @@ class Flow:
         # even if the operator comes back after the challenge window.
         if until is None:
             return False
-        if self.peek() is None and time.time() >= until:
-            self.append("expired", key)
+        if self.peek() is None and (at := int(time.time())) >= until:
+            self.append("expired", key, at=at)
             self.record = None  # Only an input for this newly expired request.
         if self.peek() != "expired":
             return False
@@ -495,19 +502,29 @@ class Flow:
                 approval = self.manual()
             self.guard()
             self.receive_previous()
-            now = int(time.time())
             if self.expired(key, until):
                 return None
-            self.authorize(approval, key, requested, human, now)
-            require(approval["actor"] not in independent, "non-independent-actor")
-            require(digest(approval["evidence"]) not in self.spent | self.facts, "reused-evidence")
             # Approval can take time. Check both channels at the last point
             # where we can still stop without creating an issued action.
             if self.adapter:
                 check_idle(self.authority)
                 check_idle(self.adapter)
-            # The durable send fence precedes the first byte to the executor.
-            self.append("sent", approval)
+
+            def prepare_issue(event):
+                # Journal has assigned the event time but has not hashed or
+                # written anything yet. Only one transition can be committed.
+                at = event["at"]
+                require(at >= self.journal.events[-1]["at"], "flow-clock-regressed")
+                if until is not None and at >= until:
+                    event.update(action="expired", data=key)
+                    return
+                self.authorize(approval, key, requested, human, at)
+                require(approval["actor"] not in independent, "non-independent-actor")
+                require(digest(approval["evidence"]) not in self.spent | self.facts, "reused-evidence")
+
+            self.append("sent", approval, validate=prepare_issue)
+            if self.expired(key, until):
+                return None
         approval, sent = self.consume("sent")
         require(until is None or sent < until, "expired-challenge")
         self.authorize(approval, key, requested, human, sent)
