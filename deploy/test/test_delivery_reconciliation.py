@@ -262,7 +262,7 @@ fi
         self.assertEqual(decode(merge.read("merge.json"))["sha"], self.landed)
         self.assertNotIn("merge-response.json", merge.items)
 
-    def assert_stopped_after_restart(self, expected, reads, verify, *, crash=False):
+    def assert_stopped_after_restart(self, expected, reads, verify, *, crash=False, elapsed=1):
         failed_at = self.clock
         result = self.ctx.root / "first-reason"
         pid = os.fork()
@@ -285,7 +285,7 @@ fi
         originals = {p: sha256(p.read_bytes()) for p in self.ctx.home.rglob("*") if p.is_file()}
         with operations.ledger(self.ctx, "driver") as driver:
             self.assertEqual(driver.events[-1]["action"], ("advance" if verify else "waiting") if crash else "stop")
-        self.clock += 1
+        self.clock += elapsed
         try:
             self.drive_accepted(self.tick, resume=True)
         except Blocked as error:
@@ -650,6 +650,101 @@ fi
         with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
             controller.settle(self.ctx, self.key)
 
+    def missing_at_cutoff(self, action, *, verify=False, crash=False):
+        """The only missing read in the child is already green in the reopening process."""
+        reads = self.ctx.root / "last-read"
+        parent = os.getpid()
+        def visible():
+            with reads.open("a") as stream:
+                stream.write(action + "\n")
+            return os.getpid() == parent
+        if action in ("pr-ci", "main-ci"):
+            self.prepare_ci(action == "main-ci", False)
+            self.lookup = dict(self.seal, op="original")
+            # Align the last job and run clock so a second read in this same
+            # second would still be inside both windows without a durable stop.
+            for item in self.jobs:
+                item["completed_at"] = samples.iso(self.began)
+            if verify:
+                controller.settle(self.ctx, self.key)
+            else:
+                with operations.ledger(self.ctx, "executor") as log:
+                    operations.Queue(self.ctx, log).last.issue("observe")
+            self.clock = self.began + 300
+            self.replies["jobs"] = lambda: dict(total_count=4, jobs=self.jobs if visible() else self.jobs[:3])
+        else:
+            self.prepare_landing(action == "read-main", verify)
+            self.clock = self.start + 300
+            def get(ctx, path, **kw):
+                if path.startswith("/activity?") and not visible():
+                    return [self.seed]
+                return self.get(ctx, path, **kw)
+            self.stack.enter_context(patch.object(github, "repo_api", side_effect=get))
+        job = self.assert_stopped_after_restart("stale-flow-receipt", reads, verify, crash=crash, elapsed=0)
+        self.assertEqual(job.action, action)
+        self.assertEqual(list(job.issued), [operations.EFFECTS[action]])
+        if action == "read-main":
+            self.assertIn("main-activity.json", job.previous("integrate").items)
+            self.assertEqual("main-activity.json" in job.items, verify)
+        else:
+            self.assertIn("merge.json" if action == "integrate" else "completed.json", job.items)
+        self.assertEqual(bool(job.terminal), verify)
+
+    def test_read_main_missing_at_cutoff_cannot_reopen_in_the_same_second(self):
+        self.missing_at_cutoff("read-main")
+
+    def test_read_main_authority_refuses_before_losing_the_cutoff_reply(self):
+        self.missing_at_cutoff("read-main", verify=True, crash=True)
+
+    def test_unacknowledged_merge_with_missing_activity_keeps_its_stop_and_write_fence(self):
+        self.missing_at_cutoff("integrate", crash=True)
+
+    def test_merge_verification_missing_at_cutoff_cannot_reopen_in_the_same_second(self):
+        self.missing_at_cutoff("integrate", verify=True)
+
+    def test_pr_jobs_missing_at_cutoff_cannot_reopen_in_the_same_second(self):
+        self.missing_at_cutoff("pr-ci")
+
+    def test_push_job_verification_missing_at_cutoff_cannot_reopen_in_the_same_second(self):
+        self.missing_at_cutoff("main-ci", verify=True)
+
+    def test_pending_seal_reaches_cutoff_between_channel_reply_and_next_wait(self):
+        self.prepare_landing(True, True)
+        self.clock = self.start + 299
+        self.history = [self.seed]
+        serve = controller.serve
+        def reply(*args):
+            serve(*args)
+            self.assertEqual(decode(self.replies_sent[-1]), {"refused": "native-evidence-pending"})
+            self.clock += 1
+        with patch.object(controller, "serve", side_effect=reply), self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            self.drive_accepted(self.fail)
+        self.assertEqual(self.clock, self.start + 300)
+        self.assert_expired_seal()
+
+    def test_seal_wait_budget_is_final_even_if_the_provider_clock_stalls(self):
+        self.prepare_landing(True, True)
+        self.clock = self.start + 2
+        self.history = [self.seed]
+        waits = []
+        with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            self.drive_accepted(waits.append)
+        self.assertEqual(sum(waits), 300)
+        self.assert_expired_seal()
+
+    def assert_expired_seal(self):
+        self.history = [self.merged, self.seed]
+        original = controller.adapter(self.ctx, self.lookup)
+        with patch.object(github, "repo_api", wraps=self.get) as read, self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            self.drive_accepted(self.fail, resume=True)
+        read.assert_not_called()
+        self.assertEqual(controller.adapter(self.ctx, self.lookup), original)
+        with operations.ledger(self.ctx, "authority") as auth:
+            self.assertEqual([e["action"] for e in auth.events if e["data"].get("request") == self.key],
+                             ["approved", "activity-wait", "refused"])
+            self.assertEqual(auth.events[-1]["at"], self.clock)
+            self.assertEqual(auth.events[-1]["data"]["reason"], "stale-flow-receipt")
+
     def test_read_main_cannot_complete_after_the_same_read_waited_past_its_window(self):
         self.interrupted_read(1, 302)
 
@@ -694,6 +789,16 @@ fi
             self.assertEqual((observed, effects.count("issued"), effects.count("terminal"),
                               approvals.count("approved"), approvals.count("sealed")), (reason, 1, 0, 1, 0))
             return job
+
+    def test_watch_zero_with_go_url_diagnostic_is_not_a_wakeup_after_reopening(self):
+        self.watch_error(0, b"", "github-read-failed", stdout=(
+            b'Get "https://api.github.com/repos/example/project/actions/runs/44": '
+            b'tls: failed to verify certificate: x509: certificate signed by unknown authority\n'))
+
+    def test_watch_late_unknown_stdout_cannot_override_a_pinned_push_after_reopening(self):
+        self.watch_error(0, b"", "github-read-failed", push=True, stdout=(
+            b"Refreshing run status every 45 seconds. Press Ctrl+C to quit.\n\n"
+            b"unclassified error from upstream\n"))
 
     def test_watch_unknown_http_cannot_be_replaced_by_healthy_detail(self):
         self.watch_error(1, b"gh: HTTP 418\n", "github-read-failed")
@@ -1194,8 +1299,14 @@ exit "$(/bin/cat watch-exit)"
         with patch.object(time, "sleep", side_effect=tick), self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
             controller.settle(self.ctx, self.key)
         self.assertEqual(self.clock, before + 295)
-        self.clock += 10
         self.mail = [self.row]
+        with operations.ledger(self.ctx, "executor") as log:
+            self.assertEqual(operations.Queue(self.ctx, log).last.failure, "stale-flow-receipt")
+            self.assertEqual(log.events[-1]["at"], self.clock)
+        with patch.object(orca.Orca, "observe") as read, self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            controller.settle(self.ctx, self.key)
+        read.assert_not_called()
+        self.clock += 10
         with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
             controller.settle(self.ctx, self.key)
 
@@ -1585,6 +1696,9 @@ exit "$(/bin/cat watch-exit)"
             # A known last job ended one second before the run's updated_at.
             self.assertEqual(waits, [1] if verify else [2])
             self.assertEqual(self.clock, self.began + (299 if verify else 300))
+            (self.ctx.root / "failure").write_bytes(b"")
+            with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+                self.drive_accepted(self.fail, resume=True)
             self.assertEqual(reads.read_text().splitlines(), [endpoint]*2)
         else:
             result = self.drive_accepted(wait)
@@ -1596,10 +1710,14 @@ exit "$(/bin/cat watch-exit)"
             self.assertEqual(job.issued, {"observe": self.began + (298 if expire and not verify else 0)})
             self.assertEqual(job.retained_at["completed.json"], job.issued["observe"])
             self.assertEqual(decode(job.read("completed.json"))["updated_at"], self.row["updated_at"])
+            expected = ["approved", "refused"] if verify else ["approved"]
             self.assertEqual([e["action"] for e in auth.events if e["data"].get("request") == self.key],
-                             ["approved"] if expire else ["approved", "sealed"])
+                             expected if expire else ["approved", "sealed"])
             self.assertEqual(bool(job.terminal), verify or not expire)
-            if not expire:
+            if expire:
+                self.assertEqual((auth if verify else log).events[-1]["at"], self.clock)
+                self.assertEqual(auth.events[-1]["data"]["reason"] if verify else job.failure, "stale-flow-receipt")
+            else:
                 self.assertEqual(job.terminal["data"]["completed_at"], self.began-1)
                 self.assertEqual(job.terminal["evidence"], sha256(job.read("completed.json")))
                 self.assertEqual(result["anchor"], sha256(wire(job.terminal)))
@@ -1668,7 +1786,7 @@ exit "$(/bin/cat watch-exit)"
             if args[:2] == ["run", "watch"]:
                 self.assertEqual(args[2], str(self.run_id))
                 self.assertIn("--exit-status=false", args)
-                return subprocess.CompletedProcess([], 0, b"completed", b"")
+                return subprocess.CompletedProcess([], 0, b"Run CI (44) has already completed with 'success'\n", b"")
             return self.github_get(ctx, program, args, **kwargs)
         with operations.ledger(self.ctx, "executor") as log, patch.object(github, "invoke", side_effect=invoke):
             job = operations.Queue(self.ctx, log).last
@@ -1798,7 +1916,7 @@ exit "$(/bin/cat watch-exit)"
             if args[:2] == ["run", "watch"]:
                 self.assertEqual(args[2], str(self.run_id))
                 self.replies["detail"] = dict(self.row, conclusion="failure")
-                return subprocess.CompletedProcess([], 0, b"completed", b"")
+                return subprocess.CompletedProcess([], 0, b"Run CI (44) has already completed with 'failure'\n", b"")
             return self.github_get(ctx, name, args, **kwargs)
         with patch.dict(self.replies, index=dict(total_count=1, workflow_runs=[running]), detail=running), \
                 patch.object(github, "invoke", side_effect=invoke):
@@ -1837,7 +1955,7 @@ exit "$(/bin/cat watch-exit)"
                     self.clock += kw["timeout"]
                     raise Blocked("native-read-unavailable")
                 self.clock = finished + 1
-                return subprocess.CompletedProcess([], 0, b"completed", b"")
+                return subprocess.CompletedProcess([], 0, b"Run CI (45) has already completed with 'success'\n", b"")
             if self.clock < finished:
                 with patch.dict(self.replies, index=dict(total_count=1, workflow_runs=[running]), detail=running):
                     return self.github_get(ctx, program, args, **kw)
@@ -1964,10 +2082,16 @@ exit "$(/bin/cat watch-exit)"
                 self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
             controller.settle(self.ctx, ack["request"])
         self.assertEqual(self.clock, start + 11)
+        with patch.object(github.Github, "observe") as read, self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            controller.settle(self.ctx, ack["request"])
+        read.assert_not_called()
         self.clock += 1
         with operations.ledger(self.ctx, "executor") as log:
             job = operations.Queue(self.ctx, log).last
+            self.assertEqual((job.failure, log.events[-1]["at"]), ("stale-flow-receipt", start + 11))
             with self.assertRaisesRegex(Blocked, "expired-or-unapproved-effect"):
+                operations.validate_permit(self.ctx, job.request, job.approval, self.clock)
+            with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
                 job.issue("merge")
             self.assertFalse(job.issued)
             self.assertFalse((job.path / "issued.json").exists())

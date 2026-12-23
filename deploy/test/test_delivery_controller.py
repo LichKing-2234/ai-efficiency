@@ -1324,8 +1324,17 @@ class SyntheticProviders:
 
     def wake(self, ctx, program, argv, timeout):
         assert program == "gh" and argv[:2] == ["run", "watch"]
-        self.events.append(int(argv[2]))
-        return SimpleNamespace(returncode=0)
+        assert argv[3:] == ["--repo", self.manifest["scm"], "--interval", "45", "--compact", "--exit-status=false"]
+        n = int(argv[2])
+        self.events.append(n)
+        # Cover both non-interactive displays. Neither supplies a CI receipt.
+        if n == 10:
+            output = "Run CI (10) has already completed with 'success'\n"
+        else:
+            output = (f"✓ {self.c['integration']} CI · {n}\nTriggered via push less than a minute ago\n\nJOBS\n"
+                      + "".join(f"✓ {name} in 5s (ID {i})\n" for i, name in enumerate(sorted(JOBS), n*10))
+                      + "\nANNOTATIONS\n! ordinary warning\nbackend: .github#1\n\n")
+        return SimpleNamespace(returncode=0, stdout=output.encode(), stderr=b"")
 
     def api(self, ctx, endpoint, *, method="GET", data=None):
         base = "repos/" + self.manifest["scm"]

@@ -101,13 +101,7 @@ def deciding(log, key, permit, job=None):
         with reading_original():
             yield
     except Blocked as error:
-        if error.reason == "native-evidence-pending" and job and job.action == "read-main":
-            # This peer never changes the executor's terminal or evidence.
-            wait = job.activity_wait()
-            require(wait["until"] == error.details["until"], "native-history-conflict")
-            if log.events[-1]["action"] != "activity-wait":
-                log.append("activity-wait", wait)
-        elif error.reason not in RECOVERABLE:
+        if error.reason not in RECOVERABLE:
             log.append("refused", dict(phase="seal" if job else "authorize", request=key,
                                        approval=permit, operation=job.operation if job else None,
                                        reason=error.reason))
@@ -178,6 +172,25 @@ def sealed_window(ctx, action, terminal):
         return seal["at"], receipt_deadline(job)
 
 
+def seal_original(job):
+    """Decide whether a missing original can still be awaited before answering."""
+    try:
+        original = job.obtain(verify=True)
+        require(original is not None, "native-evidence-pending")
+        return original
+    except Blocked as error:
+        if error.reason == "native-evidence-pending":
+            if job.action == "read-main":
+                # The authority keeps its own cutoff without editing the terminal.
+                log = job.queue.authority
+                wait = job.activity_wait()
+                require(wait["until"] == error.details["until"], "native-history-conflict")
+                if log.events[-1]["action"] != "activity-wait":
+                    log.append("activity-wait", wait)
+            evidence_delay(job.ctx, receipt_deadline(job), 0)
+        raise
+
+
 def authority(ctx, message):
     with ledger(ctx, "authority") as log:
         if message["op"] == "authorize":
@@ -208,8 +221,7 @@ def authority(ctx, message):
                     # Do not contact the provider again after the original
                     # receipt window. A slow read is checked again below.
                     require(int(time.time()) <= receipt_deadline(job), "stale-flow-receipt")
-                    original = job.obtain(verify=True)
-                    require(original is not None, "native-evidence-pending")
+                    original = seal_original(job)
                     require(canonical(original) == canonical(job.terminal), "unanchored-original")
                     # Sample the authority clock only after its own complete provider read.
                     at = int(time.time())
@@ -359,23 +371,46 @@ def summary(output, ctx, log):
     return result
 
 
-def wait_for_evidence(ctx, until, slept):
+def evidence_delay(ctx, until, slept):
     """Bound both wall time across restarts and total sleeps if the clock stalls."""
     deadline = min(until, ctx.policy["expires_at"] - 1)
     remaining = min(MAX_AGE - slept, deadline - int(time.time()))
     require(remaining > 0, "stale-flow-receipt")
-    pause = min(remaining, 30, slept + 2)
-    time.sleep(pause)
-    return slept + pause
+    return min(remaining, 30, slept + 2)
 
 
-def settle(ctx, key):
-    """Run an accepted job outside the timed flow call. Only events and reads can wake it."""
+def seal_delay(ctx, key, slept):
+    """Recheck under the same decision lock after crossing the channel boundary."""
+    with ledger(ctx, "authority") as auth, ledger(ctx, "executor") as exe:
+        check_authority(auth)
+        job = Queue(ctx, exe, read_only=True, authority=auth).last
+        last = auth.events[-1]
+        require(job and job.key == key and job.terminal and last["action"] in ("approved", "activity-wait")
+                and last["data"]["request"] == key and approved(auth, key, job.permit) == job.approval,
+                "missing-native-original")
+        with deciding(auth, key, job.permit, job):
+            return evidence_delay(ctx, receipt_deadline(job), slept)
+
+
+@contextmanager
+def executing(ctx, key):
+    """Keep the decision fence around both provider reads and their retry decisions."""
     with ledger(ctx, "executor") as log:
         queue = Queue(ctx, log)
         job = queue.last
         require(job and job.key == key, "wrong-native-acceptance")
         job.check_failure()
+        try:
+            yield job
+        except Blocked as error:
+            if error.reason not in RECOVERABLE:
+                job.write("blocked", error.reason)
+            raise
+
+
+def settle(ctx, key):
+    """Run an accepted job outside the timed flow call. Only events and reads can wake it."""
+    with executing(ctx, key) as job:
         retries = 0
         slept = 0
         while not job.terminal:
@@ -406,14 +441,14 @@ def settle(ctx, key):
                         require(job.action in ("integrate", "promote"), "wrong-native-acceptance")
                         validate_permit(ctx, job.request, job.approval, int(time.time()))
                         until = min(until, job.approval["expires_at"] - 1)
-                    slept = wait_for_evidence(ctx, until, slept)
+                    delay = evidence_delay(ctx, until, slept)
+                    time.sleep(delay)
+                    slept += delay
                     continue
                 if error.reason in TRANSIENT and retries < 3:
                     retries += 1
                     time.sleep(2 ** retries)
                     continue
-                if error.reason not in RECOVERABLE:
-                    job.write("blocked", error.reason)
                 raise
 
 
@@ -457,16 +492,16 @@ def drive(ctx, args, log):
             # No delay inside the flow alarm and no clock supplied by the peer.
             key = output["request_hash"]
             require(output["head"] == tips["flow"], "wrong-flow-head")
-            with ledger(ctx, "authority") as auth, ledger(ctx, "executor") as exe:
-                job = Queue(ctx, exe, read_only=True, authority=auth).last
-                require(job and job.key == key and job.terminal, "missing-native-original")
-                until = receipt_deadline(job)
-            log.append("waiting", dict(tips=tips, request=key))
+            slept = seal_waits.get(key, 0)
             try:
-                seal_waits[key] = wait_for_evidence(ctx, until, seal_waits.get(key, 0))
+                delay = seal_delay(ctx, key, slept)
             except Blocked as error:
-                reason = error.reason
+                tips, refused = checkpoint(ctx, tips)
+                reason = refused or error.reason
             else:
+                log.append("waiting", dict(tips=tips, request=key))
+                time.sleep(delay)
+                seal_waits[key] = slept + delay
                 current.head = tips["flow"]
                 continue
         if reason in RECONNECT and reconnects < 2 and "flow" in tips:

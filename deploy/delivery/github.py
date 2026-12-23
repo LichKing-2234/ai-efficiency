@@ -14,7 +14,7 @@ from .assurance import git
 from .billing import RUNNER
 from .common import ROOT, Blocked, canonical, commit, decode, fingerprint, require, sha256
 from .flow import wire
-from .native_process import github_status, invoke, program, temporary_github_read
+from .native_process import github_status, invoke, program, temporary_github_read, watch_id
 from .operations import original_deadline, pending_original
 from .private_order import JOBS, WORKFLOW, natural, prefix_of
 from .public_order import RED, RED_TREE, REPOSITORY, REPOSITORY_ID, TITLE, public, validate_baseline, verify_checks
@@ -36,11 +36,11 @@ def activity_record(row):
 def github_command(ctx, name, args, **options):
     """Enforce access stops before any endpoint-specific fallback or retry."""
     result = invoke(ctx, name, args, **options)
-    watch = name == "gh" and args[:2] == ["run", "watch"]
+    watch = watch_id(name, args)
     return result, github_status(name, result, watch=watch) if result.returncode or name == "gh" else set()
 
 
-def check_read(result, codes, *, watch=False):
+def check_read(result, codes, *, watch=None):
     if result.returncode:
         require(temporary_github_read(result, codes, watch=watch), "github-read-failed")
         raise Blocked("native-read-unavailable")
@@ -782,7 +782,7 @@ class Github:
             if exc.reason == "native-read-unavailable":
                 return  # bounded watch ended, reconcile before reattaching
             raise
-        check_read(r, codes, watch=True)
+        check_read(r, codes, watch=str(number))
         run = self.detail(op.args["trigger"], timestamp(pinned["created_at"]), number, pinned["workflow_id"])
         require(self.retain_run(run), "native-event-unavailable")
         # Exit is a wake-up, not success. Read all four jobs and the commit again.

@@ -154,6 +154,59 @@ class ReadFailures(unittest.TestCase):
             with self.subTest(result=result), self.assertRaisesRegex(Blocked, "native-read-unavailable"):
                 github.repo_api(self.ctx, "/actions/runs/44")
 
+    def test_watch_requires_a_clean_stream_including_unprefixed_and_late_errors(self):
+        args = ["run", "watch", "44", "--repo", "example/project", "--interval", "45",
+                "--compact", "--exit-status=false"]
+        progress = b"Refreshing run status every 45 seconds. Press Ctrl+C to quit.\n"
+        url = b'Get "https://api.github.com/repos/example/project/actions/runs/44": '
+        tls = url + b"tls: failed to verify certificate: x509: certificate signed by unknown authority"
+        stop = "github-read-failed"
+        failures = ((tls, stop), (b"unrecognized process output", stop), (url + b"EOF", stop),
+                    (b"unknown failure\n" + tls, stop), (b"permission denied", "github-auth"),
+                    (b"rate limit exceeded", "github-quota"), (tls + b"\nHTTP 503", stop),
+                    (b"HTTP 503\n" + tls, stop), (b"HTTP 502: " + tls, stop),
+                    (b"\xff", stop), (b"Run CI (45) has already completed with 'success'", stop))
+        for index, (failure, reason) in enumerate(failures):
+            for output, error in ((failure, b""), (progress + failure, b""), (progress, failure),
+                                  (failure, b"HTTP 503")):
+                for result in (self.reply(0, stdout=output, stderr=error), self.reply(stdout=output, stderr=error),
+                               subprocess.TimeoutExpired("offline", 1, output=output, stderr=error)):
+                    with self.subTest(index=index, exit_code=getattr(result, "returncode", None)):
+                        self.child.reset_mock()
+                        self.child.side_effect = [result, self.reply(0)]
+                        with self.assertRaises(Blocked) as denied:
+                            reply, codes = github.github_command(self.ctx, "gh", args)
+                            github.check_read(reply, codes, watch=args[2])
+                        self.assertEqual((denied.exception.reason, denied.exception.details), (reason, {}))
+                        self.child.assert_called_once()
+
+    def test_compact_watch_and_already_finished_output_are_hints_for_the_pinned_run(self):
+        # Shapes captured with gh 2.107.0 over a private Unix socket and synthetic data.
+        args = ["run", "watch", "44", "--repo", "example/project", "--interval", "45",
+                "--compact", "--exit-status=false"]
+        refresh = b"Refreshing run status every 45 seconds. Press Ctrl+C to quit.\n\n"
+        header = "example/sub CI · 44\nTriggered via push about 1 minute ago\n\n".encode()
+        jobs = "JOBS\n✓ backend in 1m37s (ID 100)\n".encode()
+        notes = (b"\nANNOTATIONS\n! ordinary warning.\nsecond line\nbackend: .github#1\n\n"
+                 b"- notice\nbackend: deploy/test/example.py#4\n\n")
+        active = refresh + b"* " + header + jobs + b"* deploy-static (ID 103)\n  * Run tests\n" + notes
+        red = b"X " + header + jobs + b"X deploy-static in 1m37s (ID 103)\n  X Run tests\n" + notes
+        green = "✓ ".encode() + header + jobs + notes
+        missing = (b"failed to get annotations: HTTP 503: Service Unavailable "
+                   b"(https://api.github.com/repos/example/project/check-runs/100/annotations)")
+        reset = b'failed to get run: Get "https://api.github.com/repos/example/project/actions/runs/44": read: connection reset by peer'
+        for output in (b"", b"Run CI (44) has already completed with 'success'\n",
+                       b"Run CI (44) has already completed with 'failure'\n", green, red, active + active + green):
+            self.child.side_effect = [self.reply(0, stdout=output)]
+            reply, codes = github.github_command(self.ctx, "gh", args)
+            github.check_read(reply, codes, watch=args[2])
+        for result in (self.reply(stderr=reset), self.reply(stdout=active, stderr=missing),
+                       subprocess.TimeoutExpired("offline", 1, output=active + active)):
+            with self.subTest(code=getattr(result, "returncode", None)), self.assertRaisesRegex(Blocked, "native-read-unavailable"):
+                self.child.side_effect = [result]
+                reply, codes = github.github_command(self.ctx, "gh", args)
+                github.check_read(reply, codes, watch=args[2])
+
     def test_watch_progress_and_timeout_are_not_authoritative_results(self):
         progress = (b"Refreshing run status every 45 seconds. Press Ctrl+C to quit.\n\n"
                     b"* example CI #9 \xc2\xb7 44\nTriggered via pull_request 2 minutes ago\n\n"
@@ -189,7 +242,7 @@ class ReadFailures(unittest.TestCase):
                 with self.subTest(suffix=suffix, timed_out=timed_out), self.assertRaisesRegex(Blocked, reason):
                     self.child.side_effect = [result]
                     reply, codes = github.github_command(self.ctx, "gh", args)
-                    github.check_read(reply, codes, watch=True)
+                    github.check_read(reply, codes, watch=args[2])
 
     def test_only_recognizable_transport_diagnostics_are_temporary_without_http(self):
         reset = b"read: connection reset by peer"

@@ -50,7 +50,14 @@ def transport_environment(ctx):
     return {"HTTPS_PROXY": route, "https_proxy": route}
 
 
-def github_status(name, result, *, watch=False):
+def watch_id(name, args):
+    if name == "gh" and args[:2] == ["run", "watch"]:
+        require(len(args) > 2 and re.fullmatch(r"[1-9]\d*", args[2]), "invalid-native-command")
+        return args[2]
+    return None
+
+
+def github_status(name, result, *, watch=None):
     """Classify GitHub diagnostics, including partial output on timeout.
 
     Only watch produces progress instead of a payload. Never scan successful
@@ -83,7 +90,7 @@ def github_status(name, result, *, watch=False):
     # A watch can interleave CLI diagnostics and progress on the same pipe.
     if name == "gh" and code == 0 and (codes or stderr):
         raise Blocked("github-read-failed") from None
-    if watch and code == 0 and re.search(rb"(?im)^\s*(?:gh:|error:|fatal:|[\w./-]+:[ \t]+\S)", stdout):
+    if watch and code == 0 and not watch_progress(stdout, watch, exited=True):
         raise Blocked("github-read-failed") from None
     return codes
 
@@ -97,10 +104,14 @@ TEMPORARY_HTTP = {
 }
 
 
+def gh_diagnostic(line):
+    return re.sub(rb"^failed to (?:get|fetch) (?:run|jobs|annotations): ", b"",
+                  line.lower().removeprefix(b"gh: "))
+
+
 def http_diagnostic(line, code):
     """Match the whole gh diagnostic. A status anywhere in a message isn't sufficient."""
-    line = line.lower().removeprefix(b"gh: ")
-    line = re.sub(rb"^failed to (?:get|fetch) (?:run|jobs): ", b"", line)
+    line = gh_diagnostic(line)
     line = re.sub(rb" \(https://api\.github\.com/[^()\s]+\)$", b"", line)
     reasons = TEMPORARY_HTTP[code]
     if any(line == reason + b" (http " + code + b")" for reason in reasons):
@@ -124,21 +135,55 @@ def api_error_body(raw, code):
         return False
 
 
-def watch_progress(raw):
-    """Only compact progress may accompany a watch timeout or a temporary HTTP error."""
+def watch_progress(raw, number, *, exited=False):
+    """Accept compact output for the requested run, never infer its conclusion."""
     try:
         rows = raw.decode("utf-8").splitlines()
     except UnicodeError:
         return False
-    # A leading symbol alone does not distinguish progress from a warning.
-    # Match run and job identifiers, indented steps and ordinary refresh lines.
-    return all(not row or row.isprintable() and re.fullmatch(
-        r"Refreshing run status every \d+ seconds?\. Press Ctrl\+C to quit\."
-        r"|Triggered via (?:pull_request|push) [a-z0-9 ]+|JOBS|ANNOTATIONS"
-        r"|[*X✓!-] [^:]+ (?:· \d+|\(ID \d+\))|  [*X✓!-] [^:]+", row) for row in rows)
+    if exited and len(rows) == 1:
+        done = re.fullmatch(r"Run [^:]+ \((\d+)\) has already completed with '[a-z_]+'", rows[0])
+        if done:
+            return done[1] == number
+    # A non-TTY watch can print several frames. Annotation messages may span
+    # lines, but must end at a location belonging to a job in that frame.
+    section = None
+    jobs = set()
+    for row in rows:
+        if not row:
+            continue
+        if not row.isprintable():
+            return False
+        if section == "message":
+            job, _, location = row.partition(": ")
+            if job in jobs and re.fullmatch(r".+#\d+", location):
+                section = "annotations"
+            continue
+        if re.fullmatch(r"Refreshing run status every \d+ seconds?\. Press Ctrl\+C to quit\.", row):
+            section = "refresh"
+        elif header := re.fullmatch(r"[*X✓!-] [^:]+ · (\d+)", row):
+            if header[1] != number:
+                return False
+            jobs.clear()
+            section = "header"
+        elif section == "header" and re.fullmatch(r"Triggered via (?:pull_request|push) [a-z0-9 ]+", row):
+            section = "trigger"
+        elif section == "trigger" and row == "JOBS":
+            section = "jobs"
+        elif section == "jobs" and (job := re.fullmatch(r"[*X✓!-] ([^:]+?)(?: in \S+)? \(ID \d+\)", row)):
+            jobs.add(job[1])
+        elif section == "jobs" and jobs and re.fullmatch(r"  [*X✓!-] [^:]+", row):
+            continue
+        elif section == "jobs" and jobs and row == "ANNOTATIONS":
+            section = "annotations"
+        elif section == "annotations" and re.fullmatch(r"[X!-] .+", row):
+            section = "message"
+        else:
+            return False
+    return section not in ("header", "message")
 
 
-def temporary_github_read(result, codes, *, watch=False):
+def temporary_github_read(result, codes, *, watch=None):
     """A failure needs affirmative evidence of a missing or transient read."""
     timeout = isinstance(result, subprocess.TimeoutExpired)
     if not timeout and result.returncode != 1:
@@ -156,22 +201,22 @@ def temporary_github_read(result, codes, *, watch=False):
         if not stderr and http_diagnostic(stdout, code):
             return True
         if watch:
-            return bool(stderr) and watch_progress(stdout)
+            return bool(stderr) and watch_progress(stdout, watch)
         return api_error_body(stdout, code)
     if timeout and not stderr:
-        return not stdout or watch and watch_progress(stdout)
+        return not stdout or watch and watch_progress(stdout, watch)
     # No HTTP response. Only accept a single recognizable network diagnostic
     # from gh, never a body, an arbitrary error or an ambiguous partial read.
     return not getattr(result, "stdout", None) and re.fullmatch(
-        rb'(?:gh: )?(?:(?:get|post) "https://api\.github\.com/[^"\s]*": )?'
+        rb'(?:(?:get|post) "https://api\.github\.com/[^"\s]*": )?'
         rb'(?:(?:read|write|dial) tcp \S+: )?(?:(?:read|write): )?'
         rb'(?:connection reset(?: by peer)?|connection timed out|i/o timeout|net/http: tls handshake timeout)',
-        stderr.lower()) is not None
+        gh_diagnostic(stderr)) is not None
 
 
 def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
     env = environment(name)
-    watch = name == "gh" and args[:2] == ["run", "watch"]
+    watch = watch_id(name, args)
     if name in ("gh", "git"):
         env.update(transport_environment(ctx))
     if transport:
