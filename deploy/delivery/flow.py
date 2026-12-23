@@ -62,9 +62,9 @@ def frame(raw):
     return data
 
 
-def check_receipt(record, key, permit, actor):
+def check_receipt(record, key, permit, actor, *, worker=False):
     # Bind the envelope only. A failed or unknown result still belongs to this action.
-    fields(record, "request approval actor started_at at evidence outcome data")
+    fields(record, "request approval actor started_at at evidence outcome data" + (" worker" if worker else ""))
     require(record["request"] == key and record["approval"] == permit
             and record["actor"] == actor, "wrong-flow-receipt")
 
@@ -115,9 +115,12 @@ class Receipt(NamedTuple):
 class Flow:
     """Walk the same dependency sequence on restart. Never run a recorded action again."""
 
+    native = None
+
     def __init__(self, args, journal, stops, root, repo, order, deadline, sockets):
         self.args, self.journal, self.root, self.repo = args, journal, root, repo
         self.order, self.deadline = order, deadline
+        self.native = getattr(args, "native", None)
         self.authority, self.adapter = sockets
         self.source = order["source"]
         self.state = root / "state"
@@ -131,6 +134,8 @@ class Flow:
                                            "authority", "scm", "node")}
         self.scope.update(anchor=args.anchor, target=order["intent"]["target"],
                           base=order["intent"]["base"], repo=self.checkout)
+        if self.native:
+            self.scope.update(control=fingerprint(order["control"]), grant=self.native.grant, attempt=0)
         self.files = {root / "flow.json": args.anchor}
         self.cursor = self.steps = self.v1_count = 0
         self.mapping_source = None
@@ -146,6 +151,19 @@ class Flow:
         self.fact(args.anchor, sha256(args.anchor.encode()), order["authority"], order["workspace"],
                   self.checkout, self.location, empty, order["id"], order["node"], self.scope["target"]["context"])
         self.bind(order, self.source, self.scope)
+        if self.native:
+            self.fact(self.native.grant, self.native.policy["isolation"], self.native.isolation["inspector"],
+                      self.scope["control"], *self.native.config["binaries"].values(),
+                      self.native.config["requirement"], self.native.config["field"], *self.native.internal)
+            self.bind(self.native.config, self.native.policy, self.native.requirement, self.native.field,
+                      self.native.isolation, self.native.config["default"])
+            for kind, record in self.native.investigations.items():
+                self.fact(record["original"], self.native.isolation["originals"][kind])
+                self.bind(record, record["data"])
+            self.bind_rows(self.native.config["workers"])
+            self.bind(self.native.config["local"], self.native.config["field_actors"],
+                      self.native.config["binaries"], self.native.requirement["oracle"])
+            self.native_sessions = set()
         # Neither the tool's own wire records nor its source bytes are approvals.
         self.fact(self.source["tool"], self.source["criteria"], *self.responses.fixed,
                   *(anchor for _, anchor in self.inventory.values() if anchor != empty),
@@ -222,6 +240,10 @@ class Flow:
                 self.append("seen", sha256(raw))
         require(len(raw) <= LIMIT and raw.endswith(b"\n") and raw.count(b"\n") == 1,
                 "invalid-flow-frame")
+        if self.native:
+            answer = frame(bytes(raw))
+            if set(answer) == {"refused"}:
+                raise Blocked(answer["refused"])
         return bytes(raw)
 
     def track(self, path, anchor):
@@ -286,6 +308,8 @@ class Flow:
         self.v1_tail = events[max(0, self.v1_count - 2):self.v1_count]
 
     def guard(self):
+        if self.native:
+            self.native.guard()
         require(directory(self.state) == self.location, "flow-moved")
         require(raw_file(self.root / "opened") == self.args.anchor.encode(), "missing-flow-state")
         require(self.checkout == checkout_identity(self.repo, self.gitdir)
@@ -440,6 +464,13 @@ class Flow:
         fields(approval, "request actor issuer method decision issued_at expires_at evidence")
         methods = {"fixture"} if self.order["lane"] == "test" else (
             {"human"} if human else {"policy", "human"})
+        if self.native:
+            # The private policy is never represented as a human approval.
+            methods = {"policy"}
+            require(self.native.check(self.request) == request
+                    and self.native.actor(self.stage) == approval["actor"]
+                    and self.native.policy["issued_at"] <= approval["issued_at"]
+                    and approval["expires_at"] <= self.native.policy["expires_at"], "wrong-private-grant")
         require(approval["request"] == request and approval["decision"] == "authorize"
                 and approval["method"] in methods
                 and digest(approval["actor"]) != approval["issuer"] == self.scope["authority"],
@@ -465,10 +496,47 @@ class Flow:
         self.request = self.pending = None
         return True
 
+    def intake(self, dispatch, perform, lookup, sent):
+        """Native perform returns *only* a durable queue receipt. No effect runs in flow."""
+        key, permit = lookup["request"], lookup["approval"]
+        approval = perform["approval"]
+        if self.peek() == "receiving":
+            self.consume("receiving", key)
+            if self.peek() != "seen":
+                self.pending = "uncertain"
+                raise Blocked("incomplete-flow-reply")
+        seen = self.consume("seen")[0] if self.peek() == "seen" else None
+        fresh = self.peek() is None
+        if fresh:
+            if dispatch:
+                raw = self.exchange(self.adapter, perform)
+            else:
+                self.ready()
+                raw = self.exchange(self.adapter, lookup)
+                require(raw != wire({"waiting": key}), "original-required")
+                if seen is None:
+                    self.append("seen", sha256(raw))
+            if seen is None:
+                seen, _ = self.consume("seen")
+            require(sha256(raw) == seen, "receipt-conflict")
+            self.append("accepted", frame(raw))
+        ack, at = self.consume("accepted")
+        fields(ack, "request approval actor operation at")
+        until = perform["request"]["until"]
+        require(sha256(wire(ack)) == seen and ack["request"] == key and ack["approval"] == permit
+                and ack["actor"] == approval["actor"] and type(ack["at"]) is int
+                and sent <= ack["at"] <= at and ack["at"] < approval["expires_at"]
+                and (until is None or ack["at"] < until), "wrong-native-acceptance")
+        self.fact(digest(ack["operation"]))
+        self.bind_status()
+        if fresh:
+            raise Blocked("operation-accepted")
+        return ack
+
     def external(self, action, arguments, *, human=False, independent=(), until=None):
         self.stage, self.pending, self.request = action, "approval", None
         body = {"action": action, "scope": self.scope.copy(), "v1": self.head,
-                "arguments": arguments, "manual": human, "until": until}
+                "arguments": arguments, "manual": human and not self.native, "until": until}
         self.bind_status()  # A step limit can stop before the request.
         fresh = not self.peek()
         if fresh:
@@ -537,6 +605,12 @@ class Flow:
         self.bind(perform, lookup, sealing)
         self.pending = "original"
         self.bind_status()
+        worker = False
+        if self.native:
+            from .private_order import WORKERS
+            worker = action in WORKERS
+            ack = self.intake(dispatch, perform, lookup, sent)
+            dispatch = False  # terminal bytes can now come only from original
         if not dispatch:
             self.receive_previous()
         if self.peek() == "receiving":
@@ -560,10 +634,12 @@ class Flow:
                 if self.adapter:
                     record = frame(self.exchange(self.adapter, lookup))
                     require(record != {"waiting": key}, "original-required")
+                    if self.native and record == ack:
+                        raise Blocked("operation-accepted")
                 else:
                     record = self.manual()
                 # A misdirected file or lookup must not occupy this action's slot.
-                check_receipt(record, key, permit, approval["actor"])
+                check_receipt(record, key, permit, approval["actor"], worker=worker)
                 raw = wire(record)
             if anchor is None:
                 if not dispatch:
@@ -581,7 +657,7 @@ class Flow:
             self.append("received", record)
         record, received = self.consume("received")
         require(sha256(wire(record)) == anchor, "receipt-conflict")
-        check_receipt(record, key, permit, approval["actor"])
+        check_receipt(record, key, permit, approval["actor"], worker=worker)
         started, at = record["started_at"], record["at"]
         require(type(started) is type(at) is int and sent <= started <= at <= received <= at + MAX_AGE
                 and started < approval["expires_at"] and (until is None or started < until),
@@ -591,9 +667,22 @@ class Flow:
         self.pending = self.request = None
         require(record["outcome"] == "done" and type(record["data"]) is dict,
                 "unknown-action-result" if record["outcome"] == "unknown" else "action-failed")
+        actor = record["actor"]
+        if self.native:
+            require(ack["at"] <= started and at <= self.native.policy["expires_at"], "stale-flow-receipt")
+            if worker:
+                from .peers import session
+                actor = fingerprint(session(record["worker"]))
+                require(actor not in independent and actor not in self.native_sessions
+                        and actor != self.native.isolation["inspector"]
+                        and actor not in self.native.config["field_actors"].values()
+                        and actor not in (self.scope["authority"], fingerprint(session(
+                            self.native.config["coordinator"]))), "non-independent-actor")
+                self.native_sessions.add(actor)
+                self.fact(actor)
         self.references[action] = anchor
         self.receive_previous()
-        return Receipt(record["data"], record["actor"], anchor, started, at)
+        return Receipt(record["data"], actor, anchor, started, at)
 
     def invoke(self, command, files, options):
         require(command in COMMANDS, "invalid-flow-command")
@@ -726,7 +815,7 @@ def advance(args):
         directory(root)
         raw = raw_file(path)
         require(sha256(raw) == digest(args.anchor), "unanchored-order")
-        order = manifest(decode(raw), repo)
+        order = manifest(decode(raw), repo, private=getattr(args, "native", None) is not None)
         require(order["workspace"] == sha256(os.fsencode(root)), "flow-moved")
         create = not os.path.lexists(state)
         if create:

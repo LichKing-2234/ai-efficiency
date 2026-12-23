@@ -234,6 +234,12 @@ def frozen_suite(raw, anchor, tool, *, start, candidate, tree=None, cases=None):
     require(type(suite["version"]) is int and suite["version"] == 1
             and digest(suite["start"]) == start and suite["commit"] == candidate
             and (cases is None or canonical(suite["cases"]) == canonical(cases)), "wrong-application-order")
+    validate_oracle(suite)
+    return suite
+
+
+def validate_oracle(suite):
+    """Validate the independently supplied examples even before the candidate exists."""
     digest(suite["executor"])
     declared = validate_cases(suite["cases"])
     requirements = suite["requirements"]
@@ -250,7 +256,6 @@ def frozen_suite(raw, anchor, tool, *, start, candidate, tree=None, cases=None):
                 require(identifier(case) not in mapped, "conflicting-coverage")
                 mapped.add(case)
     require(mapped == declared, "unmapped-sample")
-    return suite
 
 
 def application_suite(raw, order, tool):

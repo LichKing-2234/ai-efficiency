@@ -113,7 +113,8 @@ def structured_sender(directory, role, source, handle, runtime, at):
     # The terminal handle and session live in different namespaces. Only the
     # independently pinned worker-show projection connects them.
     require(re.fullmatch("structworker_" + UUID, handle), "wrong-review-sender")
-    require("mapping" in source and directory is not None and role in ROLES and at is not None,
+    require("mapping" in source and directory is not None and role in (*ROLES, "validator", "judge")
+            and at is not None,
             "missing-worker-mapping")
     try:
         mapping = original(directory, role + ".mapping.json", source["mapping"])
@@ -138,15 +139,31 @@ def structured_sender(directory, role, source, handle, runtime, at):
             "worker-out-of-order")
 
 
+def worker_message(message):
+    """Read Orca's full native row without rewriting or re-encoding the original."""
+    if "from" in message:
+        require(message.get("from_handle", message["from"]) == message["from"], "wrong-review-sender")
+        return identifier(message["from"]), message["payload"]
+    # Only the structured form has an independent worker-show binding.
+    run = identifier(message.get("run_id"))
+    handle = identifier(message.get("from_handle"))
+    require(re.fullmatch("run_[a-z0-9_-]+", run) and message.get("to_handle") == "run:" + run
+            and re.fullmatch("structworker_" + UUID, handle)
+            and re.fullmatch("msg_[a-z0-9_-]+", identifier(message.get("id"))), "wrong-review-sender")
+    payload = message["payload"]
+    return handle, decode(payload.encode()) if type(payload) is str else payload
+
+
 def admitted(message, source, *, directory=None, role=None, at=None):
     require(message["type"] == "worker_done", "wrong-review-sender")
-    handle = identifier(message["from"])
-    payload = message["payload"]
+    handle, payload = worker_message(message)
     require(payload["outcome"] == "succeeded"
             and all(payload[k] == source[k] for k in ("taskId", "dispatchId", "reportPath")),
             "wrong-review-receipt")
-    runtime = payload["workerSettings"]["runtime"]
-    require(runtime["source"] == "admitted", "unadmitted-runtime")
+    settings = payload.get("workerSettings")
+    require(type(settings) is dict and type(settings.get("runtime")) is dict, "unadmitted-runtime")
+    runtime = settings["runtime"]
+    require(runtime.get("source") == "admitted", "unadmitted-runtime")
     identifier(runtime["effort"])
     model = identifier(runtime["model"])
     require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model)
@@ -247,7 +264,7 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         check_report(report, source, subject)
         require(source["sealed_at"] < shared, "review-out-of-order")
         models[role] = admitted(receipt, source, directory=directory, role=role, at=report["at"])
-        senders.add(receipt["from"])
+        senders.add(worker_message(receipt)[0])
         if role == "implementation":
             require(report["at"] >= started, "review-before-start")
             continue

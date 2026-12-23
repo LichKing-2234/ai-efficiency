@@ -1,0 +1,347 @@
+"""Order-scoped foreground controller. The two peers never wait for a worker or CI in flow."""
+import copy
+import fcntl
+import os
+import signal
+import socket
+import subprocess
+import time
+from contextlib import contextmanager
+
+from .common import (MAX_AGE, UNAVAILABLE, Blocked, canonical, fingerprint, record_digests,
+                     require, sha256)
+from .field_port import FIELD_ACTIONS, field_adapter
+from .flow import LIMIT, advance, directory, frame, wire
+from .journal import Journal, locked
+from .operations import Queue, ledger, validate_permit
+from .private_order import PrivateOrder, folder
+
+ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError)
+RECONNECT = {"native-read-unavailable", "native-event-unavailable", "channel-closed"}
+TRANSIENT = {"native-read-unavailable", "native-event-unavailable", "unconfirmed-effect"}
+
+
+def flow_tail(ctx):
+    """The owning flow is stopped at a synchronous RPC, holding the writer lock."""
+    path = ctx.root / "state" / "flow"
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        log = Journal(fd, directory(path))
+        log.load()
+        return log.events[-1]
+    finally:
+        os.close(fd)
+
+
+def approved(log, key, permit):
+    for e in reversed(log.events):
+        if e["action"] == "approved" and e["data"]["request"] == key:
+            approval = e["data"]["approval"]
+            proof = e["data"]["proof"]
+            require(sha256(wire(approval)) == permit and approval["evidence"] == sha256(wire(proof))
+                    and proof["request"] == key and proof["previous"] == e["previous"]
+                    and proof["at"] == e["at"] == approval["issued_at"]
+                    and all(approval[k] == proof[k] for k in ("method", "actor", "issuer")),
+                    "wrong-flow-approval")
+            return approval
+    raise Blocked("missing-private-approval")
+
+
+def authorize(ctx, log, request):
+    key = ctx.check(request)
+    latest = flow_tail(ctx)
+    require(latest["action"] == "request" and latest["previous"] == request["previous"]
+            and canonical(latest["data"]) == canonical(request), "out-of-order-native-request")
+    ctx.guard()
+    ctx.runner()
+    if request["action"] in FIELD_ACTIONS:
+        field_adapter()
+    now = int(time.time())
+    ctx.active(now)
+    for e in log.events:
+        if e["action"] == "approved" and e["data"]["request"] == key:
+            approval = e["data"]["approval"]
+            validate_permit(ctx, request, approval, now)
+            return approval
+    actor = ctx.actor(request["action"])
+    # Private policy grants are separate originals, never human decisions.
+    proof = dict(grant=ctx.grant, issuer=ctx.policy["issuer"], method="policy", action=request["action"],
+                 actor=actor, order=ctx.anchor, request=key, at=now, previous=log.head)
+    approval = dict(request=key, actor=actor, issuer=proof["issuer"], method="policy", decision="authorize",
+                    issued_at=now, expires_at=min(ctx.policy["expires_at"], now + MAX_AGE),
+                    evidence=sha256(wire(proof)))
+    validate_permit(ctx, request, approval, now)
+    log.append("approved", dict(request=key, proof=proof, approval=approval), now)
+    return approval
+
+
+def authority(ctx, message):
+    with ledger(ctx, "authority") as log:
+        if message["op"] == "authorize":
+            return authorize(ctx, log, message["request"])
+        require(set(message) == {"op", "request", "approval"} and message["op"] == "seal",
+                "invalid-native-protocol")
+        key, permit = message["request"], message["approval"]
+        approval = approved(log, key, permit)
+        for event in reversed(log.events):
+            if event["action"] == "sealed" and event["data"]["request"] == key:
+                return event["data"]
+        # Do not accept a digest supplied by the caller. Independently read
+        # the provider and reconstruct the result before releasing its seal.
+        with ledger(ctx, "executor") as exe:
+            job = Queue(ctx, exe, read_only=True).last
+            require(job and job.key == key and job.approval == approval and job.terminal,
+                    "missing-native-original")
+            original = job.obtain(verify=True)
+            require(original and canonical(original) == canonical(job.terminal), "unanchored-original")
+            seal = dict(request=key, anchor=sha256(wire(original)))
+        log.append("sealed", seal)
+        return seal
+
+
+def adapter(ctx, message):
+    with ledger(ctx, "executor") as log:
+        queue = Queue(ctx, log)
+        if message["op"] == "perform":
+            request, approval = message["request"], message["approval"]
+            with ledger(ctx, "authority") as auth:
+                require(approved(auth, fingerprint(request), sha256(wire(approval))) == approval,
+                        "wrong-flow-approval")
+            latest = flow_tail(ctx)
+            require(latest["action"] == "sent" and latest["data"] == approval, "unissued-native-effect")
+            return queue.enqueue(request, approval)
+        require(message["op"] == "original", "invalid-native-protocol")
+        return queue.lookup(message["request"], message["approval"])
+
+
+def serve(ctx, sock, handler):
+    with sock.makefile("rb") as incoming:
+        while True:
+            line = incoming.readline(LIMIT + 1)
+            if not line:
+                return
+            try:
+                require(len(line) <= LIMIT, "flow-input-too-large")
+                answer = handler(ctx, frame(line))
+            except Blocked as error:
+                answer = dict(refused=error.reason)
+            except ERRORS:
+                answer = dict(refused=UNAVAILABLE)
+            sock.sendall(wire(answer))
+
+
+@contextmanager
+def connected(ctx):
+    # Only this parent creates the local channels. No external descriptor
+    # or plugin can opt a test or a regular handoff into native execution.
+    sockets = [socket.socketpair(), socket.socketpair()]
+    children = []
+    try:
+        for i, handler in enumerate((authority, adapter)):
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    for j, (client, peer) in enumerate(sockets):
+                        client.close()
+                        if j != i:
+                            peer.close()
+                    serve(ctx, sockets[i][1], handler)
+                    os._exit(0)
+                except BaseException:
+                    os._exit(1)
+            children.append(pid)
+        for _, peer in sockets:
+            peer.close()
+        yield [client.fileno() for client, _ in sockets]
+    finally:
+        for pair in sockets:
+            for sock in pair:
+                sock.close()
+        # A stalled read-only verifier must not hold the flow open past its
+        # alarm. Workers are separate Orca resources and are never signalled.
+        until = time.monotonic() + 1
+        for pid in children:
+            while not os.waitpid(pid, os.WNOHANG)[0]:
+                if time.monotonic() >= until:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    break
+                time.sleep(0.01)
+
+
+def retain_internal(ctx, log):
+    """Reserve controller bookkeeping in both encodings without spending provider originals."""
+    ctx.internal.add(log.head)
+    for event in log.events:
+        ctx.internal.add(event["previous"])
+        for row in (event, event["data"]):
+            ctx.internal.update(record_digests(canonical(row)))
+        if event["action"] == "event":
+            ctx.internal.add(event["data"]["value"]["observed"])
+        elif event["action"] == "approved":
+            # Its original LF frame is the policy proof. Reserve the other spelling.
+            ctx.internal.add(fingerprint(event["data"]["proof"]))
+
+
+def checkpoint(ctx, earlier):
+    """Accept only an extension of the last durable checkpoint after a crash."""
+    tips = {}
+    for name in ("authority", "executor", "flow", "stops", "v1"):
+        if name in ("authority", "executor"):
+            source = ledger(ctx, name)
+        else:
+            path = ctx.root / "state" / name
+            if not os.path.lexists(path):
+                require(name not in earlier, "missing-native-history")
+                continue
+            source = locked(path)
+        with source as log:
+            if name == "executor":
+                queue = Queue(ctx, log, read_only=True)
+                for op in queue.jobs.values():
+                    if op.issued:
+                        ctx.internal.update(record_digests(op.fence()[:-1]))
+                    for key in ("spec", "dispatch.json", "launch.json"):
+                        if key in op.items:
+                            ctx.internal.add(op.items[key])
+            if name in ("authority", "executor"):
+                retain_internal(ctx, log)
+            tips[name] = log.head
+            require(name not in earlier or log.head == earlier[name]
+                    or any(e["previous"] == earlier[name] for e in log.events), "native-history-conflict")
+    return tips
+
+
+def summary(output, ctx, log):
+    # Native callers do not have to carry requests by hand. Keep the order,
+    # worker findings, targets and other request data in the private journal.
+    result = dict(output, controller=log.head, grant=ctx.grant)
+    result.pop("request", None)
+    return result
+
+
+def settle(ctx, key):
+    """Run an accepted job outside the timed flow call. Only events and reads can wake it."""
+    with ledger(ctx, "executor") as log:
+        queue = Queue(ctx, log)
+        job = queue.last
+        require(job and job.key == key, "wrong-native-acceptance")
+        if job.failure:
+            raise Blocked(job.failure)
+        retries = 0
+        while not job.terminal:
+            ctx.active(int(time.time()))
+            try:
+                result = job.obtain()
+                if result is not None:
+                    job.write("terminal", result)
+                    return
+                remaining = ctx.policy["expires_at"] - int(time.time())
+                require(remaining > 0, "expired-private-grant")
+                job.wait(min(300, remaining))
+                retries = 0
+            except Blocked as error:
+                if error.reason in TRANSIENT and retries < 3:
+                    retries += 1
+                    time.sleep(2 ** retries)
+                    continue
+                if error.reason not in TRANSIENT | {"github-quota", "github-auth"}:
+                    job.write("blocked", error.reason)
+                raise
+
+
+def drive(ctx, args, log):
+    current = copy.copy(args)
+    current.native = ctx
+    ctx.internal = set()
+    retain_internal(ctx, log)
+    previous = log.events[-1]
+    prior = {} if previous["action"] == "open" else previous["data"]["tips"]
+    tips = checkpoint(ctx, prior)
+    if previous["action"] == "stop":
+        require(prior == tips, "native-history-conflict")
+    require(current.head is None or current.head == tips.get("flow"), "wrong-flow-head")
+    current.head = tips.get("flow")
+    if args.status or (previous["action"] == "stop" and previous["data"]["reason"] is None):
+        current.status = True
+        require(current.head is not None, "missing-flow-state")
+        try:
+            return summary(advance(current), ctx, log)
+        except Blocked as error:
+            raise Blocked(error.reason, **summary(error.details, ctx, log)) from None
+    reconnects = 0
+    while True:
+        ctx.active(int(time.time()))
+        log.append("advance", dict(tips=tips))
+        retain_internal(ctx, log)
+        try:
+            with connected(ctx) as (current.authority_fd, current.adapter_fd):
+                output = advance(current)
+        except Blocked as error:
+            output = dict(error.details, reason=error.reason)
+        tips = checkpoint(ctx, tips)
+        reason = output.get("reason")
+        if reason in RECONNECT and reconnects < 2 and "flow" in tips:
+            # Re-open the local channels, never redispatch an issued request.
+            # A partial or conflicting frame will still fail the flow's byte fence.
+            reconnects += 1
+            current.head = tips["flow"]
+            log.append("reconnect", dict(tips=tips, reason=reason))
+            continue
+        reconnects = 0
+        if reason == "operation-accepted":
+            key = output["request_hash"]
+            require(output["head"] == tips["flow"], "wrong-flow-head")
+            log.append("waiting", dict(tips=tips, request=key))
+            try:
+                settle(ctx, key)
+            except (Blocked, *ERRORS) as error:
+                reason = error.reason if isinstance(error, Blocked) else UNAVAILABLE
+            tips = checkpoint(ctx, tips)
+        if reason not in ("operation-accepted", "flow-step-limit"):
+            log.append("stop", dict(tips=tips, reason=reason, reply=fingerprint(output)))
+            status = summary(output, ctx, log)
+            if reason:
+                status.pop("reason", None)
+                raise Blocked(reason, **status)
+            return status
+        require(current.head != tips["flow"] or reason == "operation-accepted", "native-no-progress")
+        current.head = tips["flow"]
+
+
+def control(args):
+    require(args.grant and args.record is args.seal is args.authority_fd is args.adapter_fd is None
+            and (args.head is None or args.resume or args.status)
+            and 1 <= args.max_steps <= 256 and 1 <= args.timeout <= 900, "usage")
+    ctx = PrivateOrder(args)
+    fd = os.open(ctx.root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        create = not (args.resume or args.status)
+        if create:
+            require(not any(os.path.lexists(ctx.root / name) for name in ("state", "opened", "native")),
+                    "state-already-exists")
+            ctx.active(int(time.time()))
+            from .github import Github
+            from .orca import Orca
+            # No field creation or dispatch before independent repository
+            # identity, private visibility, branch vacancy and placement checks.
+            field_adapter()
+            Orca.preflight(ctx)
+            Github.preflight(ctx)
+            folder(ctx.home)
+            folder(ctx.home / "jobs")
+            for name in ("authority", "executor"):
+                with ledger(ctx, name, create=True):
+                    pass
+        else:
+            directory(ctx.home)
+            directory(ctx.home / "jobs")
+            if not args.status:
+                ctx.runner()
+        with ledger(ctx, "driver", create=create) as log:
+            return drive(ctx, args, log)
+    except BlockingIOError:
+        raise Blocked("flow-busy") from None
+    finally:
+        os.close(fd)

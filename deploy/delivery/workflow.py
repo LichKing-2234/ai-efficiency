@@ -11,7 +11,7 @@ from .common import (MAX_AGE, PLATFORMS, ROOT, acceptance_artifact, canonical, c
 from .experiments import ResponseIndex
 from .flow_checks import equal, verify_assurance, verify_expiry
 from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_reviews,
-                    check_source_record, distinct_sources, review_content, review_text, session)
+                    check_source_record, distinct_sources, review_content, review_text, session, worker_message)
 from .provenance import graph
 from .resources import resource_records
 
@@ -28,12 +28,13 @@ def revision(repo, oid):
     return parts[1], parts[2:]
 
 
-def manifest(obj, repo):
-    fields(obj, "version id lane release workspace authority scm node source main intent before")
+def manifest(obj, repo, *, private=False):
+    fields(obj, "version id lane release workspace authority scm node source main intent before"
+           + (" control" if private else ""))
     digest(obj["authority"])
     identifier(obj["node"])
     require(type(obj["version"]) is int and obj["version"] == 1, "order-version")
-    require(obj["lane"] in ("test", "handoff") and identifier(obj["id"])
+    require(obj["lane"] in (("private",) if private else ("test", "handoff")) and identifier(obj["id"])
             and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identifier(obj["scm"]))
             and platform_tag(obj["release"]), "invalid-flow-release")
     source = fields(obj["source"], "commit tree tool criteria")
@@ -114,8 +115,9 @@ def reserve_review(run, evidence, *, texts=(), entries=()):
     run.recheck_reviews()  # A whole JSON field can also explain earlier digests.
 
 
-def implementation(run):
-    r = run.external("implement", {"assurance": run.references["assure"]})
+def implementation(run, repair=None):
+    r = (run.external("repair", repair) if repair else
+         run.external("implement", {"assurance": run.references["assure"]}))
     candidate = fields(r.data, "commit tree session taskId dispatchId")
     check_dispatch(candidate)
     repo, intent = run.repo, run.order["intent"]
@@ -124,6 +126,9 @@ def implementation(run):
             and revision(repo, head)[0] == commit(candidate["tree"]), "wrong-application-tree")
     history = graph(repo, intent["previous_release"]["commit"], head, intent["base"], run.checkout)
     require(history["covered"] and history["base_right"] > 0, "candidate-does-not-extend-base")
+    if repair:
+        require(head != repair["previous"] and candidate["tree"] != repair["tree"]
+                and revision(run.repo, head)[1] == [repair["previous"]], "wrong-repair")
     require(r.actor == fingerprint(session(candidate["session"])), "wrong-flow-actor")
     run.scope.update(candidate=head, tree=candidate["tree"])
     return r
@@ -153,7 +158,7 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
     report = docs["report"]
     check_report(report, source, subject)
     model = admitted(docs["done"], source, directory=directory, role=role, at=report["at"])
-    payload = docs["done"]["payload"]
+    sender, payload = worker_message(docs["done"])
     settings = payload["workerSettings"]
     run.bind(payload, settings, settings["runtime"])
     if "mapping" in docs:
@@ -162,7 +167,6 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
         run.bind(mapping["dispatch"], mapping["worker"], mapping["terminalResource"], options, options["runtime"])
     # A renewal can cite the implementation again, but a completed
     # dispatch still names the same task, session and admitted process.
-    sender = docs["done"]["from"]
     worker = session(source["session"])
     identity = (source["taskId"], worker, sender if "mapping" in docs else None)
     require(run.review_dispatches.setdefault(source["dispatchId"], identity) == identity, "wrong-worker-dispatch")
@@ -179,10 +183,11 @@ def reviews(run, author, previous=None, after=None):
     suite_hash, challenge = digest(data["suite"]), digest(data["round"])
     run.original(challenge)
     run.fact(suite_hash, origin=run.application_facts)
-    raw = run.track(run.root / "suite.json", suite_hash)
+    directory = run.root / ("reviews-" + challenge[7:])
+    run.suite_path = (directory if run.native else run.root) / "suite.json"
+    raw = run.track(run.suite_path, suite_hash)
     subject = dict(version=1, scope="application", criteria=suite_hash, tool=run.source["tool"],
                    commit=run.scope["candidate"], tree=run.scope["tree"])
-    directory = run.root / ("reviews-" + challenge[7:])
     suite = frozen_suite(raw, suite_hash, run.source, start=run.scope["start"],
                          candidate=subject["commit"], tree=subject["tree"])
     requirements = suite["requirements"]
@@ -209,6 +214,7 @@ def reviews(run, author, previous=None, after=None):
                                  author.sent, frozen.at, retained=bool(previous))
     sources, actors = {"implementation": original}, {author.actor, frozen.actor}
     senders, models = {sender}, set()
+    run.findings = {}
     if previous:
         actors.update(previous.actors)
     for role in ("first", "second"):
@@ -224,6 +230,8 @@ def reviews(run, author, previous=None, after=None):
         check_initial(report, src, original, challenge, renewed=bool(previous),
                       acceptance=args.get("acceptance"), completed=after)
         review_content(report, requirements, evidence, role)
+        if report["findings"]:
+            run.findings[role] = report["findings"]
         run.bind(report["checks"], *report["checks"].values(), origin=run.application_facts)
         run.review_rounds[challenge] = evidence
         reserve_review(run, evidence, entries=report["findings"])
@@ -446,7 +454,7 @@ def adjudicate(run, order, suite, review, acceptance, validation):
     run.bind(record["evidence"], origin=run.application_facts)
     resolutions = record["resolutions"]
     reserve_review(run, evidence, texts=(item["reason"] for item in resolutions), entries=resolutions)
-    opts = dict(run.source, application=str(run.root / "suite.json"), reviews=str(directory),
+    opts = dict(run.source, application=str(run.suite_path), reviews=str(directory),
                 anchor=anchor, round=run.scope["round"], repo=str(run.repo), state=str(run.v1))
     assure(run, opts, files={"order": order},
            application=dict(subject=subject, reviews=reviews, application_receipt=acceptance))
@@ -482,6 +490,20 @@ def ci_report(run, receipt, trigger, since, previous=None):
 def integrate(run, author):
     scope = run.scope
     source = dict(repository=scope["scm"], base=scope["main"], head=scope["candidate"], tree=scope["tree"])
+    integration = "main"
+    if run.native:
+        c = run.order["control"]
+        integration = c["integration"]
+        initial = dict(repository=scope["scm"], branch=integration, base=scope["main"],
+                       tree=revision(run.repo, scope["main"])[0], protection=c["protection"])
+        seeded = run.external("seed-integration", initial)
+        equal(seeded.data, initial)
+        run.scope.update(seed=seeded.anchor)
+        source.update(base_ref=integration, head_ref=c["branch"])
+        proposed = dict(source, branch=c["branch"])
+        pushed = run.external("push-branch", proposed)
+        equal(pushed.data, proposed)
+        run.scope.update(push=pushed.anchor)
     pr = run.external("open-pr", source, human=True)
     number = pr.data["number"]
     require(type(number) is int and number > 0, "wrong-flow-pr")
@@ -502,7 +524,7 @@ def integrate(run, author):
             ((landed["method"] == "squash" and parents == [source["base"]]) or
              (landed["method"] == "fast-forward" and landed["commit"] == source["head"])),
             "wrong-integration")
-    push = dict(event="push", ref="refs/heads/main", repository=scope["scm"],
+    push = dict(event="push", ref="refs/heads/" + integration, repository=scope["scm"],
                 before=source["base"], after=landed["commit"], tree=tree)
     post = run.external("main-ci", dict(main=current.anchor, trigger=push),
                         independent={author.actor, merge.actor})
@@ -635,30 +657,71 @@ def publish(run, author, order, suite, until, excluded):
                 integrated=run.scope["integrated"], image=order["image"])
 
 
+def starting_observation(run, intent):
+    if not run.native:
+        return run.order["before"]
+    args = dict(local=run.order["control"]["local"], target=intent["target"],
+                previous_release=intent["previous_release"])
+    check = run.external("preflight", args)
+    proof = fields(check.data, "local target observed_at capacity isolated vacant")
+    require(proof["local"] == args["local"] and proof["target"] == args["target"]
+            and proof["capacity"] is proof["isolated"] is proof["vacant"] is True
+            and type(proof["observed_at"]) is int and check.sent <= proof["observed_at"] <= check.at,
+            "unsafe-local-environment")
+    result = run.external("provision", dict(args, preflight=check.anchor),
+                          independent={check.actor}, until=proof["observed_at"] + MAX_AGE)
+    require(result is not None, "expired-local-preflight")
+    observed = fields(result.data, "local target observed_at before")
+    require(observed["local"] == args["local"] and observed["target"] == args["target"]
+            and type(observed["observed_at"]) is int and result.sent <= observed["observed_at"] <= result.at
+            and observed["before"]["observed_at"] == observed["observed_at"], "wrong-local-environment")
+    run.scope.update(provision=result.anchor)
+    return observed["before"]
+
+
 def deliver(run):
     intent = run.order["intent"]
     run.fact(*tool_material(read(CRITERIA), frames=True), origin=run.tool_facts)
     run.fact(*(reserved(intent) - set(source_evidence(intent))))
     run.fact(intent["previous_release"]["image"], origin=run.application_facts)
     run.bind(intent, intent["target"], intent["previous_release"])
-    live_proofs(run, run.order["before"])
     run.original(intent["previous_release"]["evidence"])
     if run.previous_at_open:
         previous_release(run, intent["previous_release"])
     else:
         run.receive_previous()
-    run.original(run.order["before"]["evidence"])
-    start = run.cli("start", files={"order": intent, "live": run.order["before"]})
+    before = starting_observation(run, intent)
+    live_proofs(run, before)
+    run.original(before["evidence"])
+    start = run.cli("start", files={"order": intent, "live": before})
     run.scope.update(start=start["head"])
     assure(run, dict(run.source, offline=True))
     author = implementation(run)
     review = reviews(run, author)
+    while run.native and run.findings:
+        # No build, business write or PR yet. Keep the old candidate, raw
+        # reports and suite immutable. The same v1 start covers each revision.
+        require(run.scope["attempt"] < run.order["control"]["repairs"], "repair-budget-exhausted")
+        run.scope["attempt"] += 1
+        repair = dict(previous=run.scope["candidate"], tree=run.scope["tree"],
+                      round=run.scope["round"], findings=run.findings)
+        author = implementation(run, repair)
+        for key in ("round", "suite"):
+            del run.scope[key]
+        review = reviews(run, author)
     order, suite, excluded = build(run, author, review.raw)
     request, initial = plan(run, order)
     excluded.add(admission(run, order, request))
     measurements = exercise(run, order, suite, review.actors)
     validate(run, order, suite, review, measurements)
     integrate(run, author)
+    if run.native:
+        run.stage = "main-verified"
+        return dict(result="private-integration-verified", candidate=order["candidate"],
+                    integration_ref=fingerprint(run.order["control"]["integration"]),
+                    protection=run.order["control"]["protection"],
+                    integrated=run.scope["integrated"], image=order["image"],
+                    receipts={k: run.scope[k] for k in ("application", "main_receipt", "pr_ci", "main_ci")})
     while True:
         expires, observers = readiness(run, order, excluded)
         until = gate(run, order, expires, initial)

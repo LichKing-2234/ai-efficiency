@@ -55,6 +55,8 @@ python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
 - `from` 为规范小写 UUID 或 `orca_session_id:<UUID>` 时，仍须与索引及报告的会话一致，不填 `mapping`。
 - `from=structworker_<A>` 是终端句柄。索引与报告仍填真实会话 B（裸 UUID 或 `orca_session_id:<B>`）。该角色须再提交同一分派的 `角色.mapping.json`，在 `index.json` 的 `sources.角色.mapping` 固定其文件字节摘要。必须从下列投影验证 `structured:<B>`，不能用句柄尾部 A 推导 B。三个角色的句柄和会话分别唯一。
 
+`inbox --terminal run:<run_id> --full --json` 的完整消息也可直接保留。该形状使用 `from_handle=structworker_<A>`、`to_handle=run:<run_id>`、`run_id` 和原始 `id`，仍需同一份映射。`payload` 可为原生对象或完整 JSON 字符串。无需转换文件或改发件人。下面的投影示例使用 `from` 形状。
+
 以下示例中的 `first` 使用结构化句柄。原生消息可有其他字段。
 
 ```json
