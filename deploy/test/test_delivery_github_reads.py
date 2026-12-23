@@ -13,6 +13,19 @@ import test_delivery_controller as fixtures
 import test_delivery_public as public_samples
 
 
+def annotated_watch(message, *, number=44, event="push"):
+    # gh 2.107.0, --compact, no TTY. The annotation message is emitted verbatim.
+    header = (f"✓ branch CI · {number}\nTriggered via {event} about 1 minute ago\n\n"
+              "JOBS\n✓ backend in 45s (ID 100)\n\nANNOTATIONS\n! ").encode()
+    return header + message + b"\nbackend: .github#1\n\n- Details\nmore details\nbackend: unit/sample.py#7\n\n"
+
+
+GO_ERROR = (b'Get "https://api.github.com/repos/example/project/actions/runs/44": '
+            b'tls: failed to verify certificate: x509: certificate signed by unknown authority')
+JOB_TEXT = (b"Checking authentication, permissions and rate limits.\n"
+            b"HTTP 403 handling is covered by tests.\nA TLS certificate may need renewal.")
+
+
 class ReadFailures(unittest.TestCase):
     def setUp(self):
         fixtures.Controls.setUp(self)
@@ -206,6 +219,76 @@ class ReadFailures(unittest.TestCase):
                 self.child.side_effect = [result]
                 reply, codes = github.github_command(self.ctx, "gh", args)
                 github.check_read(reply, codes, watch=args[2])
+
+    def check_watch(self, result, reason):
+        args = ["run", "watch", "44", "--repo", "example/project", "--interval", "45",
+                "--compact", "--exit-status=false"]
+        self.child.reset_mock()
+        self.child.side_effect = [result, self.reply(0)]
+        try:
+            reply, codes = github.github_command(self.ctx, "gh", args)
+            github.check_read(reply, codes, watch=args[2])
+        except Blocked as error:
+            self.assertEqual((error.reason, error.details), (reason, {}))
+        else:
+            self.assertIsNone(reason)
+            self.assertEqual(codes, set())
+        self.child.assert_called_once()
+
+    def test_watch_annotations_are_job_text_and_not_process_diagnostics(self):
+        temporary = b"failed to get run: HTTP 503: Service Unavailable (https://api.github.com/repos/example/project/actions/runs/44)"
+        ordinary = annotated_watch(JOB_TEXT)
+        warning = annotated_watch(b"ordinary warning.\nAuthentication helper will be removed in the next release.")
+        for output in (ordinary, ordinary.replace(b"\n", b"\r\n"),
+                       warning.replace(b".github#1", b".github/workflows/ci.yml#53"),
+                       annotated_watch(b"second line").replace(b"branch CI", b"feature/authentication-helper CI"),
+                       annotated_watch(b'GET "https://example.org" is an example\nWe expect HTTP 403'),
+                       annotated_watch(b'TLS: rotation tests passed.\nSee "https://example.org"'),
+                       annotated_watch(b"first\n\n- a list\nsecond: detail") + ordinary):
+            with self.subTest(output=output):
+                self.check_watch(self.reply(0, stdout=output), None)
+                self.check_watch(self.reply(1, stdout=output), "github-read-failed")
+                self.check_watch(self.reply(stdout=output, stderr=temporary), "native-read-unavailable")
+                self.check_watch(subprocess.TimeoutExpired("offline", 1, output=output), "native-read-unavailable")
+                self.check_watch(subprocess.TimeoutExpired("offline", 1, output=output, stderr=temporary),
+                                 "native-event-unavailable")
+                self.check_watch(self.reply(stdout=output, stderr=b"HTTP 403"), "github-auth")
+                self.check_watch(self.reply(0, stdout=output, stderr=GO_ERROR), "github-read-failed")
+
+    def test_watch_ambiguous_or_incomplete_annotations_stop_even_with_a_temporary_error(self):
+        good = annotated_watch(b"ordinary warning.\nsecond line")
+        prefix, tail = good.split(b"! ordinary warning.")
+        permission = b"requesting annotations returned 403 Forbidden as the token does not have sufficient permissions."
+        for index, output in enumerate((
+                annotated_watch(GO_ERROR), annotated_watch(b"ordinary warning.\n" + GO_ERROR),
+                annotated_watch(b"warning: " + GO_ERROR + b"\nnext"), good + GO_ERROR,
+                annotated_watch(b'first\n\n  Get "https://api.github.com/checks": EOF\nfollow-up'),
+                annotated_watch(b'first\nPost "https://api.github.com/graphql": context canceled'),
+                annotated_watch(b'first\nGet "https://api.github.com/checks'),
+                annotated_watch(b"first\ngh: unknown failure"), annotated_watch(b"first\nHTTP 502: Bad Gateway"),
+                annotated_watch(b"first\nHTTP 503 Service Unavailable"),
+                annotated_watch(b"first\nread: connection reset by peer"),
+                annotated_watch(b"first\nx509: certificate signed by unknown authority"),
+                annotated_watch(JOB_TEXT + b"\n" + GO_ERROR),
+                annotated_watch(b"first\n" + GO_ERROR + b"\nHTTP 503"),
+                annotated_watch(b"first\nHTTP 503\n" + GO_ERROR),
+                good.replace(b".github#1", GO_ERROR + b"#1"),
+                prefix, prefix + b"! first\n", prefix + b"! first\nother: source#1\n",
+                prefix + b"! first\n" + good, good.splitlines()[0] + b"\n" + good,
+                good.rstrip() + b"\x0b", good + b"\xff",
+                prefix + b"! broken\nANNOTATIONS\n! again" + tail)):
+            for code, stderr in ((0, b""), (1, b"gh: HTTP 503"), (None, b""), (None, b"gh: HTTP 503")):
+                with self.subTest(index=index, code=code, stderr=stderr):
+                    result = (subprocess.TimeoutExpired("offline", 1, output=output, stderr=stderr)
+                              if code is None else self.reply(code, stdout=output, stderr=stderr))
+                    self.check_watch(result, "github-read-failed")
+        for output, reason in ((prefix + permission, "github-auth"),
+                               (annotated_watch(b"note\nHTTP 403: Forbidden"), "github-auth"),
+                               (annotated_watch(b"note\nHTTP 403 Forbidden"), "github-auth"),
+                               (annotated_watch(b"note\npermission denied"), "github-auth"),
+                               (annotated_watch(b"note\nrate limit exceeded"), "github-quota"),
+                               (annotated_watch(b"note\ngh: HTTP 429"), "github-quota")):
+            self.check_watch(self.reply(0, stdout=output), reason)
 
     def test_watch_progress_and_timeout_are_not_authoritative_results(self):
         progress = (b"Refreshing run status every 45 seconds. Press Ctrl+C to quit.\n\n"

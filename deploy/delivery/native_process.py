@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+from http import HTTPStatus
 from pathlib import Path
 
 from .common import Blocked, decode, require, sha256
@@ -57,40 +58,51 @@ def watch_id(name, args):
     return None
 
 
+QUOTA = (b"rate limit", b"rate_limit", b"rate-limit", b"too many requests", b"quota exceeded")
+DENIED = (b"bad credentials", b"authenticat", b"not accessible", b"permission denied", b"forbidden",
+          b"access denied", b"unauthorized", b"not authorized", b"insufficient permission",
+          b"insufficient_scope", b"insufficient scope", b"required scopes", b"gh auth login",
+          b"access to repository not granted", b"terminal prompts disabled")
+HTTP_CODE = re.compile(rb"\bhttp(?:/[\d.]+)?(?: (?:status(?: code)?|error))?[:\s]+(\d{3})\b")
+JSON_CODE = re.compile(rb'"status"\s*:\s*"?(\d{3})\b')
+TRANSPORT_ERROR = re.compile(
+    rb'(?:(?:get|post) "https://api\.github\.com/[^"\s]*": )?'
+    rb'(?:(?:read|write|dial) tcp \S+: )?(?:(?:read|write): )?'
+    rb'(?:connection reset(?: by peer)?|connection timed out|i/o timeout|net/http: tls handshake timeout)')
+
+
 def github_status(name, result, *, watch=None):
     """Classify GitHub diagnostics, including partial output on timeout.
 
     Only watch produces progress instead of a payload. Never scan successful
     API data or build logs for errors or forward process output to a caller.
     """
-    stderr = (getattr(result, "stderr", None) or b"").strip()
+    stderr = (getattr(result, "stderr", None) or b"").strip(b" \t\r\n" if watch else None)
     stdout = getattr(result, "stdout", None) or b""
     code = getattr(result, "returncode", None)
     error = stderr.lower()
-    # A contradictory zero exit can include an explicit denial in the
-    # companion gh error response. Clean API data and build logs stay opaque.
-    if watch or code != 0 or (stderr and re.match(rb"(?i)\s*(?:gh:|http[ /]|\{)", stdout)):
+    problem = None
+    # Keep display text out of the error channel, even if a different line
+    # failed. Branch names and job messages can mention auth or HTTP codes.
+    if watch:
+        problem = watch_problem(stdout, watch, exited=code == 0)
+        if problem is not None:
+            error += b"\n" + problem.lower()
+    elif code != 0 or (stderr and re.match(rb"(?i)\s*(?:gh:|http[ /]|\{)", stdout)):
         error += b"\n" + stdout.lower()
-    codes = set(re.findall(rb"\bhttp(?:/[\d.]+)?(?: (?:status(?: code)?|error))?[:\s]+(\d{3})\b", error))
-    codes.update(re.findall(rb'"status"\s*:\s*"?(\d{3})\b', error))
+    codes = set(HTTP_CODE.findall(error))
+    codes.update(JSON_CODE.findall(error))
     if name == "git":
         codes.update(re.findall(rb'requested url returned error:\s*(\d{3})\b', error))
     # A rate-limited request can itself be a 403. Preserve the precise stop.
-    quota = (b"rate limit", b"rate_limit", b"rate-limit", b"too many requests", b"quota exceeded")
-    if b"429" in codes or any(s in error for s in quota):
+    if b"429" in codes or any(s in error for s in QUOTA):
         raise Blocked("github-quota") from None
-    denied = (b"bad credentials", b"authenticat", b"not accessible", b"permission denied", b"forbidden",
-              b"access denied", b"unauthorized", b"not authorized", b"insufficient permission",
-              b"insufficient_scope", b"insufficient scope", b"required scopes", b"gh auth login",
-              b"access to repository not granted", b"terminal prompts disabled")
     if ((name == "gh" and code == 4)
-            or codes.intersection({b"401", b"403", b"407"}) or any(s in error for s in denied)):
+            or codes.intersection({b"401", b"403", b"407"}) or any(s in error for s in DENIED)):
         raise Blocked("github-auth") from None
     # A zero exit with contradictory diagnostics isn't a clean response.
     # A watch can interleave CLI diagnostics and progress on the same pipe.
-    if name == "gh" and code == 0 and (codes or stderr):
-        raise Blocked("github-read-failed") from None
-    if watch and code == 0 and not watch_progress(stdout, watch, exited=True):
+    if name == "gh" and code == 0 and (codes or stderr or problem is not None):
         raise Blocked("github-read-failed") from None
     return codes
 
@@ -135,16 +147,41 @@ def api_error_body(raw, code):
         return False
 
 
-def watch_progress(raw, number, *, exited=False):
-    """Accept compact output for the requested run, never infer its conclusion."""
+# gh prints annotation text without escaping it. Reserve diagnostic envelopes
+# even inside a message: a quoted request failure and mixed output can have
+# identical bytes. Prose mentioning a status or an auth term is not an error.
+COMMAND_ERROR = re.compile(
+    rb'\b(?:get|post|put|head|patch|delete|options|connect|trace) "https?://[^"\s]*(?:" *:|"?$)'
+    rb'|\b(?:gh|failed to (?:get|fetch) (?:run|jobs|annotations)):')
+HTTP_REASONS = {str(s.value).encode(): s.phrase.lower().encode() for s in HTTPStatus}
+
+
+def ambiguous_message(line):
+    line = line.strip()
+    text = line.lower()
+    if (COMMAND_ERROR.search(text) or line.startswith((b"tls:", b"x509:"))
+            or TRANSPORT_ERROR.fullmatch(text) or JSON_CODE.search(text)
+            or text in DENIED or text in QUOTA or text in (b"authentication failed", b"rate limit exceeded")):
+        return True
+    for match in HTTP_CODE.finditer(text):
+        if text.startswith((b":", b")"), match.end()):
+            return True
+        if match.start() == 0 and (match.end() == len(text) or
+                                   text[match.end():].strip() == HTTP_REASONS.get(match[1])):
+            return True
+    return False
+
+
+def watch_problem(raw, number, *, exited=False):
+    """Return None for a display, otherwise the first offending line or an incomplete frame."""
     try:
-        rows = raw.decode("utf-8").splitlines()
+        rows = raw.decode("utf-8").replace("\r\n", "\n").removesuffix("\n").split("\n")
     except UnicodeError:
-        return False
-    if exited and len(rows) == 1:
+        return b""
+    if exited and len(rows) == 1 and rows[0].isprintable():
         done = re.fullmatch(r"Run [^:]+ \((\d+)\) has already completed with '[a-z_]+'", rows[0])
         if done:
-            return done[1] == number
+            return None if done[1] == number else b""
     # A non-TTY watch can print several frames. Annotation messages may span
     # lines, but must end at a location belonging to a job in that frame.
     section = None
@@ -153,17 +190,28 @@ def watch_progress(raw, number, *, exited=False):
         if not row:
             continue
         if not row.isprintable():
-            return False
+            return b""
+        refresh = re.fullmatch(r"Refreshing run status every \d+ seconds?\. Press Ctrl\+C to quit\.", row)
+        header = re.fullmatch(r"[*X✓!-] [^:]+ · (\d+)", row)
+        if section in ("first_note", "after_note") and not header and re.fullmatch(r"[X!-] .+", row):
+            if ambiguous_message(row[2:].encode()):
+                return row.encode()
+            section = "message"
+            continue
+        if section == "first_note" or section == "header" and (refresh or header):
+            return row.encode()
         if section == "message":
+            if refresh or header or row in ("JOBS", "ANNOTATIONS") or ambiguous_message(row.encode()):
+                return row.encode()  # a new frame cannot finish a truncated annotation
             job, _, location = row.partition(": ")
             if job in jobs and re.fullmatch(r".+#\d+", location):
-                section = "annotations"
+                section = "after_note"
             continue
-        if re.fullmatch(r"Refreshing run status every \d+ seconds?\. Press Ctrl\+C to quit\.", row):
+        if refresh:
             section = "refresh"
-        elif header := re.fullmatch(r"[*X✓!-] [^:]+ · (\d+)", row):
+        elif header:
             if header[1] != number:
-                return False
+                return b""
             jobs.clear()
             section = "header"
         elif section == "header" and re.fullmatch(r"Triggered via (?:pull_request|push) [a-z0-9 ]+", row):
@@ -175,12 +223,14 @@ def watch_progress(raw, number, *, exited=False):
         elif section == "jobs" and jobs and re.fullmatch(r"  [*X✓!-] [^:]+", row):
             continue
         elif section == "jobs" and jobs and row == "ANNOTATIONS":
-            section = "annotations"
-        elif section == "annotations" and re.fullmatch(r"[X!-] .+", row):
-            section = "message"
+            section = "first_note"
         else:
-            return False
-    return section not in ("header", "message")
+            return row.encode()
+    return b"" if section in ("header", "first_note", "message") else None
+
+
+def watch_progress(raw, number, *, exited=False):
+    return watch_problem(raw, number, exited=exited) is None
 
 
 def temporary_github_read(result, codes, *, watch=None):
@@ -188,8 +238,10 @@ def temporary_github_read(result, codes, *, watch=None):
     timeout = isinstance(result, subprocess.TimeoutExpired)
     if not timeout and result.returncode != 1:
         return False
-    stderr = (getattr(result, "stderr", None) or b"").strip()
-    stdout = (getattr(result, "stdout", None) or b"").strip()
+    stderr = (getattr(result, "stderr", None) or b"").strip(b" \t\r\n" if watch else None)
+    stdout = getattr(result, "stdout", None) or b""
+    if not watch:
+        stdout = stdout.strip()
     if codes:
         if len(codes) != 1 or not codes <= TEMPORARY_HTTP.keys():
             return False
@@ -198,7 +250,7 @@ def temporary_github_read(result, codes, *, watch=None):
             return False
         if not stdout:
             return bool(stderr)
-        if not stderr and http_diagnostic(stdout, code):
+        if not stderr and http_diagnostic(stdout.strip(b" \t\r\n"), code):
             return True
         if watch:
             return bool(stderr) and watch_progress(stdout, watch)
@@ -207,11 +259,7 @@ def temporary_github_read(result, codes, *, watch=None):
         return not stdout or watch and watch_progress(stdout, watch)
     # No HTTP response. Only accept a single recognizable network diagnostic
     # from gh, never a body, an arbitrary error or an ambiguous partial read.
-    return not getattr(result, "stdout", None) and re.fullmatch(
-        rb'(?:(?:get|post) "https://api\.github\.com/[^"\s]*": )?'
-        rb'(?:(?:read|write|dial) tcp \S+: )?(?:(?:read|write): )?'
-        rb'(?:connection reset(?: by peer)?|connection timed out|i/o timeout|net/http: tls handshake timeout)',
-        gh_diagnostic(stderr)) is not None
+    return not getattr(result, "stdout", None) and TRANSPORT_ERROR.fullmatch(gh_diagnostic(stderr)) is not None
 
 
 def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):

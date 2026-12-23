@@ -18,6 +18,7 @@ from delivery.flow import Flow, wire
 from delivery.journal import locked
 from delivery.private_order import put
 import test_delivery_controller as samples
+from test_delivery_github_reads import GO_ERROR, JOB_TEXT, annotated_watch
 
 
 class Reconciliation(unittest.TestCase):
@@ -789,6 +790,57 @@ fi
             self.assertEqual((observed, effects.count("issued"), effects.count("terminal"),
                               approvals.count("approved"), approvals.count("sealed")), (reason, 1, 0, 1, 0))
             return job
+
+    def test_watch_ambiguous_annotation_cannot_seal_a_later_green_pr_after_restart(self):
+        output = annotated_watch(b"ordinary warning.\n" + GO_ERROR, event="pull_request")
+        self.watch_error(0, b"", "github-read-failed", stdout=output)
+
+    def test_watch_annotation_with_transport_error_and_503_stops_the_push_across_restart(self):
+        output = annotated_watch(b"ordinary warning.\n" + GO_ERROR, number=45)
+        self.watch_error(1, b"gh: HTTP 503\n", "github-read-failed", stdout=output, push=True)
+
+    def test_watch_ambiguous_annotation_before_timeout_survives_restart(self):
+        # Expire only after collecting both actual pipes, without racing a wall-clock sleep.
+        run = subprocess.run
+        def expire(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if argv[1:3] == ["run", "watch"]:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=result.stdout, stderr=result.stderr)
+            return result
+        with patch.object(subprocess, "run", side_effect=expire):
+            self.watch_error(0, b"HTTP 503\n", "github-read-failed",
+                             stdout=annotated_watch(b"first\n" + GO_ERROR, event="pull_request"))
+
+    def test_watch_annotation_is_not_valid_on_the_authority_api_error_stream(self):
+        # Only the executor watches. The independent channel re-reads the exact API detail.
+        reads, endpoint = self.pinned_read(b"HTTP 503\n" + annotated_watch(b"note\n" + GO_ERROR), verify=True)
+        job = self.assert_stopped_after_restart("github-read-failed", reads, True, elapsed=0)
+        self.assertEqual(reads.read_text().splitlines(), [endpoint])
+        self.assertEqual(job.issued, {"observe": self.began})
+        self.assertEqual(job.terminal["evidence"], sha256(job.read("completed.json")))
+
+    def test_watch_normal_annotation_only_wakes_the_pinned_run_and_requires_both_reads(self):
+        self.start_ci()
+        self.lookup = dict(self.seal, op="original")
+        queued = dict(self.row, status="queued", conclusion=None)
+        watches = []
+        def invoke(ctx, name, args, **kwargs):
+            if args[:2] == ["run", "watch"]:
+                watches.append(args[2])
+                return subprocess.CompletedProcess([], 0, annotated_watch(JOB_TEXT, event="pull_request"), b"")
+            if not watches:
+                with patch.dict(self.replies, index=dict(total_count=1, workflow_runs=[queued]), detail=queued):
+                    return self.github_get(ctx, name, args, **kwargs)
+            return self.github_get(ctx, name, args, **kwargs)
+        with patch.object(github, "invoke", side_effect=invoke):
+            receipt = self.drive_accepted(self.tick)
+        self.assertEqual(watches, [str(self.run_id)])
+        self.assertEqual(self.reads, ["index", "detail", "detail"] + ["index", "detail", "jobs"]*2)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log, read_only=True).last
+            self.assertEqual((job.issued, job.ack), ({"observe": self.began}, self.ack))
+            self.assertEqual(set(job.events), {("github-actions", str(self.run_id))})
+            self.assertEqual(receipt["anchor"], sha256(wire(job.terminal)))
 
     def test_watch_zero_with_go_url_diagnostic_is_not_a_wakeup_after_reopening(self):
         self.watch_error(0, b"", "github-read-failed", stdout=(
