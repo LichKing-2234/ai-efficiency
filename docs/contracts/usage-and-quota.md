@@ -65,6 +65,13 @@ Usage, group quota, and OAuth pool are independent sections:
 The combined dashboard remains a compatibility response; dedicated quota and
 pool endpoints own those sections for independent browser loading.
 
+The optional Tibo Quota identity interface accepts a request for the verified
+person's current natural-day usage. It returns an unavailable status without
+a count because the personal Dashboard origin requires a Relay user session.
+With an explicitly configured IANA timezone, AE labels the requested date and
+timezone. The identity route performs no Relay or administrator lookup. See
+[Tibo account reconciliation](directory-sync.md#tibo-account-reconciliation).
+
 Usage uses a two-window read model: a fresh window of 24-27 seconds and a hard
 stale deadline of 96-108 seconds, both with 10-20 percent jitter. After the
 fresh window the cache performs one collapsed authoritative refresh. A previous

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -741,7 +742,27 @@ func main() {
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
 	srv := newHTTPServer(addr, r, cfg.Server)
 	metricsSrv := newMetricsServer(cfg.Metrics.ListenAddress, metrics.Handler(), cfg.Server)
+	privateSrv, err := newTiboIdentityServer(cfg, entClient, authStateStore)
+	if err != nil {
+		logger.Fatal("configure Tibo identity private listener", zap.Error(err))
+	}
 
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
+	privateShutdown := make(chan error, 1)
+	if privateSrv != nil {
+		listener, err := net.Listen("tcp", privateSrv.Addr)
+		if err != nil {
+			logger.Fatal("bind Tibo identity private listener", zap.Error(err))
+		}
+		go func() {
+			logger.Info("starting Tibo identity private TLS server")
+			if err := privateSrv.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
+				logger.Fatal("Tibo identity private TLS server error", zap.Error(err))
+			}
+		}()
+	}
 	go func() {
 		logger.Info("starting server", zap.String("addr", addr))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -755,19 +776,25 @@ func main() {
 		}
 	}()
 	// Graceful shutdown
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	logger.Info("shutting down server...")
 	stopAttributionReconciler()
 	stopDirectoryScheduler()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if privateSrv != nil {
+		go func() { privateShutdown <- privateSrv.Shutdown(ctx) }()
+	}
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Fatal("server shutdown", zap.Error(err))
 	}
 	if err := metricsSrv.Shutdown(ctx); err != nil {
 		logger.Fatal("metrics server shutdown", zap.Error(err))
+	}
+	if privateSrv != nil {
+		if err := <-privateShutdown; err != nil {
+			logger.Fatal("Tibo identity private TLS server shutdown", zap.Error(err))
+		}
 	}
 	logger.Info("server stopped")
 }

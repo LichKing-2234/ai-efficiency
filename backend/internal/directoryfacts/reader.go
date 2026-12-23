@@ -41,6 +41,7 @@ func (s *Store) Current(ctx context.Context) (View, bool, error) {
 			directorysource.ScopeEQ(directorysource.ScopeFullCompany),
 			directorysource.LastSuccessfulRunIDNotNil(),
 		).
+		Select(directorysource.FieldLastSuccessfulRunID).
 		All(ctx)
 	if err != nil {
 		return nil, false, fmt.Errorf("list directory sources with successful sync: %w", err)
@@ -71,6 +72,7 @@ func (s *Store) Current(ctx context.Context) (View, bool, error) {
 			directorysyncrun.CompletedAtNotNil(),
 		).
 		Order(ent.Desc(directorysyncrun.FieldCompletedAt), ent.Desc(directorysyncrun.FieldID)).
+		Select(directorysyncrun.FieldID).
 		First(ctx)
 	if ent.IsNotFound(err) {
 		return nil, false, nil

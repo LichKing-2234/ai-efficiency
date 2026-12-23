@@ -807,6 +807,12 @@ sequenceDiagram
   `member.metadata.wecom_userid` mapping. The workflow snapshots only that
   allowlisted notification identity and never treats a generic member external
   id, local user id, or email address as a WeCom userid.
+- AE's default-off Tibo identity handler runs on a dedicated private TLS
+  listener when configured. StaticSpaces owns current WeCom callback and directory verification,
+  Tibo Quota authenticates and forwards the signed proof, and AE reconciles the
+  proof with current local directory and account facts. Explicit usage requests
+  return unavailable because AE has no authorized sessionless source for the
+  verified person's Dashboard count. The identity listener has no Relay client.
 - `ae-cli` owns installation enrollment, compact Codex claim/outbox state, global or repo-local hook management, deterministic commit evidence, legacy sessionless compatibility, and diagnostics. Formal mode creates no v1 baseline. A reporter-authenticated managed hook that receives `not_found` from canonical-remote resolution idempotently ensures the minimum Repository identity and continues the same Git event; `ae-cli init` remains only an explicit fallback-hook/advanced registration command.
 - `ae-cli discover` is intentionally deterministic in the current codebase: no backend LLM loop and no `/api/v1/tools/discover` endpoint. It uses the selected provider directly (primary by default, `--provider` to override), maps installed tools to the backend-returned `group.platform`, and writes only the matching tool-native config files or environment hooks.
 - `ae-cli` login selection is split between browser PKCE and device flow, but both paths still end in the same backend-issued JWT and `~/.ae-cli/token.json` storage model, with automatic refresh against `/api/v1/auth/refresh` when the stored token is nearing expiry.
