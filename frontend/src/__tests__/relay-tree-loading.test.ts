@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { InternalAxiosRequestConfig } from 'axios'
+import { ElMessageBox, type MessageBoxData } from 'element-plus'
 import client from '@/api/client'
 import RelayPlanningView from '@/views/admin/RelayPlanningView.vue'
 
@@ -356,4 +357,92 @@ it('cancels obsolete speculative work on manual refresh and ignores its delayed 
   expect(byPath('/1/replan')).toHaveLength(2)
   expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('Group 100')
   expect(wrapper.text()).not.toContain('Stale group')
+})
+
+it('keeps the full tree across explicit refresh when the options default is a single provider', async () => {
+  const a = fixture(1)
+  const b = { ...fixture(2), provider_id: 8 }
+  const { wrapper } = await openTree([a, b], req => {
+    if (req.url?.endsWith('/subscription-options')) return { providers: [7, 8].map(id => ({ id, name: 'Provider' + id, groups: [] })) }
+    if (req.url?.endsWith('/mappings') && req.params.provider_id === 7) return { items: [a] }
+  })
+  expect(wrapper.find('[data-testid="tree-group-2-0"]').exists()).toBe(true)
+  await wrapper.findAll('button').find(button => button.text() === 'Refresh mappings')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="tree-group-2-0"]').exists()).toBe(true)
+})
+
+it('refreshes an opened but untouched plan after external saved account changes', async () => {
+  const rows = [fixture(1)]
+  const { wrapper, select } = await openTree(rows)
+  await select(1)
+  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('方案账号 1')
+  const changed = structuredClone(rows[0])
+  changed.baseline_revision++
+  changed.updated_at = '2026-01-02T00:00:00Z'
+  changed.account_pools[0].current.push({ ...changed.account_pools[0].current[0], id: 40, name: 'Account 40' })
+  changed.account_pools[0].desired.push({ account_id: 40, priority: 1 })
+  rows[0] = changed
+  await wrapper.findAll('button').find(button => button.text() === 'Refresh mappings')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('Relay 关联 2')
+  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('方案账号 2')
+})
+
+it('keeps a conflicting rename until the operator discards it and reloads the new revision', async () => {
+  const rows = [fixture(1)]
+  const { wrapper, select } = await openTree(rows)
+  await select(1)
+  const header = () => wrapper.get('[data-testid="tree-group-head-1-0"]')
+  await header().get('[data-testid="tree-group-rename-trigger-1-0"]').trigger('click')
+  const field = header().get('[data-testid="tree-group-rename-1-0"]')
+  await field.setValue('Unsaved rename')
+  await field.trigger('blur')
+  const refresh = () => wrapper.findAll('button').find(button => button.text() === 'Refresh mappings')!.trigger('click')
+  await refresh()
+  await flushPromises()
+  expect(header().text()).toContain('Unsaved rename')
+  expect(wrapper.find('[data-testid="tree-draft-conflict"]').exists()).toBe(false)
+  rows[0] = { ...rows[0], baseline_revision: 2 }
+  await refresh()
+  await flushPromises()
+  expect(header().text()).toContain('Unsaved rename')
+  expect(wrapper.find('[data-testid="tree-draft-conflict"]').exists()).toBe(true)
+  expect(wrapper.findAll('button').find(button => button.text().startsWith('预览改动'))!.attributes('disabled')).toBeDefined()
+  const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as MessageBoxData)
+  try {
+    await refresh()
+    await flushPromises()
+    expect(header().text()).toContain('Unsaved rename')
+    await wrapper.get('[data-testid="tree-baseline-retry"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="tree-draft-conflict"]').exists()).toBe(false)
+    expect(header().text()).toContain('Group 100')
+    expect(header().text()).not.toContain('Unsaved rename')
+    expect(wrapper.find('[data-testid="tree-undo"]').exists()).toBe(false)
+  } finally {
+    confirm.mockRestore()
+  }
+})
+
+it('reconciles a newer revision received in the detail read after a plan opened from the summary', async () => {
+  const rows = [fixture(1)]
+  const details = deferred<unknown>()
+  const { wrapper, select } = await openTree(rows, req => {
+    if (req.url?.endsWith('/mappings') && !req.params.summary) return details.promise
+  })
+  await select(1)
+  const changed = structuredClone(rows[0])
+  changed.baseline_revision++
+  changed.account_pools[0].current = []
+  changed.account_pools[0].desired = []
+  changed.desired_accounts['100'] = []
+  rows[0] = changed
+  details.resolve({ items: rows })
+  await flushPromises()
+  const header = wrapper.get('[data-testid="tree-group-head-1-0"]')
+  expect(header.text()).toContain('Relay 关联 0')
+  expect(header.text()).toContain('方案账号 0')
+  expect(wrapper.find('[data-testid="tree-account-10"]').exists()).toBe(false)
 })

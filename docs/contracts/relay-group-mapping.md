@@ -65,7 +65,8 @@ workbench requires a fresh mapping read before allowing account edits again.
 
 The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
 local index. The summary starts a background warm-up of provider facts.
-The detail read and its retries keep the summary's Provider filter. If the
+The tree keeps the same all-Provider scope across summaries, retries and
+refreshes. The Provider selected in a form does not filter the tree. If the
 detail collection is unavailable, the local index stays visible with a retry.
 An incomplete collection of Account pools cannot establish the total count.
 
@@ -85,7 +86,11 @@ in flight. Direct selection does not wait for the hover timer. It reuses a
 matching in-flight prefetch and validates the mapping before installing the
 result. A changed mapping cannot supersede the active draft in this way.
 Manual refresh discards speculative results, including when Relay changed
-without advancing the local baseline revision.
+without advancing the local baseline revision. A newer saved revision reloads
+an untouched open plan. When that revision conflicts with local edits,
+the workbench preserves the draft and blocks application until the operator
+explicitly discards the local edits and reloads. A canceled discard leaves the
+draft intact. Confirmed writes keep their own post-write reconciliation.
 
 The admin-only `GET /admin/relay-planning/week-usage` keeps its existing
 Relay-ID keys for callers that omit `key_by`. The tree opts into

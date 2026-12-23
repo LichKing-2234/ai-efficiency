@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ArrowDown, ArrowRight, Calendar, Check, Delete, Plus, Refresh, Setting, Switch } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
 import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
 import { useI18n } from '@/i18n'
@@ -82,6 +82,8 @@ const pendingTreeSelection = shallowRef<{ mappingID: number; previewStarted: boo
 const treePlanLoading = computed(() => pendingTreeSelection.value !== null)
 const treeApplication = shallowRef<Promise<boolean> | null>(null)
 const treeBaselineOutdated = ref(false)
+const treeDraftConflict = ref(false)
+const openedTreeMapping = shallowRef<RelayPlanningMapping | null>(null)
 const treeBaselineRefreshing = ref(false)
 const treeDraftBusy = computed(() => treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
 const pagePreviewController = new AbortController()
@@ -1226,6 +1228,30 @@ async function refreshTreeBaseline() {
 	}
 }
 
+// The forms default to one provider, but the workbench spans all providers.
+// A refresh may observe a newer saved revision of the already open plan.
+function reconcileOpenTree(refresh: boolean) {
+	const opened = openedTreeMapping.value
+	if (!opened || opened.id !== activeMappingID.value || treeDraftBusy.value || executing.value) return
+	const latest = activeMapping.value
+	const changed = !latest || !sameTreeBaseline(opened, latest)
+	if (!changed && (!refresh || opened.account_management_initialized)) return
+
+	// Drift between saved and live bindings is not by itself a user edit.
+	const edited = treeUndoStack.value.some(entry => entry.mappingID === opened.id && entry.planChanged)
+		|| pendingTransfers.value.length || pendingAccountTransfers.value.length || selectedUnmanagedRelayIDs.value.size
+	if (edited && !changed) return
+	treeConfirmOpen.value = false
+	cancelPlanPreview()
+	if (edited) {
+		treeDraftConflict.value = true
+		treeBaselineOutdated.value = true
+		return
+	}
+	resetReviewedPlan()
+	if (latest && !replanLocked(latest)) void selectTreeMapping(latest)
+}
+
 async function refreshPageMappings() {
 	if (pagePreviewController.signal.aborted || treeApplication.value || treeBaselineRefreshing.value) return
 	if (!treeBaselineOutdated.value) {
@@ -1233,7 +1259,22 @@ async function refreshPageMappings() {
 		await loadMappings({ refresh: true }).catch(() => {})
 		return
 	}
+	if (treeDraftConflict.value) {
+		try {
+			await ElMessageBox.confirm('将清除本地草稿和待应用的转移。此操作不会修改 Relay。', '放弃本地草稿并重新加载？', {
+				confirmButtonText: '放弃并重载', cancelButtonText: '保留草稿', type: 'warning',
+			})
+		} catch {
+			return
+		}
+	}
 	if (!await refreshTreeBaseline()) return
+	if (treeDraftConflict.value) {
+		treeDraftConflict.value = false
+		treeUndoStack.value = []
+		pendingTransfers.value = []
+		pendingAccountTransfers.value = []
+	}
 	const selected = mappings.value.find((mapping) => mapping.id === selectedTreeMappingID.value)
 	if (selected && selected.id !== activeMappingID.value) await selectTreeMapping(selected)
 }
@@ -1544,7 +1585,10 @@ function toggleCandidateSection(key: string) {
 }
 
 watch(plan, () => {
-	if (!plan.value) clearTreeMetrics()
+	if (!plan.value) {
+		clearTreeMetrics()
+		openedTreeMapping.value = null
+	}
 	collapsedCandidateSections.value = new Set()
 })
 
@@ -1656,21 +1700,18 @@ async function loadOptions() {
   }
 }
 
-// The provider options may resolve after the summary request starts. Use the
-// same provider filter for the detail read and its retries.
-let detailProviderID: number | undefined
-
 async function loadFullMappings() {
   if (pagePreviewController.signal.aborted || treeBaselineOutdated.value) return
   const requestID = ++treeDetailsRequest
   treeDetailsLoading.value = true
   treeDetailsError.value = ''
   try {
-    const response = await listRelayGroupMappings(detailProviderID, false)
+    const response = await listRelayGroupMappings(undefined, false)
     if (pagePreviewController.signal.aborted || !treeMode.value || requestID !== treeDetailsRequest) return
     const items = response.data.data?.items
     if (!Array.isArray(items)) throw new Error('方案详情未返回完整数据')
     mappings.value = items
+    reconcileOpenTree(false)
     prefetchFirstTreeMapping()
     scheduleOperationPoll()
   } catch (err: any) {
@@ -1695,7 +1736,7 @@ async function loadMappings(options: { refresh?: boolean; full?: boolean } = {})
   const refresh = options.refresh === true
   try {
     const summary = treeMode.value && !options.full
-    const providerID = form.provider_id || undefined
+    const providerID = treeMode.value ? undefined : form.provider_id || undefined
     const response = await listRelayGroupMappings(providerID, summary, refresh)
     if (request !== mappingsRequest || pagePreviewController.signal.aborted) return null
     const items = response.data.data?.items
@@ -1706,11 +1747,9 @@ async function loadMappings(options: { refresh?: boolean; full?: boolean } = {})
     if (summary) {
       // A provider-only change does not advance the local mapping revision.
       // An explicit refresh must therefore invalidate speculative reads too.
-      if (refresh) {
-        invalidateTreePrefetch()
-        if (activeMapping.value) loadTreeAccountMetrics(activeMapping.value)
-      }
-      detailProviderID = providerID
+      if (refresh) invalidateTreePrefetch()
+      reconcileOpenTree(refresh)
+      if (refresh && activeMapping.value && !treeDraftBusy.value) loadTreeAccountMetrics(activeMapping.value)
       prefetchFirstTreeMapping()
       void loadFullMappings()
     }
@@ -2325,7 +2364,10 @@ async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPla
     form.template_group_id = openedMapping.template_group_id || openedMapping.source_group_id
     form.source_group_id = openedMapping.source_group_id
     form.weekly_cost_target = openedMapping.weekly_cost_target
-    if (treeMode.value) loadTreeAccountMetrics(openedMapping)
+    if (treeMode.value) {
+      openedTreeMapping.value = openedMapping
+      loadTreeAccountMetrics(openedMapping)
+    }
     return true
   } catch (err: any) {
     if (!pagePreviewController.signal.aborted) ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.replanFailed'))
@@ -2549,8 +2591,9 @@ onBeforeUnmount(() => {
         <aside class="space-y-3" data-testid="relay-tree-inspector">
           <el-alert v-if="treeBaselineOutdated" type="warning" :closable="false" show-icon title="刷新方案后可继续编辑">
             <template #default>
-              <span>{{ mappingsError || '正在核对已应用改动。' }}</span>
-              <el-button v-if="!treeApplication && !treeBaselineRefreshing" data-testid="tree-baseline-retry" size="small" @click="refreshPageMappings">重试刷新</el-button>
+              <span v-if="treeDraftConflict" data-testid="tree-draft-conflict">方案已在其他地方更新。已保留本地草稿，重新加载前无法应用。</span>
+              <span v-else>{{ mappingsError || '正在核对已应用改动。' }}</span>
+              <el-button v-if="!treeApplication && !treeBaselineRefreshing" data-testid="tree-baseline-retry" size="small" @click="refreshPageMappings">{{ treeDraftConflict ? '放弃草稿并重载' : '重试刷新' }}</el-button>
             </template>
           </el-alert>
           <div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
