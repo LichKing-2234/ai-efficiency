@@ -24,11 +24,12 @@ import (
 
 type scopedRelayWriteFixture struct {
 	relay.Provider
-	mu       sync.Mutex
-	groups   []relay.Group
-	accounts map[int64]relay.Account
-	received int
-	before   func(*scopedRelayWriteFixture)
+	mu         sync.Mutex
+	groups     []relay.Group
+	accounts   map[int64]relay.Account
+	received   int
+	before     func(*scopedRelayWriteFixture)
+	rejectName string
 }
 
 func (f *scopedRelayWriteFixture) ListPlatformGroups(context.Context) ([]relay.Group, error) {
@@ -76,7 +77,7 @@ func (f *scopedRelayWriteFixture) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	if decoder.Decode(&body) != nil || body.Type != "apikey" || body.Platform != "openai" ||
 		len(body.Groups) != 1 || !slices.Contains([]int64{11, 15}, body.Groups[0]) ||
 		len(body.Credentials) != 1 || body.Credentials["api_key"] != "fixture-upstream-api-key" ||
-		body.Concurrency != 1 || body.Priority != 50 ||
+		body.Concurrency != 1 || body.Priority != 50 || body.Name == f.rejectName ||
 		!slices.ContainsFunc(f.groups, func(g relay.Group) bool { return g.ID == body.Groups[0] }) {
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprint(w, `{"code":403,"message":"fixture private diagnostic"}`)
@@ -189,7 +190,65 @@ func TestRepresentativeDirectRelayWritesUseRestrictedKeyAndCurrentGrants(t *test
 	peer.groups = append(peer.groups, relay.Group{ID: 11, Platform: "openai"})
 	peer.mu.Unlock()
 
-	db.DirectoryDepartment.UpdateOneID(child.ID).SetMetadata(map[string]any{}).SaveX(ctx)
+	batchPath := path(11, "/accounts/batch")
+	batch := func(names ...string) string {
+		t.Helper()
+		accounts := make([]map[string]string, 0, len(names))
+		for _, name := range names {
+			accounts = append(accounts, map[string]string{"name": name, "api_key": "fixture-upstream-api-key"})
+		}
+		body, err := json.Marshal(map[string]any{"accounts": accounts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	assertBatch := func(body string, want ...string) {
+		t.Helper()
+		var response struct {
+			Data []relayplanning.RepresentativeAccountCreateResult `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &response); err != nil || len(response.Data) != len(want) {
+			t.Fatalf("unexpected batch response: %s", body)
+		}
+		for i, item := range response.Data {
+			if item.Status != want[i] || (item.Status == "created") != (item.AccountID > 0) {
+				t.Fatalf("unexpected batch result at %d: %s, expected %v", i, body, want)
+			}
+		}
+	}
+	send("member", http.MethodPost, batchPath, batch("No grant"), 403)
+	send("rep", http.MethodPost, path(12, "/accounts/batch"), batch("Unrepresented group"), 403)
+	send("rep", http.MethodPost, batchPath, `{"accounts":[{"name":"Safe","api_key":"fixture-upstream-api-key"},{"name":"Override","api_key":"fixture-upstream-api-key","group_ids":["12"]}]}`, 400)
+	send("rep", http.MethodPost, batchPath, batch("Valid row", ""), 400)
+	peer.mu.Lock()
+	gotRequests := peer.received
+	peer.mu.Unlock()
+	if gotRequests != 2 {
+		t.Fatalf("an invalid batch reached %d Relay writes instead of the two single writes", gotRequests)
+	}
+
+	assertBatch(send("rep", http.MethodPost, batchPath, batch("Batch A", "Batch B"), 200), "created", "created")
+
+	peer.mu.Lock()
+	peer.rejectName = "Invalid upstream account"
+	peer.mu.Unlock()
+	assertBatch(send("rep", http.MethodPost, batchPath, batch("Batch C", "Invalid upstream account", "Skipped"), 200), "created", "rejected", "not_attempted")
+	peer.mu.Lock()
+	beforeRevocation := peer.received
+	peer.before = func(p *scopedRelayWriteFixture) {
+		// The first request is already in Relay when another AE actor revokes
+		// a grant required by the provisioned key. No later row may dispatch.
+		db.DirectoryDepartment.UpdateOneID(child.ID).SetMetadata(map[string]any{}).SaveX(ctx)
+	}
+	peer.mu.Unlock()
+	assertBatch(send("rep", http.MethodPost, batchPath, batch("Already dispatched", "After revocation"), 200), "unverified", "not_attempted")
+	peer.mu.Lock()
+	gotRequests = peer.received
+	peer.mu.Unlock()
+	if gotRequests != beforeRevocation+1 {
+		t.Fatalf("revocation allowed more writes: before=%d after=%d", beforeRevocation, gotRequests)
+	}
 	send("rep", http.MethodPost, path(11, "/accounts"), create, 503)
 	if result := send("rep", http.MethodGet, path(11, ""), "", 200); !strings.Contains(result, `"create_api_key_account":false`) {
 		t.Fatalf("revocation exposed a wider scoped credential: %s", result)

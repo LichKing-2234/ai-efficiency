@@ -169,6 +169,10 @@ type representativePoolFacts struct {
 }
 
 func (s *Service) readRepresentativePool(ctx context.Context, req RepresentativeAccountPoolRequest) (*representativePoolFacts, error) {
+	return s.readRepresentativeRelayFacts(ctx, req, true)
+}
+
+func (s *Service) readRepresentativeRelayFacts(ctx context.Context, req RepresentativeAccountPoolRequest, includeAccounts bool) (*representativePoolFacts, error) {
 	scope, err := resolveRepresentativeGroups(ctx, s.client, req.ActorID, req.ProviderID)
 	if err != nil {
 		return nil, err
@@ -201,9 +205,12 @@ func (s *Service) readRepresentativePool(ctx context.Context, req Representative
 	if !sameAccountPlatform(platforms[req.GroupID], row.Platform) {
 		return nil, ErrRepresentativeAccountScope
 	}
-	accounts, err := accountReader.ListAccountsForPlatform(ctx, row.Platform)
-	if err != nil {
-		return nil, err
+	var accounts []relay.Account
+	if includeAccounts {
+		accounts, err = accountReader.ListAccountsForPlatform(ctx, row.Platform)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Recheck the actor and mapping after the upstream read, before projecting

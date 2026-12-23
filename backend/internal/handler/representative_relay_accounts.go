@@ -82,6 +82,36 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 		c.Header("Cache-Control", "no-store")
 		pkg.Success(c, gin.H{"account_id": id})
 	})
+	routes.POST("/groups/:group_id/accounts/batch", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		var input struct {
+			Accounts []relayplanning.RepresentativeAPIKeyAccountInput `json:"accounts"`
+		}
+		if !decodeRepresentativeAccountJSONBounded(c, &input, 64<<10) {
+			return
+		}
+		results, err := service.CreateRepresentativeAPIKeyAccounts(c.Request.Context(), req, input.Accounts)
+		if err != nil {
+			writeRepresentativeAccountError(c, err)
+			return
+		}
+		ids := make([]int64, 0, len(results))
+		statuses := make([]string, 0, len(results))
+		for _, result := range results {
+			if result.AccountID > 0 {
+				ids = append(ids, result.AccountID)
+			}
+			statuses = append(statuses, result.Status)
+		}
+		logger.Info("representative requested batch Relay account creation",
+			zap.Int("actor_id", req.ActorID), zap.Int("provider_id", req.ProviderID), zap.Int64("group_id", req.GroupID),
+			zap.Int64s("verified_account_ids", ids), zap.Strings("results", statuses))
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, results)
+	})
 	routes.PUT("/groups/:group_id/draft", func(c *gin.Context) {
 		req, ok := representativeAccountPoolRequest(c)
 		if !ok {
@@ -107,7 +137,11 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 }
 
 func decodeRepresentativeAccountJSON(c *gin.Context, dest any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 8192))
+	return decodeRepresentativeAccountJSONBounded(c, dest, 8192)
+}
+
+func decodeRepresentativeAccountJSONBounded(c *gin.Context, dest any, maxBytes int64) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dest); err != nil || decoder.Decode(new(any)) != io.EOF {
 		pkg.Error(c, http.StatusBadRequest, "invalid Relay account request")

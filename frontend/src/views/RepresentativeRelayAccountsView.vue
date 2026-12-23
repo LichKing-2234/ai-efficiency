@@ -4,10 +4,12 @@ import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
 import {
   createRepresentativeRelayAccount,
+  createRepresentativeRelayAccounts,
   getRepresentativeRelayPool,
   getRepresentativeRelayAccountDetail,
   listRepresentativeRelayGroups,
   saveRepresentativeRelayDraft,
+  type RepresentativeAccountCreateResult,
   type RepresentativeRelayGroup,
   type RepresentativeRelayAccountDetail,
   type RepresentativeRelayPool,
@@ -22,6 +24,13 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   account: '账号',
   details: '账号配置',
   create: '新建 API Key 账号',
+  addAccount: '再添加一个账号',
+  removeAccount: '移除这行',
+  batchResult: '本组批量创建结果',
+  created: '已创建并核对',
+  rejected: 'Relay 拒绝',
+  unverified: '结果待核对',
+  not_attempted: '未提交',
   accountName: '账号名称',
   apiKey: '上游 API Key',
   apply: '应用到 Relay',
@@ -52,6 +61,13 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   account: 'Account',
   details: 'Account configuration',
   create: 'Create API key account',
+  addAccount: 'Add another account',
+  removeAccount: 'Remove row',
+  batchResult: 'Account creation results',
+  created: 'Created and verified',
+  rejected: 'Rejected by Relay',
+  unverified: 'Verify the outcome',
+  not_attempted: 'Not submitted',
   accountName: 'Account name',
   apiKey: 'Upstream API key',
   apply: 'Apply to Relay',
@@ -91,8 +107,10 @@ const detailError = ref(false)
 const detail = ref<RepresentativeRelayAccountDetail | null>(null)
 const directOpen = ref(false)
 const directSaving = ref(false)
-const createName = ref('')
-const createKey = ref('')
+let createRowID = 0
+const MaxCreateRows = 10
+const createRows = ref<Array<{ id: number; name: string; apiKey: string }>>([])
+const batchResults = ref<Array<RepresentativeAccountCreateResult & { name: string }>>([])
 let request = 0
 let detailRequest = 0
 
@@ -128,6 +146,7 @@ async function loadPool() {
 }
 
 watch(groupKey, () => {
+  batchResults.value = []
   search.value = ''
   void loadPool()
 })
@@ -155,11 +174,17 @@ const configurationEntries = computed(() => Object.entries({
   ...detail.value?.configuration.extra,
 }))
 
-const directValid = computed(() => Boolean(createName.value.trim() && createKey.value.trim()))
+const directValid = computed(() => createRows.value.length > 0 && createRows.value.every((row) => row.name.trim() && row.apiKey.trim()))
+
+function appendCreateRow() {
+  if (createRows.value.length < MaxCreateRows) {
+    createRows.value.push({ id: ++createRowID, name: '', apiKey: '' })
+  }
+}
 
 function openDirect() {
-  createName.value = ''
-  createKey.value = ''
+  createRows.value = []
+  appendCreateRow()
   directOpen.value = true
 }
 
@@ -168,13 +193,26 @@ async function applyDirect() {
   if (!target || !directValid.value || directSaving.value) return
   const captured = request
   directSaving.value = true
+  batchResults.value = []
+  const accounts = createRows.value.map((row) => ({ name: row.name, api_key: row.apiKey }))
+  createRows.value.forEach((row) => { row.apiKey = '' })
   try {
-    const apiKey = createKey.value
-    createKey.value = ''
-    await createRepresentativeRelayAccount(target, createName.value, apiKey)
+    if (accounts.length === 1 && accounts[0]) {
+      await createRepresentativeRelayAccount(target, accounts[0].name, accounts[0].api_key)
+      if (captured !== request) return
+      await loadPool()
+      if (pool.value) ElMessage.success(copy.value.applied)
+      return
+    }
+    const results = await createRepresentativeRelayAccounts(target, accounts)
     if (captured !== request) return
     await loadPool()
-    if (pool.value) ElMessage.success(copy.value.applied)
+    if (keyFor(target) !== groupKey.value) return
+    batchResults.value = accounts.map((account, index) => ({
+      name: account.name,
+      status: results[index]?.status ?? 'unverified',
+      account_id: results[index]?.account_id,
+    }))
   } catch {
     if (captured !== request) return
     await loadPool()
@@ -272,20 +310,40 @@ onUnmounted(() => {
           {{ copy.save }}
         </el-button>
       </template>
+      <section v-if="batchResults.length" class="space-y-2" aria-live="polite">
+        <h2 class="text-lg font-medium">{{ copy.batchResult }}</h2>
+        <ul class="divide-y divide-slate-200">
+          <li v-for="(item, index) in batchResults" :key="index" class="flex justify-between gap-3 py-2 text-sm">
+            <span class="min-w-0 break-words">{{ item.name }} <span v-if="item.account_id">#{{ item.account_id }}</span></span>
+            <span class="shrink-0 text-slate-600">{{ copy[item.status] }}</span>
+          </li>
+        </ul>
+      </section>
       <el-dialog
         v-model="directOpen" :title="copy.create" width="min(36rem, 92vw)"
         :close-on-click-modal="!directSaving" :close-on-press-escape="!directSaving" :show-close="!directSaving"
-        destroy-on-close @closed="createKey = ''"
+        destroy-on-close @closed="createRows = []"
       >
-        <div class="space-y-3">
-          <label class="flex flex-col gap-1">
-            {{ copy.accountName }}
-            <el-input v-model="createName" :maxlength="100" :disabled="directSaving" />
-          </label>
-          <label class="flex flex-col gap-1">
-            {{ copy.apiKey }}
-            <el-input v-model="createKey" type="password" autocomplete="new-password" :disabled="directSaving" />
-          </label>
+        <div class="max-h-[52vh] space-y-4 overflow-y-auto">
+          <div
+            v-for="(row, index) in createRows" :key="row.id"
+            class="space-y-3" :class="{ 'border-b border-slate-200 pb-3': createRows.length > 1 }"
+          >
+            <label class="flex flex-col gap-1">
+              {{ copy.accountName }}
+              <el-input v-model="row.name" :maxlength="100" :disabled="directSaving" />
+            </label>
+            <label class="flex flex-col gap-1">
+              {{ copy.apiKey }}
+              <el-input v-model="row.apiKey" type="password" autocomplete="new-password" :disabled="directSaving" />
+            </label>
+            <el-button v-if="createRows.length > 1" text :disabled="directSaving" @click="createRows.splice(index, 1)">
+              {{ copy.removeAccount }}
+            </el-button>
+          </div>
+          <el-button text :disabled="directSaving || createRows.length >= MaxCreateRows" @click="appendCreateRow">
+            {{ copy.addAccount }}
+          </el-button>
         </div>
         <template #footer>
           <el-button type="primary" :loading="directSaving" :disabled="!directValid" @click="applyDirect">{{ copy.apply }}</el-button>

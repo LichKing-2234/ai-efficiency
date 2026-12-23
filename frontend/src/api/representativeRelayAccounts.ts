@@ -68,3 +68,22 @@ export function createRepresentativeRelayAccount(group: RepresentativeRelayGroup
     params: { provider_id: group.provider_id },
   })
 }
+
+export interface RepresentativeAccountCreateInput {
+  name: string
+  api_key: string
+}
+
+export interface RepresentativeAccountCreateResult {
+  status: 'created' | 'rejected' | 'unverified' | 'not_attempted'
+  account_id?: number
+}
+
+export async function createRepresentativeRelayAccounts(group: RepresentativeRelayGroup, accounts: RepresentativeAccountCreateInput[]) {
+  const response = await client.post<ApiResponse<RepresentativeAccountCreateResult[]>>(
+    `${path}/groups/${group.group_id}/accounts/batch`, { accounts }, {
+      params: { provider_id: group.provider_id },
+    },
+  )
+  return response.data.data ?? []
+}

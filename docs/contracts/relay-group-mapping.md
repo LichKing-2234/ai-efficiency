@@ -787,6 +787,17 @@ operations. The creation route sends only the dedicated key, stops on
 redirects, and uses the regular scoped account pool to verify the result.
 An uncertain outcome calls for a pool refresh before another attempt.
 
+Batch creation uses `POST /api/v1/user/relay-accounts/groups/:group_id/accounts/batch`
+with up to ten API-key accounts for the same selected group. AE validates the
+entire request before dispatch, rechecks direct grants, the Provider and the
+actual Group before each Relay create, and sends each row through the same
+scoped transaction as single creation. A rejection, unverified response, or
+change of the write scope stops dispatching subsequent rows. The result follows
+input order and reports created, rejected, unverified, or not submitted for each
+account. Only accounts verified through a fresh scoped pool read return IDs.
+Prior successful transactions remain committed. Review unverified rows against
+the refreshed pool before attempting another create.
+
 Representative creation relies on the upstream restricted transaction and
 standard group-based scheduling. The deployed Relay profile is verified during
 enrollment. Use an independently provisioned group in a standard-mode Relay

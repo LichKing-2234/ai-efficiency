@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   createRepresentativeRelayAccount,
+  createRepresentativeRelayAccounts,
   getRepresentativeRelayPool,
   listRepresentativeRelayGroups,
 } from '@/api/representativeRelayAccounts'
@@ -9,6 +10,7 @@ import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccounts
 
 vi.mock('@/api/representativeRelayAccounts', () => ({
   createRepresentativeRelayAccount: vi.fn(),
+  createRepresentativeRelayAccounts: vi.fn(),
   getRepresentativeRelayPool: vi.fn(),
   getRepresentativeRelayAccountDetail: vi.fn(),
   listRepresentativeRelayGroups: vi.fn(),
@@ -68,5 +70,37 @@ it('creates within the selected group and refreshes the scoped pool', async () =
   expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
   expect(view.text()).toContain('Fixture account')
   expect(view.html()).not.toContain('fixture-upstream-key')
+  view.unmount()
+})
+
+it('submits one selected group and renders per-row batch results without keys', async () => {
+  vi.mocked(getRepresentativeRelayPool).mockResolvedValue(pool)
+  vi.mocked(createRepresentativeRelayAccounts).mockResolvedValue([
+    { status: 'created', account_id: 91 },
+    { status: 'unverified' },
+  ])
+  const view = mountView()
+  await flushPromises()
+  await view.findAll('button').find((button) => button.text() === 'Create API key account')!.trigger('click')
+  await view.findAll('button').find((button) => button.text() === 'Add another account')!.trigger('click')
+  await flushPromises()
+  const names = view.findAll('label:has(input[type="text"]) input')
+  const keys = view.findAll('input[type="password"]')
+  await names[names.length - 2]!.setValue('First fixture')
+  await names[names.length - 1]!.setValue('Second fixture')
+  await keys[0]!.setValue('fixture-key-one')
+  await keys[1]!.setValue('fixture-key-two')
+  await view.findAll('button').find((button) => button.text() === 'Apply to Relay')!.trigger('click')
+  await flushPromises()
+
+  expect(createRepresentativeRelayAccounts).toHaveBeenCalledExactlyOnceWith(group, [
+    { name: 'First fixture', api_key: 'fixture-key-one' },
+    { name: 'Second fixture', api_key: 'fixture-key-two' },
+  ])
+  expect(createRepresentativeRelayAccount).not.toHaveBeenCalled()
+  expect(view.text()).toContain('First fixture #91')
+  expect(view.text()).toContain('Second fixture')
+  expect(view.text()).toContain('Verify the outcome')
+  expect(view.html()).not.toContain('fixture-key-')
   view.unmount()
 })
