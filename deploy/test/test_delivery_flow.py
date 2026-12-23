@@ -97,12 +97,24 @@ class LocalChain(unittest.TestCase):
             try:
                 for sock in inherited:
                     sock.close()
+                dirty = None
                 while channels:
                     ready = selector.select(timeout=620)
                     self.assertTrue(ready, "delivery exceeded test budget")
                     for key, _ in ready:
                         peer = key.fileobj
-                        raw = channels[peer].readline()
+                        if dirty is None:
+                            raw = channels[peer].readline()
+                        else:
+                            # After injection neither channel may send another byte.
+                            # Linux can reset the sender when flow closes with unread data.
+                            try:
+                                raw = channels[peer].read(1)
+                            except ConnectionResetError:
+                                if peer is not dirty:
+                                    raise
+                                raw = b""
+                            self.assertEqual(raw, b"", "request after unsolicited frame")
                         if not raw:
                             selector.unregister(peer)
                             del channels[peer]
@@ -111,7 +123,7 @@ class LocalChain(unittest.TestCase):
                         self.assertEqual(raw, line(msg))
                         response = self.peer(key.data, msg)
                         if before_reply:
-                            before_reply(msg, peers)
+                            dirty = before_reply(msg, peers)
                         if response is None:
                             peer.shutdown(socket.SHUT_WR)
                         else:
@@ -458,6 +470,7 @@ class LocalChain(unittest.TestCase):
             if msg["op"] == "authorize" and msg["request"]["action"] == stage:
                 last = self.results[next(reversed(self.results))]
                 peers["adapter"].sendall(line(last) if old else b"\n")
+                return peers["adapter"]
 
         stopped = self.invoke(*args, connected=True, code=1, before_reply=delay)
         self.assertEqual((stopped["stage"], stopped["reason"], stopped["pending"]),
@@ -482,6 +495,7 @@ class LocalChain(unittest.TestCase):
         def delay(msg, peers):
             if msg["op"] == "perform":
                 peers["authority"].sendall(b"\n")
+                return peers["authority"]
 
         stopped = self.invoke(connected=True, code=1, before_reply=delay)
         key = stopped["request_hash"]
