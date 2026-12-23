@@ -3,14 +3,16 @@ import fcntl
 import os
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from delivery_support import sha
 from delivery import controller, github, operations, orca
 from delivery.common import Blocked, decode, sha256
 from delivery.flow import wire
+from delivery.journal import locked
 from delivery.private_order import put
 import test_delivery_controller as samples
 
@@ -53,9 +55,9 @@ class Reconciliation(unittest.TestCase):
                 self.assertTrue(queue.last.issue(operations.EFFECTS[action]))
             return ack
 
-    def finish(self, job, evidence):
+    def finish(self, job, evidence, data=None):
         receipt = dict(request=job.key, approval=job.permit, actor=job.ack["actor"], outcome="done",
-                       data={}, started_at=self.clock, at=self.clock, evidence=evidence)
+                       data=data or {}, started_at=self.clock, at=self.clock, evidence=evidence)
         job.write("terminal", receipt)
         with operations.ledger(self.ctx, "authority") as auth:
             auth.append("sealed", dict(request=job.key, anchor=sha256(wire(receipt))))
@@ -338,54 +340,394 @@ class Reconciliation(unittest.TestCase):
             controller.settle(self.ctx, self.key)
 
     def test_late_jobs_pin_every_present_row_and_cannot_hide_red_or_a_replacement(self):
-        ctx = self.ctx
-        ci = samples.CI()
-        ci.setUp()
-        self.accept("open-pr")
-        with operations.ledger(ctx, "executor") as log:
-            op = operations.Queue(ctx, log).last
-            self.finish(op, sha("open"))
-            pr = sha256(wire(op.terminal))
-        ack = self.accept("pr-ci", pr=pr, trigger=ci.event)
-        jobs = ci.jobs[:2]
-        def get(ctx, path):
-            self.assertIn("/jobs?", path)
-            return dict(total_count=len(jobs), jobs=jobs)
-        for name in ("identity", "check_revision", "protection"):
-            self.stack.enter_context(patch.object(github, name))
-        for name in ("check_head", "pull"):
-            self.stack.enter_context(patch.object(github.Github, name))
-        self.stack.enter_context(patch.object(github.Github, "run", return_value=dict(ci.row, check_suite_id=75)))
-        self.stack.enter_context(patch.object(github, "repo_api", side_effect=get))
-        with patch.object(time, "sleep", side_effect=InterruptedError), self.assertRaises(InterruptedError):
-            controller.settle(ctx, ack["request"])
-        with operations.ledger(ctx, "executor") as log:
-            job = operations.Queue(ctx, log).last
+        self.start_ci()
+        empty = dict(total_count=0, workflow_runs=[])
+        with patch.dict(self.replies["jobs"], jobs=self.jobs[:2]), \
+                patch.object(time, "sleep", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            controller.settle(self.ctx, self.key)
+        with operations.ledger(self.ctx, "executor") as log, patch.dict(self.replies["jobs"], jobs=self.jobs[:2]):
+            job = operations.Queue(self.ctx, log).last
             self.assertNotIn("jobs.json", job.items)
-            self.assertIn("job-" + jobs[0]["name"] + ".json", job.items)
-            with patch.object(github.Github, "run", return_value=None), \
-                    self.assertRaisesRegex(Blocked, "native-evidence-pending") as missing:
+            self.assertIn("job-" + self.jobs[0]["name"] + ".json", job.items)
+            with patch.dict(self.replies, index=empty), self.assertRaisesRegex(Blocked, "native-evidence-pending") as missing:
                 job.obtain()
-            self.assertEqual(missing.exception.details, {"until": github.timestamp(ci.row["updated_at"]) + 300})
-            with patch.object(github.Github, "run", return_value=dict(ci.row, check_suite_id=75,
-                                                                    status="in_progress")), \
+            self.assertEqual(missing.exception.details, {"until": self.began + 300})
+            with patch.dict(self.replies["detail"], status="in_progress", conclusion=None), \
                     self.assertRaisesRegex(Blocked, "ci-drift"):
                 job.obtain()
-            with patch.dict(jobs[0], conclusion="failure"), self.assertRaisesRegex(Blocked, "ci-not-green"):
+            with patch.dict(self.jobs[0], conclusion="failure"), self.assertRaisesRegex(Blocked, "ci-not-green"):
                 job.obtain()
-            with patch.dict(jobs[0], id=500), self.assertRaisesRegex(Blocked, "native-original-conflict"):
+            with patch.dict(self.jobs[0], id=500), self.assertRaisesRegex(Blocked, "native-original-conflict"):
                 job.obtain()
         self.clock += 31
-        jobs.extend(ci.jobs[2:])
-        controller.settle(ctx, ack["request"])
-        with operations.ledger(ctx, "executor") as log:
-            job = operations.Queue(ctx, log, read_only=True).last
+        controller.settle(self.ctx, self.key)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log, read_only=True).last
             self.assertEqual(job.obtain(verify=True), job.terminal)
-            self.assertEqual(job.terminal["data"]["completed_at"], ci.now - 1)
-            self.clock = ci.now + 300
-            with patch.object(github.Github, "run", return_value=None), \
-                    self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            self.assertEqual(job.terminal["data"]["completed_at"], self.began - 1)
+            self.clock = self.began + 300
+            with patch.dict(self.replies, index=empty), self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
                 job.obtain(verify=True)
+
+    def start_ci(self, *, push=False):
+        """Use the real CI adapter and both ledgers. Stub prior actions and the provider boundary."""
+        def prior(action, **data):
+            self.accept(action)
+            with operations.ledger(self.ctx, "executor") as log:
+                job = operations.Queue(self.ctx, log).last
+                self.finish(job, sha(action), data)
+                return sha256(wire(job.terminal))
+        if not push:
+            self.opened = prior("open-pr")
+            self.stack.enter_context(patch.object(github, "identity"))
+            self.stack.enter_context(patch.object(github, "protection"))
+            self.stack.enter_context(patch.object(github.Github, "check_head"))
+            self.stack.enter_context(patch.object(github.Github, "pull"))
+            self.stack.enter_context(patch.object(github, "invoke", side_effect=self.github_get))
+            self.stack.enter_context(patch.object(github, "revision", side_effect=lambda ctx, oid: self.revision))
+        else:
+            prior("integrate")
+            landed = prior("read-main", commit="f"*40)
+        self.clock += 60
+        self.began = self.clock
+        ci = samples.CI()
+        ci.setUp()
+        branch = self.ctx.config["integration" if push else "branch"]
+        trigger = (dict(event="push", repository=ci.event["repository"], before=ci.event["base"], after="f"*40,
+                        tree=ci.event["tree"], ref="refs/heads/" + branch) if push else ci.event)
+        self.tested = trigger["after"] if push else "e"*40
+        self.revision = (trigger["tree"], [trigger["before"]] if push else [trigger["base"], trigger["head"]])
+        self.row = dict(ci.row, id=45 if push else 44, check_suite_id=76 if push else 75,
+                        event=trigger["event"], head_branch=branch, head_sha="f"*40 if push else ci.event["head"],
+                        created_at=samples.iso(self.clock-60), run_started_at=samples.iso(self.clock-59))
+        stamp = ("AE checkout " + self.tested + (" push 0 " if push else " pull_request 12 ")
+                 + ci.event["base"] + " " + self.row["head_sha"])
+        self.jobs = [dict(j, id=j["id"] + (10 if push else 0), head_branch=branch, head_sha=self.row["head_sha"],
+                          run_id=self.row["id"], started_at=samples.iso(self.clock-58),
+                          steps=[dict(j["steps"][0], name=stamp)]) for j in ci.jobs]
+        self.replies = dict(index=dict(total_count=1, workflow_runs=[self.row]), detail=dict(self.row),
+                            jobs=dict(total_count=4, jobs=self.jobs))
+        self.query = dict(event=[trigger["event"]], head_sha=[self.row["head_sha"]], branch=[branch], per_page=["10"])
+        self.run_id = self.row["id"]
+        self.reads = []
+        self.ack = (self.accept("main-ci", issue=False, main=landed, trigger=trigger) if push else
+                    self.accept("pr-ci", issue=False, pr=self.opened, trigger=trigger))
+        self.key = self.ack["request"]
+        self.seal = dict(op="seal", request=self.key, approval=self.ack["approval"])
+
+    def github_get(self, ctx, program, args, *, data=None):
+        self.assertEqual((program, args[:-1], data), ("gh", ["api", "--hostname", "github.com", "--method", "GET"], None))
+        path = args[-1].removeprefix("repos/" + ctx.order["scm"])
+        root = "/actions/runs/" + str(self.run_id)
+        if path.startswith("/actions/runs?"):
+            self.assertEqual(parse_qs(path.split("?")[1]), self.query)
+            name = "index"
+        elif path == root:
+            name = "detail"
+        elif path == root + "/jobs?filter=all&per_page=100":
+            name = "jobs"
+        else:
+            self.assertEqual(path, "/git/commits/" + self.tested)
+            tree, parents = self.revision
+            return SimpleNamespace(returncode=0, stdout=wire(dict(sha=self.tested, tree=dict(sha=tree),
+                                   parents=[dict(sha=p) for p in parents])))
+        self.reads.append(name)
+        value = self.replies[name]
+        if callable(value):
+            value = value()
+        if type(value) is bytes:
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=value)
+        return SimpleNamespace(returncode=0, stdout=wire(value))
+
+    def tick(self, seconds):
+        self.assertTrue(0 < seconds <= 30)
+        self.clock += seconds
+
+    def test_completed_list_survives_late_detail_and_jobs_without_manual_resume(self):
+        for push in (False, True):
+            self.start_ci(push=push)
+            detail, jobs = self.replies["detail"], self.replies["jobs"]
+            self.replies["detail"] = lambda: b"gh: Not Found (HTTP 404)" if self.clock < self.began + 20 else detail
+            self.replies["jobs"] = lambda: b"gh: Unavailable (HTTP 503)" if self.clock < self.began + 50 else jobs
+            with patch.object(time, "sleep", side_effect=self.tick) as wait:
+                controller.settle(self.ctx, self.key)
+                controller.settle(self.ctx, self.key)
+            self.assertEqual([c.args[0] for c in wait.call_args_list], [2, 4, 8, 16, 30])
+            first = controller.authority(self.ctx, self.seal)
+            self.assertEqual(controller.authority(self.ctx, self.seal), first)
+            with operations.ledger(self.ctx, "executor") as log, operations.ledger(self.ctx, "authority") as auth:
+                job = operations.Queue(self.ctx, log).last
+                self.assertEqual(job.retained_at["completed.json"], self.began)
+                self.assertEqual(job.terminal["data"]["completed_at"], self.began-1)
+                self.assertEqual(job.terminal["data"]["tested"], self.tested)
+                self.assertEqual(job.terminal["evidence"], sha256(job.read("completed.json")))
+                self.assertEqual(job.terminal["request"], self.key)
+                self.assertEqual(job.terminal["approval"], self.ack["approval"])
+                self.assertEqual(first["anchor"], sha256(wire(job.terminal)))
+                self.assertEqual(set(job.terminal["data"]["jobs"]), github.JOBS)
+                actions = [e["action"] for e in log.events if e["data"].get("request") == self.key]
+                self.assertEqual([a for a in actions if a != "retained"], ["issued", "terminal"])
+                self.assertEqual([e["action"] for e in auth.events if e["data"].get("request") == self.key],
+                                 ["approved", "sealed"])
+
+    def test_completed_list_is_durable_before_detail_even_across_process_exit(self):
+        self.start_ci()
+        # Exit the test executor in the very first detail read, before it can
+        # see a response or enter the wait loop. The parent reopens the ledger.
+        pid = os.fork()
+        if pid == 0:
+            try:
+                self.replies["detail"] = lambda: os._exit(73)
+                controller.settle(self.ctx, self.key)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitpid(pid, 0)[1], 73 << 8)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            first = job.read("completed.json")
+            self.assertEqual(decode(first)["updated_at"], self.row["updated_at"])
+            self.assertIsNone(job.terminal)
+            self.assertEqual(job.ack, self.ack)
+        self.clock += 280
+        with patch.dict(self.replies, detail=b"gh: Not Found (HTTP 404)"), \
+                patch.object(time, "sleep", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            controller.settle(self.ctx, self.key)
+        self.clock += 10
+        controller.settle(self.ctx, self.key)
+        controller.authority(self.ctx, self.seal)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual(job.read("completed.json"), first)
+            self.assertEqual(job.retained_at["completed.json"], self.began)
+            self.assertEqual(job.terminal["data"]["completed_at"], self.began-1)
+            self.assertEqual(job.terminal["evidence"], sha256(first))
+            self.assertEqual(job.issued, {"observe": self.began})
+            self.assertEqual(job.ack, self.ack)
+
+    def test_fresh_index_cannot_restart_the_first_completion_deadline(self):
+        self.start_ci()
+        self.clock += 276
+        with patch.dict(self.replies, detail=b"gh: Not Found (HTTP 404)"), \
+                patch.object(time, "sleep", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            controller.settle(self.ctx, self.key)
+        self.clock += 5
+        with patch.dict(self.replies, index=dict(total_count=0, workflow_runs=[])), \
+                patch.object(time, "sleep", side_effect=self.tick), self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(self.clock, self.began+300)
+        self.clock += 1
+        with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            controller.settle(self.ctx, self.key)
+
+    def test_reopen_after_all_job_clocks_were_seen_uses_the_last_job_deadline(self):
+        self.start_ci()
+        with patch.object(github, "check_revision", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            controller.settle(self.ctx, self.key)
+        self.clock += 298
+        with patch.dict(self.replies, detail=b"gh: Not Found (HTTP 404)"), \
+                patch.object(time, "sleep", side_effect=self.tick), self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(self.clock, self.began - 1 + 300)
+
+    def test_push_cannot_reuse_any_pr_identifiers_even_during_a_partial_read(self):
+        self.start_ci()
+        controller.settle(self.ctx, self.key)
+        controller.authority(self.ctx, self.seal)
+        pr, first = self.row, self.jobs[0]
+        self.start_ci(push=True)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            for key in ("id", "check_suite_id"):
+                with patch.dict(self.row, {key: pr[key]}), self.assertRaisesRegex(Blocked, "wrong-ci-run"):
+                    job.obtain()
+            with patch.dict(self.replies["jobs"], jobs=[dict(self.jobs[0], id=first["id"])]), \
+                    self.assertRaisesRegex(Blocked, "reused-ci-job"):
+                job.obtain()
+            self.assertIsNone(job.terminal)
+            self.assertNotIn("jobs.json", job.items)
+
+    def test_authority_cannot_seal_later_than_the_last_job_window(self):
+        self.start_ci()
+        controller.settle(self.ctx, self.key)
+        self.clock += 300  # one second too late even though updated_at is still in range
+        with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            controller.authority(self.ctx, self.seal)
+        with operations.ledger(self.ctx, "authority") as log:
+            self.assertEqual(log.events[-1]["action"], "approved")
+
+    def test_completed_original_cannot_be_retracted_replaced_or_retimed(self):
+        self.start_ci()
+        with patch.dict(self.replies, detail=b"gh: Not Found (HTTP 404)"), \
+                patch.object(time, "sleep", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            controller.settle(self.ctx, self.key)
+        self.clock += 11
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            done = job.read("completed.json")
+            for source in (self.row, self.replies["detail"]):
+                for change in (dict(id=46), dict(check_suite_id=999), dict(workflow_id=78), dict(run_attempt=2),
+                               dict(head_sha="b"*40), dict(head_repository=dict(id=123)), dict(actor=dict(id=99)),
+                               dict(status="in_progress", conclusion=None), dict(conclusion="failure"),
+                               dict(conclusion="cancelled"), dict(created_at=samples.iso(self.began-59)),
+                               dict(updated_at=samples.iso(self.clock)), dict(run_started_at=samples.iso(self.began-51))):
+                    with self.subTest(change=change, index=source is self.row), patch.dict(source, change):
+                        with self.assertRaises(Blocked) as caught:
+                            job.obtain()
+                        self.assertNotEqual(caught.exception.reason, "native-evidence-pending")
+            self.assertNotIn("jobs", self.reads)
+            self.assertEqual(job.read("completed.json"), done)
+            self.assertNotIn("jobs.json", job.items)
+
+    def test_github_denials_and_malformed_reads_do_not_enter_the_evidence_wait(self):
+        self.start_ci()
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            for name in ("detail", "jobs"):
+                for value, error in ((b"gh: Unauthorized (HTTP 401)", "github-auth"),
+                                     (b"gh: Forbidden (HTTP 403)", "github-auth"),
+                                     (b"gh: Resource not accessible (HTTP 404)", "github-auth"),
+                                     (b"gh: Access denied (HTTP 404)", "github-auth"),
+                                     (b"gh: API rate limit exceeded (HTTP 403)", "github-quota"),
+                                     (b"gh: Too many requests (HTTP 429)", "github-quota"),
+                                     (b"gh: Gone (HTTP 410)", "github-read-failed"),
+                                     (b"gh: Unclassified error", "github-read-failed"),
+                                     (None, "wrong-ci-run" if name == "detail" else "invalid-ci-response")):
+                    with self.subTest(name=name, error=error), patch.dict(self.replies, {name: value}), \
+                            self.assertRaisesRegex(Blocked, error):
+                        job.obtain()
+            with patch.dict(self.replies, index=b"gh: Not Found (HTTP 404)"), \
+                    self.assertRaisesRegex(Blocked, "native-evidence-pending"):
+                job.obtain()
+            self.assertNotIn("jobs.json", job.items)
+
+    def test_failed_first_list_or_unconfirmed_run_cannot_open_a_completion_window(self):
+        self.start_ci()
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            with patch.dict(self.row, conclusion="failure"), self.assertRaisesRegex(Blocked, "ci-not-green"):
+                job.obtain()
+            self.assertEqual(self.reads, ["index"])
+            with patch.dict(self.row, status="in_progress", conclusion=None), \
+                    patch.dict(self.replies, detail=b"gh: Not Found (HTTP 404)"), \
+                    self.assertRaisesRegex(Blocked, "native-read-unavailable"):
+                job.obtain()
+            self.assertNotIn("completed.json", job.items)
+
+    def test_partial_job_cannot_change_name_across_index_pages(self):
+        self.start_ci()
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            with patch.dict(self.replies["jobs"], jobs=self.jobs[:1]), \
+                    self.assertRaisesRegex(Blocked, "native-evidence-pending"):
+                job.obtain()
+            other = dict(self.jobs[1], id=self.jobs[0]["id"])
+            with patch.dict(self.replies["jobs"], jobs=[other]), self.assertRaisesRegex(Blocked, "reused-ci-job"):
+                job.obtain()
+            other = self.jobs[1]
+            step = other["steps"][0]
+            with patch.dict(self.replies["jobs"], jobs=[other]), \
+                    patch.dict(step, name=step["name"].replace(self.tested, "b"*40)), \
+                    self.assertRaisesRegex(Blocked, "wrong-ci-revision"):
+                job.obtain()
+
+    def test_visible_jobs_are_bound_before_a_later_commit_read_can_fail(self):
+        self.start_ci()
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            with patch.dict(self.replies["jobs"], jobs=self.jobs[:1]), \
+                    patch.object(github, "check_revision", side_effect=Blocked("native-read-unavailable")), \
+                    self.assertRaisesRegex(Blocked, "native-read-unavailable"):
+                job.obtain()
+            with patch.dict(self.jobs[0], id=888), self.assertRaisesRegex(Blocked, "native-original-conflict"):
+                job.obtain()
+
+    def test_failed_watch_only_reconciles_the_pinned_run_and_is_never_a_receipt(self):
+        self.start_ci()
+        running = dict(self.row, status="in_progress", conclusion=None)
+        def invoke(ctx, program, args, **kwargs):
+            if args[:2] == ["run", "watch"]:
+                self.assertEqual(args[2], str(self.run_id))
+                return SimpleNamespace(returncode=1)
+            return self.github_get(ctx, program, args, **kwargs)
+        with operations.ledger(self.ctx, "executor") as log, patch.object(github, "invoke", side_effect=invoke):
+            job = operations.Queue(self.ctx, log).last
+            with patch.dict(self.replies, index=dict(total_count=1, workflow_runs=[running]), detail=running):
+                self.assertIsNone(job.obtain())
+            for change in (dict(id=47), dict(conclusion="failure"), dict(run_attempt=2)):
+                with patch.dict(self.replies["detail"], change), self.assertRaises(Blocked):
+                    job.wait(30)
+            self.assertNotIn("completed.json", job.items)
+            job.wait(30)
+            self.assertIsNone(job.terminal)
+            self.assertIn("completed.json", job.items)
+            self.assertNotIn("jobs.json", job.items)
+            self.assertEqual(job.obtain()["evidence"], sha256(job.read("completed.json")))
+
+    def test_driver_reconciles_delayed_detail_on_independent_read_of_the_same_job(self):
+        self.start_ci()
+        ctx = self.ctx
+        (ctx.root / "state").mkdir(mode=0o700)
+        with locked(ctx.root / "state/flow", create=True) as log:
+            log.append("open", ctx.anchor)
+        # Start at an already accepted request. Only the surrounding flow
+        # and socket transport are omitted from this short driver test.
+        calls = []
+        detail = self.replies["detail"]
+        def advance(args):
+            message = dict(self.seal, op="original")
+            reply = controller.adapter(ctx, message)
+            calls.append(reply)
+            if reply == self.ack:
+                raise Blocked("operation-accepted", head=args.head, request_hash=self.key)
+            self.replies["detail"] = b"gh: Not Found (HTTP 404)" if self.clock < self.began+18 else detail
+            try:
+                return controller.authority(ctx, self.seal)
+            except Blocked as error:
+                raise Blocked(error.reason, head=args.head, request_hash=self.key) from None
+        with operations.ledger(ctx, "driver", create=True) as driver, \
+                patch.object(controller, "connected", return_value=nullcontext((None, None))), \
+                patch.object(controller, "advance", side_effect=advance), patch.object(time, "sleep", side_effect=self.tick):
+            result = controller.drive(ctx, SimpleNamespace(status=False, head=None), driver)
+        self.assertEqual(self.clock, self.began+30)
+        self.assertEqual(calls[0], self.ack)
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all(result["anchor"] == sha256(wire(reply)) for reply in calls[1:]))
+        with operations.ledger(ctx, "authority") as auth:
+            seals = [e for e in auth.events if e["action"] == "sealed" and e["data"]["request"] == self.key]
+            self.assertEqual([e["at"] for e in seals], [self.clock])
+
+    def test_detail_can_finish_between_reads_but_later_reads_must_confirm_it(self):
+        self.start_ci()
+        with patch.dict(self.row, status="in_progress", conclusion=None, updated_at=samples.iso(self.clock-3)), \
+                patch.dict(self.replies, jobs=b"gh: Not Found (HTTP 404)"), \
+                patch.object(time, "sleep", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            controller.settle(self.ctx, self.key)
+        self.clock += 16
+        controller.settle(self.ctx, self.key)
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual(job.terminal["evidence"], sha256(job.read("completed.json")))
+            self.assertEqual(job.retained_at["completed.json"], self.began)
+            self.assertEqual(job.obtain(verify=True), job.terminal)
+
+    def test_premerge_detail_must_still_match_the_first_completion(self):
+        self.start_ci()
+        controller.settle(self.ctx, self.key)
+        ci = controller.authority(self.ctx, self.seal)
+        self.accept("integrate", issue=False, pr=self.opened, number=12, ci=ci["anchor"])
+        with operations.ledger(self.ctx, "executor") as log:
+            merge = operations.Queue(self.ctx, log).last
+            original = github.Github(merge)
+            original.config = dict(original.config, budget=dict(workflow_id=77))
+            with patch.dict(self.replies, detail=b"gh: Not Found (HTTP 404)"), \
+                    self.assertRaisesRegex(Blocked, "native-evidence-pending") as pending:
+                original.public_merge_guard()
+            self.assertEqual(pending.exception.details["until"], self.began-1+300)
+            self.clock += 1
+            with patch.dict(self.replies["detail"], updated_at=samples.iso(self.clock)), \
+                    self.assertRaisesRegex(Blocked, "native-original-conflict"):
+                original.public_merge_guard()
+            self.assertFalse(merge.issued)
 
     def test_status_requires_an_idle_order_and_never_takes_over_the_holder(self):
         ctx = self.ctx

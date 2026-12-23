@@ -1446,6 +1446,16 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
 
     def github_read(ctx, endpoint, **kw):
         rows = s.api(ctx, endpoint, **kw)
+        # In both lanes, lose the first detail response after the natural
+        # PR and push completions. Their list facts must already be durable.
+        if (os.getpid() == parent_pid and endpoint.endswith(("/actions/runs/10", "/actions/runs/11"))
+                and rows["status"] == "completed"):
+            delayed = root / ("lagging-detail-" + str(rows["id"]))
+            if not delayed.exists():
+                pins = [decode(p.read_bytes()) for p in (ctx.home / "jobs").glob("*/completed.json")]
+                assert [p["updated_at"] for p in pins if p["id"] == rows["id"]] == [rows["updated_at"]]
+                put(delayed, wire(rows))
+                raise Blocked("native-read-unavailable")
         # The pre-merge check re-reads an already completed run before it
         # can issue the merge. An empty replica cannot authorize a write.
         seen, waiting = root / "checked-pr-jobs", root / "lagging-pr-run"
@@ -1513,6 +1523,8 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
             assert result["integration_ref"] == fingerprint(s.c["integration"])
         assert result["candidate"] == s.head and s.head != s.main
         assert s.events == [10, 11] and s.writes == ["seed", "push", "pr", "merge"]
+        assert [decode((root / ("lagging-detail-" + str(n))).read_bytes())["event"]
+                for n in s.events] == ["pull_request", "push"]
         assert decode((root / "lagging-activity").read_bytes())["after"] == s.main
         assert decode((root / "lagging-pr-run").read_bytes())["workflow_runs"][0]["id"] == 10
         assert s.field_wake == [s.promoting] * 4 and s.elapsed == 960

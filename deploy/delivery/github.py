@@ -44,6 +44,19 @@ def api(ctx, endpoint, *, method="GET", data=None):
     if result.returncode:
         if method != "GET" and re.search(rb"HTTP (?:40[03459]|422)", result.stderr):
             raise Blocked("github-write-denied")
+        if method == "GET" and ("/actions/runs?event=" in endpoint or "/actions/runs/" in endpoint):
+            # gh reports HTTP status on stderr. Only a missing index or a
+            # transient server response can be an unavailable CI read.
+            error = (result.stderr + b"\n" + result.stdout).lower()
+            codes = set(re.findall(rb"\bhttp (\d{3})\b", result.stderr.lower()))
+            codes.update(re.findall(rb'"status"\s*:\s*"?(\d{3})\b', result.stdout))
+            require(b"429" not in codes and b"rate limit" not in error, "github-quota")
+            require(codes.isdisjoint((b"401", b"403")) and not any(reason in error for reason in
+                    (b"bad credentials", b"authentication", b"not accessible", b"permission denied",
+                     b"forbidden", b"access denied", b"unauthorized")),
+                    "github-auth")
+            require(len(codes) == 1 and codes <= {b"404", b"500", b"502", b"503", b"504"},
+                    "github-read-failed")
         raise Blocked("native-read-unavailable")
     return decode(result.stdout)
 
@@ -290,14 +303,15 @@ def validate_run(ctx, trigger, run, workflow_id, since):
     pr = trigger["event"] == "pull_request"
     branch = ctx.config["branch"] if pr else ctx.config["integration"]
     oid = trigger["head" if pr else "after"]
-    require(trigger["repository"] == ctx.order["scm"] and trigger["event"] in ("push", "pull_request")
+    require(type(run) is dict and type(run.get("pull_requests")) is list
+            and trigger["repository"] == ctx.order["scm"] and trigger["event"] in ("push", "pull_request")
             and trigger["base" if pr else "before"] == ctx.order["main"]
             and ((pr and trigger["base_ref"] == ctx.config["integration"] and trigger["head_ref"] == branch)
                  or (not pr and trigger["ref"] == "refs/heads/" + branch))
-            and run["event"] == trigger["event"] and run["workflow_id"] == workflow_id
+            and run["event"] == trigger["event"] and natural(run["workflow_id"]) == workflow_id
             and run["path"] == WORKFLOW and run["head_branch"] == branch and run["head_sha"] == oid
-            and run["repository"]["id"] == run["head_repository"]["id"] == ctx.config["repository_id"]
-            and run["actor"]["id"] == run["triggering_actor"]["id"] == ctx.config["github_actor"]
+            and natural(run["repository"]["id"]) == natural(run["head_repository"]["id"]) == ctx.config["repository_id"]
+            and natural(run["actor"]["id"]) == natural(run["triggering_actor"]["id"]) == ctx.config["github_actor"]
             and natural(run["run_attempt"]) == 1
             and since <= timestamp(run["created_at"]) <= int(time.time()), "wrong-ci-run")
     if public(ctx):
@@ -318,13 +332,23 @@ def job_record(job):
                                     "labels", "runner_group_name")}
 
 
-def pending_ci(op, updated_at):
-    # A completed run can appear before the job index. Once the job clocks
-    # are known, a later update to the run cannot move their deadline.
-    pending_original(op.terminal["data"]["completed_at"] if op.terminal else updated_at)
+def observed_jobs(op):
+    return [decode(op.read("job-" + name + ".json")) for name in JOBS
+            if "job-" + name + ".json" in op.items]
 
 
-def ci_data(op, run, jobs, trigger, *, partial=False):
+def pending_ci(op):
+    # A completed run can appear before the job index. All four validated
+    # clocks take precedence even after interruption before terminal append.
+    if op.terminal:
+        pending_original(op.terminal["data"]["completed_at"])
+    known = observed_jobs(op)
+    if len(known) == len(JOBS):
+        pending_original(max(timestamp(j["completed_at"]) for j in known))
+    pending_original(timestamp(decode(op.read("completed.json"))["updated_at"]))
+
+
+def ci_data(op, run, jobs, trigger, *, partial=False, known=()):
     require(run["status"] == "completed" and run["conclusion"] == "success"
             and (partial or len(jobs) == 4) and {item["name"] for item in jobs} <= JOBS
             and len({item["name"] for item in jobs}) == len({natural(item["id"]) for item in jobs}) == len(jobs),
@@ -332,8 +356,12 @@ def ci_data(op, run, jobs, trigger, *, partial=False):
     start, end = timestamp(run["run_started_at"]), timestamp(run["updated_at"])
     require(timestamp(run["created_at"]) <= start <= end <= int(time.time()), "wrong-github-clock")
     if not jobs:
-        pending_ci(op, end)
-    tested = {stamp(job, trigger) for job in jobs}
+        pending_ci(op)
+    # A partial index may omit every previous row. A job ID cannot change
+    # roles across pages and every checkout must name the same revision.
+    names = {job["id"]: job["name"] for job in known}
+    require(all(names.get(j["id"], j["name"]) == j["name"] for j in jobs), "reused-ci-job")
+    tested = {stamp(job, trigger) for job in (*known, *jobs)}
     require(len(tested) == 1, "wrong-ci-revision")
     oid = tested.pop()
     if trigger["event"] == "push":
@@ -341,22 +369,23 @@ def ci_data(op, run, jobs, trigger, *, partial=False):
         parents = [trigger["before"]]
     else:
         parents = [trigger["base"], trigger["head"]]
-    check_revision(op.ctx, oid, trigger["tree"], parents)
     name = str(run["id"])
     result = {}
     for job in jobs:
         if public(op.ctx):
             verify_checks(job)
         require(job["status"] == "completed" and job["conclusion"] == "success"
-                and job["run_id"] == run["id"] and natural(job["run_attempt"]) == 1
+                and natural(job["run_id"]) == run["id"] and natural(job["run_attempt"]) == 1
                 and job["labels"] == [RUNNER] and job["runner_group_name"] == "GitHub Actions"
                 and job["head_sha"] == run["head_sha"] and job["head_branch"] == run["head_branch"]
                 and start <= timestamp(job["started_at"]) <= timestamp(job["completed_at"]) <= end,
                 "ci-not-green")
         proof = op.proof("job-" + job["name"], job_record(job))
         result[job["name"]] = dict(run=name, tested=oid, conclusion="success", evidence=proof)
+    # Pin every visible row before the next provider read can be interrupted.
+    check_revision(op.ctx, oid, trigger["tree"], parents)
     if len(jobs) < 4:
-        pending_ci(op, end)
+        pending_ci(op)
     return dict(trigger=trigger, workflow=WORKFLOW, run=name, tested=oid, started_at=start,
                 completed_at=max(timestamp(job["completed_at"]) for job in jobs), jobs=result)
 
@@ -617,20 +646,70 @@ class Github:
             require(wire(original) == pushed.read("push.json"), "wrong-github-activity")
             related_pulls(self.get, self.ctx, number)
 
+    def ci_read(self, path):
+        # Narrowly scoped to the natural run index, its exact detail and its
+        # job index. No other read, provider failure or write is reclassified.
+        try:
+            return self.get(path)
+        except ValueError:
+            raise Blocked("invalid-ci-response") from None
+        except Blocked as error:
+            if error.reason == "native-read-unavailable" and "completed.json" in self.op.items:
+                pending_ci(self.op)
+            raise
+
+    def retain_run(self, run):
+        """Pin immutable identity and the first verified completion before the next GET."""
+        op = self.op
+        projection = {k: run[k] for k in ("id", "event", "head_sha", "head_branch", "workflow_id",
+                                        "path", "created_at", "run_attempt", "check_suite_id")}
+        projection.update(repository=run["repository"]["id"], source=run["head_repository"]["id"],
+                          actor=run["actor"]["id"], triggering_actor=run["triggering_actor"]["id"])
+        natural(projection["check_suite_id"])
+        if op.action == "main-ci":
+            before = decode(op.previous("pr-ci").read("run.json"))
+            require(projection["workflow_id"] == before["workflow_id"]
+                    and projection["id"] != before["id"] and projection["check_suite_id"] != before["check_suite_id"],
+                    "wrong-ci-run")
+        if "run.json" in op.items:
+            require(wire(projection) == op.read("run.json"), "ci-drift")
+        evidence = None
+        if run["status"] == "completed":
+            require(run["conclusion"] == "success", "ci-not-green")
+            require(timestamp(run["created_at"]) <= timestamp(run["run_started_at"])
+                    <= timestamp(run["updated_at"]) <= int(time.time()), "wrong-github-clock")
+            # This single record includes identity and clocks. A completed
+            # list row never suffices for a receipt without detail and jobs.
+            summary = dict(projection, status=run["status"], conclusion=run["conclusion"],
+                           run_started_at=run["run_started_at"], updated_at=run["updated_at"])
+            evidence = op.proof("completed", summary)
+        else:
+            require("completed.json" not in op.items, "ci-drift")
+            require(run["status"] in ("requested", "pending", "waiting", "queued", "in_progress")
+                    and run.get("conclusion") is None, "wrong-ci-run")
+        op.proof("run", projection)
+        return evidence
+
+    def detail(self, trigger, since, number, workflow_id):
+        run = self.ci_read("/actions/runs/" + str(number))
+        require(validate_run(self.ctx, trigger, run, workflow_id, since) == number, "wrong-ci-run")
+        return run
+
     def run(self, trigger, since):
         event = trigger["event"]
         query = urlencode(dict(event=event, head_sha=trigger["head" if event == "pull_request" else "after"],
                                branch=self.branch if event == "pull_request" else self.integration, per_page=10))
-        listed = self.get("/actions/runs?" + query)
+        listed = self.ci_read("/actions/runs?" + query)
+        require(type(listed) is dict and type(listed.get("total_count")) is int
+                and type(listed.get("workflow_runs")) is list, "invalid-ci-response")
         rows = listed["workflow_runs"]
         if not rows and listed["total_count"] == 0:
             return None
-        require(listed["total_count"] == len(rows) == 1, "ambiguous-ci-run")
+        require(listed["total_count"] == len(rows) == 1 and type(rows[0]) is dict, "ambiguous-ci-run")
         workflow_id = natural(rows[0]["workflow_id"])
         number = validate_run(self.ctx, trigger, rows[0], workflow_id, since)
-        run = self.get("/actions/runs/" + str(number))
-        require(validate_run(self.ctx, trigger, run, workflow_id, since) == number, "wrong-ci-run")
-        return run
+        self.retain_run(rows[0])
+        return self.detail(trigger, since, number, workflow_id)
 
     def ci(self):
         op, args = self.op, self.op.args
@@ -654,40 +733,27 @@ class Github:
         run = self.run(trigger, parent.terminal["at"])
         if run is None:
             if "completed.json" in op.items:
-                pending_ci(op, timestamp(decode(op.read("completed.json"))["updated_at"]))
+                pending_ci(op)
             require("run.json" not in op.items, "missing-ci-run")
             return None
-        projection = {k: run[k] for k in ("id", "event", "head_sha", "head_branch", "workflow_id",
-                                        "path", "created_at", "run_attempt", "check_suite_id")}
-        projection.update(repository=run["repository"]["id"], source=run["head_repository"]["id"],
-                          actor=run["actor"]["id"], triggering_actor=run["triggering_actor"]["id"])
-        natural(projection["check_suite_id"])
-        if not pr:
-            before = decode(op.previous("pr-ci").read("run.json"))
-            require(projection["workflow_id"] == before["workflow_id"]
-                    and projection["id"] != before["id"] and projection["check_suite_id"] != before["check_suite_id"],
-                    "wrong-ci-run")
-        op.proof("run", projection)
-        if run["status"] != "completed":
-            require("completed.json" not in op.items, "ci-drift")
+        evidence = self.retain_run(run)
+        if evidence is None:
             return None
-        summary = dict(projection, status=run["status"], conclusion=run["conclusion"],
-                       run_started_at=run["run_started_at"], updated_at=run["updated_at"])
-        evidence = op.proof("completed", summary)
-        jobs = self.get("/actions/runs/" + str(run["id"]) + "/jobs?filter=all&per_page=100")
+        jobs = self.ci_read("/actions/runs/" + str(run["id"]) + "/jobs?filter=all&per_page=100")
+        require(type(jobs) is dict and type(jobs.get("jobs")) is list and type(jobs.get("total_count")) is int
+                and all(type(j) is dict for j in jobs["jobs"]), "invalid-ci-response")
         # An incomplete index is not the final original. Keep its visible
         # rows under separate anchors and check each one before waiting.
         snapshot = dict(total=jobs["total_count"], jobs=[job_record(j) for j in jobs["jobs"]])
         partial = len(snapshot["jobs"]) < 4
         if not partial or "jobs.json" not in op.items:
             op.proof("partial-" + fingerprint(snapshot)[7:] if partial else "jobs", snapshot)
-        require(type(snapshot["total"]) is int and len(snapshot["jobs"]) <= snapshot["total"] <= 4,
-                "incomplete-ci-jobs")
+        require(len(snapshot["jobs"]) <= snapshot["total"] <= 4, "incomplete-ci-jobs")
         if not pr:
             previous = decode(op.previous("pr-ci").read("jobs.json"))
             require({j["id"] for j in previous["jobs"]}.isdisjoint(j["id"] for j in jobs["jobs"]),
                     "reused-ci-job")
-        data = ci_data(op, run, jobs["jobs"], trigger, partial=partial)
+        data = ci_data(op, run, jobs["jobs"], trigger, partial=partial, known=observed_jobs(op))
         return op.result(data, evidence, completed_at=data["completed_at"])
 
     def wait(self, seconds):
@@ -696,7 +762,8 @@ class Github:
             # Actions may not yet have indexed the natural trigger.
             time.sleep(min(15, seconds))
             return
-        number = natural(decode(op.read("run.json"))["id"])
+        pinned = decode(op.read("run.json"))
+        number = natural(pinned["id"])
         try:
             r = invoke(self.ctx, "gh", ["run", "watch", str(number), "--repo", self.scm,
                                        "--interval", "45", "--compact", "--exit-status"], timeout=seconds)
@@ -707,8 +774,8 @@ class Github:
         require(r.returncode in (0, 1), "native-event-unavailable")
         if r.returncode:
             # A failed watch can be an API failure or an actual negative CI event.
-            run = self.get("/actions/runs/" + str(number))
-            require(run["id"] == number and run["status"] == "completed", "native-event-unavailable")
+            run = self.detail(op.args["trigger"], timestamp(pinned["created_at"]), number, pinned["workflow_id"])
+            require(self.retain_run(run), "native-event-unavailable")
         # Exit is a wake-up, not success. Read all four jobs and the commit again.
         op.event("github-actions", str(number), dict(run=number, exit=r.returncode))
 
@@ -756,12 +823,10 @@ class Github:
         number = natural(self.op.args["number"])
         ci = self.op.prior(self.op.args["ci"], {"pr-ci"})
         verified = ci.terminal["data"]
-        run = self.get("/actions/runs/" + verified["run"])
-        require(str(validate_run(self.ctx, verified["trigger"], run, self.config["budget"]["workflow_id"],
-                                 self.op.previous("open-pr").terminal["at"])) == verified["run"]
-                and run["status"] == "completed" and run["conclusion"] == "success"
-                and run["check_suite_id"] == decode(ci.read("run.json"))["check_suite_id"],
-                "ci-drift")
+        original = Github(ci)
+        run = original.detail(verified["trigger"], self.op.previous("open-pr").terminal["at"],
+                              int(verified["run"]), self.config["budget"]["workflow_id"])
+        require(original.retain_run(run) == ci.terminal["evidence"], "ci-drift")
         require(self.refs() and self.refs(seed=True), "github-head-drift")
         pr = self.pull(number)
         require(pr["mergeable"] is True and pr["mergeable_state"] == "clean"

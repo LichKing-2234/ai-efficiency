@@ -738,20 +738,24 @@ class PublicControls(unittest.TestCase):
                    head_branch=self.c["branch"], repository=dict(id=public.REPOSITORY_ID),
                    head_repository=dict(id=public.REPOSITORY_ID), actor=dict(id=101), triggering_actor=dict(id=101),
                    check_suite_id=22, status="completed", conclusion="success", created_at=fixtures.iso(at),
+                   run_started_at=fixtures.iso(at), updated_at=fixtures.iso(at),
                    pull_requests=[dict(number=12, head=dict(ref=self.c["branch"], sha=oid),
                                        base=dict(ref=self.c["integration"], sha=baseline))])
-        ci = SimpleNamespace(terminal=dict(data=dict(trigger=trigger, run="10", tested=tested)),
-                             read=lambda name: wire(dict(check_suite_id=22)))
-        op = SimpleNamespace(ctx=ctx, scope=dict(scm=public.REPOSITORY, main=baseline, tree="c"*40, candidate=oid),
+        scope = dict(scm=public.REPOSITORY, main=baseline, tree="c"*40, candidate=oid)
+        ci = SimpleNamespace(ctx=ctx, scope=scope, action="pr-ci", items={"completed.json"},
+                             terminal=dict(data=dict(trigger=trigger, run="10", tested=tested, completed_at=at)),
+                             proof=lambda name, record: sha256(wire(record)))
+        ci.terminal["evidence"] = github.Github(ci).retain_run(run)
+        op = SimpleNamespace(ctx=ctx, scope=scope,
                              args=dict(number=12, ci=sha("run")), prior=lambda *a: ci,
                              previous=lambda *a: SimpleNamespace(terminal=dict(at=at)))
         service = github.Github(op)
         pr = dict(mergeable=True, mergeable_state="clean", merge_commit_sha=tested)
-        with patch.object(service, "get", return_value=run), patch.object(service, "pull", return_value=pr), \
+        with patch.object(github, "repo_api", return_value=run), patch.object(service, "pull", return_value=pr), \
                 patch.object(service, "refs", return_value=True):
             service.public_merge_guard()
             for changes in (dict(check_suite_id=23), dict(run_attempt=2), dict(conclusion="failure"),
-                            dict(status="queued"), dict(head_sha="e"*40)):
+                            dict(status="queued"), dict(head_sha="e"*40), dict(id=11)):
                 with patch.dict(run, **changes), self.assertRaises(Blocked):
                     service.public_merge_guard()
             with patch.dict(pr, merge_commit_sha="d"*40), self.assertRaises(Blocked):

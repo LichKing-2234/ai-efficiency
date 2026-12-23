@@ -75,6 +75,14 @@ def authorize(ctx, log, request):
     return approval
 
 
+def receipt_deadline(job):
+    # CI can complete before the observer starts. Neither a late observation
+    # nor the provider's subsequent run update extends the last job's window.
+    terminal = job.terminal
+    completed = terminal["data"]["completed_at"] if job.action in ("pr-ci", "main-ci") else terminal["at"]
+    return completed + MAX_AGE
+
+
 def authority(ctx, message):
     with ledger(ctx, "authority") as log:
         if message["op"] == "authorize":
@@ -102,7 +110,7 @@ def authority(ctx, message):
                 # Sample the authority clock only after its own complete provider read.
                 at = int(time.time())
                 ctx.active(at)
-                require(job.finished <= at <= original["at"] + MAX_AGE, "stale-flow-receipt")
+                require(job.finished <= at <= receipt_deadline(job), "stale-flow-receipt")
                 log.append("sealed", seal_record(original, at), at)
         return dict(request=key, anchor=sha256(wire(job.terminal)))
 
@@ -324,11 +332,10 @@ def drive(ctx, args, log):
             with ledger(ctx, "executor") as exe:
                 job = Queue(ctx, exe, read_only=True).last
                 require(job and job.key == key and job.terminal, "missing-native-original")
-                completed = (job.terminal["data"]["completed_at"] if job.action in ("pr-ci", "main-ci")
-                             else job.terminal["at"])
+                until = receipt_deadline(job)
             log.append("waiting", dict(tips=tips, request=key))
             try:
-                seal_waits[key] = wait_for_evidence(ctx, completed + MAX_AGE, seal_waits.get(key, 0))
+                seal_waits[key] = wait_for_evidence(ctx, until, seal_waits.get(key, 0))
             except Blocked as error:
                 reason = error.reason
             else:
