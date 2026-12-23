@@ -159,7 +159,7 @@ describe('useRelayPlanningWorkflow', () => {
           { account_id: 12, priority: 1 },
         ],
       })],
-    }))
+    }), expect.any(AbortSignal))
     expect(workflow.confirmDialogOpen.value).toBe(true)
     expect(options.executeInitial).not.toHaveBeenCalled()
     workflow.dispose()
@@ -201,7 +201,7 @@ describe('useRelayPlanningWorkflow', () => {
     expect(options.previewReplan).toHaveBeenCalledWith(9, {
       removed_user_ids: [1],
       member_actions: { '2': { mode: 'move_here', from_mapping_id: 8 } },
-    })
+    }, expect.any(AbortSignal))
     expect(workflow.removedUserIDs.value).toEqual(new Set([1]))
     expect(workflow.memberActions.value).toEqual({ '2': { mode: 'move_here', from_mapping_id: 8 } })
     expect(workflow.operationKey.value).toBe('operation-retry-1')
@@ -212,7 +212,7 @@ describe('useRelayPlanningWorkflow', () => {
     expect(options.previewReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({
       removed_user_ids: [1],
       member_actions: { '2': { mode: 'move_here', from_mapping_id: 8 } },
-    }))
+    }), expect.any(AbortSignal))
     expect(workflow.operationKey.value).toBe('operation-retry-1')
 
     await workflow.openReplan(mapping)
@@ -272,7 +272,7 @@ describe('useRelayPlanningWorkflow', () => {
 				expect.objectContaining({ index: 0, target_group_id: 101 }),
 				expect.objectContaining({ index: 1, target_group_id: undefined, desired_accounts: [{ account_id: 13, priority: 1 }] }),
 			],
-		}))
+		}), expect.any(AbortSignal))
 		expect(options.executeReplan).not.toHaveBeenCalled()
 		workflow.dispose()
 	})
@@ -375,7 +375,7 @@ describe('useRelayPlanningWorkflow', () => {
       member_sources: { '1': 42, '2': 0 },
       removed_user_ids: [],
       member_actions: { '2': { mode: 'move_here', from_mapping_id: 8 } },
-    }))
+    }), expect.any(AbortSignal))
     expect(workflow.memberActions.value).toEqual({ '2': { mode: 'move_here', from_mapping_id: 8 } })
     expect(workflow.managedAssignmentsByUser.value['2']).toEqual(searchedUser.managed_assignments)
     expect(options.executeReplan).not.toHaveBeenCalled()
@@ -385,7 +385,7 @@ describe('useRelayPlanningWorkflow', () => {
 
     expect(options.previewReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({
       member_actions: { '2': { mode: 'add_additionally', from_mapping_id: 8 } },
-    }))
+    }), expect.any(AbortSignal))
     expect(options.executeReplan).not.toHaveBeenCalled()
     workflow.dispose()
   })
@@ -548,7 +548,7 @@ describe('useRelayPlanningWorkflow', () => {
         expect.objectContaining({ index: 0, user_ids: [1] }),
         expect.objectContaining({ index: 1, user_ids: [] }),
       ],
-    }))
+    }), expect.any(AbortSignal))
     expect(options.executeInitial).not.toHaveBeenCalled()
     workflow.dispose()
   })
@@ -621,7 +621,7 @@ describe('useRelayPlanningWorkflow', () => {
       selected_user_ids: [],
       removed_user_ids: [1],
       assignments: [expect.objectContaining({ target_group_id: 101, user_ids: [] })],
-    }))
+    }), expect.any(AbortSignal))
     await workflow.executeConfirmed()
     expect(options.executeReplan).toHaveBeenCalledWith(9, expect.objectContaining({
       selected_user_ids: [],
@@ -684,7 +684,7 @@ describe('useRelayPlanningWorkflow', () => {
 		 expect(options.previewReplan).toHaveBeenLastCalledWith(9, expect.objectContaining({
 			 removed_user_ids: [1],
 			 member_sources: { '1': 42 },
-		 }))
+		 }), expect.any(AbortSignal))
 		 await workflow.executeConfirmed()
 		 expect(options.executeReplan).toHaveBeenCalledWith(9, expect.objectContaining({
 			 removed_user_ids: [1],
@@ -726,7 +726,7 @@ describe('useRelayPlanningWorkflow', () => {
         target_group_name: 'Reviewed Rename',
         rename_selected: true,
       })],
-    }))
+    }), expect.any(AbortSignal))
     workflow.dispose()
   })
 
@@ -840,6 +840,7 @@ describe('useRelayPlanningWorkflow', () => {
 
     const pendingPreview = workflow.preview(request)
     workflow.reset()
+    expect(options.previewInitial.mock.lastCall?.[1].aborted).toBe(true)
     oldPreview.resolve(reviewedPlan())
     await pendingPreview
     expect(workflow.plan.value).toBeNull()
@@ -851,6 +852,7 @@ describe('useRelayPlanningWorkflow', () => {
     options.previewInitial.mockImplementationOnce(() => oldConfirmation.promise)
     const pendingConfirmation = workflow.requestConfirmation()
     workflow.setTargetName(0, 'Newer Local Intent')
+    expect(options.previewInitial.mock.lastCall?.[1].aborted).toBe(true)
     oldConfirmation.resolve(reviewedPlan({
       assignments: [{ ...reviewedPlan().assignments[0], target_group_name: 'Older Server Response' }],
     }))
@@ -919,7 +921,7 @@ describe('useRelayPlanningWorkflow', () => {
     workflow.dispose()
   })
 
-  it('ignores a superseded Execute response after reset', async () => {
+  it('keeps the confirmed Execute outcome after reset without changing the next draft', async () => {
     const options = workflowOptions()
     const oldExecution = deferred<RelayPlanningExecution | null>()
     options.executeInitial.mockImplementationOnce(() => oldExecution.promise)
@@ -939,7 +941,7 @@ describe('useRelayPlanningWorkflow', () => {
     oldExecution.resolve({ plan: reviewedPlan({ relationship_fingerprint: 'v2:old-execution' }), groups: [], accounts: [], members: [] })
     const outcome = await pendingExecution
 
-    expect(outcome).toEqual({ kind: 'superseded' })
+    expect(outcome.kind).toBe('success')
     expect(workflow.plan.value).toBeNull()
     expect(workflow.lastExecution.value).toBeNull()
     workflow.dispose()

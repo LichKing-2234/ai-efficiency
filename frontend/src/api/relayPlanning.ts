@@ -14,6 +14,7 @@ export interface RelayPlanningCandidate {
   email: string
   department?: RelayPlanningCandidateDepartment
   range_cost: number
+  week_cost?: number
   range_tokens: number
   usage_known: boolean
   range_requests: number
@@ -68,6 +69,7 @@ export interface RelayPlanningPlan {
   weekly_cost_target: number
   recommended_group_count: number
   group_count: number
+  global_rank_omitted?: boolean
   candidates: RelayPlanningCandidate[]
   assignments: RelayPlanningAssignment[]
 	template_accounts: RelayPlanningAccount[]
@@ -105,6 +107,7 @@ export interface RelayPlanningMapping {
   status: string
   weekly_cost_target: number
   member_assignments?: Record<string, number>
+  member_labels?: Record<string, { username?: string; email?: string }>
   member_sources?: Record<string, number>
 	account_management_initialized: boolean
 	desired_accounts: Record<string, RelayPlanningAccountIntent[]>
@@ -112,7 +115,7 @@ export interface RelayPlanningMapping {
   operation_state?: Record<string, Record<string, string>>
   source_department_ids?: string[]
 	baseline_revision?: number
-	alignment?: 'aligned' | 'drifted' | 'operating'
+	alignment?: 'aligned' | 'drifted' | 'operating' | 'unknown'
 	alignment_differences?: string[]
 	active_operation?: RelayPlanningOperation
   department_suggestions?: Array<{ id: string; name: string }>
@@ -165,6 +168,12 @@ export type RelayPlanningContainment =
 
 function operationEntryNeedsRetry(entry: Record<string, string>): boolean {
 	return Boolean(entry.error || entry.status === 'failed' || entry.subscription === 'failed' || entry.source_removal === 'failed' || entry.api_keys?.includes(':failed:'))
+}
+
+export function relayPlanningHasLegacyRetry(mapping: RelayPlanningMapping): boolean {
+	const state = mapping.operation_state ?? {}
+	return state.operation?.status === 'needs_retry'
+		|| Object.entries(state).some(([key, entry]) => key !== 'operation' && operationEntryNeedsRetry(entry))
 }
 
 export function relayPlanningContainment(mapping: RelayPlanningMapping): RelayPlanningContainment {
@@ -245,7 +254,7 @@ export interface RelayPlanningAccount {
 export interface RelayPlanningTargetAccountPool {
 	target_group_id: number
 	current: RelayPlanningAccount[]
-	desired: RelayPlanningAccountIntent[]
+	desired: RelayPlanningAccountIntent[] | null
 	drift: boolean
 }
 
@@ -353,8 +362,8 @@ export function applyRelayAccountConfiguration(data: { provider_id: number; plat
   return client.post<ApiResponse<RelayPlanningAccountConfigurationApplyResponse>>('/admin/relay-planning/account-configurations/apply', data)
 }
 
-export function previewRelayPlan(data: RelayPlanningRequest) {
-  return client.post<ApiResponse<RelayPlanningPlan>>('/admin/relay-planning/preview', data)
+export function previewRelayPlan(data: RelayPlanningRequest, signal?: AbortSignal) {
+  return client.post<ApiResponse<RelayPlanningPlan>>('/admin/relay-planning/preview', data, { signal })
 }
 
 export function searchRelayPlanningUsers(params: { provider_id: number; platform: string; q?: string; page?: number; page_size?: number }) {
@@ -369,9 +378,19 @@ export function executeRelayPlan(data: RelayPlanningRequest & { operation_key: s
   return client.post<ApiResponse<RelayPlanningExecution>>('/admin/relay-planning/execute', data)
 }
 
-export function listRelayGroupMappings(providerId?: number) {
+export function getRelayPlanningWeekUsage(providerID: number, signal?: AbortSignal) {
+  return client.get<ApiResponse<{ key_by: 'user_id'; items: Record<string, number> }>>('/admin/relay-planning/week-usage', {
+    params: { provider_id: providerID, key_by: 'user_id' }, timeout: 60000, signal,
+  })
+}
+
+export function listRelayGroupMappings(providerId?: number, summary = false, refresh = false) {
   return client.get<ApiResponse<{ items: RelayPlanningMapping[] }>>('/admin/relay-planning/mappings', {
-    params: providerId ? { provider_id: providerId } : undefined,
+    params: {
+      ...(providerId ? { provider_id: providerId } : {}),
+      ...(summary ? { summary: true } : {}),
+      ...(refresh ? { refresh: true } : {}),
+    },
   })
 }
 
@@ -407,8 +426,8 @@ export function saveRelayDesiredAccounts(id: number, desiredAccounts: Record<str
 	return client.put<ApiResponse<RelayPlanningMapping>>(`/admin/relay-planning/mappings/${id}/accounts`, { desired_accounts: desiredAccounts })
 }
 
-export function previewRelayReplan(id: number, data: { department_id?: string; selected_user_ids?: number[]; assignments?: RelayPlanningAssignment[]; member_sources?: Record<string, number>; removed_user_ids?: number[]; member_actions?: Record<string, RelayPlanningMemberAction>; adopt_relay_user_ids?: number[] }) {
-  return client.post<ApiResponse<RelayPlanningPlan>>(`/admin/relay-planning/mappings/${id}/replan`, data)
+export function previewRelayReplan(id: number, data: { department_id?: string; selected_user_ids?: number[]; assignments?: RelayPlanningAssignment[]; member_sources?: Record<string, number>; removed_user_ids?: number[]; member_actions?: Record<string, RelayPlanningMemberAction>; adopt_relay_user_ids?: number[]; omit_global_rank?: boolean }, signal?: AbortSignal) {
+  return client.post<ApiResponse<RelayPlanningPlan>>(`/admin/relay-planning/mappings/${id}/replan`, data, { signal })
 }
 
 export function executeRelayReplan(id: number, data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string }) {

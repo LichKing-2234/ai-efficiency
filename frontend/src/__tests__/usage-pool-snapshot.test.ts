@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it } from 'vitest'
+import { enableAutoUnmount, mount } from '@vue/test-utils'
 import UsagePoolSnapshot from '@/components/user/usage/UsagePoolSnapshot.vue'
 import { setLocale } from '@/i18n'
 import type { UserUsageGroupPoolUsageItem } from '@/types'
+
+enableAutoUnmount(afterEach)
 
 function poolItem(groupOps: UserUsageGroupPoolUsageItem['group_ops']): UserUsageGroupPoolUsageItem {
   return {
@@ -24,22 +26,39 @@ function poolItem(groupOps: UserUsageGroupPoolUsageItem['group_ops']): UserUsage
   }
 }
 
-describe('UsagePoolSnapshot group health', () => {
-  it('shows the Sub2API group health score verbatim', async () => {
-    await setLocale('zh-CN')
+describe('UsagePoolSnapshot', () => {
+  it.each([
+    ['zh-CN', '近 1 小时', '上游错误率 0.17%'],
+    ['en-US', 'last hour', 'Upstream error rate 0.17%'],
+  ] as const)('keeps the pool details without the group score in %s', async (locale, period, errorRate) => {
+    await setLocale(locale)
     const wrapper = mount(UsagePoolSnapshot, {
+      attachTo: document.body,
       props: {
-        item: poolItem({ group_id: 42, health_score: 63, upstream_error_rate: 0.0017, ttft_p99_ms: 82077 }),
+        item: {
+          ...poolItem({ group_id: 42, health_score: 63, upstream_error_rate: 0.0017, ttft_p99_ms: 82077 }),
+          members: ['member@example.org'],
+        },
       },
     })
 
-    const text = wrapper.text()
-    expect(text).toContain('分组健康分（近 1 小时）')
-    expect(text).toContain('63')
-    expect(text).toContain('上游错误率 0.17%')
+    const button = wrapper.get('button')
+    await button.trigger('mouseenter')
+    const tooltip = wrapper.get('[role="tooltip"]')
+    expect(button.attributes('aria-expanded')).toBe('true')
+    expect(tooltip.isVisible()).toBe(true)
+    const text = tooltip.text()
+    expect(text).not.toMatch(/健康分|health score|63/i)
+    expect(text).toContain(period)
+    expect(text).toContain(errorRate)
     expect(text).toContain('TTFT p99 82077 ms')
-    // The score is group-scoped, not repeated per account.
-    expect(text).not.toContain('健康分 63')
+    expect(text).toContain('59.0%')
+    expect(text).toContain('#61 owner@example.com')
+    expect(text).toContain('7 / 20')
+    expect(text).toContain('member@example.org')
+    await button.trigger('keydown', { key: 'Escape' })
+    expect(button.attributes('aria-expanded')).toBe('false')
+    expect(tooltip.isVisible()).toBe(false)
   })
 
   it('shows each account live concurrency inside the upstream account row', async () => {
@@ -56,11 +75,22 @@ describe('UsagePoolSnapshot group health', () => {
     expect(wrapper.find('[data-testid="usage-pool-concurrency-62"]').exists()).toBe(false)
   })
 
-  it('omits the health block when the group ops read failed', async () => {
+  it('omits group metrics when the group ops read failed', async () => {
     await setLocale('zh-CN')
     const wrapper = mount(UsagePoolSnapshot, { props: { item: poolItem(null) } })
 
     expect(wrapper.text()).toContain('#61 owner@example.com')
-    expect(wrapper.text()).not.toContain('分组健康分')
+    expect(wrapper.text()).not.toMatch(/健康分|上游错误率|TTFT/)
+  })
+
+  it('distinguishes unavailable metrics from measured zeroes', async () => {
+    await setLocale('zh-CN')
+    const wrapper = mount(UsagePoolSnapshot, { props: { item: poolItem({ group_id: 42, health_score: 63 }) } })
+    expect(wrapper.text()).toContain('上游错误率 —')
+    expect(wrapper.text()).toContain('TTFT p99 — ms')
+    expect(wrapper.text()).not.toContain('63')
+    await wrapper.setProps({ item: poolItem({ group_id: 42, upstream_error_rate: 0, ttft_p99_ms: 0 }) })
+    expect(wrapper.text()).toContain('上游错误率 0.00%')
+    expect(wrapper.text()).toContain('TTFT p99 0 ms')
   })
 })
