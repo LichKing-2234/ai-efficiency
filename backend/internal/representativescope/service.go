@@ -127,6 +127,54 @@ func (s *Service) Resolve(ctx context.Context, actorUserID int) (*Scope, error) 
 	}
 }
 
+// ResolveDirectDepartments resolves only the requested departments using the
+// same directory identity and leader metadata as Resolve. It avoids loading
+// the company-wide member tree for features that grant no subtree access.
+func (s *Service) ResolveDirectDepartments(ctx context.Context, actorUserID int, departmentIDs []string) ([]string, error) {
+	if len(departmentIDs) == 0 {
+		return nil, nil
+	}
+	for {
+		guard, actor, view, ok, err := s.currentGuard(ctx, actorUserID)
+		if err != nil || !ok {
+			return nil, err
+		}
+		if actor.RelayDisabledAt != nil {
+			return nil, nil
+		}
+		facts, err := view.Load(ctx, directoryfacts.Query{
+			DepartmentIDs: departmentIDs,
+			MemberUserIDs: []int{actorUserID},
+			MemberEmails:  []string{actor.Email},
+			UserIDs:       []int{actorUserID},
+		})
+		if err != nil {
+			return nil, err
+		}
+		current, currentActor, _, ok, err := s.currentGuard(ctx, actorUserID)
+		if err != nil || !ok {
+			return nil, err
+		}
+		if currentActor.RelayDisabledAt != nil {
+			return nil, nil
+		}
+		if current != guard || currentActor.Email != actor.Email {
+			continue
+		}
+		member := facts.MemberForUser(actorUserID)
+		if member == nil || member.Status != "active" {
+			return nil, nil
+		}
+		var direct []string
+		for _, root := range facts.RepresentativeRoots(member.ExternalID) {
+			if facts.Hierarchy().Department(root) != nil {
+				direct = append(direct, root)
+			}
+		}
+		return direct, nil
+	}
+}
+
 func (s *Service) currentGuard(ctx context.Context, actorUserID int) (scopeGuard, *ent.User, directoryfacts.View, bool, error) {
 	actor, err := s.client.User.Get(ctx, actorUserID)
 	if err != nil {

@@ -1,0 +1,178 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import AppLayout from '@/components/AppLayout.vue'
+import {
+  getRepresentativeRelayPool,
+  listRepresentativeRelayGroups,
+  saveRepresentativeRelayDraft,
+  type RepresentativeRelayGroup,
+  type RepresentativeRelayPool,
+} from '@/api/representativeRelayAccounts'
+import { useI18n } from '@/i18n'
+
+const { t, locale } = useI18n()
+const copy = computed(() => locale.value === 'zh-CN' ? {
+  group: 'Relay 分组',
+  noGroups: '当前没有获准管理的 Relay 分组',
+  search: '搜索账号名称、ID 或类型',
+  account: '账号',
+  type: '类型',
+  status: '状态',
+  attached: '当前挂载',
+  draft: '配置草稿',
+  refresh: '刷新',
+  save: '保存配置草稿',
+  saved: '已保存配置草稿',
+  unavailable: '无法读取当前分组，请刷新后重试',
+  saveFailed: '保存失败，请刷新并核对当前草稿',
+  review: '草稿须经管理员在 Relay 规划中确认后才会应用。',
+  locked: '当前草稿无法编辑，请联系管理员查看分组映射。',
+  inGroup: '本组',
+  otherGroup: '其他获准分组',
+} : {
+  group: 'Relay group',
+  noGroups: 'You do not have any assigned Relay groups.',
+  search: 'Search by account name, ID, or type',
+  account: 'Account',
+  type: 'Type',
+  status: 'Status',
+  attached: 'Current group',
+  draft: 'Draft selection',
+  refresh: 'Refresh',
+  save: 'Save account draft',
+  saved: 'Account draft saved',
+  unavailable: 'Could not load this group. Refresh to try again.',
+  saveFailed: 'Could not save the draft. Refresh to review its current state.',
+  review: 'An administrator confirms drafts in Relay Planning before they take effect.',
+  locked: 'The draft is locked. Ask an administrator to review the group mapping.',
+  inGroup: 'This group',
+  otherGroup: 'Other assigned groups',
+})
+
+const groups = ref<RepresentativeRelayGroup[]>([])
+const groupKey = ref('')
+const pool = ref<RepresentativeRelayPool | null>(null)
+const search = ref('')
+const selected = ref<number[]>([])
+const loading = ref(true)
+const saving = ref(false)
+const error = ref('')
+let request = 0
+
+const keyFor = (group: RepresentativeRelayGroup) => `${group.provider_id}/${group.group_id}`
+const group = computed(() => groups.value.find((item) => keyFor(item) === groupKey.value))
+const filtered = computed(() => {
+  const query = search.value.trim().toLowerCase()
+  return (pool.value?.accounts ?? []).filter((item) => `${item.name} ${item.id} ${item.type}`.toLowerCase().includes(query))
+})
+const dirty = computed(() => pool.value?.accounts.some((item) => selected.value.includes(item.id) !== item.desired))
+
+async function loadPool() {
+  const captured = ++request
+  const target = group.value
+  pool.value = null
+  selected.value = []
+  error.value = ''
+  if (!target) return
+  loading.value = true
+  try {
+    const next = await getRepresentativeRelayPool(target)
+    if (captured !== request) return
+    pool.value = next
+    selected.value = next?.accounts.filter((account) => account.desired).map((account) => account.id) ?? []
+  } catch {
+    if (captured === request) error.value = copy.value.unavailable
+  } finally {
+    if (captured === request) loading.value = false
+  }
+}
+
+watch(groupKey, () => {
+  search.value = ''
+  void loadPool()
+})
+
+async function save() {
+  if (!group.value || !pool.value?.editable || !dirty.value || saving.value) return
+  const captured = request
+  saving.value = true
+  try {
+    await saveRepresentativeRelayDraft(group.value, pool.value.revision, selected.value)
+    if (captured !== request) return
+    await loadPool()
+    if (pool.value) ElMessage.success(copy.value.saved)
+  } catch {
+    if (captured !== request) return
+    await loadPool()
+    error.value = copy.value.saveFailed
+  } finally {
+    saving.value = false
+  }
+}
+
+onMounted(async () => {
+  const captured = request
+  try {
+    const options = await listRepresentativeRelayGroups()
+    if (captured === request) {
+      groups.value = options
+      groupKey.value = options[0] ? keyFor(options[0]) : ''
+    }
+  } catch {
+    if (captured === request) error.value = copy.value.unavailable
+  } finally {
+    if (captured === request && !groupKey.value) loading.value = false
+  }
+})
+onUnmounted(() => { request++ })
+</script>
+
+<template>
+  <AppLayout>
+    <section class="mx-auto max-w-5xl space-y-5" v-loading="loading">
+      <h1 class="text-2xl font-semibold text-slate-900">{{ t('nav.relayAccounts') }}</h1>
+      <el-alert v-if="error" :title="error" type="error" :closable="false" />
+      <el-empty v-if="!loading && !error && !groups.length" :description="copy.noGroups" />
+      <div v-if="groups.length" class="flex flex-wrap items-end gap-3">
+        <label class="flex min-w-0 grow flex-col gap-1 text-sm sm:max-w-xl">
+          {{ copy.group }}
+          <el-select v-model="groupKey" :aria-label="copy.group" :disabled="saving" class="w-full">
+            <el-option
+              v-for="item in groups" :key="keyFor(item)" :value="keyFor(item)"
+              :label="`${item.department_name} · ${item.provider_name} · ${item.platform} · #${item.group_id}`"
+            />
+          </el-select>
+        </label>
+        <el-button :disabled="loading || saving" @click="loadPool">{{ copy.refresh }}</el-button>
+      </div>
+      <template v-if="pool">
+        <div class="space-y-1">
+          <h2 class="text-lg font-medium">{{ pool.group_name }}</h2>
+          <p class="text-sm text-slate-600">{{ pool.editable ? copy.review : copy.locked }}</p>
+        </div>
+        <el-input v-model="search" :aria-label="copy.search" :placeholder="copy.search" clearable class="max-w-sm" />
+        <el-checkbox-group v-model="selected" :disabled="saving || !pool.editable">
+          <el-table :data="filtered" row-key="id" stripe>
+            <el-table-column :label="copy.account" min-width="180">
+              <template #default="{ row }">{{ row.name }} <span class="text-slate-500">#{{ row.id }}</span></template>
+            </el-table-column>
+            <el-table-column :label="copy.attached" min-width="140">
+              <template #default="{ row }">{{ row.attached ? copy.inGroup : copy.otherGroup }}</template>
+            </el-table-column>
+            <el-table-column :label="copy.type" prop="type" min-width="90" />
+            <el-table-column :label="copy.status" prop="status" min-width="90" />
+            <el-table-column :label="copy.draft" width="120">
+              <template #default="{ row }">
+                <el-checkbox :value="row.id" :aria-label="`${copy.draft} · ${row.name}`" />
+              </template>
+            </el-table-column>
+          </el-table>
+        </el-checkbox-group>
+        <el-button type="primary" :disabled="!pool.editable || !dirty" :loading="saving" @click="save">
+          {{ copy.save }}
+        </el-button>
+      </template>
+    </section>
+  </AppLayout>
+</template>

@@ -724,3 +724,32 @@ configuration, and raw upstream payloads.
 Current callers retain their implemented Provider capability grouping and
 fallback ownership. `relay.Provider` remains capability-level rather than a
 workflow-level facade.
+
+## Representative account drafts
+
+The authenticated `/relay-accounts` page uses `/api/v1/user/relay-accounts`.
+Its options contain only active Mapping targets on enabled Sub2API providers
+for departments named in the caller's current direct representative grants.
+Membership, subtree access, template and migration-source groups, and historical
+source departments confer no access. A group claimed by multiple Mappings is
+unavailable. Reads confirm the group's platform against Relay and check the
+caller's grants again after loading the provider facts.
+
+The account picker shows accounts currently attached to an authorized group
+on the same provider and platform. It shows whether each account is attached
+to the selected group and included in that group's draft. Shared accounts can
+appear, with only the selected group's membership and draft flags. The
+response contains neither other group bindings nor provider credentials. An
+out-of-scope group or account receives a uniform access error. Provider
+diagnostics stay out of responses.
+
+Representatives can save the same desired Account pool that administrators
+review in Relay Planning. Each save replaces one group's desired Account list
+and verifies the full selection before persisting. On first use it initializes
+other targets of the same Mapping from their currently observed pools, at the
+existing reviewed priority of 1. Later edits preserve all other saved pools.
+An active Relationship Operation, a stale draft revision, an unavailable mapped
+target or an inaccessible account in the saved selection prevents an edit.
+Successful saves log the actor, provider, group and selected account IDs and
+reload through the scoped read. Relay Planning administrator Confirm still
+owns the actual Relay write.

@@ -529,6 +529,9 @@ func setupRouter(
 
 	userGroup := protected.Group("/user")
 	{
+		if relayPlanningHandler != nil {
+			registerRepresentativeAccountRoutes(userGroup.Group("/relay-accounts"), relayPlanningHandler.service, providerHandler.logger)
+		}
 		if options.TeamAccounts != nil {
 			teamAccountHandler := NewTeamAccountHandler(options.TeamAccounts)
 			teamAccountGroup := userGroup.Group("/team-accounts")
