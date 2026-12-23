@@ -154,4 +154,6 @@ run_public_rehearsal() {
 4. `read-main` 在本模式读真实演练集成头，核 PR、操作者、候选未动、完整活动、唯一父提交为控制起点且树与候选相同。已确认合入但[活动索引](https://docs.github.com/en/rest/repos/repos#list-repository-activities)暂缺时，只在原收件窗口内按同一请求只读对账。必须等到原创建记录和唯一不同 ID 的 `pr_merge` 同时匹配。`main-ci` 只接此次 squash 后的独立自然 push。两轮各自核首次运行、工作流 ID、版本、顺序、操作者、四个标准作业及其必需步骤。按[自然 CI 原件迟到](ae-private-controller.md#自然-ci-原件迟到)规则，先固定列表中首见的可信完成记录，详情或 `backend ae-cli frontend deploy-static` 暂缺时仅在原时窗内自动重查。四项齐全后以最后作业完成时间核收件和独立封印。逾期、跳过、重跑、红灯、漂移或复用即停。
 5. 仅两轮都通过后，才在原单内晋级同一候选摘要、按原探针实测、另派独验、恢复同一红版摘要和配置并复验，最后核收口及其他资源不变。成功结果为 `public-rehearsal-restored-and-closed`。失败、拒签或写入结果未知时保留现场，只查原操作，不重放、不自动删除公开引用，不代表已恢复或取得部署权限。
 
+公开模式同样遵守[GitHub 读取失败规则](ae-private-controller.md#github-读取失败)。活动秒可以晚于合入秒，合入收件和首次封印仍按 `merged_at` 起算。权限拒绝、认证失败、限流或无法分类的 API 读取失败立即停止。已固定完成事实的运行遇到可辨认的连接重置时，两端仅能在原窗口内核对同一 ID。
+
 [定向合成样本](test/test_delivery_public.py)在临时测试库内替换外部来源，可验证控制链和反例。它不产生任何实跑授权或现场证据。

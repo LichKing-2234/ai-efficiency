@@ -50,6 +50,50 @@ def transport_environment(ctx):
     return {"HTTPS_PROXY": route, "https_proxy": route}
 
 
+def github_status(name, result):
+    """Classify a failed GitHub command or its partial output on timeout.
+
+    A successful response can be arbitrary application data or a build log.
+    Never scan it for error strings or forward process output to a caller.
+    """
+    error = ((getattr(result, "stderr", None) or b"") + b"\n" +
+             (getattr(result, "stdout", None) or b"")).lower()
+    codes = set(re.findall(rb"\bhttp(?:/[\d.]+)?(?: (?:status(?: code)?|error))?[:\s]+(\d{3})\b", error))
+    codes.update(re.findall(rb'"status"\s*:\s*"?(\d{3})\b', error))
+    if name == "git":
+        codes.update(re.findall(rb'requested url returned error:\s*(\d{3})\b', error))
+    # A rate-limited request can itself be a 403. Preserve the precise stop.
+    quota = (b"rate limit", b"rate_limit", b"rate-limit", b"too many requests", b"quota exceeded")
+    if b"429" in codes or any(s in error for s in quota):
+        raise Blocked("github-quota") from None
+    denied = (b"bad credentials", b"authenticat", b"not accessible", b"permission denied", b"forbidden",
+              b"access denied", b"unauthorized", b"not authorized", b"insufficient permission",
+              b"insufficient_scope", b"insufficient scope", b"required scopes", b"gh auth login",
+              b"access to repository not granted", b"terminal prompts disabled")
+    if ((name == "gh" and getattr(result, "returncode", None) == 4)
+            or codes.intersection({b"401", b"403", b"407"}) or any(s in error for s in denied)):
+        raise Blocked("github-auth") from None
+    return codes
+
+
+def temporary_github_read(result, codes):
+    """A failure needs affirmative evidence of a missing or transient read."""
+    timeout = isinstance(result, subprocess.TimeoutExpired)
+    if not timeout and result.returncode != 1:
+        return False
+    if codes:
+        return len(codes) == 1 and codes <= {b"404", b"500", b"502", b"503", b"504"}
+    if timeout:
+        return True
+    # No HTTP response. Only accept a single recognizable network diagnostic
+    # from gh, never a body, an arbitrary error or an ambiguous partial read.
+    return not result.stdout and re.fullmatch(
+        rb'(?:gh: )?(?:(?:get|post) "https://api\.github\.com/[^"\s]*": )?'
+        rb'(?:(?:read|write|dial) tcp \S+: )?(?:(?:read|write): )?'
+        rb'(?:connection reset(?: by peer)?|connection timed out|i/o timeout|net/http: tls handshake timeout)',
+        result.stderr.strip().lower()) is not None
+
+
 def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
     env = environment(name)
     if name in ("gh", "git"):
@@ -61,10 +105,17 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
         result = subprocess.run([program(ctx, name), *args], cwd=cwd or ctx.root, env=env,
                                 input=data, stdin=subprocess.DEVNULL if data is None else None,
                                 capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired as error:
+        if name in ("gh", "git"):
+            codes = github_status(name, error)
+            if not temporary_github_read(error, codes):
+                raise Blocked("github-read-failed") from None
         raise Blocked("native-read-unavailable") from None
-    if result.returncode and name == "gh":
-        error = (result.stderr + result.stdout).lower()
-        require(b"http 401" not in error and b"authentication required" not in error, "github-auth")
-        require(b"rate limit" not in error and b"http 429" not in error, "github-quota")
+    except OSError:
+        if name in ("gh", "git"):
+            raise Blocked("native-program-unavailable") from None
+        raise Blocked("native-read-unavailable") from None
+    # Even a direct caller must never receive an access-denied response.
+    if result.returncode and name in ("gh", "git"):
+        github_status(name, result)
     return result

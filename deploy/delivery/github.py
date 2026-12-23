@@ -14,7 +14,7 @@ from .assurance import git
 from .billing import RUNNER
 from .common import ROOT, Blocked, canonical, commit, decode, fingerprint, require, sha256
 from .flow import wire
-from .native_process import invoke, program
+from .native_process import github_status, invoke, program, temporary_github_read
 from .operations import pending_original
 from .private_order import JOBS, WORKFLOW, natural, prefix_of
 from .public_order import RED, RED_TREE, REPOSITORY, REPOSITORY_ID, TITLE, public, validate_baseline, verify_checks
@@ -33,6 +33,12 @@ def activity_record(row):
                 type=row["activity_type"], actor=natural(row["actor"]["id"]), at=row["timestamp"])
 
 
+def github_command(ctx, name, args, **options):
+    """Enforce access stops before any endpoint-specific fallback or retry."""
+    result = invoke(ctx, name, args, **options)
+    return result, github_status(name, result) if result.returncode else set()
+
+
 def api(ctx, endpoint, *, method="GET", data=None):
     args = ["api", "--hostname", "github.com", "--method", method, endpoint]
     if endpoint == "repos/" + REPOSITORY + "/hooks?per_page=100":
@@ -40,23 +46,12 @@ def api(ctx, endpoint, *, method="GET", data=None):
         args += ["--jq", "[.[]|{id,updated_at,active,events:(.events|sort)}]|sort_by(.id)"]
     if data is not None:
         args += ["--input", "-"]
-    result = invoke(ctx, "gh", args, data=wire(data) if data is not None else None)
+    result, codes = github_command(ctx, "gh", args, data=wire(data) if data is not None else None)
     if result.returncode:
-        if method != "GET" and re.search(rb"HTTP (?:40[03459]|422)", result.stderr):
+        if method == "GET" or endpoint == "graphql":  # fixed branch protection query
+            require(temporary_github_read(result, codes), "github-read-failed")
+        elif codes.intersection({b"400", b"404", b"405", b"409", b"422"}):
             raise Blocked("github-write-denied")
-        if method == "GET" and ("/actions/runs?event=" in endpoint or "/actions/runs/" in endpoint):
-            # gh reports HTTP status on stderr. Only a missing index or a
-            # transient server response can be an unavailable CI read.
-            error = (result.stderr + b"\n" + result.stdout).lower()
-            codes = set(re.findall(rb"\bhttp (\d{3})\b", result.stderr.lower()))
-            codes.update(re.findall(rb'"status"\s*:\s*"?(\d{3})\b', result.stdout))
-            require(b"429" not in codes and b"rate limit" not in error, "github-quota")
-            require(codes.isdisjoint((b"401", b"403")) and not any(reason in error for reason in
-                    (b"bad credentials", b"authentication", b"not accessible", b"permission denied",
-                     b"forbidden", b"access denied", b"unauthorized")),
-                    "github-auth")
-            require(len(codes) == 1 and codes <= {b"404", b"500", b"502", b"503", b"504"},
-                    "github-read-failed")
         raise Blocked("native-read-unavailable")
     return decode(result.stdout)
 
@@ -82,8 +77,8 @@ def verify_red_build(ctx):
             == [("completed", "success")], "missing-red-build")
     # The job log contains terminal escapes. Capture in a private pipe only
     # and extract a single digest group. No log streaming, echo or storage.
-    record = invoke(ctx, "gh", ["api", "--hostname", "github.com", "--allow-escape-sequences",
-                                 "repos/" + REPOSITORY + path + "/logs"])
+    record, _ = github_command(ctx, "gh", ["api", "--hostname", "github.com", "--allow-escape-sequences",
+                                           "repos/" + REPOSITORY + path + "/logs"])
     require(not record.returncode and public_baseline.build_index(record.stdout) == ctx.baseline["index"],
             "wrong-red-digest")
 
@@ -245,14 +240,14 @@ def transfer(ctx, oid, *, branch=None, inspect=False):
         fixed = ["--no-lazy-fetch", "--no-replace-objects", "-c", "core.hooksPath=" + str(hooks),
                  "-c", "credential.helper=", "-c", "credential.helper=!" + helper + " auth git-credential",
                  "-c", "http.followRedirects=false", "-c", "core.fsmonitor=false"]
-        init = invoke(ctx, "git", [*fixed, "init", "--bare", "--template=", "-q"], cwd=home)
+        init, _ = github_command(ctx, "git", [*fixed, "init", "--bare", "--template=", "-q"], cwd=home)
         require(not init.returncode, "native-transport-unavailable")
         if inspect:
             require(branch is None and oid == ctx.config["default"]["commit"], "unapproved-ref")
             default = "refs/heads/" + ctx.config["default"]["ref"]
             names = [default, "refs/heads/" + ctx.config["branch"], "refs/heads/" + ctx.config["integration"]]
-            result = invoke(ctx, "git", [*fixed, "ls-remote", "--refs", "--exit-code", url, *names],
-                            cwd=home, transport=objects)
+            result, _ = github_command(ctx, "git", [*fixed, "ls-remote", "--refs", "--exit-code", url, *names],
+                                       cwd=home, transport=objects)
             require(result.returncode == 0 and result.stdout == (oid + "\t" + default + "\n").encode(),
                     "native-transport-unavailable")
             return
@@ -266,7 +261,7 @@ def transfer(ctx, oid, *, branch=None, inspect=False):
         else:
             args = ["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
                     "--no-recurse-submodules", url, oid]
-        r = invoke(ctx, "git", [*fixed, *args], cwd=home, transport=objects, timeout=120)
+        r, _ = github_command(ctx, "git", [*fixed, *args], cwd=home, transport=objects, timeout=120)
         require(b"ae-private-push-conflict" not in r.stderr, "existing-github-branch")
         require(r.returncode == 0, "native-read-unavailable")
         if branch is not None:
@@ -765,8 +760,8 @@ class Github:
         pinned = decode(op.read("run.json"))
         number = natural(pinned["id"])
         try:
-            r = invoke(self.ctx, "gh", ["run", "watch", str(number), "--repo", self.scm,
-                                       "--interval", "45", "--compact", "--exit-status"], timeout=seconds)
+            r, _ = github_command(self.ctx, "gh", ["run", "watch", str(number), "--repo", self.scm,
+                                                  "--interval", "45", "--compact", "--exit-status"], timeout=seconds)
         except Blocked as exc:
             if exc.reason == "native-read-unavailable":
                 return  # bounded watch ended, reconcile before reattaching
