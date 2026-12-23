@@ -41,6 +41,23 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 		}
 		pkg.Success(c, pool)
 	})
+	routes.GET("/groups/:group_id/accounts/:account_id", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		accountID, err := strconv.ParseInt(c.Param("account_id"), 10, 64)
+		if err != nil || accountID <= 0 {
+			pkg.Error(c, http.StatusBadRequest, "valid Relay account is required")
+			return
+		}
+		detail, err := service.RepresentativeAccountDetail(c.Request.Context(), req, accountID)
+		if err != nil {
+			writeRepresentativeAccountError(c, err)
+			return
+		}
+		pkg.Success(c, detail)
+	})
 	routes.PUT("/groups/:group_id/draft", func(c *gin.Context) {
 		req, ok := representativeAccountPoolRequest(c)
 		if !ok {

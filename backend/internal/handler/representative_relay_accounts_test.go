@@ -20,6 +20,24 @@ import (
 	"go.uber.org/zap"
 )
 
+type representativeAccountFixtureProvider struct {
+	*relayPlanningSearchProvider
+	configurationReads     int
+	afterConfigurationRead func()
+}
+
+func (p *representativeAccountFixtureProvider) ReadAccountConfigurations(context.Context, string) (map[int64]relay.AccountConfigurationRecord, error) {
+	p.configurationReads++
+	if p.afterConfigurationRead != nil {
+		p.afterConfigurationRead()
+	}
+	return map[int64]relay.AccountConfigurationRecord{
+		21: {Configuration: relay.AccountConfiguration{ModelMapping: map[string]string{"public-model": "provider-model"}}},
+		22: {Configuration: relay.AccountConfiguration{Extra: map[string]any{"privacy_mode": "training_off"}}},
+		23: {Configuration: relay.AccountConfiguration{ModelMapping: map[string]string{"private-model": "private-target"}}},
+	}, nil
+}
+
 func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.Open(t)
@@ -51,7 +69,7 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 		}
 		return relay.Account{ID: id, Name: name, Platform: platform, Type: "oauth", GroupRelationships: relationships}
 	}
-	upstream := &relayPlanningSearchProvider{
+	upstream := &representativeAccountFixtureProvider{relayPlanningSearchProvider: &relayPlanningSearchProvider{
 		groups: []relay.Group{
 			{ID: 11, Name: "Group Alpha", Platform: "openai"},
 			{ID: 12, Name: "Private Child Name", Platform: "openai"},
@@ -67,7 +85,7 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 			account(25, "Sibling Account", "openai", 15),
 			account(26, "Unbound Account", "openai"),
 		},
-	}
+	}}
 	resolutions := 0
 	service := relayplanning.NewService(db, relayPlanningResolverFunc(func(_ context.Context, id int) (relay.Provider, error) {
 		resolutions++
@@ -141,6 +159,26 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	if !pool.Editable || len(pool.Accounts) != 3 || pool.GroupName != "Group Alpha" {
 		t.Fatalf("unexpected pool: %+v", pool)
 	}
+	detail := func(id int64) string {
+		return groupURL(provider.ID, 11, fmt.Sprintf("/accounts/%d", id))
+	}
+	if result := send("rep", http.MethodGet, detail(22), "", 200); !strings.Contains(result, "training_off") ||
+		strings.Contains(result, "Private Child") || strings.Contains(result, "private-model") {
+		t.Fatalf("shared account detail is incorrectly scoped: %s", result)
+	}
+	send("rep", http.MethodGet, detail(23), "", 403)
+	send("rep", http.MethodGet, detail(25), "", 403)
+	if upstream.configurationReads != 1 {
+		t.Fatalf("unauthorized account detail read upstream configuration: %d", upstream.configurationReads)
+	}
+	upstream.afterConfigurationRead = func() {
+		upstream.accounts[0] = account(21, "Now Private Account", "openai", 12)
+	}
+	if result := send("rep", http.MethodGet, detail(21), "", 403); strings.Contains(result, "public-model") {
+		t.Fatalf("detail response returned configuration after the account moved: %s", result)
+	}
+	upstream.afterConfigurationRead = nil
+	upstream.accounts[0] = account(21, "Owned Account", "openai", 11)
 	draft := func(ids string) string {
 		return fmt.Sprintf(`{"revision":%q,"account_ids":%s}`, pool.Revision.Format("2006-01-02T15:04:05.999999999Z07:00"), ids)
 	}

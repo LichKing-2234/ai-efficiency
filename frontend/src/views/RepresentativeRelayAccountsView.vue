@@ -4,9 +4,11 @@ import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
 import {
   getRepresentativeRelayPool,
+  getRepresentativeRelayAccountDetail,
   listRepresentativeRelayGroups,
   saveRepresentativeRelayDraft,
   type RepresentativeRelayGroup,
+  type RepresentativeRelayAccountDetail,
   type RepresentativeRelayPool,
 } from '@/api/representativeRelayAccounts'
 import { useI18n } from '@/i18n'
@@ -17,6 +19,12 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   noGroups: '当前没有获准管理的 Relay 分组',
   search: '搜索账号名称、ID 或类型',
   account: '账号',
+  details: '账号配置',
+  schedulable: '可调度',
+  resetCredits: '重置券',
+  yes: '是',
+  no: '否',
+  noConfiguration: '暂无可显示的账号配置',
   type: '类型',
   status: '状态',
   attached: '当前挂载',
@@ -35,6 +43,12 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   noGroups: 'You do not have any assigned Relay groups.',
   search: 'Search by account name, ID, or type',
   account: 'Account',
+  details: 'Account configuration',
+  schedulable: 'Schedulable',
+  resetCredits: 'Reset credits',
+  yes: 'Yes',
+  no: 'No',
+  noConfiguration: 'No account configuration to display.',
   type: 'Type',
   status: 'Status',
   attached: 'Current group',
@@ -58,7 +72,12 @@ const selected = ref<number[]>([])
 const loading = ref(true)
 const saving = ref(false)
 const error = ref('')
+const detailOpen = ref(false)
+const detailLoading = ref(false)
+const detailError = ref(false)
+const detail = ref<RepresentativeRelayAccountDetail | null>(null)
 let request = 0
+let detailRequest = 0
 
 const keyFor = (group: RepresentativeRelayGroup) => `${group.provider_id}/${group.group_id}`
 const group = computed(() => groups.value.find((item) => keyFor(item) === groupKey.value))
@@ -71,6 +90,8 @@ const dirty = computed(() => pool.value?.accounts.some((item) => selected.value.
 async function loadPool() {
   const captured = ++request
   const target = group.value
+  detailOpen.value = false
+  ++detailRequest
   pool.value = null
   selected.value = []
   error.value = ''
@@ -92,6 +113,29 @@ watch(groupKey, () => {
   search.value = ''
   void loadPool()
 })
+
+async function showDetails(accountID: number) {
+  const target = group.value
+  if (!target) return
+  const captured = ++detailRequest
+  detail.value = null
+  detailError.value = false
+  detailLoading.value = true
+  detailOpen.value = true
+  try {
+    const next = await getRepresentativeRelayAccountDetail(target, accountID)
+    if (captured === detailRequest) detail.value = next
+  } catch {
+    if (captured === detailRequest) detailError.value = true
+  } finally {
+    if (captured === detailRequest) detailLoading.value = false
+  }
+}
+
+const configurationEntries = computed(() => Object.entries({
+  ...(detail.value?.configuration.model_mapping && { model_mapping: detail.value.configuration.model_mapping }),
+  ...detail.value?.configuration.extra,
+}))
 
 async function save() {
   if (!group.value || !pool.value?.editable || !dirty.value || saving.value) return
@@ -125,7 +169,10 @@ onMounted(async () => {
     if (captured === request && !groupKey.value) loading.value = false
   }
 })
-onUnmounted(() => { request++ })
+onUnmounted(() => {
+  request++
+  detailRequest++
+})
 </script>
 
 <template>
@@ -155,7 +202,11 @@ onUnmounted(() => { request++ })
         <el-checkbox-group v-model="selected" :disabled="saving || !pool.editable">
           <el-table :data="filtered" row-key="id" stripe>
             <el-table-column :label="copy.account" min-width="180">
-              <template #default="{ row }">{{ row.name }} <span class="text-slate-500">#{{ row.id }}</span></template>
+              <template #default="{ row }">
+                <el-button v-if="row.attached" link type="primary" @click="showDetails(row.id)">{{ row.name }}</el-button>
+                <span v-else>{{ row.name }}</span>
+                <span class="ml-1 text-slate-500">#{{ row.id }}</span>
+              </template>
             </el-table-column>
             <el-table-column :label="copy.attached" min-width="140">
               <template #default="{ row }">{{ row.attached ? copy.inGroup : copy.otherGroup }}</template>
@@ -173,6 +224,20 @@ onUnmounted(() => { request++ })
           {{ copy.save }}
         </el-button>
       </template>
+      <el-dialog v-model="detailOpen" :title="detail?.name || copy.details" width="min(36rem, 92vw)" destroy-on-close>
+        <div v-loading="detailLoading" class="min-h-16">
+          <el-alert v-if="detailError" :title="copy.unavailable" type="error" :closable="false" />
+          <dl v-if="detail" class="space-y-2 text-sm">
+            <div class="flex justify-between gap-3"><dt>{{ copy.schedulable }}</dt><dd>{{ detail.schedulable ? copy.yes : copy.no }}</dd></div>
+            <div class="flex justify-between gap-3"><dt>{{ copy.resetCredits }}</dt><dd>{{ detail.reset_credits_available ?? '—' }}</dd></div>
+            <div v-for="[key, value] in configurationEntries" :key="key" class="border-t border-slate-200 pt-2">
+              <dt class="break-all font-medium">{{ key }}</dt>
+              <dd class="whitespace-pre-wrap break-all">{{ typeof value === 'string' ? value : JSON.stringify(value, null, 2) }}</dd>
+            </div>
+          </dl>
+          <p v-if="detail && !configurationEntries.length" class="mt-2 text-sm text-slate-500">{{ copy.noConfiguration }}</p>
+        </div>
+      </el-dialog>
     </section>
   </AppLayout>
 </template>

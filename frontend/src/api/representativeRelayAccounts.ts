@@ -1,5 +1,6 @@
 import client from './client'
 import type { ApiResponse } from '@/types'
+import type { RelayPlanningAccountConfiguration } from './relayPlanning'
 
 const path = '/user/relay-accounts'
 
@@ -43,4 +44,20 @@ export function saveRepresentativeRelayDraft(group: RepresentativeRelayGroup, re
   return client.put(`${path}/groups/${group.group_id}/draft`, { revision, account_ids: accountIDs }, {
     params: { provider_id: group.provider_id },
   })
+}
+
+export interface RepresentativeRelayAccountDetail {
+  account_id: number
+  name: string
+  schedulable: boolean
+  configuration: RelayPlanningAccountConfiguration
+  reset_credits_available: number | null
+}
+
+export async function getRepresentativeRelayAccountDetail(group: RepresentativeRelayGroup, accountID: number) {
+  const response = await client.get<ApiResponse<RepresentativeRelayAccountDetail>>(
+    `${path}/groups/${group.group_id}/accounts/${accountID}`,
+    { params: { provider_id: group.provider_id } },
+  )
+  return response.data.data ?? null
 }

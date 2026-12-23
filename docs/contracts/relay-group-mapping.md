@@ -740,6 +740,8 @@ on the same provider and platform. It shows whether each account is attached
 to the selected group and included in that group's draft. Shared accounts can
 appear, with only the selected group's membership and draft flags. The
 response contains neither other group bindings nor provider credentials. An
+account detail reads the existing allow-listed configuration and cached reset
+credit count while the account remains attached to the selected group. An
 out-of-scope group or account receives a uniform access error. Provider
 diagnostics stay out of responses.
 

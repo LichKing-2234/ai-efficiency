@@ -49,6 +49,14 @@ type RepresentativeAccountPool struct {
 	Accounts  []RepresentativeAccount `json:"accounts"`
 }
 
+type RepresentativeAccountDetail struct {
+	AccountID             int64                      `json:"account_id"`
+	Name                  string                     `json:"name"`
+	Schedulable           bool                       `json:"schedulable"`
+	Configuration         relay.AccountConfiguration `json:"configuration"`
+	ResetCreditsAvailable *int                       `json:"reset_credits_available"`
+}
+
 type RepresentativeAccountPoolRequest struct {
 	ActorID    int
 	ProviderID int
@@ -148,6 +156,7 @@ func (s *Service) RepresentativeAccountGroups(ctx context.Context, actorID int) 
 }
 
 type representativePoolFacts struct {
+	provider relay.Provider
 	name     string
 	row      *ent.RelayGroupMapping
 	groups   map[int64]string
@@ -206,7 +215,7 @@ func (s *Service) readRepresentativePool(ctx context.Context, req Representative
 		return nil, ErrRepresentativeAccountDraft
 	}
 	facts := &representativePoolFacts{
-		name: targetName, row: row, groups: platforms, mappings: current,
+		provider: provider, name: targetName, row: row, groups: platforms, mappings: current,
 		visible: make(map[int64]relay.Account),
 	}
 	for _, account := range accounts {
@@ -278,6 +287,42 @@ func (s *Service) RepresentativeAccountPool(ctx context.Context, req Representat
 		return left < right
 	})
 	return pool, nil
+}
+
+func (s *Service) RepresentativeAccountDetail(ctx context.Context, req RepresentativeAccountPoolRequest, accountID int64) (*RepresentativeAccountDetail, error) {
+	facts, err := s.readRepresentativePool(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if !belongsToAccountGroup(facts.visible[accountID], req.GroupID) {
+		return nil, ErrRepresentativeAccountScope
+	}
+	reader, ok := facts.provider.(relay.AccountConfigurationReader)
+	if !ok {
+		return nil, fmt.Errorf("provider cannot read Relay account configuration")
+	}
+	records, err := reader.ReadAccountConfigurations(ctx, facts.row.Platform)
+	if err != nil {
+		return nil, err
+	}
+	current, err := s.readRepresentativePool(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	account := current.visible[accountID]
+	if !belongsToAccountGroup(account, req.GroupID) || current.row.ID != facts.row.ID ||
+		!sameAccountPlatform(current.row.Platform, facts.row.Platform) ||
+		current.mappings.providerVersions[req.ProviderID] != facts.mappings.providerVersions[req.ProviderID] {
+		return nil, ErrRepresentativeAccountScope
+	}
+	record, present := records[accountID]
+	if !present {
+		return nil, ErrRepresentativeAccountScope
+	}
+	return &RepresentativeAccountDetail{
+		AccountID: account.ID, Name: account.Name, Schedulable: account.Schedulable,
+		Configuration: record.Configuration, ResetCreditsAvailable: record.ResetCreditsAvailable,
+	}, nil
 }
 
 func representativeDraftEditable(ctx context.Context, client *ent.Client, row *ent.RelayGroupMapping) (bool, error) {
