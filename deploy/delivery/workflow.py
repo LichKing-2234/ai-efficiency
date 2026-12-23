@@ -337,7 +337,7 @@ def exercise(run, order, suite, independent):
     stopped, previous, operator = None, None, None
     measured, testers, instances = [], set(), {}
     for case in order["cases"]:
-        for step in case["steps"]:
+        for index, step in enumerate(case["steps"]):
             item = {"case": case["id"], "step": step["id"], "mode": step["mode"]}
             write = step["mode"] == "write"
             while True:
@@ -388,6 +388,10 @@ def exercise(run, order, suite, independent):
                     break
                 stopped = end["stopped"]
                 require(not write and stopped["outcome"] in ("failed", "withheld"), "non-replayable")
+                # v1 needs proof for the entire unissued suffix of this case.
+                # A known failed read needs proof for this step alone.
+                if stopped["outcome"] == "withheld":
+                    require(all(s["mode"] == "read" for s in case["steps"][index + 1:]), "non-replayable")
     return measured, testers
 
 

@@ -980,6 +980,160 @@ class LocalChain(unittest.TestCase):
         self.refuse_approvals(pending, [fingerprint(status), sha256(line(status))])
         self.assertEqual(self.calls, [])
 
+    def test_waiting_reply_cannot_approve_an_action_by_file(self):
+        first = self.invoke(code=1)
+        repeat = self.invoke("--head", first["head"], code=1)
+        self.assertEqual((first["reason"], first["steps"], repeat["steps"]), ("approval-required", 3, 1))
+        self.assertEqual(dict(first, steps=1), repeat)
+        self.refuse_approvals(first, [fingerprint(first), sha256(line(first)), fingerprint(repeat)])
+        self.assertEqual(self.invoke("--status")["head"], first["head"])
+        sent = self.submit(first, self.permit(first["request"]))
+        self.assertEqual((sent["reason"], self.events()[-1]["action"]), ("original-required", "sent"))
+        self.assertEqual(sum(e["action"] == "sent" for e in self.events()), 1)
+
+    def mixed_case(self, outcome):
+        def change(action, record):
+            data = record["data"]
+            if action == "freeze":
+                cases = self.app.o["cases"]
+                cases[0]["steps"].append(step("guest", 403, "write"))
+                cases[1]["steps"][0]["mode"] = "read"
+                path = self.root / "suite.json"
+                suite = dict(decode(path.read_bytes()), cases=cases)
+                data["suite"] = self.subject["criteria"] = self.app.o["suite"] = put(path, suite)
+                data["implementation"] = self.original("implementation", data["implementation"]["sealed_at"])
+            if action == "assign":
+                data["instance"] = self.app.instance("second")
+            if action == "measure" and data["outcome"] == "withheld":
+                data["outcome"] = outcome
+            if action == "resume-read" and outcome == "failed":
+                proof = data["proof"]
+                proof.update(decision="retry-failed-read", checks=proof["checks"][:1])
+
+        self.alter = change
+
+    def test_withheld_read_before_write_cannot_request_a_handoff(self):
+        self.mixed_case("withheld")
+        self.pause = "resume-read"
+        self.stopped_at_intake("finish", "non-replayable", "measure")
+        self.assertNotIn("resume-read", [r["action"] for r in self.requests])
+        events = self.events("v1")
+        self.assertEqual([e["action"] for e in events[-2:]], ["claim", "finish"])
+        self.assertEqual(events[-1]["data"]["outcome"], "withheld")
+        self.assertEqual((self.calls.count("measure"), self.writes), (1, 0))
+
+    def test_failed_read_before_write_can_retry_that_read_only(self):
+        self.mixed_case("failed")
+        self.assertEqual(self.invoke(connected=True)["result"], "test-complete")
+        self.assertEqual([e["data"]["write"] for e in self.events("v1") if e["action"] == "claim"],
+                         [False, False, True, False])
+        self.assertEqual((self.calls.count("resume-read"), self.writes), (1, 1))
+
+    def test_waiting_reply_cannot_approve_publication_on_channels(self):
+        at = self.stop_at("publish")
+        before = self.events()
+        permit = self.permit
+        self.permit = lambda req: dict(permit(req), evidence=sha256(line(at)))
+        denied = self.invoke("--head", at["head"], connected=True, code=1)
+        self.assertEqual((denied["reason"], denied["head"]), ("reused-evidence", at["head"]))
+        self.assertEqual((self.events(), self.calls.count("publish")), (before, 0))
+        self.permit = permit
+        self.assertEqual(self.invoke("--head", at["head"], connected=True)["result"], "test-complete")
+        self.assertEqual((self.writes, self.calls.count("publish")), (1, 1))
+
+    def test_step_limit_reply_survives_a_later_request(self):
+        limit = self.invoke("--max-steps", "1", code=1)
+        self.assertEqual((limit["reason"], limit["steps"]), ("flow-step-limit", 1))
+        at = self.invoke("--head", limit["head"], code=1)
+        self.assertEqual(at["stage"], "implement")
+        self.refuse_approvals(at, [fingerprint(limit), sha256(line(limit))])
+        # Different step counts that never occurred are not local facts.
+        other = fingerprint(dict(limit, steps=2))
+        sent = self.submit(at, dict(self.permit(at["request"]), evidence=other))
+        self.assertEqual((sent["reason"], self.events()[-1]["action"]), ("original-required", "sent"))
+
+    def test_original_wait_cannot_certify_the_result(self):
+        at = self.invoke(code=1)
+        self.approval = self.permit(at["request"])
+        sent = self.submit(at, self.approval)
+        receipt = self.peer("adapter", dict(op="perform", request=at["request"], approval=self.approval))
+        blocked = self.submit(sent, dict(receipt, evidence=sha256(line(sent))))
+        self.assertEqual((blocked["stage"], blocked["reason"]), ("implement", "reused-evidence"))
+        events = self.events()
+        self.assertEqual(events[-1]["action"], "received")
+        again = self.invoke("--head", blocked["head"], connected=True, code=1)
+        self.assertEqual((again["reason"], again["head"]), ("reused-evidence", blocked["head"]))
+        self.assertEqual((self.events(), self.calls, self.lookups), (events, ["implement"], []))
+
+    def test_observed_reply_survives_seal_loss_and_file_recovery(self):
+        self.drop = "implement"
+        seen = self.invoke(connected=True, code=1)
+        self.assertEqual(self.events()[-1]["action"], "seen")
+        waiting = self.invoke("--head", seen["head"], code=1)
+        self.assertEqual(waiting["reason"], "original-required")
+        at = self.submit(waiting, self.results[seen["request_hash"]])
+        self.assertEqual(at["stage"], "freeze")
+        self.refuse_approvals(at, [fingerprint(seen), sha256(line(waiting))])
+        self.assertEqual((self.calls, self.lookups), (["implement"], []))
+
+    def test_waiting_reply_is_one_observation_across_both_reviews(self):
+        at = self.stop_at("review-first")
+        self.share_review_record(at)
+        self.stopped_at_intake("review-second", "non-independent-review", "review-second", "--head", at["head"])
+        self.assertEqual(self.writes, 0)
+
+    def test_waiting_reply_cannot_be_both_check_and_observation(self):
+        at = self.stop_at("review-first")
+        self.procedures["first"] = fingerprint(at)
+        self.observations["first"] = sha256(line(at))
+        self.stopped_at_intake("review-first", "missing-review-evidence", "review-first", "--head", at["head"])
+        self.assertNotIn("review-second", self.calls)
+
+    def test_waiting_reply_cannot_repeat_a_resolution_as_a_verdict(self):
+        at = self.stop_at("review-first")
+        self.with_finding = True
+        self.docs["first.report"]["findings"][0]["ac"] = "visibility"
+        decision = self.docs["decision"]
+        decision["evidence"]["observed"] = sha256(line(at))
+        decision["resolutions"][0]["evidence"]["observed"] = fingerprint(at)
+        self.stopped_at_intake("adjudicate", "reused-finding-evidence", "adjudicate", "--head", at["head"])
+        self.assertEqual((self.writes, self.calls.count("open-pr")), (1, 0))
+
+    def test_renewal_retains_the_first_round_waiting_reply(self):
+        at = self.stop_at("review-first")
+
+        def renew(action, reply):
+            if action == "recheck" and not self.renewal:
+                reply["data"]["live"]["observed_at"] -= 600
+            if action == "renew-round":
+                self.share_review_record(at)
+
+        self.alter = renew
+        self.stopped_at_intake("review-second", "non-independent-review", "review-second", "--head", at["head"])
+        self.assertEqual([self.calls.count(k) for k in ("review-second", "implement", "integrate")], [2, 1, 1])
+        self.assertEqual(self.writes, 1)
+
+    def test_actual_waits_are_recorded_once_and_status_is_read_only(self):
+        first = self.invoke(code=1)
+        later = self.invoke("--head", first["head"], code=1)
+        self.assertTrue((self.state / "stops" / "events").is_file())
+        replies = self.events("stops")
+        self.assertEqual([row["data"] for row in replies if row["action"] == "reply"], [first, later])
+        for _ in range(2):
+            self.assertEqual(self.invoke("--status")["head"], first["head"])
+            self.assertEqual(self.invoke("--head", first["head"], code=1), later)
+        self.assertEqual(self.events("stops"), replies)
+
+    def test_incomplete_reply_journal_stops_before_any_handoff(self):
+        at = self.invoke(code=1)
+        before = self.events()
+        tail = self.state / "stops" / "head"
+        self.assertTrue(tail.is_file())
+        tail.rename(self.root / "missing-tail")
+        blocked = self.invoke("--head", at["head"], connected=True, code=1)
+        self.assertEqual(blocked["reason"], "incomplete-state")
+        self.assertEqual((self.events(), self.requests, self.calls), (before, [], []))
+
     def test_pending_status_cannot_authorize_publication(self):
         at = self.stop_at("publish")
         status = self.invoke("--status")
@@ -1677,6 +1831,7 @@ class ReleaseProofs(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.runbook = run = object.__new__(Flow)
+        run.stops, run.stop_cursor = SimpleNamespace(events=[]), 0
         run.root = Path(temp.name).resolve()
         run.scope = dict(admission=sha("dry"), probe=sha("probe"), node="original-node")
         run.responses = ResponseIndex(sha("tool"))

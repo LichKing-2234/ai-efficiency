@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 from .assurance import assurance_files, checkout_gitdir, git
 from .common import (MAX_AGE, ROOT, UNAVAILABLE, Blocked, canonical, decode, digest, fields,
-                     fingerprint, proof_rows, record_digests, require, sha256)
+                     fingerprint, proof_rows, record_digests, require, response_bytes, sha256)
 from .experiments import ResponseIndex
 from .journal import locked, nonce, private
 from .provenance import checkout_identity
@@ -115,7 +115,7 @@ class Receipt(NamedTuple):
 class Flow:
     """Walk the same dependency sequence on restart. Never run a recorded action again."""
 
-    def __init__(self, args, journal, root, repo, order, deadline, sockets):
+    def __init__(self, args, journal, stops, root, repo, order, deadline, sockets):
         self.args, self.journal, self.root, self.repo = args, journal, root, repo
         self.order, self.deadline = order, deadline
         self.authority, self.adapter = sockets
@@ -151,7 +151,16 @@ class Flow:
                   *(anchor for _, anchor in self.inventory.values() if anchor != empty),
                   origin=self.tool_facts)
         self.references = {}
-        data = dict(scope=self.scope.copy(), location=self.location)
+        # Pausing must not move the request head or occupy a receipt slot.
+        # Bind the private reply journal to this opening under the flow lock.
+        self.stops, self.stop_cursor = stops, 1
+        if not journal.events:
+            stops.append("open", args.anchor)
+        opening = stops.events[0]
+        require(opening["action"] == "open" and opening["data"] == args.anchor, "flow-history-conflict")
+        self.fact(opening["previous"])
+        self.bind(opening)
+        data = dict(scope=self.scope.copy(), location=self.location, stops=fingerprint(opening))
         # Pin presence at open. A later arrival is recorded separately so
         # replay checks it against exactly the evidence accepted by that point.
         self.previous_at_open = ("previous" in journal.events[0]["data"] if journal.events
@@ -330,16 +339,40 @@ class Flow:
         self.fact(event["previous"])
         self.bind(event, data)
         self.cursor += 1
+        # A stop describes the head it returned. Replay only actual replies,
+        # at that prefix, before taking any dependent input or action.
+        while self.stop_cursor < len(self.stops.events):
+            entry = self.stops.events[self.stop_cursor]
+            reply = entry["data"]
+            if reply["head"] != self.current_head():
+                break
+            require(entry["action"] == "reply" and reply["ok"] is False
+                    and reply["deployment_authorized"] is False, "flow-history-conflict")
+            self.fact(entry["previous"])
+            self.bind(entry, reply)
+            self.stop_cursor += 1
+        require(self.peek() or self.stop_cursor == len(self.stops.events), "flow-history-conflict")
         return data, event["at"]
 
     def append(self, action, data):
         require(self.peek() is None and not self.args.status, "flow-history-conflict")
         self.journal.append(action, data)
 
+    def current_head(self):
+        return self.journal.events[self.cursor]["previous"] if self.peek() else self.journal.head
+
+    def blocked(self, reason):
+        summary = self.summary()
+        if not self.args.status:
+            # Persist before stdout. Repeated identical waits add no records.
+            reply = decode(response_bytes(dict(summary, reason=reason), False))
+            if not any(row["data"] == reply for row in reversed(self.stops.events)):
+                self.stops.append("reply", reply)
+        return Blocked(reason, **summary)
+
     def bind_status(self):
         """Reconstruct the read-only response at this cursor, even on a later replay."""
-        head = self.journal.events[self.cursor]["previous"] if self.peek() else self.journal.head
-        status = dict(self.summary(), head=head, steps=0, ok=True, deployment_authorized=False)
+        status = decode(response_bytes(dict(self.summary(), head=self.current_head(), steps=0), True))
         self.bind(status)
         # A late prior release may have moved the head between a step limit
         # and the next request. The pre-request status also existed before it.
@@ -702,7 +735,8 @@ def advance(args):
             raise Blocked("flow-busy") from None
         require(create or (args.status and args.head is None) or journal.head == args.head,
                 "wrong-flow-head")
-        run = Flow(args, journal, root, repo, order, deadline, sockets)
+        stops = stack.enter_context(locked(state / "stops", create=create))
+        run = Flow(args, journal, stops, root, repo, order, deadline, sockets)
         try:
             run.input()
             outcome = deliver(run)
@@ -716,4 +750,4 @@ def advance(args):
                 reason = "flow-time-limit"
             if args.status and reason == "flow-paused":
                 return run.summary()
-            raise Blocked(reason, **run.summary()) from None
+            raise run.blocked(reason) from None
