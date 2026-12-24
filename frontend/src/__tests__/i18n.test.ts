@@ -235,8 +235,10 @@ describe('i18n locale loading', () => {
       ...Object.keys(teamAccountsMessages['zh-CN']),
     ].sort()
 
-    expect(englishKeys).toHaveLength(1973)
-    expect(chineseKeys).toHaveLength(1973)
+    expect(englishKeys).toHaveLength(1974)
+    expect(chineseKeys).toHaveLength(1974)
+    expect(englishKeys).toContain('relayPlanning.newPlanAdditional')
+    expect(chineseKeys).toContain('relayPlanning.newPlanAdditional')
     expect(englishKeys).toContain('user.relayCorrelationId')
     expect(chineseKeys).toContain('user.relayCorrelationId')
     expect(englishKeys).toContain('user.ccSwitchStep2')

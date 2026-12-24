@@ -56,6 +56,7 @@ function reviewedPlan(overrides: Partial<RelayPlanningPlan> = {}): RelayPlanning
 		template_accounts: [{ id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, priority: 1 }],
     target_summaries: [],
     relationship_fingerprint: 'v2:preview-fingerprint',
+    effects_fingerprint: 'sha256:preview-effects',
     accounts_reviewed: true,
     generated_at: '2026-08-27T00:00:00Z',
     ...overrides,
@@ -114,6 +115,20 @@ function workflowOptions() {
 describe('useRelayPlanningWorkflow', () => {
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('does not reopen an old confirmation after an empty review response', async () => {
+    const options = workflowOptions()
+    const workflow = useRelayPlanningWorkflow(options)
+    await workflow.preview({ provider_id: 7, department_id: 'dept-alpha', platform: 'openai',
+      template_group_id: 42, source_group_id: 42, weekly_cost_target: 2500 })
+    await workflow.requestConfirmation()
+    expect(workflow.confirmDialogOpen.value).toBe(true)
+    workflow.setMemberSource(1, 0)
+    options.previewInitial.mockResolvedValueOnce(null)
+    await expect(workflow.requestConfirmation()).rejects.toThrow()
+    expect(workflow.confirmDialogOpen.value).toBe(false)
+    expect(options.executeInitial).not.toHaveBeenCalled()
   })
 
   it('keeps Preview read-only and confirms the exact reviewed Target state', async () => {
@@ -323,6 +338,25 @@ describe('useRelayPlanningWorkflow', () => {
     expect(workflow.plan.value?.relationship_fingerprint).toBe('v2:refreshed-fingerprint')
     expect(workflow.plan.value?.assignments[0].target_group_name).toBe('Fresh Server State')
     expect(workflow.operationKey.value).toBe('operation-1')
+    workflow.dispose()
+  })
+
+  it('keeps other mappings intact when a managed member joins a new plan', async () => {
+    const options = workflowOptions()
+    const workflow = useRelayPlanningWorkflow(options)
+    await workflow.preview({ provider_id: 7, department_id: 'dept-alpha', platform: 'openai',
+      template_group_id: 42, source_group_id: 42, weekly_cost_target: 2500 })
+    await workflow.addSearchedUser(0, {
+      user_id: 1, relay_user_id: 101, username: 'alice', email: 'alice@example.org', selectable: true,
+      managed_assignments: [{ mapping_id: 8, department_id: 'dept-beta', department_name: 'Department Beta', target_group_id: 88 }],
+    })
+    expect(options.previewInitial).toHaveBeenLastCalledWith(expect.objectContaining({
+      member_sources: { '1': 0 }, member_actions: { '1': { mode: 'add_additionally', from_mapping_id: 8 } },
+    }), expect.any(AbortSignal))
+    workflow.setMemberAction(1, 'move_here')
+    workflow.setMemberSource(1, 42)
+    expect(workflow.memberActions.value['1']?.mode).toBe('add_additionally')
+    expect(workflow.memberSources.value['1']).toBe(0)
     workflow.dispose()
   })
 
@@ -752,6 +786,7 @@ describe('useRelayPlanningWorkflow', () => {
     expect(options.executeInitial).toHaveBeenCalledTimes(1)
     expect(options.executeInitial).toHaveBeenCalledWith(expect.objectContaining({
       expected_relationship_fingerprint: 'v2:preview-fingerprint',
+      expected_effects_fingerprint: 'sha256:preview-effects',
       operation_key: 'operation-1',
     }))
     expect(workflow.lastExecution.value).toEqual(execution)

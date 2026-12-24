@@ -30,6 +30,7 @@ export interface RelayPlanningReviewedPreviewRequest {
 export interface RelayPlanningExecuteRequest extends RelayPlanningRequest {
   operation_key: string
   expected_relationship_fingerprint: string
+  expected_effects_fingerprint?: string
 }
 
 export interface RelayPlanningWorkflowOptions {
@@ -241,6 +242,9 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
         sourceUserIDs.add(userID)
         reviewedSources[String(userID)] = sourceGroupID
       }
+    }
+    for (const [key, action] of Object.entries(actions)) {
+      if (action.mode === 'add_additionally' && !removedUserIDs.value.has(Number(key))) reviewedSources[key] = 0
     }
     return {
       selected_user_ids: Array.from(selected),
@@ -531,6 +535,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
 			removalSources.value = { ...removalSources.value, [key]: groupID }
 			return
 		}
+		if (memberActions.value[key]?.mode === 'add_additionally') return
 		if (Number(memberSources.value[key] || 0) === groupID) return
     if (!markPlanEdited()) return
 		memberSources.value = { ...memberSources.value, [key]: groupID }
@@ -601,8 +606,9 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
 
   function setMemberAction(userID: number, mode: RelayPlanningMemberAction['mode']) {
     const current = memberActions.value[String(userID)]
-    if (!current || current.mode === mode) return
+    if (!current || current.mode === mode || (!activeMappingID.value && mode === 'move_here')) return
     if (!markPlanEdited()) return
+    if (mode === 'add_additionally') memberSources.value = { ...memberSources.value, [String(userID)]: 0 }
     memberActions.value = {
       ...memberActions.value,
       [String(userID)]: { ...current, mode },
@@ -632,14 +638,15 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     let nextMemberActions = memberActions.value
     const managedAssignments = (item.managed_assignments ?? []).filter((assignment) => assignment.mapping_id !== activeMappingID.value)
     if (managedAssignments.length > 0) {
+      if (!activeMappingID.value) nextMemberSources[String(item.user_id)] = 0
       nextManagedAssignmentsByUser = {
         ...managedAssignmentsByUser.value,
         [String(item.user_id)]: managedAssignments,
       }
       nextMemberActions = {
         ...memberActions.value,
-        [String(item.user_id)]: memberActions.value[String(item.user_id)] ?? {
-          mode: 'move_here',
+        [String(item.user_id)]: (activeMappingID.value ? memberActions.value[String(item.user_id)] : undefined) ?? {
+          mode: activeMappingID.value ? 'move_here' : 'add_additionally',
           from_mapping_id: managedAssignments[0].mapping_id,
         },
       }
@@ -662,6 +669,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
       applyPlan(nextPlan)
       managedAssignmentsByUser.value = nextManagedAssignmentsByUser
       memberActions.value = nextMemberActions
+      if (nextMemberActions[String(item.user_id)]?.mode === 'add_additionally') memberSources.value[String(item.user_id)] = 0
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
     } finally {
@@ -804,7 +812,8 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
             ...reviewedRequest,
           }, signal)
       if (!isCurrentPlanRequest(generation)) return
-      applyPlan(nextPlan ?? plan.value)
+      if (!nextPlan?.relationship_fingerprint) throw new Error('未取得最新预览，请重新核对改动。')
+      applyPlan(nextPlan)
       confirmDialogOpen.value = true
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
@@ -841,6 +850,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
       weekly_cost_target: plan.value.weekly_cost_target,
       ...reviewedState(),
       expected_relationship_fingerprint: plan.value.relationship_fingerprint,
+      expected_effects_fingerprint: plan.value.effects_fingerprint,
       operation_key: operationKey.value || options.createOperationKey(),
     }
     try {

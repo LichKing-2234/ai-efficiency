@@ -182,7 +182,7 @@ func TestMappingAssignmentsFromPlanKeepsTargetGroupOwnership(t *testing.T) {
 	assignments, sources := mappingAssignmentsFromPlan(&Plan{
 		Candidates:  []Candidate{{UserID: 7, SourceGroupID: 20}, {UserID: 8}},
 		Assignments: []Assignment{{Index: 0, UserIDs: []int{7}}, {Index: 1, UserIDs: []int{8}}},
-	}, []int64{101, 102})
+	}, []int64{101, 102}, nil, nil)
 	if !reflect.DeepEqual(assignments, map[string]int64{"7": 101, "8": 102}) {
 		t.Fatalf("assignments = %#v", assignments)
 	}

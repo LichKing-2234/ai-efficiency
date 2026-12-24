@@ -205,7 +205,7 @@ func TestConfirmWritesOnlyTheAccountsTheUserChanged(t *testing.T) {
 			"102": {{AccountID: 72, Priority: 1}, {AccountID: 91, Priority: 1}, {AccountID: 92, Priority: 1}, {AccountID: 71, Priority: 1}},
 		},
 	}
-	results, blocked := (&Service{}).applyDesiredAccountRelationships(context.Background(), provider, mapping, nil)
+	results, blocked := (&Service{}).applyDesiredAccountRelationships(context.Background(), provider, mapping, nil, nil)
 	if len(blocked) != 0 {
 		t.Fatalf("blocked targets = %v, want none", blocked)
 	}
@@ -220,5 +220,16 @@ func TestConfirmWritesOnlyTheAccountsTheUserChanged(t *testing.T) {
 		if result.Status != "unchanged" {
 			t.Fatalf("unexpected account result %+v", result)
 		}
+	}
+}
+
+func TestAccountPoolWarningRequiresPreviouslySavedPool(t *testing.T) {
+	m := Mapping{Platform: "openai", GroupIDs: []int64{101}, AccountManagementInitialized: true}
+	if pool := accountPools(m, driftedRelayAccounts())[0]; pool.SavedDesiredIgnored || len(pool.Desired) != 3 {
+		t.Fatal("an absent saved pool must not be reported as superseded")
+	}
+	m.DesiredAccounts = map[string][]AccountIntent{"101": {}}
+	if !accountPools(m, driftedRelayAccounts())[0].SavedDesiredIgnored {
+		t.Fatal("an explicitly saved empty pool still differs from the actual bindings")
 	}
 }

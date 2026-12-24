@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { RelayPlanningAccount, RelayPlanningMapping, RelayPlanningPlan } from '@/api/relayPlanning'
+import type { RelayPlanningAccount, RelayPlanningMapping, RelayPlanningPlan, RelayPlanningTargetSummary } from '@/api/relayPlanning'
 import type { PendingAccountTransfer, PendingMemberTransfer } from './pendingTransfers'
 
 interface ProviderOption {
@@ -53,6 +53,7 @@ const props = defineProps<{
   providers: ProviderOption[]
   adoptedUnmanagedMembers?: AdoptedUnmanagedMember[]
   pendingTransfers?: PendingMemberTransfer[]
+  transferSummaries?: RelayPlanningTargetSummary[]
   pendingAccountTransfers?: PendingAccountTransfer[]
   readOnly?: boolean
   // Account and group details are still being read, or the read failed.
@@ -63,9 +64,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   confirm: []
+  'enable-editing': []
   cancel: []
   'remove-pending-transfer': [id: string]
   'remove-pending-account-transfer': [id: string]
+  // The reviewer chose how a member joining from the unassigned tray is sourced: a group ID to migrate from, or 0 to only join.
+  'set-member-source': [userID: number, groupID: number]
 }>()
 
 const provider = computed(() => props.providers.find((item) => item.id === props.plan.provider_id) ?? props.providers[0])
@@ -365,6 +369,83 @@ const removalDestinations = computed(() => {
 const destinationUserIDs = computed(() => new Set(removalDestinations.value.map((item) => item.userID)))
 const unassignedRemovedIDs = computed(() => removedUserIDs.value.filter((id) => !destinationUserIDs.value.has(id)))
 
+function relayGroupLabel(id: number | undefined): string {
+  return `「${groupName(id)}」`
+}
+
+function relayUserLabel(change: { user_id?: number; relay_user_id?: number }): string {
+  return change.user_id ? userName(change.user_id) : `Relay #${change.relay_user_id}`
+}
+
+// Every Relay write the server plan makes besides membership, as the executor
+// will perform it: subscription additions and cancellations and API Key moves.
+const relayWrites = computed(() => {
+  const lines: Array<{ key: string; kind: 'subscription-add' | 'subscription-remove' | 'api-key'; text: string }> = []
+  for (const summary of [...(props.plan.target_summaries ?? []), ...(props.transferSummaries ?? [])]) {
+    for (const change of summary.subscriptions ?? []) {
+      const remove = change.action === 'remove'
+      lines.push({
+        key: `s:${summary.target_group_id ?? summary.index}:${change.relay_user_id}:${change.group_id}:${change.action}`,
+        kind: remove ? 'subscription-remove' : 'subscription-add',
+        text: `${relayUserLabel(change)}：${remove ? '取消' : '新增'}订阅${relayGroupLabel(change.group_id)}`,
+      })
+    }
+    for (const change of summary.api_keys ?? []) {
+      lines.push({
+        key: `k:${summary.target_group_id ?? summary.index}:${change.relay_user_id}:${change.from_group_id}:${change.to_group_id}`,
+        kind: 'api-key',
+        text: `${relayUserLabel(change)}：迁移 ${change.count} 个 API Key ${relayGroupLabel(change.from_group_id)} → ${relayGroupLabel(change.to_group_id)}`,
+      })
+    }
+  }
+  return lines
+})
+const relayCancelsOrMoves = computed(() => relayWrites.value.some((line) => line.kind !== 'subscription-add'))
+
+// Members who join this mapping in this plan, as opposed to moving between its groups.
+const joiningUserIDs = computed(() => {
+  const baseline = new Set(Object.keys(props.mapping?.member_assignments ?? {}).map(Number))
+  const pending = new Set((props.pendingTransfers ?? []).filter((item) => item.targetMappingID === (props.mapping?.id ?? 0)).map((item) => item.userID))
+  const joining = new Set<number>()
+  for (const assignment of props.plan.assignments ?? []) {
+    for (const id of assignment.user_ids ?? []) if (!baseline.has(id) && !pending.has(id)) joining.add(id)
+  }
+  return joining
+})
+
+function memberFromGroup(userID: number): number {
+  for (const summary of props.plan.target_summaries ?? []) {
+    for (const member of summary.members ?? []) {
+      if (member.user_id === userID && member.action === 'move' && Number(member.from_group_id) > 0) return Number(member.from_group_id)
+    }
+  }
+  return 0
+}
+
+// The migration source the reviewer can pick for this member, only when Relay shows the member still in it.
+function migratableSourceGroup(userID: number): number {
+  const sourceGroupID = Number(props.plan.source_group_id || 0)
+  const candidate = candidates.value.get(userID)
+  if (sourceGroupID <= 0 || !candidate) return 0
+  if (props.plan.target_summaries?.some((group) => group.members?.some((member) => member.user_id === userID && member.additionally))) return 0
+  if (Number(candidate.source_group_id || 0) === sourceGroupID || (candidate.current_group_ids ?? []).includes(sourceGroupID)) return sourceGroupID
+  return 0
+}
+
+function memberOriginText(userID: number): string {
+  const from = memberFromGroup(userID)
+  if (from <= 0) return '仅加入（不取消订阅、不迁移 API Key）'
+  const summaries = props.plan.target_summaries ?? []
+  const keyCount = summaries.flatMap((summary) => summary.api_keys ?? []).filter((change) => change.user_id === userID && Number(change.from_group_id) === from).reduce((sum, change) => sum + change.count, 0)
+  const cancels = summaries.flatMap((summary) => summary.subscriptions ?? []).some((change) => change.user_id === userID && change.action === 'remove' && Number(change.group_id) === from)
+  const effects = [cancels ? `取消${relayGroupLabel(from)}订阅` : '', keyCount > 0 ? `迁移 ${keyCount} 个 API Key` : ''].filter(Boolean)
+  return `从${relayGroupLabel(from)}迁入${effects.length ? `（${effects.join('，')}）` : ''}`
+}
+
+function chooseMemberSource(userID: number, value: string) {
+  emit('set-member-source', userID, Number(value || 0))
+}
+
 const addedCount = computed(() => groups.value.reduce((sum, group) => sum + group.added.length, 0))
 const removedCount = computed(() => groups.value.reduce((sum, group) => sum + group.removed.length, 0))
 const memberAddedCount = computed(() => Math.max(0, addedCount.value - moved.value.length))
@@ -404,11 +485,11 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
 <template>
   <Teleport to="body">
     <div v-if="modelValue" class="fixed inset-0 z-[3000] flex items-center justify-center bg-slate-900/45 p-4" data-testid="relay-plan-diff">
-      <div class="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl bg-white shadow-2xl">
+      <div class="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-y-auto rounded-xl bg-white shadow-2xl">
         <header class="flex items-start gap-3 border-b border-slate-200 px-5 py-4">
           <div>
             <h2 class="text-lg font-semibold text-slate-900">确认调整</h2>
-            <p class="mt-1 text-xs text-slate-500">左侧当前，右侧调整后（含跨方案待应用改动）；确认后才写 Relay。</p>
+            <p class="mt-1 text-xs text-slate-500">{{ readOnly ? '当前为只读预览。开启编辑会保留草稿并重新核对，不会直接执行。' : '请比较调整前后的分组，并核对下方订阅与 API Key 的变化。' }}</p>
           </div>
           <button type="button" class="ml-auto rounded px-2 py-1 text-sm text-slate-400 hover:bg-slate-100" aria-label="关闭" @click="emit('update:modelValue', false); emit('cancel')">✕</button>
         </header>
@@ -435,7 +516,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
             </li>
           </ul>
         </div>
-        <div class="grid min-h-0 flex-1 gap-3 overflow-y-auto p-4 md:grid-cols-2">
+        <div class="grid min-h-32 flex-1 gap-3 overflow-y-auto p-4 md:grid-cols-2">
           <section class="rounded-lg border border-slate-200">
             <div class="flex items-center gap-2 border-b border-slate-100 bg-slate-50 px-3 py-2">
               <span class="text-sm font-semibold text-slate-900">当前</span>
@@ -484,10 +565,24 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.rightAccounts.length }} 账号</span>
                 </div>
                 <div class="space-y-0.5 p-2">
-                  <div v-for="id in group.right" :key="`r-${group.key}-${id}`" class="flex items-center gap-2 rounded px-1 py-0.5 text-[11px]" :class="group.added.includes(id) ? 'bg-emerald-50 text-emerald-700' : 'text-slate-600'">
+                  <div v-for="id in group.right" :key="`r-${group.key}-${id}`" class="flex flex-wrap items-center gap-2 break-all rounded px-1 py-1 text-xs" :class="group.added.includes(id) ? 'bg-emerald-50 text-emerald-700' : 'text-slate-600'">
                     <span class="flex h-4 w-4 items-center justify-center rounded-full bg-slate-200 text-[8px] font-bold">{{ userName(id).slice(0, 1) }}</span>
                     <span>{{ userName(id) }}</span>
-                    <span v-if="group.added.includes(id)" class="ml-auto rounded bg-emerald-100 px-1 text-[9px]">新增</span>
+                    <span v-if="group.added.includes(id) && !joiningUserIDs.has(id)" class="ml-auto rounded bg-emerald-100 px-1 text-[11px]">移入</span>
+                    <template v-if="group.added.includes(id) && joiningUserIDs.has(id) && group.mappingID === (mapping?.id ?? 0)">
+                      <span class="rounded px-1.5 py-0.5 text-[11px]" :class="memberFromGroup(id) > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'" :data-testid="`diff-member-origin-${id}`">{{ memberOriginText(id) }}</span>
+                      <select
+                        v-if="!readOnly && migratableSourceGroup(id) > 0"
+                        class="max-w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
+                        :aria-label="`${userName(id)} 的加入方式`"
+                        :data-testid="`diff-member-source-${id}`"
+                        :value="String(memberFromGroup(id) > 0 ? migratableSourceGroup(id) : 0)"
+                        @change="chooseMemberSource(id, ($event.target as HTMLSelectElement).value)"
+                      >
+                        <option :value="String(migratableSourceGroup(id))">从{{ relayGroupLabel(migratableSourceGroup(id)) }}迁入</option>
+                        <option value="0">仅加入目标分组</option>
+                      </select>
+                    </template>
                   </div>
                   <div v-if="!group.right.length" class="text-[10px] text-slate-400">空</div>
                   <div v-for="member in group.adopted" :key="`adopt-${group.key}-${member.relayUserID}`" class="flex items-center gap-2 rounded bg-emerald-50 px-1 py-0.5 text-[11px] text-emerald-700">
@@ -504,11 +599,18 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           </section>
         </div>
 
-        <footer class="border-t border-slate-200 bg-slate-50 px-4 py-3">
+        <footer class="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3">
           <div class="grid gap-2 text-xs text-slate-600 md:grid-cols-3">
             <div><span class="font-semibold text-slate-900">成员：</span>{{ memberAddedCount ? `新增/移入 ${memberAddedCount} 人` : '无新增' }}{{ memberRemovedCount ? `，移出 ${memberRemovedCount} 人` : '' }}{{ moved.length ? `，移动 ${moved.length} 人` : '' }}{{ adoptedCount ? `，纳管 ${adoptedCount} 人` : '' }}</div>
             <div><span class="font-semibold text-slate-900">账号：</span>{{ accountsUnknown ? `${accountChanges ? `${accountChanges} 处已知变化，` : ''}部分分组的当前账号未读到，无法比较` : accountChanges ? `${accountChanges} 处变化` : '无变化' }}</div>
             <div><span class="font-semibold text-slate-900">影响：</span>{{ affectedGroups }} 个分组</div>
+          </div>
+          <div class="mt-2 max-h-[20vh] overflow-auto break-words rounded border px-3 py-2 text-xs text-slate-700" :class="relayCancelsOrMoves ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-white'" data-testid="diff-relay-writes">
+            <div class="font-semibold text-slate-900">订阅与 API Key</div>
+            <ul v-if="relayWrites.length" class="mt-1 space-y-0.5">
+              <li v-for="line in relayWrites" :key="line.key" :class="line.kind === 'subscription-add' ? 'text-emerald-700' : 'text-red-700'" :data-testid="`diff-relay-write-${line.kind}`">{{ line.text }}</li>
+            </ul>
+            <div v-if="!relayCancelsOrMoves" class="mt-1 text-slate-500">不取消订阅、不迁移 API Key</div>
           </div>
           <div v-if="moved.length" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
             <span v-for="item in moved" :key="`m-${item.id}`">{{ userName(item.id) }}：{{ item.from }} → {{ item.to }}</span>
@@ -529,7 +631,8 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <div v-else-if="partialAccountRemovalGroups.length" class="mt-2 rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800" data-testid="account-removal-warning">
             ⚠ 将从 {{ partialAccountRemovalGroups.length }} 个分组移除共 {{ accountRemovedCount }} 个账号关系；账号实体不会被删除。
           </div>
-          <div class="mt-2 flex justify-end gap-2">
+          <div class="mt-2 flex flex-wrap justify-end gap-2">
+            <el-button v-if="readOnly" type="primary" plain data-testid="diff-enable-editing" :disabled="!!detailsBlocker" @click="emit('enable-editing')">开启编辑并重新核对</el-button>
             <button type="button" class="h-8 rounded border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700" @click="emit('update:modelValue', false); emit('cancel')">返回调整</button>
             <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-tree-execution" :disabled="confirmDisabled || blockedPoolGroups.length > 0" @click="emit('confirm')">{{ readOnly ? '只读预览' : '确认执行' }}</button>
           </div>

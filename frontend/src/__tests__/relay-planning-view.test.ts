@@ -2483,7 +2483,7 @@ describe('RelayPlanningView', () => {
 		expect(api.executeRelayReplan).not.toHaveBeenCalled()
 	})
 
-	it.each(['switching to a prefetched mapping', 'leaving the page'])('finishes a confirmed cross-mapping batch despite %s', async (action) => {
+	it.each(['switching to a prefetched mapping', 'leaving the page', 'target effects change'])('rechecks effects during a confirmed cross-mapping batch (%s)', async (action) => {
 		window.history.replaceState({}, '', '/?view=tree&safe=0')
 		const [a, b] = [treeMapping(9, 'Department Alpha'), treeMapping(10, 'Department Beta')]
 		const heldPrefetch = deferredValue<ReturnType<typeof treePlanResponse>>()
@@ -2492,6 +2492,10 @@ describe('RelayPlanningView', () => {
 		let bReads = 0
 		api.previewRelayReplan.mockImplementation((id: number, request: { assignments?: RelayPlanningAssignment[] }) => {
 			if (id === b.id && ++bReads === 1) return heldPrefetch.promise
+			if (id === b.id && action === 'target effects change' && request.assignments && bReads > 3) {
+				const changed = treePlanResponse(b, request.assignments)
+				return Promise.resolve({ data: { data: { ...changed.data.data, relationship_fingerprint: 'changed', effects_fingerprint: 'new-key' } } })
+			}
 			return Promise.resolve(treePlanResponse(id === a.id ? a : b, request.assignments))
 		})
 		const { wrapper } = await mountView([a, b])
@@ -2524,13 +2528,18 @@ describe('RelayPlanningView', () => {
 			heldExecution.resolve({ data: { data: { plan: treePlanResponse(a).data.data, groups: [], accounts: [], members: [] } } })
 			await flushPromises()
 
+			if (action === 'target effects change') {
+				heldPrefetch.resolve(treePlanResponse(b))
+				expect(api.executeRelayReplan.mock.calls.map(([id]: [number]) => id)).toEqual([9])
+				return
+			}
 			expect(api.executeRelayReplan.mock.calls.map(([id]: [number]) => id)).toEqual([9, 10])
 			expect(api.executeRelayReplan).toHaveBeenLastCalledWith(10, expect.objectContaining({
 				member_actions: { '1': { mode: 'move_here', from_mapping_id: 9 } },
 				expected_relationship_fingerprint: treePlanResponse(b).data.data.relationship_fingerprint,
 			}))
-			expect(api.previewRelayReplan).toHaveBeenCalledWith(10, {})
-			expect(api.previewRelayReplan).toHaveBeenCalledWith(10, expect.objectContaining({ member_actions: { '1': { mode: 'move_here', from_mapping_id: 9 } } }))
+			expect(api.previewRelayReplan).toHaveBeenCalledWith(10, {}, expect.any(AbortSignal))
+			expect(api.previewRelayReplan).toHaveBeenCalledWith(10, expect.objectContaining({ member_actions: { '1': { mode: 'move_here', from_mapping_id: 9 } } }), expect.any(AbortSignal))
 			heldPrefetch.resolve(treePlanResponse(b))
 			await flushPromises()
 			if (mounted) expect(wrapper.get('[data-testid="tree-group-10-0"]').element.closest('[data-active="true"]')).not.toBeNull()
@@ -2690,6 +2699,8 @@ describe('RelayPlanningView', () => {
 		aSuccess.data.data.plan.assignments[0].current_target_group_name = 'Department Alpha Group'
 		const bFreshPlan = () => {
 			const response = treePlanResponse(latestB)
+			// Once the member transfer succeeds the next draft moves only an account.
+			if (bWrites) response.data.data.target_summaries = []
 			const transferred = { ...plan.candidates[0], source_group_id: 42 }
 			response.data.data.candidates = bWrites ? [transferred] : []
 			const firstGroup = response.data.data.assignments[0]
@@ -2826,7 +2837,7 @@ describe('RelayPlanningView', () => {
 				expect(accountsButton.attributes('disabled')).toBeDefined()
 				expect(wrapper.find('#relay-account-panel').exists()).toBe(false)
 				expect(api.saveRelayDesiredAccounts).not.toHaveBeenCalled()
-				expect(api.previewRelayReplan.mock.calls.filter(([id, , signal]: [number, object, AbortSignal?]) => id === 10 && signal)).toHaveLength(1)
+				expect(api.previewRelayReplan.mock.calls.filter(([id, , signal]: [number, object, AbortSignal?]) => id === 10 && signal)).toHaveLength(3) // prefetch, target baseline, reviewed draft
 				expect(treeButton(inspector, /^\+ 新增分组$/).attributes('disabled')).toBeDefined()
 				mappingReadUnavailable = false
 				await wrapper.get('[data-testid="tree-baseline-retry"]').trigger('click')
@@ -2856,7 +2867,7 @@ describe('RelayPlanningView', () => {
 				expect(treeButton(inspector, /^应用改动$/).exists()).toBe(true)
 				if (state === 'preview fails') expect(errors).toHaveBeenCalledWith('synthetic B preview unavailable')
 				const foregroundB = api.previewRelayReplan.mock.calls.filter(([id, request, signal]: [number, object, AbortSignal?]) => id === 10 && signal && Object.keys(request).length === 0)
-				expect(foregroundB).toHaveLength(state === 'preview fails' ? 2 : 1)
+				expect(foregroundB).toHaveLength(state === 'preview fails' ? 3 : 2) // prefetch and target baseline precede execution
 			}
 			expect(api.executeRelayReplan).toHaveBeenCalledTimes(movesAccount ? 3 : 2)
 		} finally {
@@ -2963,6 +2974,42 @@ describe('RelayPlanningView', () => {
 				expect(inspector.text()).toContain('Department Beta')
 				expect(wrapper.get('[data-testid="tree-group-10-0"]').attributes('data-selected')).toBe('true')
 			}
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('switches from preview to editing without losing the draft or executing the rank-free review', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = treeMapping(9, 'Department Alpha')
+		const api = await import('@/api/relayPlanning') as any
+		api.previewRelayReplan.mockImplementation(async (_id: number, request: any) => {
+			const reply = treePlanResponse(mapping)
+			return { data: { data: {
+				...reply.data.data, global_rank_omitted: !!request.omit_global_rank,
+				assignments: request.assignments ?? reply.data.data.assignments,
+			} } }
+		})
+		const { wrapper } = await mountView([mapping])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await renameTreeFixtureGroup(wrapper, 9, 'Project Gamma')
+			await treeButton(wrapper, /^预览改动/).trigger('click')
+			await flushPromises()
+			expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+			await wrapper.get('[data-testid="diff-enable-editing"]').trigger('click')
+			await flushPromises()
+			const last = api.previewRelayReplan.mock.lastCall[1]
+			expect(last.omit_global_rank).toBeUndefined()
+			expect(last.assignments[0].target_group_name).toBe('Project Gamma')
+			expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeUndefined()
+			expect(api.executeRelayReplan).not.toHaveBeenCalled()
+			await treeButton(wrapper, /^返回调整$/).trigger('click')
+			await wrapper.get('[data-testid="tree-edit-toggle"]').trigger('click')
+			expect(treeButton(wrapper, /^预览改动/).exists()).toBe(true)
+			expect(api.executeRelayReplan).not.toHaveBeenCalled()
 		} finally {
 			wrapper.unmount()
 			window.history.replaceState({}, '', '/')

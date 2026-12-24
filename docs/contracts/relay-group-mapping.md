@@ -45,9 +45,16 @@ and Migration Source are never implicitly interchangeable.
 The administrator page opens the tree workbench by default. `?view=list`
 selects the list. Tree edits and pending transfers stay in the browser until
 review. The tree defaults to preview mode, which blocks applying changes and
-retrying failed operations. The administrator can explicitly select
-`?safe=0` for the confirmation workflow. Server authorization and relationship
-checks apply independently of that browser setting.
+retrying failed operations. Enabling editing in the review dialog preserves
+the draft, rebuilds the preview and requires a separate confirmation. The
+`?safe=0` entry remains available. Server authorization and relationship checks
+apply independently of that browser setting.
+
+Pending cross-mapping member changes are previewed on each destination before
+confirmation. The dialog shows the destination's subscription and Key changes.
+After an earlier write in the same batch, a changed relationship fingerprint
+requires an identical reviewed effect set to continue. A changed effect set
+stops the remaining writes and requires review again.
 
 Leaving the page aborts in-flight workbench Preview, Replan, and tree
 prefetch requests. When the plan review invalidates a foreground preview it
@@ -386,7 +393,8 @@ row itself is realigned the next time a Confirm persists the mapping; reads do
 not write it.
 
 A saved desired pool that names other Accounts than Relay binds no longer takes
-effect. The pool read reports it as `saved_desired_ignored`, and the read-only
+effect. An absent saved pool produces no warning. The pool read reports a
+conflicting saved pool as `saved_desired_ignored`, and the read-only
 Account panel states once that those saved Accounts no longer apply instead of
 dropping them silently. `PUT /admin/relay-planning/mappings/:id/accounts`
 remains for API compatibility: it still validates and stores the pool, but that
@@ -476,7 +484,10 @@ A Target-local Account failure is kept as retry state while other Targets may
 continue after the complete preflight has passed.
 
 A Target that still has members after the reviewed plan, whether they stay or
-move in, must keep at least one Account. When an Account-reviewed Replan leaves
+move in, must keep at least one Account. Count active Relay subscriptions,
+including secondary memberships and Relay-only subscribers, once per Relay user
+and Target. Subtract only reviewed cancellations and include new assignments.
+When an Account-reviewed Replan leaves
 such a Target with no Account, Preview adds the Target to
 `account_pool_blockers` (Target index and ID, member count, reason) and a
 matching warning. Replan Confirm rejects the plan with `409` and
@@ -489,6 +500,12 @@ removes every member of that Target, in which case Confirm unbinds its Accounts
 and deactivates it. A Mapping that has not reviewed Accounts is not checked. A Target that Relay
 already holds without any Account and that the operator did not edit is left
 unchanged: Confirm writes no Group status for it.
+
+After an interrupted removal of a last Account, Resume verifies deactivation.
+A status retry requires an originally active, still active Group with no
+bindings or subscribers. It reads the status back before completing. Missing
+baseline status or conflicting facts require manual review. Restore does not
+automatically reactivate an inactive Group.
 
 Relay priorities are one positional ordering across every Group bound to an
 Account, so the Target Group's position is decided together with the Account's
@@ -614,16 +631,52 @@ same-Platform mapping. `Add Additionally` preserves the old mapping,
 subscription, and API-Key bindings and adds only the new Target subscription.
 Department drift never triggers either action automatically.
 
+### Reviewed member Source decides every Relay write
+
+A member joining or moving Target is migrated only from the Source group the
+administrator reviewed for that member in `member_sources`. A positive Source
+cancels that Source subscription and moves the reviewed active Keys bound to it.
+`0` means join only: the Target subscription is ensured, the Source
+subscription stays active, no Key is moved, and no Source or Key step is
+recorded. Relay's current subscription state never promotes a join-only member
+to a migration, and the Mapping's default Source group is not a fallback for a
+member whose reviewed Source is `0`. Execution derives each member's migration
+source from the same plan the reviewer confirmed, so Preview, durable steps,
+Relay writes, and readback describe one effect set.
+
+Every subscription addition, subscription cancellation, and Key move in that
+effect set is a durable Operation step (`subscription` and `api_keys`
+relationship types, with the frozen reviewed Key IDs), so readback, retry, and
+Restore cover them.
+
+Persisting a Replan updates `member_sources` only for members the plan newly
+places or moves. A member who stays on the same Target keeps the Source already
+recorded for them, even after Relay no longer lists that Source subscription;
+a member outside the plan loses nothing it did not touch. Opening a Mapping with
+no change stays a zero-change Replan under the same rule.
+
+In the tree workbench, a member dragged from the unassigned tray into a Group
+is labeled in Confirm as migrating from its Source group (naming the
+subscription cancellation and Key count) or as join only, and the reviewer can
+switch between the two when the member has that Source subscription. A new
+preview must succeed before the reviewer can confirm a changed choice.
+
 Relay-only unmanaged members contribute observed usage to Target capacity but
 are absent from renewal and Replan Rosters. Explicit adoption ensures only the
-Target subscription, creates the persisted Managed Mapping Member relationship,
+Target subscription (without renewing an existing one), creates the persisted Managed Mapping Member relationship,
 and never removes a source subscription or moves an API Key.
+
+A member added by search from another managed Mapping during creation can
+join additionally only. The source Mapping and Keys stay in place. Moving
+between managed Mappings requires a Replan on an existing destination so both
+Mappings can be locked and updated together.
 
 ## Relationship-Bound Confirm
 
 Every Preview returns an opaque versioned SHA-256 relationship fingerprint.
 The current fingerprint carries separate canonical hashes for:
 
+- the reviewed durable steps, including Source choices and frozen Key IDs;
 - Group identity, Platform, and reviewed names;
 - current/saved Account IDs and priorities;
 - mapping and persisted retry state;
@@ -641,6 +694,19 @@ Confirm must send the fingerprint from the exact plan under review. Before the
 first Relay or mapping write, the backend rebuilds the complete relationship
 snapshot and revalidates Provider, Platform, Groups, Targets, members, Accounts,
 subscriptions, API Keys, names, and unavailable blockers.
+
+Every Preview also returns `effects_fingerprint`, a hash of every durable step
+the plan will write to Relay (member, subscription, API Key, Account, and Group
+steps with their Source and Target Groups and reviewed Key IDs). Confirm sends
+it as `expected_effects_fingerprint`. When the plan rebuilt for execution makes
+a different set of writes than the preview the administrator reviewed, execution
+returns HTTP 409 `stale_relay_plan` with the refreshed plan before any Relay,
+mapping, or Operation write. A request without the field keeps relying on the
+relationship fingerprint, which also binds the reviewed steps.
+
+The tree and list Confirm dialogs list every write: subscription additions,
+subscription cancellations, and API-Key moves. When there are no cancellations
+or Key moves they say so explicitly.
 
 A missing fingerprint is rejected. Any changed/invalid relationship returns
 HTTP 409 `stale_relay_plan` with safe difference categories and, when possible,

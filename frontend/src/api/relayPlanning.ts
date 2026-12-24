@@ -77,6 +77,8 @@ export interface RelayPlanningPlan {
 	target_summaries: RelayPlanningTargetSummary[]
 	warnings?: string[]
 	relationship_fingerprint: string
+	/** Identifies every Relay write the plan makes; execution is refused when it no longer matches the reviewed preview. */
+	effects_fingerprint?: string
 	accounts_reviewed: boolean
 	account_pool_blockers?: RelayPlanningAccountPoolBlocker[]
 	generated_at: string
@@ -97,7 +99,7 @@ export interface RelayPlanningTargetSummary {
 	target_group_name: string
 	rename?: { from_name: string; to_name: string }
 	accounts: Array<{ account_id: number; action: 'add' | 'remove' | 'reorder'; old_priority?: number; new_priority?: number }>
-	members: Array<{ user_id?: number; relay_user_id?: number; action: 'add' | 'move' | 'remove'; from_group_id?: number; to_group_id?: number }>
+	members: Array<{ user_id?: number; relay_user_id?: number; action: 'add' | 'move' | 'remove'; additionally?: boolean; from_group_id?: number; to_group_id?: number }>
 	subscriptions: Array<{ user_id?: number; relay_user_id: number; action: 'add' | 'remove'; group_id?: number }>
 	api_keys: Array<{ user_id?: number; relay_user_id: number; action: 'move'; count: number; from_group_id?: number; to_group_id?: number }>
 }
@@ -385,7 +387,7 @@ export function searchRelayPlanningAccounts(params: { provider_id: number; platf
 	return client.get<ApiResponse<RelayPlanningAccountSearchPage>>('/admin/relay-planning/accounts', { params })
 }
 
-export function executeRelayPlan(data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string }) {
+export function executeRelayPlan(data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string; expected_effects_fingerprint?: string }) {
   return client.post<ApiResponse<RelayPlanningExecution>>('/admin/relay-planning/execute', data)
 }
 
@@ -441,6 +443,6 @@ export function previewRelayReplan(id: number, data: { department_id?: string; s
   return client.post<ApiResponse<RelayPlanningPlan>>(`/admin/relay-planning/mappings/${id}/replan`, data, { signal })
 }
 
-export function executeRelayReplan(id: number, data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string }) {
+export function executeRelayReplan(id: number, data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string; expected_effects_fingerprint?: string }) {
   return client.post<ApiResponse<RelayPlanningExecution>>(`/admin/relay-planning/mappings/${id}/replan/execute`, data)
 }

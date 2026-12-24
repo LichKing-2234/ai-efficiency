@@ -2124,8 +2124,8 @@ func TestRelayPlanningReplanUsesSharedRelationshipSnapshot(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("adoption status = %d, want 200, body=%s", response.Code, response.Body.String())
 	}
-	if fmt.Sprint(provider.assigned) != "[900:101:365]" {
-		t.Fatalf("adoption assignment = %v, want Relay-only member ensured for 365 days", provider.assigned)
+	if len(provider.assigned) != 0 {
+		t.Fatalf("adoption must not renew an existing subscription, got %v", provider.assigned)
 	}
 }
 
