@@ -623,3 +623,26 @@ func TestRecoveryOfInterruptedEmptyPoolRequiresVerifiedGroupStatus(t *testing.T)
 		})
 	}
 }
+
+func TestEmptyUntouchedPoolDoesNotInterruptAnotherGroup(t *testing.T) {
+	f := newAccountPoolFixture(t)
+	roster := []int{f.alice.ID, f.bob.ID}
+	update := func(key string, accounts ...int64) {
+		t.Helper()
+		result, err := f.execute(t, key, []Assignment{
+			{Index: 0, UserIDs: []int{}, DesiredAccounts: intents()},
+			{Index: 1, UserIDs: roster, DesiredAccounts: intents(accounts...)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Mappings) == 0 || result.Mappings[0].Status != "succeeded" {
+			t.Fatalf("%s failed to apply: mappings=%+v accounts=%+v", key, result.Mappings, result.Accounts)
+		}
+	}
+	update("empty-first", 13)
+	update("edit-second", 13, 11)
+	if got := fmt.Sprint(f.provider.bindings(11)); got != "[102]" {
+		t.Fatalf("Account 11 bindings = %s, want [102]", got)
+	}
+}

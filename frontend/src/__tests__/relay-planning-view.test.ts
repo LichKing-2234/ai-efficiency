@@ -2483,7 +2483,7 @@ describe('RelayPlanningView', () => {
 		expect(api.executeRelayReplan).not.toHaveBeenCalled()
 	})
 
-	it.each(['complete', 'interrupted account', 'interrupted transfer'])('rechecks a mixed transfer after an account removal (%s)', async (outcome) => {
+	it.each(['complete', 'deactivated', 'interrupted account', 'interrupted transfer'])('rechecks a mixed transfer after an account removal (%s)', async (outcome) => {
 		window.history.replaceState({}, '', '/?view=tree&safe=0')
 		const a = treeMapping(9, 'Department Alpha')
 		const first = { ...plan.assignments[0].accounts[0], id: 88, name: 'Account Beta' }
@@ -2522,12 +2522,16 @@ describe('RelayPlanningView', () => {
 				writes++
 				const interrupted = (writes === 1 && outcome === 'interrupted account') || (writes === 2 && outcome === 'interrupted transfer')
 				const mappings = [{ mapping_id: 10, role: 'destination', status: interrupted ? 'skipped' : 'succeeded' }]
-				return { data: { data: { plan: treePlanResponse(b, request.assignments).data.data, members: [], groups: [], accounts: [], mappings } } }
+				const accounts = writes === 1 && outcome === 'deactivated' ? [
+					{ target_group_id: 103, status: 'no_accounts', error: 'target group has no desired account relationship' },
+					{ target_group_id: 103, status: 'deactivated' },
+				] : []
+				return { data: { data: { plan: treePlanResponse(b, request.assignments).data.data, members: [], groups: [], accounts, mappings } } }
 			})
 			successes.mockClear()
 			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
 			await flushPromises()
-			if (outcome !== 'complete') {
+			if (outcome.startsWith('interrupted')) {
 				expect(writes).toBe(outcome === 'interrupted account' ? 1 : 2)
 				expect(successes).not.toHaveBeenCalled()
 				expect(errors).toHaveBeenCalledWith(expect.stringMatching(/操作中断|Operation interrupted/))

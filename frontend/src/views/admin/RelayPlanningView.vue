@@ -127,7 +127,7 @@ let mappingsRequest = 0
 function executionInterrupted(result?: RelayPlanningExecution | null) {
 	return Boolean(result && (result.mapping?.status === 'needs_retry'
 		|| result.mappings?.some((item) => ['skipped', 'failed', 'rolled_back'].includes(item.status) || item.error)
-		|| result.accounts?.some((item) => item.error || item.status === 'failed')
+		|| result.accounts?.some((item) => item.status === 'failed' || (item.error && item.status !== 'no_accounts'))
 		|| result.members?.some((item) => item.error)
 		|| result.groups?.some((item) => item.error)))
 }

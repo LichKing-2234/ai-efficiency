@@ -501,7 +501,8 @@ the pool. Emptying a pool stays allowed when the same reviewed plan moves or
 removes every member of that Target, in which case Confirm unbinds its Accounts
 and deactivates it. A Mapping that has not reviewed Accounts is not checked. A Target that Relay
 already holds without any Account and that the operator did not edit is left
-unchanged: Confirm writes no Group status for it.
+unchanged: Confirm writes no Group status for it. The informational
+`no_accounts` status on an empty Group does not interrupt unrelated writes.
 
 After an interrupted removal of a last Account, Resume verifies deactivation.
 A status retry requires an originally active, still active Group with no

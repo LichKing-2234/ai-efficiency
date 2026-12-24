@@ -5117,7 +5117,9 @@ func (s *Service) applyDesiredAccountRelationships(ctx context.Context, provider
 		if len(desired) == 0 {
 			reason := "target group has no desired account relationship"
 			blocked[targetGroupID] = reason
-			results = append(results, AccountResult{TargetGroupID: targetGroupID, Status: "no_accounts", Error: reason})
+			// Empty pools block incoming members, but a reviewed empty group
+			// is not a failed write. Actual binding and status failures are recorded below.
+			results = append(results, AccountResult{TargetGroupID: targetGroupID, Status: "no_accounts"})
 		}
 		desiredByID := make(map[int64]int, len(desired))
 		for _, intent := range desired {
