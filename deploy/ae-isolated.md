@@ -1,0 +1,288 @@
+# 隔离演练现场接口
+
+[固定桥接模块](delivery/private_field.py)给 [AE flow](ae-flow.md) 的原生控制器提供 `ae-private-field-v2`。每次只处理一个已受理的 `FieldJob`，不提供独立运行入口、后台任务、任意命令或审批服务。导入不会访问 Docker、浏览器或 GitHub。原有 `test`、`handoff`、[生产 v1 门禁](ae-delivery.md)和[软件质量检查](ae-assurance-v1.md)各自保留原语义。
+
+公开演练使用同一提交中的[公开控制器](ae-public-controller.md)、[现场合同](ae-private-field.md)和[受信清单](delivery/isolated-v1.json)。只有经独立审定、已合入且仍对应真实主线的工具才能用于受理。软件离线检查不产生现场授权。
+
+- `lane=public-rehearsal`、`control.version=2`、`grant.mode=public-rehearsal`。仓库固定为公开主仓，两条新引用共用与订单无关的随机公开名，分别为 `ae-rehearsal/<name>/candidate` 和 `ae-rehearsal/<name>/integration`。只允许前者向后者 squash。`main` 只读，固定于受信工具提交 `C`。旧 `lane=private` 的线格式与授权不互通。
+- `flow.main=intent.base=SEED`，它是未修版的单亲后继，只含控制器核准的工具、工作流和测试。候选直接接在 `SEED` 后。合后提交必须与候选同树、同一父提交，禁止将已修主线当作未修起点。
+- 控制器核验公开引用、独占权、授权与零额外费用。仅获准代码、演练 PR 和脱敏检查日志可公开。全部现场输入、镜像、数据、临时身份和原件都在本机。现场模块没有 GitHub 写入或发布能力。
+
+## 控制器交接
+
+`FieldJob(root, repo, request, approval, accepted, config)` 沿用控制器原类型。`root` 是本单仓外私有目录的规范绝对路径，`repo` 是独立应用检出。实际角色认证、流程顺序、两条通道、签发与封印、GitHub 和 Orca 动作均由受信控制器负责。现场端只读本单核准输入、当前请求的首次执行标记和必要的现场原件。验物方核对已冻结的套件，实测方不读其他角色的评审材料或套件预期。
+
+| 接口 | 实际行为 |
+|---|---|
+| `validate(config, site, actors)` | 只读核对本地受信树、角色分离、配置、目录身份、公开制品坐标与计划容量。新环境的磁盘与引擎在创建后核实。只以 `True` 放行，不创建资源。 |
+| `perform(job)` | 核对 `grant.json`、完整批准、受理、`native/jobs/<K>/issued.json` 所属操作和时限。持久化意图与唯一占用后才可执行。 |
+| `original(job)` | 只按原请求、原操作和原件重建同一结果，保留原时间。无终态原件返回 `None`，有冲突就停。 |
+| `wait(job, seconds)` | 在 1 至 300 秒内等待原件目录事件，返回后由控制器再查 `original`。无可等待的来源即停。 |
+| `verify(job)` | 核准方重开来源并独立推导结果。对照存储、已退出的构建器、当前容器或探针原始事件，不重放业务动作。 |
+
+`K` 为请求规范 JSON 的 `fingerprint` 去掉 `sha256:`。原件锚直接对原始字节取 SHA-256。模块写入的 JSON 帧末尾有 LF，事件逐行保留 LF。返回值精确含 `request approval actor operation outcome started_at at evidence data`。`operation` 只随现场原件回填，控制器将其核对后移除，再取正式终态帧摘要。`evidence` 指向 `root/field/<K>/original`，该索引按文件分别固定原始观测、开始意图和失败材料，最大 4 MiB。目录 0700、文件 0600，拒绝链接。原件与占用均只追加，临时合成凭据不入回执。
+
+### 冻结输入
+
+#### 外层一次受理的只读编译
+
+批准方在第一次 `flow --controller` 之前调用 [read_intake](delivery/private_field.py)。它只读取固定字节、目录身份和 Git，返回内存中的待核材料。不写文件、不取物、不访问代理、不测宿主、不签发。库不寻找调用方的配置或真实身份。用 `python3 -IBS`，仅把独立核定的 `C` 检出的 `deploy` 绝对路径置于 `sys.path[0]`。
+
+~~~python
+from delivery.private_field import read_intake
+result = read_intake(root=R, repo=APP, source=source, references=references, originals=originals)
+~~~
+
+- `R` 与 `APP` 均为规范绝对 `pathlib.Path`。`R` 是本单已保留的仓外私有目录，属当前受托人，权限 0700，须足够短以容纳本单 Unix 套接字。已有 `grant.json`、现场、执行链或状态目录即停。已受理的单只能由控制器按原件恢复。
+- `source` 恰含 `commit tree tool criteria`。先从外部审定记录取得这四项，核对真实主线、工具检出和 CI 两个固定值。按[受信起点](ae-public-controller.md#受信交付文件)先核干净分离的历史红版，覆盖获准路径后生成唯一单亲 `SEED`。`APP` 和工具检出分离。调用及首次进控制器时 `APP HEAD = plan.seed = flow.main = intent.base = SEED`，`control.default.commit = source.commit = C`。
+- `references` 与 `originals` 是相同十个键的字典。前者由独立保管人提供各份原件的 SHA-256，后者为逐份未改写的 `bytes`，每件大于零且不超过 4 MiB。七个公开发行键为 [PROBE_INDEX 和六个 PYPI 值](isolated/public_inputs.py)，保留上游原始字节。另三件如下，均为 `delivery.flow.wire` 规范 JSON 字节，含末尾单个 LF，各含 `version=1` 和上述同版 `source`。缺失判据、版本冲突、摘要不符或发件人未核实时不得继续。
+
+| 其余键 | 除 `version source` 外的完整字段 |
+|---|---|
+| `plan.json` | `seed order control clients limits vm`，可选 `egress`。`order` 恰含 `id node release authority`，`authority` 取外部可信签发人文件的字节摘要。`control` 遵循[私有字段](ae-private-controller.md#订单的-control)和[公开差异](ae-public-controller.md#订单范围与签发)，去掉由库计算的 `version repository_id default requirement field red`。两条公开引用、人员和主体、工作流摘要与 ID、费用零增量、资源与能力由授权方先查实。`clients limits vm` 见下表。 |
+| `previous-source.json` | `origin platform index child revision`。`origin` 精确等于 [policy.RED](isolated/policy.py)，`platform=linux/arm64`。独立保管方从原构建记录及受核发行元数据取得不可变索引、该平台子摘要和前版标识。配置、实际程序和运行事实不得预填。 |
+| `oracle.json` | `inspector description requirements cases bindings red`。`inspector` 是独立判据保管主体的摘要。`description requirements cases` 用[实测与独立判定](#实测与独立判定)定义的完整格式。`bindings` 恰含 `candidate promoted`。`red` 恰含 `case step defect`，由库从候选映射选出同一条只读步骤。独立判据须给出全部预期，包括与修复预期不同的红版观测。不给默认阈值。 |
+
+`result["files"]` 只有 `flow.json requirement.json field.json previous.json` 四个文件名及对应原始字节。`anchors` 是同键摘要表。`recovery` 是拟恢复配置字节，摘要等于前版记录的 `configuration`。`matrix` 分列计划检查点、乱序组、状态、附测及故障注入计数，`budget` 是三处容量的峰值估算。`deployment_authorized` 始终为 `False`。控制器持有人独立核查来源、身份、保管权限、判据和摘要，独占落盘后再按原流程取证、签名和受理。库不生成 `grant`、隔离证明、批准、候选、验收收据或裁定。
+
+`delivery.common.Blocked.reason` 只报告停因。例如 `unanchored-intake-original` 表示原件缺失或摘要不合，`mixed-intake-version` 表示批次混版，`unclean-intake-seed` 表示应用起点不符，`incomplete-directory-matrix` 表示分母不全，`wrong-application-suite` 表示次序或读写类型不合。独立角色必须先提供完整原件，调用方不能用成功布尔值代替。[sample](test/test_delivery_isolated_intake.py) 只在离线测试中展示参数形状，不能作为实单来源。
+
+工具签入的 `private_field.py` 在加载实现前按受信 Git 树逐字节核对 `deploy/isolated` 下全部 Python 和 SQL。`policy.software()` 对同一组文件名及其字节摘要的映射取 `fingerprint`。控制器、桥接、实现和测试必须在同一受信版本上重新核定。配置不能选择代码、镜像标签、用户、命令、测试页面、端点或外部注册表。
+
+`site` 取控制器中原样的 `local field capacity`。`local.name` 为本单独有的 `ae-private-<后缀>`，后缀 8 至 40 位小写字母、数字或连字符，首位为字母或数字。`runtime=colima`，`data=synthetic`，卷名和网络名分别加 `-data`、`-net`。`target.context`、`target.namespace` 均为该名称，工作负载 `ae`，容器 `app`，仓库字段 `ae-p1.invalid/<name>` 只作本地制品标识。`target.platform` 与原生平台一致。这些是预先固定的逻辑目标，受理前无需任何演练实例。
+
+`field` 固定 `field.json` 的实际字节摘要。其字段如下。
+
+| 字段 | 限定 |
+|---|---|
+| `version adapter` | 整数 2 和上述现场软件指纹。 |
+| `custody` | `root`、`location=delivery.flow.directory(root)`、`actors=fingerprint(field_actors)`。控制器和现场端共用 [FIELD_SEPARATIONS](delivery/private_order.py) 核对各动作的独立主体。 |
+| `clients` | 键恰为 `docker colima limactl buildx compose`，逐项固定本机受信工具文件的 SHA-256。Lima 随 Colima 依赖提供。 |
+| `limits` | 容量参数，单位为字节。每类镜像都需要独立的传输、展开上界，另见下节。 |
+| `inputs` | 只有 `previous={index,child,reproduce}`。`index`、`child` 分别固定公开原索引与唯一 `linux/arm64` 子摘要。`reproduce={origin:policy.RED,storage:"local-oci"}`。 |
+| `prepare` | 本单冻结的准备策略和公开来源，仅允许下表字段。 |
+| `bindings` | `red candidate promoted` 各自有序的冻结步骤映射，具体格式见“实测与独立判定”。 |
+
+这里的摘要均形如 `sha256:` 加 64 位小写十六进制。准备使用 `isolated.preparation.validate_plan(config, site["capacity"])` 做纯输入检查，`preparation.recovery(config, local)` 产生恢复配置的确切字节。以上函数不发起现场动作。旧版已有引擎的配置另用 `engine backing helpers`，仅用于兼容既有记录和原私有路径。公开演练不能据此访问默认引擎。新单拒绝混入这些字段、预填程序摘要、凭据、任意 URL、脚本或未来回执。
+
+#### 开单前由独立来源固定
+
+| `prepare` 字段 | 精确来源及约束 |
+|---|---|
+| `version authority` | 整数 `1` 和字符串 `anonymous-public-read-create-private-vz-retire-owned`。这两个字段描述被审定的动作范围，不能单独授权。 |
+| `vm` | `{cpu,memory,root,data}` 四个整数，分别表示 vCPU 数和内存、系统盘、数据盘的 GiB 数。至少 2 核。四项最大值分别为 128、512、1024、4096，且必须通过计划和实测预算。 |
+| `freeze` | 编译时生成的 `references inspector binding`。`binding` 固定本单、位置、版本、两条分支、角色和判据引用。重开时按原单复算。 |
+| 可选 `egress` | 仅限带 `freeze` 的本单 Docker Hub 取物。默认直连，精确格式见下文。 |
+| `sources.images` | 恰含 `builder postgres redis probe`，值是四个不同的 `linux/arm64` 单平台子清单摘要。前面三项和对应配置固定于 [IMAGE_PINS](isolated/public_inputs.py)，最后一项从独立核实的 MCR 原索引唯一选出。 |
+| `sources.go` | `{version,digest}` 对应 [Go 1.24.3 的 arm64 发行记录](https://github.com/docker-library/golang/blob/96f7058a054cc34157a97d877ecd65c574f500b8/versions.json)。仅允许 `https://go.dev/dl/go1.24.3.linux-arm64.tar.gz` 和官方 `dl.google.com` 跳转，SHA-256 为 `a463cb59382bd7ae7d8f4c68846e73c4d589f223c589ac76871b66811ded7836`。 |
+| `sources.wheels` | 下表六个键，每项 `{path,digest,size}`。`path` 取官方 URL 去掉 `https://files.pythonhosted.org/packages/`，`digest` 取 `sha256:` 加 `digests.sha256`，`size` 为该文件精确字节数。缺一项即拒绝。 |
+
+#### 公开依赖如何核定
+
+只读编译器在签发前调用 [public_inputs.release_sources(originals)](isolated/public_inputs.py)。`originals` 是七个 URL 到对应原始 JSON 字节的映射，键恰为 `PROBE_INDEX` 和 `PYPI.values()`。函数只做离线解析，结果完整写入 `prepare.sources`，随 `field.json` 受独立核准。签发端须按固定来源取得并保管原始响应，核对所得映射，不能用手填摘要、测试输入或标签代替。缺原件时停在签发前。实际预检只按冻结摘要取镜像，按冻结的路径、精确长度和摘要取 wheel。发行记录能确定选型，取物时仍须实测匿名可读性和内容。
+
+| 角色 | 发行元数据与用途 | `linux/arm64` 子清单 SHA-256 |
+|---|---|---|
+| `builder` | [Docker Hub library/node 20.20.2-bookworm 历史记录](https://github.com/docker-library/repo-info/blob/73da8531250f2044378390452846f6b80976daf2/repos/node/remote/20.20.2-bookworm.md)，用 [npm 10.8.2](https://github.com/nodejs/node/blob/v20.20.2/deps/npm/package.json) 和 tar 组装离线编译器 | `f5b23dfa20dc91f65416e7d8dbee9f7a728a5677a53f711a1047f0eaac77d8f0` |
+| `postgres` | [library/postgres 16.16-bookworm](https://github.com/docker-library/repo-info/blob/ae2f89cb1c82555ab11f2f9b84aef2db644bbf76/repos/postgres/remote/16.16-bookworm.md)，UID 999，独占卷 `/var/lib/postgresql/data` | `5ed4c76b6cf3d3e56b8f2472a25d1313f73cf4465ec22ddb0cc1033264cadacd` |
+| `redis` | [library/redis 7.4.12-bookworm](https://github.com/docker-library/repo-info/blob/ae2f89cb1c82555ab11f2f9b84aef2db644bbf76/repos/redis/remote/7.4.12-bookworm.md)，UID 999，独占卷 `/data` | `4e3fa216a8e0cfd0d336f3057ad3c90e2bf513acd67933da17fd3f7f4e412b15` |
+| `probe` | [Playwright Python 1.55.0 Noble](https://github.com/microsoft/playwright-python/blob/4a03d717fa82f1daed6d5f1dab505e8cd06aa8f2/utils/docker/Dockerfile.noble)，含 `/ms-playwright` 下配套的 Chromium | 从 `https://mcr.microsoft.com/v2/playwright/python/manifests/v1.55.0-noble` 原始 OCI 索引或 Docker v2 清单列表选唯一 `linux/arm64`，variant 省略或 `v8`。零个、多个或格式不符均停止。 |
+
+[未修版 .nvmrc](https://github.com/LichKing-2234/ai-efficiency/blob/76a0d060a25c8e0ea2570de3b27f08a4ca49e94f/.nvmrc) 固定 Node 20.20.2，[go.mod](https://github.com/LichKing-2234/ai-efficiency/blob/76a0d060a25c8e0ea2570de3b27f08a4ca49e94f/backend/go.mod) 声明 Go 1.24.0、工具链 1.24.3。[原 Dockerfile](https://github.com/LichKing-2234/ai-efficiency/blob/76a0d060a25c8e0ea2570de3b27f08a4ca49e94f/deploy/Dockerfile) 用 `node:20-alpine`、`golang:1.24-alpine`、`alpine:3.20`，这些浮动构建引用无法证明原程序的补丁版本。红版只用原实物。隔离候选的工具层使用 Debian glibc，按[应用锁](https://github.com/LichKing-2234/ai-efficiency/blob/76a0d060a25c8e0ea2570de3b27f08a4ca49e94f/frontend/package-lock.json)选择 ARM64 的 esbuild 0.25.12 和 Rollup 4.59.0 GNU 包，保留锁内 musl 包但不混用。唯一候选用 `CGO_ENABLED=0` 生成嵌入前端的服务器。该链与原 Dockerfile 的环境和产物范围有别。
+
+每件取 `https://pypi.org/pypi/<项目>/<版本>/json` 的 `urls`，只接受未撤回且唯一匹配的 `bdist_wheel`。项目名将键内下划线换为连字符。目标是 Ubuntu 24.04、CPython 3.12、glibc 2.39、aarch64。下表原生平台仅接受 `manylinux2014_aarch64` 或 `manylinux_2_17_aarch64` 到 `manylinux_2_39_aarch64`，组合标记逐一检查。拒绝 musllinux、其他架构或 ABI。
+
+| 键和发行依据 | 版本 | 标记 | 环节 |
+|---|---|---|---|
+| [playwright](https://github.com/microsoft/playwright-python/blob/4a03d717fa82f1daed6d5f1dab505e8cd06aa8f2/pyproject.toml) | 1.55.0 | `py3-none` 原生平台 | 浏览器 API 和随包 Node 驱动，检查 [Chromium 与 headless shell 1187、140.0.7339.16](https://github.com/microsoft/playwright/blob/v1.55.0/packages/playwright-core/browsers.json) |
+| [greenlet](https://github.com/python-greenlet/greenlet/tree/65f8da82b13a1273e55a6bfcbd1f9da09fc4eb7a) | 3.2.4 | `cp312-cp312` 原生平台 | Playwright 的 greenlet 依赖 |
+| [pyee](https://github.com/jfhbrook/pyee/blob/d0aa115d726bbd0a6d689ce828a2f0884183d43d/pyproject.toml) | 13.0.0 | `py3-none-any` | Playwright 事件分发 |
+| [typing_extensions](https://github.com/python/typing_extensions/tree/9d1637e264b5c1a6b7acee3e907015f89b20c2c9) | 4.15.0 | `py3-none-any` | pyee 和 psycopg 的类型依赖 |
+| [psycopg](https://github.com/psycopg/psycopg/blob/6cc2adfb45464f201bb7a15dd95189a7af16c26e/psycopg/setup.cfg) | 3.2.10 | `py3-none-any` | 独立数据库回读 |
+| [psycopg_binary](https://github.com/psycopg/psycopg/blob/6cc2adfb45464f201bb7a15dd95189a7af16c26e/psycopg/setup.cfg#L67-L68) | 3.2.10 | `cp312-cp312` 原生平台 | 同版二进制 libpq 驱动 |
+
+派生探针层逐件读 `.dist-info/METADATA` 的名称和版本。启动后由 [probe.network](isolated/probe.py) 校验运行平台、解释器、glibc、配套浏览器目录和实载的二进制驱动，失败即禁止业务实测。上游缺少旧摘要、原件无法取得、许可不足或实测不符时保留首错，不回落到其他发行包。
+
+独立来源先核 [preview.225 的原作业](https://github.com/LichKing-2234/ai-efficiency/actions/runs/50019814678/job/154194865117) 和 [红版发布路径](https://github.com/LichKing-2234/ai-efficiency/blob/76a0d060a25c8e0ea2570de3b27f08a4ca49e94f/.github/workflows/release.yml)，再冻结 `control.red.index=inputs.previous.index`。`root/previous.json` 精确为 `{version:1,target,commit,image,revision,tag,configuration}`。其中 `commit=76a0d060a25c8e0ea2570de3b27f08a4ca49e94f`，`image=inputs.previous.child`，`tag=v0.1.0-preview.225`，`revision` 为独立前版来源标识，`configuration=sha256(preparation.recovery(config, local))`。恢复配置冻结站点、版本、镜像坐标、准备策略、客户端、限额、启动命令和应用环境。临时密钥只列变量名。`flow.intent.previous_release.evidence` 锚定根目录前版文件的完整原始字节。
+
+`root/field.json` 只包含上表八项。`control.field` 锚定它的完整原始字节。先冻结逻辑站点与业务判据，再由 P0 按[一次签发与独立隔离取证顺序](ae-public-controller.md#订单范围与签发)固定工具、SEED、两条分支、计费、审批、身份、预算及期限。签名、授权及独立原件由上层核实。`deploy/delivery/isolated-v1.json` 必须逐件核定同树 `deploy/isolated` 下所有 Python 和 SQL 以及 `deploy/test/test_delivery_isolated*.py`。文档置于运行目录外，额外文件一律拒绝。
+
+#### Docker Hub 取物出口
+
+`plan.json` 不带 `egress` 时只直连。独立受托域若已核明本机现有代理的归属、运行身份、匿名可用性、保密与目的地限制，可在本单签发前明确给出以下全部字段。不得通过探测端口、读取 PAC、代理配置或用户凭据来补字段。
+
+| `egress` 字段 | 限制 |
+|---|---|
+| `kind actor` | `docker-hub-connect` 和 `control.field_actors.preflight` 的同一主体摘要。 |
+| `port endpoint` | 端口是 1 至 65535 的整数。`endpoint` 是 `http://127.0.0.1:<十进制端口>` 的 ASCII 原始字节摘要，末尾无斜线或换行。 |
+| `pid uid executable` | 现有监听进程的正整数 PID、非负整数 UID、对应可执行文件的 SHA-256。只在受理后的真实预检中按已核定 PID 核实。本机无权读取归属时停止。 |
+| `origins` | 字典序、无重复的裸主机名数组，必含 `auth.docker.io` 和 `registry-1.docker.io`。最多再签准两个精确 CDN 名，限 `production.cloudflare.docker.com` 及符合 [CDN](isolated/egress.py) 的 Docker 官方 R2 主机。不得填通配符。 |
+
+`deploy/ae-delivery flow --controller` 的现场动作直接使用上述冻结策略。取物无需另一个 CLI、守护进程或手工预取。控制器的 `control.proxy` 只批准其 GitHub CLI 传输，不能代替 `egress`。若两者同时存在，端点摘要必须相同。取物端不读取 `AE_DELIVERY_HTTPS_PROXY`，不把出口带入 VM、Docker、构建器、应用、数据库、缓存、浏览器或验收网络。
+
+只有已受理的 `preflight` 可把 Docker Hub 请求交给此出口。`materials.capture` 先把策略摘要写入本单唯一取物意图。仅准 `library/node`、`library/postgres`、`library/redis` 的匿名只读令牌、三个固定平台子清单及其逐层摘要。宿主检查监听归属后向回环发送 `CONNECT <签准主机>:443`，按原公有主机校验 TLS 证书链和主机名。再核该连接反向 TCP 对、PID、UID 和程序摘要，才发送 HTTPS GET。拒绝环境注入的证书路径和 TLS 密钥日志。令牌只存于进程内，只交原注册表。仅接受来自该注册表的单次、已签准 CDN 跳转，剥离认证头。其他来源仍按原始 HTTPS 白名单直连。身份变化、未知跳转、超时或限流都停止，不重试其他路线，恢复仅按本单索引校验既有字节。
+
+#### 受理后如何准备
+
+1. **只读预检。** `field.perform → field.execute → preparation.preflight` 在已核准 `preflight` 内先检查目标空位、工具及宿主物理余量。`materials.capture` 使用 `field/once-…` 保留唯一取物意图，将来源原件和派生字节保管在 `root/field/public-<本单锚十六进制>/`。只进行匿名 HTTPS GET，不使用用户 Docker 配置、Cookie 或环境代理。可选本单明确核准的回环出口。限定[来源表](isolated/public_inputs.py)和各来源至多一次的受限 CDN 跳转。GHCR 与 Docker Hub 只申请匿名、单仓 pull 的临时票据，跳转不携带请求头。授权不足、配额、超时、越界地址、大小或摘要不符一律停止。真实动作不重新取得未知结果的文件。
+2. **前版。** 只向 `ghcr.io/lichking-2234/ai-efficiency` 请求已批准的索引和子摘要，按描述符取配置与所有层。留存 `field-inputs/previous.index`、`previous.manifest`、`blobs/sha256/<摘要>`、`previous.configuration`，验证压缩字节、展开层 diff ID 与平台。顺序应用删除语义，在内存中读取 `/app/ai-efficiency-server` 的 ARM64 ELF。此时才生成 `previous.json` 来源记录及 `config binary source` 三项实测。原配置 ID、索引、导入封装摘要和实际程序摘要分别记录。
+3. **工具原件。** 从本单应用检出中核红版已验树的 `.nvmrc` 和 Go 工具链，读取 `backend/go.mod go.sum`、`frontend/package.json package-lock.json`。只按锁定的公开路径从 `registry.npmjs.org` 验 SHA-512，从 `proxy.golang.org` 验 Go mod 和 zip 的 h1 内容。本机离线代理的版本信息只从锁定版本生成。从这棵树解析出 373 个不同的 npm 包归档、136 份 Go 模块定义与 83 个模块 zip。Go 工具和六项 wheel 逐一核对已批准的摘要。候选四个依赖文件任何变化都在候选构建前停止。
+4. **派生辅助材料。** [materials.py](isolated/materials.py) 验四个原始子清单、配置与所有层。数据库、缓存保持上游子清单字节。Node 和 Playwright 仅分别追加锁文件依赖与浏览器驱动包层，不运行安装器，不导入宿主。桩随受信 `relay.py` 注入探针。每个 `<角色>/helper.oci` 只封装一个未命名子镜像。`materials` 索引分列源、派生子清单、配置、传输和归档。独立 `verify` 从冻结 Git 树和原始文件逐项重算，派生内容只流入摘要计算，既不联网也不写第二份。这里不编译业务候选。
+5. **独立开机授权。** `provision` 先核原预检回执、原件和 300 秒启动窗口，重测宿主与空位。新建本单 profile 后取回真实引擎、磁盘、负控和插件证据。只有检查空引擎、虚机容量与隔离全部通过，才按本单已验字节逐项导入四个辅助镜像。读取 Docker 的真实目标子摘要，再用既有 `Station.launch` 导入前版、创建独占卷和仅回环的组，执行数据库夹具、合成登录及只读缺陷复现。无需预置本单引擎、站点、镜像、缓存、浏览器或脚本进程。
+
+### 动作与外证
+
+- `preflight` 在任何环境创建前核对空闲、容量、隔离、客户端、制品源和其他资源清单。公开模式保留 `previous-index.oci previous-manifest.oci previous-configuration` 三份原始字节并回填 `baseline`。`provision` 重核预检、清单及 300 秒启动窗口，仅创建本单前版组，按已核子摘要启动。`local-oci` 只在此导入一次。先核容器内 `/app/ai-efficiency-server` 的 ELF、运行版本、回环和服务健康，再向空库初始化并登录。`environment fixture` 绑定本次真实实例、站点和新数据。核实未修缺陷和零保存后，控制器才可继续。
+- `build` 只在控制器核准的最终候选上执行一次。按提交树读取 `backend frontend` 的受管 blob，核对归档，拒绝本机配置和非普通文件。使用授权的本机离线构建镜像编译，前端静态文件随服务二进制嵌入。候选版本固定为 `p1-<订单锚十六进制>-<候选提交>`。不使用正式标签。
+- `inspect-artifact` 独立重读原提交、已退出构建器的 ELF 和 `root/field/isolated-oci/<归档摘要十六进制>` 及大小封印。逐项核对 OCI 索引、唯一平台子清单、配置、层、二进制、版本及构建标识。验物返回 `artifact order`，其中 `colima=site`，不生成 Pod 或服务端预演回执。验物方读取含预期的完整套件以核对映射、正反例、步骤和读写顺序，不能兼任 `measure`。`read_intake` 及控制器遇两者身份摘要相同即报 `non-independent-actor`，现场端在 `validate` 和每次打开 `FieldJob` 时另核，冲突报 `isolated-role-conflict`。身份摘要不同仍须独立查证真实主体和材料访问边界。
+- `observe` 回读上版运行状态和实际容量，绑定 `challenge=start`。`verify-local` 按本机计划安装候选，原归档只导入一次。在另一组新卷和合成数据上复核运行子摘要、程序字节、健康、提交及隔离，产生 `colima-inspect`。只有专用的 `colima-ready` 可消费。普通 `merge`、`gate` 不接受。
+- `assign measure resume-read` 沿用同一个已核验的候选实例。每一步只接受本单的指派锚、认领令牌、冻结映射和执行器指纹。`measure` 执行本步骤冻结的读取或获准的受控写入，回传观测。独立角色对照预期裁定。
+- `prepare-promotion` 及以后要求同一授权明确列出 `post_merge=same-digest-verify-restore-close` 和逐项动作。P0 先核自然 PR 四项、实际 squash、专用集成分支读回和对应 push 四项。每步重查同一 `subject`，现场端核实本地合入提交的单亲基线、候选树、原验物结果和其他资源未变。`promote` 限准备观察后 300 秒内启动，只使用原候选平台子摘要，重新读取同一制品，不再构建或导入。在专属晋级组启动，核实后仅停本单上版应用，保留其原数据库、缓存和网络。
+- `inspect-promotion` 为每个需求执行当次只读的 `positive negative side_effects`，分别保存事件、服务响应、计量和数据库前后读数。控制器另行核准全新的 `independent-site-check`，其回执由 P0 的 `check_handoff` 核实。本模块不能签发此回执。
+- `restore` 仅停晋级应用并启动原上版应用 ID。`inspect-restore` 独立实查原组、启动时间、旧版及子摘要。`close` 逐个复核归属，停止并移除本次创建的容器和独占卷，保留本地制品与原件。先核同一空引擎基线、六个已批准无标签子镜像和磁盘归属，再正常停本单 profile。只在已确认停止后用限定本单的 `delete --data --force` 免交互移除其磁盘。`inspect-close` 独立核原清单、所有权和专属 profile、套接字、磁盘确已消失。未核实就不能宣布已恢复、已收口。
+
+### 公开模式的同单对照
+
+`preflight provision inspect-promotion restore inspect-restore` 均须携带同一 `baseline`。其中 `provision inspect-promotion inspect-restore` 各自动产生三份独立新原件。`readback.baseline` 仅运行同一冻结只读步骤，依次观察原前版、晋级候选、按同一配置和容器 ID 重启的前版。候选验收的普通 `measure` 另计。任何阶段不得拿其他阶段的样本代替。
+
+| 本动作仓外文件 | 实际来源 |
+|---|---|
+| `runtime.json` | 容器 ID、启动时刻、运行子清单、程序实物和健康回读。两次前版附同一恢复配置摘要。 |
+| `probe.json` | 本次只读事件、服务原始响应及观测向量摘要。只返回 `actual`，由控制器与冻结值比较。 |
+| `saves.json` | 从观测前开始的独立回环请求日志及 PostgreSQL 语句触发器提交记录。核两项计数均为零，且同范围业务行前后相同。提交后撤销仍能看见。 |
+
+三个投影按同一请求、受理操作、环境、夹具、实际实例和时间顺序关联。`original` 同时锚定探针侧的前后审计、运行读数和原始事件。`verify` 重读原事件文件、真实运行实例和实际审计状态。每次现场批准和最终独立裁定由控制器及独立角色提供，缺失时停在原操作。
+
+## 容量与隔离
+
+按[本机执行模块](isolated/profile.py)使用原生 macOS ARM64、VZ 和 `linux/arm64`。运行期工具位于 `/opt/homebrew/bin`，插件位于 `/opt/homebrew/lib/docker/cli-plugins`。独立固定五项本机文件摘要，受理后先在空配置中核 `colima --version` 为 [0.9.1](https://github.com/abiosoft/colima/releases/tag/v0.9.1)、`limactl --version` 为 [2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1)、Docker CLI 为 `29.2.1` 构建 `a5c7197d72`。客户端校验不要求预先存在运行中的引擎。
+
+[Colima 0.9.1 内置清单](https://github.com/abiosoft/colima/blob/0cbf719f5409ce04b9f0607b681c005d2ff7d94a/embedded/images/images.txt)指定 [core v0.9.0-2](https://github.com/abiosoft/colima-core/releases/tag/v0.9.0-2) 的 `ubuntu-24.04-minimal-cloudimg-arm64-docker.qcow2`，发行附件编号 `293870995`，长度 `363724800` 字节。按[固定来源](isolated/public_inputs.py)核 GitHub 发行 SHA-256 `a770314a1e35d03cd74183f577b72e1f6049ed86da6e28e1e7f10f4cdff7a968` 和内置 SHA-512 `6c0dd36483e111a0f146d28875c3a595c75caf5b5f244ccb55c1320acab1df03ba48194a9379749187863504710a5109658b91eeed228882dd4cc4a5f4c904bc`。还要核 qcow2 头、无外部数据和后备文件、虚拟容量不超过系统盘。建机前再验原件，以 `--disk-image` 显式传入。拒绝[另一版清单](https://github.com/abiosoft/colima/blob/00f6c297e92a82c04a4ab507db0a61435650d7e8/embedded/images/images.txt)的 core v0.10.4 `raw.gz`，也不使用 [0.10.0 才加入的两个 none 选项](https://github.com/abiosoft/colima/releases/tag/v0.10.0)。
+
+- `root/field/vm` 必须原先不存在。排他创建所有权文件，独立设置 `HOME COLIMA_HOME LIMA_HOME DOCKER_CONFIG`、缓存与临时路径。profile 为 `p1-<本单锚前16位十六进制>`，Docker context 为 `colima-<profile>`。宿主路径须无空白，`field/vm/c/_lima/<context>/ssh.sock` 全路径少于 103 字节。重名、路径过长、无权限、运行时更换或链接越界都停。
+- 仅在本单新建的 `COLIMA_HOME` 内生成[专属模板](https://github.com/abiosoft/colima/blob/0cbf719f5409ce04b9f0607b681c005d2ff7d94a/docs/FAQ.md)，以 `--template=true` 启用 Docker 的 `containerd-snapshotter`。在其 `_lima/_config/override.yaml` 写入 [Lima plain 模式](https://github.com/lima-vm/lima/blob/27bc4c4b101e27994e01e36566a0f2091bbca507/website/content/en/docs/config/plain.md)，关闭宿主挂载、动态转发、客体代理及宿主密钥加载。`--port-forwarder=ssh` 配合固定 Unix 套接字，从客体 `/var/run/docker.sock` 接到订单 `field/vm/engine.sock`。不发布 TCP 端口。保留 `profile-settings` 与 `profile-created`，复开时校验初次记录，使用引擎时复核实际文件、套接字及磁盘身份。
+- 不改宿主默认选择或 SSH 配置，禁止 Rosetta、旧模板或代理注入。先查客体架构、挂载表及客体代理套接字。要求[独立数据盘](https://github.com/lima-vm/lima/blob/27bc4c4b101e27994e01e36566a0f2091bbca507/website/content/en/docs/dev/internals.md)的 `in_use_by` 指向本单实例，`/mnt/lima-<context>` 与根盘设备不同，`docker` 和 `containerd` 子目录与各自 `/var/lib` 对应目录设备号和 inode 一致。只在此空客体内阻断 IPv4/IPv6 桥接与新建非回环出站，保留 SSH 控制连接的回复。再查规则和保留地址的丢弃计数，保存负控前后读数。负控在启动盘引导后、载入工作负载前执行，不证明虚机固件或引导期从未发包。
+- 授权执行端在 `field/docker-<订单锚十六进制>` 另建无凭据客户端。`HOME DOCKER_CONFIG --config` 指向该目录，逐次核对专属 context 的实际 Unix 套接字和引擎 ID，以 `--host` 限定同一端点。按已签准文件摘要、Docker 的真实解析路径和版本核 `buildx compose`。空白配置不能解析即停，客户端不回落到用户配置。
+- 受管客体须回读[该版 core 内置的 Docker Engine 28.4.0](https://github.com/abiosoft/colima-core/blob/572a95aada3168294303ef58fe34ba29e65aa524/.github/workflows/release.yml)、本单主机名、引擎 ID 和 `driver-type=io.containerd.snapshotter.v1`，只有标准 `bridge host none` 三个空网络，无容器、卷、旧镜像。配置、磁盘、网络、负控、实际引擎或插件不能核实时，在任何镜像导入前停。不会改共享设置、升级工具或重启另一实例。
+- 按 [Docker Engine 1.51 API](https://github.com/moby/moby/blob/v28.4.0/docs/api/v1.51.yaml) 分别核实本地 ID 与清单。每个获准清单和配置只准匹配一条无标签清单行。以该本地 ID 查 `Descriptor`，须指向原平台子摘要。只有此时才能用该 ID 和 `--pull=never` 创建容器。再验运行容器的 `Image`、`ImageManifestDescriptor`、实际应用程序和运行版本。单给配置 ID、导入时改写清单或混入额外标签都会停。 `helper-images` 与 `owned-images` 分别保留实际 `rows` 和按本地 ID 索引的 `descriptors`。删除前重新读取清单，收口复验时按原始前版和候选验物记录逐对核对。
+- 离线构建器以 UID 1000 运行，`/src /work` 在专属层内。只对依赖副本将 npm 解析路径改为已验本地包，执行 `npm ci --offline`。Go 只从专属 `file://` 代理填充本次模块缓存，验和后关闭代理构建。业务构建只在 `build` 中执行一次。探针从只读层装入 Playwright 和 psycopg 二进制驱动，直接通过本组回环读取 PostgreSQL 原始 JSON。真实登录、服务和浏览器仍在本单容器内执行。
+- `limits` 按字节给出七组 `images` 的 `packed unpacked` 上界，顺序为 `builder postgres redis probe previous red candidate`。其余字段 `source build database cache browser evidence scratch reserve` 最低为 32、2048、256、64、512、128、256、1024 MiB。预算保守按四组并存预留，不抵扣缓存命中。公开模式实际共三组，前版与红版是同一个实例。若没有可信上界则停。
+
+~~~text
+P = 七个 packed 之和
+U = 七个 unpacked 之和
+A = 上版、红版及候选 unpacked 之和 + 3 MiB
+W = source + build
+R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
+宿主本地 = source + A + 4 × evidence + scratch
+虚机根盘 = P + A + scratch
+虚机数据盘 = P + 2 × U + A + W + R
+~~~
+
+准备预算由 [preparation.budget](isolated/preparation.py) 逐项计算。设 `H` 为四个辅助镜像 `packed` 之和，`B` 为构建器和探针 `unpacked` 之和，`rootGiB dataGiB` 为本单计划盘容量。
+
+~~~text
+读取总上限 = 2 GiB + 4 MiB + previous.packed + H + B
+准备材料 = 读取总上限 + B + H + scratch
+建机余量 = 2 × (rootGiB + dataGiB) × GiB + 宿主本地 + reserve
+宿主起始峰值 = 准备材料 + 建机余量
+~~~
+
+第一项含引导盘和原始索引。另留依赖层、辅助归档、VZ 转换系统盘及附加数据盘时的临时副本和故障恢复余量。例取七组 `(3072,8192) (256,768) (96,256) (3072,8192) (180,180) (180,180) (180,180)`，其余依次 `128 4096 512 128 1024 512 512 2048`，单位 MiB。若规划根盘 24 GiB、数据盘 96 GiB，宿主起始至少 299543 MiB，材料完成后仍需 251039 MiB，客体根盘、数据盘分别需 10139、66707 MiB 可用量。这只是可复算样例，真实计划须逐件核实传输、展开和派生层上界。
+
+预检先取订单卷真实可用块及宿主可用 CPU、内存，要求能容纳计划 CPU、内存和暂存余量。取物完成、建机前再核尚需余量。`preflight` 的 `vacant isolated` 表示空白专属目标和固定策略已核，`available` 为宿主读数。此时不存在虚机，不填客体观察。建机后、导入前及每个使用引擎的动作都重查实际磁盘设备、可用块与真实 CPU、内存。对 `/ /var/lib/docker /var/lib/containerd` 按设备合并容量需求。同一数据盘上的 Docker 和 containerd 只计算一次数据峰值。订单和两份磁盘后备文件所在宿主卷都需覆盖宿主本地加客体增长与预留，禁止重复支用同一 APFS 空间。按 `site.capacity` 再核三个正整数，CPU 和内存取宿主与客体当前可用量的较小值，磁盘取最小可用量扣预留。不足时保存 `shortfall`，不清缓存、不改共享配置、不删除资源。
+
+各组探针用 `--network none` 建立独立的仅回环网络命名空间，应用、数据库和缓存仅加入本组探针。无宿主端口、宿主路径、Docker 套接字、继承卷或旧网络。启动前后核对完整 ID、子清单、命令、非 root 身份、挂载、IPC/PID、能力及限制。仅构建器根层可写。探针实查仅有 `lo`，本地模拟 Relay 健康，保留地址连接无路由。每组卷明确绑定本单和角色。宿主与守护进程仍是信任边界，项目名或内部网络不能证明独占，现场端无法独立约束其他守护进程管理员。
+
+## 实测与独立判定
+
+只在全新且关键表为空的合成库中初始化两个目录快照。当前快照有 1000 个部门，含同名异路径、百条之后的目标、已匹配与未匹配代表及既有一条合成配置。`probe.Catalog(local.name)` 按本单唯一站点名派生新部门名、外部 ID、完整路径及成员标识。三组使用等价数据和不同的全新卷。合成 Relay 仅在本组回环 `8181` 服务，应用监听组内 `8082`。浏览器和直接 API 只访问组内 `127.0.0.1:8081` 的固定转发入口。该入口记录写入意图并转发同一镜像的正式服务，不提供自制页面。随机生成的管理员和普通用户通过应用正式 `/api/v1/auth/login`、`/api/v1/auth/me` 登录和核验，使用该服务真实签发的会话。不会直签令牌、复用浏览器配置、请求开发路由或在宿主端监听。
+
+每组初始化前固化 `fixture-intent` 和 `login-intent`。登录只尝试一次，按角色先记录意图，再由 `setup-login` 先后实发两组登录 POST 和身份核对 GET。`login-events` 保留顺序、状态码、角色及首次错误，`login-counts` 单列四次已确认请求，缺失或失败即停。登录请求体、响应体、临时密码、会话和个人标识不进入原件。该步骤不计入业务检查点。验物时复读原始登录事件，不重复登录。
+
+独立角色按以下格式冻结业务输入，测量端不读取判据文件。
+
+1. `requirement.json={description,oracle}`。`description` 去掉两端空白后为 1 至 32768 个字符。各 ID 和需求的 `expect` 为 1 至 512 个可打印字符，不能全是空白。`oracle={executor,requirements,cases}`，`executor=policy.executor(adapter,"candidate",bindings.candidate)`，即 `fingerprint({adapter,slot:"candidate",bindings:bindings.candidate})`。`requirements` 以需求 ID 为键，每项 `{expect,positive,negative}` 为判据文字、非空正例 ID 数组、非空反例 ID 数组。全部 case 恰好归属一次。`cases` 是 `{id,steps}` 的有序数组，`steps` 为 `{id,mode,expect}` 的有序数组。`mode` 取 `read` 或 `write`。上层语法允许 HTTP 状态或向量摘要，本模块实际回传 `fingerprint(result.vector)`，对应预期必须按冻结向量填写，不能把状态码当成实测向量。
+2. `field.json.bindings={red,candidate,promoted}`。`candidate` 顺序与上面的 case/step 展开序列逐条对应。只有 `browser.save browser.source` 是写步骤，分别只允许一次。`red` 必须恰含候选中同一条无参数只读映射，限 `policy.BASELINE_READS`。`control.red={index,case,step,defect}` 的缺陷值与修复预期分别冻结。`promoted` 对每个需求 ID 以其为 case，提供 `positive negative side_effects` 各一条只读映射，不带故障注入。判据和用例私下由独立方保管。
+3. 在候选形成后，控制器把已冻结内容与 `version=1 start commit tree` 一并锚定在 `reviews-<round 十六进制>/suite.json`。只有独立验物端核 `formal.inspected` 的套件对应关系。`matrix.directory_contract(bindings.candidate)` 是 210 个常规检查点、180 组 702 态及 6 个附测的精确清单入口。它不能补出具体分组、放行顺序、控件、状态、红版和修复预期。缺任一独立判据时不得推定已判定。
+
+每个映射值是有序数组。每项含 `case step probe`，`browser.race` 与 `browser.focus` 另需 `parameters`，`browser.save` 可选固定交错顺序。实际枚举见 [matrix.py](isolated/matrix.py)。以下契约适用[审批配置](../docs/contracts/quota-reset.md)与[集合导航](../docs/contracts/collection-navigation.md)。
+
+| 观察 | 实际操作 |
+|---|---|
+| `api.open/name/external/path/page/restore` | 走正式部门选项 API，保留名称、外部 ID、完整路径查询、每页 20 条的第六页及跨页 `selected_id` 回显。 |
+| `api.candidates/unmatched/deny` | 读取实际审批候选、未匹配代表及普通用户的权限响应。 |
+| `browser.cold` | 临时 Chromium 冷启动同一镜像的 `/admin/users?department_id=<本单目标外部ID>`，保留挂载查询及回显。 |
+| `browser.open/search/page/restore/mobile/keyboard/deny/reorder/aba` | 打开实际 `/settings?section=organization-login`，记录初始列表、输入和防抖、逐页导航、路径、回显、移动布局、焦点、普通用户页面与迟到请求。旧控件只支持真实打开、搜索和分页缺陷观察。 |
+| `browser.race` | `surface` 为 `users` 或 `approval`，`width` 为 320 至 1920，`group` 唯一。`race` 可选 `search page cold candidate source`。`order` 是从 0 开始的两个或三个请求索引的排列。依次取真实响应并按冻结顺序原样放行，分别保留等待、上游、放行、浏览器收件和渲染后的状态。`states` 从 `open issued release-0 release-1 release-2 settled` 选取实际存在的状态。`abort=null` 为常规观察，指定索引则只在取得原响应后注入一次中断，单列故障。 |
+| `browser.focus` | 公开模式另列 `touch-390 touch-360 tab-desktop focus-control tab-mobile focus-click`，各传 `supplement device surface width control`。设备为 `touch` 或 `desktop`。实际执行触屏、Tab、按钮聚焦或聚焦后点击，保留可信输入及操作前、即时和稳定状态。控制方式和宽度由独立映射固定，见 `matrix.parameters`。 |
+| `browser.source` | 候选独有的写步骤。仅在受核准的合成库切换当前成功快照，读取正式 API 和真实页面，按原条件恢复，再核对库、刷新及 API。乱序控制不能代替这项操作。 |
+| `browser.save` | 候选独有的写步骤。全单只允许一次真实保存按钮可信点击和至多一次 `replace_all` PUT，保留已有合成行，只能新增本次目标和同一合成人员。禁重试和重定向。校对原始上游响应、浏览器收到的正文、后续独立 GET、数据库和刷新后的真实页面。可在冻结时指定 `parameters.sequence=late-source`，先取得真实旧核源回复，待保存回读后原样放行并记录前后界面。该顺序使用同一次保存。 |
+
+红版与晋级后的映射不得含写。候选的其他步骤只准 GET。切源和保存还各自占用容器内独占标记。保存点击后须收到一次来自正式应用的最新核源 GET，核对当前来源及已有行与点击前一致。只有已触发可信保存点击并完成核源的候选请求可登记单次载荷摘要，回环入口以排他创建再次防重。公开模式每个候选步骤均复核入口日志和数据库前后审计。切源只准实际切换本组两个合成快照并恢复，不得改变审批行。`matrix.inventory` 分列常规检查点、乱序组、状态、触屏键盘附测和故障注入。`directory_contract` 对公开模式核冻结清单中的 210 个检查点、其中 180 组 702 态，以及另 6 项附测。这只是清单数量。每个步骤的 `counts` 只在核到完整原件后才按实际状态计数，故障、附测和未完成尝试均不计入常规分母。实际映射、判据、红版缺陷是否成立和绿版是否符合要求均须独立核对。
+
+原件按步骤保留请求顺序、微秒偏移、首次错误，以及该步涉及的等待、恢复、中间状态、业务请求及原始响应正文、直接 API 和数据库读数。直接 API 的观测值和浏览器刷新前后的业务响应列表从实际请求和原文重算。浏览器另外核对真实导航、HTML 及同源 JS 资源摘要。旧镜像可能抽样发送的性能上报 POST 在浏览器端阻断，单列 `filtered`，不计作到达服务的请求。其他响应只保留必要状态和摘要，凭据、头和会话不进入原件。`evidence.check_capture` 校对原件顺序和摘要，区分直接 API、浏览器、Relay、源核对、已确认与未确认、受控放行和故障。`measurement-proof` 固定实例读数、步骤、实测向量、事件原件与计量。`measure` 的 `data` 只返回 `case step token instance outcome actual evidence`。完整观察产生 `observed` 和向量指纹。未确认操作、超时或不完整证据保留 `unknown`、`actual=null` 或阻断。实测动作不接收 `expect` 或“通过”标志，也不做业务裁定。
+
+`browser.cold` 在管理用户页响应后依序记录唯一的 `state/cold-entry`、`wait/cold-readback`、`resume/cold-readback`、`state/cold-resolved`。两张 DOM 快照均保留 `label`，元素缺失时记为 `null`。最后一张完整快照须与 `vector.cold` 一致，包括页面当时显示的外部 ID 或完整路径。按浏览器向部门选项接口发出 GET 的顺序逐条解析原始查询串，保留空值、重复值及其顺序，重算 `vector.lookups`。响应先后、直接 API、等待事件和汇总记录均不能代替请求。没有查询时记录空列表。若一致记录了错误回显或缺少业务请求，由独立验收方按冻结预期判定。
+
+候选实测、红版复现、晋级和恢复对照都通过 [check_capture](isolated/evidence.py) 核对原件。快照漏记、重复、错序或与向量冲突均不计检查点。首次采集冲突保留失败和已有原件，重开时 `original`、`verify` 不能从索引或旧计数补成成功。`wait` 只等待原件出现，不返回测量结果。
+
+每份取证原件只允许一个请求。首行 `begin` 绑定请求键、探针和数据集，末行 `end` 绑定结果摘要和首次错误序号。中间不能重新声明请求身份、提前结束或拼接其他段，即便请求键相同、序号连续、摘要仍相符也须拒绝。浏览器的 `dom.key` 只表示页面按键。登录、直接 API 和浏览器共用这一边界，浏览器导航后才允许页面事件，保存、受控放行和故障事件还须匹配探针类型。失败流同样先核边界，再保留不计检查点的诊断计量。重开时只核原件，不拆段、不拼补、不重发。
+
+同一步可以有多个并发的 HTTP 请求。浏览器端在读取正文前核对响应来自已登记的请求，核对固定回环来源、路径和查询串。受控 GET 和单次 PUT 的上游读取也要核对同一目标，禁止重试和跟随重定向。浏览器只准读取认证路径下的 `/api/v1/auth/me` 和 `/api/v1/auth/options`，登录由独立的 `setup-login` 完成。
+
+每个完整浏览器步骤在 `begin` 后先执行一次回环 Relay 的 `GET /health`。响应必须紧跟请求并引用同一序号，状态为 200，内联字节数和摘要按同版 [Relay 响应](isolated/relay.py) 重算，不记录明文。随后才核对身份。登录和纯 API 步骤没有这组事件，也没有浏览器网络回调。Relay 计量单列，不能证明真实出站。
+
+复核端按每条 `service.seq` 关联后续事件的 `request`，允许不同请求交错完成。浏览器 `response` 必须明确记录原路径和通道。正式页面及每个同源 `/assets/*.js` 都要有 GET、同路径的 `browser` 通道 200 响应和随后唯一的 `asset`，保留正数字节数和摘要。业务接口的浏览器响应另有同请求的原始 `body`。仅冻结探针允许暂缓的 GET 可以使用 `controlled` 通道，须先按同一请求和序号取得 `upstream` 并原样 `release`，再核对浏览器状态码及正文摘要。注入中断单独记录。直接 API 和 Relay 的响应沿用原有内联格式。缺件、重复、错序或串用其他请求的证明均不计检查点。首次冲突保留原始事件和失败，不生成成功证明。重开重算关联，`verify` 另核持有端同一原件的字节。
+
+`requestfailed` 产生的 `network` 错误必须归属唯一请求。同一请求不能同时有失败和成功交付。完整注入须先有 `injection`，再有一次该请求的网络失败，紧随同一请求和索引的 `delivery(failed=true)`。页面脚本错误单列为 `page-error`。性能上报或其他请求在转发前被拦截时，失败回调引用本次 `filtered` 或拦截错误的序号，不能借用业务请求。只有性能上报允许按过滤处理。
+
+`resume complete` 后仍可收齐异步正文、资源和页面事件。浏览器关闭后，最后一次同步核源 GET 和数据库读数连续记录至结束，权限页仅有数据库回读。这段期间不再接收浏览器事件。若采集提前中断，保留已有原件、首错和终止错误。自洽的失败前缀在 `measure` 中写入 `measurement-incomplete`，返回 `unknown` 和 `actual=null`，检查点为零。原件冲突则阻断。两者都不生成 `measurement-proof`，重开不补段或重发。
+
+乱序组按 [browser.race](isolated/browser.py) 的实际等待顺序复核。常规窗口在 `open` 后启用。只有冷启动深链可在 `open` 前发出首个受控请求。每个索引对应窗口内依请求顺序登记的同路径 GET。操作可以在 `wait ready` 之前就触发请求，甚至取得上游原文，但 `resume ready` 必须晚于本次 `service` 和 `upstream`。记录 `pending-i` 后才进入下一次操作。全部请求均已取得并扣留，才能记录 `issued`。
+
+每次放行依冻结排列进入该索引的 `wait done`，核对放行、同请求的浏览器响应、原文和 `delivery`。注入中断只接受已取得上游响应的请求，须有同请求的网络失败和失败收件。随后依次核对 `resume done`、`render` 等待与恢复、`release-i` 快照。上一次渲染完成后才可放行下一条。最后核对 `settle` 等待与恢复和 `settled`。即使只选取部分状态计入向量，也要保留整段时序。串行请求、错配等待、缺少收件或提前取样均不能计入乱序组。
+
+同版现场原件另按实际导航和完成时点核对身份、核源、数据库读写对与浏览器请求轨迹。同步 API 的响应紧随原请求，HTTP 错误紧随对应响应，权限结果按实保留。权限页的 `permission` 和跨页回显的 `restored` 记录已有页面读数，不增发请求。迟到搜索、候选往返及迟到核源按请求关联 `before-delivery` 的等待与恢复。保存须先完成点击后的核源，再核同一 PUT 的回包、独立读取、数据库和页面刷新。切源和还原的读数分别绑定相应的页面状态。原件一致性检查不代替独立角色判断业务预期。
+
+## 中断与只读对账
+
+每个请求的原始意图包含本单锚、受理操作、批准、角色、范围、语义键及开始时间。`field/once-<摘要>` 使用排他创建，换随机数、批准或令牌不能重置构建、创建、保存、切源和收尾占用。容器内另有独立的单次写标记。请求被接受后失去回包，只走同一请求的 `original` 和 `wait`。已知失败、空间缺口、未知写入和部分事件保留在原目录。索引撕裂、占用存在而终态缺失、来源不可重查或时间冲突时，禁止补造成功、点击、重建、重发或自动清理。
+
+仅限已知失败、原事件完整、确认无写入且与预期不符的直接 API 读，才能由不同角色另行核准一次 `resume-read`。原步骤和续领步骤分别保管，不改变原结果。未知、超时、原件缺失、未派发、浏览器或任何写均不能续领。未经授权的操作标为未执行，缺原件或独立结论标为未判定。本机准入和现场观测均不能证明生产实拉、人工批准、业务通过或发布授权。
+
+## 定向离线复现
+
+从仓库根运行以下两个测试类，只核发行依赖、启动参数、空白环境和恢复收口。它们使用临时合成输入与进程替身，阻断子进程和网络套接字，不接触真实引擎。
+
+~~~sh
+python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest.main(module=None,verbosity=2)' test_delivery_isolated_prepare.ReleaseCompatibility test_delivery_isolated_prepare.NativeProfile
+~~~
+
+完整准备模块的测试名为 `test_delivery_isolated_prepare`。其中 `Port` 另外使用真实 `FieldJob`、`field_result`、授权语法、首次执行标记和 `public_baseline` 原件核对。缺少对应控制器或接口时导入失败。测试请求、角色和观测值均不能用于现场。
+
+在全新独立工位用外部审定的 `C T AE_TOOL AE_CRITERIA` 固定同一版本。本地须已有 `C` 和历史红版两个完整快照，以及红版直接父提交和该父树的目录对象。Git 在控制器读取红版版本时仍会解析这些目录，不复制该父提交的额外业务文件。以下命令拒绝懒取或替换，不找远程。第一条使用离线输入覆盖只读编译、现场接口与代理拒绝例。第二条[历史起点检查](test/test_delivery_isolated_seed.py)仅在没有远端、替换对象或共享对象库的临时 Git 库中生成合成测试起点，先配置专属空钩子，再分离检出红版、精确覆盖受信路径、验证唯一父和业务树、执行同版编译与隔离导入，并在独立测试索引拒绝缺件、混版、额外文件、越界或链接。退出即销毁该测试库。最后一条核原工具门禁。三条命令均不启动控制器或实际现场。
+
+~~~sh
+set -eu
+export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=''
+test "$(git rev-parse HEAD)" = "$C"
+test "$(git rev-parse 'HEAD^{tree}')" = "$T"
+test -z "$(git status --porcelain --untracked-files=all)"
+python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest.main(module=None,verbosity=2)' \
+  test_delivery_isolated_intake test_delivery_isolated_prepare.Port test_delivery_isolated_cold \
+  test_delivery_isolated_field.V2Port.test_reanchored_inspector_conflict_blocks_every_v2_entry_before_effect \
+  test_delivery_isolated_execution.RacePort \
+  test_delivery_isolated.Receipts.test_direct_api_cannot_borrow_a_browser_health_check_or_failure \
+  test_delivery_isolated_execution.SupplementalDriver.test_network_failure_is_exclusive_and_belongs_to_the_injected_exchange \
+  test_delivery_isolated_execution.SupplementalDriver.test_race_requires_the_whole_window_to_be_ready_before_issuing \
+  test_delivery_isolated_execution.SupplementalDriver.test_formal_cold_legacy_and_paged_controls_do_not_save
+python3 -IBS -c '
+import sys
+sys.path.insert(0, "deploy/test")
+from test_delivery_isolated_seed import audit
+commit, tree, tool, criteria = sys.argv[1:]
+audit(dict(commit=commit, tree=tree, tool=tool, criteria=criteria))
+' "$C" "$T" "$AE_TOOL" "$AE_CRITERIA"
+deploy/ae-delivery assure --offline --commit "$C" --tree "$T" --tool "$AE_TOOL" --criteria "$AE_CRITERIA"
+~~~

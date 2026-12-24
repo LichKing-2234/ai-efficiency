@@ -90,6 +90,8 @@ class Start(Sandbox):
         shutil.copy2(CLI, self.executable)
         shutil.copytree(DEPLOY / "delivery", install / "delivery",
                         ignore=shutil.ignore_patterns("__pycache__"))
+        self.assertEqual(self.cli("version", code=1)["reason"], "missing-isolated-inventory")
+        shutil.copytree(DEPLOY / "isolated", install / "isolated")
         self.assertEqual(self.o["tool"], self.cli("version")["tool"])
         for name in ("order", "live", "export"):
             (self.root / name).unlink()

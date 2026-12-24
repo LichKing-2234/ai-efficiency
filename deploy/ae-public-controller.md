@@ -27,7 +27,7 @@
 - `.github/workflows/ci.yml`、`deploy/ae-delivery`、`deploy/delivery`、`deploy/test/delivery_support.py` 及同级全部 `test_delivery*.py`。其余工作流和部署测试必须已经与 `C` 一致。
 - 当同树现场端或其测试使用 `deploy/isolated` 时，受信提交还须包含 `deploy/delivery/isolated-v1.json`。这个对象只有 `version=1`、`runtime` 和 `tests`。后两项均为非空对象，键为**直接子文件名**，值为原文件字节的 `sha256:` 摘要。`runtime` 精确列出 `deploy/isolated` 中的 Python 模块与 SQL 文件，至少一个 Python 模块。只允许 `__init__.py` 或以小写字母开头、主体为小写字母数字和下划线、后缀为 `.py` 或 `.sql` 的文件。`tests` 精确列出 `deploy/test/test_delivery_isolated*.py`，星号只取小写字母、数字和下划线。
 - 两组文件必须为普通非可执行 UTF-8 文本。拒绝缺件、混版、额外文件或目录、链接、二进制及越界路径。`AE_TOOL` 绑定清单字节和每份运行文件，`isolated/` 前缀防止同名模块相互覆盖。清单也固定对应测试字节。受信人要逐件查明实现和数据均可公开，不得夹带现场记录、私有配置或业务修复。
-- 现场依赖尚未并入时，清单、`deploy/isolated` 和相关现场测试必须同时不存在。此时仍能检验现有交付工具。缺少 `deploy/delivery/private_field.py` 则不能实跑。后续接入方须在同一工具提交更新依赖清单和工作流固定值，再按合入后的实际版本重新审批。
+- [本机现场实现](ae-isolated.md)随 `deploy/delivery/private_field.py`、[精确清单](delivery/isolated-v1.json)和对应测试在同一工具树内核定。任一依赖变化均需重新核清单、工具与 CI 固定值。仅按实际合入的同版主线重新审批。
 
 以下是有权准备应用检出时的本地操作。`APP` 须已分离检出红版，本机 Git 配置和空钩子目录须经核查。以 Git 对象直接核对内容和模式。`C` 的业务树不会整体复制到演练。
 
@@ -84,6 +84,8 @@ for module in tuple(sys.modules.values()):
 ~~~
 
 `main` 订单字段和 `intent.base` 都填 `SEED`。它是红版的单亲后继，唯一变动为上述审定文件。其他工作流和部署测试也必须与批准版本一致。工具复查完整树差异和原始提交头，拒绝业务修复、额外祖先、自定义身份或尾注。实施及每次返修都在本机保留失败原件，只用最终独立核准树生成 `SEED` 的一个直接子提交，沿用上述合成身份和同一 UTC 秒，消息固定为 `fix(rehearsal): apply the reviewed change`。不得把返修前的历史推到公开仓。
+
+首次 `flow --controller` 时，`APP` 仍须干净分离在上述 `SEED`。在授权和受理之前由外层执行[只读编译](ae-isolated.md#外层一次受理的只读编译)，核验 `APP HEAD = main = intent.base = SEED`，保留工具和应用各自的身份。编译不产生批准或候选。
 
 ## 订单范围与签发
 

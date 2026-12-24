@@ -1,0 +1,145 @@
+"""Read-only public intake. External custody, approval and all measurements stay outside this compiler."""
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+from delivery import private_order, public_baseline, public_order, workflow
+from delivery.assurance import git, validate_oracle
+from delivery.common import ROOT, commit, digest, fields, fingerprint, identifier, require, sha256
+from delivery.flow import LIMIT, directory, frame, wire
+
+from . import formal, matrix, policy, preparation, profile, public_inputs, refs
+
+RELEASES = frozenset({public_inputs.PROBE_INDEX, *public_inputs.PYPI.values()})
+INPUTS = RELEASES | {"plan.json", "oracle.json", "previous-source.json"}
+DERIVED = {"version", "repository_id", "default", "field", "red", "requirement"}
+PLATFORM = "linux/arm64"
+
+
+def check_refs(references):
+    require(type(references) is dict and references.keys() == INPUTS
+            and len({digest(pin) for pin in references.values()}) == len(INPUTS), "wrong-intake-references")
+
+
+def inputs(source, references, originals):
+    check_refs(references)
+    require(type(originals) is dict and originals.keys() == INPUTS
+            and all(type(raw) is bytes and 0 < len(raw) <= LIMIT and sha256(raw) == references[name]
+                    for name, raw in originals.items()), "unanchored-intake-original")
+
+    def record(name, required, optional=""):
+        data = fields(frame(originals[name + ".json"]), "version source " + required, optional)
+        require(type(data["version"]) is int and data["version"] == 1 and data["source"] == source,
+                "mixed-intake-version")
+        return data
+
+    plan = record("plan", "seed order control clients limits vm", "egress")
+    fields(plan["order"], "id node authority release")
+    require(type(plan["control"]) is dict and DERIVED.isdisjoint(plan["control"]), "derived-intake-field")
+    previous = record("previous-source", "origin platform index child revision")
+    require(previous["origin"] == policy.RED and previous["platform"] == PLATFORM
+            and identifier(previous["revision"]) and digest(previous["index"]) != digest(previous["child"])
+            and plan["order"]["release"] != policy.RED["version"], "wrong-red-predecessor")
+    oracle = record("oracle", "inspector description requirements cases bindings red")
+    fields(oracle["bindings"], "candidate promoted")
+    fields(oracle["red"], "case step defect")
+    text = oracle["description"]
+    require(type(text) is str and 0 < len(text.strip()) <= 32768, "invalid-private-requirement")
+    return plan, previous, oracle
+
+
+def binding(flow):
+    # Exclude both hashes which depend on this binding (field and previous.configuration).
+    control = {k: v for k, v in flow["control"].items() if k != "field"}
+    return fingerprint(dict(control=control, **{k: flow[k] for k in (
+        "version", "id", "node", "authority", "release", "source", "main", "workspace", "lane", "scm")}))
+
+
+def verify_freeze(prepare, flow):
+    freeze = fields(prepare["freeze"], "references inspector binding")
+    check_refs(freeze["references"])
+    require(digest(freeze["binding"]) == binding(flow), "wrong-intake-binding")
+    control = flow["control"]
+    identity = SimpleNamespace(config=control)
+    conflicts = {private_order.PrivateOrder.actor(identity, "implement"), *control["field_actors"].values()}
+    require(digest(freeze["inspector"]) not in conflicts and digest(flow["authority"]) not in conflicts,
+            "non-independent-actor")
+    if "egress" in prepare and "proxy" in control:
+        require(control["proxy"] == prepare["egress"]["endpoint"], "conflicting-public-egress")
+
+
+def checkout(root, repo, seed):
+    require(all(isinstance(p, Path) and p.is_absolute() and p.resolve(strict=True) == p and p.is_dir()
+                for p in (root, repo)) and not root.is_relative_to(repo) and not repo.is_relative_to(root)
+            and not root.is_relative_to(ROOT.parent.parent) and not repo.is_relative_to(ROOT.parent.parent)
+            and not any(os.path.lexists(root / k) for k in ("state", "native", "field", "grant.json")),
+            "wrong-intake-location")
+    location = directory(root)
+    require(git(repo, "rev-parse", "--show-toplevel") == os.fsencode(repo) + b"\n"
+            and git(repo, "rev-parse", "--symbolic-full-name", "HEAD") == b"HEAD\n"
+            and git(repo, "rev-parse", "HEAD") == commit(seed).encode() + b"\n"
+            and not git(repo, "status", "--porcelain=v1", "--ignored", "--untracked-files=all")
+            and all(row.startswith(b"H ") for row in git(repo, "ls-files", "-vz").split(b"\0") if row),
+            "unclean-intake-seed")
+    return location
+
+
+def compile_inputs(root, repo, source, adapter, references, originals):
+    plan, previous, oracle = inputs(source, references, originals)
+    seed = plan["seed"]
+    location = checkout(root, repo, seed)
+    rows = oracle["bindings"]
+    count = matrix.directory_contract(rows["candidate"])
+    require(matrix.WRITES <= {r["probe"] for r in rows["candidate"]}, "missing-isolated-write-coverage")
+    executor = policy.executor(adapter, "candidate", rows["candidate"])
+    suite = dict(executor=executor, cases=oracle["cases"], requirements=oracle["requirements"])
+    validate_oracle(suite)
+    formal.bind_suite(suite, rows, executor)
+    requirement = dict(description=oracle["description"], oracle=suite)
+    red = dict(oracle["red"], index=previous["index"])
+    baseline = [r for r in rows["candidate"] if all(r[k] == red[k] for k in ("case", "step"))]
+    require(len(baseline) == 1, "wrong-red-comparison")
+    control = dict(plan["control"], version=2, repository_id=public_order.REPOSITORY_ID,
+                   default=dict(ref="main", commit=source["commit"]), red=red,
+                   requirement=sha256(wire(requirement)))
+    flow = dict(plan["order"], version=1, lane=public_order.LANE, scm=public_order.REPOSITORY,
+                main=seed, source=source, control=control, workspace=sha256(os.fsencode(root)), before=None)
+    prepare = dict(version=1, authority=preparation.AUTHORITY, vm=plan["vm"],
+                   sources=public_inputs.release_sources({k: originals[k] for k in RELEASES}),
+                   freeze=dict(references=references, inspector=oracle["inspector"], binding=binding(flow)))
+    if "egress" in plan:
+        prepare["egress"] = plan["egress"]
+    actors, local = control["field_actors"], control["local"]
+    old = dict(index=previous["index"], child=previous["child"], reproduce=dict(origin=policy.RED,
+                                                                               storage="local-oci"))
+    config = dict(version=2, adapter=adapter, clients=plan["clients"], limits=plan["limits"], prepare=prepare,
+                  inputs=dict(previous=old), bindings=dict(rows, red=baseline),
+                  custody=dict(root=str(root), location=location, actors=fingerprint(actors)))
+    control["field"] = sha256(wire(config))
+    private_order.validate_control(control, public_order.REPOSITORY, public=True)
+    verify_freeze(prepare, flow)
+    site = {k: control[k] for k in ("local", "field", "capacity")}
+    base = policy.validate_inputs(config, site, actors, root)
+    recovery = preparation.recovery(config, local)
+    name = local["name"]
+    target = dict(context=name, namespace=name, repository="ae-p1.invalid/" + name, workload="ae",
+                  container="app", platform=PLATFORM)
+    record = dict(version=1, target=target, commit=policy.RED["commit"], tag=policy.RED["version"],
+                  revision=previous["revision"], image=previous["child"], configuration=sha256(recovery))
+    prior = dict(target=target, commit=record["commit"], image=record["image"], evidence=sha256(wire(record)))
+    flow["intent"] = dict(version=1, tool=source["tool"], target=target, base=seed, previous_release=prior)
+    workflow.manifest(flow, repo, private=True)
+    ctx = SimpleNamespace(root=root, repo=repo, config=control, order=flow, requirement=requirement)
+    public_order.validate_baseline(ctx)
+    public_baseline.subject(ctx, record)
+    refs.planned(flow)
+    policy.baseline_plan(config, actors, record, PLATFORM)
+    files = {"flow.json": wire(flow), "requirement.json": wire(requirement), "field.json": wire(config),
+             "previous.json": wire(record)}
+    require(all(len(raw) <= LIMIT for raw in files.values()), "flow-input-too-large")
+    anchors = {k: sha256(raw) for k, raw in files.items()}
+    policy.check_target(dict(base, anchor=anchors["flow.json"], platform=PLATFORM))
+    profile.Profile(root, anchors["flow.json"], config["clients"])  # path length, no VM access
+    require(checkout(root, repo, seed) == location, "wrong-intake-location")
+    return dict(files=files, anchors=anchors, recovery=recovery, matrix=count,
+                budget=preparation.budget(plan["limits"], plan["vm"]), deployment_authorized=False)

@@ -46,6 +46,10 @@ request approval actor operation outcome started_at at evidence data
 - `observe.live` 沿用带实际构建映射的全量运行观察。`export` 精确含 `source="colima-capacity" target local environment available observed_at evidence challenge`。两个观察均核本次 `challenge=start` 和独立来源。工具对比起点连续性、完整提交图及真实容量。`verify-local` 独立实查验收实例，`source="colima-inspect"`，回填计划头、订单摘要及真实身份，`running=isolated=true`，时间严格晚于 `after`。本机证据使用单独的 `--private-colima` 校验与 `colima-ready` 事件，不能流入普通 `merge`、`gate` 或服务端预演。
 - 指派、测量和只读续领沿用[原动作表](ae-flow.md#动作与原件)。只向测量端交当前步骤和认领令牌，不交预期。写入只执行一次，失败或结果未知不可重放。独验、裁定、GitHub 操作和 CI 核对由控制器完成。
 
+## 公开模式的只读准备
+
+在首次受理前，外层用 [`delivery.private_field.read_intake`](ae-isolated.md#外层一次受理的只读编译) 对照同版工具、受信清单和独立原件，固定判据、红版、现场配置、容量、出站和恢复依据。现场执行端的[本机实现](ae-isolated.md)使用同一 `FieldJob`，只在独立签发及受理后允许实际预检和创建。默认直连。[受限 Docker Hub 回环出口](ae-isolated.md#docker-hub-取物出口)只供本单宿主取物端使用。编译输出不证明授权、可用性或实测结果。
+
 ## 公开模式的三次现场对照
 
 `scope.lane=public-rehearsal` 时，以下字段和阶段**全部必需**。私有策略沿用原表。五个动作在原 `arguments` 中增加同一 `baseline`，按[红版核定来源](ae-public-controller.md#先核真实起点)取值。动作集合与调用签名仍为 v2。只有独立核准方复查来源、`verify(job)` 重建原收据并封印后，才可进入下一步。
