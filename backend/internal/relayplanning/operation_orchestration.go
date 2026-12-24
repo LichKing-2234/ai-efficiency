@@ -259,9 +259,15 @@ func buildDurableStepPlans(plan *Plan) []durableStepPlan {
 		for _, account := range target.Accounts {
 			// Relay holds the applied precedence rather than a reviewed number, and
 			// a reviewed priority above the first position is not expressible for
-			// every Account, so every managed Account step records priority 1. The
-			// baseline stays as observed for restore and audit.
-			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:account:%d:%s", target.Index, account.AccountID, account.Action), Action: account.Action, RelationshipType: "account_group", Direction: relationshipoperationstep.DirectionTarget, TargetGroupID: target.TargetGroupID, ReviewedResourceIDs: []int64{account.AccountID}, ReviewedPriority: accountPriority, ExpectedResult: map[string]any{"target_priority": accountPriority, "baseline_priority": account.OldPriority}, ResumeSupported: true, RestoreSupported: true})
+			// every Account, so every managed Account membership step records
+			// priority 1. A removal leaves no binding, so its target priority is 0:
+			// recording 1 made the closing readback bind the removed Account back.
+			// The baseline stays as observed for restore and audit.
+			stepPriority := accountPriority
+			if account.Action == "remove" {
+				stepPriority = 0
+			}
+			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:account:%d:%s", target.Index, account.AccountID, account.Action), Action: account.Action, RelationshipType: "account_group", Direction: relationshipoperationstep.DirectionTarget, TargetGroupID: target.TargetGroupID, ReviewedResourceIDs: []int64{account.AccountID}, ReviewedPriority: stepPriority, ExpectedResult: map[string]any{"target_priority": stepPriority, "baseline_priority": account.OldPriority}, ResumeSupported: true, RestoreSupported: true})
 		}
 		for _, member := range target.Members {
 			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:member:%d:%s", target.Index, member.UserID, member.Action), Action: member.Action, RelationshipType: "managed_member", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: member.UserID, RelayUserID: member.RelayUserID, SourceGroupID: member.FromGroupID, TargetGroupID: member.ToGroupID, ExpectedResult: map[string]any{"target_group_id": member.ToGroupID}, ResumeSupported: true, RestoreSupported: true})
@@ -418,7 +424,7 @@ func validateVerifiedOperationSteps(ctx context.Context, client *ent.Client, ope
 			accountID, hasAccountID := int64Evidence(effect, "account_id")
 			effectGroupID, hasGroupID := int64Evidence(effect, "group_id")
 			priority, hasPriority := int64Evidence(effect, "priority")
-			valid = len(step.ReviewedResourceIds) == 1 && hasAccountID && accountID == step.ReviewedResourceIds[0] && hasGroupID && effectGroupID == groupID && hasPriority && int(priority) == intValue(step.ExpectedResult[side+"_priority"])
+			valid = len(step.ReviewedResourceIds) == 1 && hasAccountID && accountID == step.ReviewedResourceIds[0] && hasGroupID && effectGroupID == groupID && hasPriority && int(priority) == accountStepWantedPriority(step, side)
 		case "subscription":
 			relayUserID, hasRelayUserID := int64Evidence(effect, "relay_user_id")
 			effectGroupID, hasGroupID := int64Evidence(effect, "group_id")

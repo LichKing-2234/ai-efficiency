@@ -2662,8 +2662,10 @@ describe('RelayPlanningView', () => {
 		const movesAccount = state === 'available' || listFails || state === 'late details'
 		const a = treeMapping(9, 'Department Alpha')
 		const account = { ...plan.assignments[0].accounts[0], id: 88, name: 'Account Beta' }
+		// The source group keeps a second account: a group may not keep members with an empty pool.
+		const kept = { ...plan.assignments[0].accounts[0], id: 89, name: 'Account Gamma' }
 		const accountPools = (moved: boolean) => [
-			{ target_group_id: 102, current: moved ? [] : [account], desired: moved ? [] : [{ account_id: account.id, priority: 1 }] },
+			{ target_group_id: 102, current: moved ? [kept] : [account, kept], desired: moved ? [{ account_id: kept.id, priority: 1 }] : [{ account_id: account.id, priority: 1 }, { account_id: kept.id, priority: 1 }] },
 			{ target_group_id: 103, current: moved ? [account] : [], desired: moved ? [{ account_id: account.id, priority: 1 }] : [] },
 		]
 		const b = {
@@ -2693,7 +2695,7 @@ describe('RelayPlanningView', () => {
 			const firstGroup = response.data.data.assignments[0]
 			firstGroup.user_ids = bWrites ? [1] : []
 			if (movesAccount) {
-				firstGroup.accounts = bWrites < 2 ? [account] : []
+				firstGroup.accounts = bWrites < 2 ? [account, kept] : [kept]
 				response.data.data.assignments.push({
 					...firstGroup, index: 1, target_group_id: 103, user_ids: [],
 					target_group_name: 'Department Beta Group 2', current_target_group_name: 'Department Beta Group 2',

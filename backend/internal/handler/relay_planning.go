@@ -470,6 +470,15 @@ func writeRelayPlanningExecutionError(c *gin.Context, err error) {
 		})
 		return
 	}
+	var poolBlocked *relayplanning.AccountPoolBlockedError
+	if errors.As(err, &poolBlocked) {
+		pkg.ErrorWithDetails(c, http.StatusConflict, poolBlocked.Error(), gin.H{
+			"error_code": "account_pool_blocked",
+			"blockers":   poolBlocked.Blockers,
+			"retryable":  false,
+		})
+		return
+	}
 	var legacy *relayplanning.LegacyOperationConflictError
 	if errors.As(err, &legacy) {
 		pkg.ErrorWithDetails(c, http.StatusConflict, legacy.Error(), gin.H{

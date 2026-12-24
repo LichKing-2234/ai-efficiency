@@ -1533,6 +1533,11 @@ function translateWarning(warning: string): string {
   if (unavailable) return t(`relayPlanning.warningUnavailable${unavailable[1] === 'template' ? 'Template' : unavailable[1] === 'migration source' ? 'Source' : 'Target'}`, { id: labeledWarningReference(unavailable[2], unavailable[3]) })
   const conflict = warning.match(/^user (\d+)(?: \((.+)\))? is assigned in multiple mappings$/)
   if (conflict) return t('relayPlanning.warningMappingConflict', { user: labeledWarningReference(conflict[1], conflict[2]) })
+  const poolWithoutAccount = warning.match(/^(?:(target group) (\d+)(?: \((.+)\))?|(proposed target group .+|group \d+)) has (\d+) member\(s\) but no Account; add an Account or move its members away$/)
+  if (poolWithoutAccount) {
+    const group = poolWithoutAccount[1] ? `分组 ${labeledWarningReference(poolWithoutAccount[2], poolWithoutAccount[3])}` : poolWithoutAccount[4]
+    return t('relayPlanning.warningPoolWithoutAccount', { group, count: poolWithoutAccount[5] })
+  }
   const multipleAccounts = warning.match(/^target group (\d+)(?: \((.+)\))? has multiple Accounts$/)
   if (multipleAccounts) return t('relayPlanning.warningMultipleTargetAccounts', { group: labeledWarningReference(multipleAccounts[1], multipleAccounts[2]) })
   const reusedAccount = warning.match(/^account (\d+)(?: \((.+)\))? is reused across target groups (.+)$/)
@@ -2260,6 +2265,11 @@ async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
 		return true
   } catch (err: any) {
 		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return false
+    if (err.response?.data?.details?.error_code === 'account_pool_blocked') {
+      const reasons = (err.response.data.details.blockers ?? []).map((item: { reason: string }) => translateWarning(item.reason))
+      ElMessage.error('未写入 Relay：' + (reasons.join('；') || '有分组仍有成员但没有账号'))
+      return false
+    }
     ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.executionFailed'))
 		return false
   }
