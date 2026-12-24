@@ -11,6 +11,7 @@ import type {
   RelayPlanningPlan,
 } from '@/api/relayPlanning'
 import type { PendingAccountRetarget, PendingAccountTransfer, PendingAccountTransferPayload, PendingMemberRetarget, PendingMemberTransfer, PendingMemberTransferPayload } from './pendingTransfers'
+import type { MappingLoadState } from './mappingLoad'
 
 interface ProviderOption {
   id: number
@@ -91,10 +92,18 @@ const props = defineProps<{
   weekUsageProviderId?: number
   pendingTransfers?: PendingMemberTransfer[]
   pendingAccountTransfers?: PendingAccountTransfer[]
+  // Read state of mappings that are warmed while a member is dragged over them.
+  mappingLoadStates?: Record<number, MappingLoadState>
+  // Why every drop is refused right now (a mapping is opening, a batch is applying...).
+  draftBusyText?: string
+  // The open plan holds edits that opening another mapping would replace.
+  activeDraftDirty?: boolean
 }>()
 
 const emit = defineEmits<{
   'select-mapping': [mapping: RelayPlanningMapping]
+  'preload-mapping': [mapping: RelayPlanningMapping]
+  'drop-member-unloaded': [payload: { mappingID: number; userID: number; targetGroupID: number }]
   'focus-mapping': [mapping: RelayPlanningMapping]
   'prefetch-mapping': [mapping: RelayPlanningMapping]
   'add-group': []
@@ -248,6 +257,28 @@ function scheduleHover(platform: TreePlatform) {
   hoverTimer = setTimeout(() => emit('prefetch-mapping', mapping), 180)
 }
 onBeforeUnmount(cancelHover)
+
+// The source row normally receives dragend (Esc, a drop outside the window). If
+// that row was re-rendered mid-drag the event never reaches it, so the document
+// clears the drag state as a fallback.
+function documentDragEnd() {
+  if (draggingUserID.value !== null || draggingAccountID.value !== null) clearDragState()
+}
+function documentDragLeave(event: DragEvent) {
+  // Leaving the window: the pointer ends on or beyond the viewport edge.
+  const outside = event.clientX <= 0 || event.clientY <= 0 || event.clientX >= window.innerWidth || event.clientY >= window.innerHeight
+  if (outside) dragOverGroup.value = null
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('dragend', documentDragEnd, true)
+  document.addEventListener('drop', documentDragEnd)
+  document.addEventListener('dragleave', documentDragLeave)
+  onBeforeUnmount(() => {
+    document.removeEventListener('dragend', documentDragEnd, true)
+    document.removeEventListener('drop', documentDragEnd)
+    document.removeEventListener('dragleave', documentDragLeave)
+  })
+}
 
 function clickGroupHeader(platform: TreePlatform, group: TreeGroup) {
   cancelHover()
@@ -977,6 +1008,11 @@ function startDrag(event: DragEvent, userID: number, sourceKey: string | null = 
   draggingUserSourceIndex.value = sourceParts.length > 1 ? Number(sourceParts[1]) : null
   dragCopyLatched.value = dragMode.value === 'copy'
   dragCopy.value = dragCopyLatched.value
+  // Warm the source mapping so a same-mapping drop does not wait for a first read.
+  const sourceMapping = sourceMappingID !== null && sourceMappingID !== props.activeMappingId
+    ? props.mappings.find((mapping) => mapping.id === sourceMappingID)
+    : undefined
+  if (sourceMapping) emit('preload-mapping', sourceMapping)
 }
 
 function startAccountDrag(event: DragEvent, accountID: number, sourceKey: string, sourceIndex: number) {
@@ -1140,9 +1176,40 @@ function memberTransferBlockReason(platform: TreePlatform, group: TreeGroup, use
   return null
 }
 
+const redTone = { tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+
+// A member dragged inside a mapping that is not the open plan. The plan is only
+// read while hovering and installed when the member lands on a ready frame.
+function isUnloadedSameMappingMemberDrag(platform: TreePlatform): boolean {
+  const mappingID = platform.mapping?.id ?? null
+  return !platform.active
+    && mappingID !== null
+    && draggingUserID.value !== null
+    && draggingUserSourceKey.value !== null
+    && draggingPendingTransferID.value === null
+    && draggingUserSourceMappingID.value === mappingID
+}
+
+function failedLoadText(state: MappingLoadState): string {
+  return `方案加载失败：${state.message || '未知错误'}。移出后再移入，或在此松手重试`
+}
+
+function unloadedMemberDrop(platform: TreePlatform, group: TreeGroup): { ready: boolean; text: string; tone: string; textTone: string } {
+  const state = platform.mapping ? props.mappingLoadStates?.[platform.mapping.id] : undefined
+  const red = (text: string) => ({ ready: false, text, ...redTone })
+  if (!state || state.status === 'loading') return red('正在加载方案…')
+  if (state.status === 'failed') return red(failedLoadText(state))
+  if (state.status === 'blocked') return red(state.message || '这个方案暂时不能打开')
+  if (props.activeDraftDirty) return red('当前方案有未应用改动，先应用或撤销后再操作其他方案')
+  if (dragCopy.value) return red('同一方案内只能移动；拖到其他方案可复制')
+  if (group.members.some((member) => member.id === draggingUserID.value)) return red('该组已有这个成员')
+  return { ready: true, text: '移动至该组', tone: 'border-emerald-400 bg-emerald-50/80', textTone: 'text-emerald-800' }
+}
+
 function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string; textTone: string } | null {
   if (dragOverGroup.value !== groupKey(platform, group)) return null
   if (!draggingAccountID.value && !draggingUserID.value) return null
+  if (props.draftBusyText) return { text: props.draftBusyText, ...redTone }
   const pendingDrop = pendingTransferDrop(platform, group)
   if (pendingDrop) return { text: pendingDrop.message, tone: pendingDrop.tone, textTone: pendingDrop.textTone }
   const pendingAccount = pendingAccountDrop(platform, group)
@@ -1170,6 +1237,10 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
   }
   if (draggingMember && sourceMappingID === null && draggingUserSourceKey.value !== null && platform.mapping) {
     return { text: '新方案成员暂不支持跨方案拖入已有方案', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
+  }
+  if (draggingMember && isUnloadedSameMappingMemberDrag(platform)) {
+    const state = unloadedMemberDrop(platform, group)
+    return { text: state.text, tone: state.tone, textTone: state.textTone }
   }
   if (!platform.active) {
     if (draggingMember) {
@@ -1225,15 +1296,34 @@ function scheduleGroupExpand(platform: TreePlatform, group: TreeGroup) {
   }, 350)
 }
 
+// Start reading a mapping the dragged member could move inside. A read that
+// was discarded (refresh, failure retried on drop) restarts on the next hover.
+function preloadUnderDrag(platform: TreePlatform) {
+  if (!isUnloadedSameMappingMemberDrag(platform) || !platform.mapping) return
+  if (props.mappingLoadStates?.[platform.mapping.id] === undefined) emit('preload-mapping', platform.mapping)
+}
+
+function overGroup(platform: TreePlatform, group: TreeGroup) {
+  dragOverGroup.value = groupKey(platform, group)
+  updateDragCopy()
+  preloadUnderDrag(platform)
+}
+
 function enterGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
   dragOverGroup.value = groupKey(platform, group)
   updateDragCopy()
+  if (isUnloadedSameMappingMemberDrag(platform) && platform.mapping) {
+    const status = props.mappingLoadStates?.[platform.mapping.id]?.status
+    // Entering again after a failure is the retry.
+    if (status !== 'loading' && status !== 'ready') emit('preload-mapping', platform.mapping)
+  }
   const canAcceptDrag = platform.active || isCrossSchemeMemberTarget(platform)
   if (canAcceptDrag) scheduleGroupExpand(platform, group)
 }
 
 function clearDragState() {
   clearDragExpandTimer()
+  dragOverGroup.value = null
   draggingUserID.value = null
   draggingUserSourceKey.value = null
   draggingAccountID.value = null
@@ -1256,6 +1346,11 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
   const [kind, rawID] = raw.split(':')
   const targetID = Number(rawID)
   if (!targetID) {
+    clearDragState()
+    return
+  }
+  if (props.draftBusyText) {
+    emit('notify', props.draftBusyText)
     clearDragState()
     return
   }
@@ -1390,6 +1485,28 @@ function dropOnGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup)
   }
   if (draggingMember && sourceMappingID === null && draggingUserSourceKey.value !== null && platform.mapping) {
     emit('notify', '新方案成员暂不支持跨方案拖入已有方案。')
+    clearDragState()
+    return
+  }
+  if (draggingMember && isUnloadedSameMappingMemberDrag(platform) && platform.mapping) {
+    const state = props.mappingLoadStates?.[platform.mapping.id]
+    const drop = unloadedMemberDrop(platform, group)
+    if (!drop.ready) {
+      if (!state || state.status === 'loading') emit('notify', '方案还在加载，变绿后再放下')
+      else if (state.status === 'failed') {
+        emit('notify', `${failedLoadText(state)}。已重新开始加载，变绿后再放下`)
+        emit('preload-mapping', platform.mapping)
+      } else emit('notify', drop.text)
+      clearDragState()
+      return
+    }
+    if (targetGroupID === undefined) {
+      emit('notify', '目标分组不存在，请刷新后重试。')
+      clearDragState()
+      return
+    }
+    expandGroup(platform, group)
+    emit('drop-member-unloaded', { mappingID: platform.mapping.id, userID: targetID, targetGroupID: Number(targetGroupID) })
     clearDragState()
     return
   }
@@ -1534,7 +1651,7 @@ function reviewLockedMessage() {
               @mouseleave="cancelHover"
               :data-testid="`tree-group-${platform.mapping?.id ?? 'new'}-${group.index}`"
               @dragenter.prevent="enterGroup($event, platform, group)"
-              @dragover.prevent="dragOverGroup = groupKey(platform, group); updateDragCopy()"
+              @dragover.prevent="overGroup(platform, group)"
               @dragleave="leaveGroup($event, platform, group)"
               @drop="dropOnGroup($event, platform, group)"
             >

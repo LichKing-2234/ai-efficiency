@@ -2825,6 +2825,17 @@ describe('RelayPlanningView', () => {
 				currentMappings = maps
 				return { data: { data: { plan: bFreshPlan().data.data, members: [], groups: [], accounts: [] } } }
 			})
+			if (state === 'late details') {
+				// The confirmation waits for the detail read instead of comparing against an unread baseline.
+				expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+				expect(wrapper.get('[data-testid="diff-details-blocker"]').text()).toContain('还在加载')
+				await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
+				await flushPromises()
+				expect(api.executeRelayReplan).not.toHaveBeenCalled()
+				oldDetails.resolve({ data: { data: { items: [a, b] } } })
+				await flushPromises()
+				expect(wrapper.find('[data-testid="diff-details-blocker"]').exists()).toBe(false)
+			}
 			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
 			await flushPromises()
 			await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
@@ -3224,6 +3235,243 @@ describe('RelayPlanningView', () => {
 		expect(newPlanDiff.text()).toContain('SDK Framework-openai-01')
 		expect(newPlanDiff.text()).toContain('新分组')
 		window.history.replaceState({}, '', '/')
+	})
+
+	describe('dragging a member onto a mapping that is not loaded', () => {
+		const drag = { dataTransfer: { setData: () => {}, effectAllowed: 'move' } }
+		function twoGroups(id: number, name: string, groups: [number, number], users: [number, number]) {
+			const mapping = {
+				...treeMapping(id, name),
+				group_ids: groups,
+				member_assignments: { [String(users[0])]: groups[0], [String(users[1])]: groups[1] },
+			}
+			const assignments = groups.map((groupID, index) => ({
+				...plan.assignments[0], index, target_group_id: groupID, target_group_name: '',
+				user_ids: [users[index]],
+			})) as RelayPlanningAssignment[]
+			return { mapping, assignments }
+		}
+		async function setup(search = '/?view=tree') {
+			window.history.replaceState({}, '', search)
+			const a = twoGroups(9, 'Department Alpha', [101, 102], [1, 2])
+			const b = twoGroups(10, 'Department Beta', [201, 202], [3, 4])
+			const held = deferredValue<ReturnType<typeof treePlanResponse>>()
+			const api = await import('@/api/relayPlanning') as any
+			let betaReads = 0
+			api.previewRelayReplan.mockImplementation((id: number) => {
+				if (id === 10) return ++betaReads === 1 ? held.promise : Promise.resolve(treePlanResponse(b.mapping, b.assignments))
+				return Promise.resolve(treePlanResponse(a.mapping, a.assignments))
+			})
+			const { wrapper } = await mountView([a.mapping, b.mapping])
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-group-toggle-10-0"]').trigger('click')
+			await wrapper.get('[data-testid="tree-group-toggle-10-1"]').trigger('click')
+			return { wrapper, api, a, b, held }
+		}
+		async function hover(wrapper: ReturnType<typeof mount>, groupIndex: number) {
+			const group = wrapper.get(`[data-testid="tree-group-10-${groupIndex}"]`)
+			await group.trigger('dragenter')
+			await group.trigger('dragover')
+			await flushPromises()
+			return group
+		}
+
+		it.each([
+			['/?view=tree', { omit_global_rank: true }],
+			['/?view=tree&safe=0', {}],
+		])('turns the red loading frame green once the mapping is ready and then moves the member (%s)', async (search, request) => {
+			const { wrapper, api, b, held } = await setup(search)
+			try {
+				await wrapper.get('[data-testid="tree-member-3"]').trigger('dragstart', drag)
+				// Picking up the member already starts reading its mapping.
+				expect(api.previewRelayReplan.mock.calls.filter(([id]: [number]) => id === 10)).toEqual([[10, request, expect.any(AbortSignal)]])
+				const group = await hover(wrapper, 1)
+				expect(api.previewRelayReplan.mock.calls.filter(([id]: [number]) => id === 10)).toHaveLength(1)
+				expect(group.text()).toContain('正在加载方案')
+				expect(group.html()).toContain('border-red-300')
+				// The mapping stays unloaded while the pointer is still dragging.
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').element.closest('[data-active="true"]')).toBeNull()
+
+				held.resolve(treePlanResponse(b.mapping, b.assignments))
+				await flushPromises()
+				expect(group.text()).toContain('移动至该组')
+				expect(group.html()).toContain('border-emerald-400')
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').element.closest('[data-active="true"]')).toBeNull()
+
+				await group.trigger('drop', { dataTransfer: { getData: () => 'user:3' } })
+				await flushPromises()
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').element.closest('[data-active="true"]')).not.toBeNull()
+				expect(wrapper.get('[data-testid="tree-group-10-1"]').find('[data-testid="tree-member-3"]').exists()).toBe(true)
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').find('[data-testid="tree-member-3"]').exists()).toBe(false)
+				// The prefetched plan was installed, not read again.
+				expect(api.previewRelayReplan.mock.calls.filter(([id]: [number]) => id === 10)).toHaveLength(1)
+				expect(api.executeRelayReplan).not.toHaveBeenCalled()
+				await wrapper.get('[data-testid="tree-undo"]').trigger('click')
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').find('[data-testid="tree-member-3"]').exists()).toBe(true)
+				expect(wrapper.get('[data-testid="tree-group-10-1"]').find('[data-testid="tree-member-3"]').exists()).toBe(false)
+			} finally {
+				wrapper.unmount()
+				window.history.replaceState({}, '', '/')
+			}
+		})
+
+		it('refuses a drop while the mapping is still loading and explains why', async () => {
+			const { wrapper, a, b, held } = await setup()
+			const warning = vi.spyOn(ElMessage, 'info').mockImplementation(() => undefined as any)
+			try {
+				await wrapper.get('[data-testid="tree-member-3"]').trigger('dragstart', drag)
+				const group = await hover(wrapper, 1)
+				await group.trigger('drop', { dataTransfer: { getData: () => 'user:3' } })
+				await flushPromises()
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining('方案还在加载，变绿后再放下'))
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').element.closest('[data-active="true"]')).toBeNull()
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').find('[data-testid="tree-member-3"]').exists()).toBe(true)
+				held.resolve(treePlanResponse(b.mapping, b.assignments))
+				await flushPromises()
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').find('[data-testid="tree-member-3"]').exists()).toBe(true)
+				expect(a.mapping.id).toBe(9)
+			} finally {
+				wrapper.unmount()
+				window.history.replaceState({}, '', '/')
+			}
+		})
+
+		it('keeps the frame red with the failure reason and does not move anything', async () => {
+			const { wrapper, api, held } = await setup()
+			const warning = vi.spyOn(ElMessage, 'info').mockImplementation(() => undefined as any)
+			try {
+				await wrapper.get('[data-testid="tree-member-3"]').trigger('dragstart', drag)
+				const group = await hover(wrapper, 1)
+				held.reject(Object.assign(new Error('boom'), { response: { data: { message: 'relay timeout' } } }))
+				await flushPromises()
+				expect(group.text()).toContain('加载失败')
+				expect(group.text()).toContain('relay timeout')
+				expect(group.text()).toContain('重试')
+				expect(group.html()).toContain('border-red-300')
+				await group.trigger('drop', { dataTransfer: { getData: () => 'user:3' } })
+				await flushPromises()
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining('relay timeout'))
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').element.closest('[data-active="true"]')).toBeNull()
+				expect(wrapper.get('[data-testid="tree-group-10-0"]').find('[data-testid="tree-member-3"]').exists()).toBe(true)
+				// Dropping on a failed frame starts a fresh read.
+				expect(api.previewRelayReplan.mock.calls.filter(([id]: [number]) => id === 10).length).toBeGreaterThanOrEqual(2)
+			} finally {
+				wrapper.unmount()
+				window.history.replaceState({}, '', '/')
+			}
+		})
+
+		it('does not move after a refresh invalidates the loaded mapping', async () => {
+			const { wrapper, api, a, b, held } = await setup()
+			const warning = vi.spyOn(ElMessage, 'info').mockImplementation(() => undefined as any)
+			try {
+				await wrapper.get('[data-testid="tree-member-3"]').trigger('dragstart', drag)
+				const group = await hover(wrapper, 1)
+				held.resolve(treePlanResponse(b.mapping, b.assignments))
+				await flushPromises()
+				expect(group.text()).toContain('移动至该组')
+				const changed = { ...b.mapping, baseline_revision: 5, updated_at: '2026-12-25T00:00:00Z' }
+				api.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [a.mapping, changed] } } })
+				await treeButton(wrapper, /^Refresh mappings$/).trigger('click')
+				await flushPromises()
+				await group.trigger('drop', { dataTransfer: { getData: () => 'user:3' } })
+				await flushPromises()
+				expect(warning).toHaveBeenCalled()
+				expect(wrapper.get('[data-testid="tree-group-10-1"]').find('[data-testid="tree-member-3"]').exists()).toBe(false)
+			} finally {
+				wrapper.unmount()
+				window.history.replaceState({}, '', '/')
+			}
+		})
+
+		it('aborts the drag read when the page is left', async () => {
+			const { wrapper, api } = await setup()
+			await wrapper.get('[data-testid="tree-member-3"]').trigger('dragstart', drag)
+			const [, , signal] = api.previewRelayReplan.mock.calls.find(([id]: [number]) => id === 10)
+			expect(signal.aborted).toBe(false)
+			wrapper.unmount()
+			expect(signal.aborted).toBe(true)
+			window.history.replaceState({}, '', '/')
+		})
+
+		it('clears the drop frame when the drag is cancelled with Esc or ends outside the window', async () => {
+			const { wrapper } = await setup()
+			try {
+				await wrapper.get('[data-testid="tree-member-3"]').trigger('dragstart', drag)
+				const group = await hover(wrapper, 1)
+				expect(group.text()).toContain('正在加载方案')
+				// Esc and a drop outside the window both end with dragend on the document.
+				document.dispatchEvent(new Event('dragend'))
+				await flushPromises()
+				expect(group.text()).not.toContain('正在加载方案')
+				await wrapper.get('[data-testid="tree-member-3"]').trigger('dragstart', drag)
+				await hover(wrapper, 1)
+				expect(group.text()).toContain('正在加载方案')
+				document.dispatchEvent(Object.assign(new Event('dragleave'), { clientX: 0, clientY: 0 }))
+				await flushPromises()
+				expect(group.text()).not.toContain('正在加载方案')
+			} finally {
+				wrapper.unmount()
+				window.history.replaceState({}, '', '/')
+			}
+		})
+
+		it('tells the operator when a drop arrives while another mapping is opening', async () => {
+			const { wrapper, a, b, held } = await setup()
+			const warning = vi.spyOn(ElMessage, 'info').mockImplementation(() => undefined as any)
+			try {
+				await wrapper.get('[data-testid="tree-group-head-10-0"]').trigger('click')
+				await flushPromises()
+				await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', drag)
+				await wrapper.get('[data-testid="tree-group-9-1"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+				await flushPromises()
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining('方案还在加载，变绿后再放下'))
+				expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-member-1"]').exists()).toBe(true)
+				held.resolve(treePlanResponse(b.mapping, b.assignments))
+				await flushPromises()
+				expect(a.mapping.id).toBe(9)
+			} finally {
+				wrapper.unmount()
+				window.history.replaceState({}, '', '/')
+			}
+		})
+	})
+
+	it('shows account details as unknown instead of adding every account while details load', async () => {
+		window.history.replaceState({}, '', '/?view=tree&safe=0')
+		const mapping = { ...structuredClone(existingMapping), account_pools: [] as any[] }
+		const api = await import('@/api/relayPlanning') as any
+		const heldDetails = deferredValue<{ data: { data: { items: any[] } } }>()
+		api.previewRelayReplan.mockResolvedValue({ data: { data: structuredClone({
+			...plan, mapping_id: 9,
+			assignments: [{ ...plan.assignments[0], target_group_id: 101, target_group_name: 'SDK Framework-openai-01', user_ids: [1] }],
+		}) } })
+		const { wrapper } = await mountView([mapping])
+		api.listRelayGroupMappings.mockImplementation((_provider: unknown, summary: boolean) => summary
+			? Promise.resolve({ data: { data: { items: [mapping] } } }) : heldDetails.promise)
+		try {
+			await treeButton(wrapper, /^Refresh mappings$/).trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await treeButton(wrapper, /^应用改动|^预览改动/).trigger('click')
+			await flushPromises()
+			const diff = wrapper.get('[data-testid="relay-plan-diff"]')
+			expect(diff.text()).toContain('账号信息加载中')
+			expect(diff.text()).not.toContain('0 账号')
+			expect(diff.text()).not.toContain('账号：1 处变化')
+			expect(diff.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+			heldDetails.reject(Object.assign(new Error('details down'), { response: { data: { message: 'details down' } } }))
+			await flushPromises()
+			const failedDiff = wrapper.get('[data-testid="relay-plan-diff"]')
+			expect(failedDiff.text()).toContain('details down')
+			expect(failedDiff.text()).toContain('账号信息暂不可用')
+			expect(failedDiff.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
 	})
 
 })

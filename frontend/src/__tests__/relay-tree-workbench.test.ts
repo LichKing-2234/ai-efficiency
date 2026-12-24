@@ -671,6 +671,42 @@ describe('RelayPlanDiffDialog', () => {
   })
 })
 
+
+describe('RelayPlanDiffDialog account baseline', () => {
+  const unreadMapping = { ...mapping, account_pools: [] as any[] }
+  const mountDialog = (extra: Record<string, unknown> = {}, target = unreadMapping) => mount(RelayPlanDiffDialog, {
+    props: { modelValue: true, plan, mapping: target, providers, ...extra },
+    global: { stubs: { teleport: true } },
+  })
+
+  it('shows an unread account baseline as loading, not as zero accounts with every account added', () => {
+    const wrapper = mountDialog({ detailsLoading: true })
+    expect(wrapper.text()).toContain('账号信息加载中')
+    expect(wrapper.text()).not.toContain('0 账号')
+    expect(wrapper.text()).not.toContain('账号：2 处变化')
+    expect(wrapper.find('[data-testid="account-removal-warning"]').exists()).toBe(false)
+  })
+
+  it('blocks confirmation with a reason while details load or after they fail', async () => {
+    const loading = mountDialog({ detailsLoading: true })
+    expect(loading.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+    expect(loading.get('[data-testid="diff-details-blocker"]').text()).toContain('还在加载')
+    const failed = mountDialog({ detailsError: 'relay unavailable' })
+    expect(failed.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+    expect(failed.get('[data-testid="diff-details-blocker"]').text()).toContain('relay unavailable')
+    await failed.get('[data-testid="confirm-tree-execution"]').trigger('click')
+    expect(failed.emitted('confirm')).toBeUndefined()
+  })
+
+  it('keeps the normal comparison when the baseline accounts were read', async () => {
+    const wrapper = mountDialog({}, mapping)
+    expect(wrapper.text()).toContain('2 账号')
+    expect(wrapper.text()).not.toContain('账号信息加载中')
+    await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
+    expect(wrapper.emitted('confirm')).toHaveLength(1)
+  })
+})
+
 import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
 
 describe('RelayCopyMemberDialog', () => {
