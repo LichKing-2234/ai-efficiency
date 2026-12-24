@@ -68,10 +68,15 @@ invalid stored workflow shape, or an invalid cursor fail authorization closed.
 ## Decision Rules
 
 - Every manual approval and rejection requires a non-empty comment.
-- A non-admin actor must be a current stored candidate for the active step and
-  cannot decide their own request.
-- An administrator may decide only the active step; admin fallback does not
-  permit jumping ahead.
+- The assigned-approval route requires a stored candidate for the active step
+  and forbids deciding one's own request, including for administrators. The
+  admin route can decide the active step even without a matching candidate.
+- An administrator's approval through either route is final. The active step
+  records the decision. Every remaining step, including admin fallback, is
+  marked `satisfied_by_prior_approval` with a reference to that decision.
+  Those steps receive no separate decision, activation, Work Item or notification.
+  The winning transaction clears active approvers and starts the usual Relay
+  reset after commit. Other approvers continue through the configured sequence.
 - Rejection terminates immediately.
 - Only the final winning approval starts Relay reset.
 - Historical version-1 requests remain operable through their single-stage
@@ -177,6 +182,10 @@ The quota-reset workbench has independent requester, assigned-approval, and
 administrator queues. Route entry loads requester history only; hidden queues
 load on first selection. Each queue owns its request/error generation, and an
 authoritative read failure clears stale history for that queue.
+
+When later steps are queued, the administrator's approval dialog explains
+that approval skips those steps and starts the reset immediately. The timeline
+shows satisfied steps without an outstanding admin fallback prompt.
 
 Mutations refresh the source queue, invalidate other affected queues, and force
 a fresh shared Work Items count. Approval/admin badges count only actionable
