@@ -19,6 +19,8 @@ type recoveryProvider struct {
 	*replanRetryProvider
 	groups   []relay.Group
 	accounts []relay.Account
+	// accountWrites counts SetAccountGroupRelationship calls.
+	accountWrites int
 }
 
 type cancelDuringSubscriptionRecoveryProvider struct {
@@ -148,6 +150,7 @@ func (p *recoveryProvider) ListAccountsForPlatform(_ context.Context, platform s
 func (p *recoveryProvider) SetAccountGroupRelationship(_ context.Context, accountID, groupID int64, _ []relay.AccountGroupRelationship, desiredPriority *int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.accountWrites++
 	for index := range p.accounts {
 		if p.accounts[index].ID != accountID {
 			continue

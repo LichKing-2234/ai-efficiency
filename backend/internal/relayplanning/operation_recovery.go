@@ -361,6 +361,31 @@ func recoverGroupStep(ctx context.Context, provider relay.Provider, step *ent.Re
 	return map[string]any{"group_id": group.ID, "name": group.Name}, nil
 }
 
+// accountStepWantedPriority is the Relay priority a recovery or verification
+// must find on one side of an Account step. A removal never leaves a binding on
+// the target side, whatever an older Operation recorded: before the fix a removal
+// stored target_priority 1, and resuming such an interrupted step would have bound
+// the removed Account back.
+func accountStepWantedPriority(step *ent.RelationshipOperationStep, side string) int {
+	if side == "target" && step.Action == "remove" {
+		return 0
+	}
+	return intValue(step.ExpectedResult[side+"_priority"])
+}
+
+// accountStepSatisfied compares one Account relationship with the wanted side.
+// Add and remove steps are membership steps: Relay holds the applied precedence
+// and every reviewed priority is equal, so an Account that already is (or is
+// not) bound is left alone instead of being rewritten to move it to the first
+// position. Other actions, recorded before equal-priority review, keep the exact
+// priority comparison.
+func accountStepSatisfied(step *ent.RelationshipOperationStep, want, observed int) bool {
+	if step.Action == "add" || step.Action == "remove" {
+		return (want > 0) == (observed > 0)
+	}
+	return observed == want
+}
+
 func recoverAccountStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, side, platform string) (map[string]any, error) {
 	reader, readOK := provider.(relay.AccountRelationshipReader)
 	updater, writeOK := provider.(relay.AccountRelationshipUpdater)
@@ -376,9 +401,9 @@ func recoverAccountStep(ctx context.Context, provider relay.Provider, step *ent.
 	if !found {
 		return nil, &ExternalRecoveryBlockerError{ResourceType: "account", ResourceID: accountID, Relationship: step.StepKey}
 	}
-	want := intValue(step.ExpectedResult[side+"_priority"])
+	want := accountStepWantedPriority(step, side)
 	groupID := int64PointerValue(step.TargetGroupID)
-	if accountRelationshipPriority(account.GroupRelationships, groupID) != want {
+	if !accountStepSatisfied(step, want, accountRelationshipPriority(account.GroupRelationships, groupID)) {
 		var desired *int
 		if want > 0 {
 			desired = intPointer(want)
@@ -391,7 +416,7 @@ func recoverAccountStep(ctx context.Context, provider relay.Provider, step *ent.
 			return nil, err
 		}
 		account, found = accountByID(accounts, accountID)
-		if !found || accountRelationshipPriority(account.GroupRelationships, groupID) != want {
+		if !found || !accountStepSatisfied(step, want, accountRelationshipPriority(account.GroupRelationships, groupID)) {
 			return nil, fmt.Errorf("Account relationship readback did not match")
 		}
 	}

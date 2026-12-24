@@ -650,6 +650,65 @@ describe('RelayTreeWorkbench', () => {
 })
 
 describe('RelayPlanDiffDialog', () => {
+  it('blocks confirmation with the server reason while a group keeps members but loses every account', async () => {
+    const emptied = {
+      ...plan,
+      account_pool_blockers: [{ index: 0, target_group_id: 101, member_count: 2, reason: 'target group 101 has 2 member(s) but no Account; add an Account or move its members away' }],
+      assignments: [{ ...plan.assignments[0], desired_accounts: [], accounts: [] }],
+    }
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, plan: emptied, mapping, providers },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.get('[data-testid="account-pool-blocked"]').text()).toContain('仍有成员但没有账号')
+    expect(wrapper.find('[data-testid="account-deactivation-warning"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="account-removal-warning"]').exists()).toBe(false)
+    const button = wrapper.get('[data-testid="confirm-tree-execution"]')
+    expect(button.attributes('disabled')).toBeDefined()
+    await button.trigger('click')
+    expect(wrapper.emitted('confirm')).toBeUndefined()
+  })
+
+  it('blocks confirmation when a pending member transfer lands on a group without accounts', () => {
+    const target = {
+      ...mapping, id: 10, department_name: '目标部门', group_ids: [102], member_assignments: {},
+      account_pools: [{ target_group_id: 102, current: [], desired: [], drift: false }],
+    }
+    const transfer = {
+      id: 'move-1', mode: 'move' as const, userID: 1, userName: '张三',
+      sourceMappingID: 9, sourceMappingName: '基础资源', sourceGroupIndex: 0, sourceGroupName: '基础资源-01',
+      targetMappingID: 10, targetMappingName: '目标部门', targetGroupIndex: 0, targetGroupID: 102, targetGroupName: '目标-01',
+    }
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, plan, mapping, mappings: [mapping, target], providers, pendingTransfers: [transfer] },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.get('[data-testid="account-pool-blocked"]').text()).toContain('目标部门')
+    expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('still allows emptying a pool once every member moves to another group in the same plan', async () => {
+    const twoGroups = { ...mapping, group_ids: [101, 102], member_assignments: { '1': 101, '2': 101 }, account_pools: [{ target_group_id: 101, current: accounts, desired: [], drift: false }, { target_group_id: 102, current: [accounts[0]], desired: [], drift: false }] }
+    const moved = {
+      ...plan,
+      group_count: 2,
+      assignments: [
+        { ...plan.assignments[0], index: 0, target_group_id: 101, target_group_name: '基础资源-01', user_ids: [], desired_accounts: [], accounts: [] },
+        { ...plan.assignments[0], index: 1, target_group_id: 102, target_group_name: '基础资源-02', user_ids: [1, 2], accounts: [accounts[0]] },
+      ],
+    }
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, plan: moved, mapping: twoGroups, providers },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.find('[data-testid="account-pool-blocked"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="account-deactivation-warning"]').exists()).toBe(true)
+    const button = wrapper.get('[data-testid="confirm-tree-execution"]')
+    expect(button.attributes('disabled')).toBeUndefined()
+    await button.trigger('click')
+    expect(wrapper.emitted('confirm')).toHaveLength(1)
+  })
+
   it('shows current vs proposed members, moved users, account changes and confirms', async () => {
     const changedPlan = {
       ...plan,

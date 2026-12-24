@@ -357,6 +357,7 @@ type Plan struct {
 	MappingID                 int                   `json:"mapping_id,omitempty"`
 	RelationshipFingerprint   string                `json:"relationship_fingerprint"`
 	AccountsReviewed          bool                  `json:"accounts_reviewed"`
+	AccountPoolBlockers       []AccountPoolBlocker  `json:"account_pool_blockers,omitempty"`
 	GlobalRankOmitted         bool                  `json:"global_rank_omitted,omitempty"`
 	relationshipSnapshot      relationshipSnapshot
 	executionBlockers         []replanRosterBlocker
@@ -581,6 +582,49 @@ type ExecuteRequest struct {
 	OperationKey                    string `json:"operation_key"`
 	ExpectedRelationshipFingerprint string `json:"expected_relationship_fingerprint"`
 	InitiatedByUserID               int    `json:"-"`
+}
+
+// AccountPoolBlocker names a Target Group that would keep members after the
+// reviewed plan while holding no Account, which Confirm must refuse.
+type AccountPoolBlocker struct {
+	Index           int    `json:"index"`
+	TargetGroupID   int64  `json:"target_group_id,omitempty"`
+	TargetGroupName string `json:"target_group_name,omitempty"`
+	MemberCount     int    `json:"member_count"`
+	Reason          string `json:"reason"`
+}
+
+// AccountPoolBlockedError rejects a reviewed plan before any Relay write.
+type AccountPoolBlockedError struct {
+	Blockers []AccountPoolBlocker
+}
+
+func (e *AccountPoolBlockedError) Error() string {
+	return "a Target Group would keep members without any Account"
+}
+
+// accountPoolBlockers lists every Target Group that still has members after the
+// reviewed plan but holds no Account. Emptying a pool is fine once its members
+// have moved away in the same plan; leaving or sending members to an empty pool
+// is not, because Confirm would deactivate the Group under them.
+func accountPoolBlockers(assignments []Assignment, groupLabels map[int64]string) []AccountPoolBlocker {
+	var blockers []AccountPoolBlocker
+	for _, assignment := range assignments {
+		if len(assignment.UserIDs) == 0 || len(assignment.DesiredAccounts) > 0 {
+			continue
+		}
+		name := fmt.Sprintf("group %d", assignment.Index+1)
+		if assignment.TargetGroupID > 0 {
+			name = "target group " + groupWarningRef(groupLabels, assignment.TargetGroupID)
+		} else if assignment.TargetGroupName != "" {
+			name = fmt.Sprintf("proposed target group %s", assignment.TargetGroupName)
+		}
+		blockers = append(blockers, AccountPoolBlocker{
+			Index: assignment.Index, TargetGroupID: assignment.TargetGroupID, TargetGroupName: assignment.TargetGroupName, MemberCount: len(assignment.UserIDs),
+			Reason: fmt.Sprintf("%s has %d member(s) but no Account; add an Account or move its members away", name, len(assignment.UserIDs)),
+		})
+	}
+	return blockers
 }
 
 type StalePlanError struct {
@@ -1090,6 +1134,13 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		AccountsReviewed:          mapping == nil || mapping.AccountManagementInitialized || assignmentsReviewAccounts(req.Assignments),
 		executionBlockers:         replanBlockers,
 		unavailableTargetGroupIDs: unavailableTargetGroupIDs,
+	}
+	if mapping != nil && plan.AccountsReviewed {
+		plan.AccountPoolBlockers = accountPoolBlockers(assignments, groupLabels)
+		for _, blocker := range plan.AccountPoolBlockers {
+			plan.Warnings = append(plan.Warnings, blocker.Reason)
+		}
+		plan.Warnings = uniqueStrings(plan.Warnings)
 	}
 	assigned := make(map[int]struct{})
 	for _, assignment := range assignments {
@@ -4276,6 +4327,11 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 		differences := replanRosterDifferences(plan.executionBlockers)
 		differences = append(differences, replanUnavailableTargetDifferences(plan.unavailableTargetGroupIDs)...)
 		return nil, &StalePlanError{ExpectedFingerprint: req.ExpectedRelationshipFingerprint, CurrentFingerprint: plan.RelationshipFingerprint, RefreshedPlan: plan, Differences: differences}
+	}
+	if len(plan.AccountPoolBlockers) > 0 {
+		// Refuse before the durable Operation exists, so nothing is written to
+		// Relay and nothing is left to recover.
+		return nil, &AccountPoolBlockedError{Blockers: plan.AccountPoolBlockers}
 	}
 	intentHash, memberIntents, err := buildLegacyReplanIntent(mapping, plan, req)
 	if err != nil {

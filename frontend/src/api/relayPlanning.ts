@@ -78,8 +78,17 @@ export interface RelayPlanningPlan {
 	warnings?: string[]
 	relationship_fingerprint: string
 	accounts_reviewed: boolean
+	account_pool_blockers?: RelayPlanningAccountPoolBlocker[]
 	generated_at: string
   mapping_id?: number
+}
+
+export interface RelayPlanningAccountPoolBlocker {
+	index: number
+	target_group_id?: number
+	target_group_name?: string
+	member_count: number
+	reason: string
 }
 
 export interface RelayPlanningTargetSummary {
