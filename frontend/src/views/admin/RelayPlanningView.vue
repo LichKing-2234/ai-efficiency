@@ -53,6 +53,7 @@ import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkb
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
 import { treeAccountPools } from '@/components/admin/relay-planning/treeAccountPools'
 import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
+import type { MappingLoadState } from '@/components/admin/relay-planning/mappingLoad'
 import type { PendingAccountRetarget, PendingAccountTransfer, PendingAccountTransferPayload, PendingMemberRetarget, PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
 
 // Accounts sharing a target carry no scheduling preference over each other.
@@ -89,11 +90,27 @@ const treeDraftConflict = ref(false)
 const openedTreeMapping = shallowRef<RelayPlanningMapping | null>(null)
 const treeBaselineRefreshing = ref(false)
 const treeDraftBusy = computed(() => treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
+const treeBusyText = computed(() => {
+	if (treePlanLoading.value) return '方案还在加载，变绿后再放下'
+	if (treeApplication.value !== null) return '正在应用改动，请稍候再操作'
+	if (treeBaselineOutdated.value) return '方案基线已更新，请先刷新后再操作'
+	return ''
+})
+// A refused edit must say why. The same conditions used to drop it silently.
+function rejectBusyDraft() {
+	const text = treeBusyText.value
+	if (text) ElMessage.warning(text)
+	return Boolean(text)
+}
 const pagePreviewController = new AbortController()
 let prefetchController = new AbortController()
 const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number; mapping: RelayPlanningMapping }>()
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
 const TREE_PLAN_PREFETCH_TTL = 30_000
+// Reads started while a member is dragged over a mapping that is not open. The
+// plan is installed only when the member lands on a ready mapping.
+const treeMappingLoads = ref<Record<number, MappingLoadState>>({})
+const treeMappingLoadBase = new Map<number, RelayPlanningMapping>()
 const {
 	usage: treeWeekUsage, provider: treeWeekUsageProvider, loading: treeWeekUsageLoading, load: loadWeekUsage,
 } = useRelayTreeWeekUsage()
@@ -586,21 +603,21 @@ function focusTreeMapping(mapping: RelayPlanningMapping) {
 	selectedTreeMappingID.value = mapping.id
 }
 
-async function selectTreeMapping(mapping: RelayPlanningMapping) {
+async function selectTreeMapping(mapping: RelayPlanningMapping): Promise<boolean> {
 	selectedTreeMappingID.value = mapping.id
-	if (treeBaselineOutdated.value && !treeApplication.value) return
+	if (treeBaselineOutdated.value && !treeApplication.value) return false
 	if (activeMappingID.value === mapping.id) {
 		const pending = pendingTreeSelection.value
 		if (pending) {
 			pendingTreeSelection.value = null
 			if (pending.previewStarted) cancelPlanPreview()
 		}
-		return
+		return true
 	}
-	if (pendingTreeSelection.value?.mappingID === mapping.id) return
+	if (pendingTreeSelection.value?.mappingID === mapping.id) return false
 	if (replanLocked(mapping)) {
 		ElMessage.warning(containmentTitle(mapping))
-		return
+		return false
 	}
 	const selection = { mappingID: mapping.id, previewStarted: false }
 	const previousMappingID = activeMappingID.value
@@ -610,16 +627,16 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 	try {
 		const application = treeApplication.value
 		// The confirmed batch refreshes the baseline before this selection is opened.
-		if (application && !await application) return
-		if (pendingTreeSelection.value !== selection || treeBaselineOutdated.value) return
+		if (application && !await application) return false
+		if (pendingTreeSelection.value !== selection || treeBaselineOutdated.value) return false
 		const currentMapping = mappings.value.find((item) => item.id === selection.mappingID)
 		if (!currentMapping) {
 			ElMessage.warning('所选方案已不存在。')
-			return
+			return false
 		}
 		if (replanLocked(currentMapping)) {
 			ElMessage.warning(currentMapping.alignment === 'operating' ? alignmentText(currentMapping) : containmentTitle(currentMapping))
-			return
+			return false
 		}
 		const cached = treePrefetchedPlans.get(currentMapping.id)
 		const cachedPlan = cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, currentMapping)
@@ -627,9 +644,12 @@ async function selectTreeMapping(mapping: RelayPlanningMapping) {
 		const prefetch = application ? undefined : cachedPlan ?? treePrefetchPromises.get(currentMapping.id)
 		selection.previewStarted = true
 		opened = await replan(currentMapping, prefetch)
-		if (pendingTreeSelection.value !== selection) return
+		if (pendingTreeSelection.value !== selection) return false
 		treePrefetchedPlans.delete(currentMapping.id)
+		delete treeMappingLoads.value[currentMapping.id]
+		treeMappingLoadBase.delete(currentMapping.id)
 		if (opened) void loadWeekUsage(form.provider_id)
+		return opened
 	} finally {
 		if (pendingTreeSelection.value === selection) {
 			if (!opened && !treeBaselineOutdated.value) {
@@ -736,6 +756,13 @@ function invalidateTreePrefetch() {
 	prefetchController = new AbortController()
 	treePrefetchPromises.clear()
 	treePrefetchedPlans.clear()
+	treeMappingLoads.value = {}
+	treeMappingLoadBase.clear()
+}
+
+function setTreeMappingLoad(mapping: RelayPlanningMapping, state: MappingLoadState) {
+	treeMappingLoadBase.set(mapping.id, mapping)
+	treeMappingLoads.value = { ...treeMappingLoads.value, [mapping.id]: state }
 }
 
 function prefetchFirstTreeMapping() {
@@ -745,29 +772,124 @@ function prefetchFirstTreeMapping() {
 	if (first) prefetchTreeMapping(first)
 }
 
-function prefetchTreeMapping(target: RelayPlanningMapping) {
-	if (!treeMode.value || pagePreviewController.signal.aborted || treeApplication.value || treeBaselineOutdated.value) return
-	if (activeMappingID.value === target.id || pendingTreeSelection.value?.mappingID === target.id) return
-	if (treePrefetchPromises.has(target.id) || treePrefetchPromises.size >= 2) return
+// Why a mapping cannot be read ahead of time, or null when it can.
+function treePrefetchBlockReason(target: RelayPlanningMapping): string | null {
+	if (!treeMode.value || pagePreviewController.signal.aborted) return '页面已关闭'
+	if (treeApplication.value) return '正在应用改动，请稍候再操作'
+	if (treeBaselineOutdated.value) return '方案基线已更新，请先刷新后再操作'
 	const mapping = mappings.value.find(item => item.id === target.id)
-	if (!mapping || mapping.status !== 'active' || mapping.active_operation || replanLocked(mapping) || relayPlanningHasLegacyRetry(mapping)) return
-	const cached = treePrefetchedPlans.get(mapping.id)
-	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, mapping)) return
+	if (!mapping) return '所选方案已不存在'
+	if (replanLocked(mapping)) return containmentTitle(mapping)
+	if (mapping.status !== 'active' || mapping.active_operation || relayPlanningHasLegacyRetry(mapping)) return '这个方案有未完成的操作，请先点开分组处理'
+	return null
+}
+
+function startTreePrefetch(mapping: RelayPlanningMapping) {
 	const input = canOmitTreeGlobalRank(mapping) ? { omit_global_rank: true } : {}
+	setTreeMappingLoad(mapping, { status: 'loading' })
 	const promise = previewRelayReplan(mapping.id, input, prefetchController.signal).then((response) => {
 		if (treePrefetchPromises.get(mapping.id) !== promise) return null
-		const currentMapping = mappings.value.find((item) => item.id === mapping.id)
-		if (!currentMapping || !matchesTreePrefetchBaseline(mapping, currentMapping)) return null
+		const currentMapping = mappings.value.find(item => item.id === mapping.id)
+		if (!currentMapping || !matchesTreePrefetchBaseline(mapping, currentMapping)) {
+			setTreeMappingLoad(mapping, { status: 'failed', message: '加载期间方案已更新' })
+			return null
+		}
 		const plan = response.data.data ?? null
-		if (plan) treePrefetchedPlans.set(mapping.id, { plan, mapping, at: Date.now() })
+		if (plan) {
+			treePrefetchedPlans.set(mapping.id, { plan, mapping, at: Date.now() })
+			setTreeMappingLoad(mapping, { status: 'ready' })
+		} else {
+			setTreeMappingLoad(mapping, { status: 'failed', message: '服务端没有返回方案内容' })
+		}
 		return plan
-	}).catch(() => {
-		// Prefetch is an optimization; selecting the mapping still retries synchronously.
+	}).catch((err: any) => {
+		// A hover prefetch is an optimization; the drag flow reports the reason.
+		if (treePrefetchPromises.get(mapping.id) === promise) {
+			setTreeMappingLoad(mapping, { status: 'failed', message: err?.response?.data?.message || err?.message || '未知错误' })
+		}
 		return null
 	}).finally(() => {
 		if (treePrefetchPromises.get(mapping.id) === promise) treePrefetchPromises.delete(mapping.id)
 	})
 	treePrefetchPromises.set(mapping.id, promise)
+}
+
+function prefetchTreeMapping(target: RelayPlanningMapping) {
+	if (treePrefetchBlockReason(target) !== null) return
+	if (activeMappingID.value === target.id || pendingTreeSelection.value?.mappingID === target.id) return
+	if (treePrefetchPromises.has(target.id) || treePrefetchPromises.size >= 2) return
+	const mapping = mappings.value.find(item => item.id === target.id)
+	if (!mapping) return
+	const cached = treePrefetchedPlans.get(mapping.id)
+	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, mapping)) return
+	startTreePrefetch(mapping)
+}
+
+// A member is being dragged over (or picked up from) a mapping that is not
+// open. Read its plan ahead of the drop, but install nothing while dragging.
+function preloadTreeMapping(target: RelayPlanningMapping) {
+	const mapping = mappings.value.find(item => item.id === target.id)
+	if (!mapping || activeMappingID.value === mapping.id) return
+	const blocked = treePrefetchBlockReason(mapping)
+	if (blocked !== null) {
+		setTreeMappingLoad(mapping, { status: 'blocked', message: blocked })
+		return
+	}
+	const cached = treePrefetchedPlans.get(mapping.id)
+	if (cached && Date.now() - cached.at < TREE_PLAN_PREFETCH_TTL && matchesTreePrefetchBaseline(cached.mapping, mapping)) {
+		setTreeMappingLoad(mapping, { status: 'ready' })
+		return
+	}
+	if (treePrefetchPromises.has(mapping.id)) {
+		if (treeMappingLoads.value[mapping.id]?.status !== 'loading') setTreeMappingLoad(mapping, { status: 'loading' })
+		return
+	}
+	if (treePrefetchPromises.size >= 2) {
+		// Both read slots are busy: wait for one to finish instead of opening a third.
+		setTreeMappingLoad(mapping, { status: 'loading' })
+		const waiting = [...treePrefetchPromises.values()]
+		void Promise.race(waiting).then(() => setTimeout(() => {
+			if (treeMappingLoads.value[mapping.id]?.status === 'loading' && !treePrefetchPromises.has(mapping.id)) preloadTreeMapping(mapping)
+		}, 0))
+		return
+	}
+	startTreePrefetch(mapping)
+}
+
+async function handleTreeUnloadedMemberDrop(payload: { mappingID: number; userID: number; targetGroupID: number }) {
+	if (rejectBusyDraft()) return
+	const mapping = mappings.value.find(item => item.id === payload.mappingID)
+	if (!mapping) {
+		ElMessage.warning('所选方案已不存在，成员没有移动。')
+		return
+	}
+	const state = treeMappingLoads.value[mapping.id]
+	const base = treeMappingLoadBase.get(mapping.id)
+	if (state?.status !== 'ready' || !base || !sameTreeBaseline(base, mapping)) {
+		ElMessage.warning('方案在加载期间已更新，成员没有移动。请重新拖动。')
+		preloadTreeMapping(mapping)
+		return
+	}
+	if (treeHasPlanChanges.value && activeMappingID.value !== mapping.id) {
+		ElMessage.warning('当前方案有未应用改动，先应用或撤销后再操作其他方案。')
+		return
+	}
+	const opened = await selectTreeMapping(mapping)
+	if (!opened || activeMappingID.value !== mapping.id || !plan.value) {
+		ElMessage.warning('方案没有成功打开，成员没有移动。')
+		return
+	}
+	const target = plan.value.assignments.find(item => Number(item.target_group_id || 0) === payload.targetGroupID)
+	const source = plan.value.assignments.find(item => (item.user_ids ?? []).includes(payload.userID))
+	if (!target || !source) {
+		ElMessage.warning('成员或目标分组已不在这个方案里，没有移动。请刷新后再试。')
+		return
+	}
+	if (source.index === target.index) {
+		ElMessage.info('这个成员已经在这个分组里了。')
+		return
+	}
+	handleTreeDrop({ userID: payload.userID, assignmentIndex: target.index, copy: false })
 }
 
 function cloneJsonState<T>(value: T): T {
@@ -814,6 +936,7 @@ function undoTreeEdit() {
 }
 
 function handleTreeDrop(payload: { userID: number; assignmentIndex: number; copy: boolean }) {
+	if (rejectBusyDraft()) return
 	if (!plan.value || reviewLocked.value) return
 	if (payload.copy) {
 		ElMessage.info('同一方案内成员只能移动；跨方案复制请拖到其他方案的分组。')
@@ -839,6 +962,7 @@ function renameTreeGroup({ mappingId, index, name }: { mappingId: number | null;
 }
 
 function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: number; sourceAssignmentIndex?: number; copy: boolean }) {
+	if (rejectBusyDraft()) return
 	if (!plan.value || reviewLocked.value) {
 		ElMessage.warning('当前方案已锁定，不能移动账号。')
 		return
@@ -873,12 +997,14 @@ function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: nu
 }
 
 function handleTreeRemove(userID: number) {
+	if (rejectBusyDraft()) return
 	if (!plan.value || reviewLocked.value) return
 	if (!pushTreeUndo()) return
 	moveCandidate(userID, null)
 }
 
 function handleTreeRemoveAccount(payload: { accountID: number; assignmentIndex: number }) {
+	if (rejectBusyDraft()) return
 	if (!plan.value || reviewLocked.value) return
 	const assignment = plan.value.assignments.find((item) => item.index === payload.assignmentIndex)
 	if (!assignment || !(assignment.accounts ?? []).some((account) => account.id === payload.accountID)) return
@@ -887,6 +1013,7 @@ function handleTreeRemoveAccount(payload: { accountID: number; assignmentIndex: 
 }
 
 function handleTreeTransfer(payload: Omit<PendingMemberTransfer, 'id'>) {
+	if (rejectBusyDraft()) return
 	const source = mappings.value.find((mapping) => mapping.id === payload.sourceMappingID)
 	const target = mappings.value.find((mapping) => mapping.id === payload.targetMappingID)
 	if (!source || !target) {
@@ -940,6 +1067,7 @@ function clearPendingTransfers() {
 }
 
 function handleTreeTransferAccount(payload: PendingAccountTransferPayload) {
+	if (rejectBusyDraft()) return
 	const mapping = mappings.value.find((item) => item.id === payload.mappingID)
 	if (!mapping) {
 		ElMessage.warning('没有找到目标方案，请刷新后再试。')
@@ -970,6 +1098,7 @@ function handleTreeTransferAccount(payload: PendingAccountTransferPayload) {
 }
 
 function handleTreeRetargetAccountTransfer(payload: PendingAccountRetarget) {
+	if (rejectBusyDraft()) return
 	const index = pendingAccountTransfers.value.findIndex((item) => item.id === payload.id)
 	if (index < 0) return
 	if (!pushTreeUndo(false)) return
@@ -1000,6 +1129,7 @@ function removePendingAccountTransfer(id: string) {
 }
 
 function handleTreeRetargetTransfer(payload: PendingMemberRetarget) {
+	if (rejectBusyDraft()) return
 	const index = pendingTransfers.value.findIndex((item) => item.id === payload.id)
 	if (index < 0) return
 	if (!pushTreeUndo(false)) return
@@ -1162,6 +1292,7 @@ async function confirmWizard() {
 
 async function executeTreeConfirmation() {
 	if (treeSafeMode.value || treeDraftBusy.value || accountSaving.value || !treeConfirmOpen.value) return
+	if (treeDetailsLoading.value || treeDetailsError.value) return
 	const application = applyTreeConfirmation()
 	treeApplication.value = application
 	try {
@@ -2569,9 +2700,14 @@ onBeforeUnmount(() => {
           :week-usage-provider-id="treeWeekUsageProvider"
           :pending-transfers="pendingTransfers"
           :pending-account-transfers="pendingAccountTransfers"
+          :mapping-load-states="treeMappingLoads"
+          :draft-busy-text="treeBusyText"
+          :active-draft-dirty="treeHasPlanChanges"
           @select-mapping="selectTreeMapping"
           @focus-mapping="focusTreeMapping"
           @prefetch-mapping="prefetchTreeMapping"
+          @preload-mapping="preloadTreeMapping"
+          @drop-member-unloaded="handleTreeUnloadedMemberDrop"
           @undo="undoTreeEdit"
           @add-group="addTreeGroup"
           @confirm="requestTreeConfirmation"
@@ -3290,6 +3426,8 @@ onBeforeUnmount(() => {
         :pending-transfers="pendingTransfers"
         :pending-account-transfers="pendingAccountTransfers"
         :read-only="treeSafeMode"
+        :details-loading="treeDetailsLoading"
+        :details-error="treeDetailsError"
         @confirm="executeTreeConfirmation"
         @remove-pending-transfer="removePendingTransfer"
         @remove-pending-account-transfer="removePendingAccountTransfer"
