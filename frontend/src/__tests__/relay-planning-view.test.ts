@@ -2483,6 +2483,55 @@ describe('RelayPlanningView', () => {
 		expect(api.executeRelayReplan).not.toHaveBeenCalled()
 	})
 
+	it('rebuilds a mixed transfer from the destination after a confirmed account removal', async () => {
+		window.history.replaceState({}, '', '/?view=tree&safe=0')
+		const a = treeMapping(9, 'Department Alpha')
+		const first = { ...plan.assignments[0].accounts[0], id: 88, name: 'Account Beta' }
+		const kept = { ...first, id: 89, name: 'Account Gamma' }
+		const b = { ...treeMapping(10, 'Department Beta'), account_management_initialized: true,
+			account_pools: [{ target_group_id: 102, current: [first, kept], desired: [] }] }
+		const api = await import('@/api/relayPlanning') as any
+		let writes = 0
+		api.previewRelayReplan.mockImplementation(async (id: number, request: { assignments?: RelayPlanningAssignment[], member_actions?: object }) => {
+			if (id === a.id) return treePlanResponse(a, request.assignments)
+			const result = treePlanResponse(b, request.assignments)
+			const target = result.data.data.assignments[0]
+			const desired = request.assignments?.[0].desired_accounts
+			target.accounts = desired
+				? [first, kept].filter((account) => desired.some((item) => item.account_id === account.id))
+				: writes ? [kept] : [first, kept]
+			target.desired_accounts = target.accounts.map((account) => ({ account_id: account.id, priority: 1 }))
+			const wouldRestore = writes && request.member_actions && target.accounts.some((item) => item.id === 88)
+			return { data: { data: { ...result.data.data, relationship_fingerprint: 'baseline-' + writes, effects_fingerprint: wouldRestore ? 'restore-account' : 'reviewed' } } }
+		})
+		const { wrapper } = await mountView([a, b])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+			await wrapper.get('[data-testid="tree-group-10-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-account-88"]').trigger('click')
+			await wrapper.get('[data-testid="relay-tree-workbench"]').trigger('keydown', { key: 'Delete' })
+			await flushPromises()
+			await treeButton(wrapper, /^应用改动/).trigger('click')
+			await flushPromises()
+			api.executeRelayReplan.mockImplementation(async (_id: number, request: { assignments?: RelayPlanningAssignment[] }) => {
+				writes++
+				return { data: { data: { plan: treePlanResponse(b, request.assignments).data.data, members: [], groups: [], accounts: [] } } }
+			})
+			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
+			await flushPromises()
+			expect(writes).toBe(2)
+			const transfer = api.executeRelayReplan.mock.calls[1][1]
+			expect(transfer.member_actions['1'].mode).toBe('move_here')
+			expect(transfer.assignments[0].accounts.map((item: { id: number }) => item.id)).toEqual([89])
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
 	it.each(['switching to a prefetched mapping', 'leaving the page', 'target effects change'])('rechecks effects during a confirmed cross-mapping batch (%s)', async (action) => {
 		window.history.replaceState({}, '', '/?view=tree&safe=0')
 		const [a, b] = [treeMapping(9, 'Department Alpha'), treeMapping(10, 'Department Beta')]

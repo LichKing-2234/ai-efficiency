@@ -1351,7 +1351,7 @@ async function applyTreeConfirmation() {
 		return true
 	}
 	if (hasPlanChanges) {
-		const applied = await executeConfirmed(false)
+		const applied = await executeConfirmed(false, pending.length + pendingAccounts.length === 0)
 		if (!applied) return false
 		treeUndoStack.value = []
 		selectedUnmanagedRelayIDs.value = new Set()
@@ -1446,7 +1446,8 @@ async function refreshPageMappings() {
 
 // Review the target plans before confirmation. A cross-mapping write must use
 // the reviewed steps, including their exact source and selected Key set.
-async function previewMemberTransfers(transfers: PendingMemberTransfer[]) {
+async function previewMemberTransfers(transfers: PendingMemberTransfer[], afterWrite = false) {
+	const signal = afterWrite ? undefined : pagePreviewController.signal
 	const reviews = []
 	const grouped = new Map<number, PendingMemberTransfer[]>()
 	for (const transfer of transfers) {
@@ -1455,7 +1456,7 @@ async function previewMemberTransfers(transfers: PendingMemberTransfer[]) {
 		grouped.set(transfer.targetMappingID, list)
 	}
 	for (const [targetMappingID, items] of grouped) {
-		const base = await previewRelayReplan(targetMappingID, {}, pagePreviewController.signal)
+		const base = await previewRelayReplan(targetMappingID, {}, signal)
 		const basePlan = base.data.data
 		if (!basePlan) throw new Error('目标方案预检失败')
 		const assignments = cloneJsonState(basePlan.assignments)
@@ -1479,10 +1480,10 @@ async function previewMemberTransfers(transfers: PendingMemberTransfer[]) {
 			selected_user_ids: selected,
 			assignments,
 			member_actions: memberActions,
-		}, pagePreviewController.signal)
+		}, signal)
 		const planOut = preview.data.data
 		if (!planOut?.relationship_fingerprint) throw new Error('目标方案预检失败')
-		reviews.push({ targetMappingID, planOut, selected, assignments, memberActions })
+		reviews.push({ targetMappingID, planOut, selected, assignments, memberActions, items: cloneJsonState(items) })
 	}
 	return reviews
 }
@@ -1490,19 +1491,15 @@ async function previewMemberTransfers(transfers: PendingMemberTransfer[]) {
 async function applyPendingMemberTransfers(reviews: Awaited<ReturnType<typeof previewMemberTransfers>>, earlierWrite: boolean) {
 	const loading = pagePreviewController.signal.aborted ? null : ElMessage({ message: '正在应用跨方案成员改动…', type: 'info', duration: 0, showClose: false })
 	try {
-		for (const { targetMappingID, planOut: reviewed, selected, assignments, memberActions } of reviews) {
-			let planOut = reviewed
-			// Earlier confirmed writes may have changed the source mapping. Never
-			// substitute a new set of effects for the one shown in this dialog.
-			if (earlierWrite) {
-				const fresh = (await previewRelayReplan(targetMappingID, {
-					selected_user_ids: selected, assignments, member_actions: memberActions,
-				})).data.data
-				if (!fresh?.relationship_fingerprint || fresh.effects_fingerprint !== reviewed.effects_fingerprint
-					|| (!reviewed.effects_fingerprint && fresh.relationship_fingerprint !== reviewed.relationship_fingerprint)) {
-					throw new Error('目标方案的改动已变化。已停止后续操作，请重新核对。')
-				}
-				planOut = fresh
+		for (const review of reviews) {
+			// A previous write may have edited this very destination. Rebuild from
+			// its current bindings so an earlier removal cannot be added back.
+			const next = earlierWrite ? (await previewMemberTransfers(review.items, true))[0] : review
+			const reviewed = review.planOut
+			const { targetMappingID, planOut, selected, assignments, memberActions } = next
+			if (planOut.effects_fingerprint !== reviewed.effects_fingerprint
+				|| (!reviewed.effects_fingerprint && planOut.relationship_fingerprint !== reviewed.relationship_fingerprint)) {
+				throw new Error('目标方案的改动已变化。已停止后续操作，请重新核对。')
 			}
 			await executeRelayReplan(targetMappingID, {
 				provider_id: planOut.provider_id,
@@ -1524,7 +1521,8 @@ async function applyPendingMemberTransfers(reviews: Awaited<ReturnType<typeof pr
 		if (!pagePreviewController.signal.aborted) ElMessage.success('跨方案成员改动已全部应用')
 	} catch (err: any) {
 		if (!pagePreviewController.signal.aborted) {
-			ElMessage.error(err.response?.data?.message || err.message || '跨方案成员改动应用失败')
+			const message = err.response?.data?.message || err.message || '跨方案成员改动应用失败'
+			ElMessage.error(earlierWrite ? '部分改动已生效。' + message : message)
 		}
 	} finally {
 		loading?.close()
@@ -2311,7 +2309,7 @@ async function requestExecution() {
   }
 }
 
-async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
+async function executeConfirmed(refreshAfterWrite = true, notifySuccess = true): Promise<boolean> {
   if (!plan.value) return false
 	try {
 		const outcome = await executeReviewedPlan()
@@ -2331,7 +2329,7 @@ async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
       return false
     }
     if (refreshAfterWrite) await loadMappings().catch(() => {})
-		if (!pagePreviewController.signal.aborted) ElMessage.success(t('relayPlanning.executionFinished'))
+		if (notifySuccess && !pagePreviewController.signal.aborted) ElMessage.success(t('relayPlanning.executionFinished'))
 		return true
   } catch (err: any) {
 		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return false
