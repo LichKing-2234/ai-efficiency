@@ -330,6 +330,8 @@ class AssuranceCLI(Sandbox):
             shutil.copy2(original, deploy / "test")
         shutil.copytree(DEPLOY / "delivery", deploy / "delivery",
                         ignore=shutil.ignore_patterns("__pycache__"))
+        if (DEPLOY / "isolated").exists():
+            shutil.copytree(DEPLOY / "isolated", deploy / "isolated")
         self.git("add", "deploy")
         self.subject = {"version": 1, "scope": "tool", "commit": self.commit("fixture"),
                         "tree": self.git("rev-parse", "HEAD^{tree}"), "tool": tool_version(),

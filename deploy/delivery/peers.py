@@ -109,11 +109,12 @@ def worker_time(value, *, completion):
     return int(at.timestamp()), int((match[2] or "").ljust(9, "0"))
 
 
-def structured_sender(directory, role, source, handle, runtime, at):
+def structured_sender(directory, role, source, handle, runtime, at, *, intake=False):
     # The terminal handle and session live in different namespaces. Only the
     # independently pinned worker-show projection connects them.
     require(re.fullmatch("structworker_" + UUID, handle), "wrong-review-sender")
-    require("mapping" in source and directory is not None and role in ROLES and at is not None,
+    require("mapping" in source and directory is not None and role in (*ROLES, "validator", "judge")
+            and at is not None,
             "missing-worker-mapping")
     try:
         mapping = original(directory, role + ".mapping.json", source["mapping"])
@@ -134,25 +135,42 @@ def structured_sender(directory, role, source, handle, runtime, at):
                                   "startOptions": {"runtime": actual}}, "wrong-worker-runtime")
     start = worker_time(dispatch["dispatchedAt"], completion=False)
     end = worker_time(dispatch["completedAt"], completion=True)
-    require(start <= end and source["opened_at"] <= start[0] <= at <= end[0] <= source["sealed_at"],
+    bound = source["received_at" if intake else "sealed_at"]
+    require(start <= end and source["opened_at"] <= start[0] <= at <= end[0] <= bound,
             "worker-out-of-order")
 
 
-def admitted(message, source, *, directory=None, role=None, at=None):
-    require(message["type"] == "worker_done", "wrong-review-sender")
-    handle = identifier(message["from"])
+def worker_message(message):
+    """Read Orca's full native row without rewriting or re-encoding the original."""
+    if "from" in message:
+        require(message.get("from_handle", message["from"]) == message["from"], "wrong-review-sender")
+        return identifier(message["from"]), message["payload"]
+    # Only the structured form has an independent worker-show binding.
+    run = identifier(message.get("run_id"))
+    handle = identifier(message.get("from_handle"))
+    require(re.fullmatch("run_[a-z0-9_-]+", run) and message.get("to_handle") == "run:" + run
+            and re.fullmatch("structworker_" + UUID, handle)
+            and re.fullmatch("msg_[a-z0-9_-]+", identifier(message.get("id"))), "wrong-review-sender")
     payload = message["payload"]
+    return handle, decode(payload.encode()) if type(payload) is str else payload
+
+
+def admitted(message, source, *, directory=None, role=None, at=None, intake=False):
+    require(message["type"] == "worker_done", "wrong-review-sender")
+    handle, payload = worker_message(message)
     require(payload["outcome"] == "succeeded"
             and all(payload[k] == source[k] for k in ("taskId", "dispatchId", "reportPath")),
             "wrong-review-receipt")
-    runtime = payload["workerSettings"]["runtime"]
-    require(runtime["source"] == "admitted", "unadmitted-runtime")
+    settings = payload.get("workerSettings")
+    require(type(settings) is dict and type(settings.get("runtime")) is dict, "unadmitted-runtime")
+    runtime = settings["runtime"]
+    require(runtime.get("source") == "admitted", "unadmitted-runtime")
     identifier(runtime["effort"])
     model = identifier(runtime["model"])
     require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model)
             and model not in ("default", "auto", "unknown"), "unresolved-model")
     if handle.startswith("structworker_"):
-        structured_sender(directory, role, source, handle, runtime, at)
+        structured_sender(directory, role, source, handle, runtime, at, intake=intake)
     else:
         require("mapping" not in source and session(handle) == session(source["session"]),
                 "wrong-review-sender")
@@ -189,8 +207,11 @@ def check_dispatch(source):
             and re.fullmatch(r"ctx_[a-z0-9_-]+", identifier(source["dispatchId"])), "invalid-review-source")
 
 
-def check_source_record(source):
-    fields(source, "session taskId dispatchId reportPath opened_at sealed_at receipt report", "mapping")
+def check_source_record(source, *, intake=False):
+    if intake:
+        fields(source, "session taskId dispatchId reportPath opened_at received_at receipt report mapping")
+    else:
+        fields(source, "session taskId dispatchId reportPath opened_at sealed_at receipt report", "mapping")
     # Purely lexical. Never stat or resolve a path supplied by a worker.
     path = identifier(source["reportPath"])
     check_dispatch(source)
@@ -199,13 +220,13 @@ def check_source_record(source):
     return source
 
 
-def check_report(report, source, subject):
+def check_report(report, source, subject, *, intake=False):
     require(canonical(report["subject"]) == canonical(subject)
             and session(report["session"]) == session(source["session"])
             and all(report[k] == source[k] for k in ("taskId", "dispatchId")),
             "wrong-review-report")
     require(instant(source["opened_at"]) <= instant(report["at"])
-            <= instant(source["sealed_at"]), "review-out-of-order")
+            <= instant(source["received_at" if intake else "sealed_at"]), "review-out-of-order")
 
 
 def check_initial(report, source, implementation, challenge, *, renewed, acceptance, completed):
@@ -227,12 +248,13 @@ def distinct_sources(sources, senders):
 
 
 def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, acceptance=None,
-                  started=0, completed=0, renewed=False, review_observations=None, evidence=None):
+                  started=0, completed=0, renewed=False, review_observations=None, evidence=None,
+                  private_order=False):
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
             and not directory.resolve().is_relative_to(ROOT.parent.parent), "unsafe-review-directory")
     index = original(directory, "index.json", anchor)
-    fields(index, "version subject round sources shared_at decision")
+    fields(index, "version subject round sources shared_at decision" + (" validator" if private_order else ""))
     require(type(index["version"]) is int and index["version"] == 1
             and canonical(index["subject"]) == canonical(subject) and index["round"] == challenge,
             "wrong-review-round")
@@ -242,12 +264,13 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
     pairs = evidence if evidence is not None else ReviewEvidence(subject["tool"])
     for role in ROLES:
         source = check_source_record(sources[role])
+        require(not private_order or "mapping" in source, "missing-worker-mapping")
         receipt = original(directory, role + ".done.json", source["receipt"])
         report = original(directory, role + ".report.json", source["report"])
         check_report(report, source, subject)
         require(source["sealed_at"] < shared, "review-out-of-order")
         models[role] = admitted(receipt, source, directory=directory, role=role, at=report["at"])
-        senders.add(receipt["from"])
+        senders.add(worker_message(receipt)[0])
         if role == "implementation":
             require(report["at"] >= started, "review-before-start")
             continue
@@ -257,14 +280,38 @@ def check_reviews(directory, anchor, subject, challenge, *, checks=CHECKS, accep
         findings.update((role, key) for key in ids)
 
     distinct_sources(sources, senders)
-    # Two distinct admitted models also imply at least one differs from implementation.
+    # The ordinary v1 index has three sources. A private order independently
+    # reopens the fourth worker's native message, process mapping and report.
     require(models["first"] != models["second"], "same-review-model")
+    if private_order:
+        validator = check_source_record(index["validator"])
+        require("mapping" in validator and acceptance is not None, "missing-worker-mapping")
+        receipt = original(directory, "validator.done.json", validator["receipt"])
+        report = original(directory, "validator.report.json", validator["report"])
+        fields(report, "session taskId dispatchId subject at request round acceptance measurements verdict checks")
+        check_report(report, validator, subject)
+        require(validator["opened_at"] >= max(shared, completed) and report["round"] == challenge
+                and canonical(report["acceptance"]) == canonical(acceptance)
+                and digest(report["request"]) and digest(report["measurements"]) and report["verdict"] == "accept"
+                and type(report["checks"]) is dict and report["checks"].keys() == set(checks),
+                "wrong-acceptance-receipt")
+        for key, item in report["checks"].items():
+            fields(item, "positive negative check observed side_effects")
+            require(all(item[sign] == checks[key][sign] for sign in ("positive", "negative"))
+                    and len({review_text(item[k]) for k in ("check", "observed", "side_effects")}) == 3,
+                    "wrong-acceptance-receipt")
+        models["validator"] = admitted(receipt, validator, directory=directory, role="validator", at=report["at"])
+        senders.add(worker_message(receipt)[0])
+        distinct_sources(dict(sources, validator=validator), senders)
+        require(len(set(models.values())) == 4, "same-review-model")
     decision = original(directory, "decision.json", index["decision"])
     fields(decision, "subject round reports at verdict evidence resolutions" +
            (" acceptance" if acceptance is not None else ""))
     if acceptance is not None:
         require(decision["acceptance"] == acceptance and instant(decision["at"]) >= completed,
                 "wrong-acceptance-receipt")
+    if private_order:
+        require(validator["sealed_at"] <= decision["at"], "review-out-of-order")
     require(canonical(decision["subject"]) == canonical(subject) and decision["round"] == challenge
             and decision["reports"] == {k: s["report"] for k, s in sources.items()}
             and instant(decision["at"]) >= shared and decision["verdict"] == "accept"

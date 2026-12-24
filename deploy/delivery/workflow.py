@@ -11,7 +11,7 @@ from .common import (MAX_AGE, PLATFORMS, ROOT, acceptance_artifact, canonical, c
 from .experiments import ResponseIndex
 from .flow_checks import equal, verify_assurance, verify_expiry
 from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_reviews,
-                    check_source_record, distinct_sources, review_content, review_text, session)
+                    check_source_record, distinct_sources, review_content, review_text, session, worker_message)
 from .provenance import graph
 from .resources import resource_records
 
@@ -28,12 +28,13 @@ def revision(repo, oid):
     return parts[1], parts[2:]
 
 
-def manifest(obj, repo):
-    fields(obj, "version id lane release workspace authority scm node source main intent before")
+def manifest(obj, repo, *, private=False):
+    fields(obj, "version id lane release workspace authority scm node source main intent before"
+           + (" control" if private else ""))
     digest(obj["authority"])
     identifier(obj["node"])
     require(type(obj["version"]) is int and obj["version"] == 1, "order-version")
-    require(obj["lane"] in ("test", "handoff") and identifier(obj["id"])
+    require(obj["lane"] in (("private", "public-rehearsal") if private else ("test", "handoff")) and identifier(obj["id"])
             and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identifier(obj["scm"]))
             and platform_tag(obj["release"]), "invalid-flow-release")
     source = fields(obj["source"], "commit tree tool criteria")
@@ -114,8 +115,9 @@ def reserve_review(run, evidence, *, texts=(), entries=()):
     run.recheck_reviews()  # A whole JSON field can also explain earlier digests.
 
 
-def implementation(run):
-    r = run.external("implement", {"assurance": run.references["assure"]})
+def implementation(run, repair=None):
+    r = (run.external("repair", repair) if repair else
+         run.external("implement", {"assurance": run.references["assure"]}))
     candidate = fields(r.data, "commit tree session taskId dispatchId")
     check_dispatch(candidate)
     repo, intent = run.repo, run.order["intent"]
@@ -124,6 +126,12 @@ def implementation(run):
             and revision(repo, head)[0] == commit(candidate["tree"]), "wrong-application-tree")
     history = graph(repo, intent["previous_release"]["commit"], head, intent["base"], run.checkout)
     require(history["covered"] and history["base_right"] > 0, "candidate-does-not-extend-base")
+    if repair:
+        # Public retries keep rejected commits local. Only the newly reviewed
+        # tree directly above the authorized control overlay can be published.
+        parent = intent["base"] if run.native and run.order["lane"] == "public-rehearsal" else repair["previous"]
+        require(head != repair["previous"] and candidate["tree"] != repair["tree"]
+                and revision(run.repo, head)[1] == [parent], "wrong-repair")
     require(r.actor == fingerprint(session(candidate["session"])), "wrong-flow-actor")
     run.scope.update(candidate=head, tree=candidate["tree"])
     return r
@@ -141,8 +149,11 @@ class Reviews(NamedTuple):
 def review_source(run, directory, role, source, subject, actor, sent, at, retained=False):
     check_source_record(source)
     require(actor == fingerprint(session(source["session"])), "wrong-review-sender")
+    native_review = run.native and role != "implementation"
     require(type(source["opened_at"]) is type(source["sealed_at"]) is int
-            and sent <= source["opened_at"] <= source["sealed_at"] <= at, "review-out-of-order")
+            and sent <= source["opened_at"] <= source["sealed_at"]
+            and (at <= source["sealed_at"] <= at + MAX_AGE if native_review else source["sealed_at"] <= at),
+            "review-out-of-order")
     run.bind(source)
     docs = {}
     for name, key in (("done", "receipt"), ("report", "report"), ("mapping", "mapping")):
@@ -153,16 +164,19 @@ def review_source(run, directory, role, source, subject, actor, sent, at, retain
     report = docs["report"]
     check_report(report, source, subject)
     model = admitted(docs["done"], source, directory=directory, role=role, at=report["at"])
-    payload = docs["done"]["payload"]
+    sender, payload = worker_message(docs["done"])
     settings = payload["workerSettings"]
     run.bind(payload, settings, settings["runtime"])
     if "mapping" in docs:
         mapping = docs["mapping"]
+        if native_review:
+            from .peers import worker_time
+            require(worker_time(mapping["dispatch"]["completedAt"], completion=True)[0] == at,
+                    "review-out-of-order")
         options = mapping["worker"]["startOptions"]
         run.bind(mapping["dispatch"], mapping["worker"], mapping["terminalResource"], options, options["runtime"])
     # A renewal can cite the implementation again, but a completed
     # dispatch still names the same task, session and admitted process.
-    sender = docs["done"]["from"]
     worker = session(source["session"])
     identity = (source["taskId"], worker, sender if "mapping" in docs else None)
     require(run.review_dispatches.setdefault(source["dispatchId"], identity) == identity, "wrong-worker-dispatch")
@@ -179,10 +193,11 @@ def reviews(run, author, previous=None, after=None):
     suite_hash, challenge = digest(data["suite"]), digest(data["round"])
     run.original(challenge)
     run.fact(suite_hash, origin=run.application_facts)
-    raw = run.track(run.root / "suite.json", suite_hash)
+    directory = run.root / ("reviews-" + challenge[7:])
+    run.suite_path = (directory if run.native else run.root) / "suite.json"
+    raw = run.track(run.suite_path, suite_hash)
     subject = dict(version=1, scope="application", criteria=suite_hash, tool=run.source["tool"],
                    commit=run.scope["candidate"], tree=run.scope["tree"])
-    directory = run.root / ("reviews-" + challenge[7:])
     suite = frozen_suite(raw, suite_hash, run.source, start=run.scope["start"],
                          candidate=subject["commit"], tree=subject["tree"])
     requirements = suite["requirements"]
@@ -205,17 +220,40 @@ def reviews(run, author, previous=None, after=None):
     if previous:
         equal(subject, previous.subject)
         equal(original, previous.sources["implementation"])
-    _, _, sender = review_source(run, directory, "implementation", original, subject, author.actor,
-                                 author.sent, frozen.at, retained=bool(previous))
+    _, implementation_model, sender = review_source(run, directory, "implementation", original, subject,
+                                                    author.actor, author.sent, frozen.at, retained=bool(previous))
     sources, actors = {"implementation": original}, {author.actor, frozen.actor}
-    senders, models = {sender}, set()
+    senders, models = {sender}, {implementation_model} if run.native else set()
+    run.findings = {}
     if previous:
         actors.update(previous.actors)
-    for role in ("first", "second"):
+    def request(role):
         # Only the common frozen inputs cross the blind-review boundary.
         reply = run.external("review-" + role, {"subject": subject, "freeze": frozen.anchor},
                              independent=actors)
+        actors.add(reply.actor)
+        return reply
+
+    roles = ("first", "second")
+    if run.native:
+        # The two private jobs have separate originals and separate authority
+        # seals. Only then does one durable release open the common directory.
+        replies = {role: request(role) for role in roles}
+        references = {role: reply.anchor for role, reply in replies.items()}
+        release = run.external("share-reviews", references, independent=actors)
+        equal(release.data, dict(references, shared_at=release.at))
+        marker = dict(round=challenge, sources={role: reply.data["source"] for role, reply in replies.items()},
+                      released=release.sent)
+        path = directory / "shared.json"
+        run.track(path, sha256(canonical(marker) + b"\n"))
+        require(int(path.lstat().st_mtime) == release.at, "review-out-of-order")
+        run.bind(marker)
+        run.scope.update(shared_at=release.at)
+    for role in roles:
+        reply = replies[role] if run.native else request(role)
         src = fields(reply.data, "source")["source"]
+        if run.native:
+            require(src["sealed_at"] < release.at, "review-out-of-order")
         report, model, sender = review_source(run, directory, role, src, subject, reply.actor,
                                               reply.sent, reply.at)
         sources[role] = src
@@ -224,12 +262,13 @@ def reviews(run, author, previous=None, after=None):
         check_initial(report, src, original, challenge, renewed=bool(previous),
                       acceptance=args.get("acceptance"), completed=after)
         review_content(report, requirements, evidence, role)
+        if report["findings"]:
+            run.findings[role] = report["findings"]
         run.bind(report["checks"], *report["checks"].values(), origin=run.application_facts)
         run.review_rounds[challenge] = evidence
         reserve_review(run, evidence, entries=report["findings"])
         require(model not in models, "same-review-model")
         models.add(model)
-        actors.add(reply.actor)
     run.bind(sources)
     return Reviews(subject, sources, actors, directory, raw, after or 0)
 
@@ -251,16 +290,23 @@ def build(run, author, raw):
                              independent={builder.actor, author.actor})
     data = fields(inspector.data, "artifact order")
     equal(data["artifact"], artifact)
-    order = validate_order(data["order"])
+    order = validate_order(data["order"], colima=bool(run.native))
     require(order["target"] == target and order["candidate"] == artifact["commit"]
             and order["previous_release"] == run.order["intent"]["previous_release"]
             and order["image"] == images[target["platform"]] and order["suite"] == run.scope["suite"]
-            and order["start"] == run.scope["start"] and "admission" in order,
+            and order["start"] == run.scope["start"],
             "wrong-application-order")
     require(("distribution" in order) == (len(images) == 2), "wrong-distribution")
     # v1 reserves both facts and sources. The previous release is already
     # bound at start. Only the registry mapping introduces a new original.
-    run.bind(order, order["admission"], *resource_records(order["probe"]))
+    if run.native:
+        require(order["colima"] == run.native.site and order["environment"] == run.scope["environment"]
+                and order["fixture"] == run.scope["fixture"], "wrong-local-environment")
+        run.bind(order, order["colima"])
+        run.scope.update(build=builder.anchor, index=artifact["index"], build_id=artifact["build"])
+    else:
+        require("admission" in order, "wrong-application-order")
+        run.bind(order, order["admission"], *resource_records(order["probe"]))
     run.fact(*(reserved(order) - set(source_evidence(order))))
     run.fact(*application_artifacts(order, acceptance_artifact(order)), origin=run.application_facts)
     if len(images) == 2:
@@ -305,6 +351,24 @@ def check_observation_time(r):
 
 def plan(run, order):
     reply = run.external("observe", {"challenge": order["start"]})
+    if run.native:
+        from .local_acceptance import assessment
+        data = fields(reply.data, "live export")
+        check_observation_time(reply)
+        live_proofs(run, data["live"])
+        export = data["export"]
+        run.bind(export, export["available"])
+        run.original(data["live"]["evidence"])
+        run.original(export["evidence"])
+        resources = assessment(order, export)
+        run.fact(resources["snapshot"])
+        install = run.cli("plan", files=dict(order=order, **data))
+        baseline = install["baseline"]
+        equal(baseline["resources"], resources)
+        require(not install["offline"] and baseline["live"] == data["live"]["evidence"]
+                and baseline["export"] == export["evidence"] and install["order"] == run.scope["order"]
+                and install["site"] == fingerprint(run.native.site), "wrong-plan-evidence")
+        return dict(plan=install["head"], site=install["site"], after=install["admission_after"]), data
     data = observations(run, order, reply)
     check_observation_time(reply)
     common = {"order": order}
@@ -324,6 +388,14 @@ def plan(run, order):
 
 
 def admission(run, order, request, renewed=False):
+    if run.native:
+        require(not renewed, "unsupported-native-action")
+        proof = run.external("verify-local", request, independent={run.native.actor("build")})
+        require(proof.sent <= proof.data["observed_at"] <= proof.at, "stale-flow-observation")
+        run.original(proof.data["evidence"])
+        run.cli("admission", files=dict(order=order, receipt=proof.data))
+        run.scope.update(local_verification=proof.anchor)
+        return proof.actor
     dry = run.external("renew-dry-run" if renewed else "dry-run", request, human=True)
     require(dry.sent <= dry.data["observed_at"] <= dry.at, "stale-flow-observation")
     run.bind_rows(dry.data["checks"])
@@ -406,7 +478,12 @@ def validate(run, order, suite, review, measurements):
     run.bind(acceptance, measured)
     proof = run.external("independent-check", {"acceptance": acceptance, "measurements": measured},
                          independent=review.actors | testers)
-    data = fields(proof.data, "acceptance measurements checks")
+    data = fields(proof.data, "acceptance measurements checks" + (" model source" if run.native else ""))
+    if run.native:
+        report, model, _ = review_source(run, review.directory, "validator", data["source"], review.subject,
+                                         proof.actor, proof.sent, proof.at)
+        require(model == data["model"] == run.native.config["workers"]["validator"]["model"]
+                and report["measurements"] == data["measurements"], "wrong-worker-runtime")
     equal(data["acceptance"], acceptance)
     require(data["measurements"] == fingerprint(measured), "wrong-acceptance-receipt")
     checks(run, suite, data["checks"])
@@ -433,6 +510,9 @@ def adjudicate(run, order, suite, review, acceptance, validation):
     run.original(anchor)
     index = original_document(run, directory / "index.json", anchor)
     equal(index["sources"], sources)
+    if run.native:
+        equal(index["shared_at"], run.scope["shared_at"])
+        equal(index["validator"], validation.data["source"])
     run.original(index["decision"])
     record = original_document(run, directory / "decision.json", index["decision"])
     require(decision.sent <= record["at"] <= decision.at, "review-out-of-order")
@@ -440,13 +520,13 @@ def adjudicate(run, order, suite, review, acceptance, validation):
     reviews = check_reviews(directory, anchor, subject, run.scope["round"],
                             checks=suite["requirements"], acceptance=acceptance, started=run.opened,
                             completed=after or validation.sent, renewed=bool(after),
-                            evidence=evidence)
+                            evidence=evidence, private_order=bool(run.native))
     run.review_rounds[run.scope["round"]] = evidence
     run.bind(record["reports"], reviews, reviews["models"])
     run.bind(record["evidence"], origin=run.application_facts)
     resolutions = record["resolutions"]
     reserve_review(run, evidence, texts=(item["reason"] for item in resolutions), entries=resolutions)
-    opts = dict(run.source, application=str(run.root / "suite.json"), reviews=str(directory),
+    opts = dict(run.source, application=str(run.suite_path), reviews=str(directory),
                 anchor=anchor, round=run.scope["round"], repo=str(run.repo), state=str(run.v1))
     assure(run, opts, files={"order": order},
            application=dict(subject=subject, reviews=reviews, application_receipt=acceptance))
@@ -482,6 +562,20 @@ def ci_report(run, receipt, trigger, since, previous=None):
 def integrate(run, author):
     scope = run.scope
     source = dict(repository=scope["scm"], base=scope["main"], head=scope["candidate"], tree=scope["tree"])
+    integration = "main"
+    if run.native:
+        c = run.order["control"]
+        integration = c["integration"]
+        initial = dict(repository=scope["scm"], branch=integration, base=scope["main"],
+                       tree=revision(run.repo, scope["main"])[0], protection=c["protection"])
+        seeded = run.external("seed-integration", initial)
+        equal(seeded.data, initial)
+        run.scope.update(seed=seeded.anchor)
+        source.update(base_ref=integration, head_ref=c["branch"])
+        proposed = dict(source, branch=c["branch"])
+        pushed = run.external("push-branch", proposed)
+        equal(pushed.data, proposed)
+        run.scope.update(push=pushed.anchor)
     pr = run.external("open-pr", source, human=True)
     number = pr.data["number"]
     require(type(number) is int and number > 0, "wrong-flow-pr")
@@ -502,13 +596,15 @@ def integrate(run, author):
             ((landed["method"] == "squash" and parents == [source["base"]]) or
              (landed["method"] == "fast-forward" and landed["commit"] == source["head"])),
             "wrong-integration")
-    push = dict(event="push", ref="refs/heads/main", repository=scope["scm"],
+    push = dict(event="push", ref="refs/heads/" + integration, repository=scope["scm"],
                 before=source["base"], after=landed["commit"], tree=tree)
     post = run.external("main-ci", dict(main=current.anchor, trigger=push),
                         independent={author.actor, merge.actor})
     ci_report(run, post, push, merge.sent, pr_run)
     run.scope.update(integrated=landed["commit"], main_receipt=current.anchor,
                      pr_ci=ci.anchor, main_ci=post.anchor)
+    if run.native:
+        run.scope.update(pr=pr.anchor, number=number, merge=merge.anchor)
 
 
 def previous_release(run, previous, *, received=None):
@@ -635,30 +731,87 @@ def publish(run, author, order, suite, until, excluded):
                 integrated=run.scope["integrated"], image=order["image"])
 
 
+def starting_observation(run, intent):
+    if not run.native:
+        return run.order["before"]
+    args = dict(local=run.order["control"]["local"], target=intent["target"],
+                previous_release=intent["previous_release"], required=run.native.site["capacity"])
+    public = run.order["lane"] == "public-rehearsal"
+    if public:
+        args["baseline"] = run.native.baseline
+    check = run.external("preflight", args)
+    proof = fields(check.data, "local target observed_at available isolated vacant" + (" baseline" if public else ""))
+    if public:
+        equal(proof["baseline"], args["baseline"])
+    from .local_acceptance import capacity
+    capacity(args["required"], proof["available"])
+    run.bind(proof["available"])
+    require(proof["local"] == args["local"] and proof["target"] == args["target"]
+            and proof["isolated"] is proof["vacant"] is True
+            and type(proof["observed_at"]) is int and check.sent <= proof["observed_at"] <= check.at,
+            "unsafe-local-environment")
+    result = run.external("provision", dict(args, preflight=check.anchor),
+                          independent={check.actor}, until=proof["observed_at"] + MAX_AGE)
+    require(result is not None, "expired-local-preflight")
+    observed = fields(result.data, "local target observed_at before environment fixture" +
+                      (" comparison" if public else ""))
+    require(observed["local"] == args["local"] and observed["target"] == args["target"]
+            and type(observed["observed_at"]) is int and result.sent <= observed["observed_at"] <= result.at
+            and observed["before"]["observed_at"] == observed["observed_at"], "wrong-local-environment")
+    environment, fixture = digest(observed["environment"]), digest(observed["fixture"])
+    require(environment != fixture, "wrong-local-environment")
+    run.fact(environment, fixture, origin=run.application_facts)
+    run.scope.update(provision=result.anchor, site=run.native.site, environment=environment, fixture=fixture)
+    if public:
+        from .public_baseline import compare
+        expected = {k: args["baseline"][k] for k in ("commit", "image")}
+        before = observed["before"]
+        require(before["managed"] == expected and before["running"]
+                and all(all(row[k] == v for k, v in expected.items()) for row in before["running"]),
+                "wrong-red-runtime")
+        compare(run, observed)
+    return observed["before"]
+
+
 def deliver(run):
     intent = run.order["intent"]
     run.fact(*tool_material(read(CRITERIA), frames=True), origin=run.tool_facts)
     run.fact(*(reserved(intent) - set(source_evidence(intent))))
     run.fact(intent["previous_release"]["image"], origin=run.application_facts)
     run.bind(intent, intent["target"], intent["previous_release"])
-    live_proofs(run, run.order["before"])
     run.original(intent["previous_release"]["evidence"])
     if run.previous_at_open:
         previous_release(run, intent["previous_release"])
     else:
         run.receive_previous()
-    run.original(run.order["before"]["evidence"])
-    start = run.cli("start", files={"order": intent, "live": run.order["before"]})
+    before = starting_observation(run, intent)
+    live_proofs(run, before)
+    run.original(before["evidence"])
+    start = run.cli("start", files={"order": intent, "live": before})
     run.scope.update(start=start["head"])
     assure(run, dict(run.source, offline=True))
     author = implementation(run)
     review = reviews(run, author)
+    while run.native and run.findings:
+        # No build, business write or PR yet. Keep the old candidate, raw
+        # reports and suite immutable. The same v1 start covers each revision.
+        require(run.scope["attempt"] < run.order["control"]["repairs"], "repair-budget-exhausted")
+        run.scope["attempt"] += 1
+        repair = dict(previous=run.scope["candidate"], tree=run.scope["tree"],
+                      round=run.scope["round"], findings=run.findings)
+        author = implementation(run, repair)
+        for key in ("round", "suite", "shared_at"):
+            del run.scope[key]
+        review = reviews(run, author)
     order, suite, excluded = build(run, author, review.raw)
     request, initial = plan(run, order)
     excluded.add(admission(run, order, request))
     measurements = exercise(run, order, suite, review.actors)
     validate(run, order, suite, review, measurements)
     integrate(run, author)
+    if run.native:
+        from .promotion import finish_private
+        return finish_private(run, order, suite, excluded | review.actors)
     while True:
         expires, observers = readiness(run, order, excluded)
         until = gate(run, order, expires, initial)

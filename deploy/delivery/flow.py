@@ -62,11 +62,22 @@ def frame(raw):
     return data
 
 
-def check_receipt(record, key, permit, actor):
+def check_receipt(record, key, permit, actor, *, worker=False):
     # Bind the envelope only. A failed or unknown result still belongs to this action.
-    fields(record, "request approval actor started_at at evidence outcome data")
+    fields(record, "request approval actor started_at at evidence outcome data" + (" worker" if worker else ""))
     require(record["request"] == key and record["approval"] == permit
             and record["actor"] == actor, "wrong-flow-receipt")
+
+
+def clock_refusal(stops, head):
+    """A definite expiry belongs to the stopped prefix, even after a clock rollback."""
+    for entry in reversed(stops.events):
+        if entry["action"] != "reply" or entry["data"]["head"] != head:
+            break
+        reason = entry["data"]["reason"]
+        if reason in ("stale-flow-receipt", "expired-private-grant"):
+            return reason
+    return None
 
 
 def check_idle(sock):
@@ -112,12 +123,24 @@ class Receipt(NamedTuple):
     at: int
 
 
+def initial_scope(order, anchor, checkout, native):
+    scope = {k: order[k] for k in ("version", "lane", "id", "source", "release", "main",
+                                    "authority", "scm", "node")}
+    scope.update(anchor=anchor, target=order["intent"]["target"], base=order["intent"]["base"], repo=checkout)
+    if native:
+        scope.update(control=fingerprint(order["control"]), grant=native.grant, attempt=0)
+    return scope
+
+
 class Flow:
     """Walk the same dependency sequence on restart. Never run a recorded action again."""
+
+    native = None
 
     def __init__(self, args, journal, stops, root, repo, order, deadline, sockets):
         self.args, self.journal, self.root, self.repo = args, journal, root, repo
         self.order, self.deadline = order, deadline
+        self.native = getattr(args, "native", None)
         self.authority, self.adapter = sockets
         self.source = order["source"]
         self.state = root / "state"
@@ -127,10 +150,7 @@ class Flow:
         self.checkout = checkout_identity(repo, self.gitdir)
         self.link = (repo / ".git").lstat()
         self.inventory = inventory()
-        self.scope = {k: order[k] for k in ("version", "lane", "id", "source", "release", "main",
-                                           "authority", "scm", "node")}
-        self.scope.update(anchor=args.anchor, target=order["intent"]["target"],
-                          base=order["intent"]["base"], repo=self.checkout)
+        self.scope = initial_scope(order, args.anchor, self.checkout, self.native)
         self.files = {root / "flow.json": args.anchor}
         self.cursor = self.steps = self.v1_count = 0
         self.mapping_source = None
@@ -146,6 +166,22 @@ class Flow:
         self.fact(args.anchor, sha256(args.anchor.encode()), order["authority"], order["workspace"],
                   self.checkout, self.location, empty, order["id"], order["node"], self.scope["target"]["context"])
         self.bind(order, self.source, self.scope)
+        if self.native:
+            self.fact(self.native.grant, self.native.policy["isolation"], self.native.isolation["inspector"],
+                      self.scope["control"], *self.native.config["binaries"].values(),
+                      self.native.config["requirement"], self.native.config["field"], *self.native.internal)
+            self.fact(*(anchor for name, anchor in self.native.inputs.items()
+                        if name.startswith(("approved-ci", "billing-")) or name == "grant.sig"
+                        or (name.startswith("isolation-") and name.endswith(".evidence"))))
+            self.bind(self.native.config, self.native.policy, self.native.requirement, self.native.field,
+                      self.native.isolation, self.native.config["default"])
+            for kind, record in self.native.investigations.items():
+                self.fact(record["original"], self.native.isolation["originals"][kind])
+                self.bind(record, record["data"])
+            self.bind_rows(self.native.config["workers"])
+            self.bind(self.native.config["local"], self.native.config["field_actors"],
+                      self.native.config["binaries"], self.native.requirement["oracle"])
+            self.native_sessions = set()
         # Neither the tool's own wire records nor its source bytes are approvals.
         self.fact(self.source["tool"], self.source["criteria"], *self.responses.fixed,
                   *(anchor for _, anchor in self.inventory.values() if anchor != empty),
@@ -222,6 +258,10 @@ class Flow:
                 self.append("seen", sha256(raw))
         require(len(raw) <= LIMIT and raw.endswith(b"\n") and raw.count(b"\n") == 1,
                 "invalid-flow-frame")
+        if self.native:
+            answer = frame(bytes(raw))
+            if set(answer) == {"refused"}:
+                raise Blocked(answer["refused"])
         return bytes(raw)
 
     def track(self, path, anchor):
@@ -286,6 +326,8 @@ class Flow:
         self.v1_tail = events[max(0, self.v1_count - 2):self.v1_count]
 
     def guard(self):
+        if self.native:
+            self.native.guard()
         require(directory(self.state) == self.location, "flow-moved")
         require(raw_file(self.root / "opened") == self.args.anchor.encode(), "missing-flow-state")
         require(self.checkout == checkout_identity(self.repo, self.gitdir)
@@ -370,7 +412,7 @@ class Flow:
 
     def blocked(self, reason):
         summary = self.summary()
-        if not self.args.status:
+        if not self.args.status and reason != clock_refusal(self.stops, self.journal.head):
             # Persist before stdout. Repeated identical waits add no records.
             reply = decode(response_bytes(dict(summary, reason=reason), False))
             if not any(row["data"] == reply for row in reversed(self.stops.events)):
@@ -390,8 +432,18 @@ class Flow:
     def ready(self):
         self.guard()
         require(not self.args.status, "flow-paused")
+        refusal = clock_refusal(self.stops, self.journal.head)
+        if refusal:
+            raise Blocked(refusal)
+        if self.native:
+            self.native.active(int(time.time()))
         require(self.steps < self.args.max_steps, "flow-step-limit")
         self.steps += 1
+
+    def check_intent(self, event):
+        if self.native:
+            require(event["at"] >= self.journal.events[-1]["at"], "flow-clock-regressed")
+            self.native.active(event["at"])
 
     def fact(self, *values, origin=None):
         require(self.spent.isdisjoint(values), "reused-evidence")
@@ -440,6 +492,13 @@ class Flow:
         fields(approval, "request actor issuer method decision issued_at expires_at evidence")
         methods = {"fixture"} if self.order["lane"] == "test" else (
             {"human"} if human else {"policy", "human"})
+        if self.native:
+            # The private policy is never represented as a human approval.
+            methods = {"policy"}
+            require(self.native.check(self.request) == request
+                    and self.native.actor(self.stage) == approval["actor"]
+                    and self.native.policy["issued_at"] <= approval["issued_at"]
+                    and approval["expires_at"] <= self.native.policy["expires_at"], "wrong-private-grant")
         require(approval["request"] == request and approval["decision"] == "authorize"
                 and approval["method"] in methods
                 and digest(approval["actor"]) != approval["issuer"] == self.scope["authority"],
@@ -465,15 +524,52 @@ class Flow:
         self.request = self.pending = None
         return True
 
+    def intake(self, dispatch, perform, lookup, sent):
+        """Native perform returns *only* a durable queue receipt. No effect runs in flow."""
+        key, permit = lookup["request"], lookup["approval"]
+        approval = perform["approval"]
+        if self.peek() == "receiving":
+            self.consume("receiving", key)
+            if self.peek() != "seen":
+                self.pending = "uncertain"
+                raise Blocked("incomplete-flow-reply")
+        seen = self.consume("seen")[0] if self.peek() == "seen" else None
+        fresh = self.peek() is None
+        if fresh:
+            if dispatch:
+                raw = self.exchange(self.adapter, perform)
+            else:
+                self.ready()
+                raw = self.exchange(self.adapter, lookup)
+                require(raw != wire({"waiting": key}), "original-required")
+                if seen is None:
+                    self.append("seen", sha256(raw))
+            if seen is None:
+                seen, _ = self.consume("seen")
+            require(sha256(raw) == seen, "receipt-conflict")
+            self.append("accepted", frame(raw))
+        ack, at = self.consume("accepted")
+        fields(ack, "request approval actor operation at")
+        until = perform["request"]["until"]
+        require(sha256(wire(ack)) == seen and ack["request"] == key and ack["approval"] == permit
+                and ack["actor"] == approval["actor"] and type(ack["at"]) is int
+                and sent <= ack["at"] <= at and ack["at"] < approval["expires_at"]
+                and (until is None or ack["at"] < until), "wrong-native-acceptance")
+        self.fact(digest(ack["operation"]))
+        self.bind_status()
+        if fresh:
+            raise Blocked("operation-accepted")
+        return ack
+
     def external(self, action, arguments, *, human=False, independent=(), until=None):
         self.stage, self.pending, self.request = action, "approval", None
         body = {"action": action, "scope": self.scope.copy(), "v1": self.head,
-                "arguments": arguments, "manual": human, "until": until}
+                "arguments": arguments, "manual": human and not self.native, "until": until}
         self.bind_status()  # A step limit can stop before the request.
         fresh = not self.peek()
         if fresh:
             self.ready()
-            self.append("request", dict(body, nonce=nonce(), previous=self.journal.head))
+            self.append("request", dict(body, nonce=nonce(), previous=self.journal.head), validate=self.check_intent)
         request, requested = self.consume("request")
         expected = dict(body, nonce=digest(request["nonce"]),
                         previous=self.journal.events[self.cursor - 1]["previous"])
@@ -537,6 +633,28 @@ class Flow:
         self.bind(perform, lookup, sealing)
         self.pending = "original"
         self.bind_status()
+        worker = False
+        if self.native:
+            from .private_order import WORKERS
+            worker = action in WORKERS
+            ack = self.intake(dispatch, perform, lookup, sent)
+            dispatch = False  # terminal bytes can now come only from original
+
+        def check_times(record, received):
+            # The permit bounds the start, not a long-running operation's
+            # completion. Replay uses the original receipt second, never now.
+            started, at = record["started_at"], record["at"]
+            earliest = ack["at"] if self.native else sent
+            require(type(started) is type(at) is int and earliest <= started <= at <= received <= at + MAX_AGE
+                    and started < approval["expires_at"] and (until is None or started < until),
+                    "stale-flow-receipt")
+            if self.native:
+                self.native.active(received)
+                if action in ("pr-ci", "main-ci") and record["outcome"] == "done":
+                    completed = record["data"]["completed_at"]
+                    require(type(completed) is int and completed <= received <= completed + MAX_AGE,
+                            "stale-flow-receipt")
+
         if not dispatch:
             self.receive_previous()
         if self.peek() == "receiving":
@@ -560,10 +678,12 @@ class Flow:
                 if self.adapter:
                     record = frame(self.exchange(self.adapter, lookup))
                     require(record != {"waiting": key}, "original-required")
+                    if self.native and record == ack:
+                        raise Blocked("operation-accepted")
                 else:
                     record = self.manual()
                 # A misdirected file or lookup must not occupy this action's slot.
-                check_receipt(record, key, permit, approval["actor"])
+                check_receipt(record, key, permit, approval["actor"], worker=worker)
                 raw = wire(record)
             if anchor is None:
                 if not dispatch:
@@ -578,22 +698,50 @@ class Flow:
                 # Never offer the alleged digest to the independent custodian.
                 seal = frame(self.exchange(self.authority, sealing))
                 require(seal == {"request": key, "anchor": anchor}, "unanchored-original")
-            self.append("received", record)
+            if self.native:
+                from .controller import sealed_window
+                sealed, deadline = sealed_window(self.native, action, record)
+
+            def check_window(event):
+                received = event["at"]
+                require(received >= self.journal.events[-1]["at"], "flow-clock-regressed")
+                check_times(record, received)
+                if self.native:
+                    require(sealed <= received <= deadline, "stale-flow-receipt")
+
+            self.append("received", record, validate=check_window)
         record, received = self.consume("received")
         require(sha256(wire(record)) == anchor, "receipt-conflict")
-        check_receipt(record, key, permit, approval["actor"])
+        check_receipt(record, key, permit, approval["actor"], worker=worker)
+        check_times(record, received)
         started, at = record["started_at"], record["at"]
-        require(type(started) is type(at) is int and sent <= started <= at <= received <= at + MAX_AGE
-                and started < approval["expires_at"] and (until is None or started < until),
-                "stale-flow-receipt")
         self.bind(record["data"], {"request": key, "anchor": anchor})
         self.original(record["evidence"])
         self.pending = self.request = None
         require(record["outcome"] == "done" and type(record["data"]) is dict,
                 "unknown-action-result" if record["outcome"] == "unknown" else "action-failed")
+        actor, data = record["actor"], record["data"]
+        if worker:
+            from .operations import sealed_source
+            from .peers import session
+            # Keep the exact executor bytes under the original anchor.
+            # Downstream review records use the independent seal projection.
+            source = sealed_source(self.native, record, through=received)
+            data = dict(data)
+            self.bind(data.pop("source"), source)
+            if action in ("review-first", "review-second", "independent-check"):
+                data["source"] = source
+            actor = fingerprint(session(record["worker"]))
+            require(actor not in independent and actor not in self.native_sessions
+                    and actor != self.native.isolation["inspector"]
+                    and actor not in self.native.config["field_actors"].values()
+                    and actor not in (self.scope["authority"], fingerprint(session(
+                        self.native.config["coordinator"]))), "non-independent-actor")
+            self.native_sessions.add(actor)
+            self.fact(actor)
         self.references[action] = anchor
         self.receive_previous()
-        return Receipt(record["data"], record["actor"], anchor, started, at)
+        return Receipt(data, actor, anchor, started, at)
 
     def invoke(self, command, files, options):
         require(command in COMMANDS, "invalid-flow-command")
@@ -609,6 +757,9 @@ class Flow:
                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                    "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
                    "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+            if self.native:
+                # Syncing the intent and staging its inputs can cross expiry.
+                self.native.active(int(time.time()))
             with subprocess.Popen(argv, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   start_new_session=True) as child:
@@ -626,6 +777,10 @@ class Flow:
     def cli(self, command, *, files=None, options=None):
         self.stage, self.pending, self.request = command, "local", None
         files, options = files or {}, dict(options or {})
+        if self.native and "order" in files and command != "start":
+            require(command in ("plan", "admission", "status", "claim", "finish", "resume", "assure"),
+                    "unsupported-native-action")
+            options["private-colima"] = True
         if command in ("start", "plan", "compare", "gate"):
             options["repo"] = str(self.repo)
         stateful = command not in ("resources", "compare", "assure")
@@ -640,7 +795,7 @@ class Flow:
         invoking = self.peek() is None
         if invoking:
             self.ready()
-            self.append("invoke", spec)
+            self.append("invoke", spec, validate=self.check_intent)
             self.consume("invoke", spec)
             self.pending = "uncertain"
             code, out, err = self.invoke(command, files, options)
@@ -726,7 +881,7 @@ def advance(args):
         directory(root)
         raw = raw_file(path)
         require(sha256(raw) == digest(args.anchor), "unanchored-order")
-        order = manifest(decode(raw), repo)
+        order = manifest(decode(raw), repo, private=getattr(args, "native", None) is not None)
         require(order["workspace"] == sha256(os.fsencode(root)), "flow-moved")
         create = not os.path.lexists(state)
         if create:
