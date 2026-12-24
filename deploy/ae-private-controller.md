@@ -38,7 +38,7 @@ run_private_delivery
 | `binaries` | `orca git gh` 三个受信可执行文件的字节摘要。Orca 使用 `ORCA_CLI_COMMAND` 或 PATH，另两项使用 PATH。 |
 | 可选 `proxy` | 默认直接传输。已有获准回环代理时固定 `AE_DELIVERY_HTTPS_PROXY` 的非凭据地址字节摘要，只接受 `http://127.0.0.1:<端口>`。不改变系统或 Git 配置。 |
 | `requirement field` | 上述两个私有文件的原始字节摘要。 |
-| `local capacity field_actors` | [现场合同](ae-private-field.md#动作)的专属环境及最低容量。`local` 精确为 `{"runtime":"colima","name":"ae-private-<唯一后缀>","volume":"<name>-data","network":"<name>-net","data":"synthetic"}`。后缀 8 至 40 位小写字母、数字或连字符，首位为字母或数字。按全部现场动作固定各自真实主体的身份摘要，写入人与核验人分离。 |
+| `local capacity field_actors` | [现场合同](ae-private-field.md#动作)的专属环境及最低容量。`local` 精确为 `{"runtime":"colima","name":"ae-private-<唯一后缀>","volume":"<name>-data","network":"<name>-net","data":"synthetic"}`。后缀 8 至 40 位小写字母、数字或连字符，首位为字母或数字。按全部现场动作固定各自真实主体的身份摘要，写入人与核验人分离。读取含预期套件的 `inspect-artifact` 与实测的 `measure` 也须由不同主体执行。受理和重开都核对[同一份互斥表](delivery/private_order.py)。 |
 | `budget` | 本单批准的 `workflow by_job max_microusd additional_microusd`，详见下文。 |
 
 ### 首次写入前的隔离依据

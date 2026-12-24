@@ -26,6 +26,14 @@ BRANCH_SCOPE = ("repository_id", "owner_id", "github_actor", "default", "integra
 ISOLATION_SCOPE = (*BRANCH_SCOPE, "scm", "main", "source", "order", "target", "local")
 INVESTIGATIONS = ("idle", "applications", "billing")
 REVIEWERS = ("implementation", "first", "second", "validator")
+# The artifact inspector opens the suite, including every expected result.
+# Intake and every field reopening must keep that actor out of measurement.
+FIELD_SEPARATIONS = (
+    ("provision", "preflight"), ("build", "inspect-artifact"), ("build", "verify-local"),
+    ("inspect-artifact", "measure"), ("assign", "measure"), ("measure", "resume-read"),
+    ("promote", "prepare-promotion"), ("promote", "inspect-promotion"), ("build", "inspect-promotion"),
+    ("restore", "inspect-restore"), ("close", "inspect-close"),
+)
 
 
 def prefix_of(branch):
@@ -123,12 +131,8 @@ def validate_control(control, scm, *, public=False):
     for actor in control["field_actors"].values():
         digest(actor)
     actors = control["field_actors"]
-    for writer, observer in (("provision", "preflight"), ("build", "inspect-artifact"),
-                             ("build", "verify-local"), ("assign", "measure"), ("measure", "resume-read"),
-                             ("promote", "prepare-promotion"), ("promote", "inspect-promotion"),
-                             ("build", "inspect-promotion"),
-                             ("restore", "inspect-restore"), ("close", "inspect-close")):
-        require(actors[writer] != actors[observer], "non-independent-actor")
+    for left, right in FIELD_SEPARATIONS:
+        require(actors[left] != actors[right], "non-independent-actor")
     for value in fields(control["binaries"], "orca git gh").values():
         digest(value)
     workers = fields(control["workers"], "implementation first second validator judge")
