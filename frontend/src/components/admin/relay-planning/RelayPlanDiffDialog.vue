@@ -499,7 +499,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <div v-if="clearedAccountGroups.length" class="mt-2 rounded border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] text-red-800" data-testid="account-deactivation-warning">
             ⚠ 账号池将被清空：{{ clearedAccountGroups.map((group) => group.name).join('、') }}。应用后这些分组会被停用（inactive），账号实体不会被删除。
           </div>
-          <div v-else-if="accountRemovedCount" class="mt-2 rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800" data-testid="account-removal-warning">
+          <div v-else-if="partialAccountRemovalGroups.length" class="mt-2 rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800" data-testid="account-removal-warning">
             ⚠ 将从 {{ partialAccountRemovalGroups.length }} 个分组移除共 {{ accountRemovedCount }} 个账号关系；账号实体不会被删除。
           </div>
           <div class="mt-2 flex justify-end gap-2">

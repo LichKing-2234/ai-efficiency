@@ -662,6 +662,7 @@ describe('RelayPlanDiffDialog', () => {
     })
     expect(wrapper.get('[data-testid="account-pool-blocked"]').text()).toContain('仍有成员但没有账号')
     expect(wrapper.find('[data-testid="account-deactivation-warning"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="account-removal-warning"]').exists()).toBe(false)
     const button = wrapper.get('[data-testid="confirm-tree-execution"]')
     expect(button.attributes('disabled')).toBeDefined()
     await button.trigger('click')
