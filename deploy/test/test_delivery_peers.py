@@ -60,7 +60,7 @@ def example(subject=TARGET, *, review_offset=0):
 def structured(docs, roles=ROLES):
     """Simulate worker-show projections. Handle UUIDs deliberately differ from sessions."""
     for i, role in enumerate(roles, 1):
-        source = docs["index"]["sources"][role]
+        source = docs["index"]["validator"] if role == "validator" else docs["index"]["sources"][role]
         handle = "structworker_10000000-0000-4000-8000-%012d" % i
         incarnation = "structured:" + source["session"].removeprefix("orca_session_id:")
         message = docs[role + ".done"]
@@ -86,7 +86,10 @@ def seal(root, docs):
         path.chmod(0o600)
         return sha256(path.read_bytes())
 
-    for role, source in docs["index"]["sources"].items():
+    sources = docs["index"]["sources"].copy()
+    if "validator" in docs["index"]:
+        sources["validator"] = docs["index"]["validator"]
+    for role, source in sources.items():
         source.update(receipt=save(role + ".done"), report=save(role + ".report"))
         if role + ".mapping" in docs:
             source["mapping"] = save(role + ".mapping")
@@ -104,6 +107,41 @@ class PeerReview(unittest.TestCase):
 
     def verify(self, docs):
         return check_reviews(self.root, seal(self.root, docs), TARGET, self.round)
+
+    def test_private_review_also_checks_implementation_and_validator(self):
+        docs = example()
+        session = "orca_session_id:00000000-0000-4000-8000-000000000004"
+        origin = dict(taskId="task_validator", dispatchId="ctx_validator", reportPath="/private/validator.json")
+        docs["index"]["validator"] = dict(origin, session=session, opened_at=1700000081, sealed_at=1700000087)
+        docs["validator.done"] = dict(type="worker_done", payload=dict(origin, outcome="succeeded",
+            workerSettings=dict(runtime=dict(source="admitted", model="model-c", effort="high"))))
+        acceptance = dict(head=sha("head"), order=sha("order"))
+        checks = {key: dict(positive=["allow"], negative=["deny"]) for key in docs["first.report"]["checks"]}
+        observations = {key: dict(value, check="check " + key, observed="observed " + key,
+                                  side_effects="stable " + key) for key, value in checks.items()}
+        docs["validator.report"] = dict(session=session, taskId=origin["taskId"], dispatchId=origin["dispatchId"],
+                                        subject=TARGET, at=1700000085, request=sha("request"), round=self.round,
+                                        acceptance=acceptance, measurements=sha("measured"), verdict="accept",
+                                        checks=observations)
+        docs["decision"]["acceptance"] = acceptance
+        def native():
+            anchor = seal(self.root, structured(docs, (*ROLES, "validator")))
+            return check_reviews(self.root, anchor, TARGET, self.round, private_order=True,
+                                 checks=checks, acceptance=acceptance)
+        runtime = docs["implementation.done"]["payload"]["workerSettings"]["runtime"]
+        with self.assertRaisesRegex(Blocked, "same-review-model"):
+            native()
+        runtime["model"] = "model-impl"
+        validator = docs["validator.done"]["payload"]["workerSettings"]["runtime"]
+        for duplicate in ("model-a", "model-b", "model-impl"):
+            validator["model"] = duplicate
+            with self.subTest(model=duplicate), self.assertRaisesRegex(Blocked, "same-review-model"):
+                native()
+        validator["model"] = "model-c"
+        self.assertEqual(len(set(native()["models"].values())), 4)
+        validator["source"] = "configured"
+        with self.assertRaisesRegex(Blocked, "unadmitted-runtime"):
+            native()
 
     def test_native_and_mixed_senders_retain_the_original_messages(self):
         for roles in (ROLES, ("implementation", "second")):

@@ -2003,6 +2003,7 @@ class ReleaseProofs(unittest.TestCase):
         run.head, run.steps, run.cursor = sha("v1"), 0, 0
         run.args = SimpleNamespace(status=False, max_steps=1)
         run.authority = run.adapter = None
+        run.references = {}
         run.record = record
         run.guard = run.receive_previous = lambda: None
         path = run.root / step
@@ -2021,8 +2022,27 @@ class ReleaseProofs(unittest.TestCase):
                 self.assertEqual(error.reason, reason)
             else:
                 self.assertIsNone(reason)
-                self.assertIsNone(result)
+                if record and record.get("outcome") == "done":
+                    self.assertEqual(result.anchor, sha256(line(record)))
+                else:
+                    self.assertIsNone(result)
             return log.events
+
+    def test_ordinary_handoff_checks_the_receipt_event_second_after_a_long_action(self):
+        for delay, reason in ((300, None), (301, "stale-flow-receipt")):
+            step = "example-" + str(delay)
+            with self.subTest(delay=delay):
+                first = self.timed_handoff(step, None, 99, reason="approval-required")
+                key = fingerprint(first[-1]["data"])
+                permit = dict(request=key, actor=sha("actor"), issuer=sha("issuer"), decision="authorize",
+                              method="fixture", issued_at=99, expires_at=100, evidence=sha("approval"))
+                sent = self.timed_handoff(step, None, 99, record=permit, reason="original-required")
+                record = dict(request=key, approval=sha256(line(permit)), actor=permit["actor"], started_at=99,
+                              at=1099, evidence=sha("original"), outcome="done", data={})
+                events = self.timed_handoff(step, None, 1398, persist=1099 + delay, record=record, reason=reason)
+                self.assertEqual(events[:len(sent)], sent)
+                self.assertEqual([e["action"] for e in events[len(sent):]], ["seen"] if reason else ["seen", "received"])
+                self.assertEqual(events[len(sent)]["data"], sha256(line(record)))
 
     def test_challenge_expires_at_issue_before_sent(self):
         for step in ("recheck", "publish"):

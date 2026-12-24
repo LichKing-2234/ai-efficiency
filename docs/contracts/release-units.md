@@ -19,6 +19,8 @@ The frontend remains embedded in the backend platform delivery. It is not a
 third independent release unit. A CLI-only change does not create a platform
 tag or trigger a Helm rollout.
 
+The [private rehearsal controller](../../deploy/ae-private-controller.md) uses a new candidate and a new integration branch in an approved private repository. CI checks the PR and the subsequent push to `ae-private/*/integration` separately. The [public rehearsal controller](../../deploy/ae-public-controller.md) requires a separate signed grant for this public repository and an exact pair of new refs. The public PR and the squash push to `ae-rehearsal/*/integration` each require the four standard hosted jobs, with package caches and credential persistence disabled. A branch creation cannot count as a landing. Both controllers keep the default branch read-only and grant no release, tagging, package or production authority.
+
 ## Platform Release
 
 The platform workflow accepts the normal `v*` namespace and explicitly excludes

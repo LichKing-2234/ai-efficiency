@@ -157,7 +157,7 @@ def fixed_rejections():
     required.update(Progress.REVIEW_FIELDS.values())
     required.update(change.required_fields for change in MUTATIONS.values())
     for path in tool_files():
-        if path.suffix == ".json":
+        if path.suffix in (".json", ".sql"):
             continue
         for node in ast.walk(ast.parse(path.read_bytes())):
             if not isinstance(node, ast.Call):
@@ -211,7 +211,9 @@ class Copy:
         self.root.mkdir()
         self.cli = directory / "ae-delivery"
         for file in tool_files():
-            shutil.copyfile(file, self.cli if file.name == self.cli.name else self.root / file.name)
+            target = directory / file.relative_to(ROOT.parent)
+            target.parent.mkdir(exist_ok=True)
+            shutil.copyfile(file, target)
         require(tool_version(self.root) == tool_version(), "copy-mismatch")
         if change:
             _, changed = self.site(change)

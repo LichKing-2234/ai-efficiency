@@ -4,10 +4,17 @@ on:
   push:
     branches:
       - main
+      - 'ae-private/*/integration'
+      - 'ae-rehearsal/*/integration'
   pull_request:
 
 permissions:
   contents: read
+
+# Public rehearsals may use only standard hosted compute. Disable package
+# caches and do not persist checkout credentials in that working tree.
+env:
+  AE_PUBLIC_REHEARSAL: ${{ github.event.repository.id == 1205014340 && startsWith(github.base_ref || github.ref_name, 'ae-rehearsal/') }}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -15,6 +22,13 @@ concurrency:
 
 jobs:
   backend:
+    timeout-minutes: ${{ github.event.repository.private && startsWith(github.base_ref || github.ref_name, 'ae-private/') && 60 || 360 }}
+    if: >-
+      github.event_name != 'push' || github.ref == 'refs/heads/main' ||
+      (!github.event.created && !github.event.deleted && !github.event.forced &&
+       ((github.event.repository.private && startsWith(github.ref_name, 'ae-private/')) ||
+        (github.event.repository.id == 1205014340 && github.repository == 'LichKing-2234/ai-efficiency' &&
+         !github.event.repository.private && startsWith(github.ref_name, 'ae-rehearsal/'))))
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -34,10 +48,21 @@ jobs:
       AE_TEST_POSTGRES_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
+      - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REPOSITORY_ID" == 1205014340 && "${GITHUB_BASE_REF:-$GITHUB_REF_NAME}" == ae-rehearsal/* ]]; then
+            test "$AE_PUBLIC_REHEARSAL" = true
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
       - uses: actions/setup-go@v6
         with:
           go-version-file: backend/go.mod
           check-latest: false
+          cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
           cache-dependency-path: backend/go.sum
       - name: Test backend
         working-directory: backend
@@ -47,13 +72,31 @@ jobs:
         run: go test -race ./internal/relayplanning -run '^TestPhase2' -count=1
 
   ae-cli:
+    timeout-minutes: ${{ github.event.repository.private && startsWith(github.base_ref || github.ref_name, 'ae-private/') && 20 || 360 }}
+    if: >-
+      github.event_name != 'push' || github.ref == 'refs/heads/main' ||
+      (!github.event.created && !github.event.deleted && !github.event.forced &&
+       ((github.event.repository.private && startsWith(github.ref_name, 'ae-private/')) ||
+        (github.event.repository.id == 1205014340 && github.repository == 'LichKing-2234/ai-efficiency' &&
+         !github.event.repository.private && startsWith(github.ref_name, 'ae-rehearsal/'))))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
+      - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REPOSITORY_ID" == 1205014340 && "${GITHUB_BASE_REF:-$GITHUB_REF_NAME}" == ae-rehearsal/* ]]; then
+            test "$AE_PUBLIC_REHEARSAL" = true
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
       - uses: actions/setup-go@v6
         with:
           go-version-file: ae-cli/go.mod
           check-latest: false
+          cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
           cache-dependency-path: ae-cli/go.sum
       - name: Test ae-cli
         working-directory: ae-cli
@@ -65,13 +108,31 @@ jobs:
           bash test/discover-e2e.sh /tmp/ae-cli-e2e
 
   frontend:
+    timeout-minutes: ${{ github.event.repository.private && startsWith(github.base_ref || github.ref_name, 'ae-private/') && 30 || 360 }}
+    if: >-
+      github.event_name != 'push' || github.ref == 'refs/heads/main' ||
+      (!github.event.created && !github.event.deleted && !github.event.forced &&
+       ((github.event.repository.private && startsWith(github.ref_name, 'ae-private/')) ||
+        (github.event.repository.id == 1205014340 && github.repository == 'LichKing-2234/ai-efficiency' &&
+         !github.event.repository.private && startsWith(github.ref_name, 'ae-rehearsal/'))))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
+      - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REPOSITORY_ID" == 1205014340 && "${GITHUB_BASE_REF:-$GITHUB_REF_NAME}" == ae-rehearsal/* ]]; then
+            test "$AE_PUBLIC_REHEARSAL" = true
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
       - uses: actions/setup-node@v6
         with:
           node-version: '20.20.2'
-          cache: 'npm'
+          cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' && 'npm' || '' }}
+          package-manager-cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
           cache-dependency-path: frontend/package-lock.json
       - name: Install frontend dependencies
         working-directory: frontend
@@ -84,9 +145,26 @@ jobs:
         run: npm run build:measure
 
   deploy-static:
+    timeout-minutes: ${{ github.event.repository.private && startsWith(github.base_ref || github.ref_name, 'ae-private/') && 90 || 360 }}
+    if: >-
+      github.event_name != 'push' || github.ref == 'refs/heads/main' ||
+      (!github.event.created && !github.event.deleted && !github.event.forced &&
+       ((github.event.repository.private && startsWith(github.ref_name, 'ae-private/')) ||
+        (github.event.repository.id == 1205014340 && github.repository == 'LichKing-2234/ai-efficiency' &&
+         !github.event.repository.private && startsWith(github.ref_name, 'ae-rehearsal/'))))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
+      - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REPOSITORY_ID" == 1205014340 && "${GITHUB_BASE_REF:-$GITHUB_REF_NAME}" == ae-rehearsal/* ]]; then
+            test "$AE_PUBLIC_REHEARSAL" = true
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
       - name: Validate documentation path policy
         run: bash test/documentation-path-policy-test.sh
       - name: Validate release workflow contracts
@@ -105,6 +183,8 @@ jobs:
           python3 -IBS --version
           python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v 2>&1 | tee "$RUNNER_TEMP/ae-delivery.log"
           grep -E '^test_full_chain .*test_delivery_flow\.LocalChain\.test_full_chain.* ok$' "$RUNNER_TEMP/ae-delivery.log"
+          grep -E '^test_private_chain_.*test_delivery_controller\.ControllerChain\.test_private_chain_.* ok$' "$RUNNER_TEMP/ae-delivery.log"
+          grep -E '^test_public_chain_.*test_delivery_public\.PublicDelivery\.test_public_chain_.* ok$' "$RUNNER_TEMP/ae-delivery.log"
       - name: Verify frozen AE delivery controls and targeted mutations offline
         env:
           GIT_ALLOW_PROTOCOL: ''
@@ -113,7 +193,7 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_CONFIG_GLOBAL: /dev/null
-          AE_TOOL: 'sha256:994a25af435a1daeec71f3d11c99d4f958b0d7d9056e009543e0b19780c95963'
+          AE_TOOL: 'sha256:5c96bd5a79f007ff2269a8665eab0a80963b7bdfcc1da6c19fe0d460ec1b01a9'
           AE_CRITERIA: 'sha256:d1ef135729a5ca11c87299f9ddd5e182fa1737c3e8ecdde6f3cc9100943d8605'
         run: |
           tree="$(git -c core.fsmonitor=false rev-parse --verify 'HEAD^{tree}')"

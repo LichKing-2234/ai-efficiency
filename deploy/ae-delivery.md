@@ -1,5 +1,7 @@
 # AE 平台交付门禁
 
+[私有控制器](ae-private-controller.md)和[公开演练](ae-public-controller.md)共用单独的[本机现场证据](ae-private-field.md)。它复用起点、逐步认领与结果检查，本机计划、就绪和验收证据使用显式的 `--private-colima` 范围。普通 v1 不接收该范围，`merge` 和 `gate` 没有该选项。以下正式订单和 Kubernetes 预演要求保持不变。
+
 新单可从 [`deploy/ae-delivery flow`](ae-flow.md) 下单。它自动调用本页的 v1 命令，将每次受控交接和独立原件绑定到同一目标、候选和收据。只选一个入口创建本单 `start`。旧单仍用原工具、原目录和原合同。
 
 使用经评审的 `deploy/ae-delivery`。开发前用 `start` 固定起点，构建后将正式订单和 `plan` 绑定到同一条日志，用 `admission` 验证已有预演回执，验收后用 `merge` 和 `gate` 重检。v1 订单命令只检查证据、记录领取和结果，唯一可选的在线动作是按原范围读取两类资源规则。它不提交预演、不运行探针、不执行用例、不发布。**祖先覆盖、预算足够、验收记录完整都不代表已经获得发布授权。** 保留原有[发布单元合同](../docs/contracts/release-units.md)、实测和人工审批流程。

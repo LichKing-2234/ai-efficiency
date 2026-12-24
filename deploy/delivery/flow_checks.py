@@ -37,7 +37,8 @@ def verify_assurance(run, result, application=None):
                     tool_requirements=spec["requirements"], trials=trials,
                     issuer_authenticated=False, application_executed=False)
     if application:
-        expected.update(application, quality="evidence-consistent")
+        expected.update(application, quality=("private-colima-evidence-consistent" if run.native
+                                               else "evidence-consistent"))
     equal(result, dict(expected, ok=True, deployment_authorized=False))
 
 
@@ -99,8 +100,9 @@ def verify_v1(run, command, files, result, before):
     with locked(run.v1) as log:
         require(log.head == result["head"] and log.events[-1]["action"] != "conflict",
                 "v1-head-changed")
+        local = run.native and command != "start"
         actions = {"status": [], "plan": ["consume", "plan"],
-                   "admission": ["admission-submitted", "admission"],
+                   "admission": ["colima-ready"] if local else ["admission-submitted", "admission"],
                    "gate": ["consume", "verified" if result["ok"] else "rejected"]}.get(command, [command])
         if actions:
             tail = log.events[-len(actions):]
@@ -126,7 +128,11 @@ def verify_v1(run, command, files, result, before):
                     and comparison["covered"] is True and comparison["left"] == 0, "invalid-start")
             expected = dict(comparison=comparison, stage="development-only", head=log.head)
         else:
-            progress = Progress(order, log)
+            if local:
+                from .local_acceptance import LocalProgress
+                progress = LocalProgress(order, log)
+            else:
+                progress = Progress(order, log)
             require(not progress.conflict and progress.baseline is not None, "receipt-conflict")
             if command == "gate" and not result["ok"]:
                 require(last["data"]["reason"] == result["reason"]
@@ -143,7 +149,8 @@ def verify_v1(run, command, files, result, before):
             if command == "plan":
                 expected = dict(order=progress.binding, head=log.head, baseline=progress.baseline,
                                 rejected_plans=0, admission_after=progress.admission_after,
-                                probe=fingerprint(order["probe"]), projections_frozen=True,
+                                **(dict(site=fingerprint(order["colima"])) if local
+                                   else dict(probe=fingerprint(order["probe"]), projections_frozen=True)),
                                 planned=len(order["cases"]), offline=False)
             elif command == "claim":
                 expected = dict(progress.pending, head=log.head)
