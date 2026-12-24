@@ -119,9 +119,11 @@ func TestWorkflowDecisionAuthorizationFailsClosed(t *testing.T) {
 	}
 }
 
-func TestWorkflowAdminCanDecideOnlyActiveStep(t *testing.T) {
+func TestWorkflowAdminApprovalSatisfiesAllRemainingSteps(t *testing.T) {
 	workflow := workflowFixture()
-	_, err := workflow.Decide(WorkflowDecision{
+	workflow.Steps[1].Approvers = nil
+	workflow.Steps[1].AdminFallback = true
+	satisfied, err := workflow.Decide(WorkflowDecision{
 		ActorUserID:      50,
 		ActorDisplayName: "admin",
 		Comment:          "admin fallback",
@@ -132,11 +134,20 @@ func TestWorkflowAdminCanDecideOnlyActiveStep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decide() error = %v", err)
 	}
-	if workflow.CurrentStep != 1 || workflow.Steps[1].Status != WorkflowStepActive {
-		t.Fatalf("workflow = current %d step %+v, want active step 1", workflow.CurrentStep, workflow.Steps[1])
+	if workflow.CurrentStep != len(workflow.Steps) || len(workflow.ActiveApproverUserIDs()) != 0 {
+		t.Fatalf("workflow still active after admin approval: %+v", workflow)
 	}
-	if workflow.Steps[0].Decision == nil || !workflow.Steps[0].Decision.Admin {
-		t.Fatalf("decision = %+v, want admin decision", workflow.Steps[0].Decision)
+	if step := workflow.Steps[0]; step.Status != WorkflowStepApproved || step.Decision == nil || !step.Decision.Admin {
+		t.Fatalf("first step = %+v, want admin approval", step)
+	}
+	if len(satisfied) != 2 || satisfied[0] != 1 || satisfied[1] != 2 {
+		t.Fatalf("satisfied steps = %v, want [1 2]", satisfied)
+	}
+	for _, index := range satisfied {
+		step := workflow.Steps[index]
+		if step.Status != WorkflowStepSatisfied || step.Decision != nil || step.SatisfiedByStep == nil || *step.SatisfiedByStep != 0 {
+			t.Fatalf("step %d = %+v, want satisfied by step 0 without a decision", index, step)
+		}
 	}
 }
 

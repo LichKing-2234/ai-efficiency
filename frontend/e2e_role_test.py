@@ -394,6 +394,12 @@ def mock_matrix_api(route, role):
     member = team_usage_member()
     mine_request = quota_reset_request(1, "Alice", "alice@example.com")
     approval_request = quota_reset_request(2, "Bob", "bob@example.org")
+    approval_request["workflow_steps"].append({
+        "step_number": 2,
+        "label": "Company / Group Beta",
+        "admin_fallback": False,
+        "status": "queued",
+    })
     usage_snapshot = user_usage_snapshot()
     if path == "/api/v1/user/team-usage/organization" and parse_qs(urlparse(route.request.url).query).get("parent_department_external_id") == ["team-alpha"]:
         fulfill_json(route, {
@@ -405,6 +411,7 @@ def mock_matrix_api(route, role):
         return
     responses = {
         "/api/v1/telemetry/web-vitals": {},
+        "/api/v1/user/owner-accounts/scope": {"account_count": 0, "mutations_enabled": False},
         "/api/v1/user/team-usage/scope": {
             "is_representative": True,
             "departments": [{
@@ -1147,6 +1154,7 @@ def exercise_route_control(page, exercise):
         opened = (
             dialog.is_visible()
             and approval_count_visible
+            and dialog.get_by_text("skips the remaining approvals").count() == 0
             and page.locator("[data-testid='quota-reset-tab-admin']").count() == 0
         )
         page.keyboard.press("Escape")
@@ -1162,10 +1170,14 @@ def exercise_route_control(page, exercise):
         page.locator("[data-testid='quota-reset-approve-2']").click()
         dialog = page.locator("[data-testid='quota-reset-decision-dialog']")
         dialog.wait_for(state="visible")
-        opened = dialog.is_visible() and queue_counts_visible
+        opened = (
+            dialog.is_visible()
+            and queue_counts_visible
+            and dialog.get_by_text("skips the remaining approvals").is_visible()
+        )
         page.keyboard.press("Escape")
         dialog.wait_for(state="hidden")
-        return opened, "Administrator decision dialog did not open"
+        return opened, "Administrator approval dialog, final approval notice or queue counts missing"
     if exercise == "repo-dialog":
         row = page.locator("[data-testid='repo-row']").first
         one_binding_state = row.get_by_text("Bound", exact=True).count() == 1
