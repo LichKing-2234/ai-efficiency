@@ -9,6 +9,7 @@ import (
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/quotaresetrequest"
 	"github.com/ai-efficiency/backend/ent/quotaresetrequestevent"
+	entuser "github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
@@ -91,6 +92,13 @@ func (s *Service) decideWorkflowRequest(ctx context.Context, request *ent.QuotaR
 	actor, err := s.client.User.Get(ctx, input.ActorUserID)
 	if err != nil {
 		return nil, fmt.Errorf("load quota reset decision actor: %w", err)
+	}
+	// The assigned queue still requires a current candidate, even for admins.
+	if approve && !input.Admin && actor.Role == entuser.RoleAdmin {
+		if err := workflow.requireActiveCandidate(actor.ID); err != nil {
+			return nil, err
+		}
+		input.Admin = true
 	}
 	stepIndex := workflow.CurrentStep
 	stepLabel := workflow.Steps[stepIndex].Label
