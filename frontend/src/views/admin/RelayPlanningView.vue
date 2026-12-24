@@ -31,6 +31,7 @@ import {
 	type RelayPlanningAccount,
 	type RelayPlanningAccountIntent,
 	type RelayPlanningCandidate,
+	type RelayPlanningExecution,
 	type RelayPlanningRequest,
 	type RelayPlanningMapping,
 	type RelayPlanningPlan,
@@ -122,7 +123,15 @@ const treeDetailsLoading = ref(false)
 const treeDetailsError = ref('')
 let treeDetailsRequest = 0
 let mappingsRequest = 0
-const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
+// Interrupted Replans can return HTTP 200 with skipped Mapping writes.
+function executionInterrupted(result?: RelayPlanningExecution | null) {
+	return Boolean(result && (result.mapping?.status === 'needs_retry'
+		|| result.mappings?.some((item) => ['skipped', 'failed', 'rolled_back'].includes(item.status) || item.error)
+		|| result.accounts?.some((item) => item.error || item.status === 'failed')
+		|| result.members?.some((item) => item.error)
+		|| result.groups?.some((item) => item.error)))
+}
+const hasExecutionFailures = computed(() => executionInterrupted(lastExecution.value))
 const copyDialogOpen = ref(false)
 const copyUserID = ref<number | null>(null)
 const copyUserName = ref('')
@@ -1252,7 +1261,7 @@ async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID
 		})
 		const plan = preview.data.data
 		if (!plan) throw new Error('目标方案预检失败')
-		await executeRelayReplan(payload.mapping.id, {
+		const result = await executeRelayReplan(payload.mapping.id, {
 			provider_id: plan.provider_id,
 			department_id: plan.department_id,
 			platform: plan.platform,
@@ -1266,6 +1275,7 @@ async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID
 			expected_effects_fingerprint: plan.effects_fingerprint,
 			operation_key: crypto.randomUUID(),
 		})
+		if (executionInterrupted(result.data.data)) throw new Error(t('relayPlanning.executionInterrupted'))
 		await loadMappings()
 		ElMessage.success('已复制成员关系；原方案订阅保留')
 	} catch (err: any) {
@@ -1501,7 +1511,7 @@ async function applyPendingMemberTransfers(reviews: Awaited<ReturnType<typeof pr
 				|| (!reviewed.effects_fingerprint && planOut.relationship_fingerprint !== reviewed.relationship_fingerprint)) {
 				throw new Error('目标方案的改动已变化。已停止后续操作，请重新核对。')
 			}
-			await executeRelayReplan(targetMappingID, {
+			const result = await executeRelayReplan(targetMappingID, {
 				provider_id: planOut.provider_id,
 				department_id: planOut.department_id,
 				platform: planOut.platform,
@@ -1515,6 +1525,7 @@ async function applyPendingMemberTransfers(reviews: Awaited<ReturnType<typeof pr
 				expected_effects_fingerprint: planOut.effects_fingerprint,
 				operation_key: crypto.randomUUID(),
 			})
+			if (executionInterrupted(result.data.data)) throw new Error(t('relayPlanning.executionInterrupted'))
 			earlierWrite = true
 			pendingTransfers.value = pendingTransfers.value.filter((item) => item.targetMappingID !== targetMappingID)
 		}
@@ -2314,6 +2325,18 @@ async function executeConfirmed(refreshAfterWrite = true, notifySuccess = true):
 	try {
 		const outcome = await executeReviewedPlan()
 		if (outcome.kind !== 'success' && outcome.kind !== 'detached' && outcome.kind !== 'stale') return false
+		if (outcome.kind === 'success' && executionInterrupted(outcome.execution)) {
+			if (!pagePreviewController.signal.aborted) {
+				ElMessage.error(t('relayPlanning.executionInterrupted'))
+				if (treeMode.value) {
+					treeBaselineOutdated.value = true
+					await refreshTreeBaseline()
+				} else {
+					await loadMappings().catch(() => {})
+				}
+			}
+			return false
+		}
 		if (pagePreviewController.signal.aborted) return outcome.kind === 'success'
 		if (outcome.kind === 'detached') {
 			// A lost response may hide committed changes. Reuse the same
@@ -2391,7 +2414,7 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 			if (planOut.target_summaries?.some((group) => group.subscriptions?.length || group.api_keys?.length)) {
 				throw new Error('账号调整涉及额外的订阅或 API Key 变更，已停止。请打开目标方案重新核对。')
 			}
-			await executeRelayReplan(mappingID, {
+			const result = await executeRelayReplan(mappingID, {
 				provider_id: planOut.provider_id,
 				department_id: planOut.department_id,
 				platform: planOut.platform,
@@ -2404,6 +2427,7 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 				expected_effects_fingerprint: planOut.effects_fingerprint,
 				operation_key: crypto.randomUUID(),
 			})
+			if (executionInterrupted(result.data.data)) throw new Error(t('relayPlanning.executionInterrupted'))
 			pendingAccountTransfers.value = pendingAccountTransfers.value.filter((item) => item.mappingID !== mappingID)
 		}
 		if (!pagePreviewController.signal.aborted) ElMessage.success('账号改动已全部应用')

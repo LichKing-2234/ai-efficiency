@@ -2483,7 +2483,7 @@ describe('RelayPlanningView', () => {
 		expect(api.executeRelayReplan).not.toHaveBeenCalled()
 	})
 
-	it('rebuilds a mixed transfer from the destination after a confirmed account removal', async () => {
+	it.each(['complete', 'interrupted account', 'interrupted transfer'])('rechecks a mixed transfer after an account removal (%s)', async (outcome) => {
 		window.history.replaceState({}, '', '/?view=tree&safe=0')
 		const a = treeMapping(9, 'Department Alpha')
 		const first = { ...plan.assignments[0].accounts[0], id: 88, name: 'Account Beta' }
@@ -2492,6 +2492,8 @@ describe('RelayPlanningView', () => {
 			account_pools: [{ target_group_id: 102, current: [first, kept], desired: [] }] }
 		const api = await import('@/api/relayPlanning') as any
 		let writes = 0
+		const errors = vi.spyOn(ElMessage, 'error')
+		const successes = vi.spyOn(ElMessage, 'success')
 		api.previewRelayReplan.mockImplementation(async (id: number, request: { assignments?: RelayPlanningAssignment[], member_actions?: object }) => {
 			if (id === a.id) return treePlanResponse(a, request.assignments)
 			const result = treePlanResponse(b, request.assignments)
@@ -2518,10 +2520,19 @@ describe('RelayPlanningView', () => {
 			await flushPromises()
 			api.executeRelayReplan.mockImplementation(async (_id: number, request: { assignments?: RelayPlanningAssignment[] }) => {
 				writes++
-				return { data: { data: { plan: treePlanResponse(b, request.assignments).data.data, members: [], groups: [], accounts: [] } } }
+				const interrupted = (writes === 1 && outcome === 'interrupted account') || (writes === 2 && outcome === 'interrupted transfer')
+				const mappings = [{ mapping_id: 10, role: 'destination', status: interrupted ? 'skipped' : 'succeeded' }]
+				return { data: { data: { plan: treePlanResponse(b, request.assignments).data.data, members: [], groups: [], accounts: [], mappings } } }
 			})
+			successes.mockClear()
 			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
 			await flushPromises()
+			if (outcome !== 'complete') {
+				expect(writes).toBe(outcome === 'interrupted account' ? 1 : 2)
+				expect(successes).not.toHaveBeenCalled()
+				expect(errors).toHaveBeenCalledWith(expect.stringMatching(/操作中断|Operation interrupted/))
+				return
+			}
 			expect(writes).toBe(2)
 			const transfer = api.executeRelayReplan.mock.calls[1][1]
 			expect(transfer.member_actions['1'].mode).toBe('move_here')

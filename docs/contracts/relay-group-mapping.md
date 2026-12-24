@@ -54,7 +54,9 @@ Pending cross-mapping member changes are previewed on each destination before
 confirmation. The dialog shows the destination's subscription and Key changes.
 After an earlier write in the same batch, a changed relationship fingerprint
 requires an identical reviewed effect set to continue. A changed effect set
-stops the remaining writes and requires review again.
+stops the remaining writes and requires review again. An interrupted result,
+including HTTP 200 with skipped Mapping writes, stops the batch and prompts
+the operator to check the Mapping before resuming.
 
 Leaving the page aborts in-flight workbench Preview, Replan, and tree
 prefetch requests. When the plan review invalidates a foreground preview it
