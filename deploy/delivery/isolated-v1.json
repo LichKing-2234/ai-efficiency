@@ -27,7 +27,7 @@
     "store.py": "sha256:aee4e7646987f08453b1f3e291edbf036a8944feab01abfe09c116ea862f65a1"
   },
   "tests": {
-    "test_delivery_isolated.py": "sha256:11e812089ab835713967ab9311bc67091280217d7e4d2d748223f93f4e68bd20",
+    "test_delivery_isolated.py": "sha256:236155222f10b80cb89434fe6bb3b793d0801161b7befcad55ccf04bfa18800a",
     "test_delivery_isolated_cold.py": "sha256:418f859424fb6f277f7bec3e69c7a097bb52e51c6a458a16208a1a9e33bd5eeb",
     "test_delivery_isolated_execution.py": "sha256:50ee1b1d2d80b0926d02e274cf0200c2f1bd6d47f6cc357c3e6f51452c0ee7d1",
     "test_delivery_isolated_field.py": "sha256:007d59242111b87e751b30ba0911cc11e0b759572a637479f50f4f29c229481c",

@@ -3,8 +3,9 @@ import copy
 import os
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from delivery_support import sha
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
@@ -877,12 +878,18 @@ class Receipts(Offline):
 
 
 class Provenance(Offline):
+    inspect_context = ("--context", "colima", "context", "inspect", "colima",
+                       "--format", "{{.Endpoints.docker.Host}}")
+
     def setUp(self):
         super().setUp()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.s["workspace"] = sha256(os.fsencode(self.root))
+        env = patch.dict(os.environ, HOME=str(self.root), DOCKER_HOST="unix:///ambient.sock", DOCKER_CONTEXT="ambient")
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_preflight_is_bound_to_this_real_private_directory(self):
         with self.assertRaisesRegex(Blocked, "private-root"):
@@ -891,13 +898,51 @@ class Provenance(Offline):
         with self.assertRaisesRegex(Blocked, "private-root"):
             colima.Colima(self.s, self.root)
 
+    @contextmanager
+    def legacy_socket(self):
+        # Only simulate the file type. The real path and owner checks run inside the test HOME.
+        sock = self.root / ".colima/default/docker.sock"
+        sock.parent.mkdir(parents=True)
+        sock.touch()
+        with patch.object(Path, "is_socket", lambda path: path == sock and path.is_file()):
+            yield "unix://" + str(sock)
+
+    def test_invalid_socket_stops_before_context_inspection(self):
+        machine = colima.Colima(self.s, self.root)
+
+        def rejected(kind):
+            with self.subTest(kind=kind), patch.object(colima, "_command") as command:
+                with self.assertRaisesRegex(Blocked, "wrong-colima-context"):
+                    machine.docker("info")
+                command.assert_not_called()
+
+        rejected("missing")
+        with self.legacy_socket(), patch.object(os, "getuid", return_value=os.getuid() + 1):
+            rejected("foreign-owner")
+        rejected("regular-file")
+
     def test_unexpected_context_cannot_fall_back_to_ambient_docker(self):
         machine = colima.Colima(self.s, self.root)
-        with patch("isolated.colima._command", return_value=b"unix:///unowned.sock") as command:
+        with self.legacy_socket(), patch.object(colima, "_command", return_value=b"unix:///unowned.sock") as command:
             with self.assertRaisesRegex(Blocked, "wrong-colima-context"):
                 machine.docker("info")
-            self.assertEqual(command.call_count, 1)
-            self.assertEqual(command.call_args.args[1][:5], ("--context", "colima", "context", "inspect", "colima"))
+            command.assert_called_once_with("docker", self.inspect_context, self.s["clients"]["docker"])
+
+    def test_matching_context_pins_engine_check_and_command_to_the_owned_socket(self):
+        info = dict(ID="example", Name="colima", OSType="linux", Architecture="aarch64",
+                    DockerRootDir="/var/lib/docker")
+        machine = colima.Colima(dict(self.s, engine=fingerprint(info)), self.root)
+        reply = b"".join(canonical(info[key]) + b"\n" for key in colima.INFO)
+        with self.legacy_socket() as endpoint, patch.object(colima.platform, "machine", return_value="arm64"), \
+                patch.object(colima, "_command", side_effect=[endpoint.encode(), reply, b"result"]) as command:
+            self.assertEqual(machine.docker("version"), b"result")
+        pin = self.s["clients"]["docker"]
+        bound = ("--config", "/var/empty", "--host", endpoint)
+        self.assertEqual(command.call_args_list, [
+            call("docker", self.inspect_context, pin),
+            call("docker", (*bound, "info", "--format", colima._projection(colima.INFO)), pin),
+            call("docker", (*bound, "version"), pin),
+        ])
 
     def test_descriptor_and_archive_cannot_supply_a_mutable_tag(self):
         spec = policy.build_spec(self.s)
