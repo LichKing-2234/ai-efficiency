@@ -4602,7 +4602,7 @@ func TestRelayPlanningReplanRemovesOneOfTwoSavedMembers(t *testing.T) {
 		SetTemplateGroupID(10).SetSourceGroupID(20).SetGroupIds([]int64{101}).
 		SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): 101, fmt.Sprint(bob.ID): 101}).
 		SetMemberSources(map[string]int64{fmt.Sprint(alice.ID): 20, fmt.Sprint(bob.ID): 20}).
-		SetAccountManagementInitialized(true).SetWeeklyCostTarget(2500).SaveX(ctx)
+		SetAccountManagementInitialized(true).SetDesiredAccounts(map[string][]map[string]int64{"101": {{"account_id": 11, "priority": 1}}}).SetWeeklyCostTarget(2500).SaveX(ctx)
 	provider := &relayPlanningSearchProvider{
 		users: map[int64]*relay.User{
 			42: {ID: 42, Username: "alice", Email: alice.Email},
@@ -4613,6 +4613,7 @@ func TestRelayPlanningReplanRemovesOneOfTwoSavedMembers(t *testing.T) {
 			42: {{UserID: 42, GroupID: 101, Status: "active"}},
 			43: {{UserID: 43, GroupID: 101, Status: "active"}},
 		},
+		accounts:          []relay.Account{{ID: 11, Name: "Account Alpha", Platform: "openai", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 1}}}},
 		keys:              map[int64][]relay.APIKey{42: {}, 43: {}},
 		relationshipPages: [][]int64{{42, 43}},
 		mutateWrites:      true,
@@ -5101,4 +5102,64 @@ func containsRelayPlanningEvent(events []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func TestRelayPlanningReplanRejectsEmptiedAccountPoolWithMembersBeforeWrites(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	providerConfig := client.RelayProvider.Create().SetName("relay-planning-pool-block-test").SetDisplayName("Relay Planning Pool Block Test").SetBaseURL("https://relay.example.com").SetAdminAPIKey("test-admin-key").SetEnabled(true).SaveX(ctx)
+	source, run := createRelayPlanningHandlerDirectory(t, ctx, client, "dept-alpha")
+	alice := createRelayPlanningDirectoryUser(t, ctx, client, source, run, "dept-alpha", "alice", "alice@example.com", 42)
+	mapping := client.RelayGroupMapping.Create().
+		SetProviderID(providerConfig.ID).SetDepartmentExternalID("dept-alpha").SetDepartmentName("Department Alpha").SetPlatform("openai").
+		SetTemplateGroupID(10).SetSourceGroupID(20).SetGroupIds([]int64{101}).
+		SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): 101}).
+		SetMemberSources(map[string]int64{fmt.Sprint(alice.ID): 20}).
+		SetAccountManagementInitialized(true).SetDesiredAccounts(map[string][]map[string]int64{"101": {{"account_id": 11, "priority": 1}}}).SetWeeklyCostTarget(2500).SaveX(ctx)
+	provider := &relayPlanningSearchProvider{
+		users:             map[int64]*relay.User{42: {ID: 42, Username: "alice", Email: alice.Email}},
+		groups:            []relay.Group{{ID: 10, Name: "Group Alpha", Platform: "openai"}, {ID: 20, Name: "Group Source", Platform: "openai"}, {ID: 101, Name: "Group Target", Platform: "openai"}},
+		subscriptions:     map[int64][]relay.UserSubscription{42: {{UserID: 42, GroupID: 101, Status: "active"}}},
+		accounts:          []relay.Account{{ID: 11, Name: "Account Alpha", Platform: "openai", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 1}}}},
+		keys:              map[int64][]relay.APIKey{42: {}},
+		relationshipPages: [][]int64{{42}},
+		mutateWrites:      true,
+	}
+	service := relayplanning.NewService(client, relayPlanningResolverFunc(func(context.Context, int) (relay.Provider, error) { return provider, nil }), nil)
+	router := gin.New()
+	handler := NewRelayPlanningHandler(service)
+	path := fmt.Sprintf("/admin/relay-planning/mappings/%d/replan", mapping.ID)
+	router.POST("/admin/relay-planning/mappings/:id/replan", handler.Replan)
+	router.POST("/admin/relay-planning/mappings/:id/replan/execute", handler.ReplanExecute)
+	payload := fmt.Sprintf(`{"selected_user_ids":[%d],"assignments":[{"index":0,"user_ids":[%d],"desired_accounts":[]}]}`, alice.ID, alice.ID)
+	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("emptied pool Preview status = %d, want 200, body=%s", response.Code, response.Body.String())
+	}
+	var body struct {
+		Data relayplanning.Plan `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode Preview: %v", err)
+	}
+	if len(body.Data.AccountPoolBlockers) != 1 || body.Data.AccountPoolBlockers[0].TargetGroupID != 101 {
+		t.Fatalf("Preview account_pool_blockers = %+v, want Target 101", body.Data.AccountPoolBlockers)
+	}
+	executePayload := fmt.Sprintf(`{"selected_user_ids":[%d],"assignments":[{"index":0,"user_ids":[%d],"desired_accounts":[]}],"expected_relationship_fingerprint":%q,"operation_key":"pool-block-1"}`, alice.ID, alice.ID, body.Data.RelationshipFingerprint)
+	request = httptest.NewRequest(http.MethodPost, path+"/execute", strings.NewReader(executePayload))
+	request.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"error_code":"account_pool_blocked"`) {
+		t.Fatalf("emptied pool Confirm = %d %s, want 409 account_pool_blocked", response.Code, response.Body.String())
+	}
+	if provider.accountUpdates != 0 || len(provider.events) != 0 || len(provider.assigned) != 0 || len(provider.removed) != 0 {
+		t.Fatalf("Relay writes after rejected Confirm = updates:%d events:%v assigned:%v removed:%v", provider.accountUpdates, provider.events, provider.assigned, provider.removed)
+	}
+	if count := client.RelationshipOperation.Query().CountX(ctx); count != 0 {
+		t.Fatalf("Relationship Operations = %d, want none", count)
+	}
 }

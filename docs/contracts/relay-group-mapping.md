@@ -426,10 +426,23 @@ every managed Account relationship is reviewed and stored at priority 1. An
 administrator edit changes Target membership, not an ordering; AI Efficiency no
 longer emits or compares a per-Account sequence, and a reviewed pool of several
 Accounts needs the same single position for each of them. An explicit empty
-Account list removes that Target's remaining Account bindings, makes it
-inactive, and blocks member migration only for that Target. A Target-local
-Account failure is kept as retry state while other Targets may continue after
-the complete preflight has passed.
+Account list removes that Target's remaining Account bindings and makes it
+inactive, but only when the reviewed plan leaves that Target without members.
+A Target-local Account failure is kept as retry state while other Targets may
+continue after the complete preflight has passed.
+
+A Target that still has members after the reviewed plan, whether they stay or
+move in, must keep at least one Account. When an Account-reviewed Replan leaves
+such a Target with no Account, Preview adds the Target to
+`account_pool_blockers` (Target index and ID, member count, reason) and a
+matching warning. Replan Confirm rejects the plan with `409` and
+`error_code: account_pool_blocked` before any Relay write: no Relationship
+Operation is created, no Account is unbound, and no Group is deactivated. The
+browser shows the reason in the confirmation dialog and disables Confirm,
+including when a pending cross-Mapping member or Account change is what empties
+the pool. Emptying a pool stays allowed when the same reviewed plan moves or
+removes every member of that Target, in which case Confirm unbinds its Accounts
+and deactivates it. A Mapping that has not reviewed Accounts is not checked.
 
 Relay priorities are one positional ordering across every Group bound to an
 Account, so the Target Group's position is decided together with the Account's
@@ -439,6 +452,17 @@ order. A removal passes no reviewed priority and drops the binding. Because
 Relay stores the applied precedence rather than a reviewed number, and every
 reviewed priority is 1, drift detection compares only Account membership: which
 Accounts are bound to the Target Group, never the order Relay happens to hold.
+
+Durable Account steps record the same membership semantics. An `add` step
+expects priority 1 and a `remove` step expects priority 0 on the target side,
+with the observed baseline priority kept for Restore and audit. Convergence of
+`add` and `remove` steps, at the closing readback of Confirm and in Resume and
+Restore, compares membership only: an Account that already is, or is not, bound
+to the Target is left unwritten, so a removal is never bound back and an
+existing Account is never reordered. Resume reads the target side of a `remove`
+step as 0 whatever an older Operation stored, so an interrupted removal recorded
+before this rule does not bind the Account back. Steps with any other action keep
+the exact priority comparison.
 
 Group-configuration compatibility is shown only when the Provider exposes a
 privacy-safe fact. AI Efficiency does not infer compatibility from credentials,
