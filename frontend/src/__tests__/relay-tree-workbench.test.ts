@@ -35,7 +35,7 @@ const mapping = {
   member_sources: {},
   account_management_initialized: true,
   desired_accounts: {},
-  account_pools: [{ target_group_id: 101, current: accounts, desired: [], drift: false }],
+  account_pools: [{ target_group_id: 101, current: accounts, desired: [] }],
   alignment: 'aligned' as const,
   updated_at: '2026-12-16T00:00:00Z',
 }
@@ -76,13 +76,13 @@ const plan = {
 }
 
 describe('RelayTreeWorkbench', () => {
-  it('keeps Relay bindings distinct from the plan across a delayed selection', async () => {
+  it('shows the Relay bindings as one plan Account count across a delayed selection', async () => {
     const current = Array.from({ length: 13 }, (_, i) => ({ ...accounts[0], id: 11 + i, name: 'Account-' + (11 + i) }))
     const desired = [{ account_id: 11, priority: 1 }]
     const saved = {
       ...mapping,
       desired_accounts: { '101': desired },
-      account_pools: [{ target_group_id: 101, current, desired, drift: true }],
+      account_pools: [{ target_group_id: 101, current, desired }],
     }
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
@@ -96,16 +96,18 @@ describe('RelayTreeWorkbench', () => {
     await wrapper.setProps({ planLoading: true })
     expect(header().text()).toContain('加载中')
     expect(header().text()).toContain('2 人')
-    expect(header().text()).toContain('方案账号 1')
-    expect(header().text()).toContain('Relay 关联 13')
+    // A stale saved pool never shows: the plan Accounts are the Relay bindings.
+    expect(header().text()).toContain('方案账号 13')
+    expect(header().text()).not.toContain('Relay 关联')
+    expect(wrapper.get('[data-testid="tree-group-plan-accounts-9-0"]').attributes('title')).toContain('Relay 当前绑定')
     expect(wrapper.get('[data-testid="tree-group-9-0"]').text()).toContain('方案账号明细加载中')
     expect(wrapper.find('[data-testid="tree-account-12"]').exists()).toBe(false)
-    const preview = { ...plan, assignments: [{ ...plan.assignments[0], accounts: [current[0]], desired_accounts: desired }] }
+    const preview = { ...plan, assignments: [{ ...plan.assignments[0], accounts: current, desired_accounts: current.map(account => ({ account_id: account.id, priority: 1 })) }] }
     await wrapper.setProps({ plan: preview, activeMappingId: 9, planLoading: false })
-    expect(header().text()).toContain('方案账号 1')
-    expect(header().text()).toContain('Relay 关联 13')
-    expect(wrapper.get('[data-testid="tree-group-9-0"]').text()).toContain('上游账号 · 方案')
-    expect(wrapper.findAll('[data-testid^="tree-account-"]').filter(row => /tree-account-\d+$/.test(row.attributes('data-testid')!))).toHaveLength(1)
+    expect(header().text()).toContain('方案账号 13')
+    expect(header().text()).not.toContain('Relay 关联')
+    expect(wrapper.get('[data-testid="tree-group-9-0"]').text()).toContain('上游账号 · 方案账号')
+    expect(wrapper.findAll('[data-testid^="tree-account-"]').filter(row => /tree-account-\d+$/.test(row.attributes('data-testid')!))).toHaveLength(13)
     expect(wrapper.emitted('confirm')).toBeUndefined()
     expect(wrapper.emitted('remove-account')).toBeUndefined()
     wrapper.unmount()
@@ -332,7 +334,7 @@ describe('RelayTreeWorkbench', () => {
 
   it('keeps expanded groups when another mapping becomes active', async () => {
     const sourceMapping = { ...mapping, group_ids: [101, 102], member_assignments: { '1': 101, '2': 102 } }
-    const secondMapping = { ...mapping, id: 10, group_ids: [103], member_assignments: { '2': 103 }, account_pools: [{ target_group_id: 103, current: [], desired: [], drift: false }] }
+    const secondMapping = { ...mapping, id: 10, group_ids: [103], member_assignments: { '2': 103 }, account_pools: [{ target_group_id: 103, current: [], desired: [] }] }
     const twoGroups = {
       ...plan,
       group_count: 2,
@@ -437,7 +439,7 @@ describe('RelayTreeWorkbench', () => {
       id: 10,
       group_ids: [102],
       member_assignments: {},
-      account_pools: [{ target_group_id: 102, current: [inactiveAccount], desired: [], drift: false }],
+      account_pools: [{ target_group_id: 102, current: [inactiveAccount], desired: [] }],
     }
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
@@ -561,7 +563,7 @@ describe('RelayTreeWorkbench', () => {
   })
 
   it('copies a member to another scheme with the keyboard', async () => {
-    const secondMapping = { ...mapping, id: 10, group_ids: [102], member_assignments: { '2': 102 }, account_pools: [{ target_group_id: 102, current: [], desired: [], drift: false }] }
+    const secondMapping = { ...mapping, id: 10, group_ids: [102], member_assignments: { '2': 102 }, account_pools: [{ target_group_id: 102, current: [], desired: [] }] }
     const wrapper = mount(RelayTreeWorkbench, {
       props: {
         mappings: [mapping, secondMapping], providers, plan, activeMappingId: 9,

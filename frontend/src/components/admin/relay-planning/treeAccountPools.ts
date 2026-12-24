@@ -2,23 +2,16 @@ import type { RelayPlanningAccount, RelayPlanningMapping } from '@/api/relayPlan
 
 interface TreeAccountPool {
   current?: RelayPlanningAccount[]
-  planned?: number
 }
 
-// The group list is an upstream snapshot. A reviewed plan can intentionally
-// assign a different set. Never infer one count from the other.
+// Relay owns the Account relationships, so a group's plan Accounts are the
+// Accounts Relay binds to it, including unschedulable ones. The pool stays
+// unknown until the Relay details load; never count an unknown pool as zero.
 export function treeAccountPools(mapping: RelayPlanningMapping) {
   const byGroup = new Map((mapping.account_pools ?? []).map(pool => [Number(pool.target_group_id), pool]))
   const result = new Map<number, TreeAccountPool>()
   for (const id of mapping.group_ids) {
-    const pool = byGroup.get(id)
-    const saved = mapping.desired_accounts?.[String(id)] ?? pool?.desired
-    result.set(id, {
-      current: pool?.current ?? undefined,
-      planned: mapping.account_management_initialized
-        ? saved?.length ?? (pool?.desired === null ? 0 : undefined)
-        : undefined,
-    })
+    result.set(id, { current: byGroup.get(id)?.current ?? undefined })
   }
   return result
 }

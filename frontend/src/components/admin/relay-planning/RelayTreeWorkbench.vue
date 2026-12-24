@@ -37,7 +37,6 @@ interface TreeGroup {
   members: GroupMember[]
   accounts: TreeAccount[]
   accountsKnown: boolean
-  linkedCount?: number
   plannedCount?: number
   hasPendingAccounts?: boolean
 }
@@ -457,7 +456,7 @@ function treeMember(id: number, providerID: number): GroupMember {
   return { id, name: memberName(id), email: memberEmail(id), weekCost: memberCost(id, providerID) }
 }
 
-function planGroups(plan: RelayPlanningPlan, pools?: ReturnType<typeof treeAccountPools>): TreeGroup[] {
+function planGroups(plan: RelayPlanningPlan): TreeGroup[] {
   return plan.assignments.map(assignment => ({
     index: assignment.index,
     targetGroupID: assignment.target_group_id,
@@ -465,14 +464,13 @@ function planGroups(plan: RelayPlanningPlan, pools?: ReturnType<typeof treeAccou
     members: (assignment.user_ids ?? []).map(id => treeMember(id, plan.provider_id)),
     accounts: assignment.accounts ?? [],
     accountsKnown: Array.isArray(assignment.accounts),
-    linkedCount: assignment.target_group_id ? pools?.get(assignment.target_group_id)?.current?.length : undefined,
     plannedCount: assignment.accounts?.length,
   }))
 }
 
 function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
+  if (mapping.id === props.activeMappingId && props.plan) return planGroups(props.plan)
   const pools = treeAccountPools(mapping)
-  if (mapping.id === props.activeMappingId && props.plan) return planGroups(props.plan, pools)
 
   const membersByGroup = new Map<number, GroupMember[]>()
   for (const [userID, groupID] of Object.entries(mapping.member_assignments ?? {})) {
@@ -489,8 +487,7 @@ function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
       members: membersByGroup.get(id) ?? [],
       accounts: pool?.current ?? [],
       accountsKnown: pool?.current !== undefined,
-      linkedCount: pool?.current?.length,
-      plannedCount: pool?.planned,
+      plannedCount: pool?.current?.length,
     }
   })
 }
@@ -1679,9 +1676,8 @@ function reviewLockedMessage() {
                 </template>
                 <span v-if="openingPlan(platform) && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
-                <span v-if="group.plannedCount !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-600 ring-1 ring-slate-200">方案账号 {{ group.plannedCount }}</span>
-                <span v-if="group.targetGroupID" class="rounded px-1.5 py-0.5 text-[9px] ring-1" :class="group.linkedCount !== undefined && group.plannedCount !== undefined && group.linkedCount !== group.plannedCount ? 'bg-amber-50 text-amber-800 ring-amber-200' : 'bg-white text-slate-500 ring-slate-200'" title="Relay 最近一次读取的关联数量，包含不可调度账号">
-                  {{ group.linkedCount !== undefined ? `Relay 关联 ${group.linkedCount}` : (detailsLoading ? 'Relay 账号 加载中…' : 'Relay 账号 —') }}
+                <span v-if="group.targetGroupID || group.plannedCount !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-600 ring-1 ring-slate-200" :data-testid="`tree-group-plan-accounts-${platform.mapping?.id ?? 'new'}-${group.index}`" title="方案账号即 Relay 当前绑定到该分组的账号，包含不可调度账号；已打开的方案还包含尚未确认的改动">
+                  {{ group.plannedCount !== undefined ? `方案账号 ${group.plannedCount}` : (detailsLoading ? '方案账号 加载中…' : '方案账号 —') }}
                 </span>
                 <span v-if="groupWeekCost(group) !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">近7天 ${{ groupWeekCost(group) }}</span>
               </div>
@@ -1698,7 +1694,7 @@ function reviewLockedMessage() {
                 <div v-if="openingPlan(platform)" role="status" class="mb-2 py-1 text-[10px] text-slate-500">方案账号明细加载中…</div>
                 <template v-else>
                   <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
-                    <span class="shrink-0 whitespace-nowrap">上游账号 · {{ group.hasPendingAccounts ? '含待应用改动' : platform.active ? '方案' : 'Relay 关联' }}</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : (detailsLoading ? '…' : '—') }}</span>
+                    <span class="shrink-0 whitespace-nowrap">上游账号 · {{ group.hasPendingAccounts ? '含待应用改动' : '方案账号' }}</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : (detailsLoading ? '…' : '—') }}</span>
                     <span v-if="!platform.active" class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">只读 · 编辑请点分组加载</span>
                   </div>
                   <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">

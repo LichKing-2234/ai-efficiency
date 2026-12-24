@@ -255,7 +255,9 @@ export interface RelayPlanningTargetAccountPool {
 	target_group_id: number
 	current: RelayPlanningAccount[]
 	desired: RelayPlanningAccountIntent[] | null
-	drift: boolean
+	// Set when a saved desired pool names other Accounts than Relay binds; that
+	// saved pool no longer takes effect.
+	saved_desired_ignored?: boolean
 }
 
 export interface RelayPlanningAccountSearchPage {

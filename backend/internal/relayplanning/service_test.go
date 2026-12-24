@@ -2030,7 +2030,7 @@ func TestMappingRelationshipWarningsUseDisplayLabels(t *testing.T) {
 	assertWarningSet(t, warnings, want)
 }
 
-func TestAccountPoolWarningsUseDisplayLabelsAndDriftDetail(t *testing.T) {
+func TestAccountPoolAdvisoriesUseDisplayLabels(t *testing.T) {
 	pools := []TargetAccountPool{
 		{
 			TargetGroupID: 20,
@@ -2038,60 +2038,29 @@ func TestAccountPoolWarningsUseDisplayLabelsAndDriftDetail(t *testing.T) {
 				{ID: 111, Name: "Account Beta", Priority: 1},
 				{ID: 62, Name: "Account Alpha", Priority: 2},
 			},
-			Desired: []AccountIntent{{AccountID: 62, Priority: 1}, {AccountID: 111, Priority: 2}},
-			Drift:   true,
 		},
 		{
 			TargetGroupID: 21,
 			Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}},
-			Desired:       []AccountIntent{{AccountID: 62, Priority: 1}},
 		},
 	}
-	warnings := accountPoolWarnings(pools, true, map[int64]string{20: "Group Epsilon", 21: "Group Zeta"}, map[int64]string{62: "Account Alpha", 111: "Account Beta"})
+	warnings := accountPoolAdvisories(pools, map[int64]string{20: "Group Epsilon", 21: "Group Zeta"}, map[int64]string{62: "Account Alpha", 111: "Account Beta"})
 	want := []string{
 		"target group 20 (Group Epsilon) has multiple Accounts",
 		"account 62 (Account Alpha) is reused across target groups 20 (Group Epsilon), 21 (Group Zeta)",
-		"target group 20 (Group Epsilon) account relationships drifted: expected Accounts [62 (Account Alpha), 111 (Account Beta)]; observed Accounts [111 (Account Beta), 62 (Account Alpha)]",
 	}
 	assertWarningSet(t, warnings, want)
 }
 
-func TestAccountPoolWarningHalvesStaySeparate(t *testing.T) {
-	pools := []TargetAccountPool{
-		{
-			TargetGroupID: 20,
-			Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}, {ID: 111, Name: "Account Beta", Priority: 2}},
-			Desired:       []AccountIntent{{AccountID: 62, Priority: 1}, {AccountID: 111, Priority: 2}},
-		},
-		{
-			TargetGroupID: 21,
-			Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}, {ID: 111, Name: "Account Beta", Priority: 2}},
-			Desired:       []AccountIntent{{AccountID: 13, Priority: 1}},
-			Drift:         true,
-		},
-	}
-	groupLabels := map[int64]string{20: "Group Epsilon", 21: "Group Zeta"}
-	accountLabels := map[int64]string{13: "Account Gamma", 62: "Account Alpha", 111: "Account Beta"}
-	advisories := accountPoolAdvisories(pools, true, groupLabels, accountLabels)
-	if len(advisories) != 1 || advisories[0] != "target group 20 (Group Epsilon) has multiple Accounts" {
-		t.Fatalf("advisories = %#v, want only the multi-Account advisory", advisories)
-	}
-	drift := accountPoolDriftWarnings(pools, true, groupLabels, accountLabels)
-	wantDrift := "target group 21 (Group Zeta) account relationships drifted: expected Accounts [13 (Account Gamma)]; observed Accounts [62 (Account Alpha), 111 (Account Beta)]"
-	if len(drift) != 1 || drift[0] != wantDrift {
-		t.Fatalf("drift warnings = %#v, want %q", drift, wantDrift)
-	}
-}
-
-func TestAccountPoolWarningsDegradeToBareIDsWithoutLabels(t *testing.T) {
+func TestAccountPoolAdvisoriesDescribeTheRelayPoolNotTheSavedOne(t *testing.T) {
 	pools := []TargetAccountPool{{
-		TargetGroupID: 7,
-		Current:       []TargetAccount{{ID: 13, Priority: 3}},
-		Drift:         true,
+		TargetGroupID: 21,
+		Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}},
+		Desired:       []AccountIntent{{AccountID: 13, Priority: 1}, {AccountID: 14, Priority: 1}},
 	}}
-	warnings := accountPoolWarnings(pools, true, nil, nil)
-	want := []string{"target group 7 account relationships drifted: expected Accounts []; observed Accounts [13]"}
-	assertWarningSet(t, warnings, want)
+	if warnings := accountPoolAdvisories(pools, nil, nil); len(warnings) != 0 {
+		t.Fatalf("advisories = %#v, want none for a single Relay-bound Account", warnings)
+	}
 }
 
 func TestBuildCandidateLabelsUserWithoutRelayMapping(t *testing.T) {
@@ -2132,7 +2101,7 @@ func (p *accountWarningProvider) ListAccountsForPlatform(context.Context, string
 	return p.accounts, nil
 }
 
-func TestGetMappingEmitsLabeledAccountDriftDetail(t *testing.T) {
+func TestGetMappingAlignsSavedAccountsToRelayAndKeepsLabeledAdvisories(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
 	providerRow := client.RelayProvider.Create().
@@ -2168,12 +2137,16 @@ func TestGetMappingEmitsLabeledAccountDriftDetail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMapping() error = %v", err)
 	}
-	if len(got.AccountPools) != 1 || !got.AccountPools[0].Drift {
-		t.Fatalf("account pools = %+v, want one drifting pool", got.AccountPools)
+	if len(got.AccountPools) != 1 {
+		t.Fatalf("account pools = %+v, want one pool", got.AccountPools)
 	}
-	wantDrift := "target group 20 (Group Beta) account relationships drifted: expected Accounts [62 (Account Alpha), 111 (Account Beta)]; observed Accounts [13 (Account Gamma), 62 (Account Alpha)]"
-	if !containsWarning(got.Warnings, wantDrift) {
-		t.Fatalf("GetMapping warnings = %#v, want %q", got.Warnings, wantDrift)
+	for _, warning := range got.Warnings {
+		if strings.Contains(warning, "drifted") {
+			t.Fatalf("GetMapping warnings = %#v, want no Account drift", got.Warnings)
+		}
+	}
+	if want := []AccountIntent{{AccountID: 13, Priority: 1}, {AccountID: 62, Priority: 1}}; !reflect.DeepEqual(got.DesiredAccounts["20"], want) {
+		t.Fatalf("GetMapping desired accounts = %+v, want the Relay-bound %+v", got.DesiredAccounts["20"], want)
 	}
 	if !containsWarning(got.Warnings, "target group 20 (Group Beta) has multiple Accounts") {
 		t.Fatalf("GetMapping warnings = %#v, want labeled multi-Account warning", got.Warnings)

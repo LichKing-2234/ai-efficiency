@@ -553,7 +553,11 @@ type TargetAccountPool struct {
 	TargetGroupID int64           `json:"target_group_id"`
 	Current       []TargetAccount `json:"current"`
 	Desired       []AccountIntent `json:"desired"`
-	Drift         bool            `json:"drift"`
+	// SavedDesiredIgnored marks an initialized Target whose saved desired pool
+	// names other Accounts than Relay binds. Relay owns the Account
+	// relationships, so that saved pool no longer takes effect; the flag lets
+	// the Account panel say so once instead of dropping it silently.
+	SavedDesiredIgnored bool `json:"saved_desired_ignored,omitempty"`
 }
 
 type AccountSearchRequest struct {
@@ -1123,7 +1127,9 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 			if destination.TemplateGroupID != mapping.TemplateGroupID || destination.SourceGroupID != mapping.SourceGroupID {
 				plan.Warnings = append(plan.Warnings, "mapping template or migration source conflicts with destination mapping")
 			}
-			if destination.AccountManagementInitialized != mapping.AccountManagementInitialized || !reflect.DeepEqual(destination.DesiredAccounts, mapping.DesiredAccounts) {
+			// Relay owns the Account relationships, so only whether both mappings
+			// manage Accounts can conflict; their saved desired pools never do.
+			if destination.AccountManagementInitialized != mapping.AccountManagementInitialized {
 				plan.Warnings = append(plan.Warnings, "mapping Account configuration conflicts with destination mapping")
 			}
 			plan.Warnings = uniqueStrings(plan.Warnings)
@@ -1765,7 +1771,8 @@ func (s *Service) Execute(ctx context.Context, req ExecuteRequest) (*ExecutionRe
 		warnings = append(warnings, "new Target Account relationships could not be refreshed")
 	}
 	updatedMapping.AccountPools = accountPools(updatedMapping, currentAccounts)
-	updatedMapping.Warnings = accountPoolWarnings(updatedMapping.AccountPools, updatedMapping.AccountManagementInitialized, executeGroupWarningLabels(groupResults), accountWarningLabels(currentAccounts))
+	alignDesiredAccounts(&updatedMapping, updatedMapping.AccountPools)
+	updatedMapping.Warnings = accountPoolAdvisories(updatedMapping.AccountPools, executeGroupWarningLabels(groupResults), accountWarningLabels(currentAccounts))
 	return &ExecutionResult{Plan: plan, Groups: groupResults, Accounts: accountResults, Members: memberResults, Mapping: &updatedMapping, Warnings: warnings}, nil
 }
 
@@ -1822,20 +1829,19 @@ func assignPreviewAccounts(result accountListResult, platform string, templateGr
 	if err != nil {
 		return nil, fmt.Errorf("Template Group: %w", err)
 	}
-	var savedAccounts map[string][]AccountIntent
-	if mapping != nil {
-		savedAccounts = accountIntentsFromStorage(mapping.DesiredAccounts)
-	}
 	for index := range assignments {
+		targetGroupID := assignments[index].TargetGroupID
 		intents := assignments[index].DesiredAccounts
 		if intents == nil {
 			switch {
-			case assignments[index].TargetGroupID == 0:
+			case targetGroupID == 0:
 				intents = templateAccounts
-			case mapping != nil && mapping.AccountManagementInitialized:
-				intents = savedAccounts[strconv.FormatInt(assignments[index].TargetGroupID, 10)]
-			case mapping != nil && assignments[index].TargetGroupID > 0:
-				intents = accountIntentsForGroup(accounts, platform, assignments[index].TargetGroupID)
+			case mapping != nil && targetGroupID > 0:
+				// Relay owns the Account relationships. An existing Target opens
+				// with the Accounts Relay binds to it, whether or not Account
+				// management was initialized, so a saved pool that fell behind
+				// Relay never shows up as an edit.
+				intents = accountIntentsForGroup(accounts, platform, targetGroupID)
 			default:
 				intents = templateAccounts
 			}
@@ -1844,10 +1850,33 @@ func assignPreviewAccounts(result accountListResult, platform string, templateGr
 		if err != nil {
 			return nil, fmt.Errorf("target %d: %w", assignments[index].Index+1, err)
 		}
+		if targetGroupID > 0 {
+			selected = orderByRelayPriority(selected, available, targetGroupID)
+		}
 		assignments[index].DesiredAccounts = normalized
 		assignments[index].Accounts = selected
 	}
 	return templateSelection, nil
+}
+
+// orderByRelayPriority lists the Accounts Relay already binds to the Target in
+// Relay's priority order, then any Account the review adds in its own order.
+func orderByRelayPriority(selected []TargetAccount, available map[int64]relay.Account, targetGroupID int64) []TargetAccount {
+	sort.SliceStable(selected, func(i, j int) bool {
+		left := accountRelationshipPriority(available[selected[i].ID].GroupRelationships, targetGroupID)
+		right := accountRelationshipPriority(available[selected[j].ID].GroupRelationships, targetGroupID)
+		if (left > 0) != (right > 0) {
+			return left > 0
+		}
+		if left != right {
+			return left < right
+		}
+		if left > 0 {
+			return selected[i].ID < selected[j].ID
+		}
+		return false
+	})
+	return selected
 }
 
 func normalizePreviewAccountIntents(intents []AccountIntent, available map[int64]relay.Account, platform string) ([]AccountIntent, []TargetAccount, error) {
@@ -2901,10 +2930,8 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 			if result.err == nil {
 				accountLabels := accountWarningLabels(result.accounts)
 				mapping.AccountPools = accountPools(mapping, result.accounts)
-				mapping.Warnings = append(mapping.Warnings, accountPoolAdvisories(mapping.AccountPools, mapping.AccountManagementInitialized, groupLabels, accountLabels)...)
-				// Account drift is an Alignment difference on the mapping list so
-				// the drifted indicator and its edit gating stay intact.
-				mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, accountPoolDriftWarnings(mapping.AccountPools, mapping.AccountManagementInitialized, groupLabels, accountLabels)...)
+				alignDesiredAccounts(&mapping, mapping.AccountPools)
+				mapping.Warnings = append(mapping.Warnings, accountPoolAdvisories(mapping.AccountPools, groupLabels, accountLabels)...)
 			} else {
 				mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, "Account relationship readback is unavailable")
 			}
@@ -3062,7 +3089,8 @@ func (s *Service) GetMapping(ctx context.Context, id int) (*Mapping, error) {
 			if reader, ok := provider.(relay.AccountRelationshipReader); ok {
 				if accounts, accountErr := reader.ListAccountsForPlatform(ctx, mapping.Platform); accountErr == nil {
 					mapping.AccountPools = accountPools(mapping, accounts)
-					mapping.Warnings = append(mapping.Warnings, accountPoolWarnings(mapping.AccountPools, mapping.AccountManagementInitialized, groupLabels, accountWarningLabels(accounts))...)
+					alignDesiredAccounts(&mapping, mapping.AccountPools)
+					mapping.Warnings = append(mapping.Warnings, accountPoolAdvisories(mapping.AccountPools, groupLabels, accountWarningLabels(accounts))...)
 				}
 			}
 		}
@@ -3560,9 +3588,10 @@ func (s *Service) AdoptCurrentAccounts(ctx context.Context, id int) (*Mapping, e
 	}
 	mapping = mappingFromEnt(row)
 	mapping.AccountPools = accountPools(mapping, accounts)
+	alignDesiredAccounts(&mapping, mapping.AccountPools)
 	// Adoption does not load the platform Group list, so Group references keep
 	// their authoritative bare IDs while Account references stay labeled.
-	mapping.Warnings = accountPoolWarnings(mapping.AccountPools, mapping.AccountManagementInitialized, nil, accountWarningLabels(accounts))
+	mapping.Warnings = accountPoolAdvisories(mapping.AccountPools, nil, accountWarningLabels(accounts))
 	return &mapping, nil
 }
 
@@ -3685,9 +3714,10 @@ func (s *Service) SaveDesiredAccounts(ctx context.Context, id int, desired map[s
 	}
 	mapping := mappingFromEnt(row)
 	mapping.AccountPools = accountPools(mapping, accounts)
+	alignDesiredAccounts(&mapping, mapping.AccountPools)
 	// Saving desired Accounts does not load the platform Group list, so Group
 	// references keep their authoritative bare IDs.
-	mapping.Warnings = accountPoolWarnings(mapping.AccountPools, mapping.AccountManagementInitialized, nil, accountWarningLabels(accounts))
+	mapping.Warnings = accountPoolAdvisories(mapping.AccountPools, nil, accountWarningLabels(accounts))
 	return &mapping, nil
 }
 
@@ -4925,9 +4955,11 @@ func (s *Service) applyDesiredAccountRelationships(ctx context.Context, provider
 		for accountID := range desiredByID {
 			accountIDs[accountID] = struct{}{}
 		}
+		boundBefore := false
 		for _, account := range accountsByID {
 			if accountRelationshipPriority(account.GroupRelationships, targetGroupID) > 0 {
 				accountIDs[account.ID] = struct{}{}
+				boundBefore = true
 			}
 		}
 		orderedIDs := make([]int64, 0, len(accountIDs))
@@ -4965,7 +4997,10 @@ func (s *Service) applyDesiredAccountRelationships(ctx context.Context, provider
 			}
 			results = append(results, result)
 		}
-		if len(desired) == 0 && !targetFailed {
+		// An empty pool deactivates the Target only when this Confirm removed the
+		// Accounts Relay still bound. A Target Relay already holds without any
+		// Account was not edited, so Relay keeps its Group status as it is.
+		if len(desired) == 0 && !targetFailed && boundBefore {
 			if !statusUpdaterOK {
 				reason := "relay provider does not support target group deactivation"
 				blocked[targetGroupID] = reason
@@ -6724,6 +6759,11 @@ func accountIntentsToStorage(intents map[string][]AccountIntent) map[string][]ma
 	return out
 }
 
+// accountPools reads every Target's Account pool from the Relay bindings. An
+// initialized mapping presents the bound Accounts as its desired pool as well:
+// Relay owns the Account relationships, so the saved desired pool is aligned to
+// them on read instead of being reported as drift. A mapping that has not
+// initialized Account management keeps whatever desired pool it saved.
 func accountPools(mapping Mapping, accounts []relay.Account) []TargetAccountPool {
 	pools := make([]TargetAccountPool, 0, len(mapping.GroupIDs))
 	for _, targetGroupID := range mapping.GroupIDs {
@@ -6754,42 +6794,60 @@ func accountPools(mapping Mapping, accounts []relay.Account) []TargetAccountPool
 			return pool.Desired[i].Priority < pool.Desired[j].Priority
 		})
 		if mapping.AccountManagementInitialized {
-			current := make([]AccountIntent, len(pool.Current))
+			saved := pool.Desired
+			pool.Desired = make([]AccountIntent, len(pool.Current))
 			for index, account := range pool.Current {
-				current[index] = AccountIntent{AccountID: account.ID, Priority: account.Priority}
+				pool.Desired[index] = AccountIntent{AccountID: account.ID, Priority: accountPriority}
 			}
-			pool.Drift = !sameAccountIntents(current, pool.Desired)
+			pool.SavedDesiredIgnored = !sameAccountMembership(saved, pool.Desired)
+			sort.SliceStable(pool.Desired, func(i, j int) bool { return pool.Desired[i].AccountID < pool.Desired[j].AccountID })
 		}
 		pools = append(pools, pool)
 	}
 	return pools
 }
 
-// accountPoolWarnings combines the advisory Account warnings with the
-// Account-drift details of every drifting pool. Mapping lists render the drift
-// details as AlignmentDifferences, so ListMappings consumes the two halves
-// separately; the other read paths surface both as Mapping.Warnings. A single
-// producer keeps the drift message identical across those paths.
-func accountPoolWarnings(pools []TargetAccountPool, initialized bool, groupLabels, accountLabels map[int64]string) []string {
-	return append(accountPoolAdvisories(pools, initialized, groupLabels, accountLabels), accountPoolDriftWarnings(pools, initialized, groupLabels, accountLabels)...)
+func sameAccountMembership(left, right []AccountIntent) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	ids := make(map[int64]struct{}, len(left))
+	for _, intent := range left {
+		ids[intent.AccountID] = struct{}{}
+	}
+	for _, intent := range right {
+		if _, ok := ids[intent.AccountID]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
-// accountPoolAdvisories reports Account shapes that do not make the Mapping
-// drifted: a Target holding multiple Accounts and one Account reused across
-// Targets.
-func accountPoolAdvisories(pools []TargetAccountPool, initialized bool, groupLabels, accountLabels map[int64]string) []string {
+// alignDesiredAccounts makes an initialized mapping's desired Account pools
+// equal to the pools read from Relay. The returned map is new, so the saved
+// row's own map is never shared with the response.
+func alignDesiredAccounts(mapping *Mapping, pools []TargetAccountPool) {
+	if !mapping.AccountManagementInitialized {
+		return
+	}
+	aligned := make(map[string][]AccountIntent, len(mapping.GroupIDs))
+	for _, pool := range pools {
+		aligned[strconv.FormatInt(pool.TargetGroupID, 10)] = slices.Clone(pool.Desired)
+	}
+	mapping.DesiredAccounts = aligned
+}
+
+// accountPoolAdvisories reports Account shapes worth a look but never a
+// Mapping difference: a Target holding multiple Accounts and one Account reused
+// across Targets. Relay owns the bindings, so the pool read from Relay is the
+// pool described.
+func accountPoolAdvisories(pools []TargetAccountPool, groupLabels, accountLabels map[int64]string) []string {
 	groupsByAccount := make(map[int64][]int64)
 	warnings := make([]string, 0)
 	for _, pool := range pools {
 		accountIDs := make(map[int64]struct{})
-		if initialized {
-			for _, account := range pool.Desired {
-				accountIDs[account.AccountID] = struct{}{}
-			}
-		} else {
-			for _, account := range pool.Current {
-				accountIDs[account.ID] = struct{}{}
-			}
+		for _, account := range pool.Current {
+			accountIDs[account.ID] = struct{}{}
 		}
 		if len(accountIDs) > 1 {
 			warnings = append(warnings, fmt.Sprintf("target group %s has multiple Accounts", groupWarningRef(groupLabels, pool.TargetGroupID)))
@@ -6816,56 +6874,6 @@ func accountPoolAdvisories(pools []TargetAccountPool, initialized bool, groupLab
 		warnings = append(warnings, fmt.Sprintf("account %s is reused across target groups %s", warningRef(accountID, accountLabels[accountID]), strings.Join(groupRefs, ", ")))
 	}
 	return warnings
-}
-
-// accountPoolDriftWarnings reports, for every drifting pool, the reviewed
-// desired pool against the pool observed on Relay. Every managed Account
-// relationship is reviewed at the same priority, so only membership is
-// reported and no priority text is rendered.
-func accountPoolDriftWarnings(pools []TargetAccountPool, initialized bool, groupLabels, accountLabels map[int64]string) []string {
-	warnings := make([]string, 0)
-	for _, pool := range pools {
-		if !pool.Drift {
-			continue
-		}
-		expected := make([]string, 0, len(pool.Desired))
-		if initialized {
-			for _, account := range pool.Desired {
-				expected = append(expected, warningRef(account.AccountID, accountLabels[account.AccountID]))
-			}
-		}
-		observed := make([]string, 0, len(pool.Current))
-		for _, account := range pool.Current {
-			observed = append(observed, warningRef(account.ID, account.Name))
-		}
-		warnings = append(warnings, fmt.Sprintf("target group %s account relationships drifted: expected Accounts [%s]; observed Accounts [%s]",
-			groupWarningRef(groupLabels, pool.TargetGroupID), strings.Join(expected, ", "), strings.Join(observed, ", ")))
-	}
-	return warnings
-}
-
-func sameAccountIntents(left, right []AccountIntent) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	// Every managed Account relationship is reviewed at the same priority, so
-	// the number carries no meaning and only membership can drift.
-	leftIDs := make([]int64, len(left))
-	for index, intent := range left {
-		leftIDs[index] = intent.AccountID
-	}
-	rightIDs := make([]int64, len(right))
-	for index, intent := range right {
-		rightIDs[index] = intent.AccountID
-	}
-	sort.Slice(leftIDs, func(i, j int) bool { return leftIDs[i] < leftIDs[j] })
-	sort.Slice(rightIDs, func(i, j int) bool { return rightIDs[i] < rightIDs[j] })
-	for index := range leftIDs {
-		if leftIDs[index] != rightIDs[index] {
-			return false
-		}
-	}
-	return true
 }
 
 // Warning display references. Relay Planning warnings keep the numeric ID as

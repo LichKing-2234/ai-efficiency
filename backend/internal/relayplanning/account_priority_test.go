@@ -80,7 +80,8 @@ func TestSaveDesiredAccountsStoresEveryAccountAtEqualPriority(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SaveDesiredAccounts() error = %v", err)
 	}
-	assertEqualAccountPriorities(t, mapping.DesiredAccounts["20"])
+	_ = mapping
+	assertStoredEqualAccountPriorities(t, ctx, client, mappingID)
 
 	// Equal reviewed priorities must persist too: rejecting duplicates here is
 	// what made a fully equal pool unwritable.
@@ -90,12 +91,12 @@ func TestSaveDesiredAccountsStoresEveryAccountAtEqualPriority(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SaveDesiredAccounts() with equal reviewed priorities error = %v", err)
 	}
-	assertEqualAccountPriorities(t, mapping.DesiredAccounts["20"])
+	_ = mapping
+	assertStoredEqualAccountPriorities(t, ctx, client, mappingID)
 }
 
-// TestLoadMappingRoundTripsEqualAccountPriorities proves the stored equal
-// priorities survive a fresh read, which is the state drift detection compares
-// against Relay.
+// TestLoadMappingRoundTripsEqualAccountPriorities proves a fresh read leaves the
+// stored equal priorities untouched.
 func TestLoadMappingRoundTripsEqualAccountPriorities(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
@@ -118,15 +119,21 @@ func TestLoadMappingRoundTripsEqualAccountPriorities(t *testing.T) {
 		t.Fatalf("SaveDesiredAccounts() error = %v", err)
 	}
 
-	loaded, err := service.GetMapping(ctx, mappingID)
-	if err != nil {
+	if _, err := service.GetMapping(ctx, mappingID); err != nil {
 		t.Fatalf("GetMapping() error = %v", err)
 	}
-	assertEqualAccountPriorities(t, loaded.DesiredAccounts["20"])
+	assertStoredEqualAccountPriorities(t, ctx, client, mappingID)
 }
 
-func assertEqualAccountPriorities(t *testing.T, intents []relayplanning.AccountIntent) {
+// assertStoredEqualAccountPriorities reads the saved row itself: reads present
+// the Relay-bound pool, so only the row shows what a save stored.
+func assertStoredEqualAccountPriorities(t *testing.T, ctx context.Context, client *ent.Client, mappingID int) {
 	t.Helper()
+	stored := client.RelayGroupMapping.GetX(ctx, mappingID).DesiredAccounts["20"]
+	intents := make([]relayplanning.AccountIntent, 0, len(stored))
+	for _, item := range stored {
+		intents = append(intents, relayplanning.AccountIntent{AccountID: item["account_id"], Priority: int(item["priority"])})
+	}
 	if len(intents) != 2 {
 		t.Fatalf("desired accounts = %#v, want both accounts", intents)
 	}
