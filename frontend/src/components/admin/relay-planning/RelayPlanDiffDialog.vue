@@ -38,6 +38,10 @@ interface DiffGroup {
   rightAccounts: RelayPlanningAccount[]
   accountAdded: RelayPlanningAccount[]
   accountRemoved: RelayPlanningAccount[]
+  // A pending cross-Mapping change lands on this Group, so only this dialog sees the resulting pool.
+  pendingTouched: boolean
+  // The owning Mapping manages Accounts and its pools were loaded, so an empty pool is a real state.
+  poolsKnown: boolean
 }
 
 const props = defineProps<{
@@ -195,6 +199,7 @@ const groups = computed<DiffGroup[]>(() => {
       Array.from(after.values()).find((group) => group.index === index)
       ?? Array.from(after.values()).find((group) => groupID !== undefined && Number(group.id) === Number(groupID))
     )
+    const touched = new Set<string>()
     for (const transfer of props.pendingTransfers ?? []) {
       if (transfer.sourceMappingID === mapping.id) {
         const source = findGroup(transfer.sourceGroupIndex)
@@ -203,6 +208,7 @@ const groups = computed<DiffGroup[]>(() => {
       if (transfer.targetMappingID === mapping.id) {
         const target = findGroup(transfer.targetGroupIndex, transfer.targetGroupID)
         if (target && !target.members.includes(transfer.userID)) target.members = [...target.members, transfer.userID]
+        if (target) touched.add(target.key)
       }
     }
     for (const transfer of props.pendingAccountTransfers ?? []) {
@@ -210,6 +216,7 @@ const groups = computed<DiffGroup[]>(() => {
       if (transfer.mode === 'move') {
         const source = findGroup(transfer.sourceGroupIndex)
         if (source) source.accounts = source.accounts.filter((account) => account.id !== transfer.accountID)
+        if (source) touched.add(source.key)
       }
       const target = findGroup(transfer.targetGroupIndex, transfer.targetGroupID)
       if (target && !target.accounts.some((account) => account.id === transfer.accountID)) {
@@ -275,6 +282,8 @@ const groups = computed<DiffGroup[]>(() => {
         rightAccounts,
         accountAdded,
         accountRemoved,
+        pendingTouched: touched.has(key),
+        poolsKnown: mapping.id !== 0 && Boolean(mapping.account_management_initialized) && (mapping.account_pools ?? []).length > 0,
       })
     }
   }
@@ -345,8 +354,19 @@ const memberAddedCount = computed(() => Math.max(0, addedCount.value - moved.val
 const memberRemovedCount = computed(() => Math.max(0, removedCount.value - moved.value.length))
 const accountChanges = computed(() => groups.value.reduce((sum, group) => sum + group.accountAdded.length + group.accountRemoved.length, 0))
 const accountRemovedCount = computed(() => groups.value.reduce((sum, group) => sum + group.accountRemoved.length, 0))
+// A Group that still has members after the plan but no Account cannot be
+// confirmed: Confirm would deactivate it under those members. Emptying a pool
+// is fine once its members have moved away in the same plan.
+const serverBlockedGroupIDs = computed(() => new Set((props.plan.account_pool_blockers ?? []).map((item) => Number(item.target_group_id)).filter((id) => id > 0)))
+const blockedPoolGroups = computed(() => groups.value.filter((group) => (
+  group.rightExists && group.right.length > 0 && group.rightAccounts.length === 0 && (
+    (group.mappingID === props.mapping?.id && serverBlockedGroupIDs.value.has(Number(group.id)))
+    || (group.pendingTouched && group.poolsKnown)
+  )
+)))
+const blockedPoolKeys = computed(() => new Set(blockedPoolGroups.value.map((group) => group.key)))
 const clearedAccountGroups = computed(() => groups.value.filter((group) => (
-  group.leftAccounts.length > 0 && group.rightAccounts.length === 0 && group.accountRemoved.length > 0
+  group.leftAccounts.length > 0 && group.rightAccounts.length === 0 && group.accountRemoved.length > 0 && !blockedPoolKeys.value.has(group.key)
 )))
 const partialAccountRemovalGroups = computed(() => groups.value.filter((group) => (
   group.accountRemoved.length > 0 && group.rightAccounts.length > 0
@@ -473,6 +493,9 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <div v-if="unassignedRemovedIDs.length" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
             {{ unassignedRemovedIDs.length }} 人将仅从受管组移出，不回到旧组。
           </div>
+          <div v-if="blockedPoolGroups.length" class="mt-2 rounded border border-red-400 bg-red-50 px-2 py-1.5 text-[11px] font-semibold text-red-800" data-testid="account-pool-blocked">
+            无法确认：{{ blockedPoolGroups.map((group) => group.mappingName + ' / ' + group.name).join('、') }} 仍有成员但没有账号。请为它们添加账号，或把该组成员一并移到其他分组。
+          </div>
           <div v-if="clearedAccountGroups.length" class="mt-2 rounded border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] text-red-800" data-testid="account-deactivation-warning">
             ⚠ 账号池将被清空：{{ clearedAccountGroups.map((group) => group.name).join('、') }}。应用后这些分组会被停用（inactive），账号实体不会被删除。
           </div>
@@ -481,7 +504,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           </div>
           <div class="mt-2 flex justify-end gap-2">
             <button type="button" class="h-8 rounded border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700" @click="emit('update:modelValue', false); emit('cancel')">返回调整</button>
-            <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-tree-execution" :disabled="readOnly" @click="emit('confirm')">{{ readOnly ? '只读预览' : '确认执行' }}</button>
+            <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-tree-execution" :disabled="readOnly || blockedPoolGroups.length > 0" @click="emit('confirm')">{{ readOnly ? '只读预览' : '确认执行' }}</button>
           </div>
         </footer>
       </div>
