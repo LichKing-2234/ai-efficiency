@@ -262,7 +262,7 @@ def temporary_github_read(result, codes, *, watch=None):
     return not getattr(result, "stdout", None) and TRANSPORT_ERROR.fullmatch(gh_diagnostic(stderr)) is not None
 
 
-def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
+def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None, issue=None):
     env = environment(name)
     watch = watch_id(name, args)
     if name in ("gh", "git"):
@@ -270,8 +270,17 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
     if transport:
         require(name == "git", "invalid-native-command")
         env.update(GIT_ALLOW_PROTOCOL="https", GIT_OBJECT_DIRECTORY=str(transport))
+    unavailable = "native-program-unavailable" if name in ("gh", "git") else "native-read-unavailable"
     try:
-        result = subprocess.run([program(ctx, name), *args], cwd=cwd or ctx.root, env=env,
+        command = [program(ctx, name), *args]
+    except OSError:
+        raise Blocked(unavailable) from None
+    # Only the caller's fixed write path can supply this hook. An interrupted
+    # journal write must not be classified as a program or transport error.
+    if issue is not None:
+        issue()
+    try:
+        result = subprocess.run(command, cwd=cwd or ctx.root, env=env,
                                 input=data, stdin=subprocess.DEVNULL if data is None else None,
                                 capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as error:
@@ -286,9 +295,7 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None):
                 raise Blocked("native-event-unavailable") from None
         raise Blocked("native-read-unavailable") from None
     except OSError:
-        if name in ("gh", "git"):
-            raise Blocked("native-program-unavailable") from None
-        raise Blocked("native-read-unavailable") from None
+        raise Blocked(unavailable) from None
     # Even a direct caller must never receive an access-denied response.
     if name == "gh" or (name == "git" and result.returncode):
         github_status(name, result, watch=watch)

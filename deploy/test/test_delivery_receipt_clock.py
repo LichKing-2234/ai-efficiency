@@ -202,7 +202,7 @@ class ReceiptClock(unittest.TestCase):
             self.advance()
         self.key = accepted.exception.details["request_hash"]
 
-    def advance(self, *, receive=None, next_request=None, status=False, peers=None):
+    def advance(self, *, receive=None, next_request=None, status=False, peers=None, arguments=None):
         """Move the clock at Journal.append, after all channel and seal checks."""
         with ExitStack() as stack:
             run = object.__new__(Flow)
@@ -230,7 +230,7 @@ class ReceiptClock(unittest.TestCase):
 
             log.append = persist
             try:
-                result = run.external(self.action, {"number": 9})
+                result = run.external(self.action, {"number": 9} if arguments is None else arguments)
                 if next_request is not None:
                     run.external("read-main", dict(integration=result.anchor, number=9))
                 return result

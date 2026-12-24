@@ -1471,7 +1471,22 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
         assert original.read_bytes() == wire(expected)
         return expected
 
+    def github_transfer(ctx, oid, *, issue=None, **kw):
+        if kw.get("branch") is not None:
+            issue()
+        return s.transfer(ctx, oid, **kw)
+
+    merge_delay = 0
+
     def github_read(ctx, endpoint, **kw):
+        nonlocal merge_delay
+        if kw.get("method", "GET") != "GET" and endpoint != "graphql":
+            kw.pop("issue")()
+            if kw["method"] == "PUT":
+                # Both complete chains lose the response after one timely
+                # PUT. Its original reaches GitHub completion past the permit.
+                assert merge_delay == 0
+                merge_delay = 300
         rows = s.api(ctx, endpoint, **kw)
         if os.getpid() == parent_pid and "/actions/runs?" in endpoint and rows["workflow_runs"]:
             row, = rows["workflow_runs"]
@@ -1525,13 +1540,13 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
                            public_rehearsal=signers)
     with ExitStack() as stack:
         wall_clock = time.time
-        stack.enter_context(patch.object(time, "time", lambda: wall_clock() + s.elapsed))
+        stack.enter_context(patch.object(time, "time", lambda: wall_clock() + s.elapsed + merge_delay))
         for module, name, value in (
                 (controller, "adapter", lose_ack), (controller, "authority", lose_seal),
                 (orca.Orca, "preflight", staticmethod(lambda ctx: None)),
                 (orca, "binding", lambda ctx: None), (orca, "placement", lambda ctx, role: (repo, "id:sample")),
                 (orca, "call", s.call), (orca, "invoke", s.inbox), (github, "api", github_read),
-                (github, "transfer", s.transfer), (github, "invoke", s.wake),
+                (github, "transfer", github_transfer), (github, "invoke", s.wake),
                 (controller, "field_adapter", lambda: s), (operations, "field_adapter", lambda: s)):
             stack.enter_context(patch.object(module, name, value))
         if not exposed:
@@ -1601,10 +1616,16 @@ def exercise(root, repo, anchor, approval, *, providers=SyntheticProviders, sign
             assert received["data"]["at"] == received["data"]["started_at"] + 930
             assert 30 <= received["at"] - received["data"]["at"] <= 300
             assert all(e["data"]["method"] == "policy" for e in log.events if e["action"] == "sent")
+            merge = fingerprint(requests[expected.index("integrate")])
+            expiry, = [e["data"]["expires_at"] for e in log.events
+                       if e["action"] == "sent" and e["data"]["request"] == merge]
         with locked(root / "native" / "authority") as authority_log, locked(root / "native" / "executor") as exe:
             seals = [e for e in authority_log.events if e["action"] == "sealed"]
             terminals = [e["data"]["value"] for e in exe.events if e["action"] == "terminal"]
             assert len(seals) == len(terminals) == len(requests)
+            started, = [e["at"] for e in exe.events if e["action"] == "issued" and e["data"]["request"] == merge]
+            landed, = [r for r in terminals if r["request"] == merge]
+            assert started == landed["started_at"] < expiry <= landed["at"] == github.timestamp(s.pr["merged_at"])
             for i, (receipt, seal) in enumerate(zip(terminals, seals)):
                 assert seal["data"] == operations.seal_record(receipt, seal["at"])
                 if "worker" in receipt:

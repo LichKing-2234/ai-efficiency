@@ -15,7 +15,7 @@ from .billing import RUNNER
 from .common import ROOT, Blocked, canonical, commit, decode, fingerprint, require, sha256
 from .flow import wire
 from .native_process import github_status, invoke, program, temporary_github_read, watch_id
-from .operations import original_deadline, pending_original
+from .operations import original_deadline, pending_original, validate_permit
 from .private_order import JOBS, WORKFLOW, natural, prefix_of
 from .public_order import RED, RED_TREE, REPOSITORY, REPOSITORY_ID, TITLE, public, validate_baseline, verify_checks
 from .workflow import revision
@@ -33,8 +33,10 @@ def activity_record(row):
                 type=row["activity_type"], actor=natural(row["actor"]["id"]), at=row["timestamp"])
 
 
-def github_command(ctx, name, args, **options):
+def github_command(ctx, name, args, *, issue=None, **options):
     """Enforce access stops before any endpoint-specific fallback or retry."""
+    if issue is not None:
+        options["issue"] = issue
     result = invoke(ctx, name, args, **options)
     watch = watch_id(name, args)
     return result, github_status(name, result, watch=watch) if result.returncode or name == "gh" else set()
@@ -46,14 +48,14 @@ def check_read(result, codes, *, watch=None):
         raise Blocked("native-read-unavailable")
 
 
-def api(ctx, endpoint, *, method="GET", data=None):
+def api(ctx, endpoint, *, method="GET", data=None, issue=None):
     args = ["api", "--hostname", "github.com", "--method", method, endpoint]
     if endpoint == "repos/" + REPOSITORY + "/hooks?per_page=100":
         # Never bring hook URLs or configuration into the controller.
         args += ["--jq", "[.[]|{id,updated_at,active,events:(.events|sort)}]|sort_by(.id)"]
     if data is not None:
         args += ["--input", "-"]
-    result, codes = github_command(ctx, "gh", args, data=wire(data) if data is not None else None)
+    result, codes = github_command(ctx, "gh", args, data=wire(data) if data is not None else None, issue=issue)
     if method == "GET" or endpoint == "graphql":  # fixed branch protection query
         check_read(result, codes)
     elif result.returncode:
@@ -233,7 +235,7 @@ exit 0
     path.chmod(0o700)
 
 
-def transfer(ctx, oid, *, branch=None, inspect=False):
+def transfer(ctx, oid, *, branch=None, inspect=False, issue=None):
     """Ignore repository-local transports, helpers, push defaults and refspecs."""
     commit(oid)
     url = "https://github.com/" + ctx.order["scm"] + ".git"
@@ -268,7 +270,7 @@ def transfer(ctx, oid, *, branch=None, inspect=False):
         else:
             args = ["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
                     "--no-recurse-submodules", url, oid]
-        r, _ = github_command(ctx, "git", [*fixed, *args], cwd=home, transport=objects, timeout=120)
+        r, _ = github_command(ctx, "git", [*fixed, *args], cwd=home, transport=objects, timeout=120, issue=issue)
         require(b"ae-private-push-conflict" not in r.stderr, "existing-github-branch")
         require(r.returncode == 0, "native-read-unavailable")
         if branch is not None:
@@ -537,8 +539,7 @@ class Github:
         require(op.args == proposed, "unapproved-ref")
         if "seed" not in op.issued:
             self.preflight(self.ctx)
-            if op.issue("seed"):
-                transfer(self.ctx, self.main, branch=self.integration)
+            transfer(self.ctx, self.main, branch=self.integration, issue=lambda: self.issue_write("seed"))
         require(self.refs(seed=True), "unconfirmed-effect")
         activity = self.activity("branch_creation", "refs/heads/" + self.integration, "0" * 40,
                                  self.main, op.issued["seed"])
@@ -546,11 +547,17 @@ class Github:
         protection(self.ctx, self.main)
         return self.write_receipt(proposed, op.proof("seed", activity), activity["at"])
 
+    def issue_write(self, effect):
+        # Called only for the final write command, after transport and binary
+        # preparation. issue() rechecks after the guards and the durable fence.
+        op = self.op
+        validate_permit(self.ctx, op.request, op.approval, int(time.time()))
+        require(op.issue(effect), "duplicate-native-effect")
+
     def write_receipt(self, data, proof, clock):
-        # Public writes have a provider timestamp. An earlier client fence
-        # cannot make an action after expiry appear authorized.
-        at = timestamp(clock)
-        return self.op.result(data, proof, completed_at=at, started_at=at if public(self.ctx) else None)
+        # Both lanes start the operation at the authorized issue event.
+        # Only a matching provider original establishes its completion.
+        return self.op.result(data, proof, completed_at=timestamp(clock))
 
     def before_push(self, seeded):
         # A creation followed by a deletion can be invisible in matching-refs.
@@ -579,8 +586,7 @@ class Github:
                 and seeded.terminal["data"]["base"] == self.main, "unapproved-ref")
         if "push" not in op.issued:
             self.before_push(seeded)
-            if op.issue("push"):
-                transfer(self.ctx, self.head, branch=self.branch)
+            transfer(self.ctx, self.head, branch=self.branch, issue=lambda: self.issue_write("push"))
         protection(self.ctx, self.main)
         require(self.refs(), "unconfirmed-effect")
         # An equal ref alone cannot attribute a lost push to this request.
@@ -604,12 +610,12 @@ class Github:
             self.check_head()
             protection(self.ctx, self.main)
             related_pulls(self.get, self.ctx)
-            if op.issue("open"):
-                title = TITLE if public(self.ctx) else "Apply the reviewed change"
-                reply = repo_api(self.ctx, "/pulls", method="POST", data=dict(title=title,
-                         body=marker, head=self.branch, base=self.integration, draft=False, maintainer_can_modify=False))
-                self.pull(natural(reply["number"]), original=reply)
-                op.proof("open-response", {k: reply[k] for k in ("id", "number", "created_at")})
+            title = TITLE if public(self.ctx) else "Apply the reviewed change"
+            reply = repo_api(self.ctx, "/pulls", method="POST", issue=lambda: self.issue_write("open"),
+                             data=dict(title=title, body=marker, head=self.branch, base=self.integration,
+                                       draft=False, maintainer_can_modify=False))
+            self.pull(natural(reply["number"]), original=reply)
+            op.proof("open-response", {k: reply[k] for k in ("id", "number", "created_at")})
         matches = self.pulls()
         if matches == []:
             for name in ("open-response.json", "pull.json"):
@@ -789,6 +795,7 @@ class Github:
         op.event("github-actions", str(number), dict(run=number, exit=r.returncode))
 
     def integrated(self, number, operation):
+        self.ctx.active(int(time.time()))
         pr = self.get("/pulls/" + str(number))
         if pr["merged"] is False:
             self.pull(number, original=pr)
@@ -798,8 +805,7 @@ class Github:
         landed = commit(pr["merge_commit_sha"])
         merged = timestamp(pr["merged_at"])
         require(natural(pr["merged_by"]["id"]) == self.config["github_actor"]
-                and operation.issued["merge"] <= merged <= int(time.time())
-                and (not public(self.ctx) or merged < operation.approval["expires_at"]),
+                and operation.issued["merge"] <= merged <= int(time.time()),
                 "wrong-integration")
         if "merge-response.json" in operation.items:
             require(decode(operation.read("merge-response.json")) == dict(sha=landed, merged=True),
@@ -808,6 +814,11 @@ class Github:
         # activity. Reopening this operation must reproduce these exact bytes.
         operation.proof("merge", dict(number=number, id=pr["id"], merged_at=pr["merged_at"],
                                       actor=pr["merged_by"]["id"], sha=landed))
+        # Keep a fact already observed even if the read crossed the deadline.
+        # A later read-main has its own clock for complete history.
+        self.ctx.active(int(time.time()))
+        if self.op is operation and not operation.terminal:
+            original_deadline(merged)
         protection(self.ctx, landed)
         obj = check_revision(self.ctx, landed, self.tree, [self.main])
         if public(self.ctx):
@@ -864,13 +875,13 @@ class Github:
             related_pulls(self.get, self.ctx, number)
             if public(self.ctx):
                 require(pr["merge_commit_sha"] == ci.terminal["data"]["tested"], "wrong-ci-revision")
-            if op.issue("merge"):
-                reply = repo_api(self.ctx, "/pulls/" + str(number) + "/merge", method="PUT",
-                                 data=dict(sha=self.head, merge_method="squash",
-                                           commit_title=TITLE if public(self.ctx) else "Apply the reviewed change",
-                                           commit_message=self.merge_message(op)))
-                require(reply["merged"] is True, "github-merge-blocked")
-                op.proof("merge-response", dict(sha=commit(reply["sha"]), merged=True))
+            reply = repo_api(self.ctx, "/pulls/" + str(number) + "/merge", method="PUT",
+                             issue=lambda: self.issue_write("merge"),
+                             data=dict(sha=self.head, merge_method="squash",
+                                       commit_title=TITLE if public(self.ctx) else "Apply the reviewed change",
+                                       commit_message=self.merge_message(op)))
+            require(reply["merged"] is True, "github-merge-blocked")
+            op.proof("merge-response", dict(sha=commit(reply["sha"]), merged=True))
         data, pr = self.integrated(number, op)
         return self.write_receipt(data, op.items["merge.json"], pr["merged_at"])
 
