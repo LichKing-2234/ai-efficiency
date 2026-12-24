@@ -35,6 +35,7 @@ interface DiffGroup {
   added: number[]
   removed: number[]
   leftAccounts: RelayPlanningAccount[]
+  leftAccountsKnown: boolean
   rightAccounts: RelayPlanningAccount[]
   accountAdded: RelayPlanningAccount[]
   accountRemoved: RelayPlanningAccount[]
@@ -54,6 +55,9 @@ const props = defineProps<{
   pendingTransfers?: PendingMemberTransfer[]
   pendingAccountTransfers?: PendingAccountTransfer[]
   readOnly?: boolean
+  // Account and group details are still being read, or the read failed.
+  detailsLoading?: boolean
+  detailsError?: string
 }>()
 
 const emit = defineEmits<{
@@ -110,6 +114,13 @@ function baselineAccounts(mapping: RelayPlanningMapping, groupID: number): Relay
   return pool?.current ?? []
 }
 
+// The Relay bindings of a group are unread until the detail collection arrives.
+// An unread baseline is unknown, never an empty one.
+function baselineAccountsKnown(mapping: RelayPlanningMapping, groupID: number): boolean {
+  const pool = (mapping.account_pools ?? []).find((item) => Number(item.target_group_id) === groupID)
+  return Array.isArray(pool?.current)
+}
+
 interface PreviewGroup {
   key: string
   index: number
@@ -117,6 +128,7 @@ interface PreviewGroup {
   name: string
   members: number[]
   accounts: RelayPlanningAccount[]
+  accountsKnown: boolean
 }
 
 function clonePreviewGroup(group: PreviewGroup): PreviewGroup {
@@ -175,6 +187,7 @@ const groups = computed<DiffGroup[]>(() => {
         name: activeBaseline?.current_target_group_name || groupName(groupID),
         members: baselineMembers(mapping, groupID),
         accounts: baselineAccounts(mapping, groupID),
+        accountsKnown: baselineAccountsKnown(mapping, groupID),
       })
     })
     const after = new Map<string, PreviewGroup>()
@@ -191,6 +204,7 @@ const groups = computed<DiffGroup[]>(() => {
           name: assignment.target_group_name || existing?.name || groupName(assignment.target_group_id),
           members: [...(assignment.user_ids ?? [])],
           accounts: (assignment.accounts ?? []).map((account) => ({ ...account })),
+          accountsKnown: existing?.accountsKnown ?? true,
         }
         after.set(key, next)
       }
@@ -249,8 +263,10 @@ const groups = computed<DiffGroup[]>(() => {
       const removed = left.filter((id) => !right.includes(id))
       const leftAccountIDs = new Set(leftAccounts.map((account) => account.id))
       const rightAccountIDs = new Set(rightAccounts.map((account) => account.id))
-      const accountAdded = rightAccounts.filter((account) => !leftAccountIDs.has(account.id))
-      const accountRemoved = leftAccounts.filter((account) => !rightAccountIDs.has(account.id))
+      const leftAccountsKnown = leftGroup ? leftGroup.accountsKnown : true
+      // Without a read baseline nothing can be called added or removed.
+      const accountAdded = leftAccountsKnown ? rightAccounts.filter((account) => !leftAccountIDs.has(account.id)) : []
+      const accountRemoved = leftAccountsKnown ? leftAccounts.filter((account) => !rightAccountIDs.has(account.id)) : []
       const leftName = leftGroup?.name ?? ''
       const rightName = rightGroup?.name ?? leftName
       const leftExists = Boolean(leftGroup)
@@ -279,6 +295,7 @@ const groups = computed<DiffGroup[]>(() => {
         added,
         removed,
         leftAccounts,
+        leftAccountsKnown,
         rightAccounts,
         accountAdded,
         accountRemoved,
@@ -371,6 +388,14 @@ const clearedAccountGroups = computed(() => groups.value.filter((group) => (
 const partialAccountRemovalGroups = computed(() => groups.value.filter((group) => (
   group.accountRemoved.length > 0 && group.rightAccounts.length > 0
 )))
+const accountsUnknown = computed(() => groups.value.some((group) => group.leftExists && !group.leftAccountsKnown))
+const unknownAccountsText = computed(() => (props.detailsLoading ? '账号信息加载中…' : '账号信息暂不可用'))
+const detailsBlocker = computed(() => {
+  if (props.detailsLoading) return '账号与分组详情还在加载，加载完成后才能确认。'
+  if (props.detailsError) return `账号与分组详情加载失败：${props.detailsError}。请先刷新页面数据后再确认。`
+  return ''
+})
+const confirmDisabled = computed(() => Boolean(props.readOnly) || Boolean(detailsBlocker.value))
 const affectedGroups = computed(() => groups.value.filter((group) => (
   group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged || group.adopted.length
 )).length)
@@ -424,7 +449,8 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
                   <span class="text-xs font-semibold text-slate-800">{{ group.leftName || group.name }}</span>
                   <span class="rounded bg-blue-100/70 px-1 text-[9px] text-blue-700">{{ group.mappingName }}</span>
                   <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.left.length }} 人</span>
-                  <span class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.leftAccounts.length }} 账号</span>
+                  <span v-if="group.leftAccountsKnown" class="rounded bg-white px-1.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.leftAccounts.length }} 账号</span>
+                  <span v-else class="rounded bg-amber-50 px-1.5 text-[9px] text-amber-700 ring-1 ring-amber-200" data-testid="diff-left-accounts-unknown">{{ unknownAccountsText }}</span>
                 </div>
                 <div class="space-y-0.5 p-2">
                   <div v-for="id in group.left" :key="`l-${group.key}-${id}`" class="flex items-center gap-2 rounded px-1 py-0.5 text-[11px]" :class="group.removed.includes(id) ? 'bg-red-50 text-red-700' : 'text-slate-600'">
@@ -481,7 +507,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
         <footer class="border-t border-slate-200 bg-slate-50 px-4 py-3">
           <div class="grid gap-2 text-xs text-slate-600 md:grid-cols-3">
             <div><span class="font-semibold text-slate-900">成员：</span>{{ memberAddedCount ? `新增/移入 ${memberAddedCount} 人` : '无新增' }}{{ memberRemovedCount ? `，移出 ${memberRemovedCount} 人` : '' }}{{ moved.length ? `，移动 ${moved.length} 人` : '' }}{{ adoptedCount ? `，纳管 ${adoptedCount} 人` : '' }}</div>
-            <div><span class="font-semibold text-slate-900">账号：</span>{{ accountChanges ? `${accountChanges} 处变化` : '无变化' }}</div>
+            <div><span class="font-semibold text-slate-900">账号：</span>{{ accountsUnknown ? `${accountChanges ? `${accountChanges} 处已知变化，` : ''}部分分组的当前账号未读到，无法比较` : accountChanges ? `${accountChanges} 处变化` : '无变化' }}</div>
             <div><span class="font-semibold text-slate-900">影响：</span>{{ affectedGroups }} 个分组</div>
           </div>
           <div v-if="moved.length" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
@@ -490,6 +516,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <div v-if="removalDestinations.length" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
             <span v-for="item in removalDestinations" :key="`dst-${item.userID}`">移出去向：{{ userName(item.userID) }} → {{ item.toGroupName }}</span>
           </div>
+          <div v-if="detailsBlocker" class="mt-2 rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800" data-testid="diff-details-blocker">{{ detailsBlocker }}</div>
           <div v-if="unassignedRemovedIDs.length" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
             {{ unassignedRemovedIDs.length }} 人将仅从受管组移出，不回到旧组。
           </div>
@@ -504,7 +531,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           </div>
           <div class="mt-2 flex justify-end gap-2">
             <button type="button" class="h-8 rounded border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700" @click="emit('update:modelValue', false); emit('cancel')">返回调整</button>
-            <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-tree-execution" :disabled="readOnly || blockedPoolGroups.length > 0" @click="emit('confirm')">{{ readOnly ? '只读预览' : '确认执行' }}</button>
+            <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-tree-execution" :disabled="confirmDisabled || blockedPoolGroups.length > 0" @click="emit('confirm')">{{ readOnly ? '只读预览' : '确认执行' }}</button>
           </div>
         </footer>
       </div>

@@ -92,6 +92,26 @@ the workbench preserves the draft and blocks application until the operator
 explicitly discards the local edits and reloads. A canceled discard leaves the
 draft intact. Confirmed writes keep their own post-write reconciliation.
 
+Dragging a member inside a mapping that is not open reads that mapping's plan
+without installing it. Picking up the member starts the read, and hovering a
+group of the same mapping starts it if needed. The reads reuse the prefetch
+slots, abort rules and safe-mode Global Rank omission. While the read runs, or
+after it fails, the drop frame stays red and says so, including the failure
+reason. Hovering again or dropping on a failed frame retries the read. The
+frame turns green only after the plan is ready, and only a drop on a green
+frame installs the plan and moves the member through the normal checks. A drop
+on a red frame changes nothing and explains why. If the mapping's baseline
+changed after the read, the drop is refused. Opening another mapping while the
+open plan has local edits stays blocked. Any tree edit refused while a mapping
+opens, a batch applies or the baseline is outdated reports the reason instead
+of being dropped silently.
+
+The confirmation compares against the latest mapping detail read. A group
+whose Relay bindings were not read shows them as loading or unavailable. Its
+Accounts are neither counted as added nor as removed. While the detail
+collection loads or after it fails, confirmation is disabled and the dialog
+states the reason.
+
 The admin-only `GET /admin/relay-planning/week-usage` keeps its existing
 Relay-ID keys for callers that omit `key_by`. The tree opts into
 `key_by=user_id` and requires the response to echo that value. The service
