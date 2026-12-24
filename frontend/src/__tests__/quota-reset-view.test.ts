@@ -150,7 +150,7 @@ async function mountQuotaResetView(
 
 beforeEach(async () => {
   cleanupTeleportedContent()
-  setLocale('en-US')
+  await setLocale('en-US')
   vi.clearAllMocks()
   const api = await import('@/api/quotaReset') as any
   const workItemsApi = await import('@/api/workItems') as any
@@ -332,6 +332,7 @@ describe('QuotaResetView', () => {
     await wrapper.get('[data-testid="quota-reset-tab-approvals"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="quota-reset-approve-2"]').trigger('click')
+    expect(wrapper.get('form[role="dialog"]').text()).not.toContain('skips the remaining approvals')
     await wrapper.get('[data-testid="quota-reset-decision-comment"]').setValue('Approved after review')
     await wrapper.get('form[role="dialog"]').trigger('submit')
     await flushPromises()
@@ -389,6 +390,15 @@ describe('QuotaResetView', () => {
       status: 'approved_reset_failed',
     },
     {
+      name: 'assigned admin approve',
+      role: 'admin' as const,
+      queue: 'approvals',
+      selector: '[data-testid="quota-reset-approve-2"]',
+      apiName: 'approveQuotaResetRequest',
+      expectedArgs: [2, { decision_reason: 'Synthetic decision' }],
+      status: 'pending',
+    },
+    {
       name: 'admin approve',
       role: 'admin' as const,
       queue: 'admin',
@@ -421,6 +431,7 @@ describe('QuotaResetView', () => {
     const queueItem = {
       ...approvalRequest,
       status,
+      resolved_approver_user_ids: queue === 'approvals' && role === 'admin' ? [99] : [20],
       approved_by_user_id: status === 'approved_reset_failed' ? 20 : undefined,
     }
     api.listQuotaResetApprovals.mockResolvedValue({ data: { data: { items: [queueItem], page: 1, page_size: 20, total: 1 } } })
@@ -441,6 +452,8 @@ describe('QuotaResetView', () => {
       expect(wrapper.find('[data-testid="quota-reset-decision-dialog"]').exists()).toBe(true)
       expect(dialog.props('appendToBody')).toBe(true)
       expect(dialog.props('alignCenter')).toBe(true)
+      expect(wrapper.get('form[role="dialog"]').text().includes('skips the remaining approvals'))
+        .toBe(role === 'admin' && name.includes('approve'))
       await wrapper.get('[data-testid="quota-reset-decision-comment"]').setValue('Synthetic decision')
       await wrapper.get('form[role="dialog"]').trigger('submit')
     }
@@ -537,6 +550,42 @@ describe('QuotaResetView', () => {
     expect(wrapper.find('[data-testid="quota-reset-reject-2"]').exists()).toBe(false)
     await wrapper.get('[data-testid="quota-reset-row-2"]').trigger('click')
     expect(wrapper.text()).toContain('Approved first step')
+  })
+
+  it('updates the administrator notice when the dialog language changes', async () => {
+    const api = await import('@/api/quotaReset') as any
+    api.listAdminQuotaResetRequests.mockResolvedValue({ data: { data: { items: [approvalRequest], page: 1, page_size: 20, total: 1 } } })
+    const wrapper = await mountQuotaResetView('admin', '/usage/quota-reset?queue=admin')
+    await wrapper.get('[data-testid="quota-reset-approve-2"]').trigger('click')
+    const dialog = wrapper.get('form[role="dialog"]')
+    expect(dialog.text()).toContain('skips the remaining approvals')
+    await setLocale('zh-CN')
+    await flushPromises()
+    expect(dialog.text()).toContain('管理员通过后立即发起重置，无需后续审批。')
+  })
+
+  it('shows no pending admin fallback after an administrator finishes the workflow', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const completed = {
+      ...approvalRequest,
+      status: 'approved_reset_succeeded',
+      current_step: 2,
+      resolved_approver_user_ids: [],
+      workflow_steps: [
+        {
+          ...approvalRequest.workflow_steps[0],
+          status: 'approved',
+          decision: { actor_user_id: 99, actor_display_name: 'admin', comment: 'Approved', decided_at: approvalRequest.updated_at },
+        },
+        { ...approvalRequest.workflow_steps[1], admin_fallback: true, status: 'satisfied_by_prior_approval', satisfied_by_step_number: 1 },
+      ],
+    }
+    api.listAdminQuotaResetRequests.mockResolvedValue({ data: { data: { items: [completed], page: 1, page_size: 20, total: 1 } } })
+    const wrapper = await mountQuotaResetView('admin', '/usage/quota-reset?queue=admin&request_id=2')
+    const timeline = wrapper.get('[data-testid="quota-reset-workflow-timeline"]')
+    expect(timeline.text()).toContain('Already satisfied')
+    expect(timeline.text()).not.toContain('Admin fallback')
+    expect(wrapper.find('[data-testid="quota-reset-approve-2"]').exists()).toBe(false)
   })
 
   it('loads processed approval history beyond the first API page', async () => {

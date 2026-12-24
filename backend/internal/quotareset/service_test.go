@@ -1089,6 +1089,74 @@ func TestApproveV2AdvancesThenFinalApprovalResetsOnce(t *testing.T) {
 	}
 }
 
+func TestApproveV2AdminFinishesWorkflowAndResetsOnce(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		adminRoute bool
+	}{
+		{name: "admin queue", adminRoute: true},
+		{name: "assigned admin"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := testdb.Open(t)
+			requester := createQuotaResetUser(t, ctx, client, "alice", "alice@example.com", intPtr(1001), "user")
+			admin := createQuotaResetUser(t, ctx, client, "bob", "bob@example.org", nil, "admin")
+			next := createQuotaResetUser(t, ctx, client, "carol", "carol@example.org", nil, "user")
+			provider := createQuotaResetRelayProvider(t, ctx, client)
+			workflow := workflowFixtureForUsers(requester.ID, admin.ID, next.ID, false)
+			if tt.adminRoute {
+				workflow.Steps[0].Approvers = nil
+				workflow.Steps[0].AdminFallback = true
+			}
+			request := createPendingWorkflowRequest(t, ctx, client, requester, provider, workflow)
+			fake := &fakeQuotaResetProvider{}
+			recorder := &recordingQuotaResetNotifier{}
+			svc := NewService(client, fakeProviderResolver(provider.ID, fake), nil, recorder)
+			input := DecisionInput{ActorUserID: admin.ID, RequestID: request.ID, DecisionReason: "Approved by admin"}
+			if tt.adminRoute {
+				if _, err := svc.Approve(ctx, input); !errors.Is(err, ErrNotApprover) {
+					t.Fatalf("unassigned approval via user route error = %v, want ErrNotApprover", err)
+				}
+				input.Admin = true
+			}
+			completed, err := svc.Approve(ctx, input)
+			if err != nil {
+				t.Fatalf("Approve() error = %v", err)
+			}
+			if completed.Status != quotaresetrequest.StatusApprovedResetSucceeded || completed.WorkflowRevision != 1 ||
+				completed.ApprovedByUserID == nil || *completed.ApprovedByUserID != admin.ID || len(completed.ResolvedApproverUserIds) != 0 {
+				t.Fatalf("status/revision/actor/approvers = %s/%d/%v/%v", completed.Status, completed.WorkflowRevision, completed.ApprovedByUserID, completed.ResolvedApproverUserIds)
+			}
+			stored, err := DecodeWorkflow(completed.Workflow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := stored.Steps[0].Decision; d == nil || !d.Admin || d.ActorUserID != admin.ID || d.Comment != input.DecisionReason {
+				t.Fatalf("admin decision = %+v", d)
+			}
+			counts, err := workitems.NewService(client, nil).Counts(ctx, next.ID, false)
+			if err != nil || counts.QuotaResetApprovalCount != 0 {
+				t.Fatalf("skipped approver work items = %+v, error %v", counts, err)
+			}
+			history, err := svc.ListApprovals(ctx, next.ID, ListParams{})
+			if err != nil || history.Total != 0 {
+				t.Fatalf("skipped approver history = %+v, error %v", history, err)
+			}
+			if _, err := svc.Approve(ctx, DecisionInput{ActorUserID: next.ID, RequestID: request.ID, DecisionReason: "Late approval"}); !errors.Is(err, ErrInvalidStatus) {
+				t.Fatalf("later approval error = %v, want ErrInvalidStatus", err)
+			}
+			if fake.resetCalls != 1 || !reflect.DeepEqual(recorder.events, []string{"quota_reset_request_reset_succeeded"}) {
+				t.Fatalf("reset calls/notifications = %d/%v", fake.resetCalls, recorder.events)
+			}
+			wantEvents := []string{"step_approved", "step_satisfied", "approved", "reset_started", "reset_succeeded", "notification_sent"}
+			if got := quotaResetEventTypes(t, ctx, client, request.ID); !reflect.DeepEqual(got, wantEvents) {
+				t.Fatalf("events = %v, want %v", got, wantEvents)
+			}
+		})
+	}
+}
+
 func TestApproveV2ReusesPriorActorAndResetsWithoutDuplicateDecision(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
@@ -1747,7 +1815,6 @@ func TestAuthenticatedRequestListsProjectPublicWorkflowFields(t *testing.T) {
 		ActorDisplayName: "bob",
 		Comment:          "Approved exact department",
 		Approve:          true,
-		Admin:            true,
 		DecidedAt:        time.Date(2026, 7, 16, 8, 0, 0, 0, time.UTC),
 	}); err != nil {
 		t.Fatalf("Decide() error = %v", err)

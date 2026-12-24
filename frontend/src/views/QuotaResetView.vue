@@ -88,6 +88,10 @@ const filters: FilterMode[] = ['all', 'pending', 'processed', 'failed']
 const queuePageSize = 100
 
 const currentQueue = computed(() => queues[activeQueue.value])
+const skipsRemainingSteps = computed(() =>
+  auth.isAdmin && decisionAction.value === 'approve'
+  && decisionRequest.value?.workflow_steps?.some(step => step.status === 'queued'),
+)
 const approvalTotal = computed(() => workItems.loading || workItems.error ? 0 : workItems.counts.quota_reset_approval_count)
 const adminTotal = computed(() => workItems.loading || workItems.error || !auth.isAdmin ? 0 : workItems.counts.quota_reset_admin_count)
 const visibleItems = computed(() => currentQueue.value.items.filter((item) => filterMatches(item.status, activeFilter.value)))
@@ -373,6 +377,7 @@ onMounted(() => {
   <template v-if="decisionRequest">
     <QuotaResetDecisionDialog
       :action="decisionAction"
+      :skips-remaining-steps="skipsRemainingSteps"
       :busy="decisionQueue ? queues[decisionQueue].actionBusy : false"
       @confirm="confirmDecision"
       @cancel="closeDecisionDialog"

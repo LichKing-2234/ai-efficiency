@@ -102,14 +102,13 @@ func (w *Workflow) Decide(input WorkflowDecision) ([]int, error) {
 	if input.ActorUserID <= 0 {
 		return nil, ErrNotApprover
 	}
-	if !input.Admin && input.ActorUserID == w.Requester.UserID {
-		return nil, ErrSelfApprovalForbidden
+	if !input.Admin {
+		if err := w.requireActiveCandidate(input.ActorUserID); err != nil {
+			return nil, err
+		}
 	}
 	stepIndex := w.CurrentStep
 	step := &w.Steps[stepIndex]
-	if !input.Admin && !workflowStepContainsApprover(*step, input.ActorUserID) {
-		return nil, ErrNotApprover
-	}
 	input.ActorDisplayName = strings.TrimSpace(input.ActorDisplayName)
 	step.Decision = &input
 	if !input.Approve {
@@ -120,7 +119,10 @@ func (w *Workflow) Decide(input WorkflowDecision) ([]int, error) {
 	step.Status = WorkflowStepApproved
 	var satisfiedSteps []int
 	for next := stepIndex + 1; next < len(w.Steps); next++ {
-		source := w.priorApprovingStepFor(next)
+		source := stepIndex
+		if !input.Admin {
+			source = w.priorApprovingStepFor(next)
+		}
 		if source >= 0 {
 			w.Steps[next].Status = WorkflowStepSatisfied
 			w.Steps[next].SatisfiedByStep = &source
@@ -133,6 +135,16 @@ func (w *Workflow) Decide(input WorkflowDecision) ([]int, error) {
 	}
 	w.CurrentStep = len(w.Steps)
 	return satisfiedSteps, nil
+}
+
+func (w *Workflow) requireActiveCandidate(actorUserID int) error {
+	if actorUserID == w.Requester.UserID {
+		return ErrSelfApprovalForbidden
+	}
+	if !workflowStepContainsApprover(w.Steps[w.CurrentStep], actorUserID) {
+		return ErrNotApprover
+	}
+	return nil
 }
 
 func (w *Workflow) priorApprovingStepFor(stepIndex int) int {

@@ -13,7 +13,7 @@ const { t } = useI18n()
         <div v-if="step.decision" class="mt-1 text-sm text-slate-600">
           <span class="font-medium">{{ step.decision.actor_display_name || `User #${step.decision.actor_user_id}` }}</span> · {{ step.decision.comment }}
         </div>
-        <div v-else-if="step.admin_fallback" class="mt-1 text-xs text-amber-700">{{ t('quotaReset.adminFallback') }}</div>
+        <div v-else-if="step.admin_fallback && step.status !== 'satisfied_by_prior_approval'" class="mt-1 text-xs text-amber-700">{{ t('quotaReset.adminFallback') }}</div>
       </div>
       <span :class="['h-fit rounded-full px-2 py-1 text-xs font-medium', step.status === 'active' ? 'bg-cyan-50 text-cyan-800' : 'bg-slate-100 text-slate-600']">
         {{ t(`quotaReset.workflowStatus.${step.status}`) }}
