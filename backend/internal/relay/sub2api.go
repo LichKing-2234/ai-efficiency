@@ -2060,6 +2060,7 @@ func (s *sub2apiRelay) ListPlatformGroups(ctx context.Context) ([]Group, error) 
 				ID:                    item.ID,
 				Name:                  strings.TrimSpace(item.Name),
 				Platform:              strings.TrimSpace(item.Platform),
+				Status:                strings.ToLower(strings.TrimSpace(item.Status)),
 				IsExclusive:           item.IsExclusive,
 				SubscriptionType:      strings.TrimSpace(item.SubscriptionType),
 				AllowMessagesDispatch: item.AllowMessagesDispatch,

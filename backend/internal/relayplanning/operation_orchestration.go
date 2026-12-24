@@ -256,6 +256,19 @@ func buildDurableStepPlans(plan *Plan) []durableStepPlan {
 		if target.Rename != nil {
 			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:rename", target.Index), Action: "rename", RelationshipType: "group", Direction: relationshipoperationstep.DirectionTarget, TargetGroupID: target.TargetGroupID, ExpectedResult: map[string]any{"target_name": target.Rename.ToName, "baseline_name": target.Rename.FromName}, ResumeSupported: true, RestoreSupported: true})
 		}
+		// Removing the last reviewed binding also requests deactivation. Keep the
+		// pre-write status so recovery never infers it from an already empty pool.
+		var poolStatus string
+		if target.TargetGroupID > 0 && target.Index >= 0 && target.Index < len(plan.Assignments) {
+			if desired := plan.Assignments[target.Index].DesiredAccounts; desired != nil && len(desired) == 0 {
+				for _, group := range plan.relationshipSnapshot.Groups {
+					if group.ID == target.TargetGroupID {
+						poolStatus = group.status
+						break
+					}
+				}
+			}
+		}
 		for _, account := range target.Accounts {
 			// Relay holds the applied precedence rather than a reviewed number, and
 			// a reviewed priority above the first position is not expressible for
@@ -267,16 +280,20 @@ func buildDurableStepPlans(plan *Plan) []durableStepPlan {
 			if account.Action == "remove" {
 				stepPriority = 0
 			}
-			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:account:%d:%s", target.Index, account.AccountID, account.Action), Action: account.Action, RelationshipType: "account_group", Direction: relationshipoperationstep.DirectionTarget, TargetGroupID: target.TargetGroupID, ReviewedResourceIDs: []int64{account.AccountID}, ReviewedPriority: stepPriority, ExpectedResult: map[string]any{"target_priority": stepPriority, "baseline_priority": account.OldPriority}, ResumeSupported: true, RestoreSupported: true})
+			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:account:%d:%s", target.Index, account.AccountID, account.Action), Action: account.Action, RelationshipType: "account_group", Direction: relationshipoperationstep.DirectionTarget, TargetGroupID: target.TargetGroupID, ReviewedResourceIDs: []int64{account.AccountID}, ReviewedPriority: stepPriority, ReviewedStatus: poolStatus, ExpectedResult: map[string]any{"target_priority": stepPriority, "baseline_priority": account.OldPriority}, ResumeSupported: true, RestoreSupported: true})
 		}
 		for _, member := range target.Members {
-			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:member:%d:%s", target.Index, member.UserID, member.Action), Action: member.Action, RelationshipType: "managed_member", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: member.UserID, RelayUserID: member.RelayUserID, SourceGroupID: member.FromGroupID, TargetGroupID: member.ToGroupID, ExpectedResult: map[string]any{"target_group_id": member.ToGroupID}, ResumeSupported: true, RestoreSupported: true})
+			stepKey := fmt.Sprintf("target:%d:member:%d:%s", target.Index, member.UserID, member.Action)
+			if member.UserID == 0 {
+				stepKey = fmt.Sprintf("target:%d:relay:%d:%s", target.Index, member.RelayUserID, member.Action)
+			}
+			steps = append(steps, durableStepPlan{Key: stepKey, Action: member.Action, RelationshipType: "managed_member", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: member.UserID, RelayUserID: member.RelayUserID, SourceGroupID: member.FromGroupID, TargetGroupID: member.ToGroupID, ExpectedResult: map[string]any{"target_group_id": member.ToGroupID, "from_mapping_id": member.FromMappingID, "return_group_id": member.ReturnGroupID, "additionally": member.Additionally}, ResumeSupported: true, RestoreSupported: true})
 		}
 		for _, subscription := range target.Subscriptions {
 			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:subscription:%d:%s:%d", target.Index, subscription.RelayUserID, subscription.Action, subscription.GroupID), Action: subscription.Action, RelationshipType: "subscription", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: subscription.UserID, RelayUserID: subscription.RelayUserID, TargetGroupID: subscription.GroupID, ExpectedResult: map[string]any{"target_active": subscription.Action == "add", "baseline_active": subscription.Action != "add"}, ResumeSupported: true, RestoreSupported: true})
 		}
 		for _, key := range target.APIKeys {
-			ids := reviewedAPIKeyIDs(plan.relationshipSnapshot, key.RelayUserID, key.FromGroupID, key.ToGroupID)
+			ids := reviewedAPIKeyIDs(plan.relationshipSnapshot, key.RelayUserID, key.FromGroupID)
 			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:api-keys:%d:%d:%d", target.Index, key.RelayUserID, key.FromGroupID, key.ToGroupID), Action: "move", RelationshipType: "api_keys", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: key.UserID, RelayUserID: key.RelayUserID, SourceGroupID: key.FromGroupID, TargetGroupID: key.ToGroupID, ReviewedResourceIDs: ids, ExpectedResult: map[string]any{"target_group_id": key.ToGroupID, "baseline_group_id": key.FromGroupID}, ResumeSupported: true, RestoreSupported: true})
 		}
 	}
@@ -284,14 +301,16 @@ func buildDurableStepPlans(plan *Plan) []durableStepPlan {
 	return steps
 }
 
-func reviewedAPIKeyIDs(snapshot relationshipSnapshot, relayUserID, sourceGroupID, targetGroupID int64) []int64 {
+// Only keys actually leaving the source belong to this operation. Including
+// pre-existing target keys would let Restore move unrelated keys backwards.
+func reviewedAPIKeyIDs(snapshot relationshipSnapshot, relayUserID, sourceGroupID int64) []int64 {
 	ids := []int64{}
 	for _, user := range snapshot.Users {
 		if user.RelayUserID != relayUserID {
 			continue
 		}
 		for _, key := range user.APIKeys {
-			if key.GroupID == sourceGroupID || key.GroupID == targetGroupID {
+			if key.GroupID == sourceGroupID {
 				ids = append(ids, key.ID)
 			}
 		}

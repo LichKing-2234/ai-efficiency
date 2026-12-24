@@ -436,3 +436,213 @@ func TestExecuteReplanAllowsEmptyingPoolWhenAllMembersMoveAway(t *testing.T) {
 		}
 	}
 }
+
+type concurrentAccountProvider struct {
+	*accountWriteProvider
+	reads int
+}
+
+func (p *concurrentAccountProvider) ListAccountsForPlatform(ctx context.Context, platform string) ([]relay.Account, error) {
+	p.reads++
+	if p.reads == 3 { // Mapping read + execution Preview, then the live pre-write listing.
+		p.accounts = append(p.accounts, relay.Account{ID: 88, Name: "Externally added", Platform: "openai", Status: "active", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 1}}})
+	}
+	return p.accountWriteProvider.ListAccountsForPlatform(ctx, platform)
+}
+
+func TestReviewedAccountChangesNeverSelectLateBindings(t *testing.T) {
+	f := newAccountPoolFixture(t)
+	assignments := []Assignment{{Index: 0, UserIDs: []int{f.alice.ID}, DesiredAccounts: intents(12)}, {Index: 1, UserIDs: []int{f.bob.ID}, DesiredAccounts: intents(13)}}
+	plan := f.preview(t, assignments)
+	p := &concurrentAccountProvider{accountWriteProvider: f.provider}
+	svc := NewService(f.client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) { return p, nil }), nil)
+	_, err := svc.ExecuteReplan(context.Background(), f.mapping.ID, ExecuteRequest{PreviewRequest: PreviewRequest{Assignments: assignments}, OperationKey: "late-binding", ExpectedRelationshipFingerprint: plan.RelationshipFingerprint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(p.bindings(88)) != "[101]" || len(p.accountWrites) != 0 {
+		t.Fatalf("late account binding was not protected: writes %v", p.accountWrites)
+	}
+}
+
+type relayOnlyMemberProvider struct{ *accountWriteProvider }
+
+func (p *relayOnlyMemberProvider) ListUsersWithActiveSubscriptions(context.Context) ([]relay.User, map[int64][]int64, error) {
+	return []relay.User{{ID: 9001, Username: "relay-only"}}, map[int64][]int64{9001: {101}}, nil
+}
+
+func TestEmptiedPoolBlocksWhenRelayOnlySubscriberRemains(t *testing.T) {
+	f := newAccountPoolFixture(t)
+	p := &relayOnlyMemberProvider{accountWriteProvider: f.provider}
+	f.service = NewService(f.client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) { return p, nil }), nil)
+	assignments := []Assignment{{Index: 0, UserIDs: []int{}, DesiredAccounts: intents()}, {Index: 1, UserIDs: []int{f.alice.ID, f.bob.ID}, DesiredAccounts: intents(13)}}
+	plan := f.preview(t, assignments)
+	if len(plan.AccountPoolBlockers) != 1 || plan.AccountPoolBlockers[0].TargetGroupID != 101 {
+		t.Fatalf("unprotected external subscriber %+v blockers=%v", plan.UnmanagedMembers, plan.AccountPoolBlockers)
+	}
+}
+
+func TestEmptyPoolBlocksSecondSubscriptionOutsideManagedAssignment(t *testing.T) {
+	f := newAccountPoolFixture(t)
+	f.provider.subscriptions = append(f.provider.subscriptions, relay.UserSubscription{UserID: 1003, GroupID: 101, Status: "active"})
+	assignments := []Assignment{{Index: 0, UserIDs: []int{}, DesiredAccounts: intents()}, {Index: 1, UserIDs: []int{f.alice.ID, f.bob.ID}, DesiredAccounts: intents(13)}}
+	plan := f.preview(t, assignments)
+	if len(plan.AccountPoolBlockers) != 1 || plan.AccountPoolBlockers[0].MemberCount != 1 || plan.AccountPoolBlockers[0].TargetGroupID != 101 {
+		t.Errorf("Bob remains subscribed to 101 despite being managed on 102, blockers=%+v", plan.AccountPoolBlockers)
+	}
+	_, err := f.execute(t, "blocked-second-subscription", assignments)
+	var blocked *AccountPoolBlockedError
+	if !errors.As(err, &blocked) || f.provider.relayWriteCount() != 0 || f.client.RelationshipOperation.Query().CountX(context.Background()) != 0 {
+		t.Fatalf("guard failed: err=%v accounts=%v group status=%v", err, f.provider.accountWrites, f.provider.statusWrites)
+	}
+}
+
+type proposedGroupProvider struct{ *accountWriteProvider }
+
+func (p *proposedGroupProvider) DuplicateGroup(context.Context, int64, string) (*relay.Group, error) {
+	g := relay.Group{ID: 103, Name: "copy", Platform: "openai", Status: "inactive"}
+	p.groups = append(p.groups, g)
+	return &g, nil
+}
+func (p *proposedGroupProvider) GetGroup(_ context.Context, id int64) (*relay.Group, error) {
+	for i := range p.groups {
+		if p.groups[i].ID == id {
+			return &p.groups[i], nil
+		}
+	}
+	return nil, fmt.Errorf("group %d not found", id)
+}
+func (p *proposedGroupProvider) RenameGroup(ctx context.Context, id int64, name string) (*relay.Group, error) {
+	g, err := p.GetGroup(ctx, id)
+	if err == nil {
+		g.Name = name
+	}
+	return g, err
+}
+
+func TestReplanJoinOnlyOnProposedTargetIsNotRetained(t *testing.T) {
+	f := newMemberSourceFixture(t)
+	p := &proposedGroupProvider{&accountWriteProvider{replanRetryProvider: f.provider}}
+	f.service = NewService(f.client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) { return p, nil }), nil)
+	req := f.request(0)
+	req.Assignments[1].UserIDs = nil
+	req.Assignments = append(req.Assignments, Assignment{Index: 2, UserIDs: []int{f.carol.ID}, TargetGroupName: "Proposed"})
+	plan := f.preview(t, req)
+	mapping := mappingFromEnt(f.mapping)
+	_, intents, err := buildLegacyReplanIntent(&mapping, plan, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intents[f.carol.ID].Action != "add" {
+		t.Errorf("zero source and unresolved target: intent=%+v", intents[f.carol.ID])
+	}
+	result, err := f.execute(t, "proposed-join", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range result.Members {
+		if member.UserID == f.carol.ID {
+			if member.Subscription != "succeeded" || member.TargetGroupID != 103 || p.assignmentCalls != 1 || len(p.bound) > 0 || f.carolSubscriptions() != "102,103,20" {
+				t.Fatalf("unexpected result: %+v writes=%d groups=%s", member, p.assignmentCalls, f.carolSubscriptions())
+			}
+			return
+		}
+	}
+	t.Fatalf("missing new member: %+v", result.Members)
+}
+
+type failedDeactivationProvider struct {
+	*proposedGroupProvider
+	attempts int
+}
+
+func (p *failedDeactivationProvider) UpdateGroupStatus(ctx context.Context, id int64, status string) error {
+	if id != 101 || status != "inactive" {
+		return fmt.Errorf("unexpected status write %d/%s", id, status)
+	}
+	p.attempts++
+	if p.attempts == 1 {
+		return errors.New("deactivation timeout")
+	}
+	group, err := p.GetGroup(ctx, id)
+	if err == nil {
+		group.Status = status
+	}
+	return err
+}
+
+func (p *failedDeactivationProvider) ListUsersWithActiveSubscriptions(context.Context) ([]relay.User, map[int64][]int64, error) {
+	groups := map[int64][]int64{}
+	for _, sub := range p.subscriptions {
+		if sub.Status == "active" {
+			groups[sub.UserID] = append(groups[sub.UserID], sub.GroupID)
+		}
+	}
+	return nil, groups, nil
+}
+
+func TestRecoveryOfInterruptedEmptyPoolRequiresVerifiedGroupStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, status            string
+		newSubscriber, canRetry bool
+	}{
+		{name: "safe retry", status: "active", canRetry: true},
+		{name: "missing original status"},
+		{name: "new subscriber", status: "active", newSubscriber: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newAccountPoolFixture(t)
+			p := &failedDeactivationProvider{proposedGroupProvider: &proposedGroupProvider{f.provider}}
+			p.groups[2].Status = tc.status
+			f.service = NewService(f.client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) { return p, nil }), nil)
+			assignments := []Assignment{{Index: 0, UserIDs: []int{}, DesiredAccounts: intents()}, {Index: 1, UserIDs: []int{f.alice.ID, f.bob.ID}, DesiredAccounts: intents(13)}}
+			if _, err := f.execute(t, "interrupted-empty-pool", assignments); err != nil {
+				t.Fatal(err)
+			}
+			op := f.client.RelationshipOperation.Query().OnlyX(ctx)
+			if op.Lifecycle != relationshipoperation.LifecycleInterrupted || p.attempts != 1 {
+				t.Fatalf("initial status %s attempts=%d", op.Lifecycle, p.attempts)
+			}
+			if tc.newSubscriber {
+				p.subscriptions = append(p.subscriptions, relay.UserSubscription{UserID: 1003, GroupID: 101, Status: "active"})
+			}
+			writes := len(p.accountWrites)
+			_, err := f.service.Recover(ctx, RecoveryRequest{OperationID: op.ID, Direction: RecoveryResume, InitiatedByUserID: f.alice.ID})
+			lifecycle := f.client.RelationshipOperation.GetX(ctx, op.ID).Lifecycle
+			if len(p.accountWrites) != writes {
+				t.Fatalf("unreviewed Account write %v", p.accountWrites)
+			}
+			if tc.canRetry {
+				if err != nil || p.attempts != 2 || p.groups[2].Status != "inactive" || lifecycle != relationshipoperation.LifecycleApplied {
+					t.Fatalf("deactivation not verified: err=%v attempts=%d status=%s lifecycle=%s", err, p.attempts, p.groups[2].Status, lifecycle)
+				}
+			} else if err == nil || lifecycle != relationshipoperation.LifecycleInterrupted || p.attempts != 1 {
+				t.Fatalf("unsafe recovery: err=%v attempts=%d lifecycle=%s", err, p.attempts, lifecycle)
+			}
+		})
+	}
+}
+
+func TestEmptyUntouchedPoolDoesNotInterruptAnotherGroup(t *testing.T) {
+	f := newAccountPoolFixture(t)
+	roster := []int{f.alice.ID, f.bob.ID}
+	update := func(key string, accounts ...int64) {
+		t.Helper()
+		result, err := f.execute(t, key, []Assignment{
+			{Index: 0, UserIDs: []int{}, DesiredAccounts: intents()},
+			{Index: 1, UserIDs: roster, DesiredAccounts: intents(accounts...)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Mappings) == 0 || result.Mappings[0].Status != "succeeded" {
+			t.Fatalf("%s failed to apply: mappings=%+v accounts=%+v", key, result.Mappings, result.Accounts)
+		}
+	}
+	update("empty-first", 13)
+	update("edit-second", 13, 11)
+	if got := fmt.Sprint(f.provider.bindings(11)); got != "[102]" {
+		t.Fatalf("Account 11 bindings = %s, want [102]", got)
+	}
+}

@@ -288,12 +288,12 @@ it('uses the same scope for summary, details and retry when provider options arr
     }
   })
   expect(wrapper.get('[data-testid="relay-tree-inspector"]').text()).not.toContain('状态加载中')
-  expect(wrapper.get('[data-testid="tree-group-head-2-0"]').text()).toContain('Relay 账号 —')
+  expect(wrapper.get('[data-testid="tree-group-head-2-0"]').text()).toContain('方案账号 —')
   failDetail = false
   await wrapper.get('[data-testid="tree-details-error"] button').trigger('click')
   await flushPromises()
   expect(byPath('/mappings').map(req => req.params.provider_id)).toEqual([undefined, undefined, undefined])
-  expect(wrapper.get('[data-testid="tree-group-head-2-0"]').text()).toContain('Relay 关联 1')
+  expect(wrapper.get('[data-testid="tree-group-head-2-0"]').text()).toContain('方案账号 1')
 })
 
 it('drops a completed warm preview after manual refresh even if only upstream bindings changed', async () => {
@@ -317,8 +317,8 @@ it('retains the summary and retry control when a detail reply lacks the expected
     if (req.url?.endsWith('/mappings') && !req.params.summary) return { items: null }
   })
   expect(wrapper.find('[data-testid="tree-details-error"]').exists()).toBe(true)
-  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('方案账号 1')
-  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('Relay 账号 —')
+  // The summary's saved desired pool never stands in for the Relay bindings.
+  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('方案账号 —')
 })
 
 it('cancels weekly and monitoring reads on unmount, with no further group requests', async () => {
@@ -385,8 +385,8 @@ it('refreshes an opened but untouched plan after external saved account changes'
   rows[0] = changed
   await wrapper.findAll('button').find(button => button.text() === 'Refresh mappings')!.trigger('click')
   await flushPromises()
-  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('Relay 关联 2')
   expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).toContain('方案账号 2')
+  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).not.toContain('Relay 关联')
 })
 
 it('keeps a conflicting rename until the operator discards it and reloads the new revision', async () => {
@@ -442,7 +442,7 @@ it('reconciles a newer revision received in the detail read after a plan opened 
   details.resolve({ items: rows })
   await flushPromises()
   const header = wrapper.get('[data-testid="tree-group-head-1-0"]')
-  expect(header.text()).toContain('Relay 关联 0')
   expect(header.text()).toContain('方案账号 0')
+  expect(header.text()).not.toContain('Relay 关联')
   expect(wrapper.find('[data-testid="tree-account-10"]').exists()).toBe(false)
 })

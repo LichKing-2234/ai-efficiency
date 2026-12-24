@@ -24,7 +24,6 @@ import {
   previewRelayPlan,
   previewRelayReplan,
   rebindRelayGroupMapping,
-  saveRelayDesiredAccounts,
   searchRelayPlanningAccounts,
 	searchRelayPlanningUsers,
 	relayPlanningContainment,
@@ -32,6 +31,7 @@ import {
 	type RelayPlanningAccount,
 	type RelayPlanningAccountIntent,
 	type RelayPlanningCandidate,
+	type RelayPlanningExecution,
 	type RelayPlanningRequest,
 	type RelayPlanningMapping,
 	type RelayPlanningPlan,
@@ -57,7 +57,6 @@ import type { MappingLoadState } from '@/components/admin/relay-planning/mapping
 import type { PendingAccountRetarget, PendingAccountTransfer, PendingAccountTransferPayload, PendingMemberRetarget, PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
 
 // Accounts sharing a target carry no scheduling preference over each other.
-const ACCOUNT_PRIORITY = 1
 
 const { t: baseT, locale } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'relayPlanning.', relayPlanningMessages)
@@ -89,8 +88,12 @@ const treeBaselineOutdated = ref(false)
 const treeDraftConflict = ref(false)
 const openedTreeMapping = shallowRef<RelayPlanningMapping | null>(null)
 const treeBaselineRefreshing = ref(false)
-const treeDraftBusy = computed(() => treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
+const transferReviewLoading = ref(false)
+const transferReviews = shallowRef<Awaited<ReturnType<typeof previewMemberTransfers>>>([])
+const transferSummaries = computed(() => transferReviews.value.flatMap(({ planOut }) => planOut.target_summaries ?? []))
+const treeDraftBusy = computed(() => transferReviewLoading.value || treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
 const treeBusyText = computed(() => {
+	if (transferReviewLoading.value) return '正在核对目标方案，请稍候'
 	if (treePlanLoading.value) return '方案还在加载，变绿后再放下'
 	if (treeApplication.value !== null) return '正在应用改动，请稍候再操作'
 	if (treeBaselineOutdated.value) return '方案基线已更新，请先刷新后再操作'
@@ -120,7 +123,15 @@ const treeDetailsLoading = ref(false)
 const treeDetailsError = ref('')
 let treeDetailsRequest = 0
 let mappingsRequest = 0
-const hasExecutionFailures = computed(() => Boolean(lastExecution.value && (lastExecution.value.mapping?.status === 'needs_retry' || lastExecution.value.members.some((member) => member.error) || lastExecution.value.groups.some((group) => group.error))))
+// Interrupted Replans can return HTTP 200 with skipped Mapping writes.
+function executionInterrupted(result?: RelayPlanningExecution | null) {
+	return Boolean(result && (result.mapping?.status === 'needs_retry'
+		|| result.mappings?.some((item) => ['skipped', 'failed', 'rolled_back'].includes(item.status) || item.error)
+		|| result.accounts?.some((item) => item.status === 'failed' || (item.error && item.status !== 'no_accounts'))
+		|| result.members?.some((item) => item.error)
+		|| result.groups?.some((item) => item.error)))
+}
+const hasExecutionFailures = computed(() => executionInterrupted(lastExecution.value))
 const copyDialogOpen = ref(false)
 const copyUserID = ref<number | null>(null)
 const copyUserName = ref('')
@@ -152,16 +163,6 @@ const rebindForm = reactive({ department_id: '', template_group_id: 0, source_gr
 const accountMappingID = ref<number | null>(null)
 const accountDraftBaseline = ref('')
 const accountSaving = ref(false)
-const accountDrafts = reactive<Record<number, Record<string, RelayPlanningAccount[]>>>({})
-const accountSearchQueries = reactive<Record<string, string>>({})
-const accountSearchResults = reactive<Record<string, RelayPlanningAccount[]>>({})
-const accountSearchLoading = reactive<Record<string, boolean>>({})
-const accountSearchErrors = reactive<Record<string, string>>({})
-const accountSearchPages = reactive<Record<string, { total: number; page: number; page_size: number }>>({})
-const accountSearchTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const accountSearchRequestIDs = new Map<string, number>()
-let accountSearchSequence = 0
-const searchDelayMS = 300
 const providers = ref<Array<{ id: number; name: string; display_name: string; groups: Array<{ group_id: string; group_name: string; platform: string }> }>>([])
 const recoveryDialogOpen = ref(false)
 const recoveryMapping = ref<RelayPlanningMapping | null>(null)
@@ -197,7 +198,6 @@ const reviewedPlanWorkflow = useRelayPlanningWorkflow({
 	createOperationKey: () => crypto.randomUUID(),
 	reservedGroups: () => (provider.value?.groups ?? []).map((group) => ({ id: Number(group.group_id), name: group.group_name })),
 	searchError: (requestError, kind) => requestErrorMessage(requestError, t(kind === 'user' ? 'relayPlanning.searchFailed' : 'relayPlanning.accountSearchFailed')),
-	onPlanApplied: clearManagedAccountSearchState,
 })
 const {
 	loading,
@@ -259,12 +259,10 @@ const accountDraftEditable = computed(() => {
 	return Boolean(mapping && !accountPanelBlocked.value && !mappingLocked(mapping)
 		&& accountDraftBaseline.value === managedAccountBaseline(mapping))
 })
-const accountDraftComplete = computed(() => {
-	const mapping = accountMapping.value
-	if (!mapping) return false
-	const groups = accountDrafts[mapping.id] ?? {}
-	return mapping.group_ids.every((id) => Object.prototype.hasOwnProperty.call(groups, id))
-})
+// Relay owns the Account relationships: a save that never reached Relay no
+// longer takes effect, so the read-only panel says so once.
+const accountSavedDesiredIgnored = computed(() => Boolean(accountMapping.value?.account_management_initialized
+	&& accountMapping.value.account_pools?.some((pool) => pool.saved_desired_ignored)))
 watch([accountMapping, mappingsLoading, treeDetailsLoading], ([mapping, loading, detailsLoading]) => {
 	if (accountMappingID.value === null || loading || detailsLoading) return
 	if (!mapping || mappingLocked(mapping) || accountDraftBaseline.value !== managedAccountBaseline(mapping)) closeManagedAccountDraft()
@@ -318,8 +316,7 @@ const treeStats = computed(() => {
 			: mapping ? Object.keys(mapping.member_assignments ?? {}).length : undefined,
 		planned: assignments
 			? sumKnown(assignments.map(assignment => assignment.accounts?.length))
-			: pools && sumKnown(pools.map(pool => pool.planned)),
-		linked: pools && sumKnown(pools.map(pool => pool.current?.length)),
+			: pools && sumKnown(pools.map(pool => pool.current?.length)),
 	}
 })
 const treeIssue = computed(() => {
@@ -553,7 +550,7 @@ const treeChangeCount = computed(() => {
 })
 
 const treeConfirmLabel = computed(() => {
-	if (confirming.value) return '正在核对预览…'
+	if (confirming.value || transferReviewLoading.value) return '正在核对预览…'
 	const base = treeSafeMode.value ? '预览改动' : '应用改动'
 	return treeChangeCount.value > 0 ? `${base}（${treeChangeCount.value} 处改动）` : base
 })
@@ -1059,6 +1056,10 @@ function handleTreeTransfer(payload: Omit<PendingMemberTransfer, 'id'>) {
 function removePendingTransfer(id: string) {
 	if (!pushTreeUndo(false)) return
 	pendingTransfers.value = pendingTransfers.value.filter((item) => item.id !== id)
+	if (treeConfirmOpen.value) {
+		treeConfirmOpen.value = false
+		void requestTreeConfirmation()
+	}
 }
 
 function clearPendingTransfers() {
@@ -1157,10 +1158,36 @@ function handleTreeRetargetTransfer(payload: PendingMemberRetarget) {
 	ElMessage.success('已更新待应用目标')
 }
 
+const planCancelsOrMovesRelay = computed(() => (plan.value?.target_summaries ?? []).some((summary) => (
+	(summary.subscriptions ?? []).some((change) => change.action === 'remove') || (summary.api_keys ?? []).length > 0
+)))
+
 function handleTreeRemovalSource(userID: number, groupID: number) {
 	if (Number(removalSources.value[String(userID)] ?? 0) === Number(groupID)) return
 	if (!pushTreeUndo()) return
 	setMemberSource(userID, groupID)
+}
+
+// The reviewer picked join-only or migrate for a member joining from the unassigned
+// tray; the draft changes, so the confirmation is previewed again from the server.
+async function toggleTreeEditing() {
+	if (treeDraftBusy.value || confirming.value || executing.value || accountSaving.value) return
+	const reopen = treeConfirmOpen.value
+	treeConfirmOpen.value = false
+	treeSafeMode.value = !treeSafeMode.value
+	invalidateTreePrefetch()
+	// A preview can omit global rank. Editing always requires a fresh, full
+	// review, even when the user switches modes inside the comparison.
+	if (reopen) await requestTreeConfirmation()
+}
+
+async function handleTreeMemberSource(userID: number, groupID: number) {
+	if (treeSafeMode.value || treeDraftBusy.value || confirming.value || !treeConfirmOpen.value) return
+	if (Number(memberSources.value[String(userID)] ?? 0) === Number(groupID)) return
+	if (!pushTreeUndo()) return
+	treeConfirmOpen.value = false
+	setMemberSource(userID, groupID)
+	await requestTreeConfirmation()
 }
 
 function handleTreeToggleUnmanaged(relayUserID: number, selected: boolean) {
@@ -1234,7 +1261,7 @@ async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID
 		})
 		const plan = preview.data.data
 		if (!plan) throw new Error('目标方案预检失败')
-		await executeRelayReplan(payload.mapping.id, {
+		const result = await executeRelayReplan(payload.mapping.id, {
 			provider_id: plan.provider_id,
 			department_id: plan.department_id,
 			platform: plan.platform,
@@ -1245,8 +1272,10 @@ async function confirmTreeCopy(payload: { mapping: RelayPlanningMapping; groupID
 			assignments,
 			member_actions: memberActions,
 			expected_relationship_fingerprint: plan.relationship_fingerprint,
+			expected_effects_fingerprint: plan.effects_fingerprint,
 			operation_key: crypto.randomUUID(),
 		})
+		if (executionInterrupted(result.data.data)) throw new Error(t('relayPlanning.executionInterrupted'))
 		await loadMappings()
 		ElMessage.success('已复制成员关系；原方案订阅保留')
 	} catch (err: any) {
@@ -1272,6 +1301,18 @@ async function requestTreeConfirmation() {
 		await requestReviewedConfirmation()
 		if (confirmDialogOpen.value) {
 			confirmDialogOpen.value = false
+			const reviewed = plan.value
+			transferReviews.value = []
+			if (pendingTransfers.value.length) {
+				transferReviewLoading.value = true
+				try {
+					const reviews = await previewMemberTransfers(pendingTransfers.value)
+					if (pagePreviewController.signal.aborted || reviewed !== plan.value || treePlanLoading.value || treeBaselineOutdated.value) return false
+					transferReviews.value = reviews
+				} finally {
+					transferReviewLoading.value = false
+				}
+			}
 			treeConfirmOpen.value = true
 		}
 		return treeConfirmOpen.value
@@ -1291,7 +1332,7 @@ async function confirmWizard() {
 }
 
 async function executeTreeConfirmation() {
-	if (treeSafeMode.value || treeDraftBusy.value || accountSaving.value || !treeConfirmOpen.value) return
+	if (treeSafeMode.value || treeDraftBusy.value || confirming.value || plan.value?.global_rank_omitted || accountSaving.value || !treeConfirmOpen.value) return
 	if (treeDetailsLoading.value || treeDetailsError.value) return
 	const application = applyTreeConfirmation()
 	treeApplication.value = application
@@ -1320,7 +1361,7 @@ async function applyTreeConfirmation() {
 		return true
 	}
 	if (hasPlanChanges) {
-		const applied = await executeConfirmed(false)
+		const applied = await executeConfirmed(false, pending.length + pendingAccounts.length === 0)
 		if (!applied) return false
 		treeUndoStack.value = []
 		selectedUnmanagedRelayIDs.value = new Set()
@@ -1328,8 +1369,8 @@ async function applyTreeConfirmation() {
 		removalSources.value = {}
 		memberActions.value = {}
 	}
-	if (pending.length) await applyPendingMemberTransfers(pending)
-	if (pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
+	if (pending.length) await applyPendingMemberTransfers(transferReviews.value, hasPlanChanges)
+	if (!pendingTransfers.value.length && pendingAccounts.length) await applyPendingAccountTransfers(pendingAccounts)
 	if (pendingTransfers.value.length < pending.length || pendingAccountTransfers.value.length < pendingAccounts.length) {
 		treeUndoStack.value = []
 	}
@@ -1413,46 +1454,64 @@ async function refreshPageMappings() {
 	if (selected && selected.id !== activeMappingID.value) await selectTreeMapping(selected)
 }
 
-async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {
-	if (!transfers.length) return
+// Review the target plans before confirmation. A cross-mapping write must use
+// the reviewed steps, including their exact source and selected Key set.
+async function previewMemberTransfers(transfers: PendingMemberTransfer[], afterWrite = false) {
+	const signal = afterWrite ? undefined : pagePreviewController.signal
+	const reviews = []
+	const grouped = new Map<number, PendingMemberTransfer[]>()
+	for (const transfer of transfers) {
+		const list = grouped.get(transfer.targetMappingID) ?? []
+		list.push(transfer)
+		grouped.set(transfer.targetMappingID, list)
+	}
+	for (const [targetMappingID, items] of grouped) {
+		const base = await previewRelayReplan(targetMappingID, {}, signal)
+		const basePlan = base.data.data
+		if (!basePlan) throw new Error('目标方案预检失败')
+		const assignments = cloneJsonState(basePlan.assignments)
+		const memberActions: Record<string, RelayPlanningMemberAction> = {}
+		for (const item of items) {
+			if (assignments.some((assignment) => (assignment.user_ids ?? []).includes(item.userID))) {
+				throw new Error(`成员 ${item.userName} 已经在目标方案里`)
+			}
+			const target = (Number(item.targetGroupID) > 0
+				? assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
+				: assignments.find((assignment) => assignment.index === item.targetGroupIndex))
+			if (!target) throw new Error(`目标分组不存在：${item.targetGroupName}`)
+			target.user_ids = [...(target.user_ids ?? []), item.userID]
+			memberActions[String(item.userID)] = {
+				mode: item.mode === 'copy' ? 'add_additionally' : 'move_here',
+				from_mapping_id: item.sourceMappingID,
+			}
+		}
+		const selected = Array.from(new Set(assignments.flatMap((assignment) => assignment.user_ids ?? [])))
+		const preview = await previewRelayReplan(targetMappingID, {
+			selected_user_ids: selected,
+			assignments,
+			member_actions: memberActions,
+		}, signal)
+		const planOut = preview.data.data
+		if (!planOut?.relationship_fingerprint) throw new Error('目标方案预检失败')
+		reviews.push({ targetMappingID, planOut, selected, assignments, memberActions, items: cloneJsonState(items) })
+	}
+	return reviews
+}
+
+async function applyPendingMemberTransfers(reviews: Awaited<ReturnType<typeof previewMemberTransfers>>, earlierWrite: boolean) {
 	const loading = pagePreviewController.signal.aborted ? null : ElMessage({ message: '正在应用跨方案成员改动…', type: 'info', duration: 0, showClose: false })
 	try {
-		const grouped = new Map<number, PendingMemberTransfer[]>()
-		for (const transfer of transfers) {
-			const list = grouped.get(transfer.targetMappingID) ?? []
-			list.push(transfer)
-			grouped.set(transfer.targetMappingID, list)
-		}
-		for (const [targetMappingID, items] of grouped) {
-			const base = await previewRelayReplan(targetMappingID, {})
-			const basePlan = base.data.data
-			if (!basePlan) throw new Error('目标方案预检失败')
-			const assignments = cloneJsonState(basePlan.assignments)
-			const memberActions: Record<string, RelayPlanningMemberAction> = {}
-			for (const item of items) {
-				if (assignments.some((assignment) => (assignment.user_ids ?? []).includes(item.userID))) {
-					throw new Error(`成员 ${item.userName} 已经在目标方案里`)
-				}
-				const target = (Number(item.targetGroupID) > 0
-					? assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
-					: undefined)
-					?? assignments.find((assignment) => assignment.index === item.targetGroupIndex)
-				if (!target) throw new Error(`目标分组不存在：${item.targetGroupName}`)
-				target.user_ids = [...(target.user_ids ?? []), item.userID]
-				memberActions[String(item.userID)] = {
-					mode: item.mode === 'copy' ? 'add_additionally' : 'move_here',
-					from_mapping_id: item.sourceMappingID,
-				}
+		for (const review of reviews) {
+			// A previous write may have edited this very destination. Rebuild from
+			// its current bindings so an earlier removal cannot be added back.
+			const next = earlierWrite ? (await previewMemberTransfers(review.items, true))[0] : review
+			const reviewed = review.planOut
+			const { targetMappingID, planOut, selected, assignments, memberActions } = next
+			if (planOut.effects_fingerprint !== reviewed.effects_fingerprint
+				|| (!reviewed.effects_fingerprint && planOut.relationship_fingerprint !== reviewed.relationship_fingerprint)) {
+				throw new Error('目标方案的改动已变化。已停止后续操作，请重新核对。')
 			}
-			const selected = Array.from(new Set(assignments.flatMap((assignment) => assignment.user_ids ?? [])))
-			const preview = await previewRelayReplan(targetMappingID, {
-				selected_user_ids: selected,
-				assignments,
-				member_actions: memberActions,
-			})
-			const planOut = preview.data.data
-			if (!planOut) throw new Error('目标方案预检失败')
-			await executeRelayReplan(targetMappingID, {
+			const result = await executeRelayReplan(targetMappingID, {
 				provider_id: planOut.provider_id,
 				department_id: planOut.department_id,
 				platform: planOut.platform,
@@ -1463,14 +1522,18 @@ async function applyPendingMemberTransfers(transfers: PendingMemberTransfer[]) {
 				assignments,
 				member_actions: memberActions,
 				expected_relationship_fingerprint: planOut.relationship_fingerprint,
+				expected_effects_fingerprint: planOut.effects_fingerprint,
 				operation_key: crypto.randomUUID(),
 			})
+			if (executionInterrupted(result.data.data)) throw new Error(t('relayPlanning.executionInterrupted'))
+			earlierWrite = true
 			pendingTransfers.value = pendingTransfers.value.filter((item) => item.targetMappingID !== targetMappingID)
 		}
 		if (!pagePreviewController.signal.aborted) ElMessage.success('跨方案成员改动已全部应用')
 	} catch (err: any) {
 		if (!pagePreviewController.signal.aborted) {
-			ElMessage.error(err.response?.data?.message || err.message || '跨方案成员改动应用失败')
+			const message = err.response?.data?.message || err.message || '跨方案成员改动应用失败'
+			ElMessage.error(earlierWrite ? '部分改动已生效。' + message : message)
 		}
 	} finally {
 		loading?.close()
@@ -1811,17 +1874,6 @@ function planningRequest(): RelayPlanningRequest {
 function requestErrorMessage(requestError: unknown, fallback: string) {
 	const error = requestError as { response?: { data?: { message?: string } }; message?: string }
 	return error.response?.data?.message || error.message || fallback
-}
-
-function clearManagedAccountSearchState() {
-	for (const timer of accountSearchTimers.values()) clearTimeout(timer)
-	accountSearchTimers.clear()
-	accountSearchRequestIDs.clear()
-	for (const key of Object.keys(accountSearchQueries)) delete accountSearchQueries[key]
-	for (const key of Object.keys(accountSearchResults)) delete accountSearchResults[key]
-	for (const key of Object.keys(accountSearchLoading)) delete accountSearchLoading[key]
-	for (const key of Object.keys(accountSearchErrors)) delete accountSearchErrors[key]
-	for (const key of Object.keys(accountSearchPages)) delete accountSearchPages[key]
 }
 
 function departmentSuggestionLabel(item: { name: string; id: string }): string {
@@ -2171,8 +2223,6 @@ function closeManagedAccountDraft() {
 	if (mappingID === null) return
 	accountMappingID.value = null
 	accountDraftBaseline.value = ''
-	delete accountDrafts[mappingID]
-	clearManagedAccountSearchState()
 }
 
 function manageAccounts(mapping: RelayPlanningMapping) {
@@ -2188,18 +2238,6 @@ function manageAccounts(mapping: RelayPlanningMapping) {
 }
 
 function initializeAccountDraft(mapping: RelayPlanningMapping) {
-	const draft: Record<string, RelayPlanningAccount[]> = {}
-	for (const pool of mapping.account_pools ?? []) {
-		const currentByID = new Map(pool.current.map((account) => [account.id, account]))
-		const desired = mapping.account_management_initialized
-			? (pool.desired ?? []).map((intent) => ({
-				...(currentByID.get(intent.account_id) ?? { id: intent.account_id, name: `Account #${intent.account_id}`, platform: mapping.platform, type: 'unknown', status: 'unknown', schedulable: false }),
-				priority: intent.priority,
-			}))
-			: pool.current.map((account) => ({ ...account }))
-		draft[String(pool.target_group_id)] = desired.sort((left, right) => Number(left.priority ?? 0) - Number(right.priority ?? 0))
-	}
-	accountDrafts[mapping.id] = draft
 	accountDraftBaseline.value = managedAccountBaseline(mapping)
 }
 
@@ -2218,108 +2256,6 @@ async function adoptCurrentAccounts(mapping: RelayPlanningMapping) {
 			if (accountMappingID.value === mapping.id) initializeAccountDraft(response.data.data)
 		}
 		ElMessage.success(t('relayPlanning.accountsAdopted'))
-	} catch (err: any) {
-		ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.accountSaveFailed'))
-	} finally {
-		accountSaving.value = false
-	}
-}
-
-function accountSearchKey(mappingID: number, targetGroupID: number) {
-	return `${mappingID}:${targetGroupID}`
-}
-
-function scheduleAccountSearch(key: string, providerID: number, platform: string, value: string | number) {
-	const query = String(value || '').trim()
-	accountSearchQueries[key] = query
-	accountSearchErrors[key] = ''
-	const previous = accountSearchTimers.get(key)
-	if (previous) clearTimeout(previous)
-	const requestID = ++accountSearchSequence
-	accountSearchRequestIDs.set(key, requestID)
-	accountSearchResults[key] = []
-	accountSearchLoading[key] = false
-	delete accountSearchPages[key]
-	if (!query) return
-	accountSearchTimers.set(key, setTimeout(() => void runAccountSearch(key, providerID, platform, query, 1, requestID), searchDelayMS))
-}
-
-function scheduleManagedAccountSearch(mapping: RelayPlanningMapping | null, targetGroupID: number, value: string | number) {
-	if (!mapping || mapping.id !== accountMappingID.value || !accountDraftEditable.value) return
-	scheduleAccountSearch(accountSearchKey(mapping.id, targetGroupID), mapping.provider_id, mapping.platform, value)
-}
-
-function searchAccountPage(key: string, providerID: number, platform: string, page: number) {
-	const query = String(accountSearchQueries[key] || '').trim()
-	if (!query) return
-	const previous = accountSearchTimers.get(key)
-	if (previous) clearTimeout(previous)
-	const requestID = ++accountSearchSequence
-	accountSearchRequestIDs.set(key, requestID)
-	void runAccountSearch(key, providerID, platform, query, page, requestID)
-}
-
-function searchManagedAccountPage(mapping: RelayPlanningMapping | null, targetGroupID: number, page: number) {
-	if (!mapping || mapping.id !== accountMappingID.value || !accountDraftEditable.value) return
-	searchAccountPage(accountSearchKey(mapping.id, targetGroupID), mapping.provider_id, mapping.platform, page)
-}
-
-async function runAccountSearch(key: string, providerID: number, platform: string, query: string, page: number, requestID: number) {
-	if (accountSearchRequestIDs.get(key) !== requestID) return
-	accountSearchLoading[key] = true
-	accountSearchErrors[key] = ''
-	try {
-		const response = await searchRelayPlanningAccounts({ provider_id: providerID, platform, q: query, page, page_size: 20 })
-		if (accountSearchRequestIDs.get(key) === requestID) {
-			const result = response.data.data
-			accountSearchResults[key] = result?.items ?? []
-			accountSearchPages[key] = { total: result?.total ?? 0, page: result?.page ?? page, page_size: result?.page_size ?? 20 }
-		}
-	} catch (err: any) {
-		if (accountSearchRequestIDs.get(key) === requestID) accountSearchErrors[key] = err.response?.data?.message || err.message || t('relayPlanning.accountSearchFailed')
-	} finally {
-		if (accountSearchRequestIDs.get(key) === requestID) accountSearchLoading[key] = false
-	}
-}
-
-function addAccountToTarget(mappingID: number, targetGroupID: number, account: RelayPlanningAccount) {
-	if (accountMappingID.value !== mappingID || !accountDraftEditable.value) return
-	const groupKey = String(targetGroupID)
-	const items = accountDrafts[mappingID]?.[groupKey]
-	const searchKey = accountSearchKey(mappingID, targetGroupID)
-	const current = accountSearchResults[searchKey]?.find((option) => option.id === account.id)
-	if (!items || !current || items.some((item) => item.id === account.id)) return
-	items.push({ ...current, priority: ACCOUNT_PRIORITY })
-	accountSearchRequestIDs.delete(searchKey)
-	accountSearchLoading[searchKey] = false
-	accountSearchQueries[searchKey] = ''
-	accountSearchResults[searchKey] = []
-	delete accountSearchPages[searchKey]
-}
-
-function removeAccountFromTarget(mappingID: number, targetGroupID: number, accountID: number) {
-	if (accountMappingID.value !== mappingID || !accountDraftEditable.value) return
-	const items = accountDrafts[mappingID]?.[String(targetGroupID)]
-	if (!items) return
-	accountDrafts[mappingID][String(targetGroupID)] = items.filter((item) => item.id !== accountID)
-	accountDrafts[mappingID][String(targetGroupID)].forEach((item) => { item.priority = ACCOUNT_PRIORITY })
-}
-
-async function saveDesiredAccounts(mapping: RelayPlanningMapping) {
-	const current = accountMapping.value
-	if (!current || current.id !== mapping.id || !accountDraftEditable.value || !accountDraftComplete.value) return
-	const desired: Record<string, RelayPlanningAccountIntent[]> = {}
-	for (const groupID of current.group_ids) {
-		desired[String(groupID)] = (accountDrafts[mapping.id]?.[String(groupID)] ?? []).map((account) => ({ account_id: account.id, priority: ACCOUNT_PRIORITY }))
-	}
-	accountSaving.value = true
-	try {
-		const response = await saveRelayDesiredAccounts(mapping.id, desired)
-		if (response.data.data) {
-			replaceMapping(response.data.data)
-			if (accountMappingID.value === mapping.id) initializeAccountDraft(response.data.data)
-		}
-		ElMessage.success(t('relayPlanning.desiredAccountsSaved'))
 	} catch (err: any) {
 		ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.accountSaveFailed'))
 	} finally {
@@ -2384,11 +2320,23 @@ async function requestExecution() {
   }
 }
 
-async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
+async function executeConfirmed(refreshAfterWrite = true, notifySuccess = true): Promise<boolean> {
   if (!plan.value) return false
 	try {
 		const outcome = await executeReviewedPlan()
 		if (outcome.kind !== 'success' && outcome.kind !== 'detached' && outcome.kind !== 'stale') return false
+		if (outcome.kind === 'success' && executionInterrupted(outcome.execution)) {
+			if (!pagePreviewController.signal.aborted) {
+				ElMessage.error(t('relayPlanning.executionInterrupted'))
+				if (treeMode.value) {
+					treeBaselineOutdated.value = true
+					await refreshTreeBaseline()
+				} else {
+					await loadMappings().catch(() => {})
+				}
+			}
+			return false
+		}
 		if (pagePreviewController.signal.aborted) return outcome.kind === 'success'
 		if (outcome.kind === 'detached') {
 			// A lost response may hide committed changes. Reuse the same
@@ -2404,7 +2352,7 @@ async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
       return false
     }
     if (refreshAfterWrite) await loadMappings().catch(() => {})
-		if (!pagePreviewController.signal.aborted) ElMessage.success(t('relayPlanning.executionFinished'))
+		if (notifySuccess && !pagePreviewController.signal.aborted) ElMessage.success(t('relayPlanning.executionFinished'))
 		return true
   } catch (err: any) {
 		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return false
@@ -2436,8 +2384,7 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 			for (const item of items) {
 				const target = (Number(item.targetGroupID) > 0
 					? assignments.find((assignment) => Number(assignment.target_group_id || 0) === Number(item.targetGroupID))
-					: undefined)
-					?? assignments.find((assignment) => assignment.index === item.targetGroupIndex)
+					: assignments.find((assignment) => assignment.index === item.targetGroupIndex))
 				if (!target) throw new Error(`目标分组不存在：${item.targetGroupName}`)
 				const source = assignments.find((assignment) => assignment.index === item.sourceGroupIndex)
 				const desiredIDs = (assignment: typeof target) => new Set<number>(
@@ -2463,8 +2410,11 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 				assignments,
 			})
 			const planOut = preview.data.data
-			if (!planOut) throw new Error('目标方案预检失败')
-			await executeRelayReplan(mappingID, {
+			if (!planOut?.relationship_fingerprint) throw new Error('目标方案预检失败')
+			if (planOut.target_summaries?.some((group) => group.subscriptions?.length || group.api_keys?.length)) {
+				throw new Error('账号调整涉及额外的订阅或 API Key 变更，已停止。请打开目标方案重新核对。')
+			}
+			const result = await executeRelayReplan(mappingID, {
 				provider_id: planOut.provider_id,
 				department_id: planOut.department_id,
 				platform: planOut.platform,
@@ -2474,8 +2424,10 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 				selected_user_ids: selected,
 				assignments,
 				expected_relationship_fingerprint: planOut.relationship_fingerprint,
+				expected_effects_fingerprint: planOut.effects_fingerprint,
 				operation_key: crypto.randomUUID(),
 			})
+			if (executionInterrupted(result.data.data)) throw new Error(t('relayPlanning.executionInterrupted'))
 			pendingAccountTransfers.value = pendingAccountTransfers.value.filter((item) => item.mappingID !== mappingID)
 		}
 		if (!pagePreviewController.signal.aborted) ElMessage.success('账号改动已全部应用')
@@ -2585,7 +2537,6 @@ onBeforeUnmount(() => {
 	disposeReviewedPlan()
 	pagePreviewController.abort()
 	prefetchController.abort()
-	clearManagedAccountSearchState()
 })
 </script>
 
@@ -2599,9 +2550,13 @@ onBeforeUnmount(() => {
             {{ t('relayPlanning.eyebrow') }}
           </div>
           <h1 class="mt-1 text-2xl font-semibold text-slate-900">{{ treeMode ? 'Relay 分组' : t('relayPlanning.title') }}</h1>
-          <p class="mt-1 text-sm text-slate-500">{{ treeMode ? '按部门看分组；拖拽用上方「移动 / 复制」切换模式；所有改动先在本地暂存，最后统一预览应用。' : t('relayPlanning.subtitle') }}</p>
+          <p class="mt-1 text-sm text-slate-500">{{ treeMode ? '拖动成员或账号可预览调整。开启编辑后，仍需核对并确认才会生效。' : t('relayPlanning.subtitle') }}</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          <div v-if="treeMode" class="flex items-center gap-2">
+            <el-tag :type="treeSafeMode ? 'info' : 'success'" effect="light">{{ treeSafeMode ? '只读预览' : '编辑模式' }}</el-tag>
+            <el-button data-testid="tree-edit-toggle" :type="treeSafeMode ? 'primary' : 'default'" :disabled="treeDraftBusy || confirming || executing || accountSaving" @click="toggleTreeEditing">{{ treeSafeMode ? '开启编辑' : '切回预览' }}</el-button>
+          </div>
           <el-button v-if="treeMode" data-testid="tree-new-plan" :disabled="treeDraftBusy" @click="openNewPlan">+ 新建方案</el-button>
           <el-button :icon="Refresh" :loading="loading || mappingsLoading" :disabled="treeApplication !== null || treeBaselineRefreshing" @click="refreshPageMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
         </div>
@@ -2753,11 +2708,10 @@ onBeforeUnmount(() => {
               </div>
               <el-tag v-if="treeInspectorMapping" :type="treeInspectorMapping.alignment === 'drifted' ? 'danger' : treeInspectorMapping.alignment === 'operating' ? 'warning' : treeInspectorMapping.alignment === 'unknown' ? 'info' : 'success'" size="small">{{ alignmentText(treeInspectorMapping) }}</el-tag>
             </div>
-            <div class="mt-3 grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
+            <div class="mt-3 grid grid-cols-3 gap-2 text-center">
               <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">分组</div><div class="text-lg font-semibold">{{ treeStats.groups ?? '—' }}</div></div>
               <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">成员</div><div class="text-lg font-semibold">{{ treeStats.members ?? '—' }}</div></div>
-              <div class="rounded bg-slate-50 p-2" title="各分组方案账号数之和"><div class="text-[10px] text-slate-500">方案账号</div><div class="text-lg font-semibold">{{ treeStats.planned ?? '—' }}</div></div>
-              <div class="rounded bg-slate-50 p-2" title="各分组最近读取的 Relay 关联数之和，包含不可调度账号"><div class="text-[10px] text-slate-500">Relay 关联</div><div class="text-lg font-semibold">{{ treeStats.linked ?? (treeDetailsLoading ? '…' : '—') }}</div></div>
+              <div class="rounded bg-slate-50 p-2" data-testid="tree-inspector-plan-accounts" title="各分组方案账号数之和。方案账号即 Relay 当前绑定的账号，包含不可调度账号；已打开的方案还包含尚未确认的改动；同一账号绑在多个分组时按分组各计一次"><div class="text-[10px] text-slate-500">方案账号</div><div class="text-lg font-semibold">{{ treeStats.planned ?? (treeDetailsLoading ? '…' : '—') }}</div></div>
             </div>
 
             <div class="mt-3 space-y-2">
@@ -2822,7 +2776,7 @@ onBeforeUnmount(() => {
                       <el-checkbox :model-value="selectedUserIDs.has(candidate.user_id)" :disabled="!candidate.can_add" @change="(value) => toggleCandidate(candidate.user_id, value === true)" />
                     </div>
                     <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs"><div><dt class="text-slate-500">{{ t('relayPlanning.cost30d') }}</dt><dd class="font-medium">{{ candidate.usage_known === false ? t('relayPlanning.unknown') : `$${candidate.range_cost.toFixed(2)}` }}</dd></div><div><dt class="text-slate-500">{{ t('relayPlanning.tokens30d') }}</dt><dd class="font-medium">{{ candidate.usage_known === false ? t('relayPlanning.unknown') : candidate.range_tokens }}</dd></div><div><dt class="text-slate-500">{{ t('relayPlanning.requests30d') }}</dt><dd :data-testid="`candidate-requests-${candidate.user_id}`" class="font-medium">{{ candidateRequests(candidate) }}</dd></div><div><dt class="text-slate-500" :title="t('relayPlanning.rpmPeakHelp')">{{ t('relayPlanning.rpmPeak') }}</dt><dd :data-testid="`candidate-rpm-${candidate.user_id}`" class="font-medium">{{ candidatePeakRPM(candidate) }}</dd></div><div><dt class="text-slate-500">{{ t('relayPlanning.globalRank') }}</dt><dd class="font-medium">{{ candidate.global_token_rank || '-' }}</dd></div><div><dt class="text-slate-500">{{ t('relayPlanning.keys') }}</dt><dd class="font-medium">{{ candidate.migratable_key_count }}</dd></div></dl>
-                    <div v-if="selectedUserIDs.has(candidate.user_id)" class="mt-3"><span v-if="candidate.disposition === 'retained'" :data-testid="`candidate-source-${candidate.user_id}`" class="text-xs text-slate-600">{{ candidateDispositionText(candidate) }}</span><el-select v-else :data-testid="`candidate-source-${candidate.user_id}`" :model-value="memberSources[String(candidate.user_id)] ?? 0" class="w-full" @change="(value) => setMemberSource(candidate.user_id, Number(value || 0))"><el-option :label="t('relayPlanning.targetOnly')" :value="0" /><el-option v-for="item in groups" :key="item.group_id" :label="`${item.group_name} (#${item.group_id})`" :value="Number(item.group_id)" /></el-select></div>
+                    <div v-if="selectedUserIDs.has(candidate.user_id)" class="mt-3"><span v-if="memberActions[String(candidate.user_id)]?.mode === 'add_additionally'" class="text-xs text-slate-600">{{ t('relayPlanning.targetOnly') }}</span><span v-else-if="candidate.disposition === 'retained'" :data-testid="`candidate-source-${candidate.user_id}`" class="text-xs text-slate-600">{{ candidateDispositionText(candidate) }}</span><el-select v-else :data-testid="`candidate-source-${candidate.user_id}`" :model-value="memberSources[String(candidate.user_id)] ?? 0" class="w-full" @change="(value) => setMemberSource(candidate.user_id, Number(value || 0))"><el-option :label="t('relayPlanning.targetOnly')" :value="0" /><el-option v-for="item in groups" :key="item.group_id" :label="`${item.group_name} (#${item.group_id})`" :value="Number(item.group_id)" /></el-select></div>
                     <div class="mt-3"><el-select v-if="candidate.can_add" :data-testid="`candidate-target-${candidate.user_id}`" :model-value="candidateAssignmentIndex(candidate.user_id)" class="w-full" clearable :placeholder="t('relayPlanning.unassigned')" @change="(value) => moveCandidate(candidate.user_id, value === null || value === undefined || value === '' ? null : Number(value))"><el-option v-for="assignment in plan.assignments" :key="assignment.index" :label="assignment.target_group_name || `${t('relayPlanning.group')} ${assignment.index + 1}`" :value="assignment.index" /></el-select><span v-else class="text-xs text-slate-400">{{ t('relayPlanning.notAvailable') }}</span></div>
                     <div class="mt-2"><el-tag :type="candidateDispositionTag(candidate)">{{ candidateDispositionText(candidate) }}</el-tag><div v-if="candidate.warnings?.length" :data-testid="`candidate-warning-${candidate.user_id}`" class="mt-1 text-xs text-amber-700">{{ candidate.warnings.map(translateWarning).join('; ') }}</div></div>
                   </article>
@@ -2837,7 +2791,7 @@ onBeforeUnmount(() => {
                   <el-table-column prop="global_token_rank" :label="t('relayPlanning.globalRank')" width="110" sortable />
                   <el-table-column prop="migratable_key_count" :label="t('relayPlanning.keys')" width="80" sortable />
                   <el-table-column :label="t('relayPlanning.target')" min-width="170"><template #default="scope"><el-select v-if="scope.row.can_add" :data-testid="`candidate-target-${scope.row.user_id}`" :model-value="candidateAssignmentIndex(scope.row.user_id)" clearable :placeholder="t('relayPlanning.unassigned')" @change="(value) => moveCandidate(scope.row.user_id, value === null || value === undefined || value === '' ? null : Number(value))"><el-option v-for="assignment in plan.assignments" :key="assignment.index" :label="assignment.target_group_name || `${t('relayPlanning.group')} ${assignment.index + 1}`" :value="assignment.index" /></el-select><span v-else class="text-xs text-slate-400">{{ t('relayPlanning.notAvailable') }}</span></template></el-table-column>
-                  <el-table-column :label="t('relayPlanning.sourceGroup')" min-width="180"><template #default="scope"><span v-if="scope.row.disposition === 'retained'" :data-testid="`candidate-source-${scope.row.user_id}`" class="text-xs text-slate-600">{{ candidateDispositionText(scope.row) }}</span><el-select v-else-if="selectedUserIDs.has(scope.row.user_id)" :data-testid="`candidate-source-${scope.row.user_id}`" :model-value="memberSources[String(scope.row.user_id)] ?? 0" @change="(value) => setMemberSource(scope.row.user_id, Number(value || 0))"><el-option :label="t('relayPlanning.targetOnly')" :value="0" /><el-option v-for="item in groups" :key="item.group_id" :label="`${item.group_name} (#${item.group_id})`" :value="Number(item.group_id)" /></el-select><span v-else>-</span></template></el-table-column>
+                  <el-table-column :label="t('relayPlanning.sourceGroup')" min-width="180"><template #default="scope"><span v-if="memberActions[String(scope.row.user_id)]?.mode === 'add_additionally'" class="text-xs text-slate-600">{{ t('relayPlanning.targetOnly') }}</span><span v-else-if="scope.row.disposition === 'retained'" :data-testid="`candidate-source-${scope.row.user_id}`" class="text-xs text-slate-600">{{ candidateDispositionText(scope.row) }}</span><el-select v-else-if="selectedUserIDs.has(scope.row.user_id)" :data-testid="`candidate-source-${scope.row.user_id}`" :model-value="memberSources[String(scope.row.user_id)] ?? 0" @change="(value) => setMemberSource(scope.row.user_id, Number(value || 0))"><el-option :label="t('relayPlanning.targetOnly')" :value="0" /><el-option v-for="item in groups" :key="item.group_id" :label="`${item.group_name} (#${item.group_id})`" :value="Number(item.group_id)" /></el-select><span v-else>-</span></template></el-table-column>
                   <el-table-column :label="t('relayPlanning.status')" min-width="180"><template #default="scope"><el-tag :type="candidateDispositionTag(scope.row)">{{ candidateDispositionText(scope.row) }}</el-tag><div v-if="scope.row.warnings?.length" :data-testid="`candidate-warning-${scope.row.user_id}`" class="mt-1 text-xs text-amber-700">{{ scope.row.warnings.map(translateWarning).join('; ') }}</div></template></el-table-column>
                 </el-table>
               </div>
@@ -2893,7 +2847,7 @@ onBeforeUnmount(() => {
 						</el-pagination>
 					</div>
 				</div>
-						<div v-if="assignment.user_ids?.length" class="mt-2 space-y-2 text-sm text-slate-700"><div v-for="userID in assignment.user_ids" :key="userID"><div class="flex items-center justify-between gap-2"><span class="min-w-0 break-words">{{ candidateLabel(userID) }}</span><el-tooltip v-if="activeMappingID" :content="t('relayPlanning.removeMember')"><el-button :data-testid="`remove-member-${userID}`" circle size="small" type="danger" plain :icon="Delete" :aria-label="t('relayPlanning.removeMember')" @click="moveCandidate(userID, null)" /></el-tooltip></div><div v-if="memberActions[String(userID)]" class="mt-1"><el-radio-group :model-value="memberActions[String(userID)].mode" size="small" @change="(value) => setMemberAction(userID, value === 'add_additionally' ? 'add_additionally' : 'move_here')"><el-radio-button value="move_here">{{ t('relayPlanning.moveHere') }}</el-radio-button><el-radio-button value="add_additionally">{{ t('relayPlanning.addAdditionally') }}</el-radio-button></el-radio-group><div class="mt-1 text-xs text-amber-700">{{ managedAssignmentsByUser[String(userID)]?.map((item) => `${item.department_name || item.department_id} · #${item.target_group_id}`).join(', ') }}</div><div v-if="memberActions[String(userID)].mode === 'add_additionally'" class="mt-1 text-xs text-amber-700">{{ t('relayPlanning.addAdditionallyWarning') }}</div></div></div></div>
+						<div v-if="assignment.user_ids?.length" class="mt-2 space-y-2 text-sm text-slate-700"><div v-for="userID in assignment.user_ids" :key="userID"><div class="flex items-center justify-between gap-2"><span class="min-w-0 break-words">{{ candidateLabel(userID) }}</span><el-tooltip v-if="activeMappingID" :content="t('relayPlanning.removeMember')"><el-button :data-testid="`remove-member-${userID}`" circle size="small" type="danger" plain :icon="Delete" :aria-label="t('relayPlanning.removeMember')" @click="moveCandidate(userID, null)" /></el-tooltip></div><div v-if="memberActions[String(userID)]" class="mt-1"><span v-if="!activeMappingID" class="text-xs text-slate-600">{{ t('relayPlanning.newPlanAdditional') }}</span><el-radio-group v-else :model-value="memberActions[String(userID)].mode" size="small" @change="(value) => setMemberAction(userID, value === 'add_additionally' ? 'add_additionally' : 'move_here')"><el-radio-button value="move_here">{{ t('relayPlanning.moveHere') }}</el-radio-button><el-radio-button value="add_additionally">{{ t('relayPlanning.addAdditionally') }}</el-radio-button></el-radio-group><div class="mt-1 text-xs text-amber-700">{{ managedAssignmentsByUser[String(userID)]?.map((item) => `${item.department_name || item.department_id} · #${item.target_group_id}`).join(', ') }}</div><div v-if="activeMappingID && memberActions[String(userID)].mode === 'add_additionally'" class="mt-1 text-xs text-amber-700">{{ t('relayPlanning.addAdditionallyWarning') }}</div></div></div></div>
 						<el-input :data-testid="`target-user-search-${assignment.index}`" :model-value="targetSearches[assignment.index]?.query || ''" :loading="targetSearches[assignment.index]?.loading" clearable class="mt-3" :placeholder="t('relayPlanning.searchUsers')" @input="(value) => scheduleUserSearch(assignment.index, value)" />
 						<el-alert v-if="targetSearches[assignment.index]?.error" class="mt-2" type="error" :closable="false" show-icon :title="targetSearches[assignment.index]?.error" />
 						<el-button v-if="targetSearches[assignment.index]?.error" class="mt-1 !ml-0" size="small" type="primary" link @click="searchUserPage(assignment.index, targetSearches[assignment.index]?.page ?? 1)">{{ t('relayPlanning.retry') }}</el-button>
@@ -3009,13 +2963,14 @@ onBeforeUnmount(() => {
             <div><div class="text-sm font-semibold text-slate-900">{{ t('relayPlanning.accountRelationships') }}</div><div class="text-xs text-slate-500">{{ accountMapping.department_name }} · {{ accountMapping.platform }}</div></div>
 			<div class="flex gap-2">
 				<el-button v-if="!accountMapping.account_management_initialized" :data-testid="`adopt-current-accounts-${accountMapping.id}`" type="primary" :loading="accountSaving" :disabled="!accountDraftEditable" @click="adoptCurrentAccounts(accountMapping)">{{ t('relayPlanning.adoptCurrent') }}</el-button>
-				<el-button v-else :data-testid="`save-desired-accounts-${accountMapping.id}`" type="primary" :loading="accountSaving" :disabled="!accountDraftEditable || !accountDraftComplete" @click="saveDesiredAccounts(accountMapping)">{{ t('relayPlanning.saveDesiredAccounts') }}</el-button>
 			</div>
           </div>
           <el-alert v-if="!accountMapping.account_management_initialized" class="mt-3" type="info" :closable="false" :title="t('relayPlanning.accountsUninitialized')" />
+          <el-alert v-else data-testid="relay-accounts-read-only" class="mt-3" type="info" :closable="false" :title="t('relayPlanning.accountsFollowRelay')" />
+          <el-alert v-if="accountSavedDesiredIgnored" data-testid="relay-saved-desired-ignored" class="mt-3" type="warning" :closable="false" :title="t('relayPlanning.savedDesiredIgnored')" />
           <div class="mt-3 grid gap-3 md:grid-cols-2">
             <div v-for="pool in accountMapping.account_pools" :key="pool.target_group_id" class="rounded-md border border-slate-200 p-3">
-              <div class="flex items-center justify-between gap-2"><span class="text-sm font-medium text-slate-900">{{ t('relayPlanning.targetGroupNumber', { id: pool.target_group_id }) }}</span><el-tag v-if="pool.drift" type="warning">{{ t('relayPlanning.accountDrift') }}</el-tag></div>
+              <div class="flex items-center justify-between gap-2"><span class="text-sm font-medium text-slate-900">{{ t('relayPlanning.targetGroupNumber', { id: pool.target_group_id }) }}</span></div>
               <div v-if="pool.current.length" class="mt-2 space-y-2">
                 <div v-for="account in pool.current" :key="account.id" class="flex items-start justify-between gap-3 border-t border-slate-100 pt-2 text-sm first:border-0 first:pt-0">
                   <span class="min-w-0"><span class="block break-words font-medium">{{ account.name }} (#{{ account.id }})</span><span class="block text-xs text-slate-500">{{ account.type }} · {{ account.status }} · {{ account.schedulable ? t('relayPlanning.schedulable') : t('relayPlanning.notSchedulable') }}</span></span>
@@ -3023,43 +2978,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <el-empty v-else :description="t('relayPlanning.noCurrentAccounts')" :image-size="48" />
-				<template v-if="accountMapping.account_management_initialized">
-					<div class="mt-4 text-xs font-semibold text-slate-500">{{ t('relayPlanning.desiredAccounts') }}</div>
-					<div v-if="accountDrafts[accountMapping.id]?.[String(pool.target_group_id)]?.length" class="mt-2 space-y-2">
-						<div v-for="account in accountDrafts[accountMapping.id][String(pool.target_group_id)]" :key="account.id" class="flex items-center justify-between gap-3 border-t border-slate-100 pt-2 text-sm first:border-0 first:pt-0">
-							<span class="min-w-0"><span class="block break-words font-medium">{{ account.name }} (#{{ account.id }})</span><span class="block text-xs" :class="account.status !== 'active' || !account.schedulable ? 'text-amber-700' : 'text-slate-500'">{{ account.type }} · {{ account.status }} · {{ account.schedulable ? t('relayPlanning.schedulable') : t('relayPlanning.notSchedulable') }}</span></span>
-							<span class="flex shrink-0 gap-1">
-								<el-tooltip :content="t('relayPlanning.remove')"><el-button circle size="small" type="danger" plain :icon="Delete" :disabled="!accountDraftEditable" :aria-label="t('relayPlanning.remove')" @click="removeAccountFromTarget(accountMapping.id, pool.target_group_id, account.id)" /></el-tooltip>
-							</span>
-						</div>
-					</div>
-					<el-empty v-else :description="t('relayPlanning.noDesiredAccounts')" :image-size="48" />
-						<el-input :data-testid="`account-search-${accountMapping.id}-${pool.target_group_id}`" :model-value="accountSearchQueries[accountSearchKey(accountMapping.id, pool.target_group_id)] || ''" :loading="accountSearchLoading[accountSearchKey(accountMapping.id, pool.target_group_id)]" :disabled="!accountDraftEditable" clearable class="mt-3" :placeholder="t('relayPlanning.searchAccounts')" @input="(value) => scheduleManagedAccountSearch(accountMapping, pool.target_group_id, value)" />
-						<el-alert v-if="accountSearchErrors[accountSearchKey(accountMapping.id, pool.target_group_id)]" class="mt-2" type="error" :closable="false" show-icon :title="accountSearchErrors[accountSearchKey(accountMapping.id, pool.target_group_id)]" />
-						<el-button v-if="accountSearchErrors[accountSearchKey(accountMapping.id, pool.target_group_id)]" class="mt-1 !ml-0" size="small" type="primary" link @click="searchManagedAccountPage(accountMapping, pool.target_group_id, accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)]?.page ?? 1)">{{ t('relayPlanning.retry') }}</el-button>
-						<div v-if="accountSearchResults[accountSearchKey(accountMapping.id, pool.target_group_id)]?.length" class="mt-2 divide-y divide-slate-100 border-y border-slate-100">
-						<div v-for="account in accountSearchResults[accountSearchKey(accountMapping.id, pool.target_group_id)]" :key="account.id" class="flex items-center justify-between gap-3 py-2 text-sm">
-							<span class="min-w-0"><span class="block truncate font-medium">{{ account.name }} (#{{ account.id }})</span><span class="block truncate text-xs" :class="account.status !== 'active' || !account.schedulable ? 'text-amber-700' : 'text-slate-500'">{{ account.type }} · {{ account.status }} · {{ account.schedulable ? t('relayPlanning.schedulable') : t('relayPlanning.notSchedulable') }}</span></span>
-							<el-tooltip :content="t('relayPlanning.add')"><el-button :data-testid="`add-account-${accountMapping.id}-${pool.target_group_id}-${account.id}`" circle size="small" type="primary" :icon="Plus" :disabled="!accountDraftEditable || accountDrafts[accountMapping.id]?.[String(pool.target_group_id)]?.some((item) => item.id === account.id)" :aria-label="t('relayPlanning.add')" @click="addAccountToTarget(accountMapping.id, pool.target_group_id, account)" /></el-tooltip>
-						</div>
-						<el-pagination
-							v-if="accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)]?.total > accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)]?.page_size"
-							:data-testid="`account-pagination-${accountMapping.id}-${pool.target_group_id}`"
-							class="mt-2 justify-end"
-							size="small"
-							background
-							:layout="desktopPagination ? 'prev, pager, next' : 'prev, slot, next'"
-							:pager-count="5"
-							:current-page="accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)].page"
-							:page-size="accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)].page_size"
-							:total="accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)].total"
-							:disabled="mappingLocked(accountMapping) || accountSearchLoading[accountSearchKey(accountMapping.id, pool.target_group_id)]"
-							@current-change="(page) => searchManagedAccountPage(accountMapping, pool.target_group_id, page)"
-						>
-							<span v-if="!desktopPagination" class="px-1 text-xs text-slate-500">{{ baseT('pagination.pageOf', { page: accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)].page, pages: Math.ceil(accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)].total / accountSearchPages[accountSearchKey(accountMapping.id, pool.target_group_id)].page_size) }) }}</span>
-						</el-pagination>
-					</div>
-				</template>
             </div>
           </div>
         </div>
@@ -3162,6 +3080,7 @@ onBeforeUnmount(() => {
 					</div>
 				</section>
 			</div>
+			<div v-if="plan && !planCancelsOrMovesRelay" class="mt-3 text-xs text-slate-500" data-testid="confirm-no-relay-cancel">不取消订阅、不迁移 API Key</div>
 			<template #footer>
 	          <el-button :disabled="executing" @click="closeConfirmation">{{ t('relayPlanning.cancel') }}</el-button>
           <el-button data-testid="confirm-execution" type="danger" :loading="executing" @click="executeConfirmed()">{{ t(activeMappingID ? 'relayPlanning.applyReviewedChanges' : 'relayPlanning.createAndMigrate') }}</el-button>
@@ -3438,9 +3357,12 @@ onBeforeUnmount(() => {
         :read-only="treeSafeMode"
         :details-loading="treeDetailsLoading"
         :details-error="treeDetailsError"
+        :transfer-summaries="transferSummaries"
+        @enable-editing="toggleTreeEditing"
         @confirm="executeTreeConfirmation"
         @remove-pending-transfer="removePendingTransfer"
         @remove-pending-account-transfer="removePendingAccountTransfer"
+        @set-member-source="handleTreeMemberSource"
         @cancel="treeConfirmOpen = false"
       />
 	</div>

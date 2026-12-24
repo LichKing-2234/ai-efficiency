@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -94,6 +95,25 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 	// Recovery converges Relay relationships and Accounts; cached provider facts
 	// are stale even when a later step fails after an earlier write succeeded.
 	defer s.invalidateProviderFacts(ctx, operation.ProviderID, operation.Platform)
+	if err := recoverEmptyPoolStatus(ctx, provider, operation, steps, req.Direction); err != nil {
+		_ = s.failRecoveryAttempt(ctx, operation.ID, attempt.ID, err)
+		return nil, err
+	}
+	// Restore reverses the subscription direction. Always ensure the receiving
+	// subscription before moving keys and only then cancel the sending one.
+	phase := func(step *ent.RelationshipOperationStep) int {
+		if step.RelationshipType == "subscription" {
+			if boolValue(step.ExpectedResult["target_active"]) == (req.Direction == RecoveryResume) {
+				return 1
+			}
+			return 3
+		}
+		if step.RelationshipType == "api_keys" {
+			return 2
+		}
+		return 0
+	}
+	sort.SliceStable(steps, func(i, j int) bool { return phase(steps[i]) < phase(steps[j]) })
 	for _, step := range steps {
 		if err := s.convergeRecoveryStep(ctx, provider, step, req.Direction, operation.Platform); err != nil {
 			var blocker *ExternalRecoveryBlockerError
@@ -123,6 +143,93 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 		return nil, err
 	}
 	return &RecoveryResult{OperationID: operation.ID, Direction: req.Direction, Lifecycle: string(lifecycle), AttemptID: attempt.ID}, nil
+}
+
+// A successful final Account removal does not prove that the subsequent
+// deactivation succeeded. Retry only that status write on an empty Group.
+// Never infer an old status, reactivate a Group or remove new bindings.
+func recoverEmptyPoolStatus(ctx context.Context, provider relay.Provider, operation *ent.RelationshipOperation, steps []*ent.RelationshipOperationStep, direction RecoveryDirection) error {
+	removals := map[int64]*string{}
+	for _, step := range steps {
+		if step.RelationshipType == "account_group" && step.Action == "remove" {
+			removals[int64PointerValue(step.TargetGroupID)] = step.ReviewedStatus
+		}
+	}
+	if len(removals) == 0 {
+		return nil
+	}
+	var plan Plan
+	if err := decodeJSONMap(operation.TargetSnapshot, &plan); err != nil {
+		return err
+	}
+	var retry []int64
+	reader, _ := provider.(relay.GroupReader)
+	for _, assignment := range plan.Assignments {
+		id := assignment.TargetGroupID
+		before, removed := removals[id]
+		if !removed || id <= 0 || assignment.DesiredAccounts == nil || len(assignment.DesiredAccounts) != 0 {
+			continue
+		}
+		if reader == nil || before == nil || (*before != "active" && *before != "inactive") {
+			return fmt.Errorf("group %d original status unavailable: verify deactivation manually", id)
+		}
+		group, err := reader.GetGroup(ctx, id)
+		if err != nil || group == nil {
+			return fmt.Errorf("cannot verify status of group %d before recovery", id)
+		}
+		if direction == RecoveryRestore {
+			if group.Status != *before {
+				return fmt.Errorf("group %d status changed: verify manually before restoring", id)
+			}
+			continue
+		}
+		if group.Status == "inactive" {
+			continue
+		}
+		if group.Status != "active" || *before != "active" {
+			return fmt.Errorf("group %d status changed: verify deactivation manually", id)
+		}
+		retry = append(retry, id)
+	}
+	if len(retry) == 0 {
+		return nil
+	}
+	updater, _ := provider.(relay.GroupStatusUpdater)
+	accounts, _ := provider.(relay.AccountRelationshipReader)
+	users, _ := provider.(relay.UserSubscriptionDirectoryProvider)
+	if updater == nil || accounts == nil || users == nil {
+		return fmt.Errorf("cannot safely retry group deactivation: verify manually")
+	}
+	bindings, err := accounts.ListAccountsForPlatform(ctx, operation.Platform)
+	if err != nil {
+		return err
+	}
+	_, subscriptions, err := users.ListUsersWithActiveSubscriptions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range retry {
+		for _, account := range bindings {
+			if accountRelationshipPriority(account.GroupRelationships, id) > 0 {
+				return fmt.Errorf("group %d still has accounts: verify deactivation manually", id)
+			}
+		}
+		for _, groups := range subscriptions {
+			if containsInt64(groups, id) {
+				return fmt.Errorf("group %d still has subscribers: verify deactivation manually", id)
+			}
+		}
+	}
+	for _, id := range retry {
+		if err := updater.UpdateGroupStatus(ctx, id, "inactive"); err != nil {
+			return fmt.Errorf("deactivate group %d: %w", id, err)
+		}
+		group, err := reader.GetGroup(ctx, id)
+		if err != nil || group == nil || group.Status != "inactive" {
+			return fmt.Errorf("could not verify deactivation of group %d", id)
+		}
+	}
+	return nil
 }
 
 func resolveRecoveryStepGroupIDs(steps []*ent.RelationshipOperationStep) {
@@ -210,13 +317,13 @@ func preflightRecoveryResources(ctx context.Context, provider relay.Provider, pl
 		if err != nil {
 			return nil, nil, err
 		}
-		available := map[int64]struct{}{}
+		available := map[int64]int64{}
 		for _, key := range keys {
-			available[key.ID] = struct{}{}
+			available[key.ID] = apiKeyGroupID(key)
 		}
 		for _, step := range userSteps {
 			for _, id := range step.ReviewedResourceIds {
-				if _, found := available[id]; !found {
+				if groupID, found := available[id]; !found || !reviewedKeyGroup(step, groupID) {
 					return step, &ExternalRecoveryBlockerError{ResourceType: "api_key", ResourceID: id, Relationship: step.StepKey}, nil
 				}
 			}
@@ -460,6 +567,11 @@ func recoverSubscriptionStep(ctx context.Context, provider relay.Provider, step 
 	return map[string]any{"relay_user_id": relayUserID, "group_id": groupID, "active": want}, nil
 }
 
+// A reviewed Key moved to a third group is external drift, not a retry.
+func reviewedKeyGroup(step *ent.RelationshipOperationStep, groupID int64) bool {
+	return groupID > 0 && (groupID == int64PointerValue(step.SourceGroupID) || groupID == int64PointerValue(step.TargetGroupID))
+}
+
 func recoverAPIKeyStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, side string) (map[string]any, error) {
 	binder, ok := provider.(relay.APIKeyGroupBinder)
 	if !ok {
@@ -480,7 +592,7 @@ func recoverAPIKeyStep(ctx context.Context, provider relay.Provider, step *ent.R
 	}
 	for _, keyID := range step.ReviewedResourceIds {
 		key, found := byID[keyID]
-		if !found {
+		if !found || !reviewedKeyGroup(step, apiKeyGroupID(key)) {
 			return nil, &ExternalRecoveryBlockerError{ResourceType: "api_key", ResourceID: keyID, Relationship: step.StepKey}
 		}
 		if apiKeyGroupID(key) != want {
@@ -519,6 +631,41 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 	if err != nil {
 		return err
 	}
+	// Older operations carry the reviewed transfer direction only on the
+	// member step. Match that member and group against the affected baseline,
+	// never the destination roster as a whole.
+	if len(owners) > 1 && plan.EffectsFingerprint == "" {
+		for _, step := range steps {
+			if step.RelationshipType != "managed_member" || step.Action != "move" {
+				continue
+			}
+			userID, fromGroupID := intPointerValue(step.LocalUserID), int64PointerValue(step.SourceGroupID)
+			if userID <= 0 || fromGroupID <= 0 {
+				continue
+			}
+			var transfer MemberChange
+			for _, owner := range owners {
+				if owner.MappingID == plan.MappingID {
+					continue
+				}
+				var baseline Mapping
+				if err := decodeJSONMap(owner.BaselineSnapshot, &baseline); err != nil {
+					return err
+				}
+				key := strconv.Itoa(userID)
+				if baseline.MemberAssignments[key] != fromGroupID {
+					continue
+				}
+				if transfer.FromMappingID != 0 {
+					return fmt.Errorf("ambiguous legacy transfer source for user %d", userID)
+				}
+				transfer = MemberChange{UserID: userID, FromMappingID: owner.MappingID, ReturnGroupID: baseline.MemberSources[key]}
+			}
+			if transfer.FromMappingID > 0 {
+				plan.TargetSummaries = append(plan.TargetSummaries, TargetChangeSummary{Members: []MemberChange{transfer}})
+			}
+		}
+	}
 	for index := range plan.Assignments {
 		assignment := &plan.Assignments[index]
 		if assignment.TargetGroupID != 0 {
@@ -541,6 +688,13 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 		groupIDs[index] = plan.Assignments[index].TargetGroupID
 	}
 	state := map[string]map[string]string{"operation": {"key": operation.OperationKey, "status": "succeeded"}}
+	for _, target := range plan.TargetSummaries {
+		for _, member := range target.Members {
+			if member.UserID == 0 && member.RelayUserID > 0 && member.ToGroupID > 0 {
+				state[fmt.Sprintf("relay:%d:%d", member.RelayUserID, member.ToGroupID)] = map[string]string{"status": "adopted", "subscription": "unchanged", "target_group_id": strconv.FormatInt(member.ToGroupID, 10)}
+			}
+		}
+	}
 	alreadyPromoted, err := s.recoveryTargetAlreadyPromoted(dbCtx, owners, &plan, groupIDs)
 	if err != nil {
 		return err
@@ -568,12 +722,6 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 	if err != nil || updated != 1 {
 		return rollback(fmt.Errorf("promote recovery target baseline: revision changed"))
 	}
-	targetUsers := map[string]struct{}{}
-	for _, assignment := range plan.Assignments {
-		for _, userID := range assignment.UserIDs {
-			targetUsers[strconv.Itoa(userID)] = struct{}{}
-		}
-	}
 	for _, owner := range owners {
 		if owner.MappingID == result.ID {
 			continue
@@ -582,12 +730,7 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 		if err := decodeJSONMap(owner.BaselineSnapshot, &baseline); err != nil {
 			return rollback(err)
 		}
-		assignments := cloneInt64Map(baseline.MemberAssignments)
-		sources := cloneInt64Map(baseline.MemberSources)
-		for userID := range targetUsers {
-			delete(assignments, userID)
-			delete(sources, userID)
-		}
+		assignments, sources := recoveredSourceAssignments(&plan, baseline)
 		updated, err := tx.RelayGroupMapping.Update().Where(relaygroupmapping.IDEQ(owner.MappingID), relaygroupmapping.BaselineRevisionEQ(owner.BaselineRevision)).SetMemberAssignments(assignments).SetMemberSources(sources).AddBaselineRevision(1).Save(dbCtx)
 		if err != nil || updated != 1 {
 			return rollback(fmt.Errorf("promote affected Mapping %d: revision changed", owner.MappingID))
@@ -599,6 +742,23 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 		return rollback(err)
 	}
 	return tx.Commit()
+}
+
+// A source Mapping may also contain members retained or added additionally
+// on the destination. Only transfer members explicitly reviewed for this owner.
+func recoveredSourceAssignments(plan *Plan, baseline Mapping) (map[string]int64, map[string]int64) {
+	assignments, sources := cloneInt64Map(baseline.MemberAssignments), cloneInt64Map(baseline.MemberSources)
+	for _, target := range plan.TargetSummaries {
+		for _, member := range target.Members {
+			if member.FromMappingID != baseline.ID || member.Additionally || member.FromMappingID <= 0 {
+				continue
+			}
+			key := strconv.Itoa(member.UserID)
+			delete(assignments, key)
+			delete(sources, key)
+		}
+	}
+	return assignments, sources
 }
 
 func (s *Service) recoveryTargetAlreadyPromoted(ctx context.Context, owners []*ent.RelationshipOperationMapping, plan *Plan, groupIDs []int64) (bool, error) {
@@ -625,27 +785,14 @@ func (s *Service) recoveryTargetAlreadyPromoted(ctx context.Context, owners []*e
 	if promotedCount != len(owners) {
 		return false, fmt.Errorf("Relationship Operation baseline promotion is incomplete")
 	}
-	expectedAssignments := map[string]int64{}
-	expectedSources := map[string]int64{}
-	for _, assignment := range plan.Assignments {
-		if assignment.Index < 0 || assignment.Index >= len(groupIDs) || groupIDs[assignment.Index] <= 0 {
-			continue
-		}
-		for _, userID := range assignment.UserIDs {
-			key := strconv.Itoa(userID)
-			expectedAssignments[key] = groupIDs[assignment.Index]
-			if candidate := candidateByUserID(plan.Candidates, userID); candidate != nil && candidate.SourceGroupID > 0 {
-				expectedSources[key] = candidate.SourceGroupID
-			}
-		}
-	}
-	targetUsers := map[string]struct{}{}
-	for userID := range expectedAssignments {
-		targetUsers[userID] = struct{}{}
-	}
 	for _, owner := range owners {
 		mapping := current[owner.MappingID]
 		if owner.MappingID == plan.MappingID {
+			var baseline Mapping
+			if err := decodeJSONMap(owner.BaselineSnapshot, &baseline); err != nil {
+				return false, err
+			}
+			expectedAssignments, expectedSources := mappingAssignmentsFromPlan(plan, groupIDs, baseline.MemberAssignments, baseline.MemberSources)
 			if !reflect.DeepEqual(mapping.GroupIDs, groupIDs) || !reflect.DeepEqual(mapping.MemberAssignments, expectedAssignments) || !reflect.DeepEqual(mapping.MemberSources, expectedSources) {
 				return false, fmt.Errorf("promoted primary Mapping does not match the reviewed Target")
 			}
@@ -658,12 +805,7 @@ func (s *Service) recoveryTargetAlreadyPromoted(ctx context.Context, owners []*e
 		if err := decodeJSONMap(owner.BaselineSnapshot, &baseline); err != nil {
 			return false, err
 		}
-		expected := cloneInt64Map(baseline.MemberAssignments)
-		expectedMemberSources := cloneInt64Map(baseline.MemberSources)
-		for userID := range targetUsers {
-			delete(expected, userID)
-			delete(expectedMemberSources, userID)
-		}
+		expected, expectedMemberSources := recoveredSourceAssignments(plan, baseline)
 		if !reflect.DeepEqual(mapping.MemberAssignments, expected) || !reflect.DeepEqual(mapping.MemberSources, expectedMemberSources) {
 			return false, fmt.Errorf("promoted affected Mapping %d does not match the reviewed Target", owner.MappingID)
 		}

@@ -21,7 +21,7 @@ the request-scoped usage source under
 | Template Group | Same-Platform Group copied for new Target configuration; it is not the member migration source. |
 | Migration Source Group | Optional same-Platform Group whose reviewed members may lose the source subscription and have eligible API Keys moved. |
 | Target Group | Stable Relay Group managed by one mapping. Its ID is authoritative; its name is a display snapshot/reviewed mutation. |
-| Account relationship | Ordered Account-to-Target binding, including Relay priority, that controls the reviewed Account pool. |
+| Account relationship | Ordered Account-to-Target binding, including Relay priority. Relay owns it: the Accounts Relay binds to a Target are that Target's plan Accounts. |
 | Managed Mapping Member | Local user explicitly assigned to a Target Group by one mapping. The persisted assignment remains authoritative in Replan when the current Relay identity is unavailable. |
 | Replan Baseline | Member-to-Target assignment saved by the last confirmed mapping operation and used as the comparison point for Replan. |
 | Replan Roster | Managed Mapping Members assigned to one Target Group by the Replan Baseline; it excludes newly eligible candidates and retains members whose current Relay identity is unavailable. |
@@ -29,10 +29,12 @@ the request-scoped usage source under
 | Relay-only unmanaged member | User observed in a managed Target but lacking a usable local mapping; visible for capacity and explicit adoption only. |
 
 A mapping is unique by Provider, Directory department external ID, and Platform.
-Persisted Target Group IDs, `member_assignments`, member sources, desired Account
-relationships, and operation state are its authority. Names and current Relay
-relationships are snapshots used for display, drift detection, and execution
-validation.
+Persisted Target Group IDs, `member_assignments`, member sources, and operation
+state are its authority. Account relationships are the exception: Relay owns
+them, and the saved desired Account pool is aligned to the Relay bindings
+instead of overriding them (see Account Relationships). Names and current Relay
+member relationships are snapshots used for display, drift detection, and
+execution validation.
 
 Template Group, optional Migration Source Group, and every existing Target are
 independent IDs. Each must exist on the selected Provider and Platform. Template
@@ -43,9 +45,18 @@ and Migration Source are never implicitly interchangeable.
 The administrator page opens the tree workbench by default. `?view=list`
 selects the list. Tree edits and pending transfers stay in the browser until
 review. The tree defaults to preview mode, which blocks applying changes and
-retrying failed operations. The administrator can explicitly select
-`?safe=0` for the confirmation workflow. Server authorization and relationship
-checks apply independently of that browser setting.
+retrying failed operations. Enabling editing in the review dialog preserves
+the draft, rebuilds the preview and requires a separate confirmation. The
+`?safe=0` entry remains available. Server authorization and relationship checks
+apply independently of that browser setting.
+
+Pending cross-mapping member changes are previewed on each destination before
+confirmation. The dialog shows the destination's subscription and Key changes.
+After an earlier write in the same batch, a changed relationship fingerprint
+requires an identical reviewed effect set to continue. A changed effect set
+stops the remaining writes and requires review again. An interrupted result,
+including HTTP 200 with skipped Mapping writes, stops the batch and prompts
+the operator to check the Mapping before resuming.
 
 Leaving the page aborts in-flight workbench Preview, Replan, and tree
 prefetch requests. When the plan review invalidates a foreground preview it
@@ -57,11 +68,11 @@ when the operator selects another mapping or leaves the page. A queued
 selection uses the refreshed mapping after the batch. If the post-write
 mapping read fails, the workbench keeps the draft locked and offers a refresh
 from the latest baseline before edits can resume. A confirmed tree batch
-closes the independent account editor when it affects that mapping. The editor
-initializes from the current unlocked mapping, treats a null desired account
-list as empty, and saves only against the same baseline. Closing discards
-outstanding searches for that draft. If the Execute response times out, the
-workbench requires a fresh mapping read before allowing account edits again.
+closes the independent account panel when it affects that mapping. The panel
+shows the current unlocked mapping's Relay bindings and is read-only once
+Account management is initialized; an uninitialized mapping offers only
+`Adopt Current`, against the same baseline. If the Execute response times out,
+the workbench requires a fresh mapping read before reopening the panel.
 
 The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
 local index. The summary starts a background warm-up of provider facts.
@@ -70,13 +81,13 @@ refreshes. The Provider selected in a form does not filter the tree. If the
 detail collection is unavailable, the local index stays visible with a retry.
 An incomplete collection of Account pools cannot establish the total count.
 
-The tree header and inspector distinguish two counts. **方案账号** counts
-saved assignments for initialized Targets and uses reviewed draft Accounts
-while a plan is open. **Relay 关联** counts the latest observed same-Platform
-bindings, including unschedulable Accounts. The inspector sums bindings across
-Targets, so a shared Account counts once for each binding. New Targets have
-no upstream count. Missing facts show a pending or unavailable state. A
-verified empty pool has a count of zero. Expanding an inactive Target shows
+The tree header and inspector show one Account count, **方案账号**. Plan
+Accounts are the latest observed same-Platform Relay bindings of the Target,
+including unschedulable Accounts; while a plan is open the count also reflects
+the operator's unconfirmed Account edits. A saved desired pool never feeds the
+count. The inspector sums the Targets, so a shared Account counts once for each
+binding. New Targets count the Accounts the plan proposes. Missing facts show a
+pending or unavailable state. A verified empty pool has a count of zero. Expanding an inactive Target shows
 its upstream list. Opening the plan shows a loading message until the plan's
 list is available. A pending transfer is labeled separately.
 
@@ -373,10 +384,30 @@ Mapping remains selectable for Replan merge when it is the intended destination.
 
 ## Account Relationships
 
+Relay owns the Account relationships. Opening or reloading a plan for an
+existing Target, initialized or not, takes the Target's plan Accounts from the
+current same-Platform Relay bindings, including unschedulable Accounts, listed
+in Relay priority order. Mapping reads (list, detail, adopt, save-desired, and
+the Execute result) present an initialized mapping's desired Account pool as
+those same bindings, so a saved pool never diverges from Relay and Account
+membership never produces a drift difference or a counted change. The saved
+row itself is realigned the next time a Confirm persists the mapping; reads do
+not write it.
+
+A saved desired pool that names other Accounts than Relay binds no longer takes
+effect. An absent saved pool produces no warning. The pool read reports a
+conflicting saved pool as `saved_desired_ignored`, and the read-only
+Account panel states once that those saved Accounts no longer apply instead of
+dropping them silently. `PUT /admin/relay-planning/mappings/:id/accounts`
+remains for API compatibility: it still validates and stores the pool, but that
+stored pool affects neither plan opening, change counts, drift, nor the
+execution plan. Account edits are made in the plan (dragging, adding, or
+removing Accounts in the group tree), and Confirm writes only those edits.
+
 An existing mapping with uninitialized Account management displays current
 same-Platform relationships without treating missing desired state as a removal
-instruction. Explicit `Adopt Current` persists the current Account IDs and
-priorities as desired local state and performs no Relay write.
+instruction. Explicit `Adopt Current` persists the current Account IDs as
+desired local state at the reviewed priority and performs no Relay write.
 
 `Account.PlanType` is the one field the relationship read takes out of the
 credential blob; every other credential and provider-private field stays
@@ -434,10 +465,13 @@ its original context: if that context is replaced or the page is left, its late
 result or failure cannot overwrite the new view or trigger a refresh there. This
 UI invalidation does not cancel, retry, or reverse the upstream copy.
 
-After initialization, saved desired Account order is applied only through
-Confirm. Preview edits are reviewed intent, not an immediate Relay or local
-write. Reconciliation changes only the selected Target relationship and
-preserves every unrelated Account-to-Group binding. It re-reads current Account
+Account edits in a plan are applied only through Confirm. Preview edits are
+reviewed intent, not an immediate Relay or local write. Confirm compares the
+reviewed pool with the bindings Relay holds at execution and writes only the
+Accounts whose membership differs; an Account bound on both sides is left with
+the priority and other bindings Relay already holds. Reconciliation changes
+only the selected Target relationship and preserves every unrelated
+Account-to-Group binding. It re-reads current Account
 relationships before mutation so the same Account may be safely reused by
 multiple Targets.
 
@@ -452,7 +486,10 @@ A Target-local Account failure is kept as retry state while other Targets may
 continue after the complete preflight has passed.
 
 A Target that still has members after the reviewed plan, whether they stay or
-move in, must keep at least one Account. When an Account-reviewed Replan leaves
+move in, must keep at least one Account. Count active Relay subscriptions,
+including secondary memberships and Relay-only subscribers, once per Relay user
+and Target. Subtract only reviewed cancellations and include new assignments.
+When an Account-reviewed Replan leaves
 such a Target with no Account, Preview adds the Target to
 `account_pool_blockers` (Target index and ID, member count, reason) and a
 matching warning. Replan Confirm rejects the plan with `409` and
@@ -462,16 +499,25 @@ browser shows the reason in the confirmation dialog and disables Confirm,
 including when a pending cross-Mapping member or Account change is what empties
 the pool. Emptying a pool stays allowed when the same reviewed plan moves or
 removes every member of that Target, in which case Confirm unbinds its Accounts
-and deactivates it. A Mapping that has not reviewed Accounts is not checked.
+and deactivates it. A Mapping that has not reviewed Accounts is not checked. A Target that Relay
+already holds without any Account and that the operator did not edit is left
+unchanged: Confirm writes no Group status for it. The informational
+`no_accounts` status on an empty Group does not interrupt unrelated writes.
+
+After an interrupted removal of a last Account, Resume verifies deactivation.
+A status retry requires an originally active, still active Group with no
+bindings or subscribers. It reads the status back before completing. Missing
+baseline status or conflicting facts require manual review. Restore does not
+automatically reactivate an inactive Group.
 
 Relay priorities are one positional ordering across every Group bound to an
 Account, so the Target Group's position is decided together with the Account's
 other Groups rather than by a per-Target number. A write therefore binds the
 relationship at the first position and leaves unrelated bindings behind it in
-order. A removal passes no reviewed priority and drops the binding. Because
-Relay stores the applied precedence rather than a reviewed number, and every
-reviewed priority is 1, drift detection compares only Account membership: which
-Accounts are bound to the Target Group, never the order Relay happens to hold.
+order. A removal passes no reviewed priority and drops the binding. Only an added
+binding is written at that first position: the reviewed priority 1 recorded on
+each managed Account step describes the added binding and is never applied to
+an Account the operator left bound.
 
 Durable Account steps record the same membership semantics. An `add` step
 expects priority 1 and a `remove` step expects priority 0 on the target side,
@@ -507,15 +553,13 @@ validation, or the relationship fingerprint. When no label is available — for
 example a target Group the Provider no longer returns — the message keeps the
 bare ID, and an unrecognized message is displayed verbatim instead of hidden.
 
-Account relationship drift is one Mapping Alignment difference per drifted
-target Group and states both sides of the reviewed comparison:
-`expected Accounts [...]` is the reviewed desired pool and
-`observed Accounts [...]` is the current Relay relationship, each entry rendered
-as `<Account ID> (<name>)`. A pool with no Accounts renders as an empty list,
-and drift compares Account membership rather than priority. Callers that already
-hold the current Account relationships — mapping list, mapping read, execute,
-adopt, and save-desired — emit the same drift difference, so maintenance
-responses do not depend on a later list refresh.
+Account relationships produce no Mapping Alignment difference: Relay owns them,
+so the observed bindings are the plan Accounts. Account advisories (a Target
+holding multiple Accounts, one Account reused across Targets) describe the Relay
+bindings and stay warnings. Callers that already hold the current Account
+relationships — mapping list, mapping read, execute, adopt, and save-desired —
+emit the same advisories, so maintenance responses do not depend on a later
+list refresh. Member relationship drift is unchanged.
 
 ## Member Relationship Operations
 
@@ -590,16 +634,52 @@ same-Platform mapping. `Add Additionally` preserves the old mapping,
 subscription, and API-Key bindings and adds only the new Target subscription.
 Department drift never triggers either action automatically.
 
+### Reviewed member Source decides every Relay write
+
+A member joining or moving Target is migrated only from the Source group the
+administrator reviewed for that member in `member_sources`. A positive Source
+cancels that Source subscription and moves the reviewed active Keys bound to it.
+`0` means join only: the Target subscription is ensured, the Source
+subscription stays active, no Key is moved, and no Source or Key step is
+recorded. Relay's current subscription state never promotes a join-only member
+to a migration, and the Mapping's default Source group is not a fallback for a
+member whose reviewed Source is `0`. Execution derives each member's migration
+source from the same plan the reviewer confirmed, so Preview, durable steps,
+Relay writes, and readback describe one effect set.
+
+Every subscription addition, subscription cancellation, and Key move in that
+effect set is a durable Operation step (`subscription` and `api_keys`
+relationship types, with the frozen reviewed Key IDs), so readback, retry, and
+Restore cover them.
+
+Persisting a Replan updates `member_sources` only for members the plan newly
+places or moves. A member who stays on the same Target keeps the Source already
+recorded for them, even after Relay no longer lists that Source subscription;
+a member outside the plan loses nothing it did not touch. Opening a Mapping with
+no change stays a zero-change Replan under the same rule.
+
+In the tree workbench, a member dragged from the unassigned tray into a Group
+is labeled in Confirm as migrating from its Source group (naming the
+subscription cancellation and Key count) or as join only, and the reviewer can
+switch between the two when the member has that Source subscription. A new
+preview must succeed before the reviewer can confirm a changed choice.
+
 Relay-only unmanaged members contribute observed usage to Target capacity but
 are absent from renewal and Replan Rosters. Explicit adoption ensures only the
-Target subscription, creates the persisted Managed Mapping Member relationship,
+Target subscription (without renewing an existing one), creates the persisted Managed Mapping Member relationship,
 and never removes a source subscription or moves an API Key.
+
+A member added by search from another managed Mapping during creation can
+join additionally only. The source Mapping and Keys stay in place. Moving
+between managed Mappings requires a Replan on an existing destination so both
+Mappings can be locked and updated together.
 
 ## Relationship-Bound Confirm
 
 Every Preview returns an opaque versioned SHA-256 relationship fingerprint.
 The current fingerprint carries separate canonical hashes for:
 
+- the reviewed durable steps, including Source choices and frozen Key IDs;
 - Group identity, Platform, and reviewed names;
 - current/saved Account IDs and priorities;
 - mapping and persisted retry state;
@@ -617,6 +697,19 @@ Confirm must send the fingerprint from the exact plan under review. Before the
 first Relay or mapping write, the backend rebuilds the complete relationship
 snapshot and revalidates Provider, Platform, Groups, Targets, members, Accounts,
 subscriptions, API Keys, names, and unavailable blockers.
+
+Every Preview also returns `effects_fingerprint`, a hash of every durable step
+the plan will write to Relay (member, subscription, API Key, Account, and Group
+steps with their Source and Target Groups and reviewed Key IDs). Confirm sends
+it as `expected_effects_fingerprint`. When the plan rebuilt for execution makes
+a different set of writes than the preview the administrator reviewed, execution
+returns HTTP 409 `stale_relay_plan` with the refreshed plan before any Relay,
+mapping, or Operation write. A request without the field keeps relying on the
+relationship fingerprint, which also binds the reviewed steps.
+
+The tree and list Confirm dialogs list every write: subscription additions,
+subscription cancellations, and API-Key moves. When there are no cancellations
+or Key moves they say so explicitly.
 
 A missing fingerprint is rejected. Any changed/invalid relationship returns
 HTTP 409 `stale_relay_plan` with safe difference categories and, when possible,

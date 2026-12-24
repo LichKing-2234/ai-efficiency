@@ -1119,7 +1119,7 @@ func TestRelayPlanningAdoptCurrentAccountsInitializesDesiredStateWithoutRelayWri
 		t.Fatalf("mapping count = %d, want 1", len(listBody.Data.Items))
 	}
 	listed := listBody.Data.Items[0]
-	if listed.AccountManagementInitialized || len(listed.AccountPools) != 2 || listed.AccountPools[0].Drift {
+	if listed.AccountManagementInitialized || len(listed.AccountPools) != 2 {
 		t.Fatalf("uninitialized account state = %+v, want current reality without drift", listed)
 	}
 	if got := listed.AccountPools[0].Current; len(got) != 2 || got[0].ID != 12 || got[0].Priority != 1 || got[1].ID != 11 || got[1].Priority != 2 {
@@ -1144,7 +1144,7 @@ func TestRelayPlanningAdoptCurrentAccountsInitializesDesiredStateWithoutRelayWri
 	if err := json.Unmarshal(response.Body.Bytes(), &adoptBody); err != nil {
 		t.Fatalf("decode adopted mapping: %v", err)
 	}
-	if !adoptBody.Data.AccountManagementInitialized || adoptBody.Data.AccountPools[0].Drift {
+	if !adoptBody.Data.AccountManagementInitialized {
 		t.Fatalf("adopted mapping = %+v, want initialized matching state", adoptBody.Data)
 	}
 	wantDesired := map[int64]int{11: 1, 12: 1}
@@ -1176,12 +1176,15 @@ func TestRelayPlanningAdoptCurrentAccountsInitializesDesiredStateWithoutRelayWri
 		t.Fatalf("drifted list status = %d, body=%s", response.Code, response.Body.String())
 	}
 	listed = listBody.Data.Items[0]
-	wantDrift := "target group 101 (Group Beta) account relationships drifted: expected Accounts [11 (Account Alpha), 12 (Account Beta)]; observed Accounts [11 (Account Alpha)]"
-	if listed.Alignment != "drifted" || fmt.Sprint(listed.AlignmentDifferences) != fmt.Sprint([]string{wantDrift}) {
-		t.Fatalf("Account drift alignment = %s differences=%v", listed.Alignment, listed.AlignmentDifferences)
+	// Relay owns the Account relationships, so an unbound Account is not drift.
+	if listed.Alignment != "aligned" || len(listed.AlignmentDifferences) != 0 {
+		t.Fatalf("Account binding change alignment = %s differences=%v, want aligned", listed.Alignment, listed.AlignmentDifferences)
 	}
-	if containsRelayPlanningWarning(listed.Warnings, wantDrift) || !containsRelayPlanningWarning(listed.Warnings, "target group 101 (Group Beta) has multiple Accounts") {
-		t.Fatalf("Account drift warnings = %v, want advisories without duplicated drift", listed.Warnings)
+	if got := listed.DesiredAccounts["101"]; fmt.Sprint(got) != fmt.Sprint([]relayplanning.AccountIntent{{AccountID: 11, Priority: 1}}) {
+		t.Fatalf("Target 101 desired accounts = %+v, want the Relay-bound Account 11", got)
+	}
+	if containsRelayPlanningWarning(listed.Warnings, "account relationships drifted") {
+		t.Fatalf("Account warnings = %v, want no drift", listed.Warnings)
 	}
 }
 
@@ -2121,8 +2124,8 @@ func TestRelayPlanningReplanUsesSharedRelationshipSnapshot(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("adoption status = %d, want 200, body=%s", response.Code, response.Body.String())
 	}
-	if fmt.Sprint(provider.assigned) != "[900:101:365]" {
-		t.Fatalf("adoption assignment = %v, want Relay-only member ensured for 365 days", provider.assigned)
+	if len(provider.assigned) != 0 {
+		t.Fatalf("adoption must not renew an existing subscription, got %v", provider.assigned)
 	}
 }
 
@@ -2260,7 +2263,7 @@ func TestRelayPlanningReplanDistinguishesMigratedBaselineFromTargetDrift(t *test
 	}
 }
 
-func TestRelayPlanningSearchAndSaveDesiredAccountsKeepsRelayReadOnly(t *testing.T) {
+func TestRelayPlanningSavedDesiredAccountsNoLongerOverrideRelay(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
 	providerConfig := client.RelayProvider.Create().
@@ -2325,9 +2328,19 @@ func TestRelayPlanningSearchAndSaveDesiredAccountsKeepsRelayReadOnly(t *testing.
 	if err := json.Unmarshal(response.Body.Bytes(), &saveBody); err != nil {
 		t.Fatalf("decode saved mapping: %v", err)
 	}
-	want := []relayplanning.AccountIntent{{AccountID: 11, Priority: 1}, {AccountID: 12, Priority: 1}}
-	if !saveBody.Data.AccountManagementInitialized || fmt.Sprint(saveBody.Data.DesiredAccounts["101"]) != fmt.Sprint(want) {
-		t.Fatalf("saved desired accounts = %+v, want %+v", saveBody.Data, want)
+	// The save is still stored for API compatibility, but Relay owns the Account
+	// relationships: the response presents the Relay-bound pool and flags that
+	// the saved pool does not take effect.
+	stored := client.RelayGroupMapping.GetX(ctx, mapping.ID)
+	if !stored.AccountManagementInitialized || fmt.Sprint(stored.DesiredAccounts["101"]) != fmt.Sprint([]map[string]int64{{"account_id": 11, "priority": 1}, {"account_id": 12, "priority": 1}}) {
+		t.Fatalf("stored desired accounts = %v, want the saved pool", stored.DesiredAccounts)
+	}
+	relayBound := []relayplanning.AccountIntent{{AccountID: 11, Priority: 1}, {AccountID: 14, Priority: 1}}
+	if fmt.Sprint(saveBody.Data.DesiredAccounts["101"]) != fmt.Sprint(relayBound) {
+		t.Fatalf("saved response desired accounts = %+v, want the Relay-bound %+v", saveBody.Data.DesiredAccounts["101"], relayBound)
+	}
+	if len(saveBody.Data.AccountPools) != 1 || !saveBody.Data.AccountPools[0].SavedDesiredIgnored {
+		t.Fatalf("account pools = %+v, want the ignored saved pool flagged", saveBody.Data.AccountPools)
 	}
 	if provider.accountUpdates != 0 {
 		t.Fatalf("Relay account updates = %d, want zero before Confirm", provider.accountUpdates)
@@ -2345,17 +2358,11 @@ func TestRelayPlanningSearchAndSaveDesiredAccountsKeepsRelayReadOnly(t *testing.
 	if err := json.Unmarshal(response.Body.Bytes(), &previewBody); err != nil {
 		t.Fatalf("decode replan preview: %v", err)
 	}
-	if len(previewBody.Data.TargetSummaries) != 1 || len(previewBody.Data.TargetSummaries[0].Accounts) != 2 {
-		t.Fatalf("Account summary = %+v, want add/remove", previewBody.Data.TargetSummaries)
+	if len(previewBody.Data.TargetSummaries) != 1 || len(previewBody.Data.TargetSummaries[0].Accounts) != 0 {
+		t.Fatalf("Account summary = %+v, want no Account change from the saved pool", previewBody.Data.TargetSummaries)
 	}
-	actions := map[int64]string{}
-	for _, change := range previewBody.Data.TargetSummaries[0].Accounts {
-		actions[change.AccountID] = change.Action
-	}
-	// Account 11 already holds the target binding and an equal reviewed priority
-	// expresses no preference, so no reorder is planned for it.
-	if fmt.Sprint(actions) != "map[12:add 14:remove]" {
-		t.Fatalf("Account summary actions = %v, want Account 12 add and 14 remove", actions)
+	if got := previewBody.Data.Assignments[0].Accounts; len(got) != 2 || got[0].ID != 11 || got[1].ID != 14 {
+		t.Fatalf("plan accounts = %+v, want the Relay-bound Accounts in Relay priority order", got)
 	}
 }
 
@@ -2420,9 +2427,9 @@ func TestRelayPlanningConfirmAppliesDesiredAccountsBeforeMigratingMembers(t *tes
 	router.POST("/admin/relay-planning/mappings/:id/replan", handler.Replan)
 	router.POST("/admin/relay-planning/mappings/:id/replan/execute", handler.ReplanExecute)
 	previewPath := fmt.Sprintf("/admin/relay-planning/mappings/%d/replan", mapping.ID)
-	previewPayload := fmt.Sprintf(`{"selected_user_ids":[%d],"assignments":[{"index":0,"user_ids":[%d]}]}`, alice.ID, alice.ID)
+	previewPayload := fmt.Sprintf(`{"selected_user_ids":[%d],"assignments":[{"index":0,"user_ids":[%d],"desired_accounts":[{"account_id":12,"priority":1}]}]}`, alice.ID, alice.ID)
 	fingerprint := previewRelayPlanningFingerprint(t, router, previewPath, previewPayload)
-	payload := fmt.Sprintf(`{"selected_user_ids":[%d],"assignments":[{"index":0,"user_ids":[%d]}],"expected_relationship_fingerprint":%q,"operation_key":"apply-accounts-1"}`, alice.ID, alice.ID, fingerprint)
+	payload := fmt.Sprintf(`{"selected_user_ids":[%d],"assignments":[{"index":0,"user_ids":[%d],"desired_accounts":[{"account_id":12,"priority":1}]}],"expected_relationship_fingerprint":%q,"operation_key":"apply-accounts-1"}`, alice.ID, alice.ID, fingerprint)
 	request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/admin/relay-planning/mappings/%d/replan/execute", mapping.ID), strings.NewReader(payload))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
@@ -2481,9 +2488,9 @@ func TestRelayPlanningAccountFailureBlocksOnlyItsTarget(t *testing.T) {
 	router.POST("/admin/relay-planning/mappings/:id/replan", handler.Replan)
 	router.POST("/admin/relay-planning/mappings/:id/replan/execute", handler.ReplanExecute)
 	path := fmt.Sprintf("/admin/relay-planning/mappings/%d/replan", mapping.ID)
-	previewPayload := fmt.Sprintf(`{"selected_user_ids":[%d,%d],"assignments":[{"index":0,"user_ids":[%d]},{"index":1,"user_ids":[%d]}]}`, alice.ID, bob.ID, alice.ID, bob.ID)
+	previewPayload := fmt.Sprintf(`{"selected_user_ids":[%d,%d],"assignments":[{"index":0,"user_ids":[%d],"desired_accounts":[{"account_id":11,"priority":1}]},{"index":1,"user_ids":[%d],"desired_accounts":[{"account_id":11,"priority":1}]}]}`, alice.ID, bob.ID, alice.ID, bob.ID)
 	fingerprint := previewRelayPlanningFingerprint(t, router, path, previewPayload)
-	executePayload := fmt.Sprintf(`{"selected_user_ids":[%d,%d],"assignments":[{"index":0,"user_ids":[%d]},{"index":1,"user_ids":[%d]}],"expected_relationship_fingerprint":%q,"operation_key":"account-isolation-1"}`, alice.ID, bob.ID, alice.ID, bob.ID, fingerprint)
+	executePayload := fmt.Sprintf(`{"selected_user_ids":[%d,%d],"assignments":[{"index":0,"user_ids":[%d],"desired_accounts":[{"account_id":11,"priority":1}]},{"index":1,"user_ids":[%d],"desired_accounts":[{"account_id":11,"priority":1}]}],"expected_relationship_fingerprint":%q,"operation_key":"account-isolation-1"}`, alice.ID, bob.ID, alice.ID, bob.ID, fingerprint)
 	request := httptest.NewRequest(http.MethodPost, path+"/execute", strings.NewReader(executePayload))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
@@ -3994,7 +4001,7 @@ func TestRelayPlanningRenameFailureDoesNotBlockAccountsAndReplanRestoresRetry(t 
 	path := fmt.Sprintf("/admin/relay-planning/mappings/%d/replan", mapping.ID)
 	router.POST("/admin/relay-planning/mappings/:id/replan", handler.Replan)
 	router.POST("/admin/relay-planning/mappings/:id/replan/execute", handler.ReplanExecute)
-	reviewedAssignments := `[{"index":0,"target_group_name":"Reviewed Target","rename_selected":true,"user_ids":[]}]`
+	reviewedAssignments := `[{"index":0,"target_group_name":"Reviewed Target","rename_selected":true,"user_ids":[],"desired_accounts":[{"account_id":11,"priority":1}]}]`
 	fingerprint := previewRelayPlanningFingerprint(t, router, path, `{"assignments":`+reviewedAssignments+`}`)
 	executePayload := fmt.Sprintf(`{"assignments":%s,"expected_relationship_fingerprint":%q,"operation_key":"rename-retry-1"}`, reviewedAssignments, fingerprint)
 	request := httptest.NewRequest(http.MethodPost, path+"/execute", strings.NewReader(executePayload))
@@ -4917,9 +4924,10 @@ func TestRelayPlanningReusesAccountAcrossTargetsWithFreshSnapshots(t *testing.T)
 	router.POST("/admin/relay-planning/mappings/:id/replan", handler.Replan)
 	router.POST("/admin/relay-planning/mappings/:id/replan/execute", handler.ReplanExecute)
 	path := fmt.Sprintf("/admin/relay-planning/mappings/%d/replan", mapping.ID)
-	payload := `{"assignments":[{"index":0,"user_ids":[]},{"index":1,"user_ids":[]}]}`
+	reviewed := `[{"index":0,"user_ids":[],"desired_accounts":[{"account_id":11,"priority":1}]},{"index":1,"user_ids":[],"desired_accounts":[{"account_id":11,"priority":1}]}]`
+	payload := `{"assignments":` + reviewed + `}`
 	fingerprint := previewRelayPlanningFingerprint(t, router, path, payload)
-	executePayload := fmt.Sprintf(`{"assignments":[{"index":0,"user_ids":[]},{"index":1,"user_ids":[]}],"expected_relationship_fingerprint":%q,"operation_key":"account-reuse-1"}`, fingerprint)
+	executePayload := fmt.Sprintf(`{"assignments":%s,"expected_relationship_fingerprint":%q,"operation_key":"account-reuse-1"}`, reviewed, fingerprint)
 	request := httptest.NewRequest(http.MethodPost, path+"/execute", strings.NewReader(executePayload))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()

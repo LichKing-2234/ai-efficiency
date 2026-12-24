@@ -1125,7 +1125,7 @@ func TestListAllowedGroupsForUserUsesUserFactsAndGroupDetails(t *testing.T) {
 	}
 	if diff := cmp.Diff([]relay.Group{
 		{ID: 5, Name: "Group Gamma", Platform: "anthropic", SubscriptionType: "subscription", AllowMessagesDispatch: true},
-		{ID: 6, Name: "Group Alpha", Platform: "openai", IsExclusive: true, SubscriptionType: "standard"},
+		{ID: 6, Name: "Group Alpha", Platform: "openai", IsExclusive: true, SubscriptionType: "standard", Status: "active"},
 	}, groups); diff != "" {
 		t.Fatalf("allowed groups mismatch (-want +got):\n%s", diff)
 	}
@@ -4008,8 +4008,8 @@ func TestListPlatformGroupsReturnsActivePlatformSummaries(t *testing.T) {
 		t.Fatalf("ListPlatformGroups() unexpected error: %v", err)
 	}
 	if diff := cmp.Diff([]relay.Group{
-		{ID: 5, Name: "Group Gamma", Platform: "anthropic", AccountCount: 4, ActiveAccountCount: 3},
-		{ID: 6, Name: "Group Alpha", Platform: "openai", AllowMessagesDispatch: true, AccountCount: 14, ActiveAccountCount: 13},
+		{ID: 5, Name: "Group Gamma", Platform: "anthropic", Status: "active", AccountCount: 4, ActiveAccountCount: 3},
+		{ID: 6, Name: "Group Alpha", Platform: "openai", Status: "active", AllowMessagesDispatch: true, AccountCount: 14, ActiveAccountCount: 13},
 	}, groups); diff != "" {
 		t.Fatalf("groups mismatch (-want +got):\n%s", diff)
 	}
