@@ -1310,9 +1310,12 @@ function overGroup(platform: TreePlatform, group: TreeGroup) {
 }
 
 function enterGroup(event: DragEvent, platform: TreePlatform, group: TreeGroup) {
+  // dragenter also fires when the pointer crosses child elements of the same
+  // group. Only a fresh entry counts as a retry.
+  const reentered = dragOverGroup.value !== groupKey(platform, group)
   dragOverGroup.value = groupKey(platform, group)
   updateDragCopy()
-  if (isUnloadedSameMappingMemberDrag(platform) && platform.mapping) {
+  if (reentered && isUnloadedSameMappingMemberDrag(platform) && platform.mapping) {
     const status = props.mappingLoadStates?.[platform.mapping.id]?.status
     // Entering again after a failure is the retry.
     if (status !== 'loading' && status !== 'ready') emit('preload-mapping', platform.mapping)

@@ -3349,6 +3349,13 @@ describe('RelayPlanningView', () => {
 				expect(group.text()).toContain('relay timeout')
 				expect(group.text()).toContain('重试')
 				expect(group.html()).toContain('border-red-300')
+				// Crossing child elements of the same frame is not a retry.
+				const reads = () => api.previewRelayReplan.mock.calls.filter(([id]: [number]) => id === 10).length
+				const before = reads()
+				await group.trigger('dragenter')
+				await group.trigger('dragenter')
+				await flushPromises()
+				expect(reads()).toBe(before)
 				await group.trigger('drop', { dataTransfer: { getData: () => 'user:3' } })
 				await flushPromises()
 				expect(warning).toHaveBeenCalledWith(expect.stringContaining('relay timeout'))
