@@ -9,11 +9,38 @@ from delivery_support import sha
 from isolated import evidence, probe, store
 
 
+def navigate(events, path):
+    events.append(dict(event="navigate", path=path))
+    events.append(dict(event="wait", point="navigate"))
+    for route in (path.split("?")[0], "/assets/example.js"):
+        rid = len(events) + 2
+        events.extend([dict(event="service", method="GET", channel="browser", path=route, query=""),
+                       dict(event="response", request=rid, status=200, channel="browser", path=route),
+                       dict(event="asset", request=rid, path=route, size=3, sha=sha("asset"))])
+    events.append(dict(event="resume", point="navigate"))
+
+
+def deny_sample(catalog, key):
+    sample = unit.Receipts()
+    sample.key = key
+    events = sample.api(browser=True)[:4]
+    db = [dict(event="database-request", operation="read"),
+          dict(event="database-response", operation="read", raw="{}")]
+    permission = dict(path="/settings", approval=0)
+    events.extend(db)
+    navigate(events, "/settings?section=organization-login")
+    events.extend([dict(event="state", point="permission", state=permission),
+                   dict(event="wait", point="complete"), dict(event="resume", point="complete"), *db])
+    sample.result = dict(trace=[], vector=dict(permission, blocked=[], responses=[], put=None, before=None,
+                                              after=None, db_before={}, db_after={}))
+    return sample.packet("browser.deny", events, dataset=catalog.key), sample.result
+
+
 def cold_sample(catalog, key, *, alter=None, selections=(101,)):
     """Test-owned records, including the deployed page and both independent readbacks."""
     sample = unit.Receipts()
     sample.key = key
-    events = sample.api()[:2]
+    events = sample.api(browser=True)[:4]
     source = dict(source=1, rows=[catalog.row(1, 1)])
     database = dict(source, name="Synthetic Directory")
 
@@ -28,14 +55,7 @@ def cold_sample(catalog, key, *, alter=None, selections=(101,)):
                        dict(event="database-response", operation="read", raw=canonical(database).decode())])
 
     readback()
-    events.append(dict(event="navigate", path="/admin/users?department_id=" + catalog.target))
-    events.append(dict(event="wait", point="navigate"))
-    for path in ("/admin/users", "/assets/example.js"):
-        rid = len(events) + 2
-        events.extend([dict(event="service", method="GET", channel="browser", path=path, query=""),
-                       dict(event="response", request=rid, status=200, channel="browser", path=path),
-                       dict(event="asset", request=rid, path=path, size=3, sha=sha("asset"))])
-    events.append(dict(event="resume", point="navigate"))
+    navigate(events, "/admin/users?department_id=" + catalog.target)
     trace, pending, responses = [], [], []
     for number in selections:
         department = catalog.dept(number)
@@ -62,6 +82,36 @@ def cold_sample(catalog, key, *, alter=None, selections=(101,)):
     if alter:
         alter(events, sample.result)
     return sample.packet("browser.cold", events, dataset=catalog.key), sample.result
+
+
+def drain(events, *callbacks):
+    """results() runs after complete and before the last GET and database pair."""
+    events[-3]["request"] += len(callbacks)
+    events[-4:-4] = callbacks
+
+
+def change_health(raw, change):
+    rows = list(map(decode, raw.splitlines()))
+    request, reply = rows[1:3]
+    if change in ("missing", "late"):
+        del rows[1:3]
+        if change == "late":
+            rows[-1:-1] = [request, reply]
+    elif change == "duplicate":
+        rows[3:3] = [dict(request, seq=-1), dict(reply, seq=-2, request=-1)]
+    elif change in ("size", "sha"):
+        del reply[change]
+    elif change == "unanswered":
+        del rows[2]
+    elif change == "crossed":
+        reply["request"] = 1
+    elif change == "endpoint":
+        request["path"] = probe.ME
+    elif change == "channel":
+        request["channel"] = "api"
+    else:
+        reply.update(change)
+    return execution.resequence(rows)
 
 
 def snapshots(events):
@@ -116,6 +166,92 @@ class ColdEvents(unit.Offline):
         raw, result = cold_sample(self.catalog, "d"*64, alter=alter, selections=selections)
         return evidence.check_capture(raw, "d"*64, "browser.cold", {}, result, site=self.site)
 
+    def test_health_is_one_inline_precondition_and_never_an_application_request(self):
+        key = "d"*64
+        raw, result = cold_sample(self.catalog, key)
+
+        def check(data):
+            return evidence.check_capture(data, key, "browser.cold", {}, result, site=self.site)
+
+        counts = check(raw)
+        self.assertEqual((counts["relay"], counts["direct"], counts["ae_confirmed"], counts["confirmed"]),
+                         (1, 3, 6, 7))
+        for change in ("missing", "late", "duplicate", "size", "sha", "unanswered", "crossed", "endpoint",
+                       "channel", dict(sha=sha("different")), dict(size=1), dict(size=True), dict(status=204),
+                       dict(body="{}"), dict(path="/health"), dict(channel="relay")):
+            with self.subTest(change=change), self.assertRaises(Blocked):
+                check(change_health(raw, change))
+
+    def test_failure_prefixes_before_and_during_health_or_browser_never_earn_credit(self):
+        sample = unit.Receipts()
+        sample.key, sample.result = "d"*64, dict(vector={}, trace=[], failure="TimeoutError")
+        raw, _ = cold_sample(self.catalog, sample.key)
+        rows = list(map(decode, raw.splitlines()))[1:-1]
+        pos = next(i for i, e in enumerate(rows) if e["event"] == "service" and e["path"] == probe.OPTIONS)
+        terminal = dict(event="error", failure="TimeoutError")
+
+        def check(prefix):
+            data = sample.packet("browser.cold", [*prefix, terminal], dataset=self.catalog.key)
+            return evidence.check_capture(data, sample.key, "browser.cold", {}, sample.result, site=self.site)
+
+        for length in (0, 1, 2):
+            counts = check(rows[:length])
+            self.assertEqual((counts["checkpoints"], counts["relay"], counts["unconfirmed"], counts["first_error"]),
+                             (0, int(length > 0), int(length == 1), length+2))
+        failure = dict(event="error", request=rows[pos]["seq"], failure="network")
+        prefix = [*rows[:pos+1], failure]
+        counts = check(prefix)
+        self.assertEqual((counts["checkpoints"], counts["unconfirmed"], counts["first_error"]), (0, 1, pos+3))
+        local = [*rows[:pos], dict(event="error", reason="blocked-non-local"), failure]
+        self.assertEqual((check(local)["first_error"], check(local)["checkpoints"]), (pos+2, 0))
+        for partial in (rows[:-3], rows[:-1]):  # final GET or database read interrupted
+            self.assertEqual(check(partial)["checkpoints"], 0)
+        for bad in (local + [failure], [*rows, dict(event="error", failure="page-error")],
+                    prefix + [failure], prefix + [next(e for e in rows if e.get("request") == failure["request"])],
+                    [*rows[:pos+1], dict(failure, request=999)], rows[2:]):
+            with self.assertRaises(Blocked):
+                check(bad)
+
+    def test_async_callbacks_drain_before_final_source_or_permission_database(self):
+        key = "d"*64
+        for name, sample, tail in (("browser.cold", cold_sample, 4), ("browser.deny", deny_sample, 2)):
+            raw, result = sample(self.catalog, key)
+
+            def check(data):
+                return evidence.check_capture(data, key, name, {}, result, site=self.site)
+
+            counts = check(raw)
+            self.assertEqual(counts["checkpoints"], 1)
+            for e in map(decode, raw.splitlines()):
+                if e["event"] not in ("asset", "body"):
+                    continue
+                args = raw, e["event"], e.get("path")
+                self.assertEqual(check(execution.move_callback(*args, before_end=tail)), counts)
+                for late in range(tail):
+                    with self.subTest(probe=name, event=e["event"], offset=late), self.assertRaises(Blocked):
+                        check(execution.move_callback(*args, before_end=late))
+
+    def test_page_errors_and_filtered_aborts_have_distinct_origins(self):
+        filtered = dict(event="filtered", method="POST", path="/api/v1/telemetry/web-vitals")
+        page = dict(event="error", failure="page-error")
+
+        def observe(*extra):
+            def add(events, result):
+                rid = len(events) - 4 + 2
+                drain(events, *(dict(e, request=rid) if e.get("request") == "filter" else e for e in extra))
+            return self.observe(add)
+
+        network = dict(event="error", request="filter", failure="network")
+        counts = observe(filtered, page, network)
+        self.assertEqual((counts["error"], counts["filtered"], counts["confirmed"], counts["checkpoints"]),
+                         (2, 1, 7, 1))
+        for case in ((network,), (filtered, network, network), (filtered, dict(network, request=None)),
+                     (dict(filtered, method="GET"),), (dict(filtered, path=probe.OPTIONS),),
+                     (dict(page, request=2),), (dict(network, request=2),), (dict(network, request=999),),
+                     (dict(network, request=True),), (dict(event="error", reason="blocked-write"),)):
+            with self.subTest(case=case), self.assertRaises(Blocked):
+                observe(*case)
+
     def test_single_request_boundary(self):
         key = "d"*64
         raw, result = cold_sample(self.catalog, key)
@@ -132,7 +268,7 @@ class ColdEvents(unit.Offline):
 
     def test_browser_events_cannot_change_identity_or_claim_another_probe_phase(self):
         def append(row):
-            return self.observe(lambda events, _: events.append(row))
+            return self.observe(lambda events, _: drain(events, row))
 
         for key in ("Tab", "Enter", None):
             self.assertEqual(append(dict(event="dom", key=key, input_type="keydown"))["dom"], 1)
@@ -170,7 +306,7 @@ class ColdEvents(unit.Offline):
             if fault == "late":
                 # Asset bytes may finish after an unrelated response.
                 events[events.index(page)] = dict(event="wait", point="unrelated")
-                events.append(page)
+                drain(events, page)
             elif fault == "missing":
                 events[events.index(page)] = dict(event="wait", point="unrelated")
             elif fault in ("early", "early-body"):
@@ -231,8 +367,8 @@ class ColdEvents(unit.Offline):
             # The URL requested 0101. An actual 0102 echo remains measurable, never a verdict.
             snapshots(events)[1]["state"]["label"] = result["vector"]["cold"]["label"] = self.catalog.path(102)
             lookup(events)["query"] = "page=%31&selected_id=" + self.catalog.target
-            events.append(dict(event="filtered", path="/api/v1/telemetry/web-vitals", method="POST"))
-            events.append(dict(event="wait", point="unrelated", query="selected_id=" + self.catalog.other))
+            drain(events, dict(event="filtered", path="/api/v1/telemetry/web-vitals", method="POST"),
+                  dict(event="wait", point="unrelated", query="selected_id=" + self.catalog.other))
 
         counts = self.observe(alternate)
         self.assertEqual((counts["checkpoints"], counts["filtered"], counts["option_queries"]), (1, 1, 1))
@@ -293,8 +429,7 @@ class ColdEvents(unit.Offline):
 class ColdPort(execution.PublicJobs):
     """Use test-owned originals only. All seals, field entry points and reductions use the pinned code."""
     conflict = False
-    split = False
-    response_change = None
+    mutate = None
 
     def pins(self):
         super().pins()
@@ -312,9 +447,7 @@ class ColdPort(execution.PublicJobs):
         if self.conflict:
             snapshots(events)[1]["state"]["label"] = self.catalog.path(102)
         raw = b"".join(map(wire, events))
-        if self.response_change:
-            raw = change_response(raw, *self.response_change)
-        self.originals[holder, key] = interleave(raw, split=True) if self.split else raw
+        self.originals[holder, key] = self.mutate(raw) if self.mutate else raw
         return result
 
     def claim(self):
@@ -341,22 +474,28 @@ class ColdPort(execution.PublicJobs):
         self.assertEqual(sum(c.args[2] == "browser.cold" for c in self.probes.call_args_list), 1)
 
     def test_interleaved_raw_stream_never_earns_a_measurement_proof(self):
-        self.reject_first("wrong-isolated-frame", split=True)
+        self.reject_first("wrong-isolated-frame", lambda raw: interleave(raw, split=True))
 
     def test_wrong_page_reply_is_not_an_observation(self):
-        self.reject_first("wrong-browser-response", change=RESPONSE_CHANGES[0])
+        self.reject_first("wrong-browser-response", lambda raw: change_response(raw, *RESPONSE_CHANGES[0]))
 
     def test_controlled_page_without_release_is_not_an_observation(self):
-        self.reject_first("wrong-browser-response", change=RESPONSE_CHANGES[1])
+        self.reject_first("wrong-browser-response", lambda raw: change_response(raw, *RESPONSE_CHANGES[1]))
 
     def test_controlled_script_without_release_is_not_an_observation(self):
-        self.reject_first("wrong-browser-response", change=RESPONSE_CHANGES[2])
+        self.reject_first("wrong-browser-response", lambda raw: change_response(raw, *RESPONSE_CHANGES[2]))
+
+    def test_no_health_check_never_earns_a_measurement_proof(self):
+        self.reject_first("missing-relay-check", lambda raw: change_health(raw, "missing"))
+
+    def test_late_body_never_earns_a_measurement_proof(self):
+        self.reject_first("wrong-browser-close", lambda raw: execution.move_callback(raw, "body"))
 
     def test_red_provision_retains_the_uncredited_response_without_reissuing(self):
         before = self.step("preflight", self.early)
         job = self.jobs["provision"] = self.job(
             "provision", dict(self.early, preflight=self.anchor("preflight")), until=before["observed_at"]+300)
-        self.response_change = RESPONSE_CHANGES[0]
+        self.mutate = lambda raw: change_response(raw, *RESPONSE_CHANGES[0])
         result = self.run_job(job, "unknown")
         self.assertEqual(result["data"], dict(reason="wrong-browser-response"))
         facts = store.Facts(self.root, job.accepted["request"]).load()
@@ -368,9 +507,9 @@ class ColdPort(execution.PublicJobs):
             self.api.perform(job)
         self.assertEqual(sum(c.args[2] == "browser.cold" for c in self.probes.call_args_list), 1)
 
-    def reject_first(self, reason, *, split=False, change=None):
+    def reject_first(self, reason, mutate):
         job = self.claim()
-        self.split, self.response_change = split, change
+        self.mutate = mutate
         self.probes.reset_mock()
         result = self.run_job(job, "unknown")
         self.assertEqual(result["data"], dict(reason=reason))
@@ -396,6 +535,11 @@ class ColdPort(execution.PublicJobs):
             holder_key, = [k for k, value in self.originals.items() if value == original]
             changes = [(change_response(original, *change), "wrong-browser-response")
                        for change in RESPONSE_CHANGES]
+            changes.extend([(change_health(original, "missing"), "missing-relay-check"),
+                            (change_health(original, "late"), "wrong-probe-request"),
+                            (change_health(original, dict(sha=sha("wrong"))), "wrong-relay-response"),
+                            (execution.move_callback(original, "body"), "wrong-browser-close"),
+                            (execution.move_callback(original, path="/assets/example.js"), "wrong-browser-close")])
             # The local seal is unchanged. Only the independent holder now supplies a different response.
             expected = "changed-isolated-measurement" if current is job else "changed-site-events"
             for raw, _ in changes:

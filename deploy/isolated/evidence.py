@@ -5,7 +5,17 @@ from delivery.common import Blocked, canonical, decode, digest, fingerprint, req
 
 from .browser import application_path, deployed_asset, permit_put, race_path, tracked_query
 from .matrix import READS, WRITES, parameters
-from .probe import BASE, CANDIDATES, CONFIGS, LEGACY, ME, OPTIONS, Catalog, browser_reply, config_data, option_data
+from .probe import (BASE, CANDIDATES, CONFIGS, LEGACY, ME, OPTIONS, Catalog, body_fact, browser_reply,
+                    config_data, option_data)
+from .relay import reply_body
+
+
+_BODY = {"size", "sha", "body"}
+_BROWSER_PAYLOAD = {
+    "body": _BODY, "upstream": _BODY | {"index", "status"},
+    "write-upstream": _BODY | {"status"}, "put-response": _BODY | {"status"},
+    "injection": {"index", "fault"}, "delivery": {"index", "failed"}, "release": {"index", "sha"},
+}
 
 
 def _page_events(probe, params):
@@ -77,7 +87,7 @@ def _service_allowed(row, probe):
     if row.keys() != {"event", "seq", "us", "channel", "method", "path"}:
         return False
     if channel == "relay":
-        return method == "GET" and path == "/health"
+        return probe.startswith("browser.") and row["seq"] == 2 and method == "GET" and path == "/health"
     if channel != "api" or type(path) is not str:
         return False
     if method == "POST":
@@ -89,6 +99,7 @@ def _browser_event(row, request, prior, controlled_path):
     """Validate a prefix of one Playwright exchange. Other requests can complete out of order."""
     kind, path = row["event"], request["path"]
     reply, source = prior.get("response"), prior.get("upstream")
+    require("network" not in prior or kind == "delivery", "conflicting-network-failure")
     if kind == "response":
         require(row.keys() == {"event", "seq", "us", "request", "status", "path", "channel"}
                 and row["path"] == path and row["channel"] == ("controlled" if source else "browser")
@@ -101,8 +112,8 @@ def _browser_event(row, request, prior, controlled_path):
                 and type(row["size"]) is int and row["size"] > 0 and digest(row["sha"]),
                 "invalid-deployed-asset")
         return
-    require(path in (OPTIONS, CONFIGS, CANDIDATES, LEGACY) and "channel" not in row and "path" not in row,
-            "wrong-browser-endpoint")
+    require(path in (OPTIONS, CONFIGS, CANDIDATES, LEGACY)
+            and row.keys() == {"event", "seq", "us", "request"} | _BROWSER_PAYLOAD[kind], "wrong-browser-endpoint")
     if kind == "body":
         origin = source or prior.get("write-upstream")
         require(reply and (not origin or row["sha"] == origin["sha"]), "changed-browser-body")
@@ -121,18 +132,109 @@ def _browser_event(row, request, prior, controlled_path):
                     and source["index"] == row["index"]
                     and (kind == "injection" or row.get("sha") == source["sha"]), "changed-isolated-release")
         elif kind == "delivery":
-            require(source and source["index"] == row["index"]
-                    and ("injection" in prior or "body" in prior), "wrong-client-delivery")
+            # A failed prefix can contain a failed receipt even when the upstream never arrived.
+            require(type(row.get("failed")) is bool and (not source or source["index"] == row["index"])
+                    and ("network" in prior and prior["network"]["seq"] + 1 == row["seq"] if row["failed"]
+                         else source and "body" in prior), "wrong-client-delivery")
 
 
-def _requests(events, params, *, complete):
+def _network_error(row, events, requests, linked, aborted, complete):
+    """requestfailed belongs to a routed request or an explicitly recorded local abort."""
+    rid = row.get("request")
+    require(row.keys() == {"seq", "us", "event", "failure", "request"}
+            and type(rid) is int and (rid in requests or rid in aborted), "orphan-network-failure")
+    if rid in aborted:
+        aborted.remove(rid)
+        return
+    prior = linked[rid]
+    require(requests[rid]["channel"] == "browser"
+            and not {"network", "body", "asset", "delivery", "put-response"} & prior.keys(),
+            "conflicting-network-failure")
+    if complete:
+        # A normal request failure cannot also prove successful delivery. Only a frozen
+        # abort can finish a window with a failed receipt. Other failures remain diagnostic.
+        sent = prior.get("injection")
+        following = events[row["seq"]]
+        require(sent and following["event"] == "delivery" and following.get("failed") is True
+                and following.get("request") == rid and following.get("index") == sent["index"],
+                "wrong-network-failure")
+    prior["network"] = row
+
+
+def _direct_reply(row, request, business, complete):
+    """probe.call emits one synchronous inline response. Session bodies stay private."""
+    keys = {"event", "seq", "us", "request", "status"}
+    relay = request["channel"] == "relay"
+    if relay or business:
+        keys.update(("size", "sha"))
+    if business:
+        keys.add("body")
+    require(row["event"] == "response" and row.keys() == keys
+            and row["seq"] == request["seq"] + 1, "wrong-direct-response")
+    if relay:
+        require(type(row["size"]) is int and row["size"] >= 0 and digest(row["sha"]), "wrong-relay-response")
+        if complete or row["status"] == 200:
+            fact = body_fact("/health", reply_body(200))
+            require(row["status"] == 200 and all(row[k] == v for k, v in fact.items()), "wrong-relay-response")
+
+
+def _close(events, probe, complete):
+    """results() can drain after networkidle. No callbacks run inside the final synchronous reads."""
+    done = next((e["seq"] for e in events if e["event"] == "resume" and e.get("point") == "complete"), None)
+    if done is None:
+        return  # An interrupted page need not reach complete. _session requires it for site observations.
+    after = next((e["seq"] for e in events[done:] if e["event"] == "database-request"
+                  or e["event"] == "service" and e["channel"] == "api"), None)
+    if after is None:
+        require(not complete, "wrong-browser-close")
+        return
+    expected = [] if probe == "browser.deny" else ["service", "response"]
+    expected.extend(("database-request", "database-response"))
+    stop = -1 if complete else -2  # The final exception, if any, belongs to execute().
+    tail = events[after-1:stop]
+    if not complete and tail and tail[-1]["event"] == "error" and "status" in tail[-1]:
+        tail = tail[:-1]  # The final synchronous GET failed and logged its own HTTP error.
+    require([e["event"] for e in tail] == (expected if complete else expected[:len(tail)]), "wrong-browser-close")
+
+
+def _requests(events, params, result):
     requests, responses, linked = {}, {}, {}
     probe = events[0]["probe"]
+    complete = "failure" not in result
+    if not complete:
+        require(type(result["failure"]) is str and result["failure"] and events[-2]["event"] == "error"
+                and events[-2].keys() == {"seq", "us", "event", "failure"}
+                and events[-2]["failure"] == result["failure"], "wrong-probe-failure")
     controlled_path = _controlled_path(probe, params)
+    aborted = set()
+    navigated = False
     for row in events:
         event = row["event"]
+        if event == "navigate":
+            navigated = True
+        if event == "filtered":
+            require(row.keys() == {"event", "seq", "us", "path", "method"} and row["method"] == "POST"
+                    and row["path"] == "/api/v1/telemetry/web-vitals", "wrong-browser-filter")
+            aborted.add(row["seq"])
+        if event == "error" and "status" not in row:
+            if row.get("failure") == "network":
+                _network_error(row, events, requests, linked, aborted, complete)
+            elif row.get("failure") == "page-error":
+                require(navigated and row.keys() == {"seq", "us", "event", "failure"}, "wrong-page-error")
+            else:
+                require(not complete and (navigated or row is events[-2]), "wrong-probe-failure")
+                if row.keys() == {"seq", "us", "event", "reason"}:
+                    # Traffic.block aborts before dispatch. Only a failed trace can contain it.
+                    aborted.add(row["seq"])
+            continue
         if event == "service":
             require(_service_allowed(row, probe), "wrong-probe-request")
+            following = events[row["seq"]]
+            if row["channel"] != "browser" and (following["event"] != "response"
+                    or following.get("request") != row["seq"]):
+                # A synchronous call can only stop here by throwing back to execute().
+                require(row is events[-3], "wrong-direct-response")
+                require(not complete, "unconfirmed-service-request")
             requests[row["seq"]] = row
             linked[row["seq"]] = {}
             continue
@@ -157,20 +259,24 @@ def _requests(events, params, *, complete):
         if request["channel"] == "browser":
             _browser_event(row, request, prior, controlled_path)
         else:
-            # probe.call records direct and relay replies inline, without Playwright routing metadata.
-            require(event == "response" and "channel" not in row and "path" not in row
-                    and row["seq"] == rid + 1, "wrong-direct-response")
+            _direct_reply(row, request, business, complete)
         prior[event] = row
         if event == "response":
             responses[rid] = row
+    if probe.startswith("browser.") and (complete or len(events) > 3):
+        # browser() calls network() once, before authenticated(). execute() can fail even earlier.
+        require(requests.get(2, {}).get("channel") == "relay"
+                and (2 in responses or not complete and len(events) == 4), "missing-relay-check")
+        _close(events, probe, complete)
+    # Both call() and Traffic.response() log HTTP errors synchronously, on the original request.
+    errors = [e for e in events if e["event"] == "error" and "status" in e]
+    failed = [e for e in responses.values() if e["status"] >= 400]
+    require(len(errors) == len(failed) and all(
+        err.keys() == {"seq", "us", "event", "request", "status"}
+        and err["seq"] == reply["seq"] + 1 and type(err["request"]) is int
+        and err["request"] == reply["request"] and err["status"] == reply["status"]
+        for err, reply in zip(errors, failed)), "wrong-http-error")
     if complete:
-        # Both call() and Traffic.response() log HTTP errors synchronously, on the original request.
-        errors = [e for e in events if e["event"] == "error" and "status" in e]
-        failed = [e for e in responses.values() if e["status"] >= 400]
-        require(len(errors) == len(failed) and all(
-            err["seq"] == reply["seq"] + 1 and type(err.get("request")) is int
-            and err["request"] == reply["request"] and err["status"] == reply["status"]
-            for err, reply in zip(errors, failed)), "wrong-http-error")
         for rid, request in requests.items():
             if request["channel"] != "browser":
                 continue
@@ -629,7 +735,7 @@ def check_capture(raw, key, probe, params, result, *, site=None):
         require([e.get("index") for e in events if e["event"] == "delivery"] == params["order"],
                 "missing-client-delivery")
     _interior(events, probe, params)
-    requests, responses = _requests(events, params, complete="failure" not in result)
+    requests, responses = _requests(events, params, result)
     direct = [e for e in requests.values() if e["channel"] == "api"]
     browser = [e for e in requests.values() if e["channel"] == "browser"]
     relay = [e for e in requests.values() if e["channel"] == "relay"]

@@ -167,13 +167,19 @@ def measurement(ctx, facts, station, verify):
         require(station.runtime(instance, proof) == facts.get("before")
                 and station.capture(instance["resources"]["probe"]["id"]) == raw,
                 "changed-isolated-measurement")
+    record = measurement_record(result)
+    require({"measurement-proof", "measurement-incomplete"} & facts.index.keys() == {record}
+            and facts.get(record) == measurement_proof(facts), "wrong-measurement-proof")
     data = {k: task[k] for k in ("case", "step", "instance", "token")}
-    data.update(evidence=facts.index["measurement-proof"], actual=None, outcome="unknown")
-    require(facts.get("measurement-proof") == measurement_proof(facts), "wrong-measurement-proof")
+    data.update(evidence=facts.index[record], actual=None, outcome="unknown")
     if "failure" not in result:
         require(type(result["vector"]) is dict and result["vector"], "missing-isolated-facts")
         data.update(outcome="observed", actual=fingerprint(result["vector"]))
     return data
+
+
+def measurement_record(result):
+    return "measurement-incomplete" if "failure" in result else "measurement-proof"
 
 
 def measurement_proof(facts):
@@ -294,7 +300,7 @@ def execute(ctx, facts):
         require(action == "measure", "unsupported-field-action")
         station.measure(assigned(ctx, facts), inspection(ctx, facts), ctx.args)
         facts.save("after-inventory", unaffected(station.machine, baseline, groups, builder=builder))
-        facts.save("measurement-proof", measurement_proof(facts))
+        facts.save(measurement_record(facts.get("response")), measurement_proof(facts))
 
 
 def intent_matches(ctx, facts):

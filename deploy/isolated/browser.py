@@ -149,7 +149,7 @@ class Traffic:
         self.replies = {}
         self.window = Window(api, params) if command == "browser.race" else None
         self.seen, self.responses, self.blocked = [], [], []
-        self.ids, self.controlled = {}, set()
+        self.ids, self.controlled, self.aborted = {}, set(), {}
         self.put = self.choice = self.last_input = self.clicks = None
         self.controls = None
         self.saving = False
@@ -158,60 +158,52 @@ class Traffic:
         self.hold_source = False
         self.held, self.release = asyncio.Event(), asyncio.Event()
 
+    async def block(self, route, label, reason=None):
+        self.blocked.append(label)
+        self.aborted[route.request] = self.api.event("error", reason=reason or label)
+        return await route.abort()
+
     async def route(self, route):
         req = route.request
         url = urlsplit(req.url)
         params = parse_qs(url.query, keep_blank_values=self.command == "browser.cold")
         path = url.path
         if url.scheme + "://" + url.netloc != ORIGIN:
-            self.blocked.append("non-local")
-            self.api.event("error", reason="blocked-non-local")
-            return await route.abort()
+            return await self.block(route, "non-local", "blocked-non-local")
         if not application_path(path):
-            self.blocked.append("non-application")
-            self.api.event("error", reason="blocked-non-application")
-            return await route.abort()
+            return await self.block(route, "non-application", "blocked-non-application")
         if req.method == "POST" and path == "/api/v1/telemetry/web-vitals" and not url.query:
             # The published predecessor can sample telemetry. Never send or fake this optional POST.
-            self.api.event("filtered", method="POST", path=path)
+            # An abort can also emit requestfailed. Link it to the filter, never to an AE service.
+            self.aborted[req] = self.api.event("filtered", method="POST", path=path)
             return await route.abort()
         checking = (self.command == "browser.save" and self.saving
                     and req.method == "GET" and path == self.api.CONFIGS)
         if checking:
             if (self.pre_save is not None or url.query or self.clicks is None
                     or await self.clicks.evaluate("read => read()") != 1):
-                self.blocked.append("unattributed-source")
-                self.api.event("error", reason="unattributed-source")
-                return await route.abort()
+                return await self.block(route, "unattributed-source")
             self.api.event("interaction", action="click", target="quota-reset-save-approvers", trusted=True)
         if req.method != "GET":
             if (self.api.os.environ.get("AE_ISOLATED_SLOT") != "candidate"
                     or self.command != "browser.save" or not self.saving or self.put is not None
                     or req.method != "PUT" or path != self.api.CONFIGS or url.query
                     or not permit_put(req.post_data_json, self.before["rows"], self.choice, self.api.CATALOG)):
-                self.blocked.append("unexpected-write")
-                self.api.event("error", reason="blocked-write")
-                return await route.abort()
+                return await self.block(route, "unexpected-write", "blocked-write")
             # Reserve the sole request before awaiting anything. The listener
             # lives on the actual save button, outside the application state.
             self.put = req.post_data_json
             if (self.pre_save is None or self.clicks is None or self.blocked
                     or await self.clicks.evaluate("read => read()") != 1):
-                self.blocked.append("unattributed-write")
-                self.api.event("error", reason="unattributed-write")
-                return await route.abort()
+                return await self.block(route, "unattributed-write")
             await wait_for(self.api, "save-source", asyncio.wait_for(self.source_ready.wait(), 5))
             current = self.replies.get(self.pre_save, {})
             if (current.get("status") != 200 or self.pre_save in self.controlled
                     or self.before != dict(source=current.get("source"), rows=current.get("rows"))):
-                self.blocked.append("changed-save-source")
-                self.api.event("error", reason="changed-save-source")
-                return await route.abort()
+                return await self.block(route, "changed-save-source")
         tracked = path in (self.api.OPTIONS, self.api.LEGACY, self.api.CONFIGS, self.api.CANDIDATES)
         if tracked and not tracked_query(url.query):
-            self.blocked.append("unexpected-query")
-            self.api.event("error", reason="unexpected-query")
-            return await route.abort()
+            return await self.block(route, "unexpected-query")
         rid = self.api.event("service", channel="browser", method=req.method, path=path,
                              query=url.query if tracked else "", body=req.post_data if req.method == "PUT" else None)
         self.ids[req] = rid
@@ -269,7 +261,7 @@ class Traffic:
             self.body_tasks.append(asyncio.create_task(self.record_asset(response, path, rid)))
 
     def failed(self, request):
-        rid = self.ids.get(request)
+        rid = self.ids.get(request, self.aborted.get(request))
         self.api.event("error", request=rid, failure="network")
         if self.window:
             self.window.acknowledge(rid, True)

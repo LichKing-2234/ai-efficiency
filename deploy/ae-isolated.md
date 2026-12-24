@@ -231,7 +231,13 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 
 同一步可以有多个并发的 HTTP 请求。浏览器端在读取正文前核对响应来自已登记的请求，核对固定回环来源、路径和查询串。受控 GET 和单次 PUT 的上游读取也要核对同一目标，禁止重试和跟随重定向。浏览器只准读取认证路径下的 `/api/v1/auth/me` 和 `/api/v1/auth/options`，登录由独立的 `setup-login` 完成。
 
+每个完整浏览器步骤在 `begin` 后先执行一次回环 Relay 的 `GET /health`。响应必须紧跟请求并引用同一序号，状态为 200，内联字节数和摘要按同版 [Relay 响应](isolated/relay.py) 重算，不记录明文。随后才核对身份。登录和纯 API 步骤没有这组事件，也没有浏览器网络回调。Relay 计量单列，不能证明真实出站。
+
 复核端按每条 `service.seq` 关联后续事件的 `request`，允许不同请求交错完成。浏览器 `response` 必须明确记录原路径和通道。正式页面及每个同源 `/assets/*.js` 都要有 GET、同路径的 `browser` 通道 200 响应和随后唯一的 `asset`，保留正数字节数和摘要。业务接口的浏览器响应另有同请求的原始 `body`。仅冻结探针允许暂缓的 GET 可以使用 `controlled` 通道，须先按同一请求和序号取得 `upstream` 并原样 `release`，再核对浏览器状态码及正文摘要。注入中断单独记录。直接 API 和 Relay 的响应沿用原有内联格式。缺件、重复、错序或串用其他请求的证明均不计检查点。首次冲突保留原始事件和失败，不生成成功证明。重开重算关联，`verify` 另核持有端同一原件的字节。
+
+`requestfailed` 产生的 `network` 错误必须归属唯一请求。同一请求不能同时有失败和成功交付。完整注入须先有 `injection`，再有一次该请求的网络失败，紧随同一请求和索引的 `delivery(failed=true)`。页面脚本错误单列为 `page-error`。性能上报或其他请求在转发前被拦截时，失败回调引用本次 `filtered` 或拦截错误的序号，不能借用业务请求。只有性能上报允许按过滤处理。
+
+`resume complete` 后仍可收齐异步正文、资源和页面事件。浏览器关闭后，最后一次同步核源 GET 和数据库读数连续记录至结束，权限页仅有数据库回读。这段期间不再接收浏览器事件。若采集提前中断，保留已有原件、首错和终止错误。自洽的失败前缀在 `measure` 中写入 `measurement-incomplete`，返回 `unknown` 和 `actual=null`，检查点为零。原件冲突则阻断。两者都不生成 `measurement-proof`，重开不补段或重发。
 
 乱序组按 [browser.race](isolated/browser.py) 的实际等待顺序复核。常规窗口在 `open` 后启用。只有冷启动深链可在 `open` 前发出首个受控请求。每个索引对应窗口内依请求顺序登记的同路径 GET。操作可以在 `wait ready` 之前就触发请求，甚至取得上游原文，但 `resume ready` 必须晚于本次 `service` 和 `upstream`。记录 `pending-i` 后才进入下一次操作。全部请求均已取得并扣留，才能记录 `issued`。
 
@@ -267,6 +273,8 @@ python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest
   test_delivery_isolated_intake test_delivery_isolated_prepare.Port test_delivery_isolated_cold \
   test_delivery_isolated_field.V2Port.test_reanchored_inspector_conflict_blocks_every_v2_entry_before_effect \
   test_delivery_isolated_execution.RacePort \
+  test_delivery_isolated.Receipts.test_direct_api_cannot_borrow_a_browser_health_check_or_failure \
+  test_delivery_isolated_execution.SupplementalDriver.test_network_failure_is_exclusive_and_belongs_to_the_injected_exchange \
   test_delivery_isolated_execution.SupplementalDriver.test_race_requires_the_whole_window_to_be_ready_before_issuing \
   test_delivery_isolated_execution.SupplementalDriver.test_formal_cold_legacy_and_paged_controls_do_not_save
 python3 -IBS -c '

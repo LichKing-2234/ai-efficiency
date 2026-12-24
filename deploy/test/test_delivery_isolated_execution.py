@@ -592,6 +592,15 @@ async def race_sample(catalog, key, params, *, early=False):
     with tempfile.TemporaryFile() as file, patch.multiple(probe, ACTIVE=probe.Capture(file, "browser.race"),
                                                         TARGET=catalog.target, OTHER=catalog.other):
         probe.event("begin", probe="browser.race", key=key, dataset=catalog.key, at_ns=500*10**9 + 5)
+        # Same Relay handler and inline probe.call path, with only the transport replaced.
+        handler = object.__new__(relay.Relay)
+        handler.path, handler.wfile = "/health", io.BytesIO()
+        handler.send_response, handler.send_header, handler.end_headers = Mock(), Mock(), Mock()
+        handler.do_GET()
+        handler.send_response.assert_called_once_with(200)
+        with patch.object(probe.http.client, "HTTPConnection") as conn:
+            conn.return_value.getresponse.return_value = Mock(status=200, read=Mock(return_value=handler.wfile.getvalue()))
+            probe.call("/health", port=8181)
         direct(probe.ME)
         readback()
         cold = params["race"] == "cold"
@@ -645,6 +654,24 @@ def delay_fetch(raw, point, *, both, index=1):
     return resequence(records)
 
 
+def failed_get(raw, point):
+    """A single extra requestfailed callback on an otherwise successful round trip."""
+    rows = list(map(decode, raw.splitlines()))
+    release = next(row for row in rows if row["event"] == "release")
+    rid = release["request"]
+    i = next(i for i, row in enumerate(rows) if row["event"] == point and row.get("request") == rid)
+    rows.insert(i + int(point != "upstream"), dict(seq=-1, event="error", request=rid, failure="network"))
+    return resequence(rows)
+
+
+def move_callback(raw, kind="asset", path=None, *, before_end=0):
+    rows = list(map(decode, raw.splitlines()))
+    callback = next(e for e in rows if e["event"] == kind and (not path or e["path"] == path))
+    rows.remove(callback)
+    rows.insert(-1 - before_end, callback)
+    return resequence(rows)
+
+
 def race_parameters(order, *, abort=None, cold=False):
     return dict(group="example-0", surface="users" if cold else "approval", width=390,
                 race="cold" if cold else "search", order=order, abort=abort,
@@ -652,6 +679,49 @@ def race_parameters(order, *, abort=None, cold=False):
 
 
 class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
+    async def test_network_failure_is_exclusive_and_belongs_to_the_injected_exchange(self):
+        site, key = self.s["local"]["name"], "f"*64
+        for abort in (None, 0):
+            params = race_parameters([1, 0], abort=abort)
+            raw, result = await race_sample(probe.Catalog(site), key, params)
+
+            def check(data):
+                return evidence.check_capture(data, key, "browser.race", params, result, site=site)
+
+            counts = check(raw)
+            self.assertEqual([counts[k] for k in ("groups", "injections", "error")],
+                             [1, 0, 0] if abort is None else [0, 1, 1])
+            for point in ("upstream", "release", "response", "body", "delivery"):
+                with self.subTest(point=point, abort=abort), self.assertRaises(Blocked):
+                    check(failed_get(raw, point))
+            drained = check(move_callback(raw, before_end=4))
+            self.assertEqual(drained, dict(counts, first_error=None if abort is None else counts["first_error"]-1))
+            with self.assertRaisesRegex(Blocked, "wrong-browser-close"):
+                check(move_callback(raw))
+            if abort is None:
+                continue
+            for change in ("missing", "early", "duplicate", "late", "unrelated", "gap", "status", "not-failed"):
+                rows = list(map(decode, raw.splitlines()))
+                err = next(e for e in rows if e.get("failure") == "network")
+                offset = rows.index(err)
+                if change == "missing":
+                    rows.remove(err)
+                elif change in ("early", "late"):
+                    rows.remove(err)
+                    rows.insert(offset + (-1 if change == "early" else 1), err)
+                elif change == "duplicate":
+                    rows.insert(offset, dict(err, seq=-1))
+                elif change == "unrelated":
+                    err["request"] = next(e["request"] for e in rows if e["event"] == "release")
+                elif change == "gap":
+                    rows.insert(offset + 1, dict(event="error", seq=-1, failure="page-error"))
+                elif change == "status":
+                    err["status"] = 500
+                else:
+                    rows[offset + 1]["failed"] = False
+                with self.subTest(change=change), self.assertRaises(Blocked):
+                    check(resequence(rows))
+
     async def test_formal_cold_legacy_and_paged_controls_do_not_save(self):
         catalog = probe.Catalog(self.s["local"]["name"])
         for command, legacy in (("browser.cold", False), ("browser.search", True), ("browser.page", False),
@@ -792,7 +862,8 @@ class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
             raw, result = await race_sample(catalog, key, params)
             vector = result["vector"]
             counts = evidence.check_capture(raw, key, "browser.race", params, result, site=site)
-            self.assertEqual((counts["upstream"], counts["confirmed"], counts["unconfirmed"]), (2, 7, 0))
+            self.assertEqual((counts["upstream"], counts["confirmed"], counts["unconfirmed"]), (2, 8, 0))
+            self.assertEqual((counts["relay"], counts["ae_confirmed"]), (1, 7))
             self.assertEqual(counts["controlled"], 2 - int(abort is not None))
             self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states", "injections", "injected_states")],
                              [1, 1, 3, 0, 0] if abort is None else [0, 0, 0, 1, 3])
@@ -915,7 +986,13 @@ class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
             route.continue_.assert_awaited_once()
         for path in ("/api/v1/auth/dev-login", "/src/example.js", "/__test/page"):
             route = Mock(request=Mock(method="GET", url=probe.ORIGIN + path), abort=AsyncMock())
-            await traffic.route(route)
+            with tempfile.TemporaryFile() as file, patch.object(probe, "ACTIVE", probe.Capture(file, "browser.cold")):
+                await traffic.route(route)
+                traffic.failed(route.request)
+                file.seek(0)
+                block, failed = map(decode, file)
+                self.assertEqual((block["reason"], failed["request"], failed["failure"]),
+                                 ("blocked-non-application", block["seq"], "network"))
             route.abort.assert_awaited_once()
             route.continue_.assert_not_called()
         for path in (probe.ME, "/api/v1/auth/options"):
@@ -936,9 +1013,11 @@ class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
             observed = await traffic.results()
             route.request = Mock(method="POST", url=probe.ORIGIN + "/api/v1/telemetry/web-vitals")
             await traffic.route(route)
+            traffic.failed(route.request)
             file.seek(0)
             original = list(map(decode, file.readlines()))
-        self.assertEqual([e["event"] for e in original], ["service", "response", "body", "filtered"])
+        self.assertEqual([e["event"] for e in original], ["service", "response", "body", "filtered", "error"])
+        self.assertEqual((original[-1]["request"], original[-1]["failure"]), (original[-2]["seq"], "network"))
         self.assertEqual(observed, [probe.browser_reply(path, "GET", 200, original[2]["body"])])
         self.assertEqual(observed[0]["ids"], ["a"])
         self.assertEqual(original[0]["query"], "page=1&page_size=20")
@@ -1128,11 +1207,11 @@ class RacePort(PublicJobs, unittest.IsolatedAsyncioTestCase):
     def assert_single_probe(self):
         self.assertEqual(sum(c.args[2] == "browser.race" for c in self.probes.call_args_list), 1)
 
-    async def reject_first(self, point, both):
+    async def reject_first(self, mutate, reason="wrong-race-ready"):
         job = await self.claim()
-        self.raw = delay_fetch(self.raw, point, both=both)
+        self.raw = mutate(self.raw)
         result = self.run_job(job, "unknown")
-        self.assertEqual(result["data"], dict(reason="wrong-race-ready"))
+        self.assertEqual(result["data"], dict(reason=reason))
         facts = store.Facts(self.root, job.accepted["request"]).load()
         self.assertEqual(facts.raw("events"), self.raw)
         self.assertEqual(facts.get("failure"), result["data"])
@@ -1142,16 +1221,46 @@ class RacePort(PublicJobs, unittest.IsolatedAsyncioTestCase):
         self.assert_single_probe()
 
     async def test_not_ready_when_issued(self):
-        await self.reject_first("issued", False)
+        await self.reject_first(lambda raw: delay_fetch(raw, "issued", both=False))
 
     async def test_second_request_not_sent_when_issued(self):
-        await self.reject_first("issued", True)
+        await self.reject_first(lambda raw: delay_fetch(raw, "issued", both=True))
 
     async def test_second_upstream_after_first_delivery(self):
-        await self.reject_first("release-0", False)
+        await self.reject_first(lambda raw: delay_fetch(raw, "release-0", both=False))
 
     async def test_serial_pair_after_first_delivery(self):
-        await self.reject_first("release-0", True)
+        await self.reject_first(lambda raw: delay_fetch(raw, "release-0", both=True))
+
+    async def test_failed_network_exchange_is_never_observed_or_replayed(self):
+        await self.reject_first(lambda raw: failed_get(raw, "release"), "wrong-network-failure")
+
+    async def test_real_failed_prefix_is_preserved_separately_and_never_reissued(self):
+        job = await self.claim()
+        rows = list(map(decode, self.raw.splitlines()))
+        sent = next(e for e in rows if e["event"] == "release")
+        self.observation = dict(failure="TimeoutError", trace=self.observation["trace"],
+                                vector=dict(blocked=[], put=None))
+        # failed() acknowledges the failed GET, then done times out. Both browser() and
+        # probe.execute() retain the exception without exposing Playwright error text.
+        self.raw = resequence([*rows[:sent["seq"]],
+            dict(seq=-1, event="error", request=sent["request"], failure="network"),
+            dict(seq=-2, event="delivery", request=sent["request"], index=sent["index"], failed=True),
+            dict(seq=-3, event="error", failure="TimeoutError"),
+            dict(seq=-4, event="error", failure="TimeoutError"),
+            dict(rows[-1], result=fingerprint(self.observation))])
+        result = self.run_job(job)["data"]
+        self.assertEqual((result["outcome"], result["actual"]), ("unknown", None))
+        facts = store.Facts(self.root, job.accepted["request"]).load()
+        self.assertEqual(facts.raw("events"), self.raw)
+        counts = facts.get("counts")
+        self.assertEqual((counts["error"], counts["first_error"]), (3, sent["seq"]+1))
+        self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states", "injections")], [0]*4)
+        self.assertNotIn("measurement-proof", facts.index)
+        self.assertEqual(result["evidence"], facts.index["measurement-incomplete"])
+        with self.assertRaisesRegex(Blocked, "isolated-original-required"):
+            self.api.perform(job)
+        self.assert_single_probe()
 
     async def test_reopen_rejects_late_upstreams_and_serial_pairs_without_replaying(self):
         job = await self.claim()
@@ -1160,13 +1269,16 @@ class RacePort(PublicJobs, unittest.IsolatedAsyncioTestCase):
         counts = facts.get("counts")
         self.assertEqual((counts["checkpoints"], counts["groups"], counts["states"]), (1, 1, 3))
         source, = [k for k, raw in self.originals.items() if raw == self.raw]
-        changes = [delay_fetch(self.raw, p, both=both) for p in ("issued", "release-0") for both in (False, True)]
-        for raw in changes:
+        changes = [(delay_fetch(self.raw, p, both=both), "wrong-race-ready")
+                   for p in ("issued", "release-0") for both in (False, True)]
+        changes += [(failed_get(self.raw, p), "wrong-network-failure") for p in ("upstream", "release")]
+        changes.append((move_callback(self.raw), "wrong-browser-close"))
+        for raw, _ in changes:
             with patch.dict(self.originals, {source: raw}), self.assertRaisesRegex(Blocked, "changed-isolated-measurement"):
                 self.api.verify(job)
         # Re-index synthetic bytes to check semantic replay independently of the holder byte check.
         proof = facts.get("measurement-proof")
-        for raw in changes:
+        for raw, reason in changes:
             proof["events"] = facts.index["events"] = sha256(raw)
             facts.index["measurement-proof"] = sha256(wire(proof))
             (facts.path / "events").write_bytes(raw)
@@ -1174,7 +1286,7 @@ class RacePort(PublicJobs, unittest.IsolatedAsyncioTestCase):
             (facts.path / "original").write_bytes(wire(facts.seal))
             self.assertIsNone(self.api.wait(job, 1))
             for reopen in (self.api.original, self.api.verify):
-                with self.assertRaisesRegex(Blocked, "wrong-race-ready"):
+                with self.assertRaisesRegex(Blocked, reason):
                     reopen(job)
         with self.assertRaisesRegex(Blocked, "isolated-original-required"):
             self.api.perform(job)

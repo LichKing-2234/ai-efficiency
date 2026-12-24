@@ -93,12 +93,16 @@ class Ingress(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
 
 
+def reply_body(status, data=None):
+    return json.dumps({"code": 0 if status == 200 else status, "data": data}).encode()
+
+
 class Relay(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def reply(self, status, data=None):
-        body = json.dumps({"code": 0 if status == 200 else status, "data": data}).encode()
+        body = reply_body(status, data)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

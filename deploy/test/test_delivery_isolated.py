@@ -541,14 +541,20 @@ class Receipts(Offline):
                          first_error=next((n for n, e in enumerate(rows, 1) if e["event"] == "error"), None)))
         return b"".join(canonical(dict(row, seq=i, us=i)) + b"\n" for i, row in enumerate(rows, 1))
 
-    def api(self):
-        return [dict(event="service", method="GET", channel="api", path=probe.ME),
-                dict(event="response", request=2, status=200),
-                dict(event="service", method="GET", channel="api", path=probe.OPTIONS),
-                dict(event="response", request=4, status=200, **probe.body_fact(probe.OPTIONS, b"{}"))]
+    def api(self, *, browser=False):
+        events = []
+        if browser:
+            events += [dict(event="service", method="GET", channel="relay", path="/health"),
+                       dict(event="response", request=2, status=200,
+                            **probe.body_fact("/health", b'{"code": 0, "data": null}'))]
+        for path in (probe.ME, probe.OPTIONS):
+            events += [dict(event="service", method="GET", channel="api", path=path),
+                       dict(event="response", request=len(events)+2, status=200,
+                            **({} if path == probe.ME else probe.body_fact(path, b"{}")))]
+        return events
 
     def opening(self):
-        events = self.api() + [dict(event="navigate", path="/settings?section=organization-login")]
+        events = self.api(browser=True) + [dict(event="navigate", path="/settings?section=organization-login")]
         for path in ("/settings", "/assets/example.js"):
             rid = len(events) + 2
             events.extend([dict(event="service", method="GET", channel="browser", path=path, query=""),
@@ -830,11 +836,20 @@ class Receipts(Offline):
             file.seek(0)
             self.assertEqual([decode(row)["seq"] for row in file], [1, 2, 3])
 
-    def test_relay_loopback_check_never_counts_as_direct_ae_api(self):
-        events = self.direct_read() + [dict(event="service", method="GET", channel="relay", path="/health"),
-                                       dict(event="response", request=10, status=200)]
-        counts = evidence.check_capture(self.packet("api.name", events), self.key, "api.name", {}, self.result)
-        self.assertEqual((counts["relay"], counts["direct"], counts["ae_confirmed"]), (1, 4, 4))
+    def test_direct_api_cannot_borrow_a_browser_health_check_or_failure(self):
+        events = self.direct_read()
+        def check(rows):
+            return evidence.check_capture(self.packet("api.name", rows), self.key, "api.name", {}, self.result)
+
+        counts = check(events)
+        self.assertEqual((counts["relay"], counts["direct"], counts["ae_confirmed"]), (0, 4, 4))
+        health, reply = self.api(browser=True)[:2]
+        for extra in ([health, dict(reply, request=10)], [dict(event="error", failure="network", request=2)],
+                      [dict(event="error", failure="page-error")], [dict(event="error", request=2, status=200)]):
+            with self.subTest(extra=extra), self.assertRaises(Blocked):
+                check(events + extra)
+        with patch.dict(events[1], size=reply["size"], sha=reply["sha"]), self.assertRaises(Blocked):
+            check(events)
 
     def test_source_adjustment_has_a_distinct_recovery_receipt(self):
         before = dict(source=1, name="Synthetic Directory", rows=[])
