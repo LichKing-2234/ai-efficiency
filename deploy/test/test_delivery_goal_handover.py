@@ -182,7 +182,12 @@ class Handover(unittest.TestCase):
         (self.g.root / "proofs").mkdir(mode=0o700)
         sample.store(self.g.root / "original", (first / "original").read_bytes())
         self.seal(*self.ended(), at=1100, pin=False)
+        mandate = self.g.root / "mandate.json"
+        self.assertEqual(mandate.stat().st_mode & 0o777, 0o600)
         with self.assertRaisesRegex(Blocked, "native-original-conflict|goal-holder"):
+            self.accept()
+        mandate.chmod(0o644)
+        with self.assertRaisesRegex(Blocked, "unsafe-state"):
             self.accept()
         self.assertFalse(self.g.sent)
 

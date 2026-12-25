@@ -65,6 +65,7 @@ def project(c, assigned, task, show, at, until, *, authority=None):
     observation = native.inspect(SimpleNamespace(config=c), [task], {}, row, original=show)
     if "clock" in observation:
         observation["at"] = native.observed_end(observation["clock"], at)
+        require(all(o["at"] >= row["at"] for o in native.readings(observation, at)), "invalid-goal-exit")
     return wire(dict(goal=c["goal"], run=c["run"], generation=c["generation"], coordinator=c["coordinator"],
                      ref=sha256(assigned), at=at, until=until, observation=observation))
 
@@ -75,7 +76,7 @@ def projected(c, entry, claim, raw):
             and type(p["at"]) is type(p["until"]) is int and p["at"] == entry["at"]
             and p["ref"] == entry["ref"] and p["at"] < p["until"] <= c["supervision"]["until"],
             "wrong-goal-projection")
-    obs = fields(p["observation"], "state started identity handle source", "clock at reason mail")
+    obs = fields(p["observation"], "state started identity handle source", "clock at reason mail also")
     require(type(obs["started"]) is int and obs["started"] <= claim["at"] <= p["at"]
             and digest(obs["identity"]) and digest(obs["source"]) and digest(obs["handle"]),
             "invalid-goal-observation")

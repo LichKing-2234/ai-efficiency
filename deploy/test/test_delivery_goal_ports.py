@@ -22,9 +22,7 @@ class Ports(unittest.TestCase):
         self.c = self.g.config
 
     def pin(self):
-        raw = wire(self.c)
-        (self.g.root / "mandate.json").write_bytes(raw)
-        self.g.anchor = sha256(raw)
+        self.g.anchor = sample.store(self.g.root / "mandate.json", wire(self.c), replace=True)
 
     def delegate(self, mode="original"):
         seats = {}

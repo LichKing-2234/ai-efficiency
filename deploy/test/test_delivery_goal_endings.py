@@ -1,0 +1,220 @@
+"""Synthetic clocks on one already verified Dispatch. No native mailbox or send."""
+import unittest
+from itertools import permutations
+from unittest.mock import patch
+
+import test_delivery_goal as sample
+import test_delivery_goal_handover as handover
+from delivery import goal, goal_access as access
+from delivery.common import Blocked
+from delivery.flow import frame, wire
+
+START, iso = sample.START, sample.iso
+EARLY, LATE = 200, 1_800_500
+
+
+def endings(g, *, revoked=None, dispatch=None, task=None):
+    row, show = g.workers["ctx_8"]
+    if revoked is not None:
+        show["dispatch"]["capabilityRevokedAt"] = iso(START + revoked)
+    if dispatch is not None:
+        show["dispatch"].update(status="completed", completedAt=iso(START + dispatch))
+    if task is not None:
+        row.update(status="failed", completed_at=iso(START + task))
+
+
+class Endings(unittest.TestCase):
+    def test_direct_clock_order_and_reopen(self):
+        names = ("revoked", "dispatch", "task")
+        for size in (1, 2, 3):
+            for order in permutations(names, size):
+                with self.subTest(order=order):
+                    g = sample.Continuity()
+                    g.setUp()
+                    try:
+                        work = g.worker(8)
+                        self.assertTrue(g.check(1, originals=[work])["covered"])
+                        endings(g, **dict(zip(order, (EARLY, LATE, LATE + 1))))
+                        state = g.check(LATE + 2)
+                        self.assertEqual((state["gap_since"], state["issued"]),
+                                         (START + EARLY, ["owner", "origin"]))
+                        self.assertFalse(g.check(LATE + 3, originals=[work])["issued"])
+                        self.assertEqual(len(g.sent), 2)
+                        if size > 1:
+                            with self.assertRaisesRegex(Blocked, "closed-goal-dispatch"):
+                                g.check(LATE + 4, originals=[g.worker(8, LATE + 4)])
+                    finally:
+                        g.doCleanups()
+
+    def test_unreadable_then_combined_does_not_invent_loss(self):
+        g = sample.Continuity()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        g.check(1, originals=[g.worker(8)])
+        with patch.object(goal.native, "tasks", side_effect=OSError):
+            self.assertTrue(g.check(100)["indeterminate"])
+        self.assertEqual(g.events("observation")[-1]["state"], "unknown")
+        endings(g, revoked=EARLY, task=500)
+        self.assertEqual(g.check(600)["gap_since"], START + EARLY)
+        g.assert_deadlines(EARLY)
+
+    def test_task_and_dispatch_in_one_tick_use_dispatch_precision_in_either_order(self):
+        for first in ("task", "dispatch"):
+            with self.subTest(first=first):
+                g = sample.Continuity()
+                g.setUp()
+                try:
+                    g.check(1, originals=[g.worker(8)])
+                    task, show = g.workers["ctx_8"]
+                    clock = iso(START + EARLY)
+                    for name in (first, "dispatch" if first == "task" else "task"):
+                        if name == "task":
+                            task.update(status="completed", completed_at=clock)
+                        else:
+                            show["dispatch"].update(status="completed", completedAt=clock[:-1] + "000001Z")
+                        state = g.check(500)
+                    self.assertEqual(state["gap_since"], START + EARLY + 1)
+                    g.assert_deadlines(EARLY + 1)
+                finally:
+                    g.doCleanups()
+
+    def test_earlier_revocation_keeps_original_notice_and_fences_renewal(self):
+        g = sample.Continuity()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        g.check(1, originals=[g.worker(8)])
+        endings(g, dispatch=500)
+        self.assertEqual(g.check(900500)["issued"], ["owner"])
+        original, = g.events("issue")
+        endings(g, revoked=EARLY, task=600)
+        state = g.check(900501)
+        self.assertEqual((state["gap_since"], state["next_at"], state["issued"]),
+                         (START + EARLY, START + EARLY + 1800000, []))
+        self.assertEqual(g.check(1800200)["issued"], ["origin"])
+        self.assertFalse(g.check(1800201)["issued"])
+        self.assertEqual(g.events("issue")[0], original)
+        self.assertEqual(len(g.sent), 2)
+        with self.assertRaisesRegex(Blocked, "closed-goal-dispatch"):
+            g.check(1800202, originals=[g.worker(8, 500)])
+
+    def test_whole_second_loss_uses_first_witness_even_with_a_later_completion(self):
+        f = handover.Handover()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        g = f.g
+        work = g.worker(8)
+        task, show = g.workers["ctx_8"]
+
+        def project(ms):
+            return access.project(f.c, work[1], task, show, START + ms, START + 2000)
+
+        active = project(1)
+        clock = iso(START).split(".")[0] + "Z"
+        show["dispatch"]["capabilityRevokedAt"] = clock
+        first = project(250)
+        endings(g, dispatch=700)
+        later = project(800)
+        self.assertEqual(frame(later)["observation"]["also"]["lost"], clock)
+        f.seal([work], [later, active, first])
+        f.accept()
+        self.assertEqual(g.check(1100)["gap_since"], START + 250)
+        g.assert_deadlines(250)
+
+    def test_invalid_companion_is_neither_a_loss_nor_a_fresh_observation(self):
+        f = handover.Handover()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        g = f.g
+        work = g.worker(8)
+        active = frame(access.project(f.c, work[1], *g.workers["ctx_8"], START + 600, START + 700))
+        endings(g, revoked=EARLY, dispatch=500)
+        closed = frame(access.project(f.c, work[1], *g.workers["ctx_8"], START + 600, START + 700))
+        for scoped, bad in ((active, {"lost": iso(START + EARLY)}), (closed, {"lost": iso(START + 601)}),
+                            (closed, {"lost": iso(START - 1)}), (closed, {"lost": False}),
+                            (closed, {"exited": iso(START + EARLY)}), (closed, {})):
+            with self.subTest(bad=bad):
+                raw = wire(dict(scoped, observation=dict(scoped["observation"], also=bad)))
+                entry = f.p.evidence(raw, kind="observed", by=f.c["coordinator"], ref=work[0], at=START + 600)
+                with self.assertRaises(Blocked):
+                    g.check(600, originals=[work, entry])
+        self.assertFalse(g.events("facts"))
+        self.assertFalse(g.sent)
+
+    def test_one_native_read_survives_interruption_after_first_observation_write(self):
+        g = sample.Continuity()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        g.check(1, originals=[g.worker(8)])
+        endings(g, revoked=EARLY, dispatch=500, task=600)
+        append = goal.append
+
+        def interrupt(log, action, data, **kwargs):
+            append(log, action, data, **kwargs)
+            if action == "observation":
+                raise InterruptedError
+
+        with patch.object(goal, "append", side_effect=interrupt), self.assertRaises(InterruptedError):
+            g.check(601)
+        with patch.object(goal.native, "tasks", side_effect=OSError):
+            self.assertEqual(g.check(602)["gap_since"], START + EARLY)
+        self.assertEqual({(o["state"], o["at"] - START) for o in g.events("observation")},
+                         {("active", 0), ("lost", EARLY), ("exited", 500), ("task-ended", 600)})
+        with self.assertRaisesRegex(Blocked, "closed-goal-dispatch"):
+            g.check(603, originals=[g.worker(8, 603)])
+        g.assert_deadlines(EARLY)
+
+    def test_combined_exit_online_closed_and_first_batch(self):
+        for mode in ("live", "split", "late", "cancelled", "entity-accepted", "after-close", "import"):
+            with self.subTest(mode=mode):
+                f = handover.Handover()
+                f.setUp()
+                try:
+                    self.check_timeline(f, mode)
+                finally:
+                    f.doCleanups()
+
+    def check_timeline(self, f, mode):
+        g = f.g
+        work = g.worker(8)
+
+        def projection(ms):
+            return access.project(f.c, work[1], *g.workers["ctx_8"], START + ms, START + 2_500_000)
+
+        def record(raw):
+            return f.p.evidence(raw, kind="observed", by=f.c["coordinator"], ref=work[0], at=frame(raw)["at"])
+
+        active = projection(1)
+        if mode != "import":
+            self.assertTrue(g.check(1, originals=[work, record(active)])["covered"])
+        if mode == "split":
+            endings(g, revoked=EARLY)
+            self.assertEqual(g.check(300, originals=[record(projection(300))])["gap_since"], START + EARLY)
+        if mode == "late":
+            endings(g, dispatch=LATE)
+            self.assertEqual(g.check(LATE, originals=[record(projection(LATE))])["gap_since"], START + LATE)
+        endings(g, revoked=EARLY, dispatch=LATE, task=LATE + 1)
+        combined = projection(LATE + 2)
+        observed = record(combined)
+        if mode == "import":
+            f.seal([work], [combined, active], at=LATE + 3, until=LATE + 100)
+            receipt = f.accept()
+            self.assertEqual(f.accept(), receipt)
+            state = g.check(LATE + 4)
+        elif mode in ("cancelled", "entity-accepted", "after-close"):
+            kind = "cancelled" if mode == "after-close" else mode
+            # In the late supplement only the revocation predates closure.
+            close = g.record(kind, LATE - 1 if mode == "after-close" else LATE + 3, target=f.c["target"])
+            if mode == "after-close":
+                self.assertFalse(g.check(LATE + 3, originals=[close])["missed"])
+            state = g.check(LATE + 4, originals=[close, observed, observed])
+            self.assertEqual(state["original"], close[0])
+        else:
+            state = g.check(LATE + 4, originals=[observed, observed])
+            self.assertEqual((state["gap_since"], state["issued"]), (START + EARLY, ["owner", "origin"]))
+        online = mode in ("live", "late", "split")
+        expected = [] if online else [(level, START + EARLY + delay) for level, delay in goal.native.LEVELS]
+        reopened = g.check(LATE + 5, originals=[observed])
+        self.assertFalse(reopened["issued"])
+        self.assertEqual(reopened["missed"], state["missed"])
+        self.assertEqual([(m["level"], m["due_at"]) for m in state["missed"]], expected)
+        self.assertEqual(len(g.sent), 2 if online else 0)

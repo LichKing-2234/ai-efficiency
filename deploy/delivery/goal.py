@@ -30,6 +30,10 @@ def append(log, action, data, *, at=None):
 def events(log):
     keys = {}
     for row in log.events:
+        if row["action"] == "observation" and "also" in row["data"]:
+            for obs in native.readings(row["data"], row["at"]):
+                yield dict(row, data=obs)
+            continue
         yield row
         if row["action"] == "handover":
             data = row["data"]
@@ -66,11 +70,13 @@ def projections(ctx, records, *, ref=None, closing=None, added=()):
         claim = records[entry["ref"]]
         scope = access.scope(ctx.config, claim, records.get(claim.get("authority")))
         obs = access.projected(scope, entry, claim, verify_proof(ctx, entry))
+        readings = native.readings(obs, entry["at"])
+        require(all(o.get("at", entry["at"]) >= claim["at"] for o in readings), "invalid-goal-observation")
         if closing is not None and key in added:
-            require(obs.get("at", entry["at"]) <= closing, "post-close-goal-event")
+            require(any(o.get("at", entry["at"]) <= closing for o in readings), "post-close-goal-event")
         identity = (obs["identity"], obs["handle"], obs["started"])
         require(identities.setdefault(claim["dispatchId"], identity) == identity, "changed-goal-dispatch")
-        sources.setdefault(entry["ref"], []).append(obs)
+        sources.setdefault(entry["ref"], []).extend(readings)
     return sources
 
 
@@ -154,12 +160,7 @@ def refresh(ctx, log, records, unavailable):
                 loss = dict(ref=ref, state="lost", at=now_ms(), reason="missing-goal-proof")
                 append(log, "observation", loss)
                 seen.append(loss)
-    finished = {}
-    for obs in seen:
-        if obs["state"] in facts.ENDED:
-            dispatch = records[obs["ref"]]["dispatchId"]
-            if dispatch not in finished or obs["at"] < finished[dispatch]["at"]:
-                finished[dispatch] = obs
+    finished = facts.dispatch_ends(records, seen)
     claims = {ref: row for ref, row in records.items() if row["kind"] in facts.WORK}
     if not claims:
         return seen
@@ -188,11 +189,14 @@ def refresh(ctx, log, records, unavailable):
             else:
                 if dispatch not in current_tasks:
                     current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=handles.get(dispatch))
-                current = dict(current_tasks[dispatch])
+                current = dict(current_tasks[dispatch], ref=ref)
+                observed = now_ms()
                 if current["state"] == "active":
                     verify_proof(ctx, row)
                     current["at"] = row["at"]
-                readings = [dict(current, ref=ref)]
+                else:
+                    current["at"] = native.observed_end(current["clock"], observed)
+                readings = native.readings(current, observed)
             for obs in readings:
                 if "identity" in obs:
                     require(obs["started"] <= row["at"]
@@ -204,7 +208,13 @@ def refresh(ctx, log, records, unavailable):
             state = "lost" if reason in facts.LOSSES else "unknown"
             readings = [dict(state=state, at=now_ms(), reason=reason, ref=ref)]
         if len(readings) > 1:
-            # A loss may precede a permanent exit. Retain both bounds.
+            # The delegated originals already share a durable facts entry.
+            # Commit a native read once, including all its bounds, before acting.
+            if not delegated:
+                if any(obs not in seen for obs in readings):
+                    append(log, "observation", current, at=observed)
+                    seen.extend(readings)
+                continue
             for obs in readings:
                 if obs not in seen:
                     append(log, "observation", obs)
@@ -214,8 +224,8 @@ def refresh(ctx, log, records, unavailable):
         # Recheck the original Dispatch even after exit. Only a verified
         # earlier end can move it. Late attestations inherit the same bound.
         end = finished.get(dispatch)
-        cutoff = current["state"] in facts.ENDED or facts.lost(current)
-        if end and (not cutoff or current["at"] >= end["at"]):
+        if end and not ((facts.lost(current) and current["at"] < end["at"])
+                        or (current["state"] in facts.ENDED and facts.exit_key(current) < facts.exit_key(end))):
             if prev and prev["state"] in facts.ENDED:
                 continue
             current = end
@@ -422,14 +432,10 @@ class Goal:
                 require(row["kind"] == "cancelled", "invalid-receipt-probe")
             added[anchor] = row
         if added:
-            ended = {}
-            for o in history(log, "observation"):
-                if o["state"] in facts.ENDED:
-                    dispatch = records[o["ref"]]["dispatchId"]
-                    ended[dispatch] = min(ended.get(dispatch, o["at"]), o["at"])
+            ended = facts.dispatch_ends(records, history(log, "observation"))
             for row in added.values():
                 if row.get("dispatchId") in ended:
-                    require(row["at"] < ended[row["dispatchId"]], "closed-goal-dispatch")
+                    require(row["at"] < ended[row["dispatchId"]]["at"], "closed-goal-dispatch")
         records.update(added)
         # Reopening an older journal must not ratify a conflicting verifier.
         facts.cross_check(self.config, records)

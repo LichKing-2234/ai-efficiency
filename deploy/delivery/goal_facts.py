@@ -3,7 +3,7 @@ import re
 
 from . import goal_access, goal_direct
 from .common import digest, fields, identifier, require
-from .peers import check_dispatch, session
+from .peers import check_dispatch, session, worker_time
 
 WORK = {"assigned", "wait"}
 ENDED = {"exited", "task-ended"}
@@ -226,6 +226,26 @@ def lost(obs):
     return obs["state"] == "lost" and obs.get("reason") in LOSSES
 
 
+def exit_key(obs):
+    # A millisecond Task index cannot round down a more precise Dispatch
+    # completion in that same tick. Different ticks use the earlier fact.
+    at = obs["at"]
+    if obs["state"] == "exited" and "clock" in obs:
+        _, nanos = worker_time(obs["clock"], completion="T" in obs["clock"])
+        return at - int(nanos % 1_000_000 != 0), 0, at
+    return at, 1, at
+
+
+def dispatch_ends(facts, observations):
+    ended = {}
+    for obs in observations:
+        if obs["state"] in ENDED:
+            dispatch = facts[obs["ref"]]["dispatchId"]
+            if dispatch not in ended or exit_key(obs) < exit_key(ended[dispatch]):
+                ended[dispatch] = obs
+    return ended
+
+
 def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
     ends, verified, losses = {}, set(), {}
@@ -242,25 +262,20 @@ def windows(facts, observations):
                 # Ingestion verifies both the independently scoped process
                 # observation and its matching native wait result.
                 verified.add(old)
-    exited, uncertain = {}, set()
+    exited, uncertain = dispatch_ends(facts, observations), set()
     for obs in observations:
         ref = obs["ref"]
         if obs["state"] == "unknown" or (obs["state"] == "lost" and not lost(obs)):
             uncertain.add(ref)
             continue
         uncertain.discard(ref)
-        if obs["state"] in ENDED:
-            dispatch = facts[ref]["dispatchId"]
-            # The first terminal source closes work. A later original can
-            # establish an earlier end, never resurrect an ended operation.
-            exited[dispatch] = min(exited.get(dispatch, obs["at"]), obs["at"])
         # The first observation can already prove loss. A cutoff applies to
         # all older attestations, even ones whose proof arrives afterwards.
         if lost(obs) and facts[ref]["kind"] in WORK:
             losses.setdefault(facts[ref]["dispatchId"], []).append(obs["at"])
         if obs["state"] == "active" or obs["state"] in ENDED:
             verified.add(ref)
-        if obs["state"] != "active":
+        if lost(obs):
             ends[ref] = min(ends.get(ref, obs["at"]), obs["at"])
     for ref, row in facts.items():
         if "until" in row:
@@ -269,7 +284,7 @@ def windows(facts, observations):
             # An older note arriving after disconnection cannot renew that
             # worker. Only evidence originating strictly after loss can do so.
             cutoff = min((t for t in losses.get(dispatch, ()) if t >= row["at"]), default=limit)
-            ends[ref] = min(limit, cutoff, exited.get(dispatch, limit))
+            ends[ref] = min(limit, cutoff, exited[dispatch]["at"] if dispatch in exited else limit)
     return ends, verified, uncertain
 
 

@@ -27,9 +27,9 @@ def iso(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def store(path, data):
-    with path.open("xb") as f:
-        os.fchmod(f.fileno(), 0o600)
+def store(path, data, *, replace=False):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if replace else os.O_EXCL)
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
         f.write(data)
     return sha256(data)
 

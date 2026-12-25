@@ -30,6 +30,28 @@ def observed_end(clock, observed):
     return min(last, observed)
 
 
+def readings(observation, observed):
+    """One native snapshot can end a lease and permanently close the Dispatch."""
+    primary = dict(observation)
+    if "also" not in primary:
+        return [primary]
+    other = primary.pop("also")
+    allowed = {"exited": {"task-ended", "lost"}, "task-ended": {"lost"}}
+    require(type(other) is dict and other and other.keys() <= allowed.get(primary["state"], set()),
+            "invalid-goal-observation")
+    results = []
+    for state, clock in other.items():
+        require(type(clock) is str, "invalid-goal-observation")
+        end = observed_end(clock, observed)
+        require(end >= primary["started"], "invalid-goal-exit")
+        row = dict(primary, state=state, clock=clock, at=end)
+        if state == "lost":
+            row.update(reason="goal-capability-revoked")
+            row.pop("mail", None)
+        results.append(row)
+    return [*results, primary]
+
+
 def tasks(ctx):
     c = ctx.config
     data = orca.call(ctx, "task-list", "--run", c["run"], "--from", c["coordinator"])
@@ -119,20 +141,29 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
         raise
     d = show["dispatch"]
     identity = worker_identity(c, a, task["assignee_handle"], show)
-    projection = dict(show, dispatch=dict(d, completedAt=d.get("completedAt")))
-    proof = dict(source=fingerprint([a["spec"], orca.mapping(projection), task["status"], task_clock]),
+    projection = orca.mapping(dict(show, dispatch=dict(d, completedAt=d.get("completedAt"))))
+    revoked = d.get("capabilityRevokedAt")
+    if revoked is not None:
+        require(type(revoked) is str and revoked, "invalid-goal-exit")
+        projection["dispatch"]["capabilityRevokedAt"] = revoked
+    proof = dict(source=fingerprint([a["spec"], projection, task["status"], task_clock]),
                  identity=identity, started=milliseconds(d["dispatchedAt"]), handle=fingerprint(d["assigneeHandle"]))
     done_ref = (done or {}).get((task["id"], d["id"], d["assigneeHandle"]))
-    if d.get("completedAt"):
-        # The task index and mail have separate clocks. Neither can move
-        # the first known Dispatch exit, even on a late foreground restart.
-        require(d["status"] != "dispatched", "conflicting-goal-exit")
-        return dict(proof, state="exited", at=milliseconds(d["completedAt"]), clock=d["completedAt"], mail=done_ref)
-    if ended:
-        return {**proof, **ended, "mail": done_ref}
-    if d.get("capabilityRevokedAt"):
-        clock = d["capabilityRevokedAt"]
-        return dict(proof, state="lost", at=milliseconds(clock), clock=clock, reason="goal-capability-revoked")
+    completed = d.get("completedAt")
+    if completed or ended:
+        require(not completed or d["status"] != "dispatched", "conflicting-goal-exit")
+        clock = completed or task_clock
+        other = {}
+        if revoked:
+            other["lost"] = revoked
+        if completed and ended and task_clock != completed:
+            other["task-ended"] = task_clock
+        if other:
+            proof["also"] = other
+        return dict(proof, state="exited" if completed else "task-ended", at=milliseconds(clock),
+                    clock=clock, mail=done_ref)
+    if revoked:
+        return dict(proof, state="lost", at=milliseconds(revoked), clock=revoked, reason="goal-capability-revoked")
     require(done is not None and done_ref is None and not task_clock and task["status"] != "completed"
             and d["status"] != "completed", "goal-exit-clock-unavailable")
     require(task["status"] == "dispatched", "goal-worker-unavailable")
