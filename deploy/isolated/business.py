@@ -310,30 +310,36 @@ class Symbols:
             return option+self.value(name[len(option):])
         if name.startswith(candidate):
             number = name[len(candidate):]
-            return candidate+(self.user(int(number)) if number.isdecimal() else "unknown")
+            return candidate+(self.user(int(number)) if re.fullmatch(r"[1-9][0-9]*", number) else "unknown")
         return name
 
     def view(self, data, held):
         signals = data["signals"]
         controls = []
+        in_view = []
         for box, surface, details in zip(data["boxes"], data["surfaces"], signals["details"]):
             name, disabled, x, y, w, h = box
             _, visibility, hit, selected = surface
             visible = visibility == "visible" and w > 0 and h > 0
+            in_view.append(visible and x < data["width"] and y < data["height"] and x+w > 0 and y+h > 0)
             inside_x = 0 <= x and x+w <= data["width"]
             inside_y = 0 <= y and y+h <= data["height"]
             titles = ["matches-label" if name == interaction.TRIGGER and t and t == data["label"]
                       else self.value(t) for t in details[2:4]]
             controls.append([self.control(name), not disabled, visible, inside_x and inside_y, hit, selected,
                              details[1], *titles, details[4], inside_x, inside_y])
+        # A centre hit on a row says nothing about an overlay on the picker.
+        # Use its own unique, name-bound box/surface from this evaluation.
+        picker = rules.one([i for i, c in enumerate(controls) if c[0] == rules.CHOICE])
+        actionable = (picker is not None and in_view[picker] and controls[picker][1]
+                      and controls[picker][4] and signals["approver"] == [True, True])
         members = []
         for name, _, text, index in signals["members"]:
             shown = usable = False
             if index is not None:
-                _, _, x, y, w, h = data["boxes"][index]
                 item = controls[index]
-                shown = (item[2] and x < data["width"] and y < data["height"] and x+w > 0 and y+h > 0)
-                usable = shown and item[1] and item[4] and signals["approver"] == [True, True]
+                shown = in_view[index]
+                usable = shown and item[1] and item[4] and actionable
             members.append([self.control(name), self.displayed(text), index, shown, usable])
         # A comparison of two observed fields must not collapse different
         # unknown strings to the same symbolic "other". Do not compare whole

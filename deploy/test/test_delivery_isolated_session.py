@@ -11,7 +11,8 @@ from test_delivery_isolated_catalog import model
 from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
 from isolated import actions, business, directory, field, policy, preparation, store
-from test_delivery_isolated_business import definition, loading_frame, member_frame, synthetic_entry
+from test_delivery_isolated_business import (controlled_frames, controlled_packet, controlled_reply, definition,
+                                             loading_frame, member_frame, synthetic_entry)
 
 
 def activation(issue):
@@ -337,6 +338,66 @@ class Reopen(unit.Offline):
                         self.assertIs(checks["view/3:approver.choices"], issue == "usable")
                     else:
                         self.assertEqual(checks["change/release-1.loading"], "on-off")
+
+    def test_precommitted_cross_frame_and_usable_sets_match_the_same_original_on_reopen(self):
+        for n, issue in ((13, "plain"), (14, "stale"), (13, "missing"), (30, "plain"),
+                         (39, "plain"), (30, "covered"), (39, "covered"), (39, "conflict"),
+                         (30, "retained"), (39, "retained"), (39, "missing-hit")):
+            with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
+                    patch.object(field, "directory_step", return_value=dict(number=n)), \
+                    patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+                self.root = Path(scratch).resolve()
+                self.calls, self.originals = [], {}
+                job = self.job(n)
+                step = self.rows[n-1]
+                d = business.definition_for(job.ctx.plan, step["probe"], step["parameters"])
+                spec = controlled_packet(d, compare_hits=issue not in ("retained", "missing-hit"))
+                spec["record_only"]["inspector"] = self.freeze["inspector"]
+                self.freeze["retention"][n-1] = spec["record_only"]
+                expected = business.expectation(definition=d, predicates=spec)
+
+                def amend(s):
+                    frames = controlled_frames(s)
+                    if issue == "stale":
+                        loading_frame(frames["release-0"])
+                    elif issue == "missing":
+                        del frames["release-1"]["signals"]["loading"]
+                    elif issue in ("covered", "retained"):
+                        frames["release-1"]["surfaces"][0][2] = False
+                    elif issue == "missing-hit":
+                        frames["release-1"]["surfaces"][0][2] = None
+                    elif issue == "conflict":
+                        frames["release-1"]["surfaces"][0][0] = ui.APPROVER+"option-3"
+                    s.reanchor()
+
+                self.amend_frame = amend
+                reply = field.perform(job)
+                facts = store.Facts(self.root, job.accepted["request"]).load()
+                field.wait(job, 1)
+                self.assertEqual(reply, field.original(job))
+                self.assertEqual(reply, field.verify(job))
+                with self.assertRaises(Blocked):
+                    field.perform(job)
+                self.assertEqual(self.calls, [n])
+                self.assertEqual(self.audit["database"]["writes"], [])
+                self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+                if issue in ("missing", "conflict", "missing-hit"):
+                    self.assertEqual(reply["outcome"], "unknown")
+                    self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
+                    continue
+                self.assertEqual(reply["data"]["outcome"], "observed")
+                inspection = business.judge(definition=d, predicates=spec, frozen=expected, key=facts.key[7:],
+                                            raw=facts.raw("events"), result=facts.get("response"), site=SITE)
+                self.assertEqual(inspection["actual"], reply["data"]["actual"])
+                self.assertIs(inspection["matched"], issue in ("plain", "retained"))
+                self.assertEqual(inspection["checks"], facts.get("business")["checks"])
+                if issue == "covered":
+                    self.assertEqual(inspection["differences"], ["presentation/release-1.available"])
+                if issue == "retained":
+                    self.assertEqual(inspection["recorded"]["presentation/release-1.available"], "empty")
+                    self.assertEqual(inspection["checks"]["presentation/release-1.choices"], "current")
+                if issue == "stale":
+                    self.assertEqual(inspection["differences"], ["window/obsolete.unaffected"])
 
     def test_removed_scope_never_reclassifies_a_measured_key_on_reopen(self):
         spec = synthetic_entry()

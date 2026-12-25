@@ -1,11 +1,12 @@
 """Pre-run synthetic assertions and reconstruction from one sealed synthetic stream."""
 from copy import deepcopy
 from types import SimpleNamespace
-from urllib.parse import parse_qs
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_directory as sample
-from test_delivery_isolated_observations import Stream, VERSION, raw, settings, ui, a
+from test_delivery_isolated_observations import Stream, VERSION, raw, settings, ui, a, fixture_reply
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
 from isolated import business, directory, scenarios
 
@@ -62,7 +63,419 @@ def loading_frame(frame, visible=True):
                             messages=[[None, visible, "Loading..."]], message_nodes=[["P", True]], loading=[0])
 
 
+def controlled_packet(d, *, compare_hits=True):
+    """Independent synthetic comparison, constructed before there is a stream."""
+    p = d["parameters"]
+    packet = synthetic_packet(d)
+    record = set(business.predicates_for(definition=d)["recordable"])
+    if p["number"] in scenarios.BROWSE:
+        record.remove("window/latest.applied")
+    else:
+        latest = None
+        for point in p["states"]:
+            if point == "release-"+str(len(p["order"])-1):
+                latest = p["variants"][-1]
+            for suffix in ("error", "diagnostic"):
+                packet["checks"]["state/"+point+"."+suffix] = latest == suffix
+            for suffix in ("choices", "available"):
+                if suffix == "available" and not compare_hits:
+                    continue
+                name = "presentation/"+point+"."+suffix
+                record.remove(name)
+                packet["checks"][name] = "current" if latest == "ok" else "empty"
+    return retain(packet, *record)
+
+
+def controlled_reply(path, cat, data, **kwargs):
+    """Test-owned upstream for the browse and all-success candidate programs."""
+    u = urlsplit(path)
+    query = parse_qs(u.query)
+    if u.path == a.OPTIONS:
+        page = int(query["page"][0])
+        ranks = range(20*(page-1)+1, 20*page+1)
+        if "q" in query:
+            ranks = [101 if query["q"] == [cat.label(101)] else 999]
+        items = [dict(external_id=cat.dept(i), name=cat.label(i), display_path=cat.path(i)) for i in ranks]
+        return dict(code=200, data=dict(items=items, page=page, page_size=20, total=1 if "q" in query else 1000))
+    if u.path == a.CANDIDATES:
+        people = [(1, "a"), (2, "peer")] if query["department_external_id"] == [cat.dept(3)] else [(3, "b")]
+        return dict(code=200, data=dict(items=[dict(directory_member_external_id="member-"+cat.key+name,
+                    display_name="Person "+cat.key+name, representative=i != 2, user_id=i,
+                    email=cat.account(name)+"@example.com") for i, name in people]))
+    return fixture_reply(path, cat, data, **kwargs)
+
+
+def departments(s, f, ranks):
+    for rank in ranks:
+        key = ui.PICKER+"option-"+s.cat.dept(rank)
+        text = s.cat.path(rank)+" "+s.cat.dept(rank)
+        f["signals"]["options"].append([key, True, text])
+        f["options"].append(text)
+        f["boxes"].append([key, False, 10, 20, 200, 32])
+        f["surfaces"].append([key, "visible", True, "false"])
+        f["signals"]["details"].append([key, "option", None, None, None, 200, 200, 32, 32])
+
+
+def member(s, f, generation, person, *, hidden=False):
+    suffix = ("a", "peer", "b")[person-1]
+    key = ui.APPROVER+"option-"+str(person)
+    text = s.cat.marker(s.n, generation)+" Person "+s.cat.key+suffix+" · "+s.cat.account(suffix)+"@example.com"
+    if person != 2:
+        text += " · Representative"
+    f["signals"]["members"].append([key, not hidden, text, None if hidden else len(f["boxes"])])
+    f["fullChoices"].append(text)
+    if not hidden:
+        f["choices"].append(text)
+        f["boxes"].append([key, False, 10, 60+person*40, 160, 32])
+        f["surfaces"].append([key, "visible", True, "false"])
+        f["signals"]["details"].append([key, "option", None, None, None, 160, 160, 32, 32])
+
+
+def controlled_frames(s):
+    """Supply complete, independent synthetic frames in the recorded delivery order."""
+    frames = {}
+    latest = len(s.p["order"])
+    received = False
+    for event in s.rows:
+        if event["event"] not in ("view", "state"):
+            continue
+        f = event["state"]
+        point = event.get("point") or "view:"+event["name"]
+        frames[point] = f
+        received |= point == "release-"+str(latest-1)
+        if s.n in scenarios.BROWSE:
+            if point == "view:open":
+                departments(s, f, range(1, 21))
+            elif received:
+                departments(s, f, [999])
+        elif point in s.p["states"] or point in ("settled", "view:deliver"):
+            key = ui.APPROVER+"select"
+            f["label"] = s.cat.path(4 if latest == 2 else 3)
+            f["signals"]["approver"] = [True, received]
+            f["boxes"].append([key, not received, 10, 20, 160, 32])
+            f["surfaces"].append([key, "visible", True, None])
+            f["signals"]["details"].append([key, "combobox", None, None, None, 160, 160, 32, 32])
+            if received:
+                for person in ([3] if latest == 2 else [1, 2]):
+                    member(s, f, latest, person)
+    s.reanchor()
+    return frames
+
+
+def controlled_stream(n):
+    with patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+        s = Stream(n)
+    return s, controlled_frames(s)
+
+
 class Business(unit.Offline):
+    def test_scoped_program_keeps_each_issued_and_release_sample_without_forcing_geometry(self):
+        source, refs = sample.encode(sample.documents())
+        inputs = dict(originals=source, references_by_name=refs)
+        plan = directory.read_actions(**inputs)
+        packets, count = [], 0
+        for d in plan["definitions"]:
+            p = d["parameters"]
+            if p["number"] in scenarios.SERIES:
+                schema = business.predicates_for(definition=d)
+                scope = controlled_packet(d, compare_hits=False)["record_only"]
+                for point in p["states"]:
+                    count += 1
+                    core = {k for k in schema["checks"] if k.startswith("state/"+point+".")}
+                    self.assertEqual({k.split(".")[-1] for k in core}, {
+                        "target", "approver", "no-selection", "error", "diagnostic", "choices", "marker"})
+                    self.assertFalse(core.intersection(schema["recordable"]))
+                    name = "presentation/"+point+".choices"
+                    self.assertIn(["dom/"+point+".choices", name], schema["coverage"])
+                    self.assertIn("presentation/"+point+".available", scope["relations"])
+                    with self.assertRaisesRegex(Blocked, "invalid-record-only"):
+                        business.retained(schema, dict(scope, relations=sorted([*scope["relations"], name])))
+            packets.append(controlled_packet(d, compare_hits=False) if p["number"] in scenarios.BROWSE or
+                           p["number"] in scenarios.SERIES else synthetic_packet(d))
+        red = deepcopy(packets[1])
+        red["checks"]["entry.clicked"] = "legacy"
+        result = business.compile_predicates(**inputs, candidate=packets, red=red)
+        self.assertEqual([row["stable_id"] for row in result["steps"]],
+                         [d["stable_id"] for d in plan["definitions"]])
+        self.assertEqual((len(result["steps"]), len(scenarios.SERIES), count), (216, 180, 702))
+        self.assertEqual([sum(row["kind"] == kind for row in plan["listing"])
+                          for kind in ("item", "race-state", "aux")], [210, 702, 6])
+        self.assertIsNone(plan["observed"])
+        rows, binding, _ = sample.sample()
+        program = directory.bind(binding, rows)
+        oracle = dict(selection=result["selection"], cases=[dict(steps=result["steps"])],
+                      red=dict(defect=result["defect"]), inspector=fingerprint("synthetic-inspector"))
+        scopes = business.freeze_selection(oracle, program)
+        frozen = dict(directory=program, inspector=oracle["inspector"], retention=scopes)
+        business.verify_scopes(frozen)
+        for number, name in ((13, "window/latest.applied"), (30, "presentation/issued.choices"),
+                             (39, "state/release-1.approver")):
+            with self.subTest(number=number):
+                idx = number - 1
+                forged = deepcopy(oracle)
+                row = forged["selection"]["steps"][idx]
+                row["record_only"]["relations"] = sorted([*scopes[idx]["relations"], name])
+                forged["cases"][0]["steps"][idx]["expect"] = fingerprint(row)
+                with self.assertRaisesRegex(Blocked, "invalid-record-only"):
+                    business.freeze_selection(forged, program)
+                moved = deepcopy(frozen)
+                moved["retention"][idx] = row["record_only"]
+                with self.assertRaisesRegex(Blocked, "invalid-record-only"):
+                    business.verify_scopes(moved)
+
+    def comparison(self, n, spec=None):
+        d = definition(n)
+        if spec is None:
+            spec = controlled_packet(d)
+        frozen = business.expectation(definition=d, predicates=spec)
+
+        def compare(s):
+            s.reanchor()
+            return business.judge(definition=d, predicates=spec, frozen=frozen, raw=raw(s.rows),
+                                  key=s.key, result=s.result, site=s.site)
+        return compare
+
+    def test_all_browse_orders_can_bind_the_window_instead_of_both_render_ticks(self):
+        for n in scenarios.BROWSE:
+            with self.subTest(n=n):
+                d = definition(n)
+                schema = business.predicates_for(definition=d)
+                spec = controlled_packet(d)
+                held = set(spec["record_only"]["relations"])
+                self.assertTrue(all(k in held for k in schema["checks"]
+                                    if k.startswith(("state/release-", "change/release-"))))
+                self.assertEqual([set(g)-held for g in schema["coverage"]], [{"window/latest.applied"}]*2)
+                for key in ("window/latest.applied", "window/obsolete.unaffected", "window/latest.visible"):
+                    with self.assertRaises(Blocked):
+                        business.expectation(definition=d, predicates=retain(synthetic_packet(d), *held, key))
+                compare = self.comparison(n, spec)
+                s, frames = controlled_stream(n)
+                first = compare(s)
+                self.assertTrue(first["matched"], first["differences"])
+                # An unconstrained intermediate frame can be genuinely different.
+                for frame in frames.values():
+                    frame["pager"] = "anonymous page"
+                again = compare(s)
+                self.assertTrue(again["matched"])
+                self.assertEqual(first["actual"], again["actual"])
+                self.assertNotEqual(first["events"], again["events"])
+                self.assertEqual(set(again["recorded"]), held)
+                if s.p["order"][-1] == 1:
+                    # Latest receipt (last here) need not already be painted.
+                    latest = frames["release-1"]
+                    for rows in (latest["boxes"], latest["surfaces"], latest["options"],
+                                 latest["signals"]["options"], latest["signals"]["details"]):
+                        rows.clear()
+                    deferred = compare(s)
+                    self.assertTrue(deferred["matched"])
+                    self.assertFalse(deferred["recorded"]["state/release-1.target"])
+                del frames["release-"+str(s.p["order"][0])]["signals"]["loading"]
+                with self.assertRaises(Blocked):
+                    compare(s)
+
+    def test_browse_window_catches_transient_regression_even_with_a_correct_final_frame(self):
+        for n, point, change in ((13, "release-0", "query"), (14, "release-0", "loading"),
+                                  (15, "release-0", "error"), (16, "release-0", "pager"),
+                                  (17, "release-0", "page"), (18, "release-0", "disabled"),
+                                  (19, "settled", "loading"), (20, "view:issue-1", "page"),
+                                  (14, "issued", "early"), (13, "pending-1", "mixed"),
+                                  (16, "release-0", "panel"), (19, "release-0", "panel"),
+                                  (18, "settled", "withdrawn"), (20, "view:deliver", "withdrawn")):
+            with self.subTest(n=n, point=point, change=change):
+                compare = self.comparison(n)
+                s, frames = controlled_stream(n)
+                f = frames[point]
+                if change == "loading":
+                    loading_frame(f)
+                elif change == "error":
+                    f["signals"]["alerts"].append([None, True, "Isolated controlled failure"])
+                elif change == "panel":
+                    key = ui.PICKER+"error"
+                    f["errorText"] = "another failure"
+                    f["boxes"].append([key, False, 0, 0, 40, 50])
+                    f["surfaces"].append([key, "visible", True, None])
+                    f["signals"]["details"].append([key, None, None, None, None, 40, 40, 50, 50])
+                elif change in ("early", "page", "mixed"):
+                    departments(s, f, {"early": [999], "page": [37], "mixed": [3, 999]}[change])
+                elif change == "withdrawn":
+                    for rows in (f["boxes"], f["surfaces"], f["options"], f["signals"]["options"],
+                                 f["signals"]["details"]):
+                        rows.clear()
+                else:
+                    f[change] = True if change == "disabled" else "another value"
+                verdict = compare(s)
+                self.assertFalse(verdict["matched"])
+                self.assertTrue(any(k.startswith("window/") for k in verdict["differences"]))
+                self.assertEqual("window/latest.visible" in verdict["differences"], point == "view:deliver")
+                if change in ("early", "mixed"):
+                    self.assertIn("window/latest.applied", verdict["differences"])
+                    self.assertIn("window/obsolete.unaffected", verdict["differences"])
+
+    def test_unexposed_members_never_supply_a_displayed_marker_or_replace_missing_evidence(self):
+        d = definition(30)
+        spec = controlled_packet(d)
+        point = "release-1"
+        for name in ("choices", "available"):
+            spec["checks"]["presentation/"+point+"."+name] = "empty"
+        # Current service marker, but no displayed marker, must be explicitly bound.
+        shown = self.comparison(30, deepcopy(spec))
+        spec["checks"]["state/"+point+".marker"] = "none"
+        closed = self.comparison(30, spec)
+        s, frames = controlled_stream(30)
+        f = frames[point]
+        f["surfaces"][1][1:3] = ["hidden", False]
+        f["signals"]["members"][0][1] = False
+        self.assertEqual(shown(s)["differences"], ["state/release-1.marker"])
+        self.assertTrue(closed(s)["matched"])
+        f["signals"]["members"].clear()
+        with self.assertRaises(Blocked):
+            closed(s)
+
+    def test_bound_member_sets_are_distinct_without_hiding_a_stale_display(self):
+        for n in (30, 39, 48):
+            with self.subTest(n=n):
+                d = definition(n)
+                checked = controlled_packet(d)
+                complete = retain(synthetic_packet(d), *(name for name in checked["record_only"]["relations"]
+                                  if not name.startswith("dom/")))
+                complete["checks"].update(checked["checks"])
+                compare, strict = self.comparison(n, checked), self.comparison(n, complete)
+                s, frames = controlled_stream(n)
+                self.assertTrue(strict(s)["matched"])
+                before = compare(s)
+                self.assertTrue(before["matched"])
+                i = s.p["order"][-1]
+                point = "release-"+str(i)
+                frame = frames[point]
+                member(s, frame, 1, 1, hidden=True)
+                retained = compare(s)
+                self.assertTrue(retained["matched"])
+                self.assertEqual(retained["actual"], before["actual"])
+                self.assertNotEqual(retained["projection"], before["projection"])
+                key = "dom/"+point+".choices"
+                self.assertEqual(retained["recorded"][key], "other")
+                self.assertFalse(retained["recorded"]["change/settled.same-members"])
+                self.assertTrue(retained["recorded"]["change/settled.same-visible"])
+                self.assertTrue(retained["recorded"]["change/settled.same-available"])
+                self.assertEqual(strict(s)["differences"], [key])
+                member(s, frame, 1, 1)
+                frame["surfaces"][-1][2] = False
+                exposed = compare(s)
+                self.assertFalse(exposed["matched"])
+                self.assertFalse(exposed["checks"]["state/"+point+".choices"])
+                self.assertIn("state/"+point+".marker", exposed["differences"])
+                self.assertEqual(exposed["checks"]["presentation/"+point+".available"], "current")
+
+    def test_dormant_marker_needs_an_actual_delivery_to_its_owner(self):
+        for n, person, point in ((39, 1, "release-1"), (30, 3, "release-1"), (30, 1, "issued")):
+            with self.subTest(n=n, person=person, point=point):
+                compare = self.comparison(n, controlled_packet(definition(n), compare_hits=False))
+                s, frames = controlled_stream(n)
+                member(s, frames[point], 1, person, hidden=True)
+                self.assertEqual(compare(s)["differences"], ["state/"+point+".choices"])
+
+    def test_displayed_subsets_are_typed_and_bound_to_the_current_people_and_generation(self):
+        d = definition(48)
+        spec = controlled_packet(d)
+        spec["checks"]["presentation/release-2.available"] = "peer"
+        compare = self.comparison(48, spec)
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        f["surfaces"][1][2] = False
+        observed = compare(s)
+        self.assertTrue(observed["matched"], observed["differences"])
+        self.assertEqual(observed["checks"]["presentation/release-2.choices"], "current")
+        self.assertEqual(observed["recorded"]["dom/release-2.choices"], "current")
+        self.assertFalse(observed["recorded"]["change/settled.same-available"])
+        self.assertTrue(observed["recorded"]["change/settled.same-visible"])
+        f["surfaces"][1][2] = True
+        f["boxes"][2][1] = True
+        self.assertEqual(compare(s)["differences"], ["presentation/release-2.available"])
+        f["boxes"][2][1] = False
+        for line in (f["boxes"][2], f["surfaces"][2], f["signals"]["details"][2],
+                     f["signals"]["members"][1]):
+            line[0] = ui.APPROVER+"option-02"
+        self.assertIn("state/release-2.choices", compare(s)["differences"])
+
+    def test_picker_and_row_require_their_own_hits_and_names(self):
+        for n in (30, 39):
+            compare = self.comparison(n)
+            for issue in ("picker", "row", "both", "disabled", "zero", "outside", "foreign", "duplicate"):
+                with self.subTest(n=n, issue=issue):
+                    s, frames = controlled_stream(n)
+                    f = frames["release-1"]
+                    if issue in ("picker", "both"):
+                        f["surfaces"][0][2] = False
+                    if issue in ("row", "both"):
+                        f["surfaces"][1][2] = False
+                    if issue == "disabled":
+                        f["boxes"][0][1] = True
+                        f["signals"]["approver"][1] = False
+                    if issue == "zero":
+                        f["boxes"][0][4] = 0
+                    if issue == "outside":
+                        f["boxes"][0][2] = f["width"]
+                    if issue == "foreign":
+                        f["surfaces"][0][0] = f["surfaces"][1][0]
+                    if issue == "duplicate":
+                        for rows in (f["boxes"], f["surfaces"], f["signals"]["details"]):
+                            rows.append(rows[0][:])
+                    if issue in ("foreign", "duplicate"):
+                        with self.assertRaises(Blocked):
+                            compare(s)
+                        continue
+                    judged = compare(s)
+                    key = "presentation/release-1."
+                    self.assertFalse(judged["matched"])
+                    self.assertEqual(judged["checks"][key+"choices"], "current")
+                    self.assertEqual(judged["checks"][key+"available"], "empty")
+                    self.assertEqual([c[4] for c in judged["values"]["state/release-1"]["controls"]],
+                                     [r[2] for r in f["surfaces"]])
+
+    def test_geometry_can_be_recorded_without_exempting_display_controls_or_evidence(self):
+        for n in (30, 39):
+            d = definition(n)
+            packet = controlled_packet(d, compare_hits=False)
+            compare = self.comparison(n, packet)
+            name = "presentation/release-1."
+            for issue in ("picker", "row", "disabled", "hidden", "wrong-name", "no-hit"):
+                with self.subTest(n=n, issue=issue):
+                    s, frames = controlled_stream(n)
+                    first = compare(s)
+                    self.assertTrue(first["matched"])
+                    f = frames["release-1"]
+                    if issue in ("picker", "row"):
+                        f["surfaces"][int(issue == "row")][2] = False
+                    elif issue == "disabled":
+                        f["signals"]["approver"][1] = False
+                        f["boxes"][0][1] = True
+                    elif issue == "hidden":
+                        f["surfaces"][1][1:3] = ["hidden", False]
+                        f["signals"]["members"][0][1] = False
+                    else:
+                        if issue == "wrong-name":
+                            f["surfaces"][0][0] = f["surfaces"][1][0]
+                        else:
+                            f["surfaces"][0][2] = None
+                        with self.assertRaises(Blocked):
+                            compare(s)
+                        continue
+                    after = compare(s)
+                    self.assertEqual(first["recorded"][name+"available"], "current")
+                    self.assertEqual(after["recorded"][name+"available"], "empty")
+                    self.assertNotEqual(first["projection"], after["projection"])
+                    if issue in ("picker", "row"):
+                        self.assertTrue(after["matched"])
+                        self.assertEqual(first["actual"], after["actual"])
+                    elif issue == "disabled":
+                        self.assertIn("state/release-1.approver", after["differences"])
+                    else:
+                        self.assertIn(name+"choices", after["differences"])
+            scoped = packet["record_only"]
+            missing = [k for k in scoped["relations"] if k != name+"available"] + [name+"choices"]
+            with self.assertRaisesRegex(Blocked, "invalid-record-only"):
+                business.retained(business.predicates_for(definition=d), dict(scoped, relations=sorted(missing)))
+
     def test_projection_owns_each_scope_even_when_callers_share_lists(self):
         rows, bundle, _ = sample.sample()
         inputs = dict(originals={k: v.encode() for k, v in bundle["originals"].items()},
@@ -444,14 +857,17 @@ class Business(unit.Offline):
         self.assertTrue(checks["change/release-0.same-pager"])
 
     def test_member_dom_visibility_and_usability_are_not_interchangeable(self):
-        for issue in ("usable", "hidden", "disabled", "covered", "offscreen", "detached", "different-id"):
+        for issue in ("usable", "hidden", "disabled", "covered", "picker-covered", "offscreen", "detached",
+                      "different-id"):
             with self.subTest(issue=issue):
                 s = Stream(25)
                 frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["name"] == "approver")
-                member_frame(s, frame, shown=issue not in ("hidden", "detached"), hit=issue == "usable",
+                member_frame(s, frame, shown=issue not in ("hidden", "detached"), hit=issue in ("usable", "picker-covered"),
                              disabled=issue == "disabled")
                 if issue == "offscreen":
                     frame["boxes"][1][2] = frame["width"]
+                elif issue == "picker-covered":
+                    frame["surfaces"][0][2] = False
                 elif issue == "detached":
                     frame["signals"]["members"][0][3] = None
                     frame["choices"].clear()
@@ -466,7 +882,8 @@ class Business(unit.Offline):
                 values = proof["values"]["view/3:approver"]
                 self.assertEqual(len(values["members"]), 1)
                 self.assertEqual(len(values["candidates"]), 1)
-                self.assertIs(proof["checks"]["view/3:approver.choices"], issue in ("usable", "disabled", "covered"))
+                self.assertIs(proof["checks"]["view/3:approver.choices"],
+                              issue in ("usable", "disabled", "covered", "picker-covered"))
                 self.assertIs(proof["checks"]["view/3:approver.available"], issue == "usable")
 
     def test_hidden_approver_generation_does_not_establish_visible_delivery(self):

@@ -271,8 +271,10 @@ def signals(state):
         elif name == "quota-reset-unmatched-representatives":
             require(value["diagnostic"] and value["diagnostic"][:2] == [name, surface[1] == "visible"],
                     "conflicting-directory-diagnostic")
+    selectors = sum(b[0] == ui.APPROVER+"select" for b, _, _ in controls)
+    require(selectors <= 1, "ambiguous-directory-approver")
     if picker and picker[0]:
-        require(any(b[0] == ui.APPROVER+"select" for b, _, _ in controls), "unboxed-directory-approver")
+        require(selectors == 1, "unboxed-directory-approver")
     if value["diagnostic"] and value["diagnostic"][1]:
         require(any(b[0] == "quota-reset-unmatched-representatives" for b, _, _ in controls),
                 "unboxed-directory-diagnostic")

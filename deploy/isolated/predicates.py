@@ -12,6 +12,7 @@ OPTION = ui.PICKER + "option-"
 FIRST_OPTION = "first-option"
 SEARCH = ui.PICKER + "search"
 CHOICE = ui.APPROVER + "select"
+CANDIDATE_RANKS = (3, 4, 3)
 BOOLEAN = (True, False)
 REQUIRED = (True,)
 
@@ -93,14 +94,19 @@ def offered(frame, ranks, source="A"):
         tokens == [department(i, source)[2], d] for i, (d, tokens) in zip(ranks, shown))
 
 
+def member_roles(rank, source="A"):
+    if source == "B":
+        return ("other",)
+    return {3: ("rep", "peer"), 4: ("second",), 101: ("rep",), 999: ("rep",)}.get(rank, ())
+
+
 def membership(data, rank, source="A", generation=None):
     if type(data) is not list or len(data) != 3 or data[0] != 200:
         return False
     if rank == 5:
         return (not data[1] and len(data[2]) == 1 and data[2][0][0] == "member:missing"
                 and (not generation or data[2][0][3] == [generation]))
-    roles = ["other"] if source == "B" else {3: ["rep", "peer"], 4: ["second"],
-                                            101: ["rep"], 999: ["rep"]}.get(rank, [])
+    roles = member_roles(rank, source)
     if data[2] or len(data[1]) != len(roles):
         return False
     for (member, uid, representative, display, email), role in zip(data[1], roles):
@@ -112,6 +118,13 @@ def membership(data, rank, source="A", generation=None):
 
 def page_ranks(page):
     return range(20*(page-1)+1, 20*page+1)
+
+
+def browse_page(profile, index):
+    page = 3 if profile["number"] == 23 else 2 if not index and profile["race"] == "page" else 1
+    if page > 1:
+        return page, page_ranks(page), 1000
+    return page, [999 if index else 101], 1
 
 
 def selected(reply, rank, source="A"):
@@ -137,9 +150,18 @@ def candidates(reply, rank, source="A"):
     return bool(reply and reply[3] == {"source_id": [source], "department_external_id": [f"D{rank}"]})
 
 
-def markers(frame):
-    values = [frame["selected"], frame["diagnostic"], *frame["choices"], *frame["candidates"]]
-    return sorted({s for row in values if row for s in row if s.startswith("G") and s[1:].isdecimal()})
+def generation_tags(text):
+    return {s for s in text if s.startswith("G") and s[1:].isdecimal()}
+
+
+def markers(frame, *, include_hidden=False):
+    # A dormant option is neither the selection nor a displayed generation.
+    values = [frame["selected"], *frame["choices"]]
+    if include_hidden:
+        values.extend([frame["diagnostic"], *frame["candidates"]])
+    else:
+        values.extend(text for name, _, shown, text in frame["notices"] if name == "diagnostic" and shown)
+    return sorted({s for row in values if row for s in generation_tags(row)})
 
 
 def messages(frame, *names):
@@ -148,6 +170,15 @@ def messages(frame, *names):
     if error and error[2]:
         values.append(frame["error"])
     return any(word in names for tokens in values if tokens for word in tokens)
+
+
+def picker_error(frame):
+    # The picker also exposes a named error panel. An unfamiliar message
+    # inside that panel must not make an observed error disappear.
+    key = ui.PICKER+"error"
+    return (any(c[0] == key and c[2] for c in frame["controls"])
+            or any(k == key and shown for _, k, shown, _ in frame["notices"])
+            or messages(frame, "load-error", "controlled-error"))
 
 
 def members_displayed(frame, roles):
@@ -169,13 +200,19 @@ def option_roles(frame):
         c[8] and tokens and c[8] == tokens[0] for c, (_, tokens) in zip(rows, options(frame)))
 
 
-def identities(frame, rank, generation, position=None):
-    """Match the requested DOM, visible or usable subset, including node identity."""
-    roles = ["rep", "peer"] if rank == 3 else ["second"]
-    rows = frame[{None: "candidates", 3: "choices", 4: "available"}[position]]
-    return member_ids(frame, roles, position) and len(rows) == len(roles) and all(
-        text == [generation, "person:"+role, "email:"+role] + ([] if role == "peer" else ["representative"])
-        for role, text in zip(roles, rows))
+def member_set(frame, position, roles, generation):
+    """Classify one ordered set, never inferring an option from the response alone."""
+    index = {"dom": None, "choices": 3, "available": 4}[position]
+    rows = [(m[0], m[1]) for m in frame["members"] if index is None or m[index]]
+    if not rows:
+        return "empty"
+    expected = [(ui.APPROVER+"option-"+role, [generation, "person:"+role, "email:"+role]
+                 + ([] if role == "peer" else ["representative"])) for role in roles]
+    if rows == expected:
+        return "current"
+    if len(rows) == 1 and rows[0] in expected:
+        return roles[expected.index(rows[0])]
+    return "other"
 
 
 class Catalog:
@@ -365,15 +402,13 @@ class Catalog:
 
         self.add(key+".arrival", lambda: item()[:2] == [p["order"].index(i)+1, variant])
         if p["race"] == "candidate":
-            rank = (3, 4, 3)[i]
+            rank = CANDIDATE_RANKS[i]
             self.add(key+".upstream", lambda: membership(item()[2], rank))
             if variant != "error":
                 self.add(key+".delivered", lambda: membership(item()[3], 5 if variant == "diagnostic" else rank,
                                                              generation=f"G{g}"))
         else:
-            page = 3 if self.n == 23 else 2 if not i and p["race"] == "page" else 1
-            ranks = page_ranks(page) if page > 1 else [999 if i else 101]
-            total = 1000 if page > 1 else 1
+            page, ranks, total = browse_page(p, i)
             self.add(key+".upstream", lambda: page_reply([200, item()[2]], page, ranks, total))
             if variant == "real":
                 self.add(key+".delivered", lambda: item()[2] == item()[3])
@@ -392,10 +427,11 @@ class Catalog:
             self.add(key+"."+name, lambda: reader(frame()), allowed, recordable=intermediate)
 
         if latest is None:
-            check("quiet", lambda f: not markers(f) and not f["diagnostic"] and not f["error"], REQUIRED)
+            check("quiet", lambda f: not markers(f, include_hidden=True)
+                  and not f["diagnostic"] and not f["error"], REQUIRED)
             return
         if self.p["race"] == "candidate":
-            rank = (3, 4, 3)[latest]
+            rank = CANDIDATE_RANKS[latest]
             current = f"G{latest+1}"
             kind = self.p["variants"][latest] if latest in released else "pending"
             check("target", lambda f: f["label"] == f"P{rank}", REQUIRED)
@@ -404,20 +440,44 @@ class Catalog:
             check("error", lambda f: messages(f, "candidates-error", "controlled-error"))
             check("diagnostic", lambda f: bool(f["diagnostic"] and current in f["diagnostic"] and any(
                 name == "diagnostic" and shown for name, _, shown, _ in f["notices"])))
-            check("choices", lambda f: identities(f, rank, current) if kind == "ok" else not f["candidates"],
-                  REQUIRED)
-            for subset, index in (("choices", 3), ("available", 4)):
-                def offered_members():
-                    if not frame()[subset]:
-                        return "empty"
-                    return ("current" if kind == "ok" and identities(frame(), rank, current, index)
-                            else "other")
+            roles = ()
+            subsets = ("empty",)
+            if kind == "ok":
+                roles = member_roles(rank)
+                subsets += ("current",)
+                if len(roles) > 1:
+                    subsets += roles
 
-                self.add("presentation/"+key[6:]+"."+subset, offered_members, ("empty", "current"),
-                         recordable=True)
-            check("marker", lambda f: "none" if not markers(f) else
-                  "current" if markers(f) == [current] else "stale:" + ",".join(markers(f)),
-                  ("current",) if kind in ("ok", "diagnostic") else ("none",))
+            def members(position):
+                return member_set(frame(), position, roles, current)
+
+            def attributable(f):
+                # A dormant row may outlive a previously delivered generation,
+                # but cannot bear the mark of a still-held or failed response.
+                owners = {f"G{i+1}": {ui.APPROVER+"option-"+r for r in member_roles(CANDIDATE_RANKS[i])}
+                          for i in released if self.p["variants"][i] == "ok"}
+                for name, text, *_ in f["members"]:
+                    tags = generation_tags(text)
+                    if len(tags) > 1 or any(name not in owners.get(g, ()) for g in tags):
+                        return False
+                # A covered or disabled displayed row is still a displayed row.
+                return all(members(k) in subsets for k in ("choices", "available"))
+
+            check("choices", attributable, REQUIRED)
+            point = key.split("/")[1]
+            self.add("dom/"+point+".choices", lambda: members("dom"),
+                     ("current",) if roles else ("empty",), recordable=True)
+            for subset in ("choices", "available"):
+                self.add("presentation/"+point+"."+subset, lambda: members(subset), subsets, recordable=True)
+
+            def marker(f):
+                seen = markers(f)
+                if not seen:
+                    return "none"
+                return "current" if seen == [current] else "stale:" + ",".join(seen)
+
+            marker_domain = {"ok": ("current", "none"), "diagnostic": ("current",)}
+            check("marker", marker, marker_domain.get(kind, ("none",)))
         else:
             check("error", lambda f: messages(f, "load-error", "controlled-error"))
             check("query", lambda f: f["query"] == ("N999" if latest else
@@ -497,6 +557,8 @@ class Catalog:
                     and all(self.v[f"state/release-{i}"]["held"] == sorted(j+1 for j in order[pos+1:])
                             for pos, i in enumerate(order)) and not self.v["state/settled"]["held"],
                     "wrong-directory-held-window")
+        if self.n in scenarios.BROWSE:
+            self.browse_effects(order, facts, dict(zip(actions, views)))
         for name in (("error",) if series else ("loading", "error")):
             self.add("all-frames/"+name, lambda: any(facts[name](self.v[k]) for k in all_frames),
                      BOOLEAN, recordable=True)
@@ -510,6 +572,49 @@ class Catalog:
 
                 self.add(f"window/held-{i}."+name, lambda: any(samples()), BOOLEAN, recordable=True)
                 self.add(f"window/held-{i}.throughout-"+name, lambda: all(samples()), BOOLEAN, recordable=True)
+
+    def browse_effects(self, order, facts, views):
+        """Compare the two response lifetimes without prescribing a particular render tick."""
+        if self.v is not None:
+            pending = [self.v["state/pending-1"], self.v[views["issue-1"]], self.v["state/issued"]]
+            arrivals = [self.v[f"state/release-{i}"] for i in order]
+            tail = [self.v["state/settled"], self.v[views["deliver"]]]
+            require(all(f["held"] == [1, 2] for f in pending) and not tail[-1]["held"],
+                    "wrong-directory-held-window")
+            samples = pending + arrivals + tail
+            # A later current delivery can legitimately replace an older view.
+            # If the obsolete response arrived last, include both final reads.
+            stale = [pending[-1], arrivals[0]] if order[0] == 0 else arrivals + tail
+            _, older, _ = browse_page(self.p, 0)
+            _, current, _ = browse_page(self.p, 1)
+
+        def contains(frame, ranks):
+            # A lone stale id or label mixed into an otherwise fresh page
+            # also matters. Do not look only for an exact, entire old page.
+            tokens = {token for i in ranks for token in department(i)}
+            return any(key in tokens or tokens.intersection(text) for key, text in options(frame))
+
+        def unaffected():
+            return (all(read(f) == read(stale[0]) for f in stale[1:] for read in facts.values())
+                    and all(not picker_error(f) and not contains(f, older)
+                            and not (2 in f["held"] and contains(f, current))
+                            and (self.p["race"] != "search" or f["query"] != department(older[0])[1])
+                            for f in samples))
+
+        def applied():
+            # No early, transient or withdrawn attribution to the current
+            # delivery. Check every witnessed sample, not just the last view.
+            seen = False
+            for frame in samples:
+                shown = offered(frame, current)
+                if (shown and 2 in frame["held"]) or (not shown and (seen or contains(frame, current))):
+                    return False
+                seen = shown
+            return seen and facts["options"](pending[-1]) != facts["options"](tail[-1])
+
+        self.add("window/obsolete.unaffected", unaffected)
+        self.add("window/latest.visible", lambda: offered(tail[-1], current))
+        self.add("window/latest.applied", applied, recordable=True)
 
     def browse(self, phase, step, index, source):
         n = self.n
@@ -690,13 +795,20 @@ def domains(params):
     # At least one containment relation for geometry and one actual focus
     # observation after navigating to the trigger must still be judged.
     groups = []
+    if params["number"] in scenarios.SERIES:
+        # Geometry alone cannot stand in for the offered set. When the raw
+        # DOM is evidence only, still require a comparison of displayed rows.
+        # Picker enablement and identity remain mandatory at every sample.
+        for point in params["states"]:
+            groups.append(["dom/"+point+".choices", "presentation/"+point+".choices"])
     if params["number"] in scenarios.BROWSE:
         # The two observation points follow completion order, not generation number.
         first, last = params["order"]
-        groups.append(sorted(k for k in checks if k.startswith((f"state/release-{first}.",
-                                                                 f"change/release-{first}."))))
-        groups.append(sorted(k for k in checks if k.startswith((f"state/release-{last}.", "state/settled.",
-                                                                 f"change/release-{last}."))))
+        for index in (first, last):
+            prefixes = (f"state/release-{index}.", f"change/release-{index}.")
+            if index == last:
+                prefixes += ("state/settled.",)
+            groups.append(sorted(k for k in checks if k.startswith(prefixes) or k == "window/latest.applied"))
     if params["number"] == 23:
         groups.append(["state/release-0.error", "state/settled.error", "window/before-retry.error"])
     if params["number"] == 27:
