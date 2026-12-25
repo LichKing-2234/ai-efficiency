@@ -17,7 +17,7 @@ from .private_order import REVIEWERS, WORKERS, folder, put, suite_for
 from . import public_order
 
 
-def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=True):
+def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=True, strict=False):
     cmd = [group, verb, "--environment", "local", *args, "--json"]
     if full:
         cmd.append("--full")
@@ -27,17 +27,26 @@ def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=Tr
     body = decode(result.stdout)
     if verb == "worker-start":
         return result.returncode, body
+    if strict:
+        require(type(body) is dict and body.get("ok") is True, "native-read-unavailable")
+        require(body.get("error") is None and type(body.get("result")) is dict
+                and body["result"].get("error") is None, "conflicting-native-read")
     require(body["ok"] is True, "native-read-unavailable")
     return body["result"]
 
 
-def binding(ctx):
+def binding(ctx, *, strict=False):
     c = ctx.config
     require(session(os.environ.get("ORCA_AGENT_SESSION_ID")) == session(c["coordinator"]),
             "wrong-orca-coordinator")
     # Only the calling coordinator's own binding is authoritative. A worker
     # with a dispatch on someone else's run normally sees {"run": null}.
-    bound = call(ctx, "run-current", "--from", c["coordinator"])["run"]
+    options = {"strict": True} if strict else {}
+    result = call(ctx, "run-current", "--from", c["coordinator"], **options)
+    if strict:
+        require(type(result.get("run")) is dict and result["run"].get("error") is None
+                and {"id", "consumer_generation"} <= result["run"].keys(), "wrong-orca-run")
+    bound = result["run"]
     require(type(bound) is dict and bound["id"] == c["run"]
             and type(bound["consumer_generation"]) is int and bound["consumer_generation"] == c["generation"],
             "wrong-orca-run")

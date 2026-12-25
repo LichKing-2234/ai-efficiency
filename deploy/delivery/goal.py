@@ -15,6 +15,10 @@ from .private_order import put
 
 EVENTS = ("entrusted", "before-return", "task-exit", "admitted", "blocked", "native", "resume", "timeout")
 READ_ERRORS = (Blocked, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError)
+WORKER_CONFLICTS = {"wrong-goal-dispatch", "changed-goal-dispatch", "conflicting-native-read"}
+SOURCE_CONFLICTS = WORKER_CONFLICTS | {"wrong-goal-task", "goal-link-unresolved", "conflicting-goal-task-status",
+                                      "goal-task-unresolved", "conflicting-goal-exit", "goal-exit-clock-unavailable",
+                                      "invalid-goal-exit", "invalid-worker-time"}
 
 
 def now_ms():
@@ -61,14 +65,20 @@ def verify_proof(ctx, row):
     return proof
 
 
+def bind_terminal(statuses, key, status):
+    if status in ("completed", "failed"):
+        require(statuses.setdefault(key, status) == status, "conflicting-goal-task-status")
+
+
 def projections(ctx, records, *, closing=None, added=(), events=()):
     """Use the same authorized originals for live observation and historical accounting."""
-    sources, identities, clocks, bounds, notices = {}, {}, {}, {}, []
+    sources, identities, clocks, bounds, notices, statuses = {}, {}, {}, {}, [], {}
     scopes = {ref: access.scope(ctx.config, claim, records.get(claim.get("authority")))
               for ref, claim in records.items() if claim["kind"] in facts.WORK}
 
     def bind(dispatch, readings, *, disputed=False, confirmed=False):
         obs = readings[0]
+        bind_terminal(statuses, dispatch, native.task_terminal(obs))
         identity = (obs["identity"], obs["handle"], obs["started"])
         require(identities.setdefault(dispatch, identity) == identity, "changed-goal-dispatch")
         if "handover" in ctx.config:
@@ -91,6 +101,7 @@ def projections(ctx, records, *, closing=None, added=(), events=()):
         ref = entry["ref"]
         obs = access.projected(scopes[ref], entry, records[ref], verify_proof(ctx, entry))
         if obs["state"] == "unlinked":
+            bind_terminal(statuses, coverage.binding(scopes[ref], records[ref]), obs["status"])
             if obs["task_clock"] is not None:
                 # Pin the original Task field without counting it as a
                 # Dispatch exit until the missing linkage is demonstrated.
@@ -126,6 +137,7 @@ def projections(ctx, records, *, closing=None, added=(), events=()):
                 obs = access.projected(scope, item, claim, raw)
                 dispatch = coverage.binding(scope, claim)
                 if obs["state"] == "unlinked":
+                    bind_terminal(statuses, dispatch, obs["status"])
                     # A rejected registration need not have been admitted.
                     # Its Task index can only be corroborated on that binding.
                     if obs["task_clock"] is not None:
@@ -163,8 +175,64 @@ def check_attempts(ctx, manifest, records, sources, attempts):
     return readings
 
 
+def source_reviews(records, observations):
+    """Rebuild coordinator read barriers in journal order, not in terminal-clock order."""
+    pending = {}
+    for obs in observations:
+        row = records[obs["ref"]]
+        if row["kind"] not in facts.WORK or obs.get("index_disputed"):
+            continue
+        key = facts.dispatch_key(row)
+        if "unlinked" in obs:
+            pending[key] = obs
+        elif key in pending and "unlinked" in pending[key]:
+            # A stale linked Task (or a copied previous end) cannot
+            # corroborate an index that explicitly released both links.
+            if "linkage" in obs and native.matches_index(pending[key]["unlinked"], obs["linkage"]):
+                del pending[key]
+        elif "disputed_index" in obs:
+            pending[key] = obs
+        elif "disputed_index" in pending.get(key, {}):
+            continue  # Only a new, consistent cleared index can replace this hold.
+        elif obs.get("reason") in WORKER_CONFLICTS and pending.get(key, {}).get("reason") not in WORKER_CONFLICTS:
+            pending[key] = obs
+        elif obs.get("reason") in SOURCE_CONFLICTS:
+            pending.setdefault(key, obs)
+        elif obs["state"] in facts.ENDED or obs["state"] == "active" or obs.get("reason") in (
+                "goal-capability-revoked", "goal-worker-unavailable"):
+            pending.pop(key, None)
+    return pending
+
+
+def review_timeline(c, records, observations, at, state):
+    """An unrelated executor can make the current gap independent of a disputed source."""
+    pending = source_reviews(records, observations)
+    if not pending:
+        return
+    affected = {ref for ref, r in records.items() if facts.dispatch_key(r) in pending}
+    independent = facts.replay(c, records, [o for o in observations if o["ref"] not in affected], at)
+    # A dispute cannot manufacture missed notices. Keep the gaps that
+    # are the same with and without the uncorroborated intervals.
+    known = set(independent["gaps"])
+    state["gaps"] = [gap for gap in state["gaps"] if gap in known]
+    state["active"], state["waiting"], state["covered"] = (
+        independent["active"], independent["waiting"], independent["covered"])
+    if independent["gap_since"] == state["gap_since"]:
+        return
+    # Keep the previous diagnostic for a changed binding or an already
+    # proven Dispatch end. Never use it to schedule, send or charge a miss.
+    ends = facts.dispatch_ends(records, observations)
+    if all(ends.get(k, {}).get("state") == "exited" and "unlinked" not in o for k, o in pending.items()):
+        state["provisional_since"] = state["gap_since"]
+    elif all(o["reason"] == "changed-goal-dispatch" for o in pending.values()):
+        state["provisional_since"] = max(o["at"] for o in pending.values())
+    state.update(indeterminate=True, pending_coverage=sorted(affected), gap_since=None)
+
+
 def checked_timeline(c, records, observations, at, disputes=(), pending_links=(), pending_inputs=None):
     state = facts.replay(c, records, observations, at)
+    if "supervision" not in c:
+        review_timeline(c, records, observations, at, state)
     limited = "audit_from" in c
     missing = coverage.pending(records, observations, at, all_assignments=limited) if "coverage" in c or limited else []
     if missing:
@@ -252,6 +320,92 @@ def closing_observations(ctx, log, records, closed_at):
     return sorted(seen, key=lambda o: (o["at"], o["state"] != "active"))
 
 
+def coordinator_indexes(ctx, log, claims, seen, bindings, finished):
+    """Pin cleared indexes before the next fallible native call. No caller-supplied witnesses."""
+    observed = [o for o in seen if o["ref"] in claims]
+    pending = source_reviews(claims, observed)
+    statuses = {}
+    for obs in observed:
+        bind_terminal(statuses, facts.dispatch_key(claims[obs["ref"]]), native.task_terminal(obs))
+    try:
+        rows = native.tasks(ctx)
+    except READ_ERRORS as error:
+        rows = error if isinstance(error, Blocked) else Blocked("goal-task-list-unavailable")
+    indexes = {}
+    for ref, claim in claims.items():
+        key = facts.dispatch_key(claim)
+        if key in indexes or bindings.get(key, {}).get("started", claim["at"]) > claim["at"]:
+            continue
+        prior = pending.get(key, {}).get("unlinked")
+        guard = None
+        try:
+            if isinstance(rows, Blocked):
+                # A Task-only end has no independent Dispatch clock to
+                # rely on when the original index can no longer be read.
+                if rows.reason not in SOURCE_CONFLICTS and finished.get(key, {}).get("state") == "task-ended":
+                    raise Blocked("goal-task-unresolved")
+                raise rows
+            task, cleared = native.lookup(ctx.config, rows, claim, known_handle=bindings.get(key, {}).get("handle"))
+            require(cleared or not (prior or "disputed_index" in pending.get(key, {})), "goal-link-unresolved")
+            if key in statuses and task["status"] != statuses[key]:
+                if cleared:
+                    # Retain the fact of reclamation, never the conflicting
+                    # Task value as an established status or exit clock.
+                    index = native.index_notice(ctx.config, claim, task, now_ms())["source"]
+                    if not prior and index != pending.get(key, {}).get("disputed_index"):
+                        guard = dict(reason="conflicting-goal-task-status", disputed_index=index)
+                    raise Blocked("conflicting-goal-task-status")
+                if task["status"] == "dispatched":
+                    require(key not in pending, "conflicting-goal-task-status")
+                else:
+                    require(key in bindings, "conflicting-goal-task-status")
+                    if key not in pending:
+                        guard = dict(reason="conflicting-goal-task-status")
+            if cleared:
+                notice = native.index_notice(ctx.config, claim, task, now_ms())
+                require(not prior or native.matches_index(
+                    prior, dict(index=notice["source"], status=notice["status"])), "goal-link-unresolved")
+                if notice != prior:
+                    guard = dict(reason="goal-link-unresolved", unlinked=notice)
+            indexes[key] = task
+        except READ_ERRORS as error:
+            reason = error.reason if isinstance(error, Blocked) else "wrong-goal-task"
+            indexes[key] = Blocked(reason)
+            if not guard and reason in SOURCE_CONFLICTS and key not in pending:
+                guard = dict(reason=reason)
+        if guard:
+            guard.update(ref=ref, state="unknown", at=now_ms())
+            append(log, "observation", guard)
+            seen.append(guard)
+    return indexes, pending, statuses
+
+
+def record_native(log, seen, prev, snapshot, readings, observed, recheck):
+    """Keep the actual read. A previously known end is a cutoff, not a new witness."""
+    current = readings[-1]
+    if current["state"] == "unknown":
+        if prev and prev["state"] == "unknown" and prev["reason"] == current["reason"]:
+            return
+        if prev and (prev["state"] in facts.ENDED or facts.lost(prev)) and current["reason"] not in SOURCE_CONFLICTS:
+            return  # Mere transport failure cannot contradict an established end.
+    elif current["state"] == "active":
+        if prev == current or (prev and facts.lost(prev) and not recheck):
+            return
+    elif facts.lost(current) and "clock" not in current:
+        if prev and (prev["state"] in facts.ENDED or facts.lost(prev)) and not recheck:
+            return
+    else:
+        # A fresh confirmation must follow the pending observation in
+        # journal order, even if it has the same bytes and millisecond.
+        confirmation = "linkage" in current or (
+            (recheck or (prev and prev["state"] == "unknown")) and not current.get("index_disputed"))
+        if not confirmation and all(obs in seen for obs in readings):
+            return
+    # All clocks from one native read survive interruption together.
+    append(log, "observation", snapshot, at=observed)
+    seen.extend(readings)
+
+
 def refresh(ctx, log, records, unavailable):
     """Use native originals even after the corresponding mail was read."""
     seen = retained(ctx, log)
@@ -298,18 +452,16 @@ def refresh(ctx, log, records, unavailable):
     if not claims:
         return seen
     delegated = "supervision" in ctx.config
-    rows = done = None
+    bindings = {facts.dispatch_key(records[o["ref"]]): o for o in seen if "identity" in o and "handle" in o}
+    done = None
     if not delegated:
-        try:
-            rows = native.tasks(ctx)
-        except READ_ERRORS:
-            pass
+        indexes, recheck, statuses = coordinator_indexes(ctx, log, claims, seen, bindings, finished)
+        last = {o["ref"]: o for o in seen}
         try:
             done = native.exits(ctx, claims.values())
         except READ_ERRORS:
             pass
     identities = {facts.dispatch_key(records[o["ref"]]): o["identity"] for o in seen if "identity" in o}
-    bindings = {facts.dispatch_key(records[o["ref"]]): o for o in seen if "identity" in o and "handle" in o}
     current_tasks = {}
     for ref, row in claims.items():
         prev = last.get(ref)
@@ -320,17 +472,33 @@ def refresh(ctx, log, records, unavailable):
         if prior.get("started", row["at"]) > row["at"]:
             continue
         try:
-            require(delegated or rows is not None, "goal-task-list-unavailable")
             require(not (unavailable and row["kind"] == "wait"), "goal-listener-unavailable")
             if delegated:
                 readings = handed_over(ctx, records, ref)
             else:
+                task = indexes[dispatch]
+                if isinstance(task, Blocked):
+                    raise task
                 if dispatch not in current_tasks:
-                    current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=prior.get("handle"),
-                                                             known_start=prior.get("dispatch_clock"))
+                    try:
+                        current_tasks[dispatch] = native.inspect(
+                            ctx, [task], done, row, known_handle=prior.get("handle"),
+                            known_start=prior.get("dispatch_clock"), known_status=statuses.get(dispatch),
+                            known_identity=None if dispatch in finished else prior.get("identity"))
+                    except READ_ERRORS as error:
+                        current_tasks[dispatch] = error
+                if isinstance(current_tasks[dispatch], Exception):
+                    raise current_tasks[dispatch]
                 current = dict(current_tasks[dispatch], ref=ref)
+                # A Task-only fallback can date an ordinary read outage.
+                # It cannot settle a contradictory worker identity.
+                if "identity" not in current and dispatch in recheck:
+                    require(recheck[dispatch]["reason"] not in WORKER_CONFLICTS,
+                            "goal-observation-unavailable")
                 observed = now_ms()
                 if current["state"] == "active":
+                    if dispatch in finished:
+                        continue  # A stale live display cannot contradict a permanent exit.
                     verify_proof(ctx, row)
                     current["at"] = row["at"]
                 else:
@@ -338,22 +506,21 @@ def refresh(ctx, log, records, unavailable):
                 readings = native.readings(current, observed)
             for obs in readings:
                 if "identity" in obs:
-                    require(obs["started"] <= row["at"]
-                            and identities.setdefault(dispatch, obs["identity"]) == obs["identity"],
+                    require(obs["started"] <= row["at"], "goal-before-dispatch")
+                    require(identities.setdefault(dispatch, obs["identity"]) == obs["identity"],
                             "changed-goal-dispatch")
                 require(row["at"] <= obs["at"] <= now_ms(), "invalid-goal-exit")
         except READ_ERRORS as error:
             reason = error.reason if isinstance(error, Blocked) else "native-read-unavailable"
             state = "lost" if reason in facts.LOSSES else "unknown"
-            readings = [dict(state=state, at=now_ms(), reason=reason, ref=ref)]
+            observed = now_ms()
+            current = dict(state=state, at=observed, reason=reason, ref=ref)
+            readings = [current]
+        if not delegated:
+            record_native(log, seen, prev, current, readings, observed, dispatch in recheck)
+            continue
         if len(readings) > 1:
             # The delegated originals already share a durable facts entry.
-            # Commit a native read once, including all its bounds, before acting.
-            if not delegated:
-                if any(obs not in seen for obs in readings):
-                    append(log, "observation", current, at=observed)
-                    seen.extend(readings)
-                continue
             for obs in readings:
                 if obs not in seen:
                     append(log, "observation", obs)
@@ -794,7 +961,7 @@ class Goal:
                 append(log, "facts", added)
             if first and not limited:
                 waiting = segment.checkpoints(self._handover, log.events)[0]
-                self._pending_inputs = segment.pending_full(self, waiting, records, sources, verify_proof)
+                self._pending_inputs = segment.pending_full(self, waiting, records, sources, verify_proof, log.events)
         return records
 
     def retain_cancel(self, originals):
@@ -1051,7 +1218,7 @@ class Goal:
             attempts = attributed_attempts(log, timeline, records, observations, state)
             state["order"] = next((r["order"] for r in records.values() if r["kind"] == "admitted"), None)
             state["unresolved"] = sorted({a["key"] for a in attempts} - accounted(log))
-            paused = False
+            paused = bool(state.get("pending_coverage"))
             if "handover" in self.config:
                 entry = self._entry
                 if not limited:
@@ -1085,6 +1252,8 @@ class Goal:
             sent = self.issue(log, state, action, checked) if action else None
             if not sent:  # After issue, check reopens the journal before returning any state.
                 state.update(accounting(log, state, attempts))
+                if "provisional_since" in state:
+                    state["gap_since"] = state["provisional_since"]
             return dict(state, closed=None, head=log.head), sent
 
     def recover(self, key):

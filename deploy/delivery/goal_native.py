@@ -39,7 +39,8 @@ def current_run(ctx, actor=None):
                 "wrong-goal-caller")
     result, raw = local_read(ctx, "run-current", *(["--from", actor] if actor else []))
     run = result.get("run")
-    require(type(run) is dict and type(run.get("id")) is str and re.fullmatch(r"run_[a-z0-9_-]+", run["id"])
+    require(type(run) is dict and run.get("error") is None and type(run.get("id")) is str
+            and re.fullmatch(r"run_[a-z0-9_-]+", run["id"])
             and type(run.get("consumer_generation")) is int and run["consumer_generation"] > 0, "wrong-orca-run")
     return run, raw
 
@@ -90,9 +91,10 @@ def readings(observation, observed):
 
 def tasks(ctx):
     c = ctx.config
-    data = orca.call(ctx, "task-list", "--run", c["run"], "--from", c["coordinator"])
-    require(data["runId"] == c["run"] and not data.get("truncated")
-            and type(data["tasks"]) is list, "goal-task-list-unavailable")
+    data = orca.call(ctx, "task-list", "--run", c["run"], "--from", c["coordinator"], strict=True)
+    require(data.get("runId") == c["run"] and not data.get("truncated")
+            and type(data.get("tasks")) is list and all(type(r) is dict for r in data["tasks"]),
+            "wrong-goal-task")
     return data["tasks"]
 
 
@@ -125,7 +127,8 @@ def exits(ctx, claims):
 def worker_identity(c, a, handle, show):
     d, w, r = show["dispatch"], show["worker"], show["terminalResource"]
     runtime = w["startOptions"]["runtime"]
-    require(d["runId"] == c["run"] and d["id"] == w["dispatchId"] == a["dispatchId"]
+    require(all(p.get("error") is None for p in (show, d, w, r, runtime))
+            and d["runId"] == c["run"] and d["id"] == w["dispatchId"] == a["dispatchId"]
             and d["taskId"] == a["taskId"] and show["coordinatedFrom"] is None
             and d["hostScope"] == {"kind": "local", "hostId": "local"}
             and d["processIncarnation"] == r["endpointIncarnation"] == "structured:" + session(a["session"])
@@ -175,13 +178,16 @@ def dispatch_binding(c, row, d):
 
 
 def task_binding(c, a, task):
-    require(type(task) is dict and task.get("id") == a["taskId"] and task.get("run_id") == c["run"]
+    require(type(task) is dict and task.get("error") is None
+            and task.get("id") == a["taskId"] and task.get("run_id") == c["run"]
             and type(task.get("created_by_run_generation")) is int and type(task.get("spec")) is str
             and task["created_by_run_generation"] == c["generation"]
             and sha256(task["spec"].encode()) == a["spec"], "wrong-goal-task")
     require("dispatch_id" in task and "assignee_handle" in task
             and (task["dispatch_id"] is None) == (task["assignee_handle"] is None),
             "goal-link-unresolved")
+    require(task.get("status") in ("dispatched", "completed", "failed")
+            and (task.get("completed_at") is None or task["status"] != "dispatched"), "wrong-goal-task")
     cleared = task["dispatch_id"] is None
     require(not cleared or {"completed_at", "status"} <= task.keys(), "goal-link-unresolved")
     return cleared
@@ -194,6 +200,44 @@ def index_source(c, a, status, clock):
     if clock is not None:
         raw_time(clock)
     return fingerprint([c["run"], c["generation"], a["taskId"], a["spec"], None, None, status, clock])
+
+
+def index_notice(c, a, task, observed):
+    status, clock = task["status"], task["completed_at"]
+    source = index_source(c, a, status, clock)
+    if clock is not None:
+        observed_end(clock, observed)
+    return dict(state="unlinked", source=source, status=status, task_clock=clock)
+
+
+def matches_index(notice, link):
+    return link["index"] == notice["source"] or (
+        notice["task_clock"] is None and notice["status"] in ("dispatched", link["status"]))
+
+
+def task_terminal(obs):
+    """Only compare explicit terminal Task values. Dispatch and process states are independent."""
+    status = obs.get("task_status")
+    index = obs if obs["state"] == "unlinked" else obs.get("linkage")
+    if "task_status" in obs:
+        require(obs["state"] != "active" and status in ("completed", "failed")
+                and (index is None or status == index["status"]), "wrong-goal-projection")
+    if index and index["status"] in ("completed", "failed"):
+        return index["status"]  # Includes the original cleared-index format.
+    return status
+
+
+def lookup(c, rows, a, *, known_handle=None):
+    matches = [r for r in rows if r.get("id") == a["taskId"] or r.get("dispatch_id") == a["dispatchId"]]
+    require(matches, "goal-task-unresolved")
+    require(len(matches) == 1, "wrong-goal-task")
+    task = matches[0]
+    cleared = task_binding(c, a, task)
+    if not cleared:
+        require(task["dispatch_id"] == a["dispatchId"] and type(task["assignee_handle"]) is str
+                and (not known_handle or fingerprint(task["assignee_handle"]) == known_handle),
+                "wrong-goal-task")
+    return task, cleared
 
 
 def corroborate(c, a, task, show, dispatch):
@@ -216,16 +260,15 @@ def corroborate(c, a, task, show, dispatch):
     return identity, handle, dict(index=index, status=task["status"], dispatch=source)
 
 
-def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None, original=None, dispatch=None):
+def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None, known_identity=None,
+            known_status=None, original=None, dispatch=None):
     """Only an independently scoped, exact business Dispatch can occupy an interval."""
     c, a = ctx.config, assignment
-    matches = [r for r in rows if r.get("id") == a["taskId"] or r.get("dispatch_id") == a["dispatchId"]]
-    require(matches, "goal-task-unresolved")
-    require(len(matches) == 1, "wrong-goal-task")
-    task = matches[0]
-    cleared = task_binding(c, a, task)
+    task, cleared = lookup(c, rows, a, known_handle=known_handle)
     task_clock = task.get("completed_at")
-    ended = bool(task_clock) and task["status"] in ("completed", "failed")
+    terminal = task["status"] in ("completed", "failed")
+    disputed = terminal and known_status is not None and task["status"] != known_status
+    ended = bool(task_clock) and terminal and not disputed
     if cleared:
         try:
             if original is None:
@@ -244,20 +287,25 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
             # A missing or conflicting link proves neither loss nor exit.
             raise Blocked("goal-link-unresolved") from None
     else:
-        require(dispatch is None and task["dispatch_id"] == a["dispatchId"]
-                and (not known_handle or fingerprint(task["assignee_handle"]) == known_handle),
-                "wrong-goal-task")
+        require(dispatch is None, "wrong-goal-task")
         try:
-            show = original if original is not None else orca.call(ctx, "worker-show", "--dispatch", a["dispatchId"])
-        except (Blocked, OSError, ValueError, KeyError, TypeError):
+            show = original if original is not None else orca.call(
+                ctx, "worker-show", "--dispatch", a["dispatchId"], strict=True)
+        except (Blocked, OSError, ValueError, KeyError, TypeError) as error:
+            if isinstance(error, Blocked) and error.reason == "conflicting-native-read":
+                raise
             # Never use this fallback for a Task that released its links.
             if ended and known_handle and known_start:
                 check_end(known_start, task_clock)
                 return dict(state="task-ended", at=milliseconds(task_clock), clock=task_clock,
+                            task_status=task["status"],
                             handle=known_handle, source=fingerprint([a["spec"], task["id"], task["dispatch_id"],
                                                                    task["assignee_handle"], task["status"], task_clock]))
             raise
-        identity = worker_identity(c, a, task["assignee_handle"], show)
+        try:
+            identity = worker_identity(c, a, task["assignee_handle"], show)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise Blocked("wrong-goal-dispatch") from None
     d = show["dispatch"]
     completed = d.get("completedAt")
     revoked = d.get("capabilityRevokedAt")
@@ -269,6 +317,14 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
         projection["dispatch"]["capabilityRevokedAt"] = revoked
     proof = dict(source=fingerprint([a["spec"], projection, task["status"], task_clock]),
                  identity=identity, started=milliseconds(d["dispatchedAt"]), handle=fingerprint(d["assigneeHandle"]))
+    if disputed:
+        # Preserve an independently bound Dispatch clock without ratifying
+        # the changed Task field, or using it for the fallback above.
+        require(known_handle and known_start and not cleared and (completed or revoked),
+                "conflicting-goal-task-status")
+        proof["index_disputed"] = True
+    elif terminal:
+        proof["task_status"] = task["status"]
     if cleared:
         proof["linkage"] = linkage
         proof["source"] = fingerprint([proof["source"], linkage])
@@ -292,9 +348,11 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
                     clock=clock, mail=done_ref)
     if revoked:
         return dict(proof, state="lost", at=milliseconds(revoked), clock=revoked, reason="goal-capability-revoked")
-    require(done is not None and done_ref is None and not task_clock and task["status"] != "completed"
-            and d["status"] != "completed", "goal-exit-clock-unavailable")
-    require(task["status"] == "dispatched", "goal-worker-unavailable")
+    require(done_ref is None and not task_clock and task["status"] == d["status"] == "dispatched",
+            "goal-exit-clock-unavailable")
+    require(done is not None, "native-read-unavailable")
+    # A different endpoint's loss cannot terminate the bound worker.
+    require(not known_identity or identity == known_identity, "changed-goal-dispatch")
     live(show)
     return dict(proof, state="active")
 

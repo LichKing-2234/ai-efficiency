@@ -75,11 +75,7 @@ def unlinked(c, assigned, task, at, until, *, authority=None):
     require("handover" in c and row["kind"] == "assigned" and native.task_binding(c, row, task)
             and type(at) is type(until) is int and row["at"] <= at < until <= c["supervision"]["until"],
             "wrong-goal-projection")
-    status, clock = task["status"], task["completed_at"]
-    source = native.index_source(c, row, status, clock)
-    if clock is not None:
-        native.observed_end(clock, at)
-    obs = dict(state="unlinked", source=source, status=status, task_clock=clock)
+    obs = native.index_notice(c, row, task, at)
     return wire(dict(goal=c["goal"], run=c["run"], generation=c["generation"], coordinator=c["coordinator"],
                      ref=sha256(assigned), at=at, until=until, observation=obs))
 
@@ -112,7 +108,7 @@ def projected(c, entry, claim, raw):
         if obs["task_clock"] is not None:
             native.observed_end(obs["task_clock"], p["at"])
         return dict(obs, observed=p["at"])
-    fields(obs, "state started identity handle source", "clock at reason mail also linkage")
+    fields(obs, "state started identity handle source", "clock at reason mail also linkage task_status")
     require(type(obs["started"]) is int and obs["started"] <= claim["at"] <= p["at"]
             and digest(obs["identity"]) and digest(obs["source"]) and digest(obs["handle"]),
             "invalid-goal-observation")
@@ -135,6 +131,7 @@ def projected(c, entry, claim, raw):
                 and digest(link["dispatch"])
                 and link["index"] == native.index_source(c, claim, link["status"], clock),
                 "wrong-goal-projection")
+    native.task_terminal(obs)
     return dict(obs, observed=p["at"], fresh_until=p["until"])
 
 
@@ -151,9 +148,7 @@ def pending_links(scopes, records, notices, sources):
     pending = set()
     for ref, notice in notices:
         key = keys[ref]
-        if not any(o["observed"] >= notice["observed"] and (
-                o["linkage"]["index"] == notice["source"] or
-                (notice["task_clock"] is None and notice["status"] in ("dispatched", o["linkage"]["status"])))
+        if not any(o["observed"] >= notice["observed"] and native.matches_index(notice, o["linkage"])
                 for o in confirmed.get(key, ())):
             pending.add(key)
     return [ref for ref, key in keys.items() if key in pending]
@@ -163,7 +158,7 @@ def bind(ctx, role, clock):
     c = ctx.config
     if "supervision" not in c:
         require(role == "observer", "no-goal-delegation")
-        orca.binding(ctx)
+        orca.binding(ctx, strict=True)
         return
     grant = c["supervision"]
     if "handover" in c and role in ("owner", "origin"):

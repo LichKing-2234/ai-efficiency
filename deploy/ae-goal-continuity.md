@@ -162,6 +162,16 @@ state = watch.check("resume")
 
 初次交接前缺件先停。首批后如双空原行已核而独立补证未齐或有矛盾，来源方用 `goal_access.unlinked(config, assigned_bytes, task, at, until, authority=...)` 交原 `observed` 通道，无执行域时省略 `authority`。这份投影只保留待核索引及已有的 Task 终钟，不能证明派发已结束、履职或失联。原持有人按 `check(..., originals=...)` 持久记录后，`pending_coverage` 标出受影响的职责。重开、过期、重交旧在执观察均不能解除。须补同一派发、同一原索引的独立核验，观察时刻不早于待核件。未有原钟时可后补。原端若无法核对任务归属或未能交入，须停止沿用旧核验并查原账。程序无法从空输入推断外域发生了什么。
 
+原协调者的 `Goal.check` 直接重读本域索引，包括此前仅有 Task 终钟的任务。索引重复、代次、原文或关联冲突不产生失联时刻。已见双空先记待核，再查原派发和执行者。中断、以后读不到或重现旧关联都不能代替这次补证。已验真的退出或撤权继续截断相应进展。只读失败不抹去独立核实的派发终态，也不把读时当作退出。重核只影响依赖该职责的时段。其他执行者仍可承接，独立确认的新空档按其实际起点计时。
+
+待核影响当前空档时返回 `indeterminate`、`pending_coverage` 和 `wake=read-original`，不按该空档新增尝试或欠发。保留派发终钟或身份变化的诊断时，`provisional_since` 及与其同值的兼容显示 `gap_since` 不参与到点判断。补齐原件后按原时段重算，已尝试的级别不重发。
+
+#### Task 的终态值
+
+同一来源域、代次、任务和原派发已明示的 Task 终态 `completed` 或 `failed` 必须一致。仅收回两项关联且补证齐全时仍可确认原结束。派发状态、执行者结果及宿主存活均不能代填 Task 终态。原协调者如另核得同一身份的独立派发结束或撤权，可保留其时点并标明 `index_disputed`，待核的任务值和任务钟不入账。
+
+调用签名不变。来源方保留同版 `project` 和 `wakeup` 返回的原字节。新投影在 Task 已终止时分别带 `observation.task_status` 和 `terminal.task_status`。旧件仅核明示的值，包括 `linkage.status` 和 `unlinked` 的 `status`，不从摘要猜测。完整首批、有限后段及补件联核同源职责与等待，终态互斥时以 `conflicting-goal-task-status` 停查。完整首批后须有晚于首次呈交冲突时刻的同源核验，确认已固定的值。涉及双空的冲突还须有独立关联补证。时间相同或重交旧件均不足以核销。有限后段仍按原保管方的独立裁定及逐次核验办理。
+
 ### 受理前的只读来源和已结束等待
 
 在原保管域核齐全量来源后，先固定原持有人，再用 [goal_coverage](delivery/goal_coverage.py) 的 `config["coverage"] = goal_coverage.pin(config, work=tuple(grants), waits=tuple(waits))` 纳入新委托，最后算外锚和首批清单。两组均为规范 bytes。原 `Batch`、`manifest`、`handover` 和 `check` 的参数不变。已有根不增补此字段。每项职责和等待都须在首批有对应投影，缺页或来源未决时不得提交一份声称完整的空清单。
@@ -269,6 +279,8 @@ state = watch.check("resume")
 只核清单和日志复用、缺件联核、伴随钟、历史核准原件及提交前抑制可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_evidence.py' -v`。
 
 只核任务收回两项关联、独立派发补证及待核恢复可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_linkage.py' -v`。
+
+只核原协调者主动重读、已封任务终态、交接后待核与重开可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_reread.py' -v`。
 
 只核有限后段、旧权排他、迟到原件、当前核验和逐级防重可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment.py' -v`。
 

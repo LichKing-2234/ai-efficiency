@@ -310,15 +310,22 @@ def check_peers(waiting, added):
             "incomplete-goal-resubmission")
 
 
-def pending_full(ctx, waiting, records, sources, verify):
+def pending_full(ctx, waiting, records, sources, verify, events):
     """An immutable, already established field cannot be replaced by a rejected reread."""
     if not waiting:
         return {}
-    witnessed = {}
+    witnessed, statuses, presented = {}, {}, {}
+    for event in events:
+        if event["action"] == "segment-input":
+            for key in event["data"]:
+                presented.setdefault(key, event["at"])
     for ref, readings in sources.items():
+        dispatch = facts.dispatch_key(records[ref])
         for item in readings:
+            if native.task_terminal(item):
+                statuses.setdefault(dispatch, []).append(item)
             if "clock" in item:
-                field = facts.dispatch_key(records[ref]), item["state"]
+                field = dispatch, item["state"]
                 if field not in witnessed or witnessed[field]["at"] > item["at"]:
                     witnessed[field] = item
     pending = dict(waiting)
@@ -338,6 +345,21 @@ def pending_full(ctx, waiting, records, sources, verify):
         except (Blocked, OSError, ValueError, KeyError, TypeError, RecursionError):
             continue  # Absence or an unclassified projection proves nothing.
         dispatch = facts.dispatch_key(claim)
+        status = native.task_terminal(obs)
+        original = statuses.get(dispatch)
+        if status and original and native.task_terminal(original[0]) != status:
+            # Matching timestamps do not settle a disputed Task outcome.
+            # A later authenticated source read must confirm the sealed
+            # value, including the independent link if it was released.
+            cleared = obs["state"] == "unlinked" or "linkage" in obs
+            if not any(item["observed"] > presented[key] and (not cleared or "linkage" in item)
+                       and ("identity" not in obs or item["identity"] == obs["identity"])
+                       for item in original):
+                continue
+            if obs["state"] == "unlinked":
+                if obs["task_clock"] is None or (dispatch, "task-ended") in witnessed:
+                    del pending[key]
+                continue
         # A different clock on a frozen source is inadmissible. Keep a
         # hold for any new field or a tighter whole-second witness, though.
         if all("clock" in item and (old := witnessed.get((dispatch, item["state"])))

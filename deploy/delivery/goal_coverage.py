@@ -131,7 +131,7 @@ def wakeup(c, wait, bound_run, message, *, task=None, show=None, dispatch=None):
         # The same Dispatch can be the resolver for a different stage.
         # Retain its actual fields, separately from the listener's wake time.
         terminal = dict(spec=assignment["spec"], dispatch_clock=show["dispatch"]["dispatchedAt"],
-                        **{k: obs[k] for k in ("state", "clock", "also") if k in obs})
+                        **{k: obs[k] for k in ("state", "clock", "also", "task_status") if k in obs})
         data.update(worker=obs["source"], identity=obs["identity"], taskId=assignment["taskId"],
                     dispatchId=assignment["dispatchId"], terminal=terminal)
     else:
@@ -148,9 +148,10 @@ def validate_wake(row, data):
         require(digest(data["worker"]) and digest(data["identity"])
                 and re.fullmatch("structworker_" + UUID, identifier(data["sender"])), "wrong-historical-wake")
         if "terminal" in data:
-            end = fields(data["terminal"], "spec dispatch_clock state clock", "also")
+            end = fields(data["terminal"], "spec dispatch_clock state clock", "also task_status")
             require(digest(end["spec"]) and end["state"] in ("exited", "task-ended")
                     and type(end.get("also", {})) is dict, "wrong-historical-wake")
+            native.task_terminal(end)
             native.check_end(end["dispatch_clock"], end["clock"], *end.get("also", {}).values())
             wake_clock(row, end["clock"])
     else:
@@ -170,7 +171,7 @@ def terminal_readings(wait, data, through):
     obs = dict(identity=data["identity"], handle=fingerprint(data["sender"]), source=data["worker"],
                started=native.milliseconds(end["dispatch_clock"]), observed=through,
                at=native.observed_end(end["clock"], wait["woke_at"]),
-               **{k: end[k] for k in ("state", "clock", "also") if k in end})
+               **{k: end[k] for k in ("state", "clock", "also", "task_status") if k in end})
     return native.readings(obs, through)
 
 

@@ -1,0 +1,448 @@
+"""Original coordinator re-reads of the same synthetic Task and Dispatch."""
+import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import test_delivery_goal as sample
+import test_delivery_goal_linkage as linkage
+import test_delivery_goal_wakes as wakes
+from delivery import goal, goal_access as access
+from delivery.common import Blocked
+from delivery.flow import frame, wire
+
+START, iso = sample.START, sample.iso
+
+
+@contextmanager
+def coordinator(*, indexed=True, until=4000000, other=False):
+    g = sample.Continuity()
+    g.setUp()
+    try:
+        g.duty = g.worker(8, until=until)
+        g.peer = [g.worker(9)] if other else []
+        watch = goal.Goal(g.root, g.anchor)
+
+        def step(ms, *originals):
+            g.now = START + ms
+            return watch.check("resume", originals=originals)
+
+        g.step = step
+        g.step(0, g.duty, *g.peer)
+        g.task, g.show = g.workers["ctx_8"]
+        if indexed:
+            g.task.update(status="completed", completed_at=iso(START+1001))
+            g.step(1002)
+        g.linked = g.task.copy()
+        g.show["dispatch"].update(status="completed", completedAt=iso(START+1000),
+                                  capabilityRevokedAt=iso(START+1000))
+        g.show["worker"].update(state="settled", stage="succeeded")
+        g.dispatch = g.native(None, "dispatch-show", "--task", "task_8")["dispatch"]
+        g.task.update(dispatch_id=None, assignee_handle=None)
+        native = g.native
+        g.fault = None
+
+        def read(ctx, verb, *args, **kwargs):
+            if verb == "dispatch-show":
+                if args != ("--task", "task_8"):
+                    raise AssertionError(args)
+                if g.fault == "missing":
+                    raise OSError("no independent Dispatch")
+                if g.fault == "wrong":
+                    return dict(dispatch=dict(g.dispatch, task_id="task_other"))
+                if g.fault == "interrupted":
+                    raise KeyboardInterrupt
+                return dict(dispatch=g.dispatch)
+            if verb == "worker-show" and args[1] == "ctx_8" and g.fault == "worker":
+                raise OSError("no worker")
+            if verb == "task-list" and g.fault == "offline":
+                raise OSError("index unavailable")
+            result = native(ctx, verb, *args, **kwargs)
+            if verb == "task-list" and g.fault == "duplicate":
+                result["tasks"].append(g.task.copy())
+            return result
+
+        with patch.object(g, "native", side_effect=read):
+            yield g
+    finally:
+        g.doCleanups()
+
+
+class CoordinatorReread(unittest.TestCase):
+    def pending(self, g, state):
+        self.assertEqual(state["wake"], "read-original")
+        self.assertTrue(state["indeterminate"])
+        self.assertFalse(state["issued"] or state["can_return"] or state["missed"])
+        self.assertNotIn(g.duty[0], state["active"])
+        self.assertIsNone(state["gap_since"])
+
+    def test_index_alone_cannot_override_a_missing_or_foreign_dispatch(self):
+        for fault in ("missing", "wrong", "worker"):
+            with self.subTest(fault=fault), coordinator() as g:
+                g.fault = fault
+                for state in (g.step(1100), g.step(901001), g.check(1801001, "before-return")):
+                    self.pending(g, state)
+                self.assertFalse(g.sent or g.events("issue"))
+                self.assertIn(iso(START+1001), [r.get("clock") for r in g.events("observation")])
+                g.fault = None
+                aligned = g.check(1801002)
+                self.assertEqual((aligned["gap_since"], aligned["issued"]), (START+1000, ["owner", "origin"]))
+                self.assertFalse(g.check(1801003)["issued"])
+                self.assertEqual(len(g.sent), 2)
+
+    def test_unconfirmed_index_survives_interruption_stale_links_and_clock_substitution(self):
+        with coordinator() as g:
+            g.fault = "interrupted"
+            with self.assertRaises(KeyboardInterrupt):
+                g.step(1100)
+            g.fault = "offline"
+            self.pending(g, g.check(901001))
+            g.fault = None
+            with patch.dict(g.task, g.linked):
+                self.pending(g, g.check(901002))
+            with patch.dict(g.task, completed_at=iso(START+1001)[:-1]+"001Z"):
+                self.pending(g, g.check(901003))
+            self.assertFalse(g.sent)
+            self.assertEqual(g.check(901004)["issued"], ["owner"])
+            self.assertFalse(g.check(1800999)["issued"])
+            self.assertEqual(g.check(1801000)["issued"], ["origin"])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_missing_after_first_issue_and_after_corroboration_never_spends_a_level_twice(self):
+        with coordinator() as g:
+            self.assertEqual(g.step(901000)["issued"], ["owner"])
+            first, = g.events("issue")
+            g.fault = "wrong"
+            self.pending(g, g.step(1801000))
+            self.pending(g, g.check(1801001))
+            self.assertEqual(g.events("issue"), [first])
+            g.fault = None
+            self.assertEqual(g.check(1801002)["issued"], ["origin"])
+            self.assertFalse(g.check(1801003)["issued"])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_earlier_dispatch_after_a_task_only_issue_preserves_the_first_attempt(self):
+        with coordinator() as g:
+            with patch.dict(g.task, g.linked), patch.dict(
+                    g.show["dispatch"], status="dispatched", completedAt=None, capabilityRevokedAt=None):
+                self.assertFalse(g.step(901000)["issued"])
+                self.assertEqual(g.step(901001)["issued"], ["owner"])
+            first, = g.events("issue")
+            self.assertEqual(first["gap_since"], START+1001)
+            g.fault = "wrong"
+            self.pending(g, g.step(1801000))
+            self.pending(g, g.check(1801001))
+            self.assertEqual(g.events("issue"), [first])
+            g.fault = None
+            self.assertEqual(g.check(1801002)["issued"], ["origin"])
+            self.assertFalse(g.check(1801003)["issued"])
+            self.assertEqual([r["gap_since"] for r in g.events("issue")], [START+1001, START+1000])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_independent_earlier_dispatch_kept_without_endorsing_the_changed_task(self):
+        with coordinator() as g:
+            with patch.dict(g.task, dict(g.linked, status="failed")):
+                for state in (g.step(901001), g.check(1801001)):
+                    self.assertTrue(state["indeterminate"])
+                    self.assertEqual(state["wake"], "read-original")
+                    self.assertFalse(state["issued"] or state["missed"] or g.sent)
+                disputed = [o for o in g.events("observation") if o.get("index_disputed")]
+                self.assertEqual({(o["state"], o["clock"]) for o in disputed},
+                                 {(k, iso(START+1000)) for k in ("exited", "lost")})
+                self.assertTrue(all("task_status" not in o for o in disputed))
+            self.assertEqual(g.check(1801002)["issued"], ["owner", "origin"])
+            self.assertEqual([r["gap_since"] for r in g.events("issue")], [START+1000]*2)
+            self.assertFalse(g.check(1801003)["issued"])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_a_live_peer_can_cover_then_end_an_independent_segment(self):
+        with coordinator(other=True) as g:
+            g.fault = "wrong"
+            held = g.step(1100)
+            self.assertEqual(held["active"], [g.peer[0][0]])
+            self.assertTrue(held["covered"] and held["can_return"])
+            g.exit(9, 2000)
+            self.assertEqual(g.check(2001)["gap_since"], START+2000)
+            self.assertEqual(g.check(902000)["issued"], ["owner"])
+            g.fault = None
+            self.assertFalse(g.check(902001)["issued"])
+            self.assertEqual(g.check(1802000)["issued"], ["origin"])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_missing_link_is_not_a_missed_pair_at_cancellation(self):
+        with coordinator() as g:
+            g.fault = "missing"
+            g.step(1300)
+            closed = g.record("cancelled", 1802000, target=g.config["target"])
+            for state in (g.step(1802000, closed), g.check(1802001)):
+                self.assertEqual(state["closed"], "cancelled")
+                self.assertTrue(state.get("indeterminate"))
+                self.assertFalse(state["missed"] or state["issued"] or g.sent)
+
+    def test_duplicate_generation_or_scope_conflict_does_not_supply_a_loss_clock(self):
+        for fault, edit in (("duplicate", {}), (None, dict(created_by_run_generation=2)),
+                            (None, dict(spec="not the assignment")), (None, dict(run_id="run_foreign")),
+                            (None, dict(dispatch_id="ctx_other")), (None, dict(assignee_handle=None))):
+            with self.subTest(fault=fault, edit=edit), coordinator(indexed=False) as g:
+                g.fault = fault
+                with patch.dict(g.task, dict(g.linked, **edit)):
+                    self.pending(g, g.step(1100))
+                    self.pending(g, g.check(1801100))
+                    self.assertFalse(g.sent)
+                    self.assertEqual(g.events("observation")[-1]["state"], "unknown")
+                g.fault = None
+                self.assertEqual(g.check(1801101)["issued"], ["owner", "origin"])
+                self.assertEqual([v["gap_since"] for v in g.events("issue")], [START+1000]*2)
+
+    def test_one_read_failure_is_not_loss_and_recovery_does_not_revive_a_verified_exit(self):
+        with coordinator(indexed=False) as g:
+            g.fault = "offline"
+            self.pending(g, g.step(100))
+            g.fault = None
+            with patch.dict(g.task, g.linked), patch.dict(g.show["worker"], state="ready", stage="input_accepted"), \
+                    patch.dict(g.show["dispatch"], status="dispatched", completedAt=None, capabilityRevokedAt=None):
+                self.assertTrue(g.check(150)["covered"])
+                g.fault = "duplicate"
+                self.pending(g, g.step(200))
+                g.fault = None
+                self.assertTrue(g.check(250)["can_return"])
+            self.assertEqual(g.check(1010)["gap_since"], START+1000)
+            self.assertFalse(g.sent)
+
+    def test_index_conflict_after_known_task_is_not_repaired_by_an_unreadable_source(self):
+        with coordinator() as g:
+            g.fault = "duplicate"
+            self.pending(g, g.step(1100))
+            g.fault = "offline"
+            self.pending(g, g.check(901001))
+            g.fault = None
+            self.assertEqual(g.check(901002)["issued"], ["owner"])
+            self.assertEqual(len(g.sent), 1)
+
+    def test_disputed_cleared_index_requires_a_corroborated_archival_read(self):
+        with coordinator() as g:
+            with patch.dict(g.task, status="failed"):
+                self.pending(g, g.step(1100))
+            with patch.dict(g.task, g.linked):
+                g.fault = "worker"
+                self.pending(g, g.check(901001))
+            g.fault = None
+            self.assertEqual(g.check(901002)["issued"], ["owner"])
+            self.assertFalse(g.check(901003)["issued"])
+            self.assertEqual(len(g.sent), 1)
+
+    def test_changed_task_binding_is_pinned_before_any_next_read(self):
+        for edit in (dict(dispatch_id="ctx_other"), dict(assignee_handle="structworker_other")):
+            with self.subTest(edit=edit), coordinator() as g:
+                self.assertEqual(g.step(1100)["gap_since"], START+1000)
+                with patch.dict(g.task, dict(g.linked, **edit)), \
+                        patch.object(goal.native, "exits", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    g.step(1300)
+                g.fault = "offline"
+                state = g.check(901000)
+                self.assertTrue(state["indeterminate"])
+                self.assertFalse(state["issued"] or g.sent)
+                g.fault = None
+                self.assertEqual(g.check(901001)["issued"], ["owner"])
+                self.assertEqual(len(g.sent), 1)
+
+    def test_authenticated_revocation_then_completion_do_not_depend_on_a_live_host(self):
+        with coordinator(indexed=False) as g:
+            g.fault = "worker"
+            self.pending(g, g.step(1100))
+            g.fault = None
+            with patch.dict(g.dispatch, status="dispatched", completed_at=None), \
+                    patch.dict(g.show["dispatch"], status="dispatched", completedAt=None):
+                self.assertEqual(g.check(1101)["gap_since"], START+1000)
+            g.task.update(status="failed", completed_at=iso(START+1001))
+            self.assertEqual(g.check(1102)["gap_since"], START+1000)
+            self.assertEqual(g.show["observation"]["status"], "live")
+            g.assert_deadlines(1000)
+
+    def test_competing_native_envelopes_never_prove_an_exit_or_an_identity(self):
+        for command in ("task-list", "dispatch-show", "worker-show"):
+            with self.subTest(command=command), coordinator() as g:
+                def reply(ctx, name, args, **kwargs):
+                    result = g.invoke(ctx, name, args, **kwargs)
+                    if args[1] == command:
+                        return SimpleNamespace(returncode=0, stdout=wire(dict(frame(result.stdout), error="mixed")))
+                    return result
+
+                with patch.object(sample.orca, "invoke", side_effect=reply):
+                    self.pending(g, g.check(901001))
+                self.assertFalse(g.sent)
+                self.assertEqual(g.check(901002)["issued"], ["owner"])
+
+    def test_full_and_limited_holders_only_know_submitted_evidence(self):
+        for suffix in (False, True):
+            with self.subTest(suffix=suffix), linkage.example(suffix=suffix) as f:
+                f.g.duty = f.duty
+                with patch.dict(f.task, dispatch_id=f.d["id"], assignee_handle=f.handle), \
+                        patch.dict(f.show["dispatch"], status="dispatched", completedAt=None, capabilityRevokedAt=None):
+                    first = f.observe(f.duty, 510)
+                linkage.start(f, first, at=520)
+                self.assertEqual(f.g.check(521)["gap_since"], START+501)
+                notice = access.unlinked(f.c, f.duty[1], f.task, START+550, START+590)
+                f.g.check(560, originals=[f.evidence(notice)])
+                if suffix:
+                    f.segment.review(610)
+                self.pending(f.g, f.g.check(610))
+                f.g.check(620, originals=[f.evidence(linkage.project(f))])
+                if suffix:
+                    f.segment.review(621)
+                self.assertEqual(f.g.check(621)["gap_since"], START+500)
+                self.assertFalse(f.g.sent)
+                f.own_reads_only()
+
+    def test_task_terminal_value_survives_reopen_and_link_reclamation(self):
+        for before in ("linked", "cleared"):
+            for after in ("linked", "cleared"):
+                with self.subTest(before=before, after=after), coordinator(indexed=False) as g:
+                    g.linked.update(status="completed", completed_at=iso(START+1001))
+                    g.task.update(status="completed", completed_at=iso(START+1001))
+                    with patch.dict(g.task, g.linked if before == "linked" else {}):
+                        self.assertEqual(g.step(1100)["gap_since"], START+1000)
+                    with patch.dict(g.task, g.linked if after == "linked" else {}):
+                        g.task["status"] = "failed"
+                        for held in (g.step(901000), g.check(1801000)):
+                            self.assertEqual(held["wake"], "read-original")
+                            self.assertTrue(held["indeterminate"])
+                            self.assertFalse(held["issued"] or held["missed"] or g.sent)
+                        reads = g.events("observation")
+                        self.assertIn("conflicting-goal-task-status", [r.get("reason") for r in reads])
+                        self.assertNotIn("failed", [r.get("task_status") for r in reads])
+                        # Omitting the disputed field cannot resolve it.
+                        g.task.update(status="dispatched", completed_at=None)
+                        self.assertFalse(g.check(1801001)["issued"] or g.sent)
+                    restored = g.check(1801002)
+                    self.assertEqual(restored["issued"], ["owner", "origin"])
+                    self.assertFalse(g.check(1801003)["issued"])
+                    self.assertEqual(len(g.sent), 2)
+
+    def test_same_instant_task_supplement_stays_bound_after_a_dispatch_only_end(self):
+        with coordinator(indexed=False) as g:
+            with patch.dict(g.task, g.linked):
+                self.assertEqual(g.check(1001)["gap_since"], START+1000)
+                g.task.update(status="failed", completed_at=iso(START+1000))
+                self.assertEqual(g.check(1002)["gap_since"], START+1000)
+                self.assertEqual(g.events("observation")[-1]["task_status"], "failed")
+                g.task["status"] = "completed"
+                state = g.check(901000)
+                self.assertEqual(state["wake"], "read-original")
+                self.assertFalse(state["issued"] or g.sent)
+
+    def test_transport_fallback_and_duplicate_index_between_checks(self):
+        with coordinator() as g:
+            with patch.dict(g.task, g.linked), patch.dict(g.show["dispatch"], taskId="task_other"):
+                self.pending(g, g.step(1300))
+            g.fault = "worker"
+            with patch.dict(g.task, g.linked):
+                self.pending(g, g.check(901001))
+            g.fault = None
+            self.assertEqual(g.check(901002)["issued"], ["owner"])
+            g.fault = "duplicate"
+            with patch.object(goal.native, "exits", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                g.step(1801000)
+            g.fault = "offline"
+            self.assertFalse(g.check(1801001)["issued"])
+            self.assertEqual(len(g.sent), 1)
+            g.fault = None
+            self.assertEqual(g.check(1801002)["issued"], ["origin"])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_missing_failure_clock_cannot_become_a_loss_at_read_time(self):
+        with coordinator(indexed=False) as g:
+            with patch.dict(g.task, dict(g.linked, status="failed")), \
+                    patch.dict(g.show["dispatch"], status="failed", completedAt=None, capabilityRevokedAt=None):
+                self.pending(g, g.step(1100))
+                self.pending(g, g.check(1801100))
+                self.assertFalse(g.sent)
+            g.task.update(status="failed", completed_at=iso(START+1001))
+            self.assertEqual(g.check(1801101)["issued"], ["owner", "origin"])
+
+    def test_direct_binding_rejects_mixed_coordinator_success(self):
+        with coordinator() as g:
+            valid = dict(id=g.config["run"], consumer_generation=g.config["generation"])
+            for body in (dict(ok=True, error="mixed", result=dict(run=valid)),
+                         dict(ok=True, result=dict(run=valid, error="mixed")),
+                         dict(ok=True, result=dict(run=dict(valid, error="mixed"))),
+                         dict(ok=True, result={}), dict(ok=True, result=dict(run={})),
+                         dict(ok=True, result=dict(run=dict(id=valid["id"]))),
+                         dict(ok=True, result=dict(run=dict(valid, consumer_generation=True))),
+                         dict(result=dict(run=valid))):
+                def reply(ctx, name, args, **kwargs):
+                    if args[1] == "run-current":
+                        return SimpleNamespace(returncode=0, stdout=wire(body))
+                    return g.invoke(ctx, name, args, **kwargs)
+
+                with self.subTest(body=body), patch.object(sample.orca, "invoke", side_effect=reply):
+                    with self.assertRaises(Blocked):
+                        g.check(901001)
+                    with self.assertRaises(Blocked):
+                        goal.native.current_run(g, g.config["coordinator"])
+            self.assertFalse(g.sent or g.events("issue"))
+            self.assertEqual(g.check(901002)["issued"], ["owner"])
+
+    def test_handover_terminal_values_agree_across_cleared_linked_and_pending_inputs(self):
+        for suffix in (False, True):
+            for kind in ("linked", "cleared", "unlinked"):
+                with self.subTest(suffix=suffix, kind=kind), linkage.example(suffix=suffix) as f:
+                    with patch.dict(f.task, dispatch_id=f.d["id"], assignee_handle=f.handle):
+                        original = f.observe(f.duty, 600)
+                    linkage.start(f, original, at=610)
+                    self.assertEqual(frame(original)["observation"]["task_status"], "completed")
+                    # Independent proof of archival without a change of status.
+                    f.g.check(630, originals=[f.evidence(linkage.project(f, 620))])
+                    f.task["status"] = "failed"
+                    if kind == "unlinked":
+                        changed = access.unlinked(f.c, f.duty[1], f.task, START+640, START+660)
+                    elif kind == "linked":
+                        with patch.dict(f.task, dispatch_id=f.d["id"], assignee_handle=f.handle):
+                            changed = f.observe(f.duty, 640)
+                    else:
+                        changed = linkage.project(f, 640)
+                    candidate = f.evidence(changed)
+                    for _ in range(2):
+                        with self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
+                            f.g.check(650, originals=[candidate])
+                    self.assertFalse(any(candidate[0] in entry for entry in f.g.events("facts")))
+                    f.task["status"] = "completed"
+                    if suffix:
+                        f.segment.review(900500)
+                    for old in ([], [f.evidence(original)]):
+                        held = f.g.check(900500, originals=old)
+                        self.assertEqual(held["wake"], "read-original")
+                        self.assertFalse(held["issued"] or held["missed"])
+                    self.assertFalse(f.g.sent)
+                    if not suffix:
+                        # A previously established value must be corroborated
+                        # after the conflict, including any cleared links.
+                        if kind != "linked":
+                            with patch.dict(f.task, dispatch_id=f.d["id"], assignee_handle=f.handle):
+                                incomplete = f.evidence(f.observe(f.duty, 900501))
+                            self.assertFalse(f.g.check(900501, originals=[incomplete])["issued"])
+                        proof = f.evidence(linkage.project(f, 900502))
+                        self.assertEqual(f.g.check(900502, originals=[proof])["issued"], ["owner"])
+                        self.assertFalse(f.g.check(900503, originals=[proof])["issued"])
+                        self.assertEqual(len(f.g.sent), 1)
+                    f.own_reads_only()
+
+    def test_wake_and_work_share_the_task_status_in_both_orders(self):
+        for suffix in (False, True):
+            for reverse in (False, True):
+                with self.subTest(suffix=suffix, reverse=reverse), wakes.shared(suffix=suffix) as f:
+                    self.assertEqual(frame(f.wake)["terminal"]["task_status"], "failed")
+                    f.task["status"] = "completed"
+                    with self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
+                        wakes.start(f, reverse=reverse, observations=[f.observe(f.duty, 800)])
+                    self.assertFalse(f.g.events("handover") or f.g.sent)
+
+    def test_legacy_projection_only_binds_its_explicit_task_status(self):
+        with linkage.example() as f:
+            archived = frame(linkage.project(f))
+            archived["observation"].pop("task_status")
+            linkage.start(f, wire(archived), at=610)
+            self.assertEqual(f.g.check(620)["gap_since"], START+500)
+            with patch.dict(f.task, status="failed"), self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
+                f.g.check(640, originals=[f.evidence(linkage.project(f, 630))])
+            self.assertFalse(f.g.sent)

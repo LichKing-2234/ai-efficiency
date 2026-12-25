@@ -7,7 +7,7 @@ from .peers import check_dispatch, session, worker_time
 
 WORK = {"assigned", "wait"}
 ENDED = {"exited", "task-ended"}
-LOSSES = {"wrong-goal-task", "wrong-goal-dispatch", "changed-goal-dispatch", "goal-worker-unavailable",
+LOSSES = {"goal-worker-unavailable",
           "missing-goal-proof", "goal-listener-unavailable", "goal-capability-revoked", "direct-process-changed"}
 HOLDS = WORK | {"blocked", "decision", "direct", "holder-wait", "historical-wait"}
 CLOSED = {"entity-accepted", "cancelled"}

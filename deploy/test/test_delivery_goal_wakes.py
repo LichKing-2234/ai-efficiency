@@ -100,7 +100,7 @@ class SharedEnd(unittest.TestCase):
         with shared(task=598, dispatch=599, revoked=250) as f:
             data = frame(f.wake)
             self.assertEqual(data["terminal"], dict(spec=frame(f.duty[1])["spec"],
-                             dispatch_clock=f.d["dispatchedAt"], state="exited", clock=iso(START+599),
+                             dispatch_clock=f.d["dispatchedAt"], state="exited", clock=iso(START+599), task_status="failed",
                              also={"lost": iso(START+250), "task-ended": iso(START+598)}))
             start(f)
             state = f.g.check(1010)
