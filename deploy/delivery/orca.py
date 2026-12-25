@@ -29,8 +29,7 @@ def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=Tr
         return result.returncode, body
     if strict:
         require(type(body) is dict and body.get("ok") is True, "native-read-unavailable")
-        require(body.get("error") is None and type(body.get("result")) is dict
-                and body["result"].get("error") is None, "conflicting-native-read")
+        return read_result(body, "conflicting-native-read")
     require(body["ok"] is True, "native-read-unavailable")
     return body["result"]
 
@@ -71,22 +70,70 @@ def placement(ctx, role):
     return root, route["worktree"]
 
 
+def command_parts(body):
+    """Only the command envelopes can report a mutation, never arbitrary metadata or payload."""
+    if type(body) is not dict:
+        return ()
+    result = body.get("result")
+    if result is None:  # A rejected command may have no result.
+        result = {}
+    if type(result) is not dict:
+        return ()
+    parts = (body, result, *(row["mutation"] for row in (body, result) if "mutation" in row))
+    return parts if all(type(row) is dict for row in parts) else ()
+
+
+def read_result(body, reason="native-read-unavailable"):
+    parts = command_parts(body)
+    require(parts and body.get("ok") is True and type(body.get("result")) is dict
+            and all(row.get("error") is None and row.get("ok", True) is True for row in parts),
+            reason)
+    return body["result"]
+
+
+def message_rows(result):
+    rows = result.get("messages")
+    require(type(rows) is list and all(type(row) is dict for row in rows), "invalid-worker-mail")
+    return rows
+
+
 def raw_messages(raw):
-    """Slice result.messages[] out of the original UTF-8 response, preserving its bytes."""
-    response = decode(raw)
-    require(response["ok"] is True, "native-read-unavailable")
-    rows = response["result"]["messages"]
-    text = raw.decode("utf-8")
-    match = re.search(r'"messages"\s*:\s*\[', text)
-    require(match and type(rows) is list, "invalid-worker-mail")
-    pos, decoder = match.end(), json.JSONDecoder()
+    """Slice only direct result.messages elements from the original, validated UTF-8."""
+    try:
+        rows = message_rows(read_result(decode(raw)))
+    except (ValueError, RecursionError, AttributeError):
+        raise Blocked("invalid-worker-mail") from None
+    text, decoder = raw.decode("utf-8"), json.JSONDecoder()
+    whitespace = re.compile(r"[ \n\r\t]*").match
+
+    def skip(pos):
+        return whitespace(text, pos).end()
+
+    def member(pos, name):
+        # decode() has checked delimiters, required members and key uniqueness.
+        # Decode escaped keys and step over entire sibling values, including objects.
+        pos = skip(pos + 1)
+        while text[pos] != "}":
+            key, end = decoder.raw_decode(text, pos)
+            pos = skip(skip(end) + 1)  # colon
+            if key == name:
+                return pos
+            _, end = decoder.raw_decode(text, pos)
+            pos = skip(end)
+            if text[pos] == ",":
+                pos = skip(pos + 1)
+        raise Blocked("invalid-worker-mail")
+
+    pos = member(member(skip(0), "result"), "messages")
     for row in rows:
-        while text[pos] in " \n\t\r,":
-            pos += 1
+        pos = skip(pos + 1)  # opening bracket or comma
         value, end = decoder.raw_decode(text, pos)
-        require(canonical(value) == canonical(row), "invalid-worker-mail")
-        yield row, text[pos:end].encode()
-        pos = end
+        try:
+            require(canonical(value) == canonical(row), "invalid-worker-mail")
+        except (ValueError, RecursionError):
+            raise Blocked("invalid-worker-mail") from None
+        yield row, text[pos:end].encode("utf-8")
+        pos = skip(end)
 
 
 def completed(ctx, task, dispatch):

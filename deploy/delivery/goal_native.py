@@ -27,10 +27,7 @@ def local_read(ctx, verb, *args):
         body = decode(reply.stdout)
     except (ValueError, RecursionError, AttributeError):
         raise Blocked("native-read-unavailable") from None
-    require(type(body) is dict and body.get("ok") is True and body.get("error") is None
-            and type(body.get("result")) is dict and body["result"].get("error") is None,
-            "native-read-unavailable")
-    return body["result"], reply.stdout
+    return orca.read_result(body), reply.stdout
 
 
 def current_run(ctx, actor=None):
@@ -411,51 +408,73 @@ def notify(ctx, attempt, *, guard=None):
     return reply if mapped else send_result(reply)
 
 
+def refusal(parts):
+    """Only a single, unambiguous native refusal can close an attempt as rejected."""
+    codes = []
+    for part in parts:
+        error = part.get("error")
+        if error is not None:
+            code = error.get("code") if type(error) is dict else error
+            if type(code) is not str:
+                return None
+            codes.append(code.lower().replace("-", "_").replace(" ", "_"))
+    status = parts[1].get("status")
+    if type(status) is str:
+        status = status.lower().replace("-", "_").replace(" ", "_")
+    code = codes[0] if codes else status
+    if (code in ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
+                 "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
+                 "invalid_argument") and all(c == code for c in codes)
+            and status in (None, "rejected", "refused", code)):
+        return code
+
+
 def send_result(reply, *, mapped=False):
-    source = sha256(reply.stdout)
+    return send_bytes(reply.stdout, mapped=mapped, failed=reply.returncode != 0)
+
+
+def send_bytes(raw, *, mapped, failed=False):
+    """Check the command bytes, including those retained under an earlier successful exit."""
+    source = sha256(raw)
     try:
-        body = decode(reply.stdout)
+        body = decode(raw)
     except (Blocked, ValueError, RecursionError):
         raise Blocked("goal-notice-unknown", source=source) from None
-    require(type(body) is dict and type(body.get("result") or {}) is dict, "goal-notice-unknown", source=source)
-    result = body.get("result") or {}
-    mutation = result.get("mutation", {})
-    require(type(mutation) is dict, "goal-notice-unknown", source=source)
-    ids = [row["requestId"] for row in (body, result, mutation) if "requestId" in row]
+    parts = orca.command_parts(body)
+    require(parts, "goal-notice-unknown", source=source)
+    result = parts[1]
+    # Only documented request fields can authorize a lookup. An inconsistent
+    # echo anywhere on this command invalidates that lookup as well.
+    supported = body, result, result.get("mutation", {})
+    ids = [r["requestId"] for r in supported if "requestId" in r]
     request = ids[0] if ids else None
-    require(not ids or (valid_request(request) and all(value == request for value in ids)),
+    full = result.get("message", {})
+    echoes = [r[k] for r in (*parts, full) if type(r) is dict for k in ("requestId", "request_id") if k in r]
+    require(not echoes or (valid_request(echoes[0]) and all(i == echoes[0] for i in echoes)),
             "goal-notice-unknown", source=source)
-    message = result.get("messageId")
-    if "message" in result:
-        # --full returns the message object. The short form can coexist
-        # with it, but conflicting identifiers cannot settle a write.
-        full = result["message"]
-        require(type(full) is dict and isinstance(full.get("id"), str) and full["id"]
-                and result.get("messageId", full["id"]) == full["id"],
-                "goal-notice-unknown", request=request, source=source)
-        message = full["id"]
-    error = body.get("error") or result.get("error")
-    if mapped:
-        flags = [row["replayed"] for row in (body, result, mutation) if "replayed" in row]
-        require((flags or body.get("ok") is False) and all(flag is False for flag in flags),
-                "goal-notice-unknown", source=source, request=request, message=message)
+    require(type(full) is dict, "goal-notice-unknown", source=source, request=request)
+    message = result.get("messageId", full.get("id"))
+    require((message is None or isinstance(message, str) and re.fullmatch(r"msg_[a-z0-9_-]+", message))
+            and ("message" not in result or message is not None and full.get("id") == message)
+            and all(r.get("messageId", message) == message for r in parts),
+            "goal-notice-unknown", source=source, request=request)
+    require((not mapped or any("replayed" in r for r in supported) or body.get("ok") is False)
+            and all(r.get("replayed", False) is False for r in parts)
+            and all(r.get("ok", body.get("ok")) is body.get("ok") for r in parts)
+            and all(type(r[k]) is bool for r in parts
+                    for k in ("accepted", "queued", "delivered", "refused", "rejected") if k in r),
+            "goal-notice-unknown", source=source, request=request, message=message)
     status = result.get("status")
-    code = (error.get("code") if type(error) is dict else error) or status
-    if type(code) is str:
-        code = code.lower().replace("-", "_").replace(" ", "_")
-    refused = code in ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
-                       "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
-                       "invalid_argument")
-    if (reply.returncode and body.get("ok") is False and refused and not message and not body.get("messageId")
-            and not result.get("accepted") and not result.get("queued") and not result.get("delivered")
-            and status not in ("accepted", "queued", "sent", "delivered")):
+    if (failed and body.get("ok") is False and message is None and (code := refusal(parts))
+            and not any(r.get(k) for r in parts for k in ("accepted", "queued", "delivered"))):
         raise Blocked("goal-notice-rejected", reason_code=code, request=request, source=source)
-    require(not reply.returncode and body.get("ok") is True and body.get("error") is None
-            and result.get("error") is None and isinstance(message, str)
-            and result.get("accepted", True) is True and not result.get("refused")
-            and not result.get("rejected") and status in (None, "accepted", "queued", "sent", "delivered")
-            and type(result.get("queued", False)) is bool and (status != "queued" or result.get("queued", True))
-            and body.get("messageId", message) == message and re.fullmatch(r"msg_[a-z0-9_-]+", message),
+    require(not failed and body.get("ok") is True and full.get("error") is None
+            and all(r.get("error") is None and r.get("accepted", True)
+                    and not r.get("refused") and not r.get("rejected") for r in parts)
+            and status in (None, "accepted", "queued", "sent", "delivered")
+            and (status != "queued" or result.get("queued", True))
+            and (status != "delivered" or result.get("delivered", True))
+            and message is not None,
             "goal-notice-unknown", request=request, source=source)
     return dict(message=message, source=source, via="send", request=request,
                 queued=result.get("queued") is True or status == "queued")
@@ -469,12 +488,8 @@ def request_status(ctx, request):
             and result.get("status", state) == state, "goal-notice-unknown")
     # The read has no mutation of its own. Its trace/query identifiers
     # are not a substitute for the original request in the result.
-    for envelope in (decode(raw), result):
-        mutation = envelope.get("mutation", {})
-        require(type(mutation) is dict and mutation.get("error") is None
-                and all(row[name] == request for row in (envelope, mutation)
-                        for name in ("requestId", "request_id") if name in row),
-                "goal-notice-unknown")
+    require(all(row[name] == request for row in orca.command_parts(decode(raw))
+                for name in ("requestId", "request_id") if name in row), "goal-notice-unknown")
     return dict(request=request, status=state, source=fingerprint(result))
 
 
@@ -483,11 +498,11 @@ def reconcile(ctx, attempt):
     c = ctx.config
     # Workers cannot consult the Run's mail or another Dispatch's inbox.
     require("supervision" not in c, "goal-notice-unknown")
-    data = orca.call(ctx, "inbox", "--run", c["run"], "--limit", "100")
+    data = orca.call(ctx, "inbox", "--run", c["run"], "--limit", "100", strict=True)
     subject, body = notice(attempt)
-    rows = [m for m in data["messages"] if m.get("run_id") == c["run"] and m.get("type") == "question"
+    rows = [m for m in orca.message_rows(data) if m.get("run_id") == c["run"] and m.get("type") == "question"
             and m.get("from_handle") == c["coordinator"] and m.get("to_handle") == attempt["to"]
             and m.get("subject") == subject and m.get("body") == body]
-    if len(rows) != 1 or not re.fullmatch(r"msg_[a-z0-9_-]+", rows[0]["id"]):
-        raise Blocked("goal-notice-unknown")
+    require(len(rows) == 1 and rows[0].get("error") is None and type(rows[0].get("id")) is str
+            and re.fullmatch(r"msg_[a-z0-9_-]+", rows[0]["id"]), "goal-notice-unknown")
     return dict(message=rows[0]["id"], source=fingerprint(rows[0]), via="inbox")

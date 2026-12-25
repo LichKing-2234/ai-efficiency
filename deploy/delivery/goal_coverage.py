@@ -262,6 +262,15 @@ def recency(obs):
     return obs["observed"], -obs["fresh_until"]
 
 
+def active_readings(observations):
+    latest = {}
+    for obs in observations:
+        if obs["state"] == "active" and "fresh_until" in obs:
+            ref = obs["ref"]
+            latest[ref] = max(latest.get(ref, obs), obs, key=recency)
+    return latest
+
+
 def pending(records, observations, at, *, all_assignments=False):
     """An expired grant or a failed read cannot certify the end of unresolved work."""
     claims = {ref: row for ref, row in records.items() if row["kind"] == "assigned"

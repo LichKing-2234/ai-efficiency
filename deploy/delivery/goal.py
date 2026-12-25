@@ -288,7 +288,7 @@ def handed_over(ctx, records, ref):
         # validity is checked separately, including a later, shorter reading.
         return projected_history(ctx, ref, records[ref], sources)
     if all(o["state"] == "active" for o in sources):
-        latest = max(sources, key=lambda o: o["observed"])
+        latest = max(sources, key=coverage.recency)
         require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
         sources = [latest]
     return projected_history(ctx, ref, records[ref], sources)
@@ -1240,11 +1240,7 @@ class Goal:
                 deadlines.append(state["expiry"])
             if "supervision" in self.config:
                 deadlines.append(self.config["supervision"]["until"])
-                latest = {}
-                for obs in observations:
-                    if "fresh_until" in obs and obs["state"] == "active":
-                        ref = obs["ref"]
-                        latest[ref] = max(latest.get(ref, obs), obs, key=coverage.recency)
+                latest = coverage.active_readings(observations)
                 deadlines.extend(latest[ref]["fresh_until"] for ref in state["active"]
                                  if ref in latest and latest[ref]["fresh_until"] > at)
             state["next_at"] = min(deadlines, default=None)
@@ -1298,7 +1294,7 @@ class Goal:
             original = routing.external(self, "goal-return-" + receipt["key"][7:])
             require(sha256(original) == receipt["custody"] and frame(original)["proof"] == receipt["source"],
                     "wrong-goal-send-proof")
-        verify_proof(self, dict(proof=receipt["source"]))
+        routing.verify_sent(self, receipt, receipt["source"], verify_proof)
         self.route_snapshot(log)
         row = routing.read_mail(self, role, attempts[0], receipt, now_ms)
         access.bind(self, role, now_ms)
@@ -1344,8 +1340,8 @@ class Goal:
             route = None
             if "origin_route" in self.config:
                 self.route_snapshot(log)
-                for proof in (row["source"], row["sent"]):
-                    verify_proof(self, dict(proof=proof))
+                verify_proof(self, dict(proof=row["source"]))
+                routing.verify_sent(self, row, row["sent"], verify_proof)
                 access.bind(self, role, now_ms)
                 route = self.route_snapshot(log)
             result = dict(message=message, key=row["key"], level=role, at=now_ms(), original=fingerprint(row),

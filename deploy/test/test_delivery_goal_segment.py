@@ -334,6 +334,24 @@ class Limited(unittest.TestCase):
         self.assertEqual(self.g.check(1800202)["issued"], ["owner"])
         self.assertFalse(self.g.check(1800203)["issued"])
 
+    def test_equal_observation_clocks_bound_the_segment_and_later_refresh(self):
+        work, long = self.activity(8, 100, None, observed=900, fresh=2500)
+        short = access.project(self.c, work[1], *self.g.workers["ctx_8"], START+900, START+1200)
+        self.build(duty=(work, long), observations=(short,))
+        initial = self.accept()
+        self.assertEqual(self.g.check(1199)["next_at"], START+1200)
+        self.assertEqual(self.accept(), initial)
+        state = self.g.check(1200, "before-return")
+        self.assertEqual((state["active"], state["can_return"], state["indeterminate"]), ([], False, True))
+        fresh = access.project(self.c, work[1], *self.g.workers["ctx_8"], START+1300, START+1700)
+        self.h.proof(fresh)
+        row = transfer.observation(fresh)
+        self.assertFalse(self.g.check(1300, originals=[(sha256(row), row)])["can_return"])
+        self.review(1301)
+        state = self.g.check(1301, "before-return")
+        self.assertEqual((state["active"], state["next_at"], state["can_return"]), ([work[0]], START+1700, True))
+        self.assertFalse(self.g.sent)
+
     def test_decision_carried_across_end_keeps_its_own_expiry(self):
         block = self.g.record("blocked", 50, stage="verify", reason="user-decision",
                               resolver=self.c["origin"], condition="confirm")

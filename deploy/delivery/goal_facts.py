@@ -385,6 +385,11 @@ def snapshot(c, facts, ends, verified, at):
 
 def replay(c, facts, observations, now):
     ends, verified, uncertain = windows(facts, observations)
+    # The foreground check can cross a deadline after its last read.
+    # Losing freshness withdraws current credit, not evidence of past work.
+    if "supervision" in c:
+        uncertain.update(ref for ref, obs in goal_coverage.active_readings(observations).items()
+                         if obs["fresh_until"] <= now < ends[ref])
     # Group simultaneous transitions before deciding whether a gap exists.
     # Discovery times, check calls and message timestamps never create coverage.
     times = {c["received_at"], now, *ends.values(), *(f["at"] for f in facts.values())}

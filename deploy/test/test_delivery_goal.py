@@ -591,6 +591,8 @@ class Continuity(unittest.TestCase):
         self.assertEqual(self.check(900200, originals=[work, release])["issued"], ["owner"])
 
     def test_lost_reply_never_reissues_or_marks_delivered(self):
+        mixed = False
+
         def lost(ctx, name, args, **kwargs):
             if args[1] == "send":
                 self.sent.append(args)
@@ -599,6 +601,9 @@ class Continuity(unittest.TestCase):
                 self.assertIn("req_original", args)
                 return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True,
                                        result=dict(requestId="req_original", status="absent"))))
+            if args[1] == "inbox" and mixed:
+                data = dict(messages=self.received, mutation=dict(error="denied"))
+                return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=data)))
             return self.invoke(ctx, name, args, **kwargs)
         with patch.object(orca, "invoke", side_effect=lost):
             first = self.check(900000)
@@ -613,6 +618,10 @@ class Continuity(unittest.TestCase):
             self.received.append(dict(message, to_handle=actor(5)))
             self.assertEqual(self.check(902000)["unresolved"], first["unresolved"])
             self.received.append(message)
+            mixed = True
+            self.assertEqual(self.check(902001)["unresolved"], first["unresolved"])
+            self.assertFalse(self.events("receipt"))
+            mixed = False
             self.assertFalse(self.check(903000)["unresolved"])
             self.assertEqual(self.events("receipt")[0]["via"], "inbox")
         self.assertEqual(len(self.sent), 1)

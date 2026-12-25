@@ -170,7 +170,7 @@ def bind(ctx, role, clock):
             require(run["id"] == bound["run"] and run["consumer_generation"] == bound["generation"],
                     "wrong-orca-run")
         elif role == "owner":
-            orca.binding(ctx)
+            orca.binding(ctx, strict=True)
         require(grant["at"] <= clock() < grant["until"], "expired-goal-delegation")
         return
     require(role in grant["seats"] and grant["at"] <= clock() < grant["until"], "wrong-goal-delegation")
@@ -255,11 +255,13 @@ def receiver_mail(ctx, role, message, attempts, at):
         args = ("--dispatch", own["dispatchId"])
         senders = (sender["handle"],)
         destination = own["dispatchId"]
-    inbox = orca.call(ctx, "check", *args, "--all", "--types", "question")
-    rows = [m for m in inbox["messages"] if m.get("id") == message]
+    inbox, _ = native.local_read(ctx, "check", *args, "--all", "--types", "question")
+    rows = [m for m in orca.message_rows(inbox) if m.get("id") == message]
     require(len(rows) == 1, "missing-or-conflicting-goal-message")
     row = rows[0]
-    require(row["run_id"] == c["run"] and row["type"] == "question"
+    required = ("id", "run_id", "type", "from_handle", "to_handle", "created_at", "subject", "body")
+    require(all(type(row.get(k)) is str for k in required) and row.get("error") is None
+            and row["run_id"] == c["run"] and row["type"] == "question"
             and row["from_handle"] in senders and row["to_handle"] == address, "wrong-goal-message")
     clock = row["created_at"]
     created, latest = native.bounds(clock)
@@ -270,5 +272,4 @@ def receiver_mail(ctx, role, message, attempts, at):
                and created <= at and native.notice(a) == (row["subject"], row["body"])]
     require(len(matches) == 1, "wrong-goal-message")
     return dict(key=matches[0]["key"], message=message, level=matches[0]["level"], goal=c["goal"], clock=clock,
-                recipient=destination, source=fingerprint({k: row[k] for k in (
-                    "id", "run_id", "type", "from_handle", "to_handle", "created_at", "subject", "body")}))
+                recipient=destination, source=fingerprint({k: row[k] for k in required}))

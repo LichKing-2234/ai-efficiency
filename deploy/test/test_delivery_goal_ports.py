@@ -108,6 +108,8 @@ class Ports(unittest.TestCase):
             return self.evidence(raw, kind="observed", by=actor(1), at=START + at, ref=work[0])
         active = projection(1, 10)
         self.assertTrue(self.g.check(1, originals=[active, work])["can_return"])
+        state = self.g.check(1, originals=[projection(1, 200)])
+        self.assertEqual(state["next_at"], START + 10)
         self.assertTrue(self.g.check(10)["indeterminate"])
         self.g.exit(8, 150)
         end = projection(200, 220)
@@ -823,7 +825,7 @@ class Ports(unittest.TestCase):
 
     def test_ambiguous_full_send_never_retries_or_downgrades_to_refusal(self):
         full = dict(id="msg_one")
-        for rc, ok, result in (
+        for rc, ok, result, *lookups in (
                 (0, True, dict(messageId="msg_other", message=full)),
                 (0, True, dict(message=full, requestId="req_one", mutation=dict(requestId="req_two"))),
                 (0, True, dict(message=full, mutation=dict(requestId=""))),
@@ -833,10 +835,24 @@ class Ports(unittest.TestCase):
                 (0, True, dict(messageId="msg_one", message="msg_one")),
                 (0, True, dict(message=dict(id=""))),
                 (0, True, dict(message=full, error="invalid")),
+                (0, True, dict(message=full, mutation=dict(requestId="req_one", error=dict(code="busy"))), "req_one"),
+                (0, True, dict(message=full, mutation=dict(error={}))),
+                (0, True, dict(message=full, mutation=dict(ok=False))),
+                (0, True, dict(message=full, mutation=dict(replayed=1))),
+                (0, True, dict(message=full, mutation=dict(requestId="req_one", request_id="req_two"))),
+                (0, True, dict(message=full, mutation=dict(messageId="msg_else"))),
+                (0, True, dict(message=dict(full, error="denied"))),
+                (0, True, dict(messageId="msg_one", mutation=dict(accepted=False))),
+                (0, True, dict(messageId="msg_one", rejected=0)),
+                (0, True, dict(message=full, queued=1)),
+                (0, True, dict(message=full, delivered="yes")),
                 (0, True, dict(message=full, accepted=False)),
                 (0, True, dict(message=full, status="queued", queued=False)),
                 (0, True, {}),
                 (1, False, dict(message=full, error="recipient_busy")),
+                (1, False, dict(error="recipient_busy", mutation=dict(error="unknown"))),
+                (1, False, dict(error="recipient_busy", mutation=dict(accepted=True))),
+                (1, False, dict(error="recipient_busy", mutation=dict(messageId="msg_one"))),
                 (1, True, dict(message=full))):
             with self.subTest(rc=rc, ok=ok, result=result):
                 port = Ports()
@@ -844,8 +860,14 @@ class Ports(unittest.TestCase):
                 try:
                     port.delegate("receipt-test")
                     raw = wire(dict(ok=ok, result=result))
+                    queries = []
 
                     def send(ctx, name, args, **kwargs):
+                        if args[1] == "request-show":
+                            self.assertEqual(args[4], "--request")
+                            queries.append(args[5])
+                            query = dict(requestId=args[5], state="completed")
+                            return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=query)))
                         if args[1] != "send":
                             return port.g.invoke(ctx, name, args, **kwargs)
                         port.g.sent.append(args)
@@ -857,12 +879,24 @@ class Ports(unittest.TestCase):
                     self.assertEqual(port.g.events("unknown")[0]["source"], sha256(raw))
                     self.assertFalse(state["rejected"])
                     self.assertFalse(port.g.events("receipt"))
-                    reopened = port.g.check(900001)
+                    with patch.object(orca, "invoke", side_effect=send):
+                        reopened = port.g.check(900001)
                     self.assertEqual(state["unresolved"], reopened["unresolved"])
+                    self.assertEqual(queries, lookups)
+                    self.assertFalse(port.g.events("receipt") or port.g.events("received"))
                     self.assertFalse(reopened["issued"])
                     self.assertEqual(len(port.g.sent), 1)
                 finally:
                     port.doCleanups()
+
+    def test_unambiguous_refusal_needs_a_failed_exit_and_no_message(self):
+        for data in (dict(status="Recipient-Busy"), dict(mutation=dict(error=dict(code="recipient_busy")))):
+            raw = wire(dict(ok=False, result=data))
+            with self.subTest(data=data), self.assertRaisesRegex(Blocked, "goal-notice-rejected") as caught:
+                goal.native.send_result(SimpleNamespace(returncode=1, stdout=raw))
+            self.assertEqual(caught.exception.details["reason_code"], "recipient_busy")
+            with self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                goal.native.send_result(SimpleNamespace(returncode=0, stdout=raw))
 
     def test_clean_process_reopens_during_failed_read_and_late_completion(self):
         self.g.check(0, originals=[self.g.worker(1)])

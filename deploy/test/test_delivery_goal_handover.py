@@ -243,6 +243,82 @@ class Handover(unittest.TestCase):
         self.assertEqual(self.g.check(901150)["issued"], ["owner"])
         self.assertEqual(len(self.g.sent), 1)
 
+    def test_same_instant_readings_share_shorter_deadline_on_import_and_refresh(self):
+        for split in (False, True):
+            for order in ((2500, 1200), (1200, 2500)):
+                with self.subTest(split=split, order=order):
+                    f = Handover()
+                    f.setUp()
+                    self.addCleanup(f.doCleanups)
+                    work = f.g.worker(8)
+
+                    def observe(at, until):
+                        return access.project(f.c, work[1], *f.g.workers["ctx_8"], START+at, START+until)
+
+                    def entry(raw):
+                        f.proof(raw)
+                        item = handover.observation(raw)
+                        return sha256(item), item
+
+                    one, two = (observe(900, t) for t in order)
+                    f.seal([work], [one] if split else [one, two])
+                    first = f.accept()
+                    f.g.check(1000)
+                    older = entry(observe(800, 3000))
+                    extra = [older, entry(two)] if split else [older]
+                    state = f.g.check(1199, "before-return", originals=extra)
+                    self.assertTrue(state["can_return"])
+                    self.assertEqual(state["next_at"], START+1200)
+                    for t in (1200, 1300):
+                        self.assertEqual(f.accept(), first)
+                        state = f.g.check(t, "before-return", originals=extra)
+                        self.assertEqual((state["active"], state["can_return"], state["indeterminate"],
+                                          state["gap_since"], state["wake"]), ([], False, True, None, "read-original"))
+                    renewal = entry(observe(1301, 2100))
+                    renewed = f.g.check(1301, originals=[renewal, *extra])
+                    self.assertEqual((renewed["active"], renewed["next_at"]), ([work[0]], START+2100))
+                    f.g.exit(8, 1400)
+                    end = entry(observe(1500, 1501))
+                    self.assertEqual(f.g.check(1502, originals=[end])["gap_since"], START+1400)
+                    self.assertFalse(f.g.sent)
+                    self.assertEqual(f.g.check(901400)["issued"], ["owner"])
+                    self.assertFalse(f.g.check(901401, originals=[end])["issued"])
+                    self.assertEqual(len(f.g.sent), 1)
+
+    def test_observation_expires_between_refresh_and_return_decision(self):
+        work = self.g.worker(8)
+        readings = [access.project(self.c, work[1], *self.g.workers["ctx_8"], START + 900, START + until)
+                    for until in (2500, 1200)]
+        self.seal([work], readings)
+        self.accept()
+        refresh = goal.refresh
+
+        def crossing(*args, **kwargs):
+            observed = refresh(*args, **kwargs)
+            self.g.now = START + 1200
+            return observed
+
+        with patch.object(goal, "refresh", side_effect=crossing):
+            state = self.g.check(1199, "before-return")
+        self.assertEqual((state["can_return"], state["active"], state["indeterminate"],
+                          state["gap_since"], state["wake"]), (False, [], True, None, "read-original"))
+        self.assertFalse(self.g.sent)
+
+    def test_first_import_cannot_choose_a_longer_observation_over_an_expired_latest_one(self):
+        for earlier in (899, 900):
+            with self.subTest(earlier=earlier):
+                f = Handover()
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+                work = f.g.worker(8)
+                readings = [access.project(f.c, work[1], *f.g.workers["ctx_8"], START+at, START+until)
+                            for at, until in ((earlier, 2500), (900, 1200))]
+                f.seal([work], readings)
+                f.g.now = START+1200
+                with self.assertRaisesRegex(Blocked, "stale-goal-batch"):
+                    f.accept()
+                self.assertFalse(f.g.events("handover") or f.g.sent)
+
     def attempt(self, status, **extra):
         gap = START + 200
         key = fingerprint([self.c["goal"], "owner", gap])
@@ -364,6 +440,12 @@ class Handover(unittest.TestCase):
             with self.assertRaises(Blocked):
                 self.p.goal().receive(mail["id"])
             with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=self.c[role]):
+                for field in ("to_handle", "created_at", "from_handle", "body", "subject", "type", "run_id", "id"):
+                    with self.subTest(role=role, missing=field), patch.dict(mail):
+                        del mail[field]
+                        with self.assertRaises(Blocked):
+                            self.p.goal().receive("msg_sample%d" % n)
+                        self.assertEqual(len(self.g.events("received")), n - 1)
                 for wrong in (dict(type="status"), dict(to_handle=actor(11)), dict(from_handle=actor(1)),
                               dict(body="wrong goal"), dict(run_id="run_wrong"), dict(created_at=iso(START))):
                     with patch.dict(mail, wrong), self.assertRaises(Blocked):

@@ -174,7 +174,7 @@ def message(c, attempt, row, request, start, at):
     run = c["origin_route"]["run"] if role == "origin" else c["run"]
     require(type(row) is dict and {"run_id", "to_handle", "from_handle", "type", "subject", "body",
                                   "created_at", "delivered_at", "id"} <= row.keys()
-            and row["run_id"] == run and row["to_handle"] == "run:" + run
+            and row.get("error") is None and row["run_id"] == run and row["to_handle"] == "run:" + run
             and row["from_handle"] == c["origin_route"]["sender"][role] and row["type"] == "question"
             and ("delivery_contract" not in row or row["delivery_contract"] == "current_delivery")
             and (row["subject"], row["body"]) == native.notice(attempt)
@@ -223,6 +223,15 @@ def original(ctx, attempt, record, submitted, clock, verify):
             and digest(record["proof"]), "wrong-goal-send-proof")
     reply = SimpleNamespace(returncode=record["returncode"], stdout=verify(ctx, record))
     return result(ctx.config, attempt, reply, submitted, record["at"])
+
+
+def verify_sent(ctx, row, source, verify):
+    # A receipt from an older journal already records the successful exit.
+    # Recheck its retained bytes before a new act, without changing history.
+    saved = verify(ctx, dict(proof=source))
+    accepted = native.send_bytes(saved, mapped=True)
+    require(accepted["message"] == row["message"] and accepted["request"] == row["request"],
+            "wrong-goal-send-proof")
 
 
 def read_mail(ctx, role, attempt, receipt, clock):

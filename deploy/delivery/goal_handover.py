@@ -4,6 +4,7 @@ import re
 from . import goal_facts as facts, goal_native as native
 from .common import Blocked, digest, fields, fingerprint, require, sha256
 from .flow import directory, frame, raw_file, wire
+from .goal_coverage import recency
 from .private_order import put
 
 
@@ -202,7 +203,7 @@ def coverage(records, sources, at, cutoff):
         readings = sources.get(ref, [])
         require(readings, "incomplete-goal-batch")
         if ref not in released and row["until"] > cutoff and all(o["state"] == "active" for o in readings):
-            require(max(o["fresh_until"] for o in readings) > cutoff, "stale-goal-batch")
+            require(max(readings, key=recency)["fresh_until"] > cutoff, "stale-goal-batch")
 
 
 def prior(c, raw, at):

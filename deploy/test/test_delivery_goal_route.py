@@ -1,4 +1,5 @@
 """Synthetic original Bot endpoints. No Orca process, user, order or mailbox."""
+import json
 import os
 import subprocess
 import sys
@@ -245,6 +246,56 @@ class Routed(unittest.TestCase):
         self.assertFalse(self.g.check(1800201)["issued"])
         self.assertEqual(len(self.g.sent), 2)
 
+    def test_only_the_selected_result_row_is_retained_despite_other_message_arrays(self):
+        self.launch()
+        for role in ("owner", "origin"):
+            row = dict(self.rows[role], payload={"messages": [], "error": "quoted ] }, {"},
+                       extra="unrelated \u2603", request_id="req_" + role)
+            original = json.dumps(row, indent=1, ensure_ascii=False).encode()
+            decoy = json.dumps(row, indent=3).encode()
+            other = wire(dict(row, id="msg_else")).rstrip()
+            # Preserve the braces and their contents, without separator whitespace.
+            body = (b' \t{"ok":true,"metadata":{"messages":[' + decoy +
+                    b']},"res\\u0075lt":{"extra":[{"messages":[]}],"mess\\u0061ges":[\n' +
+                    other + b', \r\n\t ' + original + b'  \n],"warning":null}} \n')
+
+            def check(ctx, name, args, **kw):
+                if args[1] == "check":
+                    return SimpleNamespace(returncode=0, stdout=body)
+                return self.invoke(ctx, name, args, **kw)
+
+            with self.subTest(role=role), self.as_role(role), patch.object(orca, "invoke", side_effect=check):
+                saved = self.watch().receive(row["id"])
+                self.assertEqual(saved["source"], sha256(original))
+                proofs = self.g.root / "proofs"
+                self.assertEqual((proofs / saved["source"][7:]).read_bytes(), original)
+                self.assertFalse(any((proofs / sha256(raw)[7:]).exists() for raw in (other, decoy, body)))
+                self.assertTrue(self.watch().receive(row["id"])["duplicate"])
+                self.assertFalse(self.watch().handle(row["id"])["duplicate"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_malformed_or_conflicting_inbox_does_not_consume_the_send(self):
+        self.launch()
+        row = self.rows["origin"]
+        data = dict(messages=[row])
+        for reply in (dict(ok=True, metadata=data, result={}), dict(ok=True, result=dict(messages=None)),
+                      dict(ok=True, result=dict(messages=[None, row])),
+                      dict(ok=True, result=dict(messages=[row, row])),
+                      dict(ok=True, result=dict(data, mutation=dict(error="denied"))),
+                      dict(ok=True, mutation=dict(error="denied"), result=data)):
+            def check(ctx, name, args, **kw):
+                if args[1] == "check":
+                    return SimpleNamespace(returncode=0, stdout=wire(reply))
+                return self.invoke(ctx, name, args, **kw)
+
+            with self.subTest(reply=reply), self.as_role("origin"), patch.object(orca, "invoke", side_effect=check):
+                with self.assertRaises(Blocked):
+                    self.read("origin")
+                self.assertFalse(self.g.events("received"))
+        with self.as_role("origin"):
+            self.assertFalse(self.read("origin")["duplicate"])
+        self.assertEqual(len(self.g.sent), 2)
+
     def test_absent_principal_authority_and_freshness_originals_are_not_grants(self):
         self.h.accept()
         for key in (*self.approval["bots"].values(), self.approval["permission"],
@@ -363,6 +414,70 @@ class Routed(unittest.TestCase):
                     self.assertFalse(other.g.events("received"))
                 finally:
                     other.doCleanups()
+
+    def test_mixed_mutation_error_stays_unknown_on_both_routes_and_on_recovery(self):
+        for i, role in enumerate(("owner", "origin"), 1):
+            with self.subTest(role=role):
+                f = Routed()
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+                f.h.accept()
+                if i == 2:
+                    f.g.check(900200)
+
+                def mixed(recipient, data):
+                    data["mutation"]["error"] = dict(code="permission_denied")
+                    f.results[recipient] = response(data).stdout
+                    return response(data)
+
+                f.reply = mixed
+                state = f.g.check(i * 900000 + 200)
+                attempt = f.g.events("issue")[-1]
+                key = attempt["key"]
+                self.assertEqual((state["unresolved"], state["rejected"]), ([key], []))
+                unknown, = f.g.events("unknown")
+                self.assertEqual((unknown["source"], unknown["request"]), (sha256(f.results[role]), "req_" + role))
+                f.record(attempt, f.results[role])
+                with self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                    f.watch().recover(key)
+                with f.as_role(role):
+                    with self.assertRaisesRegex(Blocked, "missing-goal-send-proof"):
+                        f.read(role)
+                    with self.assertRaisesRegex(Blocked, "unverified-goal-message"):
+                        f.watch().handle(f.rows[role]["id"])
+                again = f.g.check(1800201)
+                self.assertEqual((again["unresolved"], again["issued"], again["wake"]), ([key], [], "read-original"))
+                self.assertEqual(f.g.events("request-status")[-1]["status"], "completed")
+                self.assertEqual(len(f.g.events("receipt")), i - 1)
+                self.assertFalse(f.g.events("received") or f.g.events("handled"))
+                self.assertEqual((len(f.g.sent), len(f.g.events("issue"))), (i, i))
+
+    def test_retained_send_must_still_prove_acceptance_before_a_new_receipt_or_handling(self):
+        self.launch()
+        for role, receipt in zip(("owner", "origin"), self.g.events("receipt")):
+            raw = self.results[role]
+            self.assertEqual(receipt["source"], sha256(raw))
+            route.verify_sent(self.watch(), receipt, receipt["source"], goal.verify_proof)
+            old = frame(raw)
+            old["result"]["mutation"]["error"] = dict(code="permission_denied")
+            with self.subTest(role=role), self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                route.verify_sent(self.watch(), receipt, self.h.proof(wire(old)), goal.verify_proof)
+        self.assertFalse(self.g.events("received") or self.g.events("handled"))
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_extra_non_command_fields_and_null_errors_are_not_failures(self):
+        def additional(data):
+            data["message"]["payload"] = dict(error="quoted", replayed=True, requestId="unrelated")
+            data["mutation"].update(error=None, warning=dict(error="quoted"))
+            return SimpleNamespace(returncode=0, stdout=wire(dict(
+                ok=True, result=data, error=None, requestId="req_origin",
+                mutation=dict(requestId="req_origin", replayed=False), metadata=dict(error="quoted"))))
+
+        state = self.emit_second(additional)
+        self.assertFalse(state["unresolved"])
+        with self.as_role("origin"):
+            self.assertFalse(self.read("origin")["duplicate"])
+        self.assertEqual(len(self.g.sent), 2)
 
     def test_first_explicit_refusal_is_not_a_lost_return(self):
         def denied(data):
