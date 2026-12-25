@@ -3,6 +3,7 @@ package quotareset
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"sort"
@@ -22,6 +23,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/systemsetting"
 	entuser "github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/directoryfacts"
+	"github.com/ai-efficiency/backend/internal/owneraccount"
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
@@ -44,6 +46,16 @@ type Service struct {
 	notifier              Notifier
 	resetExecutionTimeout time.Duration
 	countsInvalidator     workItemCountsInvalidator
+	ownerGuides           ownerGuideReader
+}
+
+type ownerGuideReader interface {
+	ResetGuides(context.Context, *ent.RelayProvider, int, []int64) (map[int64]*owneraccount.ResetGuide, error)
+}
+
+func (s *Service) WithOwnerGuides(reader ownerGuideReader) *Service {
+	s.ownerGuides = reader
+	return s
 }
 
 type workItemCountsInvalidator interface {
@@ -73,11 +85,28 @@ func (s *Service) Options(ctx context.Context, userID int) (*OptionsResponse, er
 		return nil, err
 	}
 	options := make([]SubscriptionOption, 0, len(subscriptions))
+	unlimited := make(map[int64]int)
 	for _, subscription := range subscriptions {
-		if !hasPositiveSubscriptionGroupLimit(subscription) {
+		if !hasSubscriptionGroup(subscription) {
 			continue
 		}
 		options = append(options, subscriptionOption(subscription))
+		if !hasPositiveSubscriptionGroupLimit(subscription) && strings.EqualFold(strings.TrimSpace(subscription.Group.Platform), "openai") {
+			unlimited[subscription.GroupID] = len(options) - 1
+		}
+	}
+	// A single optional directory read may add guidance, never authorization.
+	if len(unlimited) > 0 && s.ownerGuides != nil && providerRow.Enabled && providerRow.IsPrimary {
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		guides, err := s.ownerGuides.ResetGuides(readCtx, providerRow, user.ID, slices.Collect(maps.Keys(unlimited)))
+		for id, i := range unlimited {
+			if err != nil {
+				options[i].OwnerReset = &owneraccount.ResetGuide{Unavailable: true}
+			} else {
+				options[i].OwnerReset = guides[id]
+			}
+		}
 	}
 	sort.SliceStable(options, func(i, j int) bool {
 		if options[i].GroupName != options[j].GroupName {
@@ -564,7 +593,7 @@ func listActiveSubscriptions(ctx context.Context, provider relay.Provider, relay
 	}
 	active := make([]relay.UserSubscription, 0, len(subscriptions))
 	for _, subscription := range subscriptions {
-		if strings.EqualFold(strings.TrimSpace(subscription.Status), "active") {
+		if subscription.UserID == relayUserID && strings.EqualFold(strings.TrimSpace(subscription.Status), "active") {
 			active = append(active, subscription)
 		}
 	}
@@ -584,11 +613,15 @@ func findSubscription(subscriptions []relay.UserSubscription, groupID string) (r
 	return relay.UserSubscription{}, ErrInactiveSubscription
 }
 
+func hasSubscriptionGroup(subscription relay.UserSubscription) bool {
+	return subscription.GroupID > 0 && subscription.Group != nil && subscription.Group.ID == subscription.GroupID
+}
+
 func hasPositiveSubscriptionGroupLimit(subscription relay.UserSubscription) bool {
-	group := subscription.Group
-	if group == nil || subscription.GroupID <= 0 || group.ID <= 0 || group.ID != subscription.GroupID {
+	if !hasSubscriptionGroup(subscription) {
 		return false
 	}
+	group := subscription.Group
 	return positiveLimit(group.DailyLimitUSD) || positiveLimit(group.WeeklyLimitUSD) || positiveLimit(group.MonthlyLimitUSD)
 }
 

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import QuotaResetRequestAction from '@/components/quota-reset/QuotaResetRequestAction.vue'
 import { useI18n } from '@/i18n'
 import type { UserUsageGroupPoolUsageState, UserUsageGroupQuotaState } from '@/types'
 
@@ -13,11 +14,6 @@ const props = defineProps<{
   /** Enforcement window the parent requested; wins over the label heuristic. */
   window?: 'daily' | 'weekly' | 'monthly' | ''
   showResetRequest?: boolean
-  resetRequestLoading?: boolean
-}>()
-
-defineEmits<{
-  requestReset: []
 }>()
 
 const { t } = useI18n()
@@ -183,18 +179,7 @@ onBeforeUnmount(() => {
         </p>
         <p class="mt-1 text-sm text-gray-500">{{ t('usageDashboard.groupQuotasHelp') }}</p>
       </div>
-      <ElButton
-        v-if="props.showResetRequest"
-        type="primary"
-        plain
-        class="shrink-0"
-        data-testid="open-quota-reset-request"
-        :loading="props.resetRequestLoading"
-        :disabled="props.resetRequestLoading"
-        @click="$emit('requestReset')"
-      >
-        {{ t('quotaReset.requestReset') }}
-      </ElButton>
+      <QuotaResetRequestAction v-if="props.showResetRequest" plain />
     </div>
 
     <div v-if="props.loading" class="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3" data-testid="usage-group-quotas-loading">

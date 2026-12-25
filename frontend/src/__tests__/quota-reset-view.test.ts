@@ -27,6 +27,8 @@ vi.mock('@/api/auth', () => ({
 }))
 
 vi.mock('@/api/quotaReset', () => ({
+  getQuotaResetOptions: vi.fn(),
+  createQuotaResetRequest: vi.fn(),
   listMyQuotaResetRequests: vi.fn(),
   listQuotaResetApprovals: vi.fn(),
   listAdminQuotaResetRequests: vi.fn(),
@@ -169,6 +171,41 @@ beforeEach(async () => {
 })
 
 describe('QuotaResetView', () => {
+  it('opens the application on demand and shows the created request in My requests', async () => {
+    const api = await import('@/api/quotaReset')
+    const counts = await import('@/api/workItems')
+    vi.mocked(api.getQuotaResetOptions).mockResolvedValue({ data: { data: {
+      provider_id: 1,
+      groups: [{
+        group_id: '42', group_name: 'Group Alpha', platform: 'openai',
+        daily_usage_usd: 12, weekly_usage_usd: 100, monthly_usage_usd: 150, weekly_limit_usd: 100,
+      }],
+    } } } as any)
+    const pendingRequest = deferred<any>()
+    vi.mocked(api.createQuotaResetRequest).mockReturnValueOnce(pendingRequest.promise)
+    vi.mocked(api.listMyQuotaResetRequests).mockResolvedValueOnce({ data: { data: { items: [], total: 0 } } } as any)
+    const wrapper = await mountQuotaResetView()
+    expect(api.getQuotaResetOptions).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="quota-reset-row-1"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="open-quota-reset-request"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    await wrapper.get('[data-testid="quota-reset-group-select"]').trigger('click')
+    await wrapper.get('[data-testid="quota-reset-group-option-42"]').trigger('click')
+    await wrapper.get('textarea').setValue('  Need quota for a build  ')
+    await wrapper.get('[data-testid="quota-reset-submit"]').trigger('click')
+    expect(wrapper.get('[data-testid="quota-reset-submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="quota-reset-submit"]').trigger('click')
+    pendingRequest.resolve({ data: { data: mineRequest } })
+    await flushPromises()
+    expect(api.createQuotaResetRequest).toHaveBeenCalledExactlyOnceWith({ group_id: '42', reason: 'Need quota for a build' })
+    expect(wrapper.find('[data-testid="quota-reset-submit"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="quota-reset-row-1"]').text()).toContain('Group Alpha')
+    expect(api.listQuotaResetApprovals).not.toHaveBeenCalled()
+    expect(api.listAdminQuotaResetRequests).not.toHaveBeenCalled()
+    expect(counts.getWorkItemCounts).toHaveBeenCalledTimes(2)
+  })
+
   it('opens approval deep links in the approval queue and selects the request', async () => {
     const wrapper = await mountQuotaResetView(
       'user',

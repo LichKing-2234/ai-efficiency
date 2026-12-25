@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // AccountConfiguration is the allow-listed account-level configuration that AI
@@ -392,12 +391,11 @@ func projectAccountConfigurationRecord(item sub2apiAccountConfigItem) (AccountCo
 // reports. It is a display-only observation: the value is never compared,
 // copied, or stored, and an undecodable snapshot is unknown rather than zero.
 func projectResetCreditsAvailable(raw json.RawMessage) *int {
-	snapshot, ok := decodeResetCreditsSnapshot(raw)
-	if !ok {
+	credits := decodeOwnerAccountResetCreditsSnapshot(raw)
+	if credits == nil {
 		return nil
 	}
-	available := projectOwnerAccountResetCredits(snapshot.AvailableCount, snapshot.expiries(), time.Now().UTC()).Available
-	return &available
+	return &credits.Available
 }
 
 func decodeAccountConfigPage(data json.RawMessage) ([]sub2apiAccountConfigItem, int, error) {

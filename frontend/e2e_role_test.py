@@ -401,6 +401,16 @@ def mock_matrix_api(route, role):
         "status": "queued",
     })
     usage_snapshot = user_usage_snapshot()
+    no_credits_source = {
+        "available": False, "configured": False, "status": "no_source",
+        "as_of": "2026-08-20T08:00:00Z", "credits": 0, "credits_saved": 0,
+        "requests": 0, "input_tokens": 0, "output_tokens": 0,
+        "by_model": [], "by_day": [], "partial": False,
+    }
+    team_credits = {
+        **no_credits_source, "users": [], "departments": [], "key_count": 0,
+        "requested_users": 0, "counted_users": 0,
+    }
     if path == "/api/v1/user/team-usage/organization" and parse_qs(urlparse(route.request.url).query).get("parent_department_external_id") == ["team-alpha"]:
         fulfill_json(route, {
             **snapshot,
@@ -412,6 +422,13 @@ def mock_matrix_api(route, role):
     responses = {
         "/api/v1/telemetry/web-vitals": {},
         "/api/v1/user/owner-accounts/scope": {"account_count": 0, "mutations_enabled": False},
+        "/api/v1/user/team-accounts": {"items": []},
+        "/api/v1/user/usage/stats": {"available": True, "stats": usage_snapshot["stats"]},
+        "/api/v1/user/usage/kiro": {
+            **no_credits_source, "key_found": False, "lifetime_credits": 0, "lifetime_requests": 0,
+        },
+        "/api/v1/user/team-usage/credits": team_credits,
+        "/api/v1/user/team-usage/subjects/7/usage/credits": team_credits,
         "/api/v1/user/team-usage/scope": {
             "is_representative": True,
             "departments": [{
@@ -532,6 +549,17 @@ def mock_matrix_api(route, role):
                 "weekly_usage_usd": 20,
                 "monthly_usage_usd": 30,
                 "daily_limit_usd": 100,
+            }, {
+                "group_id": "group-beta",
+                "group_name": "Group Beta",
+                "platform": "openai",
+                "daily_usage_usd": 5,
+                "weekly_usage_usd": 15,
+                "monthly_usage_usd": 20,
+                "owner_reset": {
+                    "enabled": True,
+                    "owners": [{"name": "alice", "self": True, "credits": "none"}],
+                },
             }],
         },
         "/api/v1/user/team-usage/subjects/7/usage/dashboard": {
@@ -1145,6 +1173,29 @@ def exercise_route_control(page, exercise):
         return opened, "Team organization view did not open"
     if exercise == "quota-user":
         page.locator("[data-testid='quota-reset-row-1']").wait_for(state="visible")
+        page.get_by_test_id("open-quota-reset-request").click()
+        select = page.get_by_test_id("quota-reset-group-select")
+        select.click()
+        limited = page.get_by_test_id("quota-reset-group-option-group-alpha")
+        comparison_visible = "$10.00 / $100.00" in limited.inner_text()
+        limited.click()
+        page.get_by_test_id("quota-reset-sufficient").wait_for(state="visible")
+        remaining_visible = "$90.00" in page.get_by_test_id("quota-reset-current-usage").inner_text()
+        select.click()
+        page.get_by_test_id("quota-reset-group-option-group-beta").click()
+        guide = page.get_by_test_id("quota-reset-owner-guide")
+        guide.wait_for(state="visible")
+        blocked = (
+            "alice" in guide.inner_text()
+            and "No reset credits available" in guide.inner_text()
+            and guide.locator("a").count() == 0
+            and page.get_by_test_id("quota-reset-submit").is_disabled()
+            and page.get_by_test_id("quota-reset-sufficient").count() == 0
+        )
+        page.get_by_role("dialog").get_by_role("button", name="Cancel", exact=True).click()
+        guide.wait_for(state="hidden")
+        if not (comparison_visible and remaining_visible and blocked):
+            return False, "Quota comparison or no-credit interception failed"
         approval_count_visible = page.locator("[data-testid='quota-reset-tab-approvals-count']").is_visible()
         page.locator("[data-testid='quota-reset-tab-approvals']").click()
         page.locator("[data-testid='quota-reset-row-2']").wait_for(state="visible")

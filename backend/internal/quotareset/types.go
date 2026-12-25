@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
+	"github.com/ai-efficiency/backend/internal/owneraccount"
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
@@ -31,6 +32,8 @@ type SubscriptionOption struct {
 	DailyLimitUSD   *float64 `json:"daily_limit_usd,omitempty"`
 	WeeklyLimitUSD  *float64 `json:"weekly_limit_usd,omitempty"`
 	MonthlyLimitUSD *float64 `json:"monthly_limit_usd,omitempty"`
+
+	OwnerReset *owneraccount.ResetGuide `json:"owner_reset,omitempty"`
 }
 
 type OptionsResponse struct {
