@@ -55,7 +55,7 @@ const props = defineProps<{
   pendingTransfers?: PendingMemberTransfer[]
   transferSummaries?: RelayPlanningTargetSummary[]
   pendingAccountTransfers?: PendingAccountTransfer[]
-  readOnly?: boolean
+  busyText?: string
   // Account and group details are still being read, or the read failed.
   detailsLoading?: boolean
   detailsError?: string
@@ -64,7 +64,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   confirm: []
-  'enable-editing': []
   cancel: []
   'remove-pending-transfer': [id: string]
   'remove-pending-account-transfer': [id: string]
@@ -476,7 +475,7 @@ const detailsBlocker = computed(() => {
   if (props.detailsError) return `账号与分组详情加载失败：${props.detailsError}。请先刷新页面数据后再确认。`
   return ''
 })
-const confirmDisabled = computed(() => Boolean(props.readOnly) || Boolean(detailsBlocker.value))
+const confirmDisabled = computed(() => Boolean(props.busyText || props.plan.global_rank_omitted || detailsBlocker.value))
 const affectedGroups = computed(() => groups.value.filter((group) => (
   group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged || group.adopted.length
 )).length)
@@ -489,9 +488,9 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
         <header class="flex items-start gap-3 border-b border-slate-200 px-5 py-4">
           <div>
             <h2 class="text-lg font-semibold text-slate-900">确认调整</h2>
-            <p class="mt-1 text-xs text-slate-500">{{ readOnly ? '当前为只读预览。开启编辑会保留草稿并重新核对，不会直接执行。' : '请比较调整前后的分组，并核对下方订阅与 API Key 的变化。' }}</p>
+            <p class="mt-1 text-xs text-slate-500">请比较调整前后的分组，并核对下方订阅与 API Key 的变化。</p>
           </div>
-          <button type="button" class="ml-auto rounded px-2 py-1 text-sm text-slate-400 hover:bg-slate-100" aria-label="关闭" @click="emit('update:modelValue', false); emit('cancel')">✕</button>
+          <button type="button" :disabled="!!busyText" class="ml-auto rounded px-2 py-1 text-sm text-slate-400 hover:bg-slate-100" aria-label="关闭" @click="emit('update:modelValue', false); emit('cancel')">✕</button>
         </header>
 
         <div v-if="pendingTransfers?.length" class="mx-4 mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" data-testid="diff-pending-transfers">
@@ -501,7 +500,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <span class="rounded bg-white px-1 text-[10px] font-medium ring-1 ring-amber-200">{{ item.mode === 'copy' ? '复制' : '移动' }}</span>
               <span class="font-medium">{{ item.userName }}</span>
               <span>{{ item.sourceMappingName }} / {{ item.sourceGroupName }} → {{ item.targetMappingName }} / {{ item.targetGroupName }}</span>
-              <button type="button" class="ml-auto rounded px-1 text-amber-700 hover:bg-amber-100" @click="emit('remove-pending-transfer', item.id)">移除</button>
+              <button type="button" :disabled="!!busyText" class="ml-auto rounded px-1 text-amber-700 hover:bg-amber-100" @click="emit('remove-pending-transfer', item.id)">移除</button>
             </li>
           </ul>
         </div>
@@ -512,7 +511,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
               <span class="rounded bg-white px-1 text-[10px] font-medium ring-1 ring-amber-200">{{ item.mode === 'copy' ? '复制' : '移动' }}</span>
               <span class="font-medium">{{ item.accountName }}</span>
               <span>{{ item.mappingName }} / {{ item.sourceGroupName }} → {{ item.targetGroupName }}</span>
-              <button type="button" class="ml-auto rounded px-1 text-amber-700 hover:bg-amber-100" @click="emit('remove-pending-account-transfer', item.id)">移除</button>
+              <button type="button" :disabled="!!busyText" class="ml-auto rounded px-1 text-amber-700 hover:bg-amber-100" @click="emit('remove-pending-account-transfer', item.id)">移除</button>
             </li>
           </ul>
         </div>
@@ -571,8 +570,8 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
                     <span v-if="group.added.includes(id) && !joiningUserIDs.has(id)" class="ml-auto rounded bg-emerald-100 px-1 text-[11px]">移入</span>
                     <template v-if="group.added.includes(id) && joiningUserIDs.has(id) && group.mappingID === (mapping?.id ?? 0)">
                       <span class="rounded px-1.5 py-0.5 text-[11px]" :class="memberFromGroup(id) > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'" :data-testid="`diff-member-origin-${id}`">{{ memberOriginText(id) }}</span>
-                      <select
-                        v-if="!readOnly && migratableSourceGroup(id) > 0"
+                      <select :disabled="!!busyText"
+                        v-if="migratableSourceGroup(id) > 0"
                         class="max-w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
                         :aria-label="`${userName(id)} 的加入方式`"
                         :data-testid="`diff-member-source-${id}`"
@@ -632,9 +631,14 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
             ⚠ 将从 {{ partialAccountRemovalGroups.length }} 个分组移除共 {{ accountRemovedCount }} 个账号关系；账号实体不会被删除。
           </div>
           <div class="mt-2 flex flex-wrap justify-end gap-2">
-            <el-button v-if="readOnly" type="primary" plain data-testid="diff-enable-editing" :disabled="!!detailsBlocker" @click="emit('enable-editing')">开启编辑并重新核对</el-button>
-            <button type="button" class="h-8 rounded border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700" @click="emit('update:modelValue', false); emit('cancel')">返回调整</button>
-            <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-tree-execution" :disabled="confirmDisabled || blockedPoolGroups.length > 0" @click="emit('confirm')">{{ readOnly ? '只读预览' : '确认执行' }}</button>
+            <button type="button" :disabled="!!busyText" class="h-8 rounded border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700" @click="emit('update:modelValue', false); emit('cancel')">返回调整</button>
+            <button type="button" :aria-busy="!!busyText" class="inline-flex h-8 items-center justify-center gap-2 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-500" data-testid="confirm-tree-execution" :disabled="confirmDisabled || blockedPoolGroups.length > 0" @click="emit('confirm')">
+              <span v-if="busyText" role="status" aria-live="polite" class="inline-flex items-center gap-2">
+                <span aria-hidden="true" class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent motion-reduce:animate-none" />
+                {{ busyText }}
+              </span>
+              <span v-else>确认执行</span>
+            </button>
           </div>
         </footer>
       </div>

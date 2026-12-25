@@ -408,7 +408,7 @@ it('keeps a conflicting rename until the operator discards it and reloads the ne
   await flushPromises()
   expect(header().text()).toContain('Unsaved rename')
   expect(wrapper.find('[data-testid="tree-draft-conflict"]').exists()).toBe(true)
-  expect(wrapper.findAll('button').find(button => button.text().startsWith('预览改动'))!.attributes('disabled')).toBeDefined()
+  expect(wrapper.findAll('button').find(button => button.text() === '等待刷新方案')!.attributes('disabled')).toBeDefined()
   const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as MessageBoxData)
   try {
     await refresh()
