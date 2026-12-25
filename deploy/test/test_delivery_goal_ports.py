@@ -228,6 +228,177 @@ class Ports(unittest.TestCase):
         self.assertEqual(self.g.check(3_000_000)["missed"], result["missed"])
         self.assertFalse(self.g.sent)
 
+    def history_case(self, close_kind, elapsed, batches, *, loss=False, send_first=False):
+        self.delegate()
+        work = self.g.worker(8)
+        task, show = self.g.workers["ctx_8"]
+
+        def observe(at):
+            raw = access.project(self.c, work[1], task, show, START + at, START + 2_500_000)
+            return self.evidence(raw, kind="observed", ref=work[0], at=START + at, by=actor(1))
+
+        active = observe(1)
+        self.assertTrue(self.g.check(1, originals=[work, active])["covered"])
+        end = 150
+        if loss:
+            show["dispatch"]["capabilityRevokedAt"] = iso(START + end)
+        else:
+            self.g.exit(8, end)
+        exited = observe(200)
+        if send_first:
+            fired = self.g.check(end + 900000, originals=[exited])
+            self.assertEqual(fired["issued"], ["owner"])
+        closed = end + elapsed
+        close = self.g.record(close_kind, closed, target=self.c["target"])
+        variants = {
+            "before": [(200, [exited]), (closed, [close])],
+            "same": [(closed, [exited, close])],
+            "reverse": [(closed, [close, exited])],
+            "duplicates": [(closed, [active, close, exited, close, exited])],
+            "after": [(closed, [close]), (closed + 1, [exited, exited])],
+        }
+        for ms, events in variants[batches]:
+            state = self.g.check(ms, originals=events)
+            self.assertFalse(state["issued"])
+        expected = [dict(level=level, gap_since=START + end, due_at=START + end + offset,
+                         ended_at=START + closed) for level, offset in goal.native.LEVELS
+                    if offset < elapsed and not (send_first and level == "owner")]
+        self.assertEqual((state["closed"], state["at"], state["original"], state["missed"]),
+                         (close_kind, START + closed, close[0], expected))
+        reopened = self.g.check(2_000_000, originals=[exited, close, active])
+        self.assertEqual(reopened, state)
+        self.assertEqual(len(self.g.sent), int(send_first))
+        self.assertEqual(len(self.g.events("issue")), int(send_first))
+
+    def test_exit_and_closure_batching_leave_the_same_audit(self):
+        for kind in ("cancelled", "entity-accepted"):
+            for batch in ("before", "same", "reverse", "duplicates", "after"):
+                with self.subTest(kind=kind, batch=batch):
+                    fixture = Ports()
+                    fixture.setUp()
+                    try:
+                        fixture.history_case(kind, 1_800_001, batch)
+                    finally:
+                        fixture.doCleanups()
+
+    def test_missed_only_strictly_before_closure_including_same_second(self):
+        for delay in (899999, 900000, 900001, 1799999, 1800000, 1800001):
+            with self.subTest(delay=delay):
+                fixture = Ports()
+                fixture.setUp()
+                try:
+                    fixture.history_case("cancelled", delay, "reverse")
+                finally:
+                    fixture.doCleanups()
+
+    def test_lost_contact_with_delayed_proof_after_acceptance(self):
+        self.history_case("entity-accepted", 1_800_001, "after", loss=True)
+
+    def test_closure_after_issued_owner_only_records_missed_origin(self):
+        self.history_case("cancelled", 1_800_001, "duplicates", send_first=True)
+
+    def test_closing_audit_retains_rejection_and_unknown_without_retry(self):
+        for rejected in (True, False):
+            with self.subTest(rejected=rejected):
+                fixture = Ports()
+                fixture.setUp()
+                try:
+                    def failed(ctx, name, args, **kwargs):
+                        if args[1] != "send":
+                            return fixture.g.invoke(ctx, name, args, **kwargs)
+                        fixture.g.sent.append(args)
+                        if rejected:
+                            return SimpleNamespace(returncode=1, stdout=wire(dict(
+                                ok=False, error=dict(code="recipient_busy"))))
+                        raise Blocked("native-read-unavailable")
+
+                    with patch.object(orca, "invoke", side_effect=failed):
+                        fixture.history_case("entity-accepted", 1_800_001, "same", send_first=True)
+                        result = fixture.g.check(2_000_001)
+                    self.assertEqual(len(result["rejected"]), int(rejected))
+                    self.assertEqual(len(result["unresolved"]), int(not rejected))
+                    self.assertEqual(len(fixture.g.sent), 1)
+                    self.assertFalse(fixture.g.events("receipt"))
+                finally:
+                    fixture.doCleanups()
+
+    def test_late_projection_preserves_closure_and_checks_source_and_effective_cutoff(self):
+        self.delegate()
+        work = self.g.worker(8)
+        task, show = self.g.workers["ctx_8"]
+
+        def projection(ms, by=actor(1)):
+            raw = access.project(self.c, work[1], task, show, START + ms, START + 2_500_000)
+            return self.evidence(raw, kind="observed", ref=work[0], by=by, at=START + ms)
+
+        self.g.check(1, originals=[work, projection(1)])
+        close = self.g.record("cancelled", 1_800_151, target=self.c["target"])
+        original = self.g.check(1_800_151, originals=[close])
+        self.assertFalse(original["missed"])
+        self.g.exit(8, 1_800_152)
+        with self.assertRaisesRegex(Blocked, "post-close-goal-event"):
+            self.g.check(1_800_153, originals=[projection(1_800_153)])
+        self.g.exit(8, 150)
+        with self.assertRaisesRegex(Blocked, "wrong-goal-original"):
+            self.g.check(1_800_154, originals=[projection(1_800_154, by=actor(11))])
+        with patch.dict(show["worker"]["startOptions"]["runtime"], model="changed"):
+            with self.assertRaisesRegex(Blocked, "changed-goal-dispatch"):
+                self.g.check(1_800_155, originals=[projection(1_800_155)])
+        self.assertEqual(self.g.check(1_800_156), original)
+        final = self.g.check(1_800_157, originals=[projection(1_800_157)])
+        self.assertEqual([m["level"] for m in final["missed"]], ["owner", "origin"])
+        self.assertEqual(final["original"], original["original"])
+        self.assertFalse(self.g.sent)
+
+    def test_native_question_projection_does_not_need_sender_pane_or_request_id(self):
+        seats = self.delegate("receipt-test")
+        # The terminal handle and session UUID are independent identifiers.
+        task, show = self.g.workers["ctx_1"]
+        handle = "structworker_" + actor(91).split(":")[1]
+        task["assignee_handle"] = show["dispatch"]["assigneeHandle"] = handle
+        show["worker"]["agentTerminalHandle"] = show["terminalResource"]["terminalHandle"] = handle
+        seats["observer"] = access.seat(self.c, "observer", actor(11), dict(id="run_sample", consumer_generation=1),
+                                        task, show)
+        self.pin()
+
+        def send(ctx, name, args, **kwargs):
+            if args[1] == "send":
+                self.g.sent.append(args)
+                response = dict(messageId="msg_sample%d" % len(self.g.sent))
+                if len(self.g.sent) == 2:
+                    response["warning"] = "synthetic warning"
+                return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=response)))
+            return self.g.invoke(ctx, name, args, **kwargs)
+
+        with patch.object(orca, "invoke", side_effect=send):
+            state = self.g.check(1_800_000)
+        self.assertEqual([n["status"] for n in state["notices"].values()], ["accepted", "accepted"])
+        self.assertFalse(self.g.events("received"))
+        clock = iso(self.g.now).split(".")[0].replace("T", " ")
+        for n, role in enumerate(("owner", "origin"), 1):
+            message = dict(self.mail(n), from_handle=seats["observer"]["handle"],
+                           created_at=clock, delivered_at=clock, delivery_contract=None,
+                           priority="normal" if n == 1 else "high", thread_id=None, payload="{}" if n == 1 else None)
+            seat = seats[role]
+            self.assertEqual(message["to_handle"], "dispatch:" + seat["dispatchId"])
+            self.g.received[:] = [message]
+            with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=seat["session"]):
+                with patch.dict(self.g.workers[seat["dispatchId"]][1]["terminalResource"],
+                                ownerDispatchId="ctx_replaced"), self.assertRaises(Blocked):
+                    self.goal().receive(message["id"])
+                with patch.dict(message, from_handle=seat["handle"]), self.assertRaises(Blocked):
+                    self.goal().receive(message["id"])
+                with patch.dict(message, from_handle="structworker_" + actor(11).split(":")[1]), self.assertRaises(Blocked):
+                    self.goal().receive(message["id"])
+                result = self.goal().receive(message["id"])
+                self.assertEqual((result["level"], result["clock"], result["duplicate"]), (role, clock, False))
+                self.assertEqual(len(self.g.events("handled")), n - 1)
+                self.assertFalse(self.goal().handle(message["id"])["duplicate"])
+                self.assertTrue(self.goal().handle(message["id"])["duplicate"])
+        self.assertEqual(len(self.g.events("received")), 2)
+        self.assertEqual(len(self.g.events("handled")), 2)
+        self.assertFalse(any(v in ("inbox", "request-show") for v, _, _ in self.g.calls))
+
     def test_already_enqueued_cannot_be_retracted_after_cancel(self):
         self.delegate("receipt-test")
         cancel = self.g.record("cancelled", 900000, target=self.c["target"])
@@ -402,6 +573,30 @@ class Ports(unittest.TestCase):
             ps.return_value = self.ps(child)
             self.assertFalse(self.g.check(0, originals=[work])["can_return"])
             self.assertEqual(self.g.check(900000)["issued"], ["owner"])
+
+    def test_owner_is_coordinator_but_only_scoped_process_counts(self):
+        self.delegate()
+        child = self.prepare_direct()
+        with patch.object(direct.subprocess, "run", return_value=self.ps(child)):
+            with self.assertRaisesRegex(Blocked, "wrong-direct-owner"):
+                direct.capture(self.c, child)  # supervised observer
+            with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=self.c["owner"]), patch.object(
+                    direct.time, "time_ns", return_value=START * 1_000_000):
+                expected = child.args
+                child.args = [*expected[:-1], sample.sha("other-scope")]
+                with self.assertRaisesRegex(Blocked, "wrong-direct-owner"):
+                    direct.capture(self.c, child)
+                child.args = expected
+                raw = direct.capture(self.c, child)
+            fields = dict(kind="direct", at=START, stage="check", next="inspect", until=START + 1000)
+            with self.assertRaisesRegex(Blocked, "wrong-goal-original"):
+                self.g.check(0, originals=[self.evidence(raw, by=self.c["owner"], **fields)])
+            with self.assertRaises(Blocked):
+                self.g.check(0, originals=[self.evidence(wire(dict(status="active")), by=actor(3), **fields)])
+            work = self.evidence(raw, by=self.c["origin"], **fields)
+            self.assertTrue(self.g.check(1, originals=[work])["covered"])
+            self.assertEqual(self.g.check(1000)["gap_since"], START + 1000)
+            self.assertFalse(self.g.sent)
 
     def test_direct_pid_reuse_and_stopped_process_never_renew(self):
         child = self.prepare_direct()

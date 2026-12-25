@@ -41,20 +41,55 @@ def verify_proof(ctx, row):
     return proof
 
 
+def projections(ctx, records, *, ref=None, closing=None, added=()):
+    """Use the same authorized originals for live observation and historical accounting."""
+    sources, identities = {}, {}
+    for key, entry in records.items():
+        if entry["kind"] != "observed" or (ref is not None and entry["ref"] != ref):
+            continue
+        claim = records[entry["ref"]]
+        obs = access.projected(ctx.config, entry, claim, verify_proof(ctx, entry))
+        if closing is not None and key in added:
+            require(obs.get("at", entry["at"]) <= closing, "post-close-goal-event")
+        identity = (obs["identity"], obs["handle"], obs["started"])
+        require(identities.setdefault(claim["dispatchId"], identity) == identity, "changed-goal-dispatch")
+        sources.setdefault(entry["ref"], []).append(obs)
+    return sources
+
+
 def handed_over(ctx, records, ref):
-    claim = records[ref]
     # A worker's own inbox does not receive another worker's worker_done.
-    require(claim["kind"] == "assigned", "goal-listener-unavailable")
-    sources = [access.projected(ctx.config, entry, claim, verify_proof(ctx, entry))
-               for entry in records.values() if entry["kind"] == "observed" and entry["ref"] == ref]
+    require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
+    sources = projections(ctx, records, ref=ref).get(ref)
     require(sources, "goal-observation-unavailable")
-    require(len({o["identity"] for o in sources}) == 1, "changed-goal-dispatch")
     ends = [o for o in sources if o["state"] != "active"]
     if ends:
         return min(ends, key=lambda o: (o["at"], o["observed"]))
     latest = max(sources, key=lambda o: o["observed"])
     require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
     return latest
+
+
+def closing_observations(ctx, log, records, closed_at):
+    """Fold the sealed projections, never probe present-day liveness to reconstruct the past."""
+    seen = history(log, "observation")
+    if ctx.config.get("supervision", {}).get("mode") != "original":
+        return seen
+    for ref, sources in projections(ctx, records).items():
+        claim = records[ref]
+        if claim["kind"] != "assigned":
+            continue
+        for source in sources:
+            # A receipt can arrive after closure. Use its effective terminal
+            # clock. A later live sighting cannot create historical coverage.
+            if source.get("at", source["observed"]) > closed_at:
+                continue
+            if source["state"] == "active":
+                verify_proof(ctx, claim)
+            obs = dict(source, ref=ref, at=source.get("at", claim["at"]))
+            if obs not in seen:
+                seen.append(obs)
+    return sorted(seen, key=lambda o: (o["at"], o["state"] != "active"))
 
 
 def refresh(ctx, log, records, unavailable):
@@ -266,14 +301,23 @@ class Goal:
 
     def ingest(self, log, originals):
         records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
-        if any(r["kind"] in facts.CLOSED for r in records.values()):
-            return records
+        closed_at = min((r["at"] for r in records.values() if r["kind"] in facts.CLOSED), default=None)
         added = {}
         for anchor, raw in originals:
             require(sha256(raw) == digest(anchor), "wrong-goal-original")
             if anchor in records:
                 continue
             row = frame(raw)
+            if closed_at is not None:
+                # The close and the set of work items are final. Only accept
+                # historical evidence for a previously authorized operation.
+                if row["kind"] not in ("observed", "released"):
+                    continue
+                claim = records.get(row["ref"])
+                require(claim and claim["kind"] in ("assigned", "direct", "wait")
+                        and claim["at"] <= closed_at, "wrong-goal-history")
+                if row["kind"] == "released":
+                    require(row["at"] <= closed_at, "post-close-goal-event")
             facts.validate(self.config, row, now_ms())
             proof = verify_proof(self, row)
             if row["kind"] == "direct":
@@ -292,9 +336,8 @@ class Goal:
                     require(row["at"] < ended[row["dispatchId"]], "closed-goal-dispatch")
             records.update(added)
             facts.cross_check(self.config, records)
-            for row in added.values():
-                if row["kind"] == "observed":
-                    access.projected(self.config, row, records[row["ref"]], verify_proof(self, row))
+            if any(row["kind"] == "observed" for row in added.values()):
+                projections(self, records, closing=closed_at, added=added)
             for row in records.values():
                 if row["kind"] == "released" and records.get(row["ref"], {}).get("kind") == "direct":
                     direct.check_exit(verify_proof(self, records[row["ref"]]), row, verify_proof(self, row))
@@ -397,7 +440,8 @@ class Goal:
             if terminal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
                 verify_proof(self, row)
-                final = facts.replay(self.config, records, history(log, "observation"), row["at"])
+                final = facts.replay(self.config, records, closing_observations(self, log, records, row["at"]),
+                                     row["at"])
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
                             **accounting(log, final, row["at"])), None
             observations = refresh(self, log, records, unavailable)
