@@ -17,15 +17,42 @@ primary Relay provider and supplies a non-empty reason. The selected group must
 include complete Relay group metadata and have at least one positive daily,
 weekly, or monthly limit. A group whose limits are all missing, zero, or
 negative is not eligible. The requester must have a current Relay binding. One
-active request may exist for the same requester, provider, and group;
-concurrent creation is protected by the database.
+active request may exist for the same requester, provider and group.
+The database enforces this constraint during concurrent creation.
 
-The options endpoint returns only eligible groups. When none are eligible, the
-request UI explains that no quota-limited group is available and keeps
-submission disabled. A request creation call repeats the eligibility check
-against the current Relay facts, so an old page or a group whose metadata
-changed after the options read cannot bypass the rule. Missing or unreadable
-group metadata fails closed.
+If no enabled primary Relay exists, both the options lookup and creation of
+a valid request by a bound user return HTTP 422 (`provider_unsupported`) before
+contacting Relay or writing a request.
+
+The personal quota card and `/usage/quota-reset` open the same request dialog.
+Opening it fetches `GET /api/v1/user/quota-reset/options`. The response includes
+active subscriptions for the bound Relay user with a positive group ID and a
+matching group record, including groups without limits. The picker shows used
+and maximum amounts for each limited period. The selection shows all three
+windows and their remaining amounts. A missing or null Relay usage value stays
+null in the options response. The dialog shows a dash for that window's usage
+and remaining balance. An explicit zero still means unused. The dialog suggests
+waiting only when every limited window has known usage strictly below 80%,
+including for fractional amounts. The suggestion never blocks creation.
+Users can type a reason before choosing a group. The dialog keeps that draft
+while they compare limited groups and clears it when they select an unlimited
+group or reopen the dialog.
+
+Unlimited groups remain selectable for guidance. They have no reason field
+and cannot be submitted. Request creation verifies the Relay user, group
+metadata and positive limit again. If the selected group has lost its limit,
+the dialog closes and the next open loads fresh options. Missing or mismatched
+group metadata fails closed. An empty list offers no submission.
+
+For unlimited OpenAI groups, `owner_reset` can identify the active local
+custodians of associated subscription accounts. The
+[owner console](./owner-account-console.md#reset-guidance-for-group-subscribers)
+supplies display names, a self flag and reset-credit availability. Only the
+owner can follow the action to `/usage/accounts`. Other subscribers see whom
+to contact. A known lack of credits, disabled mutations or unavailable
+ownership prevents that action. An unknown credit status directs the owner
+to check the account. Reading options never probes a live quota, creates an
+owner operation or spends a credit.
 
 New requests use workflow version 2. Approval routing is resolved from one
 repeatable-read view of the current Directory snapshot and is stored on the
@@ -182,6 +209,10 @@ The quota-reset workbench has independent requester, assigned-approval, and
 administrator queues. Route entry loads requester history only; hidden queues
 load on first selection. Each queue owns its request/error generation, and an
 authoritative read failure clears stale history for that queue.
+
+Creating a request from any queue switches to unfiltered requester history
+and reloads it. The admin queue is invalidated for administrators. Both entry
+points refresh Work Items counts on success.
 
 When later steps are queued, the administrator's approval dialog explains
 that approval skips those steps and starts the reset immediately. The timeline

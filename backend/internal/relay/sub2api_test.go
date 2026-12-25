@@ -1429,6 +1429,12 @@ func TestListUserRelationshipsReadsEveryPageAndPreservesCompleteSubscriptions(t 
 			{ID: 73, UserID: 12, GroupID: 103, Status: "expired", ExpiresAt: time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC)},
 		}},
 	}
+	for _, relationship := range want {
+		for i := range relationship.Subscriptions {
+			sub := &relationship.Subscriptions[i]
+			sub.DailyUsageMissing, sub.WeeklyUsageMissing, sub.MonthlyUsageMissing = true, true, true
+		}
+	}
 	if !cmp.Equal(relationships, want) {
 		t.Fatalf("relationships mismatch (-want +got):\n%s", cmp.Diff(want, relationships))
 	}
@@ -1454,7 +1460,11 @@ func TestListUserSubscriptionsPreservesRenewalRelationshipFacts(t *testing.T) {
 		t.Fatalf("ListUserSubscriptions() error = %v", err)
 	}
 	expiresAt := time.Date(2026, time.September, 1, 0, 0, 0, 0, time.UTC)
-	if got, want := subscriptions, []relay.UserSubscription{{ID: 71, UserID: 11, GroupID: 101, Status: "active", ExpiresAt: expiresAt}}; !cmp.Equal(got, want) {
+	want := []relay.UserSubscription{{
+		ID: 71, UserID: 11, GroupID: 101, Status: "active", ExpiresAt: expiresAt,
+		DailyUsageMissing: true, WeeklyUsageMissing: true, MonthlyUsageMissing: true,
+	}}
+	if got := subscriptions; !cmp.Equal(got, want) {
 		t.Fatalf("subscriptions mismatch (-want +got):\n%s", cmp.Diff(want, got))
 	}
 }

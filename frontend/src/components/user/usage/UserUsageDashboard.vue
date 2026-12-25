@@ -110,8 +110,6 @@
           :range-label="selectedRangeLabel"
           :window="selectedQuotaWindow"
           :show-reset-request="canRequestQuotaReset"
-          :reset-request-loading="quotaResetOptionsLoading"
-          @request-reset="openQuotaResetModal"
         />
         <template #fallback>
           <div class="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500" data-testid="usage-group-quotas-loading">
@@ -146,22 +144,12 @@
         />
       </div>
     </div>
-
-    <QuotaResetRequestModal
-      v-if="quotaResetModalOpen"
-      :open="quotaResetModalOpen"
-      :groups="quotaResetGroups"
-      :submitting="quotaResetSubmitting || quotaResetOptionsLoading"
-      @close="quotaResetModalOpen = false"
-      @submit="submitQuotaResetRequest"
-    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { createQuotaResetRequest, getQuotaResetOptions } from '@/api/quotaReset'
 import { getUserKiroUsage, getUserUsageDashboard, getUserUsageStats, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
 import UsageRangePicker from '@/components/usage/UsageRangePicker.vue'
 import { presetSelection, quotaWindowForSelection, rangeGranularity } from '@/utils/usageRange'
@@ -171,7 +159,6 @@ import { useI18n } from '@/i18n'
 import { readUsageWindowPreference, writeUsageWindowPreference } from '@/utils/usageWindowPreference'
 import type { UsageWindow } from '@/utils/usageWindowPreference'
 import type {
-  QuotaResetOptionGroup,
   SubjectSubscriptionGroup,
   TeamUsageSubject,
   UpdateTeamUsageRateMultiplierRequest,
@@ -190,8 +177,6 @@ const UsageTrendChart = defineAsyncComponent(() => import('@/components/user/usa
 const UsageModelChart = defineAsyncComponent(() => import('@/components/user/usage/UsageModelChart.vue'))
 const UsageGroupQuotaSection = defineAsyncComponent(() => import('@/components/user/usage/UsageGroupQuotaSection.vue'))
 const SelectedSubjectSubscriptionRows = defineAsyncComponent(() => import('@/components/user/usage/SelectedSubjectSubscriptionRows.vue'))
-const loadQuotaResetRequestModal = () => import('@/components/quota-reset/QuotaResetRequestModal.vue')
-const QuotaResetRequestModal = defineAsyncComponent(loadQuotaResetRequestModal)
 
 const props = withDefaults(defineProps<{
   embedded?: boolean
@@ -227,10 +212,6 @@ const creditsForCard = computed(() => {
 const quotaLoading = ref(false)
 type UsageErrorKind = '' | 'credential' | 'transient' | 'unexpected'
 const usageErrorKind = ref<UsageErrorKind>('')
-const quotaResetModalOpen = ref(false)
-const quotaResetOptionsLoading = ref(false)
-const quotaResetSubmitting = ref(false)
-const quotaResetGroups = ref<QuotaResetOptionGroup[]>([])
 const { t } = useI18n()
 const route = useRoute()
 let requestGeneration = 0
@@ -493,37 +474,6 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
 async function handleMultiplierConfirm(event: { subjectUserId: number; groupID: string; payload: UpdateTeamUsageRateMultiplierRequest }) {
   await updateTeamUsageRateMultiplier(event.subjectUserId, event.groupID, event.payload)
   await loadDashboard()
-}
-
-async function openQuotaResetModal() {
-  if (quotaResetOptionsLoading.value) return
-  quotaResetOptionsLoading.value = true
-  try {
-    const [response] = await Promise.all([getQuotaResetOptions(), loadQuotaResetRequestModal()])
-    quotaResetGroups.value = response.data.data?.groups ?? []
-    quotaResetModalOpen.value = true
-  } catch {
-    ElMessage.error(t('quotaReset.optionsLoadFailed'))
-  } finally {
-    quotaResetOptionsLoading.value = false
-  }
-}
-
-async function submitQuotaResetRequest(payload: { group_id: string; reason: string }) {
-  quotaResetSubmitting.value = true
-  try {
-    await createQuotaResetRequest(payload)
-    quotaResetModalOpen.value = false
-    ElMessage.success(t('quotaReset.requestSubmitted'))
-  } catch (error: any) {
-    if (error?.response?.data?.message === 'subscription_limit_required') {
-      ElMessage.error(t('quotaReset.subscriptionLimitRequired'))
-    } else {
-      ElMessage.error(t('quotaReset.requestSubmitFailed'))
-    }
-  } finally {
-    quotaResetSubmitting.value = false
-  }
 }
 
 onMounted(() => {

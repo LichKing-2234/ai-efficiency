@@ -364,6 +364,9 @@ func setupRouter(
 			quotareset.NewWebhookNotifier(entClient, encryptionKey, publicURL, options.WebhookHTTPClient),
 			options.WorkItemsRevisionStore,
 		)
+		if options.OwnerAccounts != nil {
+			quotaResetService.WithOwnerGuides(options.OwnerAccounts)
+		}
 		quotaResetHandler = NewQuotaResetHandler(quotaResetService)
 	}
 
