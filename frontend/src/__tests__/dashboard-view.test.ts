@@ -80,6 +80,10 @@ vi.mock('@/api/teamUsage', () => ({
   updateTeamUsageRateMultiplier: vi.fn(),
 }))
 
+vi.mock('@/api/workItems', () => ({
+  getWorkItemCounts: vi.fn().mockResolvedValue({ data: { data: {} } }),
+}))
+
 vi.mock('@/api/quotaReset', () => ({
   getQuotaResetOptions: vi.fn(),
   createQuotaResetRequest: vi.fn(),
@@ -1588,6 +1592,8 @@ describe('DashboardView', () => {
     await router.isReady()
     const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [createPinia(), router] } }))
     await flushPromises()
+    await vi.dynamicImportSettled()
+    await flushPromises()
 
     await wrapper.get('[data-testid="open-quota-reset-request"]').trigger('click')
     await flushPromises()
@@ -1636,6 +1642,8 @@ describe('DashboardView', () => {
     await router.push('/')
     await router.isReady()
     const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [createPinia(), router] } }))
+    await flushPromises()
+    await vi.dynamicImportSettled()
     await flushPromises()
 
     await wrapper.get('[data-testid="open-quota-reset-request"]').trigger('click')
@@ -1692,6 +1700,8 @@ describe('DashboardView', () => {
     await router.isReady()
     const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [createPinia(), router] } }))
     await flushPromises()
+    await vi.dynamicImportSettled()
+    await flushPromises()
 
     await wrapper.get('[data-testid="open-quota-reset-request"]').trigger('click')
     await flushPromises()
@@ -1705,6 +1715,7 @@ describe('DashboardView', () => {
     await flushPromises()
 
     expect(messageError).toHaveBeenCalledWith('This access group has no configured positive quota and cannot be reset.')
+    expect(wrapper.find('[data-testid="quota-reset-submit"]').exists()).toBe(false)
     messageError.mockRestore()
   })
 

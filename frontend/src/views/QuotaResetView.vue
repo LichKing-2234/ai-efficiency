@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import QuotaResetRequestList from '@/components/quota-reset/QuotaResetRequestList.vue'
+import QuotaResetRequestAction from '@/components/quota-reset/QuotaResetRequestAction.vue'
 import QuotaResetDecisionDialog from '@/components/quota-reset/QuotaResetDecisionDialog.vue'
 import {
   adminApproveQuotaResetRequest,
@@ -185,6 +186,14 @@ function refreshActiveQueue() {
   void loadQueue(activeQueue.value, { force: true })
 }
 
+function showCreatedRequest() {
+  activeQueue.value = 'mine'
+  activeFilter.value = 'all'
+  selectedRequest.value = null
+  if (auth.isAdmin) invalidateQueue('admin')
+  refreshActiveQueue()
+}
+
 function filterMatches(status: QuotaResetStatus, filter: FilterMode) {
   if (filter === 'all') return true
   if (filter === 'pending') return status === 'pending' || status === 'approved_resetting'
@@ -283,7 +292,7 @@ onMounted(() => {
 
 <template>
   <div class="space-y-6">
-      <section class="space-y-3" aria-label="Quota reset queues and filters">
+      <section class="grid min-w-0 grid-cols-1 items-center gap-3 sm:grid-cols-[1fr_auto]" aria-label="Quota reset queues and filters">
         <ElRadioGroup
           data-testid="quota-reset-queue-selector"
           :model-value="activeQueue"
@@ -329,8 +338,9 @@ onMounted(() => {
             </span>
           </ElRadioButton>
         </ElRadioGroup>
+        <QuotaResetRequestAction @created="showCreatedRequest" />
 
-        <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
           <label class="flex min-w-0 flex-1 items-center gap-2 text-sm text-slate-600 sm:flex-none">
             <span class="shrink-0">{{ t('quotaReset.statusFilter') }}</span>
             <ElSelect

@@ -2592,9 +2592,9 @@ type sub2apiUserSubscription struct {
 	GroupID            int64      `json:"group_id"`
 	Status             string     `json:"status"`
 	ExpiresAt          time.Time  `json:"expires_at"`
-	DailyUsageUSD      float64    `json:"daily_usage_usd"`
-	WeeklyUsageUSD     float64    `json:"weekly_usage_usd"`
-	MonthlyUsageUSD    float64    `json:"monthly_usage_usd"`
+	DailyUsageUSD      *float64   `json:"daily_usage_usd"`
+	WeeklyUsageUSD     *float64   `json:"weekly_usage_usd"`
+	MonthlyUsageUSD    *float64   `json:"monthly_usage_usd"`
 	DailyWindowStart   *time.Time `json:"daily_window_start,omitempty"`
 	WeeklyWindowStart  *time.Time `json:"weekly_window_start,omitempty"`
 	MonthlyWindowStart *time.Time `json:"monthly_window_start,omitempty"`
@@ -2680,15 +2680,12 @@ func (s *sub2apiRelay) ListUserSubscriptions(ctx context.Context, userID int64) 
 }
 
 func userSubscriptionFromSub2API(item sub2apiUserSubscription) UserSubscription {
-	return UserSubscription{
+	subscription := UserSubscription{
 		ID:                 item.ID,
 		UserID:             item.UserID,
 		GroupID:            item.GroupID,
 		Status:             item.Status,
 		ExpiresAt:          item.ExpiresAt,
-		DailyUsageUSD:      item.DailyUsageUSD,
-		WeeklyUsageUSD:     item.WeeklyUsageUSD,
-		MonthlyUsageUSD:    item.MonthlyUsageUSD,
 		DailyResetAt:       item.DailyResetAt,
 		WeeklyResetAt:      item.WeeklyResetAt,
 		MonthlyResetAt:     item.MonthlyResetAt,
@@ -2697,6 +2694,17 @@ func userSubscriptionFromSub2API(item sub2apiUserSubscription) UserSubscription 
 		MonthlyWindowStart: item.MonthlyWindowStart,
 		Group:              item.Group,
 	}
+	subscription.DailyUsageUSD, subscription.DailyUsageMissing = subscriptionUsageUSD(item.DailyUsageUSD)
+	subscription.WeeklyUsageUSD, subscription.WeeklyUsageMissing = subscriptionUsageUSD(item.WeeklyUsageUSD)
+	subscription.MonthlyUsageUSD, subscription.MonthlyUsageMissing = subscriptionUsageUSD(item.MonthlyUsageUSD)
+	return subscription
+}
+
+func subscriptionUsageUSD(value *float64) (amount float64, missing bool) {
+	if value == nil {
+		return 0, true
+	}
+	return *value, false
 }
 
 func (s *sub2apiRelay) listUserSubscriptionsWithProgress(ctx context.Context, login, password string, userID int64) ([]UserSubscription, error) {
@@ -2763,9 +2771,15 @@ func (s *sub2apiRelay) listUserSubscriptionsWithProgressToken(ctx context.Contex
 }
 
 func mergeSubscriptionProgress(base, progress UserSubscription) UserSubscription {
-	base.DailyUsageUSD = progress.DailyUsageUSD
-	base.WeeklyUsageUSD = progress.WeeklyUsageUSD
-	base.MonthlyUsageUSD = progress.MonthlyUsageUSD
+	if !progress.DailyUsageMissing {
+		base.DailyUsageUSD, base.DailyUsageMissing = progress.DailyUsageUSD, false
+	}
+	if !progress.WeeklyUsageMissing {
+		base.WeeklyUsageUSD, base.WeeklyUsageMissing = progress.WeeklyUsageUSD, false
+	}
+	if !progress.MonthlyUsageMissing {
+		base.MonthlyUsageUSD, base.MonthlyUsageMissing = progress.MonthlyUsageUSD, false
+	}
 	if progress.DailyResetAt != nil {
 		base.DailyResetAt = progress.DailyResetAt
 	}

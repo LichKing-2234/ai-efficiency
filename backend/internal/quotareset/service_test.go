@@ -45,7 +45,44 @@ func TestCreateRequestRequiresActiveSubscriptionAndReason(t *testing.T) {
 	}
 }
 
-func TestOptionsOnlyIncludesActiveSubscriptionsWithPositiveGroupLimit(t *testing.T) {
+func TestOptionsAndCreateRequireEnabledPrimaryProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		enabled, primary bool
+	}{
+		{"disabled primary", false, true},
+		{"enabled secondary", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := testdb.Open(t)
+			requester := createQuotaResetUser(t, ctx, client, "alice", "alice@example.com", intPtr(1001), "user")
+			row := createQuotaResetRelayProvider(t, ctx, client)
+			row.Update().SetEnabled(tc.enabled).SetIsPrimary(tc.primary).ExecX(ctx)
+			resolved := 0
+			svc := NewService(client, providerResolverFunc(func(context.Context, int) (relay.Provider, error) {
+				resolved++
+				return &fakeQuotaResetProvider{subscriptions: []relay.UserSubscription{
+					activeQuotaResetSubscription(42, "Group Alpha"),
+					activeQuotaResetSubscriptionWithGroup(43, &relay.Group{ID: 43, Name: "Group Beta", Platform: "openai"}),
+				}}, nil
+			}), nil, nil)
+
+			if options, err := svc.Options(ctx, requester.ID); options != nil || !errors.Is(err, ErrProviderUnsupported) {
+				t.Errorf("Options() returned options = %t, error = %v", options != nil, err)
+			}
+			input := CreateRequestInput{RequesterUserID: requester.ID, GroupID: "42", Reason: "Retry build"}
+			if req, err := svc.CreateRequest(ctx, input); req != nil || !errors.Is(err, ErrProviderUnsupported) {
+				t.Errorf("CreateRequest() returned a request = %t, error = %v", req != nil, err)
+			}
+			if resolved != 0 || client.QuotaResetRequest.Query().ExistX(ctx) || client.QuotaResetRequestEvent.Query().ExistX(ctx) {
+				t.Error("an unavailable primary must not resolve a Relay client or write a request or event")
+			}
+		})
+	}
+}
+
+func TestOptionsIncludeUnlimitedGroupsButExcludeInvalidOrInactiveSubscriptions(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
 	requester := createQuotaResetUser(t, ctx, client, "alice", "alice@example.com", intPtr(1001), "user")
@@ -63,6 +100,9 @@ func TestOptionsOnlyIncludesActiveSubscriptionsWithPositiveGroupLimit(t *testing
 		activeQuotaResetSubscriptionWithGroup(46, &relay.Group{ID: 46, Name: "Monthly", Platform: "openai", MonthlyLimitUSD: &monthly}),
 		activeQuotaResetSubscriptionWithGroup(47, nil),
 		{GroupID: 48, Status: "inactive", Group: &relay.Group{ID: 48, Name: "Inactive", Platform: "openai", DailyLimitUSD: &daily}},
+		activeQuotaResetSubscriptionWithGroup(49, &relay.Group{ID: 50, Name: "Mismatched", Platform: "openai"}),
+		activeQuotaResetSubscriptionWithGroup(0, &relay.Group{ID: 0, Name: "Invalid", Platform: "openai"}),
+		{UserID: 2002, GroupID: 51, Status: "active", Group: &relay.Group{ID: 51, Name: "Different user", Platform: "openai", MonthlyLimitUSD: &monthly}},
 	}}
 	svc := NewService(client, fakeProviderResolver(provider.ID, fake), NewApproverResolver(client), nil)
 
@@ -74,8 +114,16 @@ func TestOptionsOnlyIncludesActiveSubscriptionsWithPositiveGroupLimit(t *testing
 	for _, option := range options.Groups {
 		got = append(got, option.GroupID)
 	}
-	if want := []string{"44", "46", "45"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"44", "46", "42", "45", "43"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("option group IDs = %#v, want %#v", got, want)
+	}
+	if options.Groups[2].DailyUsageUSD == nil || *options.Groups[2].DailyUsageUSD != 10 || options.Groups[2].DailyLimitUSD != nil ||
+		options.Groups[3].WeeklyUsageUSD == nil || *options.Groups[3].WeeklyUsageUSD != 20 || *options.Groups[3].WeeklyLimitUSD != 20 {
+		t.Fatalf("missing subscription usage or limits: %+v", options.Groups)
+	}
+	_, err = svc.CreateRequest(ctx, CreateRequestInput{RequesterUserID: requester.ID, GroupID: "51", Reason: "Test"})
+	if !errors.Is(err, ErrInactiveSubscription) {
+		t.Fatalf("CreateRequest() for a different user's subscription returned %v", err)
 	}
 }
 

@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
+import { quotaResetMessages } from '@/locales/quotaReset'
+import { createFeatureTranslator } from '@/utils/featureI18n'
 import type { QuotaResetOptionGroup } from '@/types'
+import QuotaResetOwnerGuide from './QuotaResetOwnerGuide.vue'
 
 const props = defineProps<{
   open: boolean
@@ -14,16 +17,55 @@ const emit = defineEmits<{
   submit: [{ group_id: string; reason: string }]
 }>()
 
-const { t } = useI18n()
+const { t: baseT, locale } = useI18n()
+const t = createFeatureTranslator(locale, baseT, 'quotaReset.', quotaResetMessages)
 const selectedGroupID = ref('')
 const reason = ref('')
 const error = ref('')
 
-const eligibleGroups = computed(() => props.groups.filter((group) => (
-  [group.daily_limit_usd, group.weekly_limit_usd, group.monthly_limit_usd]
-    .some((limit) => typeof limit === 'number' && limit > 0)
-)))
-const selectedGroup = computed(() => eligibleGroups.value.find((group) => group.group_id === selectedGroupID.value) ?? null)
+const periods = ['daily', 'weekly', 'monthly'] as const
+const nearLimit = 0.8
+
+function amount(value: number) {
+  return Number.isFinite(value) ? `$${value.toFixed(2)}` : '—'
+}
+
+const options = computed(() => props.groups.map(group => {
+  const windows = periods.map(period => {
+    const used = group[`${period}_usage_usd`]
+    const limit = group[`${period}_limit_usd`]
+    const limited = limit != null && Number.isFinite(limit) && limit > 0
+    const hasUsage = used != null && Number.isFinite(used) && used >= 0
+    const remaining = limited && hasUsage ? Math.max(0, limit - used) : null
+    const ratio = limited && hasUsage ? used / limit : null
+    // Decimal amounts exactly at 80% can divide to one ULP below it (9.6 / 12).
+    const sufficient = ratio !== null && nearLimit - ratio > Number.EPSILON
+    return {
+      period,
+      limited,
+      label: t(`quotaReset.${period}`),
+      amounts: `${hasUsage ? amount(used) : '—'} / ${limited ? amount(limit) : t('quotaReset.unlimited')}`,
+      remaining: remaining == null ? '—' : remaining === 0 ? t('quotaReset.exhausted') : amount(remaining),
+      sufficient,
+      color: remaining === 0 ? 'text-red-600' : ratio !== null && !sufficient ? 'text-amber-700' : '',
+    }
+  })
+  return { ...group, windows, limits: windows.filter(window => window.limited) }
+}))
+const selectedGroup = computed(() => options.value.find(group => group.group_id === selectedGroupID.value))
+const showApplication = computed(() => selectedGroup.value
+  ? selectedGroup.value.limits.length > 0
+  : options.value.some(group => group.limits.length > 0))
+const sufficient = computed(() => showApplication.value && selectedGroup.value?.limits.every(window => window.sufficient))
+const help = computed(() => {
+  if (!selectedGroup.value) return t('quotaReset.selectHelp')
+  return t(showApplication.value ? 'quotaReset.modalHelp' : 'quotaReset.noLimit')
+})
+
+watch(selectedGroupID, () => {
+  error.value = ''
+  if (!showApplication.value) reason.value = ''
+})
 
 watch(
   () => props.open,
@@ -37,11 +79,13 @@ watch(
 )
 
 function submit() {
+  if (props.submitting) return
   error.value = ''
   if (!selectedGroupID.value || !selectedGroup.value) {
     error.value = t('quotaReset.groupRequired')
     return
   }
+  if (selectedGroup.value.limits.length === 0) return
   const trimmedReason = reason.value.trim()
   if (!trimmedReason) {
     error.value = t('quotaReset.reasonRequired')
@@ -58,13 +102,18 @@ function submit() {
     align-center
     width="min(36rem, calc(100vw - 2rem))"
     :title="t('quotaReset.requestReset')"
+    :show-close="!submitting"
+    :close-on-click-modal="!submitting"
+    :close-on-press-escape="!submitting"
     @close="emit('close')"
   >
-      <p class="text-sm text-slate-600">{{ t('quotaReset.modalHelp') }}</p>
+      <p v-if="options.length" class="text-sm text-slate-600">
+        {{ help }}
+      </p>
 
       <div class="mt-5 space-y-4">
         <ElAlert
-          v-if="eligibleGroups.length === 0"
+          v-if="options.length === 0"
           data-testid="quota-reset-no-eligible-groups"
           type="warning"
           :closable="false"
@@ -86,30 +135,66 @@ function submit() {
             data-testid="quota-reset-group-select"
             class="mt-1 w-full"
             :teleported="false"
+            fit-input-width
             :aria-label="t('quotaReset.subscriptionGroup')"
             aria-required="true"
             :placeholder="t('quotaReset.groupPlaceholder')"
             :disabled="props.submitting"
           >
             <ElOption
-              v-for="group in eligibleGroups"
+              v-for="group in options"
               :key="group.group_id"
               :data-testid="`quota-reset-group-option-${group.group_id}`"
               :value="group.group_id"
               :label="`${group.group_name} · ${group.platform}`"
-            />
+              class="!h-auto !whitespace-normal !py-2 !leading-5"
+            >
+              <span class="block break-words font-medium">{{ group.group_name }} · {{ group.platform }}</span>
+              <span class="flex flex-wrap gap-x-4 text-xs tabular-nums text-slate-600">
+                <span v-if="!group.limits.length">
+                  {{ t('quotaReset.unlimited') }}
+                  <template v-if="group.owner_reset && !group.owner_reset.unavailable"> · {{ t('quotaReset.subscriptionAccount') }}</template>
+                </span>
+                <span v-for="window in group.limits" :key="window.period">
+                  {{ window.label }} {{ window.amounts }}
+                </span>
+              </span>
+            </ElOption>
           </ElSelect>
         </div>
 
-        <div v-if="selectedGroup" data-testid="quota-reset-current-usage" class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-          <span>{{ t('quotaReset.currentUsage') }}</span>
-          <span class="ml-2 font-medium text-slate-900">
-            {{ selectedGroup.daily_usage_usd.toFixed(2) }} / {{ selectedGroup.weekly_usage_usd.toFixed(2) }} /
-            {{ selectedGroup.monthly_usage_usd.toFixed(2) }}
-          </span>
+        <div v-if="selectedGroup" data-testid="quota-reset-current-usage" class="rounded-lg bg-slate-50 px-3 py-2">
+          <table class="w-full text-right text-xs tabular-nums text-slate-800 sm:text-sm">
+            <thead class="text-slate-500">
+              <tr>
+                <th class="py-1 text-left font-medium" scope="col">{{ t('quotaReset.period') }}</th>
+                <th class="font-medium" scope="col">{{ t('usageDashboard.usedOverQuota') }}</th>
+                <th class="pl-2 font-medium" scope="col">{{ t('quotaReset.remaining') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="window in selectedGroup.windows" :key="window.period" class="border-t border-slate-200">
+                <th class="py-1.5 text-left font-medium" scope="row">{{ window.label }}</th>
+                <td class="break-words pl-2">{{ window.amounts }}</td>
+                <td class="pl-2 font-medium" :class="window.color">
+                  {{ window.remaining }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
+        <ElAlert
+          v-if="sufficient"
+          data-testid="quota-reset-sufficient"
+          type="info"
+          show-icon
+          :closable="false"
+        >
+          <template #title><span class="text-slate-700">{{ t('quotaReset.sufficient') }}</span></template>
+        </ElAlert>
 
-        <label v-if="eligibleGroups.length > 0" class="block">
+        <QuotaResetOwnerGuide v-if="selectedGroup?.owner_reset && !showApplication" :guide="selectedGroup.owner_reset" />
+        <label v-if="showApplication" class="block">
           <span class="text-sm font-medium text-slate-700">{{ t('quotaReset.reason') }}</span>
           <ElInput
             v-model="reason"
@@ -135,7 +220,7 @@ function submit() {
           data-testid="quota-reset-submit"
           type="primary"
           :loading="props.submitting"
-          :disabled="props.submitting || eligibleGroups.length === 0"
+          :disabled="props.submitting || !showApplication"
           @click="submit"
         >
           {{ props.submitting ? t('settings.saving') : t('quotaReset.submitRequest') }}

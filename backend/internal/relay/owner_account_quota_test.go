@@ -76,8 +76,9 @@ func TestRefreshOpenAIQuotaProjectsCreditsResetCreditsAndUnixTimestamps(t *testi
 			ResetsAt:      &secondaryResetAt,
 		},
 		ResetCredits: &relay.OwnerAccountResetCredits{
-			Available: 1,
-			ExpiresAt: []time.Time{time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)},
+			IncompleteExpiry: true,
+			Available:        1,
+			ExpiresAt:        []time.Time{time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)},
 		},
 		Credits: &relay.OwnerAccountCredits{
 			HasCredits: true,

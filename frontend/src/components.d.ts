@@ -83,6 +83,8 @@ declare module 'vue' {
     PeerUsageOverview: typeof import('./components/team-usage/PeerUsageOverview.vue')['default']
     QuotaResetApprovalSettings: typeof import('./components/settings/QuotaResetApprovalSettings.vue')['default']
     QuotaResetDecisionDialog: typeof import('./components/quota-reset/QuotaResetDecisionDialog.vue')['default']
+    QuotaResetOwnerGuide: typeof import('./components/quota-reset/QuotaResetOwnerGuide.vue')['default']
+    QuotaResetRequestAction: typeof import('./components/quota-reset/QuotaResetRequestAction.vue')['default']
     QuotaResetRequestList: typeof import('./components/quota-reset/QuotaResetRequestList.vue')['default']
     QuotaResetRequestModal: typeof import('./components/quota-reset/QuotaResetRequestModal.vue')['default']
     QuotaResetWorkflowTimeline: typeof import('./components/quota-reset/QuotaResetWorkflowTimeline.vue')['default']

@@ -27,8 +27,8 @@ type ownerAccountDirectoryKey struct {
 	platform             string
 }
 
-func (k ownerAccountDirectoryKey) flightKey() string {
-	return fmt.Sprintf("%d\x00%d\x00%s", k.providerID, k.configurationVersion, k.platform)
+func (k ownerAccountDirectoryKey) flightKey(generation int64) string {
+	return fmt.Sprintf("%d\x00%d\x00%d\x00%s", k.providerID, k.configurationVersion, generation, k.platform)
 }
 
 type ownerAccountDirectoryEntry struct {
@@ -41,6 +41,16 @@ type ownerAccountDirectoryEntry struct {
 // platform, concurrent misses share one upstream load, and a failed reload serves
 // the last good directory instead of failing the page.
 func (m *Manager) OwnerAccounts(ctx context.Context, providerID int, configurationVersion int64, platform string) ([]relay.OwnerAccount, error) {
+	return m.ownerAccounts(ctx, providerID, configurationVersion, platform, true)
+}
+
+// CurrentOwnerAccounts shares the normal cache and in-flight load, but never
+// discloses expired directory entries to other subscribers after a failed reload.
+func (m *Manager) CurrentOwnerAccounts(ctx context.Context, providerID int, configurationVersion int64, platform string) ([]relay.OwnerAccount, error) {
+	return m.ownerAccounts(ctx, providerID, configurationVersion, platform, false)
+}
+
+func (m *Manager) ownerAccounts(ctx context.Context, providerID int, configurationVersion int64, platform string, allowStale bool) ([]relay.OwnerAccount, error) {
 	if m == nil || m.client == nil {
 		return nil, fmt.Errorf("relay runtime is not configured")
 	}
@@ -71,7 +81,7 @@ func (m *Manager) OwnerAccounts(ctx context.Context, providerID int, configurati
 	if accounts, ok := m.readOwnerAccounts(key, m.options.Now()); ok {
 		return accounts, nil
 	}
-	return m.loadOwnerAccounts(ctx, key, directory)
+	return m.loadOwnerAccounts(ctx, key, directory, allowStale)
 }
 
 // InvalidateOwnerAccounts drops the cached directory of one provider and
@@ -97,12 +107,14 @@ func (m *Manager) InvalidateOwnerAccounts(providerID int, platform string) {
 	}
 }
 
-func (m *Manager) loadOwnerAccounts(ctx context.Context, key ownerAccountDirectoryKey, directory relay.OwnerAccountDirectoryReader) ([]relay.OwnerAccount, error) {
+func (m *Manager) loadOwnerAccounts(ctx context.Context, key ownerAccountDirectoryKey, directory relay.OwnerAccountDirectoryReader, allowStale bool) ([]relay.OwnerAccount, error) {
 	m.mu.RLock()
 	generation := m.ownerAccountGeneration[key.providerID]
 	m.mu.RUnlock()
 
-	accounts, err := m.ownerAccountFlights.Do(ctx, key.flightKey(), m.options.DirectoryLoadTimeout, func(loadCtx context.Context) ([]relay.OwnerAccount, error) {
+	// The store guard protects the cache. The flight key also protects new
+	// readers from joining a directory load started before invalidation.
+	accounts, err := m.ownerAccountFlights.Do(ctx, key.flightKey(generation), m.options.DirectoryLoadTimeout, func(loadCtx context.Context) ([]relay.OwnerAccount, error) {
 		loaded, err := directory.ListOwnerAccounts(loadCtx, key.platform)
 		if err != nil {
 			return nil, err
@@ -116,8 +128,10 @@ func (m *Manager) loadOwnerAccounts(ctx context.Context, key ownerAccountDirecto
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		if stale, ok := m.readStaleOwnerAccounts(key); ok {
-			return stale, nil
+		if allowStale {
+			if stale, ok := m.readStaleOwnerAccounts(key); ok {
+				return stale, nil
+			}
 		}
 		return nil, fmt.Errorf("load owner account directory for provider %d platform %s: %w", key.providerID, key.platform, err)
 	}
@@ -181,6 +195,9 @@ func cloneOwnerAccounts(accounts []relay.OwnerAccount) []relay.OwnerAccount {
 	for index := range out {
 		if out[index].Groups != nil {
 			out[index].Groups = append([]relay.OwnerAccountGroup(nil), out[index].Groups...)
+		}
+		if out[index].GroupIDs != nil {
+			out[index].GroupIDs = append([]int64(nil), out[index].GroupIDs...)
 		}
 	}
 	return out

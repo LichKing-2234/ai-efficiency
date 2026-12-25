@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
+	"github.com/ai-efficiency/backend/internal/owneraccount"
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
@@ -25,12 +26,14 @@ type SubscriptionOption struct {
 	GroupID         string   `json:"group_id"`
 	GroupName       string   `json:"group_name"`
 	Platform        string   `json:"platform"`
-	DailyUsageUSD   float64  `json:"daily_usage_usd"`
-	WeeklyUsageUSD  float64  `json:"weekly_usage_usd"`
-	MonthlyUsageUSD float64  `json:"monthly_usage_usd"`
+	DailyUsageUSD   *float64 `json:"daily_usage_usd"`
+	WeeklyUsageUSD  *float64 `json:"weekly_usage_usd"`
+	MonthlyUsageUSD *float64 `json:"monthly_usage_usd"`
 	DailyLimitUSD   *float64 `json:"daily_limit_usd,omitempty"`
 	WeeklyLimitUSD  *float64 `json:"weekly_limit_usd,omitempty"`
 	MonthlyLimitUSD *float64 `json:"monthly_limit_usd,omitempty"`
+
+	OwnerReset *owneraccount.ResetGuide `json:"owner_reset,omitempty"`
 }
 
 type OptionsResponse struct {
