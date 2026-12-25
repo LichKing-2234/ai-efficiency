@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import goal_access as access, goal_direct as direct, goal_facts as facts, goal_native as native
-from . import goal_handover as transfer
+from . import goal_handover as transfer, goal_route as routing
 from .common import ROOT, Blocked, digest, fingerprint, require, sha256
 from .flow import directory, frame, raw_file, wire
 from .journal import locked
@@ -390,6 +390,8 @@ class Goal:
         require(directory(self.root) == c["location"] and sha256(raw) == self.anchor and frame(raw) == c
                 and original and sha256(original) == digest(c["goal"])
                 and c["received_at"] <= now_ms(), "wrong-goal-mandate")
+        if "origin_route" in c:
+            routing.verify_mapping(self, verify_proof)
 
     @contextmanager
     def journal(self, role="observer", *, importing=None):
@@ -443,10 +445,15 @@ class Goal:
                 check_attempts(self, m, records, sources, rows)
                 access.bind(self, "observer", now_ms)
                 transfer.holder(self, raw)
+                data = dict(manifest=m, records=records, attempts=rows)
+                if "origin_route" in self.config:
+                    require(self.config["origin_route"]["at"] <= m["at"], "wrong-goal-route-window")
+                    data["route"] = routing.current(self, now_ms, verify_proof)
                 cutoff = now_ms()
+                require("route" not in data or cutoff < data["route"]["until"], "expired-goal-route")
                 require(m["at"] <= cutoff < m["until"], "expired-goal-handover")
                 transfer.coverage(records, sources, m["at"], cutoff)
-                append(log, "handover", dict(manifest=m, records=records, attempts=rows), at=cutoff)
+                append(log, "handover", data, at=cutoff)
             else:
                 self.ingest(log, ())
             entry = log.events[1]
@@ -539,6 +546,62 @@ class Goal:
         if os.path.lexists(self.cancel) or (grant and now_ms() >= grant["until"]):
             raise Blocked("goal-send-suppressed")
 
+    def route_snapshot(self, log):
+        """Read independently held evidence. Only a verified withdrawal is irreversible."""
+        require(not history(log, "route-revoked"), "revoked-goal-route")
+        prior = next(e["data"]["route"] for e in reversed(log.events)
+                     if e["action"] in ("handover", "issue", "receipt", "received", "handled")
+                     and "route" in e["data"])
+        try:
+            return routing.current(self, now_ms, verify_proof, prior)
+        except Blocked as error:
+            if error.reason == "revoked-goal-route":
+                append(log, "route-revoked", error.details["revocation"])
+            raise
+
+    def routed_send(self, log, attempt):
+        submitted = None
+        role = access.destination_role(attempt["level"])
+        destination, sender = access.route(self.config, attempt["level"])
+        require(access.issued_for(self.config, attempt, role) and attempt["to"] == destination
+                and all(attempt[k] == v for k, v in sender.items()), "wrong-goal-route")
+
+        def guard():
+            nonlocal submitted
+            try:
+                access.bind(self, "observer", now_ms)
+                self.before_send()
+                require(self.route_snapshot(log) == attempt["route"], "changed-goal-route")
+                submitted = now_ms()
+                require(attempt["issued_at"] <= submitted < attempt["route"]["until"],
+                        "expired-goal-route")
+            except READ_ERRORS:
+                raise Blocked("goal-send-suppressed") from None
+            append(log, "submitted", dict(key=attempt["key"], at=submitted), at=submitted)
+            self.before_send()
+            try:
+                require(self.route_snapshot(log) == attempt["route"] and not os.path.lexists(self.cancel)
+                        and submitted <= now_ms() < attempt["route"]["until"], "goal-send-suppressed")
+            except READ_ERRORS:
+                raise Blocked("goal-send-suppressed") from None
+
+        reply = native.notify(self, attempt, guard=guard)
+        observed = now_ms()
+        if not reply.stdout:
+            raise Blocked("goal-notice-unknown", source=sha256(b""), empty=True)
+        try:
+            result = routing.result(self.config, attempt, reply, submitted, observed)
+        except Blocked as error:
+            error.details.update(returncode=reply.returncode, observed=observed)
+            raise
+        try:
+            routing.retain(self, reply.stdout)
+            result["route"] = self.route_snapshot(log)
+        except READ_ERRORS:
+            raise Blocked("goal-notice-unknown", message=result["message"], request=result["request"],
+                          source=result["source"], observed=observed, returncode=reply.returncode) from None
+        return result
+
     def resolve(self, log, attempts, checked):
         receipts = accounted(log)
         requests = {r["key"]: r.get("request") for r in history(log, "unknown")}
@@ -552,6 +615,8 @@ class Goal:
                 # Even "absent" does not prove a send never happened. The
                 # original request is advisory, never a license to retry.
                 try:
+                    if "route" in a:
+                        self.route_snapshot(log)
                     status = dict(native.request_status(self, requests[key]), key=key)
                 except READ_ERRORS:
                     status = None
@@ -571,13 +636,18 @@ class Goal:
         key = fingerprint([c["goal"], level, scope])
         self.verify()
         access.bind(self, "observer", now_ms)
+        if "origin_route" in c:
+            require(not any(a["key"] == key for a in history(log, "issue")), "conflicting-goal-attempt")
+            sender["route"] = self.route_snapshot(log)
         attempt = dict(level=level, key=key, goal=c["goal"], to=recipient, issued_at=now_ms(), plan=state["plan"],
                        gap_since=state["gap_since"], **sender)
         if level == "blocked" and "handover" in c:
             attempt["scope"] = scope
         if sender:
             require(attempt["issued_at"] < c["supervision"]["until"], "expired-goal-delegation")
-        append(log, "issue", attempt)
+        if "route" in attempt:
+            require(attempt["issued_at"] < attempt["route"]["until"], "expired-goal-route")
+        append(log, "issue", attempt, at=attempt["issued_at"] if "route" in attempt else None)
         checked.add(key)
         if recipient == c["coordinator"]:
             # The waiting foreground caller is the addressee. Return the prompt
@@ -585,23 +655,36 @@ class Goal:
             append(log, "foreground", dict(key=key))
             return level
         try:
-            result = native.notify(self, attempt)
+            result = self.routed_send(log, attempt) if "route" in attempt else native.notify(self, attempt)
         except READ_ERRORS as error:
             if isinstance(error, Blocked) and error.reason == "goal-send-suppressed":
                 append(log, "suppressed", dict(key=key))
                 return level
             details = error.details if isinstance(error, Blocked) else {}
             rejected = isinstance(error, Blocked) and error.reason == "goal-notice-rejected"
-            append(log, "rejected" if rejected else "unknown", dict(
+            row = dict(
                 key=key, request=details.get("request"), source=details.get("source"),
-                reason=details.get("reason_code") if rejected else "send-unconfirmed"))
+                reason=details.get("reason_code") if rejected else "send-unconfirmed")
+            if "route" in attempt:
+                row.update({k: details[k] for k in ("message", "observed", "returncode", "empty") if k in details})
+            append(log, "rejected" if rejected else "unknown", row)
             return level
-        if any(r["message"] == result["message"] for r in history(log, "receipt") + history(log, "received")):
-            append(log, "unknown", dict(key=key, request=result.get("request"), source=result["source"],
-                                        reason="reused-message"))
+        if self.reused(log, result):
+            row = dict(key=key, request=result.get("request"), source=result["source"], reason="reused-message")
+            if "route" in attempt:
+                row.update(message=result["message"], observed=result["observed"])
+            append(log, "unknown", row)
         else:
             append(log, "receipt", dict(result, key=key))
         return level
+
+    def reused(self, log, result):
+        prior = history(log, "receipt") + history(log, "received")
+        if "origin_route" in self.config:
+            prior += history(log, "rejected")
+            if any(r.get("request") == result["request"] for r in prior):
+                return True
+        return any(r.get("message") == result["message"] for r in prior)
 
     def tick(self, event, originals, checked, unavailable):
         with self.journal() as log:
@@ -652,6 +735,55 @@ class Goal:
                 state.update(accounting(log, state, attempts))
             return dict(state, closed=None, head=log.head), sent
 
+    def recover(self, key):
+        """The original observer can reconcile only an independently retained native result."""
+        require("origin_route" in self.config and digest(key), "wrong-goal-route")
+        with self.journal() as log:
+            attempts = [a for a in history(log, "issue") if a["key"] == key and "route" in a]
+            require(len(attempts) == 1, "wrong-goal-attempt")
+            attempt = attempts[0]
+            prior = [r for r in history(log, "receipt") if r["key"] == key]
+            if prior:
+                return dict(prior[0], duplicate=True)
+            starts = [r["at"] for r in history(log, "submitted") if r["key"] == key]
+            require(len(starts) == 1 and key not in accounted(log), "wrong-goal-attempt")
+            self.route_snapshot(log)
+            raw = routing.external(self, "goal-return-" + key[7:])
+            record = frame(raw)
+            result = routing.original(self, attempt, record, starts[0], now_ms, verify_proof)
+            for old in history(log, "unknown"):
+                if old["key"] == key:
+                    require(all(old.get(k) in (None, result[k]) for k in ("message", "request", "observed"))
+                            and (old.get("empty") or old.get("source") in (None, result["source"]))
+                            and old.get("returncode", 0) == record["returncode"],
+                            "conflicting-goal-receipt")
+            require(not self.reused(log, result), "conflicting-goal-receipt")
+            access.bind(self, "observer", now_ms)
+            current = self.route_snapshot(log)
+            at = now_ms()
+            require(at < current["until"], "expired-goal-route")
+            receipt = dict(result, key=key, via="original", custody=sha256(raw), route=current)
+            append(log, "receipt", receipt, at=at)
+            return dict(receipt, duplicate=False)
+
+    def routed_mail(self, log, role, message):
+        receipts = [r for r in history(log, "receipt") if r["message"] == message and "mail" in r]
+        require(len(receipts) == 1, "missing-goal-send-proof")
+        receipt = receipts[0]
+        attempts = [a for a in history(log, "issue") if a["key"] == receipt["key"]
+                    and access.issued_for(self.config, a, role)]
+        require(len(attempts) == 1, "wrong-goal-attempt")
+        if receipt["via"] == "original":
+            original = routing.external(self, "goal-return-" + receipt["key"][7:])
+            require(sha256(original) == receipt["custody"] and frame(original)["proof"] == receipt["source"],
+                    "wrong-goal-send-proof")
+        verify_proof(self, dict(proof=receipt["source"]))
+        self.route_snapshot(log)
+        row = routing.read_mail(self, role, attempts[0], receipt, now_ms)
+        access.bind(self, role, now_ms)
+        row["route"] = self.route_snapshot(log)
+        return row
+
     def receive(self, message):
         """Only a pinned recipient may prove arrival from its own native mailbox."""
         role = access.recipient(self.config)
@@ -661,14 +793,19 @@ class Goal:
                 require(len(prior) == 1 and access.destination_role(prior[0]["level"]) == role,
                         "wrong-goal-recipient")
                 return dict(prior[0], duplicate=True)
-            row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms())
+            if "origin_route" in self.config:
+                row = self.routed_mail(log, role, message)
+            else:
+                row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms())
             key = row["key"]
             require(not any(r["key"] == key for r in history(log, "received") + history(log, "rejected"))
                     and all((r["message"] == message) == (r["key"] == key) for r in history(log, "receipt")),
                     "conflicting-goal-receipt")
             row["at"] = now_ms()
             require(row["at"] < self.config["supervision"]["until"], "expired-goal-delegation")
-            append(log, "received", row)
+            if "route" in row:
+                require(row["at"] < row["route"]["until"], "expired-goal-route")
+            append(log, "received", row, at=row["at"] if "route" in row else None)
             return dict(row, duplicate=False)
 
     def handle(self, message):
@@ -683,10 +820,19 @@ class Goal:
             if previous:
                 return dict(previous[0], duplicate=True)
             closed = any(r["kind"] in facts.CLOSED for batch in history(log, "facts") for r in batch.values())
+            route = None
+            if "origin_route" in self.config:
+                for proof in (row["source"], row["sent"]):
+                    verify_proof(self, dict(proof=proof))
+                access.bind(self, role, now_ms)
+                route = self.route_snapshot(log)
             result = dict(message=message, key=row["key"], level=role, at=now_ms(), original=fingerprint(row),
                           event="closed-no-action" if closed else "receipt-checked")
+            if route:
+                require(result["at"] < route["until"], "expired-goal-route")
+                result["route"] = route
             require(result["at"] < self.config["supervision"]["until"], "expired-goal-delegation")
-            append(log, "handled", result)
+            append(log, "handled", result, at=result["at"] if route else None)
             return dict(result, duplicate=False)
 
     def attach(self, ctx):

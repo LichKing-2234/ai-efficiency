@@ -227,16 +227,27 @@ def notice(attempt):
     return subject, body
 
 
-def notify(ctx, attempt):
+def notify(ctx, attempt, *, guard=None):
     subject, body = notice(attempt)
-    # A question can wake an existing addressee. Never queue a follow-up for a
-    # settled worker. An accepted send is not a delivery or an acknowledgement.
-    argv = ["orchestration", "send", "--environment", "local", "--run", ctx.config["run"],
-            "--from", attempt.get("sender", ctx.config["coordinator"]), "--to", attempt["to"], "--type", "question",
-            "--delivery", "immediate", "--priority", "high" if attempt["level"] == "origin" else "normal",
-            "--subject", subject, "--body", body, "--json", "--full"]
+    mapped = "origin_route" in ctx.config
+    require(mapped == (guard is not None), "missing-goal-route-proof")
+    # A delegated Bot question always originates in the observer's own Run.
+    # Its resolved destination Run may differ. Do not override the caller.
+    argv = ["orchestration", "send", "--environment", "local", "--run", ctx.config["run"]]
+    if not mapped:
+        # Isolated Dispatch probes and legacy mandates never acquire default
+        # queue delivery or a different destination by reopening the ledger.
+        argv.extend(["--from", attempt.get("sender", ctx.config["coordinator"])])
+    argv.extend(["--to", attempt["to"], "--type", "question"])
+    if not mapped:
+        argv.extend(["--delivery", "immediate", "--priority", "high" if attempt["level"] == "origin" else "normal"])
+    argv.extend(["--subject", subject, "--body", body, "--json", "--full"])
     ctx.before_send()
-    reply = orca.invoke(ctx, "orca", argv, timeout=30, issue=ctx.before_send)
+    reply = orca.invoke(ctx, "orca", argv, timeout=30, issue=guard or ctx.before_send)
+    return reply if mapped else send_result(reply)
+
+
+def send_result(reply, *, mapped=False):
     source = sha256(reply.stdout)
     try:
         body = decode(reply.stdout)
@@ -260,12 +271,17 @@ def notify(ctx, attempt):
                 "goal-notice-unknown", request=request, source=source)
         message = full["id"]
     error = body.get("error") or result.get("error")
+    if mapped:
+        flags = [row["replayed"] for row in (body, result, mutation) if "replayed" in row]
+        require((flags or body.get("ok") is False) and all(flag is False for flag in flags),
+                "goal-notice-unknown", source=source, request=request, message=message)
     status = result.get("status")
     code = (error.get("code") if type(error) is dict else error) or status
     if type(code) is str:
         code = code.lower().replace("-", "_").replace(" ", "_")
     refused = code in ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
-                       "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied")
+                       "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
+                       "invalid_argument")
     if (reply.returncode and body.get("ok") is False and refused and not message and not body.get("messageId")
             and not result.get("accepted") and not result.get("queued") and not result.get("delivered")
             and status not in ("accepted", "queued", "sent", "delivered")):

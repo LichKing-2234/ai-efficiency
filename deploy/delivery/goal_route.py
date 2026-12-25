@@ -1,0 +1,230 @@
+"""Opt-in original Bot routing. Only the independent custodian publishes evidence."""
+import os
+import re
+import time
+from types import SimpleNamespace
+
+from . import goal_native as native, orca
+from .common import Blocked, decode, digest, fields, fingerprint, identifier, require, sha256
+from .flow import directory, frame, raw_file, wire
+from .peers import session
+from .private_order import put
+
+
+def capture(c, root, *, until):
+    """A coordinator observes only its own local binding. No authority or write here."""
+    actor = "orca_session_id:" + session(os.environ.get("ORCA_AGENT_SESSION_ID"))
+    require("handover" in c and c["supervision"]["mode"] == "original"
+            and actor in (c["owner"], c["origin"]) and c["owner"] == c["coordinator"] != c["origin"]
+            and directory(root) == c["location"], "wrong-goal-recipient")
+    ctx = SimpleNamespace(config=c, root=root)
+    reply = orca.invoke(ctx, "orca", ["orchestration", "run-current", "--environment", "local",
+                                      "--from", actor, "--json", "--full"])
+    at = time.time_ns() // 1_000_000
+    body = decode(reply.stdout)
+    require(not reply.returncode and body["ok"] is True and body.get("error") is None
+            and body["result"].get("error") is None, "native-read-unavailable")
+    run = body["result"]["run"]
+    require(type(run) is dict, "wrong-orca-run")
+    role = "owner" if actor == c["owner"] else "origin"
+    row = dict(by=actor, run=run["id"], generation=run["consumer_generation"], at=at,
+               until=until, source=sha256(reply.stdout))
+    endpoint(c, role, row, at, until)
+    return wire(row)
+
+
+def endpoint(c, role, row, at, until):
+    fields(row, "by run generation at until source")
+    require(row["by"] == c[role] and re.fullmatch(r"run_[a-z0-9_-]+", identifier(row["run"]))
+            and type(row["generation"]) is int and row["generation"] > 0
+            and type(row["at"]) is type(row["until"]) is int
+            and c["supervision"]["at"] <= row["at"] <= at < until <= row["until"] <= c["supervision"]["until"]
+            and digest(row["source"]), "wrong-goal-endpoint")
+    if role == "owner":
+        require((row["run"], row["generation"]) == (c["run"], c["generation"]), "wrong-goal-endpoint")
+    else:
+        require(row["run"] != c["run"], "wrong-goal-endpoint")
+
+
+def validate(c, route):
+    fields(route, "run generation at until sender proof")
+    require("handover" in c and c["supervision"]["mode"] == "original"
+            and c["coordinator"] == c["owner"] != c["origin"] and digest(route["proof"])
+            and re.fullmatch(r"run_[a-z0-9_-]+", identifier(route["run"])) and route["run"] != c["run"]
+            and type(route["generation"]) is int and route["generation"] > 0
+            and type(route["at"]) is type(route["until"]) is int
+            and c["supervision"]["at"] <= route["at"] < route["until"] <= c["supervision"]["until"],
+            "wrong-goal-route")
+    observer = c["supervision"]["seats"]["observer"]
+    for sender in fields(route["sender"], "owner origin").values():
+        require(sender == observer["handle"], "wrong-goal-route")
+
+
+def mapping(c, approved_bytes):
+    """Validate the independently reviewed pre-anchor projection. Never issue a permission."""
+    p = fields(frame(approved_bytes), "kind goal target holder observer owner origin sender at until bots permission")
+    require("handover" in c and c.get("supervision", {}).get("mode") == "original"
+            and p["kind"] == "local-observer-bot-question" and p["goal"] == c["goal"]
+            and p["target"] == c["target"] and p["holder"] == c["handover"]["holder"]
+            and p["observer"] == fingerprint(c["supervision"]["seats"]["observer"])
+            and digest(p["permission"]) and type(p["at"]) is int, "wrong-goal-route")
+    bots = fields(p["bots"], "owner origin")
+    for role in ("owner", "origin"):
+        digest(bots[role])
+        endpoint(c, role, p[role], p["at"], p["at"] + 1)
+    route = dict(run=p["origin"]["run"], generation=p["origin"]["generation"], sender=p["sender"],
+                 at=p["at"], until=p["until"], proof=sha256(approved_bytes))
+    validate(c, route)
+    require(len({p["owner"]["source"], p["origin"]["source"], p["permission"], *bots.values()}) == 5,
+            "wrong-goal-route")
+    return route
+
+
+def verify_mapping(ctx, verify):
+    route = ctx.config["origin_route"]
+    raw = verify(ctx, route)
+    require(mapping(ctx.config, raw) == route, "wrong-goal-route")
+    approved = frame(raw)
+    for proof in (*approved["bots"].values(), approved["permission"]):
+        verify(ctx, dict(proof=proof))
+
+
+def lease(c, owner, origin, *, at, until, permission):
+    """Comparison bytes for current independent custody. No caller-selected filename or Run."""
+    route = c["origin_route"]
+    require(type(at) is type(until) is int and route["at"] <= at < until <= route["until"],
+            "wrong-goal-route-window")
+    pair = dict(owner=frame(owner), origin=frame(origin))
+    for role, row in pair.items():
+        endpoint(c, role, row, at, until)
+        require(row["at"] >= route["at"], "wrong-goal-route-window")
+    upstream = pair["origin"]
+    require((upstream["run"], upstream["generation"]) == (route["run"], route["generation"])
+            and len({pair["owner"]["source"], upstream["source"], digest(permission)}) == 3,
+            "wrong-goal-endpoint")
+    return "goal-route-" + digest(c["goal"])[7:], wire(dict(
+        anchor=sha256(wire(c)), at=at, until=until, permission=permission, **pair))
+
+
+def external(ctx, name):
+    require(directory(ctx.root.parent) == ctx.config["handover"]["registry"], "wrong-goal-holder")
+    try:
+        return raw_file(ctx.root.parent / name)
+    except OSError:
+        raise Blocked("missing-goal-route-proof") from None
+
+
+def current(ctx, clock, verify, prior=None):
+    c = ctx.config
+    raw = external(ctx, "goal-route-" + c["goal"][7:])
+    row = frame(raw)
+    if "revoked_at" in row:
+        fields(row, "anchor revoked_at proof")
+        require(row["anchor"] == ctx.anchor and type(row["revoked_at"]) is int
+                and c["origin_route"]["at"] <= row["revoked_at"] <= clock() and digest(row["proof"]),
+                "wrong-goal-route")
+        raise Blocked("revoked-goal-route", revocation=row)
+    fields(row, "anchor owner origin at until permission")
+    _, expected = lease(c, wire(row["owner"]), wire(row["origin"]), at=row["at"],
+                        until=row["until"], permission=row["permission"])
+    require(raw == expected and row["anchor"] == ctx.anchor, "wrong-goal-route")
+    require(not prior or prior == row or (row["at"] > prior["at"] and all(
+        row[role]["at"] >= prior[role]["at"] for role in ("owner", "origin"))), "stale-goal-route")
+    verify(ctx, dict(proof=row["permission"]))
+    require(row["at"] <= clock() < row["until"], "expired-goal-route")
+    return row
+
+
+def interval(clock):
+    # The command boundary is in milliseconds. Do not round a demonstrably
+    # earlier sub-millisecond creation up into its permitted interval.
+    seconds, nanos = native.raw_time(clock)
+    start = seconds * 1_000_000_000 + nanos
+    return start, start if "." in clock else start + 999_999_999
+
+
+def retain(ctx, raw):
+    """Store only a validated send or the one matching original, never a mailbox."""
+    folder = ctx.root / "proofs"
+    directory(folder)
+    source = sha256(raw)
+    put(folder / source[7:], raw)
+    return source
+
+
+def message(c, attempt, row, request, start, at):
+    """Validate the native envelope, not caller-provided aliases or payload text."""
+    role = "origin" if attempt["level"] == "origin" else "owner"
+    run = c["origin_route"]["run"] if role == "origin" else c["run"]
+    require(type(row) is dict and {"run_id", "to_handle", "from_handle", "type", "subject", "body",
+                                  "created_at", "delivered_at", "id"} <= row.keys()
+            and row["run_id"] == run and row["to_handle"] == "run:" + run
+            and row["from_handle"] == c["origin_route"]["sender"][role] and row["type"] == "question"
+            and ("delivery_contract" not in row or row["delivery_contract"] == "current_delivery")
+            and (row["subject"], row["body"]) == native.notice(attempt)
+            and all(row[k] == request for k in ("requestId", "request_id") if k in row),
+            "wrong-goal-message")
+    first, last = interval(row["created_at"])
+    lower, upper = start * 1_000_000, (at + 1) * 1_000_000
+    require(attempt["issued_at"] <= start <= at and first < upper and lower <= last,
+            "wrong-goal-message-time")
+    delivered = row["delivered_at"]
+    if delivered is not None:
+        earliest, latest = interval(delivered)
+        require(earliest < upper and max(first, lower) <= latest,
+                "wrong-goal-message-time")
+    return fingerprint({k: row[k] for k in (
+        "id", "type", "run_id", "from_handle", "to_handle", "created_at", "subject", "body")})
+
+
+def result(c, attempt, reply, submitted, at):
+    """A full send response proves at most acceptance, never the recipient's own observation."""
+    accepted = native.send_result(reply, mapped=True)
+    try:
+        body = decode(reply.stdout)
+        data = body["result"]
+        mutation = data["mutation"]
+        request = accepted["request"]
+        require(native.valid_request(request) and mutation["requestId"] == request and submitted is not None,
+                "goal-notice-unknown")
+        row = data["message"]
+        require(row.get("delivery_contract") == "current_delivery", "wrong-goal-delivery")
+        proof = message(c, attempt, row, request, submitted, at)
+        require(at < attempt["route"]["until"], "expired-goal-route")
+        return dict(accepted, mail=proof, clock=row["created_at"], delivered_at=row["delivered_at"],
+                    submitted=submitted, observed=at)
+    except (Blocked, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Blocked("goal-notice-unknown", request=accepted["request"], message=accepted["message"],
+                      source=accepted["source"]) from None
+
+
+def original(ctx, attempt, record, submitted, clock, verify):
+    """Recheck the exact original send process result, never a replay or request status."""
+    fields(record, "anchor attempt at returncode proof")
+    require(record["anchor"] == ctx.anchor and record["attempt"] == fingerprint(attempt)
+            and type(record["at"]) is int and submitted <= record["at"] <= clock()
+            and type(record["returncode"]) is int and record["returncode"] == 0
+            and digest(record["proof"]), "wrong-goal-send-proof")
+    reply = SimpleNamespace(returncode=record["returncode"], stdout=verify(ctx, record))
+    return result(ctx.config, attempt, reply, submitted, record["at"])
+
+
+def read_mail(ctx, role, attempt, receipt, clock):
+    """Only the exact recipient reads its own original. Do not retain unrelated rows."""
+    c = ctx.config
+    require(attempt["to"] == ("run:" + c["run"] if role == "owner" else c["origin"]), "wrong-goal-recipient")
+    reply = orca.invoke(ctx, "orca", ["orchestration", "check", "--environment", "local",
+                                      "--all", "--types", "question", "--json", "--full"])
+    body = decode(reply.stdout)
+    require(not reply.returncode and body.get("error") is None and body["result"].get("error") is None,
+            "native-read-unavailable")
+    rows = [(m, raw) for m, raw in orca.raw_messages(reply.stdout) if m.get("id") == receipt["message"]]
+    require(len(rows) == 1, "missing-or-conflicting-goal-message")
+    row, raw = rows[0]
+    proof = message(c, attempt, row, receipt["request"], receipt["submitted"], clock())
+    require(proof == receipt["mail"] and row["created_at"] == receipt["clock"]
+            and row["delivered_at"] is not None
+            and receipt["delivered_at"] in (None, row["delivered_at"]), "wrong-goal-delivery")
+    return dict(key=attempt["key"], message=row["id"], level=attempt["level"], goal=c["goal"],
+                recipient=c[role], run=row["run_id"], request=receipt["request"], clock=row["created_at"],
+                delivered_at=row["delivered_at"], source=retain(ctx, raw), sent=receipt["source"])

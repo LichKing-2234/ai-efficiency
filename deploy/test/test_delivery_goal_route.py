@@ -1,0 +1,561 @@
+"""Synthetic original Bot endpoints. No Orca process, user, order or mailbox."""
+import os
+import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import test_delivery_goal as sample
+import test_delivery_goal_handover as fixtures
+from delivery import goal, goal_facts, goal_route as route, orca
+from delivery.common import Blocked, fingerprint, sha256
+from delivery.flow import directory, frame, wire
+
+START, actor, sha = sample.START, sample.actor, sample.sha
+
+
+def response(data):
+    return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=data)))
+
+
+def second(ms):
+    return datetime.fromtimestamp(ms // 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class Routed(unittest.TestCase):
+    def setUp(self):
+        caller = patch.dict(os.environ, ORCA_TERMINAL_HANDLE="")
+        caller.start()
+        self.addCleanup(caller.stop)
+        self.h = fixtures.Handover()
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        self.g, self.c, self.watch = self.h.g, self.h.c, self.h.p.goal
+        self.seat = self.h.seats["observer"]
+        self.routes = {"owner": ("run_sample", 1), "origin": ("run_destination", 3)}
+        self.senders = dict.fromkeys(self.routes, self.seat["handle"])
+        self.rows, self.calls, self.results = {}, [], {}
+        self.before = self.after = self.on_read = lambda: None
+        self.stub = patch.object(orca, "invoke", side_effect=self.invoke)
+        self.stub.start()
+        self.addCleanup(self.stub.stop)
+        self.c["handover"] = dict(registry=directory(self.h.parent), holder=sha("holder"))
+        self.until = START + 2_500_000
+        self.approval = dict(kind="local-observer-bot-question", goal=self.c["goal"], target=self.c["target"],
+                             holder=sha("holder"), observer=fingerprint(self.seat), sender=self.senders,
+                             at=START + 20, until=self.until, permission=self.h.proof(b"external authority"),
+                             bots=dict(owner=self.h.proof(b"owner bot"), origin=self.h.proof(b"origin bot")),
+                             owner=frame(self.capture("owner", 10)), origin=frame(self.capture("origin", 12)))
+        raw = wire(self.approval)
+        self.c["origin_route"] = route.mapping(self.c, raw)
+        self.assertEqual(self.h.proof(raw), self.c["origin_route"]["proof"])
+        self.h.seal(*self.h.ended())
+        self.publish(100, self.until)
+
+    def capture(self, role, ms, until=None):
+        with self.as_role(role), patch.object(route.time, "time_ns", return_value=(START + ms) * 1_000_000):
+            return route.capture(self.c, self.g.root, until=until or self.until)
+
+    def publish(self, ms, until):
+        name, raw = route.lease(self.c, self.capture("owner", ms, until), self.capture("origin", ms, until),
+                                at=START + ms, until=until, permission=self.h.proof(wire(dict(verification=ms))))
+        self.control = self.h.parent / name
+        sample.store(self.control, raw, replace=self.control.exists())
+        self.lease = raw
+
+    def as_role(self, role):
+        return patch.dict(os.environ, ORCA_AGENT_SESSION_ID=self.c[role])
+
+    def invoke(self, ctx, name, args, **kw):
+        self.assertEqual((name, args[0], args[2:4], args[-2:]),
+                         ("orca", "orchestration", ["--environment", "local"], ["--json", "--full"]))
+        op = args[1]
+        self.calls.append(op)
+        caller = os.environ["ORCA_AGENT_SESSION_ID"]
+        if op == "run-current":
+            role, = [r for r in self.routes if self.c[r] == caller]
+            self.assertIn(args[4:-2], [[], ["--from", caller]])
+            run, generation = self.routes[role]
+            return response(dict(run=dict(id=run, consumer_generation=generation)))
+        if op == "check":
+            role, = [r for r in self.routes if self.c[r] == caller]
+            self.assertEqual(args[4:-2], ["--all", "--types", "question"])
+            self.on_read()
+            return response(dict(messages=self.g.received))
+        if op == "request-show":
+            return response(dict(requestId=args[5], status="completed"))
+        if op != "send":
+            self.assertIn(op, ("dispatch-show", "worker-show"))
+            return self.g.invoke(ctx, name, args, **kw)
+        self.assertEqual(caller, self.seat["session"])
+        self.assertNotIn("--from", args)
+        self.assertNotIn("--delivery", args)
+        self.assertNotIn("--item", args)
+        self.assertEqual(args[args.index("--type") + 1], "question")
+        self.assertNotIn("--retry-request", args)
+        to = args[args.index("--to") + 1]
+        role = "origin" if to == self.c["origin"] else "owner"
+        self.assertEqual(args[4:10], ["--run", self.c["run"], "--to",
+                                      self.c["origin"] if role == "origin" else "run:run_sample",
+                                      "--type", "question"])
+        self.assertEqual(args[10:-2:2], ["--subject", "--body"])
+        self.before()
+        kw["issue"]()
+        self.g.sent.append(args)
+        run = self.routes[role][0]
+        row = dict(self.h.p.mail(len(self.g.sent)), created_at=second(self.g.now), delivered_at=None,
+                   delivery_contract="current_delivery",
+                   from_handle=self.senders[role], to_handle="run:" + run, run_id=run)
+        self.rows[role] = dict(row, delivered_at=second(self.g.now))
+        result = dict(message=row, mutation=dict(requestId="req_" + role, replayed=False),
+                      pending_ask=dict(id=row["id"]))
+        self.results[role] = response(result).stdout
+        self.after()
+        return self.reply(role, result)
+
+    def reply(self, role, result):
+        return response(result)
+
+    def launch(self):
+        self.h.accept()
+        first = self.g.check(900200)
+        self.assertEqual(first["issued"], ["owner"])
+        self.assertEqual(len(self.g.sent), 1)
+        return self.g.check(1800200)
+
+    def read(self, role):
+        self.g.received[:] = [self.rows[role]]
+        return self.watch().receive(self.rows[role]["id"])
+
+    def test_two_domains_are_distinct_from_the_two_recipient_test(self):
+        self.assertNotIn("anchor", self.approval)
+        self.assertEqual(self.c["origin_route"]["run"], "run_destination")
+        self.assertEqual(frame(self.lease)["anchor"], self.g.anchor)
+        first = self.h.accept()
+        self.assertFalse(self.g.sent)
+        for ms, role in ((900200, "owner"), (1800200, "origin")):
+            self.assertFalse(self.g.check(ms - 1)["issued"])
+            state = self.g.check(ms)
+            self.assertEqual(state["issued"], [role])
+            key = self.g.events("issue")[-1]["key"]
+            self.assertEqual(key, fingerprint([self.c["goal"], role, START + 200]))
+            receipt = state["notices"][key]["receipt"]
+            self.assertEqual(receipt["source"], sha256(self.results[role]))
+            self.assertEqual(receipt["request"], "req_" + role)
+            self.assertIsNone(receipt["delivered_at"])
+            self.assertEqual(state["notices"][key]["status"], "accepted")
+            mid = receipt["message"]
+            with self.as_role(role):
+                with self.assertRaisesRegex(Blocked, "unverified-goal-message"):
+                    self.watch().handle(mid)
+                seen = self.read(role)
+                self.assertEqual((seen["run"], seen["key"], seen["sent"]),
+                                 (self.routes[role][0], key, receipt["source"]))
+                self.assertEqual(seen["delivered_at"], self.rows[role]["delivered_at"])
+                self.assertFalse(seen["duplicate"])
+                self.assertTrue(self.read(role)["duplicate"])
+                self.assertFalse(self.watch().handle(mid)["duplicate"])
+                self.assertTrue(self.watch().handle(mid)["duplicate"])
+            self.assertEqual(self.h.accept(), first)
+        again = self.g.check(1800201)
+        self.assertFalse(again["covered"])
+        self.assertFalse(again["issued"])
+        self.assertEqual([len(self.g.events(op)) for op in ("issue", "submitted", "receipt", "received", "handled")],
+                         [2, 2, 2, 2, 2])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_mandate_and_native_projection_cannot_grant_a_different_route(self):
+        c = self.c
+        for field, value in (("observer", sha("another")), ("holder", sha("other")), ("permission", True),
+                             ("target", sha("else")), ("kind", "execution-bound"),
+                             ("sender", dict(self.senders, origin=c["coordinator"])),
+                             ("sender", dict(self.senders, origin=self.seat["session"])),
+                             ("origin", dict(self.approval["origin"], by=c["owner"])),
+                             ("origin", dict(self.approval["origin"], run=c["run"])),
+                             ("origin", dict(self.approval["origin"], generation=True)),
+                             ("owner", dict(self.approval["owner"], generation=2)),
+                             ("at", START + 1), ("until", self.c["supervision"]["until"] + 1)):
+            with self.subTest(field=field, value=value), self.assertRaises(Blocked):
+                route.mapping(c, wire(dict(self.approval, **{field: value})))
+        with self.assertRaises(Blocked):
+            route.capture(c, self.g.root, until=self.until)
+        with self.assertRaises(Blocked):
+            goal_facts.mandate({k: v for k, v in c.items() if k != "handover"})
+        with self.assertRaises(Blocked):
+            goal_facts.mandate(dict(c, supervision=dict(c["supervision"], mode="receipt-test")))
+        self.assertFalse(self.g.sent)
+
+    def test_dispatch_and_default_sender_must_identify_the_same_local_caller(self):
+        self.h.accept()
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="other"), self.assertRaisesRegex(Blocked, "wrong-goal-caller"):
+            self.g.check(900200)
+        self.assertFalse(self.g.events("issue"))
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=self.seat["handle"]):
+            self.assertEqual(self.g.check(900200)["issued"], ["owner"])
+        self.assertEqual(len(self.g.sent), 1)
+
+    def test_neither_order_authority_nor_a_reply_can_supply_receipt_authority(self):
+        self.h.accept()
+        admitted = self.g.record("admitted", 1100, order=sha("example order"))
+        bound = self.g.record("execution-bound", 1101, order=sha("example order"),
+                              run=self.c["origin_route"]["run"], coordinator=actor(5), generation=3)
+        with self.assertRaisesRegex(Blocked, "wrong-goal-authority"):
+            self.g.check(1101, originals=[admitted, bound])
+        self.assertFalse(self.g.sent)
+        self.g.check(1800200)
+        row = self.rows["origin"]
+        self.g.received[:] = [dict(row, type="reply", run_id=self.c["run"],
+                                   to_handle="dispatch:" + self.seat["dispatchId"],
+                                   delivered_at=None, read=0)]
+        with self.as_role("origin"), self.assertRaises(Blocked):
+            self.watch().receive(row["id"])
+        self.assertFalse(self.g.events("received"))
+        self.assertFalse(self.g.events("handled"))
+        self.assertFalse(self.g.check(1800201)["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_keep_only_matching_bytes_and_recheck_both_sources_before_processing(self):
+        self.launch()
+        mid = self.rows["origin"]["id"]
+        sender = self.g.root / "proofs" / sha256(self.results["origin"])[7:]
+        self.assertEqual(sender.read_bytes(), self.results["origin"])
+        with self.as_role("origin"):
+            sender.unlink()
+            with self.assertRaisesRegex(Blocked, "missing-goal-proof"):
+                self.read("origin")
+            self.assertFalse(self.g.events("received"))
+            sample.store(sender, self.results["origin"])
+            other = dict(self.rows["origin"], id="msg_other")
+            self.g.received[:] = [other, self.rows["origin"]]
+            received = self.watch().receive(mid)
+            source = self.g.root / "proofs" / received["source"][7:]
+            self.assertEqual(source.read_bytes(), wire(self.rows["origin"]).rstrip())
+            self.assertFalse((source.parent / sha256(wire(other).rstrip())[7:]).exists())
+            source.unlink()
+            with self.assertRaisesRegex(Blocked, "missing-goal-proof"):
+                self.watch().handle(mid)
+            self.assertFalse(self.g.events("handled"))
+            sample.store(source, wire(self.rows["origin"]).rstrip())
+            self.assertFalse(self.watch().handle(mid)["duplicate"])
+        self.assertFalse(self.g.check(1800201)["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_absent_principal_authority_and_freshness_originals_are_not_grants(self):
+        self.h.accept()
+        for key in (*self.approval["bots"].values(), self.approval["permission"],
+                    self.c["origin_route"]["proof"], frame(self.lease)["permission"]):
+            path = self.g.root / "proofs" / key[7:]
+            raw = path.read_bytes()
+            path.unlink()
+            with self.assertRaisesRegex(Blocked, "missing-goal-proof"):
+                self.g.check(900200)
+            sample.store(path, raw)
+        self.assertFalse(self.g.sent)
+        self.assertFalse(self.g.events("issue"))
+        self.assertEqual(self.g.check(900200)["issued"], ["owner"])
+
+    def test_preflight_missing_stale_swapped_or_changed_claim_never_spends_an_issue(self):
+        self.h.accept()
+        before = frame(self.lease)
+        self.control.unlink()
+        with self.assertRaises(Blocked):
+            self.g.check(900200)
+        for changes in (dict(anchor=sha("other")), dict(permission=None),
+                        dict(origin=dict(before["origin"], generation=4)),
+                        dict(owner=dict(before["owner"], run="run_new")),
+                        dict(origin=dict(before["origin"], by=actor(9))),
+                        dict(origin=dict(before["origin"], until=START + 900200)),
+                        dict(at=START + 900201)):
+            sample.store(self.control, wire(dict(before, **changes)), replace=self.control.exists())
+            with self.subTest(changes=changes), self.assertRaises(Blocked):
+                self.g.check(900200)
+        self.publish(200, START + 900200)
+        with self.assertRaisesRegex(Blocked, "expired-goal-route"):
+            self.g.check(900200)
+        self.assertFalse(self.g.events("issue"))
+        self.assertFalse(self.g.sent)
+        self.publish(900200, self.until)
+        self.assertEqual(self.g.check(900200)["issued"], ["owner"])
+        self.assertFalse(self.g.check(900200)["issued"])
+
+    def test_only_the_bound_recipient_can_use_the_same_full_original(self):
+        self.launch()
+        row = self.rows["origin"]
+        mid = row["id"]
+        self.g.received[:] = [row]
+        with self.assertRaises(Blocked):
+            self.watch().receive(mid)
+        with self.as_role("owner"), self.assertRaises(Blocked):
+            self.watch().receive(mid)
+        with self.as_role("origin"):
+            for changes in (dict(id="msg_else"), dict(type="status"), dict(subject="other"),
+                            dict(body="other"), dict(from_handle=self.seat["session"]),
+                            dict(delivery_contract="other"), dict(type="reply", delivered_at=None),
+                            dict(from_handle=self.c["coordinator"]), dict(to_handle=self.c["origin"]),
+                            dict(to_handle="bot:alias"), dict(to_handle="run:run_sample"), dict(run_id="run_other"),
+                            dict(request_id="req_owner"), dict(delivered_at=None),
+                            dict(delivered_at=sample.iso(self.g.now + 1)),
+                            dict(created_at=sample.iso(self.g.now))):
+                with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(Blocked):
+                    self.watch().receive(mid)
+            with patch.dict(self.routes, origin=("run_destination", 4)), self.assertRaises(Blocked):
+                self.watch().receive(mid)
+            self.assertFalse(self.g.events("received"))
+            self.assertFalse(self.read("origin")["duplicate"])
+            with patch.dict(self.routes, origin=("run_drift", 3)), self.assertRaises(Blocked):
+                self.watch().handle(mid)
+            self.assertFalse(self.g.events("handled"))
+        self.assertFalse(self.g.check(1800200)["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def emit_second(self, change):
+        self.h.accept()
+        self.assertEqual(self.g.check(900200)["issued"], ["owner"])
+        self.reply = lambda _, data: change(data)
+        return self.g.check(1800200)
+
+    def record(self, attempt, raw, /, **changes):
+        record = dict(anchor=self.g.anchor, attempt=fingerprint(attempt), at=attempt["issued_at"],
+                      returncode=0, proof=self.h.proof(raw))
+        path = self.h.parent / ("goal-return-" + attempt["key"][7:])
+        sample.store(path, wire(dict(record, **changes)), replace=path.exists())
+        return path
+
+    def test_full_response_requires_original_not_replay_or_an_alias(self):
+        for changes in (dict(run_id="run_sample"), dict(to_handle=self.c["origin"]),
+                        dict(from_handle=self.c["coordinator"]), dict(from_handle=self.seat["session"]),
+                        dict(delivery_contract="other"),
+                        dict(type="status"), dict(body="unrelated"), dict(subject="other"),
+                        dict(created_at=sample.iso(START + 1800199)), dict(created_at=sample.iso(START + 1800201)),
+                        dict(request_id="other"), dict(id="msg_sample1"),
+                        dict(mutation={"requestId": "req_origin", "replayed": True}),
+                        dict(mutation={"requestId": "req_origin"}), dict(mutation={"replayed": False}),
+                        dict(mutation={"requestId": "req_owner", "replayed": False})):
+            with self.subTest(changes=changes):
+                other = Routed()
+                other.setUp()
+                try:
+                    def changed(data):
+                        if "mutation" in changes:
+                            data.update(changes)
+                        else:
+                            data["message"].update(changes)
+                        return response(data)
+
+                    state = other.emit_second(changed)
+                    key, = state["unresolved"]
+                    self.assertEqual(state["notices"][key]["status"], "unknown")
+                    attempt = other.g.events("issue")[1]
+                    other.record(attempt, other.results["origin"])
+                    with self.assertRaises(Blocked):
+                        other.watch().recover(key)
+                    with other.as_role("origin"), self.assertRaises(Blocked):
+                        other.read("origin")
+                    again = other.g.check(1800201)
+                    self.assertEqual((again["issued"], again["unresolved"], again["wake"]),
+                                     ([], [key], "read-original"))
+                    self.assertEqual(len(other.g.sent), 2)
+                    self.assertFalse(other.g.events("received"))
+                finally:
+                    other.doCleanups()
+
+    def test_first_explicit_refusal_is_not_a_lost_return(self):
+        def denied(data):
+            return SimpleNamespace(returncode=1, stdout=wire(dict(ok=False, error=dict(code="permission_denied"),
+                                                                 result=dict(mutation=data["mutation"]))))
+
+        state = self.emit_second(denied)
+        attempt = self.g.events("issue")[1]
+        key = attempt["key"]
+        self.assertEqual(state["rejected"], [key])
+        self.assertFalse(state["unresolved"])
+        self.record(attempt, self.results["origin"])
+        with self.assertRaises(Blocked):
+            self.watch().recover(key)
+        with self.as_role("origin"), self.assertRaises(Blocked):
+            self.read("origin")
+        self.assertEqual(self.g.check(1800201)["rejected"], [key])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_native_argument_refusal_never_changes_target_or_delivery(self):
+        def invalid(data):
+            return SimpleNamespace(returncode=1, stdout=wire(dict(
+                ok=False, error=dict(code="invalid_argument"), result=dict(mutation=data["mutation"]))))
+
+        state = self.emit_second(invalid)
+        key = self.g.events("issue")[1]["key"]
+        self.assertEqual((state["rejected"], state["unresolved"]), ([key], []))
+        self.assertEqual(self.g.events("rejected")[0]["reason"], "invalid_argument")
+        self.assertEqual(self.g.check(1800201)["rejected"], [key])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_submillisecond_creation_before_submission_is_not_rounded_to_a_match(self):
+        def early(data):
+            at = self.g.now
+            data["message"]["created_at"] = sample.iso(at - 1)[:-1] + "999999Z"
+            return response(data)
+
+        state = self.emit_second(early)
+        key, = state["unresolved"]
+        self.assertEqual(state["notices"][key]["status"], "unknown")
+        self.assertFalse(self.g.check(1800201)["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_empty_reply_retains_loss_and_retrieves_only_the_original_result(self):
+        state = self.emit_second(lambda _: SimpleNamespace(returncode=1, stdout=b""))
+        key, = state["unresolved"]
+        self.assertTrue(state["notices"][key]["unknown"]["empty"])
+        self.record(self.g.events("issue")[1], self.results["origin"])
+        self.watch().recover(key)
+        saved = self.g.root / "proofs" / sha256(self.results["origin"])[7:]
+        raw = saved.read_bytes()
+        saved.unlink()
+        with self.as_role("origin"):
+            with self.assertRaisesRegex(Blocked, "missing-goal-proof"):
+                self.read("origin")
+            sample.store(saved, raw)
+            self.assertFalse(self.read("origin")["duplicate"])
+        self.assertFalse(self.g.check(1800201)["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_completed_request_alone_and_replayed_denial_cannot_clear_uncertainty(self):
+        def replayed(data):
+            return SimpleNamespace(returncode=1, stdout=wire(dict(ok=False, error="refused", result=dict(
+                mutation=dict(data["mutation"], replayed=True)))))
+
+        state = self.emit_second(replayed)
+        key, = state["unresolved"]
+        self.assertEqual(self.g.check(1800201)["unresolved"], [key])
+        self.assertEqual(self.g.events("request-status")[0]["status"], "completed")
+        self.assertFalse(self.g.events("rejected"))
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_lost_return_needs_original_sender_custody_and_independent_receiver(self):
+        def lost(_):
+            raise Blocked("native-read-unavailable")
+
+        state = self.emit_second(lost)
+        key, = state["unresolved"]
+        attempt = self.g.events("issue")[1]
+        self.assertEqual(state["wake"], "read-original")
+        self.assertFalse(self.g.check(1800201)["issued"])
+        with self.as_role("origin"), self.assertRaises(Blocked):
+            self.read("origin")
+        with self.assertRaises(Blocked):
+            self.watch().recover(key)
+        for changes in (dict(at=START + 1800199), dict(at=START + 1800202), dict(attempt=sha("other")),
+                        dict(anchor=sha("other")), dict(returncode=1), dict(proof=sha("missing"))):
+            self.record(attempt, self.results["origin"], **changes)
+            with self.subTest(changes=changes), self.assertRaises(Blocked):
+                self.watch().recover(key)
+        self.record(attempt, self.results["owner"])
+        with self.assertRaises(Blocked):
+            self.watch().recover(key)
+        self.record(attempt, self.results["origin"])
+        with self.as_role("origin"), self.assertRaises(Blocked):
+            self.watch().recover(key)
+        accepted = self.watch().recover(key)
+        self.assertEqual(accepted["via"], "original")
+        self.assertTrue(self.watch().recover(key)["duplicate"])
+        self.assertFalse(self.g.events("received"))
+        with self.as_role("origin"):
+            seen = self.read("origin")
+            self.assertEqual(seen["sent"], accepted["source"])
+            self.assertFalse(self.watch().handle(seen["message"])["duplicate"])
+        final = self.g.check(1800202)
+        self.assertFalse(final["unresolved"])
+        self.assertEqual(final["notices"][key]["status"], "handled")
+        self.assertEqual(len(self.g.events("unknown")), 1)
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_lost_owner_before_escalation_holds_next_send(self):
+        self.h.accept()
+        with patch.object(self, "reply", side_effect=Blocked("native-read-unavailable")):
+            state = self.g.check(1800200)
+        self.assertEqual(state["issued"], ["owner"])
+        self.assertEqual(self.g.check(1800201)["wake"], "read-original")
+        attempt, = self.g.events("issue")
+        self.record(attempt, self.results["owner"])
+        self.watch().recover(attempt["key"])
+        self.assertEqual(self.g.check(1800201)["issued"], ["origin"])
+        self.assertFalse(self.g.check(1800201)["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_interrupt_after_send_has_no_second_send_even_without_an_unknown_row(self):
+        self.h.accept()
+        original = goal.append
+
+        def interrupt(log, name, row, **kwargs):
+            if name == "receipt":
+                raise InterruptedError
+            original(log, name, row, **kwargs)
+
+        with patch.object(goal, "append", side_effect=interrupt), self.assertRaises(InterruptedError):
+            self.g.check(900200)
+        self.assertFalse(self.g.events("unknown"))
+        attempt, = self.g.events("issue")
+        self.assertEqual(self.g.check(900200)["unresolved"], [attempt["key"]])
+        self.record(attempt, self.results["owner"])
+        self.watch().recover(attempt["key"])
+        self.assertFalse(self.g.check(900201)["issued"])
+        self.assertEqual(len(self.g.sent), 1)
+
+    def revoke(self):
+        sample.store(self.control, wire(dict(anchor=self.g.anchor, revoked_at=self.g.now,
+                                             proof=sha("independent withdrawal"))), replace=True)
+
+    def test_withdrawal_at_command_boundary_suppresses_without_retargeting(self):
+        self.h.accept()
+        self.before = self.revoke
+        state = self.g.check(900200)
+        self.assertEqual(len(self.g.events("suppressed")), 1)
+        self.assertFalse(state["unresolved"])
+        self.assertFalse(self.g.sent)
+        self.assertFalse(self.g.events("submitted"))
+        sample.store(self.control, self.lease, replace=True)
+        with self.assertRaisesRegex(Blocked, "revoked-goal-route"):
+            self.g.check(1800200)
+        self.assertFalse(self.g.sent)
+
+    def test_revoked_after_submission_preserves_original_without_a_second_effect(self):
+        self.h.accept()
+        self.after = self.revoke
+        state = self.g.check(900200)
+        key, = state["unresolved"]
+        self.assertEqual(state["notices"][key]["unknown"]["source"], sha256(self.results["owner"]))
+        sample.store(self.control, self.lease, replace=True)
+        self.record(self.g.events("issue")[0], self.results["owner"])
+        with self.assertRaises(Blocked):
+            self.watch().recover(key)
+        self.assertFalse(self.g.check(1800200)["issued"])
+        self.assertEqual(len(self.g.sent), 1)
+
+    def test_binding_change_during_read_does_not_record_receipt(self):
+        self.launch()
+        self.on_read = lambda: self.routes.update(origin=("run_destination", 4))
+        with self.as_role("origin"), self.assertRaises(Blocked):
+            self.read("origin")
+        self.assertFalse(self.g.events("received"))
+        self.assertFalse(self.g.check(1800201)["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_lease_expires_while_reading_the_original(self):
+        self.launch()
+        self.on_read = lambda: setattr(self.g, "now", self.until)
+        with self.as_role("origin"), self.assertRaisesRegex(Blocked, "expired-goal-route"):
+            self.read("origin")
+        self.assertFalse(self.g.events("received"))
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_withdrawal_after_read_cannot_be_used_to_handle(self):
+        self.launch()
+        with self.as_role("origin"):
+            row = self.read("origin")
+            self.revoke()
+            with self.assertRaisesRegex(Blocked, "revoked-goal-route"):
+                self.watch().handle(row["message"])
+            sample.store(self.control, self.lease, replace=True)
+            with self.assertRaisesRegex(Blocked, "revoked-goal-route"):
+                self.watch().handle(row["message"])
+        self.assertFalse(self.g.events("handled"))
+        self.assertEqual(len(self.g.events("received")), 1)

@@ -306,6 +306,9 @@ class Ports(unittest.TestCase):
         self.assertFalse(self.g.events("received"))
         self.assertFalse(self.g.events("handled"))
         for n, level in enumerate(("owner", "origin"), 1):
+            args = self.g.sent[n - 1]
+            self.assertEqual(args[args.index("--delivery") + 1], "immediate")
+            self.assertEqual(args[args.index("--run") + 1], "run_sample")
             row = self.mail(n)
             self.assertEqual(row["to_handle"], "dispatch:ctx_%d" % (n + 1))
             self.assertIn(level, row["body"])

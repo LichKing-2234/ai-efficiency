@@ -1,7 +1,7 @@
 """Goal evidence projections and event-time replay. No commands or wall clock here."""
 import re
 
-from . import goal_access, goal_direct
+from . import goal_access, goal_direct, goal_route
 from .common import digest, fields, identifier, require
 from .peers import check_dispatch, session, worker_time
 
@@ -49,7 +49,7 @@ def independent_verifier(c, value):
 
 def mandate(c):
     fields(c, "version location goal received_at target owner origin coordinator run generation binaries stages",
-           "verifier supervision direct handover")
+           "verifier supervision direct handover origin_route")
     require(type(c["version"]) is int and c["version"] == 1 and type(c["received_at"]) is int
             and c["received_at"] > 0 and type(c["generation"]) is int and c["generation"] > 0
             and re.fullmatch(r"run_[a-z0-9_-]+", identifier(c["run"])), "invalid-goal")
@@ -64,6 +64,8 @@ def mandate(c):
         require(digest(binding["registry"]) and digest(binding["holder"])
                 and c.get("supervision", {}).get("mode") == "original"
                 and c["owner"] == c["coordinator"] != c["origin"], "wrong-goal-handover")
+    if "origin_route" in c:
+        goal_route.validate(c, c["origin_route"])
     if "verifier" in c:
         independent_verifier(c, c["verifier"])
     if "direct" in c:
@@ -149,7 +151,8 @@ def validate(c, row, now):
     elif kind == "execution-bound":
         require("handover" in c and digest(row["order"]) and type(row["generation"]) is int
                 and row["generation"] > 0 and re.fullmatch(r"run_[a-z0-9_-]+", identifier(row["run"]))
-                and row["run"] != c["run"] and address(row["coordinator"]) not in (
+                and row["run"] not in (c["run"], c.get("origin_route", {}).get("run"))
+                and address(row["coordinator"]) not in (
                     c["owner"], c["origin"], c["supervision"]["seats"]["observer"]["session"]),
                 "wrong-goal-authority")
     elif kind == "notice-result":

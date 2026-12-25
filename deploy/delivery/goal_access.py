@@ -107,11 +107,20 @@ def bind(ctx, role, clock):
         require(role == recipient(c) and grant["at"] <= clock() < grant["until"], "wrong-goal-recipient")
         if role == "owner":
             orca.binding(ctx)
+        elif "origin_route" in c:
+            # Only the upstream session looks up its own binding. No terminal override.
+            run = orca.call(ctx, "run-current")["run"]
+            route = c["origin_route"]
+            require(type(run) is dict and run["id"] == route["run"]
+                    and type(run["consumer_generation"]) is int
+                    and run["consumer_generation"] == route["generation"], "wrong-orca-run")
         require(grant["at"] <= clock() < grant["until"], "expired-goal-delegation")
         return
     require(role in grant["seats"] and grant["at"] <= clock() < grant["until"], "wrong-goal-delegation")
     own = grant["seats"][role]
     require(session(os.environ.get("ORCA_AGENT_SESSION_ID")) == session(own["session"]), "wrong-goal-caller")
+    if "origin_route" in c and os.environ.get("ORCA_TERMINAL_HANDLE"):
+        require(os.environ["ORCA_TERMINAL_HANDLE"] == own["handle"], "wrong-goal-caller")
     # dispatch-show exposes the consumer generation on the caller's own
     # task. Keep only the comparisons, never the brief or capability data.
     d = orca.call(ctx, "dispatch-show", "--task", own["taskId"])["dispatch"]
@@ -182,6 +191,7 @@ def issued_for(c, attempt, role):
 
 def receiver_mail(ctx, role, message, attempts, at):
     c = ctx.config
+    require("origin_route" not in c, "missing-goal-route-proof")
     seats = c["supervision"]["seats"]
     sender = seats["observer"]
     require(isinstance(message, str) and re.fullmatch(r"msg_[a-z0-9_-]+", message), "invalid-goal-message")
