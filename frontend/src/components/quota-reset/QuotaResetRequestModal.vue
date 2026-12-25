@@ -64,7 +64,7 @@ const help = computed(() => {
 
 watch(selectedGroupID, () => {
   error.value = ''
-  reason.value = ''
+  if (!showApplication.value) reason.value = ''
 })
 
 watch(

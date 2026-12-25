@@ -30,6 +30,9 @@ null in the options response. The dialog shows a dash for that window's usage
 and remaining balance. An explicit zero still means unused. The dialog suggests
 waiting only when every limited window has known usage strictly below 80%,
 including for fractional amounts. The suggestion never blocks creation.
+Users can type a reason before choosing a group. The dialog keeps that draft
+while they compare limited groups and clears it when they select an unlimited
+group or reopen the dialog.
 
 Unlimited groups remain selectable for guidance. They have no reason field
 and cannot be submitted. Request creation verifies the Relay user, group
