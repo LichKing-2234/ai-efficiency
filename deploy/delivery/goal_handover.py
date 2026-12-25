@@ -93,7 +93,8 @@ def reopen(ctx, events, verify):
     # Route verification must survive a crash even before the first import.
     start = 1
     if "origin_route" in ctx.config:
-        while start < len(events) and events[start]["action"] in ("route-seen", "route-conflict", "route-revoked"):
+        while start < len(events) and events[start]["action"] in (
+                "route-seen", "route-conflict", "route-revoked", "route-stale"):
             start += 1
     if start == len(events):
         return None

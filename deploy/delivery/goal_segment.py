@@ -6,7 +6,7 @@ write a holder record, change an address or supply an operational permission.
 import re
 
 from . import goal_access as access, goal_facts as facts, goal_handover as transfer, goal_native as native
-from .common import Blocked, digest, fields, fingerprint, identifier, require, sha256
+from .common import Blocked, decode, digest, fields, fingerprint, identifier, require, sha256
 from .flow import frame, wire
 
 BOUNDARY_PROOFS = "lineage exclusive intents queue returns work waits decisions closures revocations"
@@ -85,10 +85,52 @@ def references(value):
 def output_keys(raw):
     # A digest string or the same canonical record without its final LF
     # cannot stand in for an independent business artifact.
-    keys = {sha256(raw), sha256(raw.rstrip(b"\n") + b"\n")}
+    body = raw.rstrip(b"\n")
+    keys = {sha256(raw), sha256(body), sha256(body + b"\n")}
     literal = raw.strip().strip(b'"')
     if re.fullmatch(rb"(?:sha256:)?[a-f0-9]{64}", literal):
         keys.add("sha256:" + literal[-64:].decode("ascii"))
+    elif raw.lstrip().startswith((b"{", b"[")):
+        try:
+            keys.add(fingerprint(decode(raw)))
+        except (Blocked, ValueError, RecursionError):
+            pass  # An opaque artifact still has its exact byte identity.
+    return keys
+
+
+def control_keys(*values):
+    """Reserve both protocol references and the records they denote, including envelopes."""
+    keys = set(references(values))
+
+    def index(value):
+        if type(value) in (dict, list):
+            keys.update((fingerprint(value), sha256(wire(value))))
+            for part in value.values() if type(value) is dict else value:
+                index(part)
+
+    for value in values:
+        index(value)
+    return keys
+
+
+def custody_keys(ctx, m, verify):
+    _, binding = transfer.commitment(ctx.config, wire(m))
+    keys = control_keys(ctx.config, m, frame(binding))
+    if "origin_route" in ctx.config:
+        keys.update(control_keys(frame(verify(ctx, ctx.config["origin_route"]))))
+    if "segment" in m:
+        cut = frame(verify(ctx, dict(proof=m["segment"]["boundary"])))
+        keys.update(control_keys(cut, frame(verify(ctx, cut["recovery"]))))
+    return keys
+
+
+def record_keys(ctx, records, verify):
+    keys = control_keys(records)
+    for row in records.values():
+        if row["kind"] == "observed":
+            keys.update(control_keys(frame(verify(ctx, row))))
+        elif row["kind"] == "historical-wait":
+            keys.update(control_keys(frame(verify(ctx, dict(proof=row["wake"])))))
     return keys
 
 
@@ -268,6 +310,42 @@ def check_peers(waiting, added):
             "incomplete-goal-resubmission")
 
 
+def pending_full(ctx, waiting, records, sources, verify):
+    """An immutable, already established field cannot be replaced by a rejected reread."""
+    if not waiting:
+        return {}
+    witnessed = {}
+    for ref, readings in sources.items():
+        for item in readings:
+            if "clock" in item:
+                field = facts.dispatch_key(records[ref]), item["state"]
+                if field not in witnessed or witnessed[field]["at"] > item["at"]:
+                    witnessed[field] = item
+    pending = dict(waiting)
+    for key, row in waiting.items():
+        if row["kind"] != "observed" or row["ref"] not in records:
+            continue
+        claim = records[row["ref"]]
+        scope = access.scope(ctx.config, claim, records.get(claim.get("authority")))
+        try:
+            raw = verify(ctx, row)
+            data = frame(raw)
+            if any(k in data and data[k] != scope[k] for k in ("goal", "run", "generation", "coordinator")):
+                del pending[key]  # Explicitly outside the admitted binding.
+                continue
+            obs = access.projected(scope, row, claim, raw)
+            readings = native.readings(obs, row["at"])
+        except (Blocked, OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue  # Absence or an unclassified projection proves nothing.
+        dispatch = facts.dispatch_key(claim)
+        # A different clock on a frozen source is inadmissible. Keep a
+        # hold for any new field or a tighter whole-second witness, though.
+        if all("clock" in item and (old := witnessed.get((dispatch, item["state"])))
+               and (old["clock"] != item["clock"] or old["at"] <= item["at"]) for item in readings):
+            del pending[key]
+    return pending
+
+
 def checkpoints(m, events):
     """Only confirmed facts or a bound custody ruling can clear presented originals."""
     waiting, excluded, heads, retired = {}, set(), {m["head"]}, set()
@@ -276,6 +354,12 @@ def checkpoints(m, events):
         if kind == "segment-input":
             require(all(sha256(wire(row)) == ref for ref, row in data.items()), "wrong-goal-original")
             waiting.update(data)
+        elif kind == "dispatch-conflict" and "segment" not in m:
+            # The precise, durable Dispatch challenge now owns these inputs.
+            # A missing or unrelated peer is still pending. Limited custody
+            # additionally needs its original, independently bound ruling.
+            for ref in data["inputs"]:
+                waiting.pop(ref, None)
         elif kind == "facts":
             for ref in data:
                 waiting.pop(ref, None)
@@ -335,29 +419,31 @@ def verify_ruling(ctx, m, data, recovery, verify):
 def route_controls(ctx, route, verify):
     """A witnessed lease is control evidence even if it expired before the next check."""
     raw = verify(ctx, dict(proof=route["permission"]))
-    reserved = set(references(route))
-    for entry in (route, route["owner"], route["origin"]):
-        reserved.update((sha256(wire(entry)), fingerprint(entry)))
+    reserved = control_keys(route)
     try:
         comparison = frame(raw)
     except (Blocked, ValueError, RecursionError):
         # An opaque permission is still reserved. It cannot certify a head.
         return reserved, None
-    reserved.update(references(comparison))
+    reserved.update(control_keys(comparison))
+    # Prove retention, not current authority. The old comparison never
+    # authorizes a new action, and expiry does not erase its dependencies.
+    if "segment" in ctx._handover and comparison.get("manifest") == sha256(wire(ctx._handover)):
+        proofs = comparison.get("proofs")
+        if type(proofs) is dict and proofs.keys() == set(CURRENT_PROOFS.split()):
+            for ref in proofs.values():
+                reserved.update(output_keys(verify(ctx, dict(proof=digest(ref)))))
     return reserved, comparison
 
 
 def review_history(ctx, m, events, verify):
     """Replay in order. Do not infer source freshness from a successful check or send."""
     manifest = sha256(wire(m))
-    mapping = frame(verify(ctx, ctx.config["origin_route"]))
-    boundary = frame(verify(ctx, dict(proof=m["segment"]["boundary"])))
-    reserved = set(references((ctx.config, m, mapping, boundary, manifest)))
+    rulings = any(e["action"] == "segment-reconciled" for e in events)
+    reserved = custody_keys(ctx, m, verify) if rulings else set()
     seen, retired, leases = {}, set(), set()
     for event in events:
         kind, data = event["action"], event["data"]
-        if kind == "check":
-            continue
         if isinstance(data, dict) and "route" in data:
             route = data["route"]
             key = fingerprint(route)
@@ -369,8 +455,11 @@ def review_history(ctx, m, events, verify):
                     try:
                         head = digest(view.get("head"))
                     except Blocked:
-                        continue  # No valid head, but the control bytes remain reserved.
-                    seen.setdefault(head, set()).add(route["permission"])
+                        pass  # No valid head, but the control bytes remain reserved.
+                    else:
+                        seen.setdefault(head, set()).add(route["permission"])
+        if not rulings:
+            continue  # Verify archived dependencies, but no exclusion needs a source inventory.
         if kind == "segment-reconciled":
             review = data["review"]
             head = review["head"]
@@ -381,11 +470,13 @@ def review_history(ctx, m, events, verify):
             for proof in data["excluded"].values():
                 raw = verify(ctx, dict(proof=proof))
                 require(output_keys(raw).isdisjoint(reserved), "reused-goal-proof")
-        if kind == "facts":
-            for row in data.values():
+        if kind in ("facts", "handover", "dispatch-conflict"):
+            records = data if kind == "facts" else data["inputs" if kind == "dispatch-conflict" else "records"]
+            reserved.update(record_keys(ctx, records, verify))
+            for row in records.values():
                 if row["kind"] == "dispatch-reviewed":
                     reserved.add(digest(frame(verify(ctx, row))["proof"]))
-        reserved.update(references(data))
+        reserved.update(control_keys(event))
     return retired
 
 

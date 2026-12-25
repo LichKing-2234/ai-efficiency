@@ -61,13 +61,13 @@ def verify_proof(ctx, row):
     return proof
 
 
-def projections(ctx, records, *, closing=None, added=()):
+def projections(ctx, records, *, closing=None, added=(), events=()):
     """Use the same authorized originals for live observation and historical accounting."""
-    sources, identities, clocks, notices = {}, {}, {}, []
+    sources, identities, clocks, bounds, notices = {}, {}, {}, {}, []
     scopes = {ref: access.scope(ctx.config, claim, records.get(claim.get("authority")))
               for ref, claim in records.items() if claim["kind"] in facts.WORK}
 
-    def bind(dispatch, readings):
+    def bind(dispatch, readings, *, disputed=False, confirmed=False):
         obs = readings[0]
         identity = (obs["identity"], obs["handle"], obs["started"])
         require(identities.setdefault(dispatch, identity) == identity, "changed-goal-dispatch")
@@ -80,6 +80,10 @@ def projections(ctx, records, *, closing=None, added=()):
                     source = (dispatch, reading["state"])
                     clock = reading["clock"]
                     require(clocks.setdefault(source, clock) == clock, "conflicting-goal-clock")
+                    if confirmed:
+                        require(source in bounds and bounds[source] <= reading["at"], "unconfirmed-goal-exit")
+                    if not disputed:
+                        bounds[source] = min(bounds.get(source, reading["at"]), reading["at"])
 
     for key, entry in records.items():
         if entry["kind"] != "observed":
@@ -106,6 +110,35 @@ def projections(ctx, records, *, closing=None, added=()):
         linked = coverage.linked_ends(records, scopes, sources, workers, bind)
         for ref, readings in linked:
             sources[ref].extend(readings)
+    if events:
+        # An unaccepted snapshot cannot confer coverage. Its already checked
+        # clocks, including the secondary ones, cannot disappear at review.
+        cases, decisions = transfer.disputes(events, records)
+        for key, event in cases.items():
+            inputs = event["data"]["inputs"]
+            for item in inputs.values():
+                if item["kind"] != "observed":
+                    continue
+                raw = verify_proof(ctx, item)
+                require(transfer.observation(raw) == wire(item), "wrong-goal-projection")
+                claim = records.get(item["ref"]) or inputs[item["ref"]]
+                scope = access.scope(ctx.config, claim, records.get(claim.get("authority")))
+                obs = access.projected(scope, item, claim, raw)
+                dispatch = coverage.binding(scope, claim)
+                if obs["state"] == "unlinked":
+                    # A rejected registration need not have been admitted.
+                    # Its Task index can only be corroborated on that binding.
+                    if obs["task_clock"] is not None:
+                        field = dispatch, "task-ended"
+                        require(clocks.setdefault(field, obs["task_clock"]) == obs["task_clock"],
+                                "conflicting-goal-clock")
+                    refs = [ref for ref, domain in scopes.items() if coverage.binding(domain, records[ref]) == dispatch]
+                    require(refs or key not in decisions, "unconfirmed-goal-exit")
+                    if refs:
+                        notices.append((refs[0], obs))
+                    continue
+                bind(dispatch, native.readings(obs, item["at"]),
+                     disputed=True, confirmed=key in decisions)
     ctx._pending_links = access.pending_links(scopes, records, notices, sources)
     return sources
 
@@ -130,7 +163,7 @@ def check_attempts(ctx, manifest, records, sources, attempts):
     return readings
 
 
-def checked_timeline(c, records, observations, at, disputes=(), pending_links=()):
+def checked_timeline(c, records, observations, at, disputes=(), pending_links=(), pending_inputs=None):
     state = facts.replay(c, records, observations, at)
     limited = "audit_from" in c
     missing = coverage.pending(records, observations, at, all_assignments=limited) if "coverage" in c or limited else []
@@ -163,6 +196,17 @@ def checked_timeline(c, records, observations, at, disputes=(), pending_links=()
             if not state["active"] and state["plan"]["available"]:
                 state["covered"] = False
             state.update(gap_since=None, gaps=[(s, e) for s, e in state["gaps"] if e <= cutoff])
+    if pending_inputs:
+        # A missing peer may hide an earlier exit, recovery or effective
+        # cancellation. It earns no credit and cannot erase other duties.
+        known = {**records, **pending_inputs}
+        subjects = [known.get(r["ref"], {}) if r["kind"] in ("observed", "released") else r
+                    for r in pending_inputs.values()]
+        affected = {facts.dispatch_key(r) for r in subjects if r.get("kind") in facts.WORK}
+        cutoff = min(r.get("at", c["received_at"]) for r in subjects)
+        state["active"] = [ref for ref in state["active"] if facts.dispatch_key(records[ref]) not in affected]
+        state.update(indeterminate=True, covered=False, gap_since=None, pending_inputs=sorted(pending_inputs),
+                     gaps=[(s, e) for s, e in state["gaps"] if e <= cutoff])
     return state
 
 
@@ -438,6 +482,8 @@ def summary(state):
     result = {k: state[k] for k in keys if k in state}
     if state.get("pending_dispatches"):
         result["pending_dispatches"] = len(state["pending_dispatches"])
+    if state.get("pending_inputs"):
+        result["pending_inputs"] = len(state["pending_inputs"])
     if "segment" in state:
         result["segment"] = {k: state["segment"][k] for k in
                              ("mode", "unverified", "verified_from", "through", "pending")}
@@ -512,7 +558,11 @@ class Goal:
                     require(raw_file(marker) == fingerprint(first).encode(), "missing-goal-history")
                 else:
                     put(marker, fingerprint(first).encode())
-                yield log
+                self._journal = log
+                try:
+                    yield log
+                finally:
+                    del self._journal
         except BlockingIOError:
             raise Blocked("goal-busy") from None
         finally:
@@ -587,10 +637,10 @@ class Goal:
             require("segment" in self._handover, "wrong-goal-segment")
             self.ingest(log, ())
             route = self.route_snapshot(log)
-            ruling = segment.ruling(self, self._handover, log.events, self._review, now_ms(), verify_proof)
             access.bind(self, "observer", now_ms)
             transfer.holder(self, wire(self._handover))
             require(self.route_snapshot(log) == route, "changed-goal-route")
+            ruling = segment.ruling(self, self._handover, log.events, self._review, now_ms(), verify_proof)
             at = now_ms()
             require(at < route["until"], "expired-goal-route")
             append(log, "segment-reconciled", ruling, at=at)
@@ -615,6 +665,12 @@ class Goal:
                 continue
         groups = segment.presentations(log.events, waiting)
         eligible = {k: batch[k] for k in segment.scoped(self.config, records, batch) if k not in excluded}
+        if "segment" not in self._handover:
+            # Check scope with the whole batch (including any authority).
+            # A disposition or lookup has its own existing hold. Historical
+            # waits form a closed inventory at the original import.
+            effects = (facts.HOLDS - {"historical-wait"}) | facts.CLOSED | {"observed", "released", "stage-done"}
+            eligible = {k: r for k, r in eligible.items() if r["kind"] in effects}
         # Preserve the actual joint presentation, not just its unseen delta.
         # A duplicate cannot move the cursor. A newly witnessed link must.
         if eligible and not any(eligible.keys() <= group for group in groups):
@@ -629,19 +685,20 @@ class Goal:
         if not decisions:
             return
         m = wire(self._handover)
-        reserved = set(segment.references((self.config, self._handover, records, [
-            e["data"] for e in log.events if e["action"] in ("handover", "dispatch-conflict", "segment-reconciled")
-        ])))
+        reserved = segment.custody_keys(self, self._handover, verify_proof)
+        reserved.update(segment.record_keys(self, records, verify_proof))
         for entry in log.events:
-            if entry["action"] in ("route-seen", "route-conflict", "route-stale"):
+            reserved.update(segment.control_keys(entry))
+            if isinstance(entry["data"], dict) and "route" in entry["data"]:
                 controls, _ = segment.route_controls(self, entry["data"]["route"], verify_proof)
                 reserved.update(controls)
+            if entry["action"] == "dispatch-conflict":
+                inputs = entry["data"]["inputs"]
+                for key, source in inputs.items():
+                    require(sha256(wire(source)) == key, "wrong-goal-original")
+                    verify_proof(self, source)
+                reserved.update(segment.record_keys(self, inputs, verify_proof))
         for row in decisions:
-            case = next(e["data"] for e in log.events if e["action"] == "dispatch-conflict"
-                        and fingerprint(e) == row["ref"])
-            for key, source in case["inputs"].items():
-                require(sha256(wire(source)) == key, "wrong-goal-original")
-                verify_proof(self, source)
             raw = verify_proof(self, row)
             proof = digest(fields(frame(raw), "kind manifest ref at proof")["proof"])
             expected = transfer.dispatch_review(self.config, m, ref=row["ref"], at=row["at"], proof=proof)
@@ -653,9 +710,10 @@ class Goal:
     def ingest(self, log, originals, *, initial=False):
         records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
         closed_at = min((r["at"] for r in records.values() if r["kind"] in facts.CLOSED), default=None)
-        limited = not initial and "segment" in getattr(self, "_handover", {})
-        observed = now_ms() if limited else None
-        waiting = self.stage_inputs(log, records, originals, closed_at, observed) if limited and originals else {}
+        imported = not initial and "handover" in self.config
+        limited = imported and "segment" in self._handover
+        observed = now_ms() if imported else None
+        waiting = self.stage_inputs(log, records, originals, closed_at, observed) if imported and originals else {}
         added = {}
         for anchor, raw in originals:
             require(sha256(raw) == digest(anchor), "wrong-goal-original")
@@ -672,7 +730,7 @@ class Goal:
                         and claim["at"] <= closed_at, "wrong-goal-history")
                 if row["kind"] == "released":
                     require(row["at"] <= closed_at, "post-close-goal-event")
-            facts.validate(self.config, row, observed if limited else now_ms())
+            facts.validate(self.config, row, observed if imported else now_ms())
             proof = verify_proof(self, row)
             if row["kind"] == "dispatch-reviewed":
                 require(not initial, "wrong-goal-review")
@@ -710,13 +768,15 @@ class Goal:
                     direct.check_exit(verify_proof(self, records[row["ref"]]), row, verify_proof(self, row))
         self._disputes = {}
         self._pending_links = []
+        self._pending_inputs = {}
         self._reviewed_dispatch = any(r["kind"] == "dispatch-reviewed" for r in added.values())
         if not initial:
             # A wait, decision or release can change the historical timeline
             # without adding an observed row. Recheck imports on reopen, too.
             first = self._entry["data"] if "handover" in self.config else None
             if first or any(row["kind"] == "observed" for row in added.values()):
-                sources = projections(self, records, closing=closed_at, added=added)
+                sources = projections(self, records, closing=closed_at, added=added,
+                                      events=log.events if first else ())
                 self._sources = sources
                 if first:
                     new, rejected, self._disputes = transfer.adjudicate(log.events, records, sources, added)
@@ -732,6 +792,9 @@ class Goal:
                     check_attempts(self, first["manifest"], records, sources, first["attempts"])
             if added:
                 append(log, "facts", added)
+            if first and not limited:
+                waiting = segment.checkpoints(self._handover, log.events)[0]
+                self._pending_inputs = segment.pending_full(self, waiting, records, sources, verify_proof)
         return records
 
     def retain_cancel(self, originals):
@@ -755,8 +818,16 @@ class Goal:
         if "handover" in self.config:
             try:
                 self.verify()
-                transfer.holder(self, wire(self._handover))
-                verify_proof(self, self._handover)
+                log = self._journal
+                first = transfer.reopen(self, log.events, verify_proof)
+                require(first == self._entry, "wrong-goal-history")
+                if "segment" in self._handover:
+                    evidence = segment.originals(self, first["data"], verify_proof, log.events)
+                    if "retired" not in evidence:
+                        segment.review_history(self, self._handover, log.events, verify_proof)
+                self.ingest(log, ())
+                require(not (self._pending_inputs or self._disputes or self._pending_links),
+                        "goal-send-suppressed")
             except READ_ERRORS:
                 raise Blocked("goal-send-suppressed") from None
         if os.path.lexists(self.cancel) or (grant and now_ms() >= grant["until"]):
@@ -810,11 +881,6 @@ class Goal:
             append(log, "submitted", dict(key=attempt["key"], at=submitted), at=submitted)
             self.before_send()
             try:
-                if "segment" in self._handover:
-                    first = transfer.reopen(self, log.events, verify_proof)
-                    require(first == self._entry, "wrong-goal-history")
-                    segment.originals(self, first["data"], verify_proof, log.events)
-                    self.ingest(log, ())
                 require(self.route_snapshot(log) == attempt["route"] and not os.path.lexists(self.cancel)
                         and submitted <= now_ms() < attempt["route"]["until"], "goal-send-suppressed")
             except READ_ERRORS:
@@ -935,6 +1001,8 @@ class Goal:
         try:
             segment.recovery(timeline, self._recovery, records, observations)
             self.route_snapshot(log)
+            if "retired" not in self._recovery:
+                segment.review_history(self, m, log.events, verify_proof)
             review = self._review
             require(not state["indeterminate"], "incomplete-goal-coverage")
             segment.current(status, review, now_ms())
@@ -963,17 +1031,20 @@ class Goal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
                 verify_proof(self, row)
                 observations = closing_observations(self, log, records, row["at"])
-                final = checked_timeline(timeline, records, observations, row["at"], self._disputes, self._pending_links)
+                final = checked_timeline(timeline, records, observations, row["at"], self._disputes, self._pending_links,
+                                         self._pending_inputs)
                 if "audit_from" in timeline:
                     self.segment_review(log, timeline, records, observations, final)
                 attempts = attributed_attempts(log, timeline, records, observations, final)
-                deferred = {k: final[k] for k in ("pending_coverage", "pending_dispatches", "indeterminate", "segment")
+                deferred = {k: final[k] for k in ("pending_coverage", "pending_dispatches", "pending_inputs",
+                                                  "indeterminate", "segment")
                             if final.get(k)}
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
                             **deferred, **accounting(log, final, attempts, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
-            state = checked_timeline(timeline, records, observations, at, self._disputes, self._pending_links)
+            state = checked_timeline(timeline, records, observations, at, self._disputes, self._pending_links,
+                                     self._pending_inputs)
             limited = "audit_from" in timeline
             if limited:
                 review = self.segment_review(log, timeline, records, observations, state)
