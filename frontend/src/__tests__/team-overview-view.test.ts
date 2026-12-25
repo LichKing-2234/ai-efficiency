@@ -481,6 +481,54 @@ describe('TeamOverviewView', () => {
     expect(note.text()).toContain('8/10')
   })
 
+  it.each(['credits', 'tokens'])('never mixes ranges while the new %s are pending', async (slow) => {
+    localStorage.setItem('ae.usage.window', '30d')
+    const creditsData = (credits: number) => ({
+      available: true, key_count: 1, credits,
+      users: [{ user_id: 101, key_found: true, credits, by_day: [] }],
+    })
+    mockGetTeamUsageCredits.mockResolvedValueOnce({ data: { data: creditsData(42) } } as any)
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    await router.isReady()
+    const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+    await flushPromises()
+    const summary = '[data-testid="team-overview-summary"]'
+    const member = '[data-testid="team-overview-member-user-101"]'
+    expect(wrapper.get(summary).text()).toContain('12.9K/42.00')
+    expect(wrapper.get(member).text()).toContain('12K/42.00')
+
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    async function respond(source: 'credits' | 'tokens', data: unknown) {
+      if (slow === source) await pending
+      return { data: { data } } as any
+    }
+    mockGetTeamUsageCredits.mockReturnValueOnce(respond('credits', creditsData(7)))
+    mockGetTeamUsageSummary.mockReturnValueOnce(respond('tokens', {
+      ...summaryFixture, summary: { ...summaryFixture.summary, range_total_tokens: 3200 },
+    }))
+    mockGetTeamUsageMembers.mockReturnValueOnce(respond('tokens', {
+      ...membersFixture, items: [{ ...membersFixture.items[0], total_tokens: 3000 }],
+    }))
+    mockGetTeamUsageTrend.mockReturnValueOnce(respond('tokens', trendFixture))
+
+    await selectElementRadio(wrapper, '[data-test="range-7d"]')
+    await flushPromises()
+    if (slow === 'credits') {
+      expect(wrapper.get(summary).text()).toContain('3.2K/--')
+      expect(wrapper.get(member).text()).not.toContain('42.00')
+    } else {
+      expect(wrapper.find(summary).exists()).toBe(false)
+      expect(wrapper.find(member).exists()).toBe(false)
+      expect(wrapper.find('[data-testid="team-overview-trend"]').exists()).toBe(false)
+    }
+    release()
+    await flushPromises()
+    expect(wrapper.get(summary).text()).toContain('3.2K/7.00')
+    expect(wrapper.get(member).text()).toContain('3K/7.00')
+  })
+
   it('keeps the page interactive while credits are still loading', async () => {
     let resolveCredits: (value: any) => void = () => {}
     mockGetTeamUsageCredits.mockReturnValueOnce(new Promise((resolve) => { resolveCredits = resolve }) as any)
@@ -858,6 +906,81 @@ describe('TeamOverviewView', () => {
     expect(wrapper.find('[data-testid="team-overview-department-department-alpha"]').exists()).toBe(true)
   })
 
+  it('reports simultaneous summary, trend and member failures once and retries only failed reads', async () => {
+    localStorage.setItem('ae.usage.window', 'today')
+    const failure = { response: { status: 503 } }
+    mockGetTeamUsageSummary.mockRejectedValueOnce(failure)
+    mockGetTeamUsageTrend.mockRejectedValueOnce(failure)
+    mockGetTeamUsageMembers.mockRejectedValueOnce(failure)
+    mockGetTeamUsageCredits.mockResolvedValueOnce({ data: { data: {
+      available: true, credits: 42, key_count: 1, requested_users: 2, counted_users: 1,
+    } } } as any)
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    const wrapper = mount(TeamOverviewView, { global: {
+      plugins: [createPinia(), router],
+      stubs: { TeamAccountSection: { template: '<section data-test="account-console">Account Alpha</section>' } },
+    } })
+    await flushPromises()
+
+    const accounts = wrapper.get('[data-test="account-console"]').element
+    expect(wrapper.text().match(/Team usage is temporarily unavailable\./g)).toHaveLength(1)
+    expect(wrapper.text()).toContain('42.00')
+    expect(wrapper.get('[data-testid="team-credits-coverage"]').text()).toContain('1/2')
+    expect(wrapper.get('[data-testid="team-overview-retry"]').text()).toContain('Retry')
+    await wrapper.get('[data-testid="team-overview-retry"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="account-console"]').element).toBe(accounts)
+    expect(wrapper.text()).toContain('12.9K/42.00')
+    expect(wrapper.text()).toContain('Alice')
+    expect(wrapper.find('[data-testid="team-overview-retry"]').exists()).toBe(false)
+    for (const read of [mockGetTeamUsageSummary, mockGetTeamUsageTrend, mockGetTeamUsageMembers]) {
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(read.mock.calls[1][0]).toEqual(read.mock.calls[0][0])
+      expect(read.mock.calls[1][0]?.granularity).toBe('hour')
+    }
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledTimes(1)
+    expect(mockGetTeamUsageCredits).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps successful panels and retries only a failed trend', async () => {
+    mockGetTeamUsageTrend.mockRejectedValueOnce({ code: 'ECONNABORTED' })
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="team-overview-error"]').text()).toContain('Usage trends are temporarily unavailable.')
+    expect(wrapper.text()).not.toContain('Team usage is temporarily unavailable.')
+    const summary = wrapper.get('[data-testid="team-overview-summary"]').element
+    await wrapper.get('[data-testid="team-overview-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="team-overview-summary"]').element).toBe(summary)
+    expect(wrapper.find('[data-testid="team-member-trend-chart"]').exists()).toBe(true)
+    expect(mockGetTeamUsageTrend).toHaveBeenCalledTimes(2)
+    expect(mockGetTeamUsageSummary).toHaveBeenCalledTimes(1)
+    expect(mockGetTeamUsageMembers).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['trend', 'members', 'credits', 'organization'])('discards the roster and late results when %s denies access', async (section) => {
+    const denial = { response: { status: 403 } }
+    let finish!: (value: any) => void
+    mockGetTeamUsageSummary.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    if (section === 'trend') mockGetTeamUsageTrend.mockRejectedValueOnce(denial)
+    if (section === 'members') mockGetTeamUsageMembers.mockRejectedValueOnce(denial)
+    if (section === 'credits') mockGetTeamUsageCredits.mockRejectedValueOnce(denial)
+    if (section === 'organization') mockGetTeamUsageOrganization.mockRejectedValueOnce(denial)
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+    await flushPromises()
+    finish({ data: { data: summaryFixture } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('No delegated team scope')
+    expect(wrapper.text()).not.toContain('Alice')
+    expect(wrapper.find('[data-testid="team-overview-content"]').exists()).toBe(false)
+  })
+
   it('keeps summary, trend, and organization available when members fail', async () => {
     mockGetTeamUsageMembers.mockRejectedValue(new Error('synthetic members failure'))
     const router = createTestRouter()
@@ -925,6 +1048,26 @@ describe('TeamOverviewView', () => {
     expect(mockGetTeamUsageSummary).toHaveBeenCalledTimes(1)
     expect(mockGetTeamUsageTrend).toHaveBeenCalledTimes(1)
     expect(mockGetTeamUsageOrganization).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the last good page and retries the exact failed cursor', async () => {
+    mockGetTeamUsageMembers
+      .mockResolvedValueOnce({ data: { data: membersPage(1, 50, 100, 'cursor-page-2') } } as any)
+      .mockRejectedValueOnce({ response: { status: 503 } })
+      .mockResolvedValueOnce({ data: { data: membersPage(51, 50, 100) } } as any)
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="team-overview-members-next"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="team-overview-ranking-table"]').text()).toContain('Split Member 1')
+    await wrapper.get('[data-testid="team-overview-retry"]').trigger('click')
+    await flushPromises()
+    expect(mockGetTeamUsageMembers.mock.calls[2][0]).toEqual(mockGetTeamUsageMembers.mock.calls[1][0])
+    expect(wrapper.get('[data-testid="team-overview-ranking-table"]').text()).toContain('Split Member 51')
+    expect(mockGetTeamUsageSummary).toHaveBeenCalledTimes(1)
+    expect(mockGetTeamUsageTrend).toHaveBeenCalledTimes(1)
   })
 
   it('keeps the original absolute range when pagination crosses midnight', async () => {
@@ -1536,6 +1679,116 @@ describe('TeamOverviewView', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('Team usage is unavailable for this scope size.')
+  })
+
+  it('retries only unavailable range projections after a successful HTTP response', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 6, 16, 23, 59, 59))
+      localStorage.setItem('ae.usage.window', 'today')
+      const unavailable = { unavailable: true, unavailable_reason: 'provider_error', series: [] }
+      mockGetTeamUsageSummary.mockResolvedValueOnce({ data: { data: {
+        ...summaryFixture, summary: {
+          ...summaryFixture.summary, unavailable: true, unavailable_reason: 'range_aggregation_unavailable',
+          range_actual_cost: null, range_total_tokens: null,
+        },
+      } } } as any)
+      mockGetTeamUsageTrend.mockResolvedValueOnce({ data: { data: {
+        ...trendFixture,
+        top_member_trend: { ...trendFixture.top_member_trend, ...unavailable },
+        department_trend: { ...trendFixture.department_trend, ...unavailable },
+      } } } as any)
+      mockGetTeamUsageMembers.mockResolvedValueOnce({ data: { data: {
+        ...membersFixture, items: [{ ...memberRowsFixture[0], range_actual_cost: 0, range_cost_unavailable: true }],
+      } } } as any)
+      mockGetTeamUsageCredits.mockResolvedValueOnce({ data: { data: {
+        available: true, key_count: 1, credits: 42,
+      } } } as any)
+      const router = createTestRouter()
+      await router.push('/usage/team')
+      const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('Selected range totals are temporarily unavailable.')
+      expect(wrapper.text()).not.toContain('Team usage is temporarily unavailable.')
+      expect(wrapper.text()).toContain('--/42.00')
+      vi.setSystemTime(new Date(2026, 6, 17, 0, 0, 1))
+      await wrapper.get('[data-testid="team-overview-summary"] [data-testid="team-overview-retry"]').trigger('click')
+      await flushPromises()
+      for (const read of [mockGetTeamUsageSummary, mockGetTeamUsageTrend, mockGetTeamUsageMembers]) {
+        expect(read).toHaveBeenCalledTimes(2)
+        expect(read.mock.calls[1][0]).toEqual(read.mock.calls[0][0])
+      }
+      expect(mockGetTeamUsageOrganization).toHaveBeenCalledTimes(1)
+      expect(mockGetTeamUsageCredits).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).toContain('12.9K/42.00')
+      expect(wrapper.find('[data-testid="team-overview-retry"]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([true, false])('distinguishes missing from zero member cost (desktop=%s)', async (desktop) => {
+    const restoreMatchMedia = installMatchMedia(desktop)
+    try {
+      mockGetTeamUsageMembers.mockResolvedValueOnce({ data: { data: {
+        ...membersFixture, items: [
+          { ...memberRowsFixture[0], range_actual_cost: 0, range_cost_unavailable: true },
+          { ...memberRowsFixture[1], range_actual_cost: 0 },
+        ],
+      } } } as any)
+      const router = createTestRouter()
+      await router.push('/usage/team')
+      const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+      await flushPromises()
+      const missing = wrapper.get('[data-testid="team-overview-member-user-101"]').text()
+      expect(missing).toContain('--')
+      expect(missing).not.toContain('0.00 USD')
+      expect(wrapper.get('[data-testid="team-overview-member-directory-member-bob"]').text()).toContain('0.00 USD')
+    } finally {
+      restoreMatchMedia()
+    }
+  })
+
+  it('shows missing department cost and retries only that incomplete organization', async () => {
+    mockGetTeamUsageOrganization.mockResolvedValueOnce({ data: { data:
+      organizationPage(null, [{ ...rootOrganizationDepartment, range_actual_cost: 0, range_cost_unavailable: true }]),
+    } } as any)
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+    await flushPromises()
+    await selectElementRadio(wrapper, '[data-testid="team-overview-organization-view"]')
+    const department = '[data-testid="team-overview-department-department-alpha"]'
+    expect(wrapper.get(department).text()).toContain('--')
+    expect(wrapper.get(department).text()).not.toContain('0.00 USD')
+    await wrapper.get('[data-testid="team-overview-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(department).text()).toContain('28.00 USD')
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledTimes(2)
+    expect(mockGetTeamUsageMembers).toHaveBeenCalledTimes(1)
+    expect(mockGetTeamUsageCredits).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retry an unmapped member just because its cost is absent', async () => {
+    const member = { ...memberRowsFixture[2], range_cost_unavailable: true }
+    mockGetTeamUsageMembers.mockResolvedValueOnce({ data: { data: { ...membersFixture, items: [member] } } } as any)
+    mockGetTeamUsageOrganization.mockImplementation(async (params) => ({ data: { data:
+      params?.parent_department_external_id
+        ? organizationPage('department-alpha', [], [member])
+        : organizationPage(null, [rootOrganizationDepartment]),
+    } } as any))
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+    await flushPromises()
+    await selectElementRadio(wrapper, '[data-testid="team-overview-organization-view"]')
+    await wrapper.get('[data-testid="team-overview-department-toggle-department-alpha"]').trigger('click')
+    await flushPromises()
+    const row = wrapper.get('[data-testid="team-overview-member-directory-member-carol"]')
+    expect(row.text()).toContain('--')
+    expect(row.text()).not.toContain('0.00 USD')
+    expect(wrapper.find('[data-testid="team-overview-retry"]').exists()).toBe(false)
   })
 
   it('renders partial unavailable warning while keeping team content visible', async () => {

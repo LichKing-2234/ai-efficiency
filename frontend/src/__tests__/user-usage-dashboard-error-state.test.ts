@@ -101,7 +101,7 @@ describe('UserUsageDashboard failure states', () => {
 
     expect(getUserUsageDashboard).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('Usage service is temporarily busy')
-    expect(wrapper.text()).toContain('The upstream usage service timed out. Please try again later.')
+    expect(wrapper.text()).toContain('Could not load usage. Please try again later.')
     expect(wrapper.text()).not.toContain('Usage dashboard is temporarily unavailable')
     expect(wrapper.text()).not.toContain('Try refreshing after checking your setup.')
     expect(wrapper.text()).not.toContain('Relay credentials need attention')
@@ -114,7 +114,30 @@ describe('UserUsageDashboard failure states', () => {
 
     expect(getUserUsageDashboard).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).not.toContain('Usage service is temporarily busy')
-    expect(wrapper.text()).not.toContain('The upstream usage service timed out. Please try again later.')
+    expect(wrapper.text()).not.toContain('Could not load usage. Please try again later.')
+  })
+
+  it('explains a login rate limit without reporting a timeout', async () => {
+    ;(getUserUsageDashboard as any).mockRejectedValue(httpError(429))
+    const wrapper = await mountDashboard()
+    expect(wrapper.text()).toContain('Too many requests')
+    expect(wrapper.text()).not.toContain('timed out')
+    expect(wrapper.find('[data-testid="usage-error-retry"]').exists()).toBe(true)
+    expect(getUserUsageDashboard).toHaveBeenCalledTimes(1)
+  })
+
+  it('removes old usage and quota after access is denied on refresh', async () => {
+    ;(getUserUsageDashboard as any)
+      .mockResolvedValueOnce({ data: { data: configuredSnapshot } })
+      .mockRejectedValueOnce(httpError(403))
+    const wrapper = await mountDashboard()
+    await vi.dynamicImportSettled()
+    const refresh = wrapper.findAll('button').find((button) => button.text() === 'Refresh')
+    await refresh!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Usage access denied')
+    expect(wrapper.find('[data-testid="usage-partial-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="usage-stats-duration"]').exists()).toBe(false)
   })
 
   it('keeps the credential copy and setup link for a 409 without a retry button', async () => {
@@ -149,7 +172,7 @@ describe('UserUsageDashboard failure states', () => {
     const wrapper = await mountDashboard()
 
     expect(wrapper.text()).toContain('用量服务暂时繁忙')
-    expect(wrapper.text()).toContain('上游用量服务响应超时，请稍后重试。')
+    expect(wrapper.text()).toContain('用量加载失败，请稍后重试。')
     expect(wrapper.get('[data-testid="usage-error-retry"]').text()).toBe('重试')
   })
 

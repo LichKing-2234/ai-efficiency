@@ -319,6 +319,71 @@ func TestReadUserUsageOriginFallsBackWhenSubscriptionProgressFails(t *testing.T)
 	}
 }
 
+func TestReadUserUsageOriginIsolatesRangeFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		trendStatus  int
+		modelsStatus int
+		partial      string
+		hardError    error
+	}{
+		{"trend unavailable", http.StatusBadGateway, http.StatusOK, "trend", nil},
+		{"models unavailable", http.StatusOK, http.StatusGatewayTimeout, "models", nil},
+		{"missing trend data", http.StatusOK, http.StatusOK, "trend", nil},
+		{"missing models data", http.StatusOK, http.StatusOK, "models", nil},
+		{"both unavailable", http.StatusBadGateway, http.StatusBadGateway, "", nil},
+		{"unauthorized", http.StatusUnauthorized, http.StatusOK, "", relay.ErrInvalidCredentials},
+		{"forbidden", http.StatusOK, http.StatusForbidden, "", relay.ErrUsageForbidden},
+		{"auth error wins over transient failure", http.StatusBadGateway, http.StatusUnauthorized, "", relay.ErrInvalidCredentials},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			registerUsageOriginLoginHandlers(mux, &sync.Mutex{}, map[string]int{})
+			for name, status := range map[string]int{"trend": tc.trendStatus, "models": tc.modelsStatus} {
+				mux.HandleFunc("/api/v1/usage/dashboard/"+name, func(w http.ResponseWriter, r *http.Request) {
+					if status != http.StatusOK {
+						w.WriteHeader(status)
+						return
+					}
+					if name == tc.partial {
+						writeOriginEnvelope(w, map[string]any{})
+						return
+					}
+					writeOriginEnvelope(w, map[string]any{name: []any{map[string]any{"requests": 7}}})
+				})
+			}
+			reader := newTestProvider(t, mux).(relay.UserUsageOriginReader)
+			params := relay.UserUsageDashboardParams{StartDate: "2026-07-01", EndDate: "2026-07-30", Granularity: "day", Timezone: "Asia/Shanghai"}
+			result, err := reader.ReadUserUsageOrigin(t.Context(), relay.UserUsageOriginRequest{
+				Login: "alice@example.com", Password: "test-password", RelayUserID: 7,
+				Branches: relay.UserUsageOriginBranches{Usage: true}, SkipStats: true, Params: params,
+			})
+			if err != nil || result == nil {
+				t.Fatalf("origin result=%+v err=%v", result, err)
+			}
+			if tc.partial == "" {
+				if result.Usage != nil || result.UsageErr == nil || (tc.hardError != nil && !errors.Is(result.UsageErr, tc.hardError)) {
+					t.Fatalf("expected fatal usage failure (%v), got %+v", tc.hardError, result)
+				}
+				return
+			}
+			usage := result.Usage
+			if usage == nil || result.UsageErr != nil || len(result.SectionErrors) != 1 || result.SectionErrors[tc.partial] == nil {
+				t.Fatalf("expected only %s unavailable, got %+v", tc.partial, result)
+			}
+			if usage.Trend == nil || usage.Models == nil || usage.Range.StartDate != params.StartDate || usage.Range.EndDate != params.EndDate {
+				t.Fatalf("invalid range or missing arrays: %+v", usage)
+			}
+			if tc.partial == "trend" && (len(usage.Trend) != 0 || len(usage.Models) != 1 || usage.Models[0].Requests != 7) {
+				t.Fatalf("expected surviving models, got %+v", usage)
+			}
+			if tc.partial == "models" && (len(usage.Models) != 0 || len(usage.Trend) != 1 || usage.Trend[0].Requests != 7) {
+				t.Fatalf("expected surviving trend, got %+v", usage)
+			}
+		})
+	}
+}
+
 func TestReadUserUsageOriginSeparatesUsageAndQuotaErrors(t *testing.T) {
 	t.Run("usage error preserves current quota facts", func(t *testing.T) {
 		var mu sync.Mutex
@@ -501,4 +566,176 @@ func registerCountingOriginHandlers(mux *http.ServeMux, mu *sync.Mutex, counts m
 func writeOriginEnvelope(w http.ResponseWriter, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
+}
+
+func TestConcurrentPersonalReadsShareOnlyInFlightLogin(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, counts)
+	registerCountingOriginHandlers(mux, &mu, counts, http.StatusOK, http.StatusOK)
+	mux.HandleFunc("/api/v1/subscriptions/progress", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		counts["progress"]++
+		mu.Unlock()
+		writeOriginEnvelope(w, []any{})
+	})
+
+	// Keep Relay login in flight while the three independent requests start.
+	release := make(chan struct{})
+	started := make(chan struct{}, 3)
+	provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/auth/login" {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	releaseLogin := sync.OnceFunc(func() { close(release) })
+	defer releaseLogin()
+	const login, password = "alice@example.com", "test-password"
+	errs := make(chan error, 3)
+	for _, branch := range []relay.UserUsageOriginBranches{{Usage: true}, {Quota: true}} {
+		go func() {
+			result, err := provider.(relay.UserUsageOriginReader).ReadUserUsageOrigin(t.Context(), relay.UserUsageOriginRequest{
+				Login: login, Password: password, RelayUserID: 7, Branches: branch, SkipStats: true,
+			})
+			if err == nil {
+				err = errors.Join(result.UsageErr, result.QuotaErr)
+			}
+			errs <- err
+		}()
+	}
+	readStats := func() error {
+		_, err := provider.(relay.UserUsageStatsReader).ReadUserUsageStats(t.Context(), login, password)
+		return err
+	}
+	go func() { errs <- readStats() }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("login never started")
+	}
+	select {
+	case <-started:
+		// A duplicate login has already reached Relay.
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseLogin()
+	for range 3 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent read failed: %v", err)
+		}
+	}
+	mu.Lock()
+	for _, route := range []string{"login", "me", "trend", "models", "progress", "stats"} {
+		if counts[route] != 1 {
+			t.Fatalf("concurrent reads issued %d %s calls, want 1; all calls: %v", counts[route], route, counts)
+		}
+	}
+	mu.Unlock()
+	err := readStats()
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil || counts["login"] != 2 {
+		t.Fatalf("subsequent read must login again; login count=%d, err=%v", counts["login"], err)
+	}
+}
+
+func TestUsageLoginIsolatedByCredentialsAndWaiterCancellation(t *testing.T) {
+	const login, password = "alice@example.com", "test-password"
+	var mu sync.Mutex
+	counts := map[string]int{}
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, counts)
+	registerCountingOriginHandlers(mux, &mu, counts, http.StatusOK, http.StatusOK)
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/auth/login" {
+			var body struct{ Email, Password string }
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Email != login || body.Password != password {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	releaseLogin := sync.OnceFunc(func() { close(release) })
+	defer releaseLogin()
+	reader := provider.(relay.UserUsageStatsReader)
+	done := make(chan error, 1)
+	go func() {
+		_, err := reader.ReadUserUsageStats(t.Context(), login, password)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("login never started")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	for _, other := range [][2]string{{"bob@example.org", password}, {login, "rotated-test-password"}} {
+		if _, err := reader.ReadUserUsageStats(ctx, other[0], other[1]); !errors.Is(err, relay.ErrInvalidCredentials) {
+			t.Fatalf("unrelated credentials joined the pending login: %v", err)
+		}
+	}
+	short, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	if _, err := reader.ReadUserUsageStats(short, login, password); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter error = %v, want deadline exceeded", err)
+	}
+	releaseLogin()
+	if err := <-done; err != nil {
+		t.Fatalf("remaining read failed: %v", err)
+	}
+	if len(started) != 0 {
+		t.Fatal("short-lived waiter started a second login")
+	}
+}
+
+func TestUsageLoginStatusErrorsAreSpecificToUsageReads(t *testing.T) {
+	const login, password = "alice@example.com", "test-password"
+	for _, tc := range []struct {
+		name   string
+		path   string
+		status int
+		want   error
+	}{
+		{"rate limited", "/api/v1/auth/login", http.StatusTooManyRequests, relay.ErrUsageLoginRateLimited},
+		{"login forbidden", "/api/v1/auth/login", http.StatusForbidden, relay.ErrUsageForbidden},
+		{"identity forbidden", "/api/v1/auth/me", http.StatusForbidden, relay.ErrUsageForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tc.path {
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(map[string]int{"code": tc.status})
+					return
+				}
+				writeOriginEnvelope(w, map[string]any{"access_token": "test-user-token"})
+			}))
+			_, err := provider.(relay.UserUsageOriginReader).ReadUserUsageOrigin(t.Context(), relay.UserUsageOriginRequest{
+				Login: login, Password: password, RelayUserID: 7,
+				Branches: relay.UserUsageOriginBranches{Usage: true},
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("usage login error = %v, want %v", err, tc.want)
+			}
+			err = provider.UpdateUserAPIKeyStatus(relay.WithUserCredentials(t.Context(), login, password), 1, "active")
+			if err == nil || errors.Is(err, tc.want) {
+				t.Fatalf("expected ordinary mutation login failure, got %v", err)
+			}
+		})
+	}
 }

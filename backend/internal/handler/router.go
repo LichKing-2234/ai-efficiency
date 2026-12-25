@@ -578,7 +578,10 @@ func setupRouter(
 			userGroup.GET("/owner-accounts/operations/:operation_id", ownerAccountsHandler.Operation)
 			userGroup.GET("/owner-accounts/:id/operations", ownerAccountsHandler.ListOperations)
 		}
+		peerOverview := teamusage.NewPeerOverview(teamUsageService, kiroCreditsService)
 		userGroup.GET("/team-usage/scope", teamUsageHandler.Scope)
+		userGroup.GET("/team-usage/peers", peerOverviewHandler(peerOverview.Members))
+		userGroup.GET("/team-usage/peers/credits", peerOverviewHandler(peerOverview.Credits))
 		userGroup.GET("/team-usage/subjects", teamUsageHandler.Subjects)
 		userGroup.GET("/team-usage/subjects/:user_id/usage/dashboard", teamUsageHandler.SubjectDashboard)
 		userGroup.PUT("/team-usage/subjects/:user_id/groups/:group_id/rate-multiplier", teamUsageHandler.UpdateMultiplier)

@@ -378,14 +378,14 @@ func buildOrganizationSnapshot(
 				}
 			}
 		}
-		aggregateCount, connectedCount, rangeCost, rangeTokens := organizationMemberTotals(aggregateMembers)
+		aggregateCount, connectedCount, rangeCost, rangeTokens, costUnavailable := organizationMemberTotals(aggregateMembers)
 		childCount := len(branch.childrenByParent[childID])
 		departments = append(departments, OrganizationDepartment{
 			DepartmentExternalID: childID, ParentExternalID: cloneStringPointer(department.ParentExternalID),
 			Name: department.Name, DisplayPath: department.DisplayPath, Depth: organizationDisplayDepth(childID, branch),
 			ChildCount: childCount, HasChildren: childCount > 0, DirectMemberCount: directCount,
 			AggregateMemberCount: aggregateCount, ConnectedMemberCount: connectedCount,
-			RangeActualCost: rangeCost, RangeTotalTokens: cloneInt64Pointer(rangeTokens),
+			RangeActualCost: rangeCost, RangeTotalTokens: cloneInt64Pointer(rangeTokens), RangeCostUnavailable: costUnavailable,
 		})
 	}
 	sort.Slice(departments, func(i, j int) bool {
@@ -405,7 +405,7 @@ func buildOrganizationSnapshot(
 	return snapshot
 }
 
-func organizationMemberTotals(members map[string]OverviewMember) (count, connected int, rangeCost float64, rangeTokens *int64) {
+func organizationMemberTotals(members map[string]OverviewMember) (count, connected int, rangeCost float64, rangeTokens *int64, costUnavailable bool) {
 	identities := make([]string, 0, len(members))
 	for identity := range members {
 		identities = append(identities, identity)
@@ -415,11 +415,12 @@ func organizationMemberTotals(members map[string]OverviewMember) (count, connect
 		member := members[identity]
 		if member.RelayUserID != nil {
 			connected++
+			costUnavailable = costUnavailable || member.RangeCostUnavailable
 		}
 		rangeCost += member.RangeActualCost
 		rangeTokens = addOptionalInt64(rangeTokens, member.TotalTokens)
 	}
-	return len(members), connected, rangeCost, rangeTokens
+	return len(members), connected, rangeCost, rangeTokens, costUnavailable
 }
 
 func organizationDepartmentSubtree(rootID string, childrenByParent map[string][]string) map[string]struct{} {

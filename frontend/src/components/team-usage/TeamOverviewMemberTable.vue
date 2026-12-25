@@ -18,7 +18,6 @@ const props = withDefaults(defineProps<{
   organizationResetVersion?: number
   organizationBranchFor: (departmentID: string) => TeamUsageOrganizationBranchState | undefined
   memberLoading?: boolean
-  memberError?: boolean
   memberTotalCount?: number
   hasPreviousPage?: boolean
   hasNextPage?: boolean
@@ -29,7 +28,6 @@ const props = withDefaults(defineProps<{
   organizationInvalidatedDepartmentIds: () => [],
   organizationResetVersion: 0,
   memberLoading: false,
-  memberError: false,
   memberTotalCount: 0,
   hasPreviousPage: false,
   hasNextPage: false,
@@ -100,8 +98,8 @@ function selectDetailView(value: string | number | boolean | undefined) {
   if (value === 'ranking' || value === 'credits' || value === 'organization') detailView.value = value
 }
 
-function formatCost(value: number) {
-  return `${value.toFixed(2)} USD`
+function formatCost(value: number, unavailable?: boolean) {
+  return unavailable ? '--' : `${value.toFixed(2)} USD`
 }
 
 function memberKey(member: TeamOverviewMember) {
@@ -336,16 +334,6 @@ function toggleDepartment(node: TeamUsageOrganizationDepartment) {
       {{ t('settings.loading') }}
     </div>
 
-    <ElAlert
-      v-else-if="props.memberError && props.members.length === 0"
-      data-testid="team-overview-members-error"
-      class="m-4"
-      type="warning"
-      :closable="false"
-      show-icon
-      :title="t('teamUsage.unavailable')"
-    />
-
     <div v-else-if="props.members.length === 0" class="px-4 py-4 text-sm text-slate-500">-</div>
 
     <div v-else-if="detailView === 'credits'" data-testid="team-overview-credits-ranking-table">
@@ -469,7 +457,7 @@ function toggleDepartment(node: TeamUsageOrganizationDepartment) {
         </ElTableColumn>
         <ElTableColumn :label="t('teamUsage.rangeActualCost')" min-width="150" align="right">
           <template #default="{ row: member }">
-            <span class="tabular-nums text-slate-900">{{ formatCost(member.range_actual_cost) }}</span>
+            <span class="tabular-nums text-slate-900">{{ formatCost(member.range_actual_cost, member.range_cost_unavailable) }}</span>
           </template>
         </ElTableColumn>
         <ElTableColumn :label="t('teamUsage.memberAction')" min-width="190" align="right">
@@ -517,7 +505,7 @@ function toggleDepartment(node: TeamUsageOrganizationDepartment) {
             </div>
             <div>
               <dt class="text-xs text-slate-500">{{ t('teamUsage.rangeActualCost') }}</dt>
-              <dd class="mt-1 tabular-nums text-slate-900">{{ formatCost(member.range_actual_cost) }}</dd>
+              <dd class="mt-1 tabular-nums text-slate-900">{{ formatCost(member.range_actual_cost, member.range_cost_unavailable) }}</dd>
             </div>
           </dl>
           <ElButton class="w-full" :disabled="!canOpen(member)" @click="openMember(member)">
@@ -526,16 +514,6 @@ function toggleDepartment(node: TeamUsageOrganizationDepartment) {
         </article>
       </div>
     </div>
-
-    <ElAlert
-      v-if="detailView !== 'organization' && props.memberError && props.members.length > 0"
-      data-testid="team-overview-members-error"
-      class="m-4"
-      type="warning"
-      :closable="false"
-      show-icon
-      :title="t('teamUsage.unavailable')"
-    />
 
     <CursorPager
       v-if="detailView !== 'organization' && showMemberPagination"

@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-efficiency/backend/internal/readcache"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
@@ -53,6 +55,7 @@ type sub2apiRelay struct {
 	model       string
 	logger      *zap.Logger
 
+	usageLogins                 readcache.FlightGroup[usageLoginResult]
 	providerWideTrendPointLimit int
 }
 
@@ -2697,7 +2700,7 @@ func userSubscriptionFromSub2API(item sub2apiUserSubscription) UserSubscription 
 }
 
 func (s *sub2apiRelay) listUserSubscriptionsWithProgress(ctx context.Context, login, password string, userID int64) ([]UserSubscription, error) {
-	token, authenticatedUser, err := s.loginSessionToken(ctx, login, password)
+	token, authenticatedUser, err := s.usageLogin(ctx, login, password)
 	if err != nil {
 		return nil, err
 	}
@@ -2803,27 +2806,54 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 		return UserUsageGroupPoolUsageState{Status: "empty", Groups: []UserUsageGroupPoolUsageGroupItem{}}, nil
 	}
 
-	accountIDsByGroup := make(map[int64]map[int64]struct{}, len(uniqueGroupIDs))
-	allAccountIDs := make(map[int64]struct{})
 	orderedGroupIDs := make([]int64, 0, len(uniqueGroupIDs))
 	for groupID := range uniqueGroupIDs {
 		orderedGroupIDs = append(orderedGroupIDs, groupID)
 	}
 	sort.Slice(orderedGroupIDs, func(i, j int) bool { return orderedGroupIDs[i] < orderedGroupIDs[j] })
-	for _, groupID := range orderedGroupIDs {
-		accounts, err := s.listActiveOAuthAccountsByGroup(ctx, groupID)
-		if err != nil {
-			return UserUsageGroupPoolUsageState{}, err
-		}
-		ids := make(map[int64]struct{}, len(accounts))
-		for _, account := range accounts {
-			if account.ID <= 0 || !strings.EqualFold(strings.TrimSpace(account.Type), "oauth") || !strings.EqualFold(strings.TrimSpace(account.Status), "active") {
-				continue
+	// Each worker owns one result slot at a time. All groups are required
+	// before batching usage, so the first failure cancels outstanding reads.
+	listCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	accountIDsByGroup := make([]map[int64]struct{}, len(orderedGroupIDs))
+	jobs := make(chan int, len(orderedGroupIDs))
+	for i := range orderedGroupIDs {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(poolGroupOpsConcurrency, len(orderedGroupIDs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if listCtx.Err() != nil {
+					return
+				}
+				accounts, err := s.listActiveOAuthAccountsByGroup(listCtx, orderedGroupIDs[i])
+				if err != nil {
+					cancel(err)
+					return
+				}
+				ids := make(map[int64]struct{}, len(accounts))
+				for _, account := range accounts {
+					if account.ID > 0 && strings.EqualFold(strings.TrimSpace(account.Type), "oauth") && strings.EqualFold(strings.TrimSpace(account.Status), "active") {
+						ids[account.ID] = struct{}{}
+					}
+				}
+				accountIDsByGroup[i] = ids
 			}
-			ids[account.ID] = struct{}{}
-			allAccountIDs[account.ID] = struct{}{}
+		}()
+	}
+	wg.Wait()
+	if err := context.Cause(listCtx); err != nil {
+		return UserUsageGroupPoolUsageState{}, err
+	}
+	allAccountIDs := make(map[int64]struct{})
+	for _, ids := range accountIDsByGroup {
+		for id := range ids {
+			allAccountIDs[id] = struct{}{}
 		}
-		accountIDsByGroup[groupID] = ids
 	}
 	if len(allAccountIDs) == 0 {
 		return UserUsageGroupPoolUsageState{Status: "empty", Groups: []UserUsageGroupPoolUsageGroupItem{}}, nil
@@ -2842,8 +2872,8 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 
 	now := time.Now().UTC()
 	result := UserUsageGroupPoolUsageState{Status: "ok", Groups: make([]UserUsageGroupPoolUsageGroupItem, 0, len(orderedGroupIDs))}
-	for _, groupID := range orderedGroupIDs {
-		accountIDs := accountIDsByGroup[groupID]
+	for i, groupID := range orderedGroupIDs {
+		accountIDs := accountIDsByGroup[i]
 		if len(accountIDs) == 0 {
 			continue
 		}
@@ -3715,11 +3745,22 @@ func (s *sub2apiRelay) resolveDefaultGroupID(ctx context.Context, platform strin
 }
 
 func (s *sub2apiRelay) loginSessionToken(ctx context.Context, username, password string) (string, *User, error) {
-	return s.loginSessionTokenWithClient(ctx, s.client, username, password)
+	return s.loginSessionTokenWithClient(ctx, s.client, username, password, false)
 }
 
 // loginSessionTokenWithClient logs in over the given client.
-func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *http.Client, username, password string) (string, *User, error) {
+func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *http.Client, username, password string, usageRead bool) (string, *User, error) {
+	statusError := func(status int) error {
+		switch {
+		case status == http.StatusUnauthorized:
+			return ErrInvalidCredentials
+		case usageRead && status == http.StatusForbidden:
+			return ErrUsageForbidden
+		case usageRead && status == http.StatusTooManyRequests:
+			return ErrUsageLoginRateLimited
+		}
+		return nil
+	}
 	if client == nil {
 		client = s.client
 	}
@@ -3739,8 +3780,8 @@ func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *
 	}
 	defer loginResp.Body.Close()
 
-	if loginResp.StatusCode == http.StatusUnauthorized {
-		return "", nil, ErrInvalidCredentials
+	if err := statusError(loginResp.StatusCode); err != nil {
+		return "", nil, err
 	}
 
 	rawBody, err := io.ReadAll(loginResp.Body)
@@ -3778,8 +3819,8 @@ func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *
 	}
 	defer meResp.Body.Close()
 
-	if meResp.StatusCode == http.StatusUnauthorized {
-		return "", nil, ErrInvalidCredentials
+	if err := statusError(meResp.StatusCode); err != nil {
+		return "", nil, err
 	}
 
 	var meResult struct {
@@ -4361,6 +4402,25 @@ func (s *sub2apiRelay) ReplaceGroupRateMultipliers(ctx context.Context, groupID 
 // heavy accounts, so it gets a much larger budget than the dashboard read.
 const UserUsageStatsTimeout = 30 * time.Second
 
+type usageLoginResult struct {
+	token string
+	user  *User
+}
+
+// The snapshot, stats and subscription progress reads may start together.
+// Share only their in-flight login on this provider. Each caller retains its
+// own deadline and identity checks. The last waiter leaving cancels the login.
+func (s *sub2apiRelay) usageLogin(ctx context.Context, login, password string) (string, *User, error) {
+	// Quote each field to keep arbitrary credentials distinct. Neither the
+	// key nor the token is retained after the login finishes.
+	key := sha256.Sum256(fmt.Appendf(nil, "%q:%q", login, password))
+	result, err := s.usageLogins.Do(ctx, string(key[:]), UserUsageStatsTimeout, func(shared context.Context) (usageLoginResult, error) {
+		token, user, err := s.loginSessionTokenWithClient(shared, s.statsClient, login, password, true)
+		return usageLoginResult{token: token, user: user}, err
+	})
+	return result.token, result.user, err
+}
+
 // ReadUserUsageStats reads only the stats projection, on its own budget.
 func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password string) (*UserUsageDashboardStats, error) {
 	statsCtx, cancel := context.WithTimeout(ctx, UserUsageStatsTimeout)
@@ -4369,7 +4429,7 @@ func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password s
 	if client == nil {
 		client = s.client
 	}
-	token, _, err := s.loginSessionTokenWithClient(statsCtx, client, login, password)
+	token, _, err := s.usageLogin(statsCtx, login, password)
 	if err != nil {
 		return nil, fmt.Errorf("relay: login for usage stats: %w", err)
 	}
@@ -4413,7 +4473,7 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 	if request.Branches.Usage {
 		var authenticatedUser *User
 		var err error
-		token, authenticatedUser, err = s.loginSessionToken(originCtx, request.Login, request.Password)
+		token, authenticatedUser, err = s.usageLogin(originCtx, request.Login, request.Password)
 		if err != nil {
 			return nil, fmt.Errorf("relay: login for usage origin: %w", err)
 		}
@@ -4524,34 +4584,50 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 		if !request.SkipStats && statsErr != nil {
 			sectionErrs["stats"] = statsErr
 		}
+		// An explicit [] is a successful empty range. A missing array is not.
+		if trendErr == nil && (trend == nil || trend.Trend == nil) {
+			trendErr = errors.New("relay: missing usage trend")
+		}
+		if modelsErr == nil && (models == nil || models.Models == nil) {
+			modelsErr = errors.New("relay: missing usage models")
+		}
 		if trendErr != nil {
 			sectionErrs["trend"] = trendErr
+			trend = &userUsageTrendEnvelope{Trend: []UserUsageTrendPoint{}}
 		}
 		if modelsErr != nil {
 			sectionErrs["models"] = modelsErr
+			models = &userUsageModelsEnvelope{Models: []UserUsageModelStat{}}
 		}
 		if len(sectionErrs) > 0 {
 			result.SectionErrors = sectionErrs
 		}
-		if trendErr != nil && modelsErr != nil {
-			result.UsageErr = firstError(trendErr, modelsErr)
+		// Never mask denied access or cancellation behind a partial response
+		// or an unrelated transient error from another branch.
+		for _, err := range []error{trendErr, modelsErr, statsErr} {
+			if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUsageForbidden) || errors.Is(err, context.Canceled) {
+				result.UsageErr = err
+				break
+			}
+		}
+		if result.UsageErr == nil && ctx.Err() != nil {
+			result.UsageErr = ctx.Err()
+		}
+		if result.UsageErr == nil && trendErr != nil && modelsErr != nil {
+			result.UsageErr = trendErr
 		}
 		if result.UsageErr == nil {
-			if trend == nil || models == nil {
-				result.UsageErr = fmt.Errorf("relay: usage origin returned an incomplete generation")
-			} else {
-				result.Usage = &UserUsageDashboardResponse{
-					Configured: true,
-					Range: UserUsageDashboardRange{
-						StartDate:   firstNonEmpty(trend.StartDate, request.Params.StartDate),
-						EndDate:     firstNonEmpty(trend.EndDate, request.Params.EndDate),
-						Granularity: firstNonEmpty(trend.Granularity, request.Params.Granularity, "day"),
-						Timezone:    strings.TrimSpace(request.Params.Timezone),
-					},
-					Stats:  stats,
-					Trend:  trend.Trend,
-					Models: models.Models,
-				}
+			result.Usage = &UserUsageDashboardResponse{
+				Configured: true,
+				Range: UserUsageDashboardRange{
+					StartDate:   firstNonEmpty(trend.StartDate, request.Params.StartDate),
+					EndDate:     firstNonEmpty(trend.EndDate, request.Params.EndDate),
+					Granularity: firstNonEmpty(trend.Granularity, request.Params.Granularity, "day"),
+					Timezone:    strings.TrimSpace(request.Params.Timezone),
+				},
+				Stats:  stats,
+				Trend:  trend.Trend,
+				Models: models.Models,
 			}
 		}
 	}
@@ -4805,6 +4881,9 @@ func (s *sub2apiRelay) getUserDashboardJSONWithClient(ctx context.Context, clien
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return ErrInvalidCredentials
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrUsageForbidden
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)

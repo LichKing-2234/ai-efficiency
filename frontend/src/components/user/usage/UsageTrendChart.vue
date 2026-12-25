@@ -11,6 +11,7 @@ const LineChartCanvas = defineAsyncComponent(() => import('@/components/charts/L
 const props = withDefaults(defineProps<{
   data: UserUsageTrendPoint[]
   loading: boolean
+  unavailable?: boolean
   kiroByDay?: UserUsageKiroDay[]
   kiroLoading?: boolean
   kiroAvailable?: boolean
@@ -126,6 +127,9 @@ const isEmpty = computed(() => creditsMode.value ? (!props.kiroAvailable || prop
     </div>
     <div v-if="activeLoading" class="flex h-72 items-center justify-center text-sm text-gray-500">
       {{ t('usageDashboard.loadingTrend') }}
+    </div>
+    <div v-else-if="!creditsMode && props.unavailable" class="flex h-72 items-center justify-center text-sm text-gray-500">
+      {{ t('usageDashboard.trendUnavailable') }}
     </div>
     <div v-else-if="isEmpty" class="flex h-72 items-center justify-center text-sm text-gray-500">
       {{ creditsMode && !props.kiroAvailable ? t('usageDashboard.kiroCreditsNoKey') : t('usageDashboard.noTrendData') }}

@@ -122,6 +122,29 @@ func TestActivityDenominatorUsesExactFreshPersonalUsage(t *testing.T) {
 	}
 }
 
+func TestActivityDenominatorOnlyNeedsCompleteRangeTrend(t *testing.T) {
+	now := time.Date(2026, 8, 12, 1, 0, 0, 0, time.UTC)
+	usage := &fakePersonalMetrics{snapshot: &personalusage.Snapshot{
+		Configured:     true,
+		Range:          relay.UserUsageDashboardRange{StartDate: "2026-08-01", EndDate: "2026-08-07", Granularity: "day", Timezone: "UTC"},
+		Trend:          []relay.UserUsageTrendPoint{{TotalTokens: 123}},
+		UsageFreshness: &personalusage.UsageFreshness{AsOf: now, FreshUntil: now.Add(time.Minute), SourceStatus: "ok"},
+	}}
+	resolver := &activityDenominatorResolver{personal: usage, now: func() time.Time { return now }}
+	request := activity.V2DenominatorRequest{ActorUserID: 1, Scope: activity.V2ScopePersonal, FromDate: "2026-08-01", ToDate: "2026-08-07", Timezone: "UTC"}
+	result, err := resolver.ResolveDenominator(context.Background(), request)
+	if err != nil || !result.Complete || result.TotalTokens != 123 {
+		t.Errorf("valid trend without stats = %+v, %v", result, err)
+	}
+	usage.snapshot.Stats = &relay.UserUsageDashboardStats{}
+	usage.snapshot.Trend = []relay.UserUsageTrendPoint{}
+	usage.snapshot.SectionErrors = map[string]string{"trend": "unavailable"}
+	result, err = resolver.ResolveDenominator(context.Background(), request)
+	if err != nil || result.Complete {
+		t.Errorf("unavailable trend = %+v, %v", result, err)
+	}
+}
+
 func TestActivityDenominatorRejectsInvalidPersonalRangeTotals(t *testing.T) {
 	now := time.Date(2026, 8, 12, 1, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
@@ -154,7 +177,7 @@ func TestActivityDenominatorRejectsInvalidPersonalRangeTotals(t *testing.T) {
 
 func TestActivityDenominatorRejectsStaleOrScopeMismatchedUsage(t *testing.T) {
 	now := time.Date(2026, 8, 12, 1, 0, 0, 0, time.UTC)
-	personal := &fakePersonalMetrics{snapshot: &personalusage.Snapshot{Configured: true, Range: relay.UserUsageDashboardRange{StartDate: "2026-08-01", EndDate: "2026-08-07", Granularity: "day", Timezone: "UTC"}, Stats: &relay.UserUsageDashboardStats{TotalTokens: 9}, UsageFreshness: &personalusage.UsageFreshness{AsOf: now.Add(-time.Hour), FreshUntil: now.Add(-time.Second), SourceStatus: "ok"}}}
+	personal := &fakePersonalMetrics{snapshot: &personalusage.Snapshot{Configured: true, Range: relay.UserUsageDashboardRange{StartDate: "2026-08-01", EndDate: "2026-08-07", Granularity: "day", Timezone: "UTC"}, Trend: []relay.UserUsageTrendPoint{{TotalTokens: 9}}, UsageFreshness: &personalusage.UsageFreshness{AsOf: now.Add(-time.Hour), FreshUntil: now.Add(-time.Second), SourceStatus: "ok"}}}
 	resolver := &activityDenominatorResolver{personal: personal, now: func() time.Time { return now }}
 	result, err := resolver.ResolveDenominator(context.Background(), activity.V2DenominatorRequest{ActorUserID: 1, Scope: activity.V2ScopePersonal, FromDate: "2026-08-01", ToDate: "2026-08-07", Timezone: "UTC"})
 	if err != nil {

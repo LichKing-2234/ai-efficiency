@@ -112,6 +112,46 @@ func poolContextRequest(userID int) Request {
 	}
 }
 
+type concurrentPoolReader struct {
+	*poolContextProviderStub
+	userStarted chan struct{}
+}
+
+func (r *concurrentPoolReader) ReadUserConcurrency(context.Context) (json.RawMessage, error) {
+	close(r.userStarted)
+	return json.RawMessage("{}"), nil
+}
+
+func (r *concurrentPoolReader) ReadAccountConcurrency(ctx context.Context) (json.RawMessage, error) {
+	select {
+	case <-r.userStarted:
+		return r.poolContextProviderStub.ReadAccountConcurrency(ctx)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestGroupPoolUsageOverlapsLiveReadsAndIsolatesSharedGroups(t *testing.T) {
+	service, _, userID, _ := createPersonalUsageFixture(t, true)
+	stub := &concurrentPoolReader{newPoolContextStub(), make(chan struct{})}
+	stub.accountConc = map[string]any{"1": map[string]any{"account_id": 1, "current_in_use": 2}}
+	service.resolver.(*providerResolverStub).provider = stub
+	ctx := context.Background()
+	provider := service.client.RelayProvider.Query().OnlyX(ctx)
+	service.client.RelayGroupMapping.Create().SetProviderID(provider.ID).
+		SetDepartmentExternalID("dept-alpha").SetPlatform("openai").SetGroupIds([]int64{42}).SaveX(ctx)
+	response, err := service.GroupPoolUsage(ctx, poolContextRequest(userID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.pool.Groups[0].Accounts) > 0 {
+		t.Error("request-local account details mutated the shared group snapshot")
+	}
+	if response.PoolUsage.Groups[0].Accounts[0].Concurrency == nil {
+		t.Error("account concurrency timed out waiting for user concurrency to start")
+	}
+}
+
 func TestGroupPoolUsageAttachesManagedPoolAccountsAndMembers(t *testing.T) {
 	service, _, userID, _ := createPersonalUsageFixture(t, true)
 	stub := newPoolContextStub()

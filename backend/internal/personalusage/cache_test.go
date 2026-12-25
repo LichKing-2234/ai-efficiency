@@ -187,6 +187,59 @@ func testUsageSnapshot(requests int64) *relay.UserUsageDashboardResponse {
 	}
 }
 
+func TestCacheRangeSnapshotWithoutStandaloneStats(t *testing.T) {
+	now := time.Date(2026, 7, 15, 8, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	cache := testCache(t, newFakeUsageStore(clock), clock, 0)
+	key := testCacheKey()
+	load := func(context.Context, bool) (OriginLoadResult, error) {
+		snapshot := testUsageSnapshot(0)
+		snapshot.Stats = nil // Dashboard uses SkipStats; stats have their own cache.
+		return OriginLoadResult{Usage: snapshot}, nil
+	}
+	ctx := context.Background()
+	if _, err := cache.GetOrLoad(ctx, key, false, load); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := func(context.Context, bool) (OriginLoadResult, error) {
+		return OriginLoadResult{}, errors.New("upstream unavailable")
+	}
+	now = now.Add(2 * time.Second)
+	if hit, err := cache.GetOrLoad(ctx, key, false, unavailable); err != nil || hit.UsageFreshness.CacheStatus != "fresh" {
+		t.Errorf("want fresh snapshot without reloading, got %+v, %v", hit, err)
+	}
+	now = now.Add(30 * time.Second)
+	if hit, err := cache.GetOrLoad(ctx, key, false, unavailable); err != nil || hit.UsageFreshness.CacheStatus != "stale" {
+		t.Errorf("want stale fallback, got %+v, %v", hit, err)
+	}
+}
+
+func TestCachePartialSnapshotDoesNotReplaceCompleteGeneration(t *testing.T) {
+	now := time.Date(2026, 7, 15, 8, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	cache := testCache(t, newFakeUsageStore(clock), clock, 0)
+	key := testCacheKey()
+	ctx := context.Background()
+	if _, err := cache.GetOrLoad(ctx, key, false, func(context.Context, bool) (OriginLoadResult, error) {
+		return OriginLoadResult{Usage: testUsageSnapshot(1)}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second)
+	partial, err := cache.GetOrLoad(ctx, key, false, func(context.Context, bool) (OriginLoadResult, error) {
+		return OriginLoadResult{Usage: testUsageSnapshot(2), SectionErrors: map[string]string{"trend": "unavailable"}}, nil
+	})
+	if err != nil || partial.SectionErrors["trend"] != "unavailable" {
+		t.Fatalf("want partial response, got %+v, %v", partial, err)
+	}
+	next, err := cache.GetOrLoad(ctx, key, false, func(context.Context, bool) (OriginLoadResult, error) {
+		return OriginLoadResult{}, errors.New("upstream unavailable")
+	})
+	if err != nil || next.UsageFreshness.CacheStatus != "stale" || len(next.SectionErrors) > 0 || next.Usage.Stats.TotalRequests != 1 {
+		t.Fatalf("want prior complete snapshot, got %+v, %v", next, err)
+	}
+}
+
 func TestCacheColdFreshStaleAndHardExpiry(t *testing.T) {
 	now := time.Date(2026, 7, 15, 8, 0, 0, 0, time.UTC)
 	store := newFakeUsageStore(func() time.Time { return now })
@@ -272,10 +325,12 @@ func TestCacheNeverUsesStaleForInvalidCredentials(t *testing.T) {
 		t.Fatalf("seed cache: %v", err)
 	}
 	now = now.Add(28 * time.Second)
-	if _, err := cache.GetOrLoad(context.Background(), key, false, func(context.Context, bool) (OriginLoadResult, error) {
-		return OriginLoadResult{}, relay.ErrInvalidCredentials
-	}); !errors.Is(err, relay.ErrInvalidCredentials) {
-		t.Fatalf("invalid-credential refresh error = %v", err)
+	for _, failure := range []error{relay.ErrInvalidCredentials, relay.ErrUsageForbidden, relay.ErrExtraVerificationRequired} {
+		if _, err := cache.GetOrLoad(context.Background(), key, false, func(context.Context, bool) (OriginLoadResult, error) {
+			return OriginLoadResult{}, failure
+		}); !errors.Is(err, failure) {
+			t.Fatalf("want %v, got %v", failure, err)
+		}
 	}
 }
 

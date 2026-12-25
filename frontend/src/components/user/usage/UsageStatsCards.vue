@@ -11,6 +11,7 @@ const props = withDefaults(defineProps<{
   rangeLabel: string
   hideCost?: boolean
   loading?: boolean
+  trendUnavailable?: boolean
   statsError?: string
   credits?: number | null
 }>(), {
@@ -75,50 +76,54 @@ function formatDuration(ms: number): string {
     </template>
 
     <template v-else>
-    <section v-if="!props.hideCost" class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
-      <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.rangeCost', { range: rangeLabel }) }}</p>
-      <p class="mt-2 text-2xl font-semibold text-gray-900">
-        ${{ formatCost(rangeTotals.actualCost) }}
-      </p>
-      <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.standard') }}: ${{ formatCost(rangeTotals.cost) }}</p>
-    </section>
-
-    <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
-      <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.rangeRequests', { range: rangeLabel }) }}</p>
-      <p class="mt-2 text-2xl font-semibold text-gray-900">
-        {{ formatNumber(rangeTotals.requests) }}
-      </p>
-      <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.selectedRange') }}</p>
-    </section>
-
-    <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
-      <p class="text-xs font-medium uppercase text-gray-500">
-        {{ t('usageDashboard.rangeTokenCredits', { range: rangeLabel }) }}<UsagePairInfo />
-      </p>
-      <p class="mt-2 text-2xl font-semibold text-gray-900">
-        {{ formatUsagePair(rangeTotals.totalTokens, props.credits) }}
-      </p>
-      <p class="mt-1 text-xs text-gray-500">
-        {{ t('usageDashboard.inputShort') }} {{ formatTokenCount(rangeTotals.inputTokens) }} · {{ t('usageDashboard.outputShort') }} {{ formatTokenCount(rangeTotals.outputTokens) }} ·
-        {{ t('usageDashboard.cache') }} {{ formatTokenCount(rangeTotals.cacheCreationTokens + rangeTotals.cacheReadTokens) }}
-      </p>
-    </section>
-
-    <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm" data-testid="usage-stats-duration">
-      <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.avgResponse') }}</p>
-      <template v-if="stats">
-        <p class="mt-2 text-2xl font-semibold text-gray-900">
-          {{ formatDuration(stats.average_duration_ms ?? 0) }}
-        </p>
-        <p class="mt-1 text-xs text-gray-500">
-          {{ t('usageDashboard.rpm') }} {{ formatTokenCount(stats.rpm ?? 0) }} · {{ t('usageDashboard.tpm') }} {{ formatTokenCount(stats.tpm ?? 0) }}
-        </p>
-      </template>
+      <section v-if="props.trendUnavailable" class="col-span-2 rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500 shadow-sm" :class="{ 'xl:col-span-3': !props.hideCost }">
+        {{ t('usageDashboard.rangeUsageUnavailable') }}
+      </section>
       <template v-else>
-        <p class="mt-2 text-2xl font-semibold text-gray-400">--</p>
-        <p class="mt-1 text-xs text-gray-500">{{ props.statsError ? t('usageDashboard.statsUnavailable') : t('usageDashboard.loading') }}</p>
+        <section v-if="!props.hideCost" class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
+          <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.rangeCost', { range: rangeLabel }) }}</p>
+          <p class="mt-2 text-2xl font-semibold text-gray-900">
+            ${{ formatCost(rangeTotals.actualCost) }}
+          </p>
+          <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.standard') }}: ${{ formatCost(rangeTotals.cost) }}</p>
+        </section>
+
+        <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
+          <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.rangeRequests', { range: rangeLabel }) }}</p>
+          <p class="mt-2 text-2xl font-semibold text-gray-900">
+            {{ formatNumber(rangeTotals.requests) }}
+          </p>
+          <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.selectedRange') }}</p>
+        </section>
+
+        <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
+          <p class="text-xs font-medium uppercase text-gray-500">
+            {{ t('usageDashboard.rangeTokenCredits', { range: rangeLabel }) }}<UsagePairInfo />
+          </p>
+          <p class="mt-2 text-2xl font-semibold text-gray-900">
+            {{ formatUsagePair(rangeTotals.totalTokens, props.credits) }}
+          </p>
+          <p class="mt-1 text-xs text-gray-500">
+            {{ t('usageDashboard.inputShort') }} {{ formatTokenCount(rangeTotals.inputTokens) }} · {{ t('usageDashboard.outputShort') }} {{ formatTokenCount(rangeTotals.outputTokens) }} ·
+            {{ t('usageDashboard.cache') }} {{ formatTokenCount(rangeTotals.cacheCreationTokens + rangeTotals.cacheReadTokens) }}
+          </p>
+        </section>
       </template>
-    </section>
+      <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm" data-testid="usage-stats-duration">
+        <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.avgResponse') }}</p>
+        <template v-if="stats">
+          <p class="mt-2 text-2xl font-semibold text-gray-900">
+            {{ formatDuration(stats.average_duration_ms ?? 0) }}
+          </p>
+          <p class="mt-1 text-xs text-gray-500">
+            {{ t('usageDashboard.rpm') }} {{ formatTokenCount(stats.rpm ?? 0) }} · {{ t('usageDashboard.tpm') }} {{ formatTokenCount(stats.tpm ?? 0) }}
+          </p>
+        </template>
+        <template v-else>
+          <p class="mt-2 text-2xl font-semibold text-gray-400">--</p>
+          <p class="mt-1 text-xs text-gray-500">{{ props.statsError ? t('usageDashboard.statsUnavailable') : t('usageDashboard.loading') }}</p>
+        </template>
+      </section>
     </template>
   </div>
 </template>

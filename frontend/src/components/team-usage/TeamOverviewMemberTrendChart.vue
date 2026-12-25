@@ -11,6 +11,7 @@ const LineChartCanvas = defineAsyncComponent(() => import('@/components/charts/L
 
 const props = defineProps<{
   state: TeamMemberTrendState
+  unavailableReported?: boolean
   departmentTrend?: TeamDepartmentTrendState | null
   window?: TeamOverviewWindow | null
   tokensTotal?: number | null
@@ -478,7 +479,8 @@ function seriesKey(series: TeamMemberTrendState['series'][number]) {
 
     <template v-else>
     <div v-if="props.state.unavailable" class="px-4 py-4 text-sm text-slate-500">
-      {{ reasonLabel(props.state.unavailable_reason) }}
+      <span v-if="!props.unavailableReported">{{ reasonLabel(props.state.unavailable_reason) }}</span>
+      <span v-else>--</span>
     </div>
 
     <div v-else-if="!hasAnyTrendSeries" class="px-4 py-4 text-sm text-slate-500">

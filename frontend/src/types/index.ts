@@ -1040,6 +1040,7 @@ export interface UserUsageGroupPoolUsageResponse {
 }
 
 export interface UserUsageDashboardSnapshot {
+  section_errors?: Partial<Record<'trend' | 'models' | 'stats', string>>
   configured: boolean
   range: UserUsageDashboardRange
   stats: UserUsageDashboardStats | null
@@ -1158,6 +1159,7 @@ export interface TeamOverviewMember {
   department_display_path: string
   relay_user_id?: number | null
   range_actual_cost: number
+  range_cost_unavailable?: boolean
   today_actual_cost: number
   total_actual_cost: number
   total_tokens?: number | null
@@ -1238,6 +1240,7 @@ export interface TeamUsageOrganizationDepartment {
   aggregate_member_count: number
   connected_member_count: number
   range_actual_cost: number
+  range_cost_unavailable?: boolean
   range_total_tokens?: number | null
 }
 
@@ -1254,7 +1257,20 @@ export interface TeamUsageOrganizationResponse extends TeamUsageSnapshotFreshnes
 
 export interface TeamUsageScopeResponse {
   is_representative: boolean
+  can_view_peers?: boolean
   departments: TeamUsageDepartment[]
+}
+
+export interface TeamUsagePeer {
+  user_id: number
+  display_name: string
+  is_self: boolean
+  total_tokens: number | null
+}
+
+export interface TeamUsagePeerCredits {
+  user_id: number
+  credits: number | null
 }
 
 export interface ListTeamUsageSubjectsResponse {

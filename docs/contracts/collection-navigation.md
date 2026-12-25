@@ -159,7 +159,8 @@ explicit action rather than nested automatic infinite scroll.
 | Relay target-user and Account searches | Embedded indexed | Per target; fixed 20 |
 | Relay managed mappings | Embedded indexed | Page-local; fixed 10 |
 | Activity repositories, PRs, and team members | Cursor | Query/team-local cursor stack |
-| Team Usage member ranking | Snapshot cursor | True rank range and total |
+| Representative Team Usage member ranking | Snapshot cursor | True rank range and total |
+| Read-only peer ranking | Indexed, client-side | Exact filtered total, 20 rows per page |
 | Team Usage and Activity organization trees | Branch incremental | Per parent |
 | Admin Users child departments | Branch incremental | Per parent; fixed 25 |
 

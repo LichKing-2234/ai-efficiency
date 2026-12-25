@@ -80,6 +80,7 @@ declare module 'vue' {
     OwnerAccountOperationStatus: typeof import('./components/owner-accounts/OwnerAccountOperationStatus.vue')['default']
     OwnerAccountResetDialog: typeof import('./components/owner-accounts/OwnerAccountResetDialog.vue')['default']
     OwnerAccountUsageSection: typeof import('./components/owner-accounts/OwnerAccountUsageSection.vue')['default']
+    PeerUsageOverview: typeof import('./components/team-usage/PeerUsageOverview.vue')['default']
     QuotaResetApprovalSettings: typeof import('./components/settings/QuotaResetApprovalSettings.vue')['default']
     QuotaResetDecisionDialog: typeof import('./components/quota-reset/QuotaResetDecisionDialog.vue')['default']
     QuotaResetRequestList: typeof import('./components/quota-reset/QuotaResetRequestList.vue')['default']

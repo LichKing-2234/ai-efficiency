@@ -33,6 +33,39 @@
       </div>
     </div>
 
+    <template v-if="!setupRequired && !accessDenied">
+      <Suspense v-if="selectedMemberSubject && selectedSubjectSubscriptions.length > 0">
+        <SelectedSubjectSubscriptionRows
+          :subject-user-id="selectedMemberSubject.user_id"
+          :rows="selectedSubjectSubscriptions"
+          :update-multiplier="handleMultiplierConfirm"
+        />
+        <template #fallback>
+          <div class="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-500">
+            {{ t('usageDashboard.loading') }}
+          </div>
+        </template>
+      </Suspense>
+      <Suspense>
+        <UsageGroupQuotaSection
+          :quotas="currentGroupQuotas"
+          :pool-loading="poolLoading"
+          :pool-usage="props.memberRoute ? null : personalPoolUsage"
+          :loading="quotaLoading && !currentGroupQuotas"
+          :range-label="selectedRangeLabel"
+          :window="selectedQuotaWindow"
+          :show-reset-request="canRequestQuotaReset"
+          :reset-request-loading="quotaResetOptionsLoading"
+          @request-reset="openQuotaResetModal"
+        />
+        <template #fallback>
+          <div class="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500" data-testid="usage-group-quotas-loading">
+            {{ t('usageDashboard.loading') }}
+          </div>
+        </template>
+      </Suspense>
+    </template>
+
     <div v-if="usageLoading && !currentSnapshot" class="flex min-h-80 items-center justify-center text-sm text-gray-500">
       {{ t('usageDashboard.loading') }}
     </div>
@@ -90,47 +123,20 @@
         show-icon
         :title="t('usageDashboard.staleSnapshot')"
       />
-      <Suspense v-if="selectedMemberSubject && selectedSubjectSubscriptions.length > 0">
-        <SelectedSubjectSubscriptionRows
-          :subject-user-id="selectedMemberSubject.user_id"
-          :rows="selectedSubjectSubscriptions"
-          :update-multiplier="handleMultiplierConfirm"
-        />
-        <template #fallback>
-          <div class="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-500">
-            {{ t('usageDashboard.loading') }}
-          </div>
-        </template>
-      </Suspense>
-      <Suspense>
-        <UsageGroupQuotaSection
-          :quotas="currentGroupQuotas"
-          :pool-usage="props.memberRoute ? null : personalPoolUsage"
-          :loading="quotaLoading && !currentGroupQuotas"
-          :range-label="selectedRangeLabel"
-          :window="selectedQuotaWindow"
-          :show-reset-request="canRequestQuotaReset"
-          :reset-request-loading="quotaResetOptionsLoading"
-          @request-reset="openQuotaResetModal"
-        />
-        <template #fallback>
-          <div class="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500" data-testid="usage-group-quotas-loading">
-            {{ t('usageDashboard.loading') }}
-          </div>
-        </template>
-      </Suspense>
       <UsageStatsCards
         :stats="usageStats ?? currentSnapshot?.stats ?? null"
         :trend="currentSnapshot?.trend ?? []"
         :range-label="snapshotRangeLabel"
         :hide-cost="props.homeMode"
-        :loading="(usageLoading || statsLoading) && !!currentSnapshot"
+        :loading="usageLoading"
+        :trend-unavailable="!!currentSnapshot?.section_errors?.trend"
         :stats-error="statsError"
         :credits="creditsForCard"
       />
       <div v-if="hasUsableUsage" class="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
         <UsageTrendChart
           :data="currentSnapshot?.trend ?? []"
+          :unavailable="!!currentSnapshot?.section_errors?.trend"
           :loading="usageLoading"
           :kiro-by-day="props.memberRoute ? memberKiroByDay : (kiroUsage?.status === 'ok' ? kiroUsage.by_day : [])"
           :kiro-loading="kiroLoading"
@@ -138,6 +144,7 @@
         />
         <UsageModelChart
           :data="currentSnapshot?.models ?? []"
+          :unavailable="!!currentSnapshot?.section_errors?.models"
           :kiro-data="props.memberRoute ? memberKiroModels : (kiroUsage?.status === 'ok' ? kiroUsage.by_model : [])"
           :loading="usageLoading"
           :kiro-loading="kiroLoading"
@@ -169,7 +176,6 @@ import type { UsageRangeSelection } from '@/utils/usageRange'
 import { getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits, updateTeamUsageRateMultiplier } from '@/api/teamUsage'
 import { useI18n } from '@/i18n'
 import { readUsageWindowPreference, writeUsageWindowPreference } from '@/utils/usageWindowPreference'
-import type { UsageWindow } from '@/utils/usageWindowPreference'
 import type {
   QuotaResetOptionGroup,
   SubjectSubscriptionGroup,
@@ -225,7 +231,7 @@ const creditsForCard = computed(() => {
   return kiroUsage.value?.available === true ? kiroUsage.value.credits : null
 })
 const quotaLoading = ref(false)
-type UsageErrorKind = '' | 'credential' | 'transient' | 'unexpected'
+type UsageErrorKind = '' | 'credential' | 'transient' | 'unexpected' | 'rateLimited' | 'forbidden'
 const usageErrorKind = ref<UsageErrorKind>('')
 const quotaResetModalOpen = ref(false)
 const quotaResetOptionsLoading = ref(false)
@@ -237,7 +243,7 @@ let requestGeneration = 0
 let usageController: AbortController | null = null
 let statsController: AbortController | null = null
 const usageStats = ref<UserUsageDashboardStats | null>(null)
-const statsLoading = ref(false)
+const poolLoading = ref(false)
 const statsError = ref('')
 let quotaController: AbortController | null = null
 let poolController: AbortController | null = null
@@ -246,11 +252,13 @@ let kiroController: AbortController | null = null
 const currentSnapshot = computed(() => snapshot.value)
 const currentGroupQuotas = computed(() => props.memberRoute ? currentSnapshot.value?.group_quotas ?? null : personalQuotas.value)
 const setupRequired = computed(() => !props.homeMode && currentSnapshot.value?.configured === false)
+const accessDenied = computed(() => usageErrorKind.value === 'credential' || usageErrorKind.value === 'forbidden')
 const usageIsStale = computed(() => currentSnapshot.value?.usage_freshness?.cache_status === 'stale')
 const hasUsableUsage = computed(() => {
   const snapshot = currentSnapshot.value
   if (snapshot?.configured !== true) return false
-  return snapshot.stats != null || usageStats.value != null
+  return !!snapshot.section_errors?.trend || !!snapshot.section_errors?.models
+    || snapshot.stats != null || usageStats.value != null
     || (snapshot.trend?.length ?? 0) > 0 || (snapshot.models?.length ?? 0) > 0
 })
 const selectedRangeLabel = computed(() => rangeLabel(rangeSelection.value))
@@ -269,21 +277,28 @@ const dashboardSubtitle = computed(() => {
 const selectedMemberSubject = computed(() => props.memberRoute ? memberRouteSubject.value : null)
 const canRequestQuotaReset = computed(() => !props.memberRoute && (currentGroupQuotas.value?.groups?.length ?? 0) > 0)
 const usageErrorTitle = computed(() => {
+  if (usageErrorKind.value === 'rateLimited') return t('usageDashboard.rateLimited')
+  if (usageErrorKind.value === 'forbidden') return t('usageDashboard.forbidden')
   if (usageErrorKind.value === 'credential') return t('usageDashboard.credentialError')
   if (usageErrorKind.value === 'transient') return t('usageDashboard.transientErrorTitle')
   if (usageErrorKind.value === 'unexpected') return t('usageDashboard.unavailable')
   return ''
 })
 const usageErrorHelp = computed(() => {
+  if (usageErrorKind.value === 'rateLimited') return t('usageDashboard.rateLimitedHelp')
+  if (usageErrorKind.value === 'forbidden') return t('usageDashboard.forbiddenHelp')
   if (usageErrorKind.value === 'credential') return t('usageDashboard.retryHelp')
   if (usageErrorKind.value === 'transient') return t('usageDashboard.transientErrorHelp')
   if (usageErrorKind.value === 'unexpected') return t('usageDashboard.unexpectedErrorHelp')
   return ''
 })
-const showUsageErrorRetry = computed(() => usageErrorKind.value === 'transient' || usageErrorKind.value === 'unexpected')
+const showUsageErrorRetry = computed(() => !!usageErrorKind.value && !accessDenied.value)
 
 function classifyUsageError(error: any): UsageErrorKind {
   const status = error?.response?.status
+  if (status === 429) return 'rateLimited'
+  // The member API returns 404 when the subject leaves the caller's scope.
+  if (status === 401 || status === 403 || (props.memberRoute && status === 404)) return 'forbidden'
   if (status === 409) return 'credential'
   if (typeof status === 'number' && status >= 500) return 'transient'
   return 'unexpected'
@@ -311,17 +326,22 @@ function routeSubjectUserID() {
   return Number.isInteger(subjectUserID) && subjectUserID > 0 ? subjectUserID : null
 }
 
-function abortPersonalRequests() {
+function abortRangeRequests() {
   usageController?.abort()
-  statsController?.abort()
   quotaController?.abort()
-  poolController?.abort()
   kiroController?.abort()
   usageController = null
-  statsController = null
   quotaController = null
-  poolController = null
   kiroController = null
+}
+
+function handleUsageFailure(error: unknown, requestedRange: UsageRangeSelection) {
+  usageErrorKind.value = classifyUsageError(error)
+  const previous = snapshotSelection.value
+  // Retain data only for a retry of the same period with continuing access.
+  if (accessDenied.value || previous.startDate !== requestedRange.startDate || previous.endDate !== requestedRange.endDate) {
+    snapshot.value = null
+  }
 }
 
 function isCanceled(error: any, signal: AbortSignal) {
@@ -337,7 +357,7 @@ function handleRangeSelection(selection: UsageRangeSelection) {
 function loadDashboard(): Promise<void> {
   const requestedRange = rangeSelection.value
   const generation = ++requestGeneration
-  abortPersonalRequests()
+  abortRangeRequests()
   return props.memberRoute
     ? loadMemberDashboard(generation, requestedRange)
     : loadPersonalDashboard(generation, requestedRange)
@@ -349,7 +369,6 @@ async function loadMemberDashboard(generation: number, requestedRange: UsageRang
   usageErrorKind.value = ''
   selectedSubjectSubscriptions.value = []
   usageStats.value = null
-  statsLoading.value = false
   statsError.value = ''
   kiroUsage.value = null
   kiroLoading.value = false
@@ -366,6 +385,8 @@ async function loadMemberDashboard(generation: number, requestedRange: UsageRang
     memberRouteSubject.value = (response.data.data as any)?.subject ?? null
     selectedSubjectSubscriptions.value = (response.data.data as any)?.subject_subscription_groups ?? []
     snapshotSelection.value = requestedRange
+    usageLoading.value = false
+    kiroLoading.value = true
     const creditsResponse = await getTeamUsageSubjectCredits(routeUserID, buildParams(requestedRange)).catch(() => null)
     if (generation !== requestGeneration) return
     const creditsUser = creditsResponse?.data?.data?.users?.[0]
@@ -377,9 +398,50 @@ async function loadMemberDashboard(generation: number, requestedRange: UsageRang
     if (generation !== requestGeneration) return
     memberRouteSubject.value = null
     selectedSubjectSubscriptions.value = []
-    usageErrorKind.value = classifyUsageError(error)
+    handleUsageFailure(error, requestedRange)
   } finally {
-    if (generation === requestGeneration) usageLoading.value = false
+    if (generation === requestGeneration) {
+      usageLoading.value = false
+      kiroLoading.value = false
+    }
+  }
+}
+
+// These current-state reads are independent of the date range. Let an
+// in-flight request finish across range changes instead of restarting it.
+async function loadStats(params: UserUsageDashboardParams) {
+  if (statsController) return
+  const controller = new AbortController()
+  statsController = controller
+  usageStats.value = null
+  statsError.value = ''
+  try {
+    const { data } = (await getUserUsageStats(params, controller.signal)).data
+    if (controller.signal.aborted) return
+    if (data?.available && data.stats) usageStats.value = data.stats
+    else statsError.value = data?.error || 'unavailable'
+  } catch {
+    if (!controller.signal.aborted) statsError.value = 'unavailable'
+  } finally {
+    statsController = null
+  }
+}
+
+async function loadPool(params: UserUsageDashboardParams) {
+  if (poolController) return
+  const controller = new AbortController()
+  poolController = controller
+  poolLoading.value = true
+  personalPoolUsage.value = null
+  try {
+    const { data } = (await getUserUsageGroupPoolUsage(params, controller.signal)).data
+    if (!controller.signal.aborted) personalPoolUsage.value = data?.group_pool_usage ?? null
+  } catch {
+    // A missing response is distinct from a successful idle pool.
+    if (!controller.signal.aborted) personalPoolUsage.value = null
+  } finally {
+    poolController = null
+    poolLoading.value = false
   }
 }
 
@@ -387,21 +449,13 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
   const params = buildParams(requestedRange)
   const nextUsageController = new AbortController()
   const nextQuotaController = new AbortController()
-  const nextPoolController = new AbortController()
   const nextKiroController = new AbortController()
-  const nextStatsController = new AbortController()
   usageController = nextUsageController
-  statsController = nextStatsController
   quotaController = nextQuotaController
-  poolController = nextPoolController
   kiroController = nextKiroController
   usageLoading.value = true
-  statsLoading.value = true
-  usageStats.value = null
-  statsError.value = ''
   quotaLoading.value = true
   personalQuotas.value = null
-  personalPoolUsage.value = null
   kiroUsage.value = null
   kiroLoading.value = true
   usageErrorKind.value = ''
@@ -417,33 +471,10 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
     })
     .catch((error: any) => {
       if (generation !== requestGeneration || isCanceled(error, nextUsageController.signal)) return
-      usageErrorKind.value = classifyUsageError(error)
+      handleUsageFailure(error, requestedRange)
     })
     .finally(() => {
       if (generation === requestGeneration) usageLoading.value = false
-    })
-
-  // The all-time stats read is slow for heavy accounts; keep it off the main
-  // snapshot so the trend and model panels render without it.
-  const statsTask = getUserUsageStats(params, nextStatsController.signal)
-    .then((response) => {
-      if (generation !== requestGeneration || nextStatsController.signal.aborted) return
-      const data = response.data.data
-      if (data?.available && data.stats) {
-        usageStats.value = data.stats
-        statsError.value = ''
-        return
-      }
-      usageStats.value = null
-      statsError.value = data?.error || 'unavailable'
-    })
-    .catch((error: any) => {
-      if (generation !== requestGeneration || isCanceled(error, nextStatsController.signal)) return
-      usageStats.value = null
-      statsError.value = 'unavailable'
-    })
-    .finally(() => {
-      if (generation === requestGeneration) statsLoading.value = false
     })
 
   const quotaTask = getUserUsageGroupQuotas(params, nextQuotaController.signal)
@@ -463,17 +494,6 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
       if (generation === requestGeneration) quotaLoading.value = false
     })
 
-  const poolTask = getUserUsageGroupPoolUsage(params, nextPoolController.signal)
-    .then((response) => {
-      if (generation !== requestGeneration || nextPoolController.signal.aborted) return
-      const pool = response.data.data?.group_pool_usage
-      personalPoolUsage.value = pool?.status === 'ok' && (pool.groups?.length ?? 0) > 0 ? pool : null
-    })
-    .catch((error: any) => {
-      if (generation !== requestGeneration || isCanceled(error, nextPoolController.signal)) return
-      personalPoolUsage.value = null
-    })
-
   const kiroTask = getUserKiroUsage(params, nextKiroController.signal)
     .then((response) => {
       if (generation !== requestGeneration || nextKiroController.signal.aborted) return
@@ -487,7 +507,7 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
       if (generation === requestGeneration) kiroLoading.value = false
     })
 
-  await Promise.allSettled([usageTask, statsTask, quotaTask, poolTask, kiroTask])
+  await Promise.allSettled([usageTask, quotaTask, kiroTask, loadStats(params), loadPool(params)])
 }
 
 async function handleMultiplierConfirm(event: { subjectUserId: number; groupID: string; payload: UpdateTeamUsageRateMultiplierRequest }) {
@@ -536,6 +556,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   requestGeneration++
-  abortPersonalRequests()
+  abortRangeRequests()
+  statsController?.abort()
+  poolController?.abort()
 })
 </script>

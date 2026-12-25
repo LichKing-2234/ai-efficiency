@@ -58,6 +58,8 @@ func TestDeprecatedTeamUsageOverviewRouteIsRemoved(t *testing.T) {
 	}
 
 	for _, path := range []string{
+		"/api/v1/user/team-usage/peers",
+		"/api/v1/user/team-usage/peers/credits",
 		"/api/v1/user/team-usage/summary",
 		"/api/v1/user/team-usage/trend",
 		"/api/v1/user/team-usage/members",

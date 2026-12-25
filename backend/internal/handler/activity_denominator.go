@@ -90,7 +90,11 @@ func (r *activityDenominatorResolver) ResolveDenominator(ctx context.Context, re
 	if err != nil {
 		return activity.V2Denominator{}, err
 	}
-	if !result.Configured || result.Stats == nil || result.Stats.TotalTokens < 0 || result.UsageFreshness == nil || result.UsageFreshness.AsOf.IsZero() || result.UsageFreshness.SourceStatus != "ok" || result.Range.StartDate != request.FromDate || result.Range.EndDate != request.ToDate || result.Range.Timezone != request.Timezone || result.Range.Granularity != "day" {
+	// The denominator is the selected range trend. All-time stats are a separate read.
+	if result == nil || !result.Configured || result.SectionErrors["trend"] != "" || result.Trend == nil {
+		return activity.V2Denominator{}, nil
+	}
+	if result.UsageFreshness == nil || result.UsageFreshness.AsOf.IsZero() || result.UsageFreshness.SourceStatus != "ok" || result.Range.StartDate != request.FromDate || result.Range.EndDate != request.ToDate || result.Range.Timezone != request.Timezone || result.Range.Granularity != "day" {
 		return activity.V2Denominator{}, nil
 	}
 	var totalTokens int64

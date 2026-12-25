@@ -70,8 +70,14 @@ usage (`/user/usage/group-pool-usage`) have a shared auxiliary read model
 (`personal_group_quotas`, `personal_group_pool_usage`) keyed by provider and
 configuration version, actor, relay user, binding version, and (for quotas) the
 requested window. Entries are fresh for 60 seconds and servable as stale for 15
-minutes, refresh single-flight with stale-if-error, and never cache an origin
-failure as a value. Pool usage is current state, so its key omits the window.
+minutes after the fresh window. All-time stats are fresh for five minutes and
+eligible for fallback for another hour. These reads collapse identical
+in-flight loads within a process and never cache an origin failure as a
+value. Pool usage and all-time stats are current state, so their keys omit
+the window. Both continue across browser date changes when still pending.
+The dashboard cache validates the range trend and models independently of
+the optional all-time stats. A missing or failed section cannot replace a
+complete generation.
 
 A cache may be fresh-only or may define a soft and hard freshness window. A
 stale value is returned only when its owning contract permits stale-if-error,
@@ -124,6 +130,21 @@ deadline, two seconds by default. The response always reports each check:
 Redis is non-critical because normal cache-backed reads have authoritative
 fallbacks. The optional Team Usage worker is not a readiness dependency.
 
+## Team Overview cold reads
+
+On a prewarm miss, the shared authorized Relay fallback starts the batch
+statistics and range trend reads concurrently. It retains the trend limit
+of 10 seconds. The shared origin has a 16-second refresh deadline and the
+outer snapshot 29 seconds, allowing time for mapping, prewarm lookup and
+Redis operations within the default 35-second HTTP request. A caller can
+cancel its wait independently. The authorized roster and source keys
+remain unchanged.
+
+A transient trend error does not replace a good summary, member,
+organization or trend snapshot with missing totals. When there is no usable
+same-scope, same-window snapshot, available partial data can be returned
+without caching it as a successful refresh. A retry can recover immediately.
+
 ## Frontend Loading
 
 API calls remain in `frontend/src/api`; stores and domain composables own shared
@@ -139,8 +160,14 @@ Page loading follows these rules:
   loading, success, empty, stale, and error states.
 - Each replaceable request branch has cancellation or a generation guard so an
   older response cannot overwrite a newer range, filter, route, or subject.
+- Team Overview waits for access discovery before starting either peer or
+  representative usage reads. Peer Token and Credits requests start together
+  only on that tab. A date change cancels both, and a scope rejection clears
+  both even if the sibling request succeeds later. Concurrent cold reads of
+  the same Relay directory share a bounded fetch, including failures.
+  Canceled callers can stop waiting without canceling other callers.
 - The personal usage dashboard imports only the organization account list for
-  the team tab visibility check. Team account actions, including Relay name
+  the team account visibility check. Team account actions, including Relay name
   sync, load with the account UI.
 - Chart and other heavy modules load behind async boundaries when their data is
   usable. Hidden Settings sections and unopened queues do not issue requests.

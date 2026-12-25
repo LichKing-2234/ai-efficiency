@@ -10,6 +10,8 @@ import type {
   TeamUsageOrganizationParams,
   TeamUsageOrganizationResponse,
   TeamUsageOverviewParams,
+  TeamUsagePeer,
+  TeamUsagePeerCredits,
   TeamCredits,
   TeamUsageSummaryResponse,
   TeamUsageTrendResponse,
@@ -21,6 +23,18 @@ import type {
 
 export function getTeamUsageScope() {
   return client.get<ApiResponse<TeamUsageScopeResponse>>('/user/team-usage/scope')
+}
+
+export function getTeamUsagePeers(params: TeamUsageOverviewParams, signal: AbortSignal) {
+  return client.get<ApiResponse<{ items: TeamUsagePeer[] }>>('/user/team-usage/peers', {
+    params, signal, timeout: 45000,
+  })
+}
+
+export function getTeamUsagePeerCredits(params: TeamUsageOverviewParams, signal: AbortSignal) {
+  return client.get<ApiResponse<{ items: TeamUsagePeerCredits[] }>>('/user/team-usage/peers/credits', {
+    params, signal, timeout: 45000,
+  })
 }
 
 export function listTeamUsageSubjects(params?: { q?: string; page?: number; page_size?: number }) {
