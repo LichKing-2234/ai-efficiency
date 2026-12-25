@@ -54,12 +54,12 @@ func (s *Service) ResetGuides(ctx context.Context, provider *ent.RelayProvider, 
 			continue
 		}
 		credential, name := ownerEmails(account)
-		for _, group := range account.Groups {
-			if !wanted[group.ID] {
+		for _, groupID := range account.GroupIDs {
+			if !wanted[groupID] {
 				continue
 			}
-			if guides[group.ID] == nil {
-				guides[group.ID] = &ResetGuide{Enabled: s.options.MutationsEnabled, Owners: []ResetOwner{}}
+			if guides[groupID] == nil {
+				guides[groupID] = &ResetGuide{Enabled: s.options.MutationsEnabled, Owners: []ResetOwner{}}
 			}
 			for _, email := range []string{credential, name} {
 				if email == "" {
@@ -68,7 +68,7 @@ func (s *Service) ResetGuides(ctx context.Context, provider *ent.RelayProvider, 
 				if byEmail[email] == nil {
 					byEmail[email] = make(map[int64]string)
 				}
-				byEmail[email][group.ID] = mergeCreditStatus(byEmail[email][group.ID], account.ResetCredits, now)
+				byEmail[email][groupID] = mergeCreditStatus(byEmail[email][groupID], account.ResetCredits, now)
 			}
 		}
 	}
@@ -79,9 +79,13 @@ func (s *Service) ResetGuides(ctx context.Context, provider *ent.RelayProvider, 
 	for email := range byEmail {
 		emails = append(emails, email)
 	}
+	// BTRIM defaults to ASCII space only. Use the Unicode whitespace set of
+	// strings.TrimSpace so this prefilter agrees with the owner console.
+	const whitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 	owners, err := s.client.User.Query().Where(func(q *sql.Selector) {
 		q.Where(sql.P(func(b *sql.Builder) {
-			b.WriteString("LOWER(BTRIM(").Ident(q.C(user.FieldEmail)).WriteString(")) IN (").Args(emails...).WriteString(")")
+			b.WriteString("LOWER(BTRIM(").Ident(q.C(user.FieldEmail)).Comma().Arg(whitespace).
+				WriteString(")) IN (").Args(emails...).WriteString(")")
 		}))
 	}).Select(user.FieldID, user.FieldUsername, user.FieldEmail, user.FieldRelayDisabledAt).All(ctx)
 	if err != nil {
@@ -127,8 +131,8 @@ func mergeCreditStatus(previous string, credits *relay.OwnerAccountResetCredits,
 	if credits.Available > 0 && slices.ContainsFunc(credits.ExpiresAt, now.Before) {
 		return "available"
 	}
-	if previous == "unknown" {
-		return previous
+	if previous == "unknown" || credits.IncompleteExpiry {
+		return "unknown"
 	}
 	return "none"
 }

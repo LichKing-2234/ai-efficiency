@@ -100,6 +100,21 @@ func TestReadGroupRangeUsageReturnsNilWhenEveryReadFails(t *testing.T) {
 	}
 }
 
+func TestMergeSubscriptionProgressPreservesUnreportedWindowsAndExplicitZero(t *testing.T) {
+	day, zero := 7.25, 0.0
+	base := userSubscriptionFromSub2API(sub2apiUserSubscription{DailyUsageUSD: &day})
+	progress := userSubscriptionFromSub2API(sub2apiUserSubscription{WeeklyUsageUSD: &zero})
+	got := mergeSubscriptionProgress(base, progress)
+	if got.DailyUsageMissing || got.DailyUsageUSD != day || got.WeeklyUsageMissing ||
+		got.WeeklyUsageUSD != 0 || !got.MonthlyUsageMissing {
+		t.Fatalf("unexpected usage after partial progress: %+v", got)
+	}
+	overridden := mergeSubscriptionProgress(got, userSubscriptionFromSub2API(sub2apiUserSubscription{DailyUsageUSD: &zero}))
+	if overridden.DailyUsageMissing || overridden.DailyUsageUSD != 0 {
+		t.Fatal("explicit zero must replace previous daily usage")
+	}
+}
+
 func TestUserSubscriptionFromSub2APIMapsWindowStarts(t *testing.T) {
 	daily := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
 	weekly := time.Date(2026, 12, 4, 9, 19, 4, 0, time.UTC)

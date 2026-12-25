@@ -49,6 +49,7 @@ type sub2apiOwnerAccount struct {
 	Schedulable      bool                           `json:"schedulable"`
 	RateLimitResetAt *time.Time                     `json:"rate_limit_reset_at"`
 	ParentAccountID  *int64                         `json:"parent_account_id"`
+	GroupIDs         []int64                        `json:"group_ids"`
 	Groups           []sub2apiOwnerAccountGroup     `json:"groups"`
 	AccountGroups    []sub2apiOwnerAccountGroupLink `json:"account_groups"`
 	Credentials      struct {
@@ -159,6 +160,7 @@ func projectOwnerAccount(item sub2apiOwnerAccount) (OwnerAccount, error) {
 		Schedulable:      item.Schedulable,
 		RateLimitedUntil: utcTimePtr(item.RateLimitResetAt),
 		Groups:           projectOwnerAccountGroups(item),
+		GroupIDs:         ownerAccountGroupIDs(item),
 	}
 	autoReset, err := decodeOwnerAccountAutoResetCreditEnabled(item.Extra.AutoResetCreditEnabled)
 	if err != nil {
@@ -170,6 +172,24 @@ func projectOwnerAccount(item sub2apiOwnerAccount) (OwnerAccount, error) {
 	account.ResetCredits = decodeOwnerAccountResetCreditsSnapshot(item.Extra.ResetCreditsSnapshot)
 	account.Referral = decodeOwnerAccountReferralSnapshot(item.Extra.ReferralSnapshot)
 	return account, nil
+}
+
+// Membership follows the explicit relationships first, independently of what
+// can be named in the console. Some Relay responses only embed groups.
+func ownerAccountGroupIDs(item sub2apiOwnerAccount) []int64 {
+	if len(item.AccountGroups)+len(item.GroupIDs)+len(item.Groups) == 0 {
+		return nil
+	}
+	links := make([]int64, 0, len(item.AccountGroups))
+	for _, link := range item.AccountGroups {
+		links = append(links, link.GroupID)
+	}
+	if len(links) == 0 && len(item.GroupIDs) == 0 {
+		for _, group := range item.Groups {
+			links = append(links, group.ID)
+		}
+	}
+	return positiveUniqueGroupIDs(links, item.GroupIDs)
 }
 
 // projectOwnerAccountGroups resolves group names from the embedded group objects.
@@ -314,24 +334,29 @@ func decodeOwnerAccountResetCreditsSnapshot(raw json.RawMessage) *OwnerAccountRe
 // such a credit could spend one that is already gone.
 func projectOwnerAccountResetCredits(availableCount int, expiresAt []string, now time.Time) *OwnerAccountResetCredits {
 	if availableCount <= 0 {
-		return &OwnerAccountResetCredits{}
+		return &OwnerAccountResetCredits{IncompleteExpiry: availableCount < 0}
 	}
+	incomplete := len(expiresAt) < availableCount
 	live := make([]time.Time, 0, len(expiresAt))
 	for _, raw := range expiresAt {
 		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
-		if err != nil || !parsed.After(now) {
+		if err != nil {
+			incomplete = true
+			continue
+		}
+		if !parsed.After(now) {
 			continue
 		}
 		live = append(live, parsed.UTC())
 	}
 	available := min(availableCount, len(live))
 	if available == 0 {
-		return &OwnerAccountResetCredits{}
+		return &OwnerAccountResetCredits{IncompleteExpiry: incomplete}
 	}
 	sort.Slice(live, func(i, j int) bool { return live[i].Before(live[j]) })
 	// Keep the reported expiries in step with the clamped count so a caller never
 	// sees more credit details than credits it may consume.
-	return &OwnerAccountResetCredits{Available: available, ExpiresAt: live[:available]}
+	return &OwnerAccountResetCredits{Available: available, ExpiresAt: live[:available], IncompleteExpiry: incomplete}
 }
 
 // sub2apiReferralSnapshot is the persisted invitation eligibility snapshot.

@@ -35,17 +35,19 @@ const options = computed(() => props.groups.map(group => {
     const used = group[`${period}_usage_usd`]
     const limit = group[`${period}_limit_usd`]
     const limited = limit != null && Number.isFinite(limit) && limit > 0
-    const hasUsage = Number.isFinite(used) && used >= 0
+    const hasUsage = used != null && Number.isFinite(used) && used >= 0
     const remaining = limited && hasUsage ? Math.max(0, limit - used) : null
     const ratio = limited && hasUsage ? used / limit : null
+    // Decimal amounts exactly at 80% can divide to one ULP below it (9.6 / 12).
+    const sufficient = ratio !== null && nearLimit - ratio > Number.EPSILON
     return {
       period,
       limited,
       label: t(`quotaReset.${period}`),
       amounts: `${hasUsage ? amount(used) : '—'} / ${limited ? amount(limit) : t('quotaReset.unlimited')}`,
       remaining: remaining == null ? '—' : remaining === 0 ? t('quotaReset.exhausted') : amount(remaining),
-      sufficient: ratio !== null && ratio < nearLimit,
-      color: remaining === 0 ? 'text-red-600' : ratio !== null && ratio >= nearLimit ? 'text-amber-700' : '',
+      sufficient,
+      color: remaining === 0 ? 'text-red-600' : ratio !== null && !sufficient ? 'text-amber-700' : '',
     }
   })
   return { ...group, windows, limits: windows.filter(window => window.limited) }

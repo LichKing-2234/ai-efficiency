@@ -13,6 +13,83 @@ import (
 	"github.com/ai-efficiency/backend/internal/relayruntime"
 )
 
+func TestQuotaResetOptionsPreserveUnreportedUsage(t *testing.T) {
+	env := setupOwnerAccountEnv(t, nil)
+	env.alice.Update().SetRelayUserID(1001).SaveX(context.Background())
+	env.upstream.subscriptions = []map[string]any{{
+		"user_id": 1001, "group_id": 5, "status": "active",
+		"group": map[string]any{
+			"id": 5, "name": "Group Alpha", "platform": "openai",
+			"daily_limit_usd": 10, "weekly_limit_usd": 80, "monthly_limit_usd": 200,
+		},
+		"daily_usage_usd": 0, "monthly_usage_usd": nil,
+	}}
+	response := env.request(http.MethodGet, "/api/v1/user/quota-reset/options", nil, env.aliceAuth)
+	group := env.data(t, response)["groups"].([]any)[0].(map[string]any)
+	for key, want := range map[string]any{"daily_usage_usd": float64(0), "weekly_usage_usd": nil, "monthly_usage_usd": nil} {
+		if got, present := group[key]; !present || got != want {
+			t.Errorf("%s = %v (present %v), want %v", key, got, present, want)
+		}
+	}
+}
+
+func TestQuotaResetOptionsOwnerDirectoryEdgeCases(t *testing.T) {
+	for _, tt := range []struct {
+		name, credits string
+		modify        func(map[string]any)
+	}{
+		{"bare group ids", "available", func(account map[string]any) {
+			delete(account, "groups")
+			delete(account, "account_groups")
+			account["group_ids"] = []int{5, 5, 0}
+		}},
+		{"link without display name", "available", func(account map[string]any) {
+			delete(account, "groups")
+			account["account_groups"] = []any{map[string]any{"group_id": 5}}
+		}},
+		{"group without display name", "available", func(account map[string]any) {
+			delete(account, "account_groups")
+			account["groups"] = []any{map[string]any{"id": 5}}
+		}},
+		{"invalid expiry", "unknown", func(account map[string]any) {
+			ownerAccountResetCredits(account, 1, "unparseable")
+		}},
+		{"missing expiry", "unknown", func(account map[string]any) {
+			account["extra"].(map[string]any)["codex_reset_credit_snapshot"] = map[string]any{"available_count": 1}
+		}},
+		{"expired", "none", func(account map[string]any) {
+			ownerAccountResetCredits(account, 1, "2000-01-01T00:00:00Z")
+		}},
+		{"zero overrides stale details", "none", func(account map[string]any) {
+			account["extra"].(map[string]any)["codex_reset_credit_snapshot"].(map[string]any)["available_count"] = 0
+		}},
+		{"trim local address", "available", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := setupOwnerAccountEnv(t, nil)
+			u := env.alice.Update().SetRelayUserID(1001)
+			if tt.modify == nil {
+				u.SetEmail("\tALICE@example.com\u00a0")
+			}
+			u.SaveX(context.Background())
+			env.upstream.subscriptions = []relay.UserSubscription{{
+				UserID: 1001, GroupID: 5, Status: "active", Group: &relay.Group{ID: 5, Name: "Group Alpha", Platform: "openai"},
+			}}
+			account := ownerAccountWire(11, "Example", "alice@example.com", "openai", "oauth")
+			if tt.modify != nil {
+				tt.modify(account)
+			}
+			env.upstream.setAccounts(account)
+			response := env.request(http.MethodGet, "/api/v1/user/quota-reset/options", nil, env.aliceAuth)
+			group := env.data(t, response)["groups"].([]any)[0].(map[string]any)
+			want := map[string]any{"enabled": true, "owners": []any{map[string]any{"name": "alice", "self": true, "credits": tt.credits}}}
+			if !reflect.DeepEqual(group["owner_reset"], want) {
+				t.Fatalf("owner guidance = %v, want %v", group["owner_reset"], want)
+			}
+		})
+	}
+}
+
 func TestQuotaResetOptionsLimitOwnerGuidanceToSubscribedGroups(t *testing.T) {
 	env := setupOwnerAccountEnv(t, nil)
 	env.alice.Update().SetRelayUserID(1001).SaveX(context.Background())

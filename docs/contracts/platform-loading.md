@@ -92,8 +92,10 @@ version and bounded cache/client lifetime when that notification is missed.
 Both request buttons load the dialog and current subscription options on
 click. The optional owner lookup for unlimited OpenAI subscriptions has a
 two-second total budget. It shares the five-minute owner directory cache and
-in-flight load. An expired directory cannot supply subscriber guidance after
-a failed reload. The ordinary owner console retains its own fallback. A
+in-flight load within the same directory generation. After invalidation,
+new readers cannot join an earlier load or reuse its late result. An expired
+directory cannot supply subscriber guidance after a failed reload. The
+ordinary owner console retains its own fallback. A
 guidance failure leaves quota facts and limited-group applications usable.
 
 ## Request and Dependency Budgets

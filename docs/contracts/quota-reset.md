@@ -25,8 +25,11 @@ Opening it fetches `GET /api/v1/user/quota-reset/options`. The response includes
 active subscriptions for the bound Relay user with a positive group ID and a
 matching group record, including groups without limits. The picker shows used
 and maximum amounts for each limited period. The selection shows all three
-windows and their remaining amounts. Only when every limited window is below
-80% used does the dialog suggest waiting. The suggestion never blocks creation.
+windows and their remaining amounts. A missing or null Relay usage value stays
+null in the options response. The dialog shows a dash for that window's usage
+and remaining balance. An explicit zero still means unused. The dialog suggests
+waiting only when every limited window has known usage strictly below 80%,
+including for fractional amounts. The suggestion never blocks creation.
 
 Unlimited groups remain selectable for guidance. They have no reason field
 and cannot be submitted. Request creation verifies the Relay user, group

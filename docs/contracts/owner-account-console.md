@@ -39,17 +39,23 @@ self-service claim.
 
 The [reset options](./quota-reset.md#request-creation) read supplies the
 requester's unlimited OpenAI group IDs to the owner service in one batch.
-The service matches active, non-shadow OpenAI OAuth accounts by group ID,
-then matches both owner email sources against enabled local users. It emits
+The service matches active, non-shadow OpenAI OAuth accounts by group ID.
+It uses explicit account-group relations first, then flat group IDs, then
+embedded groups. A missing group name does not remove the relationship.
+The console still omits unnamed group labels. Both owner email sources are
+matched against enabled local users after trimming whitespace and folding case.
+The response contains
 one entry per matched owner in each group, with the local username (local
 part only for email-shaped usernames), `self` and `credits`. It never publishes
 account identifiers, email addresses, balances or expiry details to subscribers.
 
 A positive reset-credit count and an unexpired credit on any matching
 account yield `available`. An explicit zero takes precedence over leftover
-expiry details. Without an available credit, a missing snapshot or count
-yields `unknown`. Known empty or expired snapshots yield `none`. Codex
-credit balances play no part in that check.
+expiry details. Without a verified live credit, a missing snapshot, missing
+or negative count, or incomplete or invalid expiry details for a positive
+count yield `unknown`. The owner can check the account in that case.
+Known empty or fully expired snapshots yield `none`. Unverified credits
+cannot be spent. Codex credit balances play no part in that check.
 The guide also reports whether mutations are enabled. An empty owner list
 means no eligible local owner matched. A directory or lookup error yields
 `unavailable` with no owners. These display facts grant no owner permissions

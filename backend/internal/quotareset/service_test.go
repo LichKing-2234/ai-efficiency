@@ -80,8 +80,8 @@ func TestOptionsIncludeUnlimitedGroupsButExcludeInvalidOrInactiveSubscriptions(t
 	if want := []string{"44", "46", "42", "45", "43"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("option group IDs = %#v, want %#v", got, want)
 	}
-	if options.Groups[2].DailyUsageUSD != 10 || options.Groups[2].DailyLimitUSD != nil ||
-		options.Groups[3].WeeklyUsageUSD != 20 || *options.Groups[3].WeeklyLimitUSD != 20 {
+	if options.Groups[2].DailyUsageUSD == nil || *options.Groups[2].DailyUsageUSD != 10 || options.Groups[2].DailyLimitUSD != nil ||
+		options.Groups[3].WeeklyUsageUSD == nil || *options.Groups[3].WeeklyUsageUSD != 20 || *options.Groups[3].WeeklyLimitUSD != 20 {
 		t.Fatalf("missing subscription usage or limits: %+v", options.Groups)
 	}
 	_, err = svc.CreateRequest(ctx, CreateRequestInput{RequesterUserID: requester.ID, GroupID: "51", Reason: "Test"})

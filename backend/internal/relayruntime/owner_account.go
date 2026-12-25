@@ -27,8 +27,8 @@ type ownerAccountDirectoryKey struct {
 	platform             string
 }
 
-func (k ownerAccountDirectoryKey) flightKey() string {
-	return fmt.Sprintf("%d\x00%d\x00%s", k.providerID, k.configurationVersion, k.platform)
+func (k ownerAccountDirectoryKey) flightKey(generation int64) string {
+	return fmt.Sprintf("%d\x00%d\x00%d\x00%s", k.providerID, k.configurationVersion, generation, k.platform)
 }
 
 type ownerAccountDirectoryEntry struct {
@@ -112,7 +112,9 @@ func (m *Manager) loadOwnerAccounts(ctx context.Context, key ownerAccountDirecto
 	generation := m.ownerAccountGeneration[key.providerID]
 	m.mu.RUnlock()
 
-	accounts, err := m.ownerAccountFlights.Do(ctx, key.flightKey(), m.options.DirectoryLoadTimeout, func(loadCtx context.Context) ([]relay.OwnerAccount, error) {
+	// The store guard protects the cache. The flight key also protects new
+	// readers from joining a directory load started before invalidation.
+	accounts, err := m.ownerAccountFlights.Do(ctx, key.flightKey(generation), m.options.DirectoryLoadTimeout, func(loadCtx context.Context) ([]relay.OwnerAccount, error) {
 		loaded, err := directory.ListOwnerAccounts(loadCtx, key.platform)
 		if err != nil {
 			return nil, err
@@ -193,6 +195,9 @@ func cloneOwnerAccounts(accounts []relay.OwnerAccount) []relay.OwnerAccount {
 	for index := range out {
 		if out[index].Groups != nil {
 			out[index].Groups = append([]relay.OwnerAccountGroup(nil), out[index].Groups...)
+		}
+		if out[index].GroupIDs != nil {
+			out[index].GroupIDs = append([]int64(nil), out[index].GroupIDs...)
 		}
 	}
 	return out

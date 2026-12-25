@@ -91,6 +91,11 @@ An explicit API-key quota wins. Otherwise a subscription group uses the
 selected subscription window; a non-subscription group may expose its group
 limit without inventing used values.
 
+When merging a subscription with its progress response, an omitted or null
+usage field leaves the corresponding base window unchanged. An explicit zero
+replaces the prior amount. The [reset picker](./quota-reset.md#request-creation)
+also preserves unknown usage when no amount was reported.
+
 The dashboard range maps to subscription enforcement windows:
 
 | AI Usage selection | Subscription window |

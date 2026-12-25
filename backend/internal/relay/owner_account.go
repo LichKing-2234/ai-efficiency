@@ -29,6 +29,9 @@ type OwnerAccount struct {
 	// RateLimitedUntil is the upstream rate-limit reset time, when one is known.
 	RateLimitedUntil *time.Time
 	Groups           []OwnerAccountGroup
+	// GroupIDs retains membership for reset guidance even when Relay omits
+	// display names. It must never become a list of numeric labels in the console.
+	GroupIDs []int64 `json:"-"`
 	// UsageUpdatedAt is the Codex usage snapshot timestamp. Usage reads report
 	// request time instead, so this is the only usable freshness signal; a nil
 	// value means the observation time is unknown.
@@ -61,6 +64,9 @@ type OwnerAccountCredits struct {
 type OwnerAccountResetCredits struct {
 	Available int
 	ExpiresAt []time.Time
+	// IncompleteExpiry distinguishes an unverified count from a known empty
+	// snapshot. It never increases the number of spendable credits.
+	IncompleteExpiry bool `json:"-"`
 }
 
 // OwnerAccountReferral is the invitation eligibility snapshot attached to an
