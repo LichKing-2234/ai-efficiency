@@ -109,6 +109,7 @@ def compile_inputs(root, repo, source, adapter, references, originals):
     directory_keys = directory_plan.bind(oracle["directory"], rows["candidate"])
     requirement = dict(description=oracle["description"], oracle=suite)
     red = dict(oracle["red"], index=previous["index"])
+    digest(red["defect"])
     baseline = [r for r in rows["candidate"] if all(r[k] == red[k] for k in ("case", "step"))]
     require(len(baseline) == 1, "wrong-red-comparison")
     control = dict(plan["control"], version=2, repository_id=public_order.REPOSITORY_ID,

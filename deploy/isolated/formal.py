@@ -127,6 +127,10 @@ def bind_suite(suite, plans, executor):
     actual = [(case, step, "read" if name in READS else "write")
               for (case, step), (name, _) in bindings.items()]
     require(suite["executor"] == executor and expected == actual, "wrong-application-suite")
+    for case in suite["cases"]:
+        for step in case["steps"]:
+            if "number" in bindings[case["id"], step["id"]][1]:
+                digest(step["expect"])
     promoted = program(plans["promoted"])
     require(set(promoted) == {(key, sign) for key in suite["requirements"]
                              for sign in ("positive", "negative", "side_effects")}, "incomplete-site-coverage")

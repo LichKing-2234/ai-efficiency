@@ -8,6 +8,7 @@ from isolated import actions, evidence, field, interaction as ui, probe as a, re
 
 
 KEY = "3" * 64
+VERSION = dict(commit="6"*40, version="test-version")
 
 
 def settings(data):
@@ -23,6 +24,11 @@ def fixture_reply(path, cat, data, *, denied=False):
                                         role="user" if denied else "admin"))
     if denied:
         return dict(code=403)
+    if path == a.VERSION:
+        return dict(code=200, data=dict(version=VERSION))
+    if path == a.READY:
+        return dict(status="ready", version=VERSION, checks=[dict(name=k, status="up")
+                                                           for k in ("database", "redis", "relay")])
     u = urlsplit(path)
     query = parse_qs(u.query)
     if u.path == a.CONFIGS:
@@ -42,10 +48,13 @@ def fixture_reply(path, cat, data, *, denied=False):
 
 
 def state(params, **more):
+    signals = dict(details=[], page_ms=1000, x=0, y=0, list=None, active=None, options=[], messages=[],
+                   alerts=[], diagnostic=None, approver=None, following=None)
     return dict(focused=None, focused_tag="BODY", focused_next=False, label="sample", pager=None, query=None,
                 open=None, options=[], disabled=None, save=None, diagnostics=None, choices=[], rows=[],
                 errors=[], width=params["width"], height=params["height"], scroll=params["width"],
-                boxes=[], section=1, errorText=None, selected=None, fullChoices=[], entry=1, address="/settings") | more
+                boxes=[], surfaces=[], signals=signals, section=1, errorText=None, selected=None, fullChoices=[],
+                entry=1, address="/settings") | more
 
 
 def raw(rows):
@@ -54,7 +63,7 @@ def raw(rows):
 
 class Stream:
     def __init__(self, n, site=SITE, key=KEY):
-        self.probe, self.p = scenarios.recipe(n, fingerprint(["sample", n]))
+        self.probe, self.p = scenarios.recipe(n, fingerprint("example-"+str(n)))
         self.n, self.cat, self.site = n, a.Directory(site), site
         self.rows, self.trace, self.db = [], [], self.data()
         self.key = key
@@ -81,7 +90,9 @@ class Stream:
         self.emit("state", point=label, state=self.snapshot())
 
     def snapshot(self):
-        return state(self.p, query=self.query, address="/admin/users" if self.n == 11 else "/settings")
+        view = state(self.p, query=self.query, address="/admin/users" if self.n == 11 else "/settings")
+        view["signals"]["page_ms"] = self.tick
+        return view
 
     def exchange(self, path, method="GET", body=None, hold=False):
         u = urlsplit(path)
@@ -120,7 +131,7 @@ class Stream:
     def direct(self, path):
         rid = self.emit("service", method="GET", channel="api", path=path)
         data = fixture_reply(path, self.cat, self.db, denied=self.n == 24)
-        status = data["code"]
+        status = data.get("code", 200)
         self.emit("response", request=rid, status=status, **({} if path == a.ME else a.body_fact(path, a.encode(data))))
         if path == a.ME:
             self.emit("principal", user=data["data"]["id"], role=data["data"]["role"])
@@ -179,7 +190,7 @@ class Stream:
         self.emit("navigate", path=destination)
         self.navigation(destination, "navigate")
         for i, step in enumerate(ui.steps(self.p)):
-            self.emit("action", index=i, name=step)
+            self.emit("action", index=i, name=step, page_ms=self.tick)
             self.perform(step)
             self.emit("view", index=i, name=step, state=self.snapshot(),
                       tick=self.tick if self.n in (3, 4) else None)
@@ -195,6 +206,8 @@ class Stream:
 
     def dom(self, target, kind="click", key=None, touch=False, next_button=False):
         self.emit("dom", input_type=kind, key=key, target=target, trusted=True, at_us=self.time, next=next_button,
+                  tag="INPUT" if kind == "input" else "BUTTON", role=None, related=None, related_tag=None,
+                  page_ms=self.tick, value=self.query if kind == "input" else None,
                   pointer="mouse" if kind == "pointerdown" else None,
                   **(dict(x=2, y=2) if kind == "pointerdown" else {}))
 
@@ -338,17 +351,17 @@ class Stream:
 
 class Observed(unit.Offline):
     def test_contradictions_survive_recomputed_vector_and_transport_hashes(self):
-        for n, problem in ((210, "old-put"), (210, "notice-change"), (211, "wrong-touch"),
-                           (12, "missing-revisit"), (28, "no-selection"), (5, "foreign-state"),
+        for n, problem in ((210, "wrong-put-source"), (210, "notice-change"), (211, "wrong-touch"),
+                           (12, "missing-revisit"), (28, "wrong-source"), (5, "foreign-state"),
                            (2, "unexpected-input"), (27, "wrong-context")):
             with self.subTest(n=n, problem=problem):
                 s = Stream(n)
                 s.check()
-                if problem == "old-put":
+                if problem == "wrong-put-source":
                     rid = s.row("put-response")["request"]
                     for e in s.rows:
                         if e.get("request") == rid and "body" in e:
-                            e.update(a.body_fact(a.CONFIGS, canonical(settings(s.data()))))
+                            e.update(a.body_fact(a.CONFIGS, canonical(settings(s.data(switch=True)))))
                 elif problem == "notice-change":
                     rid = [e["seq"] for e in s.rows if e.get("path") == a.NOTIFY][-1]
                     s.rows[rid].update(sha="sha256:"+"b"*64)
@@ -356,11 +369,11 @@ class Observed(unit.Offline):
                     s.replace("dom", pointer="mouse")
                 elif problem == "missing-revisit":
                     next(e for e in s.rows if e.get("point") == "revisit")["point"] = "replay"
-                elif problem == "no-selection":
+                elif problem == "wrong-source":
                     self.assertTrue(any(e.get("path") == a.CANDIDATES for e in s.rows))
                     for e in s.rows:
                         if e.get("path") == a.CANDIDATES and e["event"] == "service":
-                            e["query"] = a.candidates(10, s.cat.dept(101)).split("?")[1]
+                            e["query"] = a.candidates(11, s.cat.dept(101)).split("?")[1]
                             s.trace[-1]["query"] = parse_qs(e["query"])
                 elif problem == "foreign-state":
                     s.replace("view", state=state(s.p, address="/admin/users"))

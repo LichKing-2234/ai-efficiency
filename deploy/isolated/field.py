@@ -10,7 +10,7 @@ from pathlib import Path
 from delivery.common import Blocked, MAX_AGE, decode, digest, fields, fingerprint, require, sha256
 from delivery.flow import directory, frame, raw_file
 
-from . import formal, policy, preparation, refs, store
+from . import business, formal, policy, preparation, refs, store
 from .actions import Station, driver_exit, select_probe, unaffected
 from .capacity import backing_identity
 from .evidence import check_capture
@@ -138,7 +138,7 @@ def read_original(ctx, facts, station, instance):
             and before.intent["actor"] != facts.intent["actor"] and recorded["instance"] == fingerprint(instance)
             and task["instance"] == instance["id"], "non-replayable")
     probe, params = select_probe(station.s, task, ctx.bindings["candidate"])
-    require(probe.startswith("api.") and recorded["probe"] == probe, "non-replayable")
+    require("number" not in params and probe.startswith("api.") and recorded["probe"] == probe, "non-replayable")
     raw, result = before.raw("events"), before.get("response")
     counts = check_capture(raw, before.key[7:], probe, params, result, site=ctx.site["local"]["name"])
     require(counts == before.get("counts") and counts["put"] == counts["unconfirmed"] == 0
@@ -178,7 +178,9 @@ def measurement(ctx, facts, station, verify):
     data.update(evidence=facts.index[record], actual=None, outcome="unknown")
     if "failure" not in result:
         require(type(result["vector"]) is dict and result["vector"], "missing-isolated-facts")
-        data.update(outcome="observed", actual=fingerprint(result["vector"]))
+        actual = (business.confirmed(ctx, facts, probe, params, facts.key[7:]) if "number" in params
+                  else fingerprint(result["vector"]))
+        data.update(outcome="observed", actual=actual)
     return data
 
 
@@ -188,7 +190,7 @@ def measurement_record(result):
 
 def measurement_proof(facts):
     names = ["before", "measurement", "response", "events", "counts"]
-    names.extend(k for k in ("directory-step", "driver-exit") if k in facts.index)
+    names.extend(k for k in ("directory-step", "driver-exit", "business") if k in facts.index)
     if "write-audit" in facts.index:
         names.extend(("witness-before", "witness-after", "write-audit"))
     return {key: facts.index[key] for key in names}
@@ -232,6 +234,7 @@ def directory_step(ctx, facts, instance):
         observed = prior.get("response")
         require("failure" not in observed and check_capture(prior.raw("events"), prior.key[7:], op, params,
                 observed, site=ctx.site["local"]["name"]) == prior.get("counts"), "unobserved-directory-step")
+        business.confirmed(ctx, prior, op, params, prior.key[7:])
         latest = prior
     return current
 
@@ -350,6 +353,9 @@ def execute(ctx, facts):
             facts.save("directory-step", directory_step(ctx, facts, instance))
         station.measure(instance, inspection(ctx, facts), ctx.args)
         facts.save("after-inventory", unaffected(station.machine, baseline, groups, builder=builder))
+        if fresh and "failure" not in facts.get("response"):
+            record = facts.get("measurement")
+            business.confirmed(ctx, facts, record["probe"], record["parameters"], facts.key[7:], collect=True)
         facts.save(measurement_record(facts.get("response")), measurement_proof(facts))
 
 

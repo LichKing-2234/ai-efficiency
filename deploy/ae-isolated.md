@@ -225,7 +225,7 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 
 独立角色按以下格式冻结业务输入，测量端不读取判据文件。
 
-1. `requirement.json={description,oracle}`。`description` 去掉两端空白后为 1 至 32768 个字符。各 ID 和需求的 `expect` 为 1 至 512 个可打印字符，不能全是空白。`oracle={executor,requirements,cases}`，`executor=policy.executor(adapter,"candidate",bindings.candidate)`，即 `fingerprint({adapter,slot:"candidate",bindings:bindings.candidate})`。`requirements` 以需求 ID 为键，每项 `{expect,positive,negative}` 为判据文字、非空正例 ID 数组、非空反例 ID 数组。全部 case 恰好归属一次。`cases` 是 `{id,steps}` 的有序数组，`steps` 为 `{id,mode,expect}` 的有序数组。`mode` 取 `read` 或 `write`。上层语法允许 HTTP 状态或向量摘要，本模块实际回传 `fingerprint(result.vector)`，对应预期必须按冻结向量填写，不能把状态码当成实测向量。
+1. `requirement.json={description,oracle}`。`description` 去掉两端空白后为 1 至 32768 个字符。各 ID 和需求的 `expect` 为 1 至 512 个可打印字符，不能全是空白。`oracle={executor,requirements,cases}`，`executor=policy.executor(adapter,"candidate",bindings.candidate)`，即 `fingerprint({adapter,slot:"candidate",bindings:bindings.candidate})`。`requirements` 以需求 ID 为键，每项 `{expect,positive,negative}` 为判据文字、非空正例 ID 数组、非空反例 ID 数组。全部 case 恰好归属一次。`cases` 是 `{id,steps}` 的有序数组，`steps` 为 `{id,mode,expect}` 的有序数组。`mode` 取 `read` 或 `write`。编号步骤及红版缺陷值须使用下述业务摘要。只有历史无编号探针沿用 `fingerprint(result.vector)`。
 2. `field.json.bindings={red,candidate,promoted}`。`candidate` 顺序与上面的 case/step 展开序列逐条对应。只有 `browser.save browser.source` 是写步骤，分别只允许一次。`red` 必须恰含候选中同一条只读映射。公开准备路径仅允许序号 2 的 `browser.entry`，历史路径仅限 `policy.BASELINE_READS` 无参数项。`control.red={index,case,step,defect}` 的缺陷值与修复预期分别冻结。`promoted` 对每个需求 ID 以其为 case，提供 `positive negative side_effects` 各一条只读映射，不带故障注入。判据和用例私下由独立方保管。
 3. 在候选形成后，控制器把已冻结内容与 `version=1 start commit tree` 一并锚定在 `reviews-<round 十六进制>/suite.json`。只有独立验物端核 `formal.inspected` 的套件对应关系。`matrix.directory_contract(bindings.candidate)` 是 210 个常规检查点、180 组 702 态及 6 个附测的精确清单入口。它不能补出具体分组、放行顺序、控件、状态、红版和修复预期。缺任一独立判据时不得推定已判定。
 
@@ -234,7 +234,7 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 | 顺序 | 当前动作 |
 |---|---|
 | 1、2 | 直接 API 读三页及五种带选中值的查找。入口对照先核回环负控、版本和就绪，导航审批设置，等待配置 GET 及挂载，静置 700 毫秒，只点击一次入口。保留请求路径与查询键、末页路径、来源 ID、驱动和脱敏进程退出状态。未修版、晋级对照和同摘要恢复共用这一条入口，不计入候选分母。 |
-| 3 至 11 | 暂停浏览器时钟核两种防抖时序，按原步骤推进。第六页、名称、外部 ID、完整路径、原始路径、跨页和冷启动分别取证。冷启动只在新上下文访问管理用户页，携带目标部门参数，省略视图参数，必须取得对应查询。 |
+| 3 至 11 | 暂停浏览器时钟核两种防抖时序，按原步骤推进。第六页、名称、外部 ID、完整路径、原始路径、跨页和冷启动分别取证。冷启动只在新上下文访问管理用户页，携带目标部门参数，省略视图参数。查询缺失或查错对象按完整观察与预期的差异判定。 |
 | 12 | 在候选合成库中仅更改第二来源完成时间。两次离开、重入、选取并直接查回。确认切换后异常退出时仍尝试一次获准还原。若已发出还原或结果未知，不重发。核对原时间和全库配置，保留两条独占标记。 |
 | 13 至 29 | 两代搜索和翻页、未匹配代表、同名部门、第三页受控失败及取消扣留后的真实重试、普通用户权限、只选择不保存、移动端、键盘与预加载分别观察。 |
 | 30 至 209 | 正式页面依次选择两个或三个部门，逐代取得实际候选 GET。按冻结顺序放行，记录放行前和每次收件渲染后的状态。合计 180 组 702 态。 |
@@ -242,6 +242,40 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 | 210 | 最后从真实候选选择本单代表，核通知关闭。可信点击后重新核源，单次 PUT 的真实回包、独立 GET、库读和页面刷新须可重查。前后通知设置须保持不变。 |
 
 每次受控改动均先保留状态为 200 的实际上游及其正文。仅按核准操作逐代放行原文、给实际候选的显示名加本单代号、读取同一来源真实未匹配代表并标记，或返回单独记录的本地 503。保留 `alter` 和最终正文、HTTP 状态及 `delivery`，逐个重算来源、标记、顺序和摘要。受控 503 是指定观察的一部分。意外断网不算成功收件，独立中断注入不能补入原分母。每个动作的等待上限为 6 秒，冻结时钟响应等待上限为 2500 毫秒，跨页缺席核对上限为 1200 毫秒。未知结果不能重试。
+
+### 编号动作的业务值
+
+保管方在受理前独立准备每键的业务值，连同红版缺陷值、预期及其形成依据一并保管。外层十件、`directory` 的九份原文和原有步骤格式不变。只把编译出的摘要写进相应步骤和红版字段。不得从一次实测、此前结果或测量端的意见反推预期。
+
+```python
+from isolated.business import fields_for, expectation
+
+d = compiled["definitions"][1]  # 由同版 read_actions 校验过的入口
+schema = fields_for(definition=d)
+expected = expectation(definition=d, values=independent_green)
+defect = expectation(definition=d, values=independent_red)
+```
+
+[synthetic_entry](test/test_delivery_isolated_business.py) 提供无运行依赖的最小合成字典。配套定义为 `definition(2)`。正式冻结使用每行实际定义和各自独立判据。编译器核必需键、字段类型和同版动作形状，按 `fingerprint({schema:"directory-behavior-v1",definition:d,values:values})` 锚定。完整定义含稳定键、逻辑键、探针、编号、动作参数和到达顺序。值的业务正确性、预期的完整来源与权限由独立方核实。缺依据时不能以默认空数组、通配符或一次合成值代替。
+
+| 字段 | 冻结和重算的单位 |
+|---|---|
+| `role database` | 核实主体。逐次记录操作、来源、配置行数、与初始行版本戳是否相等。原始 DB 保留两个完成时间、全来源配置、成员与部门、配置表条数和按 id 与 xmin 算出的戳。执行前不用猜 ID、时间或戳。 |
+| `api browser` | 直接 API 依次记录端点、查询多值、状态、业务正文。正式浏览器业务请求另列动作位置、方法、端点、查询、收件通道、状态及正文。端点映射见 [ENDPOINTS](isolated/business.py)。选项正文按业务码、页、页长、总数、顺序条目及选中项记录，条目为外部 ID、名称和完整路径。候选正文区分成员与未匹配代表，记录成员 ID、用户角色、代表位、展示名和邮箱。 |
+| `view/i:action state/point` | 每次动作及命名中间态分别记录路径下的入口和审批区计数、展开、焦点、查询、选项、回显、分页、禁用、候选、诊断、错误、列表和已保存行。具名控件依 DOM 顺序记录名称、启用、显示、框在视口内、中心命中自身或子元素、选中属性、角色、标题、内层标题和展开属性。横向溢出按滚动宽度与视口比较。触屏与键盘另留原始尺寸、截断、列表滚动位置，不添加容差或通过阈值。 |
+| `inputs clock location page_errors` | 动作位置、输入种类、目标、键、可信标志和合成词。仅暂停时钟的动作把相对毫秒纳入比较。真实时钟、焦点转移来源和指针坐标保留在原流。另计最终路径与页面错误。 |
+| `generation/g` | 每代单列到达次序、授权变体、真实上游内容和浏览器收件内容。1 起算的代次对应 0 起算的 `release-i`。每组 `issued` 与各次放行状态单独绑定。故障、正常与意外网络中断按各自证据处理。 |
+| `replace_all stored` | 仅末次保存列出单次载荷和数据库目标行集。PUT 正文、独立 API 读取、数据库、刷新后同源 GET 与视图各自取值。刷新动作、导航、文档参数、挂载、回读和最终路径须贯通。同源回读内容偏差保留作业务差异。跨来源、越权写、缺少收件或写审计冲突立即停止。 |
+
+角色和标识按 [Symbols](isolated/business.py) 映射。来源是 `A B`，用户是 `rep peer second other admin`，部门按排序位生成 `D`、`P`、`N`、`raw` 和 `altP`、`altN`。同名保留不同外部 ID 和完整路径。根名与自身路径相同，归入路径。成员、邮箱与生成标记有独立标识。对照公开语言资源区分占位、空态、加载、候选失败、受控错误与代表标记。原文另存，无法识别的文本只归为 `other`，不能据此证明某个指定文案或未绑定控件符合要求。
+
+核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name)`。先校验单份完整事件、实际动作和回包，再返回 `actual vector events values`。后三项是完整原始向量指纹、逐行原流的字节摘要和业务值。首轮固定于 `business` 原件，重开、前序核查、红绿与恢复对照均从原流再算。相同业务值可以有不同像素和原流摘要。业务差异由原控制器比较冻结摘要后记为失败，缺证或不安全保持未知或阻断。未执行不补测。
+
+同参数的 `observations_for` 只读展开动作、DOM、状态、请求索引、响应正文、受控收发和 DB 原件。附加同一候选请求已核封的 `facts` 才从前后见证重核服务端写入，否则 `writes=None`。完整绑定仍须经过 `verify` 的原持有端复核。普通输入不能签发权限、充当服务端见证或为测量评分。
+
+独立方先核角色和生成规则、控件定位、旧镜像索引与平台子摘要、恢复配置、当单授权、目标版本及就绪格式。实际 ID、代次标记、响应和 DB 变化在本单产生后对照原件。已知页面的加载段位于列表内的段落，错误段有命名控件。原流保留列表消息、可见性、警告和候选选择器后继文本。缺少稳定标识时保留原读数，不能推定某个未知加载控件存在或不存在。入口两个版本响应须同源并匹配该阶段运行记录。上述原件不替代授权、独验或真实部署。
+
+### 历史探针
 
 以下表格仅说明历史探针的词汇和兼容读取。新的公开受理禁止用它们替换上述映射。
 
@@ -258,7 +292,7 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 
 红版与晋级后的映射不得含写。候选的其他步骤只准 GET。切源和保存还各自占用容器内独占标记。保存点击后须收到一次来自正式应用的最新核源 GET，核对当前来源及已有行与点击前一致。只有已触发可信保存点击并完成核源的候选请求可登记单次载荷摘要，回环入口以排他创建再次防重。公开模式每个候选步骤均复核入口日志和数据库前后审计。切源只准实际切换本组两个合成快照并恢复，不得改变审批行。`matrix.inventory` 分列常规检查点、乱序组、状态、触屏键盘附测和故障注入。`directory_contract` 对公开模式核冻结清单中的 210 个检查点、其中 180 组 702 态，以及另 6 项附测。这只是清单数量。每个步骤的 `counts` 只在核到完整原件后才按实际状态计数，故障、附测和未完成尝试均不计入常规分母。实际映射、判据、红版缺陷是否成立和绿版是否符合要求均须独立核对。
 
-原件按步骤保留请求顺序、微秒偏移、首次错误，以及该步涉及的等待、恢复、中间状态、业务请求及原始响应正文、直接 API 和数据库读数。直接 API 的观测值和浏览器刷新前后的业务响应列表从实际请求和原文重算。浏览器另外核对真实导航、HTML 及同源 JS 资源摘要。旧镜像可能抽样发送的性能上报 POST 在浏览器端阻断，单列 `filtered`，不计作到达服务的请求。其他响应只保留必要状态和摘要，凭据、头和会话不进入原件。`evidence.check_capture` 校对原件顺序和摘要，区分直接 API、浏览器、Relay、源核对、已确认与未确认、受控放行和故障。`measurement-proof` 固定实例读数、步骤、实测向量、事件原件与计量。`measure` 的 `data` 只返回 `case step token instance outcome actual evidence`。完整观察产生 `observed` 和向量指纹。未确认操作、超时或不完整证据保留 `unknown`、`actual=null` 或阻断。实测动作不接收 `expect` 或“通过”标志，也不做业务裁定。
+原件按步骤保留请求顺序、微秒偏移、首次错误，以及该步涉及的等待、恢复、中间状态、业务请求及原始响应正文、直接 API 和数据库读数。直接 API 的观测值和浏览器刷新前后的业务响应列表从实际请求和原文重算。浏览器另外核对真实导航、HTML 及同源 JS 资源摘要。旧镜像可能抽样发送的性能上报 POST 在浏览器端阻断，单列 `filtered`，不计作到达服务的请求。其他响应只保留必要状态和摘要，凭据、头和会话不进入原件。`evidence.check_capture` 校对原件顺序和摘要，区分直接 API、浏览器、Relay、源核对、已确认与未确认、受控放行和故障。`measurement-proof` 固定实例读数、步骤、实测向量、事件原件与计量。`measure` 的 `data` 只返回 `case step token instance outcome actual evidence`。完整观察产生 `observed` 和该动作的业务摘要。未确认操作、超时或不完整证据保留 `unknown`、`actual=null` 或阻断。实测动作不接收 `expect` 或“通过”标志，也不做业务裁定。
 
 `browser.cold` 在管理用户页响应后依序记录唯一的 `state/cold-entry`、`wait/cold-readback`、`resume/cold-readback`、`state/cold-resolved`。两张 DOM 快照均保留 `label`，元素缺失时记为 `null`。最后一张完整快照须与 `vector.cold` 一致，包括页面当时显示的外部 ID 或完整路径。按浏览器向部门选项接口发出 GET 的顺序逐条解析原始查询串，保留空值、重复值及其顺序，重算 `vector.lookups`。响应先后、直接 API、等待事件和汇总记录均不能代替请求。没有查询时记录空列表。若一致记录了错误回显或缺少业务请求，由独立验收方按冻结预期判定。
 
@@ -304,7 +338,8 @@ python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest
 python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest.main(module=None,verbosity=2)' \
   test_delivery_isolated_directory.Program test_delivery_isolated_catalog.Layout \
   test_delivery_isolated_drivers.Drivers test_delivery_isolated_observations.Observed \
-  test_delivery_isolated_session.Reopen
+  test_delivery_isolated_session.Reopen test_delivery_isolated_business.Business \
+  test_delivery_isolated_intake.Connect.test_preflight_binds_the_approved_reader_before_any_public_read
 ~~~
 
 在全新独立工位用外部审定的 `C T AE_TOOL AE_CRITERIA` 固定同一版本。本地须已有 `C` 和历史红版两个完整快照，以及红版直接父提交和该父树的目录对象。Git 在控制器读取红版版本时仍会解析这些目录，不复制该父提交的额外业务文件。以下命令拒绝懒取或替换，不找远程。第一条使用离线输入覆盖只读编译、现场接口与代理拒绝例。第二条[历史起点检查](test/test_delivery_isolated_seed.py)仅在没有远端、替换对象或共享对象库的临时 Git 库中生成合成测试起点，先配置专属空钩子，再分离检出红版、精确覆盖受信路径、验证唯一父和业务树、执行同版编译与隔离导入，并在独立测试索引拒绝缺件、混版、额外文件、越界或链接。退出即销毁该测试库。最后一条核原工具门禁。三条命令均不启动控制器或实际现场。

@@ -1,7 +1,7 @@
 """Read-only observations on a provisioned application. No scheduling or business verdicts."""
 from delivery.common import canonical, decode, fingerprint, require, sha256
 
-from . import formal
+from . import business, formal
 from .actions import Station, driver_exit
 from .evidence import check_capture
 from .matrix import READS, program
@@ -36,9 +36,13 @@ def read_one(station, instance, database, case, step, probe, params, *, collect=
             and counts["unconfirmed"] == counts["put"] == 0
             and facts.get(prefix + "before") == facts.get(prefix + "after") == database,
             "unconfirmed-site-read")
+    actual = (business.confirmed(ctx, facts, probe, params, key, prefix=prefix, collect=collect, purpose=purpose)
+              if "number" in params else fingerprint(result["vector"]))
     proof = dict(request=facts.key, phase=phase, instance=fingerprint(instance), case=case, step=step,
-                 probe=probe, parameters=params, actual=fingerprint(result["vector"]),
+                 probe=probe, parameters=params, actual=actual,
                  **{k: facts.index[prefix + k] for k in ("events", "response", "counts", "before", "after")})
+    if "number" in params:
+        proof["business"] = facts.index[prefix + "business"]
     if probe == "browser.entry":
         proof["driver"] = facts.index[prefix + "driver-exit"]
     if collect:

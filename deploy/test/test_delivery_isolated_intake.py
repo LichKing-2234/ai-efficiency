@@ -3,7 +3,7 @@ import os
 import ssl
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import test_delivery_controller as controller
 import test_delivery_isolated as unit
@@ -13,7 +13,7 @@ import test_delivery_isolated_prepare as prep
 import test_delivery_public as public
 from delivery import native_process, private_field, private_order
 from delivery.assurance import CRITERIA
-from delivery.common import Blocked, decode, sha256, tool_version
+from delivery.common import Blocked, decode, fingerprint, sha256, tool_version
 from delivery.flow import wire
 from delivery_support import sha
 from isolated import capacity, egress, intake, materials, matrix, policy, public_inputs
@@ -162,7 +162,7 @@ class Intake(unit.Offline):
                     self.assertFalse((self.root / "field").exists())
 
     def test_intake_refuses_equal_counts_without_matching_frozen_inputs(self):
-        for change in ("missing", "swap", "move-generation", "group"):
+        for change in ("missing", "swap", "move-generation", "group", "status", "red-status"):
             args = sample(self.source, self.seed)
             oracle = decode(args["originals"]["oracle.json"])
             row = oracle["bindings"]["candidate"][30]["parameters"]
@@ -173,6 +173,10 @@ class Intake(unit.Offline):
                 rows[0], rows[1] = rows[1], rows[0]
             elif change == "move-generation":
                 row["order"].reverse()
+            elif change == "status":
+                oracle["cases"][1]["steps"][0]["expect"] = 200
+            elif change == "red-status":
+                oracle["red"]["defect"] = 200
             else:
                 row["group"] = "foreign-example"
             args["originals"]["oracle.json"] = wire(oracle)
@@ -410,7 +414,8 @@ class Connect(unit.Offline):
 
     def test_preflight_binds_the_approved_reader_before_any_public_read(self):
         facts = Mock()
-        ctx = SimpleNamespace(plan=dict(egress=self.route, sources={}), refs=dict(public=True),
+        bounds = prep.Public().bounds()
+        ctx = SimpleNamespace(plan=dict(egress=self.route, sources={}, bounds=bounds), refs=dict(public=True),
                               action="preflight", scope=dict(anchor=sha("example-order")), baseline={},
                               job=SimpleNamespace(accepted=dict(actor=self.actor)))
         with patch.object(materials, "collect") as fetch, \
@@ -424,6 +429,19 @@ class Connect(unit.Offline):
                 materials.capture(ctx, Mock(), 512)
             owner.assert_called_once_with(self.route)
             fetch.assert_not_called()
+        ctx.job.accepted["actor"] = self.actor
+        timeline = Mock()
+        with patch.object(materials, "collect", return_value={"synthetic": True}) as fetch, \
+                patch.object(egress, "owner") as owner:
+            timeline.attach_mock(fetch, "fetch")
+            timeline.attach_mock(owner, "owner")
+            materials.capture(ctx, timeline, 512)
+            intent = materials.intent(ctx, 512)
+            self.assertEqual(intent["bounds"], fingerprint(bounds))
+            self.assertEqual(intent["egress"], fingerprint(self.route))
+            self.assertEqual(timeline.mock_calls, [
+                call.save("read-intent", intent), call.reserve(["public-inputs"]),
+                call.owner(self.route), call.fetch(ctx, 512, verify=False), call.save("materials", fetch.return_value)])
 
     def test_process_and_reverse_socket_belong_to_this_connection(self):
         sock = Mock()

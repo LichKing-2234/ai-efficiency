@@ -104,7 +104,7 @@ class Session:
             self.api.ORIGIN + destination, wait_until="domcontentloaded")
         await self.ui.wait_for(self.api, "navigate" if destination == navigation(self.cat, self.n)
                                and not self.t.ids else "revisit", op)
-        self.t.controls = await self.ui.interactions(page)
+        self.t.controls = await self.ui.interactions(page, detailed=True)
 
     async def enter(self, reload=False):
         async with self.page.expect_response(lambda r: urlsplit(r.url).path == self.api.CONFIGS
@@ -319,7 +319,7 @@ class Session:
             await self.enter()
         try:
             for i, step in enumerate(steps(self.p)):
-                api.event("action", index=i, name=step)
+                api.event("action", index=i, name=step, page_ms=await page.evaluate("Date.now()"))
                 await asyncio.wait_for(self.perform(step), 2.5 if step == "received" and self.n in (3, 4) else 6)
                 await self.t.record_controls()
                 state = await self.ui.snapshot(page, api, step, emit=False)

@@ -86,25 +86,32 @@ async def wait_for(api, point, operation):
     return result
 
 
-async def interactions(page):
+async def interactions(page, *, detailed=False):
     """Observe the real controls without injecting inputs, changing handlers or exporting credentials."""
-    return await page.evaluate_handle("""() => {
+    return await page.evaluate_handle("""detailed => {
         const entries = []
+        const ref = el => {
+            const id = el?.closest?.('[data-testid]')?.dataset.testid
+            return /^(admin-department-picker|quota-reset-(department|approver|save))/.test(id) ? id : null
+        }
         function observe(e) {
-            const id = e.target.closest?.('[data-testid]')?.dataset.testid
             const key = ['Enter', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)
                 ? e.key : null
-            const target = /^(admin-department-picker|quota-reset-(department|approver|save))/.test(id) ? id : null
+            const target = ref(e.target)
             if (!target && !key && e.type !== 'pointerdown') return
             entries.push({input_type: e.type, target, key, pointer: e.pointerType || null,
                           trusted: e.isTrusted, at_us: Math.round(e.timeStamp * 1000),
+                          ...(detailed ? {tag:e.target.tagName ?? null, role:e.target.getAttribute?.('role') ?? null,
+                            related:ref(e.relatedTarget), related_tag:e.relatedTarget?.tagName ?? null,
+                            page_ms:Date.now(), value:e.type === 'input' && target === 'admin-department-picker-search'
+                                ? e.target.value ?? null : null} : {}),
                           ...(e.type === 'pointerdown' ? {x: e.clientX, y: e.clientY} : {}),
                           next: !!e.target.closest?.('.btn-next')})
         }
         for (const type of ['focusin', 'focusout', 'pointerdown', 'touchstart', 'keydown', 'click', 'input'])
             document.addEventListener(type, observe, {capture: true, passive: true})
         return () => entries.splice(0)
-    }""")
+    }""", detailed)
 
 
 class Window:
@@ -349,13 +356,42 @@ async def snapshot(page, api, name, *, emit=True):
         const text = name => id(name)?.textContent?.trim() ?? null
         const fields = selector => [...document.querySelectorAll(selector)]
             .filter(e => e.getClientRects().length).map(e => e.textContent.trim()).slice(0, 25)
-        const boxes = [...document.querySelectorAll('[data-testid^=admin-department-picker], [data-testid^=quota-reset-approver], [data-testid=quota-reset-save-approvers], .btn-next')]
+        const shown = e => !!e.getClientRects().length && e.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})
+        const disabled = e => !!e.disabled || e.matches(':disabled,[aria-disabled=true],.is-disabled') ||
+            !!e.querySelector('input:disabled, [role=combobox][aria-disabled=true]')
+        const read = e => [e.dataset.testid ?? null, shown(e), e.textContent.trim()]
+        const menu = id('admin-department-picker-menu')
+        const list = menu?.querySelector('[role=listbox]')
+        const combo = menu?.querySelector('input[role=combobox]')
+        const approver = id('quota-reset-approver-select')
+        const next = approver?.nextElementSibling
+        const details = []
+        const surfaces = []
+        const boxes = [...document.querySelectorAll('[data-testid^=admin-department-picker], [data-testid^=quota-reset-approver], [data-testid=quota-reset-save-approvers], [data-testid=quota-reset-unmatched-representatives], [data-testid=quota-reset-department-select], [data-testid=admin-department-picker-pagination] .btn-next')]
             .filter(e => e.getClientRects().length).map(e => {
                 const {x,y,width,height} = e.getBoundingClientRect()
-                return [e.classList.contains('btn-next') ? 'next' : e.dataset.testid, !!e.disabled,
-                        Math.round(x), Math.round(y), Math.round(width), Math.round(height)]
+                const id = e.classList.contains('btn-next') ? 'next' : e.dataset.testid
+                const hit = document.elementFromPoint(x+width/2,y+height/2)
+                const title = e.hasAttribute('title') ? e : e.querySelector('[title]')
+                details.push([id, e.getAttribute('role'), e.getAttribute('title'), title?.getAttribute('title') ?? null,
+                              e.getAttribute('aria-expanded'), e.clientWidth, e.scrollWidth, e.clientHeight, e.scrollHeight])
+                surfaces.push([id,shown(e) ? 'visible' : 'hidden',!!hit && e.contains(hit),e.getAttribute('aria-selected')])
+                return [id, disabled(e), Math.round(x), Math.round(y), Math.round(width), Math.round(height)]
             })
         return {
+            signals: {
+                details, page_ms:Date.now(), x:scrollX, y:scrollY,
+                list:list ? [list.scrollLeft, list.scrollTop, list.clientWidth, list.scrollWidth,
+                    list.clientHeight, list.scrollHeight, list.getAttribute('role')] : null,
+                active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
+                options:[...(menu?.querySelectorAll('[role=option]') ?? [])].map(read),
+                messages:[...(menu?.querySelectorAll('[data-testid], [role=status], [role=alert], [aria-busy], [role=listbox] > p') ?? [])]
+                    .filter(e => !e.matches('[role=option]')).map(read),
+                alerts:[...document.querySelectorAll('[role=alert]')].map(read),
+                diagnostic:id('quota-reset-unmatched-representatives') ? read(id('quota-reset-unmatched-representatives')) : null,
+                approver:approver ? [shown(approver), !disabled(approver)] : null,
+                following:next && !next.querySelector('input, textarea, button') ? read(next) : null
+            },
             focused: document.activeElement?.closest('[data-testid]')?.dataset.testid ?? null,
             focused_tag: document.activeElement?.tagName ?? null,
             focused_next: !!document.activeElement?.closest('.btn-next'),
@@ -365,14 +401,14 @@ async def snapshot(page, api, name, *, emit=True):
                 ?? id('admin-department-picker-search')?.querySelector('input')?.value ?? null,
             open: id('admin-department-picker-trigger')?.getAttribute('aria-expanded') ?? null,
             options: fields('[data-testid^=admin-department-picker-option-]'),
-            disabled: document.querySelector('.btn-next')?.disabled ?? null,
+            disabled: document.querySelector('[data-testid=admin-department-picker-pagination] .btn-next')?.disabled ?? null,
             save: id('quota-reset-save-approvers')?.disabled ?? null,
             diagnostics: text('quota-reset-unmatched-representatives'),
             choices: fields('[data-testid^=quota-reset-approver-option-]'),
             rows: fields('[data-approver-config-row]'),
             errors: fields('[role=alert]'),
             width: innerWidth, scroll: document.documentElement.scrollWidth,
-            boxes, height: innerHeight, section: document.querySelectorAll('[data-testid=quota-reset-approval-settings]').length,
+            boxes, surfaces, height: innerHeight, section: document.querySelectorAll('[data-testid=quota-reset-approval-settings]').length,
             errorText: text('admin-department-picker-error'),
             selected: text('quota-reset-approver-select'),
             fullChoices: [...document.querySelectorAll('[data-testid^=quota-reset-approver-option-]')].map(e => e.textContent.trim()),
@@ -381,7 +417,7 @@ async def snapshot(page, api, name, *, emit=True):
         }
     }""")
     if not isinstance(getattr(api, "CATALOG", None), getattr(api, "Directory", ())):
-        for key in ("boxes", "height", "section", "errorText", "selected", "fullChoices", "entry", "address"):
+        for key in ("boxes", "surfaces", "signals", "height", "section", "errorText", "selected", "fullChoices", "entry", "address"):
             state.pop(key, None)
     if emit:
         api.event("state", point=name, state=state)

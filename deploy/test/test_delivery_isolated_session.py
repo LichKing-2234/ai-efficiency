@@ -6,10 +6,12 @@ from unittest.mock import patch
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_directory as sample
-from test_delivery_isolated_observations import Stream, SITE, raw
+from test_delivery_isolated_observations import Stream, SITE, VERSION, raw
 from test_delivery_isolated_catalog import model
+from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
-from isolated import actions, directory, field, policy, preparation, store
+from isolated import actions, business, directory, field, policy, preparation, store
+from test_delivery_isolated_business import definition, synthetic_entry
 
 
 class Reopen(unit.Offline):
@@ -28,6 +30,7 @@ class Reopen(unit.Offline):
                           ingress=[dict(event="open", site=SITE, slot="candidate", at_ns=1)])
         self.calls, self.originals = [], {}
         self.damage = False
+        self.interpret = None
         owner = self
         prior = store.Facts.prior
 
@@ -47,7 +50,7 @@ class Reopen(unit.Offline):
                 pass
 
             def runtime(self, instance, proof):
-                return dict(instance=fingerprint(instance))
+                return dict(instance=fingerprint(instance), **VERSION)
 
             def capacity(self):
                 return {}
@@ -82,6 +85,16 @@ class Reopen(unit.Offline):
         self.assertEqual(stream.probe, command)
         if self.damage:
             stream.replace("principal", role="user")
+        if self.interpret and params["number"] == 2:
+            self.interpret(stream)
+        if params["number"] == 210:
+            if self.misroute:
+                stream.replace("refresh", path="/admin/users")
+            put, = [r for r in stream.rows if r.get("method") == "PUT"]
+            self.audit["ingress"].extend([
+                dict(event="attempt", method="PUT", target="approvers", at_ns=2),
+                dict(event="dispatch", key=key, payload=sha256(put["body"].encode()), at_ns=3)])
+            self.audit["database"].update(writes=[[1, 2, "INSERT"]], rows=stream.db["all"])
         self.originals[key] = raw(stream.rows)
         return stream.result
 
@@ -118,6 +131,90 @@ class Reopen(unit.Offline):
         with self.assertRaisesRegex(Blocked, "changed-isolated-measurement"):
             field.verify(job)
         self.assertEqual(self.calls, [1, 2])
+
+    def save(self, misroute):
+        self.misroute = misroute
+        job = self.job(210)
+        # Only the previous 215 step prerequisites are test-owned here.
+        with patch.object(field, "directory_step", return_value=dict(number=210)):
+            out = field.perform(job)
+            facts = store.Facts(self.root, job.accepted["request"]).load()
+            field.wait(job, 1)
+            self.assertEqual(field.original(job), out)
+            self.assertEqual(field.verify(job), out)
+            with self.assertRaises(Blocked):
+                field.perform(job)
+        self.assertEqual(self.calls, [210])
+        self.assertEqual(len(self.audit["ingress"]), 3)
+        self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+        return out, facts
+
+    def test_refresh_route_is_unique_and_bound_on_first_and_reopen(self):
+        out, facts = self.save(True)
+        self.assertEqual(out["outcome"], "unknown", out["data"])
+        self.assertNotIn("measurement-proof", facts.index)
+        self.assertEqual(out["data"]["reason"], "wrong-directory-refresh")
+
+    def test_approved_refresh_keeps_one_dispatch_across_reopen(self):
+        out, facts = self.save(False)
+        self.assertEqual(out["data"].get("outcome"), "observed", out["data"])
+        self.assertIn("measurement-proof", facts.index)
+        original = dict(definition=definition(210), raw=facts.raw("events"), key=facts.key[7:],
+                        result=facts.get("response"), site=SITE)
+        self.assertIsNone(business.observations_for(**original)["writes"])
+        observed = business.observations_for(**original, facts=facts)
+        self.assertEqual(observed["writes"], self.audit["ingress"][1:])
+        self.assertEqual(observed["writes"][1]["key"], original["key"])
+        self.assertEqual(self.calls, [210])
+
+    def entry(self, change):
+        expected = business.expectation(definition=definition(2), values=synthetic_entry())
+        self.interpret = change
+        self.assertEqual(field.perform(self.job(1))["data"]["outcome"], "observed")
+        job = self.job(2)
+        reply = field.perform(job)
+        field.wait(job, 1)
+        self.assertEqual(field.original(job), reply)
+        self.assertEqual(field.verify(job), reply)
+        with self.assertRaises(Blocked):
+            field.perform(job)
+        self.assertEqual(self.calls, [1, 2])
+        return reply, store.Facts(self.root, job.accepted["request"]).load(), expected
+
+    def test_product_difference_is_observed_then_failed_by_progress(self):
+        def change(stream):
+            stream.row("view")["state"]["section"] = 0
+            stream.reanchor()
+        result, facts, expected = self.entry(change)
+        data = result["data"]
+        self.assertEqual(data["outcome"], "observed")
+        self.assertNotEqual(data["actual"], expected)
+        self.assertEqual(data["actual"], facts.get("business")["actual"])
+        self.assertEqual(facts.get("measurement-proof")["business"], facts.index["business"])
+        self.assertEqual(facts.get("business")["vector"], fingerprint(facts.get("response")["vector"]))
+        # Use the actual pure finish reducer. No journal, controller or signing authority.
+        progress = Progress.__new__(Progress)
+        progress.pending = dict(facts.get("measurement")["claim"], expect=expected)
+        progress.facts, progress.spent, progress.originals = set(), set(), set()
+        progress.results, progress.withheld, progress.failures = {}, 0, 0
+        progress.finish(data)
+        self.assertEqual((progress.failures, progress.stop["outcome"]), (1, "failed"))
+        with self.assertRaises(Blocked):
+            progress.finish(data)
+
+    def test_measured_entry_matches_precompiled_value_without_reading_an_oracle(self):
+        reply, facts, expected = self.entry(None)
+        self.assertEqual(reply["data"]["actual"], expected)
+        self.assertEqual(facts.get("business")["events"], sha256(facts.raw("events")))
+
+    def test_missing_signal_cannot_be_supplied_by_a_summary_on_reopen(self):
+        def damage(stream):
+            del stream.row("view")["state"]["signals"]["details"]
+            stream.reanchor()
+        reply, facts, _ = self.entry(damage)
+        self.assertEqual(reply["outcome"], "unknown")
+        self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+        self.assertFalse({"business", "measurement-proof"} & facts.index.keys())
 
     def test_first_failure_seals_raw_no_success_no_following_write(self):
         self.damage = True
