@@ -61,21 +61,15 @@ def verify_proof(ctx, row):
     return proof
 
 
-def projections(ctx, records, *, ref=None, closing=None, added=()):
+def projections(ctx, records, *, closing=None, added=()):
     """Use the same authorized originals for live observation and historical accounting."""
     sources, identities, clocks = {}, {}, {}
-    for key, entry in records.items():
-        if entry["kind"] != "observed" or (ref is not None and entry["ref"] != ref):
-            continue
-        claim = records[entry["ref"]]
-        scope = access.scope(ctx.config, claim, records.get(claim.get("authority")))
-        obs = access.projected(scope, entry, claim, verify_proof(ctx, entry))
-        readings = native.readings(obs, entry["at"])
-        require(all(o.get("at", entry["at"]) >= claim["at"] for o in readings), "invalid-goal-observation")
-        if closing is not None and key in added:
-            require(any(o.get("at", entry["at"]) <= closing for o in readings), "post-close-goal-event")
+    scopes = {ref: access.scope(ctx.config, claim, records.get(claim.get("authority")))
+              for ref, claim in records.items() if claim["kind"] in facts.WORK}
+
+    def bind(dispatch, readings):
+        obs = readings[0]
         identity = (obs["identity"], obs["handle"], obs["started"])
-        dispatch = facts.dispatch_key(claim)
         require(identities.setdefault(dispatch, identity) == identity, "changed-goal-dispatch")
         if "handover" in ctx.config:
             # Each projected clock identifies one native field, including
@@ -86,7 +80,39 @@ def projections(ctx, records, *, ref=None, closing=None, added=()):
                     source = (dispatch, reading["state"])
                     clock = reading["clock"]
                     require(clocks.setdefault(source, clock) == clock, "conflicting-goal-clock")
-        sources.setdefault(entry["ref"], []).extend(readings)
+
+    for key, entry in records.items():
+        if entry["kind"] != "observed":
+            continue
+        ref = entry["ref"]
+        obs = access.projected(scopes[ref], entry, records[ref], verify_proof(ctx, entry))
+        readings = native.readings(obs, entry["at"])
+        require(all(o.get("at", entry["at"]) >= records[ref]["at"] for o in readings), "invalid-goal-observation")
+        if closing is not None and key in added:
+            require(any(o.get("at", entry["at"]) <= closing for o in readings), "post-close-goal-event")
+        bind(coverage.binding(scopes[ref], records[ref]), readings)
+        sources.setdefault(ref, []).extend(readings)
+    if "coverage" in ctx.config:
+        workers = coverage.complete(ctx, records, ctx._handover["at"], verify_proof)
+        linked = coverage.linked_ends(records, scopes, sources, workers, bind)
+        for ref, readings in linked:
+            sources[ref].extend(readings)
+    if "handover" in ctx.config:
+        # During import or after a crash the terminal observation may
+        # exist only in the originals, before any live journal refresh.
+        ends = facts.dispatch_ends(records, (dict(o, ref=ref) for ref, values in sources.items() for o in values))
+        first = {}
+        for ref in scopes:
+            d = facts.dispatch_key(records[ref])
+            first[d] = min(first.get(d, records[ref]["at"]), records[ref]["at"])
+        for ref in scopes.keys() & set(added):
+            claim = records[ref]
+            d = facts.dispatch_key(claim)
+            if d in ends:
+                # A first claim and its own end may coincide (zero
+                # duration). No subsequent claim can renew a closed duty.
+                require(claim["at"] < ends[d]["at"] or first[d] == claim["at"] == ends[d]["at"],
+                        "closed-goal-dispatch")
     return sources
 
 
@@ -129,7 +155,7 @@ def checked_timeline(c, records, observations, at):
 def handed_over(ctx, records, ref):
     # A worker's own inbox does not receive another worker's worker_done.
     require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
-    sources = projections(ctx, records, ref=ref).get(ref)
+    sources = ctx._sources.get(ref) if "handover" in ctx.config else projections(ctx, records).get(ref)
     require(sources, "goal-observation-unavailable")
     if "coverage" in records[ref] or "segment" in getattr(ctx, "_handover", {}):
         # Retain affirmative history across release and reopen. Its current
@@ -147,7 +173,8 @@ def closing_observations(ctx, log, records, closed_at):
     seen = history(log, "observation")
     if ctx.config.get("supervision", {}).get("mode") != "original":
         return seen
-    for ref, sources in projections(ctx, records).items():
+    originals = ctx._sources if "handover" in ctx.config else projections(ctx, records)
+    for ref, sources in originals.items():
         claim = records[ref]
         if claim["kind"] != "assigned":
             continue
@@ -480,9 +507,7 @@ class Goal:
             if self._entry is None:
                 require(m["at"] <= now_ms() < m["until"], "expired-goal-handover")
                 records = self.ingest(log, transfer.entries(self.root, originals, observations), initial=True)
-                if "coverage" in self.config:
-                    coverage.complete(self, records, m["at"], verify_proof)
-                sources = projections(self, records)
+                sources = projections(self, records, added=records)
                 rows = [transfer.prior(self.config, r, m["at"]) for r in attempts]
                 for row in rows:
                     verify_proof(self, row)
@@ -576,10 +601,9 @@ class Goal:
             # A wait, decision or release can change the historical timeline
             # without adding an observed row. Recheck imports on reopen, too.
             first = self._entry["data"] if "handover" in self.config else None
-            if "coverage" in self.config:
-                coverage.complete(self, records, first["manifest"]["at"], verify_proof)
             if first or any(row["kind"] == "observed" for row in added.values()):
                 sources = projections(self, records, closing=closed_at, added=added)
+                self._sources = sources
                 if first and first["attempts"]:
                     check_attempts(self, first["manifest"], records, sources, first["attempts"])
             if added:

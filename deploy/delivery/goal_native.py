@@ -327,10 +327,18 @@ def send_result(reply, *, mapped=False):
 
 def request_status(ctx, request):
     require(valid_request(request), "goal-notice-unknown")
-    result, _ = local_read(ctx, "request-show", "--request", request)
+    result, raw = local_read(ctx, "request-show", "--request", request)
     state = result.get("state", result.get("status"))
     require(result.get("requestId") == request and state in ("completed", "pending", "absent")
             and result.get("status", state) == state, "goal-notice-unknown")
+    # The read has no mutation of its own. Its trace/query identifiers
+    # are not a substitute for the original request in the result.
+    for envelope in (decode(raw), result):
+        mutation = envelope.get("mutation", {})
+        require(type(mutation) is dict and mutation.get("error") is None
+                and all(row[name] == request for row in (envelope, mutation)
+                        for name in ("requestId", "request_id") if name in row),
+                "goal-notice-unknown")
     return dict(request=request, status=state, source=fingerprint(result))
 
 

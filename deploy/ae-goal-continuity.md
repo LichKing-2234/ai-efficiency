@@ -141,6 +141,12 @@ state = watch.check("resume")
 
 旧等待只计原时限内的实际区间。原负责人先备 `historical-wait` 的通用字段和 `stage blocker target holder run generation coordinator session trigger woke_at until`。`session` 为原解除者，`proof` 绑定独立核实的旧等待、触发条件与监听实际返回依据，`woke_at` 取原返回时刻。旧域保管方用 `goal_coverage.wakeup(config, wait, bound_run, message_bytes, task=task, show=show)` 约减本域原行。`worker_done` 核同派发的终态任务和派发，解除者本人的 `handoff` 不传任务和派发。保留返回 bytes 在 `proofs`，把其摘要作为 `wake` 加回等待再算该项 bytes。首批同时提交该等待、对应 `blocked` 与原负责人对等待的 `released`，实际阻断另由原解除者解除。等待最迟在原期限或真实唤醒两者较早时结束，有其他独立工作时不能掩盖空档。消息出现本身不能证明旧监听曾被唤醒。该投影不授权任何在场监听或当前交回。
 
+同一 Run 的一个原消息号只准归属一段等待。原行没有代次，换代重用同号、改写同号内容或重复引用相同原字节都不能延长等待。不同消息仍须各自有原监听、唤醒和解除原件。
+
+`worker_done` 的约减结果保留原 `worker`、`identity` 及新增的 `terminal`。其中 `spec` 是原职责文本摘要，`dispatch_clock` 为启动原串，`state clock` 为首要终态和原串，另有同件中实际存在的 `also` 伴随时钟。监听只证明首要终态不晚于唤醒，其他来源另按首批实核时点核界。不能借这份投影证明曾在更早的提示时已看到某个补件。
+
+完整首批、有限后段及其重开都按原 Run、代次和派发联核各阶段的职责与等待。核准协调方、原 Task、身份、角色、启动和各自来源的终止原串须相符。等待的实际期限独立计算。已有履职证据时，同派发的完成和撤权同时约束在执，不能沿用未到期的在执观察跨过终态，或用迟到登记重开已结束的派发。唤醒本身不补作业务履职。旧版仅有摘要的唤醒若与职责相交，须交同一 `worker` 摘要的原终态观察，否则停查。新来源可按原有规则补齐，同一来源相差一毫秒或改变原精度都不能改账。
+
 ## 负责人直接执行
 
 [直接操作来源](delivery/goal_direct.py)只支持委托明确指定的本版工具离线核验，固定 `subject` 中的 `commit tree tool criteria` 四值、原阶段、下一步和截止。仅当这是该目标已核定的真实工作时才能使用。由原负责人受信宿主在自己原有操作已启动后，将仍在运行的原始 `subprocess.Popen` 交给 `goal_direct.capture(config, child)`。只接受当前 Python 的 `-IBS`、同一检出的 `deploy/ae-delivery assure --offline` 及四个固定参数，完整 argv 由 `goal_direct.command(config)` 给出。监护器不启动此操作。
@@ -195,7 +201,7 @@ state = watch.check("resume")
 
 首批落账前也可能已有上述事件，按 `handover` 事件类型和返回的固定头核对，不能按行号取交接。旧账保留已有动作上的最后见证。无记录的旧读取、两次核查间未见的更换和进程在耐久写入前退出都无法从本地事后还原，仍依赖原独立保管方保留真实历史并禁止回滚。原收端重新提交已处理消息只返回既有记录，不再执行。核验日志的增加本身不证明已发、已收或已处理。
 
-原址收端在投影和核收时要求本机 `run-current` 正常退出、`ok=true`、无矛盾错误、`result.run.id` 和正整数 `consumer_generation` 齐备且匹配。观察席对原尝试的 `request-show --request` 只认同号的 `result.state`，兼容既有 `result.status`。两者并存须完全一致。只有 `completed pending absent` 三种可记录为 `request-status`，解释文字、缺项或错误不能补作凭据。查询只留状态及来源摘要，任何状态均不替代原回包、实际投递与独立核收，不引起第二次发送。
+原址收端在投影和核收时要求本机 `run-current` 正常退出、`ok=true`、无矛盾错误、`result.run.id` 和正整数 `consumer_generation` 齐备且匹配。观察席对原尝试的 `request-show --request` 必须取得同号的 `result.requestId`。这次只读查询没有自己的写动作。若顶层、结果或二者的 `mutation` 还带 `requestId` 或 `request_id`，均须指向该次原请求。查询跟踪号不作原请求号。状态取 `result.state`，兼容既有 `result.status`，两者并存须完全一致。只有 `completed pending absent` 三种可记录为 `request-status`，解释文字、缺项或错误不能补作凭据。查询只留状态及来源摘要，任何状态均不替代原回包、实际投递与独立核收，不引起第二次发送。
 
 ## 原收端与隔离核查
 
@@ -214,6 +220,8 @@ state = watch.check("resume")
 只核原址、授权时限、缺回包对账和独立核收可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_route.py' -v`。
 
 只核跨域职责、历史等待、空档重算和缺证停查可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_coverage.py' -v`。
+
+只核同派发的等待与执行相交、原钟联核和唤醒归属可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_wakes.py' -v`。
 
 只核有限后段、旧权排他、迟到原件、当前核验和逐级防重可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment.py' -v`。
 

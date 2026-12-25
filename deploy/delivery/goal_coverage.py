@@ -128,9 +128,12 @@ def wakeup(c, wait, bound_run, message, *, task=None, show=None):
         ctx = SimpleNamespace(config={k: wait[k] for k in DOMAIN})
         obs = native.inspect(ctx, [task], {}, assignment, original=show)
         require(obs["state"] in ("exited", "task-ended"), "wrong-historical-wake")
-        wake_clock(wait, obs["clock"])
+        # The same Dispatch can be the resolver for a different stage.
+        # Retain its actual fields, separately from the listener's wake time.
+        terminal = dict(spec=assignment["spec"], dispatch_clock=show["dispatch"]["dispatchedAt"],
+                        **{k: obs[k] for k in ("state", "clock", "also") if k in obs})
         data.update(worker=obs["source"], identity=obs["identity"], taskId=assignment["taskId"],
-                    dispatchId=assignment["dispatchId"])
+                    dispatchId=assignment["dispatchId"], terminal=terminal)
     else:
         require(task is show is None, "wrong-historical-wake")
     validate_wake(wait, data)
@@ -140,10 +143,16 @@ def wakeup(c, wait, bound_run, message, *, task=None, show=None):
 def validate_wake(row, data):
     base = "wait source message sender created_at"
     if row["trigger"] == "worker_done":
-        fields(data, base + " worker identity taskId dispatchId")
+        fields(data, base + " worker identity taskId dispatchId", "terminal")
         check_dispatch(data)
         require(digest(data["worker"]) and digest(data["identity"])
                 and re.fullmatch("structworker_" + UUID, identifier(data["sender"])), "wrong-historical-wake")
+        if "terminal" in data:
+            end = fields(data["terminal"], "spec dispatch_clock state clock", "also")
+            require(digest(end["spec"]) and end["state"] in ("exited", "task-ended")
+                    and type(end.get("also", {})) is dict, "wrong-historical-wake")
+            native.check_end(end["dispatch_clock"], end["clock"], *end.get("also", {}).values())
+            wake_clock(row, end["clock"])
     else:
         fields(data, base)
         require(data["sender"] == row["session"], "wrong-historical-wake")
@@ -153,6 +162,18 @@ def validate_wake(row, data):
             "wrong-historical-wake")
 
 
+def terminal_readings(wait, data, through):
+    """Only the primary completion was bounded by the wait. Other fields may arrive later."""
+    if "terminal" not in data:
+        return []  # A legacy digest cannot reconstruct an original clock.
+    end = data["terminal"]
+    obs = dict(identity=data["identity"], handle=fingerprint(data["sender"]), source=data["worker"],
+               started=native.milliseconds(end["dispatch_clock"]), observed=through,
+               at=native.observed_end(end["clock"], wait["woke_at"]),
+               **{k: end[k] for k in ("state", "clock", "also") if k in end})
+    return native.readings(obs, through)
+
+
 def complete(ctx, records, through, verify):
     """All independently pinned sources are mandatory. Historical waits can never be live."""
     policy = ctx.config["coverage"]
@@ -160,8 +181,8 @@ def complete(ctx, records, through, verify):
     waits = {ref for ref, row in records.items() if row["kind"] == "historical-wait"}
     require(work == policy["work"].keys() and waits == set(policy["waits"]), "incomplete-goal-coverage")
     owners = {(g["run"], g["generation"]): g["coordinator"] for g in policy["work"].values()}
-    messages = set()
-    for ref in waits:
+    messages, sources, workers = set(), set(), []
+    for ref in sorted(waits):
         row = records[ref]
         wait_fields(ctx.config, row)
         block = records.get(row["blocker"])
@@ -174,9 +195,65 @@ def complete(ctx, records, through, verify):
                 and row["woke_at"] <= releases[0]["at"] <= through, "incomplete-historical-wait")
         data = frame(verify(ctx, dict(proof=digest(row["wake"]))))
         validate_wake(row, data)
-        key = row["run"], row["generation"], data["message"]
-        require(key not in messages, "reused-historical-wake")
+        # The original mailbox row has a Run, but no consumer generation.
+        # A later holder cannot turn the same message into a second wake.
+        key = row["run"], data["message"]
+        require(key not in messages and data["source"] not in sources, "reused-historical-wake")
         messages.add(key)
+        sources.add(data["source"])
+        if row["trigger"] == "worker_done":
+            observer = ctx.config["supervision"]["seats"]["observer"]
+            require(data["sender"] != observer["handle"] and data["dispatchId"] != observer["dispatchId"]
+                    and data["taskId"] != observer["taskId"], "supervision-is-not-work")
+            workers.append((row, data, terminal_readings(row, data, through)))
+    return workers
+
+
+def binding(scope, row):
+    return scope["run"], scope["generation"], row["dispatchId"]
+
+
+def linked_ends(records, scopes, sources, workers, bind):
+    """Correlate only the same native Dispatch, never a stage or an open issue."""
+    duties, owners, starts, links = {}, {}, {}, []
+    for ref, scope in scopes.items():
+        duties.setdefault(binding(scope, records[ref]), []).append(ref)
+    for wait, data, readings in workers:
+        key = binding(wait, data)
+        identity = wait["session"], data["taskId"], data["identity"], data["sender"]
+        require(owners.setdefault(key, identity) == identity, "changed-goal-dispatch")
+        if readings:
+            terminal = data["terminal"]
+            assignment = terminal["spec"], terminal["dispatch_clock"]
+            require(starts.setdefault(key, assignment) == assignment, "changed-goal-dispatch")
+            bind(key, readings)
+        refs = duties.get(key, ())
+        if not refs:
+            continue  # A wait can have a resolver with no business assignment.
+        for ref in refs:
+            claim = records[ref]
+            require(scopes[ref]["coordinator"] == wait["coordinator"]
+                    and claim["session"] == wait["session"] and claim["taskId"] == data["taskId"]
+                    and ("terminal" not in data or claim["spec"] == data["terminal"]["spec"]),
+                    "changed-goal-dispatch")
+            for obs in sources.get(ref, ()):
+                require(obs["identity"] == data["identity"] and obs["handle"] == fingerprint(data["sender"]),
+                        "changed-goal-dispatch")
+        if not readings:
+            # Old, already pinned projections have only a digest. Require
+            # the matching original exit rather than manufacturing its time.
+            require(any(obs["state"] in ("exited", "task-ended") and obs["source"] == data["worker"]
+                        for ref in refs for obs in sources.get(ref, ())), "missing-historical-terminal")
+            continue
+        for ref in refs:
+            if not any(obs["state"] in ("active", "exited", "task-ended") for obs in sources.get(ref, ())):
+                continue  # Never convert a wake into a work observation.
+            claim = records[ref]
+            require(readings[0]["started"] <= claim["at"], "changed-goal-dispatch")
+            # A loss before a genuine recovery is historical. A permanent
+            # exit still fences every later progress claim on this Dispatch.
+            links.append((ref, [r for r in readings if r["state"] != "lost" or r["at"] >= claim["at"]]))
+    return links
 
 
 def recency(obs):

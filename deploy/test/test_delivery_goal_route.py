@@ -849,3 +849,37 @@ goal.Goal(sys.argv[2],sys.argv[3]).receive(sys.argv[5])
         self.assertEqual(len(self.g.events("receipt")), 1)
         self.assertFalse(self.g.events("received") or self.g.events("handled"))
         self.assertEqual(len(self.g.sent), 2)
+
+    def test_query_metadata_never_resolves_a_contradictory_original_request(self):
+        def lost(data):
+            return SimpleNamespace(returncode=1, stdout=wire(dict(ok=False, result=dict(
+                mutation=dict(data["mutation"], replayed=True)))))
+
+        key, = self.emit_second(lost)["unresolved"]
+        for index, (field, extra, valid) in enumerate((
+            ("top", dict(requestId="req_other"), False),
+            ("result", dict(mutation=dict(requestId="req_other")), False),
+            ("top", dict(mutation=dict(requestId="req_other")), False),
+            ("result", dict(request_id="req_other"), False),
+            ("top", dict(mutation=None), False),
+            ("result", dict(mutation=dict(error="refused")), False),
+            ("result", dict(requestId=None), False),
+            ("top", dict(queryId="query_trace", traceId="trace_only"), True),
+            ("result", dict(mutation=dict(requestId="req_origin")), True),
+            ("top", dict(requestId="req_origin", mutation=dict(requestId="req_origin")), True)
+        )):
+            def invoke(ctx, name, args, **kw):
+                if args[1] != "request-show":
+                    return self.invoke(ctx, name, args, **kw)
+                self.assertEqual(args[4:6], ["--request", "req_origin"])
+                body = dict(ok=True, result=dict(requestId=args[5], state="completed", interpretation=str(index)))
+                (body if field == "top" else body["result"]).update(extra)
+                return SimpleNamespace(returncode=0, stdout=wire(body))
+
+            count = len(self.g.events("request-status"))
+            with self.subTest(field=field, extra=extra), patch.object(orca, "invoke", side_effect=invoke):
+                state = self.g.check(1800201+index)
+                self.assertEqual((state["unresolved"], state["issued"]), ([key], []))
+                self.assertEqual(len(self.g.events("request-status")), count+int(valid))
+        self.assertEqual((len(self.g.sent), len(self.g.events("receipt"))), (2, 1))
+        self.assertFalse(self.g.events("received") or self.g.events("handled"))
