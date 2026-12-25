@@ -553,6 +553,106 @@ class Handover(unittest.TestCase):
                     channel="dispatch:ctx_1", trigger="handoff", until=START + 2000)
         return blocked, self.g.record("holder-wait", 40, **dict(data, **overrides))
 
+    def past_wait(self, through=600):
+        block = self.g.record("blocked", 300, stage="check", reason="permission", resolver=actor(1),
+                              condition="owner-release")
+        wait = self.g.record("holder-wait", 310, stage="check", blocker=block[0], holder=sha("holder"),
+                             channel="dispatch:ctx_1", trigger="handoff", until=START + 700)
+        release = self.g.record("released", through, ref=block[0], reason="resolved")
+        return block, wait, release
+
+    def test_late_wait_without_observation_splits_live_attempts_on_reopen(self):
+        self.seal(*self.ended())
+        self.accept()
+        old = self.g.check(900200)
+        self.assertEqual(old["issued"], ["owner"])
+        block, wait, release = self.past_wait()
+        updated = self.g.check(900210, originals=[release, wait, block, release])
+        self.assertEqual((updated["gap_since"], updated["next_at"]), (START + 600, START + 900600))
+        self.assertEqual(updated["notices"], old["notices"])
+        self.assertFalse(self.g.check(900599, originals=[block, wait])["issued"])
+        self.assertEqual(self.g.check(900600)["issued"], ["owner"])
+        self.assertFalse(self.g.check(900600, originals=[release])["issued"])
+        self.assertFalse(self.g.check(1800200)["issued"])
+        self.assertEqual(self.g.check(1800600)["issued"], ["origin"])
+        self.assertEqual([(r["level"], r["gap_since"] - START) for r in self.g.events("issue")],
+                         [("owner", 200), ("owner", 600), ("origin", 600)])
+        self.assertEqual(len(self.g.sent), 3)
+
+    def test_late_wait_retimes_a_new_segment_without_redelivering_old_attempts_at_close(self):
+        self.seal(*self.ended())
+        self.accept()
+        self.assertEqual(self.g.check(900200)["issued"], ["owner"])
+        old = self.g.check(1800200)
+        self.assertEqual(old["issued"], ["origin"])
+        block, wait, release = self.past_wait()
+        self.g.check(1800201, originals=[release])
+        close = self.g.record("cancelled", 1800601, target=self.c["target"])
+        result = self.g.check(1800700, originals=[close, wait, block])
+        self.assertEqual([(m["level"], m["gap_since"] - START) for m in result["missed"]],
+                         [("owner", 600), ("origin", 600)])
+        self.assertEqual(result["notices"], old["notices"])
+        self.assertEqual(self.g.check(1800701, originals=[wait, release])["missed"], result["missed"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_new_wait_segment_cannot_unlock_an_unconfirmed_issue(self):
+        self.seal(*self.ended())
+        self.accept()
+
+        def interrupted(ctx, name, args, **kwargs):
+            if args[1] == "send":
+                self.g.sent.append(args)
+                raise OSError("lost reply")
+            return self.g.invoke(ctx, name, args, **kwargs)
+
+        with patch.object(orca, "invoke", side_effect=interrupted):
+            first = self.g.check(900200)
+        mail = self.p.mail(1)
+        self.assertEqual(len(first["unresolved"]), 1)
+        state = self.g.check(900600, originals=self.past_wait())
+        self.assertEqual((state["wake"], state["issued"], state["unresolved"]),
+                         ("read-original", [], first["unresolved"]))
+        self.assertFalse(self.g.check(900601)["issued"])
+        self.g.received[:] = [mail]
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(1)):
+            receipt = self.p.goal().receive(mail["id"])
+            self.assertEqual(receipt["key"], first["unresolved"][0])
+        self.assertEqual(self.g.check(900602)["issued"], ["owner"])
+        self.assertFalse(self.g.check(900603)["issued"])
+        self.assertEqual([a["gap_since"] - START for a in self.g.events("issue")], [200, 600])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_late_wait_accounts_only_for_reminders_already_due_when_actually_issued(self):
+        self.seal(*self.ended())
+        self.accept()
+        self.assertEqual(self.g.check(1800200)["issued"], ["owner", "origin"])
+        # The actual owner attempt met the new deadline. The origin attempt
+        # was 400 ms too early for the independently recovered segment.
+        state = self.g.check(1800201, originals=self.past_wait())
+        self.assertEqual((state["issued"], state["next_at"]), ([], START + 1800600))
+        self.assertFalse(self.g.check(1800599)["issued"])
+        self.assertEqual(self.g.check(1800600)["issued"], ["origin"])
+        self.assertFalse(self.g.check(1800601)["issued"])
+        self.assertEqual(len(self.g.sent), 3)
+
+    def test_historical_key_conflicts_equally_with_combined_and_late_wait_only_evidence(self):
+        work, evidence = self.ended()
+        old = self.attempt("rejected")
+        block, wait, release = self.past_wait()
+        self.seal([*work, block, wait, release], evidence, [old], at=900210, until=901000)
+        with self.assertRaisesRegex(Blocked, "conflicting-goal-attempt"):
+            self.accept()
+        self.keyfile.unlink()
+        self.seal(work, evidence, [old], at=900210, until=901000)
+        self.accept()
+        original = self.g.check(900211)
+        for batch in ([release, wait, block], [block, wait, release]):
+            with self.assertRaisesRegex(Blocked, "conflicting-goal-attempt"):
+                self.g.check(900212, originals=batch)
+        self.assertEqual(self.g.check(900213)["notices"], original["notices"])
+        self.assertEqual(len(self.g.events("facts")), 1)
+        self.assertFalse(self.g.sent)
+
     def test_sibling_done_does_not_cover_the_observer_even_in_attempt_replay(self):
         block = self.g.record("blocked", stage="check", reason="dependency", resolver=actor(18),
                               condition="return")

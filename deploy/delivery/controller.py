@@ -398,6 +398,31 @@ def seal_delay(ctx, key, slept):
             return evidence_delay(ctx, receipt_deadline(job), slept)
 
 
+def supervised_sleep(ctx, delay):
+    """Return only the part of the existing backoff actually requested."""
+    goal = getattr(ctx, "goal", None)
+    if goal is not None:
+        before = int(time.time())
+        limit = getattr(goal, "sleep_limit", goal.wait_limit)()
+        # Servicing an already due goal can itself consume the whole delay.
+        delay = min(limit, delay - max(0, int(time.time()) - before))
+        if delay <= 0:
+            return 0
+    time.sleep(delay)
+    if goal is not None:
+        goal.boundary("native")
+    return delay
+
+
+def worker_boundary(ctx, job, result=None):
+    """Only the driver observes the exit, once per entry, including partial results."""
+    goal = getattr(ctx, "goal", None)
+    if goal is not None and not getattr(job, "exit_checked", False) and (
+            getattr(job, "worker_exited", False) or (result is not None and "worker" in result)):
+        job.exit_checked = True
+        goal.boundary("task-exit")
+
+
 @contextmanager
 def executing(ctx, key):
     """Keep the decision fence around both provider reads and their retry decisions."""
@@ -412,6 +437,8 @@ def executing(ctx, key):
             if error.reason not in RECOVERABLE:
                 job.write("blocked", error.reason)
             raise
+        finally:
+            worker_boundary(ctx, job)
 
 
 def settle(ctx, key):
@@ -430,8 +457,7 @@ def settle(ctx, key):
                     result = job.obtain()
                 if result is not None:
                     job.write("terminal", result)
-                    if getattr(ctx, "goal", None) is not None and "worker" in result:
-                        ctx.goal.boundary("task-exit")
+                    worker_boundary(ctx, job, result)
                     return
                 goal = getattr(ctx, "goal", None)
                 limit = goal.wait_limit() if goal is not None else 300
@@ -447,6 +473,7 @@ def settle(ctx, key):
                     # The original provider clock and policy bound this wait
                     # across restarts. No permission or write is renewed.
                     until = error.details["until"]
+                    worker_boundary(ctx, job)
                     if not job.issued:
                         # Merge and promotion first re-read their sealed prerequisites.
                         # Waiting for these reads cannot extend the unspent write permit.
@@ -454,12 +481,12 @@ def settle(ctx, key):
                         validate_permit(ctx, job.request, job.approval, int(time.time()))
                         until = min(until, job.approval["expires_at"] - 1)
                     delay = evidence_delay(ctx, until, slept)
-                    time.sleep(delay)
-                    slept += delay
+                    slept += supervised_sleep(ctx, delay)
                     continue
                 if error.reason in TRANSIENT and retries < 3:
                     retries += 1
-                    time.sleep(2 ** retries)
+                    worker_boundary(ctx, job)
+                    supervised_sleep(ctx, 2 ** retries)
                     continue
                 raise
 
@@ -536,8 +563,7 @@ def drive(ctx, args, log):
                 reason = refused or error.reason
             else:
                 log.append("waiting", dict(tips=tips, request=key))
-                time.sleep(delay)
-                seal_waits[key] = slept + delay
+                seal_waits[key] = slept + supervised_sleep(ctx, delay)
                 current.head = tips["flow"]
                 continue
         if reason in RECONNECT and reconnects < 2 and "flow" in tips:

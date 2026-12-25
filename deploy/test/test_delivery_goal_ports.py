@@ -256,9 +256,48 @@ class Ports(unittest.TestCase):
 
     def mail(self, n):
         sent = self.g.sent[n - 1]
+        grant = self.c["supervision"]
+        sender = grant["seats"]["observer"]["handle"] if grant["mode"] == "receipt-test" else actor(11)
         return dict(run_id="run_sample", type="question", id="msg_sample%d" % n,
-                    created_at=iso(self.g.now), from_handle=actor(11), to_handle=sent[sent.index("--to") + 1],
+                    created_at=iso(self.g.now), from_handle=sender, to_handle=sent[sent.index("--to") + 1],
                     subject=sent[sent.index("--subject") + 1], body=sent[sent.index("--body") + 1])
+
+    def test_isolated_receipts_require_exact_native_handles_on_both_levels(self):
+        seats = self.delegate("receipt-test")
+        self.g.check(1800000)
+        sender = seats["observer"]
+        for n, role in enumerate(("owner", "origin"), 1):
+            row = self.mail(n)
+            own = seats[role]
+            other = seats["origin" if role == "owner" else "owner"]
+            self.assertEqual((row["from_handle"], row["to_handle"]),
+                             (sender["handle"], "dispatch:" + own["dispatchId"]))
+            with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=own["session"]):
+                for source, target in (
+                    (sender["session"], row["to_handle"]),
+                    ("dispatch:" + sender["dispatchId"], row["to_handle"]),
+                    (sender["handle"], own["handle"]),
+                    (sender["handle"], own["session"]),
+                    (sender["session"], own["handle"]),
+                    (other["handle"], row["to_handle"]),
+                    (sender["handle"], "dispatch:" + other["dispatchId"]),
+                    (row["to_handle"], sender["handle"]),
+                ):
+                    alias = dict(row, from_handle=source, to_handle=target)
+                    self.g.received[:] = [alias]
+                    with self.subTest(role=role, source=source, target=target):
+                        with self.assertRaisesRegex(Blocked, "wrong-goal-message"):
+                            self.goal().receive(row["id"])
+                        with self.assertRaisesRegex(Blocked, "unverified-goal-message"):
+                            self.goal().handle(row["id"])
+                        self.assertEqual(len(self.g.events("received")), n - 1)
+                self.g.received[:] = [row]
+                self.assertFalse(self.goal().receive(row["id"])["duplicate"])
+                self.assertTrue(self.goal().receive(row["id"])["duplicate"])
+                self.assertFalse(self.goal().handle(row["id"])["duplicate"])
+        self.assertEqual(len(self.g.events("received")), 2)
+        self.assertEqual(len(self.g.events("handled")), 2)
+        self.assertEqual(len(self.g.sent), 2)
 
     def test_two_test_seats_receive_and_process_once_even_on_reopen(self):
         self.delegate("receipt-test")

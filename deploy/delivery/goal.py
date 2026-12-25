@@ -63,7 +63,7 @@ def verify_proof(ctx, row):
 
 def projections(ctx, records, *, ref=None, closing=None, added=()):
     """Use the same authorized originals for live observation and historical accounting."""
-    sources, identities = {}, {}
+    sources, identities, clocks = {}, {}, {}
     for key, entry in records.items():
         if entry["kind"] != "observed" or (ref is not None and entry["ref"] != ref):
             continue
@@ -76,6 +76,15 @@ def projections(ctx, records, *, ref=None, closing=None, added=()):
             require(any(o.get("at", entry["at"]) <= closing for o in readings), "post-close-goal-event")
         identity = (obs["identity"], obs["handle"], obs["started"])
         require(identities.setdefault(claim["dispatchId"], identity) == identity, "changed-goal-dispatch")
+        if "handover" in ctx.config:
+            # An independently attested terminal belongs to one immutable
+            # native source. Later witnesses can narrow a whole second or
+            # add the other source, but cannot replace either original.
+            for reading in readings:
+                if reading["state"] in facts.ENDED:
+                    source = (claim["dispatchId"], reading["state"])
+                    clock = reading["clock"]
+                    require(clocks.setdefault(source, clock) == clock, "conflicting-goal-clock")
         sources.setdefault(entry["ref"], []).extend(readings)
     return sources
 
@@ -183,11 +192,16 @@ def refresh(ctx, log, records, unavailable):
         except READ_ERRORS:
             pass
     identities = {records[o["ref"]]["dispatchId"]: o["identity"] for o in seen if "identity" in o}
-    handles = {records[o["ref"]]["dispatchId"]: o["handle"] for o in seen if "handle" in o}
+    bindings = {records[o["ref"]]["dispatchId"]: o for o in seen if "identity" in o and "handle" in o}
     current_tasks = {}
     for ref, row in claims.items():
         prev = last.get(ref)
         dispatch = row["dispatchId"]
+        prior = bindings.get(dispatch, {})
+        # Neither the Task fallback nor another claim's retained end can
+        # prove progress before the same verified Dispatch first started.
+        if prior.get("started", row["at"]) > row["at"]:
+            continue
         try:
             require(delegated or rows is not None, "goal-task-list-unavailable")
             require(not (unavailable and row["kind"] == "wait"), "goal-listener-unavailable")
@@ -195,7 +209,8 @@ def refresh(ctx, log, records, unavailable):
                 readings = handed_over(ctx, records, ref)
             else:
                 if dispatch not in current_tasks:
-                    current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=handles.get(dispatch))
+                    current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=prior.get("handle"),
+                                                             known_start=prior.get("dispatch_clock"))
                 current = dict(current_tasks[dispatch], ref=ref)
                 observed = now_ms()
                 if current["state"] == "active":
@@ -249,12 +264,39 @@ def refresh(ctx, log, records, unavailable):
     return seen
 
 
+def attributed_attempts(log, timeline, records, readings, state):
+    """Associate immutable issue keys with the segments they can actually cover."""
+    known, attempts = [], []
+    for event in events(log):
+        row = event["data"]
+        if event["action"] == "observation":
+            known.append(row)
+        if event["action"] != "issue":
+            continue
+        segment = None
+        if row["level"] != "blocked":
+            issued, gap = row["issued_at"], row["gap_since"]
+            start = state["gap_since"]
+            if start is None or issued < start:
+                start = next((s for s, end in state["gaps"] if s <= issued < end), None)
+            # A locally journaled attempt which actually occurred after
+            # this segment's deadline already served it. An earlier issue
+            # can carry over only with proof of a same-Dispatch refinement.
+            local = not row.get("historical")
+            timely = start is not None and issued >= start + dict(native.LEVELS)[row["level"]]
+            if (local and timely) or transfer.same_gap(timeline, records, readings, issued, gap, start,
+                                                       known=known if local else None):
+                segment = start
+        attempts.append(dict(row, segment=segment))
+    return attempts
+
+
 def pending(state, attempts):
     """Deduplicate across delayed corrections to the start of the same gap."""
     gap = state["gap_since"]
     if gap is None:
         return []
-    spent = {a["level"] for a in attempts if a["issued_at"] >= gap}
+    spent = {a["level"] for a in attempts if a["segment"] == gap}
     return [(level, gap + offset) for level, offset in native.LEVELS
             if level not in spent and gap + offset > state.get("audit_through", 0)]
 
@@ -264,9 +306,8 @@ def accounted(log):
             for r in history(log, name)}
 
 
-def accounting(log, state, closed_at=None):
+def accounting(log, state, attempts, closed_at=None):
     """Return private, replayable per-level facts, including missed deadlines at closure."""
-    attempts = history(log, "issue")
     notices = {a["key"]: dict(level=a["level"], issued_at=a["issued_at"], gap_since=a["gap_since"],
                               status="unknown", due_at=(a["gap_since"] + dict(native.LEVELS)[a["level"]]
                                                         if a["level"] != "blocked" else None)) for a in attempts}
@@ -287,7 +328,8 @@ def accounting(log, state, closed_at=None):
         gaps.append((state["gap_since"], closed_at))
     missed = [dict(level=level, gap_since=start, due_at=start + delay, ended_at=end)
               for start, end in gaps for level, delay in native.LEVELS
-              if start + delay < end and not any(a["level"] == level and start <= a["issued_at"] < end
+              if start + delay < end and not any(a["level"] == level and a["segment"] == start
+                                                  and a["issued_at"] < end
                                                   and notices[a["key"]]["status"] != "suppressed"
                                                   for a in attempts)]
     if closed_at is None and state["gap_since"] is not None and "audit_through" in state:
@@ -295,7 +337,8 @@ def accounting(log, state, closed_at=None):
         missed.extend(dict(level=level, gap_since=start, due_at=start + delay, ended_at=None,
                            audit_through=cutoff) for level, delay in native.LEVELS
                       if start + delay <= cutoff and not any(
-                          a["level"] == level and start <= a["issued_at"] <= cutoff for a in attempts))
+                          a["level"] == level and a["segment"] == start and a["issued_at"] <= cutoff
+                          for a in attempts))
     return dict(notices=notices, missed=missed, unresolved=sorted(notices.keys() - accounted(log)),
                 rejected=sorted(k for k, n in notices.items() if n["status"] == "rejected"))
 
@@ -404,6 +447,8 @@ class Goal:
                 require(m["at"] <= cutoff < m["until"], "expired-goal-handover")
                 transfer.coverage(records, sources, m["at"], cutoff)
                 append(log, "handover", dict(manifest=m, records=records, attempts=rows), at=cutoff)
+            else:
+                self.ingest(log, ())
             entry = log.events[1]
             return dict(head=fingerprint(entry), holder=m["holder"], cutoff=entry["at"])
 
@@ -451,16 +496,18 @@ class Goal:
                 resolved = {r["ref"] for r in records.values() if r["kind"] == "notice-result"}
                 require(len(resolved) == sum(r["kind"] == "notice-result" for r in records.values()),
                         "conflicting-goal-attempt")
-            if not initial and any(row["kind"] == "observed" for row in added.values()):
-                sources = projections(self, records, closing=closed_at, added=added)
-                if "handover" in self.config:
-                    first = log.events[1]["data"]
-                    if first["attempts"]:
-                        check_attempts(self, first["manifest"], records, sources, first["attempts"])
             for row in records.values():
                 if row["kind"] == "released" and records.get(row["ref"], {}).get("kind") == "direct":
                     direct.check_exit(verify_proof(self, records[row["ref"]]), row, verify_proof(self, row))
-            if not initial:
+        if not initial:
+            # A wait, decision or release can change the historical timeline
+            # without adding an observed row. Recheck imports on reopen, too.
+            first = log.events[1]["data"] if "handover" in self.config else None
+            if first or any(row["kind"] == "observed" for row in added.values()):
+                sources = projections(self, records, closing=closed_at, added=added)
+                if first and first["attempts"]:
+                    check_attempts(self, first["manifest"], records, sources, first["attempts"])
+            if added:
                 append(log, "facts", added)
         return records
 
@@ -566,19 +613,20 @@ class Goal:
             timeline = self.config
             if "handover" in self.config:
                 timeline = transfer.timeline(self.config, log.events[1]["data"]["manifest"], records)
-            attempts = history(log, "issue")
-            self.resolve(log, attempts, checked)
+            self.resolve(log, history(log, "issue"), checked)
             terminal = [(k, v) for k, v in records.items() if v["kind"] in facts.CLOSED]
             if terminal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
                 verify_proof(self, row)
-                final = facts.replay(timeline, records, closing_observations(self, log, records, row["at"]),
-                                     row["at"])
+                observations = closing_observations(self, log, records, row["at"])
+                final = facts.replay(timeline, records, observations, row["at"])
+                attempts = attributed_attempts(log, timeline, records, observations, final)
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
-                            **accounting(log, final, row["at"])), None
+                            **accounting(log, final, attempts, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
             state = facts.replay(timeline, records, observations, at)
+            attempts = attributed_attempts(log, timeline, records, observations, state)
             state["order"] = next((r["order"] for r in records.values() if r["kind"] == "admitted"), None)
             state["unresolved"] = sorted({a["key"] for a in attempts} - accounted(log))
             paused = False
@@ -600,7 +648,8 @@ class Goal:
             append(log, "check", dict(event=event, state=state))
             action = None if paused else due(state, attempts, at)
             sent = self.issue(log, state, action, checked) if action else None
-            state.update(accounting(log, state))
+            if not sent:  # After issue, check reopens the journal before returning any state.
+                state.update(accounting(log, state, attempts))
             return dict(state, closed=None, head=log.head), sent
 
     def receive(self, message):
@@ -663,6 +712,12 @@ class Goal:
             self.boundary("timeout")
             deadline = self.last.get("next_at")
         return 300 if deadline is None else min(300, max(1, (deadline - now_ms() + 999) // 1000))
+
+    def sleep_limit(self):
+        """Unlike provider waits, local evidence backoff can honor millisecond deadlines."""
+        seconds = self.wait_limit()
+        deadline = self.last.get("next_at")
+        return seconds if deadline is None else min(seconds, max(1, deadline - now_ms()) / 1000)
 
     def boundary(self, event):
         # The observer has no write capability on either order channel. A

@@ -420,6 +420,20 @@ class Continuity(unittest.TestCase):
         self.assertEqual(self.check(1500)["gap_since"], START + 1500)
         self.assertEqual(self.check(901500)["issued"], ["owner"])
 
+    def test_late_native_wait_and_release_retime_only_the_new_segment(self):
+        self.assertEqual(self.check(900000)["issued"], ["owner"])
+        block = self.record("blocked", 100, stage="check", reason="dependency", resolver=actor(11),
+                            condition="obtain-source")
+        wait = self.worker(1, 110, blocker=block[0])
+        self.exit(1, 300)
+        release = self.record("released", 300, ref=block[0], by=actor(11), reason="resolved")
+        state = self.check(900001, originals=[release, wait, block])
+        self.assertEqual((state["gaps"], state["next_at"]), ([(START, START + 110)], START + 900300))
+        self.assertFalse(self.check(900299)["issued"])
+        self.assertEqual(self.check(900300)["issued"], ["owner"])
+        self.assertFalse(self.check(900300, originals=[wait, release, block])["issued"])
+        self.assertEqual(len(self.sent), 2)
+
     def test_explicit_user_decision_only_until_resolved(self):
         block = self.record("blocked", stage="check", reason="user-decision", resolver=actor(3),
                             condition="scope-choice")
@@ -428,6 +442,35 @@ class Continuity(unittest.TestCase):
         self.assertTrue(self.check(0, originals=[block, pending])["covered"])
         answered = self.record("released", 100, ref=pending[0], reason="answered")
         self.assertEqual(self.check(101, originals=[answered])["gap_since"], START + 100)
+
+    def test_past_decision_and_late_release_cannot_spend_the_new_segment(self):
+        first = self.check(900000)
+        block = self.record("blocked", 100, stage="check", reason="user-decision", resolver=actor(3),
+                            condition="scope-choice")
+        question = self.record("decision", 101, blocker=block[0], stage="check", basis="scope",
+                               choices=["narrow", "cancel"], until=START + 400)
+        answered = self.record("released", 300, ref=question[0], reason="answered")
+        self.assertEqual(self.check(900001, originals=[question, block])["next_at"], START + 900400)
+        new = self.check(900002, originals=[answered])
+        self.assertEqual(new["next_at"], START + 900300)
+        self.assertEqual(new["notices"], first["notices"])
+        self.assertEqual(self.check(900300)["issued"], ["owner"])
+        self.assertFalse(self.check(900400, originals=[question, answered])["issued"])
+        self.assertEqual(self.check(1800300)["issued"], ["origin"])
+        self.assertEqual(len(self.sent), 3)
+
+    def test_reopened_same_ms_precision_refinement_uses_the_observation_before_issue(self):
+        work = self.worker(1)
+        task, show = self.workers["ctx_1"]
+        task.update(status="completed", completed_at=iso(START + 500))
+        self.assertEqual(self.check(900500, originals=[work])["issued"], ["owner"])
+        show["dispatch"].update(status="completed", completedAt=iso(START + 500)[:-1] + "001Z")
+        corrected = self.check(900500)
+        self.assertEqual((corrected["gap_since"], corrected["next_at"], corrected["issued"]),
+                         (START + 501, START + 1800501, []))
+        self.assertFalse(self.check(900501)["issued"])
+        self.assertEqual(self.check(1800501)["issued"], ["origin"])
+        self.assertEqual(len(self.sent), 2)
 
     def test_closed_before_both_due(self):
         self.check(0)

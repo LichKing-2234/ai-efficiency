@@ -116,7 +116,16 @@ def live(show):
             and not show.get("handedOnTo"), "goal-worker-unavailable")
 
 
-def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
+def check_end(start_clock, *clocks):
+    """Compare native precision before the millisecond projection, even on a fallback read."""
+    start = raw_time(start_clock)
+    for clock in clocks:
+        if clock is not None:
+            seconds, nanos = raw_time(clock)
+            require((seconds, nanos if "." in clock else 999_999_999) >= start, "invalid-goal-exit")
+
+
+def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None, original=None):
     """Only an independently scoped, exact business Dispatch can occupy an interval."""
     c, a = ctx.config, assignment
     matches = [r for r in rows if r.get("id") == a["taskId"] or r.get("dispatch_id") == a["dispatchId"]]
@@ -141,7 +150,8 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
     except (Blocked, OSError, ValueError, KeyError, TypeError):
         # Terminal handles are not session IDs. Only reuse a previously
         # verified mapping if the Dispatch itself is no longer readable.
-        if ended and known_handle:
+        if ended and known_handle and known_start:
+            check_end(known_start, task_clock)
             return ended
         raise
     d = show["dispatch"]
@@ -150,16 +160,15 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
     revoked = d.get("capabilityRevokedAt")
     # The index and Dispatch have independent clocks. Neither completion
     # nor a revocation can predate the Dispatch that it claims to end.
-    start = raw_time(d["dispatchedAt"])
-    for clock in (completed, revoked, task_clock if ended else None):
-        if clock is not None:
-            seconds, nanos = raw_time(clock)
-            require((seconds, nanos if "." in clock else 999_999_999) >= start, "invalid-goal-exit")
+    check_end(d["dispatchedAt"], completed, revoked, task_clock if ended else None)
     projection = orca.mapping(dict(show, dispatch=dict(d, completedAt=completed)))
     if revoked is not None:
         projection["dispatch"]["capabilityRevokedAt"] = revoked
     proof = dict(source=fingerprint([a["spec"], projection, task["status"], task_clock]),
                  identity=identity, started=milliseconds(d["dispatchedAt"]), handle=fingerprint(d["assigneeHandle"]))
+    if original is None:
+        # Local journal only. A delegated projection never authorizes a direct fallback read.
+        proof["dispatch_clock"] = d["dispatchedAt"]
     done_ref = (done or {}).get((task["id"], d["id"], d["assigneeHandle"]))
     if completed or ended:
         require(not completed or d["status"] != "dispatched", "conflicting-goal-exit")
@@ -167,7 +176,9 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
         other = {}
         if revoked:
             other["lost"] = revoked
-        if completed and ended and task_clock != completed:
+        # A projection must distinguish an absent Task clock from one
+        # which independently agrees with the Dispatch at this instant.
+        if completed and ended and (original is not None or task_clock != completed):
             other["task-ended"] = task_clock
         if other:
             proof["also"] = other

@@ -62,6 +62,7 @@ def project(c, assigned, task, show, at, until, *, authority=None):
     """Reduce an authorized coordinator's Task and Dispatch. No coordinator call or mail."""
     row = frame(assigned)
     c = scope(c, row, frame(authority) if authority is not None else None)
+    require(show is not None, "goal-observation-unavailable")
     observation = native.inspect(SimpleNamespace(config=c), [task], {}, row, original=show)
     require(type(at) is int and observation["started"] <= row["at"] <= at, "invalid-goal-observation")
     if "clock" in observation:
@@ -188,18 +189,19 @@ def receiver_mail(ctx, role, message, attempts, at):
     if "handover" in c:
         # No terminal override. The upstream session must see its own exact row.
         args = ("--run", c["run"]) if role == "owner" else ()
-        recipients, destination = (address,), c[role]
+        senders = (sender["session"], sender["handle"], "dispatch:" + sender["dispatchId"])
+        destination = c[role]
     else:
         own = seats[role]
         args = ("--dispatch", own["dispatchId"])
-        recipients, destination = (address, own["handle"]), own["dispatchId"]
+        senders = (sender["handle"],)
+        destination = own["dispatchId"]
     inbox = orca.call(ctx, "check", *args, "--all", "--types", "question")
     rows = [m for m in inbox["messages"] if m.get("id") == message]
     require(len(rows) == 1, "missing-or-conflicting-goal-message")
     row = rows[0]
     require(row["run_id"] == c["run"] and row["type"] == "question"
-            and row["from_handle"] in (sender["session"], sender["handle"], "dispatch:" + sender["dispatchId"])
-            and row["to_handle"] in recipients, "wrong-goal-message")
+            and row["from_handle"] in senders and row["to_handle"] == address, "wrong-goal-message")
     clock = row["created_at"]
     created, latest = native.bounds(clock)
     # SQLite mail clocks may be second-precision; preserve the actual clock

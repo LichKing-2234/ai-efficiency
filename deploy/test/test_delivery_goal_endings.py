@@ -24,6 +24,194 @@ def endings(g, *, revoked=None, dispatch=None, task=None):
 
 
 class Endings(unittest.TestCase):
+    def test_handover_rejects_source_clock_drift_before_retiming_history(self):
+        for source in ("task", "dispatch"):
+            for change in ("earlier", "later", "sub-ms"):
+                for split in (True, False):
+                    with self.subTest(source=source, change=change, split=split):
+                        self.drift_case(source, change, split)
+
+    def drift_case(self, source, change, split):
+        f = handover.Handover()
+        f.setUp()
+        try:
+            g = f.g
+            work, active = g.worker(8), g.worker(9, 901000)
+            task, show = g.workers["ctx_8"]
+            row, key = (task, "completed_at") if source == "task" else (show["dispatch"], "completedAt")
+            g.exit(8, 1001)
+            row[key] = iso(START + 1000)
+            if change == "sub-ms":
+                row[key] = iso(START + 999)[:-1] + "900Z"
+            first = access.project(f.c, work[1], task, show, START + 1002, START + 2000000)
+            live = access.project(f.c, active[1], *g.workers["ctx_9"], START + 901001, START + 2000000)
+            row[key] = {"earlier": iso(START + 999), "later": iso(START + 1002),
+                        "sub-ms": iso(START + 999)[:-1] + "100Z"}[change]
+            second = access.project(f.c, work[1], task, show, START + 901003, START + 2000000)
+            f.seal([work, active], [first, live] if split else [second, live, first],
+                   at=901002 if split else 901004, until=902000)
+            if not split:
+                with self.assertRaisesRegex(Blocked, "conflicting-goal-clock"):
+                    f.accept()
+                self.assertFalse(g.events("handover"))
+            else:
+                receipt = f.accept()
+                initial = g.check(901004, "entrusted")
+                self.assertEqual((initial["covered"], initial["missed"]), (True, []))
+                extra = f.p.evidence(second, kind="observed", by=f.c["coordinator"], ref=work[0], at=START + 901003)
+                for ms in (901005, 901006):
+                    with self.assertRaisesRegex(Blocked, "conflicting-goal-clock"):
+                        g.check(ms, originals=[extra, extra])
+                self.assertEqual(f.accept(), receipt)
+                restored = g.check(901007)
+                self.assertEqual(restored["gaps"], [(START + 1000, START + 901000)])
+                self.assertEqual(restored["missed"], [])
+                self.assertEqual(len(g.events("facts")), 1)
+            self.assertFalse(g.sent)
+        finally:
+            f.doCleanups()
+
+    def test_equal_clocks_pin_both_sources_even_after_issue_and_closure(self):
+        f = handover.Handover()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        g = f.g
+        work, evidence = f.ended(200)
+        clock = iso(START + 200)
+        first = frame(evidence[0])["observation"]
+        self.assertEqual((first["clock"], first["also"]["task-ended"]), (clock, clock))
+        old = f.attempt("accepted", message="msg_prior")
+        f.seal(work, evidence, [old], at=900201, until=901000)
+        f.accept()
+        sent = g.check(1800200)
+        self.assertEqual(sent["issued"], ["origin"])
+        task, show = g.workers["ctx_8"]
+        for offset, (row, key) in enumerate(((task, "completed_at"), (show["dispatch"], "completedAt"))):
+            at = 1800210 + offset
+            with patch.dict(row, {key: iso(START + 201)}):
+                raw = access.project(f.c, work[0][1], task, show, START + at, START + 2000000)
+            extra = f.p.evidence(raw, kind="observed", by=f.c["coordinator"], ref=work[0][0], at=START + at)
+            with self.assertRaisesRegex(Blocked, "conflicting-goal-clock"):
+                g.check(at, originals=[extra])
+            result = g.check(at, originals=[g.record("cancelled", 1800201, target=f.c["target"])])
+            self.assertEqual((result["notices"], result["missed"]), (sent["notices"], []))
+        self.assertEqual(len(g.sent), 1)
+
+    def test_later_distinct_terminal_source_may_advance_a_bound_gap_without_reissuing(self):
+        for source in ("dispatch", "task"):
+            with self.subTest(first=source):
+                f = handover.Handover()
+                f.setUp()
+                try:
+                    g = f.g
+                    work = g.worker(8)
+                    endings(g, **{source: 500})
+                    first = access.project(f.c, work[1], *g.workers["ctx_8"], START + 501, START + 601)
+                    f.seal([work], [first])
+                    f.accept()
+                    self.assertEqual(g.check(900500)["issued"], ["owner"])
+                    endings(g, **{"task" if source == "dispatch" else "dispatch": 200})
+                    second = access.project(f.c, work[1], *g.workers["ctx_8"], START + 900501, START + 950000)
+                    extra = f.p.evidence(second, kind="observed", by=f.c["coordinator"],
+                                         ref=work[0], at=START + 900501)
+                    state = g.check(900501, originals=[extra, extra])
+                    self.assertEqual((state["gap_since"], state["next_at"], state["issued"]),
+                                     (START + 200, START + 1800200, []))
+                    self.assertEqual(g.check(1800200)["issued"], ["origin"])
+                    self.assertFalse(g.check(1800500, originals=[extra])["issued"])
+                    self.assertEqual(len(g.sent), 2)
+                finally:
+                    f.doCleanups()
+
+    def test_unreadable_dispatch_still_checks_the_original_start_before_rounding(self):
+        g = sample.Continuity()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        claim = g.worker(8)
+        task, show = g.workers["ctx_8"]
+        show["dispatch"]["dispatchedAt"] = "2023-11-14 22:13:20.510900"
+        self.assertTrue(g.check(0, originals=[claim])["covered"])
+        original = g.native
+
+        def missing(ctx, verb, *args, **kwargs):
+            if verb == "worker-show":
+                raise OSError("dispatch unavailable")
+            return original(ctx, verb, *args, **kwargs)
+
+        task.update(status="completed", completed_at="2023-11-14T22:13:20.510100Z")
+        for fault in (False, True):
+            with self.subTest(fault=fault), patch.object(g, "native", side_effect=missing if fault else original):
+                for event in ("task-exit", "resume"):
+                    state = g.check(900000, event)
+                    self.assertTrue(state["indeterminate"])
+                    self.assertIsNone(state["gap_since"])
+                    self.assertEqual(state["wake"], "read-original")
+                    self.assertFalse(g.sent)
+        self.assertNotIn("task-ended", [r["state"] for r in g.events("observation")])
+        with patch.object(g, "native", side_effect=missing):
+            task.update(status="failed", completed_at="2023-11-14T22:13:20.510900Z")
+            self.assertEqual(g.check(900000)["issued"], ["owner"])
+            self.assertFalse(g.check(900000)["issued"])
+            self.assertEqual(g.check(1800000)["issued"], ["origin"])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_handle_without_verified_raw_start_is_not_a_fallback_clock(self):
+        g = sample.Continuity()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        claim = g.worker(8)
+        task, _ = g.workers["ctx_8"]
+        task.update(status="completed", completed_at=iso(START + 1))
+        watch = goal.Goal(g.root, g.anchor)
+        with patch.object(goal.native.orca, "call", side_effect=Blocked("native-read-unavailable")):
+            with self.assertRaises(Blocked):
+                goal.native.inspect(watch, [task], {}, frame(claim[1]),
+                                    known_handle=goal.fingerprint(task["assignee_handle"]))
+        with patch.object(goal.native.orca, "call") as call:
+            with self.assertRaisesRegex(Blocked, "goal-observation-unavailable"):
+                access.project(g.config, claim[1], task, None, START + 1, START + 100)
+            call.assert_not_called()
+
+    def test_an_exit_cannot_validate_an_earlier_claim_on_fallback_or_reopen(self):
+        for missing in (False, True):
+            for order in ("late", "together", "reverse"):
+                with self.subTest(missing=missing, order=order):
+                    self.claim_case(missing, order)
+
+    def claim_case(self, missing, order):
+        g = sample.Continuity()
+        g.setUp()
+        try:
+            work = g.worker(8, 900001)
+            claim = frame(work[1])
+            early = g.record("assigned", 0, **{k: claim[k] for k in (
+                "stage", "next", "session", "taskId", "dispatchId", "spec", "until")})
+            if order == "late":
+                g.check(900001, originals=[work])
+            initial = [early, work] if order == "reverse" else [work, early]
+            original = g.native
+
+            def read(ctx, verb, *args, **kwargs):
+                if missing and verb == "worker-show":
+                    raise OSError("dispatch unavailable")
+                return original(ctx, verb, *args, **kwargs)
+
+            with patch.object(g, "native", side_effect=read):
+                live = g.check(900002, originals=initial)
+                self.assertEqual((live["covered"], live["indeterminate"]), (not missing, missing))
+            verified = g.check(900003)
+            self.assertEqual(verified["active"], [work[0]])
+            self.assertEqual([m["level"] for m in verified["missed"]], ["owner"])
+            g.exit(8, 900004)
+            with patch.object(g, "native", side_effect=read):
+                for at in (900005, 900006):
+                    state = g.check(at, originals=[early])
+                    self.assertEqual(state["missed"], verified["missed"])
+                    self.assertEqual(state["gap_since"], START + 900004)
+            self.assertFalse(g.sent)
+        finally:
+            g.doCleanups()
+
     def test_projection_keeps_both_raw_clocks_even_when_their_milliseconds_match(self):
         f = handover.Handover()
         f.setUp()

@@ -1306,6 +1306,143 @@ exit "$(/bin/cat watch-exit)"
             self.assertEqual(job.terminal["at"], completed)
             self.assertEqual(job.issued.keys(), {"dispatch"})
 
+    def test_goal_deadline_precedes_missing_worker_mail_and_duplicate_wait(self):
+        import test_delivery_goal as goals
+        g = goals.Continuity()
+        g.setUp()
+        self.stack.callback(g.doCleanups)
+        g.config["owner"] = g.config["coordinator"]
+        g.anchor = goals.store(g.root / "mandate.json", wire(g.config), replace=True)
+        self.implementation()
+        self.ctx.goal = goals.goal.Goal(g.root, g.anchor)
+        self.ctx.goal.boundary("admitted")
+        g.now += 899750
+        self.mail = []
+        waits = []
+
+        def wake(seconds):
+            waits.append(seconds)
+            self.assertGreater(seconds, 0)
+            if len(waits) == 1:
+                self.assertEqual(g.events("check")[-1]["event"], "task-exit")
+                self.assertEqual(seconds, 0.25)
+            else:
+                self.assertEqual([r["event"] for r in g.events("check")][-2:], ["native", "resume"])
+                self.assertEqual(len(g.events("foreground")), 1)
+                self.mail.append(self.row)
+            self.clock += seconds
+            g.now += round(1000 * seconds)
+
+        with patch.object(time, "sleep", side_effect=wake):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(len(waits), 2)
+        self.assertEqual([row["event"] for row in g.events("check")].count("task-exit"), 1)
+        self.assertEqual(g.events("issue")[0]["issued_at"], goals.START + 900000)
+        self.assertFalse(g.sent)
+        with operations.ledger(self.ctx, "executor") as log:
+            self.assertEqual([e["action"] for e in log.events if e["action"] in ("issued", "terminal")
+                              and e["data"].get("request") == self.key], ["issued", "terminal"])
+
+    def test_goal_rechecks_partial_worker_and_report_after_interruption(self):
+        self.implementation()
+        with operations.ledger(self.ctx, "executor") as log:
+            report = operations.Queue(self.ctx, log).last.path / "implementation.report.json"
+        raw = report.read_bytes()
+        report.unlink()
+        trace = []
+        self.ctx.goal = SimpleNamespace(boundary=trace.append, wait_limit=lambda: 1)
+        first = self.clock
+
+        def interrupt(seconds):
+            trace.append(seconds)
+            raise InterruptedError()
+
+        with patch.dict(self.show["dispatch"], status="dispatched", completedAt=None), \
+                patch.object(time, "sleep", side_effect=interrupt), self.assertRaises(InterruptedError):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(trace, ["task-exit", 1])
+        self.clock += 3
+        def wake(seconds):
+            trace.append(seconds)
+            self.clock += seconds
+            put(report, raw)
+        with patch.object(time, "sleep", side_effect=wake):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(trace, ["task-exit", 1, "task-exit", 1, "native"])
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertEqual(job.terminal["at"], first - 5)
+            self.assertEqual(job.terminal["data"]["source"]["received_at"], first + 3)
+            self.assertEqual(job.issued.keys(), {"dispatch"})
+
+    def test_goal_caps_transient_reads_without_making_unverified_mail_a_terminal(self):
+        self.implementation()
+        trace = []
+        self.ctx.goal = SimpleNamespace(boundary=trace.append, wait_limit=lambda: 1)
+        with patch.object(orca.Orca, "task", side_effect=[Blocked("native-read-unavailable"), self.task]), \
+                patch.object(time, "sleep", side_effect=trace.append):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(trace, [1, "native", "task-exit"])
+
+    def test_goal_rechecks_verified_worker_failure_without_new_dispatch(self):
+        self.implementation()
+        trace = []
+        self.ctx.goal = SimpleNamespace(boundary=trace.append, wait_limit=lambda: 1)
+        with patch.dict(self.task, status="failed"), patch.object(time, "sleep", side_effect=self.fail):
+            for _ in range(2):
+                with self.assertRaisesRegex(Blocked, "worker-rejected"):
+                    controller.settle(self.ctx, self.key)
+        self.assertEqual(trace, ["task-exit"])
+        with operations.ledger(self.ctx, "executor") as log:
+            job = operations.Queue(self.ctx, log).last
+            self.assertIsNone(job.terminal)
+            self.assertEqual(job.issued.keys(), {"dispatch"})
+            self.assertEqual(job.failure, "worker-rejected")
+
+    def test_goal_repeated_worker_done_peek_yields_to_the_original_wait(self):
+        self.implementation()
+        trace = []
+        self.ctx.goal = SimpleNamespace(boundary=trace.append, wait_limit=lambda: 1)
+        old = orca.call
+
+        def peek(ctx, verb, *args, **kwargs):
+            if verb != "check":
+                return old(ctx, verb, *args, **kwargs)
+            self.assertIn("--peek", args)
+            self.assertEqual(args[args.index("--timeout-ms") + 1], "1000")
+            trace.append("peek")
+            if trace.count("peek") > 2:
+                self.fail("the same unread message kept waking a pending task")
+            return dict(messages=[self.row])
+
+        def tick(delay):
+            trace.append(delay)
+            self.clock += delay
+            self.show["dispatch"]["status"] = self.task["status"] = "completed"
+            self.show["dispatch"]["completedAt"] = self.task["completed_at"] = self.row["created_at"]
+
+        self.show["dispatch"]["status"] = self.task["status"] = "dispatched"
+        self.show["dispatch"]["completedAt"] = self.task["completed_at"] = None
+        with patch.object(orca, "call", side_effect=peek), patch.object(time, "sleep", side_effect=tick), \
+                patch.object(time, "monotonic", return_value=0):
+            controller.settle(self.ctx, self.key)
+        self.assertEqual(trace, ["peek", "native", "peek", 1, "native", "task-exit"])
+
+    def test_goal_does_not_renew_seal_window_or_handle_the_event_in_the_peer(self):
+        self.prepare_landing(True, True)
+        self.clock = self.start + 298
+        self.history = [self.seed]
+        trace = []
+        self.ctx.goal = SimpleNamespace(boundary=trace.append, wait_limit=lambda: 1)
+        def missing(delay):
+            trace.append(delay)
+            self.clock += delay
+        with self.assertRaisesRegex(Blocked, "stale-flow-receipt"):
+            self.drive_accepted(missing)
+        self.assertEqual(trace, [1, "native", 1, "native"])
+        self.assertEqual(self.clock, self.start + 300)
+        self.assert_expired_seal()
+
     def test_late_report_does_not_move_first_mail_receipt_or_allow_replacement(self):
         message = self.implementation()
         first = self.clock

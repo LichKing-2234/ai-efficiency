@@ -182,7 +182,7 @@ def outcome(row, through):
     return dict(action=status, data=data, at=through)
 
 
-def same_gap(c, records, readings, issued, gap, start):
+def same_gap(c, records, readings, issued, gap, start, *, known=None):
     if start is None:
         return False
     if start <= gap:
@@ -190,7 +190,10 @@ def same_gap(c, records, readings, issued, gap, start):
 
     # An index seen before issue can be refined within its millisecond by
     # the same Dispatch. A companion in a later snapshot is not prior proof.
-    known = [r for r in readings if r["observed"] <= issued]
+    # Local issues have an exact journal boundary, even for same-ms
+    # observations. Imports only have the custodian's original snapshots.
+    if known is None:
+        known = [r for r in readings if "observed" in r and r["observed"] <= issued]
     indexed = {dispatch for dispatch, r in facts.dispatch_ends(records, known).items()
                if r["state"] == "task-ended" and r["at"] == gap}
     if not indexed or facts.replay(c, records, known, issued)["gap_since"] != gap:
@@ -199,7 +202,7 @@ def same_gap(c, records, readings, issued, gap, start):
     # Remove only those refinements. Even a late report of another worker,
     # a recovery or a loss must still participate in identifying the segment.
     original = [r for r in readings if not (
-        r["state"] == "exited" and r["observed"] > issued and r["at"] == start
+        r["state"] == "exited" and r not in known and r["at"] == start
         and facts.exit_key(r)[0] == gap and records[r["ref"]]["dispatchId"] in indexed)]
     return len(original) < len(readings) and facts.replay(c, records, original, issued)["gap_since"] == gap
 

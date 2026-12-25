@@ -512,6 +512,10 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
         show, actor, opened = self.identify(task, settings)
         dispatch = show["dispatch"]
         states = {task["status"], dispatch["status"]}
+        if not verify and states & {"completed", "failed"}:
+            # Wake the owning foreground even if corroborating evidence
+            # lags. This is not a receipt, an authorization or a result.
+            self.op.worker_exited = True
         require(states <= {"completed", "dispatched"}, "worker-rejected")
         if "completion.json" in self.op.items:
             first = decode(self.op.read("completion.json"))
@@ -547,12 +551,18 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
             if type(payload) is not dict or payload.get("dispatchId") != dispatch["dispatch"]:
                 continue
             if row["type"] == "worker_done":
-                return  # fetch and check the whole original independently
+                # A non-consuming peek may report the same exit before
+                # either native index catches up. Wake once per Dispatch.
+                if not getattr(self.op, "exit_wake", False):
+                    self.op.exit_wake = True
+                    return  # fetch and check the whole original independently
+                continue
             if (row["type"] == "escalation" and payload.get("taskId") == dispatch["task"]
                     and row.get("from_handle") == dispatch["sender"] and row.get("run_id") == self.config["run"]
                     and row.get("to_handle") == "run:" + self.config["run"]
                     and dispatch["opened"] <= worker_time(row["created_at"], completion=True)[0] <= int(time.time())):
                 self.op.proof("escalation", row)
                 raise Blocked("worker-escalated")
-        if time.monotonic() - started < 1:
-            time.sleep(min(seconds, 10))  # a prior unread message stayed in the inbox
+        elapsed = time.monotonic() - started
+        if elapsed < min(seconds, 1):
+            time.sleep(min(seconds, 10) - elapsed)  # never add a fresh wait to the peek

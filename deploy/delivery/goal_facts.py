@@ -249,6 +249,10 @@ def dispatch_ends(facts, observations):
 def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
     ends, verified, losses = {}, set(), {}
+    # A verified start may arrive after the first read. A claim predating
+    # that start cannot cover time or withdraw a later, valid assignment.
+    starts = {facts[o["ref"]]["dispatchId"]: o["started"] for o in observations
+              if "identity" in o and "started" in o and facts[o["ref"]]["kind"] in WORK}
     for ref, row in facts.items():
         if row["kind"] == "holder-wait":
             verified.add(ref)
@@ -265,6 +269,8 @@ def windows(facts, observations):
     exited, uncertain = dispatch_ends(facts, observations), set()
     for obs in observations:
         ref = obs["ref"]
+        if facts[ref]["at"] < starts.get(facts[ref].get("dispatchId"), 0):
+            continue
         if obs["state"] == "unknown" or (obs["state"] == "lost" and not lost(obs)):
             uncertain.add(ref)
             continue
