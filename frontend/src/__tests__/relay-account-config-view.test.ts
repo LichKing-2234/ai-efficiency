@@ -359,6 +359,52 @@ describe('AdminRelayAccountsView', () => {
     wrapper.unmount()
   })
 
+  it.each(['refresh', 'apply'])('recovers a departed Composite baseline on settings-only %s', async (action) => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    const conflict = { response: { status: 409 } }
+    const list = relayPlanning.listRelayAccountConfigurations
+    const before = list.mock.calls.length
+    if (action === 'refresh') {
+      list.mockRejectedValueOnce(conflict)
+    } else {
+      await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+      await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+      relayPlanning.applyRelayAccountConfiguration.mockRejectedValueOnce(conflict)
+    }
+    list.mockResolvedValueOnce({ data: { data: { ...baselinePage, items: baselinePage.items.slice(1), total: 3 } } })
+    await wrapper.get(action === 'refresh' ? '[data-testid="refresh-accounts"]' : '[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenCalledTimes(before + (action === 'refresh' ? 2 : 1))
+    expect(list).toHaveBeenLastCalledWith({ provider_id: 7, platform: 'composite' })
+    expect(relayPlanning.applyRelayAccountConfiguration).toHaveBeenCalledTimes(action === 'refresh' ? 0 : 1)
+    expect(wrapper.get('[data-testid="baseline-account"]').text()).toBe('No baseline selected')
+    expect(wrapper.find('[data-testid="account-row-11"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="account-row-12"]').text()).toContain('Account Beta')
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the baseline on an unrelated validation error', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    const list = relayPlanning.listRelayAccountConfigurations
+    const before = list.mock.calls.length
+    list.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Invalid selection' } } })
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenCalledTimes(before + 1)
+    expect(wrapper.text()).toContain('Invalid selection')
+    expect(wrapper.find('[data-testid="clear-baseline"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('shows remaining accounts if the baseline has left Composite before confirmation', async () => {
     const { wrapper, relayPlanning } = await mountView()
     await wrapper.get('[data-testid="platform-select"]').setValue('composite')

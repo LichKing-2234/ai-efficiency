@@ -18,6 +18,10 @@ import (
 
 func TestAccountConfigurationGroupReview(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/api/v1/admin/groups" {
+			fmt.Fprint(w, `{"code":0,"data":{"items":[{"id":41,"platform":"composite","status":"active"}],"pages":1}}`)
+			return
+		}
 		if r.Method != "GET" || r.URL.Path != "/api/v1/admin/accounts" {
 			t.Errorf("unexpected request during review or rejected copy: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
@@ -38,6 +42,17 @@ func TestAccountConfigurationGroupReview(t *testing.T) {
 	router := gin.New()
 	router.GET("/account-configurations", h.ListAccountConfigurations)
 	router.POST("/account-configurations/apply", h.ApplyAccountConfiguration)
+
+	for _, req := range []*http.Request{
+		httptest.NewRequest("GET", "/account-configurations?provider_id=7&platform=composite&baseline_account_id=99", nil),
+		httptest.NewRequest("POST", "/account-configurations/apply", strings.NewReader(`{"provider_id":7,"platform":"composite","baseline_account_id":99,"target_account_ids":[12]}`)),
+	} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusConflict {
+			t.Errorf("%s without group copy: missing Composite baseline returned %d, want conflict", req.Method, w.Code)
+		}
+	}
 
 	for query, status := range map[string]int{
 		"&baseline_account_id=99&copy_groups=true": http.StatusConflict,

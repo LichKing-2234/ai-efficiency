@@ -71,6 +71,18 @@ type AccountConfigurationApplyResponse struct {
 	Results           []AccountConfigurationApplyResult `json:"results"`
 }
 
+func accountConfigurationBaseline(records map[int64]relay.AccountConfigurationRecord, id int64, platform string, copyGroups bool) (relay.AccountConfigurationRecord, error) {
+	record, ok := records[id]
+	if ok && record.Account.ID == id && normalizeFactsPlatform(record.Account.Platform) != "" {
+		return record, nil
+	}
+	// Membership determines visibility in Composite even for settings-only copies.
+	if copyGroups || normalizeFactsPlatform(platform) == "composite" {
+		return relay.AccountConfigurationRecord{}, ErrAccountGroupReviewChanged
+	}
+	return relay.AccountConfigurationRecord{}, fmt.Errorf("baseline account %d was not found on platform %s", id, platform)
+}
+
 func (s *Service) ListAccountConfigurations(ctx context.Context, req ListAccountConfigurationsRequest) (*AccountConfigurationPage, error) {
 	if req.ProviderID <= 0 || strings.TrimSpace(req.Platform) == "" {
 		return nil, fmt.Errorf("provider_id and platform are required")
@@ -97,12 +109,9 @@ func (s *Service) ListAccountConfigurations(ctx context.Context, req ListAccount
 	var groupIDs []int64
 	var native string
 	if req.BaselineAccountID > 0 {
-		record, present := records[req.BaselineAccountID]
-		if !present || record.Account.ID != req.BaselineAccountID || normalizeFactsPlatform(record.Account.Platform) == "" {
-			if req.CopyGroups {
-				return nil, ErrAccountGroupReviewChanged
-			}
-			return nil, fmt.Errorf("baseline account %d was not found on platform %s", req.BaselineAccountID, req.Platform)
+		record, err := accountConfigurationBaseline(records, req.BaselineAccountID, req.Platform, req.CopyGroups)
+		if err != nil {
+			return nil, err
 		}
 		page.Baseline = &record.Configuration
 		native = normalizeFactsPlatform(record.Account.Platform)
@@ -192,9 +201,9 @@ func (s *Service) ApplyAccountConfiguration(ctx context.Context, req ApplyAccoun
 			return nil, err
 		}
 	}
-	baselineRecord, present := records[req.BaselineAccountID]
-	if !present || baselineRecord.Account.ID != req.BaselineAccountID || normalizeFactsPlatform(baselineRecord.Account.Platform) == "" {
-		return nil, fmt.Errorf("baseline account %d was not found on platform %s", req.BaselineAccountID, req.Platform)
+	baselineRecord, err := accountConfigurationBaseline(records, req.BaselineAccountID, req.Platform, req.CopyGroups)
+	if err != nil {
+		return nil, err
 	}
 	native := normalizeFactsPlatform(baselineRecord.Account.Platform)
 	for _, id := range targets {

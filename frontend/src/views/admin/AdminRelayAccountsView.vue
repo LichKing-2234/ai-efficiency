@@ -272,7 +272,7 @@ async function loadConfigurations() {
     if (request !== comparisonRequest) return
     // An account that left Composite cannot serve as the baseline for the
     // refreshed list. Clear it and load the remaining members without a diff.
-    if (hasBaseline.value && copyGroups.value && err.response?.status === 409) {
+    if (hasBaseline.value && err.response?.status === 409) {
       if (!applying.value) ElMessage.warning(t('relayPlanning.groupReviewChanged'))
       await clearBaseline()
       return
@@ -394,9 +394,14 @@ async function confirmApply() {
     await loadConfigurations()
   } catch (err: any) {
     if (context !== comparisonContext) return
-    if (copyGroups.value && err.response?.status === 409) {
-      invalidateComparison()
+    if (err.response?.status === 409) {
       ElMessage.warning(t('relayPlanning.groupReviewChanged'))
+      // Without a group review the only conflict is a departed Composite baseline.
+      if (!copyGroups.value) {
+        await clearBaseline()
+        return
+      }
+      invalidateComparison()
       await loadConfigurations()
       return
     }
