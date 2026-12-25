@@ -162,6 +162,17 @@ API calls remain in `frontend/src/api`; stores and domain composables own shared
 request state, deduplication, and freshness. Views compose those owners and keep
 independent data branches independent.
 
+Relay Planning opens renewal review immediately and cancels superseded
+preview reads. First previews can share concurrent reads per provider and
+reuse tree facts with a known cache age of at most 15 seconds. `observed_at`
+reports the older observation. Explicit live reads, confirmation, post-write
+reconciliation and subscription repair bypass that reuse. Groups,
+relationships and required repair account bindings load independently.
+The relationship directory reads page one, then at most two pages at once
+in order. Invalid pages, duplicate identities and inconsistent pagination
+metadata fail the whole read. Callers must never infer missing subscriptions
+from a failed directory read.
+
 Page loading follows these rules:
 
 - Required identity gates protected content, while independent route chunks and
@@ -235,9 +246,9 @@ or later, and stops reporting on logout, a different login, an unobserved
 token change, or unavailable browser storage. Optional samples never
 trigger a refresh or retry. The backend remains the authorization boundary.
 
-Relay subscription repair confirmation and its recovery confirmation may
-refresh credentials before dispatch. Neither is replayed after HTTP 401.
-An uncertain response prompts a bounded readback without a second write.
+Relay repair, recovery, renewal and account adoption confirmations may
+refresh credentials before dispatch. They never replay a write after HTTP
+401. An ambiguous response prompts reconciliation without a second write.
 
 Metric labels and structured events exclude request IDs as labels, raw paths or
 queries, request/response bodies, SQL parameters, user identity, email, cache

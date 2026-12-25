@@ -365,3 +365,55 @@ func TestMappingRepairRequiresAbsentSourceAfterDelete(t *testing.T) {
 		t.Fatal("subscription still present after delete")
 	}
 }
+
+type synchronizedRepairProvider struct {
+	*repairProvider
+	ready   chan string
+	release chan struct{}
+}
+
+func (p *synchronizedRepairProvider) ListPlatformGroups(ctx context.Context) ([]relay.Group, error) {
+	p.ready <- "groups"
+	<-p.release
+	return p.repairProvider.ListPlatformGroups(ctx)
+}
+func (p *synchronizedRepairProvider) ListAccountsForPlatform(ctx context.Context, platform string) ([]relay.Account, error) {
+	p.ready <- "accounts"
+	<-p.release
+	return []relay.Account{{ID: 71, Platform: platform, GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 1}}}}, nil
+}
+func (p *synchronizedRepairProvider) ListUserRelationships(ctx context.Context) ([]relay.UserRelationship, error) {
+	p.ready <- "relationships"
+	<-p.release
+	return p.repairProvider.ListUserRelationships(ctx)
+}
+
+func TestRepairOverlapsIndependentReads(t *testing.T) {
+	ctx := context.Background()
+	f, base := newRepairFixture(t)
+	f.client.RelayGroupMapping.UpdateOneID(f.mapping.ID).SetAccountManagementInitialized(true).SaveX(ctx)
+	p := &synchronizedRepairProvider{repairProvider: base, ready: make(chan string, 3), release: make(chan struct{})}
+	service := NewService(f.client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) { return p, nil }), nil)
+	done := make(chan struct{})
+	var preview *MappingRepairPreview
+	var err error
+	go func() { defer close(done); preview, err = service.PreviewMappingRepair(ctx, f.mapping.ID) }()
+	started := map[string]bool{}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for len(started) < 3 {
+		select {
+		case name := <-p.ready:
+			started[name] = true
+		case <-timer.C:
+			close(p.release)
+			<-done
+			t.Fatalf("only %v started independently: %v", started, err)
+		}
+	}
+	close(p.release)
+	<-done
+	if err != nil || len(preview.Items) != 1 || preview.Items[0].Action != "remove" {
+		t.Fatalf("unexpected preview %v %v", preview, err)
+	}
+}

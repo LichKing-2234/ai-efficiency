@@ -577,3 +577,91 @@ it('reconciles a newer revision received in the detail read after a plan opened 
   expect(header.text()).not.toContain('Relay 关联')
   expect(wrapper.find('[data-testid="tree-account-10"]').exists()).toBe(false)
 })
+
+it('starts empty and follows explicit headers only, keeping refresh next to drag mode', async () => {
+  const { wrapper, select } = await openTree([fixture(2), fixture(1)])
+  const card = wrapper.get('[data-testid="relay-tree-inspector"]')
+  expect(card.text()).toContain('未选择方案')
+  expect(card.text()).not.toContain('Unit 2')
+  expect(card.text()).not.toContain('续期')
+  expect(wrapper.get('[data-testid="tree-drag-toolbar"] [data-testid="tree-refresh"]').attributes('title')).toBeTruthy()
+  expect(wrapper.find('[data-selected="true"]').exists()).toBe(false)
+  await wrapper.get('[data-testid="tree-group-toggle-2-0"]').trigger('click')
+  expect(card.text()).toContain('未选择方案')
+  await select(1)
+  expect(card.text()).toContain('Unit 1')
+  expect(card.text()).toContain('查看账号绑定')
+  await wrapper.get('[data-testid="tree-group-toggle-2-0"]').trigger('click')
+  expect(card.text()).toContain('Unit 1')
+  await select(2)
+  expect(card.text()).toContain('Unit 2')
+})
+
+it('places a double subscription on the extra row only and does not select a plan', async () => {
+  const m = { ...fixture(1, 2), alignment: 'drifted', alignment_issues: [
+    {kind: 'extra', user_id: 1, group_ids: [101], message: 'unexpected subscription'},
+  ] }
+  const { wrapper } = await openTree([m])
+  expect(wrapper.get('[data-testid="tree-group-head-1-1"]').text()).toContain('修复 1')
+  expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).not.toContain('修复')
+  expect(wrapper.get('[data-testid="relay-tree-inspector"]').text()).not.toContain('关系漂移')
+})
+
+it('locks refresh until full details finish and keeps selection and expanded rows', async () => {
+  const m = fixture(1)
+  let hold = false
+  const details = deferred<unknown>()
+  const {wrapper, select} = await openTree([m], req => {
+    if (hold && req.url?.endsWith('/mappings') && !req.params.summary) return details.promise
+  })
+  await select(1)
+  hold = true
+  const refresh = wrapper.get('[data-testid="tree-refresh"]')
+  await refresh.trigger('click')
+  await flushPromises()
+  expect(refresh.attributes('aria-busy')).toBe('true')
+  expect(refresh.attributes('disabled')).toBeDefined()
+  await refresh.trigger('click')
+  expect(byPath('/mappings')).toHaveLength(4)
+  expect(wrapper.get('[data-testid="tree-group-1-0"]').attributes('data-selected')).toBe('true')
+  expect(wrapper.get('[data-testid="tree-group-toggle-1-0"]').attributes('aria-label')).toBe('收起分组')
+  details.resolve({items:[m]})
+  await flushPromises()
+  expect(refresh.attributes('aria-busy')).toBe('false')
+})
+
+it('keeps the latest inspected department when an earlier read ends after a locked selection', async () => {
+  const held = deferred<unknown>()
+  const rows = [fixture(1), fixture(2), { ...fixture(3), alignment: 'operating', active_operation: {
+    lifecycle: 'interrupted', supported_directions: ['resume'],
+  } }]
+  const { wrapper, select } = await openTree(rows, req => req.url?.endsWith('/2/replan') ? held.promise : undefined)
+  const card = wrapper.get('[data-testid="relay-tree-inspector"]')
+  await select(1)
+  await select(2)
+  await select(3)
+  expect(card.text()).toContain('Unit 3')
+  held.resolve(preview(rows[1]))
+  await flushPromises()
+  expect(card.text()).toContain('Unit 3')
+  expect(wrapper.get('[data-testid="tree-group-3-0"]').attributes('data-selected')).toBe('true')
+  await select(1)
+  expect(card.text()).toContain('Unit 1')
+  expect(wrapper.get('[data-testid="tree-group-1-0"]').attributes('data-selected')).toBe('true')
+  expect(byPath('/1/replan')).toHaveLength(1)
+  expect(byPath('/3/replan')).toHaveLength(0)
+})
+
+it('can return directly from an interrupted mapping to an already open group', async () => {
+  const locked = { ...fixture(3), alignment: 'operating', active_operation: {
+    lifecycle: 'interrupted', supported_directions: ['resume'],
+  } }
+  const { wrapper, select } = await openTree([fixture(1), locked])
+  const card = wrapper.get('[data-testid="relay-tree-inspector"]')
+  await select(1)
+  await select(3)
+  expect(card.text()).toContain('Unit 3')
+  await select(1)
+  expect(card.text()).toContain('Unit 1')
+  expect(byPath('/1/replan')).toHaveLength(1)
+})

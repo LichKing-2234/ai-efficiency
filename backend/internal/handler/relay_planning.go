@@ -555,6 +555,7 @@ func (h *RelayPlanningHandler) ExecuteMappingRepair(c *gin.Context) {
 }
 
 func writeRepairError(c *gin.Context, err error, executing bool) {
+	var failedRead *relayplanning.InspectionReadError
 	var active *relayplanning.ActiveRelationshipOperationError
 	var legacy *relayplanning.LegacyOperationConflictError
 	switch {
@@ -566,6 +567,8 @@ func writeRepairError(c *gin.Context, err error, executing bool) {
 		pkg.Error(c, http.StatusBadRequest, relayplanning.ErrInvalidRepair.Error())
 	case executing:
 		pkg.Error(c, http.StatusUnprocessableEntity, "修复结果尚未确认，请刷新方案查看实际状态和未完成操作。")
+	case errors.As(err, &failedRead):
+		pkg.Error(c, http.StatusBadGateway, failedRead.Error())
 	default:
 		pkg.Error(c, http.StatusBadGateway, "暂时无法核对 Relay 订阅和 Key，请稍后重新查看。")
 	}

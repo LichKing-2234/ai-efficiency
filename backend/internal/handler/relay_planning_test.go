@@ -1600,18 +1600,18 @@ func TestRelayPlanningMappingRenewalPreviewShowsManagedSubscriptionOutcomesWitho
 	suspendedExpiry := time.Date(2099, time.February, 3, 4, 5, 6, 0, time.UTC)
 	provider := &relayPlanningSearchProvider{
 		users: map[int64]*relay.User{
-			41: {ID: 41, Username: "alice", Email: "alice@example.com"},
-			42: {ID: 42, Username: "bob", Email: "bob@example.org"},
-			43: {ID: 43, Username: "carol", Email: "carol@example.net"},
-			44: {ID: 44, Username: "dana", Email: "dana@example.edu"},
-			99: {ID: 99, Username: "relay-only", Email: "relay-only@example.invalid"},
+			41: {ID: 41, Status: "active", Username: "alice", Email: "alice@example.com"},
+			42: {ID: 42, Status: "active", Username: "bob", Email: "bob@example.org"},
+			43: {ID: 43, Status: "active", Username: "carol", Email: "carol@example.net"},
+			44: {ID: 44, Status: "active", Username: "dana", Email: "dana@example.edu"},
+			99: {ID: 99, Status: "active", Username: "relay-only", Email: "relay-only@example.invalid"},
 		},
 		groups: []relay.Group{
-			{ID: 101, Name: "Group Active", Platform: "openai"},
-			{ID: 102, Name: "Group Expired", Platform: "openai"},
-			{ID: 103, Name: "Group Missing", Platform: "openai"},
-			{ID: 104, Name: "Group Suspended", Platform: "openai"},
-			{ID: 999, Name: "Group Drift", Platform: "openai"},
+			{ID: 101, Name: "Group Active", Platform: "openai", Status: "active"},
+			{ID: 102, Name: "Group Expired", Platform: "openai", Status: "active"},
+			{ID: 103, Name: "Group Missing", Platform: "openai", Status: "active"},
+			{ID: 104, Name: "Group Suspended", Platform: "openai", Status: "active"},
+			{ID: 999, Name: "Group Drift", Platform: "openai", Status: "active"},
 		},
 		subscriptions: map[int64][]relay.UserSubscription{
 			41: {
@@ -1660,8 +1660,8 @@ func TestRelayPlanningMappingRenewalPreviewShowsManagedSubscriptionOutcomesWitho
 	if got := provider.userReads.Load(); got != 0 {
 		t.Fatalf("per-member user reads = %d, want 0", got)
 	}
-	if got := provider.subscriptionReads.Load(); got != 0 {
-		t.Fatalf("per-member subscription reads = %d, want 0", got)
+	if got := provider.subscriptionReads.Load(); got != 1 {
+		t.Fatalf("per-member subscription reads = %d, want 1 to verify only the absent target", got)
 	}
 	active := preview.Members[0]
 	maximumExpiry := time.Date(2099, time.December, 31, 23, 59, 59, 0, time.UTC)
@@ -1676,8 +1676,8 @@ func TestRelayPlanningMappingRenewalPreviewShowsManagedSubscriptionOutcomesWitho
 		t.Fatalf("expired member = %+v, want renewal from Preview time", expired)
 	}
 	missing := preview.Members[2]
-	if missing.Status != "missing" || missing.PlannedAction != "create" || missing.CurrentExpiry != nil || missing.ResultingExpiry == nil || !missing.ResultingExpiry.Equal(preview.GeneratedAt.AddDate(0, 0, 365)) {
-		t.Fatalf("missing member = %+v, want new subscription from Preview time", missing)
+	if missing.Status != "missing" || missing.PlannedAction != "skip" || missing.CurrentExpiry != nil || missing.ResultingExpiry != nil || missing.BlockedReason == "" {
+		t.Fatalf("missing member = %+v, want repair required and no renewal", missing)
 	}
 	suspended := preview.Members[3]
 	if suspended.Status != "suspended" || suspended.PlannedAction != "skip" || suspended.ResultingExpiry == nil || !suspended.ResultingExpiry.Equal(suspendedExpiry) {
@@ -1848,9 +1848,10 @@ func TestRelayPlanningMappingRenewalExecuteReportsStatesAndRetriesOnlyFailures(t
 	preview := fixture.preview(t)
 	readsBeforeExecute := fixture.provider.relationshipReads.Load()
 	aliceExpiryBefore := fixture.provider.subscriptions[41][0].ExpiresAt
+	carolExpiryBefore := fixture.provider.subscriptions[43][0].ExpiresAt
 	danaExpiryBefore := fixture.provider.subscriptions[44][0].ExpiresAt
 	fixture.provider.renewalAmbiguous[42] = errors.New("synthetic timeout after apply")
-	fixture.provider.renewalFailures[43] = errors.New("synthetic assignment failure")
+	fixture.provider.renewalFailures[43] = errors.New("synthetic extension failure")
 	payload := mappingRenewalExecutePayload(t, preview, []int{fixture.alice.ID, fixture.bob.ID, fixture.carol.ID, fixture.dana.ID}, "renewal-dialog-1", false)
 	request := httptest.NewRequest(http.MethodPost, fixture.path+"/execute", bytes.NewReader(payload))
 	request.Header.Set("Content-Type", "application/json")
@@ -1876,7 +1877,7 @@ func TestRelayPlanningMappingRenewalExecuteReportsStatesAndRetriesOnlyFailures(t
 		}
 	}
 	if got := len(fixture.provider.renewalWrites); got != 3 {
-		t.Fatalf("renewal writes = %+v, want active, expired, and missing only", fixture.provider.renewalWrites)
+		t.Fatalf("renewal writes = %+v, want two active and one expired only", fixture.provider.renewalWrites)
 	}
 	if got := fixture.provider.relationshipReads.Load() - readsBeforeExecute; got != 2 {
 		t.Fatalf("execution relationship snapshot reads = %d, want preflight and readback only", got)
@@ -1884,8 +1885,8 @@ func TestRelayPlanningMappingRenewalExecuteReportsStatesAndRetriesOnlyFailures(t
 	if got := fixture.provider.renewalLegacyExtends.Load(); got != 0 {
 		t.Fatalf("user/group extension calls = %d, want 0", got)
 	}
-	if got := fixture.provider.renewalDirectExtends.Load(); got != 2 {
-		t.Fatalf("reviewed subscription extension calls = %d, want active and expired only", got)
+	if got := fixture.provider.renewalDirectExtends.Load(); got != 3 {
+		t.Fatalf("reviewed subscription extension calls = %d, want two active and one expired only", got)
 	}
 	if fixture.provider.userReads.Load() != 0 || fixture.provider.subscriptionReads.Load() != 0 {
 		t.Fatalf("per-member discovery reads = users:%d subscriptions:%d, want 0/0", fixture.provider.userReads.Load(), fixture.provider.subscriptionReads.Load())
@@ -1896,8 +1897,8 @@ func TestRelayPlanningMappingRenewalExecuteReportsStatesAndRetriesOnlyFailures(t
 	if got := fixture.provider.subscriptions[42][0]; got.Status != "active" || !got.ExpiresAt.After(time.Now().UTC()) {
 		t.Fatalf("expired subscription after ambiguous write = %+v, want active from execution time", got)
 	}
-	if len(fixture.provider.subscriptions[43]) != 0 {
-		t.Fatalf("failed missing subscription write created %+v", fixture.provider.subscriptions[43])
+	if got := fixture.provider.subscriptions[43]; len(got) != 1 || !got[0].ExpiresAt.Equal(carolExpiryBefore) {
+		t.Fatalf("failed extension changed %+v", fixture.provider.subscriptions[43])
 	}
 	if got := fixture.provider.subscriptions[44][0]; got.Status != "suspended" || !got.ExpiresAt.Equal(danaExpiryBefore) {
 		t.Fatalf("suspended subscription = %+v, want unchanged expiry %s", got, danaExpiryBefore)
@@ -1939,8 +1940,8 @@ func TestRelayPlanningMappingRenewalExecuteReportsStatesAndRetriesOnlyFailures(t
 	if !fixture.provider.subscriptions[42][0].ExpiresAt.Equal(bobExpiryAfterAmbiguousWrite) {
 		t.Fatalf("ambiguous retry expiry = %s, want no second extension after %s", fixture.provider.subscriptions[42][0].ExpiresAt, bobExpiryAfterAmbiguousWrite)
 	}
-	if got := fixture.provider.subscriptions[43]; len(got) != 1 || got[0].Status != "active" || !got[0].ExpiresAt.After(time.Now().UTC()) {
-		t.Fatalf("retried missing subscription = %+v, want one active subscription from execution time", got)
+	if got := fixture.provider.subscriptions[43]; len(got) != 1 || got[0].Status != "active" || !got[0].ExpiresAt.Equal(carolExpiryBefore.AddDate(0, 0, 365)) {
+		t.Fatalf("retried extension = %+v, want exact extension of reviewed subscription", got)
 	}
 	if len(fixture.provider.subscriptions[41]) != 2 || fixture.provider.subscriptions[41][1].GroupID != 999 || len(fixture.provider.assigned) != 0 || len(fixture.provider.removed) != 0 || len(fixture.provider.bound) != 0 || len(fixture.provider.events) != 0 {
 		t.Fatalf("unrelated relationships changed: subscriptions=%+v assigned=%v removed=%v bound=%v events=%v", fixture.provider.subscriptions[41], fixture.provider.assigned, fixture.provider.removed, fixture.provider.bound, fixture.provider.events)
@@ -1972,16 +1973,16 @@ func newRelayPlanningRenewalExecutionFixture(t *testing.T) *relayPlanningRenewal
 	mapping := client.RelayGroupMapping.Create().SetProviderID(providerConfig.ID).SetDepartmentExternalID("dept-renewal").SetDepartmentName("Department Renewal").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{101, 102, 103, 104}).SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): 101, fmt.Sprint(bob.ID): 102, fmt.Sprint(carol.ID): 103, fmt.Sprint(dana.ID): 104}).SaveX(ctx)
 	provider := &relayPlanningSearchProvider{
 		users: map[int64]*relay.User{
-			41: {ID: 41, Username: alice.Username, Email: alice.Email},
-			42: {ID: 42, Username: bob.Username, Email: bob.Email},
-			43: {ID: 43, Username: carol.Username, Email: carol.Email},
-			44: {ID: 44, Username: dana.Username, Email: dana.Email},
+			41: {ID: 41, Status: "active", Username: alice.Username, Email: alice.Email},
+			42: {ID: 42, Status: "active", Username: bob.Username, Email: bob.Email},
+			43: {ID: 43, Status: "active", Username: carol.Username, Email: carol.Email},
+			44: {ID: 44, Status: "active", Username: dana.Username, Email: dana.Email},
 		},
-		groups: []relay.Group{{ID: 101, Name: "Group Active", Platform: "openai"}, {ID: 102, Name: "Group Expired", Platform: "openai"}, {ID: 103, Name: "Group Missing", Platform: "openai"}, {ID: 104, Name: "Group Suspended", Platform: "openai"}, {ID: 999, Name: "Group Drift", Platform: "openai"}},
+		groups: []relay.Group{{ID: 101, Name: "Group Active", Platform: "openai", Status: "active"}, {ID: 102, Name: "Group Expired", Platform: "openai", Status: "active"}, {ID: 103, Name: "Group Missing", Platform: "openai", Status: "active"}, {ID: 104, Name: "Group Suspended", Platform: "openai", Status: "active"}, {ID: 999, Name: "Group Drift", Platform: "openai", Status: "active"}},
 		subscriptions: map[int64][]relay.UserSubscription{
 			41: {{ID: 1, UserID: 41, GroupID: 101, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}, {ID: 2, UserID: 41, GroupID: 999, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}},
 			42: {{ID: 3, UserID: 42, GroupID: 102, Status: "expired", ExpiresAt: time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)}},
-			43: {},
+			43: {{ID: 5, UserID: 43, GroupID: 103, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}},
 			44: {{ID: 4, UserID: 44, GroupID: 104, Status: "suspended", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}},
 		},
 		renewalFailures:    make(map[int64]error),
@@ -2041,7 +2042,10 @@ func mappingRenewalRetryPayload(t *testing.T, result relayplanning.MappingRenewa
 	members := make([]map[string]any, 0)
 	for _, member := range result.Members {
 		if member.Status == "failed" {
-			members = append(members, map[string]any{"user_id": member.UserID, "target_group_id": member.TargetGroupID, "planned_action": member.Action})
+			members = append(members, map[string]any{
+				"user_id": member.UserID, "target_group_id": member.TargetGroupID, "planned_action": member.Action,
+				"relay_user_id": member.RelayUserID, "subscription_id": member.SubscriptionID,
+			})
 		}
 	}
 	payload, err := json.Marshal(map[string]any{"renewal_days": result.RenewalDays, "members": members, "expected_relationship_fingerprint": result.Preview.RelationshipFingerprint, "operation_key": operationKey, "retry": true})

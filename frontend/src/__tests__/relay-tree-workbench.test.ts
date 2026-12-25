@@ -257,6 +257,7 @@ describe('RelayTreeWorkbench', () => {
         selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
       },
     })
+    await wrapper.get('[data-testid="tree-group-toggle-9-0"]').trigger('click')
     await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {} } })
     const target = wrapper.get('[data-testid="tree-group-9-1"]')
     await target.trigger('dragenter')
@@ -324,11 +325,12 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.text()).toContain('基础资源')
     expect(wrapper.text()).not.toContain('tree-platform')
     expect(wrapper.text()).toContain('基础资源-01')
+    expect(wrapper.get('.tree-group-suffix').text()).toBe('-01')
     expect(wrapper.text()).toContain('Account-A')
     expect(wrapper.text()).toContain('张三')
     expect(wrapper.text()).toContain('近7天 $2.50')
     expect(wrapper.text()).toContain('未分配')
-    expect(wrapper.text()).toContain('已移出')
+    expect(wrapper.text()).toContain('待移出')
     expect(wrapper.text()).toContain('未纳管')
   })
 
@@ -450,7 +452,7 @@ describe('RelayTreeWorkbench', () => {
         loading: false,
       },
     })
-    const tabs = wrapper.findAll('button').filter((button) => button.text().includes('已移出'))
+    const tabs = wrapper.findAll('button').filter((button) => button.text().includes('待移出'))
     await tabs[0].trigger('click')
     const select = wrapper.find('[data-testid="tree-removed-tray"] select')
     const optionValues = select.findAll('option').map((option) => option.attributes('value'))
@@ -573,7 +575,7 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.get('[data-testid="tree-group-9-1"]').text()).toContain('上游账号')
   })
 
-  it('renders member labels from the summary and marks identities that are still loading', () => {
+  it('renders member labels from the summary and marks identities that are still loading', async () => {
     const summaryMapping = {
       ...mapping,
       id: 11,
@@ -589,6 +591,7 @@ describe('RelayTreeWorkbench', () => {
         detailsLoading: true, accountMetricsLoading: true,
       },
     })
+    await wrapper.get('[data-testid="tree-group-toggle-11-0"]').trigger('click')
     expect(wrapper.text()).toContain('张三')
     expect(wrapper.text()).toContain('账号 加载中')
     expect(wrapper.find('[data-testid="tree-member-1"]').text()).toContain('zhang@example.com')

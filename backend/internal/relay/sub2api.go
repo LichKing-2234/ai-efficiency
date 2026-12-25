@@ -420,26 +420,32 @@ func (s *sub2apiRelay) getUserFromAdminList(ctx context.Context, userID int64) (
 	}
 }
 
-func decodeUserListItems(data json.RawMessage) ([]json.RawMessage, int, error) {
+type userListPage struct {
+	PageSize *int              `json:"page_size"`
+	Items    []json.RawMessage `json:"items"`
+	Pages    int               `json:"pages"`
+	Page     *int              `json:"page"`
+	Total    *int              `json:"total"`
+}
+
+func decodeUserListPage(data json.RawMessage) (userListPage, error) {
 	data = bytes.TrimSpace(data)
+	var page userListPage
 	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
-		return nil, 0, nil
+		return page, nil
 	}
 	if data[0] == '[' {
-		var items []json.RawMessage
-		if err := json.Unmarshal(data, &items); err != nil {
-			return nil, 0, err
-		}
-		return items, 1, nil
+		page.Pages = 1
+		err := json.Unmarshal(data, &page.Items)
+		return page, err
 	}
-	var page struct {
-		Items []json.RawMessage `json:"items"`
-		Pages int               `json:"pages"`
-	}
-	if err := json.Unmarshal(data, &page); err != nil {
-		return nil, 0, err
-	}
-	return page.Items, page.Pages, nil
+	err := json.Unmarshal(data, &page)
+	return page, err
+}
+
+func decodeUserListItems(data json.RawMessage) ([]json.RawMessage, int, error) {
+	page, err := decodeUserListPage(data)
+	return page.Items, page.Pages, err
 }
 
 func (s *sub2apiRelay) ListAllowedGroupsForUser(ctx context.Context, userID int64) ([]Group, error) {
@@ -928,66 +934,143 @@ func (s *sub2apiRelay) listUsersFromAdminList(ctx context.Context) ([]User, map[
 	return users, activeGroups, nil
 }
 
+type relationshipBatch struct {
+	pageSize *int
+	rows     []UserRelationship
+	pages    int
+	total    *int
+}
+
+// Read the first page to learn the actual count. Fetch up to two more
+// pages at once, validating and appending them in order. Callers may use
+// the directory for writes, so never expose a partial result.
 func (s *sub2apiRelay) ListUserRelationships(ctx context.Context) ([]UserRelationship, error) {
-	var relationships []UserRelationship
-	for page := 1; ; page++ {
-		query := url.Values{}
-		query.Set("page", strconv.Itoa(page))
-		query.Set("page_size", "200")
-		query.Set("include_subscriptions", "true")
-		resp, err := s.doAdminRequest(ctx, http.MethodGet, "/api/v1/admin/users?"+query.Encode(), nil)
-		if err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: request: %w", page, err)
+	start, err := s.relationshipPage(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]struct{}, len(start.rows))
+	rows := make([]UserRelationship, 0, len(start.rows))
+	sameCount := func(a, b *int) bool {
+		if a == nil || b == nil {
+			return a == b
 		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: read body: %w", page, err)
+		return *a == *b
+	}
+	appendPage := func(batch relationshipBatch) error {
+		if batch.pages != start.pages || !sameCount(start.total, batch.total) || !sameCount(start.pageSize, batch.pageSize) {
+			return fmt.Errorf("relay relationship directory changed during pagination")
 		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
-		}
-
-		var result struct {
-			envelopeStatus
-			Data json.RawMessage `json:"data"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: decode envelope: %w", page, err)
-		}
-		if !result.ok() {
-			return nil, fmt.Errorf("request failed")
-		}
-
-		items, pages, err := decodeUserListItems(result.Data)
-		if err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: decode items: %w", page, err)
-		}
-		for _, item := range items {
-			user, err := decodeUserWithFacts(item)
-			if err != nil {
-				return nil, fmt.Errorf("list user relationships page %d: decode user: %w", page, err)
+		for _, r := range batch.rows {
+			if _, ok := seen[r.User.ID]; ok || r.User.ID <= 0 {
+				return fmt.Errorf("relay relationship directory has an invalid or duplicate user")
 			}
-			var facts struct {
-				Subscriptions []sub2apiUserSubscription `json:"subscriptions"`
-			}
-			if err := json.Unmarshal(item, &facts); err != nil {
-				return nil, fmt.Errorf("list user relationships page %d: decode subscriptions: %w", page, err)
-			}
-			subscriptions := make([]UserSubscription, 0, len(facts.Subscriptions))
-			for _, item := range facts.Subscriptions {
-				subscription := userSubscriptionFromSub2API(item)
-				if subscription.GroupID <= 0 && subscription.Group != nil {
-					subscription.GroupID = subscription.Group.ID
+			seen[r.User.ID] = struct{}{}
+		}
+		rows = append(rows, batch.rows...)
+		return nil
+	}
+	if err := appendPage(start); err != nil {
+		return nil, err
+	}
+	for first := 2; first <= start.pages; first += 2 {
+		count := min(2, start.pages-first+1)
+		var batch [2]relationshipBatch
+		batchCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		var fail sync.Once
+		var failure error
+		for i := 0; i < count; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				part, err := s.relationshipPage(batchCtx, first+i)
+				if err != nil {
+					fail.Do(func() { failure = err; cancel() })
+					return
 				}
-				subscriptions = append(subscriptions, subscription)
-			}
-			relationships = append(relationships, UserRelationship{User: user, Subscriptions: subscriptions})
+				batch[i] = part
+			}(i)
 		}
-		if pages <= 1 || page >= pages {
-			return relationships, nil
+		wg.Wait()
+		cancel()
+		if failure != nil {
+			return nil, failure
+		}
+		for _, part := range batch[:count] {
+			if err := appendPage(part); err != nil {
+				return nil, err
+			}
 		}
 	}
+	if total := start.total; total != nil && *total != len(rows) {
+		return nil, fmt.Errorf("incomplete relay relationship directory: expected %d users, received %d", *total, len(rows))
+	}
+	return rows, nil
+}
+
+func (s *sub2apiRelay) relationshipPage(ctx context.Context, page int) (relationshipBatch, error) {
+	var empty relationshipBatch
+	query := url.Values{}
+	query.Set("page", strconv.Itoa(page))
+	query.Set("page_size", "200")
+	query.Set("include_subscriptions", "true")
+	resp, err := s.doAdminRequest(ctx, http.MethodGet, "/api/v1/admin/users?"+query.Encode(), nil)
+	if err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: request: %w", page, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: read body: %w", page, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return empty, fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+
+	var result struct {
+		envelopeStatus
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: decode envelope: %w", page, err)
+	}
+	if !result.ok() {
+		return empty, fmt.Errorf("request failed")
+	}
+
+	data, err := decodeUserListPage(result.Data)
+	if err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: decode items: %w", page, err)
+	}
+	if data.Items == nil || data.Pages < 0 || (data.Page != nil && *data.Page != page) ||
+		(data.PageSize != nil && *data.PageSize < len(data.Items)) ||
+		(data.Pages > 1 && len(data.Items) == 0) {
+		return empty, fmt.Errorf("list user relationships page %d: invalid or incomplete page", page)
+	}
+	relationships := make([]UserRelationship, 0, len(data.Items))
+	for _, item := range data.Items {
+		user, err := decodeUserWithFacts(item)
+		if err != nil {
+			return empty, fmt.Errorf("list user relationships page %d: decode user: %w", page, err)
+		}
+		var facts struct {
+			Subscriptions []sub2apiUserSubscription `json:"subscriptions"`
+		}
+		if err := json.Unmarshal(item, &facts); err != nil {
+			return empty, fmt.Errorf("list user relationships page %d: decode subscriptions: %w", page, err)
+		}
+		subscriptions := make([]UserSubscription, 0, len(facts.Subscriptions))
+		for _, item := range facts.Subscriptions {
+			subscription := userSubscriptionFromSub2API(item)
+			if subscription.GroupID <= 0 && subscription.Group != nil {
+				subscription.GroupID = subscription.Group.ID
+			}
+			subscriptions = append(subscriptions, subscription)
+		}
+		relationships = append(relationships, UserRelationship{User: user, Subscriptions: subscriptions})
+	}
+	return relationshipBatch{rows: relationships, pages: data.Pages, total: data.Total, pageSize: data.PageSize}, nil
 }
 
 func (s *sub2apiRelay) findUserInAdminList(ctx context.Context, match func(User) bool) (*User, error) {

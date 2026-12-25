@@ -73,6 +73,7 @@ const props = defineProps<{
   providers: ProviderOption[]
   plan: RelayPlanningPlan | null
   activeMappingId: number | null
+  inspectedMappingId?: number
   selectedUserIds: Set<number>
   removedUserIds: Set<number>
   removalSources: Record<string, number | null>
@@ -86,6 +87,8 @@ const props = defineProps<{
   canUndo?: boolean
   planLoading?: boolean
   detailsLoading?: boolean
+  hideIssues?: boolean
+  repairBusy?: boolean
   accountMetricsLoading?: boolean
   weekUsageLoading?: boolean
   weekUsage?: Record<number, number>
@@ -101,6 +104,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  'repair': [mapping: RelayPlanningMapping, group?: { id: number; name: string }]
   'select-mapping': [mapping: RelayPlanningMapping]
   'preload-mapping': [mapping: RelayPlanningMapping]
   'drop-member-unloaded': [payload: { mappingID: number; userID: number; targetGroupID: number }]
@@ -126,9 +130,11 @@ const emit = defineEmits<{
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
 const treeRoot = ref<HTMLElement | null>(null)
+const trayHost = shallowRef<HTMLElement | null>(null)
 const toolsHost = shallowRef<HTMLElement | null>(null)
 onMounted(() => {
   toolsHost.value = document.getElementById('relay-tree-tools')
+  trayHost.value = document.getElementById('relay-tree-trays') ?? toolsHost.value
 })
 const selectedEntity = ref<TreeSelection | null>(null)
 const entityClipboard = ref<TreeClipboard | null>(null)
@@ -212,6 +218,13 @@ function memberCost(userID: number, providerID?: number): number | undefined {
   return typeof cost === 'number' && Number.isFinite(cost) ? cost : undefined
 }
 
+// Preserve the distinguishing part of names such as “…-openai-03” even
+// when the department and its translation do not fit the available width.
+function groupNameParts(name: string) {
+  const tail = name.match(/-(?:[a-z][a-z0-9_]{0,15}-)?[0-9]{1,6}$/i)
+  return tail?.index ? [name.slice(0, tail.index), tail[0]] : [name]
+}
+
 function selectionKey(platform: TreePlatform, group: TreeGroup): string {
   return `${platform.key}:${group.index}`
 }
@@ -248,6 +261,8 @@ function selectGroup(platform: TreePlatform, group: TreeGroup) {
     emit('select-mapping', platform.mapping)
   } else if (props.planLoading && platform.mapping) {
     emit('select-mapping', platform.mapping)
+  } else if (platform.mapping && platform.mapping.id !== props.inspectedMappingId) {
+    emit('focus-mapping', platform.mapping)
   }
 }
 
@@ -289,18 +304,8 @@ if (typeof document !== 'undefined') {
 }
 
 function clickGroupHeader(platform: TreePlatform, group: TreeGroup) {
-  cancelHover()
-  selectedGroupKey.value = selectionKey(platform, group)
-  focusTree()
-  if (!platform.active) {
-    pendingExpandIndex.value = group.index
-    pendingPlatformKey.value = platform.key
-    expandGroup(platform, group)
-    if (platform.mapping) emit('select-mapping', platform.mapping)
-    return
-  }
-  expandGroup(platform, group)
-  if (props.planLoading && platform.mapping) emit('select-mapping', platform.mapping)
+  selectGroup(platform, group)
+  if (platform.active) expandGroup(platform, group)
 }
 
 function accountLabel(account: RelayPlanningAccount, platform: TreePlatform): string {
@@ -551,6 +556,30 @@ const departments = computed<TreeDepartment[]>(() => {
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
 })
 
+// Use stable Relay IDs even when a draft reorders groups. Differences that
+// cannot be assigned to a visible row stay on their department.
+const issues = computed(() => {
+  const rows = new Map<string, number>()
+  const departments = new Set<number>()
+  if (!props.hideIssues) for (const mapping of props.mappings) {
+    if (mapping.alignment !== 'drifted') continue
+    if (!mapping.alignment_issues?.length) departments.add(mapping.id)
+    for (const issue of mapping.alignment_issues ?? []) {
+      const ids = issue.group_ids?.filter(id => mapping.group_ids.includes(id)) ?? []
+      if (!ids.length) departments.add(mapping.id)
+      for (const id of new Set(ids)) {
+        const key = String(mapping.id) + ':' + id
+        rows.set(key, (rows.get(key) ?? 0) + 1)
+      }
+    }
+  }
+  return { rows, departments }
+})
+
+function issueCount(platform: TreePlatform, group: TreeGroup) {
+  return issues.value.rows.get(platform.key + ':' + group.targetGroupID)
+}
+
 // Share the exact post-drag rows with the inspector, including pending
 // cross-plan copies, without maintaining a second transfer algorithm.
 function countsFor(mappingID: number | null) {
@@ -602,7 +631,7 @@ async function locateMember(member: TreeSearchMember | null, key?: string) {
 
 const activeMapping = computed(() => props.mappings.find((mapping) => mapping.id === props.activeMappingId) ?? null)
 const unassigned = computed(() => (props.plan?.candidates ?? []).filter((candidate) => (
-  candidate.can_add && !props.selectedUserIds.has(candidate.user_id)
+  candidate.can_add && !props.selectedUserIds.has(candidate.user_id) && !props.removedUserIds.has(candidate.user_id)
 )))
 const removedMembers = computed(() => Array.from(props.removedUserIds).map((userID) => ({
   id: userID,
@@ -1013,8 +1042,10 @@ watch([selectedGroupKey, () => props.activeMappingId, () => props.reviewLocked],
 watch(() => props.planLoading, (loading) => {
   if (loading || !pendingPlatformKey.value) return
   const activeKey = props.activeMappingId ?? (props.plan ? 'new' : null)
-  selectedGroupKey.value = activeKey === null ? null
-    : lastActiveGroupKey?.startsWith(`${activeKey}:`) ? lastActiveGroupKey : `${activeKey}:0`
+  if (String(props.inspectedMappingId) !== pendingPlatformKey.value) {
+    selectedGroupKey.value = activeKey === null ? null
+      : lastActiveGroupKey?.startsWith(`${activeKey}:`) ? lastActiveGroupKey : `${activeKey}:0`
+  }
   pendingExpandIndex.value = null
   pendingPlatformKey.value = null
 })
@@ -1051,7 +1082,7 @@ watch(() => props.plan, (plan) => {
 watch(() => props.mappings, (list) => {
   if (expansionInitialized.value || !list.length) return
   expansionInitialized.value = true
-  const active = list.find((mapping) => mapping.id === props.activeMappingId) ?? list[0]
+  const active = list.find((mapping) => mapping.id === props.activeMappingId)
   if (!active) return
   expandedGroups.value = new Set([`${active.id}:0`])
 }, { immediate: true, deep: false })
@@ -1621,7 +1652,7 @@ function dropOnRemoved(event: DragEvent) {
     if (pendingAccountDrag.value.transferID) {
       emit('retarget-account-transfer', { id: pendingAccountDrag.value.transferID, cancel: true })
     } else {
-      emit('notify', '不能把账号拖到「已移出」。')
+      emit('notify', '不能把账号拖到「待移出」。')
     }
     clearDragState()
     return
@@ -1657,10 +1688,6 @@ function setRemovalSource(userID: number, value: string) {
   emit('set-removal-source', userID, Number(value || 0))
 }
 
-function selectMapping(platform: TreePlatform) {
-  if (platform.mapping) emit('select-mapping', platform.mapping)
-}
-
 function reviewLockedMessage() {
   emit('notify', '当前方案有待继续的操作，成员调整已锁定；请先处理未完成的操作。')
 }
@@ -1680,6 +1707,7 @@ function reviewLockedMessage() {
         <button type="button" class="rounded px-3 py-1" :aria-pressed="dragMode === 'copy'" :class="dragMode === 'copy' ? 'bg-white font-semibold text-amber-700 shadow-sm' : 'text-slate-600'" @click.stop="dragMode = 'copy'">复制</button>
       </div>
       <button v-if="canUndo" type="button" class="rounded border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100" data-testid="tree-undo" @click="emit('undo')">撤销</button>
+      <div class="ml-auto flex items-center"><slot name="refresh" /></div>
     </div>
     <div v-if="entityClipboard" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-blue-100 bg-blue-50 px-4 py-1.5 text-[10px] text-blue-700" data-testid="tree-clipboard-hint">
       <span class="font-medium">已{{ entityClipboard.mode === 'copy' ? '复制' : '剪切' }}{{ entityKindLabel(entityClipboard.kind) }} {{ entityClipboard.name }}</span>
@@ -1702,12 +1730,21 @@ function reviewLockedMessage() {
       <div v-for="department in departments" :key="department.key" class="space-y-1">
         <div class="flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-semibold text-slate-900">
           <span class="flex h-5 w-5 items-center justify-center rounded bg-blue-100 text-[9px] font-bold text-blue-700">部</span>
-          <span class="min-w-0 truncate">{{ department.name }}</span>
-          <span class="ml-auto text-[10px] font-normal text-slate-400">{{ department.platforms.reduce((sum, platform) => sum + platform.groups.length, 0) }} 组 · {{ department.platforms.reduce((sum, platform) => sum + platform.groups.reduce((total, group) => total + group.members.length, 0), 0) }} 人</span>
+          <span class="min-w-0 truncate" :title="department.name">{{ department.name }}</span>
+          <span class="ml-auto shrink-0 whitespace-nowrap text-[11px] font-normal text-slate-500">{{ department.platforms.reduce((sum, platform) => sum + platform.groups.length, 0) }} 组 · {{ department.platforms.reduce((sum, platform) => sum + platform.groups.reduce((total, group) => total + group.members.length, 0), 0) }} 人</span>
+          <template v-for="platform in department.platforms" :key="platform.key">
+            <button v-if="platform.mapping?.active_operation?.lifecycle === 'interrupted' && !hideIssues"
+              type="button" class="tree-repair" :disabled="repairBusy" :data-testid="'tree-recovery-' + platform.key"
+              @click.stop="emit('repair', platform.mapping)">查看未完成操作</button>
+            <span v-else-if="platform.mapping?.active_operation?.lifecycle === 'blocked_external'" class="shrink-0 text-xs text-amber-800">需人工核对</span>
+            <button v-else-if="platform.mapping && issues.departments.has(platform.mapping.id)" type="button"
+              class="tree-repair" :disabled="repairBusy" :data-testid="'tree-department-issue-' + platform.key"
+              @click.stop="emit('repair', platform.mapping)">查看并修复</button>
+          </template>
         </div>
 
         <div v-for="platform in department.platforms" :key="platform.key" class="space-y-1">
-          <div class="space-y-1 pl-1" :data-active="platform.active ? 'true' : undefined">
+          <div class="tree-targets space-y-1 pl-1" :data-active="platform.active ? 'true' : undefined">
             <div
               v-for="group in platform.groups"
               :key="group.index"
@@ -1724,31 +1761,51 @@ function reviewLockedMessage() {
               @dragleave="leaveGroup($event, platform, group)"
               @drop="dropOnGroup($event, platform, group)"
             >
-              <div class="flex cursor-pointer select-none flex-wrap items-center gap-2 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="clickGroupHeader(platform, group)">
-                <button type="button" class="flex h-5 w-4 items-center justify-center rounded text-[9px] text-slate-400 hover:bg-slate-100 hover:text-slate-600" :aria-label="isExpanded(platform, group) ? '收起分组' : '展开分组'" :data-testid="`tree-group-toggle-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">{{ isExpanded(platform, group) ? '▼' : '▶' }}</button>
-                <span class="flex h-5 w-5 items-center justify-center rounded bg-emerald-100 text-[8px] font-bold text-emerald-700">{{ String(group.index + 1).padStart(2, '0') }}</span>
-                <template v-if="editingGroup && editingGroup.key === groupKey(platform, group)">
-                  <input
-                    ref="renameInputs"
-                    v-model="editingGroup.name"
-                    class="min-w-0 flex-1 rounded border border-blue-300 px-1 py-0.5 text-xs text-slate-800 outline-none"
-                    :data-testid="`tree-group-rename-${platform.mapping?.id ?? 'new'}-${group.index}`"
-                    @click.stop
-                    @keydown.enter.stop.prevent="commitRename(platform, group)"
-                    @keydown.esc.stop.prevent="editingGroup = null"
-                    @blur="commitRename(platform, group)"
-                  />
-                </template>
-                <template v-else>
-                  <span class="min-w-0 truncate text-xs font-semibold text-slate-800">{{ group.name }}</span>
-                  <button v-if="platform.active && !reviewLocked && isSelected(platform, group)" type="button" class="rounded px-1 text-[9px] text-blue-500 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(platform, group)">✎ 重命名</button>
-                </template>
-                <span v-if="openingPlan(platform) && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
-                <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
-                <span v-if="group.targetGroupID || group.accountsKnown" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-600 ring-1 ring-slate-200" :data-testid="`tree-group-plan-accounts-${platform.mapping?.id ?? 'new'}-${group.index}`" title="方案账号即 Relay 当前绑定到该分组的账号，包含不可调度账号；已打开的方案还包含尚未确认的改动">
-                  {{ group.accountsKnown ? `方案账号 ${group.accounts.length}` : (detailsLoading ? '方案账号 加载中…' : '方案账号 —') }}
-                </span>
-                <span v-if="groupWeekCost(group) !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200" title="所列成员在该服务商所有平台近 7 个 UTC 日的实付费用合计">近7天 ${{ groupWeekCost(group) }}</span>
+              <div class="tree-group-header flex cursor-pointer select-none items-center gap-x-2 gap-y-1.5 px-2 py-1.5" :data-testid="`tree-group-head-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="clickGroupHeader(platform, group)">
+                <div class="tree-group-title flex min-w-0 items-center gap-2">
+                  <button type="button" class="flex h-5 w-4 shrink-0 items-center justify-center rounded text-[9px] text-slate-400 hover:bg-slate-100 hover:text-slate-600" :aria-label="isExpanded(platform, group) ? '收起分组' : '展开分组'" :data-testid="`tree-group-toggle-${platform.mapping?.id ?? 'new'}-${group.index}`" @click.stop="toggleGroup(platform, group)">{{ isExpanded(platform, group) ? '▼' : '▶' }}</button>
+                  <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-emerald-50 text-emerald-700" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                      <circle cx="9" cy="8" r="3" /><path d="M3 19v-1a6 4 0 0 1 12 0v1m0-14a3 3 0 0 1 0 6m3 3a4 4 0 0 1 3 4v1" />
+                    </svg>
+                  </span>
+                  <template v-if="editingGroup && editingGroup.key === groupKey(platform, group)">
+                    <input
+                      ref="renameInputs"
+                      v-model="editingGroup.name"
+                      class="min-w-0 flex-1 rounded border border-blue-300 px-1 py-0.5 text-xs text-slate-800 outline-none"
+                      :data-testid="`tree-group-rename-${platform.mapping?.id ?? 'new'}-${group.index}`"
+                      @click.stop
+                      @keydown.enter.stop.prevent="commitRename(platform, group)"
+                      @keydown.esc.stop.prevent="editingGroup = null"
+                      @blur="commitRename(platform, group)"
+                    />
+                  </template>
+                  <template v-else>
+                    <span class="flex min-w-0 text-xs font-semibold text-slate-800" :title="group.name">
+                      <span v-for="(part, index) in groupNameParts(group.name)" :key="index"
+                        :class="index === 0 ? 'truncate' : 'tree-group-suffix max-w-[70%] shrink-0 truncate'">{{ part }}</span>
+                    </span>
+                    <button v-if="platform.active && !reviewLocked && isSelected(platform, group)" type="button" class="shrink-0 rounded px-1 text-[11px] text-blue-600 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(platform, group)">✎ 重命名</button>
+                  </template>
+                </div>
+                <div class="tree-group-facts flex shrink-0 flex-wrap items-center gap-2">
+                  <span v-if="openingPlan(platform) && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-600">加载中…</span>
+                  <span class="whitespace-nowrap rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
+                  <span v-if="group.targetGroupID || group.accountsKnown" class="whitespace-nowrap rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200" :data-testid="`tree-group-plan-accounts-${platform.mapping?.id ?? 'new'}-${group.index}`" title="方案账号即 Relay 当前绑定到该分组的账号，包含不可调度账号；已打开的方案还包含尚未确认的改动">
+                    {{ group.accountsKnown ? `方案账号 ${group.accounts.length}` : (detailsLoading ? '方案账号 加载中…' : '方案账号 —') }}
+                  </span>
+                  <span v-if="groupWeekCost(group) !== undefined" class="whitespace-nowrap rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200" title="所列成员在该服务商所有平台近 7 个 UTC 日的实付费用合计">近7天 ${{ groupWeekCost(group) }}</span>
+                </div>
+                <button v-if="platform.mapping && group.targetGroupID && issueCount(platform, group)"
+                  type="button" class="tree-repair ml-auto" :disabled="repairBusy"
+                  :data-testid="'tree-repair-' + platform.key + '-' + group.targetGroupID"
+                  :aria-label="group.name + '，查看并修复 ' + issueCount(platform, group) + ' 项关系差异'"
+                  title="查看这个分组的关系差异，确认后才会写入 Relay"
+                  @click.stop="emit('repair', platform.mapping, { id: group.targetGroupID, name: group.name })">
+                  <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="8" /><path d="M10 5v6m0 2v2"/></svg>
+                  修复 {{ issueCount(platform, group) }}
+                </button>
               </div>
               <RelayTreeGroupMetrics
                 v-if="platform.active"
@@ -1795,7 +1852,7 @@ function reviewLockedMessage() {
 
                 <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span class="shrink-0 whitespace-nowrap">成员</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
-                  <span class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">{{ platform.active ? '拖动可调整分组，拖到「已移出」可移除成员' : '拖动成员时，等待目标分组变绿再松手' }}</span>
+                  <span class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">{{ platform.active ? '拖动可调整分组，拖到「待移出」可移除成员' : '拖动成员时，等待目标分组变绿再松手' }}</span>
                 </div>
                 <div v-if="group.members.length" class="space-y-0.5">
                   <div
@@ -1835,71 +1892,94 @@ function reviewLockedMessage() {
     </div>
 
 
-    <Teleport :to="toolsHost ?? 'body'" :disabled="!toolsHost">
-    <div v-if="activeMapping || plan" class="border-t border-slate-100 bg-slate-50/60 px-3 py-2">
-      <div class="flex gap-1">
-        <button type="button" class="rounded-t px-2 py-1 text-[10px] font-semibold" :class="activeTab === 'unassigned' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'unassigned'">
-          未分配 <span class="rounded bg-slate-100 px-1 text-[9px]">{{ unassigned.length }}</span>
-        </button>
-        <button type="button" @dragover.prevent @drop="dropOnRemoved" class="rounded-t px-2 py-1 text-[10px] font-semibold" :class="activeTab === 'removed' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'removed'">
-          已移出 <span class="rounded bg-slate-100 px-1 text-[9px]">{{ removedMembers.length }}</span>
-        </button>
-        <button type="button" class="rounded-t px-2 py-1 text-[10px] font-semibold" :class="activeTab === 'unmanaged' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'unmanaged'">
-          未纳管 <span class="rounded bg-slate-100 px-1 text-[9px]">{{ unmanagedMembers.length }}</span>
-        </button>
-      </div>
-
-      <div class="max-h-44 overflow-y-auto rounded-b border border-slate-100 bg-white p-2">
-        <div v-if="activeTab === 'unassigned'">
-          <div class="mb-1 text-[10px] text-slate-500">将成员拖到目标分组即可加入。</div>
-          <div class="flex flex-wrap gap-1">
-            <span
-              v-for="candidate in unassigned"
-              :key="candidate.user_id"
-              class="cursor-grab rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600"
-              draggable="true"
-              @dragstart="startUnassignedDrag($event, candidate.user_id)"
-              @dragend="clearDragState()"
-            >{{ candidate.username || candidate.email }}</span>
-            <span v-if="!unassigned.length" class="text-[10px] text-slate-400">没有未分配成员</span>
-          </div>
+    <Teleport :to="trayHost ?? 'body'" :disabled="!trayHost">
+      <div v-if="activeMapping || plan" data-testid="tree-member-trays" class="rounded-lg bg-slate-50 p-2">
+        <div class="flex gap-1">
+          <button type="button" class="rounded-t px-2 py-1 text-[11px] font-semibold" :class="activeTab === 'unassigned' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'unassigned'">
+            未分配 <span class="rounded bg-slate-100 px-1 text-[10px]">{{ unassigned.length }}</span>
+          </button>
+          <button type="button" @dragover.prevent @drop="dropOnRemoved" class="rounded-t px-2 py-1 text-[11px] font-semibold" :class="activeTab === 'removed' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'removed'">
+            待移出 <span class="rounded bg-slate-100 px-1 text-[10px]">{{ removedMembers.length }}</span>
+          </button>
+          <button type="button" class="rounded-t px-2 py-1 text-[11px] font-semibold" :class="activeTab === 'unmanaged' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'unmanaged'">
+            未纳管 <span class="rounded bg-slate-100 px-1 text-[10px]">{{ unmanagedMembers.length }}</span>
+          </button>
         </div>
 
-        <div v-else-if="activeTab === 'removed'" data-testid="tree-removed-tray" @dragover.prevent @drop="dropOnRemoved">
-          <div class="mb-1 text-[10px] text-slate-500">移出所有受管组后必须选择去向；拖到这里也可以。</div>
-          <div v-if="removedMembers.length" class="space-y-1">
-            <div v-for="member in removedMembers" :key="member.id" class="flex items-center gap-2 rounded border border-red-100 bg-red-50/60 px-2 py-1 text-[11px]">
-              <span class="flex h-4 w-4 items-center justify-center rounded-full bg-red-100 text-[8px] font-bold text-red-700">{{ member.name.slice(0, 1) }}</span>
-              <span class="min-w-0 truncate font-medium text-slate-700" :title="member.name">{{ member.name }}</span>
-              <select class="ml-auto h-6 max-w-[65%] rounded border border-red-200 bg-white px-1 text-[10px] text-red-700" :value="member.source ?? ''" @change="setRemovalSource(member.id, ($event.target as HTMLSelectElement).value)">
-                <option value="">选择去向</option>
-                <option :value="0">仅移出（不回旧组）</option>
-                <option v-for="group in sourceGroups" :key="group.group_id" :value="Number(group.group_id)">回「{{ group.group_name }}」</option>
-              </select>
+        <div class="max-h-44 overflow-y-auto rounded-b border border-slate-100 bg-white p-2">
+          <div v-if="activeTab === 'unassigned'">
+            <div v-if="unassigned.length" class="mb-1 text-[11px] text-slate-500">将成员拖到目标分组即可加入。</div>
+            <div class="flex flex-wrap gap-1">
+              <span
+                v-for="candidate in unassigned"
+                :key="candidate.user_id"
+                class="cursor-grab rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-600"
+                draggable="true"
+                @dragstart="startUnassignedDrag($event, candidate.user_id)"
+                @dragend="clearDragState()"
+              >{{ candidate.username || candidate.email }}</span>
+              <span v-if="!unassigned.length" class="text-[11px] text-slate-400">没有未分配成员</span>
             </div>
           </div>
-          <div v-else class="text-[10px] text-slate-400">还没有移出成员</div>
-        </div>
 
-        <div v-else data-testid="tree-unmanaged-tray">
-          <div class="mb-1 text-[10px] text-slate-500">这些 Relay 成员已在目标组里，但没有本地映射；纳管只加订阅。</div>
-          <div v-if="unmanagedMembers.length" class="space-y-1">
-            <label v-for="member in unmanagedMembers" :key="member.relay_user_id" class="flex items-center gap-2 rounded border border-amber-100 bg-amber-50/50 px-2 py-1 text-[11px]">
-              <input type="checkbox" :checked="selectedUnmanagedRelayIds.has(member.relay_user_id)" @change="emit('toggle-unmanaged', member.relay_user_id, ($event.target as HTMLInputElement).checked)" />
-              <span class="font-medium text-slate-700">{{ member.username || member.email || `Relay #${member.relay_user_id}` }}</span>
-              <span class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
-              <span class="ml-auto text-[9px] text-slate-400">{{ member.cost_unknown ? '—' : '$' + member.range_cost.toFixed(2) }}</span>
-            </label>
+          <div v-else-if="activeTab === 'removed'" data-testid="tree-removed-tray" @dragover.prevent @drop="dropOnRemoved">
+            <div class="mb-1 text-[11px] text-slate-500">将成员拖到这里移出分组，再选择去向。</div>
+            <div v-if="removedMembers.length" class="space-y-1">
+              <div v-for="member in removedMembers" :key="member.id" class="flex items-center gap-2 rounded border border-red-100 bg-red-50/60 px-2 py-1 text-[11px]">
+                <span class="flex h-4 w-4 items-center justify-center rounded-full bg-red-100 text-[8px] font-bold text-red-700">{{ member.name.slice(0, 1) }}</span>
+                <span class="min-w-0 truncate font-medium text-slate-700" :title="member.name">{{ member.name }}</span>
+                <select class="ml-auto h-6 max-w-[65%] rounded border border-red-200 bg-white px-1 text-[11px] text-red-700" :value="member.source ?? ''" @change="setRemovalSource(member.id, ($event.target as HTMLSelectElement).value)">
+                  <option value="">选择去向</option>
+                  <option :value="0">仅移出（不回旧组）</option>
+                  <option v-for="group in sourceGroups" :key="group.group_id" :value="Number(group.group_id)">回「{{ group.group_name }}」</option>
+                </select>
+              </div>
+            </div>
+            <div v-else class="text-[11px] text-slate-400">还没有移出成员</div>
           </div>
-          <div v-else class="text-[10px] text-slate-400">没有未纳管成员</div>
+
+          <div v-else data-testid="tree-unmanaged-tray">
+            <div v-if="unmanagedMembers.length" class="mb-1 text-[11px] text-slate-500">这些成员已有分组订阅。确认纳管后，AE 将记录现有关系。</div>
+            <div v-if="unmanagedMembers.length" class="space-y-1">
+              <label v-for="member in unmanagedMembers" :key="member.relay_user_id" class="flex items-center gap-2 rounded border border-amber-100 bg-amber-50/50 px-2 py-1 text-[11px]">
+                <input type="checkbox" :checked="selectedUnmanagedRelayIds.has(member.relay_user_id)" @change="emit('toggle-unmanaged', member.relay_user_id, ($event.target as HTMLInputElement).checked)" />
+                <span class="font-medium text-slate-700">{{ member.username || member.email || `Relay #${member.relay_user_id}` }}</span>
+                <span class="truncate text-[10px] text-slate-400">{{ member.email }}</span>
+                <span class="ml-auto text-[10px] text-slate-400">{{ member.cost_unknown ? '—' : '$' + member.range_cost.toFixed(2) }}</span>
+              </label>
+            </div>
+            <div v-else class="text-[11px] text-slate-400">没有未纳管成员</div>
+          </div>
         </div>
       </div>
-    </div>
     </Teleport>
   </section>
 </template>
 
 <style scoped>
+.tree-repair {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: #92400e;
+  background: #fffbeb;
+  box-shadow: inset 0 0 0 1px #fde68a;
+}
+.tree-repair:hover:enabled { background: #fef3c7; }
+.tree-repair:disabled { cursor: wait; opacity: .65; }
+.tree-targets { container-type: inline-size; }
+@container (max-width: 640px) {
+  .tree-group-header { flex-wrap: wrap; }
+  .tree-group-title { flex: 1 1 0; }
+  .tree-group-facts { order: 1; flex-basis: 100%; padding-left: 3.25rem; }
+}
+
 [data-search-hit] {
   background-color: #fef3c7;
   box-shadow: inset 3px 0 0 #d97706;

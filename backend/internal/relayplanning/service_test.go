@@ -679,12 +679,12 @@ func TestMappingRenewalServiceBindsTermAndRetriesFailedMemberWithStableKey(t *te
 	mapping := client.RelayGroupMapping.Create().SetProviderID(7).SetDepartmentExternalID("dept-renewal-service").SetDepartmentName("Department Renewal").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{101, 102, 103, 104}).SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): 101, fmt.Sprint(bob.ID): 102, fmt.Sprint(carol.ID): 103, fmt.Sprint(dana.ID): 104}).SaveX(ctx)
 	provider := &renewalServiceTestProvider{
 		users: map[int64]*relay.User{
-			41: {ID: 41, Username: alice.Username, Email: alice.Email},
-			42: {ID: 42, Username: bob.Username, Email: bob.Email},
-			43: {ID: 43, Username: carol.Username, Email: carol.Email},
-			44: {ID: 44, Username: dana.Username, Email: dana.Email},
+			41: {ID: 41, Status: "active", Username: alice.Username, Email: alice.Email},
+			42: {ID: 42, Status: "active", Username: bob.Username, Email: bob.Email},
+			43: {ID: 43, Status: "active", Username: carol.Username, Email: carol.Email},
+			44: {ID: 44, Status: "active", Username: dana.Username, Email: dana.Email},
 		},
-		groups: []relay.Group{{ID: 101, Name: "Group Active", Platform: "openai"}, {ID: 102, Name: "Group Expired", Platform: "openai"}, {ID: 103, Name: "Group Missing", Platform: "openai"}, {ID: 104, Name: "Group Suspended", Platform: "openai"}, {ID: 999, Name: "Group Drift", Platform: "openai"}},
+		groups: []relay.Group{{ID: 101, Name: "Group Active", Platform: "openai", Status: "active"}, {ID: 102, Name: "Group Expired", Platform: "openai", Status: "active"}, {ID: 103, Name: "Group Missing", Platform: "openai", Status: "active"}, {ID: 104, Name: "Group Suspended", Platform: "openai", Status: "active"}, {ID: 999, Name: "Group Drift", Platform: "openai", Status: "active"}},
 		subscriptions: map[int64][]relay.UserSubscription{
 			41: {{ID: 1, UserID: 41, GroupID: 101, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}, {ID: 4, UserID: 41, GroupID: 999, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}},
 			42: {{ID: 2, UserID: 42, GroupID: 102, Status: "expired", ExpiresAt: time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)}},
@@ -729,21 +729,21 @@ func TestMappingRenewalServiceBindsTermAndRetriesFailedMemberWithStableKey(t *te
 	if err != nil {
 		t.Fatalf("execute renewal: %v", err)
 	}
-	if len(result.Members) != 4 || result.Members[0].Status != "succeeded" || result.Members[0].Action != "extend" || result.Members[1].Status != "failed" || result.Members[1].Action != "renew" || result.Members[2].Status != "succeeded" || result.Members[2].Action != "create" || result.Members[3].Status != "skipped" || result.Members[3].Action != "skip" {
+	if len(result.Members) != 4 || result.Members[0].Status != "succeeded" || result.Members[0].Action != "extend" || result.Members[1].Status != "failed" || result.Members[1].Action != "renew" || result.Members[2].Status != "skipped" || result.Members[2].Action != "skip" || result.Members[3].Status != "skipped" || result.Members[3].Action != "skip" {
 		t.Fatalf("member results = %+v, want active/expired/missing/suspended outcomes", result.Members)
 	}
 	writeKeys := make(map[int64]string, len(provider.writes))
 	for _, write := range provider.writes {
 		writeKeys[write.userID] = write.operationKey
 	}
-	if len(provider.writes) != 3 || writeKeys[41] == "" || writeKeys[42] == "" || writeKeys[43] == "" || writeKeys[41] == writeKeys[42] || writeKeys[42] == writeKeys[43] || writeKeys[41] == writeKeys[43] {
-		t.Fatalf("renewal writes = %+v, want three distinct deterministic member keys", provider.writes)
+	if len(provider.writes) != 2 || writeKeys[41] == "" || writeKeys[42] == "" || writeKeys[43] != "" || writeKeys[41] == writeKeys[42] {
+		t.Fatalf("renewal writes = %+v, want two distinct deterministic member keys", provider.writes)
 	}
 	failedKey := writeKeys[42]
 	delete(provider.failures, int64(42))
 	retry, err := service.ExecuteMappingRenewal(ctx, mapping.ID, MappingRenewalExecuteRequest{RenewalDays: days365, Members: []MappingRenewalReviewedMember{{UserID: result.Members[1].UserID, TargetGroupID: result.Members[1].TargetGroupID, PlannedAction: result.Members[1].Action}}, ExpectedRelationshipFingerprint: result.Preview.RelationshipFingerprint, OperationKey: "renewal-service-1", Retry: true})
 	lastWrite := provider.writes[len(provider.writes)-1]
-	if err != nil || len(retry.Members) != 1 || retry.Members[0].Status != "succeeded" || len(provider.writes) != 4 || lastWrite.userID != 42 || lastWrite.operationKey != failedKey {
+	if err != nil || len(retry.Members) != 1 || retry.Members[0].Status != "succeeded" || len(provider.writes) != 3 || lastWrite.userID != 42 || lastWrite.operationKey != failedKey {
 		t.Fatalf("retry/result/writes = %v/%+v/%+v, want failed member with stable key", err, retry, provider.writes)
 	}
 }
@@ -846,13 +846,13 @@ func TestMappingRenewalExecutionCompletesLargeRosterBeforeDeadlineAndKeepsResult
 		relayUserID := int64(100 + index)
 		local := client.User.Create().SetUsername(fmt.Sprintf("renewal-user-%02d", index)).SetEmail(fmt.Sprintf("renewal-%02d@example.com", index)).SetAuthSource("ldap").SetRelayUserID(int(relayUserID)).SaveX(ctx)
 		assignments[strconv.Itoa(local.ID)] = 101
-		users[relayUserID] = &relay.User{ID: relayUserID, Username: local.Username, Email: local.Email}
+		users[relayUserID] = &relay.User{ID: relayUserID, Status: "active", Username: local.Username, Email: local.Email}
 		subscriptions[relayUserID] = []relay.UserSubscription{{ID: int64(1000 + index), UserID: relayUserID, GroupID: 101, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}}
 		reviewed = append(reviewed, MappingRenewalReviewedMember{UserID: local.ID, TargetGroupID: 101, PlannedAction: "extend"})
 	}
 	mapping := client.RelayGroupMapping.Create().SetProviderID(7).SetDepartmentExternalID("dept-renewal-concurrency").SetDepartmentName("Department Renewal").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{101}).SetMemberAssignments(assignments).SaveX(ctx)
 	provider := &renewalServiceTestProvider{
-		users: users, groups: []relay.Group{{ID: 101, Name: "Group Target", Platform: "openai"}}, subscriptions: subscriptions, failures: make(map[int64]error), writeDelay: 100 * time.Millisecond,
+		users: users, groups: []relay.Group{{ID: 101, Name: "Group Target", Platform: "openai", Status: "active"}}, subscriptions: subscriptions, failures: make(map[int64]error), writeDelay: 100 * time.Millisecond,
 	}
 	service := NewService(client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) { return provider, nil }), nil)
 	service.now = func() time.Time { return time.Date(2029, time.January, 1, 0, 0, 0, 0, time.UTC) }
@@ -2021,10 +2021,12 @@ func TestMappingRelationshipWarningsUseDisplayLabels(t *testing.T) {
 			904: {101},
 		},
 	}
-	warnings := mappingRelationshipWarnings(facts, Mapping{
+	mapping := Mapping{
 		GroupIDs:          []int64{101, 102},
 		MemberAssignments: map[string]int64{"44": 101, "45": 102},
-	}, map[int64]string{101: "Group Gamma", 102: "Group Delta"})
+	}
+	mapping.checkMemberRelationships(facts, map[int64]string{101: "Group Gamma", 102: "Group Delta"})
+	warnings := mapping.AlignmentDifferences
 	want := []string{
 		"unmanaged relay member 900 (external@example.com) in target group 101 (Group Gamma)",
 		"unmanaged relay member 901 (relay-only) in target group 101 (Group Gamma)",
@@ -2360,10 +2362,12 @@ func TestMappingRelationshipWarningsIgnoreOrganizationAccounts(t *testing.T) {
 		activeGroupsByUserID:     map[int64][]int64{447: {67}},
 		organizationRelayUserIDs: map[int64]struct{}{447: {}},
 	}
-	warnings := mappingRelationshipWarnings(facts, Mapping{
+	mapping := Mapping{
 		GroupIDs:          []int64{67},
 		MemberAssignments: map[string]int64{},
-	}, map[int64]string{67: "Group Target"})
+	}
+	mapping.checkMemberRelationships(facts, map[int64]string{67: "Group Target"})
+	warnings := mapping.AlignmentDifferences
 	if len(warnings) != 0 {
 		t.Fatalf("organization account produced drift warnings: %v", warnings)
 	}

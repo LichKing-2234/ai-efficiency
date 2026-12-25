@@ -61,6 +61,7 @@ type subscriptionRemover interface {
 }
 
 type Service struct {
+	renewing      sync.Map // mapping ID -> in-flight local confirmation
 	client        *ent.Client
 	resolver      ProviderResolver
 	users         *adminusers.Service
@@ -75,6 +76,7 @@ type Service struct {
 	// In-process request coalescing keeps a page load from issuing the same
 	// expensive Relay read from the summary warm, the full mapping list, and a
 	// Replan preview at the same time.
+	renewalFlights      readcache.FlightGroup[subscriptionFacts]
 	groupsFlights       readcache.FlightGroup[[]relay.Group]
 	relationshipFlights readcache.FlightGroup[[]relay.UserRelationship]
 	accountFlights      readcache.FlightGroup[[]relay.Account]
@@ -434,6 +436,25 @@ type MemberProfile struct {
 	Email    string `json:"email"`
 }
 
+// MappingAlignmentIssue relates a single difference to the rows it affects.
+// GroupIDs is empty for a mapping-wide problem. For "misplaced" it contains
+// the unexpected group followed by the missing target. "extra" only marks
+// the additional subscription, never the correctly bound target.
+type MappingAlignmentIssue struct {
+	Kind     string  `json:"kind"`
+	GroupIDs []int64 `json:"group_ids"`
+	UserID   int     `json:"user_id,omitempty"`
+	Message  string  `json:"message"`
+}
+
+func (m *Mapping) addAlignmentIssue(kind string, userID int, message string, groups ...int64) {
+	if groups == nil {
+		groups = []int64{}
+	}
+	m.AlignmentDifferences = append(m.AlignmentDifferences, message)
+	m.AlignmentIssues = append(m.AlignmentIssues, MappingAlignmentIssue{Kind: kind, GroupIDs: groups, UserID: userID, Message: message})
+}
+
 type Mapping struct {
 	ID                           int                           `json:"id"`
 	ProviderID                   int                           `json:"provider_id"`
@@ -458,6 +479,7 @@ type Mapping struct {
 	BaselineRevision             int64                         `json:"baseline_revision"`
 	Alignment                    string                        `json:"alignment"`
 	AlignmentDifferences         []string                      `json:"alignment_differences,omitempty"`
+	AlignmentIssues              []MappingAlignmentIssue       `json:"alignment_issues,omitempty"`
 	ActiveOperation              *RelationshipOperationSummary `json:"active_operation,omitempty"`
 	UnmanagedMembers             []UnmanagedMember             `json:"unmanaged_members,omitempty"`
 	DepartmentSuggestions        []DepartmentSuggestion        `json:"department_suggestions,omitempty"`
@@ -466,10 +488,12 @@ type Mapping struct {
 }
 
 type MappingRenewalPreviewRequest struct {
+	Refresh     bool `json:"refresh,omitempty"`
 	RenewalDays *int `json:"renewal_days"`
 }
 
 type MappingRenewalPreview struct {
+	ObservedAt              time.Time              `json:"observed_at"`
 	MappingID               int                    `json:"mapping_id"`
 	ProviderID              int                    `json:"provider_id"`
 	Platform                string                 `json:"platform"`
@@ -488,9 +512,11 @@ type MappingRenewalExecuteRequest struct {
 }
 
 type MappingRenewalReviewedMember struct {
-	UserID        int    `json:"user_id"`
-	TargetGroupID int64  `json:"target_group_id"`
-	PlannedAction string `json:"planned_action"`
+	RelayUserID    *int64 `json:"relay_user_id,omitempty"`
+	SubscriptionID *int64 `json:"subscription_id,omitempty"`
+	UserID         int    `json:"user_id"`
+	TargetGroupID  int64  `json:"target_group_id"`
+	PlannedAction  string `json:"planned_action"`
 }
 
 type MappingRenewalExecution struct {
@@ -503,12 +529,13 @@ type MappingRenewalExecution struct {
 }
 
 type MappingRenewalMemberResult struct {
-	UserID        int    `json:"user_id"`
-	RelayUserID   int64  `json:"relay_user_id"`
-	TargetGroupID int64  `json:"target_group_id"`
-	Action        string `json:"action"`
-	Status        string `json:"status"`
-	Error         string `json:"error,omitempty"`
+	SubscriptionID int64  `json:"subscription_id,omitempty"`
+	UserID         int    `json:"user_id"`
+	RelayUserID    int64  `json:"relay_user_id"`
+	TargetGroupID  int64  `json:"target_group_id"`
+	Action         string `json:"action"`
+	Status         string `json:"status"`
+	Error          string `json:"error,omitempty"`
 }
 
 type StaleMappingRenewalError struct {
@@ -523,6 +550,8 @@ func (e *StaleMappingRenewalError) Error() string {
 }
 
 type MappingRenewalMember struct {
+	SubscriptionID          int64                 `json:"subscription_id,omitempty"`
+	BlockedReason           string                `json:"blocked_reason,omitempty"`
 	UserID                  int                   `json:"user_id"`
 	RelayUserID             int64                 `json:"relay_user_id"`
 	Username                string                `json:"username"`
@@ -535,7 +564,6 @@ type MappingRenewalMember struct {
 	ResultingExpiry         *time.Time            `json:"resulting_expiry,omitempty"`
 	Drift                   []MappingRenewalDrift `json:"drift,omitempty"`
 	subscriptions           []relay.UserSubscription
-	expectedSubscriptionID  int64
 }
 
 type MappingRenewalDrift struct {
@@ -2167,13 +2195,14 @@ type relationshipRenewalFact struct {
 }
 
 type relationshipRenewalMemberFact struct {
-	UserID        int                            `json:"user_id"`
-	RelayUserID   int64                          `json:"relay_user_id"`
-	TargetGroupID int64                          `json:"target_group_id"`
-	Status        string                         `json:"status"`
-	PlannedAction string                         `json:"planned_action"`
-	CurrentExpiry string                         `json:"current_expiry,omitempty"`
-	Drift         []relationshipRenewalDriftFact `json:"drift"`
+	SubscriptionID int64                          `json:"subscription_id,omitempty"`
+	UserID         int                            `json:"user_id"`
+	RelayUserID    int64                          `json:"relay_user_id"`
+	TargetGroupID  int64                          `json:"target_group_id"`
+	Status         string                         `json:"status"`
+	PlannedAction  string                         `json:"planned_action"`
+	CurrentExpiry  string                         `json:"current_expiry,omitempty"`
+	Drift          []relationshipRenewalDriftFact `json:"drift"`
 }
 
 type relationshipRenewalDriftFact struct {
@@ -3088,8 +3117,8 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 		mapping := mappingFromEnt(row)
 		facts := providerFacts[mapping.ProviderID]
 		groupLabels := groupWarningLabels(facts.groups)
-		mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, mappingAvailabilityWarnings(mapping, facts.groups)...)
-		mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, mappingRelationshipWarnings(facts.relationships, mapping, groupLabels)...)
+		mapping.checkGroupAvailability(facts.groups)
+		mapping.checkMemberRelationships(facts.relationships, groupLabels)
 		if result := facts.accounts[strings.ToLower(strings.TrimSpace(mapping.Platform))]; result != nil {
 			if result.err == nil {
 				accountLabels := accountWarningLabels(result.accounts)
@@ -3097,19 +3126,19 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 				alignDesiredAccounts(&mapping, mapping.AccountPools)
 				mapping.Warnings = append(mapping.Warnings, accountPoolAdvisories(mapping.AccountPools, groupLabels, accountLabels)...)
 			} else {
-				mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, "Account relationship readback is unavailable")
+				mapping.addAlignmentIssue("mapping", 0, "Account relationship readback is unavailable")
 			}
 		}
 		if directoryFacts == nil || !directoryFacts.available[mapping.DepartmentID] {
-			mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, fmt.Sprintf("department %s is unavailable", warningRefText(mapping.DepartmentID, mapping.DepartmentName)))
+			mapping.addAlignmentIssue("mapping", 0, fmt.Sprintf("department %s is unavailable", warningRefText(mapping.DepartmentID, mapping.DepartmentName)))
 			mapping.DepartmentSuggestions = directoryFacts.suggestions(rows, mapping)
 		}
 		if len(mapping.GroupIDs) == 0 {
-			mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, "mapping has no target groups")
+			mapping.addAlignmentIssue("mapping", 0, "mapping has no target groups")
 		}
 		for _, groupID := range mapping.GroupIDs {
 			if groupID <= 0 {
-				mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, "mapping contains an invalid target group")
+				mapping.addAlignmentIssue("mapping", 0, "mapping contains an invalid target group")
 				break
 			}
 		}
@@ -3138,9 +3167,10 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 				if _, exists := out[otherIndex].MemberAssignments[userID]; !exists {
 					continue
 				}
+				localID, _ := strconv.Atoi(userID)
 				warning := fmt.Sprintf("user %s is assigned in multiple mappings", memberWarningRef(userID, memberLabels))
-				out[index].AlignmentDifferences = append(out[index].AlignmentDifferences, warning)
-				out[otherIndex].AlignmentDifferences = append(out[otherIndex].AlignmentDifferences, warning)
+				out[index].addAlignmentIssue("mapping", localID, warning)
+				out[otherIndex].addAlignmentIssue("mapping", localID, warning)
 			}
 		}
 	}
@@ -3308,6 +3338,9 @@ func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req Mapping
 	if err != nil {
 		return nil, fmt.Errorf("load relay group mapping: %w", err)
 	}
+	if err := s.checkRenewalOwnership(ctx, mapping); err != nil {
+		return nil, err
+	}
 	if s.resolver == nil {
 		return nil, fmt.Errorf("relay provider resolver is unavailable")
 	}
@@ -3319,27 +3352,11 @@ func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req Mapping
 	if !ok {
 		return nil, fmt.Errorf("relay provider does not support group listing")
 	}
-	var groups []relay.Group
-	var groupsErr error
-	var relationships *providerRelationshipSnapshot
-	var relationshipsErr error
-	var reads sync.WaitGroup
-	reads.Add(2)
-	go func() {
-		defer reads.Done()
-		groups, groupsErr = groupLister.ListPlatformGroups(ctx)
-	}()
-	go func() {
-		defer reads.Done()
-		relationships, relationshipsErr = loadProviderRelationshipSnapshot(ctx, provider)
-	}()
-	reads.Wait()
-	if groupsErr != nil {
-		return nil, fmt.Errorf("list relay groups: %w", groupsErr)
+	facts, err := s.readSubscriptionFacts(ctx, mapping.ProviderID, provider, groupLister, req.Refresh)
+	if err != nil {
+		return nil, err
 	}
-	if relationshipsErr != nil {
-		return nil, fmt.Errorf("list Relay user relationships: %w", relationshipsErr)
-	}
+	groups, relationships := facts.groups, facts.snapshot
 	groupsByID := make(map[int64]relay.Group, len(groups))
 	for _, group := range groups {
 		groupsByID[group.ID] = group
@@ -3363,23 +3380,36 @@ func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req Mapping
 			localUsers[item.ID] = item
 		}
 	}
+	blocked, err := s.renewalBlocks(ctx, mapping, localUserIDs, localUsers, groupsByID, relationships)
+	if err != nil {
+		return nil, fmt.Errorf("check renewal scope: %w", err)
+	}
+	details := renewalDetails(ctx, provider, mapping, localUserIDs, localUsers, relationships, blocked)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	now := s.currentTime()
 	members := make([]MappingRenewalMember, 0, len(localUserIDs))
 	for _, localUserID := range localUserIDs {
 		local := localUsers[localUserID]
-		if local == nil || local.RelayUserID == nil || *local.RelayUserID <= 0 {
-			return nil, fmt.Errorf("managed mapping member %d has no Relay identity", localUserID)
-		}
-		relayUserID := int64(*local.RelayUserID)
-		remote, found := relationships.byUserID[relayUserID]
-		if !found || !sameRelayIdentity(local.Username, local.Email, relayUserID, &remote.User) {
-			return nil, fmt.Errorf("managed mapping member %d has a stale Relay identity", localUserID)
-		}
-		subscriptions := append([]relay.UserSubscription(nil), remote.Subscriptions...)
-		for index := range subscriptions {
-			if subscriptions[index].GroupID <= 0 && subscriptions[index].Group != nil {
-				subscriptions[index].GroupID = subscriptions[index].Group.ID
+		targetGroupID := mapping.MemberAssignments[strconv.Itoa(localUserID)]
+		member := MappingRenewalMember{UserID: localUserID, ExpectedTargetGroupID: targetGroupID, ExpectedTargetGroupName: strings.TrimSpace(groupsByID[targetGroupID].Name), Drift: []MappingRenewalDrift{}}
+		if local != nil {
+			member.Username, member.Email = local.Username, local.Email
+			if local.RelayUserID != nil {
+				member.RelayUserID = int64(*local.RelayUserID)
 			}
+		}
+		if reason := blocked[localUserID]; reason != "" {
+			member.BlockedReason, member.Status, member.PlannedAction = reason, "unknown", "skip"
+			members = append(members, member)
+			continue
+		}
+		remote := relationships.byUserID[member.RelayUserID]
+		subscriptions := append([]relay.UserSubscription(nil), remote.Subscriptions...)
+		subscriptions = append(subscriptions, details[localUserID]...)
+		for index := range subscriptions {
+			subscriptions[index].GroupID = renewalGroupID(subscriptions[index])
 		}
 		sort.Slice(subscriptions, func(i, j int) bool {
 			if subscriptions[i].GroupID == subscriptions[j].GroupID {
@@ -3387,21 +3417,7 @@ func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req Mapping
 			}
 			return subscriptions[i].GroupID < subscriptions[j].GroupID
 		})
-		targetGroupID := mapping.MemberAssignments[strconv.Itoa(localUserID)]
-		targetGroup := groupsByID[targetGroupID]
-		if targetGroup.ID <= 0 || !strings.EqualFold(strings.TrimSpace(targetGroup.Platform), strings.TrimSpace(mapping.Platform)) {
-			return nil, fmt.Errorf("managed target group %d is unavailable on platform %s", targetGroupID, mapping.Platform)
-		}
-		member := MappingRenewalMember{
-			UserID:                  local.ID,
-			RelayUserID:             relayUserID,
-			Username:                local.Username,
-			Email:                   local.Email,
-			ExpectedTargetGroupID:   targetGroupID,
-			ExpectedTargetGroupName: strings.TrimSpace(targetGroup.Name),
-			Drift:                   []MappingRenewalDrift{},
-			subscriptions:           subscriptions,
-		}
+		member.subscriptions = subscriptions
 		var expected *relay.UserSubscription
 		for index := range subscriptions {
 			subscription := &subscriptions[index]
@@ -3426,22 +3442,19 @@ func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req Mapping
 		member.Status = renewalSubscriptionStatus(expected, now)
 		if expected != nil {
 			member.CurrentExpiry = timePointer(expected.ExpiresAt)
-			member.expectedSubscriptionID = expected.ID
+			member.SubscriptionID = expected.ID
 		}
-		switch member.Status {
-		case "active":
+		member.BlockedReason = renewalSubscriptionBlock(expected, member, mapping.GroupIds)
+		switch {
+		case member.BlockedReason != "":
+			member.PlannedAction = "skip"
+			member.ResultingExpiry = member.CurrentExpiry
+		case member.Status == "active":
 			member.PlannedAction = "extend"
 			result := projectedRenewalExpiry(expected.ExpiresAt, renewalDays)
 			member.ResultingExpiry = &result
-		case "expired":
+		case member.Status == "expired":
 			member.PlannedAction = "renew"
-			result := projectedRenewalExpiry(now, renewalDays)
-			member.ResultingExpiry = &result
-		case "suspended":
-			member.PlannedAction = "skip"
-			member.ResultingExpiry = timePointer(expected.ExpiresAt)
-		default:
-			member.PlannedAction = "create"
 			result := projectedRenewalExpiry(now, renewalDays)
 			member.ResultingExpiry = &result
 		}
@@ -3453,7 +3466,7 @@ func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req Mapping
 	}
 	return &MappingRenewalPreview{
 		MappingID: mapping.ID, ProviderID: mapping.ProviderID, Platform: mapping.Platform,
-		RenewalDays: renewalDays, Members: members, GeneratedAt: now, RelationshipFingerprint: fingerprint,
+		RenewalDays: renewalDays, Members: members, ObservedAt: facts.observedAt, GeneratedAt: now, RelationshipFingerprint: fingerprint,
 	}, nil
 }
 
@@ -3517,6 +3530,10 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 	if len(req.Members) == 0 {
 		return nil, fmt.Errorf("at least one reviewed mapping member is required")
 	}
+	if _, busy := s.renewing.LoadOrStore(id, struct{}{}); busy {
+		return nil, fmt.Errorf("本方案正在续期，请勿重复提交。")
+	}
+	defer s.renewing.Delete(id)
 	row, err := s.client.RelayGroupMapping.Get(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("load relay group mapping: %w", err)
@@ -3524,7 +3541,7 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 	if err := blockUnrelatedLegacyMutation(row); err != nil {
 		return nil, err
 	}
-	preview, err := s.PreviewMappingRenewal(ctx, id, MappingRenewalPreviewRequest{RenewalDays: &req.RenewalDays})
+	preview, err := s.PreviewMappingRenewal(ctx, id, MappingRenewalPreviewRequest{RenewalDays: &req.RenewalDays, Refresh: true})
 	if err != nil {
 		return nil, fmt.Errorf("refresh mapping renewal preview: %w", err)
 	}
@@ -3557,6 +3574,14 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 		if !managed || current.ExpectedTargetGroupID != reviewed.TargetGroupID {
 			return nil, fmt.Errorf("mapping member %d is not managed by target Group %d", reviewed.UserID, reviewed.TargetGroupID)
 		}
+		// A fresh fingerprint describes the replacement if a failed write's
+		// readback already saw it. Compare the original reviewed IDs separately.
+		if reviewed.RelayUserID != nil && (*reviewed.RelayUserID <= 0 || *reviewed.RelayUserID != current.RelayUserID) {
+			return nil, fmt.Errorf("成员的 Relay 账号已变化，请重新核对后再续期。")
+		}
+		if reviewed.SubscriptionID != nil && (*reviewed.SubscriptionID <= 0 || *reviewed.SubscriptionID != current.SubscriptionID) {
+			return nil, fmt.Errorf("成员的订阅已变化，请重新核对后再续期。")
+		}
 		if !mappingRenewalActionCompatible(reviewed.PlannedAction, current.PlannedAction, req.Retry) {
 			return nil, fmt.Errorf("mapping member %d planned action changed from %s to %s", reviewed.UserID, reviewed.PlannedAction, current.PlannedAction)
 		}
@@ -3571,12 +3596,26 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 	if !ok {
 		return nil, fmt.Errorf("relay provider does not support idempotent subscription writing")
 	}
+	currentRow, err := s.client.RelayGroupMapping.Get(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("recheck renewal scope: %w", err)
+	}
+	if currentRow.BaselineRevision != row.BaselineRevision || !currentRow.UpdatedAt.Equal(row.UpdatedAt) {
+		return nil, fmt.Errorf("续期前方案已变化，请重新核对。")
+	}
+	if err := s.checkRenewalOwnership(ctx, currentRow); err != nil {
+		return nil, err
+	}
 	result := &MappingRenewalExecution{MappingID: id, RenewalDays: req.RenewalDays, OperationKey: strings.TrimSpace(req.OperationKey), Members: make([]MappingRenewalMemberResult, len(items))}
 	defer s.invalidateProviderFacts(ctx, row.ProviderID, row.Platform)
 	executeItem := func(index int) {
 		item := items[index]
 		action := item.reviewed.PlannedAction
-		memberResult := MappingRenewalMemberResult{UserID: item.current.UserID, RelayUserID: item.current.RelayUserID, TargetGroupID: item.current.ExpectedTargetGroupID, Action: action}
+		memberResult := MappingRenewalMemberResult{
+			UserID: item.current.UserID, RelayUserID: item.current.RelayUserID,
+			SubscriptionID: item.current.SubscriptionID, TargetGroupID: item.current.ExpectedTargetGroupID,
+			Action: action,
+		}
 		if item.current.PlannedAction == "skip" {
 			memberResult.Action = "skip"
 			memberResult.Status = "skipped"
@@ -3586,13 +3625,11 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 		memberKey := mappingRenewalMemberOperationKey(result.OperationKey, id, item.current.UserID, item.current.ExpectedTargetGroupID, action)
 		var writeErr error
 		switch action {
-		case "create":
-			writeErr = writer.AssignSubscriptionForUserWithOperationKey(ctx, item.current.RelayUserID, item.current.ExpectedTargetGroupID, req.RenewalDays, memberKey)
 		case "extend", "renew":
-			if item.current.expectedSubscriptionID <= 0 {
+			if item.current.SubscriptionID <= 0 {
 				writeErr = fmt.Errorf("reviewed subscription identity is unavailable")
 			} else {
-				writeErr = writer.ExtendSubscriptionByIDWithOperationKey(ctx, item.current.expectedSubscriptionID, req.RenewalDays, memberKey)
+				writeErr = writer.ExtendSubscriptionByIDWithOperationKey(ctx, item.current.SubscriptionID, req.RenewalDays, memberKey)
 			}
 		default:
 			writeErr = fmt.Errorf("unsupported renewal action %q", action)
@@ -3628,7 +3665,7 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 	// The readback preview below must observe the relationships the writes just
 	// produced; drop cached facts before it runs.
 	s.invalidateProviderFacts(ctx, row.ProviderID, row.Platform)
-	result.Preview, err = s.PreviewMappingRenewal(ctx, id, MappingRenewalPreviewRequest{RenewalDays: &req.RenewalDays})
+	result.Preview, err = s.PreviewMappingRenewal(ctx, id, MappingRenewalPreviewRequest{RenewalDays: &req.RenewalDays, Refresh: true})
 	if err != nil {
 		result.PreviewError = err.Error()
 	}
@@ -3637,16 +3674,13 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 
 func mappingRenewalActionCompatible(reviewed, current string, retry bool) bool {
 	if reviewed == current {
-		return reviewed == "create" || reviewed == "extend" || reviewed == "renew" || reviewed == "skip"
+		return reviewed == "extend" || reviewed == "renew" || reviewed == "skip"
 	}
 	if !retry {
 		return false
 	}
 	if current == "skip" {
-		return reviewed == "create" || reviewed == "extend" || reviewed == "renew"
-	}
-	if reviewed == "create" {
-		return current == "extend" || current == "renew"
+		return reviewed == "extend" || reviewed == "renew"
 	}
 	return (reviewed == "extend" || reviewed == "renew") && (current == "extend" || current == "renew")
 }
@@ -3665,7 +3699,13 @@ func renewalSubscriptionStatus(subscription *relay.UserSubscription, now time.Ti
 	if status == "suspended" {
 		return "suspended"
 	}
-	if status == "expired" || subscription.ExpiresAt.IsZero() || !subscription.ExpiresAt.After(now) {
+	if (status != "active" && status != "expired") || subscription.ExpiresAt.IsZero() {
+		return "unknown"
+	}
+	if status == "expired" && subscription.ExpiresAt.After(now) {
+		return "unknown"
+	}
+	if !subscription.ExpiresAt.After(now) {
 		return "expired"
 	}
 	return "active"
@@ -3702,7 +3742,7 @@ func encodeMappingRenewalFingerprint(mapping *ent.RelayGroupMapping, members []M
 			return left.GroupID < right.GroupID || (left.GroupID == right.GroupID && left.Status < right.Status)
 		})
 		snapshot.Users = append(snapshot.Users, userFact)
-		renewalMember := relationshipRenewalMemberFact{UserID: member.UserID, RelayUserID: member.RelayUserID, TargetGroupID: member.ExpectedTargetGroupID, Status: member.Status, PlannedAction: member.PlannedAction, CurrentExpiry: canonicalRelationshipTime(member.CurrentExpiry), Drift: []relationshipRenewalDriftFact{}}
+		renewalMember := relationshipRenewalMemberFact{SubscriptionID: member.SubscriptionID, UserID: member.UserID, RelayUserID: member.RelayUserID, TargetGroupID: member.ExpectedTargetGroupID, Status: member.Status, PlannedAction: member.PlannedAction, CurrentExpiry: canonicalRelationshipTime(member.CurrentExpiry), Drift: []relationshipRenewalDriftFact{}}
 		for _, drift := range member.Drift {
 			renewalMember.Drift = append(renewalMember.Drift, relationshipRenewalDriftFact{GroupID: drift.GroupID, Status: drift.Status, ExpiresAt: canonicalRelationshipTime(drift.ExpiresAt)})
 		}
@@ -7219,8 +7259,15 @@ func relayUserWarningLabel(relayUser relay.User) string {
 }
 
 func mappingAvailabilityWarnings(mapping Mapping, groups []relay.Group) []string {
+	mapping.AlignmentDifferences = nil
+	mapping.AlignmentIssues = nil
+	mapping.checkGroupAvailability(groups)
+	return uniqueStrings(mapping.AlignmentDifferences)
+}
+
+func (mapping *Mapping) checkGroupAvailability(groups []relay.Group) {
 	if groups == nil {
-		return nil
+		return
 	}
 	available := make(map[int64]struct{}, len(groups))
 	for _, group := range groups {
@@ -7228,15 +7275,14 @@ func mappingAvailabilityWarnings(mapping Mapping, groups []relay.Group) []string
 			available[group.ID] = struct{}{}
 		}
 	}
-	warnings := make([]string, 0)
 	if mapping.TemplateGroupID > 0 {
 		if _, ok := available[mapping.TemplateGroupID]; !ok {
-			warnings = append(warnings, fmt.Sprintf("template group %s is unavailable", warningRef(mapping.TemplateGroupID, mapping.TemplateGroupName)))
+			mapping.addAlignmentIssue("mapping", 0, fmt.Sprintf("template group %s is unavailable", warningRef(mapping.TemplateGroupID, mapping.TemplateGroupName)))
 		}
 	}
 	if mapping.SourceGroupID > 0 {
 		if _, ok := available[mapping.SourceGroupID]; !ok {
-			warnings = append(warnings, fmt.Sprintf("migration source group %s is unavailable", warningRef(mapping.SourceGroupID, mapping.SourceGroupName)))
+			mapping.addAlignmentIssue("mapping", 0, fmt.Sprintf("migration source group %s is unavailable", warningRef(mapping.SourceGroupID, mapping.SourceGroupName)))
 		}
 	}
 	for _, groupID := range mapping.GroupIDs {
@@ -7244,11 +7290,10 @@ func mappingAvailabilityWarnings(mapping Mapping, groups []relay.Group) []string
 			if _, ok := available[groupID]; !ok {
 				// The provider no longer returns this target Group, so no display
 				// label exists for it: keep the authoritative bare ID.
-				warnings = append(warnings, fmt.Sprintf("target group %d is unavailable", groupID))
+				mapping.addAlignmentIssue("group_unavailable", 0, fmt.Sprintf("target group %d is unavailable", groupID), groupID)
 			}
 		}
 	}
-	return uniqueStrings(warnings)
 }
 
 type mappingRelationshipFacts struct {
@@ -7395,9 +7440,9 @@ func mappingRelationshipFactsFromSnapshot(ctx context.Context, client *ent.Clien
 	return facts, nil
 }
 
-func mappingRelationshipWarnings(facts *mappingRelationshipFacts, mapping Mapping, groupLabels map[int64]string) []string {
+func (mapping *Mapping) checkMemberRelationships(facts *mappingRelationshipFacts, groupLabels map[int64]string) {
 	if facts == nil {
-		return nil
+		return
 	}
 	activeGroups := make(map[int64]struct{}, len(mapping.GroupIDs))
 	for _, groupID := range mapping.GroupIDs {
@@ -7410,7 +7455,6 @@ func mappingRelationshipWarnings(facts *mappingRelationshipFacts, mapping Mappin
 		}
 	}
 	actual := make(map[int]map[int64]struct{})
-	warnings := make([]string, 0)
 	for _, relayUser := range facts.users {
 		groups := make([]int64, 0)
 		for _, groupID := range facts.activeGroupsByUserID[relayUser.ID] {
@@ -7432,7 +7476,7 @@ func mappingRelationshipWarnings(facts *mappingRelationshipFacts, mapping Mappin
 				if relayGroupAdopted(mapping.OperationState, relayUser.ID, groupID) {
 					continue
 				}
-				warnings = append(warnings, fmt.Sprintf("unmanaged relay member %s in target group %s", warningRef(relayUser.ID, relayUserWarningLabel(relayUser)), groupWarningRef(groupLabels, groupID)))
+				mapping.addAlignmentIssue("unmanaged", 0, fmt.Sprintf("unmanaged relay member %s in target group %s", warningRef(relayUser.ID, relayUserWarningLabel(relayUser)), groupWarningRef(groupLabels, groupID)), groupID)
 			}
 			continue
 		}
@@ -7440,18 +7484,29 @@ func mappingRelationshipWarnings(facts *mappingRelationshipFacts, mapping Mappin
 		for _, groupID := range groups {
 			actual[localID][groupID] = struct{}{}
 			if expectedGroup, expectedOK := expected[localID]; !expectedOK {
-				warnings = append(warnings, fmt.Sprintf("unmanaged member %s in target group %s", warningRef(int64(localID), facts.localLabels[localID]), groupWarningRef(groupLabels, groupID)))
+				mapping.addAlignmentIssue("unmanaged", localID, fmt.Sprintf("unmanaged member %s in target group %s", warningRef(int64(localID), facts.localLabels[localID]), groupWarningRef(groupLabels, groupID)), groupID)
 			} else if expectedGroup != groupID {
-				warnings = append(warnings, fmt.Sprintf("member %s is subscribed to target group %s instead of %s", warningRef(int64(localID), facts.localLabels[localID]), groupWarningRef(groupLabels, groupID), groupWarningRef(groupLabels, expectedGroup)))
+				message := fmt.Sprintf("member %s is subscribed to target group %s instead of %s", warningRef(int64(localID), facts.localLabels[localID]), groupWarningRef(groupLabels, groupID), groupWarningRef(groupLabels, expectedGroup))
+				if slices.Contains(groups, expectedGroup) {
+					mapping.addAlignmentIssue("extra", localID, message, groupID)
+				} else {
+					mapping.addAlignmentIssue("misplaced", localID, message, groupID, expectedGroup)
+				}
 			}
 		}
 	}
 	for userID, groupID := range expected {
 		if _, exists := actual[userID][groupID]; !exists {
-			warnings = append(warnings, fmt.Sprintf("mapping member %s is missing from target group %s", warningRef(int64(userID), facts.localLabels[userID]), groupWarningRef(groupLabels, groupID)))
+			message := fmt.Sprintf("mapping member %s is missing from target group %s", warningRef(int64(userID), facts.localLabels[userID]), groupWarningRef(groupLabels, groupID))
+			if len(actual[userID]) == 0 {
+				mapping.addAlignmentIssue("missing", userID, message, groupID)
+			} else {
+				// Preserve the list's original text without double-counting
+				// the missing side of a misplaced subscription in the tree.
+				mapping.AlignmentDifferences = append(mapping.AlignmentDifferences, message)
+			}
 		}
 	}
-	return uniqueStrings(warnings)
 }
 
 func (s *Service) loadUnmanagedMembers(ctx context.Context, provider relay.Provider, requestFacts *planningRequestFacts, providerVersion int64, mapping *ent.RelayGroupMapping, platformGroupIDs map[int64]struct{}, now time.Time) ([]UnmanagedMember, error) {

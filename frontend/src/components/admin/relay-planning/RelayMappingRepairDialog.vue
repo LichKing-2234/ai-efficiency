@@ -11,7 +11,7 @@ import {
   type RelayPlanningMapping,
 } from '@/api/relayPlanning'
 
-const props = defineProps<{ mapping: RelayPlanningMapping; draftPending: boolean; advisories: string[] }>()
+const props = defineProps<{ mapping: RelayPlanningMapping; group?: { id: number; name: string }; draftPending: boolean; advisories: string[] }>()
 const emit = defineEmits<{
   close: []
   finish: [result: 'applied' | 'refresh' | 'repair-unknown', message: string]
@@ -25,7 +25,19 @@ const submitting = ref(false)
 const error = ref('')
 const notice = ref('')
 
-const items = computed(() => preview.value?.items ?? [])
+// Scope the choices only. The server rechecks the original whole-plan fingerprint.
+const items = computed(() => {
+  const all = preview.value?.items ?? []
+  const id = props.group?.id
+  if (!id) return all
+  // A failed identity check may block a member before Relay can identify
+  // a source. Still show the reason on the row that raised the issue.
+  const affected = new Set(props.mapping.alignment_issues
+    ?.filter(issue => issue.user_id && issue.group_ids?.includes(id))
+    .map(issue => issue.user_id))
+  return all.filter(item => item.source_group_id === id || (!item.target_active && item.target_group_id === id)
+    || (item.action === 'blocked' && !item.source_group_id && affected.has(item.user_id)))
+})
 const chosen = computed(() => items.value.filter(item => canSelectRelayRepair(item) && selected.value.includes(item.id)))
 const visible = computed(() => reviewing.value ? chosen.value : items.value)
 const canReview = computed(() => !props.draftPending && !checking.value && !submitting.value && chosen.value.length > 0)
@@ -51,6 +63,7 @@ async function check() {
       emit('finish', 'refresh', '此方案已有未完成的操作，正在刷新处理进度。')
       return
     }
+    if (controller.signal.aborted) return
     error.value = isNetworkInterruption(err) ? '连接中断，请在网络恢复后重新检查。'
       : failure.response?.data?.message || failure.message || '读取 Relay 失败，请重新检查。'
   } finally {
@@ -105,7 +118,7 @@ onBeforeUnmount(() => controller.abort())
   >
     <div class="space-y-3 text-sm text-slate-600">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="break-words font-medium text-slate-800">{{ mapping.department_name }} · {{ mapping.platform.toLowerCase() === 'openai' ? 'OpenAI' : mapping.platform }}</span>
+        <span class="break-words font-medium text-slate-800">{{ group?.name || mapping.department_name }} · {{ mapping.platform.toLowerCase() === 'openai' ? 'OpenAI' : mapping.platform }}</span>
         <span v-if="preview && items.length" class="text-xs">已选 {{ chosen.length }} 项</span>
       </div>
       <p v-if="draftPending" role="alert" class="rounded-md bg-amber-50 px-3 py-2 text-amber-800">当前有未应用的改动。请先应用或撤销草稿，再修复订阅。</p>
@@ -116,13 +129,14 @@ onBeforeUnmount(() => controller.abort())
       <div v-if="checking" role="status" class="flex items-center gap-2 py-4">
         <el-icon class="is-loading"><Loading /></el-icon>正在核对 Relay 当前订阅…
       </div>
-      <p v-else-if="error" role="alert" class="text-red-700">{{ error }}</p>
+      <p v-else-if="error" role="alert" class="text-red-700">读取修复清单失败，未执行修复。{{ error }}</p>
       <template v-else-if="preview">
         <p v-if="reviewing">确认后将立即修改 Relay，仅处理下列订阅和 API Key。未选项目保持不变。</p>
         <p v-else-if="items.length">按方案中保存的分组修复。请勾选需要处理的项目，最后确认时才会写入 Relay。</p>
         <p v-else role="status">未发现可自动修复的订阅差异。</p>
         <div class="max-h-[48vh] space-y-2 overflow-auto">
           <ul v-if="!reviewing && preview.warnings?.length" class="space-y-1 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            <li v-if="group" class="font-medium">所属方案的其他提示</li>
             <li v-for="(warning, index) in preview.warnings" :key="index">{{ warning }}</li>
           </ul>
           <RelayMappingRepairItems

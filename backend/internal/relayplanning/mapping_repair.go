@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
@@ -116,14 +117,28 @@ func (s *Service) repairSnapshot(ctx context.Context, id int) (*repairSnapshot, 
 	if !ok {
 		return nil, fmt.Errorf("cannot inspect groups")
 	}
-	groups, err := gl.ListPlatformGroups(ctx)
+	// Accounts and subscription facts are independent. Always fetch live
+	// facts, including when this read is for the first review.
+	mapping := mappingFromEnt(row)
+	var pools sync.WaitGroup
+	var populated map[int64]bool
+	var poolErr error
+	if row.AccountManagementInitialized {
+		pools.Add(1)
+		go func() {
+			defer pools.Done()
+			populated, poolErr = repairPools(ctx, provider, mapping)
+		}()
+	}
+	live, err := s.readSubscriptionFacts(ctx, row.ProviderID, provider, gl, true)
+	pools.Wait()
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := loadProviderRelationshipSnapshot(ctx, provider)
-	if err != nil {
-		return nil, err
+	if poolErr != nil {
+		return nil, &InspectionReadError{collection: "账号绑定", cause: poolErr}
 	}
+	snapshot := live.snapshot
 	facts, err := mappingRelationshipFactsFromSnapshot(ctx, s.client, snapshot)
 	if err != nil {
 		return nil, err
@@ -132,10 +147,10 @@ func (s *Service) repairSnapshot(ctx context.Context, id int) (*repairSnapshot, 
 	if err != nil {
 		return nil, err
 	}
-	r := &repairSnapshot{provider: provider, mapping: mappingFromEnt(row), groups: map[int64]relay.Group{}, shared: map[int64]bool{},
+	r := &repairSnapshot{provider: provider, mapping: mapping, populated: populated, groups: map[int64]relay.Group{}, shared: map[int64]bool{},
 		preview: MappingRepairPreview{MappingID: id, ValidityDays: defaultValidityDays, Items: []MappingRepairItem{}, Warnings: []string{}}}
 	labels := map[int64]string{}
-	for _, g := range groups {
+	for _, g := range live.groups {
 		r.groups[g.ID] = g
 		labels[g.ID] = g.Name
 	}
@@ -176,12 +191,6 @@ func (s *Service) repairSnapshot(ctx context.Context, id int) (*repairSnapshot, 
 		}
 	}
 	sort.Strings(r.preview.Warnings)
-	if row.AccountManagementInitialized {
-		r.populated, err = repairPools(ctx, provider, r.mapping)
-		if err != nil {
-			return nil, err
-		}
-	}
 	ids := make([]int, 0, len(row.MemberAssignments))
 	for raw, gid := range row.MemberAssignments {
 		uid, e := strconv.Atoi(raw)
@@ -324,7 +333,7 @@ func (r *repairSnapshot) inspectMember(ctx context.Context, base MappingRepairIt
 	uid := base.RelayUserID
 	subs, err := lister.ListUserSubscriptions(ctx, uid)
 	if err != nil {
-		return err
+		return &InspectionReadError{collection: "个人订阅", cause: err}
 	}
 	target, ok := relay.ReviewSubscription(subs, uid, base.TargetGroupID, now)
 	if !ok || !r.usable(base.TargetGroupID) {
@@ -336,7 +345,7 @@ func (r *repairSnapshot) inspectMember(ctx context.Context, base MappingRepairIt
 	}
 	keys, err := r.provider.ListUserAPIKeys(ctx, uid)
 	if err != nil {
-		return err
+		return &InspectionReadError{collection: "成员 API Key", cause: err}
 	}
 	for _, src := range extra {
 		i := base

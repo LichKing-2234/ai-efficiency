@@ -49,8 +49,15 @@ confirmation submits the batch. Server authorization, fingerprints and
 relationship checks remain mandatory. The independent account panel also
 requires explicit confirmation before adopting an unmanaged account pool.
 
-The left column holds member search and plan actions. The tree on the right
-uses page scrolling, with Move, Copy and Undo above its groups. Search matches names, email and local user IDs from
+The page starts with no selected mapping. A disclosure arrow only toggles a
+group. Selecting its title opens the group and loads the department and
+platform mapping into the left inspector. The member trays belong to this
+mapping. They list unassigned members, pending removals and unmanaged members.
+The More menu includes current account bindings or first-time adoption.
+
+The right tree uses page scrolling. Its toolbar places Refresh at the right
+edge of the Move, Copy and Undo row. Refresh preserves selection and search.
+Search matches names, email and local user IDs from
 the displayed rosters, including drafts and unopened mappings. Missing names
 can be supplemented from the scoped user search. Selecting a result expands
 and highlights every occurrence of that ID and scrolls to the first, without
@@ -75,9 +82,9 @@ selection uses the refreshed mapping after the batch. If the post-write
 mapping read fails, the workbench keeps the draft locked and offers a refresh
 from the latest baseline before edits can resume. A confirmed tree batch
 closes the independent account panel when it affects that mapping. The panel
-shows the current unlocked mapping's Relay bindings and is read-only once
-Account management is initialized; an uninitialized mapping offers only
-`Adopt Current`, against the same baseline. The final button stays busy through
+shows Relay bindings in read-only form after Account management starts,
+including during member drift. An uninitialized mapping offers only
+`Adopt Current` against an unlocked, unchanged baseline. The final button stays busy through
 server-side execution and verified readback for the entire reviewed batch.
 On confirmed success the dialog closes immediately. The tree stays mounted
 while the inspector's Apply button acknowledges the batch and indicates the
@@ -920,8 +927,13 @@ missing terminal attempt and ownership evidence. Mixed revisions, later
 revisions, or mismatched persisted relationships fail closed instead of applying
 a second promotion or accepting ambiguous state.
 
-Mapping list reads now expose Alignment independently as `aligned`, `drifted`, or
-`operating`, with safe categorized differences and an active Operation summary.
+Mapping list reads expose Alignment as `aligned`, `drifted`, `operating` or
+`unknown`. The additive `alignment_issues` field includes kind, affected
+group IDs, an optional local member ID and an explanation. An extra
+subscription marks only the additional group. A missing subscription marks
+its expected group. A misplaced subscription marks both involved groups as
+one difference. Mapping-wide problems stay at department level. The original
+`alignment_differences` strings remain available for list clients.
 Fact interpretation assigns advisory versus difference before rendering the
 message; changing explanatory wording does not change Alignment. Existing
 emitted unavailable-read differences remain safe, and active Operation ownership
@@ -937,8 +949,10 @@ direction, revision map, and fingerprint; changed facts return categorized HTTP
 
 The Relay Planning UI displays Alignment separately from Operation Lifecycle.
 Operating Mappings remain locked. An unowned drifted Mapping can open a separate
-subscription repair review. Ordinary Replan remains a local draft. Other
-maintenance actions stay locked. Active Operations provide distinct `Continue
+subscription repair review. Ordinary Replan remains a local draft. A known
+member or group issue still allows renewal review for unaffected members.
+An unknown baseline or a mapping-wide issue disables the renewal command.
+Account adoption and rebinding stay locked on drift. Active Operations provide distinct `Continue
 to Target` and `Restore Baseline` review commands only when supported. Resume-only
 effects are disclosed. `blocked_external` shows the exact safe resource type and
 ID with no recovery or generic retry command. Legacy compatibility state remains
@@ -979,6 +993,13 @@ extra subscriptions, wrong groups and blockers. Unmanaged users and unrelated
 groups never become repair targets. No item starts selected. Starting a repair
 opens the final review. Closing it writes nothing and leaves local edits intact.
 
+A group action scopes selectable rows to that source or a missing target.
+It preserves the server's whole-mapping fingerprint and identifies blockers
+even when identity checks failed before a source was determined. Opening
+this action leaves the current plan selection unchanged. Failed preview
+reads identify the collection that failed and offer a read-only retry.
+An uncertain execution requires reconciliation before another action.
+
 Only explicit confirmation calls `POST /mappings/:id/repair/execute` with
 the reviewed fingerprint, nonempty item IDs and an operation key. The server
 recomputes the items without consulting a client target. Stale reviews return
@@ -1004,25 +1025,34 @@ the current state keeps a visible message and a read-only refresh action.
 ## Mapping Renewal
 
 `Renew Subscriptions` is an explicit read-only Preview plus final Confirm. It
-selects the Replan Baseline's Managed Mapping Members by default; Relay-only
-members remain outside scope until adopted. The term defaults to 365 days, is
+preselects only eligible managed members. Relay-only members remain outside
+scope until adopted. The term defaults to 365 days, is
 editable for the current operation, and is not persisted as mapping
 configuration.
 
-The reviewed action is deterministic:
+The batch directory can omit expired or suspended subscriptions. For each
+verified member whose target is absent, AE checks the personal subscription
+listing with up to four concurrent reads. A failed lookup blocks that member
+as unknown. An expired status with a future expiry also blocks renewal.
+AE never turns a read failure into a missing subscription.
 
-- active subscription: extend from current expiry;
-- expired subscription: restart active from execution time;
-- missing expected subscription: create for the reviewed term;
-- suspended subscription: skip and preserve suspension;
-- unexpected/additional Group: report drift without renewal, removal, or Key
-  movement.
+An active subscription extends from its expiry. An expired subscription
+restarts at execution time. A missing target requires a separate repair.
+Suspension, conflicting ownership, duplicate subscriptions, an additional
+active subscription in the mapping, an unavailable group or an unverifiable
+identity or expiry blocks the affected member. Preview exposes a
+`blocked_reason` and the UI excludes that member from selection. Renewal
+never creates, removes or moves a subscription or Key.
 
-Confirm obtains a fresh relationship snapshot before its first write and uses
-the reviewed subscription ID directly. Mutations run with bounded concurrency;
-results retain deterministic member order. One fresh readback follows all
-writes. Retry reuses deterministic per-member idempotency keys and sends only
-failed members; succeeded/skipped members are not submitted again.
+Confirm obtains fresh relationships, verifies the fingerprint and reviewed
+IDs, then rechecks mapping revision and ownership before dispatch. The
+service rejects overlapping confirmations for the same mapping within a
+process. Writes run with bounded concurrency and keep deterministic result
+order. A fresh readback follows the writes. An explicit retry reuses the
+per-member operation keys and sends only failed members whose Relay user,
+subscription and target group still match the original receipt. The server
+checks each supplied ID. Older requests can omit these additional IDs.
+A missing or ambiguous receipt permits only readback in the current drawer.
 
 Renewal is synchronous and returns per-member `succeeded`, `skipped`, or
 `failed`. It creates no background job or renewal-history entity. Closing the

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import axios from 'axios'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import client from '@/api/client'
-import { applyRelayAccountConfiguration, executeRelayMappingRepair, confirmRelayPlanningRecovery } from '@/api/relayPlanning'
+import { adoptCurrentRelayAccounts, applyRelayAccountConfiguration, executeRelayMappingRepair, confirmRelayPlanningRecovery, executeRelayMappingRenewal } from '@/api/relayPlanning'
 import {
   clearBrowserSession,
   readBrowserSession,
@@ -91,6 +91,21 @@ describe('real Axios retry adapter boundary', () => {
     expect(adapter).toHaveBeenCalledTimes(reads.length + 1)
     expect(adapter.mock.calls.filter(([req]) => req.method === 'post')).toHaveLength(1)
     expect(readBrowserSession().generation).toBe(session.generation)
+  })
+
+  it.each(['renewal/execute', 'accounts/adopt'])('never replays %s after a 401', async action => {
+    replaceBrowserSession({ accessToken: testToken(600), refreshToken: 'refresh-a' })
+    const refresh = vi.spyOn(axios, 'post').mockResolvedValue(refreshResponse('token-b', 'refresh-b'))
+    const adapter = vi.fn<AxiosAdapter>(async config => { throw unauthorized(config) })
+    client.defaults.adapter = adapter
+    const request = action === 'accounts/adopt' ? adoptCurrentRelayAccounts(1) : executeRelayMappingRenewal(1, {
+      renewal_days: 90, members: [{ user_id: 2, target_group_id: 3, planned_action: 'extend' }],
+      expected_relationship_fingerprint: 'review', operation_key: 'once', retry: false,
+    })
+    await expect(request).rejects.toBeDefined()
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(adapter.mock.calls[0][0].url).toBe(`/admin/relay-planning/mappings/1/${action}`)
+    expect(refresh).not.toHaveBeenCalled()
   })
 
   it('never replays confirmed subscription repairs on a server 401', async () => {

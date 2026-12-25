@@ -105,6 +105,13 @@ export interface RelayPlanningTargetSummary {
 	api_keys: Array<{ user_id?: number; relay_user_id: number; action: 'move'; count: number; from_group_id?: number; to_group_id?: number }>
 }
 
+export interface MappingAlignmentIssue {
+  kind: 'extra' | 'missing' | 'misplaced' | 'unmanaged' | 'group_unavailable' | 'mapping'
+  group_ids: number[]
+  user_id?: number
+  message: string
+}
+
 export interface RelayPlanningMapping {
   id: number
   provider_id: number
@@ -129,6 +136,7 @@ export interface RelayPlanningMapping {
 	baseline_revision?: number
 	alignment?: 'aligned' | 'drifted' | 'operating' | 'unknown'
 	alignment_differences?: string[]
+	alignment_issues?: MappingAlignmentIssue[]
 	active_operation?: RelayPlanningOperation
   department_suggestions?: Array<{ id: string; name: string }>
   warnings?: string[]
@@ -203,6 +211,7 @@ export function relayPlanningContainment(mapping: RelayPlanningMapping): RelayPl
 
 export interface RelayPlanningMappingRenewalPreview {
 	mapping_id: number
+	observed_at?: string
 	provider_id: number
 	platform: string
 	renewal_days: number
@@ -214,11 +223,13 @@ export interface RelayPlanningMappingRenewalPreview {
 export interface RelayPlanningMappingRenewalMember {
 	user_id: number
 	relay_user_id: number
+	subscription_id?: number
 	username: string
 	email: string
 	expected_target_group_id: number
 	expected_target_group_name: string
-	status: 'active' | 'expired' | 'missing' | 'suspended'
+	status: 'active' | 'expired' | 'missing' | 'suspended' | 'unknown'
+	blocked_reason?: string
 	current_expiry?: string
 	planned_action: 'extend' | 'renew' | 'create' | 'skip'
 	resulting_expiry?: string
@@ -227,6 +238,8 @@ export interface RelayPlanningMappingRenewalMember {
 
 export interface RelayPlanningMappingRenewalReviewedMember {
 	user_id: number
+	relay_user_id?: number
+	subscription_id?: number
 	target_group_id: number
 	planned_action: RelayPlanningMappingRenewalMember['planned_action']
 }
@@ -243,6 +256,7 @@ export interface RelayPlanningMappingRenewalExecution {
 export interface RelayPlanningMappingRenewalMemberResult {
 	user_id: number
 	relay_user_id: number
+	subscription_id?: number
 	target_group_id: number
 	action: RelayPlanningMappingRenewalMember['planned_action']
 	status: 'succeeded' | 'skipped' | 'failed'
@@ -483,12 +497,12 @@ export function executeRelayMappingRepair(id: number, data: {
   )
 }
 
-export function previewRelayMappingRenewal(id: number, data: { renewal_days: number }) {
-	return client.post<ApiResponse<RelayPlanningMappingRenewalPreview>>(`/admin/relay-planning/mappings/${id}/renewal/preview`, data)
+export function previewRelayMappingRenewal(id: number, data: { renewal_days: number; refresh?: boolean }, signal?: AbortSignal) {
+	return client.post<ApiResponse<RelayPlanningMappingRenewalPreview>>(`/admin/relay-planning/mappings/${id}/renewal/preview`, data, { signal })
 }
 
 export function executeRelayMappingRenewal(id: number, data: { renewal_days: number; members: RelayPlanningMappingRenewalReviewedMember[]; expected_relationship_fingerprint: string; operation_key: string; retry: boolean }) {
-	return client.post<ApiResponse<RelayPlanningMappingRenewalExecution>>(`/admin/relay-planning/mappings/${id}/renewal/execute`, data)
+	return client.post<ApiResponse<RelayPlanningMappingRenewalExecution>>(`/admin/relay-planning/mappings/${id}/renewal/execute`, data, { skipAuthReplay: true })
 }
 
 export function rebindRelayGroupMapping(id: number, data: { department_id?: string; template_group_id?: number; source_group_id?: number; group_ids: number[]; status?: string }) {
@@ -496,7 +510,7 @@ export function rebindRelayGroupMapping(id: number, data: { department_id?: stri
 }
 
 export function adoptCurrentRelayAccounts(id: number) {
-	return client.post<ApiResponse<RelayPlanningMapping>>(`/admin/relay-planning/mappings/${id}/accounts/adopt`)
+	return client.post<ApiResponse<RelayPlanningMapping>>(`/admin/relay-planning/mappings/${id}/accounts/adopt`, undefined, { skipAuthReplay: true })
 }
 
 export function saveRelayDesiredAccounts(id: number, desiredAccounts: Record<string, RelayPlanningAccountIntent[]>) {
