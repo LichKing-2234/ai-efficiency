@@ -25,32 +25,37 @@ def endings(g, *, revoked=None, dispatch=None, task=None):
 
 class Endings(unittest.TestCase):
     def test_handover_rejects_source_clock_drift_before_retiming_history(self):
-        for source in ("task", "dispatch"):
-            for change in ("earlier", "later", "sub-ms"):
-                for split in (True, False):
-                    with self.subTest(source=source, change=change, split=split):
-                        self.drift_case(source, change, split)
+        for source in ("task", "dispatch", "revoked"):
+            for change in ("earlier", "later", "sub-ms", "precision"):
+                for order in ("split", "batch", "reverse"):
+                    with self.subTest(source=source, change=change, order=order):
+                        self.drift_case(source, change, order)
 
-    def drift_case(self, source, change, split):
+    def drift_case(self, source, change, order):
         f = handover.Handover()
         f.setUp()
         try:
             g = f.g
             work, active = g.worker(8), g.worker(9, 901000)
             task, show = g.workers["ctx_8"]
-            row, key = (task, "completed_at") if source == "task" else (show["dispatch"], "completedAt")
             g.exit(8, 1001)
+            if source == "revoked":
+                task["completed_at"] = iso(START + 1000)
+            row, key = {"task": (task, "completed_at"), "dispatch": (show["dispatch"], "completedAt"),
+                        "revoked": (show["dispatch"], "capabilityRevokedAt")}[source]
             row[key] = iso(START + 1000)
             if change == "sub-ms":
                 row[key] = iso(START + 999)[:-1] + "900Z"
             first = access.project(f.c, work[1], task, show, START + 1002, START + 2000000)
             live = access.project(f.c, active[1], *g.workers["ctx_9"], START + 901001, START + 2000000)
             row[key] = {"earlier": iso(START + 999), "later": iso(START + 1002),
+                        "precision": iso(START + 1000)[:-1] + "0Z",
                         "sub-ms": iso(START + 999)[:-1] + "100Z"}[change]
             second = access.project(f.c, work[1], task, show, START + 901003, START + 2000000)
-            f.seal([work, active], [first, live] if split else [second, live, first],
-                   at=901002 if split else 901004, until=902000)
-            if not split:
+            observations = {"split": [first, live], "batch": [first, live, second],
+                            "reverse": [second, live, first]}[order]
+            f.seal([work, active], observations, at=901002 if order == "split" else 901004, until=902000)
+            if order != "split":
                 with self.assertRaisesRegex(Blocked, "conflicting-goal-clock"):
                     f.accept()
                 self.assertFalse(g.events("handover"))
@@ -71,22 +76,64 @@ class Endings(unittest.TestCase):
         finally:
             f.doCleanups()
 
+    def test_revocation_keeps_its_identity_across_partial_and_combined_witnesses(self):
+        f = handover.Handover()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        g = f.g
+        work = g.worker(8)
+        task, show = g.workers["ctx_8"]
+
+        def project(at):
+            return access.project(f.c, work[1], task, show, START + at, START + 2000)
+
+        def record(raw):
+            return f.p.evidence(raw, kind="observed", by=f.c["coordinator"], ref=work[0], at=frame(raw)["at"])
+
+        active = project(1)
+        endings(g, revoked=200)
+        loss = project(201)
+        with patch.dict(show["dispatch"], capabilityRevokedAt=iso(START + 199)):
+            changed_loss = project(202)
+        g.exit(8, 500)
+        combined = project(501)
+        with patch.dict(show["dispatch"], capabilityRevokedAt=None):
+            partial = project(502)
+        with patch.dict(show["dispatch"], capabilityRevokedAt=iso(START + 201)):
+            changed_companion = project(503)
+
+        f.seal([work], [active, loss, partial])
+        receipt = f.accept()
+        self.assertEqual(g.check(1000)["gap_since"], START + 200)
+        with self.assertRaisesRegex(Blocked, "conflicting-goal-clock"):
+            g.check(1001, originals=[record(changed_companion)])
+        self.assertEqual(g.check(1002, originals=[record(combined)])["gap_since"], START + 200)
+        with self.assertRaisesRegex(Blocked, "conflicting-goal-clock"):
+            g.check(1003, originals=[record(changed_loss)])
+        self.assertEqual(f.accept(), receipt)
+        self.assertEqual(len(g.events("facts")), 2)
+        g.assert_deadlines(200)
+
     def test_equal_clocks_pin_both_sources_even_after_issue_and_closure(self):
         f = handover.Handover()
         f.setUp()
         self.addCleanup(f.doCleanups)
         g = f.g
         work, evidence = f.ended(200)
+        task, show = g.workers["ctx_8"]
+        endings(g, revoked=200)
+        evidence.append(access.project(f.c, work[0][1], task, show, START + 202, START + 300))
         clock = iso(START + 200)
         first = frame(evidence[0])["observation"]
         self.assertEqual((first["clock"], first["also"]["task-ended"]), (clock, clock))
+        self.assertEqual(frame(evidence[1])["observation"]["also"], {"lost": clock, "task-ended": clock})
         old = f.attempt("accepted", message="msg_prior")
         f.seal(work, evidence, [old], at=900201, until=901000)
         f.accept()
         sent = g.check(1800200)
         self.assertEqual(sent["issued"], ["origin"])
-        task, show = g.workers["ctx_8"]
-        for offset, (row, key) in enumerate(((task, "completed_at"), (show["dispatch"], "completedAt"))):
+        for offset, (row, key) in enumerate(((task, "completed_at"), (show["dispatch"], "completedAt"),
+                                             (show["dispatch"], "capabilityRevokedAt"))):
             at = 1800210 + offset
             with patch.dict(row, {key: iso(START + 201)}):
                 raw = access.project(f.c, work[0][1], task, show, START + at, START + 2000000)
@@ -98,19 +145,20 @@ class Endings(unittest.TestCase):
         self.assertEqual(len(g.sent), 1)
 
     def test_later_distinct_terminal_source_may_advance_a_bound_gap_without_reissuing(self):
-        for source in ("dispatch", "task"):
-            with self.subTest(first=source):
+        for source, later in permutations(("dispatch", "task", "revoked"), 2):
+            with self.subTest(first=source, later=later):
                 f = handover.Handover()
                 f.setUp()
                 try:
                     g = f.g
                     work = g.worker(8)
+                    active = access.project(f.c, work[1], *g.workers["ctx_8"], START + 1, START + 2)
                     endings(g, **{source: 500})
                     first = access.project(f.c, work[1], *g.workers["ctx_8"], START + 501, START + 601)
-                    f.seal([work], [first])
+                    f.seal([work], [active, first] if source == "revoked" else [first])
                     f.accept()
                     self.assertEqual(g.check(900500)["issued"], ["owner"])
-                    endings(g, **{"task" if source == "dispatch" else "dispatch": 200})
+                    endings(g, **{later: 200})
                     second = access.project(f.c, work[1], *g.workers["ctx_8"], START + 900501, START + 950000)
                     extra = f.p.evidence(second, kind="observed", by=f.c["coordinator"],
                                          ref=work[0], at=START + 900501)

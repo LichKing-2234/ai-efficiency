@@ -77,11 +77,11 @@ def projections(ctx, records, *, ref=None, closing=None, added=()):
         identity = (obs["identity"], obs["handle"], obs["started"])
         require(identities.setdefault(claim["dispatchId"], identity) == identity, "changed-goal-dispatch")
         if "handover" in ctx.config:
-            # An independently attested terminal belongs to one immutable
-            # native source. Later witnesses can narrow a whole second or
-            # add the other source, but cannot replace either original.
+            # Each projected clock identifies one native field, including
+            # revocation whether standalone or a companion. Pin the original
+            # string, not the bound narrowed by a whole-second witness.
             for reading in readings:
-                if reading["state"] in facts.ENDED:
+                if "clock" in reading:
                     source = (claim["dispatchId"], reading["state"])
                     clock = reading["clock"]
                     require(clocks.setdefault(source, clock) == clock, "conflicting-goal-clock")
