@@ -128,6 +128,9 @@ Quota reset request eligibility is evaluated separately from the selected Usage
 window: an active subscription group may request a reset when any one of its
 daily, weekly, or monthly limits is positive. API-key limits and OAuth account
 pool utilization never make a subscription group eligible for reset.
+The [request dialog](./quota-reset.md#request-creation) on both personal usage
+and Reset Requests reads its own current subscription facts for all three
+windows. Groups without positive limits remain visible for owner guidance.
 
 Quota and used values stay in Relay/subscription enforcement units. Missing
 limits are shown as unlimited or unconfigured according to the source facts;

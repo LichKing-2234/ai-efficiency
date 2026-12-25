@@ -282,7 +282,7 @@ func decodeOwnerAccountCredits(raw json.RawMessage) *OwnerAccountCredits {
 
 // sub2apiResetCreditsSnapshot is the persisted reset-credit snapshot.
 type sub2apiResetCreditsSnapshot struct {
-	AvailableCount int `json:"available_count"`
+	AvailableCount *int `json:"available_count"`
 	Credits        []struct {
 		ExpiresAt string `json:"expires_at"`
 	} `json:"credits"`
@@ -297,23 +297,15 @@ func (s sub2apiResetCreditsSnapshot) expiries() []string {
 	return expiresAt
 }
 
-// decodeResetCreditsSnapshot decodes the persisted reset-credit snapshot shared by
+// decodeOwnerAccountResetCreditsSnapshot decodes the persisted reset-credit snapshot shared by
 // the owner console and the account-configuration copy page, so both surfaces
 // report the same clamped count. A missing or malformed value is unknown.
-func decodeResetCreditsSnapshot(raw json.RawMessage) (sub2apiResetCreditsSnapshot, bool) {
-	var snapshot sub2apiResetCreditsSnapshot
-	if !decodeOwnerAccountExtra(raw, &snapshot) {
-		return snapshot, false
-	}
-	return snapshot, true
-}
-
 func decodeOwnerAccountResetCreditsSnapshot(raw json.RawMessage) *OwnerAccountResetCredits {
-	snapshot, ok := decodeResetCreditsSnapshot(raw)
-	if !ok {
+	var snapshot sub2apiResetCreditsSnapshot
+	if !decodeOwnerAccountExtra(raw, &snapshot) || snapshot.AvailableCount == nil {
 		return nil
 	}
-	return projectOwnerAccountResetCredits(snapshot.AvailableCount, snapshot.expiries(), time.Now().UTC())
+	return projectOwnerAccountResetCredits(*snapshot.AvailableCount, snapshot.expiries(), time.Now().UTC())
 }
 
 // projectOwnerAccountResetCredits clamps a reset-credit snapshot to the credits
@@ -321,6 +313,9 @@ func decodeOwnerAccountResetCreditsSnapshot(raw json.RawMessage) *OwnerAccountRe
 // without any expiry detail, cannot be proven live, so both fail closed: offering
 // such a credit could spend one that is already gone.
 func projectOwnerAccountResetCredits(availableCount int, expiresAt []string, now time.Time) *OwnerAccountResetCredits {
+	if availableCount <= 0 {
+		return &OwnerAccountResetCredits{}
+	}
 	live := make([]time.Time, 0, len(expiresAt))
 	for _, raw := range expiresAt {
 		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
@@ -329,12 +324,7 @@ func projectOwnerAccountResetCredits(availableCount int, expiresAt []string, now
 		}
 		live = append(live, parsed.UTC())
 	}
-	available := len(live)
-	// The count is the upstream's own total; the credit details are the only part
-	// that can be expiry-clamped. Never report more than both of them support.
-	if availableCount > 0 && availableCount < available {
-		available = availableCount
-	}
+	available := min(availableCount, len(live))
 	if available == 0 {
 		return &OwnerAccountResetCredits{}
 	}

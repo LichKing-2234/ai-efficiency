@@ -35,6 +35,26 @@ Ownership is **derived on every request; it is never stored**:
 There is no alias table, no plus-address normalization, no co-custody, and no
 self-service claim.
 
+## Reset guidance for group subscribers
+
+The [reset options](./quota-reset.md#request-creation) read supplies the
+requester's unlimited OpenAI group IDs to the owner service in one batch.
+The service matches active, non-shadow OpenAI OAuth accounts by group ID,
+then matches both owner email sources against enabled local users. It emits
+one entry per matched owner in each group, with the local username (local
+part only for email-shaped usernames), `self` and `credits`. It never publishes
+account identifiers, email addresses, balances or expiry details to subscribers.
+
+A positive reset-credit count and an unexpired credit on any matching
+account yield `available`. An explicit zero takes precedence over leftover
+expiry details. Without an available credit, a missing snapshot or count
+yields `unknown`. Known empty or expired snapshots yield `none`. Codex
+credit balances play no part in that check.
+The guide also reports whether mutations are enabled. An empty owner list
+means no eligible local owner matched. A directory or lookup error yields
+`unavailable` with no owners. These display facts grant no owner permissions
+and cannot satisfy the mutation gates below.
+
 ## Routes
 
 All routes use the standard `/api/v1` envelope and session auth.

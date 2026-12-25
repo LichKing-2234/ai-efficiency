@@ -309,6 +309,9 @@ type ownerAccountUpstream struct {
 	groupOps     map[int64]map[string]any
 	accountConc  map[string]any
 
+	subscriptions   []relay.UserSubscription
+	directoryStatus int
+
 	resetBlock  chan struct{}
 	resetGate   chan struct{}
 	resetCalls  int
@@ -344,6 +347,11 @@ func (u *ownerAccountUpstream) handle(w http.ResponseWriter, r *http.Request) {
 	u.mu.Unlock()
 
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/users/1001/subscriptions":
+		u.mu.Lock()
+		subscriptions := u.subscriptions
+		u.mu.Unlock()
+		writeOwnerAccountEnvelope(w, http.StatusOK, subscriptions)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/accounts":
 		u.handleAccounts(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/accounts/usage/batch":
@@ -362,6 +370,12 @@ func (u *ownerAccountUpstream) handle(w http.ResponseWriter, r *http.Request) {
 func (u *ownerAccountUpstream) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	platform := r.URL.Query().Get("platform")
 	u.mu.Lock()
+	if u.directoryStatus != 0 {
+		status := u.directoryStatus
+		u.mu.Unlock()
+		writeOwnerAccountStatus(w, status)
+		return
+	}
 	items := make([]map[string]any, 0, len(u.accounts))
 	for _, account := range u.accounts {
 		if platform != "" && account["platform"] != platform {
