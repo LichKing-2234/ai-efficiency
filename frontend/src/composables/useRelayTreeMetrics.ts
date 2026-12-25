@@ -1,5 +1,7 @@
-import { onBeforeUnmount, ref, shallowRef } from 'vue'
-import { listAccountQuotas } from '@/api/accountQuota'
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { useQuotaReadings } from './useQuotaReadings'
+import { formatBeijingDateTime } from '@/utils/opsMonitoring'
+import { listAccountQuotas, type AccountQuotaItem } from '@/api/accountQuota'
 import { getOpsMonitoringGroupAccounts, getOpsMonitoringGroups } from '@/api/opsMonitoring'
 import type { RelayPlanningMapping } from '@/api/relayPlanning'
 
@@ -9,6 +11,9 @@ export interface TreeAccountMetric {
   used5h?: number
   used7d?: number
   reset?: number
+  quotaAt?: string
+  resetAt?: string
+  capacityAt?: string
   email?: string
   name?: string
 }
@@ -16,17 +21,45 @@ export interface TreeAccountMetric {
 // Keep room for foreground requests when an assignment contains many groups.
 const MAX_GROUP_READS = 3
 
+function validCapacity(value: number | null) {
+  return value !== null && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
 export function useRelayTreeMetrics() {
-  const accounts = ref<Record<number, TreeAccountMetric>>({})
+  const capacity = ref<Record<number, TreeAccountMetric>>({})
+  const items = shallowRef<AccountQuotaItem[]>([])
+  const quotas = useQuotaReadings(() => items.value)
+  const accounts = computed(() => {
+    const metrics = { ...capacity.value }
+    for (const [id, { account, windows, observed, reset, creditTime }] of quotas.value) {
+      const row: TreeAccountMetric = {
+        ...metrics[id], email: account.email?.trim(), name: account.name?.trim(),
+        reset: reset?.available, quotaAt: formatBeijingDateTime(observed), resetAt: formatBeijingDateTime(creditTime),
+      }
+      for (const window of windows) {
+        const remaining = Math.max(0, 100 - window.used_percent)
+        if (window.window_seconds === 18000) row.used5h = remaining
+        if (window.window_seconds === 604800) row.used7d = remaining
+      }
+      metrics[id] = row
+    }
+    return metrics
+  })
+  const healthAt = ref('')
   const health = shallowRef<Record<number, number>>({})
   const provider = ref<number>()
   const loading = ref(false)
   let controller: AbortController | undefined
 
+  let healthRetry: ReturnType<typeof setTimeout> | undefined
+
   function clear() {
+    clearTimeout(healthRetry)
     controller?.abort()
     controller = undefined
-    accounts.value = {}
+    capacity.value = {}
+    items.value = []
+    healthAt.value = ''
     health.value = {}
     provider.value = undefined
     loading.value = false
@@ -41,25 +74,16 @@ export function useRelayTreeMetrics() {
     const { signal } = controller
     provider.value = provider_id
     const groups = [...new Set(mapping.group_ids.filter(id => id > 0))]
-    const metrics = accounts.value
+    const observedAt = new Map<number, number>()
 
     // Each read owns different fields. Publish it as it finishes without
     // delaying the other reads or replacing data that has already arrived.
     loading.value = true
     void listAccountQuotas({ provider_id, platform: 'openai' }, signal).then(({ data }) => {
       if (signal.aborted) return
-      for (const { account, observation } of data.data?.items ?? []) {
-        const item: TreeAccountMetric = { email: account.email?.trim(), name: account.name?.trim() }
-        for (const window of observation?.windows ?? []) {
-          if (!Number.isFinite(window.used_percent)) continue
-          const remaining = Math.max(0, Math.min(100, 100 - window.used_percent))
-          if (window.window_seconds === 18000) item.used5h = remaining
-          if (window.window_seconds === 604800) item.used7d = remaining
-        }
-        const reset = observation?.reset_credits?.available
-        if (Number.isFinite(reset)) item.reset = reset
-        metrics[account.id] = { ...metrics[account.id], ...item }
-      }
+      const page = data.data
+      if (!page || (page.provider_id != null && page.provider_id !== provider_id) || (page.platform && page.platform !== 'openai')) return
+      items.value = page.items ?? []
     }).catch(() => {
       // Advisory. Leave quota and reset counts unknown on failure.
     }).finally(() => {
@@ -67,17 +91,25 @@ export function useRelayTreeMetrics() {
     })
 
     if (!groups.length) return
-    void getOpsMonitoringGroups({ provider_id, window: '1h' }, signal).then(({ data }) => {
-      if (signal.aborted) return
-      const next: Record<number, number> = {}
-      for (const group of data.data?.groups ?? []) {
-        const score = group.overview?.health_score
-        if (typeof score === 'number' && Number.isFinite(score)) next[group.group_id] = score
+    async function readHealth(retry = true) {
+      const result = await getOpsMonitoringGroups({ provider_id, window: '1h' }, signal).catch(() => null)
+      const page = result?.data.data
+      if (signal.aborted || !page || page.provider_id !== provider_id || page.window !== '1h') return
+      if (page.refreshing) {
+        if (retry) healthRetry = setTimeout(() => void readHealth(false), 3000)
+        return
       }
-      health.value = next
-    }).catch(() => {
-      // A missing health snapshot does not invalidate account observations.
-    })
+      const stamp = formatBeijingDateTime(page.as_of)
+      if (!stamp) return
+      const scores: Record<number, number> = {}
+      for (const group of page.groups ?? []) {
+        const score = group.overview?.health_score
+        if (group.status === 'ok' && !group.error && typeof score === 'number' && score >= 0 && score <= 100) scores[group.group_id] = score
+      }
+      healthAt.value = stamp
+      health.value = scores
+    }
+    void readHealth()
 
     let next = 0
     async function readCapacity() {
@@ -87,15 +119,21 @@ export function useRelayTreeMetrics() {
         const page = result?.data.data
         if (!page || signal.aborted || page.group_id !== id) continue
         for (const account of page.accounts ?? []) {
-          const metric: TreeAccountMetric = metrics[account.account_id] ?? {}
-          if (Number.isFinite(account.current_concurrency)) metric.current = account.current_concurrency
-          if (Number.isFinite(account.concurrency)) metric.max = account.concurrency
-          metrics[account.account_id] = metric
+          const stamp = Date.parse(page.as_of)
+          const id = account.account_id
+          const previous = observedAt.get(id)
+          if (previous !== undefined && (!Number.isFinite(stamp) || stamp < previous)) continue
+          if (Number.isFinite(stamp)) observedAt.set(id, stamp)
+          capacity.value[id] = {
+            current: validCapacity(account.current_concurrency),
+            max: validCapacity(account.concurrency),
+            capacityAt: formatBeijingDateTime(page.as_of),
+          }
         }
       }
     }
     for (let i = 0; i < Math.min(MAX_GROUP_READS, groups.length); i++) void readCapacity()
   }
 
-  return { accounts, health, provider, loading, load, clear }
+  return { accounts, health, healthAt, provider, loading, load, clear }
 }

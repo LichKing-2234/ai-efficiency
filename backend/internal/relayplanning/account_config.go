@@ -16,13 +16,13 @@ const MaxAccountConfigurationCopyTargets = 100
 
 // AccountConfigurationItem is one account with its allow-listed configuration,
 // the cached reset-credit count the copy page displays, and, when a baseline was
-// chosen, its distance from that baseline. ResetCreditsAvailable is a display
-// fact only: it is neither compared nor copied, and a nil value means no upstream
-// snapshot has been observed for the account.
+// chosen, its distance from that baseline. Counts and expiry details are
+// display-only. A nil count means no balance could be verified.
 type AccountConfigurationItem struct {
 	Account               relay.Account                   `json:"account"`
 	Configuration         relay.AccountConfiguration      `json:"configuration"`
 	ResetCreditsAvailable *int                            `json:"reset_credits_available"`
+	ResetCreditExpiries   []string                        `json:"reset_credit_expiries"`
 	Diff                  *relay.AccountConfigurationDiff `json:"diff,omitempty"`
 }
 
@@ -112,6 +112,7 @@ func (s *Service) ListAccountConfigurations(ctx context.Context, req ListAccount
 			Account:               account,
 			Configuration:         record.Configuration,
 			ResetCreditsAvailable: record.ResetCreditsAvailable,
+			ResetCreditExpiries:   append([]string{}, record.ResetCreditExpiries...),
 		}
 		if hasBaseline {
 			diff := relay.CompareAccountConfiguration(filteredBaseline, relay.FilterAccountConfiguration(item.Configuration, ignoredKeys))

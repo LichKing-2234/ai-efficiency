@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // AccountConfiguration is the allow-listed account-level configuration that AI
@@ -39,15 +40,12 @@ type AccountConfigurationDiff struct {
 // allow-listed configuration a copy may apply, plus the reset-credit count the
 // copy page displays and filters by.
 //
-// ResetCreditsAvailable is a display-only observation, not configuration. It
-// never joins the copy allow-list, is never compared against a baseline, and is
-// never written to an account. A nil value means no cached upstream reset-credit
-// snapshot has been observed for the account, which is rendered as unknown
-// rather than as zero; an observed snapshot reports only credits that have not
-// expired.
+// Reset credit counts and expiries stay outside the copy and comparison
+// allow-list. A nil count means neither verified credits nor a known zero.
 type AccountConfigurationRecord struct {
 	Configuration         AccountConfiguration
 	ResetCreditsAvailable *int
+	ResetCreditExpiries   []string
 }
 
 const (
@@ -320,8 +318,7 @@ type sub2apiAccountConfigExtra struct {
 	AutoResetCreditExpiryLeadMins json.RawMessage `json:"auto_reset_credit_expiry_lead_minutes"`
 	OpenAICompactMode             json.RawMessage `json:"openai_compact_mode"`
 	// ResetCreditsSnapshot is display-only; it is projected onto
-	// AccountConfigurationRecord.ResetCreditsAvailable, never onto
-	// AccountConfiguration.
+	// AccountConfigurationRecord, never onto AccountConfiguration.
 	ResetCreditsSnapshot json.RawMessage `json:"codex_reset_credit_snapshot"`
 }
 
@@ -380,22 +377,15 @@ func projectAccountConfigurationRecord(item sub2apiAccountConfigItem) (AccountCo
 	if err != nil {
 		return AccountConfigurationRecord{}, err
 	}
-	return AccountConfigurationRecord{
-		Configuration:         config,
-		ResetCreditsAvailable: projectResetCreditsAvailable(item.Extra.ResetCreditsSnapshot),
-	}, nil
-}
-
-// projectResetCreditsAvailable clamps the cached reset-credit snapshot to the
-// credits that are still unexpired, which is the same count the owner console
-// reports. It is a display-only observation: the value is never compared,
-// copied, or stored, and an undecodable snapshot is unknown rather than zero.
-func projectResetCreditsAvailable(raw json.RawMessage) *int {
-	credits := decodeOwnerAccountResetCreditsSnapshot(raw)
-	if credits == nil {
-		return nil
+	record := AccountConfigurationRecord{Configuration: config}
+	credits := decodeOwnerAccountResetCreditsSnapshot(item.Extra.ResetCreditsSnapshot)
+	if credits != nil && (credits.Available > 0 || !credits.IncompleteExpiry) {
+		record.ResetCreditsAvailable = &credits.Available
+		for _, expiry := range credits.ExpiresAt {
+			record.ResetCreditExpiries = append(record.ResetCreditExpiries, expiry.UTC().Format(time.RFC3339))
+		}
 	}
-	return &credits.Available
+	return record, nil
 }
 
 func decodeAccountConfigPage(data json.RawMessage) ([]sub2apiAccountConfigItem, int, error) {

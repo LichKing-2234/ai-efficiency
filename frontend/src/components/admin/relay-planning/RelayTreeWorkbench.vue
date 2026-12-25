@@ -38,7 +38,6 @@ interface TreeGroup {
   members: GroupMember[]
   accounts: TreeAccount[]
   accountsKnown: boolean
-  plannedCount?: number
   hasPendingAccounts?: boolean
 }
 
@@ -83,6 +82,7 @@ const props = defineProps<{
   accountMetrics?: Record<number, TreeAccountMetric>
   metricsProviderId?: number
   groupHealth?: Record<number, number>
+  healthAt?: string
   canUndo?: boolean
   planLoading?: boolean
   detailsLoading?: boolean
@@ -336,7 +336,14 @@ function groupTotalCost(group: TreeGroup, platform: TreePlatform): number | unde
   if (!platform.active || !props.plan) return undefined
   const assignment = props.plan.assignments.find((item) => item.index === group.index)
   if (!assignment || !Number.isFinite(assignment.total_cost)) return undefined
-  if (assignment.user_ids?.some(id => candidateByID.value.get(id)?.usage_known === false)) return undefined
+  // The reviewed total is only valid for the exact displayed roster.
+  const ids = new Set(assignment.user_ids ?? [])
+  if (group.members.length !== ids.size || group.members.some(({ id }) => {
+    const candidate = candidateByID.value.get(id)
+    return !ids.has(id) || !candidate?.usage_known || !Number.isFinite(candidate.range_cost)
+  })) return undefined
+  if (props.plan.unmanaged_members?.some(member => member.target_group_ids?.includes(group.targetGroupID ?? 0)
+    && (member.cost_unknown || !Number.isFinite(member.range_cost)))) return undefined
   return assignment.total_cost
 }
 
@@ -473,7 +480,6 @@ function planGroups(plan: RelayPlanningPlan): TreeGroup[] {
     members: (assignment.user_ids ?? []).map(id => treeMember(id, plan.provider_id)),
     accounts: assignment.accounts ?? [],
     accountsKnown: Array.isArray(assignment.accounts),
-    plannedCount: assignment.accounts?.length,
   }))
 }
 
@@ -495,8 +501,7 @@ function groupsFor(mapping: RelayPlanningMapping): TreeGroup[] {
       name: groupDisplayName(mapping.provider_id, id),
       members: membersByGroup.get(id) ?? [],
       accounts: pool?.current ?? [],
-      accountsKnown: pool?.current !== undefined,
-      plannedCount: pool?.current?.length,
+      accountsKnown: Array.isArray(pool?.current),
     }
   })
 }
@@ -545,6 +550,20 @@ const departments = computed<TreeDepartment[]>(() => {
     .filter((department) => department.platforms.length > 0)
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
 })
+
+// Share the exact post-drag rows with the inspector, including pending
+// cross-plan copies, without maintaining a second transfer algorithm.
+function countsFor(mappingID: number | null) {
+  const groups = departments.value.flatMap(d => d.platforms)
+    .find(p => (p.mapping?.id ?? null) === mappingID)?.groups
+  if (!groups) return undefined
+  return {
+    groups: groups.length,
+    members: groups.reduce((n, g) => n + g.members.length, 0),
+    planned: groups.every(g => g.accountsKnown) ? groups.reduce((n, g) => n + g.accounts.length, 0) : undefined,
+  }
+}
+defineExpose({ countsFor })
 
 // The rendered rosters already include draft edits, pending transfers and
 // unopened Mapping summaries. Locating a member must never install a plan.
@@ -1726,16 +1745,18 @@ function reviewLockedMessage() {
                 </template>
                 <span v-if="openingPlan(platform) && pendingExpandIndex === group.index" class="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] text-blue-600">加载中…</span>
                 <span class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">{{ group.members.length }} 人</span>
-                <span v-if="group.targetGroupID || group.plannedCount !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-600 ring-1 ring-slate-200" :data-testid="`tree-group-plan-accounts-${platform.mapping?.id ?? 'new'}-${group.index}`" title="方案账号即 Relay 当前绑定到该分组的账号，包含不可调度账号；已打开的方案还包含尚未确认的改动">
-                  {{ group.plannedCount !== undefined ? `方案账号 ${group.plannedCount}` : (detailsLoading ? '方案账号 加载中…' : '方案账号 —') }}
+                <span v-if="group.targetGroupID || group.accountsKnown" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-600 ring-1 ring-slate-200" :data-testid="`tree-group-plan-accounts-${platform.mapping?.id ?? 'new'}-${group.index}`" title="方案账号即 Relay 当前绑定到该分组的账号，包含不可调度账号；已打开的方案还包含尚未确认的改动">
+                  {{ group.accountsKnown ? `方案账号 ${group.accounts.length}` : (detailsLoading ? '方案账号 加载中…' : '方案账号 —') }}
                 </span>
-                <span v-if="groupWeekCost(group) !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200">近7天 ${{ groupWeekCost(group) }}</span>
+                <span v-if="groupWeekCost(group) !== undefined" class="rounded bg-white px-1.5 py-0.5 text-[9px] text-slate-500 ring-1 ring-slate-200" title="所列成员在该服务商所有平台近 7 个 UTC 日的实付费用合计">近7天 ${{ groupWeekCost(group) }}</span>
               </div>
               <RelayTreeGroupMetrics
                 v-if="platform.active"
                 :accounts="group.accounts"
-                :metrics="accountMetrics"
-                :health="group.targetGroupID ? groupHealth?.[group.targetGroupID] : undefined"
+                :metrics="metricsProviderId == null || metricsProviderId === plan?.provider_id ? accountMetrics : undefined"
+                :health-at="healthAt"
+                :generated-at="plan?.generated_at"
+                :health="group.targetGroupID && (metricsProviderId == null || metricsProviderId === plan?.provider_id) ? groupHealth?.[group.targetGroupID] : undefined"
                 :cost="groupTotalCost(group, platform)"
                 :target="plan?.weekly_cost_target"
               />
@@ -1759,10 +1780,10 @@ function reviewLockedMessage() {
                         <span class="ml-auto shrink-0 whitespace-nowrap text-[10px]" :class="account.schedulable ? 'text-emerald-600' : 'text-amber-600'">{{ account.schedulable ? '可调度' : '不可调度' }}</span>
                       </div>
                       <div v-if="metricFor(account.id, platform)" class="ml-6 flex flex-wrap gap-2 text-[9px] text-slate-400" data-testid="tree-account-metrics">
-                        <span>并发 {{ metricFor(account.id, platform)?.current ?? '—' }}/{{ metricFor(account.id, platform)?.max ?? '—' }}</span>
-                        <span v-if="metricFor(account.id, platform)?.used7d !== undefined">7d 余 {{ metricFor(account.id, platform)?.used7d }}%</span>
-                        <span v-if="metricFor(account.id, platform)?.used5h !== undefined">5h 余 {{ metricFor(account.id, platform)?.used5h }}%</span>
-                        <span>券 {{ metricFor(account.id, platform)?.reset ?? '—' }}</span>
+                        <span :title="'并发快照 · ' + (metricFor(account.id, platform)?.capacityAt || '时间未知')">并发 {{ metricFor(account.id, platform)?.current ?? '—' }}/{{ metricFor(account.id, platform)?.max ?? '—' }}</span>
+                        <span v-if="metricFor(account.id, platform)?.used7d !== undefined" :title="'巡检时间 · ' + metricFor(account.id, platform)?.quotaAt">7d 余 {{ metricFor(account.id, platform)?.used7d }}%</span>
+                        <span v-if="metricFor(account.id, platform)?.used5h !== undefined" :title="'巡检时间 · ' + metricFor(account.id, platform)?.quotaAt">5h 余 {{ metricFor(account.id, platform)?.used5h }}%</span>
+                        <span :title="'已核实未过期的重置券 · ' + (metricFor(account.id, platform)?.resetAt || '时间未知')">重置券 {{ metricFor(account.id, platform)?.reset ?? '—' }}</span>
                       </div>
                     </div>
                   </div>
@@ -1796,7 +1817,7 @@ function reviewLockedMessage() {
                     <span class="font-medium text-slate-700">{{ member.name }}</span>
                     <span v-if="memberIdentityPending(member.id)" class="rounded bg-slate-100 px-1 text-[9px] text-slate-400">加载中</span>
                     <span v-if="member.email && member.email !== member.name" class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
-                    <span class="ml-auto text-[9px] text-slate-400" title="近 7 个 UTC 日的用量">近7天 {{ member.weekCost !== undefined ? `$${member.weekCost.toFixed(2)}` : (weekUsageLoading ? '加载中…' : '—') }}</span>
+                    <span class="ml-auto text-[9px] text-slate-400" title="该成员在此 Relay 服务商下所有平台近 7 个 UTC 日的实付费用">近7天 {{ member.weekCost !== undefined ? `$${member.weekCost.toFixed(2)}` : (weekUsageLoading ? '加载中…' : '—') }}</span>
                   </div>
                 </div>
                 <div v-else class="text-[10px] text-slate-400">还没有成员</div>
@@ -1867,7 +1888,7 @@ function reviewLockedMessage() {
               <input type="checkbox" :checked="selectedUnmanagedRelayIds.has(member.relay_user_id)" @change="emit('toggle-unmanaged', member.relay_user_id, ($event.target as HTMLInputElement).checked)" />
               <span class="font-medium text-slate-700">{{ member.username || member.email || `Relay #${member.relay_user_id}` }}</span>
               <span class="truncate text-[9px] text-slate-400">{{ member.email }}</span>
-              <span class="ml-auto text-[9px] text-slate-400">${{ member.range_cost.toFixed(2) }}</span>
+              <span class="ml-auto text-[9px] text-slate-400">{{ member.cost_unknown ? '—' : '$' + member.range_cost.toFixed(2) }}</span>
             </label>
           </div>
           <div v-else class="text-[10px] text-slate-400">没有未纳管成员</div>

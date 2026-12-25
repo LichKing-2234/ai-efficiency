@@ -79,15 +79,20 @@ shows the current unlocked mapping's Relay bindings and is read-only once
 Account management is initialized; an uninitialized mapping offers only
 `Adopt Current`, against the same baseline. The final button stays busy through
 server-side execution and verified readback for the entire reviewed batch.
-On confirmed success the dialog closes immediately. The inspector shows
-that the changes were applied while it refreshes the full mappings and
-reopens the active plan. A pending or uncertain result never shows success. Until that succeeds it suppresses the old change
-count and locks editing. The tree can retry interrupted read requests twice,
+On confirmed success the dialog closes immediately. The tree stays mounted
+while the inspector's Apply button acknowledges the batch and indicates the
+refresh. The workbench suppresses success toasts and per-group success and
+skipped rows. The list keeps the execution details. Until the full mapping
+read and plan reopen succeed, edits stay locked and the old change count is
+hidden. A pending or uncertain result never shows success. The tree can retry interrupted read requests twice,
 including preview POSTs. An interrupted Execute response has an unknown
 outcome. The workbench never automatically replays that write. If no new
 baseline can be established, keep the draft and offer a read-only refresh
 or explicit discard. If the server reports an ongoing operation, poll until
-it settles and then reopen the plan. Reconnecting retries pending reads only.
+it settles and then reopen the plan. An interrupted or externally blocked
+operation can still own a mapping, but its lifecycle takes precedence over
+the operating alignment for the tree badge and polling. Recovery stays
+explicit. Reconnecting retries pending reads only.
 
 The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
 local index. The summary starts a background warm-up of provider facts.
@@ -105,6 +110,26 @@ binding. New Targets count the Accounts the plan proposes. Missing facts show a
 pending or unavailable state. A verified empty pool has a count of zero. Expanding an inactive Target shows
 its upstream list. Opening the plan shows a loading message until the plan's
 list is available. A pending transfer is labeled separately.
+
+The tree uses the existing Account Quota response for advisory metrics.
+For reset credits it compares the directory usage timestamp with the last
+successful sweep time, using the directory on a tie. Only unexpired credits
+count. Counts are limited to verifiable live expiries. Unverifiable positive
+readings and partial group totals stay unknown.
+Usage percentages disappear at the window reset, or after one window from
+observation when the reset time is absent. These display updates start no
+sweep and spend no credit. Group remaining percentages show the lowest
+member account reading for the window. Capacity is a snapshot, and missing
+components do not contribute zero. A newer shared account reading takes
+precedence regardless of response order. The one-hour health score requires
+a successful matching provider/window and a completed refresh.
+
+The tree inspector counts the displayed draft rows after pending moves and
+copies. Seven-day spend covers all platforms on that provider and disappears
+at UTC midnight. Conflicting Relay user keys and IDs never attribute spend to
+another user. Thirty-day planning spend covers the selected platform and
+includes unmanaged members. The tree withholds it for an incomplete scoped
+actual cost or when the displayed roster differs from the assignment.
 
 Only the first visible active OpenAI mapping warms a plan on initial load.
 A 180 ms hover can request another plan, with at most two background reads
@@ -440,8 +465,9 @@ The same read also carries each account's cached reset-credit count for the copy
 page to display and filter by. That count is projected on its own field, clamped
 to the credits that have not expired, and stays outside the allow-list: it is
 never compared against the baseline, never written to an account, and never
-stored. An account without a cached snapshot reports an unknown count rather than
-zero.
+stored. The display-only `reset_credit_expiries` list lets an open page
+update the count and its filter when a credit expires. A missing snapshot
+or a positive count without any verifiable expiry stays unknown.
 
 Comparison reads a key at the provider's own default as equal whether an account
 stores it or omits it. Six allow-listed keys carry such a default: the

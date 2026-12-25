@@ -4849,6 +4849,21 @@ func TestSub2APIGetUsageDashboardForUserUsesAdminFilteredEndpoints(t *testing.T)
 	}
 }
 
+func TestUserStatsIgnoresContradictoryUserID(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/dashboard/users-usage", func(w http.ResponseWriter, r *http.Request) {
+		writeOriginEnvelope(w, map[string]any{"stats": map[string]any{
+			"101": map[string]any{"user_id": 102, "range_actual_cost": 9},
+			"103": map[string]any{"range_actual_cost": 0},
+		}})
+	})
+	reader := newTestProvider(t, mux).(relay.TeamUsageSummaryProvider)
+	got, err := reader.GetBatchUserUsageStats(context.Background(), []int64{101, 102, 103}, relay.TeamUsageSummaryParams{})
+	if err != nil || len(got) != 1 || got[103].UserID != 103 {
+		t.Fatalf("conflicting user facts: %v %v", got, err)
+	}
+}
+
 func TestSub2APIGetBatchUserUsageStatsPostsUserIDs(t *testing.T) {
 	var body map[string]any
 	var trendRequests atomic.Int32
@@ -5152,6 +5167,21 @@ func TestSub2APIReadRequestUsageReturnsTwoRowsWhenExactTotalIsHigher(t *testing.
 		t.Fatalf("rows = %d, want ambiguity sentinel of two rows", len(rows))
 	}
 }
+func TestScopedCostDistinguishesMissingActualCost(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/dashboard/groups", func(w http.ResponseWriter, r *http.Request) {
+		writeOriginEnvelope(w, map[string]any{"groups": []any{
+			map[string]any{"group_id": 101, "cost": 3},
+			map[string]any{"group_id": 101, "cost": 3, "actual_cost": 0},
+		}})
+	})
+	reader := newTestProvider(t, mux).(relay.TeamUserGroupUsageProvider)
+	rows, err := reader.GetUserGroupUsage(context.Background(), 10, relay.TeamUsageSummaryParams{})
+	if err != nil || len(rows) != 2 || rows[0] == rows[1] {
+		t.Fatalf("expected unknown and zero costs to differ: %v %v", rows, err)
+	}
+}
+
 func TestSub2APIGetUserGroupUsageUsesDashboardGroupsContract(t *testing.T) {
 	var seenQuery url.Values
 	var seenMethod, seenAdminKey string
@@ -5519,6 +5549,31 @@ func TestSub2APIGetUserUsageTrendRejectsNonPositiveUserID(t *testing.T) {
 	}
 }
 
+func TestGroupAccountConcurrencyDistinguishesOmittedNullAndZero(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/accounts", func(w http.ResponseWriter, r *http.Request) {
+		writeOriginEnvelope(w, map[string]any{"items": []any{
+			map[string]any{"id": 11, "current_concurrency": nil},
+			map[string]any{"id": 12, "concurrency": 4, "current_concurrency": 0},
+		}, "page": 1, "pages": 1})
+	})
+	accounts, err := newTestProvider(t, mux).(relay.GroupOpsHealthReader).ListGroupAccounts(context.Background(), 7)
+	if err != nil || len(accounts) != 2 {
+		t.Fatalf("accounts: %v %v", accounts, err)
+	}
+	data, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(data, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0]["current_concurrency"] != nil || rows[0]["concurrency"] != nil || rows[1]["current_concurrency"] != float64(0) || rows[1]["concurrency"] != float64(4) {
+		t.Fatal(string(data))
+	}
+}
+
 func TestListGroupAccountsProjectsConfiguredAndCurrentConcurrency(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/admin/accounts", func(w http.ResponseWriter, r *http.Request) {
@@ -5547,8 +5602,8 @@ func TestListGroupAccountsProjectsConfiguredAndCurrentConcurrency(t *testing.T) 
 	if len(accounts) != 1 {
 		t.Fatalf("accounts = %d, want 1", len(accounts))
 	}
-	if accounts[0].Concurrency != 20 || accounts[0].CurrentConcurrency != 7 {
-		t.Fatalf("concurrency projection = %d/%d, want 20/7", accounts[0].Concurrency, accounts[0].CurrentConcurrency)
+	if accounts[0].Concurrency == nil || *accounts[0].Concurrency != 20 || accounts[0].CurrentConcurrency == nil || *accounts[0].CurrentConcurrency != 7 {
+		t.Fatalf("concurrency projection = %v/%v, want 20/7", accounts[0].Concurrency, accounts[0].CurrentConcurrency)
 	}
 }
 
@@ -5759,7 +5814,7 @@ func TestUpdateAccountConcurrencySendsPartialPutAndReturnsVerifiedCapacity(t *te
 	if putCalls != 1 || getCalls != 1 {
 		t.Fatalf("upstream calls = %d PUT / %d GET, want 1/1", putCalls, getCalls)
 	}
-	want := &relay.AccountCapacity{AccountID: 11, Concurrency: 20, CurrentConcurrency: 3}
+	want := &relay.AccountCapacity{AccountID: 11, Concurrency: 20, CurrentConcurrency: intPtr(3)}
 	if diff := cmp.Diff(want, capacity); diff != "" {
 		t.Fatalf("capacity mismatch (-want +got):\n%s", diff)
 	}

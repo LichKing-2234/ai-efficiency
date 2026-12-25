@@ -55,6 +55,7 @@ export interface RelayPlanningUnmanagedMember {
   email: string
   target_group_ids: number[]
   range_cost: number
+  cost_unknown?: boolean
 }
 
 export interface RelayPlanningPlan {
@@ -345,6 +346,7 @@ export interface RelayPlanningAccountConfigurationItem {
   configuration: RelayPlanningAccountConfiguration
   /** Unexpired banked reset credits from the last cached upstream observation; null when none was observed. */
   reset_credits_available?: number | null
+  reset_credit_expiries?: string[]
   diff?: RelayPlanningAccountConfigurationDiff
 }
 

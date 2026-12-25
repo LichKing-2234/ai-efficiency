@@ -11,6 +11,7 @@ export function useRelayTreeWeekUsage() {
   const provider = ref<number>()
   const loading = ref(false)
   let controller: AbortController | undefined
+  let rollover: ReturnType<typeof setTimeout> | undefined
   let startedAt = 0
   let hasSample = false
 
@@ -21,6 +22,7 @@ export function useRelayTreeWeekUsage() {
     if (!force && provider.value === providerID && sameDay && now >= startedAt &&
       (controller || (hasSample && now - startedAt < REUSE_MS))) return
 
+    clearTimeout(rollover)
     controller?.abort()
     controller = new AbortController()
     const { signal } = controller
@@ -36,6 +38,11 @@ export function useRelayTreeWeekUsage() {
       if (Math.floor(Date.now() / DAY_MS) !== Math.floor(now / DAY_MS)) return
       usage.value = data.data.items ?? {}
       hasSample = Object.keys(usage.value).length > 0
+      const midnight = (Math.floor(now / DAY_MS) + 1) * DAY_MS
+      rollover = setTimeout(() => {
+        usage.value = {}
+        hasSample = false
+      }, Math.max(0, midnight - Date.now()))
     } catch {
       // A failed advisory read leaves the spend unknown and can be retried.
     } finally {
@@ -46,6 +53,9 @@ export function useRelayTreeWeekUsage() {
     }
   }
 
-  onBeforeUnmount(() => controller?.abort())
+  onBeforeUnmount(() => {
+    clearTimeout(rollover)
+    controller?.abort()
+  })
   return { usage, provider, loading, load }
 }

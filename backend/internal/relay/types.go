@@ -143,8 +143,8 @@ type GroupAccount struct {
 	Type               string      `json:"type"`
 	Status             string      `json:"status"`
 	Schedulable        bool        `json:"schedulable"`
-	Concurrency        int         `json:"concurrency"`
-	CurrentConcurrency int         `json:"current_concurrency"`
+	Concurrency        *int        `json:"concurrency"`
+	CurrentConcurrency *int        `json:"current_concurrency"`
 	ProxyID            *int64      `json:"proxy_id"`
 	Proxy              *GroupProxy `json:"proxy"`
 }
@@ -165,7 +165,7 @@ type AccountConcurrencyMembership struct {
 type AccountCapacity struct {
 	AccountID          int64 `json:"account_id"`
 	Concurrency        int   `json:"concurrency"`
-	CurrentConcurrency int   `json:"current_concurrency"`
+	CurrentConcurrency *int  `json:"current_concurrency"`
 }
 
 const (
@@ -634,6 +634,8 @@ type GroupUsageStat struct {
 	TotalTokens int64   `json:"total_tokens"`
 	Cost        float64 `json:"cost"`
 	ActualCost  float64 `json:"actual_cost"`
+	// Missing actual_cost cannot establish a zero in a scoped sum.
+	ActualCostMissing bool `json:"-"`
 }
 
 type TeamUsageSummaryParams struct {

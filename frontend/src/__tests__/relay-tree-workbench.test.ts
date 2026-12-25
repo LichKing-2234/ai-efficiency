@@ -157,11 +157,16 @@ describe('RelayTreeWorkbench', () => {
     })
     try {
       const field = wrapper.get('[role="combobox"]')
+      expect(wrapper.vm.countsFor(9)?.members).toBe(1)
+      expect(wrapper.vm.countsFor(10)?.members).toBe(1)
+      expect(wrapper.get('[data-testid="tree-group-9-0"]').text()).not.toContain('30天 $')
       await field.setValue('ZHANG@')
       expect(wrapper.get('[role="option"]').text()).toContain('1 处')
       await field.trigger('keydown', { key: 'Enter' })
       expect(wrapper.get('[data-search-hit]').attributes('data-tree-member')).toBe('10:0:1')
       await wrapper.setProps({ pendingTransfers: [{ ...move, mode: 'copy' }] })
+      expect(wrapper.vm.countsFor(9)?.members).toBe(2)
+      expect(wrapper.vm.countsFor(10)?.members).toBe(1)
       await field.setValue('张')
       expect(wrapper.get('[role="option"]').text()).toContain('2 处')
       await field.trigger('keydown', { key: 'Enter' })
@@ -471,6 +476,25 @@ describe('RelayTreeWorkbench', () => {
     expect(button.attributes('aria-busy')).toBe('true')
     expect(button.find('[role="status"]').exists()).toBe(true)
     expect(wrapper.get('[aria-label="关闭"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('counts pending copies and moves in unopened groups and inspector totals', async () => {
+    const second = { ...mapping, id: 10, group_ids: [101, 102],
+      account_pools: [...mapping.account_pools, { target_group_id: 102, current: [], desired: [] }] }
+    const transfer = { id: 'draft', account: accounts[0], accountID: 11, mappingID: 10, sourceGroupIndex: 0,
+      targetGroupIndex: 1, targetGroupID: 102, mappingName: 'Beta', accountName: 'Example',
+      sourceGroupName: 'Source', targetGroupName: 'Target', mode: 'copy' as const }
+    const wrapper = mount(RelayTreeWorkbench, { props: {
+      providers, plan, activeMappingId: 9, mappings: [mapping, second], pendingAccountTransfers: [transfer],
+      selectedUserIds: new Set<number>(), removedUserIds: new Set<number>(), removalSources: {},
+      selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+    } })
+    expect(wrapper.vm.countsFor(10)?.planned).toBe(3)
+    expect(wrapper.get('[data-testid="tree-group-plan-accounts-10-1"]').text()).toBe('方案账号 1')
+    await wrapper.setProps({ pendingAccountTransfers: [{ ...transfer, mode: 'move' }] })
+    expect(wrapper.vm.countsFor(10)?.planned).toBe(2)
+    expect(wrapper.get('[data-testid="tree-group-plan-accounts-10-0"]').text()).toBe('方案账号 1')
+    wrapper.unmount()
   })
 
   it('renders account quota, concurrency and group health when metrics are available', () => {

@@ -424,6 +424,7 @@ type UnmanagedMember struct {
 	Email          string  `json:"email"`
 	TargetGroupIDs []int64 `json:"target_group_ids"`
 	RangeCost      float64 `json:"range_cost"`
+	CostUnknown    bool    `json:"cost_unknown,omitempty"`
 }
 
 type MemberProfile struct {
@@ -6114,7 +6115,7 @@ func loadCandidateUsage(ctx context.Context, p relay.Provider, candidate *Candid
 			candidate.RangeCost = totals.Cost
 			candidate.RangeTokens = totals.Tokens
 			candidate.RangeRequests = totals.Requests
-			candidate.UsageKnown = true
+			candidate.UsageKnown = !totals.CostUnknown
 		}
 	} else {
 		stat, usageKnown := globalStats[candidate.RelayUserID]
@@ -6562,9 +6563,10 @@ func platformGroupIDSet(groups []relay.Group, platform string) map[int64]struct{
 // per-Group rows. Cost and tokens drive candidate capacity; requests drive the
 // advisory request-volume metric.
 type platformGroupUsageTotals struct {
-	Cost     float64
-	Tokens   int64
-	Requests int64
+	CostUnknown bool
+	Cost        float64
+	Tokens      int64
+	Requests    int64
 }
 
 // platformGroupUsage sums one user's usage rows that belong to the planning
@@ -6575,6 +6577,7 @@ func platformGroupUsage(rows []relay.GroupUsageStat, platformGroupIDs map[int64]
 		if _, ok := platformGroupIDs[row.GroupID]; !ok {
 			continue
 		}
+		totals.CostUnknown = totals.CostUnknown || row.ActualCostMissing
 		totals.Cost += row.ActualCost
 		totals.Tokens += row.TotalTokens
 		totals.Requests += row.Requests
@@ -7553,7 +7556,9 @@ func (s *Service) loadUnmanagedMembers(ctx context.Context, provider relay.Provi
 			if usageErr != nil {
 				return nil, fmt.Errorf("load unmanaged member %d usage: %w", out[index].RelayUserID, usageErr)
 			}
-			out[index].RangeCost = platformGroupUsage(rows, platformGroupIDs).Cost
+			totals := platformGroupUsage(rows, platformGroupIDs)
+			out[index].RangeCost = totals.Cost
+			out[index].CostUnknown = totals.CostUnknown
 		}
 	} else {
 		stats, statsErr := s.loadUsageStats(ctx, provider, mapping.ProviderID, providerVersion, relayIDs)

@@ -110,6 +110,18 @@ it.each([
   expect(wrapper.get('[data-testid="tree-member-1"]').text()).toContain(expected)
 })
 
+it('retires a seven-day total at UTC midnight without polling', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date('2026-01-01T23:59:59Z'))
+  const { wrapper, select } = await openTree([fixture(1)], req => req.url?.endsWith('/week-usage')
+    ? { key_by: 'user_id', items: { '1': 12 } } : undefined)
+  await select(1)
+  expect(wrapper.text()).toContain('近7天 $12.00')
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(wrapper.text()).not.toContain('近7天 $12.00')
+  expect(byPath('/week-usage')).toHaveLength(1)
+})
+
 it('loads each selected group once and renders concurrency without waiting for health or quota', async () => {
   const quota = deferred<unknown>()
   const health = deferred<unknown>()
@@ -126,13 +138,132 @@ it('loads each selected group once and renders concurrency without waiting for h
   expect(group.text()).toContain('并发 2/8')
   expect(group.text()).not.toContain('券 0')
   quota.reject(new Error('quota unavailable'))
-  health.resolve({ groups: [{ group_id: 100, overview: { health_score: 92 } }] })
+  health.resolve({ provider_id: 7, window: '1h', as_of: new Date().toISOString(), groups: [{ group_id: 100, status: 'ok', overview: { health_score: 92 } }] })
   await flushPromises()
   expect(group.text()).toContain('组健康 92')
   expect(group.text()).toContain('并发 2/8')
   expect(byPath('/accounts')).toHaveLength(6)
 })
 
+
+it('does not report outdated sweep credits or expired weekly quota over newer Relay facts', async () => {
+  const { wrapper, select } = await openTree([fixture(1)], req => {
+    if (req.url?.endsWith('/account-quotas')) return { items: [{
+      account: { id: 10 },
+      snapshot: { usage_updated_at: '2026-12-25T09:30:55Z', reset_credits: { available: 0, expires_at: [] } },
+      observation: {
+        observed_at: '2026-11-06T23:08:34Z',
+        windows: [{ window_seconds: 604800, used_percent: 4, resets_at: '2026-11-13T22:00:00Z' }],
+        reset_credits: { available: 2, expires_at: ['2026-11-30T20:08:16Z', '2026-12-01T22:37:59Z'] },
+      },
+    }] }
+  })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-12-25T10:00:00Z'))
+  await select(1)
+  for (const row of ['tree-account-metrics', 'tree-group-metrics']) {
+    const metrics = wrapper.get(`[data-testid="${row}"]`).text()
+    expect.soft(metrics).toContain('重置券 0')
+    expect.soft(metrics).not.toContain('96%')
+  }
+  expect(byPath('/account-quotas')).toHaveLength(1)
+})
+
+it.each([
+  ['2026-12-24', '2026-12-25', 0],
+  ['2026-12-25', '2026-12-24', 1],
+])('compares sweep %s and Relay usage %s without conflating the balance timestamp', async (sweep, usage, expected) => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-12-25T10:00:00Z'))
+  const { wrapper, select } = await openTree([fixture(1)], req => {
+    if (req.url?.endsWith('/account-quotas')) return { items: [{
+      account: { id: 10 },
+      observation: { observed_at: sweep + 'T03:00:00Z', reset_credits: { available: 1, expires_at: ['2026-12-27T00:00:00Z'] } },
+      snapshot: { usage_updated_at: usage + 'T03:00:00Z', observed_at: sweep + 'T04:00:00Z', reset_credits: { available: 0 } },
+    }] }
+  })
+  await select(1)
+  expect(wrapper.get('[data-testid="tree-account-metrics"]').text()).toContain('重置券 ' + expected)
+})
+
+it('ages out credits and usage without fetching again or replacing capacity', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date('2026-12-25T10:00:00Z'))
+  const { wrapper, select } = await openTree([fixture(1)], req => {
+    if (req.url?.endsWith('/100/accounts')) return { group_id: 100, accounts: [{ account_id: 10, concurrency: 7, current_concurrency: 1 }] }
+    if (req.url?.endsWith('/account-quotas')) return { items: [{
+      account: { id: 10 },
+      observation: {
+        observed_at: '2026-12-25T05:00:01Z',
+        windows: [{ window_seconds: 18000, used_percent: 23, resets_at: null }],
+        reset_credits: { available: 2, expires_at: ['2026-12-25T10:00:00Z', '2026-12-25T10:00:01Z'] },
+      },
+    }] }
+  })
+  await select(1)
+  const row = wrapper.get('[data-testid="tree-account-metrics"]')
+  expect(row.text()).toContain('重置券 1')
+  expect(row.text()).toContain('5h 余 77%')
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(row.text()).toContain('重置券 0')
+  expect(row.text()).not.toContain('77%')
+  expect(row.text()).toContain('并发 1/7')
+  expect(byPath('/account-quotas')).toHaveLength(1)
+})
+
+it.each(['', 'not-a-time'])('keeps unverifiable positive credits unknown (%s)', async expiry => {
+  const { wrapper, select } = await openTree([fixture(1)], req => {
+    if (req.url?.endsWith('/account-quotas')) return { items: [{
+      account: { id: 10 }, snapshot: { reset_credits: { available: 1, expires_at: expiry ? [expiry] : [] } },
+    }] }
+  })
+  await select(1)
+  expect(wrapper.get('[data-testid="tree-group-metrics"]').text()).toContain('重置券 —')
+})
+
+it('keeps the newest capacity for a shared account and refuses a stale health refresh', async () => {
+  const m = fixture(1, 2)
+  const earlier = deferred<unknown>()
+  const { wrapper, select } = await openTree([m], req => {
+    if (req.url?.endsWith('/100/accounts')) return earlier.promise
+    if (req.url?.endsWith('/101/accounts')) return { group_id: 101, as_of: '2026-01-02T08:00:05Z',
+      accounts: [{ account_id: 10, concurrency: 6, current_concurrency: null }] }
+    if (req.url?.endsWith('/groups')) return { provider_id: 7, window: '1h', refreshing: true,
+      as_of: '2026-01-02T07:56:00Z', groups: [{ group_id: 100, status: 'ok', overview: { health_score: 91 } }] }
+  })
+  await select(1)
+  earlier.resolve({ group_id: 100, as_of: '2026-01-02T08:00:01Z',
+    accounts: [{ account_id: 10, concurrency: 4, current_concurrency: 0 }] })
+  await flushPromises()
+  const row = wrapper.get('[data-testid="tree-group-1-0"]')
+  expect(row.text()).toContain('并发 —/6')
+  expect(row.text()).not.toContain('组健康 91')
+})
+
+it('never revives a previous positive sweep when a newer snapshot is incomplete', async () => {
+  const { wrapper, select } = await openTree([fixture(1)], req => {
+    if (req.url?.endsWith('/account-quotas')) return { items: [{
+      account: { id: 10 }, snapshot: { usage_updated_at: '2026-01-02T00:00:00Z', reset_credits: null },
+      observation: { observed_at: '2026-01-01T00:00:00Z', reset_credits: { available: 1, expires_at: ['2099-01-01T00:00:00Z'] } },
+    }] }
+  })
+  await select(1)
+  expect(wrapper.get('[data-testid="tree-account-metrics"]').text()).toContain('重置券 —')
+})
+
+it('rejects mismatched and failed monitoring reads and does not sum a missing candidate', async () => {
+  const m = fixture(1)
+  const { wrapper, select } = await openTree([m], req => {
+    if (req.url?.endsWith('/groups')) return { provider_id: 8, window: '24h', groups: [{ group_id: 100, status: 'failed', overview: { health_score: 77 } }] }
+    if (req.url?.endsWith('/account-quotas')) return { provider_id: 8, items: [{ account: { id: 10 }, snapshot: { reset_credits: { available: 0 } } }] }
+    if (req.url?.endsWith('/replan')) return { ...preview(m), candidates: [] }
+  })
+  await select(1)
+  const text = wrapper.get('[data-testid="tree-group-1-0"]').text()
+  expect.soft(text).not.toContain('组健康 77')
+  expect.soft(text).not.toContain('重置券 0')
+  expect.soft(text).not.toContain('30天 $0')
+})
 
 it('never turns a missing account observation into an available quota or a zero group total', async () => {
   const m = fixture(1)

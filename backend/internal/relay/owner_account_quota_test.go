@@ -189,3 +189,59 @@ func TestOwnerAccountCapabilitiesMapUpstreamLocksToStableErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshOpenAIQuotaDistinguishesMissingResetCountFromZero(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+		unknown bool
+	}{
+		{"absent", map[string]any{}, true},
+		{"null", map[string]any{"available_count": nil}, true},
+		{"zero", map[string]any{"available_count": 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/admin/openai/accounts/11/quota/refresh", func(w http.ResponseWriter, _ *http.Request) {
+				writeOriginEnvelope(w, map[string]any{"rate_limit_reset_credits": tc.payload})
+			})
+			manager := newTestProvider(t, mux).(relay.OpenAIQuotaManager)
+			got, err := manager.RefreshOpenAIQuota(t.Context(), 11)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (got.ResetCredits == nil) != tc.unknown || got.ResetCredits != nil && got.ResetCredits.Available != 0 {
+				t.Errorf("reset credits = %+v, want unknown = %t", got.ResetCredits, tc.unknown)
+			}
+		})
+	}
+}
+
+func TestRefreshOpenAIQuotaOmitsUnknownUsageWithoutLosingExplicitZero(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		window map[string]any
+	}{
+		{"absent", map[string]any{}},
+		{"null", map[string]any{"used_percent": nil}},
+		{"negative", map[string]any{"used_percent": -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.window["limit_window_seconds"] = 18000
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/admin/openai/accounts/11/quota/refresh", func(w http.ResponseWriter, _ *http.Request) {
+				writeOriginEnvelope(w, map[string]any{"rate_limit": map[string]any{
+					"primary_window":   tc.window,
+					"secondary_window": map[string]any{"used_percent": 0, "limit_window_seconds": 604800},
+				}})
+			})
+			got, err := newTestProvider(t, mux).(relay.OpenAIQuotaManager).RefreshOpenAIQuota(t.Context(), 11)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.PrimaryWindow != nil || got.SecondaryWindow == nil || got.SecondaryWindow.Utilization != 0 {
+				t.Fatalf("unknown primary = %+v, observed zero secondary = %+v", got.PrimaryWindow, got.SecondaryWindow)
+			}
+		})
+	}
+}

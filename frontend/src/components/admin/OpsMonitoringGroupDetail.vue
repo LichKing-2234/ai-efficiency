@@ -262,8 +262,8 @@ const accountRows = computed(() => props.accounts.map((account) => ({
               class="tabular-nums"
               :data-testid="`ops-account-concurrency-${group.group_id}-${row.account.account_id}`"
             >
-              {{ t('opsMonitoring.concurrency') }} {{ row.account.concurrency }}
-              · {{ t('opsMonitoring.currentConcurrency') }} {{ row.account.current_concurrency }}
+              {{ t('opsMonitoring.concurrency') }} {{ row.account.concurrency ?? '—' }}
+              · {{ t('opsMonitoring.currentConcurrency') }} {{ row.account.current_concurrency ?? '—' }}
             </span>
             <template v-if="editingAccountID !== row.account.account_id">
               <el-button

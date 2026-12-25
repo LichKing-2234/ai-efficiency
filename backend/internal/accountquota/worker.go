@@ -205,12 +205,7 @@ func observationFromQuota(sweepID int, quota *relay.OpenAIQuota, now time.Time) 
 			Balance:    quota.Credits.Balance,
 		}
 	}
-	if quota.ResetCredits != nil {
-		observation.ResetCredits = &ResetCredits{
-			Available: quota.ResetCredits.Available,
-			ExpiresAt: formatExpiries(quota.ResetCredits.ExpiresAt),
-		}
-	}
+	observation.ResetCredits = displayResetCredits(quota.ResetCredits)
 	return observation
 }
 

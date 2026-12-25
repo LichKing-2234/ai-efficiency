@@ -19,6 +19,11 @@ const resetCredits = new Map<number, number | null>([
   [14, null],
 ])
 
+function creditSnapshot(id: number) {
+  const available = resetCredits.get(id) ?? null
+  return { reset_credits_available: available, reset_credit_expiries: Array(available ?? 0).fill('2099-01-01T00:00:00Z') }
+}
+
 const accounts = [
   { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, group_relationships: [{ group_id: 42, priority: 0 }] },
   { id: 12, name: 'Account Beta', platform: 'openai', type: 'apikey', status: 'active', schedulable: false, group_relationships: [{ group_id: 43, priority: 0 }] },
@@ -28,7 +33,7 @@ const accounts = [
 
 const baselinePage = {
   baseline_account_id: 0,
-  items: accounts.map((account) => ({ account, configuration: { model_mapping: { 'gpt-4': 'gpt-4' } }, reset_credits_available: resetCredits.get(account.id) ?? null })),
+  items: accounts.map((account) => ({ account, configuration: { model_mapping: { 'gpt-4': 'gpt-4' } }, ...creditSnapshot(account.id) })),
   total: accounts.length,
 }
 
@@ -39,13 +44,13 @@ const diffPage = {
     {
       account: accounts[0],
       configuration: { model_mapping: { 'gpt-4': 'gpt-4' }, extra: { privacy_mode: true } },
-      reset_credits_available: resetCredits.get(11),
+      ...creditSnapshot(11),
       diff: { matches: true },
     },
     {
       account: accounts[1],
       configuration: {},
-      reset_credits_available: resetCredits.get(12),
+      ...creditSnapshot(12),
       diff: {
         matches: false,
         missing_keys: ['model_mapping'],
@@ -56,13 +61,13 @@ const diffPage = {
     {
       account: accounts[2],
       configuration: { model_mapping: { 'gpt-4': 'gpt-4' }, extra: { privacy_mode: true } },
-      reset_credits_available: resetCredits.get(13),
+      ...creditSnapshot(13),
       diff: { matches: true },
     },
     {
       account: accounts[3],
       configuration: { model_mapping: { 'gpt-4': 'gpt-4' } },
-      reset_credits_available: resetCredits.get(14),
+      ...creditSnapshot(14),
       diff: { matches: false, differing_keys: ['extra.privacy_mode'] },
     },
   ],
@@ -235,6 +240,22 @@ describe('AdminRelayAccountsView', () => {
     expect(wrapper.find('[data-testid="account-row-12"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="account-row-13"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="account-row-14"]').exists()).toBe(false)
+  })
+
+  it('expires configuration credits even if the page stays open', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2098-12-31T23:59:59Z'))
+    const { wrapper } = await mountView()
+    try {
+      await choosePlatformAndBaseline(wrapper)
+      expect(wrapper.get('[data-testid="reset-credits-11"]').text()).toBe('3')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.get('[data-testid="reset-credits-11"]').text()).toBe('0')
+      expect(wrapper.get('[data-testid="reset-credits-14"]').text()).toBe('—')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('shows the cached reset-credit count and marks an unqueried account', async () => {

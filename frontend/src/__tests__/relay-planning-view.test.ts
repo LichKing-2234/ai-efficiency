@@ -1716,6 +1716,27 @@ describe('RelayPlanningView', () => {
 		expect(infoMessage).toHaveBeenCalledWith(expect.stringContaining('Check the latest mapping'))
 	})
 
+	it('shows interrupted tree operations with recovery actions and stops polling them', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+		const mapping = { ...treeMapping(9, 'Department Alpha'), alignment: 'operating', active_operation: structuredClone(interruptedOperation) }
+		const { wrapper, relayPlanning: api } = await mountView([mapping])
+		try {
+			const inspector = wrapper.get('[data-testid="relay-tree-inspector"]')
+			expect.soft(inspector.text()).toContain('Interrupted')
+			expect.soft(inspector.text()).not.toContain('Operating')
+			expect(inspector.text()).toContain('继续未完成操作')
+			expect(inspector.text()).toContain('恢复原基线')
+			const reads = api.listRelayGroupMappings.mock.calls.length
+			await vi.advanceTimersByTimeAsync(5100)
+			expect(api.listRelayGroupMappings).toHaveBeenCalledTimes(reads)
+		} finally {
+			vi.useRealTimers()
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
 	it('polls mappings until a durable Relationship Operation settles', async () => {
 		vi.useFakeTimers()
 		try {
@@ -3166,6 +3187,7 @@ describe('RelayPlanningView', () => {
 		const latest = { ...mapping, baseline_revision: 11 }
 		const { wrapper, relayPlanning: api } = await mountView([mapping])
 		const refresh = deferredValue<unknown>()
+		const toast = vi.spyOn(ElMessage, 'success')
 		try {
 			api.previewRelayReplan.mockImplementation(async (_: number, req: any) => {
 				const reply = treePlanResponse(mapping, req.assignments)
@@ -3178,12 +3200,17 @@ describe('RelayPlanningView', () => {
 			await flushPromises()
 			const next = treePlanResponse(latest).data.data
 			api.listRelayGroupMappings.mockReturnValueOnce(refresh.promise)
-			api.executeRelayReplan.mockResolvedValue({ data: { data: { mapping: latest, plan: next } } })
+			api.executeRelayReplan.mockResolvedValue({ data: { data: { mapping: latest, plan: next,
+				groups: [{ index: 0, name: 'Legacy result', rename: 'skipped' }] } } })
 			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
 			await flushPromises()
 			expect(wrapper.find('[data-testid="relay-plan-diff"]').exists()).toBe(false)
 			const inspector = wrapper.get('[data-testid="relay-tree-inspector"]')
-			expect(inspector.text()).toContain('已应用')
+			expect.soft(wrapper.text()).not.toContain('Legacy result')
+			expect.soft(toast).not.toHaveBeenCalled()
+			expect.soft(wrapper.find('[data-testid="tree-group-head-9-0"]').exists()).toBe(true)
+			expect.soft(inspector.text().match(/已应用/g)).toHaveLength(1)
+			expect(inspector.get('[data-testid="tree-applied-refresh"]').text()).toContain('正在刷新')
 			expect(inspector.text()).not.toContain('处改动')
 			expect(inspector.text()).toContain('核对中')
 			for (const label of [/^续期$/, /^修改方案归属$/]) {
@@ -3197,7 +3224,10 @@ describe('RelayPlanningView', () => {
 			await flushPromises()
 			expect(inspector.get('[data-testid="tree-new-plan"]').attributes('disabled')).toBeUndefined()
 			expect(api.executeRelayReplan).toHaveBeenCalledTimes(1)
+			expect(wrapper.find('[data-testid="tree-applied-refresh"]').exists()).toBe(false)
+			expect(toast).not.toHaveBeenCalled()
 		} finally {
+			toast.mockRestore()
 			wrapper.unmount()
 			window.history.replaceState({}, '', '/')
 		}

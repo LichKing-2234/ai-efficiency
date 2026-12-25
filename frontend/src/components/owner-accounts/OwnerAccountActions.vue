@@ -28,7 +28,7 @@ const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsM
 
 const resetHint = computed(() => {
   if (props.unknownReset) return t('ownerAccounts.resetBlockedUnknown')
-  if (!props.quota || !props.quota.observed_at) return t('ownerAccounts.resetNeedsObservation')
+  if (!props.quota || props.quota.reset_credits_unknown || !props.quota.observed_at) return t('ownerAccounts.resetNeedsObservation')
   if (props.quota.reset_credits_remaining <= 0) return t('ownerAccounts.resetNoCredits')
   return ''
 })

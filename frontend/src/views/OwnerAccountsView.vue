@@ -127,7 +127,7 @@
                 <div class="flex justify-between gap-2">
                   <dt class="text-slate-500">{{ t('ownerAccounts.resetCredits') }}</dt>
                   <dd class="font-medium text-slate-900">
-                    {{ t('ownerAccounts.resetCreditsRemaining', { count: quotaFor(account)!.reset_credits_remaining }) }}
+                    {{ quotaFor(account)!.reset_credits_unknown ? '—' : t('ownerAccounts.resetCreditsRemaining', { count: quotaFor(account)!.reset_credits_remaining }) }}
                   </dd>
                 </div>
                 <div class="flex justify-between gap-2">
@@ -282,7 +282,7 @@
         <ElTableColumn :label="t('ownerAccounts.resetCredits')" min-width="104">
           <template #default="{ row }">
             <div class="text-sm">
-              <p class="font-medium text-slate-900">{{ quotaFor(accountRow(row))?.reset_credits_remaining ?? '-' }}</p>
+              <p class="font-medium text-slate-900">{{ quotaFor(accountRow(row))?.reset_credits_unknown ? '—' : quotaFor(accountRow(row))?.reset_credits_remaining ?? '—' }}</p>
               <p class="text-xs text-slate-500">{{ t('ownerAccounts.codexCredits') }}: {{ quotaFor(accountRow(row)) ? codexCreditsLabel(quotaFor(accountRow(row))!) : '-' }}</p>
               <p
                 v-for="(expiry, index) in quotaFor(accountRow(row))?.reset_credit_expiries ?? []"
@@ -394,6 +394,7 @@
 </template>
 
 <script setup lang="ts">
+import { liveCredits } from '@/composables/useQuotaReadings'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { createFeatureTranslator } from '@/utils/featureI18n'
@@ -526,7 +527,15 @@ function healthFor(accountID: number) {
 
 
 function quotaFor(account: OwnerAccount) {
-  return localQuota[account.id] ?? account.quota
+  const quota = localQuota[account.id] ?? account.quota
+  if (!quota) return null
+  const live = liveCredits(quota.reset_credits_remaining, quota.reset_credit_expiries, now.value)
+  return {
+    ...quota,
+    reset_credits_remaining: live?.available ?? 0,
+    reset_credit_expiries: live?.expires_at ?? [],
+    reset_credits_unknown: !live || (quota.reset_credits_unknown && !live.available),
+  }
 }
 
 function referralFor(account: OwnerAccount) {

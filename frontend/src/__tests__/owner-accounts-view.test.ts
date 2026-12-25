@@ -164,7 +164,7 @@ function ownerAccount(id: number, overrides: Record<string, unknown> = {}) {
     group_names: ['Group Alpha'],
     quota: {
       reset_credits_remaining: 2,
-      reset_credit_expiries: ['2026-11-01T00:00:00Z'],
+      reset_credit_expiries: ['2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z'],
       codex_credits_unlimited: false,
       codex_credits_balance: 120,
       auto_reset_credit: false,
@@ -384,6 +384,20 @@ describe('owner account sections', () => {
     const cost = wrapper.get('[data-testid="owner-account-usage-api-cost-5h-1"]')
     expect(cost.text()).toBe('-')
     expect(cost.text()).not.toContain('9.99')
+  })
+
+  it('retires a credit as it expires and does not turn an unknown balance into zero', async () => {
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([
+      ownerAccount(1, { quota: { ...ownerAccount(1).quota,
+        reset_credit_expiries: ['2026-10-23T12:00:01Z', '2026-11-01T00:00:00Z'] } }),
+      ownerAccount(2, { quota: { ...ownerAccount(2).quota, reset_credits_remaining: 0, reset_credit_expiries: [], reset_credits_unknown: true } }),
+    ]) as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="owner-account-quota-1"]').text()).toContain('2 remaining')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect.soft(wrapper.get('[data-testid="owner-account-quota-1"]').text()).toContain('1 remaining')
+    expect.soft(wrapper.get('[data-testid="owner-account-quota-2"]').text()).not.toContain('0 remaining')
   })
 
   it('renders every reset-credit expiry instead of only the first', async () => {

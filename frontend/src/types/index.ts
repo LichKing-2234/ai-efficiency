@@ -1539,6 +1539,7 @@ export interface OwnerAccountUsage {
 
 export interface OwnerAccountQuota {
   reset_credits_remaining: number
+  reset_credits_unknown?: boolean
   reset_credit_expiries: string[]
   codex_credits_unlimited: boolean
   codex_credits_balance: number | null

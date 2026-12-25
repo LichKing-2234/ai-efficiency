@@ -52,7 +52,6 @@ import { useMediaQuery, useWideContentLayout } from '@/composables/useMediaQuery
 import { useRelayPlanningWorkflow, type RelayPlanningExecuteRequest } from '@/composables/useRelayPlanningWorkflow'
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
-import { treeAccountPools } from '@/components/admin/relay-planning/treeAccountPools'
 import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
 import type { MappingLoadState } from '@/components/admin/relay-planning/mappingLoad'
 import type { PendingAccountRetarget, PendingAccountTransfer, PendingAccountTransferPayload, PendingMemberRetarget, PendingMemberTransfer } from '@/components/admin/relay-planning/pendingTransfers'
@@ -79,7 +78,7 @@ const selectedTreeMappingID = ref<number | null>(null)
 const treeUndoStack = ref<Array<{ mappingID: number | null; planChanged: boolean; assignments: RelayPlanAssignmentSnapshot[]; selected: Set<number>; removed: Set<number>; sources: Record<string, number | null>; actions: Record<string, RelayPlanningMemberAction>; pending: PendingMemberTransfer[]; pendingAccounts: PendingAccountTransfer[]; unmanaged: Set<number>; groupCount: number }>>([])
 interface RelayPlanAssignmentSnapshot { index: number; total_cost: number; peak_rpm_sum?: number; user_ids: number[]; target_group_id?: number; target_group_name?: string; rename_selected?: boolean; desired_accounts: RelayPlanningAccountIntent[]; accounts: RelayPlanningAccount[] }
 const {
-	accounts: treeAccountMetrics, health: treeGroupHealth, provider: treeMetricsProvider,
+	accounts: treeAccountMetrics, health: treeGroupHealth, healthAt: treeHealthAt, provider: treeMetricsProvider,
 	loading: treeAccountMetricsLoading, load: loadTreeAccountMetrics, clear: clearTreeMetrics,
 } = useRelayTreeMetrics()
 const pendingTreeSelection = shallowRef<{ mappingID: number; previewStarted: boolean } | null>(null)
@@ -138,12 +137,15 @@ const treeDetailsError = ref('')
 let treeDetailsRequest = 0
 let mappingsRequest = 0
 // Interrupted Replans can return HTTP 200 with skipped Mapping writes.
+function groupExecutionFailed(group: RelayPlanningExecution['groups'][number]) {
+	return group.error || group.status === 'failed' || group.creation === 'failed' || group.rename === 'failed'
+}
 function executionInterrupted(result?: RelayPlanningExecution | null) {
 	return Boolean(result && (result.mapping?.status === 'needs_retry'
 		|| result.mappings?.some((item) => ['skipped', 'failed', 'rolled_back'].includes(item.status) || item.error)
 		|| result.accounts?.some((item) => item.status === 'failed' || (item.error && item.status !== 'no_accounts'))
 		|| result.members?.some((item) => item.error)
-		|| result.groups?.some((item) => item.error)))
+		|| result.groups?.some(groupExecutionFailed)))
 }
 const hasExecutionFailures = computed(() => executionInterrupted(lastExecution.value))
 const copyDialogOpen = ref(false)
@@ -306,29 +308,10 @@ const treeInspectorMapping = computed(() => {
 	if (plan.value && activeMappingID.value === null && !pendingTreeSelection.value) return null
 	return mappings.value.find(mapping => mapping.id === selectedTreeMappingID.value) ?? activeMapping.value
 })
-function sumKnown(values: (number | undefined)[]) {
-	let total = 0
-	for (const value of values) {
-		if (value === undefined) return undefined
-		total += value
-	}
-	return total
-}
-
+const workbench = ref<InstanceType<typeof RelayTreeWorkbench> | null>(null)
 const treeStats = computed(() => {
-	const mapping = treeInspectorMapping.value
-	if (treeBaselineOutdated.value) return { groups: undefined, members: undefined, planned: undefined }
-	const assignments = !mapping || activeMappingID.value === mapping.id ? plan.value?.assignments : undefined
-	const pools = mapping ? [...treeAccountPools(mapping).values()] : undefined
-	return {
-		groups: assignments?.length ?? mapping?.group_ids.length,
-		members: assignments
-			? assignments.reduce((sum, assignment) => sum + (assignment.user_ids?.length ?? 0), 0)
-			: mapping ? Object.keys(mapping.member_assignments ?? {}).length : undefined,
-		planned: assignments
-			? sumKnown(assignments.map(assignment => assignment.accounts?.length))
-			: pools && sumKnown(pools.map(pool => pool.current?.length)),
-	}
+	const counts = !treeBaselineOutdated.value && workbench.value?.countsFor(treeInspectorMapping.value?.id ?? null)
+	return counts || { groups: undefined, members: undefined, planned: undefined }
 })
 const treeIssue = computed(() => {
 	const mapping = treeInspectorMapping.value
@@ -391,6 +374,8 @@ function mappingLocked(mapping: RelayPlanningMapping) {
 }
 
 function alignmentText(mapping: RelayPlanningMapping) {
+	// The list has a separate lifecycle badge. The tree has room for one status.
+	if (treeMode.value && mapping.active_operation) return operationLifecycleText(mapping)
 	if (!mapping.alignment || mapping.alignment === 'unknown') return treeDetailsLoading.value ? '状态加载中' : '状态未知'
 	return t(mapping.alignment === 'operating' ? 'relayPlanning.alignmentOperating' : mapping.alignment === 'drifted' ? 'relayPlanning.alignmentDrifted' : 'relayPlanning.alignmentAligned')
 }
@@ -1376,10 +1361,7 @@ async function applyTreeConfirmation() {
 	treeBaselineOutdated.value = true
 	// Acknowledge only the entire confirmed batch. Keep treeApplication
 	// pending so edits and queued selections still wait for a fresh baseline.
-	if (treeWriteState.value === 'applied') {
-		treeConfirmOpen.value = false
-		ElMessage.success('改动已应用。')
-	}
+	if (treeWriteState.value === 'applied') treeConfirmOpen.value = false
 	return refreshTreeBaseline()
 }
 
@@ -2045,7 +2027,9 @@ async function loadMappings(options: { refresh?: boolean; full?: boolean } = {})
 // Mapping is polled until the operation reaches a terminal lifecycle instead of
 // being left frozen on a stale snapshot.
 function isOperatingMapping(mapping: RelayPlanningMapping): boolean {
-  return mapping.alignment === 'operating' || Boolean(mapping.active_operation && !['applied', 'restored', 'interrupted', 'blocked_external'].includes(mapping.active_operation.lifecycle))
+  // An interrupted operation still owns the mapping but needs a user decision.
+  const lifecycle = mapping.active_operation?.lifecycle
+  return lifecycle ? !['applied', 'restored', 'interrupted', 'blocked_external'].includes(lifecycle) : mapping.alignment === 'operating'
 }
 
 function scheduleOperationPoll() {
@@ -2750,15 +2734,11 @@ onBeforeUnmount(() => {
             <h1 class="text-xl font-semibold text-slate-900">Relay 分组</h1>
             <div class="flex items-center justify-between gap-2">
               <el-button data-testid="tree-new-plan" :disabled="treeDraftBusy" @click="openNewPlan">+ 新建方案</el-button>
-              <el-button :icon="Refresh" :loading="loading || mappingsLoading" :disabled="!!treeApplication || treeBaselineRefreshing" @click="refreshPageMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
+              <el-button :icon="Refresh" :loading="(loading || mappingsLoading) && !treeBaselineRefreshing" :disabled="!!treeApplication || treeBaselineRefreshing" @click="refreshPageMappings">{{ t('relayPlanning.refreshMappings') }}</el-button>
             </div>
           </header>
           <div id="relay-tree-tools" class="space-y-3" />
-          <div v-if="treeAppliedRefreshing" data-testid="tree-applied-refresh" role="status" class="flex items-center gap-2 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">
-            <el-icon class="animate-spin" aria-hidden="true"><Refresh /></el-icon>
-            改动已应用，正在刷新 Relay 状态。刷新完成后可继续编辑。
-          </div>
-          <el-alert v-else-if="treeBaselineOutdated && !treeApplication" type="warning" :closable="false" show-icon :title="awaitingTreeOperation ? '正在应用改动' : '刷新方案后可继续编辑'">
+          <el-alert v-if="treeBaselineOutdated && !treeApplication && !treeAppliedRefreshing" type="warning" :closable="false" show-icon :title="awaitingTreeOperation ? '正在应用改动' : '刷新方案后可继续编辑'">
             <template #default>
               <span v-if="treeDraftConflict" data-testid="tree-draft-conflict">方案已在其他地方更新。已保留本地草稿，重新加载前无法应用。</span>
               <span v-else>{{ treeRefreshError || mappingsError || '正在核对 Relay 最新状态…' }}</span>
@@ -2800,7 +2780,9 @@ onBeforeUnmount(() => {
               <el-button class="mt-2" size="small" type="primary" plain :loading="treeRepairing" :disabled="treeRepairing || treeDraftBusy" @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
             </div>
 
-            <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming || transferReviewLoading || !!treeSubmissionText" :aria-busy="confirming || transferReviewLoading || !!treeSubmissionText" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">{{ treeConfirmLabel }}</el-button>
+            <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming || transferReviewLoading || !!treeSubmissionText" :aria-busy="confirming || transferReviewLoading || !!treeSubmissionText" :aria-label="treeConfirmLabel" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">
+              <span aria-live="polite" :data-testid="treeAppliedRefreshing ? 'tree-applied-refresh' : undefined">{{ treeConfirmLabel }}</span>
+            </el-button>
 
             <details class="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-500">
               <summary class="cursor-pointer select-none py-1 font-medium text-slate-600">更多</summary>
@@ -2814,6 +2796,7 @@ onBeforeUnmount(() => {
           </div>
         </aside>
         <RelayTreeWorkbench
+          ref="workbench"
           :mappings="mappings"
           :providers="providers"
           :plan="plan"
@@ -2823,10 +2806,11 @@ onBeforeUnmount(() => {
           :removal-sources="removalSources"
           :selected-unmanaged-relay-ids="selectedUnmanagedRelayIDs"
           :review-locked="reviewLocked || treeDraftBusy"
-          :loading="loading || mappingsLoading"
+          :loading="(loading || mappingsLoading) && !treeBaselineRefreshing"
           :account-metrics="treeAccountMetrics"
           :metrics-provider-id="treeMetricsProvider"
           :group-health="treeGroupHealth"
+          :health-at="treeHealthAt"
           :can-undo="!treeDraftBusy && treeUndoStack.length > 0"
           :plan-loading="treePlanLoading"
           :details-loading="treeDetailsLoading"
@@ -3010,14 +2994,14 @@ onBeforeUnmount(() => {
           <div class="space-y-2">
             <label v-for="member in plan.unmanaged_members" :key="member.relay_user_id" class="flex items-start gap-3 rounded-md border border-amber-200 bg-white p-3 text-sm">
               <el-checkbox :model-value="selectedUnmanagedRelayIDs.has(member.relay_user_id)" @change="(value) => toggleUnmanagedRelayUser(member.relay_user_id, value === true)" />
-              <span class="min-w-0"><span class="block break-words font-medium">{{ member.username || member.email || `Relay #${member.relay_user_id}` }}</span><span class="block break-words text-xs text-slate-500">{{ member.email }} · ${{ member.range_cost.toFixed(2) }} · {{ t('relayPlanning.targetGroups') }}: {{ member.target_group_ids.join(', ') }}</span></span>
+              <span class="min-w-0"><span class="block break-words font-medium">{{ member.username || member.email || `Relay #${member.relay_user_id}` }}</span><span class="block break-words text-xs text-slate-500">{{ member.email }} · {{ member.cost_unknown ? '—' : '$' + member.range_cost.toFixed(2) }} · {{ t('relayPlanning.targetGroups') }}: {{ member.target_group_ids.join(', ') }}</span></span>
             </label>
           </div>
         </div>
 		</fieldset>
       </section>
 
-		<section v-if="lastExecution" class="border-y border-slate-200 bg-white px-4 py-4">
+		<section v-if="lastExecution && (!treeMode || hasExecutionFailures)" class="border-y border-slate-200 bg-white px-4 py-4">
 			<div class="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
 				<span>{{ t('relayPlanning.executionResults') }}</span>
 				<el-button v-if="hasExecutionFailures" class="ml-auto" size="small" type="primary" plain @click="retryFailedExecution">重试失败项</el-button>
@@ -3030,7 +3014,7 @@ onBeforeUnmount(() => {
 				</div>
 			</div>
 			<div class="divide-y divide-slate-200">
-				<div v-for="group in lastExecution.groups" :key="group.index" class="flex flex-wrap items-start justify-between gap-3 py-3 first:pt-0 last:pb-0">
+				<div v-for="group in treeMode ? lastExecution.groups?.filter(groupExecutionFailed) : lastExecution.groups" :key="group.index" class="flex flex-wrap items-start justify-between gap-3 py-3 first:pt-0 last:pb-0">
 					<div class="min-w-0"><div class="break-words text-sm font-medium text-slate-900">{{ group.name || t('relayPlanning.groupNumber', { id: group.id ?? group.index + 1 }) }}</div><div v-if="group.creation" class="break-words text-xs text-slate-500">{{ t('relayPlanning.templateGroup') }}: {{ lastExecution.plan.template_group_name }}</div><div v-else-if="group.current_name && group.current_name !== group.name" class="break-words text-xs text-slate-500">{{ group.current_name }} -> {{ group.name }}</div><div v-if="group.error" class="mt-1 break-words text-xs text-red-600">{{ group.error }}</div></div>
 					<el-tag :type="group.creation === 'failed' || (!group.creation && group.rename === 'failed') ? 'danger' : group.creation === 'completed' || (!group.creation && group.rename === 'succeeded') ? 'success' : 'info'">{{ group.creation ? creationResultText(group.creation) : renameResultText(group.rename) }}</el-tag>
 				</div>

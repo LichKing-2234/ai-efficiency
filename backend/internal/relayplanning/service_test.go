@@ -1807,6 +1807,13 @@ func TestLoadPeakHourlyRequestsIgnoresPartialCurrentHourOnly(t *testing.T) {
 	}
 }
 
+func TestPlatformGroupUsageMissingCostOnlyAffectsItsPlatform(t *testing.T) {
+	rows := []relay.GroupUsageStat{{GroupID: 101, ActualCostMissing: true}, {GroupID: 300, ActualCost: 0}}
+	if !platformGroupUsage(rows, map[int64]struct{}{101: {}}).CostUnknown || platformGroupUsage(rows, map[int64]struct{}{300: {}}).CostUnknown {
+		t.Fatal("incomplete costs must be scoped to the selected platform")
+	}
+}
+
 func TestPlatformGroupUsageIgnoresGroupsOutsideThePlanningPlatform(t *testing.T) {
 	set := platformGroupIDSet([]relay.Group{{ID: 101, Platform: " OpenAI "}, {ID: 300, Platform: "anthropic"}}, "openai")
 	if _, ok := set[101]; !ok || len(set) != 1 {

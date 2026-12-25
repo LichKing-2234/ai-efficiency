@@ -138,6 +138,12 @@ restores it. This is a testing session, not a preview mode: the impersonated
 session has the target user's ordinary permissions. Do not enable the flag in
 production.
 
+The quota display includes `reset_credits_unknown` for missing or
+incomplete expiry details. The console counts proven live expiries, displays
+an unknown value when none can be verified from incomplete facts, and retires
+expired entries while the page stays open. This flag carries no authorization
+and does not enter the stored mutation evidence.
+
 ## Mutation gates
 
 Both mutations are disabled by default by

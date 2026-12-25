@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { liveCredits, useExpiryClock } from '@/composables/useQuotaReadings'
 import { CopyDocument, Odometer, Refresh, Setting } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
@@ -28,6 +29,12 @@ const applying = ref(false)
 const error = ref('')
 const providers = ref<Array<{ id: number; name: string; display_name: string; groups: Array<{ group_id: string; group_name: string; platform: string }> }>>([])
 const items = ref<RelayPlanningAccountConfigurationItem[]>([])
+const now = useExpiryClock(() => items.value.flatMap(item =>
+  (item.reset_credit_expiries ?? []).map(raw => Date.parse(raw))))
+const currentItems = computed(() => items.value.map(item => ({
+  ...item,
+  reset_credits_available: liveCredits(item.reset_credits_available, item.reset_credit_expiries, now.value)?.available ?? null,
+})))
 const baselineAccountID = ref(0)
 const selectedTargetIDs = ref<Set<number>>(new Set())
 const expandedDiffIDs = ref<Set<number>>(new Set())
@@ -56,7 +63,7 @@ const hasBaseline = computed(() => baselineAccountID.value > 0)
 // one group, or one reset-credit count class at a time. The reset-credit count is
 // a cached upstream observation, and "unknown" (no snapshot observed yet) is its
 // own bucket rather than being folded into zero.
-const scopedItems = computed(() => items.value.filter((item) => {
+const scopedItems = computed(() => currentItems.value.filter((item) => {
   if (accountTypeFilter.value && item.account.type !== accountTypeFilter.value) return false
   if (groupFilter.value) {
     const groups = item.account.group_relationships ?? []

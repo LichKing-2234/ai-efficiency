@@ -2150,8 +2150,8 @@ func (s *sub2apiRelay) ListGroupAccounts(ctx context.Context, groupID int64) ([]
 		Type               string     `json:"type"`
 		Status             string     `json:"status"`
 		Schedulable        bool       `json:"schedulable"`
-		Concurrency        int        `json:"concurrency"`
-		CurrentConcurrency int        `json:"current_concurrency"`
+		Concurrency        *int       `json:"concurrency"`
+		CurrentConcurrency *int       `json:"current_concurrency"`
 		ProxyID            *int64     `json:"proxy_id"`
 		Proxy              *proxyItem `json:"proxy"`
 	}
@@ -2381,8 +2381,8 @@ func (s *sub2apiRelay) UpdateAccountConcurrency(ctx context.Context, accountID i
 // decodes only the two concurrency fields, never credentials.
 func (s *sub2apiRelay) getAccountCapacity(ctx context.Context, accountID int64) (*AccountCapacity, error) {
 	var data struct {
-		Concurrency        int `json:"concurrency"`
-		CurrentConcurrency int `json:"current_concurrency"`
+		Concurrency        int  `json:"concurrency"`
+		CurrentConcurrency *int `json:"current_concurrency"`
 	}
 	if err := s.getAdminEnvelopeJSON(ctx, fmt.Sprintf("/api/v1/admin/accounts/%d", accountID), nil, &data); err != nil {
 		return nil, err
@@ -4194,13 +4194,15 @@ func (s *sub2apiRelay) GetBatchUserUsageStats(ctx context.Context, userIDs []int
 
 	out := make(map[int64]TeamUserUsageStats, len(result.Data.Stats))
 	for rawUserID, item := range result.Data.Stats {
-		if item.UserID == 0 {
-			parsedUserID, err := strconv.ParseInt(strings.TrimSpace(rawUserID), 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("relay: batch user usage stats: parse user id %q: %w", rawUserID, err)
-			}
-			item.UserID = parsedUserID
+		id, err := strconv.ParseInt(strings.TrimSpace(rawUserID), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("relay: batch user usage stats: parse user id %q: %w", rawUserID, err)
 		}
+		// Never attribute one account's spend to a different member.
+		if id <= 0 || (item.UserID != 0 && item.UserID != id) {
+			continue
+		}
+		item.UserID = id
 		out[item.UserID] = item
 	}
 	return out, nil
@@ -4229,15 +4231,25 @@ func (s *sub2apiRelay) GetUserGroupUsage(ctx context.Context, relayUserID int64,
 	}
 
 	var payload struct {
-		Groups []GroupUsageStat `json:"groups"`
+		Groups []struct {
+			GroupUsageStat
+			ReportedCost *float64 `json:"actual_cost"`
+		} `json:"groups"`
 	}
 	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/dashboard/groups", query, &payload); err != nil {
 		return nil, fmt.Errorf("relay: user group usage: %w", err)
 	}
-	if payload.Groups == nil {
-		return []GroupUsageStat{}, nil
+	rows := make([]GroupUsageStat, 0, len(payload.Groups))
+	for _, row := range payload.Groups {
+		stat := row.GroupUsageStat
+		if row.ReportedCost == nil {
+			stat.ActualCostMissing = true
+		} else {
+			stat.ActualCost = *row.ReportedCost
+		}
+		rows = append(rows, stat)
 	}
-	return payload.Groups, nil
+	return rows, nil
 }
 
 // GetUserUsageTrend reads one Relay user's usage trend points for one explicit

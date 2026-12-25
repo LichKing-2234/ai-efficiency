@@ -30,7 +30,7 @@ follows [Relay User Access](./relay-user-access.md).
 | Account Quota Sweep | One administrator-triggered asynchronous refresh of the quota facts of many accounts, visible as a durable job with counters, per-account results and a terminal status. It is never one of the two Owner Operations. |
 | Account Quota Observation | The last successful quota facts recorded for one upstream account by a sweep, together with `observed_at`. It survives later sweeps and is never an authority for spending a reset credit. |
 | Working set | The selected Relay provider's eligible OpenAI accounts, each joined for display with its cached directory snapshot and its last observation. |
-| Directory snapshot | The relay runtime's cached owner-account projection for one provider, platform and configuration version. It supplies the fallback credits/reset-credit facts before an account has an observation. |
+| Directory snapshot | The relay runtime's cached owner-account projection for one provider, platform and configuration version. It supplies cached credit and reset-credit facts with distinct freshness markers. |
 | Auto-reset account | An account whose Sub2API auto reset-credit worker switch (`auto_reset_credit_enabled`) is enabled. Refreshing it can make Sub2API's own worker spend a banked credit asynchronously. |
 
 Sub2API remains the authority for every quota value. The platform adds only
@@ -104,10 +104,18 @@ The observation is the durable display fact: one row exists per
 `(provider_id, account_id)`, a later sweep overwrites only the accounts it
 observes, and a single-account sweep therefore never hides the other accounts'
 observations. A failed account outcome writes no observation, so the last
-successful one remains visible. The cached directory snapshot is the fallback
-before the first observation and may lag behind an observation; the tab prefers
-`observation.credits` / `observation.reset_credits` over the snapshot values and
-shows usage windows only from an observation.
+successful one remains visible. Balance still prefers the observed credits over the cached
+balance. Reset credits use the more recent of the Relay directory
+`usage_updated_at` and the sweep `observed_at`, preferring Relay on a tie.
+The balance timestamp does not date reset credits. A newer unknown reading
+does not restore a stale positive count. Counts, nearest expiry and filters
+use confirmed live expiries only. An explicit zero remains zero.
+
+Usage windows come only from the sweep. A missing usage percentage cannot
+establish full availability. The window disappears at its reset or, without
+that timestamp, after one window from observation. The same rules apply to
+the Relay planning tree. Aging these views does not start a sweep or rewrite
+the historical observations.
 
 ## Eligibility and scope
 

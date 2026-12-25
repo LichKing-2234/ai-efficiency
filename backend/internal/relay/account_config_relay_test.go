@@ -79,10 +79,22 @@ func TestReadAccountConfigurationsProjectsOnlyAllowListedKeys(t *testing.T) {
 					"status": "active", "schedulable": true,
 					"credentials": map[string]any{"access_token": "must-not-escape"},
 					"extra": map[string]any{
-						// A positive count without expiry details cannot be proven live, so it
-						// clamps to zero instead of reporting credits that may already be gone.
+						// A positive count without expiry details is unknown.
 						"codex_reset_credit_snapshot": map[string]any{"available_count": 2},
 					},
+				},
+				map[string]any{
+					"id": 14, "platform": "openai", "type": "oauth",
+					"extra": map[string]any{
+						"codex_reset_credit_snapshot": map[string]any{
+							"available_count": 2,
+							"credits":         []map[string]any{{"expires_at": "2999-01-01T00:00:00Z"}},
+						},
+					},
+				},
+				map[string]any{
+					"id": 15, "platform": "openai", "type": "oauth",
+					"extra": map[string]any{"codex_reset_credit_snapshot": map[string]any{"available_count": 0}},
 				},
 			},
 			"page": 1, "pages": 1,
@@ -109,11 +121,12 @@ func TestReadAccountConfigurationsProjectsOnlyAllowListedKeys(t *testing.T) {
 				},
 			},
 			ResetCreditsAvailable: intPtr(2),
+			ResetCreditExpiries:   []string{"2999-01-01T00:00:00Z", "2999-01-02T00:00:00Z"},
 		},
 		12: {},
-		13: {
-			ResetCreditsAvailable: intPtr(0),
-		},
+		13: {},
+		14: {ResetCreditsAvailable: intPtr(1), ResetCreditExpiries: []string{"2999-01-01T00:00:00Z"}},
+		15: {ResetCreditsAvailable: intPtr(0)},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("account configurations mismatch (-want +got):\n%s", diff)

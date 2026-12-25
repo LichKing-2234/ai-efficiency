@@ -153,7 +153,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex flex-wrap justify-between gap-2">
           <dt class="text-slate-500">{{ t('ownerAccounts.resetCredits') }}</dt>
-          <dd class="font-medium text-slate-900">{{ t('ownerAccounts.resetCreditsRemaining', { count: quota?.reset_credits_remaining ?? 0 }) }}</dd>
+          <dd class="font-medium text-slate-900">{{ !quota || quota.reset_credits_unknown ? '—' : t('ownerAccounts.resetCreditsRemaining', { count: quota.reset_credits_remaining }) }}</dd>
         </div>
         <div class="flex flex-wrap justify-between gap-2">
           <dt class="text-slate-500">{{ t('ownerAccounts.creditExpiryLabel') }}</dt>

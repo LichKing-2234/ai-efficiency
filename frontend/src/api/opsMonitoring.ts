@@ -94,9 +94,9 @@ export interface OpsMonitoringAccount {
   proxy_id: number | null
   proxy: OpsMonitoringProxy | null
   /** Configured upstream concurrency limit, shown verbatim by the page. */
-  concurrency: number
+  concurrency: number | null
   /** Live upstream active request count, shown verbatim by the page. */
-  current_concurrency: number
+  current_concurrency: number | null
 }
 
 export interface OpsMonitoringAccountsData {
@@ -122,7 +122,7 @@ export interface OpsMonitoringAccountConcurrencyData {
 export interface OpsMonitoringAccountCapacity {
   account_id: number
   concurrency: number
-  current_concurrency: number
+  current_concurrency: number | null
 }
 
 export interface OpsMonitoringProxyTestResult {
