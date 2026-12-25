@@ -3,6 +3,7 @@ package relayruntime
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,6 +80,46 @@ func TestOwnerAccountsServesTheCachedDirectoryUntilItsTTLExpires(t *testing.T) {
 	if loads.Load() != 2 {
 		t.Fatalf("directory loads = %d, want 2 after the TTL expired", loads.Load())
 	}
+}
+
+func TestOwnerAccountsIsolatesGroupMembershipCopies(t *testing.T) {
+	client := testdb.Open(t)
+	row := createProviderRow(t, client)
+	upstream := relay.OwnerAccount{
+		ID:       11,
+		Groups:   []relay.OwnerAccountGroup{{ID: 5, Name: "Group Alpha"}},
+		GroupIDs: []int64{5, 6}, // Group 6 has no display name.
+	}
+	manager := newOwnerAccountManager(t, client, time.Now, &ownerAccountProvider{
+		load: func(context.Context) ([]relay.OwnerAccount, error) {
+			return []relay.OwnerAccount{upstream}, nil
+		},
+	})
+	read := func() relay.OwnerAccount {
+		t.Helper()
+		accounts, err := manager.CurrentOwnerAccounts(t.Context(), row.ID, row.ConfigurationVersion, "openai")
+		if err != nil || len(accounts) != 1 {
+			t.Fatalf("read directory = %+v, %v", accounts, err)
+		}
+		account := accounts[0]
+		if !slices.Equal(account.GroupIDs, []int64{5, 6}) || len(account.Groups) != 1 || account.Groups[0].ID != 5 {
+			t.Fatalf("directory membership changed: IDs %v, groups %v", account.GroupIDs, account.Groups)
+		}
+		return account
+	}
+
+	first := read()
+	first.GroupIDs[1] = 7
+	first.Groups[0].ID = 7
+	if upstream.GroupIDs[1] != 6 || upstream.Groups[0].ID != 5 {
+		t.Fatal("mutating the first result changed the provider's directory")
+	}
+	upstream.GroupIDs[0] = 8
+	upstream.Groups[0].ID = 8
+	cached := read()
+	cached.GroupIDs[0] = 9
+	cached.Groups[0].ID = 9
+	read()
 }
 
 func TestOwnerAccountsCollapsesConcurrentMissesIntoSingleFlight(t *testing.T) {
@@ -210,6 +251,54 @@ func TestOwnerAccountsInvalidationForcesTheNextReadToReload(t *testing.T) {
 	}
 	if loads.Load() != 2 || len(refreshed) != 1 || refreshed[0].ID != 2 {
 		t.Fatalf("loads = %d, refreshed = %+v; want a reload after invalidation", loads.Load(), refreshed)
+	}
+}
+
+func TestCurrentOwnerAccountsDoesNotJoinAnInvalidatedLoad(t *testing.T) {
+	client := testdb.Open(t)
+	row := createProviderRow(t, client)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var loads atomic.Int32
+	manager := newOwnerAccountManager(t, client, time.Now, &ownerAccountProvider{
+		load: func(context.Context) ([]relay.OwnerAccount, error) {
+			id := loads.Add(1)
+			if id == 1 {
+				close(entered)
+				<-release
+			}
+			return []relay.OwnerAccount{{ID: int64(id)}}, nil
+		},
+	})
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := manager.OwnerAccounts(t.Context(), row.ID, row.ConfigurationVersion, "openai")
+		firstDone <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-firstDone:
+		t.Fatalf("first read returned before reaching the directory: %v", err)
+	}
+	manager.InvalidateOwnerAccounts(row.ID, "openai")
+
+	// Keep the old load blocked until the new read returns. The deadline only
+	// bounds a regression where the new reader waits on the old load.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	current, err := manager.CurrentOwnerAccounts(ctx, row.ID, row.ConfigurationVersion, "openai")
+	close(release)
+	if firstErr := <-firstDone; firstErr != nil {
+		t.Fatalf("first read: %v", firstErr)
+	}
+	if err != nil || len(current) != 1 || current[0].ID != 2 {
+		t.Fatalf("read while old load is blocked = %+v, %v; want directory 2", current, err)
+	}
+
+	cached, err := manager.CurrentOwnerAccounts(t.Context(), row.ID, row.ConfigurationVersion, "openai")
+	if err != nil || len(cached) != 1 || cached[0].ID != 2 {
+		t.Fatalf("read after old load completed = %+v, %v; want cached directory 2", cached, err)
 	}
 }
 

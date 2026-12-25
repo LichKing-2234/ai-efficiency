@@ -309,7 +309,7 @@ type ownerAccountUpstream struct {
 	groupOps     map[int64]map[string]any
 	accountConc  map[string]any
 
-	subscriptions   []relay.UserSubscription
+	subscriptions   any // typed subscriptions or a wire fixture with missing fields
 	directoryStatus int
 
 	resetBlock  chan struct{}

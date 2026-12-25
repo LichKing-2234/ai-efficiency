@@ -251,21 +251,26 @@ func StableProtocolCapabilities(group Group) ProtocolCapabilities {
 }
 
 type UserSubscription struct {
-	ID                 int64      `json:"id"`
-	UserID             int64      `json:"user_id"`
-	GroupID            int64      `json:"group_id"`
-	Status             string     `json:"status"`
-	ExpiresAt          time.Time  `json:"expires_at"`
-	DailyUsageUSD      float64    `json:"daily_usage_usd"`
-	WeeklyUsageUSD     float64    `json:"weekly_usage_usd"`
-	MonthlyUsageUSD    float64    `json:"monthly_usage_usd"`
-	DailyResetAt       *time.Time `json:"daily_reset_at,omitempty"`
-	WeeklyResetAt      *time.Time `json:"weekly_reset_at,omitempty"`
-	MonthlyResetAt     *time.Time `json:"monthly_reset_at,omitempty"`
-	DailyWindowStart   *time.Time `json:"daily_window_start,omitempty"`
-	WeeklyWindowStart  *time.Time `json:"weekly_window_start,omitempty"`
-	MonthlyWindowStart *time.Time `json:"monthly_window_start,omitempty"`
-	Group              *Group     `json:"group,omitempty"`
+	ID              int64     `json:"id"`
+	UserID          int64     `json:"user_id"`
+	GroupID         int64     `json:"group_id"`
+	Status          string    `json:"status"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	DailyUsageUSD   float64   `json:"daily_usage_usd"`
+	WeeklyUsageUSD  float64   `json:"weekly_usage_usd"`
+	MonthlyUsageUSD float64   `json:"monthly_usage_usd"`
+	// Preserve the numeric fields used by existing usage reports. The reset
+	// picker also needs to distinguish missing Relay data from explicit zero.
+	DailyUsageMissing   bool       `json:"-"`
+	WeeklyUsageMissing  bool       `json:"-"`
+	MonthlyUsageMissing bool       `json:"-"`
+	DailyResetAt        *time.Time `json:"daily_reset_at,omitempty"`
+	WeeklyResetAt       *time.Time `json:"weekly_reset_at,omitempty"`
+	MonthlyResetAt      *time.Time `json:"monthly_reset_at,omitempty"`
+	DailyWindowStart    *time.Time `json:"daily_window_start,omitempty"`
+	WeeklyWindowStart   *time.Time `json:"weekly_window_start,omitempty"`
+	MonthlyWindowStart  *time.Time `json:"monthly_window_start,omitempty"`
+	Group               *Group     `json:"group,omitempty"`
 }
 
 // UserRelationship is one provider-directory identity with the complete

@@ -1359,9 +1359,9 @@ export interface QuotaResetOptionGroup {
   group_id: string
   group_name: string
   platform: string
-  daily_usage_usd: number
-  weekly_usage_usd: number
-  monthly_usage_usd: number
+  daily_usage_usd: number | null
+  weekly_usage_usd: number | null
+  monthly_usage_usd: number | null
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null

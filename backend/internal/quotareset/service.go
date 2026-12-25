@@ -1086,12 +1086,18 @@ func mapsToDepartmentPathEvidence(rawPaths []map[string]any) ([]DepartmentPathEv
 
 func subscriptionOption(subscription relay.UserSubscription) SubscriptionOption {
 	option := SubscriptionOption{
-		GroupID:         strconv.FormatInt(subscription.GroupID, 10),
-		GroupName:       subscriptionGroupName(subscription),
-		Platform:        subscriptionGroupPlatform(subscription),
-		DailyUsageUSD:   subscription.DailyUsageUSD,
-		WeeklyUsageUSD:  subscription.WeeklyUsageUSD,
-		MonthlyUsageUSD: subscription.MonthlyUsageUSD,
+		GroupID:   strconv.FormatInt(subscription.GroupID, 10),
+		GroupName: subscriptionGroupName(subscription),
+		Platform:  subscriptionGroupPlatform(subscription),
+	}
+	if !subscription.DailyUsageMissing {
+		option.DailyUsageUSD = &subscription.DailyUsageUSD
+	}
+	if !subscription.WeeklyUsageMissing {
+		option.WeeklyUsageUSD = &subscription.WeeklyUsageUSD
+	}
+	if !subscription.MonthlyUsageMissing {
+		option.MonthlyUsageUSD = &subscription.MonthlyUsageUSD
 	}
 	if subscription.Group != nil {
 		option.DailyLimitUSD = subscription.Group.DailyLimitUSD

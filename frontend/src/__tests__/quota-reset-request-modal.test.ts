@@ -111,9 +111,20 @@ describe('QuotaResetRequestModal', () => {
     expect(current).toContain('已用尽')
   })
 
+  it('distinguishes a fractional 80% boundary from a balance just below it', async () => {
+    const wrapper = await mountModal('zh-CN', [
+      { ...groups[0], daily_limit_usd: 12, daily_usage_usd: 9.6 },
+      { ...groups[0], group_id: '43', daily_limit_usd: 12, daily_usage_usd: 9.59 },
+    ])
+    await selectGroup(wrapper, '42')
+    expect(wrapper.find('[data-testid="quota-reset-sufficient"]').exists()).toBe(false)
+    await selectGroup(wrapper, '43')
+    expect(wrapper.find('[data-testid="quota-reset-sufficient"]').exists()).toBe(true)
+  })
+
   it('does not infer sufficient quota or a remaining balance when usage is unknown', async () => {
     const wrapper = await mountModal('en-US', [
-      { ...groups[0], daily_usage_usd: null as unknown as number },
+      { ...groups[0], daily_usage_usd: null },
     ])
     await selectGroup(wrapper, '42')
     expect(wrapper.find('[data-testid="quota-reset-sufficient"]').exists()).toBe(false)
