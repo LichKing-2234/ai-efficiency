@@ -174,7 +174,7 @@ Page loading follows these rules:
 - Pool Overview starts pool discovery only when opened and does not wait
   for representative discovery. Ranking and full-pool trend reads can
   finish independently. Member trends load on selection, initially for
-  up to three people. Switching between Token, cost and either share uses
+  up to three people. Switching between Token and cost uses
   the same series. Retry keeps successful series. Pool and date changes
   cancel previous requests. A scope rejection removes the entire result.
 - The backend coalesces concurrent pool lookups. It caches successful

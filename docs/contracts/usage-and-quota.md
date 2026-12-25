@@ -248,12 +248,12 @@ peer endpoints has been removed.
   current pool. Relay `/admin/dashboard/trend` receives the group and,
   for an individual, that person's Relay user ID. Unfiltered per-user
   trends and provider-wide prewarming cannot provide pool totals.
-- Token and cost shares use separate denominators for the entire pool,
-  including usage by former members. Ranking shares cover the selected
-  range. Chart shares use the corresponding hour or day. Search, pagination
-  and the selection of up to five chart lines never change the denominator.
-  A zero denominator has no percentage. Inconsistent buckets are left
-  blank until the underlying series agree. Ranking ties share rank.
+- Trends show Token counts and actual charges by hour or day. Users can
+  compare up to five members and toggle the pool total.
+- The ranking shows each member's Token and cost shares for the selected
+  range. Both denominators include all pool usage, including former members.
+  Search, pagination and chart selection leave these totals unchanged.
+  A zero denominator has no percentage. Ranking ties share rank.
 
 ### Representative overview
 
