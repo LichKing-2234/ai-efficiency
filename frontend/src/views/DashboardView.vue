@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { RouterView, useRoute } from 'vue-router'
+import { RouterView, useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import UserUsageDashboard from '@/components/user/usage/UserUsageDashboard.vue'
 import UsageCenterTabs from '@/components/user/usage/UsageCenterTabs.vue'
@@ -11,15 +11,16 @@ import { useI18n } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
+const router = useRouter()
 const { t } = useI18n()
 const auth = useAuthStore()
-const teamMode = ref<'loading' | 'representative' | 'peers' | 'accounts' | 'none' | 'error'>('loading')
-const hasManagedAccounts = ref(false)
-const hasTeamUsageScope = computed(() => ['representative', 'peers', 'accounts'].includes(teamMode.value))
+const teamMode = ref<'loading' | 'representative' | 'accounts' | 'none' | 'error'>('loading')
+const hasTeamUsageScope = computed(() => teamMode.value === 'representative' || teamMode.value === 'accounts')
 const hasOwnerAccountsScope = ref(false)
 const isMemberUsageRoute = computed(() => route.name === 'UsageMember')
 const isUsageCenterRoute = computed(() => route.matched.some((record) => record.name === 'Usage'))
 const activeTab = computed(() => {
+  if (route.name === 'UsagePools') return 'pools'
   if (route.name === 'UsageTeam') return 'team'
   if (route.name === 'UsageQuotaReset') return 'quota-reset'
   if (route.name === 'usage-accounts') return 'accounts'
@@ -30,7 +31,6 @@ let scopeRequest = 0
 async function discoverTeamAccess() {
   const request = ++scopeRequest
   teamMode.value = 'loading'
-  hasManagedAccounts.value = false
   try {
     const { data: scope } = (await getTeamUsageScope()).data
     if (request !== scopeRequest) return
@@ -38,17 +38,19 @@ async function discoverTeamAccess() {
       teamMode.value = 'representative'
       return
     }
-    // Members can read peer usage without waiting for account management.
-    const peers = scope?.can_view_peers === true
-    if (peers) teamMode.value = 'peers'
-    const accounts = await listTeamAccounts().catch(() => null)
+    const accounts = await listTeamAccounts()
     if (request !== scopeRequest) return
-    hasManagedAccounts.value = (accounts?.data?.data?.items?.length ?? 0) > 0
-    if (!peers) teamMode.value = hasManagedAccounts.value ? 'accounts' : 'none'
+    teamMode.value = (accounts.data.data?.items?.length ?? 0) > 0 ? 'accounts' : 'none'
   } catch {
     if (request === scopeRequest) teamMode.value = 'error'
   }
 }
+
+// Keep department links working for representatives and organization account
+// managers. Only replace old bookmarks after both permissions are known.
+watch([() => route.name, teamMode], ([name, mode]) => {
+  if (name === 'UsageTeam' && mode === 'none') void router.replace({ name: 'UsagePools' })
+})
 
 watch(isUsageCenterRoute, (active, _, onCleanup) => {
   if (!active) return
@@ -77,13 +79,12 @@ watch(isUsageCenterRoute, (active, _, onCleanup) => {
       <UsageCenterTabs :active="activeTab" :show-team="hasTeamUsageScope" :show-accounts="hasOwnerAccountsScope" show-quota-reset />
       <UserUsageDashboard v-if="route.name === 'Usage'" embedded home-mode />
       <template v-else-if="route.name === 'UsageTeam'">
-        <p v-if="teamMode === 'loading'" role="status" class="text-sm text-slate-500">{{ t('settings.loading') }}</p>
-        <ElAlert v-else-if="teamMode === 'error' || teamMode === 'none'" :closable="false" show-icon
-          :type="teamMode === 'error' ? 'warning' : 'info'"
-          :title="t(teamMode === 'error' ? 'teamUsage.unavailable' : 'teamUsage.noScope')">
+        <p v-if="teamMode === 'loading' || teamMode === 'none'" role="status" class="text-sm text-slate-500">{{ t('settings.loading') }}</p>
+        <ElAlert v-else-if="teamMode === 'error'" :closable="false" show-icon
+          type="warning" :title="t('teamUsage.unavailable')">
           <ElButton link type="primary" @click="discoverTeamAccess">{{ t('pagination.retry') }}</ElButton>
         </ElAlert>
-        <RouterView v-else :key="teamMode" :mode="teamMode" :manages-accounts="hasManagedAccounts" />
+        <RouterView v-else :key="teamMode" :mode="teamMode" />
       </template>
       <RouterView v-else />
     </div>

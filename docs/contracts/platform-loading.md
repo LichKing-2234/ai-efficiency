@@ -171,12 +171,19 @@ Page loading follows these rules:
   loading, success, empty, stale, and error states.
 - Each replaceable request branch has cancellation or a generation guard so an
   older response cannot overwrite a newer range, filter, route, or subject.
-- Team Overview waits for access discovery before starting either peer or
-  representative usage reads. Peer Token and Credits requests start together
-  only on that tab. A date change cancels both, and a scope rejection clears
-  both even if the sibling request succeeds later. Concurrent cold reads of
-  the same Relay directory share a bounded fetch, including failures.
-  Canceled callers can stop waiting without canceling other callers.
+- Pool Overview starts pool discovery only when opened and does not wait
+  for representative discovery. Ranking and full-pool trend reads can
+  finish independently. Member trends load on selection, initially for
+  up to three people. Switching between Token, cost and either share uses
+  the same series. Retry keeps successful series. Pool and date changes
+  cancel previous requests. A scope rejection removes the entire result.
+- The backend coalesces concurrent pool lookups. It caches successful
+  measurements for one minute by provider/version, group, date window,
+  granularity, timezone and subject. The cache does not grant access.
+  It limits simultaneous origin measurement requests to six per process.
+- Department Management waits for role discovery before requesting
+  representative data. Concurrent cold reads of the same Relay directory
+  share a bounded fetch. A canceled caller can stop waiting independently.
 - The personal usage dashboard imports only the organization account list for
   the team account visibility check. Team account actions, including Relay name
   sync, load with the account UI.

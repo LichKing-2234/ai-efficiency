@@ -1462,10 +1462,14 @@ func TestListUserSubscriptionsPreservesRenewalRelationshipFacts(t *testing.T) {
 	expiresAt := time.Date(2026, time.September, 1, 0, 0, 0, 0, time.UTC)
 	want := []relay.UserSubscription{{
 		ID: 71, UserID: 11, GroupID: 101, Status: "active", ExpiresAt: expiresAt,
+		StartsAt:          time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC),
 		DailyUsageMissing: true, WeeklyUsageMissing: true, MonthlyUsageMissing: true,
 	}}
 	if got := subscriptions; !cmp.Equal(got, want) {
 		t.Fatalf("subscriptions mismatch (-want +got):\n%s", cmp.Diff(want, got))
+	}
+	if raw, err := json.Marshal(subscriptions); err != nil || strings.Contains(string(raw), "starts_at") || strings.Contains(string(raw), "StartsAt") {
+		t.Fatalf("start date should stay internal, got %s (err %v)", raw, err)
 	}
 }
 

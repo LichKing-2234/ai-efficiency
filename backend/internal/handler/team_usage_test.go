@@ -57,9 +57,15 @@ func TestDeprecatedTeamUsageOverviewRouteIsRemoved(t *testing.T) {
 		t.Fatalf("deprecated route status = %d, want %d", recorder.Code, http.StatusNotFound)
 	}
 
+	for _, path := range []string{"/api/v1/user/team-usage/peers", "/api/v1/user/team-usage/peers/credits"} {
+		if _, ok := routes[http.MethodGet+" "+path]; ok {
+			t.Errorf("removed department sharing route %q is still registered", path)
+		}
+	}
 	for _, path := range []string{
-		"/api/v1/user/team-usage/peers",
-		"/api/v1/user/team-usage/peers/credits",
+		"/api/v1/user/pool-usage/pools",
+		"/api/v1/user/pool-usage/ranking",
+		"/api/v1/user/pool-usage/trend",
 		"/api/v1/user/team-usage/summary",
 		"/api/v1/user/team-usage/trend",
 		"/api/v1/user/team-usage/members",

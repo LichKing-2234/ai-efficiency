@@ -130,10 +130,8 @@ Every backend request preserves this order:
    currently authorized scope, and compose the existing scope origin and typed
    Team Usage lanes.
 
-The peer Token projection reads only selected-range totals for the authorized
-Relay IDs. On a miss it uses the exact user trend batch, cached by provider
-version, roster digest and window. The complete result is rejoined to the
-current local roster before release. Peer Credits use a separate source.
+Pool Overview uses separate group-filtered reads. These prewarmed
+per-user totals cover multiple pools and cannot answer a pool query.
 
 The reader is read-only: it owns no source-call limiter, lease, repair path, or
 manifest writer. Redis data contains usage facts, never representative grants.

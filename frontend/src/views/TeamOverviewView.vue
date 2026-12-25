@@ -17,10 +17,8 @@ import type { UsageRangeSelection } from '@/utils/usageRange'
 import { readUsageWindowPreference, writeUsageWindowPreference } from '@/utils/usageWindowPreference'
 import type { TeamCredits, TeamOverviewMember, TeamUsageMembersResponse, TeamUsageOverviewParams, TeamUsageSummaryResponse, TeamUsageTrendResponse } from '@/types'
 
-const PeerUsageOverview = defineAsyncComponent(() => import('@/components/team-usage/PeerUsageOverview.vue'))
 const props = withDefaults(defineProps<{
-  mode?: 'representative' | 'peers' | 'accounts'
-  managesAccounts?: boolean
+  mode?: 'representative' | 'accounts'
 }>(), { mode: 'representative' })
 
 const TeamOverviewMemberTrendChart = defineAsyncComponent(
@@ -44,7 +42,6 @@ const creditsError = ref(false)
 const membersError = ref<{ cursor: string | null; page: number } | null>(null)
 const hasFailedReads = computed(() => summaryError.value || trendError.value || creditsError.value || membersError.value != null)
 const rangeSelection = ref<UsageRangeSelection>(presetSelection(readUsageWindowPreference()))
-const peerParams = ref(buildOverviewParams(rangeSelection.value))
 let summaryRequestSeq = 0
 let creditsRequestSeq = 0
 let trendRequestSeq = 0
@@ -368,8 +365,7 @@ function buildOverviewParams(selection: UsageRangeSelection): TeamUsageOverviewP
 function handleRangeSelection(selection: UsageRangeSelection) {
   rangeSelection.value = selection
   if (selection.range !== 'custom') writeUsageWindowPreference(selection.range)
-  if (props.mode === 'peers') peerParams.value = buildOverviewParams(selection)
-  else if (props.mode === 'representative') loadOverview()
+  if (props.mode === 'representative') loadOverview()
 }
 
 function formatSummaryCost(value: number | null | undefined, unitLabel: string) {
@@ -388,7 +384,7 @@ onMounted(() => {
 
 <template>
   <div class="space-y-4">
-      <TeamAccountSection v-if="props.mode !== 'peers' || props.managesAccounts" />
+      <TeamAccountSection />
 
       <div v-if="props.mode !== 'accounts'" class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <UsageRangePicker
@@ -398,9 +394,8 @@ onMounted(() => {
         />
       </div>
 
-      <PeerUsageOverview v-if="props.mode === 'peers'" :params="peerParams" />
       <ElAlert
-        v-else-if="props.mode === 'representative' && scopeDenied"
+        v-if="props.mode === 'representative' && scopeDenied"
         type="info"
         :closable="false"
         show-icon

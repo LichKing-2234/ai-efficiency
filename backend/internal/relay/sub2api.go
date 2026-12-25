@@ -2591,6 +2591,7 @@ type sub2apiUserSubscription struct {
 	UserID             int64      `json:"user_id"`
 	GroupID            int64      `json:"group_id"`
 	Status             string     `json:"status"`
+	StartsAt           time.Time  `json:"starts_at"`
 	ExpiresAt          time.Time  `json:"expires_at"`
 	DailyUsageUSD      *float64   `json:"daily_usage_usd"`
 	WeeklyUsageUSD     *float64   `json:"weekly_usage_usd"`
@@ -2685,6 +2686,7 @@ func userSubscriptionFromSub2API(item sub2apiUserSubscription) UserSubscription 
 		UserID:             item.UserID,
 		GroupID:            item.GroupID,
 		Status:             item.Status,
+		StartsAt:           item.StartsAt,
 		ExpiresAt:          item.ExpiresAt,
 		DailyResetAt:       item.DailyResetAt,
 		WeeklyResetAt:      item.WeeklyResetAt,

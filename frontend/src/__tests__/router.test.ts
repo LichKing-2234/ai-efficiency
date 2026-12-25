@@ -151,15 +151,21 @@ describe('Router Guards', () => {
   it('includes canonical AI Usage Center routes in the router', () => {
     const usageRoute = router.getRoutes().find((route) => route.name === 'Usage')
     const memberUsageRoute = router.getRoutes().find((route) => route.name === 'UsageMember')
+    const poolUsageRoute = router.getRoutes().find((route) => route.name === 'UsagePools')
     const teamUsageRoute = router.getRoutes().find((route) => route.name === 'UsageTeam')
     const quotaResetRoute = router.getRoutes().find((route) => route.name === 'UsageQuotaReset')
     const ownerAccountsRoute = router.getRoutes().find((route) => route.name === 'usage-accounts')
     expect(usageRoute?.path).toBe('/usage')
     expect(memberUsageRoute?.path).toBe('/usage/members/:user_id')
+    expect(poolUsageRoute?.path).toBe('/usage/pools')
+    expect(poolUsageRoute?.meta.public).not.toBe(true)
+    expect(poolUsageRoute?.meta.requireAdmin).not.toBe(true)
+    expect(poolUsageRoute?.components?.default).toBeTypeOf('function')
     expect(teamUsageRoute?.path).toBe('/usage/team')
     expect(quotaResetRoute?.path).toBe('/usage/quota-reset')
     expect(ownerAccountsRoute?.path).toBe('/usage/accounts')
     expect(usageRoute?.children.map((child) => child.name)).toEqual([
+      'UsagePools',
       'UsageTeam',
       'UsageQuotaReset',
       'usage-accounts',
