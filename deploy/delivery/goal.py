@@ -57,17 +57,28 @@ def projections(ctx, records, *, ref=None, closing=None, added=()):
     return sources
 
 
+def projected_history(ctx, ref, claim, sources, closed_at=None):
+    """Keep loss cutoffs and irreversible exits distinct, regardless of batch order."""
+    observations = []
+    for source in sources:
+        if closed_at is not None and source.get("at", source["observed"]) > closed_at:
+            continue
+        observations.append(dict(source, ref=ref, at=source.get("at", claim["at"])))
+    if any(obs["state"] == "active" for obs in observations):
+        verify_proof(ctx, claim)
+    return observations
+
+
 def handed_over(ctx, records, ref):
     # A worker's own inbox does not receive another worker's worker_done.
     require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
     sources = projections(ctx, records, ref=ref).get(ref)
     require(sources, "goal-observation-unavailable")
-    ends = [o for o in sources if o["state"] != "active"]
-    if ends:
-        return min(ends, key=lambda o: (o["at"], o["observed"]))
-    latest = max(sources, key=lambda o: o["observed"])
-    require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
-    return latest
+    if all(o["state"] == "active" for o in sources):
+        latest = max(sources, key=lambda o: o["observed"])
+        require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
+        sources = [latest]
+    return projected_history(ctx, ref, records[ref], sources)
 
 
 def closing_observations(ctx, log, records, closed_at):
@@ -79,14 +90,7 @@ def closing_observations(ctx, log, records, closed_at):
         claim = records[ref]
         if claim["kind"] != "assigned":
             continue
-        for source in sources:
-            # A receipt can arrive after closure. Use its effective terminal
-            # clock. A later live sighting cannot create historical coverage.
-            if source.get("at", source["observed"]) > closed_at:
-                continue
-            if source["state"] == "active":
-                verify_proof(ctx, claim)
-            obs = dict(source, ref=ref, at=source.get("at", claim["at"]))
+        for obs in projected_history(ctx, ref, claim, sources, closed_at):
             if obs not in seen:
                 seen.append(obs)
     return sorted(seen, key=lambda o: (o["at"], o["state"] != "active"))
@@ -118,17 +122,13 @@ def refresh(ctx, log, records, unavailable):
                 loss = dict(ref=ref, state="lost", at=now_ms(), reason="missing-goal-proof")
                 append(log, "observation", loss)
                 seen.append(loss)
-    finished = {records[o["ref"]]["dispatchId"]: o for o in seen if o["state"] == "exited"}
-    claims = {ref: row for ref, row in records.items() if row["kind"] in facts.WORK
-              and last.get(ref, {}).get("state") != "exited"}
-    for ref, row in list(claims.items()):
-        if row["dispatchId"] in finished:
-            # A delayed attestation may fill in history for an old task. Use
-            # its original exit even if the terminal has since been reused.
-            observation = dict(finished[row["dispatchId"]], ref=ref)
-            append(log, "observation", observation)
-            seen.append(observation)
-            del claims[ref]
+    finished = {}
+    for obs in seen:
+        if obs["state"] in facts.ENDED:
+            dispatch = records[obs["ref"]]["dispatchId"]
+            if dispatch not in finished or obs["at"] < finished[dispatch]["at"]:
+                finished[dispatch] = obs
+    claims = {ref: row for ref, row in records.items() if row["kind"] in facts.WORK}
     if not claims:
         return seen
     delegated = "supervision" in ctx.config
@@ -147,33 +147,49 @@ def refresh(ctx, log, records, unavailable):
     current_tasks = {}
     for ref, row in claims.items():
         prev = last.get(ref)
+        dispatch = row["dispatchId"]
         try:
             require(delegated or rows is not None, "goal-task-list-unavailable")
             require(not (unavailable and row["kind"] == "wait"), "goal-listener-unavailable")
-            dispatch = row["dispatchId"]
             if delegated:
-                current_tasks[dispatch] = handed_over(ctx, records, ref)
-            elif dispatch not in current_tasks:
-                current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=handles.get(dispatch))
-            current = dict(current_tasks[dispatch])
-            if "identity" in current:
-                require(current["started"] <= row["at"]
-                        and identities.setdefault(dispatch, current["identity"]) == current["identity"],
-                        "changed-goal-dispatch")
-            if current["state"] == "active":
-                verify_proof(ctx, row)
-                current["at"] = row["at"]
-            require(row["at"] <= current["at"] <= now_ms(), "invalid-goal-exit")
+                readings = handed_over(ctx, records, ref)
+            else:
+                if dispatch not in current_tasks:
+                    current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=handles.get(dispatch))
+                current = dict(current_tasks[dispatch])
+                if current["state"] == "active":
+                    verify_proof(ctx, row)
+                    current["at"] = row["at"]
+                readings = [dict(current, ref=ref)]
+            for obs in readings:
+                if "identity" in obs:
+                    require(obs["started"] <= row["at"]
+                            and identities.setdefault(dispatch, obs["identity"]) == obs["identity"],
+                            "changed-goal-dispatch")
+                require(row["at"] <= obs["at"] <= now_ms(), "invalid-goal-exit")
         except READ_ERRORS as error:
             reason = error.reason if isinstance(error, Blocked) else "native-read-unavailable"
             state = "lost" if reason in facts.LOSSES else "unknown"
-            current = dict(state=state, at=now_ms(), reason=reason)
-        # Losing contact ends this attestation. A later read may recover an
-        # earlier exit, but an unchanged live appearance cannot renew a lease.
-        if prev:
-            if prev["state"] == "task-ended" and current["state"] != "exited":
+            readings = [dict(state=state, at=now_ms(), reason=reason, ref=ref)]
+        if len(readings) > 1:
+            # A loss may precede a permanent exit. Retain both bounds.
+            for obs in readings:
+                if obs not in seen:
+                    append(log, "observation", obs)
+                    seen.append(obs)
+            continue
+        current, = readings
+        # Recheck the original Dispatch even after exit. Only a verified
+        # earlier end can move it. Late attestations inherit the same bound.
+        end = finished.get(dispatch)
+        cutoff = current["state"] in facts.ENDED or facts.lost(current)
+        if end and (not cutoff or current["at"] >= end["at"]):
+            if prev and prev["state"] in facts.ENDED:
                 continue
-            if facts.lost(prev) and current["state"] not in facts.ENDED:
+            current = end
+        if prev:
+            if facts.lost(prev) and current["state"] not in facts.ENDED and (
+                    not facts.lost(current) or current["at"] >= prev["at"]):
                 continue
             if current["state"] == "unknown" and prev["state"] == "unknown" and current["reason"] == prev["reason"]:
                 continue
@@ -334,8 +350,10 @@ class Goal:
             for row in added.values():
                 if row.get("dispatchId") in ended:
                     require(row["at"] < ended[row["dispatchId"]], "closed-goal-dispatch")
-            records.update(added)
-            facts.cross_check(self.config, records)
+        records.update(added)
+        # Reopening an older journal must not ratify a conflicting verifier.
+        facts.cross_check(self.config, records)
+        if added:
             if any(row["kind"] == "observed" for row in added.values()):
                 projections(self, records, closing=closed_at, added=added)
             for row in records.values():
@@ -454,7 +472,9 @@ class Goal:
                 deadlines.append(state["expiry"])
             if "supervision" in self.config:
                 deadlines.append(self.config["supervision"]["until"])
-                deadlines.extend(o["fresh_until"] for o in observations if o.get("fresh_until", 0) > at)
+                latest = {o["ref"]: o for o in observations if "fresh_until" in o}
+                deadlines.extend(latest[ref]["fresh_until"] for ref in state["active"]
+                                 if ref in latest and latest[ref]["fresh_until"] > at)
             state["next_at"] = min(deadlines, default=None)
             append(log, "check", dict(event=event, state=state))
             action = due(state, attempts, at)

@@ -217,6 +217,66 @@ class Continuity(unittest.TestCase):
         self.assertEqual(self.check(900500)["issued"], ["owner"])
         self.assertEqual(self.events("observation")[-1]["state"], "lost")
 
+    def test_first_loss_fences_old_progress_but_not_verified_new_work(self):
+        work = self.worker(1)
+        row = frame(work[1])
+        endpoint = self.workers["ctx_1"][1]["observation"]
+
+        def progress(at):
+            return self.record("assigned", at, **{k: row[k] for k in (
+                "stage", "next", "session", "taskId", "dispatchId", "spec", "until")})
+
+        old, simultaneous, fresh = progress(100), progress(500), progress(900501)
+        endpoint["addressable"] = False
+        self.assertFalse(self.check(500, originals=[work])["can_return"])
+        self.assertEqual(self.events("observation")[-1]["state"], "lost")
+        endpoint["addressable"] = True
+        state = self.check(900499, originals=[simultaneous, old, work, old])
+        self.assertEqual((state["can_return"], state["gap_since"], state["issued"]),
+                         (False, START + 500, []))
+        self.assertEqual(self.check(900500, originals=[old])["issued"], ["owner"])
+        self.assertEqual(self.check(900501, originals=[fresh])["active"], [fresh[0]])
+        self.assertTrue(self.check(1800500, originals=[work, old])["can_return"])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_first_read_failure_does_not_fence_old_progress(self):
+        work = self.worker(1)
+        with patch.object(goal.native, "tasks", side_effect=OSError):
+            unknown = self.check(500, originals=[work])
+        self.assertTrue(unknown["indeterminate"])
+        self.assertIsNone(unknown["gap_since"])
+        self.assertTrue(self.check(900500, originals=[work])["can_return"])
+        self.assertFalse(self.sent)
+
+    def test_delayed_explicit_loss_fences_other_old_attestations(self):
+        work = self.worker(1)
+        self.check(0, originals=[work])
+        row = frame(work[1])
+        old = self.record("assigned", 100, **{k: row[k] for k in (
+            "stage", "next", "session", "taskId", "dispatchId", "spec", "until")})
+        loss = self.record("released", 500, ref=work[0], reason="lost")
+        state = self.check(900500, originals=[loss, old, loss])
+        self.assertEqual((state["can_return"], state["gap_since"], state["issued"]),
+                         (False, START + 500, ["owner"]))
+        self.assertEqual(self.check(1800500, originals=[old, work])["issued"], ["origin"])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_native_earlier_exit_only_for_the_same_verified_dispatch(self):
+        work = self.worker(1)
+        self.check(0, originals=[work])
+        self.exit(1, 500)
+        self.assertEqual(self.check(500)["gap_since"], START + 500)
+        self.exit(1, 200)
+        task, show = self.workers["ctx_1"]
+        for row, key, wrong in ((task, "created_by_run_generation", True),
+                                (task, "created_by_run_generation", 2),
+                                (show["worker"]["startOptions"]["runtime"], "model", "other")):
+            with self.subTest(key=key, wrong=wrong), patch.dict(row, {key: wrong}):
+                self.assertEqual(self.check(600)["gap_since"], START + 500)
+        self.assertEqual(self.check(601)["gap_since"], START + 200)
+        self.exit(1, 700)
+        self.assert_deadlines(200)
+
     def assert_deadlines(self, end):
         for level, delay in goal.native.LEVELS:
             self.assertEqual(self.check(end + delay - 1)["issued"], [])

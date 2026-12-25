@@ -38,6 +38,12 @@ def address(value):
     return value
 
 
+def independent_verifier(c, value):
+    seats = c.get("supervision", {}).get("seats", {}).values()
+    require(address(value) not in (c["coordinator"], c["owner"])
+            and all(value != seat["session"] for seat in seats), "non-independent-goal-receipt")
+
+
 def mandate(c):
     fields(c, "version location goal received_at target owner origin coordinator run generation binaries stages",
            "verifier supervision direct")
@@ -46,12 +52,12 @@ def mandate(c):
             and re.fullmatch(r"run_[a-z0-9_-]+", identifier(c["run"])), "invalid-goal")
     for name in ("owner", "origin", "coordinator"):
         address(c[name])
-    if "verifier" in c:
-        require(address(c["verifier"]) not in (c["coordinator"], c["owner"]), "non-independent-goal-receipt")
     digest(c["target"])
     digest(fields(c["binaries"], "orca")["orca"])
     if "supervision" in c:
         goal_access.validate(c)
+    if "verifier" in c:
+        independent_verifier(c, c["verifier"])
     if "direct" in c:
         goal_direct.command(c)
         require(c["origin"] != c["owner"] and c.get("supervision", {}).get("mode") != "receipt-test",
@@ -125,7 +131,7 @@ def validate(c, row, now):
     elif kind == "admitted":
         digest(row["order"])
     elif kind == "verifier-bound":
-        require(address(row["session"]) not in (c["coordinator"], c["owner"]), "non-independent-goal-receipt")
+        independent_verifier(c, row["session"])
     elif kind in CLOSED:
         require(row["target"] == c["target"], "wrong-goal-result")
 
@@ -137,6 +143,8 @@ def cross_check(c, facts):
     if "verifier" in c:
         verifiers.append((c["verifier"], c["received_at"]))
     require(len(verifiers) <= 1, "goal-verifier-changed")
+    if verifiers:
+        independent_verifier(c, verifiers[0][0])
     require(sum(row["kind"] == "direct" for row in facts.values()) <= 1, "duplicate-direct-operation")
     for row in facts.values():
         require(row["proof"] not in proofs, "reused-goal-proof")
@@ -183,16 +191,19 @@ def lost(obs):
 
 def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
-    ends, verified = {}, set()
+    ends, verified, losses = {}, set(), {}
     for ref, row in facts.items():
         if row["kind"] == "released":
             old = row["ref"]
             ends[old] = min(ends.get(old, row["at"]), row["at"])
-            if facts.get(old, {}).get("kind") == "direct":
+            claim = facts.get(old, {})
+            if claim.get("kind") in WORK and row["reason"] == "lost":
+                losses.setdefault(claim["dispatchId"], []).append(row["at"])
+            if claim.get("kind") == "direct":
                 # Ingestion verifies both the independently scoped process
                 # observation and its matching native wait result.
                 verified.add(old)
-    exited, losses, uncertain = {}, {}, set()
+    exited, uncertain = {}, set()
     for obs in observations:
         ref = obs["ref"]
         if obs["state"] == "unknown" or (obs["state"] == "lost" and not lost(obs)):
@@ -204,7 +215,9 @@ def windows(facts, observations):
             # The first terminal source closes work. A later original can
             # establish an earlier end, never resurrect an ended operation.
             exited[dispatch] = min(exited.get(dispatch, obs["at"]), obs["at"])
-        if lost(obs) and ref in verified and facts[ref]["kind"] in WORK:
+        # The first observation can already prove loss. A cutoff applies to
+        # all older attestations, even ones whose proof arrives afterwards.
+        if lost(obs) and facts[ref]["kind"] in WORK:
             losses.setdefault(facts[ref]["dispatchId"], []).append(obs["at"])
         if obs["state"] == "active" or obs["state"] in ENDED:
             verified.add(ref)

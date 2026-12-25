@@ -82,7 +82,8 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
     require(len(matches) == 1, "wrong-goal-task")
     task = matches[0]
     require(task["id"] == a["taskId"] and task["dispatch_id"] == a["dispatchId"]
-            and task["run_id"] == c["run"] and task["created_by_run_generation"] == c["generation"]
+            and task["run_id"] == c["run"] and type(task["created_by_run_generation"]) is int
+            and task["created_by_run_generation"] == c["generation"]
             and sha256(task["spec"].encode()) == a["spec"]
             and (not known_handle or fingerprint(task["assignee_handle"]) == known_handle),
             "wrong-goal-task")
@@ -175,6 +176,14 @@ def notify(ctx, attempt):
     if not isinstance(request, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request):
         request = None
     message = result.get("messageId")
+    if "message" in result:
+        # --full returns the message object. The short form can coexist
+        # with it, but conflicting identifiers cannot settle a write.
+        full = result["message"]
+        require(type(full) is dict and isinstance(full.get("id"), str) and full["id"]
+                and result.get("messageId", full["id"]) == full["id"],
+                "goal-notice-unknown", request=request, source=source)
+        message = full["id"]
     error = body.get("error") or result.get("error")
     status = result.get("status")
     code = (error.get("code") if type(error) is dict else error) or status
@@ -186,9 +195,11 @@ def notify(ctx, attempt):
             and not result.get("accepted") and not result.get("queued") and not result.get("delivered")
             and status not in ("accepted", "queued", "sent", "delivered")):
         raise Blocked("goal-notice-rejected", reason_code=code, request=request, source=source)
-    require(not reply.returncode and body.get("ok") is True and not error and isinstance(message, str)
+    require(not reply.returncode and body.get("ok") is True and body.get("error") is None
+            and result.get("error") is None and isinstance(message, str)
             and result.get("accepted", True) is True and not result.get("refused")
             and not result.get("rejected") and status in (None, "accepted", "queued", "sent", "delivered")
+            and type(result.get("queued", False)) is bool and (status != "queued" or result.get("queued", True))
             and body.get("messageId", message) == message and re.fullmatch(r"msg_[a-z0-9_-]+", message),
             "goal-notice-unknown", request=request, source=source)
     return dict(message=message, source=source, via="send", request=request,

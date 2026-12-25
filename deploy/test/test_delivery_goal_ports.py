@@ -136,6 +136,126 @@ class Ports(unittest.TestCase):
                 self.g.check(1, originals=[other, bad])
         self.assertEqual(self.g.events("facts"), [])
 
+    def exit_correction(self, *, revoked=False, fresh_until=2_500_000):
+        self.delegate()
+        work = self.g.worker(8)
+        task, show = self.g.workers["ctx_8"]
+
+        def project(at):
+            raw = access.project(self.c, work[1], task, show, START + at, START + fresh_until)
+            return self.evidence(raw, kind="observed", ref=work[0], at=START + at, by=actor(1))
+
+        self.assertTrue(self.g.check(1, originals=[work, project(1)])["covered"])
+
+        def end(at):
+            if revoked:
+                show["dispatch"]["capabilityRevokedAt"] = iso(START + at)
+            else:
+                self.g.exit(8, at)
+
+        end(500)
+        first = project(510)
+        end(200)
+        return first, project(600)
+
+    def test_ended_projection_freshness_does_not_retime_the_live_deadline(self):
+        first, earlier = self.exit_correction(fresh_until=1000)
+        self.g.check(510, originals=[first])
+        state = self.g.check(610, originals=[earlier])
+        self.assertEqual(state["next_at"], START + 900200)
+        self.g.assert_deadlines(200)
+
+    def test_earlier_revocation_retimes_the_same_gap(self):
+        first, earlier = self.exit_correction(revoked=True)
+        self.assertEqual(self.g.check(510, originals=[first])["gap_since"], START + 500)
+        self.assertEqual(self.g.check(610, originals=[earlier, first])["gap_since"], START + 200)
+        self.g.assert_deadlines(200)
+
+    def test_batched_revocation_cannot_hide_a_later_permanent_exit(self):
+        first, earlier = self.exit_correction(revoked=True)
+        ref = frame(first[1])["ref"]
+        work = self.g.events("facts")[0][ref]
+        self.g.exit(8, 550)
+        task, show = self.g.workers["ctx_8"]
+        raw = access.project(self.c, wire(work), task, show, START + 650, START + 2_500_000)
+        end = self.evidence(raw, kind="observed", ref=ref, at=START + 650, by=actor(1))
+        state = self.g.check(700, originals=[end, earlier, first])
+        self.assertEqual(state["gap_since"], START + 200)
+        renewal = self.g.worker(8, 710)
+        with self.assertRaisesRegex(Blocked, "closed-goal-dispatch"):
+            self.g.check(711, originals=[renewal])
+        self.g.assert_deadlines(200)
+
+    def test_earlier_exit_retimes_live_gap_across_batches_and_restart(self):
+        for batch in ("same", "reverse", "split", "earlier-first"):
+            with self.subTest(batch=batch):
+                port = Ports()
+                port.setUp()
+                try:
+                    first, earlier = port.exit_correction()
+                    if batch == "split":
+                        self.assertEqual(port.g.check(510, originals=[first])["gap_since"], START + 500)
+                    if batch == "earlier-first":
+                        port.g.check(600, originals=[earlier])
+                    records = [first, earlier] if batch == "same" else [earlier, first, earlier]
+                    state = port.g.check(900199, originals=records)
+                    self.assertEqual((state["gap_since"], state["next_at"]), (START + 200, START + 900200))
+                    port.g.assert_deadlines(200)
+                    self.assertFalse(port.g.check(1800500, originals=records)["issued"])
+                finally:
+                    port.doCleanups()
+
+    def test_earlier_exit_crosses_both_levels_and_does_not_replay(self):
+        first, earlier = self.exit_correction()
+        self.g.check(510, originals=[first])
+        self.assertEqual(self.g.check(1800200, originals=[earlier])["issued"], ["owner", "origin"])
+        self.assertFalse(self.g.check(1800500, originals=[first, earlier])["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_earlier_exit_keeps_spent_level_and_closed_audit(self):
+        first, earlier = self.exit_correction()
+        self.assertEqual(self.g.check(900500, originals=[first])["issued"], ["owner"])
+        attempt, = self.g.events("issue")
+        self.assertEqual(self.g.check(1800200, originals=[earlier])["issued"], ["origin"])
+        self.assertEqual(self.g.events("issue")[0], attempt)
+        close = self.g.record("cancelled", 1800300, target=self.c["target"])
+        state = self.g.check(1800300, originals=[close])
+        self.assertEqual((state["missed"], len(self.g.sent)), ([], 2))
+        self.assertEqual(self.g.check(1900000, originals=[earlier]), state)
+
+    def test_earlier_exit_at_closure_never_sends_overdue_notice(self):
+        first, earlier = self.exit_correction()
+        self.g.check(510, originals=[first])
+        close = self.g.record("entity-accepted", 1800200, target=self.c["target"])
+        state = self.g.check(1800500, originals=[earlier, close])
+        self.assertEqual([m["level"] for m in state["missed"]], ["owner"])
+        self.assertEqual(self.g.check(1900000, originals=[earlier, first]), state)
+        self.assertFalse(self.g.sent)
+
+    def test_observer_cannot_become_verifier_before_or_after_open(self):
+        del self.c["verifier"]
+        self.delegate()
+        with patch.dict(self.c, verifier=actor(11)), self.assertRaises(Blocked):
+            self.pin()
+            self.g.check(0)
+        self.pin()
+        self.g.check(0)
+        bind = self.g.record("verifier-bound", 1, session=actor(11), by=actor(3))
+        accept = self.g.record("entity-accepted", 2, by=actor(11), target=self.c["target"])
+        for items in ([bind], [bind, accept], [accept, bind, bind]):
+            with self.assertRaisesRegex(Blocked, "non-independent-goal-receipt"):
+                self.g.check(3, originals=items)
+            self.assertFalse(self.g.events("facts"))
+        good = self.g.record("verifier-bound", 4, session=actor(4), by=actor(3))
+        self.g.check(4, originals=[good, good])
+        with self.assertRaisesRegex(Blocked, "wrong-goal-original"):
+            self.g.check(5, originals=[accept])
+        real = self.g.record("entity-accepted", 6, target=self.c["target"])
+        state = self.g.check(6, originals=[real])
+        self.assertEqual(state["original"], real[0])
+        self.assertEqual(self.g.check(7, originals=[bind, accept]), state)
+        self.assertFalse(self.g.sent)
+
     def mail(self, n):
         sent = self.g.sent[n - 1]
         return dict(run_id="run_sample", type="question", id="msg_sample%d" % n,
@@ -630,6 +750,73 @@ class Ports(unittest.TestCase):
         self.assertEqual(notices["owner"]["due_at"], START + 900000)
         self.assertEqual(len(self.g.sent), 2)
         self.assertFalse(self.g.events("received"))
+
+    def test_full_send_reply_is_not_a_receiver_acknowledgement(self):
+        self.delegate("receipt-test")
+
+        def send(ctx, name, args, **kwargs):
+            if args[1] != "send":
+                return self.g.invoke(ctx, name, args, **kwargs)
+            self.assertEqual(args[-2:], ["--json", "--full"])
+            self.g.sent.append(args)
+            result = dict(message=self.mail(len(self.g.sent)))
+            if len(self.g.sent) == 2:
+                result.update(messageId="msg_sample2", status="queued")
+            return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
+
+        with patch.object(orca, "invoke", side_effect=send):
+            state = self.g.check(1800000)
+        self.assertEqual([n["status"] for n in state["notices"].values()], ["accepted", "queued"])
+        self.assertEqual([r["message"] for r in self.g.events("receipt")], ["msg_sample1", "msg_sample2"])
+        self.assertFalse(self.g.events("received"))
+        self.assertFalse(self.g.events("handled"))
+        self.g.received[:] = [self.mail(1)]
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(12)):
+            self.assertFalse(self.goal().receive("msg_sample1")["duplicate"])
+            self.assertFalse(self.goal().handle("msg_sample1")["duplicate"])
+        reopened = self.g.check(1800001)
+        self.assertEqual([n["status"] for n in reopened["notices"].values()], ["handled", "queued"])
+        self.assertFalse(reopened["issued"])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_ambiguous_full_send_never_retries_or_downgrades_to_refusal(self):
+        full = dict(id="msg_one")
+        for rc, ok, result in (
+                (0, True, dict(messageId="msg_other", message=full)),
+                (0, True, dict(messageId="msg_one", message={})),
+                (0, True, dict(messageId="msg_one", message="msg_one")),
+                (0, True, dict(message=dict(id=""))),
+                (0, True, dict(message=full, error="invalid")),
+                (0, True, dict(message=full, accepted=False)),
+                (0, True, dict(message=full, status="queued", queued=False)),
+                (0, True, {}),
+                (1, False, dict(message=full, error="recipient_busy")),
+                (1, True, dict(message=full))):
+            with self.subTest(rc=rc, ok=ok, result=result):
+                port = Ports()
+                port.setUp()
+                try:
+                    port.delegate("receipt-test")
+                    raw = wire(dict(ok=ok, result=result))
+
+                    def send(ctx, name, args, **kwargs):
+                        if args[1] != "send":
+                            return port.g.invoke(ctx, name, args, **kwargs)
+                        port.g.sent.append(args)
+                        return SimpleNamespace(returncode=rc, stdout=raw)
+
+                    with patch.object(orca, "invoke", side_effect=send):
+                        state = port.g.check(900000)
+                    self.assertEqual(len(state["unresolved"]), 1)
+                    self.assertEqual(port.g.events("unknown")[0]["source"], sha256(raw))
+                    self.assertFalse(state["rejected"])
+                    self.assertFalse(port.g.events("receipt"))
+                    reopened = port.g.check(900001)
+                    self.assertEqual(state["unresolved"], reopened["unresolved"])
+                    self.assertFalse(reopened["issued"])
+                    self.assertEqual(len(port.g.sent), 1)
+                finally:
+                    port.doCleanups()
 
     def test_clean_process_reopens_during_failed_read_and_late_completion(self):
         self.g.check(0, originals=[self.g.worker(1)])
