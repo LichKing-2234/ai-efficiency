@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import goal_facts as facts, goal_native as native, orca
+from . import goal_access as access, goal_direct as direct, goal_facts as facts, goal_native as native
 from .common import ROOT, Blocked, digest, fingerprint, require, sha256
 from .flow import directory, frame, raw_file
 from .journal import locked
@@ -38,6 +38,23 @@ def verify_proof(ctx, row):
     except OSError:
         raise Blocked("missing-goal-proof") from None
     require(proof and sha256(proof) == row["proof"], "missing-goal-proof")
+    return proof
+
+
+def handed_over(ctx, records, ref):
+    claim = records[ref]
+    # A worker's own inbox does not receive another worker's worker_done.
+    require(claim["kind"] == "assigned", "goal-listener-unavailable")
+    sources = [access.projected(ctx.config, entry, claim, verify_proof(ctx, entry))
+               for entry in records.values() if entry["kind"] == "observed" and entry["ref"] == ref]
+    require(sources, "goal-observation-unavailable")
+    require(len({o["identity"] for o in sources}) == 1, "changed-goal-dispatch")
+    ends = [o for o in sources if o["state"] != "active"]
+    if ends:
+        return min(ends, key=lambda o: (o["at"], o["observed"]))
+    latest = max(sources, key=lambda o: o["observed"])
+    require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
+    return latest
 
 
 def refresh(ctx, log, records, unavailable):
@@ -45,6 +62,20 @@ def refresh(ctx, log, records, unavailable):
     seen = history(log, "observation")
     last = {o["ref"]: o for o in seen}
     for ref, row in records.items():
+        if row["kind"] == "direct":
+            if row["until"] <= now_ms() or (ref in last and facts.lost(last[ref])):
+                continue
+            if any(r["kind"] == "released" and r["ref"] == ref for r in records.values()):
+                continue
+            try:
+                current = direct.observe(ctx.config, row, verify_proof(ctx, row))
+            except READ_ERRORS as error:
+                reason = error.reason if isinstance(error, Blocked) else "direct-read-unavailable"
+                current = dict(state="lost" if reason in facts.LOSSES else "unknown", at=now_ms(), reason=reason)
+            observation = dict(current, ref=ref)
+            if observation != last.get(ref):
+                append(log, "observation", observation)
+                seen.append(observation)
         if row["kind"] == "decision" and ref not in last and row["until"] > now_ms():
             try:
                 verify_proof(ctx, row)
@@ -65,24 +96,29 @@ def refresh(ctx, log, records, unavailable):
             del claims[ref]
     if not claims:
         return seen
-    try:
-        rows = native.tasks(ctx)
-    except READ_ERRORS:
-        rows = None
-    try:
-        done = native.exits(ctx, claims.values())
-    except READ_ERRORS:
-        done = None
+    delegated = "supervision" in ctx.config
+    rows = done = None
+    if not delegated:
+        try:
+            rows = native.tasks(ctx)
+        except READ_ERRORS:
+            pass
+        try:
+            done = native.exits(ctx, claims.values())
+        except READ_ERRORS:
+            pass
     identities = {records[o["ref"]]["dispatchId"]: o["identity"] for o in seen if "identity" in o}
     handles = {records[o["ref"]]["dispatchId"]: o["handle"] for o in seen if "handle" in o}
     current_tasks = {}
     for ref, row in claims.items():
         prev = last.get(ref)
         try:
-            require(rows is not None, "goal-task-list-unavailable")
+            require(delegated or rows is not None, "goal-task-list-unavailable")
             require(not (unavailable and row["kind"] == "wait"), "goal-listener-unavailable")
             dispatch = row["dispatchId"]
-            if dispatch not in current_tasks:
+            if delegated:
+                current_tasks[dispatch] = handed_over(ctx, records, ref)
+            elif dispatch not in current_tasks:
                 current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=handles.get(dispatch))
             current = dict(current_tasks[dispatch])
             if "identity" in current:
@@ -123,7 +159,35 @@ def pending(state, attempts):
 
 
 def accounted(log):
-    return {r["key"] for name in ("receipt", "foreground") for r in history(log, name)}
+    return {r["key"] for name in ("receipt", "foreground", "rejected", "received", "suppressed")
+            for r in history(log, name)}
+
+
+def accounting(log, state, closed_at=None):
+    """Return private, replayable per-level facts, including missed deadlines at closure."""
+    attempts = history(log, "issue")
+    notices = {a["key"]: dict(level=a["level"], issued_at=a["issued_at"], gap_since=a["gap_since"],
+                              status="unknown", due_at=(a["gap_since"] + dict(native.LEVELS)[a["level"]]
+                                                        if a["level"] != "blocked" else None)) for a in attempts}
+    for e in log.events:
+        name, row = e["action"], e["data"]
+        if name not in ("foreground", "unknown", "rejected", "receipt", "received", "handled", "suppressed"):
+            continue
+        n = notices[row["key"]]
+        n[name] = dict(row, observed_at=e["at"])
+        n["status"] = name
+        if name == "receipt":
+            n["status"] = "inbox" if row["via"] == "inbox" else "queued" if row.get("queued") else "accepted"
+    gaps = list(state["gaps"])
+    if closed_at is not None and state["gap_since"] is not None:
+        gaps.append((state["gap_since"], closed_at))
+    missed = [dict(level=level, gap_since=start, due_at=start + delay, ended_at=end)
+              for start, end in gaps for level, delay in native.LEVELS
+              if start + delay < end and not any(a["level"] == level and start <= a["issued_at"] < end
+                                                  and notices[a["key"]]["status"] != "suppressed"
+                                                  for a in attempts)]
+    return dict(notices=notices, missed=missed, unresolved=sorted(notices.keys() - accounted(log)),
+                rejected=sorted(k for k, n in notices.items() if n["status"] == "rejected"))
 
 
 def due(state, attempts, at):
@@ -143,9 +207,11 @@ def summary(state):
     # Keep identities, evidence and dispatch keys out of the CLI response.
     keys = ("closed", "can_return", "gap_since", "covered", "indeterminate", "next_at", "issued", "foreground", "wake")
     result = {k: state[k] for k in keys if k in state}
+    result.update(unknown_notices=len(state["unresolved"]), refused_notices=len(state["rejected"]),
+                  missed=[item["level"] for item in state["missed"]])
     if state["closed"] is None:
         plan = state["plan"]
-        result.update(available=plan["available"], recovery=plan["recovery"], unknown_notices=len(state["unresolved"]),
+        result.update(available=plan["available"], recovery=plan["recovery"],
                       blocked=[{k: v[k] for k in ("stage", "condition", "reason")}
                                for v in plan["blocked"].values()])
     return result
@@ -156,6 +222,7 @@ class Goal:
 
     def __init__(self, root, anchor):
         self.root, self.anchor = Path(root), digest(anchor)
+        self.cancel = self.root / "cancelled.original"
         require(self.root.is_absolute() and self.root.resolve(strict=True) == self.root
                 and not self.root.is_relative_to(ROOT.parent.parent), "unsafe-goal-root")
         self.last = None
@@ -171,18 +238,19 @@ class Goal:
                 and c["received_at"] <= now_ms(), "wrong-goal-mandate")
 
     @contextmanager
-    def journal(self):
+    def journal(self, role="observer"):
         # Serialize creation, observations, final recheck and at most one send.
         # Never hold either lock while waiting for a future wake.
         fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.verify()
-            orca.binding(self)
+            access.bind(self, role, now_ms)
             path = self.root / "continuity"
             create = not path.exists()
             marker = self.root / "enrolled"
             require(not create or not marker.exists(), "missing-goal-history")
+            require(not create or role == "observer", "missing-goal-history")
             with locked(path, create=create) as log:
                 if create:
                     append(log, "entrusted", self.anchor)
@@ -207,18 +275,52 @@ class Goal:
                 continue
             row = frame(raw)
             facts.validate(self.config, row, now_ms())
-            verify_proof(self, row)
+            proof = verify_proof(self, row)
+            if row["kind"] == "direct":
+                direct.validate(self.config, row, proof)
+            if self.config.get("supervision", {}).get("mode") == "receipt-test":
+                require(row["kind"] == "cancelled", "invalid-receipt-probe")
             added[anchor] = row
         if added:
-            ended = {records[o["ref"]]["dispatchId"]: o["at"] for o in history(log, "observation")
-                     if o["state"] in facts.ENDED}
+            ended = {}
+            for o in history(log, "observation"):
+                if o["state"] in facts.ENDED:
+                    dispatch = records[o["ref"]]["dispatchId"]
+                    ended[dispatch] = min(ended.get(dispatch, o["at"]), o["at"])
             for row in added.values():
                 if row.get("dispatchId") in ended:
                     require(row["at"] < ended[row["dispatchId"]], "closed-goal-dispatch")
             records.update(added)
             facts.cross_check(self.config, records)
+            for row in added.values():
+                if row["kind"] == "observed":
+                    access.projected(self.config, row, records[row["ref"]], verify_proof(self, row))
+            for row in records.values():
+                if row["kind"] == "released" and records.get(row["ref"], {}).get("kind") == "direct":
+                    direct.check_exit(verify_proof(self, records[row["ref"]]), row, verify_proof(self, row))
             append(log, "facts", added)
         return records
+
+    def retain_cancel(self, originals):
+        # A second authorized caller cannot take the journal lock across an
+        # in-flight send. Retain an independently verifiable stop without
+        # acknowledging it, replacing another fact, or borrowing a sender.
+        for anchor, raw in originals:
+            require(sha256(raw) == digest(anchor), "wrong-goal-original")
+            row = frame(raw)
+            if row["kind"] != "cancelled":
+                continue
+            self.verify()
+            access.bind(self, "observer", now_ms)
+            facts.validate(self.config, row, now_ms())
+            verify_proof(self, row)
+            put(self.cancel, raw)
+
+    def before_send(self):
+        # This is the last local observation, not a transaction with Orca.
+        grant = self.config.get("supervision")
+        if os.path.lexists(self.cancel) or (grant and now_ms() >= grant["until"]):
+            raise Blocked("goal-send-suppressed")
 
     def resolve(self, log, attempts, checked):
         receipts = accounted(log)
@@ -242,17 +344,20 @@ class Goal:
                 result = native.reconcile(self, a)
             except READ_ERRORS:
                 continue
-            append(log, "receipt", dict(result, key=key))
+            if not any(r["message"] == result["message"] for r in history(log, "receipt") + history(log, "received")):
+                append(log, "receipt", dict(result, key=key))
 
     def issue(self, log, state, action, checked):
         level, scope = action
         c = self.config
-        recipient = c["origin" if level == "origin" else "owner"]
+        recipient, sender = access.route(c, level)
         key = fingerprint([c["goal"], level, scope])
         self.verify()
-        orca.binding(self)
+        access.bind(self, "observer", now_ms)
         attempt = dict(level=level, key=key, goal=c["goal"], to=recipient, issued_at=now_ms(), plan=state["plan"],
-                       gap_since=state["gap_since"])
+                       gap_since=state["gap_since"], **sender)
+        if sender:
+            require(attempt["issued_at"] < c["supervision"]["until"], "expired-goal-delegation")
         append(log, "issue", attempt)
         checked.add(key)
         if recipient == c["coordinator"]:
@@ -263,22 +368,38 @@ class Goal:
         try:
             result = native.notify(self, attempt)
         except READ_ERRORS as error:
-            request = error.details.get("request") if isinstance(error, Blocked) else None
-            append(log, "unknown", dict(key=key, request=request))
+            if isinstance(error, Blocked) and error.reason == "goal-send-suppressed":
+                append(log, "suppressed", dict(key=key))
+                return level
+            details = error.details if isinstance(error, Blocked) else {}
+            rejected = isinstance(error, Blocked) and error.reason == "goal-notice-rejected"
+            append(log, "rejected" if rejected else "unknown", dict(
+                key=key, request=details.get("request"), source=details.get("source"),
+                reason=details.get("reason_code") if rejected else "send-unconfirmed"))
             return level
-        append(log, "receipt", dict(result, key=key))
+        if any(r["message"] == result["message"] for r in history(log, "receipt") + history(log, "received")):
+            append(log, "unknown", dict(key=key, request=result.get("request"), source=result["source"],
+                                        reason="reused-message"))
+        else:
+            append(log, "receipt", dict(result, key=key))
         return level
 
     def tick(self, event, originals, checked, unavailable):
         with self.journal() as log:
+            if os.path.lexists(self.cancel):
+                raw = raw_file(self.cancel)
+                require(frame(raw)["kind"] == "cancelled", "invalid-goal-stop")
+                originals = (*originals, (sha256(raw), raw))
             records = self.ingest(log, originals)
+            attempts = history(log, "issue")
+            self.resolve(log, attempts, checked)
             terminal = [(k, v) for k, v in records.items() if v["kind"] in facts.CLOSED]
             if terminal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
                 verify_proof(self, row)
-                return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head), None
-            attempts = history(log, "issue")
-            self.resolve(log, attempts, checked)
+                final = facts.replay(self.config, records, history(log, "observation"), row["at"])
+                return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
+                            **accounting(log, final, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
             state = facts.replay(self.config, records, observations, at)
@@ -287,11 +408,50 @@ class Goal:
             deadlines = [t for _, t in pending(state, attempts)]
             if state["expiry"] is not None:
                 deadlines.append(state["expiry"])
+            if "supervision" in self.config:
+                deadlines.append(self.config["supervision"]["until"])
+                deadlines.extend(o["fresh_until"] for o in observations if o.get("fresh_until", 0) > at)
             state["next_at"] = min(deadlines, default=None)
             append(log, "check", dict(event=event, state=state))
             action = due(state, attempts, at)
             sent = self.issue(log, state, action, checked) if action else None
+            state.update(accounting(log, state))
             return dict(state, closed=None, head=log.head), sent
+
+    def receive(self, message):
+        """Only a pinned test recipient may prove arrival from its own native mailbox."""
+        role = access.recipient(self.config)
+        with self.journal(role) as log:
+            prior = [r for r in history(log, "received") if r["message"] == message]
+            if prior:
+                require(len(prior) == 1 and prior[0]["level"] == role, "wrong-goal-recipient")
+                return dict(prior[0], duplicate=True)
+            row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms())
+            key = row["key"]
+            require(not any(r["key"] == key for r in history(log, "received") + history(log, "rejected"))
+                    and all((r["message"] == message) == (r["key"] == key) for r in history(log, "receipt")),
+                    "conflicting-goal-receipt")
+            row["at"] = now_ms()
+            require(row["at"] < self.config["supervision"]["until"], "expired-goal-delegation")
+            append(log, "received", row)
+            return dict(row, duplicate=False)
+
+    def handle(self, message):
+        """Consume only the local test prompt. Never acknowledge or reply to Orca mail."""
+        role = access.recipient(self.config)
+        with self.journal(role) as log:
+            found = [r for r in history(log, "received") if r["message"] == message and r["level"] == role]
+            require(len(found) == 1, "unverified-goal-message")
+            row = found[0]
+            previous = [r for r in history(log, "handled") if r["key"] == row["key"]]
+            if previous:
+                return dict(previous[0], duplicate=True)
+            closed = any(r["kind"] in facts.CLOSED for batch in history(log, "facts") for r in batch.values())
+            result = dict(message=message, key=row["key"], level=role, at=now_ms(), original=fingerprint(row),
+                          event="closed-no-action" if closed else "receipt-checked")
+            require(result["at"] < self.config["supervision"]["until"], "expired-goal-delegation")
+            append(log, "handled", result)
+            return dict(result, duplicate=False)
 
     def attach(self, ctx):
         """Join an already admitted controller. Never infer admission from a wake."""
@@ -333,7 +493,13 @@ class Goal:
         issued, checked = [], set()
         wake = None
         while True:
-            state, level = self.tick(event, originals, checked, wake == "listener-unavailable")
+            originals = tuple(originals)
+            try:
+                state, level = self.tick(event, originals, checked, wake == "listener-unavailable")
+            except Blocked as error:
+                if error.reason == "goal-busy" and originals:
+                    self.retain_cancel(originals)
+                raise
             originals = ()
             if level:
                 issued.append(level)
@@ -341,8 +507,10 @@ class Goal:
                 # and re-read actual coverage before considering the next one.
                 event = "resume"
                 continue
-            foreground = [l for l in issued
-                          if self.config["origin" if l == "origin" else "owner"] == self.config["coordinator"]]
+            foreground = [l for l in issued if "supervision" not in self.config
+                          and self.config["origin" if l == "origin" else "owner"] == self.config["coordinator"]]
+            if state.get("indeterminate") and not wake:
+                wake = "read-original"
             result = dict(state, issued=issued, foreground=foreground, wake=wake,
                           can_return=state["closed"] is not None or state["covered"])
             if state["next_at"] is not None and state["next_at"] <= now_ms():

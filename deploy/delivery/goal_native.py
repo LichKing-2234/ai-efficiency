@@ -49,7 +49,32 @@ def exits(ctx, claims):
     return done
 
 
-def inspect(ctx, rows, done, assignment, *, known_handle=None):
+def worker_identity(c, a, handle, show):
+    d, w, r = show["dispatch"], show["worker"], show["terminalResource"]
+    runtime = w["startOptions"]["runtime"]
+    require(d["runId"] == c["run"] and d["id"] == w["dispatchId"] == a["dispatchId"]
+            and d["taskId"] == a["taskId"] and show["coordinatedFrom"] is None
+            and d["hostScope"] == {"kind": "local", "hostId": "local"}
+            and d["processIncarnation"] == r["endpointIncarnation"] == "structured:" + session(a["session"])
+            and d["assigneeHandle"] == handle == w["agentTerminalHandle"] == r["terminalHandle"]
+            and r["worktreeId"] == w["worktreeId"]
+            and runtime["source"] == "admitted" and isinstance(runtime["model"], str)
+            and runtime["model"] not in ("", "auto", "default", "unknown"), "wrong-goal-dispatch")
+    return fingerprint([d["processIncarnation"], d["assigneeHandle"], d["dispatchedAt"],
+                        w["worktreeId"], runtime["model"], runtime["effort"]])
+
+
+def live(show):
+    d, w, r, obs = show["dispatch"], show["worker"], show["terminalResource"], show["observation"]
+    require(d["status"] == "dispatched" and not d.get("completedAt") and r["ownerDispatchId"] == d["id"]
+            and r["ownershipState"] == "owned" and r["releaseState"] == "not_requested"
+            and obs["exactWorker"] is obs["addressable"] is True and obs["status"] == "live"
+            and w["state"] == "ready" and w["stage"] == "input_accepted"
+            and not d.get("terminationReason") and not d.get("capabilityRevokedAt")
+            and not show.get("handedOnTo"), "goal-worker-unavailable")
+
+
+def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
     """Only an independently scoped, exact business Dispatch can occupy an interval."""
     c, a = ctx.config, assignment
     matches = [r for r in rows if r.get("id") == a["taskId"] or r.get("dispatch_id") == a["dispatchId"]]
@@ -69,26 +94,15 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None):
                      source=fingerprint([a["spec"], task["id"], task["dispatch_id"],
                                          task["assignee_handle"], task["status"], task_clock]))
     try:
-        show = orca.call(ctx, "worker-show", "--dispatch", a["dispatchId"])
+        show = original if original is not None else orca.call(ctx, "worker-show", "--dispatch", a["dispatchId"])
     except (Blocked, OSError, ValueError, KeyError, TypeError):
         # Terminal handles are not session IDs. Only reuse a previously
         # verified mapping if the Dispatch itself is no longer readable.
         if ended and known_handle:
             return ended
         raise
-    d, w, r = show["dispatch"], show["worker"], show["terminalResource"]
-    runtime = w["startOptions"]["runtime"]
-    require(d["runId"] == c["run"] and d["id"] == w["dispatchId"] == a["dispatchId"]
-            and d["taskId"] == a["taskId"] and show["coordinatedFrom"] is None
-            and d["hostScope"] == {"kind": "local", "hostId": "local"}
-            and d["processIncarnation"] == r["endpointIncarnation"] == "structured:" + session(a["session"])
-            and d["assigneeHandle"] == task["assignee_handle"] == w["agentTerminalHandle"] == r["terminalHandle"]
-            and r["worktreeId"] == w["worktreeId"]
-            and runtime["source"] == "admitted" and isinstance(runtime["model"], str)
-            and runtime["model"] not in ("", "auto", "default", "unknown"), "wrong-goal-dispatch")
-    # Only retain projections, not specs, messages, paths or worker output.
-    identity = fingerprint([d["processIncarnation"], d["assigneeHandle"], d["dispatchedAt"],
-                            w["worktreeId"], runtime["model"], runtime["effort"]])
+    d = show["dispatch"]
+    identity = worker_identity(c, a, task["assignee_handle"], show)
     projection = dict(show, dispatch=dict(d, completedAt=d.get("completedAt")))
     proof = dict(source=fingerprint([a["spec"], orca.mapping(projection), task["status"], task_clock]),
                  identity=identity, started=milliseconds(d["dispatchedAt"]), handle=fingerprint(d["assigneeHandle"]))
@@ -105,19 +119,16 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None):
         return dict(proof, state="lost", at=milliseconds(clock), clock=clock, reason="goal-capability-revoked")
     require(done is not None and done_ref is None and not task_clock and task["status"] != "completed"
             and d["status"] != "completed", "goal-exit-clock-unavailable")
-    obs = show["observation"]
-    require(d["status"] == task["status"] == "dispatched" and r["ownerDispatchId"] == d["id"]
-            and r["ownershipState"] == "owned" and r["releaseState"] == "not_requested"
-            and obs["exactWorker"] is obs["addressable"] is True and obs["status"] == "live"
-            and w["state"] == "ready" and w["stage"] == "input_accepted"
-            and not d.get("terminationReason") and not d.get("capabilityRevokedAt")
-            and not show.get("handedOnTo"), "goal-worker-unavailable")
+    require(task["status"] == "dispatched", "goal-worker-unavailable")
+    live(show)
     return dict(proof, state="active")
 
 
 def listen(ctx, delay):
     # Never consume another reader's mail. Mail content cannot add evidence.
-    result = orca.call(ctx, "check", "--run", ctx.config["run"], "--peek", "--wait",
+    grant = ctx.config.get("supervision")
+    target = ("--dispatch", grant["seats"]["observer"]["dispatchId"]) if grant else ("--run", ctx.config["run"])
+    result = orca.call(ctx, "check", *target, "--peek", "--wait",
                        "--types", WAKE, "--timeout-ms", str(delay), timeout=delay / 1000 + 10)
     require(type(result.get("messages")) is list, "goal-listener-unavailable")
     return bool(result["messages"])
@@ -125,6 +136,9 @@ def listen(ctx, delay):
 
 def notice(attempt):
     level, key, plan = attempt["level"], attempt["key"], attempt["plan"]
+    if attempt.get("mode") == "receipt-test":
+        return ("AE isolated receipt check", f"Receipt check only. No assignment or authorization. "
+                f"Goal {attempt['goal']}. Level {level}. Issued {attempt['issued_at']}. Reference {key}.")
     subject = {"owner": "AE goal needs its owner", "origin": "AE goal still needs attention",
                "blocked": "AE independent work and return path"}[level]
     steps = ", ".join(plan["available"]) or "none"
@@ -143,19 +157,42 @@ def notify(ctx, attempt):
     # A question can wake an existing addressee. Never queue a follow-up for a
     # settled worker. An accepted send is not a delivery or an acknowledgement.
     argv = ["orchestration", "send", "--environment", "local", "--run", ctx.config["run"],
-            "--from", ctx.config["coordinator"], "--to", attempt["to"], "--type", "question",
+            "--from", attempt.get("sender", ctx.config["coordinator"]), "--to", attempt["to"], "--type", "question",
             "--delivery", "immediate", "--priority", "high" if attempt["level"] == "origin" else "normal",
             "--subject", subject, "--body", body, "--json", "--full"]
-    reply = orca.invoke(ctx, "orca", argv, timeout=30)
-    body = decode(reply.stdout)
+    ctx.before_send()
+    reply = orca.invoke(ctx, "orca", argv, timeout=30, issue=ctx.before_send)
+    source = sha256(reply.stdout)
+    try:
+        body = decode(reply.stdout)
+    except (Blocked, ValueError, RecursionError):
+        raise Blocked("goal-notice-unknown", source=source) from None
+    require(type(body) is dict and type(body.get("result") or {}) is dict, "goal-notice-unknown", source=source)
     result = body.get("result") or {}
     request = body.get("requestId") or result.get("requestId")
+    require(not (body.get("requestId") and result.get("requestId") and body["requestId"] != result["requestId"]),
+            "goal-notice-unknown", source=source)
     if not isinstance(request, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request):
         request = None
     message = result.get("messageId")
-    require(not reply.returncode and body.get("ok") is True and isinstance(message, str)
-            and re.fullmatch(r"msg_[a-z0-9_-]+", message), "goal-notice-unknown", request=request)
-    return dict(message=message, source=sha256(reply.stdout), via="send")
+    error = body.get("error") or result.get("error")
+    status = result.get("status")
+    code = (error.get("code") if type(error) is dict else error) or status
+    if type(code) is str:
+        code = code.lower().replace("-", "_").replace(" ", "_")
+    refused = code in ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
+                       "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied")
+    if (reply.returncode and body.get("ok") is False and refused and not message and not body.get("messageId")
+            and not result.get("accepted") and not result.get("queued") and not result.get("delivered")
+            and status not in ("accepted", "queued", "sent", "delivered")):
+        raise Blocked("goal-notice-rejected", reason_code=code, request=request, source=source)
+    require(not reply.returncode and body.get("ok") is True and not error and isinstance(message, str)
+            and result.get("accepted", True) is True and not result.get("refused")
+            and not result.get("rejected") and status in (None, "accepted", "queued", "sent", "delivered")
+            and body.get("messageId", message) == message and re.fullmatch(r"msg_[a-z0-9_-]+", message),
+            "goal-notice-unknown", request=request, source=source)
+    return dict(message=message, source=source, via="send", request=request,
+                queued=result.get("queued") is True or status == "queued")
 
 
 def request_status(ctx, request):
@@ -168,6 +205,8 @@ def request_status(ctx, request):
 def reconcile(ctx, attempt):
     """A lost result can only be matched inside the original Run. Absence proves nothing."""
     c = ctx.config
+    # Workers cannot consult the Run's mail or another Dispatch's inbox.
+    require("supervision" not in c, "goal-notice-unknown")
     data = orca.call(ctx, "inbox", "--run", c["run"], "--limit", "100")
     subject, body = notice(attempt)
     rows = [m for m in data["messages"] if m.get("run_id") == c["run"] and m.get("type") == "question"

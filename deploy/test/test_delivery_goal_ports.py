@@ -1,0 +1,485 @@
+"""Synthetic native ports. No live mailbox, owner process, Run or order."""
+import os
+import subprocess
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import test_delivery_goal as sample
+from delivery import goal, goal_access as access, goal_direct as direct, orca
+from delivery.common import Blocked, sha256
+from delivery.flow import frame, wire
+
+START, actor, iso = sample.START, sample.actor, sample.iso
+
+
+class Ports(unittest.TestCase):
+    def setUp(self):
+        self.g = sample.Continuity()
+        self.addCleanup(self.g.doCleanups)
+        self.g.setUp()
+        self.c = self.g.config
+
+    def pin(self):
+        raw = wire(self.c)
+        (self.g.root / "mandate.json").write_bytes(raw)
+        self.g.anchor = sha256(raw)
+
+    def delegate(self, mode="original"):
+        seats = {}
+        self.c["owner"] = self.c["coordinator"]
+        for i, role in enumerate(("observer", "owner", "origin") if mode == "receipt-test" else ("observer",), 1):
+            self.g.worker(i)
+            task, show = self.g.workers["ctx_%d" % i]
+            seats[role] = access.seat(self.c, role, actor(i + 10), dict(id="run_sample", consumer_generation=1),
+                                     task, show)
+        self.c["supervision"] = dict(mode=mode, at=START, until=START + 3_000_000, seats=seats,
+                                      **{k: self.c[k] for k in ("goal", "target", "coordinator")})
+        self.pin()
+        os.environ["ORCA_AGENT_SESSION_ID"] = actor(11)
+        return seats
+
+    def evidence(self, raw, **values):
+        path = self.g.root / "proofs" / sha256(raw)[7:]
+        if not path.exists():
+            sample.store(path, raw)
+        body = wire(dict(goal=self.c["goal"], proof=sha256(raw), **values))
+        return sha256(body), body
+
+    def goal(self):
+        return goal.Goal(self.g.root, self.g.anchor)
+
+    def test_delegated_caller_checks_self_not_coordinator(self):
+        self.delegate()
+        result = self.g.check(1_800_000)
+        self.assertEqual(result["issued"], ["owner", "origin"])
+        self.assertEqual(result["foreground"], [])
+        self.assertEqual([a[a.index("--to") + 1] for a in self.g.sent], ["run:run_sample", actor(3)])
+        for args in self.g.sent:
+            self.assertEqual(args[args.index("--from") + 1], actor(11))
+            self.assertEqual(args[args.index("--delivery") + 1], "immediate")
+            self.assertNotIn("--item", args)
+        self.assertEqual({v for v, _, _ in self.g.calls}, {"send", "worker-show", "dispatch-show"})
+
+    def test_worker_listener_never_consumes_coordinator_mail(self):
+        self.delegate()
+        self.g.listen = lambda delay: dict(messages=[dict(type="question")])
+        self.assertEqual(self.g.check(1, wait_ms=500)["wake"], "unread")
+        args, = [args for verb, args, _ in self.g.calls if verb == "check"]
+        self.assertEqual(args[:4], ("--dispatch", "ctx_1", "--peek", "--wait"))
+        self.assertNotIn("--run", args)
+
+    def test_refuse_impersonation_unapproved_replacement_and_expiry(self):
+        self.delegate()
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(1)), self.assertRaises(Blocked):
+            self.g.check(900000)
+        with patch.dict(self.g.workers["ctx_1"][0], created_by_run_generation=2), self.assertRaisesRegex(
+                Blocked, "wrong-goal-membership"):
+            self.g.check(900000)
+        show = self.g.workers["ctx_1"][1]
+        for area, key, wrong in (("dispatch", "runId", "run_other"), ("dispatch", "taskId", "task_2"),
+                                 ("dispatch", "assigneeHandle", "structworker_other"),
+                                 ("dispatch", "processIncarnation", "structured:other"),
+                                 ("dispatch", "capabilityRevokedAt", iso(START + 5)),
+                                 ("observation", "addressable", False),
+                                 ("terminalResource", "ownerDispatchId", "ctx_2")):
+            with self.subTest(key=key), patch.dict(show[area], {key: wrong}), self.assertRaises(Blocked):
+                self.g.check(900000)
+        with self.assertRaisesRegex(Blocked, "wrong-goal-delegation"):
+            self.g.check(3_000_000)
+        self.assertFalse(self.g.sent)
+
+    def test_wrong_generation_role_or_recipient_cannot_be_used(self):
+        seats = self.delegate("receipt-test")
+        for key, value in (("generation", 2), ("role", "owner"), ("session", actor(1)),
+                           ("dispatchId", "ctx_1"), ("taskId", "task_2")):
+            with self.subTest(key=key), patch.dict(seats["origin"], {key: value}), self.assertRaises(Blocked):
+                self.pin()
+                self.g.check(900000)
+        self.assertFalse(self.g.sent)
+
+    def test_delegate_only_uses_minimal_coordinator_evidence(self):
+        self.delegate()
+        work = self.g.worker(8)
+        task, show = self.g.workers["ctx_8"]
+
+        def projection(at, until):
+            raw = access.project(self.c, work[1], task, show, START + at, START + until)
+            self.assertNotIn(task["spec"].encode(), raw)
+            return self.evidence(raw, kind="observed", by=actor(1), at=START + at, ref=work[0])
+        active = projection(1, 10)
+        self.assertTrue(self.g.check(1, originals=[active, work])["can_return"])
+        self.assertTrue(self.g.check(10)["indeterminate"])
+        self.g.exit(8, 150)
+        end = projection(200, 220)
+        self.assertEqual(self.g.check(200, originals=[end, active])["gap_since"], START + 150)
+        self.g.assert_deadlines(150)
+        for verb, args, _ in self.g.calls:
+            self.assertIn(verb, ("dispatch-show", "worker-show", "send"))
+            if verb == "dispatch-show":
+                self.assertEqual(args, ("--task", "task_1"))
+            if verb == "worker-show":
+                self.assertEqual(args, ("--dispatch", "ctx_1"))
+
+    def test_delegate_and_wrong_projection_cannot_be_work(self):
+        self.delegate()
+        work = self.g.worker(1)
+        with self.assertRaisesRegex(Blocked, "supervision-is-not-work"):
+            self.g.check(0, originals=[work])
+        other = self.g.worker(8)
+        task, show = self.g.workers["ctx_8"]
+        raw = access.project(self.c, other[1], task, show, START, START + 10)
+        for by, bad in ((actor(11), raw), (actor(1), wire(dict(frame(raw), generation=2)))):
+            bad = self.evidence(bad, kind="observed", at=START, ref=other[0], by=by)
+            with self.assertRaises(Blocked):
+                self.g.check(1, originals=[other, bad])
+        self.assertEqual(self.g.events("facts"), [])
+
+    def mail(self, n):
+        sent = self.g.sent[n - 1]
+        return dict(run_id="run_sample", type="question", id="msg_sample%d" % n,
+                    created_at=iso(self.g.now), from_handle=actor(11), to_handle=sent[sent.index("--to") + 1],
+                    subject=sent[sent.index("--subject") + 1], body=sent[sent.index("--body") + 1])
+
+    def test_two_test_seats_receive_and_process_once_even_on_reopen(self):
+        self.delegate("receipt-test")
+        result = self.g.check(1_800_000)
+        self.assertEqual({n["status"] for n in result["notices"].values()}, {"accepted"})
+        self.assertFalse(self.g.events("received"))
+        self.assertFalse(self.g.events("handled"))
+        for n, level in enumerate(("owner", "origin"), 1):
+            row = self.mail(n)
+            self.assertEqual(row["to_handle"], "dispatch:ctx_%d" % (n + 1))
+            self.assertIn(level, row["body"])
+            self.g.listen = lambda delay: dict(messages=[])
+            self.g.received[:] = [row]
+            original = self.g.native
+
+            def only_mine(ctx, verb, *args, **kwargs):
+                if verb == "check":
+                    self.assertEqual(args, ("--dispatch", "ctx_%d" % (n + 1), "--all", "--types", "question"))
+                    return dict(messages=self.g.received)
+                self.assertIn(verb, ("dispatch-show", "worker-show"))
+                self.assertEqual(args[1], ("ctx_%d" if verb == "worker-show" else "task_%d") % (n + 1))
+                return original(ctx, verb, *args, **kwargs)
+            with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(n + 11)), patch.object(
+                    self.g, "native", side_effect=only_mine):
+                with self.assertRaisesRegex(Blocked, "unverified-goal-message"):
+                    self.goal().handle(row["id"])
+                for duplicate in (False, True):
+                    receipt = self.goal().receive(row["id"])
+                    self.assertEqual((receipt["level"], receipt["duplicate"]), (level, duplicate))
+                    self.assertEqual(self.goal().handle(row["id"])["duplicate"], duplicate)
+        self.assertEqual(len(self.g.events("received")), 2)
+        self.assertEqual(len(self.g.events("handled")), 2)
+        self.assertEqual(self.g.check(1_800_001)["issued"], [])
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_reject_wrong_or_ambiguous_message(self):
+        self.delegate("receipt-test")
+        self.g.check(900000)
+        actual = self.mail(1)
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(12)):
+            for change in (dict(id="msg_drift"), dict(run_id="run_other"), dict(from_handle=actor(1)),
+                           dict(to_handle="dispatch:ctx_3"), dict(body=actual["body"].replace("owner", "origin")),
+                           dict(created_at=iso(self.g.now - 1)), dict(created_at=iso(self.g.now + 1)),
+                           dict(body=actual["body"][:-2]), dict(type="status"), dict(subject="different")):
+                self.g.received[:] = [dict(actual, **change)]
+                with self.subTest(change=change), self.assertRaises(Blocked):
+                    self.goal().receive(actual["id"])
+            self.g.received[:] = [actual, actual]
+            with self.assertRaises(Blocked):
+                self.goal().receive(actual["id"])
+        self.assertFalse(self.g.events("received"))
+        self.assertFalse(self.g.events("handled"))
+
+    def test_busy_unknown_and_late_cancellation_cannot_turn_into_success(self):
+        self.delegate("receipt-test")
+        calls = []
+
+        def send(ctx, name, args, **kwargs):
+            if args[1] == "send":
+                calls.append(args)
+                if len(calls) == 1:
+                    return SimpleNamespace(returncode=1, stdout=wire(dict(ok=False, error=dict(code="recipient_busy"))))
+                raise Blocked("native-read-unavailable")
+            return self.g.invoke(ctx, name, args, **kwargs)
+        with patch.object(orca, "invoke", side_effect=send):
+            first = self.g.check(1_800_000)
+            self.assertEqual(len(first["rejected"]), 1)
+            self.assertEqual(len(first["unresolved"]), 1)
+            self.assertFalse(self.g.check(1_800_001)["issued"])
+            cancel = self.g.record("cancelled", 1_800_002, target=self.c["target"])
+            closed = self.g.check(2_000_000, originals=[cancel])
+            self.assertEqual(closed["notices"], first["notices"])
+            self.assertEqual(closed["unresolved"], first["unresolved"])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual([a[a.index("--to") + 1] for a in calls], ["dispatch:ctx_2", "dispatch:ctx_3"])
+            self.assertFalse(self.g.events("receipt"))
+            self.assertFalse(any(v == "inbox" for v, _, _ in self.g.calls))
+
+    def test_terminal_missed_deadlines_exclude_simultaneous_cancellation(self):
+        self.g.check(0)
+        close = self.g.record("cancelled", 1_800_000, target=self.c["target"])
+        result = self.g.check(2_000_000, originals=[close])
+        self.assertEqual(result["missed"], [dict(level="owner", gap_since=START, due_at=START + 900000,
+                                                ended_at=START + 1_800_000)])
+        self.assertEqual(self.g.check(3_000_000)["missed"], result["missed"])
+        self.assertFalse(self.g.sent)
+
+    def test_already_enqueued_cannot_be_retracted_after_cancel(self):
+        self.delegate("receipt-test")
+        cancel = self.g.record("cancelled", 900000, target=self.c["target"])
+        invoke = self.g.native
+
+        def after_enqueue(ctx, verb, *args, **kwargs):
+            result = invoke(ctx, verb, *args, **kwargs)
+            if verb == "send":
+                with self.assertRaisesRegex(Blocked, "goal-busy"):
+                    self.g.check(900000, originals=[cancel])
+            return result
+        with patch.object(self.g, "native", side_effect=after_enqueue):
+            self.g.check(900000)
+        state = self.g.check(900000, originals=[cancel])
+        self.assertEqual(state["closed"], "cancelled")
+        self.assertEqual([n["status"] for n in state["notices"].values()], ["accepted"])
+        self.assertFalse(self.g.check(1_900_000)["issued"])
+        self.assertEqual(len(self.g.sent), 1)
+
+    def test_concurrent_cancel_before_adapter_handoff_suppresses_both_levels(self):
+        self.delegate("receipt-test")
+        cancel = self.g.record("cancelled", 1_800_000, target=self.c["target"])
+
+        def adapter(ctx, name, args, **kwargs):
+            if args[1] == "send":
+                with self.assertRaisesRegex(Blocked, "goal-busy"):
+                    self.g.check(1_800_000, originals=[cancel])
+                kwargs["issue"]()  # final hook before subprocess.run
+                self.fail("send after cancellation")
+            return self.g.invoke(ctx, name, args, **kwargs)
+        with patch.object(orca, "invoke", side_effect=adapter):
+            state = self.g.check(1_800_000)
+        self.assertEqual(state["closed"], "cancelled")
+        self.assertEqual([n["status"] for n in state["notices"].values()], ["suppressed"])
+        self.assertEqual([n["level"] for n in state["missed"]], ["owner"])
+        self.assertFalse(self.g.check(1_800_001)["issued"])
+        self.assertFalse(self.g.sent)
+
+    def test_untrusted_cancel_cannot_suppress_at_contention(self):
+        self.delegate("receipt-test")
+        bad = self.g.record("cancelled", 1, target=self.c["target"], by=actor(11))
+        self.g.check(1)
+        with self.goal().journal(), self.assertRaisesRegex(Blocked, "wrong-goal-original"):
+            self.g.check(1, originals=[bad])
+        self.assertFalse(self.goal().cancel.exists())
+        self.assertEqual(self.g.check(900000)["issued"], ["owner"])
+
+    def test_ambiguous_result_can_be_resolved_by_only_the_exact_receiver(self):
+        self.delegate("receipt-test")
+
+        def ambiguous(ctx, name, args, **kwargs):
+            if args[1] == "send":
+                self.g.sent.append(args)
+                return SimpleNamespace(returncode=1, stdout=wire(dict(ok=False, error=dict(code="busy"),
+                                                      result=dict(messageId="msg_sample1"))))
+            return self.g.invoke(ctx, name, args, **kwargs)
+        with patch.object(orca, "invoke", side_effect=ambiguous):
+            result = self.g.check(900000)
+        self.assertEqual(len(result["unresolved"]), 1)
+        self.assertFalse(result["rejected"])
+        actual = self.mail(1)
+        self.g.received[:] = [actual]
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(12)):
+            self.goal().receive(actual["id"])
+        cancel = self.g.record("cancelled", 900001, target=self.c["target"])
+        self.assertFalse(self.g.check(900001, originals=[cancel])["unresolved"])
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(12)):
+            self.assertEqual(self.goal().handle(actual["id"])["event"], "closed-no-action")
+        self.assertEqual(len(self.g.sent), 1)
+
+    def prepare_direct(self, until=1000):
+        self.c["direct"] = dict(stage="check", next="inspect", until=START + until, subject=dict(
+            commit="1" * 40, tree="2" * 40, tool=sample.sha("tool"), criteria=sample.sha("criteria")))
+        self.pin()
+        child = Mock(spec=subprocess.Popen)
+        child.pid = 777
+        child.args = direct.command(self.c)
+        child.poll.return_value = None
+        return child
+
+    def ps(self, child, **values):
+        row = f"{os.getuid()} Tue Nov 14 22:13:20 2023 S {' '.join(child.args)}\n"
+        fields = dict(returncode=0, stdout=row.encode(), stderr=b"")
+        return SimpleNamespace(**dict(fields, **values))
+
+    def owner_original(self, child):
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(2)), patch.object(
+                direct.time, "time_ns", return_value=START * 1_000_000):
+            raw = direct.capture(self.c, child)
+        return self.evidence(raw, kind="direct", at=START, stage="check", next="inspect", by=actor(3),
+                             until=self.c["direct"]["until"])
+
+    def owner_exit(self, child, work, ms, code=0):
+        start = (self.g.root / "proofs" / frame(work[1])["proof"][7:]).read_bytes()
+        child.poll.return_value = code
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(2)), patch.object(
+                direct.time, "time_ns", return_value=(START + ms) * 1_000_000):
+            raw = direct.finish(self.c, child, start)
+        return self.evidence(raw, kind="released", ref=work[0], reason="failed" if code else "exited",
+                             at=START + ms, by=actor(2))
+
+    def test_direct_owner_no_subdispatch_exact_deadline_and_restart(self):
+        child = self.prepare_direct()
+        with patch.object(direct.subprocess, "run", return_value=self.ps(child)) as ps:
+            work = self.owner_original(child)
+            self.assertTrue(self.g.check(0, originals=[work])["covered"])
+            self.assertTrue(self.g.check(999)["can_return"])
+            self.assertEqual(self.g.check(1000)["gap_since"], START + 1000)
+            self.g.assert_deadlines(1000)
+            for args, _ in ps.call_args_list:
+                self.assertEqual(args[0][:4], ["/bin/ps", "-ww", "-p", "777"])
+        self.assertFalse(any(v == "worker-show" for v, _, _ in self.g.calls))
+
+    def test_direct_loss_and_late_exit_keep_the_original_end(self):
+        child = self.prepare_direct()
+        with patch.object(direct.subprocess, "run", return_value=self.ps(child)) as ps:
+            work = self.owner_original(child)
+            self.g.check(0, originals=[work])
+            ps.side_effect = OSError("unavailable")
+            self.assertTrue(self.g.check(100)["indeterminate"])
+            ps.side_effect = None
+            ps.return_value = self.ps(child, returncode=1, stdout=b"")
+            self.assertEqual(self.g.check(200)["gap_since"], START + 200)
+            ps.return_value = self.ps(child)
+            self.assertFalse(self.g.check(300)["covered"])
+            end = self.owner_exit(child, work, 150)
+            self.assertEqual(self.g.check(400, originals=[end])["gap_since"], START + 150)
+            self.g.assert_deadlines(150)
+
+    def test_direct_late_paired_exit_never_requires_a_live_process_again(self):
+        child = self.prepare_direct()
+        with patch.object(direct.subprocess, "run", return_value=self.ps(child)):
+            work = self.owner_original(child)
+        fake = self.g.record("released", 100, ref=work[0], reason="exited")
+        with self.assertRaisesRegex(Blocked, "wrong-direct-exit"):
+            self.g.check(200, originals=[work, fake])
+        end = self.owner_exit(child, work, 150, code=1)
+        with patch.object(direct, "inspect", side_effect=AssertionError("no live process")):
+            self.assertEqual(self.g.check(1200, originals=[end, work])["gap_since"], START + 150)
+            self.g.assert_deadlines(150)
+
+    def test_expiry_during_caller_read_does_not_allow_a_write(self):
+        self.delegate()
+        original = self.g.native
+
+        def crossing(ctx, verb, *args, **kwargs):
+            result = original(ctx, verb, *args, **kwargs)
+            if verb == "worker-show":
+                self.g.now = START + 3_000_000
+            return result
+        with patch.object(self.g, "native", side_effect=crossing), self.assertRaisesRegex(
+                Blocked, "expired-goal-delegation"):
+            self.g.check(2_999_999)
+        self.assertFalse(self.g.sent)
+
+    def test_direct_must_be_the_approved_owner_action(self):
+        child = self.prepare_direct()
+        with self.assertRaisesRegex(Blocked, "wrong-direct-owner"):
+            direct.capture(self.c, child)
+        with patch.object(direct.subprocess, "run", return_value=self.ps(child)) as ps:
+            work = self.owner_original(child)
+            for change in (dict(by=actor(2)), dict(next="elsewhere"), dict(until=START + 3000)):
+                raw = wire(dict(frame(work[1]), **change))
+                with self.assertRaises(Blocked):
+                    self.g.check(0, originals=[(sha256(raw), raw)])
+            with self.assertRaises(Blocked):
+                self.g.check(0, originals=[self.g.record("direct", by=actor(3), stage="check", next="inspect",
+                                                          until=START + 1000)])
+            child.args[2:] = ["monitor", "status"]
+            with self.assertRaisesRegex(Blocked, "wrong-direct-owner"):
+                self.owner_original(child)
+            ps.return_value = self.ps(child)
+            self.assertFalse(self.g.check(0, originals=[work])["can_return"])
+            self.assertEqual(self.g.check(900000)["issued"], ["owner"])
+
+    def test_direct_pid_reuse_and_stopped_process_never_renew(self):
+        child = self.prepare_direct()
+        with patch.object(direct.subprocess, "run", return_value=self.ps(child)) as ps:
+            work = self.owner_original(child)
+            self.g.check(0, originals=[work])
+            ps.return_value = self.ps(child, stdout=self.ps(child).stdout.replace(b"22:13:20", b"22:13:21"))
+            self.assertEqual(self.g.check(250)["gap_since"], START + 250)
+            ps.return_value = self.ps(child)
+            self.assertFalse(self.g.check(300)["can_return"])
+            ps.return_value = self.ps(child, stdout=self.ps(child).stdout.replace(b" S ", b" T "))
+            with self.assertRaisesRegex(Blocked, "direct-process-changed"):
+                direct.inspect(child.pid, child.args)
+
+    def test_queued_message_is_not_receipt_and_reused_id_is_unknown(self):
+        self.delegate("receipt-test")
+
+        def duplicate(ctx, name, args, **kwargs):
+            if args[1] == "send":
+                self.g.sent.append(args)
+                return SimpleNamespace(returncode=0, stdout=wire(dict(
+                    ok=True, result=dict(messageId="msg_once", status="queued"))))
+            return self.g.invoke(ctx, name, args, **kwargs)
+        with patch.object(orca, "invoke", side_effect=duplicate):
+            result = self.g.check(1_800_000)
+            self.assertFalse(self.g.check(1_800_001)["issued"])
+        notices = {n["level"]: n for n in result["notices"].values()}
+        self.assertEqual(notices["owner"]["status"], "queued")
+        self.assertEqual(notices["origin"]["status"], "unknown")
+        self.assertEqual(notices["origin"]["unknown"]["reason"], "reused-message")
+        self.assertEqual(notices["owner"]["due_at"], START + 900000)
+        self.assertEqual(len(self.g.sent), 2)
+        self.assertFalse(self.g.events("received"))
+
+    def test_clean_process_reopens_during_failed_read_and_late_completion(self):
+        self.g.check(0, originals=[self.g.worker(1)])
+        child = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+from delivery import goal, orca
+from delivery.flow import frame, wire
+root = Path(sys.argv[2])
+now = int(sys.argv[4])
+goal.now_ms = lambda: now
+task,show = frame((root / "work").read_bytes())["originals"]
+def invoke(ctx, name, args, **kw):
+    verb = args[1]
+    if verb == "run-current":
+        data = dict(run=dict(id="run_sample", consumer_generation=1))
+    elif verb == "task-list":
+        if sys.argv[5] == "offline":
+            raise OSError("no observation")
+        data = dict(runId="run_sample",tasks=[task])
+    elif verb == "worker-show":
+        data = show
+    elif verb == "send":
+        with (root / "effects").open("a") as out:
+            out.write(str(now) + "\\n")
+        data = dict(messageId="msg_" + str(now))
+    else:
+        assert verb == "inbox"
+        data = dict(messages=[])
+    return SimpleNamespace(returncode=0,stdout=wire(dict(ok=True,result=data)))
+orca.invoke = invoke
+result = goal.Goal(root,sys.argv[3]).check("resume")
+sys.stdout.buffer.write(wire(dict(issued=result["issued"])))
+"""
+        self.g.exit(1, 150)
+        sample.store(self.g.root / "work", wire(dict(originals=self.g.workers["ctx_1"])))
+        for ms, expect in ((100, []), (200, []), (900100, []), (900150, ["owner"]),
+                           (1800100, []), (1800150, ["origin"]), (1800150, [])):
+            result = subprocess.run([sys.executable, "-IBS", "-c", child, str(sample.DEPLOY), str(self.g.root),
+                                     self.g.anchor, str(START + ms), "offline" if ms == 100 else "online"],
+                                    env=dict(HOME=str(self.g.root), ORCA_AGENT_SESSION_ID=actor(1)),
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(frame(result.stdout)["issued"], expect)
+        self.assertEqual((self.g.root / "effects").read_text().splitlines(),
+                         [str(START + 900150), str(START + 1800150)])

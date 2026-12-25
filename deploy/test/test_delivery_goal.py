@@ -72,9 +72,22 @@ class Continuity(unittest.TestCase):
             return dict(runId=self.config["run"], tasks=[t for t, _ in self.workers.values()])
         if verb == "worker-show":
             return self.workers[args[1]][1]
+        if verb == "dispatch-show":
+            task, show = next((t, s) for t, s in self.workers.values() if t["id"] == args[1])
+            d = show["dispatch"]
+            return dict(dispatch=dict(
+                run_id=task["run_id"], consumer_generation=task["created_by_run_generation"],
+                id=d["id"], task_id=task["id"], assignee_handle=task["assignee_handle"],
+                host_scope=wire(d["hostScope"]).decode().strip(), process_incarnation=d["processIncarnation"],
+                creator_orca_session_id=self.config["coordinator"].split(":")[1],
+                assignee_orca_session_id=d["processIncarnation"].split(":")[1],
+                dispatched_at=d["dispatchedAt"], status=d["status"], completed_at=d["completedAt"],
+                capability_revoked_at=d.get("capabilityRevokedAt"), termination_reason=d.get("terminationReason")))
         if verb == "inbox":
             return dict(messages=self.received)
         if verb == "check":
+            if "--all" in args:
+                return dict(messages=self.received)
             return self.listen(int(args[args.index("--timeout-ms") + 1]))
         if verb == "send":
             self.sent.append(args)
@@ -95,7 +108,7 @@ class Continuity(unittest.TestCase):
         self.assertEqual([a[a.index("--to") + 1] for a in self.sent], [actor(2), actor(3)])
 
     def record(self, kind, ms=0, **values):
-        by = {"entity-accepted": actor(4), "cancelled": actor(3)}.get(kind, actor(2))
+        by = {"entity-accepted": actor(4), "cancelled": actor(3)}.get(kind, self.config["owner"])
         body = dict(goal=self.config["goal"], kind=kind, at=START + ms, by=by)
         body.update(values)
         proof = b"independent synthetic original " + wire(body)
@@ -220,6 +233,7 @@ class Continuity(unittest.TestCase):
             state = self.check(100)
         self.assertFalse(state["can_return"])
         self.assertTrue(state["indeterminate"])
+        self.assertEqual(state["wake"], "read-original")
         self.assertIsNone(state["gap_since"])
         self.assertEqual(self.events("observation")[-1]["state"], "unknown")
         return work
