@@ -72,6 +72,31 @@ describe('QuotaResetRequestModal', () => {
     expect(wrapper.emitted('submit')).toBeUndefined()
   })
 
+  it('keeps a reason typed before choosing and comparing limited groups', async () => {
+    const wrapper = await mountModal()
+    const draft = '  More quota for an integration build  '
+    await wrapper.get('textarea').setValue(draft)
+    await wrapper.get('[data-testid="quota-reset-submit"]').trigger('click')
+    expect(wrapper.text()).toContain('Access group is required')
+
+    await selectGroup(wrapper, '42')
+    expect(wrapper.text()).not.toContain('Access group is required')
+    expect(wrapper.get('textarea').element.value).toBe(draft)
+    await selectGroup(wrapper, '43')
+    expect(wrapper.get('textarea').element.value).toBe(draft)
+    await wrapper.get('[data-testid="quota-reset-submit"]').trigger('click')
+    expect(wrapper.emitted('submit')).toEqual([[{ group_id: '43', reason: draft.trim() }]])
+  })
+
+  it('discards a prefilled draft when the first choice is an unlimited group', async () => {
+    const wrapper = await mountModal('en-US', [groups[0], { ...groups[1], weekly_limit_usd: null }])
+    await wrapper.get('textarea').setValue('Draft before selecting a group')
+    await selectGroup(wrapper, '43')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    await selectGroup(wrapper, '42')
+    expect(wrapper.get('textarea').element.value).toBe('')
+  })
+
   it('compares limits before selection and shows remaining amounts without blocking a request', async () => {
     const wrapper = await mountModal()
     await wrapper.get('[data-testid="quota-reset-group-select"]').trigger('click')
