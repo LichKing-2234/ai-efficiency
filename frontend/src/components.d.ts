@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    AccountConfigDifference: typeof import('./components/admin/AccountConfigDifference.vue')['default']
     AccountQuotaPanel: typeof import('./components/admin/AccountQuotaPanel.vue')['default']
     ActivityAnalytics: typeof import('./components/activity/ActivityAnalytics.vue')['default']
     ActivityDateRange: typeof import('./components/activity/ActivityDateRange.vue')['default']

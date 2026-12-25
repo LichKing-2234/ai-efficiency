@@ -465,6 +465,7 @@ func TestAdminUsersListSubscriptionOptions(t *testing.T) {
 		groups: []relay.Group{
 			{ID: 42, Name: "Group Alpha", Platform: "openai", SubscriptionType: "subscription"},
 			{ID: 43, Name: "Group Beta", Platform: "anthropic", SubscriptionType: "standard"},
+			{ID: 44, Name: "Group Gamma", Platform: "composite", SubscriptionType: "standard"},
 		},
 	}
 	handler := NewAdminUsersHandler(client, adminUsersTestEncryptionKey, adminUsersProviderResolverFunc(func(_ context.Context, providerID int) (relay.Provider, error) {
@@ -510,6 +511,19 @@ func TestAdminUsersListSubscriptionOptions(t *testing.T) {
 	}
 	if got := resp.Data.Providers[0].Groups[0]; got.GroupID != "42" || got.GroupName != "Group Alpha" || got.Platform != "openai" || got.SubscriptionType != "subscription" {
 		t.Fatalf("unexpected group: %+v", got)
+	}
+
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/admin/users/subscription-options?scope=relay-accounts", nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK || len(resp.Data.Providers) != 1 {
+		t.Fatalf("account options: %d %s", w.Code, w.Body)
+	}
+	groups := resp.Data.Providers[0].Groups
+	if len(groups) != 3 || groups[2].GroupID != "44" || groups[2].Platform != "composite" || groups[2].GroupName != "Group Gamma" {
+		t.Fatalf("account options omitted a standard composite group: %+v", groups)
+	}
+	if hasAssignableAdminSubscriptionGroup(fakeRelay.groups, 44) {
+		t.Fatal("account options widened assignable subscriptions")
 	}
 }
 

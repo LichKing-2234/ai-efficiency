@@ -11,12 +11,7 @@ import (
 
 type accountConfigurationListProvider struct {
 	relay.Provider
-	accounts []relay.Account
-	records  map[int64]relay.AccountConfigurationRecord
-}
-
-func (p accountConfigurationListProvider) ListAccountsForPlatform(context.Context, string) ([]relay.Account, error) {
-	return p.accounts, nil
+	records map[int64]relay.AccountConfigurationRecord
 }
 
 func (p accountConfigurationListProvider) ReadAccountConfigurations(context.Context, string) (map[int64]relay.AccountConfigurationRecord, error) {
@@ -35,17 +30,15 @@ func intPtr(value int) *int {
 func TestListAccountConfigurationsCarriesResetCreditCounts(t *testing.T) {
 	expiries := []string{"2999-01-01T00:00:00Z", "2999-01-02T00:00:00Z"}
 	provider := accountConfigurationListProvider{
-		accounts: []relay.Account{
-			{ID: 42, Name: "Account Alpha", Platform: "openai", Type: "oauth"},
-			{ID: 43, Name: "Account Beta", Platform: "openai", Type: "oauth"},
-		},
 		records: map[int64]relay.AccountConfigurationRecord{
 			42: {
+				Account:               relay.Account{ID: 42, Name: "Account Alpha", Platform: "openai", Type: "oauth"},
 				Configuration:         relay.AccountConfiguration{ModelMapping: map[string]string{"gpt-5.5": "gpt-6.1-sol"}},
 				ResetCreditsAvailable: intPtr(2),
 				ResetCreditExpiries:   expiries,
 			},
 			43: {
+				Account:       relay.Account{ID: 43, Name: "Account Beta", Platform: "openai", Type: "oauth"},
 				Configuration: relay.AccountConfiguration{ModelMapping: map[string]string{"gpt-5.5": "gpt-6.1-sol"}},
 			},
 		},

@@ -2619,7 +2619,7 @@ type sub2apiSubscriptionProgress struct {
 	} `json:"progress"`
 }
 
-type sub2apiAccountSummary struct {
+type sub2apiAccountMetadata struct {
 	ID            int64   `json:"id"`
 	Name          string  `json:"name"`
 	Platform      string  `json:"platform"`
@@ -2631,6 +2631,10 @@ type sub2apiAccountSummary struct {
 		GroupID  int64 `json:"group_id"`
 		Priority int   `json:"priority"`
 	} `json:"account_groups"`
+}
+
+type sub2apiAccountSummary struct {
+	sub2apiAccountMetadata
 	// Only plan_type is read out of the credential blob. Keep it that way; the
 	// rest of the blob is credential material.
 	Credentials struct {
@@ -3190,7 +3194,11 @@ func (s *sub2apiRelay) getAccountRelationshipSnapshot(ctx context.Context, accou
 }
 
 func safeAccountFromSub2API(item sub2apiAccountSummary) Account {
-	account := Account{ID: item.ID, Name: item.Name, Platform: item.Platform, Type: item.Type, Status: item.Status, Schedulable: item.Schedulable, PlanType: item.Credentials.PlanType, GroupRelationships: make([]AccountGroupRelationship, 0, len(item.AccountGroups))}
+	return item.safeAccount(item.Credentials.PlanType)
+}
+
+func (item sub2apiAccountMetadata) safeAccount(planType string) Account {
+	account := Account{ID: item.ID, Name: item.Name, Platform: item.Platform, Type: item.Type, Status: item.Status, Schedulable: item.Schedulable, PlanType: planType, GroupRelationships: make([]AccountGroupRelationship, 0, len(item.AccountGroups))}
 	for _, relationship := range item.AccountGroups {
 		account.GroupRelationships = append(account.GroupRelationships, AccountGroupRelationship{GroupID: relationship.GroupID, Priority: relationship.Priority})
 	}

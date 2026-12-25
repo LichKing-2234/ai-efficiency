@@ -57,14 +57,22 @@ func (h *RelayPlanningHandler) SearchAccounts(c *gin.Context) {
 func (h *RelayPlanningHandler) ListAccountConfigurations(c *gin.Context) {
 	providerID, _ := strconv.Atoi(strings.TrimSpace(c.Query("provider_id")))
 	baselineAccountID, _ := strconv.ParseInt(strings.TrimSpace(c.Query("baseline_account_id")), 10, 64)
+	copyGroups, groupErr := strconv.ParseBool(c.DefaultQuery("copy_groups", "false"))
+	groupsOnly, onlyErr := strconv.ParseBool(c.DefaultQuery("groups_only", "false"))
+	if groupErr != nil || onlyErr != nil {
+		pkg.Error(c, http.StatusBadRequest, "invalid group copy options")
+		return
+	}
 	result, err := h.service.ListAccountConfigurations(c.Request.Context(), relayplanning.ListAccountConfigurationsRequest{
 		ProviderID:        providerID,
 		Platform:          c.Query("platform"),
 		BaselineAccountID: baselineAccountID,
 		IgnoreKeys:        ignoreKeysQuery(c),
+		CopyGroups:        copyGroups,
+		GroupsOnly:        groupsOnly,
 	})
 	if err != nil {
-		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
+		writeAccountConfigurationError(c, err)
 		return
 	}
 	pkg.Success(c, result)
@@ -92,10 +100,18 @@ func (h *RelayPlanningHandler) ApplyAccountConfiguration(c *gin.Context) {
 	}
 	result, err := h.service.ApplyAccountConfiguration(c.Request.Context(), req)
 	if err != nil {
-		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
+		writeAccountConfigurationError(c, err)
 		return
 	}
 	pkg.Success(c, result)
+}
+
+func writeAccountConfigurationError(c *gin.Context, err error) {
+	status := http.StatusUnprocessableEntity
+	if errors.Is(err, relayplanning.ErrAccountGroupReviewChanged) {
+		status = http.StatusConflict
+	}
+	pkg.Error(c, status, err.Error())
 }
 
 func (h *RelayPlanningHandler) Preview(c *gin.Context) {

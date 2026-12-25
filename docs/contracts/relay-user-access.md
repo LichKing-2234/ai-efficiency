@@ -453,6 +453,12 @@ this contract depends on the upstream error response excluding secrets.
 
 ## Administrator Subscription Jobs
 
+`GET /admin/users/subscription-options` defaults to assignable subscription
+groups. Only the Relay account management view requests `scope=relay-accounts`
+to include active standard groups in its platform picker, membership labels and
+filters. Subscription assignment and job validation always use the narrower
+subscription set.
+
 The current administrator UI uses persisted subscription jobs rather than one
 long browser request. A job snapshots its local target set and each target's
 current Relay binding before execution. Later list filters, pagination, or

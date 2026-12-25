@@ -371,11 +371,23 @@ export interface RelayPlanningAccountConfigurationApplyResponse {
   results: RelayPlanningAccountConfigurationApplyResult[]
 }
 
-export function listRelayAccountConfigurations(params: { provider_id: number; platform: string; baseline_account_id?: number; ignore_keys?: string }) {
+interface AccountCopyOptions {
+  provider_id: number
+  platform: string
+  copy_groups?: boolean
+  groups_only?: boolean
+}
+
+export function listRelayAccountConfigurations(params: AccountCopyOptions & { baseline_account_id?: number; ignore_keys?: string }) {
   return client.get<ApiResponse<RelayPlanningAccountConfigurationPage>>('/admin/relay-planning/account-configurations', { params })
 }
 
-export function applyRelayAccountConfiguration(data: { provider_id: number; platform: string; baseline_account_id: number; target_account_ids: number[]; ignore_keys?: string[] }) {
+export function applyRelayAccountConfiguration(data: AccountCopyOptions & {
+  baseline_account_id: number
+  target_account_ids: number[]
+  ignore_keys?: string[]
+  expected_group_ids?: Record<number, number[]>
+}) {
   return client.post<ApiResponse<RelayPlanningAccountConfigurationApplyResponse>>('/admin/relay-planning/account-configurations/apply', data)
 }
 

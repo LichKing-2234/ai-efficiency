@@ -869,12 +869,14 @@ func (p *planningFactsAccountConfigProvider) ReadAccountConfigurations(context.C
 	return records, nil
 }
 
-func (p *planningFactsAccountConfigProvider) ApplyAccountConfiguration(_ context.Context, accountIDs []int64, configuration relay.AccountConfiguration) error {
+func (p *planningFactsAccountConfigProvider) ApplyAccountConfiguration(_ context.Context, accountIDs []int64, configuration relay.AccountConfiguration, _ []int64) error {
 	p.configMu.Lock()
 	defer p.configMu.Unlock()
 	p.applied++
 	for _, accountID := range accountIDs {
-		p.records[accountID] = relay.AccountConfigurationRecord{Configuration: configuration}
+		record := p.records[accountID]
+		record.Configuration = configuration
+		p.records[accountID] = record
 	}
 	return nil
 }
@@ -887,8 +889,8 @@ func TestRelayPlanningCacheInvalidatesAfterAccountConfigurationWrite(t *testing.
 		t.Fatalf("NewCache() error = %v", err)
 	}
 	provider := &planningFactsAccountConfigProvider{records: map[int64]relay.AccountConfigurationRecord{
-		1: {Configuration: relay.AccountConfiguration{ModelMapping: map[string]string{"gpt-5": "gpt-5"}}},
-		2: {Configuration: relay.AccountConfiguration{}},
+		1: {Account: relay.Account{ID: 1, Platform: "openai"}, Configuration: relay.AccountConfiguration{ModelMapping: map[string]string{"gpt-5": "gpt-5"}}},
+		2: {Account: relay.Account{ID: 2, Platform: "openai"}, Configuration: relay.AccountConfiguration{}},
 	}}
 	provider.setGroups([]relay.Group{{ID: 10, Name: "Group Cached", Platform: "openai"}}, nil)
 	provider.setRelationships([]relay.UserRelationship{{
