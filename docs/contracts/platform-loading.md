@@ -221,7 +221,12 @@ label, metric dimensions, and privacy boundary apply as before.
 Metrics separately expose database-pool, Redis-pool, application-cache, request,
 dependency, and browser behavior. Cache metrics use a stable cache name and a
 closed outcome vocabulary. Browser telemetry accepts only bounded LCP, INP,
-CLS, and TTFB samples with normalized route and navigation type.
+CLS, and TTFB samples with normalized route and navigation type. A sampled
+page starts with its current access token and only adopts rotations it
+observes within that login. It skips samples within 15 seconds of expiry
+or later, and stops reporting on logout, a different login, an unobserved
+token change, or unavailable browser storage. Optional samples never
+trigger a refresh or retry. The backend remains the authorization boundary.
 
 Metric labels and structured events exclude request IDs as labels, raw paths or
 queries, request/response bodies, SQL parameters, user identity, email, cache

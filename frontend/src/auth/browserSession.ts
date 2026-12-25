@@ -63,6 +63,18 @@ function transition(
   }
 }
 
+// The unverified expiry only guides request scheduling. The server still validates every request.
+export function isAccessTokenExpiring(token: string) {
+  const parts = token.split('.')
+  if (parts.length !== 3) return false
+  try {
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')))
+    return Number.isFinite(payload?.exp) && payload.exp * 1000 <= Date.now() + 15_000
+  } catch {
+    return false
+  }
+}
+
 export function readBrowserSession(): BrowserSessionSnapshot {
   return {
     generation,

@@ -2,6 +2,7 @@ import axios from 'axios'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import {
   expireBrowserSession,
+  isAccessTokenExpiring,
   onBrowserSessionTransition,
   readBrowserSession,
   rotateBrowserSession,
@@ -37,18 +38,6 @@ onBrowserSessionTransition(({ kind, previous, current }) => {
 
 function sameSession(a: BrowserSessionSnapshot, b: BrowserSessionSnapshot) {
   return a.generation === b.generation && a.accessToken === b.accessToken && a.refreshToken === b.refreshToken
-}
-
-// The unverified expiry only schedules refresh. The server still validates every request.
-function needsRefresh(token: string) {
-  const parts = token.split('.')
-  if (parts.length !== 3) return false
-  try {
-    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')))
-    return Number.isFinite(payload?.exp) && payload.exp * 1000 <= Date.now() + 15_000
-  } catch {
-    return false
-  }
 }
 
 function isCredentialAuthEndpoint(url?: string) {
@@ -149,7 +138,7 @@ client.interceptors.request.use((config: AuthenticatedRequestConfig) => {
     config.headers.Authorization = `Bearer ${session.accessToken}`
     config._authGeneration = session.generation
     if (session.refreshToken && !isCredentialAuthEndpoint(config.url)
-      && (needsRefresh(session.accessToken) || (refreshFlight && sameSession(refreshFlight.session, session)))) {
+      && (isAccessTokenExpiring(session.accessToken) || (refreshFlight && sameSession(refreshFlight.session, session)))) {
       return sharedRefresh(session).then(token => afterRefresh(config, token))
     }
   }

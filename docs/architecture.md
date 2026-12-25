@@ -736,7 +736,10 @@ Sampling waits for Vue Router's initial redirects and authorization guards to
 finish, then reads the final route and current access token. Only a selected
 page dynamically imports `web-vitals`, captures that normalized initial route,
 and submits LCP, INP, CLS, and TTFB to protected
-`POST /api/v1/telemetry/web-vitals` with a keepalive bearer request. The handler
+`POST /api/v1/telemetry/web-vitals` with a keepalive bearer request. The
+reporter follows in-page access-token rotations within that login. It drops
+samples near expiry and stops on a session change or lost storage access.
+Reporting never triggers a refresh or a retry. The handler
 uses a 4 KiB strict JSON limit and a process-wide 50 samples/second, 100-sample
 burst token bucket. Backend validation owns the metric/navigation allowlists,
 normalizes the route again, supplies the release label, converts duration
