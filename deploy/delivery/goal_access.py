@@ -63,6 +63,7 @@ def project(c, assigned, task, show, at, until, *, authority=None):
     row = frame(assigned)
     c = scope(c, row, frame(authority) if authority is not None else None)
     observation = native.inspect(SimpleNamespace(config=c), [task], {}, row, original=show)
+    require(type(at) is int and observation["started"] <= row["at"] <= at, "invalid-goal-observation")
     if "clock" in observation:
         observation["at"] = native.observed_end(observation["clock"], at)
         require(all(o["at"] >= row["at"] for o in native.readings(observation, at)), "invalid-goal-exit")

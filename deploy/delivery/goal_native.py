@@ -13,8 +13,13 @@ def valid_request(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
 
 
+def raw_time(value):
+    require(type(value) is str, "invalid-worker-time")
+    return worker_time(value, completion="T" in value)
+
+
 def milliseconds(value):
-    seconds, nanos = worker_time(value, completion="T" in value)
+    seconds, nanos = raw_time(value)
     # Never advance a deadline by rounding down a higher precision original.
     return seconds * 1000 + (nanos + 999_999) // 1_000_000
 
@@ -141,15 +146,21 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, original=None):
         raise
     d = show["dispatch"]
     identity = worker_identity(c, a, task["assignee_handle"], show)
-    projection = orca.mapping(dict(show, dispatch=dict(d, completedAt=d.get("completedAt"))))
+    completed = d.get("completedAt")
     revoked = d.get("capabilityRevokedAt")
+    # The index and Dispatch have independent clocks. Neither completion
+    # nor a revocation can predate the Dispatch that it claims to end.
+    start = raw_time(d["dispatchedAt"])
+    for clock in (completed, revoked, task_clock if ended else None):
+        if clock is not None:
+            seconds, nanos = raw_time(clock)
+            require((seconds, nanos if "." in clock else 999_999_999) >= start, "invalid-goal-exit")
+    projection = orca.mapping(dict(show, dispatch=dict(d, completedAt=completed)))
     if revoked is not None:
-        require(type(revoked) is str and revoked, "invalid-goal-exit")
         projection["dispatch"]["capabilityRevokedAt"] = revoked
     proof = dict(source=fingerprint([a["spec"], projection, task["status"], task_clock]),
                  identity=identity, started=milliseconds(d["dispatchedAt"]), handle=fingerprint(d["assigneeHandle"]))
     done_ref = (done or {}).get((task["id"], d["id"], d["assigneeHandle"]))
-    completed = d.get("completedAt")
     if completed or ended:
         require(not completed or d["status"] != "dispatched", "conflicting-goal-exit")
         clock = completed or task_clock

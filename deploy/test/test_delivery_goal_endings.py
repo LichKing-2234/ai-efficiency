@@ -24,6 +24,51 @@ def endings(g, *, revoked=None, dispatch=None, task=None):
 
 
 class Endings(unittest.TestCase):
+    def test_projection_keeps_both_raw_clocks_even_when_their_milliseconds_match(self):
+        f = handover.Handover()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        work = f.g.worker(8)
+        task, show = f.g.workers["ctx_8"]
+        for dispatch, index in (("510900", "510100"), ("510100", "510900"), ("510100", "522100")):
+            with self.subTest(dispatch=dispatch, index=index):
+                task.update(status="completed", completed_at="2023-11-14T22:13:21." + index + "Z")
+                show["dispatch"].update(status="completed", completedAt="2023-11-14T22:13:21." + dispatch + "Z")
+                projected = access.project(f.c, work[1], task, show, START + 2000, START + 2100)
+                observation = frame(projected)["observation"]
+                self.assertEqual(observation["clock"], show["dispatch"]["completedAt"])
+                self.assertEqual(observation["also"]["task-ended"], task["completed_at"])
+
+    def test_exit_or_revocation_before_dispatch_must_fail_before_rounding(self):
+        f = handover.Handover()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        work = f.g.worker(8)
+        task, show = f.g.workers["ctx_8"]
+        dispatch = show["dispatch"]
+        dispatch.update(status="completed", dispatchedAt="2023-11-14 22:13:20.510900",
+                        completedAt=iso(START + 100))
+        task.update(status="completed", completed_at=iso(START + 101))
+        for record, key in ((task, "completed_at"), (dispatch, "completedAt"), (dispatch, "capabilityRevokedAt")):
+            with self.subTest(key=key), patch.dict(record, {key: "2023-11-14T22:13:20.510100Z"}):
+                with self.assertRaisesRegex(Blocked, "invalid-goal-exit"):
+                    access.project(f.c, work[1], task, show, START + 200, START + 300)
+        self.assertFalse(f.g.sent)
+
+    def test_adjacent_raw_ticks_are_not_a_same_tick_dispatch_refinement(self):
+        f = handover.Handover()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        work = f.g.worker(8)
+        task, show = f.g.workers["ctx_8"]
+        task.update(status="completed", completed_at=iso(START + 499)[:-1] + "999Z")
+        show["dispatch"].update(status="completed", completedAt=iso(START + 500)[:-1] + "001Z")
+        raw = access.project(f.c, work[1], task, show, START + 601, START + 800)
+        f.seal([work], [raw])
+        f.accept()
+        self.assertEqual(f.g.check(1100)["gap_since"], START + 500)
+        f.g.assert_deadlines(500)
+
     def test_direct_clock_order_and_reopen(self):
         names = ("revoked", "dispatch", "task")
         for size in (1, 2, 3):

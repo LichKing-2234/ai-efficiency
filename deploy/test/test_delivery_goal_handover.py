@@ -553,6 +553,45 @@ class Handover(unittest.TestCase):
                     channel="dispatch:ctx_1", trigger="handoff", until=START + 2000)
         return blocked, self.g.record("holder-wait", 40, **dict(data, **overrides))
 
+    def test_sibling_done_does_not_cover_the_observer_even_in_attempt_replay(self):
+        block = self.g.record("blocked", stage="check", reason="dependency", resolver=actor(18),
+                              condition="return")
+        wait = self.g.worker(8, blocker=block[0])
+        observed = access.project(self.c, wait[1], *self.g.workers["ctx_8"], START + 20, START + 2500000)
+        prior = self.attempt("accepted", gap_since=START, key=fingerprint([self.c["goal"], "owner", START]),
+                             issued_at=START + 900000, message="msg_prior")
+        self.seal([wait, block], [observed], [prior], at=900010, until=901000)
+        self.accept()
+        for event in ("entrusted", "before-return", "resume"):
+            state = self.g.check(900011, event)
+            self.assertEqual((state["waiting"], state["active"], state["can_return"]), ({}, [], False))
+            self.assertEqual((state["gap_since"], state["next_at"]), (START, START + 1800000))
+            self.assertFalse(state["missed"])
+        self.assertFalse(any(verb == "check" for verb, *_ in self.g.calls))
+        self.assertFalse(self.g.sent)
+
+    def test_holder_wait_must_cover_entrusted_and_before_return_on_its_own_channel(self):
+        block, wait = self.wait()
+        self.seal([block, wait])
+        self.accept()
+        native = self.g.native
+
+        def peek(ctx, verb, *args, **kwargs):
+            if verb == "check":
+                self.assertEqual(args, ("--dispatch", "ctx_1", "--peek", "--types", "handoff"))
+                return dict(messages=[])
+            return native(ctx, verb, *args, **kwargs)
+
+        with patch.object(self.g, "native", side_effect=peek) as calls:
+            for event in ("entrusted", "before-return", "resume"):
+                state = self.g.check(1001, event)
+                self.assertEqual((state["waiting"], state["active"], state["can_return"]),
+                                 ({block[0]: wait[0]}, [], True))
+            self.assertEqual(sum(c.args[1] == "check" for c in calls.call_args_list), 3)
+            expired = self.g.check(2000, "before-return")
+            self.assertFalse(expired["can_return"])
+            self.assertEqual(expired["gap_since"], START + 2000)
+
     def test_wake_on_bound_dispatch_does_not_release_or_read_the_other_run(self):
         block, wait = self.wait()
         self.seal([wait, block])

@@ -53,7 +53,7 @@ if not state["can_return"]:
 | `notice-result` | 仅补首批中结果未知的原尝试。原协调方交 `ref status`，以及下述原账对应的 `request` 和 `message`。禁止变更尝试及其结果 |
 | `direct` | `stage next until` 与委托的直接操作严格一致。独立原委托方核实已发生的负责人操作后提供，`at` 为首次核实正在执行的毫秒 |
 | `blocked` | `stage reason resolver condition`。只封住该阶段和依赖项。身份、范围、受理或写入未知分别为 `identity-unknown scope-unknown admission-unknown write-unknown`，此时条件只能是 `read-original`。另有 `dependency permission failure user-decision` |
-| `wait` | `stage blocker session taskId dispatchId spec until trigger`。`blocker` 指原阻断，解除者必须是同一真实执行者，当前只认已核派发的 `worker_done`。不把被动状态、普通信件或无接收路径的定时描述算作等待 |
+| `wait` | `stage blocker session taskId dispatchId spec until trigger`。`blocker` 指原阻断，解除者必须是同一真实执行者。只有原协调前台可凭已核派发的 `worker_done` 等待。受派观察席不能靠另一派发的终态获得覆盖 |
 | `decision` | `stage blocker basis choices until`。必须是已核实确需本人决定的原始待办，关联 `user-decision` 和原委托会话。依据限定 `permission cost scope irreversible`，至少两个不同选项 |
 | `released` | `ref reason`。原阻断只有其解除者凭原件报 `resolved`。执行、等待或决定可按真实变化登记 `failed exited lost invalid-route answered resolved` |
 | `stage-done`、`admitted` | 分别只附 `stage`、`order`。后者固定原 flow 文件字节摘要。两者均不结案 |
@@ -90,6 +90,8 @@ state = watch.check("resume")
 
 `attempts` 为规范 bytes 元组，每份只含 `goal level key gap_since issued_at status proof` 及确有的 `request message`。两级 `owner` 和 `origin` 分别核原截止及 `fingerprint([goal, level, gap_since])`。成功的 `accepted queued` 要有实际消息号，`unknown rejected` 不带消息号。早到的退出补件可前移真实空档，原发送键仍占用同一空档的相应级别。旧尝试在私有明细标为 `historical`，不推测当时的发件席，不代查他人请求。
 
+若先按终态任务索引尝试，后补同一派发的高精度完成钟使起点进位，原保管方须分别交两次实际观察的原投影。发出时或之前已有的观察须能复现原起点。仅移除发出后才观察到的同一派发、同一原始毫秒的精度更正，再用其他全部证据重放，也须能复现原起点。单凭相差一毫秒、事后才见的组合快照或其他派发的退出均不足以认定同段。首批合交和分批补观察均核对原尝试。按更正后的区间和级别去重，原键、发出时刻、当时的截止及结果原件保持不变。未尝试的下一级按更正后的起点计算。真正恢复后再失去承接形成新段。
+
 首批只在有效期内以一个 `handover` 事件记账，无发送。返回 `{head, holder, cutoff}`。其中 `head` 是该导入事件的固定头，区别于来源头和后续检查头；`cutoff` 是本次导入实际 UTC 毫秒。在受派许可内重交同一清单只返回原结果，不刷新截止。首批落盘前中断只能凭原件续接，撕裂、缺件、根头或授权冲突即停。已到或早于 `cutoff` 的时点只审计，未结束区间的历史欠发用 `ended_at=null` 和 `audit_through` 表示。之后的时点仍按原连续空档计算。先前阻断不倒发提示，恢复后再空档单独记录。
 
 未知尝试或当前可能有承接却无法核实，交回 `read-original`，不开新动作。首批未知结果只接受原协调方核原账后的 `notice-result`，`ref` 指原尝试 bytes 摘要。有原请求号时必须完全一致，无号时不补造。结果只可为带消息号的 `accepted queued` 或不带消息号的明确 `rejected`，同一尝试只能补一次。保留最早未知、原件和结果时刻。对本次发送，收端可通过下述独立收件解除不确定性。丢失、未见、缺号、状态查询完成均不授权重发。
@@ -98,7 +100,7 @@ state = watch.check("resume")
 
 原协调方核原 Run 的任务和派发。登记另一执行域时，先由原协调方核准该目标唯一订单和不同的执行协调者，固定 `execution-bound`。原负责人在该域的 `assigned` 或 `wait` 增加 `authority=sha256(binding_bytes)`。只由获准执行协调者核本域任务和派发，调用 `goal_access.project(..., authority=binding_bytes)`，以自己的 `by` 交付 `observed`。任务、派发、会话、代次、原件与生效次序必须吻合。投影函数本身只作最小化，不授权查询或证明谁调用了它。观察席只核自己的席位和可信宿主交接的投影，不能自认执行、替换协调者或转读另一 Run。此路径不改变控制器的同 Run 挂接要求。
 
-原持有人确有可达的交回路径时，原负责人可为依赖、权限或失败阻断交接 `holder-wait`，附独立核验的通道原件。受派席每次核自己的在役派发及 `check --dispatch … --peek --types handoff`，按已有 `wait_ms` 预算用非消费等待接收唤醒。单一登记、另一派发的结束或普通来信不产生有效解除。原负责人在确认解除后提交对应 `released`。监听失效、早退和有效期届满均不得继续覆盖，读取暂缺只交回原账复核。其他独立阶段照常计算。软件本身不运行后台转发器，也不能担保一个已退出的前台收到跨会话唤醒。
+原持有人确有可达的交回路径时，原负责人可为依赖、权限或失败阻断交接 `holder-wait`，附独立核验的通道原件。受派模式在首批历史核对、`entrusted`、`before-return` 和恢复时都只把本席的 `holder-wait` 计作可唤醒等待。确需本人决定的 `decision` 仍单独核验。受派席每次核自己的在役派发及 `check --dispatch … --peek --types handoff`，按已有 `wait_ms` 预算用非消费等待接收唤醒。单一登记、另一派发的结束或普通来信不产生有效解除。原负责人在确认解除后提交对应 `released`。监听失效、早退和有效期届满均不得继续覆盖，读取暂缺只交回原账复核。其他独立阶段照常计算。软件本身不运行后台转发器，也不能担保一个已退出的前台收到跨会话唤醒。
 
 ## 负责人直接执行
 
@@ -114,7 +116,7 @@ state = watch.check("resume")
 
 [原生适配端](delivery/goal_native.py)核当前协调者的 `run-current`，按原 Run 的 `task-list` 及 `worker-show` 复查任务原文、派发、会话、准入运行时、资源属主和实际可达性。只认可核下一步且未失联、失败、过期或被阻断的相关业务执行者。监护本身不算执行。只有所有相关阻断均有有效等待或本人待办且没有独立可做工作时，才可单凭这些等待交回。
 
-派发终态 `completedAt` 与已核身份的终态任务 `completed_at` 都能证明该派发永久结束。只到一项即计时，两项齐全时取较早的有效时钟。同一毫秒内以派发原件的精度为准，亚毫秒向上取整，避免任务索引把提醒提前。若整个派发暂不可读，须能从原日志复核任务的已绑定终端。后到的存活外观、邮件或处理时钟不能续期。
+派发终态 `completedAt` 与已核身份的终态任务 `completed_at` 都能证明该派发永久结束。两者是不同来源，允许先后有别。投影前分别按原始精度核两项及撤权时钟，拒绝确定早于该派发启动的终止。只到一项即计时，两项齐全时先按原串区分所在毫秒，再按较早的有效时钟计时。同一毫秒内以派发原件的精度为准，亚毫秒向上取整，避免任务索引把提醒提前。若整个派发暂不可读，须能从原日志复核任务的已绑定终端。后到的存活外观、邮件或处理时钟不能续期。
 
 同一快照如还带有可核的 `capabilityRevokedAt`，撤权独立截断此前的在执区间。较晚的永久退出仍阻止续接。原生直读一次记下同一快照的全部界限。交接投影保留原 `observation`，仅在有额外时钟时增加 `also`，其中 `lost` 保存撤权原串，`task-ended` 保存与派发完成钟不同的终态任务原串。只在永久结束投影内接受相应补充，各时刻分别核对派发、分派及观察窗口。结案后的补证只用截至结案时已生效的部分。单时钟旧投影继续按原证据重放。合成测试覆盖这些字段的组合，未证明特定原生版本必然同时返回它们。
 
@@ -149,6 +151,8 @@ state = watch.check("resume")
 在仓根串行运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -v`。只用匿名合成原件、受控毫秒时钟、隔离临时目录和本地替身，覆盖两级边界、最后退出、其他真实职责、重开、崩溃、乱序、阻断、授权边界与最小命令协议。真实收发、原目标验收和守候可用性须另行独立核实。
 
 只核空根到独立交接可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_handover.py' -k blank_root -v`。去掉 `-k blank_root` 可一并核持有人冲突、授权、历史、时钟和两级原收端。
+
+只核尝试键、后补精度和空档分段可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_attempts.py' -v`。用隔离的原前台生成尝试和匿名回包，再由另一测试目录核对首批及后补证据。
 
 只核多时钟与第二根建档，可分别在子 shell 内用 `0022` 和 `0077` 运行以下命令。
 

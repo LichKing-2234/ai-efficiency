@@ -92,6 +92,13 @@ def projected_history(ctx, ref, claim, sources, closed_at=None):
     return observations
 
 
+def check_attempts(ctx, manifest, records, sources, attempts):
+    readings = [o for ref, values in sources.items()
+                for o in projected_history(ctx, ref, records[ref], values)]
+    timeline = transfer.timeline(ctx.config, manifest, records)
+    transfer.verify_attempts(timeline, records, readings, attempts)
+
+
 def handed_over(ctx, records, ref):
     # A worker's own inbox does not receive another worker's worker_done.
     require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
@@ -387,13 +394,10 @@ class Goal:
                 require(m["at"] <= now_ms() < m["until"], "expired-goal-handover")
                 records = self.ingest(log, transfer.entries(self.root, originals, observations), initial=True)
                 sources = projections(self, records)
-                readings = [o for ref, values in sources.items()
-                            for o in projected_history(self, ref, records[ref], values)]
                 rows = [transfer.prior(self.config, r, m["at"]) for r in attempts]
                 for row in rows:
                     verify_proof(self, row)
-                timeline = transfer.timeline(self.config, m, records)
-                transfer.verify_attempts(timeline, records, readings, rows)
+                check_attempts(self, m, records, sources, rows)
                 access.bind(self, "observer", now_ms)
                 transfer.holder(self, raw)
                 cutoff = now_ms()
@@ -447,8 +451,12 @@ class Goal:
                 resolved = {r["ref"] for r in records.values() if r["kind"] == "notice-result"}
                 require(len(resolved) == sum(r["kind"] == "notice-result" for r in records.values()),
                         "conflicting-goal-attempt")
-            if any(row["kind"] == "observed" for row in added.values()):
-                projections(self, records, closing=closed_at, added=added)
+            if not initial and any(row["kind"] == "observed" for row in added.values()):
+                sources = projections(self, records, closing=closed_at, added=added)
+                if "handover" in self.config:
+                    first = log.events[1]["data"]
+                    if first["attempts"]:
+                        check_attempts(self, first["manifest"], records, sources, first["attempts"])
             for row in records.values():
                 if row["kind"] == "released" and records.get(row["ref"], {}).get("kind") == "direct":
                     direct.check_exit(verify_proof(self, records[row["ref"]]), row, verify_proof(self, row))

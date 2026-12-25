@@ -227,13 +227,13 @@ def lost(obs):
 
 
 def exit_key(obs):
-    # A millisecond Task index cannot round down a more precise Dispatch
-    # completion in that same tick. Different ticks use the earlier fact.
-    at = obs["at"]
-    if obs["state"] == "exited" and "clock" in obs:
-        _, nanos = worker_time(obs["clock"], completion="T" in obs["clock"])
-        return at - int(nanos % 1_000_000 != 0), 0, at
-    return at, 1, at
+    # Compare original ticks before rounding either source up. Whole-second
+    # originals keep the conservative bound established by their witness.
+    tick, clock = obs["at"], obs.get("clock", "")
+    if "." in clock:
+        seconds, nanos = worker_time(clock, completion="T" in clock)
+        tick = seconds * 1000 + nanos // 1_000_000
+    return tick, int(obs["state"] != "exited"), obs["at"]
 
 
 def dispatch_ends(facts, observations):
@@ -304,8 +304,10 @@ def snapshot(c, facts, ends, verified, at):
         free.update(ready - finished)
     active = sorted(k for k, f in current.items()
                     if f["kind"] in ("assigned", "direct") and k in verified and f["stage"] in free)
+    # Only the coordinator can hear another Dispatch's worker_done.
+    wait_kind = "holder-wait" if "supervision" in c else "wait"
     waiting = {f["blocker"]: k for k, f in current.items()
-               if (f["kind"] == "decision" or (f["kind"] in ("wait", "holder-wait") and k in verified))
+               if (f["kind"] == "decision" or (f["kind"] == wait_kind and k in verified))
                and f["blocker"] in blocks}
     # An unrelated hold cannot hide work still available to the original owner.
     covered = bool(active or (not free and blocks and blocks.keys() <= waiting.keys()))

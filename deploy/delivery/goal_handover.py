@@ -182,6 +182,28 @@ def outcome(row, through):
     return dict(action=status, data=data, at=through)
 
 
+def same_gap(c, records, readings, issued, gap, start):
+    if start is None:
+        return False
+    if start <= gap:
+        return True  # An earlier end can advance the deadline without changing an actual issue.
+
+    # An index seen before issue can be refined within its millisecond by
+    # the same Dispatch. A companion in a later snapshot is not prior proof.
+    known = [r for r in readings if r["observed"] <= issued]
+    indexed = {dispatch for dispatch, r in facts.dispatch_ends(records, known).items()
+               if r["state"] == "task-ended" and r["at"] == gap}
+    if not indexed or facts.replay(c, records, known, issued)["gap_since"] != gap:
+        return False
+
+    # Remove only those refinements. Even a late report of another worker,
+    # a recovery or a loss must still participate in identifying the segment.
+    original = [r for r in readings if not (
+        r["state"] == "exited" and r["observed"] > issued and r["at"] == start
+        and facts.exit_key(r)[0] == gap and records[r["ref"]]["dispatchId"] in indexed)]
+    return len(original) < len(readings) and facts.replay(c, records, original, issued)["gap_since"] == gap
+
+
 def verify_attempts(c, records, readings, rows):
     used, messages, requests = set(), set(), set()
     proofs = {r["proof"] for r in records.values()}
@@ -189,8 +211,7 @@ def verify_attempts(c, records, readings, rows):
     for row in sorted(rows, key=lambda r: r["issued_at"]):
         level, gap, issued = row["level"], row["gap_since"], row["issued_at"]
         start = facts.replay(c, records, readings, issued)["gap_since"]
-        # Early exit corrections move the deadline, never the original send key.
-        require(start is not None and start <= gap and (closed is None or issued < closed)
+        require(same_gap(c, records, readings, issued, gap, start) and (closed is None or issued < closed)
                 and (start, level) not in used and row.get("message") not in messages
                 and row.get("request") not in requests and row["proof"] not in proofs,
                 "conflicting-goal-attempt")
