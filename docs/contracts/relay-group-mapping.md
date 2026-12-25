@@ -530,7 +530,9 @@ Missing or changed memberships reject the batch before mutation with HTTP 409
 and require a fresh review. A baseline that has left Composite also returns
 HTTP 409 on list or apply when group copying is off. The page clears that
 baseline and loads the remaining accounts without retrying the write.
-Other validation errors (HTTP 422) keep the current baseline. The server derives the
+Other validation errors (HTTP 422) keep the current baseline. A failed
+comparison clears the target selection. A manual reload retains the chosen
+copy mode and excluded settings even while the list is empty. The server derives the
 destination from the fresh baseline. The single Relay bulk update omits
 `group_ids` for settings-only
 copies, sends the complete ordered list for a replacement, and sends an
