@@ -41,7 +41,11 @@ func BuildOverviewMemberDetails(subjects []representativescope.Subject, stats ma
 		if subject.SubjectType != "member" && subject.SubjectType != teamAccountSubjectType {
 			continue
 		}
-		members = append(members, overviewMemberFromSubject(subject, stats, totals))
+		member := overviewMemberFromSubject(subject, stats, totals)
+		// Zero is an observed amount. Keep missing range data distinct
+		// without changing the numeric field for existing clients.
+		member.RangeCostUnavailable = subject.RelayUserID == nil || stats[int64(*subject.RelayUserID)].RangeActualCost == nil
+		members = append(members, member)
 	}
 	sortOverviewMembers(members)
 	for i := range members {

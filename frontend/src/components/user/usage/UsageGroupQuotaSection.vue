@@ -7,6 +7,7 @@ const UsagePoolSnapshot = defineAsyncComponent(() => import('./UsagePoolSnapshot
 
 const props = defineProps<{
   quotas?: UserUsageGroupQuotaState | null
+  poolLoading?: boolean
   poolUsage?: UserUsageGroupPoolUsageState | null
   loading?: boolean
   rangeLabel?: string
@@ -114,7 +115,7 @@ function poolItem(groupID: string) {
 // The caller's own concurrency is one figure for the whole response, so it
 // belongs in this section header rather than inside a single pool's tooltip.
 const userConcurrency = computed(() => props.poolUsage?.user_concurrency ?? null)
-const userConcurrencyUnavailable = computed(() => props.poolUsage?.user_concurrency_unavailable === true)
+const userConcurrencyUnavailable = computed(() => !props.poolUsage || props.poolUsage.status === 'unavailable' || props.poolUsage.user_concurrency_unavailable === true)
 
 function concurrencyLabel(current?: number | null, max?: number | null) {
   const used = current ?? 0
@@ -163,7 +164,8 @@ onBeforeUnmount(() => {
           class="mt-2 inline-flex flex-wrap items-baseline gap-x-2 rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1 text-sm"
         >
           <span class="text-gray-500">{{ t('usageDashboard.userConcurrencyLabel') }}</span>
-          <span v-if="userConcurrencyUnavailable" class="text-gray-500">
+          <span v-if="props.poolLoading" class="text-gray-500">{{ t('usageDashboard.concurrencyLoading') }}</span>
+          <span v-else-if="userConcurrencyUnavailable" class="text-gray-500">
             {{ t('usageDashboard.concurrencyUnavailable') }}
           </span>
           <span v-else-if="!userConcurrency" class="text-gray-500">

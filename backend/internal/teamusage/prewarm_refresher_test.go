@@ -96,6 +96,87 @@ func TestRefresherCurrentStatsFailurePublishesNoManifest(t *testing.T) {
 	}
 }
 
+func TestRefresherHistoryFailurePreservesToday(t *testing.T) {
+	now := time.Date(2026, 7, 21, 8, 0, 0, 0, time.UTC)
+	clock := newRefresherTestClock(now)
+	cache, _ := newRedisPrewarmCache(t, clock.Now)
+	provider := newRefresherTestProvider([]int64{101, 102})
+	provider.failHistory = true
+	timezones := []string{"UTC", "Asia/Shanghai", "Europe/Berlin", "America/Los_Angeles"}
+	options := refresherTestOptions(timezones, clock.Now, "history-outage")
+	reporter := &recordingRefreshReporter{}
+	options.Reporter = reporter
+	worker := mustRefresher(t, staticRefresherBindingResolver{binding: refresherBinding(provider)}, cache, options)
+	if err := worker.Refresh(t.Context()); err == nil {
+		t.Fatal("expected history failure to remain visible")
+	}
+
+	reader := mustPrewarmReader(t, cache, PrewarmReaderOptions{Now: clock.Now})
+	for _, zone := range timezones {
+		assertNoRefresherManifest(t, cache, zone, "2026-07-21")
+		request := PrewarmReadRequest{
+			ProviderID: 7, ProviderVersion: 11, AuthorizedRelayUserIDs: []int64{101},
+			Params: OverviewParams{StartDate: "2026-07-21", EndDate: "2026-07-21", Granularity: "hour", Timezone: zone},
+		}
+		origin, outcome, err := reader.ReadAuthorizedOrigin(t.Context(), request)
+		if err != nil || outcome != PrewarmReadFullHit || origin == nil {
+			t.Fatalf("%s today read: %s/%v, want complete current stats + today", zone, outcome, err)
+		}
+		if tokens := origin.StatsByRelayUserID[101].RangeTotalTokens; tokens == nil || *tokens != 10 ||
+			len(origin.StatsByRelayUserID) != 1 || len(origin.PointsByUser[101]) != 1 {
+			t.Fatalf("%s wrong today projection: %+v", zone, origin)
+		}
+		request.Params.Granularity = "day"
+		for _, start := range []string{"2026-07-15", "2026-06-22"} {
+			request.Params.StartDate = start
+			if got, outcome, err := reader.ReadAuthorizedOrigin(t.Context(), request); err != nil || got != nil || outcome != PrewarmReadMiss {
+				t.Fatalf("%s history read (%s): %+v/%s/%v, want miss", zone, start, got, outcome, err)
+			}
+		}
+	}
+	if got := reporter.last(); got.Outcome != PrewarmRefreshPartial || got.PublishedLanes != 0 {
+		t.Fatalf("partial refresh counted as full publication: %+v", got)
+	}
+	if provider.directoryCount() != 1 || provider.currentCount() != 1 || provider.trendCount(SegmentTodayHour) != 4 ||
+		provider.trendCount(SegmentHistory6d) != 4 || provider.trendCount(SegmentHistory29d) != 4 {
+		t.Fatal("unexpected source calls")
+	}
+}
+
+func TestRefresherSlowCompleteLanePublishesOnlyTodayWithinHardExpiry(t *testing.T) {
+	base := testPrewarmGeneratedAt()
+	clock := newRefresherTestClock(base)
+	cache, server := newRedisPrewarmCache(t, clock.Now)
+	provider := newRefresherTestProvider([]int64{101})
+	gate := newRefresherTrendGate()
+	t.Cleanup(gate.Release)
+	provider.setTrendGate("UTC", gate)
+	worker := mustRefresher(t, staticRefresherBindingResolver{binding: refresherBinding(provider)}, cache,
+		refresherTestOptions([]string{"UTC"}, clock.Now, "slow-history"))
+	errCh := make(chan error, 1)
+	go func() { errCh <- worker.Refresh(t.Context()) }()
+	gate.WaitEntered(t)
+	clock.Set(base.Add(90 * time.Second))
+	gate.Release()
+	if err := <-errCh; !errors.Is(err, errPrewarmPublicationWindow) {
+		t.Fatalf("expected full manifest to miss the publication window: %v", err)
+	}
+	id := testPrewarmIdentity()
+	assertNoRefresherManifest(t, cache, id.Timezone, id.AnchorDate)
+	result, found, err := cache.ReadWindow(t.Context(), id, PrewarmWindowToday)
+	if err != nil || !found || !result.Complete || result.CurrentStatsStatus != PrewarmValueStale {
+		t.Fatalf("expected still-valid moving values: %+v/%v", result, err)
+	}
+	key, _ := todayManifest.key("test", id)
+	if ttl := server.TTL(key); ttl <= 0 || !clock.Now().Add(ttl+cache.options.WriteTimeout).Before(base.Add(movingHard)) {
+		t.Fatalf("unsafe fallback TTL %v", ttl)
+	}
+	clock.Set(base.Add(movingHard))
+	if result, found, err := cache.ReadWindow(t.Context(), id, PrewarmWindowToday); err != nil || !found || result.Complete {
+		t.Fatalf("accepted hard-expired fallback: %+v/%v", result, err)
+	}
+}
+
 func TestRefresherTimezoneFailureKeepsOldLaneAndPublishesOtherLane(t *testing.T) {
 	now := time.Date(2026, 7, 21, 8, 0, 0, 0, time.UTC)
 	cache, _ := newRedisPrewarmCache(t, func() time.Time { return now })
@@ -331,10 +412,11 @@ func TestRefresherLeaseExpiryTokenReplacementCancellationAndProviderChangeBlockP
 		},
 	}
 	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+		run := func(t *testing.T, historyFails bool) {
 			now := time.Date(2026, 7, 21, 8, 0, 0, 0, time.UTC)
 			cache, server := newRedisPrewarmCache(t, func() time.Time { return now })
 			provider := newRefresherTestProvider([]int64{101})
+			provider.failHistory = historyFails
 			provider.directoryEntered = make(chan struct{}, 1)
 			provider.directoryRelease = make(chan struct{})
 			refresher := mustRefresher(t, test.resolver(provider), cache,
@@ -348,7 +430,12 @@ func TestRefresherLeaseExpiryTokenReplacementCancellationAndProviderChangeBlockP
 				t.Fatal("Refresh() error = nil, want publication blocked")
 			}
 			assertNoRefresherManifest(t, cache, "UTC", "2026-07-21")
-		})
+			if _, found, err := cache.ReadWindow(t.Context(), testPrewarmIdentity(), PrewarmWindowToday); err != nil || found {
+				t.Fatalf("expected no Today publication: found=%v, err=%v", found, err)
+			}
+		}
+		t.Run(test.name, func(t *testing.T) { run(t, false) })
+		t.Run(test.name+"/today only", func(t *testing.T) { run(t, true) })
 	}
 }
 
@@ -592,6 +679,7 @@ type refresherTestProvider struct {
 	trendCalls       map[PrewarmSegmentClass]int
 	currentErr       error
 	failTimezone     string
+	failHistory      bool
 	directoryEntered chan struct{}
 	directoryRelease chan struct{}
 	trendRelease     chan struct{}
@@ -655,7 +743,7 @@ func (p *refresherTestProvider) GetProviderUsageTrend(ctx context.Context, param
 	class := refresherClassForCoverage(params)
 	p.mu.Lock()
 	p.trendCalls[class]++
-	fail := p.failTimezone == params.Timezone
+	fail := p.failTimezone == params.Timezone || (p.failHistory && class != SegmentTodayHour)
 	release := p.trendRelease
 	gate := p.trendGates[params.Timezone]
 	p.mu.Unlock()

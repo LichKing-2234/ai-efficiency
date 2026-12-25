@@ -9,13 +9,19 @@ import TeamOverviewMemberTable from '@/components/team-usage/TeamOverviewMemberT
 import { getTeamUsageCredits, getTeamUsageMembers, getTeamUsageSummary, getTeamUsageTrend } from '@/api/teamUsage'
 import { useTeamUsageOrganization } from '@/composables/useTeamUsageOrganization'
 import { useI18n } from '@/i18n'
-import { formatTokenCount, formatUsagePair } from '@/utils/formatters'
+import { formatUsagePair } from '@/utils/formatters'
 import UsagePairInfo from '@/components/usage/UsagePairInfo.vue'
 import UsageRangePicker from '@/components/usage/UsageRangePicker.vue'
 import { presetSelection, rangeGranularity } from '@/utils/usageRange'
 import type { UsageRangeSelection } from '@/utils/usageRange'
 import { readUsageWindowPreference, writeUsageWindowPreference } from '@/utils/usageWindowPreference'
-import type { TeamCredits, TeamUsageMembersResponse, TeamUsageOverviewParams, TeamUsageSummaryResponse, TeamUsageTrendResponse } from '@/types'
+import type { TeamCredits, TeamOverviewMember, TeamUsageMembersResponse, TeamUsageOverviewParams, TeamUsageSummaryResponse, TeamUsageTrendResponse } from '@/types'
+
+const PeerUsageOverview = defineAsyncComponent(() => import('@/components/team-usage/PeerUsageOverview.vue'))
+const props = withDefaults(defineProps<{
+  mode?: 'representative' | 'peers' | 'accounts'
+  managesAccounts?: boolean
+}>(), { mode: 'representative' })
 
 const TeamOverviewMemberTrendChart = defineAsyncComponent(
   () => import('@/components/team-usage/TeamOverviewMemberTrendChart.vue'),
@@ -31,10 +37,14 @@ const membersPage = ref<TeamUsageMembersResponse | null>(null)
 const summaryLoading = ref(false)
 const trendLoading = ref(false)
 const membersLoading = ref(false)
-const summaryError = ref<'no_scope' | 'unavailable' | null>(null)
-const trendError = ref<'no_scope' | 'unavailable' | null>(null)
-const membersError = ref<'no_scope' | 'unavailable' | null>(null)
+const scopeDenied = ref(false)
+const summaryError = ref(false)
+const trendError = ref(false)
+const creditsError = ref(false)
+const membersError = ref<{ cursor: string | null; page: number } | null>(null)
+const hasFailedReads = computed(() => summaryError.value || trendError.value || creditsError.value || membersError.value != null)
 const rangeSelection = ref<UsageRangeSelection>(presetSelection(readUsageWindowPreference()))
+const peerParams = ref(buildOverviewParams(rangeSelection.value))
 let summaryRequestSeq = 0
 let creditsRequestSeq = 0
 let trendRequestSeq = 0
@@ -48,12 +58,13 @@ const {
   invalidatedDepartmentIds: organizationInvalidatedDepartmentIds,
   resetVersion: organizationResetVersion,
   branchFor: organizationBranchFor,
+  clear: clearOrganization,
   reset: resetOrganization,
   ensureBranch: ensureOrganizationBranch,
   loadMoreDepartments: loadMoreOrganizationDepartments,
   loadMoreMembers: loadMoreOrganizationMembers,
   retryBranch: retryOrganizationBranch,
-} = useTeamUsageOrganization()
+} = useTeamUsageOrganization(checkAccessDenied)
 
 // Credits is an optional add-on that fans out to kiro2cc: keep it out of the
 // page-level loading state so a slow credit read cannot dim or block the
@@ -121,18 +132,48 @@ const summaryPartiallyUnavailable = computed(() => {
     && summary.value.summary.unavailable_reason !== 'scope_too_large'
 })
 
+// A successful HTTP request can still report a degraded Relay range. Do not
+// treat a directory-only member without a Relay identity as a failed read.
+function missingMappedCost(member: TeamOverviewMember) {
+  return member.relay_user_id != null && member.range_cost_unavailable === true
+}
+
+const trendPartiallyUnavailable = computed(() => {
+  const data = trend.value
+  return data != null && [data.top_member_trend, data.department_trend].some(
+    (part) => part.unavailable && part.unavailable_reason === 'provider_error',
+  )
+})
+const membersPartiallyUnavailable = computed(() => membersPage.value?.items.some(missingMappedCost) === true)
+const organizationPartiallyUnavailable = computed(() => Object.values(organizationBranches.value).some(
+  (branch) => branch.departments.some((row) => row.range_cost_unavailable) || branch.members.some(missingMappedCost),
+))
+// Use the summary warning when possible and a single common warning otherwise.
+const showReadError = computed(() => hasFailedReads.value || (!summaryPartiallyUnavailable.value && (
+  trendPartiallyUnavailable.value || membersPartiallyUnavailable.value || organizationPartiallyUnavailable.value
+)))
+
+const onlyTrendUnavailable = computed(() =>
+  (trendError.value || trendPartiallyUnavailable.value)
+  && !summaryError.value && !summaryPartiallyUnavailable.value
+  && !membersError.value && !membersPartiallyUnavailable.value && !creditsError.value
+  && !organizationPartiallyUnavailable.value && !organizationRoot.value?.error,
+)
+
 async function loadSummary(params: TeamUsageOverviewParams) {
   const requestSeq = ++summaryRequestSeq
   summaryLoading.value = true
-  summaryError.value = null
+  summaryError.value = false
   try {
     const response = await getTeamUsageSummary(params)
     if (requestSeq !== summaryRequestSeq) return
-    summary.value = response.data.data ?? null
+    if (!response.data.data) throw new Error('Missing team summary')
+    summary.value = response.data.data
   } catch (error) {
     if (requestSeq !== summaryRequestSeq) return
+    if (checkAccessDenied(error)) return
     summary.value = null
-    summaryError.value = isForbidden(error) ? 'no_scope' : 'unavailable'
+    summaryError.value = true
   } finally {
     if (requestSeq === summaryRequestSeq) {
       summaryLoading.value = false
@@ -143,6 +184,7 @@ async function loadSummary(params: TeamUsageOverviewParams) {
 async function loadCredits(params: TeamUsageOverviewParams) {
   const requestSeq = ++creditsRequestSeq
   creditsLoading.value = true
+  creditsError.value = false
   try {
     const response = await getTeamUsageCredits({
       start_date: params.start_date,
@@ -152,9 +194,10 @@ async function loadCredits(params: TeamUsageOverviewParams) {
     } as TeamUsageOverviewParams)
     if (requestSeq !== creditsRequestSeq) return
     teamCredits.value = response.data.data ?? null
-  } catch {
-    if (requestSeq !== creditsRequestSeq) return
+  } catch (error) {
+    if (requestSeq !== creditsRequestSeq || checkAccessDenied(error)) return
     teamCredits.value = null
+    creditsError.value = true
   } finally {
     if (requestSeq === creditsRequestSeq) creditsLoading.value = false
   }
@@ -163,15 +206,17 @@ async function loadCredits(params: TeamUsageOverviewParams) {
 async function loadTrend(params: TeamUsageOverviewParams) {
   const requestSeq = ++trendRequestSeq
   trendLoading.value = true
-  trendError.value = null
+  trendError.value = false
   try {
     const response = await getTeamUsageTrend(params)
     if (requestSeq !== trendRequestSeq) return
-    trend.value = response.data.data ?? null
+    if (!response.data.data) throw new Error('Missing team trend')
+    trend.value = response.data.data
   } catch (error) {
     if (requestSeq !== trendRequestSeq) return
+    if (checkAccessDenied(error)) return
     trend.value = null
-    trendError.value = isForbidden(error) ? 'no_scope' : 'unavailable'
+    trendError.value = true
   } finally {
     if (requestSeq === trendRequestSeq) {
       trendLoading.value = false
@@ -195,7 +240,8 @@ async function loadMembers(
       limit: 50,
     })
     if (requestSeq !== membersRequestSeq) return
-    membersPage.value = response.data.data ?? null
+    if (!response.data.data) throw new Error('Missing team members')
+    membersPage.value = response.data.data
     memberPageIndex.value = targetPageIndex
     const cursors = memberPageCursors.value.slice(0, targetPageIndex + 1)
     cursors[targetPageIndex] = cursor
@@ -206,10 +252,9 @@ async function loadMembers(
       resetMemberPagination()
       return loadMembers(params, null, 0, false)
     }
-    if (cursor == null) {
-      membersPage.value = null
-    }
-    membersError.value = isForbidden(error) ? 'no_scope' : 'unavailable'
+    if (checkAccessDenied(error)) return
+    if (cursor == null && memberPageIndex.value === 0) membersPage.value = null
+    membersError.value = { cursor, page: targetPageIndex }
   } finally {
     if (requestSeq === membersRequestSeq) {
       membersLoading.value = false
@@ -217,8 +262,42 @@ async function loadMembers(
   }
 }
 
+function retryFailedReads() {
+  // Keep the original absolute window and the requested member page even if
+  // a retry happens after midnight. Healthy and pending reads stay untouched.
+  if (memberPageParams == null || scopeDenied.value) return
+  if (!summaryLoading.value && (summaryError.value || summaryPartiallyUnavailable.value)) void loadSummary(memberPageParams)
+  if (!trendLoading.value && (trendError.value || trendPartiallyUnavailable.value)) void loadTrend(memberPageParams)
+  if (creditsError.value) void loadCredits(memberPageParams)
+  if (membersError.value) {
+    void loadMembers(memberPageParams, membersError.value.cursor, membersError.value.page)
+  } else if (membersPartiallyUnavailable.value && !membersLoading.value) {
+    const page = memberPageIndex.value
+    void loadMembers(memberPageParams, memberPageCursors.value[page] ?? null, page)
+  }
+  if (organizationRoot.value?.error && !organizationRoot.value.loaded) retryOrganizationBranch(null)
+  else if (organizationPartiallyUnavailable.value) resetOrganization(memberPageParams)
+}
+
+function clearOverview() {
+  summary.value = null
+  trend.value = null
+  membersPage.value = null
+  teamCredits.value = null
+}
+
 function loadOverview() {
+  scopeDenied.value = false
   const params = buildOverviewParams(rangeSelection.value)
+  // Independent responses can arrive in either order. Only keep the previous
+  // values on a refresh of the same window, never across a window change.
+  if (memberPageParams && (
+    memberPageParams.start_date !== params.start_date ||
+    memberPageParams.end_date !== params.end_date ||
+    memberPageParams.timezone !== params.timezone
+  )) {
+    clearOverview()
+  }
   resetMemberPagination()
   memberPageParams = { ...params }
   void loadSummary(params)
@@ -246,10 +325,22 @@ function loadPreviousMemberPage() {
   void loadMembers(memberPageParams, cursor, targetPageIndex)
 }
 
-function isForbidden(error: unknown) {
-  if (typeof error !== 'object' || error == null) return false
-  const response = (error as { response?: { status?: number } }).response
-  return response?.status === 403
+function checkAccessDenied(error: unknown) {
+  const status = (error as { response?: { status?: number } })?.response?.status
+  if (status !== 401 && status !== 403) return false
+  // Revocation takes precedence over any earlier successful or pending read.
+  scopeDenied.value = true
+  summaryRequestSeq++
+  trendRequestSeq++
+  membersRequestSeq++
+  creditsRequestSeq++
+  summaryLoading.value = trendLoading.value = membersLoading.value = creditsLoading.value = false
+  clearOverview()
+  clearOrganization()
+  resetMemberPagination()
+  membersError.value = null
+  memberPageParams = null
+  return true
 }
 
 function isSnapshotExpired(error: unknown) {
@@ -277,7 +368,8 @@ function buildOverviewParams(selection: UsageRangeSelection): TeamUsageOverviewP
 function handleRangeSelection(selection: UsageRangeSelection) {
   rangeSelection.value = selection
   if (selection.range !== 'custom') writeUsageWindowPreference(selection.range)
-  void loadOverview()
+  if (props.mode === 'peers') peerParams.value = buildOverviewParams(selection)
+  else if (props.mode === 'representative') loadOverview()
 }
 
 function formatSummaryCost(value: number | null | undefined, unitLabel: string) {
@@ -289,14 +381,16 @@ function openMember(userID: number) {
   void router.push({ name: 'UsageMember', params: { user_id: String(userID) } })
 }
 
-onMounted(loadOverview)
+onMounted(() => {
+  if (props.mode === 'representative') loadOverview()
+})
 </script>
 
 <template>
   <div class="space-y-4">
-      <TeamAccountSection />
+      <TeamAccountSection v-if="props.mode !== 'peers' || props.managesAccounts" />
 
-      <div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+      <div v-if="props.mode !== 'accounts'" class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <UsageRangePicker
           :model-value="rangeSelection"
           :disabled="loading"
@@ -304,8 +398,9 @@ onMounted(loadOverview)
         />
       </div>
 
+      <PeerUsageOverview v-if="props.mode === 'peers'" :params="peerParams" />
       <ElAlert
-        v-if="summaryError === 'no_scope'"
+        v-else-if="props.mode === 'representative' && scopeDenied"
         type="info"
         :closable="false"
         show-icon
@@ -313,7 +408,7 @@ onMounted(loadOverview)
       />
 
       <div
-        v-else
+        v-else-if="props.mode === 'representative'"
         data-testid="team-overview-content"
         :aria-busy="loading ? 'true' : 'false'"
         :class="['space-y-4 transition-opacity', loading ? 'opacity-60' : 'opacity-100']"
@@ -327,20 +422,27 @@ onMounted(loadOverview)
           :title="t('teamUsage.updating')"
         />
 
+        <ElAlert v-if="showReadError" type="warning" :closable="false" show-icon
+          data-testid="team-overview-error"
+          :title="onlyTrendUnavailable ? t('teamUsage.trendUnavailable') : t('teamUsage.unavailable')">
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span v-if="summaryError || summaryPartiallyUnavailable" data-testid="team-overview-summary-error">{{ t('settings.summary') }}</span>
+            <span v-if="trendError || trendPartiallyUnavailable" data-testid="team-overview-trend-error">{{ t('teamUsage.topMembers') }}</span>
+            <span v-if="membersError || membersPartiallyUnavailable" data-testid="team-overview-members-error">{{ t('teamUsage.memberTable') }}</span>
+            <span v-if="creditsError">{{ t('usageDashboard.kiroCreditsColumn') }}</span>
+            <span v-if="organizationPartiallyUnavailable || (organizationRoot?.error && !organizationRoot.loaded)">{{ t('teamUsage.organizationView') }}</span>
+            <ElButton data-testid="team-overview-retry" type="primary" @click="retryFailedReads">
+              {{ t('pagination.retry') }}
+            </ElButton>
+          </div>
+        </ElAlert>
+
         <ElAlert
           v-if="summaryLoading && !summary"
           data-testid="team-overview-summary-loading"
           type="info"
           :closable="false"
           :title="t('settings.loading')"
-        />
-        <ElAlert
-          v-else-if="summaryError === 'unavailable' && !summary"
-          data-testid="team-overview-summary-error"
-          type="warning"
-          :closable="false"
-          show-icon
-          :title="t('teamUsage.unavailable')"
         />
         <div v-else-if="summary" data-testid="team-overview-summary" class="space-y-3">
           <ElAlert
@@ -387,13 +489,30 @@ onMounted(loadOverview)
             :title="t('teamUsage.scopeTooLarge')"
           />
           <ElAlert
-            v-else-if="summaryPartiallyUnavailable"
+            v-else-if="summaryPartiallyUnavailable && !showReadError"
             type="warning"
             :closable="false"
             show-icon
             :title="t('teamUsage.summaryUnavailable')"
-          />
+          >
+            <ElButton data-testid="team-overview-retry" type="primary" :loading="summaryLoading" @click="retryFailedReads">
+              {{ t('pagination.retry') }}
+            </ElButton>
+          </ElAlert>
         </div>
+
+        <section v-if="!summary && rangeCredits != null" class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+          <div class="text-xs font-medium text-slate-500">{{ t('teamUsage.rangeTokenCreditsUsage') }}<UsagePairInfo /></div>
+          <div class="mt-1 text-xl font-semibold tabular-nums text-slate-950">{{ formatUsagePair(null, rangeCredits) }}</div>
+        </section>
+        <ElAlert
+          v-if="creditsCoverage"
+          data-testid="team-credits-coverage"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="t('teamUsage.creditsCoverage', creditsCoverage)"
+        />
 
         <ElAlert
           v-if="trendLoading && !trend"
@@ -401,14 +520,6 @@ onMounted(loadOverview)
           type="info"
           :closable="false"
           :title="t('settings.loading')"
-        />
-        <ElAlert
-          v-else-if="trendError && !trend"
-          data-testid="team-overview-trend-error"
-          type="warning"
-          :closable="false"
-          show-icon
-          :title="trendError === 'no_scope' ? t('teamUsage.noScope') : t('teamUsage.trendUnavailable')"
         />
         <div v-else-if="trend" data-testid="team-overview-trend" class="space-y-3">
           <ElAlert
@@ -419,16 +530,9 @@ onMounted(loadOverview)
             show-icon
             :title="t('usageDashboard.staleSnapshot')"
           />
-          <ElAlert
-            v-if="creditsCoverage"
-            data-testid="team-credits-coverage"
-            type="warning"
-            :closable="false"
-            show-icon
-            :title="t('teamUsage.creditsCoverage', creditsCoverage)"
-          />
           <TeamOverviewMemberTrendChart
             :state="trend.top_member_trend"
+            :unavailable-reported="trendPartiallyUnavailable"
             :department-trend="trend.department_trend"
             :window="trend.window"
             :tokens-total="summary?.summary.range_total_tokens ?? null"
@@ -448,7 +552,7 @@ onMounted(loadOverview)
           :title="t('usageDashboard.staleSnapshot')"
         />
         <TeamOverviewMemberTable
-          v-if="membersLoading || membersPage || membersError || organizationRoot"
+          v-if="membersLoading || membersPage || (organizationRoot && (!membersError || organizationRoot.loaded))"
           :members="membersPage?.items ?? []"
           :organization-root="organizationRoot"
           :organization-branches="organizationBranches"
@@ -456,7 +560,6 @@ onMounted(loadOverview)
           :organization-reset-version="organizationResetVersion"
           :organization-branch-for="organizationBranchFor"
           :member-loading="membersLoading"
-          :member-error="membersError != null"
           :credits-by-user="creditsByUser"
           :credits-by-department="creditsByDepartment"
           :member-total-count="membersPage?.total_count ?? 0"

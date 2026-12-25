@@ -1,7 +1,7 @@
 # Usage and Quota Contract
 
 This contract describes personal AI Usage, the shared usage-window preference,
-representative scope, Team Usage/member views, quota presentation, OAuth pool
+peer and representative scopes, Team Usage/member views, quota presentation, OAuth pool
 projection, and delegated rate-multiplier control. Read it before changing
 usage range semantics, representative authorization, quota display, or member
 multiplier writes.
@@ -33,13 +33,10 @@ identity or usage data.
 Activity ranges remain URL-owned with their separate presets/custom dates.
 Activity never reads or writes the AI Usage preference.
 
-Personal AI Usage adds one personal-only selection that is never persisted: a
-custom `start_date`/`end_date` pair picked from the date range control on the
-dashboard toolbar. It is not a preference value, so restoring a browser profile
-always yields one of the three stored windows, Team Usage never sees it, and an
-explicit custom selection never rewrites the stored preference. Both endpoints
-are inclusive dates; a single-day pick uses hourly granularity and any longer
-pick uses daily granularity. Future dates are not selectable. The two date
+Personal AI Usage and Team Overview also support a custom selection. The
+custom dates apply only to the current view. They never rewrite the saved
+preset or transfer to another view. The dates are inclusive. Single-day
+picks use hourly granularity and longer ranges use daily granularity. Future dates are not selectable. The two date
 controls always mirror the effective range, so selecting 今天/7 天/30 天 fills
 them with the corresponding start and end dates, and editing either date moves
 the selection to the custom range. Both AI Usage and Team Overview share one
@@ -56,9 +53,12 @@ user-origin capability.
 
 Usage, group quota, and OAuth pool are independent sections:
 
-- Usage returns range stats, trend, models, and explicit freshness.
-- Group quota is a fresh request branch with `ok`, `empty`, or `unavailable`
-  state. Quota failure does not erase usage.
+- Usage returns range trends, models, and explicit freshness. The browser
+  computes selected-window totals from trend points. All-time statistics load
+  separately.
+- Group quota has its own request, freshness and `ok`, `empty`, or `unavailable`
+  state. A pending or transiently failing usage read leaves quota cards usable.
+  An access denial or invalid credentials clear previously displayed data.
 - OAuth pool usage is optional and privacy-safe. Failure or missing snapshots
   hides/degrades only that pool section.
 
@@ -71,10 +71,11 @@ fresh window the cache performs one collapsed authoritative refresh. A previous
 generation is returned as stale only while the request is still before that
 generation's hard stale deadline.
 
-Stale-if-error applies to usage only: it covers transient Relay failures —
+For the dashboard snapshot, stale-if-error covers transient Relay failures —
 including Relay login/usage-origin deadline and transport failures — and the
 bounded internal refresh-flight deadline. It never covers caller cancellation,
-invalid Relay credentials, Relay identity-mismatch or binding-integrity
+invalid Relay credentials, required extra verification, an access denial,
+Relay identity-mismatch or binding-integrity
 failures, configuration failures raised before the cache, a cold miss, or a
 generation whose hard stale deadline has passed. A stale response remains a
 successful HTTP response with `usage_freshness.cache_status=stale` and
@@ -82,7 +83,17 @@ successful HTTP response with `usage_freshness.cache_status=stale` and
 The refresh-flight deadline stays strictly longer than the bounded Relay
 user-origin deadline, so the flight timer cannot preempt the origin failure that
 stale-if-error classifies. Quota and subscription facts are never copied from a
-stale usage generation.
+stale usage generation. Standalone quota, pool and stats reads use their own
+freshness windows in the [platform loading contract](./platform-loading.md).
+
+Overlapping personal trend/model, subscription progress and all-time stats
+reads on the same provider instance with identical credentials share only
+their in-flight Relay login and identity lookup. Each caller retains its own
+deadline and identity checks. The adapter discards the result after the
+flight and never persists a session token. Login rate limits return HTTP
+429 when no eligible snapshot is available. Denied reads return 403 and
+invalid credentials return 409. The browser does not automatically retry
+these responses or describe every 5xx as a timeout.
 
 ## Personal Quota Presentation
 
@@ -188,11 +199,49 @@ positive scoped local user and Relay binding.
 
 ## Team and Member Views
 
-Personal `/usage` is current-user-only. Representatives use Team Overview for
-their subtree and a dedicated selected-member route for one authorized local
-member.
+Personal `/usage` is current-user-only. The same Team Overview tab (团队概览)
+and `/usage/team` route serve members and representatives. Tab discovery
+uses `GET /user/team-usage/scope`. A non-representative can receive
+`can_view_peers: true` from a local check of the viewer. This grants no
+representative capability. Organization account management remains a separate
+permission and can also make the tab visible.
 
-Team Overview:
+### Read-only peer overview
+
+- Only a non-representative with an active personal account, a current
+  Directory match and a verified Relay binding can read peers. The server
+  derives direct department memberships from the viewer. It includes the
+  viewer and each active member sharing at least one of those departments
+  once. There is no expansion to parents, children or Relay groups. A
+  multi-department member contributes their whole personal total once.
+- The current source/run and explicit memberships take precedence over a
+  legacy primary department. Shared accounts, disabled users, successfully
+  offboarded users and unverified identities are excluded. The primary Relay
+  directory check matches active IDs and emails using a provider/version
+  cache with a 60-second lifetime. Both reads independently revalidate the
+  scope, including the provider version and member bindings, before release.
+- `GET /user/team-usage/peers` returns only local row ID, display name,
+  self marker and selected-window Token total. `GET /user/team-usage/peers/credits`
+  returns only the matching row ID and complete Credits total. Both return
+  `items` and disallow browser caching. Neither accepts a target identity
+  or department to broaden access. No email, Relay ID, cost, quota, activity
+  detail or member link is exposed.
+- The shared date control supports presets and up to 30 inclusive calendar
+  days for peers. Hourly granularity is limited to a single day. The Token
+  read uses authorized prewarm data or one bounded batch trend. Credits
+  load independently using daily totals even for a single-day selection.
+  The team Credits cache separates hourly buckets from daily totals and
+  includes both local and Relay bindings. Unavailable or partial values
+  are null. A complete zero stays zero. The summary reports coverage for incomplete totals.
+- The list is bounded at 500 eligible local accounts before Relay validation.
+  Larger rosters return 422 without truncation. Name search, ranking and
+  indexed pagination operate on the returned list. A changed scope (409),
+  denied request (403), or oversized roster clears both projections.
+
+### Representative overview
+
+Representatives retain their existing subtree and a dedicated selected-member
+route for one authorized local member. Their Team Overview:
 
 - Uses the shared Today/7 Days/30 Days range for summary, ranking, trend,
   members, and organization branches.
@@ -200,6 +249,8 @@ Team Overview:
   labeled as direct financial cost.
 - Includes the complete authorized Directory roster, including unmatched or
   no-usage members as non-selectable rows.
+- Clears summary, trend, members and Credits on a window or timezone change
+  before publishing independent responses for the new selection.
 - Deduplicates canonical members for team/subtree totals while allowing one
   multi-membership member to appear in each direct department branch.
 - Shows team/member/department usage and availability states, but never quota
@@ -212,10 +263,25 @@ Team Overview:
   snapshot or populate the shared cache. An authorization failure, canceled
   request or missing primary statistics cannot be treated as a trend outage.
 
+The representative view groups simultaneous request failures into one
+retryable warning. Retry preserves the requested dates and member cursor
+and reloads affected reads. An unavailable selected range in a successful
+HTTP response is also retryable. The authorized organization account panel
+and independently available Credits remain usable. An authorization denial
+clears usage and invalidates pending responses.
+
+When a range cost cannot be established, the member or department carries
+`range_cost_unavailable: true`. The numeric field remains compatible with
+older clients, while the UI shows a placeholder in place of a false zero.
+An unbound member does not invalidate the aggregate of connected members.
+
 Selected-member detail revalidates the target against current scope and reads
 usage through Relay admin aggregate capabilities rather than impersonating the
 member. It exposes active subscription rows and delegated multiplier controls
-only when the target is manageable.
+only when the target is manageable. Changing the member ID resets all
+member state. A member response of 404 (unavailable or out of scope) also
+clears previously rendered usage on a same-window refresh. A pending member
+Credits read does not hold back Token charts.
 
 Administrator role alone does not widen normal Team Usage routes. Admin-wide
 audit remains a separate administrator surface.
@@ -310,7 +376,7 @@ accepted). Keys owned by other clients are never attributed.
   converted. A credit value that could not be read renders its reason in angle
   brackets (localized `<读取超时>` / `<读取失败>` / `<未接入 Kiro>`), never a bare
   placeholder that reads as zero.
-- The team member table has two rankings instead of a metric toggle: the Token
+- The representative member table has two rankings instead of a metric toggle: the Token
   ranking shows a single `Token/Credits` usage column (one pair per member) and
   the Credits ranking sorts the same members by credits with credits and Kiro
   request columns. The organization tree stays on pairs.
@@ -323,7 +389,7 @@ accepted). Keys owned by other clients are never attributed.
   Credits mode replaces the series with daily (hourly for today) credits plus
   request counts; it never overlays credits on token lines. Department/team
   total trends remain token-only because kiro2cc has no department attribution.
-- The team overview reads credits from `GET /user/team-usage/credits` (per
+- The representative overview reads credits from `GET /user/team-usage/credits` (per
   member, per department, per day) inside the caller's representative scope;
   member pages read the same data through
   `GET /user/team-usage/subjects/:user_id/usage/credits`. Both endpoints are
@@ -341,7 +407,12 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
 
 - `GET /user/usage/dashboard` returns the range snapshot and never requires the
   all-time stats. A failing section is named in `section_errors` while the rest
-  of the snapshot renders.
+  of the snapshot renders. A missing trend makes range totals and the Activity
+  denominator unavailable. All-time stats are optional for both. A missing
+  model breakdown leaves a complete trend usable. The UI distinguishes
+  unavailable sections from valid empty arrays. A partial result is returned
+  only to current callers and does not replace a complete cached generation.
+  If both sections fail, normal snapshot error and stale fallback rules apply.
 - `GET /user/usage/stats` serves the all-time stats projection from its own read
   model (fresh 5 minutes, stale 1 hour) and answers `available: false` plus an
   error reason when the Relay stats query cannot complete, so the cards show an
@@ -383,8 +454,11 @@ mislead):
   different quantity from the caller's own limit.
 
 Each figure carries `current_in_use`, `max_capacity`, `load_percentage`, and
-`waiting_in_queue`. The reads are bounded to 3 seconds and never block the pool
-section.
+`waiting_in_queue`. The two live reads each have a three-second budget. The caller
+read overlaps directory and account enrichment, and each response owns its
+enriched rows. An absent or pending response is distinct from an idle user.
+For a cold pool read, at most four groups fetch active OAuth accounts at
+once before the deduplicated batch usage read.
 
 ## Failure Boundaries
 

@@ -142,7 +142,7 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 		value, loadErr := load(flightCtx)
 		if loadErr != nil {
 			c.record("error")
-			if hasStale && c.usable(stale, now) {
+			if hasStale && c.usable(stale, c.now()) && canServeStale(flightCtx, loadErr) {
 				c.record("stale")
 				return auxFlightResult[T]{envelope: stale, stale: true}, nil
 			}

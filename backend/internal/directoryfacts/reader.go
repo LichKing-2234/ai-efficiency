@@ -204,6 +204,9 @@ func (v *currentView) loadMembers(ctx context.Context, query Query, departments 
 	if len(memberExternalIDs) > 0 {
 		selectors = append(selectors, directorymember.ExternalIDIn(memberExternalIDs...))
 	}
+	if ids := compactStrings(query.MemberDepartmentIDs); len(ids) > 0 {
+		selectors = append(selectors, directDepartmentMembers(v.snapshot, ids))
+	}
 	if len(representativeDepartmentIDs) > 0 {
 		selectors = append(selectors, leaderDepartmentPredicate(representativeDepartmentIDs))
 	}
@@ -244,6 +247,27 @@ func (v *currentView) loadMembers(ctx context.Context, query Query, departments 
 	return out, nil
 }
 
+func directDepartmentMembers(snapshot Snapshot, ids []string) predicate.DirectoryMember {
+	// A primary department may survive after a transfer. Consult it only
+	// when the member has no explicit memberships in this particular run.
+	memberships := func() *entsql.Selector {
+		table := entsql.Table(directorymemberdepartment.Table)
+		return entsql.Select(table.C(directorymemberdepartment.FieldDirectoryMemberID)).From(table).
+			Where(entsql.EQ(table.C(directorymemberdepartment.FieldSourceID), snapshot.SourceID)).
+			Where(entsql.EQ(table.C(directorymemberdepartment.FieldLastSeenRunID), snapshot.RunID))
+	}
+	return directorymember.Or(
+		func(s *entsql.Selector) {
+			direct := memberships()
+			directorymemberdepartment.DepartmentExternalIDIn(ids...)(direct)
+			s.Where(entsql.In(s.C(directorymember.FieldID), direct))
+		},
+		directorymember.And(directorymember.DepartmentExternalIDIn(ids...), func(s *entsql.Selector) {
+			s.Where(entsql.NotIn(s.C(directorymember.FieldID), memberships()))
+		}),
+	)
+}
+
 func (v *currentView) loadMemberships(ctx context.Context, members []Member, include bool) ([]Membership, error) {
 	if !include || len(members) == 0 {
 		return nil, nil
@@ -280,12 +304,15 @@ func (v *currentView) loadMemberships(ctx context.Context, members []Member, inc
 
 func (v *currentView) loadUsers(ctx context.Context, query Query, members []Member) ([]User, error) {
 	knownByID := make(map[int]User, len(query.KnownUsers))
+	userIDs := append([]int(nil), query.UserIDs...)
 	for _, user := range query.KnownUsers {
-		if user.ID > 0 {
+		if query.PersonalUsersOnly {
+			// KnownUsers does not carry login policy or team-account identity.
+			userIDs = append(userIDs, user.ID)
+		} else if user.ID > 0 {
 			knownByID[user.ID] = user
 		}
 	}
-	userIDs := append([]int(nil), query.UserIDs...)
 	userEmails := append([]string(nil), query.UserEmails...)
 	if query.MatchUsersForMembers {
 		for _, member := range members {
@@ -308,10 +335,15 @@ func (v *currentView) loadUsers(ctx context.Context, query Query, members []Memb
 		return sortedUsers(knownByID), nil
 	}
 	userQuery := v.store.client.User.Query().Order(ent.Asc(entuser.FieldID))
+	if query.PersonalUsersOnly {
+		userQuery = userQuery.Where(entuser.LoginPolicyEQ(entuser.LoginPolicyDefault), notOrganizationAccountIdentity())
+	}
 	if !query.AllUsers {
 		userQuery = userQuery.Where(entuser.Or(selectors...))
 	}
-	rows, err := userQuery.All(ctx)
+	// Directory consumers need identity and status, never credential columns.
+	rows, err := userQuery.Select(entuser.FieldID, entuser.FieldUsername, entuser.FieldEmail,
+		entuser.FieldRole, entuser.FieldRelayUserID, entuser.FieldTokenValidAfter, entuser.FieldRelayDisabledAt).All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load directory-matched local users: %w", err)
 	}

@@ -235,8 +235,8 @@ describe('i18n locale loading', () => {
       ...Object.keys(teamAccountsMessages['zh-CN']),
     ].sort()
 
-    expect(englishKeys).toHaveLength(1977)
-    expect(chineseKeys).toHaveLength(1977)
+    expect(englishKeys).toHaveLength(1992)
+    expect(chineseKeys).toHaveLength(1992)
     expect(englishKeys).toContain('relayPlanning.operationUnconfirmed')
     expect(englishKeys).toContain('relayPlanning.newPlanAdditional')
     expect(chineseKeys).toContain('relayPlanning.newPlanAdditional')

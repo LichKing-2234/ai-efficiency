@@ -14,6 +14,7 @@ import (
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/relayprovider"
 	"github.com/ai-efficiency/backend/ent/teamusageratemultiplieraudit"
+	"github.com/ai-efficiency/backend/internal/readcache"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/representativescope"
 )
@@ -49,10 +50,8 @@ type Service struct {
 	// Relay directory cache. Every overview endpoint resolves the caller's
 	// subjects against the relay user directory, and the four sections load
 	// concurrently; without this each section pages the whole directory.
-	directoryMu       sync.Mutex
-	directoryKey      string
-	directoryUsers    []relay.User
-	directoryLoadedAt time.Time
+	directory     overviewDirectoryCache
+	peerDirectory overviewDirectoryCache
 }
 
 type ServiceOptions struct {
@@ -155,10 +154,20 @@ func (s *Service) Scope(ctx context.Context, actorUserID int) (*ScopeResponse, e
 	if err != nil {
 		return nil, err
 	}
-	return &ScopeResponse{
+	response := &ScopeResponse{
 		IsRepresentative: scope.IsRepresentative,
 		Departments:      append([]representativescope.DepartmentScope(nil), scope.Departments...),
-	}, nil
+	}
+	if !scope.IsRepresentative {
+		// Tab discovery consults only the actor's local records, never Relay
+		// or the list of peers. The read endpoints repeat authorization.
+		_, err := s.peerDepartments(ctx, actorUserID, scope)
+		if err != nil && !errors.Is(err, ErrPeerScopeDenied) {
+			return nil, err
+		}
+		response.CanViewPeers = err == nil
+	}
+	return response, nil
 }
 
 func (s *Service) Subjects(ctx context.Context, actorUserID int, q string, page, pageSize int) (*SubjectsResponse, error) {
@@ -930,7 +939,7 @@ func (s *Service) newOverviewRelayUserResolver(ctx context.Context, provider rel
 	if !ok {
 		return resolver, nil
 	}
-	users, err := s.loadOverviewDirectory(ctx, provider, directoryProvider)
+	users, err := s.directory.load(ctx, provider.Name(), directoryProvider)
 	if err != nil {
 		return nil, fmt.Errorf("list relay users for team overview: %w", err)
 	}
@@ -948,29 +957,38 @@ func (s *Service) newOverviewRelayUserResolver(ctx context.Context, provider rel
 	return resolver, nil
 }
 
-// loadOverviewDirectory serves the relay user directory from a short-lived
-// process cache. The cache is refreshed under the same lock, so the concurrent
-// overview sections share one fetch instead of each paging the directory.
-func (s *Service) loadOverviewDirectory(ctx context.Context, provider relay.Provider, directoryProvider relay.UserDirectoryProvider) ([]relay.User, error) {
-	key := provider.Name()
-	now := time.Now()
+type overviewDirectoryCache struct {
+	mu       sync.Mutex
+	key      string
+	users    []relay.User
+	loadedAt time.Time
+	flights  readcache.FlightGroup[[]relay.User]
+}
 
-	s.directoryMu.Lock()
-	if s.directoryUsers != nil && s.directoryKey == key && now.Sub(s.directoryLoadedAt) < overviewDirectoryTTL {
-		users := s.directoryUsers
-		s.directoryMu.Unlock()
+// Share a cold directory read, including its failure, without holding a mutex
+// across paginated network I/O. A canceled waiter can leave independently.
+func (c *overviewDirectoryCache) load(ctx context.Context, key string, provider relay.UserDirectoryProvider) ([]relay.User, error) {
+	return c.flights.Do(ctx, key, 10*time.Second, func(loadCtx context.Context) ([]relay.User, error) {
+		c.mu.Lock()
+		if c.users != nil && c.key == key && time.Since(c.loadedAt) < overviewDirectoryTTL {
+			users := c.users
+			c.mu.Unlock()
+			return users, nil
+		}
+		c.mu.Unlock()
+
+		users, err := provider.ListUsers(loadCtx)
+		if err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err := loadCtx.Err(); err != nil {
+			return nil, err
+		}
+		c.users, c.key, c.loadedAt = users, key, time.Now()
 		return users, nil
-	}
-	users, err := directoryProvider.ListUsers(ctx)
-	if err != nil {
-		s.directoryMu.Unlock()
-		return nil, err
-	}
-	s.directoryUsers = users
-	s.directoryKey = key
-	s.directoryLoadedAt = time.Now()
-	s.directoryMu.Unlock()
-	return users, nil
+	})
 }
 
 func (r *overviewRelayUserResolver) Resolve(ctx context.Context, subject representativescope.Subject) (int64, representativescope.Subject, error) {

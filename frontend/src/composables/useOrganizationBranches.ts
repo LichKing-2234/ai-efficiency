@@ -36,6 +36,7 @@ export interface OrganizationBranchOptions<Context, Department, Member> {
   memberKey: (member: Member) => string
   sortMembers?: (left: Member, right: Member) => number
   snapshotExpired?: (error: unknown) => boolean
+  onError?: (error: unknown) => void
 }
 
 const ROOT_KEY = '__root__'
@@ -195,6 +196,7 @@ export function useOrganizationBranches<Context, Department, Member>(
         error: true,
         failedMode: mode,
       })
+      options.onError?.(error)
     } finally {
       const latest = branches.value[key]
       if (expectedGeneration === generation && latest?.requestSequence === sequence) {
@@ -208,12 +210,17 @@ export function useOrganizationBranches<Context, Department, Member>(
     }
   }
 
-  function reset(nextContext: Context) {
+  function clear() {
     generation += 1
     resetVersion.value += 1
-    context = nextContext
+    context = null
     branches.value = {}
     invalidatedDepartmentIDs.value = []
+  }
+
+  function reset(nextContext: Context) {
+    clear()
+    context = nextContext
     void loadBranch(null, 'replace', true, generation)
   }
 
@@ -247,6 +254,7 @@ export function useOrganizationBranches<Context, Department, Member>(
     invalidatedDepartmentIDs,
     resetVersion,
     branchFor,
+    clear,
     reset,
     ensureBranch,
     loadMoreDepartments,

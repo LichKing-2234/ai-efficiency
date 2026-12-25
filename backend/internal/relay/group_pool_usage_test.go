@@ -3,16 +3,91 @@ package relay_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
+func TestReadGroupOAuthPoolUsageBoundsParallelGroupReads(t *testing.T) {
+	var mu sync.Mutex
+	var active, peak, calls int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/accounts", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		active++
+		calls++
+		peak = max(peak, active)
+		mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		active--
+		mu.Unlock()
+		writeOriginEnvelope(w, map[string]any{"items": []any{}, "page": 1, "pages": 1})
+	})
+
+	reader := newTestProvider(t, mux).(relay.GroupOAuthPoolUsageReader)
+	state, err := reader.ReadGroupOAuthPoolUsage(t.Context(), []int64{8, 7, 6, 5, 4, 3, 2, 1, 1, 0, -1})
+	if err != nil || state.Status != "empty" {
+		t.Fatalf("pool state = %+v, err = %v", state, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if peak != 4 || calls != 8 {
+		t.Fatalf("peak concurrent reads = %d, total = %d, want 4 and 8", peak, calls)
+	}
+}
+
+func TestReadGroupOAuthPoolUsageCancelsOutstandingGroupReads(t *testing.T) {
+	for _, mode := range []string{"group failure", "caller cancellation"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			started := make(chan struct{})
+			stopped := make(chan struct{})
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/admin/accounts", func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("group") {
+				case "1":
+					close(started)
+					<-r.Context().Done()
+					close(stopped)
+				case "2":
+					select {
+					case <-started:
+					case <-ctx.Done():
+						return
+					}
+					if mode == "caller cancellation" {
+						cancel()
+						return
+					}
+					w.WriteHeader(http.StatusBadGateway)
+				}
+			})
+			reader := newTestProvider(t, mux).(relay.GroupOAuthPoolUsageReader)
+			_, err := reader.ReadGroupOAuthPoolUsage(ctx, []int64{1, 2})
+			if mode == "caller cancellation" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected caller cancellation, got %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "group 2: unexpected status 502") {
+				t.Fatalf("expected original group failure, got %v", err)
+			}
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+				t.Fatal("outstanding group read was not canceled")
+			}
+		})
+	}
+}
+
 func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots(t *testing.T) {
-	var batchIDs []int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/admin/accounts", func(w http.ResponseWriter, r *http.Request) {
 		if got := r.URL.Query().Get("type"); got != "oauth" {
@@ -41,7 +116,8 @@ func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots
 				{"id": 5, "type": "oauth", "status": "active"},
 			}
 		default:
-			t.Fatalf("unexpected group filter %q", groupID)
+			t.Errorf("unexpected group filter %q", groupID)
+			return
 		}
 		writeOriginEnvelope(w, map[string]any{"items": items, "page": 1, "pages": 1})
 	})
@@ -51,9 +127,12 @@ func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots
 			Force      bool    `json:"force"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			t.Fatalf("decode batch payload: %v", err)
+			t.Errorf("decode batch payload: %v", err)
+			return
 		}
-		batchIDs = append(batchIDs, payload.AccountIDs...)
+		if got, want := payload.AccountIDs, []int64{1, 2, 5, 6}; !equalInt64s(got, want) {
+			t.Errorf("batch account IDs = %v, want %v", got, want)
+		}
 		if payload.Force {
 			t.Error("batch usage force = true, want false")
 		}
@@ -98,13 +177,9 @@ func TestReadGroupOAuthPoolUsageFiltersAccountsAndAveragesValidSevenDaySnapshots
 	if err != nil {
 		t.Fatalf("ReadGroupOAuthPoolUsage() error = %v", err)
 	}
-	if got, want := batchIDs, []int64{1, 2, 5, 6}; !equalInt64s(got, want) {
-		t.Fatalf("batch account IDs = %v, want %v", got, want)
-	}
 	if state.Status != "ok" || len(state.Groups) != 2 {
 		t.Fatalf("pool state = %+v, want two groups", state)
 	}
-	sort.Slice(state.Groups, func(i, j int) bool { return state.Groups[i].GroupID < state.Groups[j].GroupID })
 	group42 := state.Groups[0]
 	if group42.GroupID != "42" || group42.Status != "ok" || group42.ValidOAuthAccounts != 3 || group42.TotalActiveOAuthAccounts != 3 || group42.AverageWeeklyUtilization != 30 {
 		t.Fatalf("group 42 = %+v", group42)

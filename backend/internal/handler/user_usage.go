@@ -147,6 +147,14 @@ func parseIncludeGroupQuotas(c *gin.Context) (bool, bool) {
 }
 
 func writeUserUsageError(c *gin.Context, operation string, err error) {
+	if errors.Is(err, relay.ErrUsageLoginRateLimited) {
+		pkg.Error(c, http.StatusTooManyRequests, "Relay usage login rate limited")
+		return
+	}
+	if errors.Is(err, relay.ErrUsageForbidden) || errors.Is(err, relay.ErrUsageOriginIdentityMismatch) || errors.Is(err, relay.ErrExtraVerificationRequired) {
+		pkg.Error(c, http.StatusForbidden, "Relay usage access denied")
+		return
+	}
 	if errors.Is(err, relay.ErrInvalidCredentials) {
 		pkg.Error(c, http.StatusConflict, "Relay credentials need attention. Please update AI service configuration.")
 		return

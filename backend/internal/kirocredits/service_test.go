@@ -3,6 +3,8 @@ package kirocredits
 import (
 	"testing"
 	"time"
+
+	"github.com/ai-efficiency/backend/ent"
 )
 
 func TestMatchKey(t *testing.T) {
@@ -161,5 +163,22 @@ func TestAggregateRecordsBucketsByHour(t *testing.T) {
 	}
 	if result.byDay[1].Date != "2026-11-13T10:00" {
 		t.Fatalf("second hour bucket = %+v", result.byDay[1])
+	}
+}
+
+func TestTeamCacheKeySeparatesHourlyDataAndLocalBindings(t *testing.T) {
+	row := &ent.RelayProvider{ID: 2, ConfigurationVersion: 8}
+	w, err := parseWindow(Params{StartDate: "2026-05-01", EndDate: "2026-05-01", Timezone: "Asia/Shanghai"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := []UserRef{{UserID: 1, RelayUserID: 101}}
+	daily := teamCacheKey(row, refs, w, "day")
+	if daily == teamCacheKey(row, refs, w, "hour") {
+		t.Fatal("hourly chart would reuse daily totals")
+	}
+	refs[0].UserID = 2
+	if daily == teamCacheKey(row, refs, w, "day") {
+		t.Fatal("previous local user ID would be returned")
 	}
 }

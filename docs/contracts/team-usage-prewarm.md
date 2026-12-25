@@ -13,7 +13,7 @@ authorization or business semantics defined by
 
 ## Topology and Ownership
 
-Backend Pods own HTTP traffic, authentication, current representative scope,
+Backend Pods own HTTP traffic, authentication, current peer or representative scope,
 read-only prewarm lookup, and exact fallback. They do not schedule prewarm
 source work or publish generations.
 
@@ -63,8 +63,9 @@ Each refresh:
 The refresh deadline is five minutes and the lease lifetime is six minutes.
 Loss of the deadline, lease, or original provider version prevents subsequent
 publication. Current-stats failure prevents all new manifests. One timezone's
-trend failure preserves that timezone's old manifest while complete sibling
-timezones may publish.
+trend failure preserves that timezone's old full manifest while complete
+sibling timezones may publish. If only history fails, a complete Today
+projection may still publish independently.
 
 The worker keeps no local checkpoint. Restart planning is reconstructed from
 the database clock, current provider configuration, authoritative source facts,
@@ -78,7 +79,10 @@ Redis stores bounded schema-v3 values:
 2. Immutable `history_29d` and `history_6d` values per provider version,
    timezone, and local anchor.
 3. One immutable `today_hour` value per provider version, timezone, and anchor.
-4. One publish-last manifest per provider version, timezone, and anchor.
+4. A full publish-last manifest per provider version, timezone, and anchor.
+5. An optional separate `:today` manifest for the same identity. It contains
+   exactly the current-stats and hourly Today references. Neither history
+   reference is allowed.
 
 Keys isolate deployment namespace, schema version, provider ID, persisted
 provider version, timezone digest, anchor, segment class, and opaque generation
@@ -97,21 +101,39 @@ until TTL expiry, but cannot expose a partial generation.
 | History segments | 25 hours | 49 hours | 50 hours |
 | Manifest | n/a | 3 minutes | 3 minutes |
 
-Schema-v2 values are not migrated or read; their bounded TTLs remove them.
+The Today-only key is written when history fails or the complete generation
+no longer has enough remaining lifetime for a full publication. Both moving
+references must pass the same validation, provider version and lease checks
+as a full generation. Its TTL is capped at three minutes and ends before the
+earliest hard expiry, allowing for the Redis write budget. It does not replace
+the full key or start extra Relay reads. The worker still finishes the
+scheduled history reads before publishing. A cycle publishing only Today
+reports `partial`, with full-lane counts and last-success timestamps reserved
+for complete generations.
+
+Schema-v2 values are not migrated or read. Their bounded TTLs remove them.
 
 ## Authorization-First Read Path
 
 Every backend request preserves this order:
 
 1. Validate normalized range, granularity, and timezone.
-2. Resolve the authenticated actor's current representative scope and Relay
-   mappings.
+2. Resolve the authenticated actor's current peer or representative scope
+   and Relay mappings.
 3. Resolve the current primary provider and persisted configuration version.
 4. Recognize only the standard Today, 7 Days, or 30 Days window.
 5. Read the matching schema-v3 manifest and MGET only the required values.
+   Only Today can try the separate key, only on a genuine full-key miss and
+   within the same Redis read budget. Corrupt or invalid full manifests
+   retain the normal exact fallback. Week and month reads never use that key.
 6. Decode and validate the complete generation, intersect its Relay IDs with the
    currently authorized scope, and compose the existing scope origin and typed
    Team Usage lanes.
+
+The peer Token projection reads only selected-range totals for the authorized
+Relay IDs. On a miss it uses the exact user trend batch, cached by provider
+version, roster digest and window. The complete result is rejoined to the
+current local roster before release. Peer Credits use a separate source.
 
 The reader is read-only: it owns no source-call limiter, lease, repair path, or
 manifest writer. Redis data contains usage facts, never representative grants.

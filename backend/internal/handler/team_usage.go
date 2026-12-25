@@ -222,9 +222,10 @@ func (h *TeamUsageHandler) Scope(c *gin.Context) {
 		return
 	}
 
+	c.Header("Cache-Control", "private, no-store")
 	resp, err := h.service.Scope(c.Request.Context(), uc.UserID)
 	if err != nil {
-		writeTeamUsageError(c, err)
+		pkg.Error(c, http.StatusServiceUnavailable, "team_scope_unavailable")
 		return
 	}
 	pkg.Success(c, resp)

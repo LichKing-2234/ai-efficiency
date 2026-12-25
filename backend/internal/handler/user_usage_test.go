@@ -382,6 +382,28 @@ func TestUserUsageQuotaFailureRemainsSectionLocal(t *testing.T) {
 	}
 }
 
+func TestUserUsageDashboardRelayRejections(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		status  int
+	}{
+		{"rate limited", relay.ErrUsageLoginRateLimited, http.StatusTooManyRequests},
+		{"forbidden", relay.ErrUsageForbidden, http.StatusForbidden},
+		{"identity mismatch", relay.ErrUsageOriginIdentityMismatch, http.StatusForbidden},
+		{"extra verification", relay.ErrExtraVerificationRequired, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newUserUsageHTTPFixture(t, true)
+			fixture.stub.setErrors(tc.failure, nil, nil)
+			recorder := fixture.get("/api/v1/user/usage/dashboard?include_group_quotas=false")
+			if recorder.Code != tc.status {
+				t.Fatalf("status = %d, want %d", recorder.Code, tc.status)
+			}
+		})
+	}
+}
+
 func TestUserUsageDashboardColdTransientFailureReturnsBadGateway(t *testing.T) {
 	fixture := newUserUsageHTTPFixture(t, true)
 	fixture.stub.setErrors(nil, errors.New("synthetic Relay outage"), nil)
