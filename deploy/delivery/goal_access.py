@@ -110,15 +110,14 @@ def bind(ctx, role, clock):
     grant = c["supervision"]
     if "handover" in c and role in ("owner", "origin"):
         require(role == recipient(c) and grant["at"] <= clock() < grant["until"], "wrong-goal-recipient")
-        if role == "owner":
+        if "origin_route" in c:
+            # Only the caller can confirm its own local Run. No upstream terminal override.
+            run, _ = native.current_run(ctx, c["owner"] if role == "owner" else None)
+            bound = c if role == "owner" else c["origin_route"]
+            require(run["id"] == bound["run"] and run["consumer_generation"] == bound["generation"],
+                    "wrong-orca-run")
+        elif role == "owner":
             orca.binding(ctx)
-        elif "origin_route" in c:
-            # Only the upstream session looks up its own binding. No terminal override.
-            run = orca.call(ctx, "run-current")["run"]
-            route = c["origin_route"]
-            require(type(run) is dict and run["id"] == route["run"]
-                    and type(run["consumer_generation"]) is int
-                    and run["consumer_generation"] == route["generation"], "wrong-orca-run")
         require(grant["at"] <= clock() < grant["until"], "expired-goal-delegation")
         return
     require(role in grant["seats"] and grant["at"] <= clock() < grant["until"], "wrong-goal-delegation")
@@ -128,7 +127,8 @@ def bind(ctx, role, clock):
         require(os.environ["ORCA_TERMINAL_HANDLE"] == own["handle"], "wrong-goal-caller")
     # dispatch-show exposes the consumer generation on the caller's own
     # task. Keep only the comparisons, never the brief or capability data.
-    d = orca.call(ctx, "dispatch-show", "--task", own["taskId"])["dispatch"]
+    result, _ = native.local_read(ctx, "dispatch-show", "--task", own["taskId"])
+    d = result["dispatch"]
     scope = d["host_scope"]
     if type(scope) is str:
         scope = decode(scope.encode())
@@ -142,7 +142,7 @@ def bind(ctx, role, clock):
             and d["status"] == "dispatched" and d["completed_at"] is None
             and d["capability_revoked_at"] is None and d["termination_reason"] is None,
             "wrong-goal-membership")
-    show = orca.call(ctx, "worker-show", "--dispatch", own["dispatchId"])
+    show, _ = native.local_read(ctx, "worker-show", "--dispatch", own["dispatchId"])
     native.live(show)
     require(native.worker_identity(c, own, own["handle"], show) == own["identity"]
             and d["dispatched_at"] == show["dispatch"]["dispatchedAt"]

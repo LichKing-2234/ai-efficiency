@@ -1,4 +1,5 @@
 """The narrow Orca port for an existing goal. No dispatch, reply, ack or new Run."""
+import os
 import re
 
 from . import orca
@@ -11,6 +12,33 @@ LEVELS = (("owner", 900_000), ("origin", 1_800_000))
 
 def valid_request(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
+
+
+def local_read(ctx, verb, *args):
+    """Require an unambiguous read result, preserving the exact envelope for its caller."""
+    require(verb in ("run-current", "check", "worker-show", "dispatch-show", "request-show"),
+            "native-read-unavailable")
+    reply = orca.invoke(ctx, "orca", ["orchestration", verb, "--environment", "local", *args, "--json", "--full"])
+    require(reply.returncode == 0 and reply.stdout, "native-read-unavailable")
+    try:
+        body = decode(reply.stdout)
+    except (ValueError, RecursionError, AttributeError):
+        raise Blocked("native-read-unavailable") from None
+    require(type(body) is dict and body.get("ok") is True and body.get("error") is None
+            and type(body.get("result")) is dict and body["result"].get("error") is None,
+            "native-read-unavailable")
+    return body["result"], reply.stdout
+
+
+def current_run(ctx, actor=None):
+    if actor is not None:
+        require(actor == "orca_session_id:" + session(os.environ.get("ORCA_AGENT_SESSION_ID")),
+                "wrong-goal-caller")
+    result, raw = local_read(ctx, "run-current", *(["--from", actor] if actor else []))
+    run = result.get("run")
+    require(type(run) is dict and type(run.get("id")) is str and re.fullmatch(r"run_[a-z0-9_-]+", run["id"])
+            and type(run.get("consumer_generation")) is int and run["consumer_generation"] > 0, "wrong-orca-run")
+    return run, raw
 
 
 def raw_time(value):
@@ -298,10 +326,12 @@ def send_result(reply, *, mapped=False):
 
 
 def request_status(ctx, request):
-    result = orca.call(ctx, "request-show", "--request", request)
-    require(result.get("requestId") == request and result.get("status") in ("completed", "pending", "absent"),
-            "goal-notice-unknown")
-    return dict(request=request, status=result["status"], source=fingerprint(result))
+    require(valid_request(request), "goal-notice-unknown")
+    result, _ = local_read(ctx, "request-show", "--request", request)
+    state = result.get("state", result.get("status"))
+    require(result.get("requestId") == request and state in ("completed", "pending", "absent")
+            and result.get("status", state) == state, "goal-notice-unknown")
+    return dict(request=request, status=state, source=fingerprint(result))
 
 
 def reconcile(ctx, attempt):

@@ -18,17 +18,11 @@ def capture(c, root, *, until):
             and actor in (c["owner"], c["origin"]) and c["owner"] == c["coordinator"] != c["origin"]
             and directory(root) == c["location"], "wrong-goal-recipient")
     ctx = SimpleNamespace(config=c, root=root)
-    reply = orca.invoke(ctx, "orca", ["orchestration", "run-current", "--environment", "local",
-                                      "--from", actor, "--json", "--full"])
+    run, raw = native.current_run(ctx, actor)
     at = time.time_ns() // 1_000_000
-    body = decode(reply.stdout)
-    require(not reply.returncode and body["ok"] is True and body.get("error") is None
-            and body["result"].get("error") is None, "native-read-unavailable")
-    run = body["result"]["run"]
-    require(type(run) is dict, "wrong-orca-run")
     role = "owner" if actor == c["owner"] else "origin"
     row = dict(by=actor, run=run["id"], generation=run["consumer_generation"], at=at,
-               until=until, source=sha256(reply.stdout))
+               until=until, source=sha256(raw))
     endpoint(c, role, row, at, until)
     return wire(row)
 
@@ -114,7 +108,8 @@ def external(ctx, name):
         raise Blocked("missing-goal-route-proof") from None
 
 
-def current(ctx, clock, verify, prior=None):
+def witness(ctx, clock, verify):
+    """A genuine newer verification remains evidence even if its window has already ended."""
     c = ctx.config
     raw = external(ctx, "goal-route-" + c["goal"][7:])
     row = frame(raw)
@@ -128,11 +123,32 @@ def current(ctx, clock, verify, prior=None):
     _, expected = lease(c, wire(row["owner"]), wire(row["origin"]), at=row["at"],
                         until=row["until"], permission=row["permission"])
     require(raw == expected and row["anchor"] == ctx.anchor, "wrong-goal-route")
-    require(not prior or prior == row or (row["at"] > prior["at"] and all(
-        row[role]["at"] >= prior[role]["at"] for role in ("owner", "origin"))), "stale-goal-route")
     verify(ctx, dict(proof=row["permission"]))
-    require(row["at"] <= clock() < row["until"], "expired-goal-route")
+    require(row["at"] <= clock(), "expired-goal-route")
     return row
+
+
+def transition(events, row):
+    """Compare with the last verified lease and any subsequent unresolved conflicts."""
+    prior = []
+    for entry in reversed(events):
+        action, data = entry["action"], entry["data"]
+        if action == "route-conflict":
+            prior.append(data["route"])
+        elif action in ("route-seen", "handover", "issue", "receipt", "received", "handled") and "route" in data:
+            # Existing journals have witnesses on successful actions only.
+            prior.append(data["route"])
+            break
+    if prior:
+        require(row["at"] >= prior[0]["at"], "stale-goal-route")
+        if row in prior:
+            require(len(prior) == 1, "conflicting-goal-route")
+            return None
+    for previous in prior:
+        if row["at"] <= previous["at"] or any(
+                row[k] != previous[k] and row[k]["at"] <= previous[k]["at"] for k in ("owner", "origin")):
+            return "route-conflict"
+    return "route-seen"
 
 
 def interval(clock):
@@ -213,12 +229,8 @@ def read_mail(ctx, role, attempt, receipt, clock):
     """Only the exact recipient reads its own original. Do not retain unrelated rows."""
     c = ctx.config
     require(attempt["to"] == ("run:" + c["run"] if role == "owner" else c["origin"]), "wrong-goal-recipient")
-    reply = orca.invoke(ctx, "orca", ["orchestration", "check", "--environment", "local",
-                                      "--all", "--types", "question", "--json", "--full"])
-    body = decode(reply.stdout)
-    require(not reply.returncode and body.get("error") is None and body["result"].get("error") is None,
-            "native-read-unavailable")
-    rows = [(m, raw) for m, raw in orca.raw_messages(reply.stdout) if m.get("id") == receipt["message"]]
+    _, original = native.local_read(ctx, "check", "--all", "--types", "question")
+    rows = [(m, raw) for m, raw in orca.raw_messages(original) if m.get("id") == receipt["message"]]
     require(len(rows) == 1, "missing-or-conflicting-goal-message")
     row, raw = rows[0]
     proof = message(c, attempt, row, receipt["request"], receipt["submitted"], clock())

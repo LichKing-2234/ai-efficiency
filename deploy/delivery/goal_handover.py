@@ -78,7 +78,15 @@ def batch(ctx, expected, raw, originals, observations, attempts):
 
 
 def reopen(ctx, events, verify):
-    data = events[1]["data"]
+    # Route verification must survive a crash even before the first import.
+    start = 1
+    if "origin_route" in ctx.config:
+        while start < len(events) and events[start]["action"] in ("route-seen", "route-conflict", "route-revoked"):
+            start += 1
+    if start == len(events):
+        return None
+    require(events[start]["action"] == "handover", "wrong-goal-history")
+    data = events[start]["data"]
     m = data["manifest"]
     holder(ctx, wire(m))
     verify(ctx, m)
@@ -96,12 +104,13 @@ def reopen(ctx, events, verify):
         verify(ctx, row)
     index = inventory(tuple(originals), tuple(observations), tuple(map(wire, data["attempts"])))
     require(all(m[k] == index[k] for k in index), "incomplete-goal-batch")
-    for event in events[2:]:
+    for event in events[start + 1:]:
         require(event["action"] != "handover", "wrong-goal-history")
         if event["action"] == "facts":
             for ref, row in event["data"].items():
                 require(sha256(wire(row)) == ref, "wrong-goal-original")
                 verify(ctx, row)
+    return events[start]
 
 
 def observation(raw):

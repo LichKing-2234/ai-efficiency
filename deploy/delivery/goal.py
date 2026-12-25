@@ -440,12 +440,11 @@ class Goal:
                 require(first["action"] == "entrusted" and first["data"] == self.anchor
                         and log.events[-1]["at"] <= now_ms(), "wrong-goal-history")
                 if "handover" in self.config:
-                    if len(log.events) == 1:
+                    self._entry = transfer.reopen(self, log.events, verify_proof)
+                    if self._entry is None:
                         require(importing, "missing-goal-handover")
                     else:
-                        require(log.events[1]["action"] == "handover", "wrong-goal-history")
-                        transfer.reopen(self, log.events, verify_proof)
-                        self._handover = log.events[1]["data"]["manifest"]
+                        self._handover = self._entry["data"]["manifest"]
                 put(marker, fingerprint(first).encode())
                 yield log
         except BlockingIOError:
@@ -458,7 +457,7 @@ class Goal:
         m = transfer.batch(self, expected, raw, originals, observations, attempts)
         verify_proof(self, m)
         with self.journal(importing=m) as log:
-            if len(log.events) == 1:
+            if self._entry is None:
                 require(m["at"] <= now_ms() < m["until"], "expired-goal-handover")
                 records = self.ingest(log, transfer.entries(self.root, originals, observations), initial=True)
                 if "coverage" in self.config:
@@ -473,16 +472,17 @@ class Goal:
                 data = dict(manifest=m, records=records, attempts=rows)
                 if "origin_route" in self.config:
                     require(self.config["origin_route"]["at"] <= m["at"], "wrong-goal-route-window")
-                    data["route"] = routing.current(self, now_ms, verify_proof)
+                    data["route"] = self.route_snapshot(log)
                 cutoff = now_ms()
                 require("route" not in data or cutoff < data["route"]["until"], "expired-goal-route")
                 require(m["at"] <= cutoff < m["until"], "expired-goal-handover")
                 transfer.coverage(records, sources, m["at"], cutoff)
                 require(not coverage.pending(records, readings, cutoff), "incomplete-goal-coverage")
                 append(log, "handover", data, at=cutoff)
+                self._entry = log.events[-1]
             else:
                 self.ingest(log, ())
-            entry = log.events[1]
+            entry = self._entry
             return dict(head=fingerprint(entry), holder=m["holder"], cutoff=entry["at"])
 
     def ingest(self, log, originals, *, initial=False):
@@ -526,7 +526,7 @@ class Goal:
             if any(row["kind"] == "notice-result" for row in added.values()):
                 require(not initial, "wrong-goal-attempt")
                 messages = {r["message"] for r in history(log, "receipt") + history(log, "received")}
-                transfer.readback(self.config, log.events[1]["data"], added, messages)
+                transfer.readback(self.config, self._entry["data"], added, messages)
                 resolved = {r["ref"] for r in records.values() if r["kind"] == "notice-result"}
                 require(len(resolved) == sum(r["kind"] == "notice-result" for r in records.values()),
                         "conflicting-goal-attempt")
@@ -536,7 +536,7 @@ class Goal:
         if not initial:
             # A wait, decision or release can change the historical timeline
             # without adding an observed row. Recheck imports on reopen, too.
-            first = log.events[1]["data"] if "handover" in self.config else None
+            first = self._entry["data"] if "handover" in self.config else None
             if "coverage" in self.config:
                 coverage.complete(self, records, first["manifest"]["at"], verify_proof)
             if first or any(row["kind"] == "observed" for row in added.values()):
@@ -576,17 +576,20 @@ class Goal:
             raise Blocked("goal-send-suppressed")
 
     def route_snapshot(self, log):
-        """Read independently held evidence. Only a verified withdrawal is irreversible."""
+        """Persist independent evidence before any fallible operation can discard it."""
         require(not history(log, "route-revoked"), "revoked-goal-route")
-        prior = next(e["data"]["route"] for e in reversed(log.events)
-                     if e["action"] in ("handover", "issue", "receipt", "received", "handled")
-                     and "route" in e["data"])
         try:
-            return routing.current(self, now_ms, verify_proof, prior)
+            row = routing.witness(self, now_ms, verify_proof)
         except Blocked as error:
             if error.reason == "revoked-goal-route":
                 append(log, "route-revoked", error.details["revocation"])
             raise
+        change = routing.transition(log.events, row)
+        if change:
+            append(log, change, dict(route=row))
+            require(change == "route-seen", "conflicting-goal-route")
+        require(row["at"] <= now_ms() < row["until"], "expired-goal-route")
+        return row
 
     def routed_send(self, log, attempt):
         submitted = None
@@ -647,6 +650,9 @@ class Goal:
                     if "route" in a:
                         self.route_snapshot(log)
                     status = dict(native.request_status(self, requests[key]), key=key)
+                    if "route" in a:
+                        access.bind(self, "observer", now_ms)
+                        self.route_snapshot(log)
                 except READ_ERRORS:
                     status = None
                 if status and status != prior.get(key):
@@ -724,7 +730,7 @@ class Goal:
             records = self.ingest(log, originals)
             timeline = self.config
             if "handover" in self.config:
-                timeline = transfer.timeline(self.config, log.events[1]["data"]["manifest"], records)
+                timeline = transfer.timeline(self.config, self._handover, records)
             self.resolve(log, history(log, "issue"), checked)
             terminal = [(k, v) for k, v in records.items() if v["kind"] in facts.CLOSED]
             if terminal:
@@ -745,7 +751,7 @@ class Goal:
             state["unresolved"] = sorted({a["key"] for a in attempts} - accounted(log))
             paused = False
             if "handover" in self.config:
-                entry = log.events[1]
+                entry = self._entry
                 state["audit_through"] = entry["at"]
                 state["historical_blocks"] = [k for k, r in records.items()
                                               if r["kind"] == "blocked" and r["at"] <= entry["at"]]
@@ -857,6 +863,7 @@ class Goal:
             closed = any(r["kind"] in facts.CLOSED for batch in history(log, "facts") for r in batch.values())
             route = None
             if "origin_route" in self.config:
+                self.route_snapshot(log)
                 for proof in (row["source"], row["sent"]):
                     verify_proof(self, dict(proof=proof))
                 access.bind(self, role, now_ms)
