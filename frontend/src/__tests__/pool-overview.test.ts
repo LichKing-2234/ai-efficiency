@@ -46,17 +46,19 @@ describe('pool overview', () => {
     view.unmount()
   })
 
-  it('switches both shares using pool totals in each bucket without refetching or dividing by zero', async () => {
+  it('limits trends to Token and cost and switches without refetching', async () => {
     const view = open()
     await flushPromises()
     await vi.dynamicImportSettled()
     const values = () => JSON.parse(view.get('[data-testid="plot"]').text()).datasets[0].data
     const calls = requests.trend.mock.calls.length
     expect(calls).toBeGreaterThan(1)
-    await view.get('[data-testid="metric-tokenShare"]').trigger('click')
-    expect(values()).toEqual([50, null])
-    await view.get('[data-testid="metric-costShare"]').trigger('click')
-    expect(values()).toEqual([25, null])
+    const trend = view.get('[data-testid="pool-trends"]')
+    expect(trend.findAll('[data-testid^="metric-"]').map(button => button.text())).toEqual(['Token', '金额'])
+    expect(trend.text()).not.toContain('占比')
+    expect(values()).toEqual([30, 0])
+    expect(view.get('[data-testid="pool-ranking"]').text()).toContain('金额占比')
+    expect(view.get('[data-testid="pool-ranking"]').text()).toContain('Token 占比')
     await view.get('[data-testid="metric-cost"]').trigger('click')
     expect(values()).toEqual([1,0])
     expect(requests.trend).toHaveBeenCalledTimes(calls)
@@ -104,22 +106,16 @@ describe('pool overview', () => {
     view.unmount()
   })
 
-  it('does not display impossible shares from out-of-sync pool and user snapshots', async () => {
-    requests.trend.mockImplementation(async ({ user_id }: { user_id?: number }) => [
-      { date:'2026-12-01',total_tokens:user_id ? 40 : 100,actual_cost:user_id ? 2 : 1 },
-      { date:'2026-12-02',total_tokens:user_id ? 10 : 100,actual_cost:user_id ? 1 : 4 },
-    ])
+  it('shows the full pool when no members are selected', async () => {
     const view = open()
     await flushPromises()
     await vi.dynamicImportSettled()
-    const values = () => JSON.parse(view.get('[data-testid="plot"]').text()).datasets[0].data
-    await view.get('[data-testid="metric-tokenShare"]').trigger('click')
-    expect(values()).toEqual([null,10])
-    expect(view.text()).toContain('暂缺')
-    await view.get('[data-testid="metric-costShare"]').trigger('click')
-    expect(values()).toEqual([null,25])
-    await view.get('[data-testid="metric-cost"]').trigger('click')
-    expect(values()).toEqual([2,1])
+    for (const checkbox of view.findAll('[data-pool-member] input:checked')) {
+      await checkbox.setValue(false)
+    }
+    const datasets = JSON.parse(view.get('[data-testid="plot"]').text()).datasets
+    expect(datasets).toHaveLength(1)
+    expect(datasets[0].data).toEqual([60, 0])
     view.unmount()
   })
 })

@@ -3,17 +3,16 @@ import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowReactive, 
 import type { ChartData, ChartOptions } from 'chart.js'
 import { trend, type PoolMember, type PoolPoint, type WindowParams } from '@/api/poolUsage'
 import { usePoolText } from '@/locales/poolUsage'
-import { colors, count, money, percent, ratio } from './metrics'
+import { colors, count, money } from './metrics'
 
 const LineChartCanvas = defineAsyncComponent(() => import('@/components/charts/LineChartCanvas.vue'))
 const props = defineProps<{ params: WindowParams; members: PoolMember[] }>()
 const compare = defineModel<number[]>({ required: true })
 const emit = defineEmits<{ denied: [status: number] }>()
 const text = usePoolText()
-const choices = ['tokens', 'cost', 'tokenShare', 'costShare'] as const
+const choices = ['tokens', 'cost'] as const
 const metric = ref<typeof choices[number]>('tokens')
-const share = computed(() => metric.value === 'tokenShare' || metric.value === 'costShare')
-const field = computed(() => metric.value === 'cost' || metric.value === 'costShare' ? 'actual_cost' : 'total_tokens')
+const field = computed(() => metric.value === 'cost' ? 'actual_cost' : 'total_tokens')
 const series = shallowReactive(new Map<number, Map<string, PoolPoint>>())
 const pending = shallowReactive(new Map<number, AbortController>())
 const failed = shallowReactive(new Set<number>())
@@ -64,7 +63,7 @@ onBeforeUnmount(cancel)
 const lines = computed(() => {
   const ids = compare.value.filter(id => byID.value.has(id))
   const legend = ids.map((id, i) => ({id, name:byID.value.get(id)!.display_name, color:colors[i]}))
-  if (!share.value && (showTotal.value || !legend.length)) legend.push({ id: poolID, name: text.value.total, color: '#64748b' })
+  if (showTotal.value || !legend.length) legend.push({ id: poolID, name: text.value.total, color: '#64748b' })
   return legend
 })
 const dates = computed(() => {
@@ -72,35 +71,15 @@ const dates = computed(() => {
   for (const {id} of lines.value) series.get(id)?.forEach((_,date) => labels.add(date))
   return [...labels].sort()
 })
-// The pool and its members can have different upstream refresh times.
-// Retain raw series and omit just the inconsistent percentage buckets.
-const inconsistent = computed(() => {
-  const total = series.get(poolID)
-  const invalid = new Set<string>()
-  if (!total || !share.value) return invalid
-  const key = field.value
-  for (const date of dates.value) {
-    const sum = compare.value.reduce((acc, id) => acc + (series.get(id)?.get(date)?.[key] ?? 0), 0)
-    const pool = total.get(date)?.[key] ?? 0
-    if (sum > pool * (key === 'actual_cost' ? 1 + 1e-12 : 1)) invalid.add(date)
-  }
-  return invalid
-})
 const data = computed<ChartData<'line'>>(() => {
   const key = field.value
-  const whole = series.get(poolID)
   const spansMidnight = dates.value[0]?.slice(0,10) !== dates.value[dates.value.length-1]?.slice(0,10)
   return {
     labels: dates.value.map(date => date.length > 10 && !spansMidnight ? date.slice(11,16) : date.slice(5)),
     datasets: lines.value.filter(line => series.has(line.id)).map(line => ({
       label: line.name,
-      data: dates.value.map(date => {
-        if (inconsistent.value.has(date)) return null
-        // Missing buckets in a successful sparse series mean zero usage.
-        // Missing whole-pool values cannot provide a percentage denominator.
-        const value = series.get(line.id)?.get(date)?.[key] ?? 0
-        return share.value ? ratio(value, whole?.get(date)?.[key] ?? 0) : value
-      }),
+      // Missing buckets in a successful sparse series mean zero usage.
+      data: dates.value.map(date => series.get(line.id)?.get(date)?.[key] ?? 0),
       borderColor: line.color, backgroundColor: line.color, borderWidth: 2,
       borderDash: line.id === poolID ? [5, 4] : undefined,
       pointRadius: dates.value.length > 15 ? 2 : 3, pointHoverRadius: 5, tension: 0.15,
@@ -108,7 +87,7 @@ const data = computed<ChartData<'line'>>(() => {
   }
 })
 const options = computed<ChartOptions<'line'>>(() => {
-  const format = share.value ? percent : field.value === 'actual_cost' ? money : (n: number) => count.format(n)
+  const format = field.value === 'actual_cost' ? money : (n: number) => count.format(n)
   const compact = new Intl.NumberFormat('en-US',{ notation: 'compact', maximumFractionDigits: 2 })
   return {
     responsive: true, maintainAspectRatio: false, animation: false,
@@ -119,8 +98,8 @@ const options = computed<ChartOptions<'line'>>(() => {
     },
     scales: {
       x: { grid:{ display:false }, ticks:{ maxTicksLimit:10, maxRotation:0 } },
-      y: { beginAtZero:true, suggestedMax:share.value ? 100 : undefined,
-        grid:{ color:'#edf1f7' }, ticks:{ maxTicksLimit:6, callback: v => share.value ? v + '%' :
+      y: { beginAtZero:true,
+        grid:{ color:'#edf1f7' }, ticks:{ maxTicksLimit:6, callback: v =>
           (field.value === 'actual_cost' ? '$' : '') + compact.format(Number(v)) } },
     },
   }
@@ -153,19 +132,16 @@ function retry() {
         <span v-else-if="pending.has(line.id)">…</span>
         <span aria-hidden="true" class="text-slate-400">×</span>
       </button>
-      <label v-if="!share && compare.length" class="inline-flex min-h-11 md:min-h-0 cursor-pointer items-center gap-1.5">
+      <label v-if="compare.length" class="inline-flex min-h-11 md:min-h-0 cursor-pointer items-center gap-1.5">
         <input v-model="showTotal" type="checkbox" class="accent-slate-500" />{{ text.total }}
       </label>
-      <span v-if="share" class="text-slate-500">{{ text.shareHint }}</span>
     </div>
     <div v-if="failed.size" role="alert" class="rounded bg-amber-50 p-2 text-amber-800">
       {{ text.seriesError }} · {{ [...failed].map(id => byID.get(id)?.display_name ?? text.total).join('、') }}
       <ElButton link type="primary" data-testid="retry-trend" @click="retry">{{ text.retry }}</ElButton>
     </div>
-    <p v-if="inconsistent.size" role="status" class="text-xs text-amber-700">{{ text.stale }}</p>
     <div class="relative h-60 min-w-0 sm:h-72">
-      <p v-if="share && !compare.length" class="pt-20 text-center text-slate-500">{{ text.select }}</p>
-      <div v-else-if="(!share || series.has(poolID)) && data.datasets.length && data.labels?.length" class="h-full">
+      <div v-if="data.datasets.length && data.labels?.length" class="h-full">
         <LineChartCanvas :data="data" :options="options" />
       </div>
       <p v-else role="status" class="pt-20 text-center text-slate-500">

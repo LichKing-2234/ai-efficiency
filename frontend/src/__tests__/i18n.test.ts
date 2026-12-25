@@ -238,8 +238,8 @@ describe('i18n locale loading', () => {
       ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2053)
-    expect(chineseKeys).toHaveLength(2053)
+    expect(englishKeys).toHaveLength(2050)
+    expect(chineseKeys).toHaveLength(2050)
     expect(englishKeys).toContain('relayPlanning.copyAccountGroups')
     expect(chineseKeys).toContain('relayPlanning.groupReviewChanged')
     expect(englishKeys).toContain('poolUsage.tokenShare')

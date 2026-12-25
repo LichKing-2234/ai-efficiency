@@ -9,9 +9,9 @@ const zh = {
   ranking: '区间排名', rank: '排名', name: '成员', byTokens: '按 Token', byCost: '按金额', search: '搜索成员', none: '没有匹配的成员',
   trend: '消耗趋势', total: '全池', compare: '对比', compareHint: '勾选排名中的成员查看趋势，最多同时对比 5 人。',
   info: '排名仅列出当前成员。占比按全池计算，包含区间内已离池成员的消耗。金额为实际计费金额（USD）。',
-  stale: '部分时段的成员与全池数据尚未同步，占比暂缺。', clock: 'Relay 时间', dst: '所选结束日有夏令时切换，Relay 从当天零点起统计 24 小时。',
-  hourly: '按小时', daily: '按天', shareHint: '占比以各时段的全池消耗为分母。', empty: '所选区间无消耗记录。',
-  seriesError: '部分趋势未加载', noRanking: '排名加载失败。', noTrend: '趋势加载失败。', select: '请勾选要对比的成员。',
+  clock: 'Relay 时间', dst: '所选结束日有夏令时切换，Relay 从当天零点起统计 24 小时。',
+  hourly: '按小时', daily: '按天', empty: '所选区间无消耗记录。',
+  seriesError: '部分趋势未加载', noRanking: '排名加载失败。', noTrend: '趋势加载失败。',
   prev: '上一页', next: '下一页', totalRows: '人', you: '本人', remove: '取消对比',
 }
 const en: Record<keyof typeof zh, string> = {
@@ -22,9 +22,9 @@ const en: Record<keyof typeof zh, string> = {
   ranking: 'Period ranking', rank: 'Rank', name: 'Member', byTokens: 'By tokens', byCost: 'By cost', search: 'Find a member', none: 'No matching members.',
   trend: 'Usage trends', total: 'Pool total', compare: 'Compare', compareHint: 'Select up to 5 members in the ranking to compare their trends.',
   info: 'Rankings list current members. Shares include all usage in the pool, including past members. Costs are actual charges in USD.',
-  stale: 'Some shares are unavailable while member and pool totals are out of sync.', clock: 'Relay time', dst: 'Clocks change on the selected end date. Relay includes 24 hours from midnight on that day.',
-  hourly: 'Hourly', daily: 'Daily', shareHint: 'Each share uses the full pool total for that time period.', empty: 'No usage in this range.',
-  seriesError: 'Some trends could not be loaded', noRanking: 'Could not load rankings.', noTrend: 'Could not load trends.', select: 'Select members to compare.',
+  clock: 'Relay time', dst: 'Clocks change on the selected end date. Relay includes 24 hours from midnight on that day.',
+  hourly: 'Hourly', daily: 'Daily', empty: 'No usage in this range.',
+  seriesError: 'Some trends could not be loaded', noRanking: 'Could not load rankings.', noTrend: 'Could not load trends.',
   prev: 'Previous', next: 'Next', totalRows: 'members', you: 'You', remove: 'Remove from chart',
 }
 export const poolUsageMessages = { 'zh-CN': zh, 'en-US': en }
