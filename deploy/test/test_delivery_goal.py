@@ -204,6 +204,114 @@ class Continuity(unittest.TestCase):
         self.assertEqual(self.check(900500)["issued"], ["owner"])
         self.assertEqual(self.events("observation")[-1]["state"], "lost")
 
+    def assert_deadlines(self, end):
+        for level, delay in goal.native.LEVELS:
+            self.assertEqual(self.check(end + delay - 1)["issued"], [])
+            self.assertEqual(self.check(end + delay)["issued"], [level])
+            self.assertEqual(self.check(end + delay)["issued"], [])
+        self.assertEqual([a["issued_at"] for a in self.events("issue")],
+                         [START + end + delay for _, delay in goal.native.LEVELS])
+        self.assertEqual(len(self.sent), 2)
+
+    def interrupted(self):
+        work = self.worker(1)
+        self.check(0, originals=[work])
+        with patch.object(goal.native, "tasks", side_effect=Blocked("native-read-unavailable")):
+            state = self.check(100)
+        self.assertFalse(state["can_return"])
+        self.assertTrue(state["indeterminate"])
+        self.assertIsNone(state["gap_since"])
+        self.assertEqual(self.events("observation")[-1]["state"], "unknown")
+        return work
+
+    def test_probe_error_then_later_exit_is_not_a_disconnect(self):
+        work = self.interrupted()
+        self.exit(1, 150)
+        self.assertEqual(self.check(200, originals=[work])["gap_since"], START + 150)
+        self.assert_deadlines(150)
+
+    def test_probe_error_then_delayed_verified_loss(self):
+        work = self.interrupted()
+        loss = self.record("released", 150, ref=work[0], reason="lost")
+        self.assertEqual(self.check(200, originals=[loss, work, loss])["gap_since"], START + 150)
+        self.assert_deadlines(150)
+
+    def test_unknown_until_reconciliation_does_not_permit_return_or_early_send(self):
+        work = self.interrupted()
+        with patch.object(goal.native, "tasks", side_effect=OSError):
+            s = self.check(1_800_100, originals=[work])
+        self.assertEqual((s["covered"], s["issued"], s["gap_since"]), (False, [], None))
+        self.exit(1, 150)
+        self.assertEqual(self.check(1_800_100)["issued"], ["owner"])
+        self.assertEqual(self.check(1_800_150)["issued"], ["origin"])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_read_recovery_and_other_executor(self):
+        work = self.interrupted()
+        self.assertTrue(self.check(200)["can_return"])
+        other = self.worker(2, 250)
+        self.check(250, originals=[other])
+        self.exit(1, 275)
+        self.assertTrue(self.check(300, originals=[work])["covered"])
+        self.exit(2, 350)
+        self.assert_deadlines(350)
+
+    def test_task_terminal_time_without_dispatch_clock(self):
+        self.check(0, originals=[self.worker(1)])
+        t = 10_001
+        self.workers["ctx_1"][0].update(status="completed", completed_at=iso(START + t))
+        state = self.check(t + 21_636, "task-exit")
+        self.assertEqual(state["gap_since"], START + t)
+        self.assertEqual(self.events("observation")[-1]["clock"], iso(START + t))
+        self.assert_deadlines(t)
+
+    def test_task_history_first_seen_after_both_deadlines_and_late_dispatch(self):
+        work = self.worker(1)
+        self.workers["ctx_1"][0].update(status="failed", completed_at=iso(START + 250))
+        state = self.check(1_800_250, "task-exit", originals=[work])
+        self.assertEqual((state["gap_since"], state["issued"]), (START + 250, ["owner", "origin"]))
+        self.exit(1, 200)
+        state = self.check(1_850_000)
+        self.assertEqual((state["gap_since"], state["issued"]), (START + 200, []))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_no_dispatch_or_mail_read_reuses_only_bound_task_handle(self):
+        self.check(0, originals=[self.worker(1)])
+        self.workers["ctx_1"][0].update(status="completed", completed_at=iso(START + 1))
+        original = self.native
+
+        def adapter(ctx, verb, *args, **kwargs):
+            if verb in ("worker-show", "inbox"):
+                raise Blocked("native-read-unavailable")
+            return original(ctx, verb, *args, **kwargs)
+        with patch.object(self, "native", side_effect=adapter):
+            self.assertEqual(self.check(300)["gap_since"], START + 1)
+            self.assert_deadlines(1)
+
+    def test_revocation_after_probe_error_is_an_original_not_a_read_clock(self):
+        self.interrupted()
+        self.workers["ctx_1"][1]["dispatch"]["capabilityRevokedAt"] = iso(START + 150)
+        self.assertEqual(self.check(200)["gap_since"], START + 150)
+        self.assert_deadlines(150)
+
+    def test_task_only_partial_dispatch_clock_rounds_up_and_never_renews(self):
+        work = self.worker(1)
+        task, show = self.workers["ctx_1"]
+        del show["dispatch"]["completedAt"]
+        task.update(status="completed", completed_at=iso(START + 1).replace("Z", "000001Z"))
+        self.assertEqual(self.check(10, originals=[work])["gap_since"], START + 2)
+        task.update(status="dispatched", completed_at=None)
+        self.assert_deadlines(2)
+
+    def test_legacy_failed_read_is_not_a_positive_loss_observation(self):
+        work = self.worker(1)
+        self.check(0, originals=[work])
+        previous = self.events("observation")
+        previous.append(dict(ref=work[0], at=START + 100, state="lost", reason="goal-task-list-unavailable"))
+        previous.append(dict(ref=work[0], at=START + 150, state="exited"))
+        state = goal.facts.replay(self.config, {work[0]: frame(work[1])}, previous, START + 200)
+        self.assertEqual(state["gap_since"], START + 150)
+
     def test_native_wait_interrupted_by_exit_before_return(self):
         def listen(delay):
             self.assertGreater(delay, 10)

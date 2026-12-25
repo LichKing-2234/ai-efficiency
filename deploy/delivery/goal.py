@@ -66,10 +66,15 @@ def refresh(ctx, log, records, unavailable):
     if not claims:
         return seen
     try:
-        rows, done = native.tasks(ctx), native.exits(ctx, claims.values())
+        rows = native.tasks(ctx)
     except READ_ERRORS:
         rows = None
+    try:
+        done = native.exits(ctx, claims.values())
+    except READ_ERRORS:
+        done = None
     identities = {records[o["ref"]]["dispatchId"]: o["identity"] for o in seen if "identity" in o}
+    handles = {records[o["ref"]]["dispatchId"]: o["handle"] for o in seen if "handle" in o}
     current_tasks = {}
     for ref, row in claims.items():
         prev = last.get(ref)
@@ -78,22 +83,29 @@ def refresh(ctx, log, records, unavailable):
             require(not (unavailable and row["kind"] == "wait"), "goal-listener-unavailable")
             dispatch = row["dispatchId"]
             if dispatch not in current_tasks:
-                current_tasks[dispatch] = native.inspect(ctx, rows, done, row)
+                current_tasks[dispatch] = native.inspect(ctx, rows, done, row, known_handle=handles.get(dispatch))
             current = dict(current_tasks[dispatch])
-            require(current["started"] <= row["at"]
-                    and identities.setdefault(dispatch, current["identity"]) == current["identity"],
-                    "changed-goal-dispatch")
+            if "identity" in current:
+                require(current["started"] <= row["at"]
+                        and identities.setdefault(dispatch, current["identity"]) == current["identity"],
+                        "changed-goal-dispatch")
             if current["state"] == "active":
                 verify_proof(ctx, row)
                 current["at"] = row["at"]
             require(row["at"] <= current["at"] <= now_ms(), "invalid-goal-exit")
         except READ_ERRORS as error:
-            current = dict(state="lost", at=now_ms(),
-                           reason=error.reason if isinstance(error, Blocked) else "goal-worker-unavailable")
+            reason = error.reason if isinstance(error, Blocked) else "native-read-unavailable"
+            state = "lost" if reason in facts.LOSSES else "unknown"
+            current = dict(state=state, at=now_ms(), reason=reason)
         # Losing contact ends this attestation. A later read may recover an
         # earlier exit, but an unchanged live appearance cannot renew a lease.
-        if prev and prev["state"] == "lost" and current["state"] != "exited":
-            continue
+        if prev:
+            if prev["state"] == "task-ended" and current["state"] != "exited":
+                continue
+            if facts.lost(prev) and current["state"] not in facts.ENDED:
+                continue
+            if current["state"] == "unknown" and prev["state"] == "unknown" and current["reason"] == prev["reason"]:
+                continue
         observation = dict(current, ref=ref)
         if observation != prev:
             append(log, "observation", observation)
@@ -129,7 +141,7 @@ def due(state, attempts, at):
 
 def summary(state):
     # Keep identities, evidence and dispatch keys out of the CLI response.
-    keys = ("closed", "can_return", "gap_since", "covered", "next_at", "issued", "foreground", "wake")
+    keys = ("closed", "can_return", "gap_since", "covered", "indeterminate", "next_at", "issued", "foreground", "wake")
     result = {k: state[k] for k in keys if k in state}
     if state["closed"] is None:
         plan = state["plan"]
@@ -199,7 +211,7 @@ class Goal:
             added[anchor] = row
         if added:
             ended = {records[o["ref"]]["dispatchId"]: o["at"] for o in history(log, "observation")
-                     if o["state"] == "exited"}
+                     if o["state"] in facts.ENDED}
             for row in added.values():
                 if row.get("dispatchId") in ended:
                     require(row["at"] < ended[row["dispatchId"]], "closed-goal-dispatch")

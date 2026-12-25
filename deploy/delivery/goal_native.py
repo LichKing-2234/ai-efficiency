@@ -49,16 +49,33 @@ def exits(ctx, claims):
     return done
 
 
-def inspect(ctx, rows, done, assignment):
+def inspect(ctx, rows, done, assignment, *, known_handle=None):
     """Only an independently scoped, exact business Dispatch can occupy an interval."""
     c, a = ctx.config, assignment
     matches = [r for r in rows if r.get("id") == a["taskId"] or r.get("dispatch_id") == a["dispatchId"]]
-    require(len(matches) == 1, "goal-task-unresolved")
+    require(matches, "goal-task-unresolved")
+    require(len(matches) == 1, "wrong-goal-task")
     task = matches[0]
     require(task["id"] == a["taskId"] and task["dispatch_id"] == a["dispatchId"]
             and task["run_id"] == c["run"] and task["created_by_run_generation"] == c["generation"]
-            and sha256(task["spec"].encode()) == a["spec"], "wrong-goal-task")
-    show = orca.call(ctx, "worker-show", "--dispatch", a["dispatchId"])
+            and sha256(task["spec"].encode()) == a["spec"]
+            and (not known_handle or fingerprint(task["assignee_handle"]) == known_handle),
+            "wrong-goal-task")
+    task_clock = task.get("completed_at")
+    ended = None
+    if task_clock and task["status"] in ("completed", "failed"):
+        ended = dict(state="task-ended", at=milliseconds(task_clock), clock=task_clock,
+                     handle=fingerprint(task["assignee_handle"]),
+                     source=fingerprint([a["spec"], task["id"], task["dispatch_id"],
+                                         task["assignee_handle"], task["status"], task_clock]))
+    try:
+        show = orca.call(ctx, "worker-show", "--dispatch", a["dispatchId"])
+    except (Blocked, OSError, ValueError, KeyError, TypeError):
+        # Terminal handles are not session IDs. Only reuse a previously
+        # verified mapping if the Dispatch itself is no longer readable.
+        if ended and known_handle:
+            return ended
+        raise
     d, w, r = show["dispatch"], show["worker"], show["terminalResource"]
     runtime = w["startOptions"]["runtime"]
     require(d["runId"] == c["run"] and d["id"] == w["dispatchId"] == a["dispatchId"]
@@ -72,15 +89,22 @@ def inspect(ctx, rows, done, assignment):
     # Only retain projections, not specs, messages, paths or worker output.
     identity = fingerprint([d["processIncarnation"], d["assigneeHandle"], d["dispatchedAt"],
                             w["worktreeId"], runtime["model"], runtime["effort"]])
-    proof = dict(source=fingerprint([a["spec"], orca.mapping(show), task["status"], task["completed_at"]]),
-                 identity=identity, started=milliseconds(d["dispatchedAt"]))
-    done_ref = done.get((task["id"], d["id"], d["assigneeHandle"]))
-    if d["completedAt"]:
+    projection = dict(show, dispatch=dict(d, completedAt=d.get("completedAt")))
+    proof = dict(source=fingerprint([a["spec"], orca.mapping(projection), task["status"], task_clock]),
+                 identity=identity, started=milliseconds(d["dispatchedAt"]), handle=fingerprint(d["assigneeHandle"]))
+    done_ref = (done or {}).get((task["id"], d["id"], d["assigneeHandle"]))
+    if d.get("completedAt"):
         # The task index and mail have separate clocks. Neither can move
         # the first known Dispatch exit, even on a late foreground restart.
         require(d["status"] != "dispatched", "conflicting-goal-exit")
-        return dict(proof, state="exited", at=milliseconds(d["completedAt"]), mail=done_ref)
-    require(done_ref is None and not task["completed_at"], "goal-exit-clock-unavailable")
+        return dict(proof, state="exited", at=milliseconds(d["completedAt"]), clock=d["completedAt"], mail=done_ref)
+    if ended:
+        return {**proof, **ended, "mail": done_ref}
+    if d.get("capabilityRevokedAt"):
+        clock = d["capabilityRevokedAt"]
+        return dict(proof, state="lost", at=milliseconds(clock), clock=clock, reason="goal-capability-revoked")
+    require(done is not None and done_ref is None and not task_clock and task["status"] != "completed"
+            and d["status"] != "completed", "goal-exit-clock-unavailable")
     obs = show["observation"]
     require(d["status"] == task["status"] == "dispatched" and r["ownerDispatchId"] == d["id"]
             and r["ownershipState"] == "owned" and r["releaseState"] == "not_requested"

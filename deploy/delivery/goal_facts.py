@@ -5,6 +5,9 @@ from .common import digest, fields, identifier, require
 from .peers import check_dispatch, session
 
 WORK = {"assigned", "wait"}
+ENDED = {"exited", "task-ended"}
+LOSSES = {"wrong-goal-task", "wrong-goal-dispatch", "changed-goal-dispatch", "goal-worker-unavailable",
+          "missing-goal-proof", "goal-listener-unavailable", "goal-capability-revoked"}
 HOLDS = WORK | {"blocked", "decision"}
 CLOSED = {"entity-accepted", "cancelled"}
 UNKNOWN = {"identity-unknown", "scope-unknown", "admission-unknown", "write-unknown"}
@@ -150,6 +153,11 @@ def cross_check(c, facts):
     require(len(orders) <= 1, "goal-order-changed")
 
 
+def lost(obs):
+    # Pre-upgrade journals used "lost" for failed reads, too.
+    return obs["state"] == "lost" and obs.get("reason") in LOSSES
+
+
 def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
     ends, verified = {}, set()
@@ -157,15 +165,21 @@ def windows(facts, observations):
         if row["kind"] == "released":
             old = row["ref"]
             ends[old] = min(ends.get(old, row["at"]), row["at"])
-    exited, losses = {}, {}
+    exited, losses, uncertain = {}, {}, set()
     for obs in observations:
         ref = obs["ref"]
-        if obs["state"] == "exited":
+        if obs["state"] == "unknown" or (obs["state"] == "lost" and not lost(obs)):
+            uncertain.add(ref)
+            continue
+        uncertain.discard(ref)
+        if obs["state"] in ENDED:
             dispatch = facts[ref]["dispatchId"]
-            require(exited.setdefault(dispatch, obs["at"]) == obs["at"], "conflicting-goal-exit")
-        if obs["state"] == "lost" and ref in verified:
+            # The first terminal source closes work. A later original can
+            # establish an earlier end, never resurrect an ended operation.
+            exited[dispatch] = min(exited.get(dispatch, obs["at"]), obs["at"])
+        if lost(obs) and ref in verified:
             losses.setdefault(facts[ref]["dispatchId"], []).append(obs["at"])
-        if obs["state"] in ("active", "exited"):
+        if obs["state"] == "active" or obs["state"] in ENDED:
             verified.add(ref)
         if obs["state"] != "active":
             ends[ref] = min(ends.get(ref, obs["at"]), obs["at"])
@@ -177,7 +191,7 @@ def windows(facts, observations):
             # worker. Only evidence originating strictly after loss can do so.
             cutoff = min((t for t in losses.get(dispatch, ()) if t >= row["at"]), default=limit)
             ends[ref] = min(limit, cutoff, exited.get(dispatch, limit))
-    return ends, verified
+    return ends, verified, uncertain
 
 
 def snapshot(c, facts, ends, verified, at):
@@ -209,17 +223,23 @@ def snapshot(c, facts, ends, verified, at):
 
 
 def replay(c, facts, observations, now):
-    ends, verified = windows(facts, observations)
+    ends, verified, uncertain = windows(facts, observations)
     # Group simultaneous transitions before deciding whether a gap exists.
     # Discovery times, check calls and message timestamps never create coverage.
     times = {c["received_at"], now, *ends.values(), *(f["at"] for f in facts.values())}
     gap = None
     for at in sorted(t for t in times if t <= now):
-        state = snapshot(c, facts, ends, verified, at)
+        # Work obscured by a failed read can neither authorize a return
+        # nor prove a gap. Use the latest possible end to gate reminders.
+        state = snapshot(c, facts, ends, verified | uncertain, at)
         if state["covered"]:
             gap = None
         elif gap is None:
             gap = at
+    possible = state["covered"]
+    state = snapshot(c, facts, ends, verified - uncertain, now)
+    state["unverified"] = sorted(ref for ref in uncertain if now < ends[ref])
+    state["indeterminate"] = possible and not state["covered"]
     state["gap_since"] = gap
     state["expiry"] = min((t for t in ends.values() if t > now), default=None)
     return state
