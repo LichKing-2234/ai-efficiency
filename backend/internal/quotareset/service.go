@@ -570,7 +570,7 @@ func (s *Service) resolvePrimaryProvider(ctx context.Context) (*ent.RelayProvide
 		Where(relayprovider.Enabled(true), relayprovider.IsPrimaryEQ(true)).
 		Only(ctx)
 	if ent.IsNotFound(err) {
-		providerRow, err = s.client.RelayProvider.Get(ctx, 1)
+		return nil, nil, ErrProviderUnsupported
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve primary provider: %w", err)
