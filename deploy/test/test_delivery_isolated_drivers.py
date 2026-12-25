@@ -37,8 +37,10 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
     async def test_observe_closed_panel_uses_only_native_input_and_never_repeats(self):
         from test_delivery_isolated_business import inspection_stream
         missing = {"before-open": 0, "opened": 1, "advanced": 2, "returned": 3, "closed": 4}
+        conflicts = {"body": 0, "scroll": 2, "centre": 4, "disabled-conflict": 0, "filter-null": 0,
+                     "missing-selection": 1, "wrong-owner-text": 3, **missing}
         for issue in ("normal", "filtered", "disabled", "held", "focus", "selection", "untrusted", "outbound",
-                      "alias", "body", "pager", "scroll", "centre", *missing):
+                      "alias", "pager", *conflicts):
             with self.subTest(issue=issue):
                 s, frames = inspection_stream(48)
                 start = frames["release-2"]
@@ -54,8 +56,16 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                     inputs[-1][0]["node"] = inputs[0][0]["node"]
                 elif issue == "filtered":
                     start["signals"]["panel"]["filter"] = "existing"
-                elif issue == "disabled":
+                elif issue in ("disabled", "disabled-conflict"):
                     start["signals"]["approver"][1] = False
+                    if issue == "disabled":
+                        start["boxes"][0][1] = True
+                elif issue == "filter-null":
+                    start["signals"]["panel"]["filter"] = None
+                elif issue == "missing-selection":
+                    panels[0]["state"]["surfaces"][1][3] = "true"
+                elif issue == "wrong-owner-text":
+                    panels[2]["state"]["selected"] = ""
                 elif issue == "selection":
                     panels[0]["state"]["signals"]["panel"]["prefix"] = True
                 elif issue == "focus":
@@ -84,11 +94,11 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                         async def unexpected(*args):
                             await traffic.route(route)
                         page.mouse.click.side_effect = unexpected
-                    if issue in ("body", "scroll", "centre") or issue in missing:
+                    if issue in conflicts:
                         with self.assertRaises(RuntimeError):
                             await session.inspect(2, start)
                         # Retain the contradiction, then stop before any further input.
-                        count = {"body": 0, "scroll": 2, "centre": 4, **missing}[issue]
+                        count = conflicts[issue]
                         self.assertEqual(probe.ACTIVE.entries[-1]["state"], panels[count-1]["state"] if count else start)
                         self.assertEqual(page.mouse.click.await_count, int(count > 0))
                         self.assertEqual(page.mouse.wheel.await_count, min(2, max(count-1, 0)))

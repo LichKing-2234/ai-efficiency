@@ -263,8 +263,6 @@ def layout(state):
 def _layout(state):
     """Intersect inner clips before allowing travel in a measured outer scrollport."""
     signals = state["signals"]
-    listing = signals["list"]
-    panel = signals["panel"]
     result = []
     ports = {}
     for box, surface, detail in zip(state["boxes"], state["surfaces"], signals["details"]):
@@ -274,18 +272,7 @@ def _layout(state):
                 "wrong-directory-clipping")
         rect = edges(box, detail)
         chain = [scrollport(c) for c in raw]
-        owners = [c[0] for c in chain if c[0] != "clip"]
-        require(len(owners) <= 1, "ambiguous-directory-scrollport")
-        for clip in raw:
-            if clip[0] == "clip":
-                continue
-            require(ports.setdefault(clip[0], clip) == clip, "conflicting-directory-scrollport")
-            if clip[0] == "list":
-                require(listing and signals["list_owner"][0] == ui.PICKER+"menu"
-                        and clip[3:5] == listing[2:5:2] and clip[7] == listing[:2]+listing[3:6:2],
-                        "wrong-directory-scrollport")
-            else:
-                require(panel and panel["port"] == clip, "wrong-member-scrollport")
+        owners = ui.scroll_owners(signals, name, raw, ports, require)
 
         def intersects(travel):
             return (_span(rect, state["width"], chain, 0, travel) and
@@ -297,10 +284,6 @@ def _layout(state):
         scroll = styled and not overlap and bool(owners) and intersects(True)
         option = name.startswith(ui.PICKER+"option-") or name == ui.PICKER+"all"
         require((type(slot) is int and slot >= 0) if option else slot is None, "wrong-directory-option-index")
-        if option:
-            require(owners == (["list"] if listing is not None else []), "unbound-directory-list")
-        if name.startswith(ui.APPROVER+"option-"):
-            require(owners == (["panel"] if panel and panel["port"] else []), "unbound-member-list")
         if hit:
             for axis in (0, 1):
                 middle = (rect[axis]+rect[axis+2])/2
@@ -323,11 +306,10 @@ def signals(state):
     require(type(value["page_ms"]) is int and value["page_ms"] > 0 and optional_text(value["active"])
             and all(type(value[k]) in (int, float) for k in ("x", "y"))
             and type(details) is list and len(details) == len(state["boxes"])
-            and all(type(d) is list and len(d) == 10 and d[0] == b[0]
-                    and (d[2] is None or d[2] == d[3])
+            and all(type(d) is list and len(d) == 10
                     and all(optional_text(x) for x in d[1:5]) and all(type(x) is int and x >= 0 for x in d[5:9])
                     and type(d[9]) is list and len(d[9]) == 4
-                    for d, b in zip(details, state["boxes"])), "wrong-directory-layout")
+                    for d in details), "wrong-directory-layout")
     listing, owner, picker = value["list"], value["list_owner"], value["approver"]
     require(type(value["list_focus"]) is bool
             and (listing is owner is None or type(listing) is list and len(listing) == 7 and listing[6] == "listbox"
@@ -340,138 +322,43 @@ def signals(state):
         return type(r) is list and len(r) == 3 and optional_text(r[0]) and type(r[1]) is bool and type(r[2]) is str
 
     require(all(type(value[k]) is list and all(line(r) for r in value[k]) for k in ("options", "messages", "alerts"))
-            and all(value[k] is None or line(value[k]) for k in ("diagnostic", "following"))
-            and (value["diagnostic"][2] if value["diagnostic"] else None) == state["diagnostics"],
+            and all(value[k] is None or line(value[k]) for k in ("diagnostic", "following")),
             "wrong-directory-content")
     loading, nodes = value["loading"], value["message_nodes"]
     require(type(nodes) is list and len(nodes) == len(value["messages"])
             and all(type(node) is list and len(node) == 2 and type(node[0]) is str and node[0]
                     and type(node[1]) is bool and (not node[1] or listing is not None) for node in nodes)
-            and type(loading) is list and all(type(i) is int for i in loading)
-            and loading == [i for i, node in enumerate(nodes)
-                            if node == ["P", True] and value["messages"][i][0] is None],
+            and type(loading) is list and all(type(i) is int for i in loading),
             "wrong-directory-loading")
     empty = value["empty"]
-    require(type(empty) is list and all(type(i) is int for i in empty)
-            and empty == [i for i, row in enumerate(value["messages"]) if row[0] == ui.PICKER+"empty"]
-            and len(empty) <= 1 and all(nodes[i] == ["P", True] for i in empty), "wrong-directory-empty")
-    controls = list(zip(state["boxes"], state["surfaces"], details))
+    require(type(empty) is list and all(type(i) is int for i in empty), "wrong-directory-empty")
     panel = value["panel"]
-    require((panel is None) == (picker is None), "missing-directory-panel")
     if panel is not None:
         fields(panel, "id owned expanded filter selection selected focus port rows point wheel prefix")
         for position in (panel["point"], panel["wheel"]):
             require(position is None or type(position) is list and len(position) == 2
                     and all(type(i) is int and 0 <= i < state[k]
                             for i, k in zip(position, ("width", "height"))), "wrong-directory-panel-point")
-        require(type(panel["prefix"]) is bool and (panel["wheel"] is None or panel["port"]),
-                "wrong-directory-panel")
-        require(type(panel["owned"]) is bool and optional_text(panel["id"])
+        require(type(panel["prefix"]) is type(panel["owned"]) is bool and optional_text(panel["id"])
                 and (not panel["owned"] or panel["id"] and panel["id"].strip())
                 and panel["expanded"] in ("true", "false", None)
                 and optional_text(panel["filter"]) and optional_text(panel["selection"])
                 and type(panel["selected"]) is list and all(type(t) is str for t in panel["selected"])
                 and panel["focus"] in ("input", "inside", "body", "other")
                 and type(panel["rows"]) is list and all(type(b) is bool for b in panel["rows"])
-                and (panel["port"] is None or panel["owned"] and scrollport(panel["port"])[0] == "panel"),
+                and (panel["port"] is None or scrollport(panel["port"])[0] == "panel"),
                 "wrong-directory-panel")
-    # One evaluate() sampled these nodes in document order. display:none can omit a
-    # rectangle. CSS visibility:hidden can still have a rectangle, but cannot be shown.
-    def option(name):
-        return type(name) is str and (name.startswith(ui.PICKER+"option-") or name == ui.PICKER+"all")
-
-    notices = value["messages"]+value["alerts"]+[v for v in (value["diagnostic"], value["following"]) if v]
-    slots = value["hints"]
-    require(type(slots) is list and len(slots) == len(notices), "missing-directory-hint")
-    indices = {}
-    for i, ((name, styled, text), slot) in enumerate(zip(notices, slots)):
-        if slot is None:
-            require(not styled, "unboxed-directory-hint")
-            continue
-        require(type(slot) is int and 0 <= slot < len(controls), "wrong-directory-hint")
-        box, surface, _ = controls[slot]
-        first = indices.setdefault(slot, i)
-        require(box[0] == (name if name is not None else "notice-"+str(first))
-                and (surface[1] == "visible") is styled and notices[first] == notices[i],
-                "conflicting-directory-hint")
-    require(all(not row[0].startswith("notice-") or i in indices for i, (row, _, _) in enumerate(controls)),
-            "orphan-directory-hint")
-    # Both reads use the same [role=alert] order. The legacy text list omits
-    # nodes with no layout box, not nodes that happen to be clipped.
-    alerts, adjacent = value["alerts"], value["candidate_alert"]
-    offset = len(value["messages"])
-    require([line[2] for j, line in enumerate(alerts) if slots[offset+j] is not None][:25] == state["errors"]
-            and (adjacent is None or type(adjacent) is int and 0 <= adjacent < len(alerts)
-                 and picker is not None and value["following"] is None
-                 and alerts[adjacent][0] != "quota-reset-unmatched-representatives"
-                 and (slots[offset+adjacent] is None or slots.count(slots[offset+adjacent]) == 1)),
-            "conflicting-directory-alert")
-    geometry = layout(state)
-    boxes = [(geometry[i][0], b[0], s[1] == "visible") for i, (b, s, _) in enumerate(controls) if option(b[0])]
-    texts = []
-    i = 0
-    for slot, (name, shown, text) in enumerate(value["options"]):
-        require(option(name), "unknown-directory-option")
-        if i < len(boxes) and boxes[i] == (slot, name, shown):
-            i += 1
-            if name != ui.PICKER+"all":
-                texts.append(text)
-        else:
-            require(not shown, "unboxed-directory-option")
-    require(i == len(boxes) and texts[:25] == state["options"], "wrong-directory-options")
-
     members = value["members"]
-    prefix = ui.APPROVER+"option-"
     require(type(members) is list and all(type(row) is list and len(row) == 4 and line(row[:3])
-            and row[0] and row[0].startswith(prefix) for row in members)
-            and [m[2] for m in members] == state["fullChoices"], "wrong-directory-members")
-    indices = [i for i, (box, _, _) in enumerate(controls) if box[0].startswith(prefix)]
-    require([m[3] for m in members if m[3] is not None] == indices
-            and [m[2] for m in members if m[3] is not None][:25] == state["choices"],
-            "wrong-directory-member-order")
-    if panel is not None:
-        require(len(panel["rows"]) == len(members)
-                and all(not owned or panel["owned"] for owned in panel["rows"])
-                and [s[0] for _, s, _ in controls if s[0].startswith(prefix) and s[3] == "true"]
-                == [k for k in panel["selected"] if any(m[0] == k and m[3] is not None for m in members)]
-                and all(any(m[0] == k for m in members) for k in panel["selected"]),
-                "conflicting-directory-panel")
-    for n, (name, shown, _, index) in enumerate(members):
-        require(not shown or panel and panel["rows"][n], "unowned-directory-member")
-        if index is None:
-            require(not shown, "unboxed-directory-member")
-        else:
-            require(type(index) is int and controls[index][0][0] == name
-                    and (controls[index][1][1] == "visible") is shown, "conflicting-directory-member")
-
-    for box, surface, detail in controls:
-        name = box[0]
-        if name == ui.TRIGGER:
-            require(detail[4] == state["open"], "conflicting-directory-expansion")
-        elif name == ui.SAVE or name == "next":
-            require(box[1] is state["save" if name == ui.SAVE else "disabled"], "conflicting-directory-disabled")
-        elif name == ui.APPROVER+"select":
-            require(picker == [surface[1] == "visible", not box[1]], "conflicting-directory-approver")
-        elif name == "quota-reset-unmatched-representatives":
-            require(value["diagnostic"] and value["diagnostic"][:2] == [name, surface[1] == "visible"],
-                    "conflicting-directory-diagnostic")
-    hints = [s for b, s, _ in controls if b[0] == ui.PICKER+"empty"]
-    require(len(hints) <= len(empty) and (not empty or not value["messages"][empty[0]][1] or hints)
-            and (not hints or (hints[0][1] == "visible") is value["messages"][empty[0]][1]),
-            "conflicting-directory-empty")
-    selectors = sum(b[0] == ui.APPROVER+"select" for b, _, _ in controls)
-    require(selectors <= 1, "ambiguous-directory-approver")
-    require(ui.focus_matches(state), "conflicting-directory-focus")
-    require(ui.hits_match(state), "conflicting-directory-hit")
+            and row[0] and row[0].startswith(ui.APPROVER+"option-") for row in members),
+            "wrong-directory-members")
+    require(type(value["hints"]) is list, "missing-directory-hint")
+    layout(state)
+    ui.check_readings(state, require)
     if panel and panel["wheel"] is not None:
         port = scrollport(panel["port"])
         require(all(port[1+i] <= v < port[1+i]+port[3+i] for i, v in enumerate(panel["wheel"])),
                 "wrong-panel-wheel")
-    if picker and picker[0]:
-        require(selectors == 1, "unboxed-directory-approver")
-    if value["diagnostic"] and value["diagnostic"][1]:
-        require(any(b[0] == "quota-reset-unmatched-representatives" for b, _, _ in controls),
-                "unboxed-directory-diagnostic")
 
 
 def shape(state, params):

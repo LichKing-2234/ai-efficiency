@@ -13,7 +13,7 @@ from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
 from delivery.journal import locked
 from delivery.local_acceptance import LocalProgress
-from isolated import actions, business, directory, field, policy, preparation, settlement, store
+from isolated import actions, business, directory, evidence, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, definition, failure_frames, geometry, inspected_frames, loading_frame,
                                              member, member_frame, move_target, synthetic_entry)
@@ -602,11 +602,12 @@ class Reopen(unit.Offline):
             self.assertEqual(len(self.calls), 1)
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
+        plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name")
         for n, issue in ((48, "valid"), (48, "centre"), (48, "body"), (48, "pager"),
                          (48, "member"), (48, "missing-member"), (183, "missing-option"),
-                         (183, "unattributed"), (48, "unowned"),
+                         (183, "unattributed"), *((48, key) for key in plain),
                          (183, "scroll"), (183, "fractional")):
-            cls = Stream if issue == "unowned" else InspectedStream
+            cls = Stream if issue in plain else InspectedStream
             with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
                     patch.object(field, "directory_step", return_value=dict(number=n)), \
                     patch("test_delivery_isolated_observations.fixture_reply", controlled_reply), \
@@ -623,13 +624,25 @@ class Reopen(unit.Offline):
                 frozen = self.local_claim(job, expected)
 
                 def amend(s):
-                    if issue == "unowned":
-                        anchor = controlled_frames(s)["release-2"]
-                        member(s, anchor, 1, 1, hidden=True)
-                        anchor.update(focused=anchor["signals"]["members"][-1][0], focused_tag="LI")
+                    if issue in plain:
+                        frames = controlled_frames(s)
+                        anchor, settled = frames["release-2"], frames["settled"]
                         panel = anchor["signals"]["panel"]
-                        panel.update(focus="other")
-                        panel["rows"][-1] = False
+                        self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
+                        self.assertTrue(panel["id"])
+                        if issue == "unowned":
+                            member(s, anchor, 1, 1, hidden=True)
+                            anchor.update(focused=anchor["signals"]["members"][-1][0], focused_tag="LI")
+                            panel.update(focus="other")
+                            panel["rows"][-1] = False
+                        elif issue == "null-value":
+                            panel["filter"] = None
+                        elif issue != "empty-value":
+                            for _ in range(2 if issue == "twins" else 1):
+                                member(s, settled, 1, 1 if issue == "same-name" else 3, hidden=True)
+                            signals = settled["signals"]
+                            signals["panel"]["selected"] = [signals["members"][-1][0]] * (
+                                2 if issue in ("double", "twins") else 1)
                         s.reanchor()
                         return
                     frames = inspected_frames(s)
@@ -667,7 +680,8 @@ class Reopen(unit.Offline):
                 self.assertEqual(self.calls, [n])
                 self.assertEqual(self.audit["database"]["writes"], [])
                 self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
-                if issue in ("valid", "fractional", "member", "unattributed", "unowned"):
+                if issue in ("valid", "fractional", "member", "unattributed", "unowned",
+                             "empty-value", "single", "twins", "same-name"):
                     alternate = deepcopy(spec)
                     alternate["checks"]["state/release-2.error"] = True
                     if issue == "unowned":
@@ -683,9 +697,16 @@ class Reopen(unit.Offline):
                         self.independent_read(job, frozen, reply["data"], spec, alternate, expected, "passed", [], [])
                     continue
 
-                reason = "conflicting-directory-" + ("hit" if issue == "centre" else "focus")
+                reason = "conflicting-directory-" + ("panel" if issue in plain else
+                                                     "hit" if issue == "centre" else "focus")
                 self.assertEqual((reply["outcome"], reply["data"]["reason"]), ("unknown", reason))
                 self.assertFalse({"counts", "measurement-proof", "business"} & facts.index.keys())
+                with self.assertRaisesRegex(Blocked, reason):
+                    evidence.check_capture(facts.raw("events"), facts.key[7:], step["probe"],
+                                           step["parameters"], facts.get("response"), site=SITE)
+                with self.assertRaisesRegex(Blocked, reason):
+                    business.recompute(definition=d, record_only=spec["record_only"], raw=facts.raw("events"),
+                                       key=facts.key[7:], result=facts.get("response"), site=SITE)
                 with self.assertRaisesRegex(Blocked, reason):
                     business.judge(definition=d, predicates=spec, frozen=expected, key=facts.key[7:],
                                    raw=facts.raw("events"), result=facts.get("response"), site=SITE)

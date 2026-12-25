@@ -1,4 +1,5 @@
 """Single local effects shared by the fixed field port and the isolated readback."""
+import ast
 import secrets
 import time
 
@@ -62,12 +63,27 @@ def fixture(site, prepared=False):
 
 
 def probe_source(probe, params):
-    scripts = ["probe.py"]
+    parts = [script("probe.py")]
     if probe.startswith("browser."):
+        browser = script("browser.py")
         if "number" in params:
-            scripts.append("interaction.py")
-        scripts.append("browser.py")
-    return "\n".join(map(script, scripts))
+            # Only Session drives numbered steps. Keep the shared snapshot
+            # verifier in that same -c argument, without shipping the other
+            # driver's three top-level functions or rewriting any literals.
+            legacy = {"race", "focus", "exercise"}
+            lines = browser.splitlines(keepends=True)
+            for node in ast.parse(browser).body:
+                if isinstance(node, ast.AsyncFunctionDef) and node.name in legacy:
+                    require(not node.decorator_list, "unexpected-legacy-driver")
+                    legacy.remove(node.name)
+                    lines[node.lineno-1:node.end_lineno] = ["\n"] * (node.end_lineno-node.lineno+1)
+            require(not legacy, "missing-legacy-driver")
+            browser = "".join(lines)
+            parts.append(script("interaction.py"))
+        parts.append(browser)
+    source = "\n".join(parts)
+    require(len(source.encode()) < 128*1024, "isolated-probe-too-large")
+    return source
 
 
 def driver_exit(facts, holder, probe, params, key, prefix=""):

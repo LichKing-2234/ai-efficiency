@@ -1,4 +1,5 @@
 """Offline event examples, not live receipts. Every identity and payload is synthetic."""
+import ast
 from urllib.parse import urlsplit, parse_qs
 
 import test_delivery_isolated as unit
@@ -644,6 +645,25 @@ class Observed(unit.Offline):
             compile(code, "<isolated-probe>", "exec")
             self.assertEqual("class Session:" in code, command.startswith("browser."))
             self.assertLess(len(code.encode()), 128*1024)
+        base = actions.script("probe.py")
+        browser = actions.script("browser.py")
+        self.assertEqual(actions.probe_source("api.read", {}), base)
+        self.assertEqual(actions.probe_source("browser.cold", {}), base+"\n"+browser)
+        numbered = actions.probe_source(*scenarios.recipe(48, fingerprint("ordered")))
+        prefix = base+"\n"+actions.script("interaction.py")+"\n"
+        self.assertTrue(numbered.startswith(prefix))
+        # Preserve the original positions and bytes of the browser entry,
+        # traffic, listeners, DOM queries and history. No test-site code.
+        original = ast.parse(browser)
+        functions = {node.name: node for node in original.body if isinstance(node, ast.AsyncFunctionDef)}
+        omitted = {i for key in ("race", "focus", "exercise")
+                   for i in range(functions[key].lineno, functions[key].end_lineno+1)}
+        expected = "".join("\n" if i in omitted else line
+                           for i, line in enumerate(browser.splitlines(True), 1))
+        self.assertEqual(numbered, prefix+expected)
+        self.assertIn("def check_readings(", numbered)
+        self.assertLess(len(numbered.encode()), 128*1024)
+        compile(numbered, "<isolated-directory>", "exec")
 
     def test_plain_api_and_real_page_roles(self):
         for n in (1, 2, 11, 12, 24, 210):

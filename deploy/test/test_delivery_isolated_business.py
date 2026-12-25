@@ -7,8 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 import test_delivery_isolated as unit
 import test_delivery_isolated_directory as sample
 from test_delivery_isolated_observations import RecheckingStream, Stream, VERSION, raw, settings, ui, a, fixture_reply
-from delivery.common import Blocked, canonical, decode, fingerprint, sha256
-from isolated import business, directory, scenarios
+from delivery.common import Blocked, canonical, decode, fingerprint, require, sha256
+from isolated import business, directory, observations, scenarios
 
 
 def definition(n):
@@ -65,19 +65,20 @@ def member_frame(s, frame, *, shown=True, hit=True, disabled=False, marker=""):
         frame["signals"]["details"].append([target, "combobox" if button else "option",
                                               None, None, None, 90, 90, 18, 18, geometry(frame['boxes'][-1])])
     frame["signals"].update(approver=[True, True], panel=panel(True, 1), members=[[name, shown, label, 1]])
+    frame["selected"] = label  # Wrapper textContent includes its popup descendants.
     frame["choices"] = [label]
     frame["fullChoices"] = [label]
     return frame
 
 
-def notice(frame, *, clips=None):
+def notice(frame, *, clips=None, role=None):
     hints = frame["signals"]["hints"]
     key = "notice-"+str(len(hints))
     box = [key, False, 5, 3, 70, 18]
     hints.append(len(frame["boxes"]))
     frame["boxes"].append(box)
     frame["surfaces"].append([key, "visible", True, None])
-    frame["signals"]["details"].append([key, None, None, None, None, 70, 70, 18, 18,
+    frame["signals"]["details"].append([key, role, None, None, None, 70, 70, 18, 18,
                                            geometry(box, clips=clips)])
 
 
@@ -157,6 +158,7 @@ def member(s, f, generation, person, *, hidden=False):
     f["signals"]["panel"]["rows"].append(True)
     f["signals"]["members"].append([key, not hidden, text, None if hidden else len(f["boxes"])])
     f["fullChoices"].append(text)
+    f["selected"] = " ".join(f["fullChoices"])
     if not hidden:
         f["choices"].append(text)
         f["boxes"].append([key, False, 10, 60+person*40, 160, 32])
@@ -188,6 +190,7 @@ def controlled_frames(s, *, waiting=True):
             f["label"] = s.cat.path(4 if latest == 2 else 3)
             f["signals"]["approver"] = [True, received]
             f["signals"]["panel"] = panel(received, 0)
+            f["selected"] = ""
             f["boxes"].append([key, not received, 10, 20, 160, 32])
             f["surfaces"].append([key, "visible", True, None])
             f["signals"]["details"].append([key, "combobox", None, None, None, 160, 160, 32, 32, geometry(f["boxes"][-1])])
@@ -211,13 +214,13 @@ def failure_frames(s, *shown):
         f["boxes"][0][1] = True
         for items in (f["boxes"], f["surfaces"], f["signals"]["details"]):
             del items[1:]
-        f.update(choices=[], fullChoices=[])
+        f.update(choices=[], fullChoices=[], selected="")
         f["signals"].update(approver=[True, False], panel=panel(False, 0), members=[])
         if point in shown:
             text = "Failed to load approvers. Select the department again."
             f["signals"].update(alerts=[[None, True, text]], candidate_alert=0)
             f["errors"].append(text)
-            notice(f)
+            notice(f, role="alert")
     s.reanchor()
     return frames
 
@@ -260,6 +263,7 @@ def inspected_frames(s):
             for lines in (anchor["boxes"], anchor["surfaces"], anchor["signals"]["details"]):
                 del lines[1:]
             anchor["choices"], anchor["fullChoices"], anchor["signals"]["members"] = [], [], []
+            anchor["selected"] = ""
             anchor["signals"]["panel"] = dict(panel(False, 0), point=[90, 36])
         state = segment["state"] = deepcopy(anchor if op == "close" else full)
         control = state["signals"]["panel"]
@@ -314,6 +318,263 @@ def move_target(f, issue):
 
 
 class Business(unit.Offline):
+    def assert_reading(self, frame, *, conflict=False):
+        driver = SimpleNamespace(api=SimpleNamespace(check=lambda value: require(value, "stopped")))
+        for check in (lambda: ui.Session.check_frame(driver, frame), lambda: observations.shape(frame, frame)):
+            if conflict:
+                with self.assertRaises(Blocked):
+                    check()
+            else:
+                check()
+
+    def test_combobox_wrapper_and_input_only_share_their_actual_sources(self):
+        s, frames = controlled_stream(48)
+        frame = frames["issued"]
+        panel_data = frame["signals"]["panel"]
+        panel_data.update(id=None, owned=False, expanded=None, filter=None)
+        self.assert_reading(frame)  # No unique input, but a wrapper with empty text.
+        for key, value in (("id", "popup"), ("expanded", "false")):
+            panel_data[key] = value
+            self.assert_reading(frame, conflict=True)
+            panel_data[key] = None
+        panel_data.update(filter="", id=None, expanded="true")
+        frame["signals"]["details"][0][4] = "false"  # wrapper attribute, not the input
+        self.assert_reading(frame)
+        panel_data["id"] = ""  # aria-controls || null
+        self.assert_reading(frame, conflict=True)
+        panel_data.update(id="popup", filter="typed", selection="caption")
+        self.assert_reading(frame, conflict=True)
+        frame["selected"] = "prefix caption suffix"
+        self.assert_reading(frame)
+        frame["selected"] = None
+        self.assert_reading(frame, conflict=True)
+        # The popup id is a DOM id, not the selected member's test id.
+        f = frames["settled"]
+        f["signals"]["panel"].update(id="other-panel", expanded="false")
+        self.assert_reading(f)
+        f["selected"] = " ".join(reversed(f["fullChoices"]))
+        self.assert_reading(f, conflict=True)
+        f["selected"] = f["fullChoices"][0]
+        self.assert_reading(f, conflict=True)
+        f["choices"][1] = f["fullChoices"][1] = f["signals"]["members"][1][2] = f["selected"][:4]
+        self.assert_reading(f)  # A nested descendant can share the parent's text.
+        absent = Stream(213).row("view")["state"]
+        self.assert_reading(absent)
+        absent["selected"] = ""
+        self.assert_reading(absent, conflict=True)
+
+    def test_selection_filters_elements_in_order_including_unboxed_duplicates(self):
+        s, frames = controlled_stream(48)
+        f = frames["settled"]
+        data = f["signals"]
+        for person in (3, 1, 3):
+            member(s, f, 1, person, hidden=True)
+        a, b, c = [row[0] for row in data["members"][:3]]
+        # The second boxed member is selected but styled hidden. A later
+        # namesake of the first one is unboxed and can be selected instead.
+        f["surfaces"][2][1:] = ["hidden", False, "true"]
+        data["members"][1][1] = False
+        for names, possible in (([b], True), ([b, a], True), ([b, c, a, c], True), ([b, c, c], True),
+                                ([b, c, c, c], False), ([b, c, c, a], False), ([a, b], False),
+                                ([b, b], False), ([c, a], False), ([b, a+"0"], False)):
+            with self.subTest(names=names):
+                data["panel"]["selected"] = names
+                self.assert_reading(f, conflict=not possible)
+        # Giving the first occurrence the same name as a later required
+        # one does not make a greedy match to the optional one conclusive.
+        hidden = data["members"].pop()
+        hidden[0] = a
+        data["members"].insert(0, hidden)
+        f["fullChoices"].insert(0, f["fullChoices"].pop())
+        f["selected"] = " ".join(f["fullChoices"])
+        f["surfaces"][1][3] = "true"
+        data["panel"]["selected"] = [a, b]
+        self.assert_reading(f)
+        data["panel"]["selected"] = [a, a, b]
+        self.assert_reading(f)
+        data["panel"]["selected"] = [b, a]
+        self.assert_reading(f, conflict=True)
+
+    def test_selection_keeps_full_raw_names_beyond_the_boxed_text_limit(self):
+        s, frames = controlled_stream(48)
+        f = frames["settled"]
+        d = f["signals"]
+        for n in range(25):
+            member(s, f, 1, 3)
+            box = f["boxes"][-1]
+            box[3], box[5] = 185+25*n, 20
+            d["details"][-1][9] = geometry(box)
+        del f["choices"][25:]
+        raw_name = ui.APPROVER+"option-raw"
+        for lines in (f["boxes"], f["surfaces"], d["details"], d["members"]):
+            lines[-1][0] = raw_name
+        f["surfaces"][-1][3] = "true"
+        d["panel"]["selected"] = [raw_name]
+        self.assert_reading(f)
+        # Another unknown test id cannot substitute for this element,
+        # even though both project to the same business symbol.
+        d["panel"]["selected"] = [ui.APPROVER+"option-other"]
+        self.assert_reading(f, conflict=True)
+        d["panel"]["selected"] = [raw_name]
+        f["fullChoices"].pop()
+        self.assert_reading(f, conflict=True)
+
+    def test_one_popup_is_a_subtree_of_the_complete_member_query(self):
+        s, frames = controlled_stream(48)
+        f = frames["settled"]
+        d = f["signals"]
+        for _ in range(2):
+            member(s, f, 1, 3, hidden=True)
+        flags = d["panel"]["rows"]
+        flags[-1] = False  # An unboxed namesake in a second popup is possible.
+        self.assert_reading(f)
+        flags[-2:] = [False, True]
+        self.assert_reading(f, conflict=True)
+        flags[-2:] = [True, True]
+        for rows in (f["boxes"], f["surfaces"], d["details"]):
+            rows.append(rows.pop(0))
+        for row in d["members"]:
+            if row[3] is not None:
+                row[3] -= 1
+        self.assert_reading(f, conflict=True)  # A shown ancestor cannot follow its descendants.
+
+    def test_reading_binds_ordered_texts_geometry_and_control_projections(self):
+        s = Stream(213)
+        f = s.row("view")["state"]
+        d = f["signals"]
+        d["options"].extend([[ui.PICKER+"all", False, "All"], [ui.PICKER+"option-blank", False, ""]])
+        departments(s, f, range(1, 28))
+        del f["options"][25:]
+        f["surfaces"][0][1:3] = ["hidden", False]
+        d["options"][2][1] = False
+        d["active"] = d["options"][-1][0]
+        f.update(pager="", disabled=False)
+        self.assert_reading(f)
+        for array, index, wrong in ((f["options"], 0, f["options"][1]), (d["details"][0][9], 0, 1),
+                                    (d["options"][1], 1, True), (f["surfaces"][0], 1, "visible"),
+                                    (f, "pager", None), (f, "entry", -1), (f, "section", -1)):
+            with self.subTest(index=index, wrong=wrong):
+                old, array[index] = array[index], wrong
+                self.assert_reading(f, conflict=True)
+                array[index] = old
+        f["disabled"] = None  # A pager can exist without a next button.
+        self.assert_reading(f)
+        for name, key, value in ((ui.TRIGGER+"-label", "label", ""), (ui.PICKER+"error", "errorText", ""),
+                                 (ui.PICKER+"pagination", "pager", ""), ("next", "disabled", False),
+                                 (ui.SAVE, "save", False), ("quota-reset-department-select", "entry", 1)):
+            with self.subTest(name=name):
+                f = Stream(213).row("view")["state"]
+                f.update(pager="")
+                box = [name, False, 1, 2, 3, 4]
+                f.update(boxes=[box], surfaces=[[name, "visible", True, None]])
+                f["signals"]["details"] = [[name, None, None, None, None, 3, 3, 4, 4, geometry(box)]]
+                f[key] = value
+                self.assert_reading(f)
+                f[key] = 0 if key == "entry" else None
+                self.assert_reading(f, conflict=True)
+
+    def test_notices_share_slots_across_queries_but_not_within_one_selector(self):
+        f = Stream(213).row("view")["state"]
+        d = f["signals"]
+        d.update(messages=[[None, True, "A"]], message_nodes=[["DIV", False]], alerts=[[None, True, "A"]])
+        f.update(errors=["A"])
+        notice(f, role="alert")
+        d["hints"].append(0)
+        self.assert_reading(f)
+        d["details"][0][1] = None
+        self.assert_reading(f, conflict=True)
+        d["details"][0][1] = "alert"
+        d["alerts"][0][2] = f["errors"][0] = "B"
+        self.assert_reading(f, conflict=True)
+        d["alerts"][0][2] = f["errors"][0] = "A"
+        d["alerts"].append([None, True, "A"])
+        d["hints"].append(0)
+        f["errors"].append("A")
+        self.assert_reading(f, conflict=True)
+        d["hints"].pop()
+        notice(f, role="alert")
+        self.assert_reading(f)
+        d["messages"].append([None, True, "A"])
+        d["message_nodes"].append(["DIV", False])
+        d["hints"] = [0, 1, 0, 1]
+        for lines in (f["boxes"], f["surfaces"], d["details"]):
+            lines[1][0] = "notice-1"
+        self.assert_reading(f)
+        d["hints"] = [0, 1, 1, 0]
+        self.assert_reading(f, conflict=True)
+        f = Stream(213).row("view")["state"]
+        loading_frame(f)
+        self.assert_reading(f)
+        f["signals"]["details"][0][9][1] = []
+        self.assert_reading(f, conflict=True)
+        f["signals"]["messages"][0][1] = False
+        f["signals"]["hints"][0] = None
+        f["boxes"], f["surfaces"], f["signals"]["details"] = [], [], []
+        self.assert_reading(f)
+        f["signals"]["list"] = f["signals"]["list_owner"] = None
+        self.assert_reading(f, conflict=True)
+
+    def test_scroll_sources_and_alert_ownership_are_local_to_one_sample(self):
+        s, _ = inspection_stream(48)
+        for row in (r for r in s.rows if r["event"] == "panel" and r["operation"] != "close"):
+            f = row["state"]
+            self.assert_reading(f)
+            port = f["signals"]["panel"]["port"]
+            port[7][1] = 40-port[7][1]
+            self.assert_reading(f, conflict=True)
+            port[7][1] = 40-port[7][1]
+            port[6] = "hidden"
+            for line in f["signals"]["details"][1:]:
+                line[9][1][0][6] = "hidden"
+            self.assert_reading(f, conflict=True)
+        f = Stream(213).row("view")["state"]
+        loading_frame(f)
+        self.assert_reading(f)
+        f["signals"]["list"][1] += 1
+        self.assert_reading(f, conflict=True)
+        f = Stream(213).row("view")["state"]
+        d = f["signals"]
+        d.update(diagnostic=["quota-reset-unmatched-representatives", False, ""], hints=[None])
+        f["diagnostics"] = ""
+        self.assert_reading(f)
+        d["diagnostic"][0] = ui.PICKER+"error"
+        self.assert_reading(f, conflict=True)
+        d.update(diagnostic=None, following=[None, False, ""])
+        f["diagnostics"] = None
+        self.assert_reading(f, conflict=True)
+
+    def test_hints_reference_the_matching_full_query_and_raw_text(self):
+        for kind in ("department", "candidate"):
+            s = Stream(213)
+            f = s.row("view")["state"]
+            d = f["signals"]
+            if kind == "department":
+                departments(s, f, [1])
+                name, shown, text = d["options"][0]
+                slot = 0
+            else:
+                member_frame(s, f)
+                name, shown, text, slot = d["members"][0]
+            d["details"][slot][1] = "alert"
+            d.update(alerts=[[name, shown, text]], hints=[slot])
+            f["errors"] = [text]
+            self.assert_reading(f)
+            d["alerts"][0][2] = f["errors"][0] = "same box, other text"
+            self.assert_reading(f, conflict=True)
+            f = Stream(213).row("view")["state"]
+            d = f["signals"]
+            d.update(alerts=[[name, False, text]], hints=[None])
+            self.assert_reading(f, conflict=True)
+            if kind == "department":
+                d["options"] = [[name, False, text]]
+            else:
+                d["members"] = [[name, False, text, None]]
+                f["fullChoices"] = [text]
+            self.assert_reading(f)
+            d["alerts"] *= 2
+            d["hints"] *= 2
+            self.assert_reading(f, conflict=True)
+
     def test_held_wait_disappearance_is_not_an_absent_or_deferred_indicator(self):
         for n in (14, 16, 18, 20):
             for route in ("window", "direct"):
@@ -773,9 +1034,16 @@ class Business(unit.Offline):
         s.reanchor()
         with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
             read(s)
+        child.update(focused=None, focused_tag="BODY", disabled=True, pager=None)
+        s.reanchor()
+        with self.assertRaisesRegex(Blocked, "missing-directory-pagination"):
+            read(s)
+        child["pager"] = ""
+        s.reanchor()
+        read(s)
 
     def test_failure_keeps_zero_counts_but_cannot_hide_a_contradictory_snapshot(self):
-        for issue in ("timeout", "hit", "focus", "reference"):
+        for issue in ("timeout", "hit", "focus", "reference", "panel"):
             with self.subTest(issue=issue):
                 s, frames = inspection_stream(48)
                 last = next(e for e in s.rows if e.get("operation") == "close")
@@ -786,6 +1054,8 @@ class Business(unit.Offline):
                     frames["release-2"]["focused"] = ui.TRIGGER
                 if issue == "reference":
                     last["state"]["signals"]["active"] = ui.APPROVER+"option-absent"
+                if issue == "panel":
+                    frames["release-2"]["signals"]["panel"]["filter"] = None
                 s.result = dict(failure="TimeoutError", trace=s.trace, vector={})
                 error = s.emit("error", failure="TimeoutError")
                 s.emit("end", result=fingerprint(s.result), first_error=error, at_ns=10**12)
@@ -940,6 +1210,7 @@ class Business(unit.Offline):
         signals["details"][-1][9][2] = [False]*4
         self.assertIsNone(checks()["presentation/issued.empty-hint"])
         signals["alerts"].append(signals["following"])
+        signals["details"][-1][1] = "alert"
         frame["errors"].append(text)
         signals["following"] = None
         self.assertFalse(checks()["presentation/issued.empty-hint"])
@@ -1097,7 +1368,7 @@ class Business(unit.Offline):
                 elif change == "error":
                     f["signals"]["alerts"].append([None, True, "Isolated controlled failure"])
                     f["errors"].append("Isolated controlled failure")
-                    notice(f)
+                    notice(f, role="alert")
                 elif change == "panel":
                     key = ui.PICKER+"error"
                     f["errorText"] = "another failure"
@@ -1110,8 +1381,18 @@ class Business(unit.Offline):
                     for rows in (f["boxes"], f["surfaces"], f["options"], f["signals"]["options"],
                                  f["signals"]["details"]):
                         rows.clear()
+                elif change == "disabled":
+                    for frame in frames.values():
+                        frame["pager"] = ""  # Hold the container constant. Change only the next button.
+                    f["disabled"] = True
                 else:
-                    f[change] = True if change == "disabled" else "another value"
+                    f[change] = "another value"
+                if change in ("early", "panel") and f["signals"]["loading"]:
+                    # SNAPSHOT lists named controls before the anonymous loading paragraph.
+                    slot, = f["signals"]["hints"]
+                    for lines in (f["boxes"], f["surfaces"], f["signals"]["details"]):
+                        lines.append(lines.pop(slot))
+                    f["signals"]["hints"][0] = len(f["boxes"])-1
                 verdict = compare(s)
                 self.assertFalse(verdict["matched"])
                 self.assertTrue(any(k.startswith("window/") for k in verdict["differences"]))
@@ -1550,11 +1831,11 @@ class Business(unit.Offline):
 
         before = measure()
         issued = next(r["state"] for r in s.rows if r.get("point") == "issued")
-        issued["disabled"] = False
+        issued.update(disabled=False, pager="")
         present = measure()
         self.assertNotEqual(before["actual"], present["actual"])
         self.assertTrue(present["checks"]["state/issued.next-present"])
-        next(r["state"] for r in s.rows if r.get("point") == "release-0")["disabled"] = False
+        next(r["state"] for r in s.rows if r.get("point") == "release-0").update(disabled=False, pager="")
         before = measure()
         single = retain(synthetic_packet(d), name)["record_only"]
         prior = measure(single)
@@ -1640,7 +1921,7 @@ class Business(unit.Offline):
         frame = next(e["state"] for e in s.rows if e.get("point") == "issued")
         frame["signals"]["alerts"] = [[None, True, "Loading..."]]
         frame["errors"] = ["Loading..."]
-        notice(frame)
+        notice(frame, role="alert")
         loading_frame(s.row("view")["state"])
         s.reanchor()
         checks = read(s)["checks"]
@@ -1715,7 +1996,7 @@ class Business(unit.Offline):
         for line in (frame["boxes"][1], frame["surfaces"][1], frame["signals"]["details"][1],
                      frame["signals"]["members"][0]):
             line[0] = name
-        frame["choices"][0] = frame["fullChoices"][0] = frame["signals"]["members"][0][2] = label
+        frame["selected"] = frame["choices"][0] = frame["fullChoices"][0] = frame["signals"]["members"][0][2] = label
         s.reanchor()
         before = read(s)["checks"]
         self.assertTrue(before["state/release-1.choices"])

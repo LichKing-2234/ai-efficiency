@@ -265,6 +265,263 @@ def hits_match(state):
     return point is None
 
 
+def selected_members(members, surfaces, selected):
+    """Can the document-order aria-selected filter produce this exact list?"""
+    if len(selected) > len(members):
+        return False
+    # Each occurrence consumes at most one name. A node without a box
+    # has no independent aria reading. Keep both possibilities until the
+    # next mandatory occurrence, even if the two nodes share a test id.
+    positions = {}
+    for i, key in enumerate(selected):
+        positions.setdefault(key, []).append(i)
+    ends = {0}
+    for name, _, _, slot in members:
+        if slot is not None and surfaces[slot][3] != "true":
+            continue
+        take = {i+1 for i in positions.get(name, ()) if i in ends}
+        if slot is None:
+            ends.update(take)
+        elif not take:
+            return False
+        else:
+            ends = take
+    return len(selected) in ends
+
+
+def directory_rows(state, controls, require):
+    """Join each document query to the boxes of the very same elements."""
+    value = state["signals"]
+    options = value["options"]
+    slots = [None] * len(options)
+    last = -1
+    for i, (box, surface, detail) in enumerate(controls):
+        slot = detail[9][0]
+        if not (box[0].startswith(PICKER+"option-") or box[0] == PICKER+"all"):
+            require(slot is None, "wrong-directory-option-index")
+            continue
+        require(type(slot) is int and last < slot < len(options)
+                and options[slot][:2] == [box[0], surface[1] == "visible"], "wrong-directory-options")
+        slots[slot], last = i, slot
+    departments = []
+    for (name, shown, text), index in zip(options, slots):
+        require(name and (name.startswith(PICKER+"option-") or name == PICKER+"all"),
+                "unknown-directory-option")
+        require(index is not None or not shown, "unboxed-directory-option")
+        departments.append([name, shown, text, index])
+    require([text for name, _, text, i in departments if i is not None and name != PICKER+"all"][:25]
+            == state["options"], "wrong-directory-options")
+
+    members = value["members"]
+    prefix = APPROVER+"option-"
+    indices = [i for i, (box, _, _) in enumerate(controls) if box[0].startswith(prefix)]
+    require([m[3] for m in members if m[3] is not None] == indices
+            and [m[2] for m in members if m[3] is not None][:25] == state["choices"]
+            and [m[2] for m in members] == state["fullChoices"], "wrong-directory-member-order")
+    panel = value["panel"]
+    require((panel is None) == (value["approver"] is None) == (state["selected"] is None),
+            "missing-directory-panel")
+    if panel is not None:
+        # The wrapper, its selection descendant and the unique nested
+        # combobox are different objects. Only the latter provides all
+        # three of value, aria-expanded and aria-controls.
+        chooser = panel["filter"] is not None
+        require(panel["id"] != "" and (not panel["owned"] or panel["id"])
+                and (type(panel["filter"]) is str if chooser else
+                     panel["id"] is panel["expanded"] is None and panel["focus"] != "input")
+                and (panel["selection"] is None or panel["selection"] in state["selected"])
+                and len(panel["rows"]) == len(members)
+                and all(type(owned) is bool and (not owned or panel["owned"]) for owned in panel["rows"]),
+                "conflicting-directory-panel")
+        # A single popup is one subtree of the document query, even
+        # when some of its descendants have no box or share a test id.
+        subtree = [n for n, owned in enumerate(panel["rows"]) if owned]
+        if subtree:
+            require(subtree[-1]-subtree[0]+1 == len(subtree), "conflicting-directory-panel")
+            if value["approver"][0]:
+                wrapper = next((i for i, (b, _, _) in enumerate(controls) if b[0] == APPROVER+"select"), None)
+                require(wrapper is not None and all(members[n][3] is None or members[n][3] > wrapper
+                                                    for n in subtree), "wrong-directory-member-order")
+        port = panel["port"]
+        require((port is None or panel["owned"] and port[0] == "panel"
+                 and port[6] in ("auto", "scroll", "overlay"))
+                and (panel["wheel"] is None or port is not None), "wrong-directory-panel")
+    cursor = 0
+    for n, (name, shown, text, index) in enumerate(members):
+        require(name.startswith(prefix), "wrong-directory-members")
+        require(not shown or panel and panel["rows"][n], "unowned-directory-member")
+        if panel and panel["rows"][n]:
+            # Owned descendants occur in wrapper text in document order,
+            # even unboxed. Nested elements can share a starting offset.
+            cursor = state["selected"].find(text, cursor)
+            require(cursor >= 0, "conflicting-directory-panel")
+        if index is None:
+            require(not shown, "unboxed-directory-member")
+        else:
+            require(type(index) is int and controls[index][0][0] == name
+                    and (controls[index][1][1] == "visible") is shown, "conflicting-directory-member")
+    if panel is not None:
+        require(type(panel["selected"]) is list and selected_members(members, state["surfaces"], panel["selected"]),
+                "conflicting-directory-panel")
+    return departments, members
+
+
+def directory_hints(state, controls, departments, members, require):
+    """A node may occur in several selectors, but only once in each query."""
+    value = state["signals"]
+    alerts, notices = value["alerts"], value["messages"]
+    diagnostic, following = value["diagnostic"], value["following"]
+    diagnostic_id = "quota-reset-unmatched-representatives"
+    groups = {"messages": notices, "alerts": alerts, "diagnostic": [diagnostic] if diagnostic else [],
+              "following": [following] if following else []}
+    slots = value["hints"]
+    require(len(slots) == sum(map(len, groups.values())), "missing-directory-hint")
+    nodes = value["message_nodes"]
+    require(len(nodes) == len(notices) and all(not node[1] or value["list"] is not None for node in nodes)
+            and all(type(i) is int for i in value["loading"]) and value["loading"] ==
+            [i for i, node in enumerate(nodes) if node == ["P", True] and notices[i][0] is None],
+            "wrong-directory-loading")
+    empty = value["empty"]
+    require(all(type(i) is int for i in empty) and empty == [i for i, row in enumerate(notices) if row[0] == PICKER+"empty"]
+            and len(empty) <= 1 and all(nodes[i] == ["P", True] for i in empty), "wrong-directory-empty")
+    require((diagnostic is None or diagnostic[0] == diagnostic_id)
+            and (diagnostic[2] if diagnostic else None) == state["diagnostics"],
+            "conflicting-directory-diagnostic")
+    require(not following or value["panel"] is not None, "conflicting-directory-hint")
+
+    # Named nodes are boxed in document order. Other hints are appended
+    # in first-reference order, not interleaved in that document order.
+    def named(key):
+        return key and (key.startswith(("admin-department-picker", "quota-reset-approver"))
+                        or key in (SAVE, diagnostic_id, "quota-reset-department-select"))
+
+    assigned = {}
+    offset = 0
+    for group, rows in groups.items():
+        positions = slots[offset:offset+len(rows)]
+        seen = set()
+        previous = -1
+        # A named hint in a full-document option query must also be
+        # present in that query with the very same read(), even unboxed.
+        options, candidates = iter(departments), iter(members)
+        for j, (row, index) in enumerate(zip(rows, positions)):
+            key, styled, text = row
+            if key and (key.startswith(PICKER+"option-") or key == PICKER+"all"):
+                require(row+[index] in options, "conflicting-directory-option")
+            elif key and key.startswith(APPROVER+"option-"):
+                require(row+[index] in candidates, "conflicting-directory-member")
+            else:
+                require(document_reference(state, key), "missing-directory-control")
+            if index is None:
+                require(not styled, "unboxed-directory-hint")
+                continue
+            require(type(index) is int and 0 <= index < len(controls) and index not in seen,
+                    "wrong-directory-hint")
+            seen.add(index)
+            box, surface, detail = controls[index]
+            first, reading = assigned.setdefault(index, (offset+j, row))
+            require(box[0] == (key if key is not None else "notice-"+str(first))
+                    and (surface[1] == "visible") is styled and reading == row, "conflicting-directory-hint")
+            if named(key):
+                require(index > previous, "wrong-directory-hint-order")
+                previous = index
+            if group == "messages":
+                chain = detail[9][1]
+                require(detail[1] != "option" and (not nodes[j][1]
+                        or chain and chain[0][0] == "list"), "conflicting-directory-message")
+            if group == "following":
+                require(detail[1] != "alert" and (not diagnostic or index != slots[-2]),
+                        "conflicting-directory-hint")
+        offset += len(rows)
+
+    # A hint with the literal name "next" can also be a named paging
+    # button. Do not use that ambiguous label to decide its source order.
+    extra = {i for i, (b, _, _) in enumerate(controls) if not named(b[0]) and b[0] != "next"}
+    if extra:
+        require(sorted(extra) == [i for i in assigned if i in extra]
+                and all(i in extra or controls[i][0][0] == "next" and i in assigned
+                        for i in range(min(extra), len(controls))), "orphan-directory-hint")
+    empty_boxes = [i for i, (b, _, _) in enumerate(controls) if b[0] == PICKER+"empty"]
+    require(empty_boxes == [slots[i] for i in empty if slots[i] is not None], "conflicting-directory-empty")
+    # The first element of a named query can be unboxed. Count distinct
+    # boxes plus at least the unboxed occurrences from each single query.
+    for key, count in (("quota-reset-department-select", state["entry"]), (SECTION, state["section"])):
+        boxed = sum(b[0] == key for b, _, _ in controls)
+        offset = 0
+        for rows in groups.values():
+            require(boxed + sum(r[0] == key and slots[offset+j] is None for j, r in enumerate(rows)) <= count,
+                    "wrong-directory-control-count")
+            offset += len(rows)
+    start = len(notices)
+    positions = slots[start:start+len(alerts)]
+    adjacent = value["candidate_alert"]
+    alert_boxes = {i for i, (_, _, d) in enumerate(controls) if d[1] == "alert"}
+    common = alert_boxes.intersection(slots[:start])
+    require({i for i in positions if i is not None} == alert_boxes
+            and [i for i in slots[:start] if i in common] == [i for i in positions if i in common]
+            and [row[2] for row, i in zip(alerts, positions) if i is not None][:25] == state["errors"]
+            and (adjacent is None or type(adjacent) is int and 0 <= adjacent < len(alerts)
+                 and value["approver"] is not None and following is None and alerts[adjacent][0] != diagnostic_id
+                 and (positions[adjacent] is None or slots.count(positions[adjacent]) == 1)),
+            "conflicting-directory-alert")
+
+
+def scroll_owners(value, key, raw, ports, require):
+    """All references to a measured list or popup share this read's scrollport."""
+    listing, panel = value["list"], value["panel"]
+    owners = [c[0] for c in raw if c[0] != "clip"]
+    require(len(owners) <= 1, "ambiguous-directory-scrollport")
+    for clip in raw:
+        if clip[0] == "clip":
+            continue
+        require(ports.setdefault(clip[0], clip) == clip, "conflicting-directory-scrollport")
+        if clip[0] == "list":
+            require(listing and value["list_owner"][0] == PICKER+"menu"
+                    and clip[3:5] == listing[2:5:2] and clip[7] == listing[:2]+listing[3:6:2],
+                    "wrong-directory-scrollport")
+        else:
+            require(panel and panel["port"] == clip, "wrong-member-scrollport")
+    if key.startswith(PICKER+"option-") or key == PICKER+"all":
+        require(owners == (["list"] if listing is not None else []), "unbound-directory-list")
+    if key.startswith(APPROVER+"option-"):
+        require(owners == (["panel"] if panel and panel["port"] else []), "unbound-member-list")
+    return owners
+
+
+def check_readings(state, require):
+    """Reconcile one logged synchronous read. Do not use an earlier or later frame."""
+    value = state["signals"]
+    controls = list(zip(state["boxes"], state["surfaces"], value["details"]))
+    require(len(controls) == len(state["boxes"]) == len(state["surfaces"]) == len(value["details"])
+            and all(b[0] == s[0] == d[0] and (d[2] is None or d[2] == d[3]) for b, s, d in controls),
+            "wrong-directory-layout")
+    require(state["scroll"] >= 0 and (value["list"] is None or
+            all(type(n) is int and n >= 0 for n in value["list"][2:6])), "wrong-directory-scroll")
+    departments, members = directory_rows(state, controls, require)
+    directory_hints(state, controls, departments, members, require)
+    picker = value["approver"]
+    selectors = 0
+    for box, surface, detail in controls:
+        key = box[0]
+        if key == TRIGGER:
+            require(detail[4] == state["open"], "conflicting-directory-expansion")
+        elif key == SAVE or key == "next":
+            require(box[1] is state["save" if key == SAVE else "disabled"], "conflicting-directory-disabled")
+        elif key == APPROVER+"select":
+            selectors += 1
+            require(picker == [surface[1] == "visible", not box[1]], "conflicting-directory-approver")
+        elif key == "quota-reset-unmatched-representatives":
+            require(value["diagnostic"] and value["diagnostic"][:2] == [key, surface[1] == "visible"],
+                    "conflicting-directory-diagnostic")
+        elif key in (PICKER+"pagination", TRIGGER+"-label", PICKER+"error"):
+            require(document_reference(state, key), "missing-directory-control")
+    require(state["disabled"] is None or state["pager"] is not None, "missing-directory-pagination")
+    require(selectors <= 1, "ambiguous-directory-approver")
+    require(not picker or not picker[0] or selectors == 1, "unboxed-directory-approver")
+    require(focus_matches(state), "conflicting-directory-focus")
+    require(hits_match(state), "conflicting-directory-hit")
+
+
 def panel_input(events, operation, amount, before):
     """Only the native, witnessed action associated with this child capture."""
     panel = before["signals"]["panel"]
@@ -388,8 +645,14 @@ class Session:
     def check_frame(self, state):
         # Check after logging, before the next input. A passive observation
         # has its own focus and bounds, independent of the enclosing view.
+        def check(valid, reason):
+            self.api.check(valid)
+
         for frame in samples(state):
-            self.api.check(focus_matches(frame) and hits_match(frame))
+            check_readings(frame, check)
+            ports = {}
+            for detail in frame["signals"]["details"]:
+                scroll_owners(frame["signals"], detail[0], detail[9][1], ports, check)
 
     async def view(self, point):
         state = await self.ui.snapshot(self.page, self.api, point, history=self.history)
