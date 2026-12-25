@@ -12,7 +12,7 @@ from .flow import frame, wire
 BOUNDARY_PROOFS = "lineage exclusive intents queue returns work waits decisions closures revocations"
 CURRENT_PROOFS = "permission coverage exclusive"
 CHANGES = {"facts", "issue", "submitted", "suppressed", "unknown", "rejected", "receipt", "received", "handled",
-           "request-status", "segment-input", "segment-reconciled"}
+           "request-status", "segment-input", "segment-reconciled", "dispatch-conflict"}
 
 
 def manifest(c, root, batch, *, at, until, proof, boundary):
@@ -267,6 +267,10 @@ def status(c, m, events):
                   cursor=value, changed_at=changed, through=m["at"], pending=True)
     if events:  # Keep the immutable import receipt byte-compatible.
         result.update(pending_inputs=sorted(waiting), retired_heads=sorted(retired))
+        cases, decisions = transfer.disputes(events, {k: row for e in events if e["action"] == "facts"
+                                                    for k, row in e["data"].items()})
+        if cases.keys() - decisions.keys():
+            result["pending_dispatches"] = sorted(cases.keys() - decisions.keys())
     return result
 
 
@@ -314,7 +318,8 @@ def ruling(ctx, m, events, row, at, verify):
 
 
 def current(state, row, at):
-    require(not state.get("pending_inputs") and row["head"] not in state.get("retired_heads", ())
+    require(not state.get("pending_inputs") and not state.get("pending_dispatches")
+            and row["head"] not in state.get("retired_heads", ())
             and row["cursor"] == state["cursor"] and state["changed_at"] <= row["at"] <= at < row["until"],
             "stale-goal-review")
     state.update(through=row["at"], until=row["until"], head=row["head"], pending=False)

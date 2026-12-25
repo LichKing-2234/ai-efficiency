@@ -54,6 +54,7 @@ if not state["can_return"]:
 | `holder-wait` | 仅首批交接模式。原负责人为其阻断投影固定 `stage blocker holder channel trigger until`，解除者须为原负责人。只接受已核定的持有人、观察席的固定 `dispatch:<派发号>` 和 `handoff` |
 | `historical-wait` | 只随首批交接的旧等待，须同时固定原阻断、实际唤醒、时限和解除原件。不能续作当前等待 |
 | `notice-result` | 仅补首批中结果未知的原尝试。原协调方交 `ref status`，以及下述原账对应的 `request` 和 `message`。禁止变更尝试及其结果 |
+| `dispatch-reviewed` | 仅在交接后，由原负责人按下述复核流程提交。额外字段 `ref` 指向已记的派发冲突事件。不能选取新时钟或签发提示 |
 | `direct` | `stage next until` 与委托的直接操作严格一致。独立原委托方核实已发生的负责人操作后提供，`at` 为首次核实正在执行的毫秒 |
 | `blocked` | `stage reason resolver condition`。只封住该阶段和依赖项。身份、范围、受理或写入未知分别为 `identity-unknown scope-unknown admission-unknown write-unknown`，此时条件只能是 `read-original`。另有 `dependency permission failure user-decision` |
 | `wait` | `stage blocker session taskId dispatchId spec until trigger`。`blocker` 指原阻断，解除者必须是同一真实执行者。只有原协调前台可凭已核派发的 `worker_done` 等待。受派观察席不能靠另一派发的终态获得覆盖 |
@@ -179,6 +180,12 @@ state = watch.check("resume")
 
 同一快照如还带有可核的 `capabilityRevokedAt`，撤权独立截断此前的在执区间。较晚的永久退出仍阻止续接。原生直读一次记下同一快照的全部界限。交接投影保留原 `observation`，仅在有额外时钟时增加 `also`，其中 `lost` 保存撤权原串，`task-ended` 保存同一快照中的终态任务原串，交接时即使与派发完成钟相等也保留两份来源。只在永久结束投影内接受相应补充，各时刻分别核对派发、分派及观察窗口。结案后的补证只用截至结案时已生效的部分。单时钟旧投影只证明其中明示的来源。
 
+完整首批与有限后段都把已登记和本次新交的进展放在同一派发上核对，包括旧等待中已核的终态。设按上述原钟选出的永久退出为 D。最初的受命与结束可同刻，此时不产生执行区间。之后每项进展的实际起点必须严格早于 D。观察或交件时刻可以更晚。另一项进展的终态可以截断此项的时段，不能替代此项所缺的履职原件。撤权或读失败都不充当永久退出。
+
+首批冲突以 `closed-goal-dispatch` 拒绝导入。交接后发现同样的冲突，持锁先记 `dispatch-conflict`，保存涉事进展和终态原串及有关输入，再拒绝该批。该记录只供核对，不把冲突材料记成已采信的事实。重开或重复输入不消除停点。原接口 `check` 的 `pending_dispatches` 列待核事件的 `fingerprint`，普通命令摘要只给数量。保留其他独立履职和已确认的时段，缺少涉事退出原件时不沿用其旧空档推算欠发。未处置前返回 `read-original`，不提交新提示。已结案仍只核历史，原有尝试、已知终态与结案时点不变。
+
+只有原保管链能独立复查原始登记、进展、全部终态和既有动作。确认真实退出后，用 `goal_handover.dispatch_review(config, manifest_bytes, ref=event_digest, at=checked_ms, proof=original_digest)` 约减独立处置依据。该依据和返回字节分别按摘要保留在原 `proofs`。原负责人交 `dispatch-reviewed`，其 `ref at` 与约减件相同，`proof` 指约减件字节摘要。按原 `check(..., originals=...)` 补齐仍未入账的原终态及该投影。程序核原清单、事件、身份、来源、原钟与见证上界。比对不能新增矛盾进展或改写日志，原先已登记的进展仍受该退出截断。复核入账当次不发，后续检查沿原空档和既有占位处理。有限后段须先按原有独立裁定排除确已证伪的待核输入，仍须核实真实退出和更新逐次核验。缺件、未裁清或无法独立证明处置来源时停查。
+
 独立固定首批的 `handover` 按同一派发分别绑定 `completedAt`、`completed_at` 和 `capabilityRevokedAt` 的原串。单独投影的撤权钟和 `also.lost` 指向同一来源。首批、晚到、重开及结案补证遇到同源原串变更即以 `conflicting-goal-clock` 停止，即便只差亚毫秒或仅改变精度。部分观察未带某字段时，既有原串仍然有效。可以首次补入另一来源，或用同一整秒原串的更早见证缩窄区间。撤权仍只截断此前的在执区间。普通直读和未采用首批固定件的原路径沿用同派发退出补正规则。合成测试覆盖这些字段的组合，未证明特定原生版本必然同时返回它们。
 
 首批交接的原送达及新派发投影只有整秒时，原串给出的毫秒区间为该秒的 000 至 999。以区间上界和首次可证已发生时刻中较早者起算，后续重开不能把首次观察推迟。原送达可由已核实的更早事件或首批实核截止缩窄，终态按该份原生观察缩窄。带小数的时间继续使用原有进位规则。旧模式原件保留其已记录的有效时刻。
@@ -236,6 +243,8 @@ state = watch.check("resume")
 只核跨域职责、历史等待、空档重算和缺证停查可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_coverage.py' -v`。
 
 只核同派发的等待与执行相交、原钟联核和唤醒归属可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_wakes.py' -v`。
+
+只核永久退出与进展的先后、异源精度和原账复核可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_progress.py' -v`。
 
 只核有限后段、旧权排他、迟到原件、当前核验和逐级防重可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment.py' -v`。
 

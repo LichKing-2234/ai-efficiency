@@ -26,6 +26,7 @@ EXTRA = {
     "admitted": "order",
     "execution-bound": "order run generation coordinator",
     "notice-result": "ref status",
+    "dispatch-reviewed": "ref",
     "verifier-bound": "session",
     "entity-accepted": "target",
     "cancelled": "target",
@@ -165,6 +166,8 @@ def validate(c, row, now):
                 and address(row["coordinator"]) not in (
                     c["owner"], c["origin"], c["supervision"]["seats"]["observer"]["session"]),
                 "wrong-goal-authority")
+    elif kind == "dispatch-reviewed":
+        require("handover" in c and digest(row["ref"]), "wrong-goal-review")
     elif kind == "notice-result":
         require("handover" in c and digest(row["ref"]), "wrong-goal-attempt")
     elif kind == "verifier-bound":
@@ -270,6 +273,34 @@ def dispatch_ends(facts, observations):
             if dispatch not in ended or exit_key(obs) < exit_key(ended[dispatch]):
                 ended[dispatch] = obs
     return ended
+
+
+def progress_conflicts(records, sources):
+    """Test the entire duty, not just registrations from the most recent delivery."""
+    first, witnesses = {}, {}
+    for row in records.values():
+        if row["kind"] in WORK:
+            key = dispatch_key(row)
+            first[key] = min(first.get(key, row["at"]), row["at"])
+    for ref, readings in sources.items():
+        key = dispatch_key(records[ref])
+        for obs in readings:
+            if obs["state"] in ENDED:
+                field = key, obs["state"]
+                # Keep the original field and its tightest verified witness.
+                if field not in witnesses or obs["at"] < witnesses[field]["at"]:
+                    witnesses[field] = dict(obs, ref=ref)
+    ends = dispatch_ends(records, witnesses.values())
+    conflicts = {}
+    for ref, row in records.items():
+        if row["kind"] not in WORK:
+            continue
+        key = dispatch_key(row)
+        end = ends.get(key)
+        if end and row["at"] >= end["at"] and not first[key] == row["at"] == end["at"]:
+            # A first claim can have zero duration. Progress cannot renew a closed Dispatch.
+            conflicts[ref] = dict(claim=row, end={k: end[k] for k in ("state", "clock", "at", "identity")})
+    return conflicts, witnesses
 
 
 def windows(facts, observations):

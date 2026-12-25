@@ -14,7 +14,7 @@ START, actor, iso = history.START, history.actor, history.iso
 
 @contextmanager
 def shared(*, suffix=False, task=598, dispatch=598, revoked=None, legacy=False, adjust=None,
-           domain="run_review", generation=3, extra=False, until=2_400_000, wait_until=800):
+           domain="run_review", generation=3, extra=False, until=2_400_000, wait_until=800, woke=600):
     """Construct the two originals separately, before the first batch is pinned."""
     f = history.Coverage()
     scope = limited.Limited() if suffix else f
@@ -42,11 +42,11 @@ def shared(*, suffix=False, task=598, dispatch=598, revoked=None, legacy=False, 
         wait = dict(kind="historical-wait", goal=c["goal"], target=c["target"], holder=c["handover"]["holder"],
                     by=c["owner"], run="run_review", generation=3, coordinator=actor(7),
                     session=resolver, stage="independent", blocker=block[0], trigger="worker_done",
-                    at=START+100, until=START+wait_until, woke_at=START+600,
+                    at=START+100, until=START+wait_until, woke_at=START+woke,
                     proof=f.h.proof(b"listening until the independent return"))
         run = dict(id=wait["run"], consumer_generation=wait["generation"])
         f.msg = dict(id="msg_return", run_id=wait["run"], from_handle=f.task["assignee_handle"],
-                     to_handle="run:"+wait["run"], type="worker_done", created_at=iso(START+599),
+                     to_handle="run:"+wait["run"], type="worker_done", created_at=iso(START+woke-1),
                      payload=dict(taskId=f.task["id"], dispatchId=f.d["id"], outcome="failed"))
         with patch.dict(f.task, run_id=wait["run"], created_by_run_generation=wait["generation"]), \
                 patch.dict(f.d, runId=wait["run"]):
@@ -58,8 +58,8 @@ def shared(*, suffix=False, task=598, dispatch=598, revoked=None, legacy=False, 
         f.wake = wire(result)
         raw = wire(dict(wait, wake=f.h.proof(f.wake)))
         f.pin([raw])
-        f.wait = [block, (sha256(raw), raw), g.record("released", 700, reason="resolved", ref=sha256(raw)),
-                  g.record("released", 701, by=resolver, reason="resolved", ref=block[0])]
+        f.wait = [block, (sha256(raw), raw), g.record("released", woke+100, reason="resolved", ref=sha256(raw)),
+                  g.record("released", woke+101, by=resolver, reason="resolved", ref=block[0])]
         f.segment = scope if suffix else None
         yield f
     finally:

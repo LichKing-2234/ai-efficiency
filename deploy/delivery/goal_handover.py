@@ -131,6 +131,55 @@ def observation(raw):
                      at=p["at"], proof=sha256(raw)))
 
 
+def disputes(events, records):
+    cases = {fingerprint(e): e for e in events if e["action"] == "dispatch-conflict"}
+    reviews = [row for row in records.values() if row["kind"] == "dispatch-reviewed"]
+    decisions = {row["ref"]: row for row in reviews}
+    require(len(decisions) == len(reviews) and decisions.keys() <= cases.keys(), "wrong-goal-review")
+    return cases, decisions
+
+
+def dispatch_review(c, raw, *, ref, at, proof):
+    """Custody binds its original to the exact recorded disagreement, not a permission to send."""
+    m = header(c, raw, limited="segment" in frame(raw))
+    require(type(at) is int and m["at"] <= at < c["supervision"]["until"], "wrong-goal-review")
+    return wire(dict(kind="dispatch-review", manifest=sha256(raw), ref=digest(ref), at=at, proof=digest(proof)))
+
+
+def adjudicate(events, records, sources, added):
+    """A custody decision may confirm an exit, never remove or move an original."""
+    conflicts, witnesses = facts.progress_conflicts(records, sources)
+    cases, decisions = disputes(events, records)
+    pending, confirmed, known = {}, set(), set()
+    for key, event in cases.items():
+        review = decisions.get(key)
+        for ref, pair in event["data"]["conflicts"].items():
+            claim, end = pair["claim"], pair["end"]
+            require(sha256(wire(claim)) == ref, "wrong-goal-original")
+            dispatch = facts.dispatch_key(claim)
+            obs = witnesses.get((dispatch, end["state"]))
+            if obs:
+                require(obs["identity"] == end["identity"], "changed-goal-dispatch")
+                require(obs["clock"] == end["clock"], "conflicting-goal-clock")
+            present = obs and obs["at"] <= end["at"]
+            known.add(fingerprint(pair))
+            if review:
+                require(present and review["at"] >= event["at"], "unconfirmed-goal-exit")
+                # Earlier accepted registrations remain in the ledger, clipped by
+                # the actual exit. Never promote a new contradictory registration.
+                if ref not in added:
+                    confirmed.add(ref)
+            else:
+                pending.setdefault(key, {})[dispatch] = None if present else end["at"]
+    new = {ref: pair for ref, pair in conflicts.items() if ref not in confirmed and fingerprint(pair) not in known}
+    # Replaying the rejected input does not create another challenge. Empty
+    # reads and unrelated duties can proceed with the unresolved fence intact.
+    affected = {facts.dispatch_key(pair["claim"]) for ref, pair in conflicts.items() if ref not in confirmed}
+    rejected = any(facts.dispatch_key(records[r["ref"]] if r["kind"] == "observed" else r) in affected
+                   for r in added.values())
+    return new, rejected, pending
+
+
 def entries(root, originals, observations):
     yield from originals
     directory(root / "proofs")

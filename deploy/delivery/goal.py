@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import goal_access as access, goal_direct as direct, goal_facts as facts, goal_native as native
 from . import goal_coverage as coverage, goal_handover as transfer, goal_route as routing, goal_segment as segment
-from .common import ROOT, Blocked, digest, fingerprint, require, sha256
+from .common import ROOT, Blocked, digest, fields, fingerprint, require, sha256
 from .flow import directory, frame, raw_file, wire
 from .journal import locked
 from .private_order import put
@@ -97,22 +97,6 @@ def projections(ctx, records, *, closing=None, added=()):
         linked = coverage.linked_ends(records, scopes, sources, workers, bind)
         for ref, readings in linked:
             sources[ref].extend(readings)
-    if "handover" in ctx.config:
-        # During import or after a crash the terminal observation may
-        # exist only in the originals, before any live journal refresh.
-        ends = facts.dispatch_ends(records, (dict(o, ref=ref) for ref, values in sources.items() for o in values))
-        first = {}
-        for ref in scopes:
-            d = facts.dispatch_key(records[ref])
-            first[d] = min(first.get(d, records[ref]["at"]), records[ref]["at"])
-        for ref in scopes.keys() & set(added):
-            claim = records[ref]
-            d = facts.dispatch_key(claim)
-            if d in ends:
-                # A first claim and its own end may coincide (zero
-                # duration). No subsequent claim can renew a closed duty.
-                require(claim["at"] < ends[d]["at"] or first[d] == claim["at"] == ends[d]["at"],
-                        "closed-goal-dispatch")
     return sources
 
 
@@ -136,10 +120,16 @@ def check_attempts(ctx, manifest, records, sources, attempts):
     return readings
 
 
-def checked_timeline(c, records, observations, at):
+def checked_timeline(c, records, observations, at, disputes=()):
     state = facts.replay(c, records, observations, at)
     limited = "audit_from" in c
     missing = coverage.pending(records, observations, at, all_assignments=limited) if "coverage" in c or limited else []
+    if missing:
+        # Unobserved registrations still need their own work evidence unless
+        # a confirmed permanent exit proves their entire interval empty.
+        ends = facts.dispatch_ends(records, observations)
+        missing = [k for k in missing if not (end := ends.get(facts.dispatch_key(records[k])))
+                   or records[k]["at"] < end["at"]]
     if missing:
         # Never invent an end from an expired read. Keep the independently
         # known prefix and defer accounting from the first unresolved duty.
@@ -149,6 +139,18 @@ def checked_timeline(c, records, observations, at):
             state["covered"] = False
         state.update(indeterminate=True, pending_coverage=missing, gap_since=None,
                      gaps=[(s, e) for s, e in state["gaps"] if e <= cutoff])
+    if disputes:
+        # A rejected batch is not a source of positive coverage or of missed
+        # notices. Withhold the disputed suffix, never a different worker.
+        state.update(indeterminate=True, pending_dispatches=sorted(disputes))
+        uncertain = [(d, t) for group in disputes.values() for d, t in group.items() if t is not None]
+        if uncertain:
+            affected = {d for d, _ in uncertain}
+            cutoff = min(t for _, t in uncertain)
+            state["active"] = [ref for ref in state["active"] if facts.dispatch_key(records[ref]) not in affected]
+            if not state["active"] and state["plan"]["available"]:
+                state["covered"] = False
+            state.update(gap_since=None, gaps=[(s, e) for s, e in state["gaps"] if e <= cutoff])
     return state
 
 
@@ -168,9 +170,19 @@ def handed_over(ctx, records, ref):
     return projected_history(ctx, ref, records[ref], sources)
 
 
+def retained(ctx, log):
+    seen = history(log, "observation")
+    if "handover" not in ctx.config:
+        return seen
+    # Older refreshes could copy a different progress claim's exit. It is
+    # still a Dispatch-wide cutoff, never this claim's affirmative evidence.
+    return [o for o in seen if o["state"] not in facts.ENDED or
+            any(o == dict(original, ref=o["ref"]) for original in ctx._sources.get(o["ref"], ()))]
+
+
 def closing_observations(ctx, log, records, closed_at):
     """Fold the sealed projections, never probe present-day liveness to reconstruct the past."""
-    seen = history(log, "observation")
+    seen = retained(ctx, log)
     if ctx.config.get("supervision", {}).get("mode") != "original":
         return seen
     originals = ctx._sources if "handover" in ctx.config else projections(ctx, records)
@@ -186,7 +198,7 @@ def closing_observations(ctx, log, records, closed_at):
 
 def refresh(ctx, log, records, unavailable):
     """Use native originals even after the corresponding mail was read."""
-    seen = history(log, "observation")
+    seen = retained(ctx, log)
     last = {o["ref"]: o for o in seen}
     released = {r["ref"] for r in records.values() if r["kind"] == "released"}
     for ref, row in records.items():
@@ -294,7 +306,7 @@ def refresh(ctx, log, records, unavailable):
         current, = readings
         # Recheck the original Dispatch even after exit. Only a verified
         # earlier end can move it. Late attestations inherit the same bound.
-        end = finished.get(dispatch)
+        end = finished.get(dispatch) if "handover" not in ctx.config else None
         if end and not ((facts.lost(current) and current["at"] < end["at"])
                         or (current["state"] in facts.ENDED and facts.exit_key(current) < facts.exit_key(end))):
             if prev and prev["state"] in facts.ENDED:
@@ -412,6 +424,8 @@ def summary(state):
     # Keep identities, evidence and dispatch keys out of the CLI response.
     keys = ("closed", "can_return", "gap_since", "covered", "indeterminate", "next_at", "issued", "foreground", "wake")
     result = {k: state[k] for k in keys if k in state}
+    if state.get("pending_dispatches"):
+        result["pending_dispatches"] = len(state["pending_dispatches"])
     if "segment" in state:
         result["segment"] = {k: state["segment"][k] for k in
                              ("mode", "unverified", "verified_from", "through", "pending")}
@@ -508,6 +522,7 @@ class Goal:
                 require(m["at"] <= now_ms() < m["until"], "expired-goal-handover")
                 records = self.ingest(log, transfer.entries(self.root, originals, observations), initial=True)
                 sources = projections(self, records, added=records)
+                require(not facts.progress_conflicts(records, sources)[0], "closed-goal-dispatch")
                 rows = [transfer.prior(self.config, r, m["at"]) for r in attempts]
                 for row in rows:
                     verify_proof(self, row)
@@ -576,7 +591,7 @@ class Goal:
                     continue
                 row = frame(raw)
                 facts.validate(self.config, row, observed)
-                if closed_at is None or row["kind"] in ("notice-result", "observed", "released"):
+                if closed_at is None or row["kind"] in ("notice-result", "observed", "released", "dispatch-reviewed"):
                     batch[ref] = row
             except READ_ERRORS:
                 # An unrelated or malformed input has no authority over the
@@ -592,6 +607,27 @@ class Goal:
                 group = event["data"].keys() & waiting.keys()
                 require(group.isdisjoint(batch) or group <= batch.keys(), "incomplete-goal-resubmission")
 
+    def verify_dispositions(self, log, records):
+        decisions = [row for row in records.values() if row["kind"] == "dispatch-reviewed"]
+        if not decisions:
+            return
+        m = wire(self._handover)
+        reserved = set(segment.references((self.config, self._handover, records, [
+            e["data"] for e in log.events if e["action"] in ("handover", "dispatch-conflict", "segment-reconciled")
+        ])))
+        for row in decisions:
+            case = next(e["data"] for e in log.events if e["action"] == "dispatch-conflict"
+                        and fingerprint(e) == row["ref"])
+            for key, source in case["inputs"].items():
+                require(sha256(wire(source)) == key, "wrong-goal-original")
+                verify_proof(self, source)
+            raw = verify_proof(self, row)
+            proof = digest(fields(frame(raw), "kind manifest ref at proof")["proof"])
+            expected = transfer.dispatch_review(self.config, m, ref=row["ref"], at=row["at"], proof=proof)
+            require(expected == raw and proof not in reserved, "wrong-goal-review")
+            verify_proof(self, dict(proof=proof))
+            reserved.add(proof)
+
     def ingest(self, log, originals, *, initial=False):
         records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
         closed_at = min((r["at"] for r in records.values() if r["kind"] in facts.CLOSED), default=None)
@@ -605,7 +641,7 @@ class Goal:
             if anchor in records:
                 continue
             row = frame(raw)
-            if closed_at is not None and row["kind"] != "notice-result":
+            if closed_at is not None and row["kind"] not in ("notice-result", "dispatch-reviewed"):
                 # The close and the set of work items are final. Only accept
                 # historical evidence for a previously authorized operation.
                 if row["kind"] not in ("observed", "released"):
@@ -617,6 +653,8 @@ class Goal:
                     require(row["at"] <= closed_at, "post-close-goal-event")
             facts.validate(self.config, row, observed if limited else now_ms())
             proof = verify_proof(self, row)
+            if row["kind"] == "dispatch-reviewed":
+                require(not initial, "wrong-goal-review")
             if row["kind"] == "direct":
                 direct.validate(self.config, row, proof)
             if row["kind"] == "holder-wait":
@@ -624,9 +662,11 @@ class Goal:
             if self.config.get("supervision", {}).get("mode") == "receipt-test":
                 require(row["kind"] == "cancelled", "invalid-receipt-probe")
             added[anchor] = row
-        if added:
-            if limited:
-                segment.check_records(self, self._recovery, added, verify_proof)
+        if added and limited:
+            segment.check_records(self, self._recovery, added, verify_proof)
+        if added and "handover" not in self.config:
+            # Direct observation has no projected batch with which to
+            # refine this bound. Handover checks the complete set below.
             ended = facts.dispatch_ends(records, history(log, "observation"))
             for row in added.values():
                 dispatch = facts.dispatch_key(row)
@@ -646,6 +686,8 @@ class Goal:
             for row in records.values():
                 if row["kind"] == "released" and records.get(row["ref"], {}).get("kind") == "direct":
                     direct.check_exit(verify_proof(self, records[row["ref"]]), row, verify_proof(self, row))
+        self._disputes = {}
+        self._reviewed_dispatch = any(r["kind"] == "dispatch-reviewed" for r in added.values())
         if not initial:
             # A wait, decision or release can change the historical timeline
             # without adding an observed row. Recheck imports on reopen, too.
@@ -653,6 +695,16 @@ class Goal:
             if first or any(row["kind"] == "observed" for row in added.values()):
                 sources = projections(self, records, closing=closed_at, added=added)
                 self._sources = sources
+                if first:
+                    new, rejected, self._disputes = transfer.adjudicate(log.events, records, sources, added)
+                    if new:
+                        affected = {facts.dispatch_key(pair["claim"]) for pair in new.values()}
+                        inputs = {key: r for key, r in added.items()
+                                  if facts.dispatch_key(records[r["ref"]] if r["kind"] == "observed" else r)
+                                  in affected}
+                        append(log, "dispatch-conflict", dict(conflicts=new, inputs=inputs))
+                    require(not new and not rejected, "closed-goal-dispatch")
+                    self.verify_dispositions(log, records)
                 if first and first["attempts"]:
                     check_attempts(self, first["manifest"], records, sources, first["attempts"])
             if added:
@@ -858,7 +910,9 @@ class Goal:
         except READ_ERRORS:
             # Never infer uncovered time (including missed notices) from
             # incomplete coverage. Keep the original effects for lookup.
-            state.update(indeterminate=True, covered=False, active=[], gap_since=None, gaps=[])
+            state.update(indeterminate=True, covered=False, gap_since=None, gaps=[])
+            if not state.get("pending_dispatches"):
+                state["active"] = []
             return None
 
     def tick(self, event, originals, checked, unavailable):
@@ -877,17 +931,17 @@ class Goal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
                 verify_proof(self, row)
                 observations = closing_observations(self, log, records, row["at"])
-                final = checked_timeline(timeline, records, observations, row["at"])
+                final = checked_timeline(timeline, records, observations, row["at"], self._disputes)
                 if "audit_from" in timeline:
                     self.segment_review(log, timeline, records, observations, final)
                 attempts = attributed_attempts(log, timeline, records, observations, final)
-                deferred = {k: final[k] for k in ("pending_coverage", "indeterminate", "segment")
+                deferred = {k: final[k] for k in ("pending_coverage", "pending_dispatches", "indeterminate", "segment")
                             if final.get(k)}
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
                             **deferred, **accounting(log, final, attempts, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
-            state = checked_timeline(timeline, records, observations, at)
+            state = checked_timeline(timeline, records, observations, at, self._disputes)
             limited = "audit_from" in timeline
             if limited:
                 review = self.segment_review(log, timeline, records, observations, state)
@@ -901,7 +955,7 @@ class Goal:
                     state["audit_through"] = entry["at"]
                 state["historical_blocks"] = [k for k, r in records.items()
                                               if r["kind"] == "blocked" and r["at"] <= entry["at"]]
-                paused = state["unresolved"] or state["indeterminate"]
+                paused = state["unresolved"] or state["indeterminate"] or self._reviewed_dispatch
             action = None if paused else due(state, attempts, at)
             if limited and action:
                 try:
@@ -1103,7 +1157,7 @@ class Goal:
                 event = "timeout"
                 continue
             remaining = (stop - time.monotonic_ns() + 999_999) // 1_000_000
-            if state["closed"] or remaining <= 0 or wake or state["next_at"] is None:
+            if state["closed"] or remaining <= 0 or wake or state["next_at"] is None or self._reviewed_dispatch:
                 return result
             if foreground:
                 return result
