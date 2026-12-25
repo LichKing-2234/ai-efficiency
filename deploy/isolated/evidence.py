@@ -790,7 +790,7 @@ def check_capture(raw, key, probe, params, result, *, site=None):
     requests, responses = _requests(events, params, result)
     if "number" in params and probe.startswith("browser."):
         from .observations import input_documents
-        input_documents(events, responses, params)
+        input_documents(events, responses, params, incomplete="failure" in result)
     direct = [e for e in requests.values() if e["channel"] == "api"]
     browser = [e for e in requests.values() if e["channel"] == "browser"]
     relay = [e for e in requests.values() if e["channel"] == "relay"]

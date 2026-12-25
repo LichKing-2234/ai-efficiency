@@ -37,7 +37,7 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
     async def test_observe_closed_panel_uses_only_native_input_and_never_repeats(self):
         from test_delivery_isolated_business import inspection_stream
         for issue in ("normal", "filtered", "disabled", "held", "focus", "selection", "untrusted", "outbound",
-                      "alias"):
+                      "alias", "body", "pager", "scroll", "centre"):
             with self.subTest(issue=issue):
                 s, frames = inspection_stream(48)
                 start = frames["release-2"]
@@ -59,6 +59,12 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                     panels[0]["state"]["signals"]["panel"]["prefix"] = True
                 elif issue == "focus":
                     panels[0]["state"]["signals"]["panel"]["focus"] = "other"
+                elif issue == "body":
+                    start["focused"] = interaction.TRIGGER
+                elif issue in ("pager", "scroll"):
+                    panels[int(issue == "scroll")]["state"]["focused_next"] = True
+                elif issue == "centre":
+                    panels[-1]["state"]["surfaces"][0][2] = False
                 page = Mock(wait_for_function=AsyncMock(), evaluate=AsyncMock(side_effect=[e["state"] for e in panels]))
                 page.mouse.move, page.mouse.click, page.mouse.wheel = AsyncMock(), AsyncMock(), AsyncMock()
                 page.keyboard.press = AsyncMock()
@@ -73,7 +79,16 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                         async def unexpected(*args):
                             await traffic.route(route)
                         page.mouse.click.side_effect = unexpected
-                    if issue == "alias":
+                    if issue in ("body", "scroll", "centre"):
+                        with self.assertRaises(RuntimeError):
+                            await session.inspect(2, start)
+                        # Retain the contradiction, then stop before any further input.
+                        count = {"body": 0, "scroll": 2, "centre": 4}[issue]
+                        self.assertEqual(probe.ACTIVE.entries[-1]["state"], panels[count-1]["state"] if count else start)
+                        self.assertEqual(page.mouse.click.await_count, int(count > 0))
+                        self.assertEqual(page.mouse.wheel.await_count, min(2, max(count-1, 0)))
+                        self.assertEqual(page.keyboard.press.await_count, int(count == 4))
+                    elif issue == "alias":
                         with self.assertRaises(RuntimeError):
                             await session.inspect(2, start)
                         page.keyboard.press.assert_awaited_once_with("Escape")
@@ -81,7 +96,7 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                         last = probe.ACTIVE.entries[-1]
                         self.assertEqual((last["event"], last["tag"], last["node"]),
                                          ("dom", "INPUT", inputs[0][0]["node"]))
-                    elif issue in ("selection", "focus", "untrusted", "outbound"):
+                    elif issue in ("selection", "focus", "pager", "untrusted", "outbound"):
                         with self.assertRaises(RuntimeError):
                             await session.inspect(2, start)
                         self.assertEqual(page.mouse.click.await_count, 1)

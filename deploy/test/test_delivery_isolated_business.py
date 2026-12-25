@@ -569,6 +569,113 @@ class Business(unit.Offline):
                              (1, 1, 4, 0))
             self.assertEqual((counts["release"], counts["upstream"]), (3, 3))
 
+    def test_hits_are_local_to_one_node_and_exact_coordinates_in_one_read(self):
+        compare = self.comparison(48)
+        for issue in ("centre", "clipped", "adjacent", "absent", "fractional", "empty",
+                      "other-node", "row-covered"):
+            with self.subTest(issue=issue):
+                s, _ = inspection_stream(48)
+                opened, _, returned, closed = (r["state"] for r in s.rows if r["event"] == "panel")
+                details = closed["signals"]["details"][0][9]
+                point = closed["signals"]["panel"]
+                self.assertEqual((details[3], point["point"]), (["10", "20", "170", "52"], [90, 36]))
+                if issue in ("clipped", "adjacent"):
+                    # The first clipped quadrant hits (90,36) only at left=70.
+                    x = "70" if issue == "clipped" else "70.125"
+                    details[1] = [["clip", x, "32", 80, 16, "hidden", "clip", None]]
+                    details[2][0] = False
+                elif issue in ("other-node", "row-covered"):
+                    # Wheel target is the scroll container, not the row at its centre.
+                    opened["signals"]["panel"]["wheel"] = [90, 116]
+                    opened["surfaces"][1][2] = False
+                    next(e for e in s.rows if e.get("input_type") == "wheel").update(x=90, y=116)
+                    if issue == "row-covered":
+                        # Otherwise the return trip witnesses this row's own centre.
+                        returned["surfaces"][1][2] = False
+                else:
+                    closed["surfaces"][0][2] = False
+                    if issue == "absent":
+                        point["point"] = None
+                    elif issue == "fractional":
+                        # The outward integer box is unchanged. Only the wrapper
+                        # point, not the actual surface centre, is floored.
+                        details[3][0] = "10.125"
+                    elif issue == "empty":
+                        closed["boxes"][0][2:6:2] = [90, 0]
+                        details[3][::2] = ["90", "90"]
+                        details[2] = []
+                if issue in ("centre", "clipped", "empty"):
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-hit"):
+                        compare(s)
+                else:
+                    result = compare(s)
+                    self.assertEqual(result["matched"], issue != "row-covered")
+                    if issue == "row-covered":
+                        self.assertEqual(result["differences"], ["presentation/release-2.available"])
+
+    def test_active_element_and_nearest_control_are_one_ancestry_not_one_tag(self):
+        selector, pagination = ui.APPROVER+"select", ui.PICKER+"pagination"
+        for focus, name, tag, next_button, valid in (
+                ("body", None, "BODY", False, True), ("other", None, None, False, True),
+                ("other", ui.TRIGGER, "BUTTON", False, True), ("inside", selector, "DIV", False, True),
+                ("other", pagination, "BUTTON", False, True), ("other", pagination, "BUTTON", True, True),
+                ("inside", ui.APPROVER+"option-1", "LI", False, True),
+                ("other", ui.APPROVER+"option-1", "LI", False, False),
+                ("inside", None, "DIV", False, False), ("other", None, "BODY", False, False),
+                ("other", selector, "DIV", False, False), ("inside", ui.SAVE, "BUTTON", False, False),
+                ("body", ui.TRIGGER, "BODY", False, False), ("other", ui.TRIGGER, None, False, False),
+                ("input", selector, "INPUT", True, False), ("inside", pagination, "BUTTON", True, False),
+                ("other", ui.PICKER+"search", "INPUT", True, False)):
+            with self.subTest(focus=focus, name=name, tag=tag, next_button=next_button):
+                s, frames = inspection_stream(48)
+                f = frames["settled"]
+                f.update(focused=name, focused_tag=tag, focused_next=next_button)
+                f["signals"]["panel"]["focus"] = focus
+                s.reanchor()
+                if valid:
+                    self.assertEqual(s.check()["checkpoints"], 1)
+                else:
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                        read(s)
+
+    def test_passive_change_has_its_own_focus_even_when_parent_is_consistent(self):
+        s, frames = controlled_stream(13)
+        parent = frames["view:deliver"]
+        watch = parent["signals"]["watch"]
+        child = deepcopy(parent)
+        child["signals"]["watch"] = None
+        child.update(focused=ui.TRIGGER, focused_tag="BUTTON")
+        watch["cursor"] += 1
+        watch["changes"].append(dict(ordinal=watch["cursor"], at=watch["at"], cause="scroll",
+                                      removed=[], state=child))
+        s.reanchor()
+        self.assertEqual(s.check()["checkpoints"], 1)
+        child["focused_tag"] = "BODY"
+        s.reanchor()
+        with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+            read(s)
+
+    def test_failure_keeps_zero_counts_but_cannot_hide_a_contradictory_snapshot(self):
+        for issue in ("timeout", "hit", "focus"):
+            with self.subTest(issue=issue):
+                s, frames = inspection_stream(48)
+                last = next(e for e in s.rows if e.get("operation") == "close")
+                s.rows = s.rows[:last["seq"]]
+                if issue == "hit":
+                    last["state"]["surfaces"][0][2] = False
+                if issue == "focus":
+                    frames["release-2"]["focused"] = ui.TRIGGER
+                s.result = dict(failure="TimeoutError", trace=s.trace, vector={})
+                error = s.emit("error", failure="TimeoutError")
+                s.emit("end", result=fingerprint(s.result), first_error=error, at_ns=10**12)
+                if issue == "timeout":
+                    counts = s.check()
+                    self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states")], [0, 0, 0])
+                    self.assertEqual(counts["first_error"], error)
+                else:
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-"+issue):
+                        s.check()
+
     def test_before_release_cursor_separates_held_from_delivered_and_unknown(self):
         d = definition(13)
         spec = controlled_packet(d)

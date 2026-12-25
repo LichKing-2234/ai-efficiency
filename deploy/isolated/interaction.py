@@ -3,6 +3,8 @@ import asyncio
 import datetime
 import json
 import time
+from decimal import Decimal, localcontext
+from math import floor
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 if __name__ != "__main__":
@@ -122,6 +124,109 @@ def steps_module():
         import sys
         return sys.modules[__name__]
     return ui
+
+
+def department_control(name):
+    return name in ("quota-reset-department-select", "admin-department-picker") or (name or "").startswith(PICKER)
+
+
+def samples(state):
+    """Independent synchronous reads already recorded in one event."""
+    yield state
+    watch = state["signals"]["watch"]
+    if watch is not None:
+        for change in watch["changes"]:
+            yield change["state"]
+
+
+def target_matches(name, tag, next_button=False):
+    """The target, nearest named ancestor and next button come from one DOM lookup."""
+    if tag in (None, "BODY", "HTML"):
+        return name is None and not next_button
+    if type(tag) is not str or not tag.strip() or name is not None and type(name) is not str:
+        return False
+    if not next_button or not name:
+        return True
+    if department_control(name):
+        return name == PICKER+"pagination"
+    return (name not in (SAVE, APPROVER+"select", "quota-reset-unmatched-representatives")
+            and not name.startswith(APPROVER+"option-"))
+
+
+def focus_matches(state):
+    """All projections of this activeElement must describe one possible ancestry."""
+    name, tag, next_button = state["focused"], state["focused_tag"], state["focused_next"]
+    signals = state["signals"]
+    listing, panel = signals["list_focus"], signals["panel"]
+    focus = panel["focus"] if panel else None
+    if not target_matches(name, tag, next_button):
+        return False
+    if tag in (None, "BODY", "HTML"):
+        return not listing and (panel is None or focus == ("body" if tag == "BODY" else "other"))
+    if focus == "body":
+        return False
+
+    # closest(testid) can be a wrapper. A named ancestor alone never
+    # identifies the input, the listbox or the pagination button.
+    selector = APPROVER+"select"
+    department = department_control(name)
+    sibling = name in (SECTION, SAVE, "quota-reset-unmatched-representatives")
+    if listing and (next_button or signals["list"] is None or signals["list_owner"] != [name, tag]
+                    or sibling or (name or "").startswith(APPROVER) or department and name != PICKER+"menu"):
+        return False
+    if panel is None:
+        return name != selector
+    if focus in ("inside", "input"):
+        if name is None or department or sibling or next_button or listing:
+            return False
+        return focus == "inside" or tag == "INPUT" and name == selector and panel["filter"] is not None
+    # A row in the selector's own popup is inside it. An unowned node
+    # with the same name is not evidence of that containment.
+    rows = [owned for member, owned in zip(signals["members"], panel["rows"]) if member[0] == name]
+    return focus == "other" and name != selector and not (rows and all(rows))
+
+
+def hits_match(state):
+    """Compare only repeated contains(elementFromPoint(x,y)) on the very same element."""
+    signals = state["signals"]
+    panel = signals["panel"]
+    point = panel["point"] if panel else None
+    with localcontext() as ctx:
+        ctx.prec = 160
+        for surface, detail in zip(state["surfaces"], signals["details"]):
+            _, chain, fragments, edges = detail[9]
+            safe = point if surface[0] == APPROVER+"select" else None
+            # With no safe point and unanimous answers there cannot be
+            # a conflicting repeat. Layout separately checks coverage.
+            if safe is None and all(hit is surface[2] for hit in fragments):
+                continue
+            left, top, right, bottom = map(Decimal, edges)
+            centre = ((left+right)/2, (top+bottom)/2)
+            hits = {centre: surface[2]}
+            if safe is not None:
+                # The optional wrapper point is floored and has extra exclusions.
+                # A null point says nothing about the unrounded centre.
+                if (surface[1] != "visible" or left >= right or top >= bottom
+                        or safe != list(map(floor, centre)) or tuple(safe) == centre and not surface[2]):
+                    return False
+                hits[tuple(safe)] = True
+                point = None
+            if not fragments:
+                continue
+            left, top = max(0, left), max(0, top)
+            right, bottom = min(state["width"], right), min(state["height"], bottom)
+            for _, x, y, w, h, ox, oy, _ in chain:
+                if ox != "visible":
+                    left, right = max(left, Decimal(x)), min(right, Decimal(x)+w)
+                if oy != "visible":
+                    top, bottom = max(top, Decimal(y)), min(bottom, Decimal(y)+h)
+            if left >= right or top >= bottom or len(fragments) != 4:
+                return False
+            for (i, j), hit in zip(((1, 1), (1, 3), (3, 1), (3, 3)), fragments):
+                sample = (left+(right-left)*i/4, top+(bottom-top)*j/4)
+                if hits.setdefault(sample, hit) is not hit:
+                    return False
+    return point is None
 
 
 def panel_input(events, operation, amount, before):
@@ -244,8 +349,16 @@ class Session:
             if self.p["race"] == "candidate":
                 traffic.approval_frame = page.main_frame
 
+    def check_frame(self, state):
+        # Check after logging, before the next input. A passive observation
+        # has its own focus and bounds, independent of the enclosing view.
+        for frame in samples(state):
+            self.api.check(focus_matches(frame) and hits_match(frame))
+
     async def view(self, point):
-        return await self.ui.snapshot(self.page, self.api, point, history=self.history)
+        state = await self.ui.snapshot(self.page, self.api, point, history=self.history)
+        self.check_frame(state)
+        return state
 
     async def navigate(self, destination, reload=False):
         page = self.page
@@ -295,6 +408,7 @@ class Session:
 
     async def inspect(self, index, anchor):
         """Keep the held replies locked through the entire same-generation observation."""
+        self.check_frame(anchor)
         segments = []
         origin = self.api.ACTIVE.seq
         guarded = self.t.inspecting
@@ -338,6 +452,7 @@ class Session:
                     segment = dict(origin=origin, index=index, operation=op, amount=amount, state=state)
                     self.api.event("panel", **segment)
                     segments.append(segment)
+                self.check_frame(state)
                 self.api.check(panel_input(self.api.ACTIVE.entries[first:-1], op, amount, before))
         finally:
             self.t.inspecting = guarded
@@ -560,6 +675,7 @@ class Session:
                 state = await self.ui.snapshot(page, api, step, emit=False, history=self.history)
                 api.event("view", index=i, name=step, state=state,
                           tick=await page.evaluate("Date.now()") if self.n in (3, 4) else None)
+                self.check_frame(state)
         finally:
             if self.switched:
                 self.switched = False

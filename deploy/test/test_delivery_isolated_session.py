@@ -601,6 +601,74 @@ class Reopen(unit.Offline):
             self.assertEqual(data, field.original(job)["data"])
             self.assertEqual(len(self.calls), 1)
 
+    def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
+        for n, issue in ((48, "valid"), (48, "centre"), (48, "body"), (48, "pager"),
+                         (183, "scroll"), (183, "fractional")):
+            with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
+                    patch.object(field, "directory_step", return_value=dict(number=n)), \
+                    patch("test_delivery_isolated_observations.fixture_reply", controlled_reply), \
+                    patch(__name__+".Stream", InspectedStream):
+                self.root = Path(scratch).resolve()
+                self.calls, self.originals = [], {}
+                job = self.job(n)
+                step = self.rows[n-1]
+                d = business.definition_for(job.ctx.plan, step["probe"], step["parameters"])
+                spec = controlled_packet(d)
+                spec["record_only"]["inspector"] = self.freeze["inspector"]
+                self.freeze["retention"][n-1] = spec["record_only"]
+                expected = business.expectation(definition=d, predicates=spec)
+                frozen = self.local_claim(job, expected)
+
+                def amend(s):
+                    anchor = inspected_frames(s)["release-2"]
+                    panels = [r["state"] for r in s.rows if r["event"] == "panel"]
+                    close = panels[-1]
+                    if issue in ("centre", "fractional"):
+                        close["surfaces"][0][2] = False
+                        if issue == "fractional":
+                            close["signals"]["details"][0][9][3][0] = "10.125"
+                    elif issue == "body":
+                        anchor["focused"] = ui.TRIGGER
+                    elif issue in ("pager", "scroll"):
+                        panels[-2 if issue == "scroll" else -1]["focused_next"] = True
+                    s.reanchor()
+
+                self.amend_frame = amend
+                reply = field.perform(job)
+                facts = store.Facts(self.root, job.accepted["request"]).load()
+                field.wait(job, 1)
+                self.assertEqual(field.original(job), reply)
+                self.assertEqual(field.verify(job), reply)
+                with self.assertRaisesRegex(Blocked, "isolated-original-required"):
+                    field.perform(job)
+                self.assertEqual(self.calls, [n])
+                self.assertEqual(self.audit["database"]["writes"], [])
+                self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+                if issue in ("valid", "fractional"):
+                    self.assertEqual(reply["data"]["outcome"], "observed")
+                    alternate = deepcopy(spec)
+                    alternate["checks"]["state/release-2.error"] = True
+                    self.independent_read(job, frozen, reply["data"], spec, alternate, expected, "passed", [], [])
+                    continue
+
+                reason = "conflicting-directory-" + ("hit" if issue == "centre" else "focus")
+                self.assertEqual((reply["outcome"], reply["data"]["reason"]), ("unknown", reason))
+                self.assertFalse({"counts", "measurement-proof", "business"} & facts.index.keys())
+                with self.assertRaisesRegex(Blocked, reason):
+                    business.judge(definition=d, predicates=spec, frozen=expected, key=facts.key[7:],
+                                   raw=facts.raw("events"), result=facts.get("response"), site=SITE)
+                with TemporaryDirectory() as home:
+                    args = dict(job=job, inspector=self.freeze["inspector"], custody=Path(home).resolve(),
+                                predicates=spec, finish=job.request["v1"])
+                    for operation, extra in ((settlement.seal, {}), (settlement.reopen, dict(anchor=expected))):
+                        with self.assertRaisesRegex(Blocked, "unresolved-measurement-operation"):
+                            operation(**args, **extra)
+                    self.assertEqual(list(Path(home).iterdir()), [])
+                with locked(self.root / "state" / "v1") as log:
+                    self.assertEqual(log.head, job.request["v1"])
+                    self.assertFalse(any(e["action"] == "finish" for e in log.events))
+                self.assertEqual(self.calls, [n])
+
     def test_settlement_does_not_infer_a_failed_capture_from_a_missing_write(self):
         job = self.job(210)
         job.ctx.scope.update(lane=policy.PUBLIC)

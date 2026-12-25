@@ -4,7 +4,7 @@ from math import floor, ceil
 from decimal import Decimal, localcontext
 from urllib.parse import parse_qs, urlsplit
 
-from delivery.common import canonical, decode, fields, require
+from delivery.common import Blocked, canonical, decode, fields, require
 from . import interaction as ui, probe as a
 from .browser import current_config, input_node, tracked_query
 
@@ -330,8 +330,6 @@ def signals(state):
                     for d, b in zip(details, state["boxes"])), "wrong-directory-layout")
     listing, owner, picker = value["list"], value["list_owner"], value["approver"]
     require(type(value["list_focus"]) is bool
-            and (not value["list_focus"] or listing is not None and not state["focused_next"]
-                 and owner == [state["focused"], state["focused_tag"]])
             and (listing is owner is None or type(listing) is list and len(listing) == 7 and listing[6] == "listbox"
              and type(owner) is list and len(owner) == 2 and all(type(s) is str and s.strip() for s in owner)
              and all(type(v) in (int, float) for v in listing[:6]))
@@ -374,9 +372,6 @@ def signals(state):
                 and optional_text(panel["filter"]) and optional_text(panel["selection"])
                 and type(panel["selected"]) is list and all(type(t) is str for t in panel["selected"])
                 and panel["focus"] in ("input", "inside", "body", "other")
-                and (panel["focus"] != "body" or state["focused_tag"] == "BODY")
-                and (panel["focus"] != "input" or state["focused_tag"] == "INPUT"
-                     and state["focused"] == ui.APPROVER+"select")
                 and type(panel["rows"]) is list and all(type(b) is bool for b in panel["rows"])
                 and (panel["port"] is None or panel["owned"] and scrollport(panel["port"])[0] == "panel"),
                 "wrong-directory-panel")
@@ -466,11 +461,8 @@ def signals(state):
             "conflicting-directory-empty")
     selectors = sum(b[0] == ui.APPROVER+"select" for b, _, _ in controls)
     require(selectors <= 1, "ambiguous-directory-approver")
-    if panel and panel["point"] is not None:
-        picker_box, = [row for row in controls if row[0][0] == ui.APPROVER+"select"]
-        l, t, r, b = edges(picker_box[0], picker_box[2])
-        require(panel["point"] == [floor((l+r)/2), floor((t+b)/2)]
-                and picker_box[1][1] == "visible", "wrong-panel-centre")
+    require(ui.focus_matches(state), "conflicting-directory-focus")
+    require(ui.hits_match(state), "conflicting-directory-hit")
     if panel and panel["wheel"] is not None:
         port = scrollport(panel["port"])
         require(all(port[1+i] <= v < port[1+i]+port[3+i] for i, v in enumerate(panel["wheel"])),
@@ -502,13 +494,21 @@ def shape(state, params):
     signals(state)
 
 
-def input_documents(events, responses, params):
+def input_documents(events, responses, params, *, incomplete=False):
     """Match the collector's document lifetime, including late and cross-action focus events."""
     nodes = pending = request = None
     opened = 0
     for row in events:
         kind = row["event"]
         point = row.get("point")
+        if incomplete and kind in ("state", "view", "panel"):
+            # Failure skips the normal observation walk. Only check the
+            # snapshots already emitted, without requiring later actions.
+            try:
+                for frame in ui.samples(row["state"]):
+                    shape(frame, params)
+            except (IndexError, KeyError, TypeError, ValueError, RuntimeError, AttributeError, StopIteration):
+                raise Blocked("incomplete-directory-observation") from None
         if kind == "wait" and point in ("navigate", "revisit"):
             require(pending is None and point == ("revisit" if opened else "navigate")
                     and opened < {12: 3, 210: 2}.get(params["number"], 1), "wrong-input-navigation")

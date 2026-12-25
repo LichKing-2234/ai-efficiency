@@ -500,6 +500,25 @@ class Observed(unit.Offline):
         with self.assertRaises(Blocked):
             s.check()
 
+    def test_input_ancestry_is_checked_on_each_target_and_related_element(self):
+        for name, tag, related, related_tag, next_button, valid in (
+                (ui.TRIGGER, "BUTTON", None, "BODY", False, True),
+                (ui.TRIGGER, "BODY", None, None, False, False),
+                (ui.TRIGGER, "BUTTON", ui.PICKER+"search", "BODY", False, False),
+                (ui.TRIGGER, "BUTTON", ui.PICKER+"search", "INPUT", False, True),
+                (ui.TRIGGER, "BUTTON", None, None, True, False)):
+            with self.subTest(tag=tag, related=related_tag, next_button=next_button):
+                s = Stream(214)
+                focus = next(e for e in s.rows if e.get("input_type") == "focusin")
+                focus.update(node=1+max(e["node"] for e in s.rows if e["event"] == "dom"),
+                             target=name, tag=tag, related=related, related_tag=related_tag, next=next_button)
+                s.reanchor()
+                if valid:
+                    self.assertIsNotNone(s.check()["supplement"])
+                else:
+                    with self.assertRaisesRegex(Blocked, "wrong-document-input-node"):
+                        s.check()
+
     def test_contradictions_survive_recomputed_vector_and_transport_hashes(self):
         for n, problem in ((210, "wrong-put-source"), (210, "notice-change"), (211, "wrong-touch"),
                            (12, "missing-revisit"), (28, "wrong-source"), (5, "foreign-state"),

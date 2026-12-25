@@ -88,8 +88,14 @@ async def wait_for(api, point, operation):
 
 def input_node(nodes, event):
     """One observed element has one tag for the lifetime of this document's WeakMap."""
+    if __name__ == "__main__":
+        matches = target_matches
+    else:
+        from .interaction import target_matches as matches
     node, tag = event.get("node"), event.get("tag")
     return (type(node) is int and node > 0 and type(tag) is str and bool(tag.strip())
+            and matches(event.get("target"), tag, event.get("next"))
+            and matches(event.get("related"), event.get("related_tag"))
             and nodes.setdefault(node, tag) == tag)
 
 
@@ -522,10 +528,20 @@ SNAPSHOT = """() => {
             return chain
         }
         const owns = (e,x,y) => e.contains(document.elementFromPoint(x,y))
+        // The surface and the optional safe point describe the same bounds
+        // in this read. Do not round the surface to the input coordinate.
+        const bounds = new Map()
+        const measure = e => {
+            if (!bounds.has(e)) bounds.set(e,e.getBoundingClientRect())
+            return bounds.get(e)
+        }
+        const middle = r => [(r.left+r.right)/2,(r.top+r.bottom)/2]
         // A missed centre does not decide whether any fragment is exposed.
         // Sample the clipped portion without scrolling, clicking or focusing.
         const fragments = (e,box,chain) => {
-            let [l,t,w,h] = box, r = Math.min(innerWidth,l+w), b = Math.min(innerHeight,t+h)
+            let {left:l,top:t,right:r,bottom:b} = box
+            r = Math.min(innerWidth,r)
+            b = Math.min(innerHeight,b)
             l = Math.max(l,0)
             t = Math.max(t,0)
             for (const [,sx,sy,width,height,ox,oy] of chain) {
@@ -539,9 +555,10 @@ SNAPSHOT = """() => {
         const named = [...document.querySelectorAll('[data-testid^=admin-department-picker], [data-testid^=quota-reset-approver], [data-testid=quota-reset-save-approvers], [data-testid=quota-reset-unmatched-representatives], [data-testid=quota-reset-department-select], [data-testid=admin-department-picker-pagination] .btn-next')]
         const boxes = [...new Set([...named,...hints])].filter(e => e.getClientRects().length).map((e, index) => {
                 positions.set(e, index)
-                const {left:x,top:y,right,bottom,width,height} = e.getBoundingClientRect()
+                const box = measure(e)
+                const {left:x,top:y,right,bottom,width,height} = box
                 const id = e.classList.contains('btn-next') ? 'next' : e.dataset.testid ?? 'notice-'+hints.indexOf(e)
-                const hit = owns(e,x+width/2,y+height/2)
+                const hit = owns(e,...middle(box))
                 const visible = shown(e)
                 const title = e.hasAttribute('title') ? e : e.querySelector('[title]')
                 // JSON evidence uses integers. Round outwards so fractional
@@ -549,7 +566,7 @@ SNAPSHOT = """() => {
                 const left = Math.floor(x), top = Math.floor(y)
                 const rect = [left, top, width ? Math.ceil(right)-left : 0, height ? Math.ceil(bottom)-top : 0]
                 const chain = clips(e)
-                const samples = fragments(e,[x,y,width,height],chain)
+                const samples = fragments(e,box,chain)
                 const edges = [x,y,right,bottom].map(String)
                 details.push([id, e.getAttribute('role'), e.getAttribute('title'), title?.getAttribute('title') ?? null,
                               e.getAttribute('aria-expanded'), e.clientWidth, e.scrollWidth, e.clientHeight, e.scrollHeight,
@@ -560,8 +577,9 @@ SNAPSHOT = """() => {
         if (scroller && !ports.has(scroller)) clips(popup.firstElementChild ?? popup)
         const centre = e => {
             if (!e || !shown(e)) return null
-            const {x,y,width,height} = e.getBoundingClientRect()
-            const a = Math.floor(x+width/2), b = Math.floor(y+height/2)
+            const box = measure(e)
+            const {width,height} = box
+            const [a,b] = middle(box).map(Math.floor)
             const on = document.elementFromPoint(a,b)
             return width>0 && height>0 && e.contains(on) &&
                 (e === scroller || (on.closest('.el-select__wrapper') && !on.closest('[role=option],button,.el-select__clear')))
@@ -573,7 +591,7 @@ SNAPSHOT = """() => {
             id: panelId || null, owned, expanded:chooser?.getAttribute('aria-expanded') ?? null,
             filter:chooser?.value ?? null, selection:selection?.textContent.trim() ?? null,
             selected:members.filter(e => e.getAttribute('aria-selected')==='true').map(e=>e.dataset.testid),
-            focus:focus===chooser ? 'input' : focus===document.body ? 'body' :
+            focus:chooser && focus===chooser ? 'input' : focus===document.body ? 'body' :
                 approver.contains(focus) ? 'inside' : 'other',
             port:ports.get(scroller) ?? null, rows:members.map(e=>owned && popup.contains(e))
         }
@@ -583,7 +601,7 @@ SNAPSHOT = """() => {
                 list:list ? [list.scrollLeft, list.scrollTop, list.clientWidth, list.scrollWidth,
                     list.clientHeight, list.scrollHeight, list.getAttribute('role')] : null,
                 list_owner:list ? [list.closest('[data-testid]')?.dataset.testid ?? null, list.tagName] : null,
-                list_focus:!!list && document.activeElement === list,
+                list_focus:!!list && focus === list,
                 active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
                 options:options.map(read),
                 panel, members:members.map(e => [...read(e), positions.get(e) ?? null]),
@@ -597,9 +615,9 @@ SNAPSHOT = """() => {
                 approver:approver ? [shown(approver), !disabled(approver)] : null,
                 following:following ? read(following) : null
             },
-            focused: document.activeElement?.closest('[data-testid]')?.dataset.testid ?? null,
-            focused_tag: document.activeElement?.tagName ?? null,
-            focused_next: !!document.activeElement?.closest('.btn-next'),
+            focused: focus?.closest('[data-testid]')?.dataset.testid ?? null,
+            focused_tag: focus?.tagName ?? null,
+            focused_next: !!focus?.closest('.btn-next'),
             label: text('admin-department-picker-trigger-label'),
             pager: text('admin-department-picker-pagination'),
             query: id('admin-department-picker-search')?.value
