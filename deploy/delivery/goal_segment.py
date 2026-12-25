@@ -12,7 +12,7 @@ from .flow import frame, wire
 BOUNDARY_PROOFS = "lineage exclusive intents queue returns work waits decisions closures revocations"
 CURRENT_PROOFS = "permission coverage exclusive"
 CHANGES = {"facts", "issue", "submitted", "suppressed", "unknown", "rejected", "receipt", "received", "handled",
-           "request-status"}
+           "request-status", "segment-input", "segment-reconciled"}
 
 
 def manifest(c, root, batch, *, at, until, proof, boundary):
@@ -69,7 +69,43 @@ def boundary_refs(c, m, cut):
     return refs
 
 
-def originals(ctx, data, verify):
+def references(value):
+    """Only identities already known to the custody protocol, including inventory keys."""
+    if type(value) is dict:
+        for key, item in value.items():
+            yield from references(key)
+            yield from references(item)
+    elif type(value) in (tuple, list):
+        for item in value:
+            yield from references(item)
+    elif type(value) is str and value.startswith("sha256:"):
+        yield value
+
+
+def output_keys(raw):
+    # A digest string or the same canonical record without its final LF
+    # cannot stand in for an independent business artifact.
+    keys = {sha256(raw), sha256(raw.rstrip(b"\n") + b"\n")}
+    literal = raw.strip().strip(b'"')
+    if re.fullmatch(rb"(?:sha256:)?[a-f0-9]{64}", literal):
+        keys.add("sha256:" + literal[-64:].decode("ascii"))
+    return keys
+
+
+def distinct(recovery, *items):
+    require(recovery["output"].isdisjoint(references(items)), "unproved-goal-recovery")
+
+
+def check_records(ctx, recovery, records, verify):
+    distinct(recovery, records)
+    for row in records.values():
+        if row["kind"] == "observed":
+            distinct(recovery, frame(verify(ctx, row)))
+        if row["kind"] == "historical-wait":
+            distinct(recovery, frame(verify(ctx, dict(proof=row["wake"]))))
+
+
+def originals(ctx, data, verify, events=()):
     """Reread the underlying originals even after a successful first import."""
     m, initial = data["manifest"], data["records"]
     cut = frame(verify(ctx, dict(proof=m["segment"]["boundary"])))
@@ -99,12 +135,18 @@ def originals(ctx, data, verify):
             and work["identity"] == obs["observation"]["identity"] and work["role"] == recovery["role"]
             and all(work[k] == claim[k] for k in ("stage", "next", "taskId", "dispatchId", "session", "at", "until"))
             and type(work["at"]) is type(work["until"]) is int
-            and work["action"] == "business-progress"
-            and digest(work["source"]) not in refs and work["source"] not in (
-                claim["proof"], recovery["observation"], obs["observation"]["source"], m["proof"]),
+            and work["action"] == "business-progress" and digest(work["source"]),
             "unproved-goal-recovery")
-    verify(ctx, dict(proof=work["source"]))
-    return recovery
+    evidence = dict(recovery, output=output_keys(verify(ctx, dict(proof=work["source"]))))
+    mapping = frame(verify(ctx, ctx.config["origin_route"]))
+    distinct(evidence, ctx.config, cut, data, mapping, sha256(wire(m)))
+    check_records(ctx, evidence, initial, verify)
+    for event in events:
+        if event["action"] == "facts":
+            check_records(ctx, evidence, event["data"], verify)
+        if event["action"] == "segment-reconciled":
+            verify_ruling(ctx, m, event["data"], evidence, verify)
+    return evidence
 
 
 def recovery(c, evidence, records, readings):
@@ -157,6 +199,7 @@ def authorized(ctx, m, route, verify):
     expected = review(ctx.config, wire(m), head=row["head"], cursor=row["cursor"], at=route["at"],
                       until=route["until"], proofs=row["proofs"], prompt=row["prompt"])
     require(raw == expected, "wrong-goal-review")
+    distinct(ctx._recovery, row, route)
     boundary = frame(verify(ctx, dict(proof=m["segment"]["boundary"])))
     require(not set(row["proofs"].values()).intersection(boundary_refs(ctx.config, m, boundary)),
             "reused-goal-proof")
@@ -165,15 +208,114 @@ def authorized(ctx, m, route, verify):
     return row
 
 
+def scoped(c, records, batch):
+    """A foreign subject or unbound submitter cannot put the holder on hold."""
+    known = {**records, **batch}
+    reviewers = {c.get("verifier")} | {r["session"] for r in known.values() if r["kind"] == "verifier-bound"}
+    coordinators = {c["coordinator"]} | {r["coordinator"] for r in known.values() if r["kind"] == "execution-bound"}
+    coordinators.update(r["coordinator"] for r in c.get("coverage", {}).get("work", {}).values())
+    for ref, row in batch.items():
+        source = known.get(row.get("ref"), {})
+        if row["kind"] == "observed":
+            if row["by"] not in coordinators:
+                continue
+            if source.get("kind") in facts.WORK:
+                authority = known.get(source.get("authority"))
+                grant = c.get("coverage", {}).get("work", {}).get(source.get("coverage"))
+                if row["by"] != (grant or authority or c).get("coordinator"):
+                    continue
+        elif row["kind"] == "entity-accepted" and row["by"] not in reviewers:
+            continue
+        elif row["kind"] == "released" and source and row["by"] != source.get("resolver", c["owner"]):
+            continue
+        elif row["kind"] == "holder-wait" and row["holder"] != c["handover"]["holder"]:
+            continue
+        yield ref
+
+
+def checkpoints(m, events):
+    """Only confirmed facts or a bound custody ruling can clear presented originals."""
+    waiting, excluded, heads, retired = {}, set(), {m["head"]}, set()
+    for event in events:
+        kind, data = event["action"], event["data"]
+        if kind == "segment-input":
+            require(all(sha256(wire(row)) == ref for ref, row in data.items()), "wrong-goal-original")
+            waiting.update(data)
+        elif kind == "facts":
+            for ref in data:
+                waiting.pop(ref, None)
+        elif kind == "check":
+            head = data["state"].get("segment", {}).get("head")
+            if head:
+                heads.add(head)
+        elif kind == "segment-reconciled":
+            keys = data["excluded"].keys()
+            require(keys <= waiting.keys() and data["review"]["head"] not in heads, "wrong-goal-ruling")
+            excluded.update(keys)
+            for ref in keys:
+                del waiting[ref]
+            retired.update(heads)
+            heads.add(data["review"]["head"])
+    return waiting, excluded, heads, retired
+
+
 def status(c, m, events):
     value, changed = cursor(m, events)
-    return dict(mode="limited", unverified=[c["received_at"], m["segment"]["start"]],
-                received=m["received"], verified_from=m["segment"]["start"], boundary=m["segment"]["boundary"],
-                cursor=value, changed_at=changed, through=m["at"], pending=True)
+    waiting, _, _, retired = checkpoints(m, events)
+    result = dict(mode="limited", unverified=[c["received_at"], m["segment"]["start"]],
+                  received=m["received"], verified_from=m["segment"]["start"], boundary=m["segment"]["boundary"],
+                  cursor=value, changed_at=changed, through=m["at"], pending=True)
+    if events:  # Keep the immutable import receipt byte-compatible.
+        result.update(pending_inputs=sorted(waiting), retired_heads=sorted(retired))
+    return result
+
+
+def reconciliation(c, raw, *, head, cursor, at, excluded):
+    """Comparison only. An independent original for each disproved pending input."""
+    m = transfer.header(c, raw, limited=True)
+    require(digest(head) != m["head"] and digest(cursor) and type(at) is int and m["at"] <= at
+            and type(excluded) is dict and excluded and all(digest(k) and digest(v) for k, v in excluded.items())
+            and excluded.keys().isdisjoint(excluded.values()) and len(set(excluded.values())) == len(excluded),
+            "wrong-goal-ruling")
+    return wire(dict(kind="segment-reconciliation", manifest=sha256(raw), head=head,
+                     cursor=cursor, at=at, excluded=excluded))
+
+
+def verify_ruling(ctx, m, data, recovery, verify):
+    row, excluded = data["review"], data["excluded"]
+    require(row["prompt"] is None and row["manifest"] == sha256(wire(m))
+            and verify(ctx, dict(proof=sha256(wire(row)))) == wire(row), "wrong-goal-ruling")
+    expected = reconciliation(ctx.config, wire(m), head=row["head"], cursor=row["cursor"],
+                              at=row["at"], excluded=excluded)
+    require(verify(ctx, dict(proof=row["proofs"]["coverage"])) == expected, "wrong-goal-ruling")
+    distinct(recovery, row, list(excluded.values()))
+    for ref in (*row["proofs"].values(), *excluded.values()):
+        verify(ctx, dict(proof=ref))
+
+
+def ruling(ctx, m, events, row, at, verify):
+    """Reconcile only disputed inputs. No replacement or removal of an accepted fact."""
+    waiting, _, heads, _ = checkpoints(m, events)
+    position, changed = cursor(m, events)
+    require(waiting and row["cursor"] == position and changed <= row["at"] <= at < row["until"]
+            and row["head"] not in heads and row["prompt"] is None, "wrong-goal-ruling")
+    decision = frame(verify(ctx, dict(proof=row["proofs"]["coverage"])))
+    excluded = decision.get("excluded")
+    require(type(excluded) is dict and excluded.keys() <= waiting.keys(), "wrong-goal-ruling")
+    data = dict(review=row, excluded=excluded)
+    verify_ruling(ctx, m, data, ctx._recovery, verify)
+    # The original comparison, disputed material and adjudication are distinct.
+    boundary = frame(verify(ctx, dict(proof=m["segment"]["boundary"])))
+    mapping = frame(verify(ctx, ctx.config["origin_route"]))
+    reserved = references((ctx.config, m, row, waiting, boundary, mapping, [e["data"] for e in events
+                           if e["action"] in ("handover", "facts", "segment-reconciled")]))
+    require(set(excluded.values()).isdisjoint(reserved), "reused-goal-proof")
+    return data
 
 
 def current(state, row, at):
-    require(row["cursor"] == state["cursor"] and state["changed_at"] <= row["at"] <= at < row["until"],
+    require(not state.get("pending_inputs") and row["head"] not in state.get("retired_heads", ())
+            and row["cursor"] == state["cursor"] and state["changed_at"] <= row["at"] <= at < row["until"],
             "stale-goal-review")
     state.update(through=row["at"], until=row["until"], head=row["head"], pending=False)
 

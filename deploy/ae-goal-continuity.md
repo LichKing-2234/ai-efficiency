@@ -125,6 +125,20 @@ state = watch.check("resume")
 
 仅对仍未恢复的后段空档，从最后有效承接实际结束算两级时点。有效等待、本人待决、独立执行及终态仍按原规则共同判定。接入前已经过的时间照计，已恢复的区间只审计。到点后、每级发前，保管方还须核清既有占位、旧代冲突、当前路由及全部最新事实，在当次比较件单独固定 `prompt={level, gap_since, key}`，键仍为 `fingerprint([goal, level, gap_since])`。未获该级核验只返回 `read-original`。占位后须重新核验下一位置，不能以同一比较件跨两级。阻断仍列可做项，不另发其他类型消息。已发、明确拒绝、未确认及发前抑制均保留原占位。原收端核收与处理不授予执行权。独占保管、真实原件的语义和时限内持续覆盖需要外部保证，软件不能从摘要推断它们，更不能保证检查与外部发送原子。
 
+#### 有限后段的补件和独立复核
+
+业务进展的 `source` 必须与本目标已知的控制材料分开。首批、补件、重开和当前授权比对都排除同一原件的重复用途，包括受命记录及其依据、原始投递、观察、授权及其底账、既有尝试和保管依据。另存这些材料的摘要文本也不能充作产出。程序只比较已知身份和字节，无法鉴别一份未标明用途的外部材料是否真是业务产出。原保管方仍须独立核实这一点。
+
+首批格式和 `handover` 前缀不变。交接后，持锁的已验真观察席在校验补件原文和联合核算前，先把同一目标、来源合格的新投影按摘要写入 `segment-input`。此时 `cursor` 即已改变。该事件保留待核材料，不参与执行、退出或尝试计数。通过全部核查才以 `facts` 采信。同批冲突不能拆开部分采信。已见的冲突、缺页或中断使旧核验失效。`segment_status()` 的 `pending_inputs` 列未核销摘要，`retired_heads` 列已退役的来源头。即使重新打开、空输入、重交首批或换发逐级比较件，仍有待核材料就只查原账。已入账的停止、尝试和未决结果原样保留。
+
+缺项补齐后可按原 `check(..., originals=...)` 重交同批原件及补件。已采信的事实不重复入账。实际恢复会按原时点重算。只有经独立复查证实交错或无效的材料才能按下列步骤排除。真实冲突尚未裁清时不能办理排除，也不能覆盖既有事实。
+
+1. 原独立保管方按当前 `segment_status()` 的位置核原账。用新来源头及逐件独立依据生成 `goal_segment.reconciliation(config, raw, head=new_head, cursor=position["cursor"], at=checked, excluded=excluded)`。其中 `excluded` 将每个要排除的待核摘要映射到不同的排除依据原件摘要，不能用待核材料自身或旧授权。把比较件和依据保留在 `proofs`。
+2. 保管方按原 `review` 和原址授权流程固定同一头、位置和时刻，将本次比较件摘要用于 `proofs["coverage"]`，另核本次权限和唯一占有，`prompt=None`。只在原授权域核定，不改原锚、持有人、原交接或地址。
+3. 原观察席调用 `Goal.reconcile_segment()`，按原身份、位置、有效期与独立原件核对。成功只记 `segment-reconciled` 并交回新位置，不能发送。旧来源头不再生效。未排除的原件仍须核实，已排除的不能再入账。结果未知先查原位置和日志。全部核清后仍须另取绑定新位置的核验及对应级别的批准。已占用的级别不重发。
+
+尚未获锁、调用未交到本席或耐久记录前中断的材料，程序无法从空日志还原。外部保管方须保留原件、暂停旧核验并核对交接结果。忙返回不证明收件。旧软件未记录的冲突同样须由保管方补核，不能用旧版解释新增事件。
+
 ### 执行域与等待
 
 原协调方核原 Run 的任务和派发。登记另一执行域时，先由原协调方核准该目标唯一订单和不同的执行协调者，固定 `execution-bound`。原负责人在该域的 `assigned` 或 `wait` 增加 `authority=sha256(binding_bytes)`。只由获准执行协调者核本域任务和派发，调用 `goal_access.project(..., authority=binding_bytes)`，以自己的 `by` 交付 `observed`。任务、派发、会话、代次、原件与生效次序必须吻合。投影函数本身只作最小化，不授权查询或证明谁调用了它。观察席只核自己的席位和可信宿主交接的投影，不能自认执行、替换协调者或转读另一 Run。此路径不改变控制器的同 Run 挂接要求。
@@ -224,6 +238,8 @@ state = watch.check("resume")
 只核同派发的等待与执行相交、原钟联核和唤醒归属可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_wakes.py' -v`。
 
 只核有限后段、旧权排他、迟到原件、当前核验和逐级防重可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment.py' -v`。
+
+只核产出与控制材料分离、冲突后独立复查、进程中断及重开可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment_recheck.py' -v`。
 
 只核空根到独立交接可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_handover.py' -k blank_root -v`。去掉 `-k blank_root` 可一并核持有人冲突、授权、历史、时钟和两级原收端。
 

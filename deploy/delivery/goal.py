@@ -481,7 +481,7 @@ class Goal:
                         self._handover = self._entry["data"]["manifest"]
                         require(not importing or self._handover == importing, "wrong-goal-handover")
                         if "segment" in self._handover:
-                            self._recovery = segment.originals(self, self._entry["data"], verify_proof)
+                            self._recovery = segment.originals(self, self._entry["data"], verify_proof, log.events)
                 if readonly:
                     require(raw_file(marker) == fingerprint(first).encode(), "missing-goal-history")
                 else:
@@ -514,8 +514,8 @@ class Goal:
                 readings = check_attempts(self, m, records, sources, rows)
                 data = dict(manifest=m, records=records, attempts=rows)
                 if limited:
-                    evidence = segment.originals(self, data, verify_proof)
-                    segment.recovery(transfer.timeline(self.config, m, records), evidence, records, readings)
+                    self._recovery = segment.originals(self, data, verify_proof)
+                    segment.recovery(transfer.timeline(self.config, m, records), self._recovery, records, readings)
                 access.bind(self, "observer", now_ms)
                 transfer.holder(self, raw)
                 if "origin_route" in self.config:
@@ -549,9 +549,56 @@ class Goal:
             require("segment" in self._handover, "wrong-goal-segment")
             return segment.status(self.config, self._handover, log.events)
 
+    def reconcile_segment(self):
+        """Record an independent disposition. Never issue or amend a business fact here."""
+        require("origin_route" in self.config, "wrong-goal-segment")
+        with self.journal() as log:
+            require("segment" in self._handover, "wrong-goal-segment")
+            self.ingest(log, ())
+            route = self.route_snapshot(log)
+            ruling = segment.ruling(self, self._handover, log.events, self._review, now_ms(), verify_proof)
+            access.bind(self, "observer", now_ms)
+            transfer.holder(self, wire(self._handover))
+            require(self.route_snapshot(log) == route, "changed-goal-route")
+            at = now_ms()
+            require(at < route["until"], "expired-goal-route")
+            append(log, "segment-reconciled", ruling, at=at)
+            return segment.status(self.config, self._handover, log.events)
+
+    def stage_inputs(self, log, records, originals, closed_at, observed):
+        # Write ahead of proof I/O and joint validation. A failed check
+        # must not leave the preceding per-prompt review usable on reopen.
+        waiting, excluded, _, _ = segment.checkpoints(self._handover, log.events)
+        batch = {}
+        for ref, raw in originals:
+            try:
+                if sha256(raw) != digest(ref) or ref in records:
+                    continue
+                row = frame(raw)
+                facts.validate(self.config, row, observed)
+                if closed_at is None or row["kind"] in ("notice-result", "observed", "released"):
+                    batch[ref] = row
+            except READ_ERRORS:
+                # An unrelated or malformed input has no authority over the
+                # holder. The strict ingestion pass below still rejects it.
+                continue
+        eligible = segment.scoped(self.config, records, batch)
+        new = {ref: batch[ref] for ref in eligible if ref not in waiting and ref not in excluded}
+        if new:
+            append(log, "segment-input", new)
+        require(excluded.isdisjoint(batch), "excluded-goal-input")
+        for event in log.events:
+            if event["action"] == "segment-input":
+                group = event["data"].keys() & waiting.keys()
+                require(group.isdisjoint(batch) or group <= batch.keys(), "incomplete-goal-resubmission")
+
     def ingest(self, log, originals, *, initial=False):
         records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
         closed_at = min((r["at"] for r in records.values() if r["kind"] in facts.CLOSED), default=None)
+        limited = not initial and "segment" in getattr(self, "_handover", {})
+        observed = now_ms() if limited else None
+        if limited and originals:
+            self.stage_inputs(log, records, originals, closed_at, observed)
         added = {}
         for anchor, raw in originals:
             require(sha256(raw) == digest(anchor), "wrong-goal-original")
@@ -568,7 +615,7 @@ class Goal:
                         and claim["at"] <= closed_at, "wrong-goal-history")
                 if row["kind"] == "released":
                     require(row["at"] <= closed_at, "post-close-goal-event")
-            facts.validate(self.config, row, now_ms())
+            facts.validate(self.config, row, observed if limited else now_ms())
             proof = verify_proof(self, row)
             if row["kind"] == "direct":
                 direct.validate(self.config, row, proof)
@@ -578,6 +625,8 @@ class Goal:
                 require(row["kind"] == "cancelled", "invalid-receipt-probe")
             added[anchor] = row
         if added:
+            if limited:
+                segment.check_records(self, self._recovery, added, verify_proof)
             ended = facts.dispatch_ends(records, history(log, "observation"))
             for row in added.values():
                 dispatch = facts.dispatch_key(row)
@@ -680,7 +729,7 @@ class Goal:
                 if "segment" in self._handover:
                     first = transfer.reopen(self, log.events, verify_proof)
                     require(first == self._entry, "wrong-goal-history")
-                    segment.originals(self, first["data"], verify_proof)
+                    segment.originals(self, first["data"], verify_proof, log.events)
                     self.ingest(log, ())
                 require(self.route_snapshot(log) == attempt["route"] and not os.path.lexists(self.cancel)
                         and submitted <= now_ms() < attempt["route"]["until"], "goal-send-suppressed")
