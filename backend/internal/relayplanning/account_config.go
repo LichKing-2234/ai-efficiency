@@ -2,17 +2,19 @@ package relayplanning
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
-// MaxAccountConfigurationCopyTargets bounds one synchronous copy so a single
-// request cannot fan out without limit. The upstream merge is a single
-// statement, so this bounds request scope rather than upstream capacity.
+// MaxAccountConfigurationCopyTargets bounds a synchronous batch and read-back.
 const MaxAccountConfigurationCopyTargets = 100
+
+var ErrAccountGroupReviewChanged = errors.New("account groups changed, refresh and review the copy again")
 
 // AccountConfigurationItem is one account with its allow-listed configuration,
 // the cached reset-credit count the copy page displays, and, when a baseline was
@@ -40,14 +42,19 @@ type ListAccountConfigurationsRequest struct {
 	Platform          string   `json:"platform"`
 	BaselineAccountID int64    `json:"baseline_account_id"`
 	IgnoreKeys        []string `json:"ignore_keys,omitempty"`
+	CopyGroups        bool     `json:"copy_groups,omitempty"`
+	GroupsOnly        bool     `json:"groups_only,omitempty"`
 }
 
 type ApplyAccountConfigurationRequest struct {
-	ProviderID        int      `json:"provider_id"`
-	Platform          string   `json:"platform"`
-	BaselineAccountID int64    `json:"baseline_account_id"`
-	TargetAccountIDs  []int64  `json:"target_account_ids"`
-	IgnoreKeys        []string `json:"ignore_keys,omitempty"`
+	ProviderID        int               `json:"provider_id"`
+	Platform          string            `json:"platform"`
+	BaselineAccountID int64             `json:"baseline_account_id"`
+	TargetAccountIDs  []int64           `json:"target_account_ids"`
+	IgnoreKeys        []string          `json:"ignore_keys,omitempty"`
+	CopyGroups        bool              `json:"copy_groups,omitempty"`
+	GroupsOnly        bool              `json:"groups_only,omitempty"`
+	ExpectedGroupIDs  map[int64][]int64 `json:"expected_group_ids,omitempty"`
 }
 
 // AccountConfigurationApplyResult is one target's outcome. Applied is decided by
@@ -68,21 +75,16 @@ func (s *Service) ListAccountConfigurations(ctx context.Context, req ListAccount
 	if req.ProviderID <= 0 || strings.TrimSpace(req.Platform) == "" {
 		return nil, fmt.Errorf("provider_id and platform are required")
 	}
+	if req.GroupsOnly && !req.CopyGroups {
+		return nil, fmt.Errorf("groups_only requires copy_groups")
+	}
 	provider, err := s.resolver.Resolve(ctx, req.ProviderID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve relay provider: %w", err)
 	}
-	accountReader, ok := provider.(relay.AccountRelationshipReader)
-	if !ok {
-		return nil, fmt.Errorf("relay provider does not support account relationship reading")
-	}
 	configReader, ok := provider.(relay.AccountConfigurationReader)
 	if !ok {
 		return nil, fmt.Errorf("relay provider does not support account configuration reading")
-	}
-	accounts, err := accountReader.ListAccountsForPlatform(ctx, req.Platform)
-	if err != nil {
-		return nil, fmt.Errorf("list relay accounts: %w", err)
 	}
 	records, err := configReader.ReadAccountConfigurations(ctx, req.Platform)
 	if err != nil {
@@ -90,32 +92,37 @@ func (s *Service) ListAccountConfigurations(ctx context.Context, req ListAccount
 	}
 
 	ignoredKeys := normalizeIgnoredKeys(req.IgnoreKeys)
-	page := &AccountConfigurationPage{BaselineAccountID: req.BaselineAccountID, Items: make([]AccountConfigurationItem, 0, len(accounts))}
+	page := &AccountConfigurationPage{BaselineAccountID: req.BaselineAccountID, Items: make([]AccountConfigurationItem, 0, len(records))}
 	var baseline relay.AccountConfiguration
-	hasBaseline := false
+	var groupIDs []int64
+	var native string
 	if req.BaselineAccountID > 0 {
 		record, present := records[req.BaselineAccountID]
-		if !present {
+		if !present || record.Account.ID != req.BaselineAccountID || normalizeFactsPlatform(record.Account.Platform) == "" {
+			if req.CopyGroups {
+				return nil, ErrAccountGroupReviewChanged
+			}
 			return nil, fmt.Errorf("baseline account %d was not found on platform %s", req.BaselineAccountID, req.Platform)
 		}
-		baseline, hasBaseline = record.Configuration, true
-		page.Baseline = &baseline
-	}
-	filteredBaseline := relay.FilterAccountConfiguration(baseline, ignoredKeys)
-
-	for _, account := range accounts {
-		if !strings.EqualFold(strings.TrimSpace(account.Platform), strings.TrimSpace(req.Platform)) {
-			continue
+		page.Baseline = &record.Configuration
+		native = normalizeFactsPlatform(record.Account.Platform)
+		if !req.GroupsOnly {
+			baseline = relay.FilterAccountConfiguration(record.Configuration, ignoredKeys)
 		}
-		record := records[account.ID]
+		if req.CopyGroups {
+			groupIDs = orderedAccountGroupIDs(record.Account)
+		}
+	}
+
+	for _, record := range records {
 		item := AccountConfigurationItem{
-			Account:               account,
+			Account:               record.Account,
 			Configuration:         record.Configuration,
 			ResetCreditsAvailable: record.ResetCreditsAvailable,
 			ResetCreditExpiries:   append([]string{}, record.ResetCreditExpiries...),
 		}
-		if hasBaseline {
-			diff := relay.CompareAccountConfiguration(filteredBaseline, relay.FilterAccountConfiguration(item.Configuration, ignoredKeys))
+		if native != "" && normalizeFactsPlatform(record.Account.Platform) == native {
+			diff := compareAccountCopy(baseline, groupIDs, record, ignoredKeys)
 			item.Diff = &diff
 		}
 		page.Items = append(page.Items, item)
@@ -142,6 +149,9 @@ func (s *Service) ApplyAccountConfiguration(ctx context.Context, req ApplyAccoun
 	}
 	if req.BaselineAccountID <= 0 {
 		return nil, fmt.Errorf("baseline_account_id is required")
+	}
+	if !req.CopyGroups && (req.GroupsOnly || req.ExpectedGroupIDs != nil) {
+		return nil, fmt.Errorf("group review requires copy_groups")
 	}
 	targets := uniquePositiveIDs(req.TargetAccountIDs)
 	if len(targets) == 0 {
@@ -173,13 +183,32 @@ func (s *Service) ApplyAccountConfiguration(ctx context.Context, req ApplyAccoun
 	if err != nil {
 		return nil, fmt.Errorf("read relay account configurations: %w", err)
 	}
+	// A changed membership can make the account disappear from Composite.
+	// Check the submitted review before treating missing IDs as invalid input.
+	var groupIDs []int64
+	if req.CopyGroups {
+		groupIDs, err = req.reviewedGroups(records, targets)
+		if err != nil {
+			return nil, err
+		}
+	}
 	baselineRecord, present := records[req.BaselineAccountID]
-	if !present {
+	if !present || baselineRecord.Account.ID != req.BaselineAccountID || normalizeFactsPlatform(baselineRecord.Account.Platform) == "" {
 		return nil, fmt.Errorf("baseline account %d was not found on platform %s", req.BaselineAccountID, req.Platform)
+	}
+	native := normalizeFactsPlatform(baselineRecord.Account.Platform)
+	for _, id := range targets {
+		target, ok := records[id]
+		if !ok || target.Account.ID != id || normalizeFactsPlatform(target.Account.Platform) != native {
+			return nil, fmt.Errorf("target account %d is outside the baseline account's platform", id)
+		}
 	}
 	ignoredKeys := normalizeIgnoredKeys(req.IgnoreKeys)
 	baseline := relay.FilterAccountConfiguration(baselineRecord.Configuration, ignoredKeys)
-	if len(baseline.ModelMapping) == 0 && len(baseline.Extra) == 0 {
+	if req.GroupsOnly {
+		baseline = relay.AccountConfiguration{}
+	}
+	if !req.CopyGroups && len(baseline.ModelMapping) == 0 && len(baseline.Extra) == 0 {
 		return nil, fmt.Errorf("baseline account %d has no allow-listed configuration to copy", req.BaselineAccountID)
 	}
 	// A copy writes the provider defaults for values the baseline's own shape
@@ -189,8 +218,8 @@ func (s *Service) ApplyAccountConfiguration(ctx context.Context, req ApplyAccoun
 	copyConfiguration := relay.NormalizeAccountConfigurationForCopy(baseline)
 	// A copy can change which Account relationships are reviewable; invalidate
 	// cached provider facts even if verification below fails.
-	defer s.invalidateProviderFacts(ctx, req.ProviderID, req.Platform)
-	if err := applier.ApplyAccountConfiguration(ctx, targets, copyConfiguration); err != nil {
+	defer s.invalidateProviderFacts(ctx, req.ProviderID, req.Platform, native)
+	if err := applier.ApplyAccountConfiguration(ctx, targets, copyConfiguration, groupIDs); err != nil {
 		return nil, fmt.Errorf("apply relay account configuration: %w", err)
 	}
 
@@ -205,19 +234,72 @@ func (s *Service) ApplyAccountConfiguration(ctx context.Context, req ApplyAccoun
 	for _, id := range targets {
 		result := AccountConfigurationApplyResult{AccountID: id}
 		after, present := verified[id]
-		if !present {
+		if !present || after.Account.ID != id || normalizeFactsPlatform(after.Account.Platform) != native {
 			result.Error = "account was not found when the copy was verified"
 			response.Results = append(response.Results, result)
 			continue
 		}
-		result.Diff = relay.CompareAccountConfiguration(baseline, relay.FilterAccountConfiguration(after.Configuration, ignoredKeys))
+		result.Diff = compareAccountCopy(baseline, groupIDs, after, ignoredKeys)
 		result.Applied = result.Diff.Matches
-		if !result.Applied {
+		if slices.Contains(result.Diff.DifferingKeys, "group_ids") {
+			result.Error = "group membership or order did not match the baseline after copying"
+		} else if !result.Applied {
 			result.Error = "configuration did not converge on the baseline"
 		}
 		response.Results = append(response.Results, result)
 	}
 	return response, nil
+}
+
+// The client only echoes what was reviewed. The destination relationships
+// always come from the server's fresh baseline, never from the request.
+func (req ApplyAccountConfigurationRequest) reviewedGroups(records map[int64]relay.AccountConfigurationRecord, targets []int64) ([]int64, error) {
+	if len(req.ExpectedGroupIDs) != len(targets)+1 {
+		return nil, ErrAccountGroupReviewChanged
+	}
+	var groups []int64
+	for _, id := range append([]int64{req.BaselineAccountID}, targets...) {
+		record, ok := records[id]
+		expected := req.ExpectedGroupIDs[id]
+		if !ok || record.Account.ID != id || expected == nil {
+			return nil, ErrAccountGroupReviewChanged
+		}
+		current := orderedAccountGroupIDs(record.Account)
+		if !slices.Equal(expected, current) || len(uniquePositiveIDs(current)) != len(current) {
+			return nil, ErrAccountGroupReviewChanged
+		}
+		if id == req.BaselineAccountID {
+			groups = current
+		}
+	}
+	return groups, nil
+}
+
+// The Relay bulk API assigns priority by position. Empty means clear the
+// reviewed memberships, while nil is reserved for settings-only copies.
+func orderedAccountGroupIDs(account relay.Account) []int64 {
+	relationships := slices.Clone(account.GroupRelationships)
+	sort.SliceStable(relationships, func(i, j int) bool {
+		return relationships[i].Priority < relationships[j].Priority
+	})
+	ids := make([]int64, len(relationships))
+	for i, rel := range relationships {
+		ids[i] = rel.GroupID
+	}
+	return ids
+}
+
+func compareAccountCopy(baseline relay.AccountConfiguration, groups []int64, target relay.AccountConfigurationRecord, ignored []string) relay.AccountConfigurationDiff {
+	diff := relay.AccountConfigurationDiff{Matches: true}
+	if groups == nil || len(baseline.ModelMapping) > 0 || len(baseline.Extra) > 0 {
+		diff = relay.CompareAccountConfiguration(baseline, relay.FilterAccountConfiguration(target.Configuration, ignored))
+	}
+	if groups != nil && !slices.Equal(groups, orderedAccountGroupIDs(target.Account)) {
+		diff.DifferingKeys = append(diff.DifferingKeys, "group_ids")
+		slices.Sort(diff.DifferingKeys)
+		diff.Matches = false
+	}
+	return diff
 }
 
 // normalizeIgnoredKeys trims, drops empty names and dedupes the per-operation

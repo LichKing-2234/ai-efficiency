@@ -3,7 +3,10 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { liveCredits, useExpiryClock } from '@/composables/useQuotaReadings'
 import { CopyDocument, Odometer, Refresh, Setting } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
+import 'element-plus/es/components/message/style/css'
 import AppLayout from '@/components/AppLayout.vue'
+import { useWideContentLayout } from '@/composables/useMediaQuery'
+import AccountConfigDifference from '@/components/admin/AccountConfigDifference.vue'
 import AccountQuotaPanel from '@/components/admin/AccountQuotaPanel.vue'
 import { useI18n } from '@/i18n'
 import { accountQuotaMessages } from '@/locales/accountQuota'
@@ -12,8 +15,8 @@ import { listAdminUserSubscriptionOptions } from '@/api/adminUsers'
 import {
   applyRelayAccountConfiguration,
   listRelayAccountConfigurations,
+  type RelayPlanningAccount,
   type RelayPlanningAccountConfigurationApplyResult,
-  type RelayPlanningAccountConfigurationDiff,
   type RelayPlanningAccountConfigurationItem,
 } from '@/api/relayPlanning'
 import { createFeatureTranslator } from '@/utils/featureI18n'
@@ -22,6 +25,7 @@ const { t: baseT, locale } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'relayPlanning.', relayPlanningMessages)
 const tabT = createFeatureTranslator(locale, baseT, 'accountQuota.', accountQuotaMessages)
 
+const wideLayout = useWideContentLayout()
 const activeTab = ref<'config' | 'quota'>('config')
 
 const loading = ref(false)
@@ -29,6 +33,7 @@ const applying = ref(false)
 const error = ref('')
 const providers = ref<Array<{ id: number; name: string; display_name: string; groups: Array<{ group_id: string; group_name: string; platform: string }> }>>([])
 const items = ref<RelayPlanningAccountConfigurationItem[]>([])
+const itemsByID = computed(() => new Map(items.value.map(item => [item.account.id, item])))
 const now = useExpiryClock(() => items.value.flatMap(item =>
   (item.reset_credit_expiries ?? []).map(raw => Date.parse(raw))))
 const currentItems = computed(() => items.value.map(item => ({
@@ -45,6 +50,7 @@ const resetCreditsFilter = ref('')
 const applyDialogOpen = ref(false)
 const applyResults = ref<RelayPlanningAccountConfigurationApplyResult[] | null>(null)
 const ignoredKeys = ref<Set<string>>(new Set())
+const copyGroups = ref(false)
 // A refresh supersedes reads; only context changes invalidate an in-flight copy.
 let comparisonRequest = 0
 let comparisonContext = 0
@@ -85,14 +91,11 @@ const scopedItems = computed(() => currentItems.value.filter((item) => {
 }))
 const accountTypeOptions = computed(() => Array.from(new Set(items.value.map((item) => item.account.type).filter(Boolean))).sort())
 const groupOptions = computed(() => (provider.value?.groups ?? []).filter((group) => !form.platform || group.platform === form.platform))
+const groupNames = computed(() => new Map((provider.value?.groups ?? []).map(group => [String(group.group_id), group.group_name])))
 const deviatingItems = computed(() => scopedItems.value.filter(isDeviating))
 const visibleItems = computed(() => (hasBaseline.value && onlyDeviating.value ? deviatingItems.value : scopedItems.value))
-const baselineItem = computed(() => items.value.find((item) => item.account.id === baselineAccountID.value) ?? null)
-const baselineLabel = computed(() => {
-  if (!hasBaseline.value) return t('relayPlanning.noBaseline')
-  const item = baselineItem.value
-  return item ? `${item.account.name} (#${item.account.id})` : `#${baselineAccountID.value}`
-})
+const baselineItem = computed(() => itemsByID.value.get(baselineAccountID.value))
+const baselineLabel = computed(() => hasBaseline.value ? accountLabel(baselineAccountID.value) : t('relayPlanning.noBaseline'))
 const ignoredKeyCount = computed(() => ignoredKeys.value.size)
 const baselineConfigurationRows = computed(() => {
   const configuration = baselineItem.value?.configuration
@@ -107,12 +110,31 @@ const baselineConfigurationRows = computed(() => {
   }
   return rows.sort((left, right) => left.key.localeCompare(right.key))
 })
+const hasSelectedSettings = computed(() => baselineConfigurationRows.value.some(row => !isIgnoredKey(row.key)))
+const groupsOnly = computed(() => copyGroups.value && !hasSelectedSettings.value)
+const groupCopyLabel = computed(() => groupsOnly.value ? t('relayPlanning.groupsOnly') : t('relayPlanning.copySettingsAndGroups'))
+const groupCopyOptions = computed(() => copyGroups.value
+  ? { copy_groups: true, ...(groupsOnly.value ? { groups_only: true } : {}) }
+  : {})
+const baselineGroups = computed(() => baselineItem.value ? orderedGroupIDs(baselineItem.value.account) : [])
 const selectedItems = computed(() => deviatingItems.value.filter((item) => selectedTargetIDs.value.has(item.account.id)))
+const confirmationRows = computed(() => selectedItems.value.map(item => {
+  const before = orderedGroupIDs(item.account)
+  const after = baselineGroups.value
+  return {
+    id: item.account.id,
+    name: accountLabel(item.account.id),
+    added: after.filter(id => !before.includes(id)),
+    removed: before.filter(id => !after.includes(id)),
+    reordered: before.some((id, i) => after[i] !== id),
+  }
+}))
 const allDeviatingSelected = computed(() => deviatingItems.value.length > 0 && deviatingItems.value.every((item) => selectedTargetIDs.value.has(item.account.id)))
 const someDeviatingSelected = computed(() => deviatingItems.value.some((item) => selectedTargetIDs.value.has(item.account.id)))
 const applyResultRows = computed(() => (applyResults.value ?? []).map((result) => ({
   ...result,
-  name: items.value.find((item) => item.account.id === result.account_id)?.account.name ?? '',
+  name: itemsByID.value.get(result.account_id)?.account.name ?? '',
+  error: result.diff?.differing_keys?.includes('group_ids') ? t('relayPlanning.groupCopyMismatch') : result.error,
 })))
 
 function isIgnoredKey(key: string): boolean {
@@ -130,29 +152,38 @@ async function toggleIgnoreKey(key: string, include: boolean) {
   await loadConfigurations()
 }
 
-function isDeviating(item: RelayPlanningAccountConfigurationItem): boolean {
-  return Boolean(item.diff) && item.diff?.matches === false
+async function toggleGroupCopy(include: boolean, only = false) {
+  if (only) ignoredKeys.value = new Set(baselineConfigurationRows.value.map(row => row.key))
+  copyGroups.value = include
+  invalidateComparison()
+  await loadConfigurations()
 }
 
-function itemByID(accountID: number): RelayPlanningAccountConfigurationItem | null {
-  return items.value.find((item) => item.account.id === accountID) ?? null
+function orderedGroupIDs(account: RelayPlanningAccount): number[] {
+  return [...(account.group_relationships ?? [])]
+    .sort((a, b) => a.priority - b.priority)
+    .map(group => group.group_id)
+}
+
+function groupLabels(ids: number[]): string {
+  return ids.map(id => {
+    const name = groupNames.value.get(String(id))
+    return name ? `${name} (#${id})` : `#${id}`
+  }).join(' → ') || t('relayPlanning.ungroupedAccount')
+}
+
+function differentPlatform(account: RelayPlanningAccount): boolean {
+  return !!baselineItem.value && baselineItem.value.account.platform.trim().toLowerCase() !== account.platform.trim().toLowerCase()
+}
+
+function isDeviating(item: RelayPlanningAccountConfigurationItem): boolean {
+  if (!copyGroups.value && !hasSelectedSettings.value) return false
+  return item.account.id !== baselineAccountID.value && !differentPlatform(item.account) && item.diff?.matches === false
 }
 
 function isDeviatingID(accountID: number): boolean {
-  const item = itemByID(accountID)
+  const item = itemsByID.value.get(accountID)
   return item ? isDeviating(item) : false
-}
-
-function deviationCounts(diff: RelayPlanningAccountConfigurationDiff) {
-  return {
-    missing: diff.missing_keys?.length ?? 0,
-    differing: diff.differing_keys?.length ?? 0,
-    additional: diff.additional_keys?.length ?? 0,
-  }
-}
-
-function deviationText(diff: RelayPlanningAccountConfigurationDiff): string {
-  return t('relayPlanning.deviationCounts', deviationCounts(diff))
 }
 
 // The count is display-only: it comes from Sub2API's cached reset-credit snapshot
@@ -168,16 +199,8 @@ function resetCreditsTitle(available: number | null | undefined): string {
     : t('relayPlanning.resetCreditsSnapshotHint')
 }
 
-function deviationKeyGroups(diff: RelayPlanningAccountConfigurationDiff) {
-  return [
-    { label: t('relayPlanning.missingKeys'), keys: diff.missing_keys ?? [] },
-    { label: t('relayPlanning.differingKeys'), keys: diff.differing_keys ?? [] },
-    { label: t('relayPlanning.additionalKeys'), keys: diff.additional_keys ?? [] },
-  ].filter((group) => group.keys.length > 0)
-}
-
 function accountLabel(accountID: number): string {
-  const item = items.value.find((candidate) => candidate.account.id === accountID)
+  const item = itemsByID.value.get(accountID)
   return item ? `${item.account.name} (#${item.account.id})` : `#${accountID}`
 }
 
@@ -196,11 +219,16 @@ function invalidateComparison() {
   applyResults.value = null
 }
 
-function resetView() {
+function resetBaseline(id: number) {
   invalidateComparison()
-  baselineAccountID.value = 0
+  baselineAccountID.value = id
   expandedDiffIDs.value = new Set()
   ignoredKeys.value = new Set()
+  copyGroups.value = false
+}
+
+function resetView() {
+  resetBaseline(0)
   accountTypeFilter.value = ''
   groupFilter.value = ''
   resetCreditsFilter.value = ''
@@ -209,7 +237,7 @@ function resetView() {
 }
 
 async function loadOptions() {
-  const response = await listAdminUserSubscriptionOptions()
+  const response = await listAdminUserSubscriptionOptions('relay-accounts')
   providers.value = response.data.data?.providers ?? []
   if (!form.provider_id) form.provider_id = providers.value[0]?.id ?? 0
 }
@@ -223,10 +251,12 @@ async function loadConfigurations() {
   }
   loading.value = true
   error.value = ''
+  const onlyGroups = groupsOnly.value
   try {
     const response = await listRelayAccountConfigurations({
       provider_id: Number(form.provider_id),
       platform: form.platform,
+      ...groupCopyOptions.value,
       ...(baselineAccountID.value > 0 ? { baseline_account_id: baselineAccountID.value } : {}),
       ...(ignoredKeys.value.size > 0 ? { ignore_keys: Array.from(ignoredKeys.value).join(',') } : {}),
     })
@@ -234,9 +264,19 @@ async function loadConfigurations() {
     const data = response.data.data
     items.value = data?.items ?? []
     baselineAccountID.value = Number(data?.baseline_account_id || 0)
+    // A refresh can reveal new settings. Keep an explicit groups-only review
+    // scoped to relationships, even when the baseline gains another key.
+    if (onlyGroups) ignoredKeys.value = new Set(baselineConfigurationRows.value.map(row => row.key))
     pruneSelection()
   } catch (err: any) {
     if (request !== comparisonRequest) return
+    // An account that left Composite cannot serve as the baseline for the
+    // refreshed list. Clear it and load the remaining members without a diff.
+    if (hasBaseline.value && copyGroups.value && err.response?.status === 409) {
+      if (!applying.value) ElMessage.warning(t('relayPlanning.groupReviewChanged'))
+      await clearBaseline()
+      return
+    }
     items.value = []
     error.value = err.response?.data?.message || err.message || t('relayPlanning.accountConfigLoadFailed')
   } finally {
@@ -257,18 +297,12 @@ function handlePlatformChange() {
 
 async function setBaseline(accountID: number) {
   if (baselineAccountID.value === accountID) return
-  invalidateComparison()
-  baselineAccountID.value = accountID
-  expandedDiffIDs.value = new Set()
-  ignoredKeys.value = new Set()
+  resetBaseline(accountID)
   await loadConfigurations()
 }
 
 async function clearBaseline() {
-  invalidateComparison()
-  baselineAccountID.value = 0
-  expandedDiffIDs.value = new Set()
-  ignoredKeys.value = new Set()
+  resetBaseline(0)
   onlyDeviating.value = false
   await loadConfigurations()
 }
@@ -332,7 +366,7 @@ function openApplyDialog() {
 }
 
 async function confirmApply() {
-  if (!applyDialogOpen.value || loading.value || applying.value || !hasBaseline.value || selectedItems.value.length === 0) return
+  if (!applyDialogOpen.value || loading.value || applying.value || !baselineItem.value || selectedItems.value.length === 0) return
   const context = comparisonContext
   applying.value = true
   try {
@@ -341,6 +375,11 @@ async function confirmApply() {
       platform: form.platform,
       baseline_account_id: baselineAccountID.value,
       target_account_ids: selectedItems.value.map((item) => item.account.id),
+      ...groupCopyOptions.value,
+      ...(copyGroups.value ? {
+        expected_group_ids: Object.fromEntries([baselineItem.value, ...selectedItems.value].map(item =>
+          [item.account.id, orderedGroupIDs(item.account)])),
+      } : {}),
       ...(ignoredKeys.value.size > 0 ? { ignore_keys: Array.from(ignoredKeys.value) } : {}),
     })
     if (context !== comparisonContext) return
@@ -355,6 +394,12 @@ async function confirmApply() {
     await loadConfigurations()
   } catch (err: any) {
     if (context !== comparisonContext) return
+    if (copyGroups.value && err.response?.status === 409) {
+      invalidateComparison()
+      ElMessage.warning(t('relayPlanning.groupReviewChanged'))
+      await loadConfigurations()
+      return
+    }
     ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.copyFailedMessage'))
   } finally {
     applying.value = false
@@ -419,12 +464,29 @@ onMounted(async () => {
                 </div>
                 <el-button v-if="hasBaseline" data-testid="clear-baseline" size="small" @click="clearBaseline">{{ t('relayPlanning.clearBaseline') }}</el-button>
               </div>
+              <div v-if="baselineItem" class="mt-3 border-t border-slate-100 pt-3">
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <el-checkbox data-testid="copy-groups" :model-value="copyGroups" :disabled="loading || applying" @change="value => toggleGroupCopy(value === true)">
+                    {{ t('relayPlanning.copyAccountGroups') }}
+                  </el-checkbox>
+                  <el-button v-if="baselineConfigurationRows.length > 0" data-testid="groups-only" link type="primary" :disabled="loading || applying || groupsOnly" @click="toggleGroupCopy(true, true)">
+                    {{ t('relayPlanning.groupsOnly') }}
+                  </el-button>
+                </div>
+                <p class="break-words text-sm text-slate-700" data-testid="baseline-groups">{{ groupLabels(baselineGroups) }}</p>
+                <p class="mt-1 text-xs" :class="copyGroups ? 'text-amber-800' : 'text-slate-500'">
+                  {{ t('relayPlanning.groupCopyHint') }}
+                </p>
+                <p v-if="!copyGroups && !hasSelectedSettings" class="mt-1 text-xs text-amber-800">
+                  {{ t('relayPlanning.selectCopyFields') }}
+                </p>
+              </div>
               <div v-if="baselineConfigurationRows.length > 0" class="mt-3 border-t border-slate-100 pt-3" data-testid="baseline-configuration">
                 <div class="text-xs text-slate-500">{{ t('relayPlanning.baselineConfiguration') }}</div>
                 <div class="mt-1 text-xs text-slate-500">{{ t('relayPlanning.baselineConfigurationHint') }}</div>
                 <dl class="mt-2 grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
                   <div v-for="row in baselineConfigurationRows" :key="row.key" class="flex min-w-0 items-center gap-2">
-                    <dt class="shrink-0 font-mono text-xs text-slate-500">{{ row.key }}</dt>
+                    <dt class="min-w-0 break-all font-mono text-xs text-slate-500">{{ row.key }}</dt>
                     <dd class="min-w-0 break-words text-xs text-slate-900">{{ row.value }}</dd>
                     <el-checkbox
                       class="ml-auto shrink-0"
@@ -439,17 +501,17 @@ onMounted(async () => {
 
             <div class="rounded-lg border border-slate-200 bg-white p-4">
               <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
-                <div class="flex flex-wrap items-center gap-x-6 gap-y-2">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <el-select v-model="accountTypeFilter" data-testid="account-type-filter" size="small" class="w-36" @change="pruneSelection">
+                <div class="flex w-full min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+                  <div class="grid w-full min-w-0 gap-2 sm:w-auto sm:grid-cols-3">
+                    <el-select v-model="accountTypeFilter" data-testid="account-type-filter" :placeholder="t('relayPlanning.allAccountTypes')" :aria-label="t('relayPlanning.allAccountTypes')" class="!w-full sm:!w-44" @change="pruneSelection">
                       <el-option :label="t('relayPlanning.allAccountTypes')" value="" />
                       <el-option v-for="type in accountTypeOptions" :key="type" :label="type" :value="type" />
                     </el-select>
-                    <el-select v-model="groupFilter" data-testid="group-filter" size="small" class="w-44" @change="pruneSelection">
+                    <el-select v-model="groupFilter" data-testid="group-filter" :placeholder="t('relayPlanning.allGroups')" :aria-label="t('relayPlanning.allGroups')" class="!w-full sm:!w-44" @change="pruneSelection">
                       <el-option :label="t('relayPlanning.allGroups')" value="" />
                       <el-option v-for="group in groupOptions" :key="group.group_id" :label="group.group_name" :value="String(group.group_id)" />
                     </el-select>
-                    <el-select v-model="resetCreditsFilter" data-testid="reset-credits-filter" size="small" class="w-40" @change="pruneSelection">
+                    <el-select v-model="resetCreditsFilter" data-testid="reset-credits-filter" :placeholder="t('relayPlanning.allResetCredits')" :aria-label="t('relayPlanning.allResetCredits')" class="!w-full sm:!w-44" @change="pruneSelection">
                       <el-option :label="t('relayPlanning.allResetCredits')" value="" />
                       <el-option :label="t('relayPlanning.resetCreditsNone')" value="0" />
                       <el-option :label="t('relayPlanning.resetCreditsOne')" value="1" />
@@ -475,8 +537,8 @@ onMounted(async () => {
                 </div>
               </div>
 
-              <el-table data-testid="account-config-table" :data="visibleItems" stripe :row-key="(row) => String(row.account.id)">
-                <el-table-column :label="t('relayPlanning.baseline')" width="150">
+              <el-table v-if="wideLayout" data-testid="account-config-table" :data="visibleItems" stripe :row-key="(row) => String(row.account.id)">
+                <el-table-column :label="t('relayPlanning.baseline')" width="136">
                   <template #default="scope">
                     <el-tag v-if="scope.row.account.id === baselineAccountID" type="warning" data-testid="baseline-tag">{{ t('relayPlanning.baseline') }}</el-tag>
                     <el-button v-else size="small" :data-testid="`set-baseline-${scope.row.account.id}`" @click="setBaseline(scope.row.account.id)">{{ t('relayPlanning.setAsBaseline') }}</el-button>
@@ -486,14 +548,12 @@ onMounted(async () => {
                   <template #default="scope">
                     <div :data-testid="`account-row-${scope.row.account.id}`">
                       <div class="break-words font-medium text-slate-900">{{ scope.row.account.name }}</div>
-                      <div class="text-xs text-slate-500">#{{ scope.row.account.id }}</div>
+                      <div class="text-xs text-slate-500">#{{ scope.row.account.id }} · {{ scope.row.account.platform }} · {{ scope.row.account.type }}</div>
+                      <div class="mt-1 break-words text-xs text-slate-600">{{ groupLabels(orderedGroupIDs(scope.row.account)) }}</div>
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column :label="t('relayPlanning.accountType')" width="110">
-                  <template #default="scope">{{ scope.row.account.type }}</template>
-                </el-table-column>
-                <el-table-column :label="t('relayPlanning.status')" width="110">
+                <el-table-column :label="t('relayPlanning.status')" width="90">
                   <template #default="scope">{{ scope.row.account.status }}</template>
                 </el-table-column>
                 <el-table-column :label="t('relayPlanning.schedulable')" width="140">
@@ -506,30 +566,22 @@ onMounted(async () => {
                     <span :data-testid="`reset-credits-${scope.row.account.id}`" :title="resetCreditsTitle(scope.row.reset_credits_available)" class="tabular-nums">{{ resetCreditsLabel(scope.row.reset_credits_available) }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column :label="t('relayPlanning.deviation')" min-width="280">
+                <el-table-column :label="t('relayPlanning.deviation')" min-width="176">
                   <template #default="scope">
-                    <div v-if="!scope.row.diff" class="text-xs text-slate-400">-</div>
-                    <div v-else-if="scope.row.diff.matches" :data-testid="`deviation-match-${scope.row.account.id}`">
-                      <el-tag type="success">{{ t('relayPlanning.matchesBaseline') }}</el-tag>
-                    </div>
-                    <div v-else :data-testid="`deviation-diff-${scope.row.account.id}`">
-                      <div class="font-medium text-amber-700" :data-testid="`deviation-counts-${scope.row.account.id}`">{{ deviationText(scope.row.diff) }}</div>
-                      <el-button link type="primary" size="small" :data-testid="`toggle-keys-${scope.row.account.id}`" @click="toggleDiffKeys(scope.row.account.id)">
-                        {{ expandedDiffIDs.has(scope.row.account.id) ? t('relayPlanning.hideDeviationKeys') : t('relayPlanning.viewDeviationKeys') }}
-                      </el-button>
-                      <ul v-if="expandedDiffIDs.has(scope.row.account.id)" class="mt-1 space-y-1 text-xs text-slate-600" :data-testid="`deviation-keys-${scope.row.account.id}`">
-                        <li v-for="group in deviationKeyGroups(scope.row.diff)" :key="group.label">
-                          <span class="font-medium text-slate-700">{{ group.label }}:</span>
-                          <span class="break-all">{{ group.keys.join(', ') }}</span>
-                        </li>
-                      </ul>
-                    </div>
+                    <AccountConfigDifference
+                      :account-id="scope.row.account.id"
+                      :diff="scope.row.diff"
+                      :different-platform="differentPlatform(scope.row.account)"
+                      :expanded="expandedDiffIDs.has(scope.row.account.id)"
+                      @toggle="toggleDiffKeys(scope.row.account.id)"
+                    />
                   </template>
                 </el-table-column>
-                <el-table-column :label="t('relayPlanning.select')" width="90">
+                <el-table-column :label="t('relayPlanning.select')" width="76">
                   <template #default="scope">
                     <el-checkbox
                       :data-testid="`select-target-${scope.row.account.id}`"
+                      :aria-label="accountLabel(scope.row.account.id)"
                       :model-value="isTargetSelected(scope.row.account.id)"
                       :disabled="loading || applying || !isDeviatingID(scope.row.account.id)"
                       @change="(value) => toggleTarget(scope.row.account.id, value === true)"
@@ -538,9 +590,46 @@ onMounted(async () => {
                 </el-table-column>
                 <template #empty>{{ t('relayPlanning.accountConfigNoAccounts') }}</template>
               </el-table>
+              <ul v-else-if="visibleItems.length" data-testid="account-config-rows" class="divide-y divide-slate-200 border-y border-slate-200">
+                <li v-for="item in visibleItems" :key="item.account.id" class="space-y-2 py-3 text-sm">
+                  <div class="flex items-start justify-between gap-3">
+                    <div :data-testid="`account-row-${item.account.id}`" class="min-w-0 space-y-1">
+                      <div class="break-all font-medium text-slate-900">{{ item.account.name }}</div>
+                      <div class="text-xs text-slate-500">#{{ item.account.id }} · {{ item.account.platform }} · {{ item.account.type }}</div>
+                      <div class="break-words text-xs text-slate-700">{{ groupLabels(orderedGroupIDs(item.account)) }}</div>
+                    </div>
+                    <el-tag v-if="item.account.id === baselineAccountID" type="warning" data-testid="baseline-tag">{{ t('relayPlanning.baseline') }}</el-tag>
+                    <el-button v-else size="small" :data-testid="`set-baseline-${item.account.id}`" @click="setBaseline(item.account.id)">{{ t('relayPlanning.setAsBaseline') }}</el-button>
+                  </div>
+                  <div class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500">
+                    <span>{{ item.account.status }}</span>
+                    <span>{{ item.account.schedulable ? t('relayPlanning.schedulableYes') : t('relayPlanning.schedulableNo') }}</span>
+                    <span>{{ t('relayPlanning.resetCredits') }} <span :data-testid="`reset-credits-${item.account.id}`" :title="resetCreditsTitle(item.reset_credits_available)" class="tabular-nums">{{ resetCreditsLabel(item.reset_credits_available) }}</span></span>
+                  </div>
+                  <div v-if="hasBaseline" class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                      <AccountConfigDifference
+                        :account-id="item.account.id"
+                        :diff="item.diff"
+                        :different-platform="differentPlatform(item.account)"
+                        :expanded="expandedDiffIDs.has(item.account.id)"
+                        @toggle="toggleDiffKeys(item.account.id)"
+                      />
+                    </div>
+                    <el-checkbox
+                      :data-testid="`select-target-${item.account.id}`"
+                      :aria-label="accountLabel(item.account.id)"
+                      :model-value="isTargetSelected(item.account.id)"
+                      :disabled="loading || applying || !isDeviating(item)"
+                      @change="value => toggleTarget(item.account.id, value === true)"
+                    >{{ t('relayPlanning.select') }}</el-checkbox>
+                  </div>
+                </li>
+              </ul>
+              <p v-else class="py-6 text-center text-sm text-slate-500">{{ t('relayPlanning.accountConfigNoAccounts') }}</p>
 
               <div class="mt-4 flex flex-wrap items-center gap-2">
-                <el-button data-testid="open-apply-dialog" type="primary" :icon="CopyDocument" :disabled="loading || applying || !hasBaseline || selectedItems.length === 0" @click="openApplyDialog">{{ t('relayPlanning.copyBaselineConfig') }}</el-button>
+                <el-button data-testid="open-apply-dialog" type="primary" :icon="CopyDocument" :disabled="loading || applying || !hasBaseline || selectedItems.length === 0" @click="openApplyDialog">{{ copyGroups ? groupCopyLabel : t('relayPlanning.copyBaselineConfig') }}</el-button>
                 <span class="text-xs text-slate-500">{{ t('relayPlanning.selectedTargets', { count: selectedTargetIDs.size }) }}</span>
               </div>
             </div>
@@ -566,18 +655,26 @@ onMounted(async () => {
       <el-dialog
         v-model="applyDialogOpen"
         data-testid="apply-dialog"
-        :title="t('relayPlanning.confirmCopyConfig')"
+        :title="copyGroups ? groupCopyLabel : t('relayPlanning.confirmCopyConfig')"
         append-to-body
         align-center
         width="min(100%, 34rem)"
         :close-on-click-modal="!applying"
         :close-on-press-escape="!applying"
       >
-        <el-alert type="warning" :closable="false" show-icon :title="t('relayPlanning.copyConfigWarning')" />
-        <el-alert class="mt-3" type="info" :closable="false" :title="t('relayPlanning.copyConfigCredentialNotice')" />
+        <el-alert v-if="copyGroups" :type="baselineGroups.length ? 'warning' : 'error'" :closable="false" show-icon
+          :title="baselineGroups.length ? t('relayPlanning.replaceAccountGroups') : t('relayPlanning.clearAccountGroups')" />
+        <el-alert v-else type="warning" :closable="false" show-icon :title="t('relayPlanning.copyConfigWarning')" />
+        <el-alert class="mt-3" type="info" :closable="false" :title="copyGroups
+          ? (groupsOnly ? t('relayPlanning.groupsOnlyNotice') : t('relayPlanning.combinedCopyNotice'))
+          : t('relayPlanning.copyConfigCredentialNotice')" />
         <dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
           <dt class="text-slate-500">{{ t('relayPlanning.baselineAccount') }}</dt>
           <dd class="min-w-0 break-words font-medium text-slate-900" data-testid="confirm-baseline">{{ baselineLabel }}</dd>
+          <template v-if="copyGroups">
+            <dt class="text-slate-500">{{ t('relayPlanning.groupsAfterCopy') }}</dt>
+            <dd class="min-w-0 break-words font-medium text-slate-900" data-testid="confirm-group-order">{{ groupLabels(baselineGroups) }}</dd>
+          </template>
           <dt class="text-slate-500">{{ t('relayPlanning.targetAccounts') }}</dt>
           <dd class="min-w-0 break-words font-medium text-slate-900" data-testid="confirm-target-count">{{ t('relayPlanning.selectedTargets', { count: selectedItems.length }) }}</dd>
           <template v-if="ignoredKeyCount > 0">
@@ -586,7 +683,14 @@ onMounted(async () => {
           </template>
         </dl>
         <ul class="mt-3 max-h-48 space-y-1 overflow-y-auto text-sm text-slate-700" data-testid="confirm-target-list">
-          <li v-for="item in selectedItems" :key="item.account.id" class="break-words">{{ accountLabel(item.account.id) }}</li>
+          <li v-for="row in confirmationRows" :key="row.id" class="break-words py-1">
+            <div class="font-medium">{{ row.name }}</div>
+            <template v-if="copyGroups">
+              <div v-if="row.added.length" class="text-emerald-700">{{ t('relayPlanning.joinGroups', { groups: groupLabels(row.added) }) }}</div>
+              <div v-if="row.removed.length" class="text-red-700">{{ t('relayPlanning.leaveGroups', { groups: groupLabels(row.removed) }) }}</div>
+              <div v-if="!row.added.length && !row.removed.length" class="text-slate-500">{{ row.reordered ? t('relayPlanning.reorderGroups') : t('relayPlanning.groupsUnchanged') }}</div>
+            </template>
+          </li>
         </ul>
         <template #footer>
           <el-button :disabled="applying" @click="applyDialogOpen = false">{{ t('relayPlanning.cancel') }}</el-button>

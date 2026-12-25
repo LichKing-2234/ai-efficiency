@@ -8,6 +8,8 @@ AI Efficiency may read and apply one explicitly allow-listed set of account-leve
 settings on existing Relay (Sub2API) accounts: `credentials.model_mapping` plus a
 named list of feature flags in `extra`. It never reads credential material, never
 stores the configuration it applies, and never writes any other account column.
+The [group copy amendment](#amendment-2026-12-25-reviewed-account-group-copies)
+covers the separate, optional change to Account relationships.
 
 This deliberately extends the platform past two boundaries that were stated
 before it existed. `docs/adr/0002-managed-relay-relationship-operations.md`
@@ -20,7 +22,7 @@ narrow by construction: the allow-list is exhaustive, it is enforced inside the
 Relay projection so a future upstream field cannot widen it, and adding to it
 requires amending this record rather than only changing code.
 
-The write is a single key-level JSONB merge, never a document replace. That
+The settings write uses a single key-level JSONB merge. That
 choice is what makes the operation safe to perform on a live account: the merge
 cannot carry credential material, cannot overwrite a concurrent token refresh,
 and cannot be overwritten by one. Because the upstream endpoint reports success
@@ -40,10 +42,10 @@ rather than trusted from its response.
 - Storing a configuration template in AI Efficiency and applying it to accounts
   was rejected because it duplicates upstream state, requires its own lifecycle
   and persistence, and retains configuration the platform has no reason to hold.
-- Broadening the allow-list to all account fields — column-level concurrency,
-  priority, notes, proxy, and group relationships — was rejected because group
-  relationships are Mapping authority under ADR-0002, and the column-level fields
-  are writable only through the document-replacing endpoint this record avoids.
+- Broadening the allow-list to all account fields was rejected. Concurrency,
+  priority, notes, and proxy would require the document-replacing endpoint this
+  record avoids. The original decision left group relationships under Mapping
+  authority. The reviewed exception below keeps them outside the settings payload.
 - Background automatic application was rejected for the same reason ADR-0002
   rejects background repair: it would turn an unreviewed change into a production
   traffic mutation without an administrator's confirmation.
@@ -121,3 +123,21 @@ this narrows when two allow-listed keys are compared and what a copy writes, not
 what may be read. The contract
 `docs/contracts/relay-group-mapping.md` states the resulting comparison and copy
 behavior.
+
+## Amendment 2026-12-25: reviewed Account group copies
+
+Administrators can now copy one baseline's Group relationships through the
+account configuration page. Relay owns those bindings, and an administrator
+can review them without opening a department plan. Using the dedicated
+`group_ids` field of Relay's bulk update preserves the settings allow-list
+and lets an administrator leave all settings untouched. Relationships stay
+outside the model mapping and `extra` projections.
+
+This grant covers a separately selected, explicitly confirmed replacement
+on accounts of the same native platform. The target list, additions, removals
+and resulting order must be reviewable. The server checks fresh membership
+against the review and verifies each target afterwards. It does not change
+subscriptions, API keys, group status or local Mapping rows. Settings and
+membership can converge independently, so a successful write response alone
+cannot establish the result. The [Relay Group Mapping contract](../contracts/relay-group-mapping.md#administrator-account-comparison-and-copy)
+specifies the selection and verification rules.

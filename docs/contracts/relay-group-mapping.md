@@ -455,11 +455,24 @@ credential blob; every other credential and provider-private field stays
 unrepresented on that path. It is a plan-tier label for display only and never
 infers compatibility, capability, or schedulability.
 
-The allow-listed account-configuration read is a separate surface that does not
-widen this one. It decodes its own narrowed payload carrying only
-`credentials.model_mapping` and the thirteen allow-listed `extra` keys, and
-credential material stays unrepresented there as well;
-`docs/adr/0004-allow-listed-account-configuration.md` records that grant.
+### Administrator account comparison and copy
+
+The 「账号配置」 tab of `/admin/relay-accounts` reads the safe Account fields,
+membership, `credentials.model_mapping` and thirteen allow-listed `extra` keys
+from the same paged Relay account response. `credentials.plan_type` remains a
+display field. [ADR 0004](../adr/0004-allow-listed-account-configuration.md)
+defines the read and write boundaries.
+
+Ordinary Platforms use the native account filter. Composite is a Group
+platform. The server resolves current active Composite Group IDs and scans the
+provider's account pages without a native platform filter. It returns each
+account bound to one or more of those IDs once, retaining its native platform
+and full ordered memberships. The group filter narrows the target list only.
+Accounts on other native platforms remain visible in Composite but cannot be
+compared or selected against the baseline. Apply rechecks the baseline and
+every target in the requested scope and on the same native platform before
+writing. This rule is local to account configuration. Planning, usage and
+quota sweep scopes are unchanged.
 
 The same read also carries each account's cached reset-credit count for the copy
 page to display and filter by. That count is projected on its own field, clamped
@@ -498,14 +511,44 @@ key from one comparison-and-copy run; excluded keys are neither reported as
 deviating nor written, and the exclusion is per-run input rather than persisted
 state.
 
+Group copying is off by default. The administrator may select 「复制分组关系」
+alongside settings or use 「仅复制分组」 to exclude all settings at once.
+A baseline with no settings still offers the group checkbox. Toggling it
+leaves the individual setting selections unchanged. The page disables copying
+when neither settings nor groups are selected.
+The comparison and apply endpoints take the same `copy_groups` and
+`groups_only` flags. With groups selected, a membership or priority-order
+difference appears as `group_ids` even when settings match. Groups-only
+comparison ignores all settings. Excluding every baseline setting while
+copying groups has the same effect.
+
+Confirmation shows the ordered destination and the additions and removals for
+each selected account. It warns when an ungrouped baseline would clear all
+memberships. Apply takes up to 100 unique targets. For a group copy,
+`expected_group_ids` must echo the ordered IDs for the baseline and each target.
+Missing or changed memberships reject the batch before mutation with HTTP 409
+and require a fresh review. If the baseline has left the current scope, the
+page clears it and loads the remaining accounts. The server derives the
+destination from the fresh baseline. The single Relay bulk update omits
+`group_ids` for settings-only
+copies, sends the complete ordered list for a replacement, and sends an
+explicit empty list to clear groups. A groups-only write omits both
+`credentials` and `extra`. Each target's result follows a fresh read of the
+selected fields and group order. A partial update can leave applied changes in
+place. The provider does not lock the period between review and write, so
+the read-back is essential. No automatic rollback or retry runs.
+
 The copy page accepts comparison results, errors, and loading completion only
-from the current comparison attempt. Changing provider, Platform, baseline, or
-excluded keys invalidates the old comparison, selected targets, and pending
-confirmation, including resets that start no new read. Target selection and copy
+from the current comparison attempt. Changing provider, Platform, baseline,
+excluded keys, or group copy mode invalidates the old comparison, selected
+targets, and pending confirmation, including resets that start no new read.
+Target selection and copy
 confirmation wait for the current comparison to finish. A submitted copy keeps
 its original context: if that context is replaced or the page is left, its late
 result or failure cannot overwrite the new view or trigger a refresh there. This
 UI invalidation does not cancel, retry, or reverse the upstream copy.
+
+### Account edits in a plan
 
 Account edits in a plan are applied only through Confirm. Preview edits are
 reviewed intent, not an immediate Relay or local write. Confirm compares the

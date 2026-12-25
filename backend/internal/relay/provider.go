@@ -159,19 +159,18 @@ type AccountRelationshipUpdater interface {
 	SetAccountGroupRelationship(ctx context.Context, accountID, groupID int64, expected []AccountGroupRelationship, desiredPriority *int) error
 }
 
-// AccountConfigurationReader exposes the allow-listed account configuration for
-// one platform, together with the display-only reset-credit count the copy page
-// shows and filters by. It never returns credential material, and the reset-credit
+// AccountConfigurationReader scopes safe accounts and allow-listed configuration
+// by native platform or Composite group membership. The reset-credit
 // count is never copied; see docs/adr/0004-allow-listed-account-configuration.md.
 type AccountConfigurationReader interface {
 	ReadAccountConfigurations(ctx context.Context, platform string) (map[int64]AccountConfigurationRecord, error)
 }
 
-// AccountConfigurationApplier merges an allow-listed account configuration onto
-// existing accounts. The upstream write is a key-level merge, so it can neither
-// carry nor overwrite credential material.
+// AccountConfigurationApplier merges only allow-listed settings. A nil groupIDs
+// leaves memberships untouched. A non-nil list replaces them in priority order,
+// including an explicitly reviewed empty list.
 type AccountConfigurationApplier interface {
-	ApplyAccountConfiguration(ctx context.Context, accountIDs []int64, config AccountConfiguration) error
+	ApplyAccountConfiguration(ctx context.Context, accountIDs []int64, config AccountConfiguration, groupIDs []int64) error
 }
 
 // OwnerAccountDirectoryReader lists every account on one platform through an

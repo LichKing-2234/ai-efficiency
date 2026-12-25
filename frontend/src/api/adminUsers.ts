@@ -55,8 +55,10 @@ export function listAdminUserDepartmentChildren(params: AdminDepartmentChildrenP
   return client.get<ApiResponse<AdminDepartmentChildrenResponse>>('/admin/users/department-children', { params })
 }
 
-export function listAdminUserSubscriptionOptions() {
-  return client.get<ApiResponse<AdminSubscriptionOptionsResponse>>('/admin/users/subscription-options')
+export function listAdminUserSubscriptionOptions(scope?: 'relay-accounts') {
+  return client.get<ApiResponse<AdminSubscriptionOptionsResponse>>('/admin/users/subscription-options', {
+    params: scope ? { scope } : undefined,
+  })
 }
 
 export function assignAdminUserSubscription(id: number, data: AdminAssignSubscriptionRequest) {

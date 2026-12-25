@@ -35,7 +35,9 @@ func TestReadAccountConfigurationsProjectsOnlyAllowListedKeys(t *testing.T) {
 				map[string]any{
 					"id": 11, "name": "Account Alpha", "platform": "openai", "type": "oauth",
 					"status": "active", "schedulable": true,
+					"group_ids": []int64{42, 43},
 					"credentials": map[string]any{
+						"plan_type":          "test-plan",
 						"access_token":       "must-not-escape",
 						"refresh_token":      "must-not-escape",
 						"id_token":           "must-not-escape",
@@ -109,6 +111,8 @@ func TestReadAccountConfigurationsProjectsOnlyAllowListedKeys(t *testing.T) {
 	// A whole-value diff: anything not on the allow-list can only surface here.
 	want := map[int64]relay.AccountConfigurationRecord{
 		11: {
+			Account: relay.Account{ID: 11, Name: "Account Alpha", Platform: "openai", Type: "oauth", Status: "active", Schedulable: true, PlanType: "test-plan",
+				GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 42, Priority: 1}, {GroupID: 43, Priority: 2}}},
 			Configuration: relay.AccountConfiguration{
 				ModelMapping: map[string]string{"gpt-5.5": "gpt-6.1-sol"},
 				Extra: map[string]any{
@@ -123,10 +127,10 @@ func TestReadAccountConfigurationsProjectsOnlyAllowListedKeys(t *testing.T) {
 			ResetCreditsAvailable: intPtr(2),
 			ResetCreditExpiries:   []string{"2999-01-01T00:00:00Z", "2999-01-02T00:00:00Z"},
 		},
-		12: {},
-		13: {},
-		14: {ResetCreditsAvailable: intPtr(1), ResetCreditExpiries: []string{"2999-01-01T00:00:00Z"}},
-		15: {ResetCreditsAvailable: intPtr(0)},
+		12: {Account: relay.Account{ID: 12, Name: "Account Beta", Platform: "openai", Type: "apikey", Status: "active", Schedulable: true, GroupRelationships: []relay.AccountGroupRelationship{}}},
+		13: {Account: relay.Account{ID: 13, Name: "Account Gamma", Platform: "openai", Type: "oauth", Status: "active", Schedulable: true, GroupRelationships: []relay.AccountGroupRelationship{}}},
+		14: {Account: relay.Account{ID: 14, Platform: "openai", Type: "oauth", GroupRelationships: []relay.AccountGroupRelationship{}}, ResetCreditsAvailable: intPtr(1), ResetCreditExpiries: []string{"2999-01-01T00:00:00Z"}},
+		15: {Account: relay.Account{ID: 15, Platform: "openai", Type: "oauth", GroupRelationships: []relay.AccountGroupRelationship{}}, ResetCreditsAvailable: intPtr(0)},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("account configurations mismatch (-want +got):\n%s", diff)
@@ -156,7 +160,7 @@ func TestApplyAccountConfigurationSendsOnlyTheMergeableAllowList(t *testing.T) {
 			// configuration; a caller that somehow carries it still cannot write it.
 			"codex_reset_credit_snapshot": map[string]any{"available_count": 2},
 		},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ApplyAccountConfiguration() error = %v", err)
 	}
@@ -207,7 +211,7 @@ func TestApplyAccountConfigurationOmitsEmptySections(t *testing.T) {
 	})
 
 	applier := newTestProvider(t, mux).(relay.AccountConfigurationApplier)
-	if err := applier.ApplyAccountConfiguration(context.Background(), []int64{11}, relay.AccountConfiguration{}); err != nil {
+	if err := applier.ApplyAccountConfiguration(context.Background(), []int64{11}, relay.AccountConfiguration{}, nil); err != nil {
 		t.Fatalf("ApplyAccountConfiguration() error = %v", err)
 	}
 	if diff := cmp.Diff([]string{"account_ids"}, sortedRawKeys(payload)); diff != "" {

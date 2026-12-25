@@ -33,7 +33,7 @@ func cloneAccountConfigCopyExtra(extra map[string]any) map[string]any {
 func (p *accountConfigCopyProvider) ReadAccountConfigurations(context.Context, string) (map[int64]relay.AccountConfigurationRecord, error) {
 	out := make(map[int64]relay.AccountConfigurationRecord, len(p.configurations))
 	for id, configuration := range p.configurations {
-		out[id] = relay.AccountConfigurationRecord{Configuration: relay.AccountConfiguration{
+		out[id] = relay.AccountConfigurationRecord{Account: relay.Account{ID: id, Platform: "openai"}, Configuration: relay.AccountConfiguration{
 			ModelMapping: configuration.ModelMapping,
 			Extra:        cloneAccountConfigCopyExtra(configuration.Extra),
 		}}
@@ -41,7 +41,7 @@ func (p *accountConfigCopyProvider) ReadAccountConfigurations(context.Context, s
 	return out, nil
 }
 
-func (p *accountConfigCopyProvider) ApplyAccountConfiguration(_ context.Context, accountIDs []int64, configuration relay.AccountConfiguration) error {
+func (p *accountConfigCopyProvider) ApplyAccountConfiguration(_ context.Context, accountIDs []int64, configuration relay.AccountConfiguration, _ []int64) error {
 	p.appliedTargets = append([]int64(nil), accountIDs...)
 	p.applied = relay.AccountConfiguration{
 		ModelMapping: configuration.ModelMapping,
