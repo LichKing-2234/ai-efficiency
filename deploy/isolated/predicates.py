@@ -250,6 +250,61 @@ def member_set(frame, position, roles, generation):
     return "other"
 
 
+def candidate_errors(p, values, views):
+    """Separate an observed transition from the possible owners of the same error text."""
+    last = len(p["order"])
+    rank = CANDIDATE_RANKS[last-1]
+    sequence = [("pending", f"state/pending-{last-1}"), ("issue", views[f"issue-{last-1}"]),
+                *((point, "state/"+point) for point in p["states"]),
+                ("settled", "state/settled"), ("deliver", views["deliver"])]
+    result = {}
+    prior = None
+    seen = conflict = unknown = False
+    for point, key in sequence:
+        frame = values[key]
+        received = [r[1] for r in frame["received"]]
+        failures = [g for g in received if p["variants"][g-1] == "error"]
+        proved = all(values[f"generation/{g}"][3] == 503 and
+                     membership(values[f"generation/{g}"][2], CANDIDATE_RANKS[g-1]) for g in failures)
+        adjacent = frame["candidate_alert"]
+        notices = frame["notices"]
+        signals = [i for i, (_, _, shown, text) in enumerate(notices)
+                   if shown is not False and text in (["candidates-error"], ["controlled-error"])]
+        visible = messages(frame, "candidates-error", "controlled-error")
+        if visible is False and (adjacent is None or notices[adjacent][2] is False):
+            transition = "withdrawn" if seen else "absent"
+            origin = "absent"
+            # A disappearance across a stale release is observable. Do not
+            # impose a separate lifetime on a notice with no stale delivery.
+            conflict |= seen and received[-1] != last
+            prior = None
+        elif (visible is not True or not proved or signals != [adjacent]
+              or frame["label"] != f"P{rank}"):
+            # A page-wide string without a matching anchor, or a different
+            # alert beside the field, does not identify a candidate failure.
+            transition = origin = "unproven"
+            unknown = True
+        elif last not in failures:
+            # The target has not failed. A failure here cannot belong to it,
+            # even when the older request was for the very same department.
+            transition, origin = "appeared", "conflict"
+            conflict = True
+        elif frame["approver"] != [True, False]:
+            transition = origin = "unproven"
+            unknown = True
+        else:
+            text = frame["content"]["candidate_alert"]
+            transition = "appeared" if prior is None else "retained" if prior == text else "changed"
+            # Multiple indistinguishable failures do not identify the writer.
+            # A retained appearance is observable independently of that fact.
+            origin = "current" if failures == [last] else "unproven"
+            if transition != "retained" and received[-1] != last and origin == "unproven":
+                unknown = True
+            seen, prior = True, text
+        result[point] = (transition, origin)
+    return result, False if conflict else None if unknown else True
+
+
 def browse_history(p, values, views, facts):
     """Evidence about observable effects, never an inference about an invisible JS write."""
     order = p["order"]
@@ -292,6 +347,11 @@ def browse_history(p, values, views, facts):
     prior = before[-1] if before else (pending[-1] if order[0] == 0 else arrivals[0])
     condition = ("unproven" if not source or uncertain_options(prior) else "held" if order[0] == 0
                  else "presented" if offered(prior, current) else "awaiting-paint")
+    # Only the old-first order contains an interval in which an obsolete
+    # response has been sent but the current request is still withheld.
+    waiting = prior["loading"] is True
+    waiting_uncertain = prior["loading"] is None
+    late = withdrawn = False
     seen = problem = lost = deferred = premature = False
     unknown = not source
     previous = None
@@ -324,6 +384,15 @@ def browse_history(p, values, views, facts):
                     options(frame, "styled") != [(f"D{i}", [department(i)[2], f"D{i}"]) for i in current]):
                 premature = True
             if obsolete:
+                if not delivered:
+                    waiting_uncertain |= frame["loading"] is None
+                    if frame["loading"] is True:
+                        late |= not waiting
+                        waiting = True
+                    elif frame["loading"] is False and waiting:
+                        # The current response could not yet have ended this
+                        # wait. A later restoration cannot erase this sample.
+                        withdrawn = True
                 differences = {name for name, read in facts.items() if read(frame) != read(previous)}
                 if differences:
                     if delivered and not seen and changed and delayed(previous, frame, differences):
@@ -332,12 +401,15 @@ def browse_history(p, values, views, facts):
                         unknown = True
             seen |= shown
             previous = frame
-    if not seen or facts["options"](pending[-1]) == facts["options"](tail[-1]):
+    wait_effect = ("unproven" if not source else "released" if order[0] == 1 else
+                   "withdrawn" if withdrawn else "unproven" if waiting_uncertain or not waiting else
+                   "late" if late else "retained")
+    if wait_effect == "unproven" or not seen or facts["options"](pending[-1]) == facts["options"](tail[-1]):
         unknown = True
-    effect = ("regressed" if lost else "conflict" if problem or premature else "unproven" if unknown
-              else "deferred" if deferred else "preserved")
+    effect = ("regressed" if lost or wait_effect == "withdrawn" else "conflict" if problem or premature
+              else "unproven" if unknown else "deferred" if deferred else "preserved")
     unaffected = None if effect == "unproven" else effect in ("preserved", "deferred")
-    return dict(condition=condition, effect=effect, unaffected=unaffected,
+    return dict(condition=condition, effect=effect, waiting=wait_effect, unaffected=unaffected,
                 visible=offered(tail[-1], current),
                 applied=bool(source and seen and not lost and not premature
                              and facts["options"](pending[-1]) != facts["options"](tail[-1])))
@@ -501,8 +573,16 @@ class Catalog:
             if self.n in (214, 216):
                 queries += 1
             self.add("option-count", lambda: len(self.browser("options")) == queries, recordable=regular)
-        self.add("candidate-count", lambda: len(self.browser("candidates")) == members,
-                 recordable=members > 0 and regular)
+        if self.n in scenarios.SERIES:
+            # Only the frozen holds own generations. An additional attempt cannot
+            # stand in for one or establish a product failure by its count.
+            self.add("candidate-count", lambda: sum(r[4] == "controlled" for r in self.browser("candidates")) == members)
+            self.add("generation/%s.source-reads" % members,
+                     lambda: len(self.browser("configs", f"{steps.index('deliver')}:deliver")),
+                     range(ui.recheck_limit(self.p)+1), recordable=True)
+        else:
+            self.add("candidate-count", lambda: len(self.browser("candidates")) == members,
+                     recordable=members > 0 and regular)
 
     def save(self):
         def correct(reply):
@@ -708,6 +788,8 @@ class Catalog:
                     "wrong-directory-held-window")
         if self.n in scenarios.BROWSE:
             self.browse_effects(order, facts, dict(zip(actions, views)))
+        if series:
+            self.error_effects(dict(zip(actions, views)))
         for name in (("error",) if series else ("loading", "error", "empty")):
             self.add("all-frames/"+name, lambda: observed_any(facts[name](self.v[k]) for k in all_frames),
                      BOOLEAN, recordable=True)
@@ -722,10 +804,21 @@ class Catalog:
                 self.add(f"window/held-{i}."+name, lambda: observed_any(samples()), BOOLEAN, recordable=True)
                 self.add(f"window/held-{i}.throughout-"+name, lambda: observed_all(samples()), BOOLEAN, recordable=True)
 
+    def error_effects(self, views):
+        if self.v is not None:
+            effects, consistent = candidate_errors(self.p, self.v, views)
+        self.add("window/candidate-error.consistent", lambda: consistent)
+        for point in (*self.p["states"], "settled", "deliver"):
+            self.add(f"error/{point}.effect", lambda: effects[point][0],
+                     ("absent", "appeared", "retained", "changed"), recordable=True)
+            self.add(f"error/{point}.origin", lambda: effects[point][1], ("absent", "current"), recordable=True)
+
     def browse_effects(self, order, facts, views):
         result = None if self.v is None else browse_history(self.p, self.v, views, facts)
         self.add("window/obsolete.condition", lambda: result["condition"],
                  ("held", "presented", "awaiting-paint"), recordable=True)
+        self.add("window/obsolete.waiting", lambda: result["waiting"],
+                 ("retained", "late", "released"), recordable=True)
         self.add("window/obsolete.effect", lambda: result["effect"], ("preserved", "deferred"), recordable=True)
         self.add("window/obsolete.unaffected", lambda: result["unaffected"])
         self.add("window/latest.visible", lambda: result["visible"])

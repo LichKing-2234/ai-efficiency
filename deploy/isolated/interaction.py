@@ -70,6 +70,53 @@ def issue(p, i, cat):
     return "find", cat.label(101) if not i else cat.name
 
 
+def recheck_limit(params):
+    """The application may revalidate its source once on failure of the last issued candidate GET."""
+    return int("number" in params and params.get("race") == "candidate"
+               and params["variants"][-1] == "error")
+
+
+def recheck_origin(events, params, cat, source):
+    """Derive the only eligible cursor from original facts preceding the app's request."""
+    if not recheck_limit(params):
+        return None
+    order = params["order"]
+    latest = len(order)-1
+    rank = issue(params, latest, cat)[1]
+    department = cat.dept(rank)
+    documents = [e for e in events if e["event"] == "service" and "document" in e]
+    releases = [e for e in events if e["event"] == "release"]
+    issued = [e for e in events if e["event"] == "state" and e["point"] == "issued"]
+    position = order.index(latest)+1
+    if (len(documents) != 1 or documents[0]["path"]+"?"+documents[0]["document"] != SETTINGS
+            or len(issued) != 1 or issued[0]["state"]["label"] != cat.path(rank)
+            or [r["index"] for r in releases] != order[:position]):
+        return None
+    release = releases[-1]
+    parent = release["request"]
+    request = events[parent-1]
+    held = [e for e in events if e["event"] == "upstream"]
+    changes = [e for e in events if e["event"] == "alter" and e["request"] == parent]
+    responses = [r for r in events[release["seq"]:] if r["event"] == "response" and r["request"] == parent]
+    if ([h["index"] for h in held] != list(range(len(order))) or held[-1]["request"] != parent
+            or not documents[0]["seq"] < parent < held[-1]["seq"] < issued[0]["seq"] < release["seq"]
+            or len(changes) != 1 or changes[0]["kind_name"] != "error" or changes[0]["index"] != latest
+            or changes[0]["status"] != 503 or changes[0]["sha"] != release["sha"]
+            or request["event"] != "service" or request["channel"] != "browser" or request["method"] != "GET"
+            or request["path"] != steps_module().CANDIDATES
+            or parse_qs(request["query"], keep_blank_values=True) !=
+               dict(source_id=[str(source)], department_external_id=[department])
+            or len(responses) != 1 or responses[0]["channel"] != "controlled" or responses[0]["status"] != 503
+            or responses[0]["path"] != request["path"]
+            or any(r["event"] in ("view", "panel", "service") or
+                   r["event"] == "dom" and r["input_type"] not in ("focusin", "focusout")
+                   for r in events[issued[0]["seq"]:])
+            or any(r["event"] == "state" for r in events[release["seq"]:])):
+        return None
+    return dict(document=documents[0]["seq"], parent=parent, release=release["seq"], index=latest,
+                position=position, source=source, department=department)
+
+
 def steps_module():
     if __name__ == "__main__":
         import sys
@@ -194,6 +241,8 @@ class Session:
         self.history = None
         if traffic.window:
             traffic.window.source, traffic.window.token = db["source"], token
+            if self.p["race"] == "candidate":
+                traffic.approval_frame = page.main_frame
 
     async def view(self, point):
         return await self.ui.snapshot(self.page, self.api, point, history=self.history)
@@ -208,6 +257,7 @@ class Session:
         await self.ui.wait_for(self.api, "navigate" if destination == navigation(self.cat, self.n)
                                and not self.t.ids else "revisit", op)
         self.t.controls = await self.ui.interactions(page, detailed=True)
+        self.t.input_nodes.clear()
 
     async def enter(self, reload=False):
         async with self.page.expect_response(lambda r: urlsplit(r.url).path == self.api.CONFIGS
@@ -302,6 +352,8 @@ class Session:
             kind, arg = issue(self.p, i, self.cat)
             if kind == "choose":
                 await self.browse(self.trigger.click)
+                self.t.candidate_query = dict(source_id=[str(self.db["source"])],
+                                              department_external_id=[self.cat.dept(arg)])
                 await self.choose(arg, held=True)
             elif kind == "next":
                 await self.next.click()
@@ -312,8 +364,8 @@ class Session:
                 self.history = await self.ui.watch_directory(self.page)
             await self.view("pending-" + str(i))
         else:
-            # All candidate GETs are already held. Keep the guard through
-            # close, between receipts, settling and the last action read.
+            # All candidate GETs are already held. Only the application's
+            # current failure handler can have an outstanding source read.
             if self.p["race"] == "candidate":
                 self.t.inspecting = True
             await self.view("issued")
@@ -321,6 +373,7 @@ class Session:
                 if self.history is not None:
                     await self.history.evaluate("(mark,index) => mark(index)", i)
                 self.api.check(not self.t.blocked)
+                self.t.release_index = i
                 window.send[i].set()
                 await window.wait("done", i)
                 await self.ui.wait_for(self.api, "render", asyncio.wait_for(self.page.evaluate(
@@ -328,6 +381,7 @@ class Session:
                 if self.p["race"] == "candidate":
                     await self.t.record_controls()
                 anchor = await self.view("release-" + str(i))
+                self.t.release_index = None
                 if self.p["race"] == "candidate":
                     await self.inspect(i, anchor)
             window.active = False

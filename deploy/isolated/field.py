@@ -171,21 +171,32 @@ def measurement(ctx, facts, station, verify):
         require(station.runtime(instance, proof) == facts.get("before")
                 and station.capture(instance["resources"]["probe"]["id"]) == raw,
                 "changed-isolated-measurement")
-    record = measurement_record(result)
-    require({"measurement-proof", "measurement-incomplete"} & facts.index.keys() == {record}
-            and facts.get(record) == measurement_proof(facts), "wrong-measurement-proof")
-    data = {k: task[k] for k in ("case", "step", "instance", "token")}
-    data.update(evidence=facts.index[record], actual=None, outcome="unknown")
+    actual = None
     if "failure" not in result:
         require(type(result["vector"]) is dict and result["vector"], "missing-isolated-facts")
         actual = (business.confirmed(ctx, facts, probe, params, facts.key[7:]) if "number" in params
                   else fingerprint(result["vector"]))
+    record = measurement_record(result, facts)
+    require({"measurement-proof", "measurement-incomplete"} & facts.index.keys() == {record}
+            and facts.get(record) == measurement_proof(facts), "wrong-measurement-proof")
+    data = {k: task[k] for k in ("case", "step", "instance", "token")}
+    data.update(evidence=facts.index[record], actual=None, outcome="unknown")
+    if record == "measurement-proof":
         data.update(outcome="observed", actual=actual)
     return data
 
 
-def measurement_record(result):
-    return "measurement-incomplete" if "failure" in result else "measurement-proof"
+def measurement_record(result, facts=None):
+    if "failure" in result:
+        return "measurement-incomplete"
+    if facts is not None and "business" in facts.index:
+        proof = facts.get("business")
+        # A partial vector is not an observed v1 result. Keep independent
+        # failures in the sealed proof even when the step cannot be finished
+        # as a whole. In particular, never enable a failed-read handoff here.
+        if proof["unproven"]:
+            return "measurement-incomplete"
+    return "measurement-proof"
 
 
 def measurement_proof(facts):
@@ -235,6 +246,7 @@ def directory_step(ctx, facts, instance):
         require("failure" not in observed and check_capture(prior.raw("events"), prior.key[7:], op, params,
                 observed, site=ctx.site["local"]["name"]) == prior.get("counts"), "unobserved-directory-step")
         business.confirmed(ctx, prior, op, params, prior.key[7:])
+        require(measurement_record(observed, prior) == "measurement-proof", "unobserved-directory-step")
         latest = prior
     return current
 
@@ -356,7 +368,7 @@ def execute(ctx, facts):
         if fresh and "failure" not in facts.get("response"):
             record = facts.get("measurement")
             business.confirmed(ctx, facts, record["probe"], record["parameters"], facts.key[7:], collect=True)
-        facts.save(measurement_record(facts.get("response")), measurement_proof(facts))
+        facts.save(measurement_record(facts.get("response"), facts), measurement_proof(facts))
 
 
 def intent_matches(ctx, facts):

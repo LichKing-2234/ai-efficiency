@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_directory as sample
-from test_delivery_isolated_observations import Stream, VERSION, raw, settings, ui, a, fixture_reply
+from test_delivery_isolated_observations import RecheckingStream, Stream, VERSION, raw, settings, ui, a, fixture_reply
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
 from isolated import business, directory, scenarios
 
@@ -143,8 +143,9 @@ def departments(s, f, ranks):
         f["options"].append(text)
         f["boxes"].append([key, False, 10, 20, 200, 32])
         f["surfaces"].append([key, "visible", True, "false"])
+        clips = [["list", "0", "0", 320, 100, "auto", "auto", [0, 0, 320, 160]]] if f["signals"]["list"] else []
         f["signals"]["details"].append([key, "option", None, None, None, 200, 200, 32, 32,
-                                          geometry(f["boxes"][-1], len(f["signals"]["options"])-1)])
+                                          geometry(f["boxes"][-1], len(f["signals"]["options"])-1, clips=clips)])
 
 
 def member(s, f, generation, person, *, hidden=False):
@@ -163,7 +164,7 @@ def member(s, f, generation, person, *, hidden=False):
         f["signals"]["details"].append([key, "option", None, None, None, 160, 160, 32, 32, geometry(f["boxes"][-1])])
 
 
-def controlled_frames(s):
+def controlled_frames(s, *, waiting=True):
     """Supply complete, independent synthetic frames in the recorded delivery order."""
     frames = {}
     latest = len(s.p["order"])
@@ -180,6 +181,8 @@ def controlled_frames(s):
                 departments(s, f, range(1, 21))
             elif received:
                 departments(s, f, [999])
+            elif waiting and s.p["order"][0] == 0 and point in ("issued", "release-0"):
+                loading_frame(f)
         elif point in s.p["states"] or point in ("settled", "view:deliver"):
             key = ui.APPROVER+"select"
             f["label"] = s.cat.path(4 if latest == 2 else 3)
@@ -195,10 +198,28 @@ def controlled_frames(s):
     return frames
 
 
-def controlled_stream(n):
+def controlled_stream(n, *, waiting=True):
     with patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
         s = Stream(n)
-    return s, controlled_frames(s)
+    return s, controlled_frames(s, waiting=waiting)
+
+
+def failure_frames(s, *shown):
+    frames = controlled_frames(s)
+    for point in (*s.p["states"], "settled", "view:deliver"):
+        f = frames[point]
+        f["boxes"][0][1] = True
+        for items in (f["boxes"], f["surfaces"], f["signals"]["details"]):
+            del items[1:]
+        f.update(choices=[], fullChoices=[])
+        f["signals"].update(approver=[True, False], panel=panel(False, 0), members=[])
+        if point in shown:
+            text = "Failed to load approvers. Select the department again."
+            f["signals"].update(alerts=[[None, True, text]], candidate_alert=0)
+            f["errors"].append(text)
+            notice(f)
+    s.reanchor()
+    return frames
 
 
 class InspectedStream(Stream):
@@ -216,16 +237,14 @@ class InspectedStream(Stream):
         picker = ui.APPROVER+"select"
         for action, amount in (("open", 0), ("advance", 40), ("back", -40), ("close", 0)):
             if action == "open":
-                self.dom(picker, "pointerdown")
+                self.dom(picker, "pointerdown", tag="DIV")
                 self.rows[-1].update(x=90, y=36)
-                self.dom(picker, "focusin")
-                self.rows[-1].update(tag="INPUT")
-                self.dom(picker)
+                self.dom(picker, "focusin", tag="INPUT")
+                self.dom(picker, tag="DIV")
             elif action == "close":
-                self.dom(picker, "keydown", "Escape")
-                self.rows[-1].update(tag="INPUT")
+                self.dom(picker, "keydown", "Escape", tag="INPUT")
             else:
-                self.dom(picker, "wheel")
+                self.dom(picker, "wheel", tag="DIV")
                 self.rows[-1].update(x=100, y=120, delta=amount, mode=0)
             self.emit("panel", origin=anchor, index=i, operation=action, amount=amount, state=self.snapshot())
 
@@ -295,6 +314,120 @@ def move_target(f, issue):
 
 
 class Business(unit.Offline):
+    def test_held_wait_disappearance_is_not_an_absent_or_deferred_indicator(self):
+        for n in (14, 16, 18, 20):
+            for route in ("window", "direct"):
+                compare = self.comparison(n, browse_packet(definition(n), route))
+                for initial, final, effect, outcome in (
+                        (False, False, "unproven", None), (True, False, "withdrawn", False),
+                        (False, True, "late", None), (True, True, "retained", True)):
+                    with self.subTest(n=n, route=route, effect=effect):
+                        s, frames = controlled_stream(n, waiting=False)
+                        if initial:
+                            loading_frame(frames["issued"])
+                        if final:
+                            loading_frame(frames["release-0"])
+                        proof = compare(s)
+                        self.assertIs(proof["matched"], outcome is True)
+                        self.assertIs(proof["checks"]["window/obsolete.unaffected"], outcome)
+                        self.assertEqual(proof["recorded"]["window/obsolete.waiting"], effect)
+                        self.assertEqual("window/obsolete.unaffected" in proof["unproven"], outcome is None)
+                        self.assertEqual(proof["recorded"]["window/obsolete.effect"] == "regressed",
+                                         effect == "withdrawn")
+
+    def test_wait_loss_inside_a_drained_batch_survives_restoration_and_respects_cut(self):
+        compare = self.comparison(14)
+        for point, before, expected in (("release-1", True, False), ("release-1", False, True),
+                                        ("release-0", False, False)):
+            with self.subTest(point=point, before=before):
+                s, frames = controlled_stream(14)
+                slot = frames[point]["signals"]["watch"]
+                batch = deepcopy(frames["view:issue-1"])
+                batch["signals"]["watch"] = None
+                slot["changes"] = [dict(ordinal=1, at=slot["at"], cause="mutation", removed=[], state=batch)]
+                for f in frames.values():
+                    watch = f["signals"]["watch"]
+                    if watch and watch["slot"] >= slot["slot"]:
+                        watch["cursor"] = 1
+                        if watch["cut"] and (before or watch is not slot):
+                            watch["cut"][1] = 1
+                verdict = compare(s)
+                self.assertIs(verdict["checks"]["window/obsolete.unaffected"], expected)
+                self.assertIs(verdict["matched"], expected)
+                self.assertEqual(verdict["recorded"]["window/obsolete.waiting"],
+                                 "retained" if expected else "withdrawn")
+
+    def test_error_ownership_is_not_appearance_or_delivery_order(self):
+        for n, points, point, effect, origin, consistent in (
+                (32, [1], 1, "appeared", "current", True),
+                (38, [0, 1], 0, "appeared", "conflict", False),
+                (38, [1], 1, "appeared", "unproven", True),
+                (47, [1, 0], 1, "appeared", "current", True),
+                (47, [1, 0], 0, "retained", "unproven", True),
+                (47, [0], 0, "appeared", "unproven", None),
+                (47, [1], 0, "withdrawn", "absent", False),
+                (74, [0, 2], 0, "appeared", "conflict", False),
+                (209, [2, 1, 0], 0, "retained", "unproven", True)):
+            with self.subTest(n=n, points=points, point=point):
+                compare = self.comparison(n)
+                with patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+                    s = Stream(n)
+                failure_frames(s, *("release-"+str(i) for i in points), "settled", "view:deliver")
+                verdict = compare(s)
+                self.assertEqual(verdict["recorded"][f"error/release-{point}.origin"], origin)
+                self.assertEqual(verdict["recorded"][f"error/release-{point}.effect"], effect)
+                self.assertIs(verdict["checks"]["window/candidate-error.consistent"], consistent)
+                self.assertIs(verdict["matched"], consistent is True)
+
+    def test_ambiguous_writer_cannot_satisfy_a_prebound_origin_or_be_invented_from_a_get(self):
+        for n in (32, 38):
+            d = definition(n)
+            spec = controlled_packet(d)
+            relation = "error/release-1.origin"
+            spec["record_only"]["relations"].remove(relation)
+            spec["checks"][relation] = "current"
+            compare = self.comparison(n, spec)
+            for kind in (Stream, RecheckingStream):
+                with self.subTest(n=n, kind=kind), patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+                    s = kind(n)
+                    frames = failure_frames(s, "release-1", "settled", "view:deliver")
+                    proof = compare(s)
+                    self.assertEqual(relation in proof["unproven"], n == 38)
+                    self.assertEqual(proof["matched"], n == 32)
+                    self.assertEqual(proof["recorded"]["generation/2.source-reads"], int(kind is RecheckingStream))
+                    frames["release-1"]["signals"]["candidate_alert"] = None
+                    detached = compare(s)
+                    self.assertIn(relation, detached["unproven"])
+                    self.assertIn("window/candidate-error.consistent", detached["unproven"])
+                    frames["release-1"]["signals"]["candidate_alert"] = 1
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-alert"):
+                        compare(s)
+                    frames["release-1"]["signals"]["candidate_alert"] = 0
+                    frames["release-1"]["errors"].clear()
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-alert"):
+                        compare(s)
+            spec["checks"][relation] = "unproven"
+            with self.assertRaises(Blocked):
+                business.expectation(definition=d, predicates=spec)
+
+    def test_unrelated_or_unrecognized_notice_never_identifies_an_old_writer(self):
+        compare = self.comparison(38)
+        for mode in ("unrelated", "unrecognized", "unbound-target"):
+            with self.subTest(mode=mode), patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+                s = Stream(38)
+                frames = failure_frames(s, "release-0", "release-1", "settled", "view:deliver")
+                f = frames["release-0"]
+                if mode == "unrelated":
+                    f["signals"]["candidate_alert"] = None
+                elif mode == "unrecognized":
+                    f["signals"]["alerts"][0][2] = f["errors"][0] = "Different notice"
+                else:
+                    f["label"] = "Different target"
+                proof = compare(s)
+                self.assertEqual(proof["recorded"]["error/release-0.origin"], "unproven")
+                self.assertIn("window/candidate-error.consistent", proof["unproven"])
+                self.assertFalse(proof["matched"])
+
     def test_delivered_target_needs_actual_exposure_on_both_frozen_paths(self):
         for n in (13, 14):
             for route in ("direct", "window"):
@@ -578,11 +711,12 @@ class Business(unit.Offline):
         signals["details"][-1][9][2] = [False]*4
         self.assertIsNone(checks()["presentation/issued.empty-hint"])
         signals["alerts"].append(signals["following"])
+        frame["errors"].append(text)
         signals["following"] = None
         self.assertFalse(checks()["presentation/issued.empty-hint"])
 
     def test_empty_hint_is_measured_separately_from_loading_and_failures(self):
-        s, frames = controlled_stream(14)
+        s, frames = controlled_stream(14, waiting=False)
         frame = frames["issued"]
         loading_frame(frame, visible=False)
         key = ui.PICKER+"empty"
@@ -727,12 +861,13 @@ class Business(unit.Offline):
                                   (18, "settled", "withdrawn"), (20, "view:deliver", "withdrawn")):
             with self.subTest(n=n, point=point, change=change):
                 compare = self.comparison(n)
-                s, frames = controlled_stream(n)
+                s, frames = controlled_stream(n, waiting=change != "loading")
                 f = frames[point]
                 if change == "loading":
                     loading_frame(f)
                 elif change == "error":
                     f["signals"]["alerts"].append([None, True, "Isolated controlled failure"])
+                    f["errors"].append("Isolated controlled failure")
                     notice(f)
                 elif change == "panel":
                     key = ui.PICKER+"error"
@@ -1275,6 +1410,7 @@ class Business(unit.Offline):
         s = Stream(13)
         frame = next(e["state"] for e in s.rows if e.get("point") == "issued")
         frame["signals"]["alerts"] = [[None, True, "Loading..."]]
+        frame["errors"] = ["Loading..."]
         notice(frame)
         loading_frame(s.row("view")["state"])
         s.reanchor()
@@ -1283,6 +1419,7 @@ class Business(unit.Offline):
         self.assertTrue(checks["all-frames/loading"])
         self.assertFalse(checks["state/issued.next-present"])
         frame["signals"]["alerts"] = []
+        frame["errors"] = []
         frame["signals"]["hints"].clear()
         for part in (frame["boxes"], frame["surfaces"], frame["signals"]["details"]):
             part.clear()

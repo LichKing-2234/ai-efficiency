@@ -17,6 +17,13 @@ def settings(data):
                                     items=[dict(zip(keys, r)) for r in data["rows"]]))
 
 
+def config_response(data):
+    response = settings(data)
+    for row in response["data"]["items"]:
+        row["directory_source_id"] = data["source"]
+    return response
+
+
 def fixture_reply(path, cat, data, *, denied=False):
     if path == a.ME:
         name = cat.account("a" if denied else "admin")
@@ -50,7 +57,7 @@ def fixture_reply(path, cat, data, *, denied=False):
 def state(params, **more):
     signals = dict(details=[], watch=None, page_ms=1000, x=0, y=0, list=None, list_owner=None, list_focus=False,
                    active=None, options=[], members=[], messages=[], message_nodes=[], loading=[],
-                   alerts=[], diagnostic=None, approver=None, panel=None, empty=[], hints=[], following=None)
+                   alerts=[], candidate_alert=None, diagnostic=None, approver=None, panel=None, empty=[], hints=[], following=None)
     return dict(focused=None, focused_tag="BODY", focused_next=False, label="sample", pager=None, query=None,
                 open=None, options=[], disabled=None, save=None, diagnostics=None, choices=[], rows=[],
                 errors=[], width=params["width"], height=params["height"], scroll=params["width"],
@@ -173,6 +180,7 @@ class Stream:
         self.exchange(destination)
         self.exchange("/assets/example.js")
         self.emit("resume", point=point)
+        self.input_nodes = {}
         if self.n not in (11, 24):
             self.emit("attached", request=self.exchange(a.CONFIGS), path="/settings")
 
@@ -211,11 +219,13 @@ class Stream:
             self.emit("redacted", status=0, data=a.entry_data(self.rows))
         self.result = dict(trace=self.trace, vector=a.project_capture(self.rows, self.p))
 
-    def dom(self, target, kind="click", key=None, touch=False, next_button=False):
+    def dom(self, target, kind="click", key=None, touch=False, next_button=False, tag=None):
+        tag = tag or ("INPUT" if target == ui.PICKER+"search" else "BUTTON")
+        node = self.input_nodes.setdefault((target, tag), len(self.input_nodes)+1)
         self.emit("dom", input_type=kind, key=key, target=target, trusted=True, at_us=self.time, next=next_button,
-                  node=1 if target == ui.TRIGGER else 2,
+                  node=node,
                   detail=1 if kind == "click" else None,
-                  tag="INPUT" if kind == "input" else "BUTTON", role=None, related=None, related_tag=None,
+                  tag=tag, role=None, related=None, related_tag=None,
                   page_ms=self.tick, value=self.query if kind == "input" else None,
                   pointer="mouse" if kind == "pointerdown" else None,
                   **(dict(x=2, y=2) if kind == "pointerdown" else {}))
@@ -363,7 +373,133 @@ class Stream:
         return row
 
 
+class RecheckingStream(Stream):
+    """An app rechecking its own source. Nothing is dispatched outside this in-memory stream."""
+    repetitions = 1
+    after = None
+
+    def emit(self, event, **fields):
+        seq = super().emit(event, **fields)
+        if event == "state" and fields["point"] == "issued":
+            fields["state"]["label"] = self.cat.path((3, 4, 3)[len(self.holds)-1])
+        if event == "delivery":
+            latest = len(self.holds)-1
+            if fields["index"] == (latest if self.after is None else self.after):
+                for _ in range(self.repetitions):
+                    self.application_get(latest)
+        return seq
+
+    def application_get(self, i):
+        request = super().emit("service", method="GET", channel="browser", path=a.CONFIGS, body=None,
+                               query="", query_keys=[])
+        self.trace.append(dict(path=a.CONFIGS, method="GET", query={}, elapsed_ms=None))
+        document = next(e["seq"] for e in self.rows if "document" in e)
+        release = next(e for e in self.rows if e["event"] == "release" and e["index"] == i)
+        super().emit("source-read", request=request, resource="xhr", document=document, parent=release["request"],
+                     release=release["seq"], index=i, position=self.p["order"].index(i)+1, source=self.db["source"],
+                     department=self.cat.dept((3, 4, 3)[i]))
+        payload = a.body_fact(a.CONFIGS, a.encode(config_response(self.db)))
+        super().emit("source-upstream", request=request, status=200, **payload)
+        super().emit("response", request=request, path=a.CONFIGS, channel="browser", status=200)
+        super().emit("body", request=request, **payload)
+
+
 class Observed(unit.Offline):
+    def test_application_recheck_is_optional_and_tied_to_the_failed_generation(self):
+        for n in (32, 38, 47, 209):
+            with self.subTest(n=n):
+                self.assertEqual(Stream(n).check()["source_rechecks"], 0)
+                s = RecheckingStream(n)
+                counts = s.check()
+                self.assertEqual(counts["source_recheck_limit"], 1)
+                self.assertEqual(counts["source_rechecks"], 1)
+                self.assertEqual(counts["source_recheck_bytes"], s.row("source-upstream")["size"])
+                self.assertEqual(counts["source_received_bytes"], counts["source_recheck_bytes"])
+                self.assertEqual((counts["browser_config_reads"], counts["api_config_reads"]), (2, 2))
+                self.assertEqual(counts["browser_candidates"], len(s.holds))
+                self.assertEqual(counts["controlled"], len(s.holds))
+                self.assertEqual(counts["states"], len(s.holds)+1)
+        for issue in ("document", "parent", "index", "position", "release", "department", "resource",
+                      "source", "unbound", "changed", "missing-source", "mixed-source", "wrong-body",
+                      "success", "old", "label", "extra", "late"):
+            with self.subTest(issue=issue):
+                class Sample(RecheckingStream):
+                    repetitions = 2 if issue == "extra" else 1
+                    after = 0 if issue == "late" else None
+
+                s = Sample(48 if issue == "success" else 209)
+                marker = s.row("source-read")
+                if issue in marker:
+                    marker[issue] = False if issue == "index" else "different"
+                elif issue == "unbound":
+                    for r in (marker, s.row("source-upstream")):
+                        s.rows[r["seq"]-1] = dict(event="error", failure="page-error", seq=r["seq"], us=r["us"])
+                elif issue == "old":
+                    marker.update(index=0, parent=s.holds[0][0])
+                elif issue == "label":
+                    next(r for r in s.rows if r.get("point") == "issued")["state"]["label"] = s.cat.path(4)
+                elif issue in ("changed", "wrong-body", "mixed-source", "missing-source"):
+                    changed = config_response(s.data(switch=issue in ("changed", "wrong-body")))
+                    if issue == "mixed-source":
+                        changed["data"]["items"][0]["directory_source_id"] += 1
+                    if issue == "missing-source":
+                        del changed["data"]["items"][0]["directory_source_id"]
+                    for r in s.rows:
+                        if r.get("request") == marker["request"] and (r["event"] == "body" or
+                                issue != "wrong-body" and r["event"] == "source-upstream"):
+                            r.update(a.body_fact(a.CONFIGS, a.encode(changed)))
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    s.check()
+
+    def test_unattributed_get_after_final_issue_cannot_escape_its_cursor(self):
+        class Early(Stream):
+            def state(self, label):
+                if label == "pending-2":
+                    self.exchange(a.CONFIGS)
+                super().state(label)
+
+        with self.assertRaisesRegex(Blocked, "unbound-panel-event"):
+            Early(209).check()
+
+    def test_bound_source_body_can_drain_until_close_but_not_afterwards(self):
+        for after in (False, True):
+            s = RecheckingStream(32)
+            rid = s.row("source-read")["request"]
+            body = next(r for r in s.rows if r["event"] == "body" and r["request"] == rid)
+            times = [r["us"] for r in s.rows]
+            s.rows.remove(body)
+            s.rows.insert(s.rows.index(s.row("closed")) + int(after), body)
+            for seq, (row, stamp) in enumerate(zip(s.rows, times), 1):
+                row.update(seq=seq, us=stamp)
+            s.reanchor()
+            if after:
+                with self.assertRaises(Blocked):
+                    s.check()
+            else:
+                self.assertEqual(s.check()["source_received_bytes"], body["size"])
+
+    def test_node_tags_span_actions_but_not_new_documents(self):
+        s = Stream(22)
+        inputs = [e for e in s.rows if e.get("input_type") == "input"]
+        self.assertEqual(len(inputs), 2)
+        inputs[-1]["node"] = max(e["node"] for e in s.rows if e["event"] == "dom")+1
+        s.check()  # A new input element can have the same test id and tag.
+        for invalid in (None, "", "  ", "BUTTON"):
+            with self.subTest(tag=invalid):
+                inputs[-1].update(node=inputs[0]["node"], tag=invalid)
+                with self.assertRaisesRegex(Blocked, "wrong-document-input-node"):
+                    s.check()
+        s = Stream(12)
+        second, third = [e["seq"] for e in s.rows if e["event"] == "resume" and e["point"] == "revisit"]
+        for e in s.rows[second:third-1]:
+            if e["event"] == "dom":
+                e["node"] = {1: 2, 2: 1}.get(e["node"], e["node"])
+        s.check()  # The same number can be a different tag after a fresh navigation.
+        s.rows[second-1]["point"] = "other"
+        with self.assertRaises(Blocked):
+            s.check()
+
     def test_contradictions_survive_recomputed_vector_and_transport_hashes(self):
         for n, problem in ((210, "wrong-put-source"), (210, "notice-change"), (211, "wrong-touch"),
                            (12, "missing-revisit"), (28, "wrong-source"), (5, "foreign-state"),

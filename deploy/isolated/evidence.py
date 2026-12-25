@@ -15,6 +15,8 @@ _BROWSER_PAYLOAD = {
     "alter": _BODY | {"index", "status", "kind_name", "diagnostic"},
     "body": _BODY, "upstream": _BODY | {"index", "status"},
     "write-upstream": _BODY | {"status"}, "put-response": _BODY | {"status"},
+    "source-read": {"document", "parent", "release", "index", "position", "source", "department", "resource"},
+    "source-upstream": _BODY | {"status"},
     "injection": {"index", "fault"}, "delivery": {"index", "failed"}, "release": {"index", "sha"},
 }
 
@@ -30,7 +32,7 @@ def _page_events(probe, params):
         if "variants" in params:
             kinds.update(("upstream", "alter", "release", "delivery"))
             if params["race"] == "candidate":
-                kinds.add("panel")
+                kinds.update(("panel", "source-read", "source-upstream"))
         if probe == "browser.save":
             kinds.update(("refresh", "intent", "interaction", "write-upstream", "put-response"))
         return kinds
@@ -135,7 +137,9 @@ def _browser_event(row, request, prior, controlled_path, params):
     if kind == "response":
         require(row.keys() == {"event", "seq", "us", "request", "status", "path", "channel"}
                 and row["path"] == path and row["channel"] == ("controlled" if source else "browser")
-                and (not source or "release" in prior and row["status"] == delivered["status"]),
+                and (not source or "release" in prior and row["status"] == delivered["status"])
+                and ("source-read" not in prior or "source-upstream" in prior
+                     and prior["source-upstream"]["status"] == row["status"] == 200),
                 "wrong-browser-response")
         return
     if kind == "asset":
@@ -146,8 +150,11 @@ def _browser_event(row, request, prior, controlled_path, params):
         return
     require(path in (OPTIONS, CONFIGS, CANDIDATES, LEGACY)
             and row.keys() == {"event", "seq", "us", "request"} | _BROWSER_PAYLOAD[kind], "wrong-browser-endpoint")
-    if kind == "body":
-        origin = delivered or prior.get("write-upstream")
+    if kind in ("source-read", "source-upstream"):
+        require(path == CONFIGS and request["method"] == "GET" and not request["query"]
+                and not reply and (kind == "source-read" or "source-read" in prior), "wrong-source-exchange")
+    elif kind == "body":
+        origin = delivered or prior.get("write-upstream") or prior.get("source-upstream")
         require(reply and (not origin or row["sha"] == origin["sha"]), "changed-browser-body")
     elif kind in ("write-upstream", "put-response"):
         require(request["method"] == "PUT" and (kind == "write-upstream" and not reply
@@ -279,17 +286,16 @@ def _requests(events, params, result):
             requests[row["seq"]] = row
             linked[row["seq"]] = {}
             continue
-        if event not in ("response", "body", "asset", "upstream", "alter", "release", "injection", "delivery",
-                         "write-upstream", "put-response"):
+        if event not in ("response", "asset") and event not in _BROWSER_PAYLOAD:
             continue
         rid = row.get("request")
         require(type(rid) is int and rid in requests, "orphan-probe-response")
         request, prior = requests[rid], linked[rid]
         require(event not in prior, "duplicate-probe-response")
-        if event in ("response", "upstream", "alter", "write-upstream", "put-response"):
+        if event in ("response", "upstream", "alter", "write-upstream", "put-response", "source-upstream"):
             require(type(row.get("status")) is int and 200 <= row["status"] <= 599, "invalid-probe-status")
         business = request["path"].split("?")[0] in (OPTIONS, CONFIGS, CANDIDATES, LEGACY, READY, VERSION)
-        if event in ("body", "upstream", "alter", "write-upstream", "put-response") or (
+        if "body" in _BROWSER_PAYLOAD.get(event, ()) or (
                 event == "response" and business and request["channel"] == "api"):
             require(type(row.get("body")) is str, "missing-probe-body")
             raw = row["body"].encode()
@@ -782,10 +788,14 @@ def check_capture(raw, key, probe, params, result, *, site=None):
                 "missing-client-delivery")
     _interior(events, probe, params)
     requests, responses = _requests(events, params, result)
+    if "number" in params and probe.startswith("browser."):
+        from .observations import input_documents
+        input_documents(events, responses, params)
     direct = [e for e in requests.values() if e["channel"] == "api"]
     browser = [e for e in requests.values() if e["channel"] == "browser"]
     relay = [e for e in requests.values() if e["channel"] == "relay"]
-    confirmed = set(responses) | {e["request"] for e in events if e["event"] in ("upstream", "write-upstream")}
+    confirmed = set(responses) | {e["request"] for e in events
+                                  if e["event"] in ("upstream", "write-upstream", "source-upstream")}
     puts = [e for e in requests.values() if e["method"] == "PUT"]
     counts = {name: sum(e["event"] == name for e in events)
               for name in ("service", "response", "upstream", "write-upstream", "release", "injection", "state",
@@ -806,6 +816,16 @@ def check_capture(raw, key, probe, params, result, *, site=None):
                   first_error=events[-1]["first_error"])
     # These are counts from this capture, independent of the frozen inventory and verdict.
     counts.update(checkpoints=0, groups=0, states=0, supplement=None, injections=0, injected_states=0)
+    if "number" in params and params.get("race") == "candidate":
+        from .interaction import recheck_limit
+        checks = {e["request"] for e in events if e["event"] == "source-read"}
+        counts.update(source_recheck_limit=recheck_limit(params), source_rechecks=len(checks),
+                      source_recheck_bytes=sum(e["size"] for e in events if e["event"] == "source-upstream"),
+                      source_received_bytes=sum(e["size"] for e in events
+                                                if e["event"] == "body" and e["request"] in checks),
+                      browser_candidates=sum(e["path"] == CANDIDATES for e in browser),
+                      extra_candidate_attempts=sum(e.get("reason") == "extra-candidate"
+                                                   for e in events if e["event"] == "error"))
     if "failure" in result:
         return counts
     require(not counts["unconfirmed"], "unconfirmed-service-request")

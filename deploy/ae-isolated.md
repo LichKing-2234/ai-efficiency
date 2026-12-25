@@ -298,6 +298,8 @@ step_digest = expectation(definition=d, predicates=packet)
 - `.inside-x`、`.inside-y` 各自核控件边缘是否在该轴的实测视口内。选定横向关系不会替纵向指定预期。原流保留控件盒、标题、截断、列表滚动和输入焦点，不加尺寸容差。`.focus=listbox` 须有同帧列表、实际活动元素等于列表的 `signals.list_focus`，以及与焦点一致的 `signals.list_owner` 控件名和标签。列表存在、选项高亮和搜索框聚焦分别记录，不能代替实际列表焦点。
 - 同帧按文档顺序核选项名称、显示、盒、表面、文字和控件明细。隐藏节点可没有布局盒，可见节点缺盒、配对属性冲突或同一触发器展开属性不符均阻断。完整但显示错误、被遮挡或禁用的控件仍可产生业务差异。末次保存分开复核 PUT、直接 GET、数据库和刷新读回。
 
+- 编号浏览器步骤在每次已核导航完成后安装一次原生事件监听。同一文档内，`dom.node` 是正整数，来自按元素分配的 `WeakMap`。`tag` 必须非空且随该编号保持不变。记录批次、动作、收件、滚动和收起都不重置编号。相同标签的新元素可以领取新编号。离页或关闭后不接收该文档的输入，重入须有各自的导航、文档请求、响应和完成记录，才允许重用编号。采集先留整批，首次和重开均按 [input_documents](isolated/observations.py) 从原流核对，失败前缀也不允许身份冲突。
+
 #### 显示、滚动与实际命中
 
 [同帧读取](isolated/browser.py) 依次记录 DOM 成员、样式、原始边界、裁切链和命中。`signals.details[i][9]` 对应 `boxes[i]` 和 `surfaces[i]`，含部门节点顺序号或 null、由内到外的裁切祖先、裁切后四个象限中心是否命中自身或后代、`getBoundingClientRect()` 的 left、top、right、bottom 十进制原值字符串。保留原控件中心的独立命中。无正面积交集时没有象限读数。相矛盾的命中、测量缺项、裁切所属列表或向外取整框不符均拒绝。重算按原值交叉核对整数边界和视口，`edge_offsets` 依左上右下保留向外为正的差值。横纵分别严格判定，亚像素越界也不舍入放过。
@@ -314,6 +316,18 @@ step_digest = expectation(definition=d, predicates=packet)
 
 - `window/obsolete.condition` 区分新请求仍被扣留（`held`）、已送达并展示（`presented`）和已送达但展示待证（`awaiting-paint`）。`window/obsolete.effect` 可分别预先比较原有展示受到保护（`preserved`）和新代有独立来源的延迟呈现（`deferred`）。仅后者可解释与新代完整结果相符、没有独立冲突的加载收尾和分页消失。两项可事前单列留证，不能代替两个必判关系。
 - 目击已展示的新结果撤回时记 `regressed`，即使随后恢复也保留差异。旧结果或提前出现的新结果等冲突记 `conflict`。只有相同外观却缺乏对应来源、同批移除后恢复未见中间画面、无法解释的变化或未证露出，均不得推出无影响。`unproven` 和 null 不能编译为合格预期。结论只及实际收件和记录到的现象，不证明具体 JavaScript 写入者、不可见的同值写入或未采到的瞬间。
+
+- `window/obsolete.waiting` 在旧代先收时，从旧代放行前末次读数核到新代放行前，包括下次放行前已排空的变化批次。已经露出且持续可见记 `retained`，中途才出现记 `late`，明确提前消失记 `withdrawn`，从未确认或证据不足记 `unproven`。新代先收时记 `released`。有证撤回使 `.effect=regressed` 且 `.unaffected=false`。始终未见不能证明未受影响，迟显本身也不能证明旧代写入。等待关系可事前单列留证，整窗影响和末帧展示仍必判。
+
+#### 审批失败和应用自主核源
+
+[candidate_errors](isolated/predicates.py) 从末次发出前后的状态起，按实收顺序检查候选失败。原态 `signals.candidate_alert` 是选择框紧邻告警在 `signals.alerts` 中的下标或 null，和空提示、诊断、全页错误分开。重算核同帧位置、实际露出、文本、目标、控件状态、上游成员与受控失败正文。每个 issued、release-i、settled 和 deliver 点可事前分别绑定 `error/<点>.effect` 与 `.origin`。前者记录未见、出现、保持、变化或消失，后者只在当代是唯一可归的失败时记 `current`。多代同形失败无法由相邻文本或最后一次送达认定写者。目标尚未失败却出现可核的候选错误、已见错误跨过旧代送达后消失，均保留冲突。无法区分的变化保留未证。`window/candidate-error.consistent` 和逐次目标、资格、诊断等原比较仍为必核项。
+
+同版 [read_actions](isolated/directory.py) 返回按稳定键列出的 `source_recheck_limits`。180 组中只有最后发出的候选代受控为错误的组有一次可选当代核源额度，其余为零。事前按此上界核预算，不增原总限额，也不要求应用一定发出。`generation/g.source-reads` 的 g 是最后发出代次，可单列留证。首次和重开均按 [recheck_origin](isolated/interaction.py) 及 [source_recheck](isolated/observations.py) 核对。
+
+1. 只接收应用自身在同一审批文档、原来源和部门的当代受控 503 释放后、相应状态取样前发出的既有无参数配置 GET。核对主帧、原请求、所有扣留、放行前缀和游标，不用部门相同或时间重叠证明代次。观察端不发 GET。没有受控失败收件依据、已做面板输入、跨代、重试、越界或超额即停。
+2. 原 `service` 保留实际时序。`source-read` 绑定文档、父请求、放行事件、发出下标、放行位次、来源、部门和请求类型。若回调交错，仅等已在读的父响应关联收件。`source-upstream` 与浏览器 `response/body` 分别留证，核同一正文、来源及未变配置行。许可窗口约束请求与关联，不禁止已经发出的正文在关闭前正常收齐。
+3. `counts` 分列 `source_recheck_limit source_rechecks source_recheck_bytes source_received_bytes browser_candidates extra_candidate_attempts`。核源仍计入原浏览器 API 和配置读取总数。候选请求须有逐次发出许可。额外候选尝试单列并停止转发，不能替代原定收件，也不按多一次尝试推定产品失败。展开、分段滚动或收回引入流量仍停止。
 
 #### 同次收件内的候选观察
 
@@ -350,13 +364,39 @@ step_digest = expectation(definition=d, predicates=packet)
 
 角色和标识按 [Symbols](isolated/business.py) 映射。来源是 `A B`，用户是 `rep peer second other admin`，部门按排序位生成 `D`、`P`、`N`、`raw` 和 `altP`、`altN`。同名保留不同外部 ID 和完整路径。根名与自身路径相同，归入路径。成员、邮箱与生成标记有独立标识。对照公开语言资源区分占位、空态、加载、候选失败、受控错误与代表标记。原文另存，无法识别的文本只归为 `other`，不能据此证明某个指定文案或未绑定控件符合要求。
 
-核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name, record_only=approved_scope)`。先校验单份完整事件、实际动作和回包，再重算全体关系。返回 `actual checks record_only recorded unproven vector events projection values`。`unproven` 单列比较中尚未确证的关系，不能据此匹配合格预期。`actual` 按上述同一算法使用实际比较值，`recorded` 另存只留证关系的实际值。`vector`、`events` 和 `projection` 分别是完整向量、逐行原流字节和诊断投影 `values` 的摘要。首次封存在 `business` 原件。重开、前序核查、红绿与恢复对照均按本项原先冻结的范围从原流再算。手工传给复算函数的范围不能变更已受理的绑定。
+核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name, record_only=approved_scope)`。先校验单份完整事件、实际动作和回包，再重算全体关系。返回 `actual checks record_only recorded unproven incompatible vector events projection values`。`unproven` 单列所选比较中缺归属或无法确证的关系。`incompatible` 单列已确认且与公开允许值均不符的关系。这两个列表可以同时非空。`actual` 是实际比较包的诊断摘要，`recorded` 另存只留证关系的实际值。`vector`、`events` 和 `projection` 分别是完整向量、逐行原流字节和诊断投影 `values` 的摘要。首次封存在 `business` 原件。重开、前序核查、红绿与恢复对照均按本项原先冻结的范围从原流再算。手工传给复算函数的范围不能变更已受理的绑定。
 
-独立核验方另可调用 `judge(definition=d, predicates=packet, frozen=anchored_digest, raw=events_bytes, key=request_key, result=response, site=local_name)`。它先核判据包与原先受理的摘要一致，从原流重算上述各项，另给出 `frozen matched differences`。差异按关系名列出。调用者须从先前独立保管的原件取得摘要、请求、角色和现场身份，不能以自报摘要证明预先冻结。实测端不读取判据包。原控制器继续按已冻结摘要结算，完整业务偏差记失败，来源冲突、未确认、缺证、越权保持未知或阻断。不可重发、拼接或用事后预期补测。
+独立核验方可调用 `judge(definition=d, predicates=packet, frozen=anchored_digest, raw=events_bytes, key=request_key, result=response, site=local_name)`。它先核判据包与先前摘要一致，从原流重算上述各项，另给出 `frozen matched differences confirmed_differences verdict`。`differences` 包含未证差异，只有剔除未证后的 `confirmed_differences` 能证明业务失配。若有已证失配，独判为 `failed` 并列保留未证。其余依次为未证 `unknown` 和全部匹配 `passed`。该纯函数不证明调用者所给摘要来自原套件，同单核销还须以下绑定。
 
 同参数的 `observations_for` 只读展开动作、DOM、状态、请求索引、响应正文、受控收发和 DB 原件。附加同一候选请求已核封的 `facts` 才从前后见证重核服务端写入，否则 `writes=None`。完整绑定仍须经过 `verify` 的原持有端复核。普通输入不能签发权限、充当服务端见证或为测量评分。
 
 独立方先核角色和生成规则、控件定位、旧镜像索引与平台子摘要、恢复配置、当单授权、目标版本及就绪格式。实际 ID、代次标记、响应和 DB 变化在本单产生后对照原件。已知页面的加载段位于列表内的段落，错误段有命名控件。原流保留列表消息、可见性、警告和候选选择器后继文本。缺少稳定标识时保留原读数，不能推定某个未知加载控件存在或不存在。入口两个版本响应须同源并匹配该阶段运行记录。上述原件不替代授权、独验或真实部署。
+
+#### 首次结算与同单独立复核
+
+编号候选实测只读操作和已冻结的比较范围。看不到预期不影响正常观察。原流完整、所有必核关系可判时，`field.measurement` 交 `observed` 和实际指纹，由 v1 对照原预期。若原流自洽但必核关系未证，或仅收到自洽的失败前缀，封存 `measurement-incomplete`，交 `unknown`、`actual=null`。保留原件与实际计数，禁止拿局部摘要结算。原件冲突或操作结局不明仍按原操作对账，不能补成一次完成的测量。
+
+独立保管方在原 v1 唯一一次 `finish` 落盘且锁已释放后，使用同版 [settlement](isolated/settlement.py) 接口。公开准备模式的输入为原 `measure` 的 `FieldJob`、预先冻结的独立主体摘要、保管方已有的仓外专属绝对目录（0700，与订单分离）、该步事前判据包和此次 `finish` 头。受托宿主须先认证独立身份并独立保存头与回执，摘要不能替代授权。
+
+~~~python
+from isolated import settlement
+
+inputs = dict(job=original_job, inspector=inspector_digest, custody=private_directory,
+              predicates=original_packet, finish=finish_head)
+first = settlement.seal(**inputs)  # 仅首次，另存 first["anchor"]
+checked = settlement.reopen(**inputs, anchor=held_anchor)  # 重开只读
+~~~
+
+两条路径都核工具四值、原单、验物链接、套件、实例、请求、原流、各项摘要和 v1 中连续的 claim 与 finish。判据必须与该步 `expect` 相符。首次按请求排他写一份私有 0600 原件。重开从所有原件重新计算，核对独立保管的摘要和逐字节内容。返回 `{anchor, record}`，`record` 不含预期值。原件缺失、判据改动、实例错配或停因冲突均阻断，不补写、不二次 finish。
+
+| 同单读取 | 机器可判内容 |
+| --- | --- |
+| `status v1` | v1 的结算和原回执。必核未证时 v1 维持 unknown，即使别的关系确证失败。 |
+| `verdict confirmed_differences unproven unobserved` | 独立结论及逐关系差异。自洽的失败前缀仅列未采完整、首错及原证，不替缺失操作数打分。 |
+| `request operation original claim finish step instance frozen scope originals` | 同单身份、原请求、原证索引和原摘要。另列 `counts` 与 `denominators`，不从已有观测改分母。 |
+| `write reasons must_stop replay` | 写入另核原见证。未决写与采集缺口分列。已证失败或未证均须停，混合时并列停因。此接口永不授权重放或后继动作。 |
+
+现有 [工作流](delivery/workflow.py) 在 v1 记 unknown 后以 `non-replayable` 停止，不能等到后续独验动作才取证。停止分支没有自动调用独立保管方的回调。受托方须在首次停止和重开时分别执行上述独立核对。未取得独立结算、锚或任一对应原件时保持未齐、禁止继续。没有原操作终态或没有对应 finish 时只查原操作，不能据此推断是否写入。实测、实施和控制器均不取得独立判据包。
 
 ### 历史探针
 
@@ -406,6 +446,16 @@ step_digest = expectation(definition=d, predicates=packet)
 当前公开准备路径禁止续领或拼接中断观察。以下限制只用于历史版本。仅限已知失败、原事件完整、确认无写入且与预期不符的直接 API 读，才能由不同角色另行核准一次 `resume-read`。原步骤和续领步骤分别保管，不改变原结果。未知、超时、原件缺失、未派发、浏览器或任何写均不能续领。未经授权的操作标为未执行，缺原件或独立结论标为未判定。本机准入和现场观测均不能证明生产实拉、人工批准、业务通过或发布授权。
 
 ## 定向离线复现
+
+以下命名样本按合成原流核输入身份、应用核源、逐点差异、v1 停止、独立绑定和重开。订单、授权及设备边界用测试替身，单独的验物测试核原套件链接。离线样本不签发或消费现场许可。
+
+~~~sh
+python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest.main(module=None,verbosity=2)' \
+  test_delivery_isolated_session.Reopen.test_precommitted_cross_frame_and_usable_sets_match_the_same_original_on_reopen \
+  test_delivery_isolated_session.Reopen.test_wait_error_and_app_source_under_the_same_frozen_scope_on_reopen \
+  test_delivery_isolated_session.Reopen.test_settlement_does_not_infer_a_failed_capture_from_a_missing_write \
+  test_delivery_isolated_field.V2Lineage.test_independent_reader_reopens_the_original_inspection_and_suite
+~~~
 
 从仓库根运行以下两个测试类，只核发行依赖、启动参数、空白环境和恢复收口。它们使用临时合成输入与进程替身，阻断子进程和网络套接字，不接触真实引擎。
 

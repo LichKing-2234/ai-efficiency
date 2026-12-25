@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from delivery.common import canonical, decode, fields, require
 from . import interaction as ui, probe as a
-from .browser import tracked_query
+from .browser import current_config, input_node, tracked_query
 
 
 def rows(events, kind):
@@ -318,7 +318,7 @@ def _layout(state):
 
 def signals(state):
     value = fields(state["signals"], "details page_ms x y list list_owner list_focus active options messages "
-                   "alerts diagnostic approver following members loading message_nodes panel empty watch hints")
+                   "alerts candidate_alert diagnostic approver following members loading message_nodes panel empty watch hints")
     details = value["details"]
     require(type(value["page_ms"]) is int and value["page_ms"] > 0 and optional_text(value["active"])
             and all(type(value[k]) in (int, float) for k in ("x", "y"))
@@ -401,6 +401,16 @@ def signals(state):
                 "conflicting-directory-hint")
     require(all(not row[0].startswith("notice-") or i in indices for i, (row, _, _) in enumerate(controls)),
             "orphan-directory-hint")
+    # Both reads use the same [role=alert] order. The legacy text list omits
+    # nodes with no layout box, not nodes that happen to be clipped.
+    alerts, adjacent = value["alerts"], value["candidate_alert"]
+    offset = len(value["messages"])
+    require([line[2] for j, line in enumerate(alerts) if slots[offset+j] is not None][:25] == state["errors"]
+            and (adjacent is None or type(adjacent) is int and 0 <= adjacent < len(alerts)
+                 and picker is not None and value["following"] is None
+                 and alerts[adjacent][0] != "quota-reset-unmatched-representatives"
+                 and (slots[offset+adjacent] is None or slots.count(slots[offset+adjacent]) == 1)),
+            "conflicting-directory-alert")
     geometry = layout(state)
     boxes = [(geometry[i][0], b[0], s[1] == "visible") for i, (b, s, _) in enumerate(controls) if option(b[0])]
     texts = []
@@ -490,6 +500,31 @@ def shape(state, params):
                     for s, b in zip(state["surfaces"], state["boxes"])),
             "missing-directory-dom")
     signals(state)
+
+
+def input_documents(events, responses, params):
+    """Match the collector's document lifetime, including late and cross-action focus events."""
+    nodes = pending = request = None
+    opened = 0
+    for row in events:
+        kind = row["event"]
+        point = row.get("point")
+        if kind == "wait" and point in ("navigate", "revisit"):
+            require(pending is None and point == ("revisit" if opened else "navigate")
+                    and opened < {12: 3, 210: 2}.get(params["number"], 1), "wrong-input-navigation")
+            pending, request, nodes = point, None, None
+        elif kind == "service" and "document" in row:
+            require(pending is not None and request is None, "wrong-input-document")
+            request = row["seq"]
+        elif kind == "resume" and point in ("navigate", "revisit"):
+            require(pending == point and request in responses and responses[request]["seq"] < row["seq"],
+                    "missing-input-document")
+            opened += 1
+            nodes, pending = {}, None
+        elif kind == "closed" or kind == "view" and row.get("name") == "leave":
+            nodes = None
+        elif kind == "dom":
+            require(nodes is not None and input_node(nodes, row), "wrong-document-input-node")
 
 
 def interaction(step, sample, p, cat, db, previous):
@@ -677,7 +712,35 @@ def walk(events, p, cat, data, start, finish):
     return actions
 
 
-def inspections(events, params, cat, sample):
+def source_recheck(events, params, cat, sample, db):
+    """Re-derive one optional application recheck, never an inspector's request."""
+    issued = one([r for r in rows(sample, "state") if r["point"] == "issued"], "state")
+    calls = rows(sample, "service")
+    last_request = rows(events, "upstream")[-1]["request"]
+    following = [r for r in rows(events, "service") if r["channel"] == "browser"
+                 and (r["seq"] > issued["seq"] or r["path"] == a.CONFIGS and r["seq"] > last_request)]
+    markers = rows(events, "source-read")
+    upstream = rows(events, "source-upstream")
+    require(calls == following and len(calls) == len(markers) == len(upstream) <= ui.recheck_limit(params),
+            "unbound-panel-event")
+    if not calls:
+        return
+    call, marker, origin = calls[0], markers[0], upstream[0]
+    rid = call["seq"]
+    cursor = ui.recheck_origin(events[:rid-1], params, cat, db["source"])
+    require(cursor and marker["resource"] in ("xhr", "fetch") and marker["request"] == origin["request"] == rid
+            and canonical({k: marker[k] for k in cursor}) == canonical(cursor), "wrong-source-cursor")
+    receipt = one([r for r in rows(events, "delivery") if r["request"] == cursor["parent"]], "delivery")
+    anchor = one([r for r in rows(sample, "state") if r["point"] == "release-"+str(cursor["index"])], "state")
+    # Only the request and its parent marker must occur inside the release
+    # window. The asynchronous body task can drain until the browser closes.
+    body = one([r for r in rows(events, "body") if r["request"] == rid], "body")
+    require(receipt["failed"] is False and receipt["seq"] < marker["seq"] < anchor["seq"]
+            and current_config(a, decode(body["body"].encode()), db), "changed-failure-source")
+
+
+def inspections(events, params, cat, sample, db):
+    source_recheck(events, params, cat, sample, db)
     accounted = set()
     for anchor in rows(sample, "state"):
         if not anchor["point"].startswith("release-"):
@@ -708,7 +771,6 @@ def inspections(events, params, cat, sample):
             accounted.update(range(pos+1, after+2))
             pos = segment["seq"]
     require(all(r["seq"] in accounted for r in rows(events, "panel"))
-            and not rows(sample, "service")
             and all(r["seq"] in accounted or r["input_type"] in ("focusin", "focusout") for r in rows(sample, "dom")),
             "unbound-panel-event")
 
@@ -908,5 +970,7 @@ def observation(events, probe, params, cat, requests, responses, result):
         shape(view["state"], params)
     history(events, params)
     if params.get("race") == "candidate":
-        inspections(events, params, cat, actions["deliver"][0])
+        require([r["seq"] for r in browser if r["path"] == a.CANDIDATES] ==
+                [r["request"] for r in rows(events, "upstream")], "unattributed-candidate-request")
+        inspections(events, params, cat, actions["deliver"][0], data[0])
     require(canonical(result["vector"]) == canonical(a.project_capture(events, params)), "changed-directory-vector")

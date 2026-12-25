@@ -14,7 +14,7 @@ ENDPOINTS = {probe.ME: "me", probe.CONFIGS: "configs", probe.CANDIDATES: "candid
              probe.OPTIONS: "options", probe.LEGACY: "legacy", probe.NOTIFY: "notifications",
              probe.VERSION: "version", probe.READY: "ready"}
 VIEW = ("section legacy label controls options option_layout selected members choices available candidates rows diagnostic errors error "
-        "pager next save expanded query overflow focus approver notices listbox active loading held content edge_offsets empty presented inspection trail received exposure selected_member")
+        "pager next save expanded query overflow focus approver notices candidate_alert listbox active loading held content edge_offsets empty presented inspection trail received exposure selected_member")
 COPY = {
     "placeholder": ("Select department", "选择部门"),
     "unselected": ("Department", "部门"),
@@ -376,6 +376,10 @@ class Symbols:
                     if slot is not None and exposure[slot] == "unproven":
                         shown = None
                     notices.append([name, self.control(line[0]), shown, self.displayed(line[2])])
+        adjacent = signals["candidate_alert"]
+        if adjacent is not None:
+            adjacent += len(signals["messages"])
+            content["candidate_alert"] = fingerprint(signals["alerts"][signals["candidate_alert"]][2])
         hints = signals["empty"]
         empty = None
         if hints:
@@ -410,7 +414,7 @@ class Symbols:
                     query=self.value(data["query"]), overflow=data["scroll"] > data["width"],
                     focus=[self.control(data["focused"]), data["focused_next"], data["focused_tag"], signals["list_focus"]],
                     approver=signals["approver"] if picker is None else [geometry[picker][1], controls[picker][1]],
-                    notices=notices, active=self.control(signals["active"]),
+                    notices=notices, candidate_alert=adjacent, active=self.control(signals["active"]),
                     listbox=signals["list"][-1] if signals["list"] else None,
                     loading=rules.observed_any(notices[i][2] for i in signals["loading"]), held=held, content=content)
 
@@ -608,6 +612,7 @@ def observations_for(*, definition, raw, key, result, site, facts=None):
         writes = after["data"]["ingress"][len(before["data"]["ingress"]):]
     return dict(api=api, requests=requests, replies=replies, database=db, writes=writes,
                 actions=rows(events, "action"), dom=rows(events, "dom"),
+                source_rechecks=[r for r in events if r["event"] in ("source-read", "source-upstream")],
                 frames=[r for r in events if r["event"] in ("view", "state", "panel")], timeline=list(window_frames(events)),
                 controlled=[r for r in events if r["event"] in ("upstream", "alter", "release", "delivery")])
 
@@ -625,11 +630,15 @@ def recompute(*, definition, raw, key, result, site, record_only=None):
         complete = rules.relations(definition["parameters"], values)
         require(complete.keys() == schema["checks"].keys(), "incomplete-business-relations")
         checks = {k: v for k, v in complete.items() if k not in excluded}
-        # Out-of-domain observations are real product differences. Never compile
-        # them as an expectation or discard the underlying vector.
+        # Only a value outside every admissible choice is a definite mismatch
+        # without access to the inspector's packet. Preserve both lists if a
+        # different relation could not be established from the same original.
+        unproven = {k for k, v in checks.items() if v in (None, "unproven", "unknown")}
+        incompatible = [k for k, v in checks.items() if k not in unproven and not any(
+            type(value) is type(v) and v == value for value in schema["checks"][k])]
         return dict(actual=fingerprint(packet(definition, checks, record_only)), vector=fingerprint(result["vector"]),
                     events=sha256(raw), projection=fingerprint(values), values=values, checks=checks,
-                    unproven=sorted(k for k, v in checks.items() if v in (None, "unproven", "unknown")),
+                    unproven=sorted(unproven), incompatible=sorted(incompatible),
                     record_only=scope_copy(record_only), recorded={k: complete[k] for k in sorted(excluded)})
     except (ValueError, TypeError, IndexError, KeyError, AttributeError, RecursionError):
         raise Blocked("incomplete-business-observation") from None
@@ -642,7 +651,10 @@ def judge(*, definition, predicates, frozen, raw, key, result, site):
                       record_only=predicates["record_only"])
     differences = [k for k, v in predicates["checks"].items() if canonical(v) != canonical(proof["checks"][k])]
     require((not differences) == (proof["actual"] == frozen), "inconsistent-business-comparison")
-    return dict(frozen=frozen, differences=sorted(differences), matched=not differences, **proof)
+    confirmed = sorted(set(differences) - set(proof["unproven"]))
+    verdict = "failed" if confirmed else "unknown" if proof["unproven"] else "passed"
+    return dict(frozen=frozen, differences=sorted(differences), confirmed_differences=confirmed,
+                matched=verdict == "passed", verdict=verdict, **proof)
 
 
 def confirmed(ctx, facts, name, params, key, *, prefix="", collect=False, purpose=None):

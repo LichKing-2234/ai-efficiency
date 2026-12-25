@@ -4,7 +4,7 @@ import re
 from delivery.common import Blocked, canonical, decode, digest, fields, fingerprint, identifier, require, sha256
 from delivery.flow import LIMIT
 
-from . import frozen, matrix, scenarios
+from . import frozen, interaction, matrix, scenarios
 
 ROWS = "inputs-210.jsonl"
 ROLES = "roles-inputs.json"
@@ -248,7 +248,9 @@ def read_actions(*, originals, references_by_name):
         require(index == len(states) and frozen.ordered([r["stable_id"] for r in items]) == pins["stable_ids_210"]
                 and frozen.ordered([r["logical_key"] for r in items]) == pins["logical_keys_210"],
                 "wrong-directory-items")
-        return dict(definitions=definitions, listing=listing, observed=None, pins=pins,
+        limits = {d["stable_id"]: interaction.recheck_limit(d["parameters"]) for d in definitions
+                  if d["parameters"].get("race") == "candidate"}
+        return dict(definitions=definitions, listing=listing, observed=None, pins=pins, source_recheck_limits=limits,
                     program=fingerprint(dict(definitions=definitions, references=references_by_name)))
     except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
         raise Blocked("invalid-directory-input") from None

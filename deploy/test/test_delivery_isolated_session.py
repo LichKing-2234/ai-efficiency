@@ -1,4 +1,5 @@
 """One synthetic source stream behind the real write-once store, collector and reducers."""
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -6,13 +7,15 @@ from unittest.mock import patch
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_directory as sample
-from test_delivery_isolated_observations import Stream, SITE, VERSION, raw, ui
+from test_delivery_isolated_observations import RecheckingStream, Stream, SITE, VERSION, raw, ui
 from test_delivery_isolated_catalog import model
 from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
-from isolated import actions, business, directory, field, policy, preparation, store
+from delivery.journal import locked
+from delivery.local_acceptance import LocalProgress
+from isolated import actions, business, directory, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
-                                             controlled_reply, definition, geometry, inspected_frames, loading_frame,
+                                             controlled_reply, definition, failure_frames, geometry, inspected_frames, loading_frame,
                                              member_frame, move_target, synthetic_entry)
 
 
@@ -296,7 +299,7 @@ class Reopen(unit.Offline):
                     self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
 
     def test_loading_and_member_originals_reopen_without_new_measurement(self):
-        for n, issue in ((13, "loading"), (14, "missing"), (23, "wrong-index"),
+        for n, issue in ((13, "loading"), (13, "unproved-source"), (14, "missing"), (23, "wrong-index"),
                          (25, "hidden"), (25, "contradiction"), (25, "usable")):
             with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
                     patch.object(field, "directory_step", return_value=dict(number=n)):
@@ -304,6 +307,9 @@ class Reopen(unit.Offline):
                 self.calls, self.originals = [], {}
 
                 def amend(s):
+                    if issue == "loading":
+                        # The transition alone is not evidence of a complete window.
+                        controlled_frames(s)["view:open"]["open"] = "true"
                     if n == 25:
                         frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["name"] == "approver")
                         member_frame(s, frame, shown=issue == "usable", hit=issue == "usable")
@@ -320,7 +326,11 @@ class Reopen(unit.Offline):
 
                 self.amend_frame = amend
                 job = self.job(n)
-                reply = field.perform(job)
+                if issue == "loading":
+                    with patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+                        reply = field.perform(job)
+                else:
+                    reply = field.perform(job)
                 facts = store.Facts(self.root, job.accepted["request"]).load()
                 field.wait(job, 1)
                 self.assertEqual(field.original(job), reply)
@@ -333,6 +343,15 @@ class Reopen(unit.Offline):
                 if issue in ("missing", "wrong-index", "contradiction"):
                     self.assertEqual(reply["outcome"], "unknown", reply)
                     self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
+                elif issue == "unproved-source":
+                    self.assertEqual(reply["data"]["outcome"], "unknown")
+                    self.assertIsNone(reply["data"]["actual"])
+                    self.assertIn("measurement-incomplete", facts.index)
+                    self.assertNotIn("measurement-proof", facts.index)
+                    proof = facts.get("business")
+                    self.assertIn("window/obsolete.unaffected", proof["unproven"])
+                    self.assertIn("generation/1.upstream", proof["incompatible"])
+                    self.assertEqual(proof["checks"]["change/release-1.loading"], "on-off")
                 else:
                     self.assertEqual(reply["data"].get("outcome"), "observed", reply)
                     checks = facts.get("business")["checks"]
@@ -340,14 +359,17 @@ class Reopen(unit.Offline):
                         self.assertIs(checks["view/3:approver.choices"], issue == "usable")
                     else:
                         self.assertEqual(checks["change/release-1.loading"], "on-off")
+                        self.assertEqual(facts.get("business")["unproven"], [])
+                        self.assertEqual(facts.get("business")["incompatible"], [])
 
     def test_precommitted_cross_frame_and_usable_sets_match_the_same_original_on_reopen(self):
-        for n, issue in ((13, "plain"), (14, "stale"), (13, "missing"), (30, "plain"),
+        for n, issue in ((13, "plain"), (14, "late-loading"), (13, "missing"), (30, "plain"),
                          (39, "plain"), (30, "covered"), (39, "covered"), (39, "conflict"),
                          (30, "retained"), (39, "retained"), (39, "missing-hit"),
                          (13, "zero"), (14, "outside"), (13, "restore"), (13, "move"), (14, "partial"),
                          (13, "bounds"), (14, "lost-history"), (48, "inspected"), (183, "inspected"),
-                         (48, "cross-release"), (48, "wrong-focus"), (48, "wheel-input")):
+                         (48, "cross-release"), (48, "wrong-focus"), (48, "wheel-input"),
+                         (48, "alias"), (183, "alias"), (48, "earlier-action")):
             with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
                     patch.object(field, "directory_step", return_value=dict(number=n)), \
                     patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
@@ -363,7 +385,8 @@ class Reopen(unit.Offline):
                 expected = business.expectation(definition=d, predicates=spec)
 
                 def amend(s):
-                    frames = inspected_frames(s) if n in (48, 183) else controlled_frames(s)
+                    frames = (inspected_frames(s) if n in (48, 183) else
+                              controlled_frames(s, waiting=issue != "late-loading"))
                     if issue in ("zero", "outside", "move", "partial"):
                         move_target(frames["view:deliver"], issue)
                     elif issue == "restore":
@@ -378,7 +401,12 @@ class Reopen(unit.Offline):
                         s.row("panel")["state"]["signals"]["panel"]["focus"] = "body"
                     elif issue == "wheel-input":
                         next(e for e in s.rows if e.get("input_type") == "wheel")["delta"] *= -1
-                    elif issue == "stale":
+                    elif issue in ("alias", "earlier-action"):
+                        escape = next(e for e in s.rows if e.get("key") == "Escape")
+                        down = next(e for e in s.rows if e.get("input_type") == "pointerdown")
+                        self.assertEqual((down["tag"], escape["tag"]), ("DIV", "INPUT"))
+                        escape["node"] = (down if issue == "alias" else s.row("dom"))["node"]
+                    elif issue == "late-loading":
                         loading_frame(frames["release-0"])
                     elif issue == "missing":
                         del frames["release-1"]["signals"]["loading"]
@@ -403,13 +431,25 @@ class Reopen(unit.Offline):
                 self.assertEqual(self.audit["database"]["writes"], [])
                 self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
                 if issue in ("missing", "conflict", "missing-hit", "bounds", "lost-history",
-                             "cross-release", "wrong-focus", "wheel-input"):
+                             "cross-release", "wrong-focus", "wheel-input", "alias", "earlier-action"):
                     self.assertEqual(reply["outcome"], "unknown")
                     self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
+                    if issue in ("alias", "earlier-action"):
+                        with self.assertRaisesRegex(Blocked, "wrong-document-input-node"):
+                            business.judge(definition=d, predicates=spec, frozen=expected, key=facts.key[7:],
+                                           raw=facts.raw("events"), result=facts.get("response"), site=SITE)
                     continue
-                self.assertEqual(reply["data"]["outcome"], "observed")
                 inspection = business.judge(definition=d, predicates=spec, frozen=expected, key=facts.key[7:],
                                             raw=facts.raw("events"), result=facts.get("response"), site=SITE)
+                if issue == "late-loading":
+                    self.assertEqual(reply["data"]["outcome"], "unknown")
+                    self.assertIsNone(reply["data"]["actual"])
+                    self.assertEqual(inspection["differences"], ["window/obsolete.unaffected"])
+                    self.assertEqual(inspection["recorded"]["window/obsolete.waiting"], "late")
+                    self.assertEqual(inspection["checks"], facts.get("business")["checks"])
+                    self.assertEqual(inspection["verdict"], "unknown")
+                    continue
+                self.assertEqual(reply["data"]["outcome"], "observed")
                 self.assertEqual(inspection["actual"], reply["data"]["actual"])
                 self.assertIs(inspection["matched"], issue in ("plain", "retained", "move", "partial", "inspected"))
                 if issue in ("zero", "outside", "restore", "move", "partial"):
@@ -421,8 +461,290 @@ class Reopen(unit.Offline):
                 if issue == "retained":
                     self.assertEqual(inspection["recorded"]["presentation/release-1.available"], "empty")
                     self.assertEqual(inspection["checks"]["presentation/release-1.choices"], "current")
-                if issue == "stale":
-                    self.assertEqual(inspection["differences"], ["window/obsolete.unaffected"])
+
+    def settle_read(self, facts, expected, reply, outcome):
+        """Replay the existing pure P0 finish reducer with no live journal or permission."""
+        data = reply["data"]
+        claim = facts.get("measurement")["claim"]
+        self.assertEqual(claim["mode"], "read")
+        for replay in (False, True):
+            progress = Progress.__new__(Progress)
+            progress.pending = dict(claim, expect=expected)
+            progress.facts, progress.originals, progress.spent = set(), set(), set()
+            progress.results, progress.completed, progress.approved, progress.written = {}, {}, {}, set()
+            progress.failures = progress.withheld = progress.position = 0
+            progress.instance = claim["instance"]
+            progress.steps = [(claim["case"], dict(id=claim["step"], mode="read", expect=expected))]
+            progress.stop = progress.conflict = progress.admitting = None
+            progress.plan = {}
+            if replay:
+                progress.apply(dict(action="finish", at=1, data=decode(canonical(data))))
+            else:
+                progress.finish(data)
+            self.assertEqual(progress.results, {claim["token"]: data})
+            self.assertEqual(progress.position, int(outcome == "passed"))
+            self.assertEqual(progress.failures, int(outcome == "failed"))
+            self.assertEqual(progress.stop and progress.stop["outcome"], None if outcome == "passed" else outcome)
+            with self.assertRaises(Blocked):
+                progress.submit(data)
+            if outcome != "passed":
+                with self.assertRaisesRegex(Blocked, "unsettled-step"):
+                    progress.claim(dict(token=fingerprint("new"), case=claim["case"], step=claim["step"],
+                                        instance={}, write=False))
+            if outcome == "unknown":
+                progress.artifact = dict(image=fingerprint("image"))
+                progress.binding = fingerprint("order")
+                progress.order = {key: fingerprint(key) for key in ("suite", "environment", "fixture")}
+                instance = dict(id=claim["instance"], order=progress.binding, **progress.artifact,
+                                **progress.order, evidence=fingerprint("instance"))
+                progress.instances = {instance["id"]: instance}
+                progress.awaiting_claim = False
+                with self.assertRaisesRegex(Blocked, "non-replayable"):
+                    progress.resume(dict(instance=instance, proof=None))
+
+    def local_claim(self, job, expected):
+        """One disposable v1 case. No issuer, real order, signed receipt, engine or workflow."""
+        task = job.ctx.args
+        case = dict(id=task["case"], steps=[dict(id=task["step"], mode="read", expect=expected)])
+        target = dict(platform="linux/arm64")
+        previous = dict(image=fingerprint("old-image"), evidence=fingerprint("old-origin"))
+        intent = dict(version=1, tool=fingerprint("tool"), target=target, base="a"*40, previous_release=previous)
+        comparison = dict(repo="test", left=0, right=0, base=intent["base"], live="b"*40,
+                          commit_graph="complete", snapshots="complete", covered=True, order=fingerprint(intent),
+                          tool=intent["tool"], target=fingerprint(target), managed_image=previous["image"],
+                          inventory=fingerprint("inventory"), previous_release=fingerprint(previous), source_checked=True)
+        site = dict(local=dict(name=SITE), field=fingerprint("fixture-field"), capacity={})
+        state = store.folder(self.root / "state", create=True)
+        with locked(state / "v1", create=True) as log:
+            log.append("start", dict(run=fingerprint("origin"), comparison=comparison, observed_at=1,
+                                     evidence=fingerprint("start")), at=1)
+            refs = dict(image=fingerprint("image"), environment=fingerprint("env"), fixture=fingerprint("fixture"))
+            order = dict(version=1, tool=intent["tool"], target=target, previous_release=previous, start=log.head,
+                         suite=fingerprint([case]), cases=[case], colima=site, **refs)
+            p = LocalProgress(order, log, planning=True)
+            inputs = dict(live=fingerprint("live"), export=fingerprint("export"))
+            log.append("consume", dict(order=p.binding, challenge=order["start"], facts=[], sources=[], **inputs),
+                       at=2, validate=p.apply)
+            baseline = dict(comparison=dict(comparison, base_left=0), observed_at=2, **inputs,
+                            resources=dict(snapshot=fingerprint("snapshot")))
+            log.append("plan", dict(order=p.binding, baseline=baseline, run=fingerprint("plan")), at=3,
+                       validate=p.apply)
+            log.append("colima-ready", dict(source="colima-inspect", plan=fingerprint(p.plan), order=p.binding,
+                       local=site["local"], platform=target["platform"], running=True, isolated=True,
+                       observed_at=4, evidence=fingerprint("local"), **refs), at=4, validate=p.apply)
+            instance = dict(id=task["instance"], order=p.binding, suite=order["suite"],
+                            evidence=fingerprint("instance"), **refs)
+            claim = p.take(instance, None, None)
+            self.assertEqual(claim["expect"], expected)
+            task["token"] = claim["token"]
+            job.ctx.scope.update(lane=policy.PUBLIC, suite=order["suite"], order=p.binding,
+                                 round=fingerprint("round"), source=dict(tool=intent["tool"]))
+            job.request["v1"] = claim["head"]
+            job.accepted["request"] = fingerprint(job.request)
+            job.repo = self.root / "example"
+            return order, instance
+
+    def independent_read(self, job, frozen, data, spec, alternate, expected, status, gap, failures):
+        order, instance = frozen
+        ledger = self.root / "state" / "v1"
+        with locked(ledger) as log:
+            p = LocalProgress(order, log)
+            p.submit(data)
+            finish = log.head
+        with TemporaryDirectory() as home, patch.object(settlement, "_frozen", return_value=frozen):
+            options = dict(job=job, inspector=self.freeze["inspector"], custody=Path(home).resolve(),
+                           predicates=spec, finish=finish)
+            for alteration in (dict(predicates=alternate), dict(inspector=self.actor),
+                               dict(finish=job.request["v1"]), dict(custody=self.root)):
+                with self.assertRaises(Blocked):
+                    settlement.seal(**dict(options, **alteration))
+            self.assertEqual(list(Path(home).iterdir()), [])
+            with self.assertRaisesRegex(Blocked, "missing-independent-settlement"):
+                settlement.reopen(anchor=fingerprint("missing"), **options)
+            self.assertEqual(list(Path(home).iterdir()), [])
+            first = settlement.seal(**options)
+            record = first["record"]
+            self.assertEqual((record["status"], record["frozen"], record["v1"]), (status, expected, data))
+            self.assertEqual(record["confirmed_differences"], failures)
+            self.assertEqual(record["unproven"], gap)
+            self.assertEqual(record["must_stop"], status != "passed")
+            self.assertEqual(record["replay"], False)
+            self.assertEqual(record["write"], "not-applicable")
+            self.assertEqual(record["verdict"], "failed" if failures else "unknown" if gap else
+                             "unobserved" if status == "unknown" else "passed")
+            self.assertEqual(bool(record["unobserved"]), not gap and status == "unknown")
+            self.assertEqual(record["request"], job.accepted["request"])
+            counts = record["denominators"]
+            self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states", "steps")], [210, 180, 702, 216])
+            if gap and failures:
+                self.assertEqual(record["reasons"], ["business-failure", "unproven"])
+            with self.assertRaisesRegex(Blocked, "isolated-blob-exists"):
+                settlement.seal(**options)
+            self.assertEqual(settlement.reopen(anchor=first["anchor"], **options), first)
+            with self.assertRaisesRegex(Blocked, "changed-business-predicates"):
+                settlement.reopen(anchor=first["anchor"], **dict(options, predicates=alternate))
+            with self.assertRaisesRegex(Blocked, "changed-independent-settlement"):
+                settlement.reopen(anchor=fingerprint("other"), **options)
+            sealed, = Path(home).iterdir()
+            self.assertEqual(sha256(sealed.read_bytes()), first["anchor"])
+            altered = canonical(dict(record, must_stop=not record["must_stop"])) + b"\n"
+            sealed.write_bytes(altered)
+            with self.assertRaisesRegex(Blocked, "changed-independent-settlement"):
+                settlement.reopen(anchor=sha256(altered), **options)
+            with locked(ledger) as log:
+                reopened = LocalProgress(order, log)
+                if status == "unknown":
+                    with self.assertRaisesRegex(Blocked, "non-replayable"):
+                        reopened.change("resume", dict(instance=instance, proof=None))
+                self.assertEqual(log.head, finish)
+                self.assertEqual([e["action"] for e in log.events].count("finish"), 1)
+            self.assertEqual(data, field.original(job)["data"])
+            self.assertEqual(len(self.calls), 1)
+
+    def test_settlement_does_not_infer_a_failed_capture_from_a_missing_write(self):
+        job = self.job(210)
+        job.ctx.scope.update(lane=policy.PUBLIC)
+        job.repo = job.root / "example"
+        with TemporaryDirectory() as home, self.assertRaisesRegex(Blocked, "unresolved-write-operation"):
+            settlement.seal(job=job, custody=Path(home).resolve(), inspector=self.freeze["inspector"],
+                            predicates={}, finish=fingerprint("not-present"))
+        self.assertEqual(self.calls, [])
+
+    def test_wait_error_and_app_source_under_the_same_frozen_scope_on_reopen(self):
+        for n, issue in ((14, "absent"), (14, "retained"), (14, "lost"), (14, "late"),
+                         (32, "plain"), (32, "read"), (38, "premature"), (47, "restored"),
+                         (47, "uncertain"), (209, "old"), (32, "unbound"), (32, "corrupt"),
+                         (38, "origin"), (38, "both"), (38, "difference"), (38, "mixed"), (32, "extra")):
+            cls = RecheckingStream if issue in ("read", "old", "unbound", "corrupt") else Stream
+            with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
+                    patch.object(field, "directory_step", return_value=dict(number=n)), \
+                    patch("test_delivery_isolated_observations.fixture_reply", controlled_reply), \
+                    patch(__name__+".Stream", cls):
+                self.root = Path(scratch).resolve()
+                self.calls, self.originals = [], {}
+                job = self.job(n)
+                step = self.rows[n-1]
+                d = business.definition_for(job.ctx.plan, step["probe"], step["parameters"])
+                spec = controlled_packet(d)
+                if issue in ("origin", "both", "mixed"):
+                    relation = "error/release-1.origin"
+                    spec["record_only"]["relations"].remove(relation)
+                    spec["checks"][relation] = "current"
+                spec["record_only"]["inspector"] = self.freeze["inspector"]
+                self.freeze["retention"][n-1] = spec["record_only"]
+                if issue in ("difference", "mixed"):
+                    spec["checks"]["state/release-1.error"] = False
+                expected = business.expectation(definition=d, predicates=spec)
+                paired = issue in ("origin", "both", "difference", "mixed", "plain", "extra")
+                if paired:
+                    alternative = deepcopy(spec)
+                    alternative["checks"]["state/release-1.error"] = not spec["checks"]["state/release-1.error"]
+                    frozen = self.local_claim(job, expected)
+                if issue == "origin":
+                    # An independent reader can distinguish a known, in-domain
+                    # difference from missing origin. The field cannot read either packet.
+                    other = business.expectation(definition=d, predicates=alternative)
+
+                def amend(s):
+                    if issue == "extra":
+                        cutoff = next(e["seq"] for e in s.rows if e.get("point") == "issued")
+                        s.rows = s.rows[:cutoff]
+                        first = s.emit("error", reason="extra-candidate")
+                        s.emit("error", failure="network", request=first)
+                        s.emit("error", failure="RuntimeError")
+                        s.result = dict(failure="RuntimeError", trace=s.trace, vector={})
+                        s.emit("end", first_error=first, result=fingerprint(s.result), at_ns=10**12)
+                        return
+                    if n == 14:
+                        f = controlled_frames(s, waiting=False)
+                        if issue in ("lost", "retained"):
+                            loading_frame(f["issued"])
+                        if issue in ("retained", "late"):
+                            loading_frame(f["release-0"])
+                    else:
+                        points = {"premature": [0, 1], "uncertain": [0], "old": [2, 1, 0]}.get(issue, [1])
+                        frames = failure_frames(s, *("release-"+str(i) for i in points), "settled", "view:deliver")
+                        if issue == "both":
+                            frames["issued"]["label"] = s.cat.path(3)
+                        if issue == "old":
+                            s.replace("source-read", index=0, parent=s.holds[0][0])
+                        if issue == "unbound":
+                            s.replace("source-read", document=2)
+                        if issue == "corrupt":
+                            s.replace("source-upstream", size=1)
+                    s.reanchor()
+
+                self.amend_frame = amend
+                reply = field.perform(job)
+                facts = store.Facts(self.root, job.accepted["request"]).load()
+                field.wait(job, 1)
+                self.assertEqual(reply, field.original(job))
+                self.assertEqual(reply, field.verify(job))
+                with self.assertRaises(Blocked):
+                    field.perform(job)
+                self.assertEqual(self.calls, [n])
+                self.assertEqual(self.audit["database"]["writes"], [])
+                self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+                inputs = dict(definition=d, key=facts.key[7:], raw=facts.raw("events"),
+                              result=facts.get("response"), site=SITE)
+                if issue in ("old", "unbound", "corrupt"):
+                    self.assertEqual(reply["outcome"], "unknown")
+                    self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
+                    with self.assertRaises(Blocked):
+                        business.judge(predicates=spec, frozen=expected, **inputs)
+                    continue
+                unknown = issue in ("absent", "late", "uncertain", "origin", "both", "mixed", "extra")
+                matched = issue in ("plain", "read", "retained")
+                self.assertEqual(reply["data"]["outcome"], "unknown" if unknown else "observed")
+                self.assertEqual(reply["data"]["actual"] is None, unknown)
+                self.assertEqual("measurement-proof" in facts.index, not unknown)
+                self.assertEqual("measurement-incomplete" in facts.index, unknown)
+                status = "unknown" if unknown else "passed" if matched else "failed"
+                self.settle_read(facts, expected, reply, status)
+                if paired:
+                    gap = [relation] if issue in ("origin", "mixed", "both") else []
+                    failures = (["state/issued.target"] if issue == "both" else
+                                ["state/release-1.error"] if issue in ("difference", "mixed") else [])
+                    self.independent_read(job, frozen, reply["data"], spec, alternative, expected, status, gap, failures)
+                if issue == "extra":
+                    self.assertNotIn("business", facts.index)
+                    counts = facts.get("counts")
+                    self.assertEqual(counts["extra_candidate_attempts"], 1)
+                    self.assertEqual(counts["browser_candidates"], 2)
+                    self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states")], [0, 0, 0])
+                    with self.assertRaisesRegex(Blocked, "unobserved-business-step"):
+                        business.judge(predicates=spec, frozen=expected, **inputs)
+                    continue
+                result = business.judge(predicates=spec, frozen=expected, **inputs)
+                self.assertEqual(result["actual"], facts.get("business")["actual"])
+                if not unknown:
+                    self.assertEqual(result["actual"], reply["data"]["actual"])
+                self.assertEqual(result["recorded"], facts.get("business")["recorded"])
+                self.assertIs(result["matched"], matched)
+                self.assertEqual(result["verdict"], "passed" if matched else "unknown"
+                                 if issue in ("absent", "late", "origin") else "failed")
+                if issue in ("origin", "both"):
+                    self.assertEqual(result["unproven"], [relation])
+                    self.assertEqual(result["incompatible"], ["state/issued.target"] if issue == "both" else [])
+                    self.assertEqual(result["confirmed_differences"], result["incompatible"])
+                if issue == "origin":
+                    independent = business.judge(predicates=alternative, frozen=other, **inputs)
+                    self.assertEqual(independent["actual"], result["actual"])
+                    self.assertEqual(independent["verdict"], "failed")
+                    self.assertEqual(independent["confirmed_differences"], ["state/release-1.error"])
+                    self.assertEqual(independent["unproven"], [relation])
+                    self.settle_read(facts, other, reply, "unknown")
+                if n == 14:
+                    key = "window/obsolete.unaffected"
+                    self.assertEqual(result["recorded"]["window/obsolete.waiting"],
+                                     {"absent": "unproven", "lost": "withdrawn"}.get(issue, issue))
+                else:
+                    key = "window/candidate-error.consistent"
+                    counts = facts.get("counts")
+                    self.assertEqual(counts["source_rechecks"], int(issue == "read"))
+                    self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states")], [1, 1, 3])
+                    self.assertEqual(len(business.observations_for(**inputs)["source_rechecks"]), 2*int(issue == "read"))
+                self.assertEqual(key in result["unproven"], issue in ("absent", "late", "uncertain"))
 
     def test_removed_scope_never_reclassifies_a_measured_key_on_reopen(self):
         spec = synthetic_entry()

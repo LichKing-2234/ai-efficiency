@@ -146,6 +146,10 @@ class Program(unit.Offline):
         program = plan.read_actions(originals=raw, references_by_name=refs)
         listing = program["listing"]
         self.assertIsNone(program["observed"])
+        limits = program["source_recheck_limits"]
+        self.assertEqual(limits, {d["stable_id"]: int(d["parameters"]["variants"][-1] == "error")
+                                  for d in program["definitions"] if d["parameters"]["number"] in scenarios.SERIES})
+        self.assertEqual((len(limits), sum(limits.values())), (180, 60))
         with self.assertRaises(Blocked):
             plan.read_actions(originals={k: raw[k] for k in frozen.DATA},
                               references_by_name={k: refs[k] for k in frozen.DATA})

@@ -86,6 +86,24 @@ async def wait_for(api, point, operation):
     return result
 
 
+def input_node(nodes, event):
+    """One observed element has one tag for the lifetime of this document's WeakMap."""
+    node, tag = event.get("node"), event.get("tag")
+    return (type(node) is int and node > 0 and type(tag) is str and bool(tag.strip())
+            and nodes.setdefault(node, tag) == tag)
+
+
+def current_config(api, reply, before):
+    """The app's own read must be for the exact source and unchanged synthetic rows."""
+    try:
+        items = reply["data"]["items"]
+        return (reply["code"] == 200 and type(items) is list and all(
+            api.encode(row["directory_source_id"]) == api.encode(before["source"]) for row in items)
+            and api.encode(api.config_data(reply)) == api.encode({k: before[k] for k in ("source", "rows")}))
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return False
+
+
 async def interactions(page, *, detailed=False):
     """Observe the real controls without injecting inputs, changing handlers or exporting credentials."""
     return await page.evaluate_handle("""detailed => {
@@ -135,6 +153,7 @@ class Window:
         self.send = [asyncio.Event() for _ in self.ready]
         self.done = [asyncio.Event() for _ in self.ready]
         self.pending = {}
+        self.linking = None
         self.source = self.token = None
 
     def matches(self, path, method):
@@ -179,7 +198,7 @@ class Window:
         if rid in self.pending:
             index = self.pending.pop(rid)
             self.api.event("delivery", request=rid, index=index, failed=failed)
-            if failed == (index == self.params["abort"]):
+            if failed == (index == self.params["abort"]) and rid != self.linking:
                 self.done[index].set()
 
     async def wait(self, group, index):
@@ -201,8 +220,12 @@ class Traffic:
         self.ids, self.controlled, self.aborted = {}, set(), {}
         self.put = self.choice = self.last_input = self.clicks = None
         self.controls = None
+        self.input_nodes = {}
         self.saving = False
         self.inspecting = False
+        self.candidate_query = self.release_index = self.approval_frame = None
+        self.recheck = None
+        self.reading = {}
         self.pre_save = None
         self.source_ready = asyncio.Event()
         self.hold_source = False
@@ -213,10 +236,66 @@ class Traffic:
         self.aborted[route.request] = self.api.event("error", reason=reason or label)
         return await route.abort()
 
+    def source_request(self, req):
+        if __name__ == "__main__":
+            origin, settings = recheck_origin, SETTINGS
+        else:
+            from .interaction import recheck_origin as origin, SETTINGS as settings
+        if (self.release_index is None or self.recheck is not None or self.blocked or not self.window
+                or req.method != "GET" or req.url != ORIGIN+self.api.CONFIGS or req.post_data is not None
+                or req.redirected_from is not None or req.resource_type not in ("xhr", "fetch")
+                or req.frame is not self.approval_frame or req.frame.url != ORIGIN+settings
+                or self.window.source != self.before["source"]):
+            return None
+        cursor = origin(self.api.ACTIVE.entries, self.params, self.api.CATALOG, self.window.source)
+        if (not cursor or self.release_index != cursor["index"] or cursor["parent"] not in self.controlled
+                or cursor["parent"] not in self.reading or not self.window.active):
+            return None
+        # The document, failed operation and app recheck must share the same page frame.
+        owners = {cursor["document"], cursor["parent"]}
+        observed = [r for r, rid in self.ids.items() if rid in owners]
+        if len(observed) != 2 or any(r.frame is not req.frame for r in observed):
+            return None
+        return dict(cursor, resource=req.resource_type)
+
+    async def forward_source(self, route, rid, cursor):
+        # A browser callback may be scheduled before save_body finishes. Join only that
+        # receipt. The service event keeps its real position, even in an incomplete prefix.
+        self.recheck = rid
+        parent, index = cursor["parent"], cursor["index"]
+        # When the read has already arrived, finish linking that exact receipt
+        # before advancing the existing done cursor. Never await the source
+        # response here or hold the cursor open for a hypothetical request.
+        self.window.linking = parent
+        try:
+            if (not await self.reading[parent] or self.blocked or self.release_index != index
+                    or not any(r["event"] == "delivery" and r["request"] == parent and r["index"] == index
+                               and r["failed"] is False for r in self.api.ACTIVE.entries[cursor["release"]:])):
+                return await self.block(route, "unknown-failure-source")
+            self.api.event("source-read", request=rid, **cursor)
+            self.window.done[index].set()
+            response = await fetch_once(self.api, route, rid)
+            data = await response.body()
+            self.api.event("source-upstream", request=rid, status=response.status,
+                           **self.api.body_fact(self.api.CONFIGS, data))
+            try:
+                reply = json.loads(data)
+            except (ValueError, RecursionError):
+                return await self.block(route, "invalid-failure-source")
+            if response.status != 200 or not current_config(self.api, reply, self.before):
+                return await self.block(route, "changed-failure-source")
+            return await route.fulfill(response=response)
+        except Exception:
+            self.blocked.append("incomplete-failure-source")
+            raise
+
     async def route(self, route):
-        if self.inspecting:
-            return await self.block(route, "observation-request")
         req = route.request
+        recheck = self.source_request(req) if self.inspecting else None
+        if self.inspecting and not recheck:
+            extra = (req.method == "GET" and type(req.url) is str
+                     and req.url.split("?")[0] == ORIGIN+self.api.CANDIDATES)
+            return await self.block(route, "extra-candidate" if extra else "observation-request")
         url = urlsplit(req.url)
         params = parse_qs(url.query, keep_blank_values=self.command == "browser.cold")
         path = url.path
@@ -224,6 +303,17 @@ class Traffic:
             return await self.block(route, "non-local", "blocked-non-local")
         if not application_path(path):
             return await self.block(route, "non-application", "blocked-non-application")
+        if ("number" in self.params and self.params.get("race") == "candidate"
+                and path == self.api.CANDIDATES and req.method == "GET"):
+            if (not self.window.matches(path, req.method) or self.candidate_query is None
+                    or parse_qs(url.query, keep_blank_values=True) != self.candidate_query):
+                return await self.block(route, "extra-candidate")
+            self.candidate_query = None  # Reserve this issue before awaiting its upstream.
+        if (path == self.api.CONFIGS and self.params.get("race") == "candidate"
+                and "number" in self.params and self.window.count == len(self.window.ready) and not recheck):
+            # A check for selection precedes the corresponding candidate GET.
+            # There is no further selection between the final issue and deliver.
+            return await self.block(route, "unattributed-source")
         if req.method == "POST" and path == "/api/v1/telemetry/web-vitals" and not url.query:
             # The published predecessor can sample telemetry. Never send or fake this optional POST.
             # An abort can also emit requestfailed. Link it to the filter, never to an AE service.
@@ -273,6 +363,8 @@ class Traffic:
             if "number" in self.params:
                 elapsed = None  # The original stream records both monotonic and frozen-clock boundaries.
             self.seen.append(dict(path=path, query=params, method=req.method, elapsed_ms=elapsed))
+            if recheck:
+                return await self.forward_source(route, rid, recheck)
             if self.window and self.window.matches(path, req.method):
                 self.controlled.add(rid)
                 return await self.window.hold(route, path, rid)
@@ -317,7 +409,8 @@ class Traffic:
             self.api.event("error", request=rid, status=response.status)
         if path in (self.api.OPTIONS, self.api.LEGACY, self.api.CANDIDATES, self.api.CONFIGS):
             self.responses.append(response)
-            self.body_tasks.append(asyncio.create_task(self.save_body(response, path, rid)))
+            self.reading[rid] = asyncio.create_task(self.save_body(response, path, rid))
+            self.body_tasks.append(self.reading[rid])
         elif deployed_asset(path):
             self.body_tasks.append(asyncio.create_task(self.record_asset(response, path, rid)))
 
@@ -361,6 +454,9 @@ class Traffic:
             rows = await self.controls.evaluate("read => read()")
             for row in rows:
                 self.api.event("dom", **row)
+            # Flush the whole original batch before stopping on a conflicting identity.
+            if "number" in self.params:
+                self.api.check(all(input_node(self.input_nodes, r) for r in rows))
 
 
 SNAPSHOT = """() => {
@@ -497,6 +593,7 @@ SNAPSHOT = """() => {
                 loading:notices.flatMap((e, i) => e.parentElement === list && e.matches('p:not([data-testid])') ? [i] : []),
                 hints:hints.map(e=>positions.get(e) ?? null),
                 alerts:alerts.map(read), diagnostic:diagnostic ? read(diagnostic) : null,
+                candidate_alert:next?.matches('[role=alert]') && next!==diagnostic ? alerts.indexOf(next) : null,
                 approver:approver ? [shown(approver), !disabled(approver)] : null,
                 following:following ? read(following) : null
             },
