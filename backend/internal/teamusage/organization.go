@@ -173,7 +173,7 @@ func (s *Service) readOrganizationSnapshotAttempt(ctx context.Context, actorUser
 		origin, handled, loadErr := s.loadPrewarmFirstScopeOrigin(loadCtx, request)
 		if handled {
 			if loadErr == nil {
-				return OrganizationOriginLoadResult{Snapshot: buildOrganizationSnapshotFromScopeOrigin(branch, params, origin)}, nil
+				return OrganizationOriginLoadResult{Snapshot: buildOrganizationSnapshotFromScopeOrigin(branch, params, origin), SnapshotErr: origin.sourceErr}, nil
 			}
 			if isHardSnapshotOriginError(loadErr) {
 				return OrganizationOriginLoadResult{}, loadErr

@@ -433,6 +433,7 @@ const zhCN = {
   'teamUsage.loadMoreDepartments': '加载更多部门',
   'teamUsage.loadMoreMembers': '加载更多成员',
   'teamUsage.scopeTooLarge': '当前部门范围过大，暂时无法计算团队用量。',
+  'teamUsage.trendUnavailable': '用量趋势暂时不可用。',
   'teamUsage.unavailable': '团队用量暂时不可用。',
   'teamUsage.summaryUnavailable': '当前范围汇总暂时不可用。',
   'teamUsage.updating': '正在更新团队用量...',

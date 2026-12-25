@@ -408,7 +408,7 @@ onMounted(loadOverview)
           type="warning"
           :closable="false"
           show-icon
-          :title="trendError === 'no_scope' ? t('teamUsage.noScope') : t('teamUsage.unavailable')"
+          :title="trendError === 'no_scope' ? t('teamUsage.noScope') : t('teamUsage.trendUnavailable')"
         />
         <div v-else-if="trend" data-testid="team-overview-trend" class="space-y-3">
           <ElAlert

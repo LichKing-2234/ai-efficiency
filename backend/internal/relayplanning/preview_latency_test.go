@@ -725,3 +725,34 @@ func TestReplanScopedProjectionUsesOneUTCWindowThroughMidnight(t *testing.T) {
 		t.Fatalf("group cost including unmanaged usage = %v, want 160", got)
 	}
 }
+
+func TestReviewedTreePreflightReadsEachLiveSnapshotOnce(t *testing.T) {
+	ctx := context.Background()
+	svc, provider, id, users, assignments := newPreviewLatencyFixture(t)
+	// The fixture normally lacks its saved template label. Match Relay so
+	// this is a true no-op and no pre-write or post-write reads are needed.
+	svc.client.RelayGroupMapping.UpdateOneID(id).SetTemplateGroupName("Template").ExecX(ctx)
+	plan, err := svc.PreviewReplan(ctx, id, ReplanPreviewRequest{SelectedUserIDs: users, Assignments: assignments, OmitGlobalRank: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := provider.readCounts()
+	provider.batchErr = errors.New("ranking unavailable")
+	result, err := svc.ExecuteReplan(ctx, id, ExecuteRequest{
+		PreviewRequest:                  PreviewRequest{Assignments: assignments, SelectedUserIDs: users},
+		ExpectedRelationshipFingerprint: plan.RelationshipFingerprint,
+		ExpectedEffectsFingerprint:      plan.EffectsFingerprint,
+		OmitGlobalRank:                  true, OperationKey: "reviewed-scoped",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := provider.readCounts()
+	if after.groups-before.groups != 1 || after.accounts["openai"]-before.accounts["openai"] != 1 || after.relationships-before.relationships != 1 {
+		t.Fatalf("want one live read per collection: before=%+v after=%+v", before, after)
+	}
+	if result.Mapping == nil || len(result.Mapping.AccountPools) != 2 || len(result.Mappings) != 1 || result.Mappings[0].Status != "unchanged" ||
+		!result.Plan.GlobalRankOmitted || provider.reads["global trend"] != 0 || provider.reads["batch"] != 0 {
+		t.Fatalf("expected aligned, unchanged, scoped result: statuses=%+v omitted=%v reads=%v", result.Mappings, result.Plan.GlobalRankOmitted, provider.reads)
+	}
+}

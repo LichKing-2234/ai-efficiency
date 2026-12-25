@@ -443,6 +443,6 @@ export function previewRelayReplan(id: number, data: { department_id?: string; s
   return client.post<ApiResponse<RelayPlanningPlan>>(`/admin/relay-planning/mappings/${id}/replan`, data, { signal })
 }
 
-export function executeRelayReplan(id: number, data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string; expected_effects_fingerprint?: string }) {
+export function executeRelayReplan(id: number, data: RelayPlanningRequest & { operation_key: string; expected_relationship_fingerprint: string; expected_effects_fingerprint?: string; omit_global_rank?: boolean }) {
   return client.post<ApiResponse<RelayPlanningExecution>>(`/admin/relay-planning/mappings/${id}/replan/execute`, data)
 }

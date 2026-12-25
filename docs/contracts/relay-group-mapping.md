@@ -77,9 +77,11 @@ from the latest baseline before edits can resume. A confirmed tree batch
 closes the independent account panel when it affects that mapping. The panel
 shows the current unlocked mapping's Relay bindings and is read-only once
 Account management is initialized; an uninitialized mapping offers only
-`Adopt Current`, against the same baseline. The final button stays busy during submission and
-readback. After a write the tree requests refreshed full mappings and
-reopens the active plan. Until that succeeds it suppresses the old change
+`Adopt Current`, against the same baseline. The final button stays busy through
+server-side execution and verified readback for the entire reviewed batch.
+On confirmed success the dialog closes immediately. The inspector shows
+that the changes were applied while it refreshes the full mappings and
+reopens the active plan. A pending or uncertain result never shows success. Until that succeeds it suppresses the old change
 count and locks editing. The tree can retry interrupted read requests twice,
 including preview POSTs. An interrupted Execute response has an unknown
 outcome. The workbench never automatically replays that write. If no new
@@ -942,20 +944,27 @@ start its Group usage and hourly trend reads once its own relationships and the
 global usage are ready. All candidates use the UTC instant captured after the
 global read and ranking for those windows. Providers without Group usage use
 global usage for candidate costs and load it before building candidates.
-Execution loads global usage before reading candidate relationships live.
-The tree requests the optional `omit_global_rank` projection on
-Replan. For an active Mapping without an active Relationship Operation and with
+Full execution loads global usage before reading candidate relationships live.
+The tree requests the optional `omit_global_rank` projection on Replan,
+including the review, cross-mapping transfers and execution. For an active Mapping without an active Relationship Operation and with
 per-user Group usage, Replan skips the provider-wide stats and trend used only
 for the list's Token rank, and marks the response `global_rank_omitted`. It
 captures one UTC time after selecting the candidates and before building their
 relationships or usage. All scoped costs, including unmanaged members, use its
-30-day date window and hourly peaks apply its completed-hour cutoff. The tree
-uses this projection only for opening and prefetching plans. It always
-requests a complete review before confirmation. A resolved prefetch is reusable only while
-its mapping revision and eligibility still match. List, execution and retry
-still use complete plans. Providers without per-user Group usage retain the aggregate usage read
-needed for candidate costs. Mappings with ongoing operations keep their existing
-review path.
+30-day date window and hourly peaks apply its completed-hour cutoff. A resolved
+prefetch is reusable only while its mapping revision and eligibility match.
+The tree always requests a fresh review before confirmation. Execution also
+requires explicit assignments and both the reviewed relationship and effect
+fingerprints to omit the rank. List views, retries, active operations and
+uncertain ownership keep the full path. Providers without per-user Group
+usage retain the aggregate usage read needed for candidate costs.
+
+ExecuteReplan uses one live Group collection and one live Account collection
+for both the Mapping details and the preflight. The collections belong to the
+same Provider and Platform as the Mapping. Every Confirm still checks fresh
+relationships, active API Keys, and the reviewed effects before it writes.
+Independent pre-write binding checks and post-write verification remain in
+place.
 
 Per-candidate Platform-scoped cost, Token totals, request
 counts, and the peak-hour request rate use the Provider's per-user Group usage

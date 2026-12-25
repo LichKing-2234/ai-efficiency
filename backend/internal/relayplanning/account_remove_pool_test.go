@@ -444,7 +444,7 @@ type concurrentAccountProvider struct {
 
 func (p *concurrentAccountProvider) ListAccountsForPlatform(ctx context.Context, platform string) ([]relay.Account, error) {
 	p.reads++
-	if p.reads == 3 { // Mapping read + execution Preview, then the live pre-write listing.
+	if p.reads == 2 { // Shared Mapping/Preview read, then the independent live pre-write listing.
 		p.accounts = append(p.accounts, relay.Account{ID: 88, Name: "Externally added", Platform: "openai", Status: "active", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 1}}})
 	}
 	return p.accountWriteProvider.ListAccountsForPlatform(ctx, platform)

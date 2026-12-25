@@ -475,7 +475,7 @@ const detailsBlocker = computed(() => {
   if (props.detailsError) return `账号与分组详情加载失败：${props.detailsError}。请先刷新页面数据后再确认。`
   return ''
 })
-const confirmDisabled = computed(() => Boolean(props.busyText || props.plan.global_rank_omitted || detailsBlocker.value))
+const confirmDisabled = computed(() => Boolean(props.busyText || detailsBlocker.value))
 const affectedGroups = computed(() => groups.value.filter((group) => (
   group.added.length || group.removed.length || group.accountAdded.length || group.accountRemoved.length || group.isNew || group.nameChanged || group.adopted.length
 )).length)

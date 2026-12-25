@@ -94,7 +94,9 @@ const awaitingTreeOperation = ref(false)
 type WriteState = 'applied' | 'unknown' | 'interrupted'
 const treeWriteState = ref<WriteState | null>(null)
 const uncertainMapping = shallowRef<RelayPlanningMapping | null>(null)
+const treeAppliedRefreshing = computed(() => treeBaselineRefreshing.value && treeWriteState.value === 'applied')
 const treeSubmissionText = computed(() => {
+	if (treeAppliedRefreshing.value) return '已应用，正在刷新…'
 	if (treeBaselineRefreshing.value) return '正在核对 Relay 最新状态…'
 	if (treeApplication.value || executing.value) return '正在应用，等待结果…'
 	return ''
@@ -106,6 +108,7 @@ const treeDraftBusy = computed(() => transferReviewLoading.value || treePlanLoad
 const treeBusyText = computed(() => {
 	if (transferReviewLoading.value) return '正在核对目标方案，请稍候'
 	if (treePlanLoading.value) return '方案还在加载，变绿后再放下'
+	if (treeAppliedRefreshing.value) return '已应用，刷新完成后可继续编辑'
 	if (treeApplication.value !== null) return '正在应用改动，请稍候再操作'
 	if (treeBaselineOutdated.value) return '方案状态待核对，请先刷新后再操作'
 	return ''
@@ -197,13 +200,9 @@ const groups = computed(() => (provider.value?.groups ?? []).filter((group) => !
 const platforms = computed(() => Array.from(new Set((provider.value?.groups ?? []).map((group) => group.platform).filter(Boolean))))
 const reviewedPlanWorkflow = useRelayPlanningWorkflow({
 	previewInitial: async (request, signal) => (await previewRelayPlan(request, signal)).data.data ?? null,
-	previewReplan: async (mappingID, request, signal) => {
-		const mapping = mappings.value.find((item) => item.id === mappingID)
-		const input = !request.assignments && canOmitTreeGlobalRank(mapping) ? { ...request, omit_global_rank: true } : request
-		return (await readRelayState(() => previewRelayReplan(mappingID, input, signal), signal)).data.data ?? null
-	},
+	previewReplan: async (mappingID, request, signal) => (await readRelayState(() => previewRelayReplan(mappingID, replanInput(mappingID, request), signal), signal)).data.data ?? null,
 	executeInitial: async (request) => (await executeRelayPlan(request)).data.data ?? null,
-	executeReplan: async (mappingID, request) => (await executeRelayReplan(mappingID, request)).data.data ?? null,
+	executeReplan: async (mappingID, request) => (await executeRelayReplan(mappingID, replanInput(mappingID, request))).data.data ?? null,
 	searchUsers: async (params) => (await searchRelayPlanningUsers(params)).data.data ?? { items: [], total: 0, page: params.page, page_size: params.page_size },
 	searchAccounts: async (params) => (await searchRelayPlanningAccounts(params)).data.data ?? { items: [], total: 0, page: params.page, page_size: params.page_size },
 	createOperationKey: () => crypto.randomUUID(),
@@ -349,9 +348,17 @@ function containmentMode(mapping: RelayPlanningMapping) {
 	return relayPlanningContainment(mapping).mode
 }
 
-function canOmitTreeGlobalRank(mapping: RelayPlanningMapping | undefined) {
+function canOmitTreeGlobalRank(mapping: RelayPlanningMapping | null | undefined) {
 	return treeMode.value && mapping?.status === 'active' && !mapping.active_operation
 		&& !relayPlanningHasLegacyRetry(mapping) && mapping.alignment !== 'operating'
+}
+
+// Scope only display statistics. The reviewed assignments and both
+// fingerprints travel unchanged, including for cross-mapping transfers.
+function replanInput<T extends object>(mappingID: number, request: T) {
+	return canOmitTreeGlobalRank(mappings.value.find(item => item.id === mappingID))
+		? { ...request, omit_global_rank: true }
+		: request
 }
 
 function sameTreeBaseline(mapping: RelayPlanningMapping, current: RelayPlanningMapping) {
@@ -1006,7 +1013,6 @@ function handleTreeAccountDrop(payload: { accountID: number; assignmentIndex: nu
 	if (!payload.copy) removeAccountFromPreviewTarget(source.index, payload.accountID)
 	addAccountToPreviewTarget(target.index, account)
 	selectedTreeMappingID.value = activeMappingID.value
-	ElMessage.success(payload.copy ? '已复制账号到目标分组' : '已移动账号到目标分组')
 }
 
 function handleTreeRemove(userID: number) {
@@ -1304,7 +1310,12 @@ async function confirmWizard() {
 }
 
 async function executeTreeConfirmation() {
-	if (treeDraftBusy.value || confirming.value || plan.value?.global_rank_omitted || accountSaving.value || !treeConfirmOpen.value) return
+	if (treeDraftBusy.value || confirming.value || accountSaving.value || !treeConfirmOpen.value) return
+	if (plan.value?.global_rank_omitted && !canOmitTreeGlobalRank(activeMapping.value)) {
+		treeConfirmOpen.value = false
+		ElMessage.warning('方案状态有变化，请重新核对改动。')
+		return
+	}
 	if (treeDetailsLoading.value || treeDetailsError.value) return
 	const application = applyTreeConfirmation()
 	treeApplication.value = application
@@ -1363,10 +1374,13 @@ async function applyTreeConfirmation() {
 	if (pagePreviewController.signal.aborted) return false
 	if (affectsAccountDraft && accountMappingID.value === draftMappingID) closeManagedAccountDraft()
 	treeBaselineOutdated.value = true
-	const completed = treeWriteState.value === 'applied'
-	const verified = await refreshTreeBaseline()
-	if (verified && completed) ElMessage.success('改动已应用，已刷新 Relay 状态。')
-	return verified
+	// Acknowledge only the entire confirmed batch. Keep treeApplication
+	// pending so edits and queued selections still wait for a fresh baseline.
+	if (treeWriteState.value === 'applied') {
+		treeConfirmOpen.value = false
+		ElMessage.success('改动已应用。')
+	}
+	return refreshTreeBaseline()
 }
 
 function markUncertainWrite(mapping: RelayPlanningMapping | null) {
@@ -1535,7 +1549,7 @@ async function previewMemberTransfers(transfers: PendingMemberTransfer[], afterW
 		grouped.set(transfer.targetMappingID, list)
 	}
 	for (const [targetMappingID, items] of grouped) {
-		const base = await readRelayState(() => previewRelayReplan(targetMappingID, {}, signal), signal)
+		const base = await readRelayState(() => previewRelayReplan(targetMappingID, replanInput(targetMappingID, {}), signal), signal)
 		const basePlan = base.data.data
 		if (!basePlan) throw new Error('目标方案预检失败')
 		const assignments = cloneJsonState(basePlan.assignments)
@@ -1555,11 +1569,11 @@ async function previewMemberTransfers(transfers: PendingMemberTransfer[], afterW
 			}
 		}
 		const selected = Array.from(new Set(assignments.flatMap((assignment) => assignment.user_ids ?? [])))
-		const preview = await readRelayState(() => previewRelayReplan(targetMappingID, {
+		const preview = await readRelayState(() => previewRelayReplan(targetMappingID, replanInput(targetMappingID, {
 			selected_user_ids: selected,
 			assignments,
 			member_actions: memberActions,
-		}, signal), signal)
+		}), signal), signal)
 		const planOut = preview.data.data
 		if (!planOut?.relationship_fingerprint) throw new Error('目标方案预检失败')
 		reviews.push({ targetMappingID, planOut, selected, assignments, memberActions, items: cloneJsonState(items) })
@@ -1571,7 +1585,7 @@ async function executeTransfer(mappingID: number, request: RelayPlanningExecuteR
 	const before = mappings.value.find(mapping => mapping.id === mappingID)
 	if (!before) throw new Error('未找到目标方案，请刷新后重新核对。')
 	try {
-		const result = await executeRelayReplan(mappingID, request)
+		const result = await executeRelayReplan(mappingID, replanInput(mappingID, request))
 		if (!result.data.data || executionInterrupted(result.data.data)) throw new Error(t('relayPlanning.executionInterrupted'))
 		treeWriteState.value = 'applied'
 	} catch (error) {
@@ -2472,7 +2486,7 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 		grouped.set(transfer.mappingID, list)
 	}
 	for (const [mappingID, items] of grouped) {
-		const base = await readRelayState(() => previewRelayReplan(mappingID, {}))
+		const base = await readRelayState(() => previewRelayReplan(mappingID, replanInput(mappingID, {})))
 		const basePlan = base.data.data
 		if (!basePlan) throw new Error('目标方案预检失败')
 		const assignments = cloneJsonState(basePlan.assignments)
@@ -2500,10 +2514,10 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 			}
 		}
 		const selected = Array.from(new Set(assignments.flatMap((assignment) => assignment.user_ids ?? [])))
-		const preview = await readRelayState(() => previewRelayReplan(mappingID, {
+		const preview = await readRelayState(() => previewRelayReplan(mappingID, replanInput(mappingID, {
 			selected_user_ids: selected,
 			assignments,
-		}))
+		})))
 		const planOut = preview.data.data
 		if (!planOut?.relationship_fingerprint) throw new Error('目标方案预检失败')
 		if (planOut.target_summaries?.some((group) => group.subscriptions?.length || group.api_keys?.length)) {
@@ -2740,7 +2754,11 @@ onBeforeUnmount(() => {
             </div>
           </header>
           <div id="relay-tree-tools" class="space-y-3" />
-          <el-alert v-if="treeBaselineOutdated && !treeApplication" type="warning" :closable="false" show-icon :title="awaitingTreeOperation ? '正在应用改动' : '刷新方案后可继续编辑'">
+          <div v-if="treeAppliedRefreshing" data-testid="tree-applied-refresh" role="status" class="flex items-center gap-2 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">
+            <el-icon class="animate-spin" aria-hidden="true"><Refresh /></el-icon>
+            改动已应用，正在刷新 Relay 状态。刷新完成后可继续编辑。
+          </div>
+          <el-alert v-else-if="treeBaselineOutdated && !treeApplication" type="warning" :closable="false" show-icon :title="awaitingTreeOperation ? '正在应用改动' : '刷新方案后可继续编辑'">
             <template #default>
               <span v-if="treeDraftConflict" data-testid="tree-draft-conflict">方案已在其他地方更新。已保留本地草稿，重新加载前无法应用。</span>
               <span v-else>{{ treeRefreshError || mappingsError || '正在核对 Relay 最新状态…' }}</span>
@@ -2754,7 +2772,8 @@ onBeforeUnmount(() => {
                 <div class="break-words text-base font-semibold text-slate-900">{{ treeInspectorMapping?.department_name || plan?.department_name || '未选择方案' }}</div>
                 <div class="mt-1 text-xs text-slate-500">{{ platformLabel(treeInspectorMapping?.platform || plan?.platform) || '从分组树选择一个平台' }}</div>
               </div>
-              <el-tag v-if="treeInspectorMapping" :type="treeInspectorMapping.alignment === 'drifted' ? 'danger' : treeInspectorMapping.alignment === 'operating' ? 'warning' : treeInspectorMapping.alignment === 'unknown' ? 'info' : 'success'" size="small">{{ alignmentText(treeInspectorMapping) }}</el-tag>
+              <el-tag v-if="treeBaselineOutdated" type="info" size="small">{{ treeBaselineRefreshing ? '核对中' : '待核对' }}</el-tag>
+              <el-tag v-else-if="treeInspectorMapping" :type="treeInspectorMapping.alignment === 'drifted' ? 'danger' : treeInspectorMapping.alignment === 'operating' ? 'warning' : treeInspectorMapping.alignment === 'unknown' ? 'info' : 'success'" size="small">{{ alignmentText(treeInspectorMapping) }}</el-tag>
             </div>
             <div class="mt-3 grid grid-cols-3 gap-2 text-center">
               <div class="rounded bg-slate-50 p-2"><div class="text-[10px] text-slate-400">分组</div><div class="text-lg font-semibold">{{ treeStats.groups ?? '—' }}</div></div>
@@ -2765,13 +2784,13 @@ onBeforeUnmount(() => {
             <div class="mt-3 space-y-2">
               <div v-if="treePlanLoading && treeInspectorMapping && activeMappingID !== treeInspectorMapping.id" class="rounded-md bg-blue-50 px-2 py-1.5 text-[10px] text-blue-700">正在加载这个方案，完成后即可拖拽成员和账号。</div>
               <div class="grid grid-cols-2 gap-2">
-                <el-button :disabled="!treeInspectorMapping || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && renewMapping(treeInspectorMapping)">续期</el-button>
+                <el-button :disabled="treeDraftBusy || !treeInspectorMapping || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && renewMapping(treeInspectorMapping)">续期</el-button>
                 <el-button :disabled="!treeInspectorMapping || accountPanelBlocked || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && manageTreeAccounts(treeInspectorMapping)">账号</el-button>
               </div>
               <el-button class="w-full" :disabled="!plan || reviewLocked || treeInspectorDraftDisabled" @click="addTreeGroup">+ 新增分组</el-button>
             </div>
 
-            <div v-if="treeIssue" class="mt-3 rounded-md border border-amber-200 bg-amber-50/60 p-3" data-testid="tree-issue-card">
+            <div v-if="treeIssue && !treeBaselineOutdated" class="mt-3 rounded-md border border-amber-200 bg-amber-50/60 p-3" data-testid="tree-issue-card">
               <div class="flex items-start gap-2">
                 <span class="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded-full bg-amber-400 text-[9px] font-bold text-white">!</span>
                 <div class="min-w-0 flex-1">
@@ -2786,9 +2805,9 @@ onBeforeUnmount(() => {
             <details class="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-500">
               <summary class="cursor-pointer select-none py-1 font-medium text-slate-600">更多</summary>
               <div class="mt-1 space-y-1">
-                <button class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50 disabled:text-slate-300" :disabled="!treeInspectorMapping || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && rebind(treeInspectorMapping)">修改方案归属</button>
-                <button v-if="treeInspectorMapping && recoveryAvailable(treeInspectorMapping, 'resume')" class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50" @click="reviewRecovery(treeInspectorMapping!, 'resume')">继续未完成操作</button>
-                <button v-if="treeInspectorMapping && recoveryAvailable(treeInspectorMapping, 'restore')" class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50" @click="reviewRecovery(treeInspectorMapping!, 'restore')">恢复原基线</button>
+                <button class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50 disabled:text-slate-300" :disabled="treeDraftBusy || !treeInspectorMapping || mappingLocked(treeInspectorMapping)" @click="treeInspectorMapping && rebind(treeInspectorMapping)">修改方案归属</button>
+                <button v-if="treeInspectorMapping && recoveryAvailable(treeInspectorMapping, 'resume')" class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50 disabled:text-slate-300" :disabled="treeDraftBusy" @click="reviewRecovery(treeInspectorMapping!, 'resume')">继续未完成操作</button>
+                <button v-if="treeInspectorMapping && recoveryAvailable(treeInspectorMapping, 'restore')" class="block w-full rounded px-2 py-1 text-left hover:bg-slate-50 disabled:text-slate-300" :disabled="treeDraftBusy" @click="reviewRecovery(treeInspectorMapping!, 'restore')">恢复原基线</button>
               </div>
             </details>
             <div class="mt-2 text-center text-[10px] text-slate-400">确认前只改本地计划，不写 Relay</div>

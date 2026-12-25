@@ -2,6 +2,7 @@ import axios from 'axios'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import {
   expireBrowserSession,
+  onBrowserSessionTransition,
   readBrowserSession,
   rotateBrowserSession,
 } from '@/auth/browserSession'
@@ -23,18 +24,39 @@ type AuthenticatedRequestConfig = InternalAxiosRequestConfig & {
 }
 
 type RefreshFlight = {
-  generation: number
+  session: BrowserSessionSnapshot
   promise: Promise<string | null>
 }
 
 let refreshFlight: RefreshFlight | null = null
 const guardedRetryAdapters = new WeakSet<AxiosAdapter>()
+let latestRotation: { from: string | null; to: string | null } | null = null
+onBrowserSessionTransition(({ kind, previous, current }) => {
+  latestRotation = kind === 'rotate' ? { from: previous.accessToken, to: current.accessToken } : null
+})
+
+function sameSession(a: BrowserSessionSnapshot, b: BrowserSessionSnapshot) {
+  return a.generation === b.generation && a.accessToken === b.accessToken && a.refreshToken === b.refreshToken
+}
+
+// The unverified expiry only schedules refresh. The server still validates every request.
+function needsRefresh(token: string) {
+  const parts = token.split('.')
+  if (parts.length !== 3) return false
+  try {
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')))
+    return Number.isFinite(payload?.exp) && payload.exp * 1000 <= Date.now() + 15_000
+  } catch {
+    return false
+  }
+}
 
 function isCredentialAuthEndpoint(url?: string) {
   if (!url) {
     return false
   }
-  return url.startsWith('/auth/login') || url.startsWith('/auth/refresh') || url.startsWith('/auth/dev-login')
+  return url.startsWith('/auth/options') || url.startsWith('/auth/login')
+    || url.startsWith('/auth/refresh') || url.startsWith('/auth/dev-login')
 }
 
 function guardRetryAdapter(config: AuthenticatedRequestConfig) {
@@ -43,12 +65,14 @@ function guardRetryAdapter(config: AuthenticatedRequestConfig) {
   }
 
   const expectedGeneration = config._authGeneration
+  const expectedAuthorization = config.headers.Authorization
   const adapter = axios.getAdapter(config.adapter)
   const guardedAdapter: AxiosAdapter = (adapterConfig) => {
     const session = readBrowserSession()
     if (
       expectedGeneration === undefined
       || session.generation !== expectedGeneration
+      || expectedAuthorization !== `Bearer ${session.accessToken}`
       || !session.accessToken
     ) {
       throw new Error('authenticated retry session is no longer current')
@@ -78,30 +102,58 @@ async function refreshAccessToken(captured: BrowserSessionSnapshot): Promise<str
     throw new Error('refresh response missing access token')
   }
   const refreshToken = data?.tokens?.refresh_token || data?.refresh_token || captured.refreshToken
+  if (!sameSession(captured, readBrowserSession())) return null
   const rotated = rotateBrowserSession(captured.generation, { accessToken, refreshToken })
   return rotated?.accessToken ?? null
 }
 
-client.interceptors.request.use((config) => {
+function sharedRefresh(session: BrowserSessionSnapshot) {
+  if (refreshFlight && sameSession(refreshFlight.session, session)) return refreshFlight.promise
+
+  const promise = refreshAccessToken(session).catch((error) => {
+    const status = error?.response?.status
+    if ((status === 400 || status === 401 || status === 403) && sameSession(session, readBrowserSession())) {
+      expireBrowserSession(session.generation)
+    }
+    // Do not forward the refresh request (including its credentials) or turn
+    // a transport failure into an authentication failure in /auth/me.
+    throw new Error('Session refresh failed')
+  }).finally(() => {
+    if (refreshFlight?.promise === promise) refreshFlight = null
+  })
+  refreshFlight = { session, promise }
+  return promise
+}
+
+function afterRefresh(config: AuthenticatedRequestConfig, token: string | null) {
   const session = readBrowserSession()
-  const authenticatedConfig = config as AuthenticatedRequestConfig
-  if (authenticatedConfig._retry) {
-    if (
-      authenticatedConfig._authGeneration === undefined
-      || authenticatedConfig._authGeneration !== session.generation
-      || !session.accessToken
-    ) {
+  if (!token || config._authGeneration !== session.generation || session.accessToken !== token) {
+    throw new Error('authenticated request session is no longer current')
+  }
+  config._retry = true
+  config.headers.Authorization = `Bearer ${token}`
+  guardRetryAdapter(config)
+  return config
+}
+
+client.interceptors.request.use((config: AuthenticatedRequestConfig) => {
+  const session = readBrowserSession()
+  if (config._retry) {
+    if (config.headers.Authorization !== `Bearer ${session.accessToken}`) {
       throw new Error('authenticated retry session is no longer current')
     }
-    authenticatedConfig.headers.Authorization = `Bearer ${session.accessToken}`
-    guardRetryAdapter(authenticatedConfig)
-    return authenticatedConfig
+    return afterRefresh(config, session.accessToken)
   }
+
   if (session.accessToken) {
-    authenticatedConfig.headers.Authorization = `Bearer ${session.accessToken}`
-    authenticatedConfig._authGeneration = session.generation
+    config.headers.Authorization = `Bearer ${session.accessToken}`
+    config._authGeneration = session.generation
+    if (session.refreshToken && !isCredentialAuthEndpoint(config.url)
+      && (needsRefresh(session.accessToken) || (refreshFlight && sameSession(refreshFlight.session, session)))) {
+      return sharedRefresh(session).then(token => afterRefresh(config, token))
+    }
   }
-  return authenticatedConfig
+  return config
 })
 
 client.interceptors.response.use(
@@ -123,38 +175,19 @@ client.interceptors.response.use(
     if (captured.generation !== capturedGeneration || !captured.accessToken) {
       return Promise.reject(error)
     }
+    // An earlier concurrent 401 may already have completed a refresh. Only
+    // reuse a rotation witnessed by this session, never an unrelated login.
+    const sent = originalRequest.headers.Authorization
+    const late = sent !== `Bearer ${captured.accessToken}`
+    if (late && (latestRotation?.to !== captured.accessToken || sent !== `Bearer ${latestRotation.from}`)) {
+      throw new Error('authenticated request session is no longer current')
+    }
     if (!captured.refreshToken) {
       expireBrowserSession(capturedGeneration)
       return Promise.reject(error)
     }
-
-    let flight = refreshFlight
-    if (!flight || flight.generation !== capturedGeneration) {
-      flight = {
-        generation: capturedGeneration,
-        promise: refreshAccessToken(captured),
-      }
-      refreshFlight = flight
-    }
-
-    try {
-      const accessToken = await flight.promise
-      if (!accessToken || readBrowserSession().generation !== capturedGeneration) {
-        return Promise.reject(error)
-      }
-
-      originalRequest._retry = true
-      originalRequest.headers = originalRequest.headers || {} as AuthenticatedRequestConfig['headers']
-      originalRequest.headers.Authorization = `Bearer ${accessToken}`
-      return client(originalRequest)
-    } catch {
-      expireBrowserSession(capturedGeneration)
-      return Promise.reject(error)
-    } finally {
-      if (refreshFlight === flight) {
-        refreshFlight = null
-      }
-    }
+    const token = late ? captured.accessToken : await sharedRefresh(captured)
+    return client(afterRefresh(originalRequest, token))
   },
 )
 

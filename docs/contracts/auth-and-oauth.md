@@ -227,7 +227,19 @@ refresh tokens without maintaining a token denylist.
 The browser owns one generation-aware session:
 
 - Login replaces the token pair and starts a new generation.
-- A refresh may rotate tokens only if the captured generation is still current.
+- Before a protected Axios request, a browser with a refresh token uses the
+  access JWT's `exp` solely as a scheduling hint. Requests within 15 seconds
+  of expiry or past expiry share one refresh before dispatch. A missing or
+  unreadable hint leaves the decision to the server. Login, Dev Login,
+  authentication options and refresh calls bypass this check.
+- A server 401 can trigger one refresh and retry if the request has not already
+  refreshed. A late 401 may reuse the same session's completed rotation.
+  The client never retries a write on an ambiguous transport failure.
+- Rotation requires the captured generation and token pair to remain current.
+  Requests waiting on a refresh recheck the generation and access token at
+  adapter dispatch. A rejected refresh credential expires its owning session.
+  A transport error or temporary server failure stops the pending request and
+  leaves credentials in place. A later request can try refreshing again.
 - Logout or terminal expiry clears both tokens, advances the generation, and
   resets session-owned application resources.
 - Concurrent current-user loads collapse within one generation; an older
