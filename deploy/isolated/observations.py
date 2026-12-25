@@ -1,0 +1,440 @@
+"""Reopen the fixed input program from original exchanges. No expectations, authority or dispatch."""
+import re
+from urllib.parse import parse_qs, urlsplit
+
+from delivery.common import canonical, decode, require
+from . import interaction as ui, probe as a
+from .browser import tracked_query
+
+
+def rows(events, kind):
+    return [e for e in events if e["event"] == kind]
+
+
+def one(events, kind):
+    found = rows(events, kind)
+    require(len(found) == 1, "missing-directory-event")
+    return found[0]
+
+
+def db_frames(events, n, cat):
+    pairs = [e for e in events if e["event"] in ("database-request", "database-response")]
+    operations = ["read", *{12: ["switch", "restore", "read"], 210: ["read"]}.get(n, []), "read"]
+    require([(e["event"], e["operation"]) for e in pairs] ==
+            [(kind, op) for op in operations for kind in ("database-request", "database-response")]
+            and all(y["seq"] == x["seq"]+1 for x, y in zip(pairs[::2], pairs[1::2])), "wrong-directory-db")
+    data = [decode(e["raw"].encode()) for e in pairs[1::2]]
+    first = data[0]
+    people, sources = first["people"], first["sources"]
+    require(len(people) == len(set(people)) == 5 and len(sources) == len(set(sources)) == 2
+            and all(type(i) is int and i > 0 for i in people + sources), "wrong-directory-roles")
+    for i, (item, op) in enumerate(zip(data, operations)):
+        clock, stamp = item["clock"], item["stamp"]
+        change = n == 210 and i > 0
+        require(canonical(a.compact_db(item)) == canonical(cat.expected(sources, people, op == "switch", change))
+                and type(clock) is list and len(clock) == 2 and all(type(t) is int and t > 0 for t in clock)
+                and clock[0] == first["clock"][0] and clock[1]-clock[0] == (1000000 if op == "switch" else -1000000)
+                and type(stamp) is list and len(stamp) == 2 and type(stamp[0]) is int and stamp[0] == len(item["all"])
+                and re.fullmatch("[0-9a-f]{32}", stamp[1]) and stamp == data[int(change)]["stamp"],
+                "changed-directory-snapshot")
+    return pairs, data
+
+
+def same_config(raw, db):
+    reply = decode(raw.encode())
+    return reply["code"] == 200 and canonical(a.config_data(reply)) == canonical({k: db[k] for k in ("source", "rows")})
+
+
+def inline(events, p, cat, direct, responses, snapshots):
+    n = p["number"]
+    source = snapshots[0]["source"]
+    identity = rows(events, "principal")
+    expected = [a.ME]
+    if n == 24:
+        expected += a.denied_calls(cat, source)
+    else:
+        expected.append(a.CONFIGS)
+        if n == 1:
+            expected.extend(a.matrix_calls(cat))
+        elif n == 2:
+            expected.extend([a.VERSION, a.READY])
+        elif n == 12:
+            expected += [a.lookup(cat.label(3), selected=cat.target)]*2
+        elif n == 210:
+            expected.extend([a.NOTIFY, a.ME, a.CONFIGS, a.NOTIFY])
+        if "variants" in p:
+            expected += [a.candidates(source, cat.other)] * p["variants"].count("diagnostic")
+        expected.append(a.CONFIGS)
+    require([r["path"] for r in direct] == expected and len(identity) == expected.count(a.ME), "wrong-directory-api")
+    notices = rows(events, "notification")
+    notice_facts = []
+    for row in direct:
+        rid, path = row["seq"], row["path"]
+        reply = responses[rid]
+        require(row["method"] == "GET" and (reply["status"] == 200 or n == 24 and path != a.ME
+                and reply["status"] == 403), "unconfirmed-directory-api")
+        if path == a.ME:
+            actor = identity.pop(0)
+            require(actor["seq"] == reply["seq"]+1 and actor["role"] == ("user" if n == 24 else "admin")
+                    and type(actor["user"]) is int and actor["user"] == snapshots[0]["people"][0 if n == 24 else 4],
+                    "wrong-directory-actor")
+        elif path == a.CONFIGS and n != 24:
+            require(same_config(reply["body"], snapshots[0 if row == direct[1] else -1]), "changed-directory-config")
+        elif path == a.NOTIFY and reply["status"] == 200:
+            record = notices.pop(0)
+            require(record["seq"] == reply["seq"]+1 and record["request"] == rid, "wrong-notification-read")
+            a.disabled_notice(canonical(dict(code=200, data=record["settings"])))
+            notice_facts.append((reply["size"], reply["sha"]))
+        elif path.startswith(a.OPTIONS+"?") and n != 24:
+            payload = decode(reply["body"].encode())
+            require(type(payload["data"]["items"]) is list and payload["code"] == 200, "missing-department-options")
+    require(not notices and (n != 210 or len(set(notice_facts)) == 1), "changed-notification-read")
+
+
+def matrix(events, cat, direct, responses, db, data, result):
+    seen = [e["event"] for e in events[1:-1]]
+    require(seen == ["service", "response", "principal", "database-request", "database-response"]
+            + ["service", "response"] * 10 + ["database-request", "database-response"], "wrong-directory-matrix")
+    before = a.config_data(decode(responses[direct[1]["seq"]]["body"].encode()))
+    calls = [[r["path"], responses[r["seq"]]["status"], decode(responses[r["seq"]]["body"].encode())]
+             for r in direct[2:-1]]
+    vector = dict(before=before, after=before, db_before=a.compact_db(data[0]), db_after=a.compact_db(data[-1]),
+                  direct=calls)
+    require(canonical(result) == canonical(dict(trace=[], vector=vector)), "changed-directory-api")
+
+
+def response_window(events, p, cat, requests, responses, source, actions):
+    if "variants" not in p:
+        require(not any(e["event"] in ("upstream", "alter", "release", "delivery", "injection") for e in events),
+                "unexpected-directory-hold")
+        return
+    held = rows(events, "upstream")
+    altered = rows(events, "alter")
+    require(len(held) == len(p["variants"]) and len(altered) == sum(k != "real" for k in p["variants"]),
+            "incomplete-directory-hold")
+    for i, (prior, kind) in enumerate(zip(held, p["variants"])):
+        fragment, = actions["issue-"+str(i)]
+        rid = prior["request"]
+        request = requests[rid]
+        mode, value = ui.issue(p, i, cat)
+        if mode == "choose":
+            path = a.candidates(source, cat.dept(value))
+        elif mode == "find":
+            path = a.lookup(value)
+        else:
+            path = a.lookup(page=value)
+        expected = urlsplit(path)
+        require(prior["index"] == i and prior["status"] == 200 and request in fragment and prior in fragment
+                and request["path"] == expected.path and parse_qs(request["query"], keep_blank_values=True) ==
+                parse_qs(expected.query) and decode(prior["body"].encode())["code"] == 200,
+                "wrong-directory-generation")
+        raw = prior["body"].encode()
+        diag = None
+        if kind == "diagnostic":
+            diag = prior["seq"]+1
+            extra = requests[diag]
+            require(extra in fragment and extra["channel"] == "api" and extra["path"] == a.candidates(source, cat.other)
+                    and responses[diag]["seq"] < next(e["seq"] for e in fragment if e.get("point") == "ready"
+                                                      and e["event"] == "resume"), "wrong-diagnostic-generation")
+            raw = responses[diag]["body"].encode()
+        status, released = a.transform(cat, p["number"], i, kind, raw)
+        release, = [r for r in rows(events, "release") if r["request"] == rid]
+        require(release in actions["deliver"][0] and release["sha"] == a.checksum(released)
+                and responses[rid]["status"] == status, "changed-directory-release")
+        if kind != "real":
+            change, = [r for r in altered if r["request"] == rid]
+            require(change["seq"]+1 == release["seq"] and change["diagnostic"] == diag
+                    and change["body"].encode() == released and change["status"] == status
+                    and any(r["event"] == "wait" and r["point"] == "done" and r["index"] == i
+                            and r["seq"] < change["seq"] for r in actions["deliver"][0]),
+                    "wrong-directory-alteration")
+    require(all(r in actions["deliver"][0] for r in rows(events, "delivery")), "late-directory-delivery")
+
+
+def shape(state):
+    nullable = ("focused", "focused_tag", "label", "pager", "query", "open", "diagnostics", "errorText", "selected")
+    require(type(state) is dict and all(state[k] is None or type(state[k]) is str for k in nullable)
+            and all(type(state[k]) is int for k in ("width", "height", "scroll", "entry", "section"))
+            and type(state["address"]) is str and type(state["focused_next"]) is bool
+            and all(state[k] is None or type(state[k]) is bool for k in ("disabled", "save"))
+            and all(type(state[k]) is list and all(type(v) is str for v in state[k])
+                    for k in ("choices", "options", "rows", "errors", "fullChoices"))
+            and type(state["boxes"]) is list and all(len(box) == 6 and type(box[0]) is str
+                and type(box[1]) is bool and all(type(v) is int for v in box[2:]) for box in state["boxes"]),
+            "missing-directory-dom")
+
+
+def interaction(step, sample, p, cat, db, previous):
+    dom = rows(sample, "dom")
+    calls = [r for r in rows(sample, "service") if r["channel"] == "browser"]
+    require(all(e["input_type"] in ("focusin", "focusout", "pointerdown", "touchstart", "keydown",
+                "click", "input") and type(e["trusted"]) is type(e["next"]) is bool
+                and type(e["at_us"]) is int and e["at_us"] >= 0
+                and (e["input_type"] != "touchstart" or p["device"] == "touch"
+                     and e["pointer"] in (None, "touch")) for e in dom), "wrong-directory-input")
+
+    def trigger(e):
+        return e["target"] in (ui.TRIGGER, ui.TRIGGER+"-label", ui.TRIGGER+"-content")
+
+    def clicked(test_id, kind="click", *, prefix=False, next_button=False):
+        require(any(e["trusted"] is True and e["input_type"] == kind
+                    and (trigger(e) if test_id == ui.TRIGGER and prefix else
+                         (e["target"] or "").startswith(test_id) if prefix else e["target"] == test_id)
+                    and (not next_button or e["next"] is True) for e in dom), "missing-directory-input")
+
+    def query(path):
+        u = urlsplit(path)
+        found = [r for r in calls if r["path"] == u.path]
+        require(len(found) == 1 and parse_qs(found[0]["query"], keep_blank_values=True) == parse_qs(u.query),
+                "missing-directory-request")
+        return found[0]
+
+    tap = step.startswith("tap")
+    kind = "touchstart" if tap else "click"
+    if step in ("open", "tap", "tap-again"):
+        clicked(ui.TRIGGER, kind, prefix=True)
+        query(a.lookup())
+    elif step == "trigger":
+        require(sum(e["input_type"] == "click" and e["trusted"] is True and (
+                trigger(e) or e["target"] == "quota-reset-department-select")
+                    for e in dom) == 1, "wrong-entry-click")
+    elif step.startswith("next-") or step in ("tap-next", "retry"):
+        clicked(ui.PICKER+"pagination", kind, next_button=True)
+        query(a.lookup(page=int(step[-1]) if step.startswith("next-") else (3 if step == "retry" else 2)))
+    elif step.startswith("find-"):
+        clicked(ui.PICKER+"search", "input")
+        query(a.lookup(ui.terms(cat)[step[5:]]))
+    elif step.startswith("choose-") or step in ("offered", "tap-option"):
+        rank = int(step[7:]) if step.startswith("choose-") else (21 if tap else 999)
+        if step == "offered" and not any(e["input_type"] == "click" for e in dom):
+            require(previous is not None and not any(b[0] == ui.PICKER+"option-"+cat.target
+                    for b in previous["boxes"]) and not any(r["path"] == a.CANDIDATES for r in calls),
+                    "unmeasured-directory-offer")
+            return
+        clicked(ui.PICKER+"option-"+cat.dept(rank), kind)
+        query(a.candidates(db["source"], cat.dept(rank)))
+    elif step.startswith("issue-"):
+        mode, value = ui.issue(p, int(step[6:]), cat)
+        if mode == "choose":
+            clicked(ui.TRIGGER, prefix=True)
+            query(a.lookup())
+            clicked(ui.PICKER+"option-"+cat.dept(value))
+        elif mode == "next":
+            clicked(ui.PICKER+"pagination", next_button=True)
+        else:
+            clicked(ui.PICKER+"search", "input")
+    elif step == "approver":
+        clicked(ui.APPROVER+"select")
+    elif step in ("first", "representative"):
+        clicked(ui.APPROVER+"option-"+(str(db["people"][0]) if step == "representative" else ""), prefix=step == "first")
+    elif step == "save":
+        clicked(ui.SAVE)
+    elif step.startswith("key-"):
+        require([e["key"] for e in dom if e["trusted"] is True and e["input_type"] == "keydown"] == [step[4:]],
+                "wrong-directory-key")
+        if step == "key-Enter" and p["number"] == 28 and previous["query"] == cat.label(3):
+            selected, = [r for r in calls if r["path"] == a.CANDIDATES]
+            require(parse_qs(selected["query"]) in [parse_qs(urlsplit(a.candidates(db["source"], cat.dept(n))).query)
+                    for n in (3, 4)], "unobserved-directory-key")
+    elif step == "focus":
+        clicked(ui.TRIGGER, "focusin", prefix=True)
+    elif step == "pointer":
+        event = one(sample, "pointer")
+        box = event["box"]
+        require(box["width"] > 0 and box["height"] > 0 and event["x"] == box["x"]+box["width"]/2
+                and event["y"] == box["y"]+box["height"]/2, "wrong-directory-pointer")
+        require(any(e["input_type"] == "pointerdown" and e["trusted"] is True and e["pointer"] == "mouse"
+                    and abs(e["x"]-event["x"]) < 1 and abs(e["y"]-event["y"]) < 1 for e in dom),
+                "missing-directory-pointer")
+    elif step in ("prefix", "term"):
+        clicked(ui.PICKER+"search", "input")
+    elif step.startswith("wait-"):
+        require(sample[-1]["us"]-sample[0]["us"] >= int(step[5:])*1000
+                and all(e["input_type"] in ("focusin", "focusout") for e in dom), "short-directory-wait")
+
+
+def walk(events, p, cat, data, start, finish):
+    n = p["number"]
+    actions = {}
+    pairs = [e for e in events if e["event"] in ("action", "view")]
+    recipe = ui.steps(p)
+    require(len(pairs) == 2*len(recipe) and start < pairs[0]["seq"] and pairs[-1]["seq"] < finish,
+            "incomplete-directory-action")
+    clocked = n in (3, 4)
+    require(len(rows(events, "clock")) == int(clocked), "wrong-directory-clock")
+    tick = one(events, "clock")["start"] if clocked else None
+    if clocked:
+        require(type(tick) is int and tick > 0 and one(events, "context")["seq"] <
+                one(events, "clock")["seq"] < one(events, "navigate")["seq"], "wrong-directory-clock")
+    db = data[0]
+    prior = None
+    for i, (step, enter, leave) in enumerate(zip(recipe, pairs[::2], pairs[1::2])):
+        require((enter["event"], leave["event"]) == ("action", "view")
+                and type(enter["index"]) is type(leave["index"]) is int and enter["index"] == leave["index"] == i
+                and enter["name"] == leave["name"] == step and leave["us"]-enter["us"] <= 6000000,
+                "wrong-directory-action")
+        sample = events[enter["seq"]-1:leave["seq"]]
+        actions.setdefault(step, []).append(sample)
+        shape(leave["state"])
+        if n != 24 and step not in ("leave", "switch", "restore"):
+            require(leave["state"]["address"] == urlsplit(ui.navigation(cat, n)).path, "wrong-directory-location")
+        if step.startswith("advance-"):
+            tick += int(step[8:])
+        require(type(leave["tick"]) is type(tick) and leave["tick"] == tick, "wrong-directory-clock")
+        if step in ("switch", "restore", "restored", "save"):
+            observed = one(sample, "database-response")
+            require(observed["operation"] == (step if step in ("switch", "restore") else "read"),
+                    "wrong-directory-adjustment")
+            db = decode(observed["raw"].encode())
+        if step == "lookup":
+            r = one([x for x in sample if x.get("channel") == "api"], "service")
+            require(r["path"] == a.lookup(cat.label(3), selected=cat.target), "wrong-switched-lookup")
+        if step in ("prefix", "term"):
+            require(leave["state"]["query"] == cat.deb[int(step == "term")], "wrong-debounce-input")
+        interaction(step, sample, p, cat, db, prior)
+        prior = leave["state"]
+    if "term" in actions:
+        received = actions["received"][0]
+        require(not clocked or received[-1]["us"]-received[0]["us"] <= 2500000, "long-directory-wait")
+        start = actions["term"][0][0]["seq"]
+        require(any(r["seq"] > start and r["seq"] < received[-1]["seq"] and r["path"] == a.OPTIONS
+                    and parse_qs(r["query"]).get("q") == [cat.deb[1]]
+                    for r in rows(events, "service") if r["channel"] == "browser"), "missing-debounce-request")
+    if n == 28:
+        require(len([r for r in rows(actions["key-Enter"][-1], "service")
+                     if r["channel"] == "browser" and r["path"] == a.CANDIDATES]) == 1,
+                "unobserved-directory-key")
+    return actions
+
+
+def stages(events, actions, p):
+    """Match each wait and intermediate state to the action that owns it."""
+    expected = {}
+    for name, fragments in actions.items():
+        for sample in fragments:
+            required = []
+            def pause(point, index=None):
+                required.extend([(kind, point, index) for kind in ("wait", "resume")])
+            def snapshot(point):
+                required.append(("state", point, None))
+            if name == "cold":
+                snapshot("cold-entry")
+                pause("cold-readback")
+                snapshot("cold-resolved")
+            elif name == "hold":
+                snapshot("open")
+            elif name.startswith("issue-"):
+                pause("ready", int(name[6:]))
+                snapshot("pending-" + name[6:])
+            elif name == "deliver":
+                snapshot("issued")
+                for index in p["order"]:
+                    pause("done", index)
+                    pause("render")
+                    snapshot("release-" + str(index))
+                pause("settle")
+                snapshot("settled")
+            elif name == "save":
+                pause("save-source")
+                snapshot("after-save")
+            elif name in ("reload", "enter"):
+                pause("revisit")
+                if name == "reload":
+                    snapshot("after-refresh")
+            actual = [r for r in sample if r["event"] in ("wait", "resume", "state")]
+            require([(r["event"], r["point"], r.get("index")) for r in actual] == required,
+                    "wrong-directory-stage")
+            expected.update({r["seq"]: r for r in sample})
+    require(all(e["seq"] in expected for e in events if e["event"] in ("pointer", "state")
+                or e["event"] in ("wait", "resume") and e["point"] not in ("navigate", "complete")
+                or e["event"] == "dom" and e["input_type"] not in ("focusin", "focusout")),
+            "orphan-directory-stage")
+
+
+def session(events, p, cat, direct, browser, responses, result, db, data):
+    n = p["number"]
+    navigation, location, close = [one(events, kind) for kind in ("navigate", "location", "closed")]
+    context = one(events, "context")
+    require(db[1]["seq"] < context["seq"] < navigation["seq"]
+            and canonical(context["viewport"]) == canonical(dict(width=p["width"], height=p["height"]))
+            and context["touch"] is (p["device"] == "touch"), "wrong-directory-context")
+    path = ui.navigation(cat, n)
+    docs = [r for r in browser if r["path"] in ("/admin/users", "/settings")]
+    assets = rows(events, "asset")
+    require(len(docs) == {12: 3, 210: 2}.get(n, 1) and docs[0] == browser[0]
+            and navigation["path"] == path and all(r["path"]+"?"+r["document"] == path for r in docs)
+            and any(r["path"].startswith("/assets/") and r["path"].endswith(".js") for r in assets),
+            "wrong-directory-document")
+    require(events[3] == one(events, "network-check")
+            and canonical(events[3]["network"]) == canonical(
+                dict(interfaces=["lo"], socket=False, outbound="no-route", relay=200)), "wrong-directory-network")
+    pauses = [e for e in events if e.get("point") in ("navigate", "complete")]
+    require([(e["event"], e["point"]) for e in pauses] == [
+                ("wait", "navigate"), ("resume", "navigate"), ("wait", "complete"), ("resume", "complete")]
+            and responses[direct[0 if n == 24 else 1]["seq"]]["seq"] < db[0]["seq"] < db[1]["seq"]
+            < navigation["seq"] < pauses[0]["seq"] < docs[0]["seq"] < responses[docs[0]["seq"]]["seq"]
+            < pauses[1]["seq"] < location["seq"] < pauses[2]["seq"] < pauses[3]["seq"] < close["seq"]
+            and close["seq"]+1 == (db[-2]["seq"] if n == 24 else direct[-1]["seq"])
+            and all(r["seq"] < close["seq"] for r in browser), "wrong-directory-session")
+    require(all(r["seq"] < close["seq"] for r in events if r["event"] in
+                ("asset", "body", "dom", "state", "filtered", "delivery", "alter", "intent", "interaction")
+                or r.get("channel") in ("browser", "controlled")), "late-directory-events")
+    frames = rows(events, "attached")
+    require(len(frames) == (0 if n in (11, 24) else len(docs)), "missing-directory-section")
+    bodies = {r["request"]: r for r in rows(events, "body")}
+    for i, f in enumerate(frames):
+        request = f["request"]
+        require(f["path"] == "/settings" and request in bodies and docs[i]["seq"] < request
+                and bodies[request]["seq"] < f["seq"] and responses[request]["path"] == a.CONFIGS
+                and responses[request]["status"] == 200 and same_config(bodies[request]["body"], data[i]),
+                "wrong-directory-section")
+    for r in browser:
+        require(r["method"] == "GET" or n == 210 and r["method"] == "PUT", "unexpected-directory-write")
+        if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY) or "document" in r:
+            query = r.get("document", r["query"])
+            require(r["query_keys"] == sorted(parse_qs(query, keep_blank_values=True))
+                    and tracked_query(r["query"]), "wrong-directory-query")
+        else:
+            require(not r["query"] and type(r["query_keys"]) is list, "unexpected-directory-query")
+    tracked = [dict(method=r["method"], path=r["path"], query=parse_qs(r["query"], keep_blank_values=n == 11),
+                    elapsed_ms=None) for r in browser if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY)]
+    require(canonical(tracked) == canonical(result["trace"]), "wrong-directory-trace")
+    actions = walk(events, p, cat, data, frames[0]["seq"] if frames else pauses[1]["seq"], location["seq"])
+    stages(events, actions, p)
+    if n == 2:
+        redacted = one(events, "redacted")
+        require(redacted == events[-2] and redacted["status"] == 0
+                and canonical(redacted["data"]) == canonical(a.entry_data(events))
+                and db[1]["seq"] < direct[2]["seq"] < direct[3]["seq"] < navigation["seq"], "wrong-entry-redaction")
+    if n == 11:
+        require(all(r["input_type"] in ("focusin", "focusout") for r in rows(events, "dom"))
+                and any(r["path"] == a.OPTIONS and parse_qs(r["query"]).get(
+                "selected_id") == [cat.target] for r in browser), "missing-cold-lookup")
+    if n == 12:
+        require(all(doc in stage and frame in stage for doc, frame, stage in
+                    zip(docs[1:], frames[1:], actions["enter"])), "wrong-switched-readback")
+    if n == 24:
+        require(all(r in actions["permissions"][0] for r in direct[1:]), "unobserved-permissions")
+    if n == 210:
+        require(db[1]["seq"] < direct[2]["seq"] < navigation["seq"] and direct[-2] in actions["notifications"][0]
+                and frames[1] in actions["reload"][0] and docs[1] in actions["reload"][0]
+                and all(r in actions["save"][0] for r in direct[3:5]) and one(events, "put-response")["status"] == 200
+                and same_config(one(events, "put-response")["body"], data[1]),
+                "wrong-directory-save")
+    return actions
+
+
+def observation(events, probe, params, cat, requests, responses, result):
+    n = params["number"]
+    direct = [r for r in requests.values() if r["channel"] == "api"]
+    browser = [r for r in requests.values() if r["channel"] == "browser"]
+    db, data = db_frames(events, n, cat)
+    inline(events, params, cat, direct, responses, data)
+    if probe == "api.matrix":
+        matrix(events, cat, direct, responses, db, data, result)
+        return
+    actions = session(events, params, cat, direct, browser, responses, result, db, data)
+    response_window(events, params, cat, requests, responses, data[0]["source"], actions)
+    for view in rows(events, "state"):
+        shape(view["state"])
+    require(canonical(result["vector"]) == canonical(a.project_capture(events, params)), "changed-directory-vector")

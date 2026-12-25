@@ -34,10 +34,10 @@ def budget(limits, vm):
 
 
 def validate_plan(config, required):
-    from . import frozen, intake
+    from . import directory, intake
     plan = fields(config["prepare"], "version authority vm sources bounds", "freeze egress")
     freeze = intake.check_freeze(plan)
-    frozen.verify(freeze["directory"], config["bindings"]["candidate"])
+    directory.verify(freeze["directory"], config["bindings"]["candidate"])
     require(type(plan["version"]) is int and plan["version"] == 1 and plan["authority"] == AUTHORITY,
             "missing-profile-authority")
     for pin in fields(config["clients"], "colima docker limactl compose buildx").values():

@@ -131,6 +131,11 @@ class Relay(BaseHTTPRequestHandler):
         self.reply(200, {"access_token": key})
 
 
+def account(role, site):
+    key = hashlib.sha256(("directory-v1/" + site).encode()).hexdigest()[:20]
+    return role + "-" + key + ("-owner" if role == "admin" else "-a")
+
+
 def serve():
     if (sys.argv[0] != "-c" or {name for _, name in socket.if_nameindex()} != {"lo"}
             or not os.path.exists("/.dockerenv")):
@@ -141,7 +146,8 @@ def serve():
     ingress.audit = Audit()
     server.pending, server.accounts, server.inputs = {}, {}, {}
     for number, role in enumerate(("admin", "user"), 1):
-        name = role + "-" + secrets.token_hex(10)
+        name = (account(role, os.environ["AE_ISOLATED_SITE"]) if os.environ.get("AE_ISOLATED_PACKAGES") == "1"
+                else role + "-" + secrets.token_hex(10))
         email = name + "@example.com"
         server.accounts[email] = dict(username=name, email=email, role=role, id=number, status="active")
         server.inputs[email] = secrets.token_urlsafe(32)

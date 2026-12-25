@@ -39,11 +39,24 @@ result = read_intake(root=R, repo=APP, source=source, references=references, ori
 
 | 其余键 | 除 `version source` 外的完整字段 |
 |---|---|
-| `plan.json` | `seed order control clients limits vm bounds`，可选 `egress`。`order` 恰含 `id node release authority`，`authority` 取外部可信签发人文件的字节摘要。`control` 遵循[私有字段](ae-private-controller.md#订单的-control)和[公开差异](ae-public-controller.md#订单范围与签发)，去掉由库计算的 `version repository_id default requirement field red`。两条公开引用、人员和主体、工作流摘要与 ID、费用零增量、资源与能力由授权方先查实。`clients limits vm bounds` 见下文。 |
+| `plan.json` | `seed order control clients limits vm bounds operations`，可选 `egress`。`order` 恰含 `id node release authority`，`authority` 取外部可信签发人文件的字节摘要。`control` 遵循[私有字段](ae-private-controller.md#订单的-control)和[公开差异](ae-public-controller.md#订单范围与签发)，去掉由库计算的 `version repository_id default requirement field red`。两条公开引用、人员和主体、工作流摘要与 ID、费用零增量、资源与能力由授权方先查实。`clients limits vm bounds operations` 见下文。 |
 | `previous-source.json` | `origin platform index child revision`。`origin` 精确等于 [policy.RED](isolated/policy.py)，`platform=linux/arm64`。独立保管方从原构建记录及受核发行元数据取得不可变索引、该平台子摘要和前版标识。配置、实际程序和运行事实不得预填。 |
 | `oracle.json` | `inspector description requirements cases bindings red directory`。`inspector` 是独立判据保管主体的摘要。`description requirements cases` 用[实测与独立判定](#实测与独立判定)定义的完整格式。`bindings` 恰含 `candidate promoted`。`red` 恰含 `case step defect`，由库从候选映射选出同一条只读步骤。独立判据须给出全部预期，包括与修复预期不同的红版观测。不给默认阈值。 |
 
-只核冻结键时用 [frozen.read_keys](isolated/frozen.py) 的关键字参数 `originals`、`references`。分别给出 `keys.json`、`race-steps-702.jsonl` 和 `aux-6.json` 的原始字节及独立摘要。检查有序键摘要、连续组和步号、到达代次排列、附测顺序与零写入约束。没有动作表时 `items` 和 `observed` 都为空值，不产生验收计数。编译时 `directory` 含 `references originals mapping`，此处原件值是逐字节可还原的 UTF-8 字符串，映射按顺序给出 210 条 `{case,step,stable_id}`。组键、每一步到达代次和 6 个附测均随原件独立复核，额外故障不补主分母。
+只核冻结键时用 [frozen.read_keys](isolated/frozen.py) 的关键字参数 `originals`、`references`。分别给出 `keys.json`、`race-steps-702.jsonl` 和 `aux-6.json` 的原始字节及独立摘要。检查有序键摘要、连续组和步号、到达代次排列、附测顺序与零写入约束。没有动作表时 `items` 和 `observed` 都为空值，不产生验收计数。
+
+完整编译还需要 `inputs-210.jsonl roles-inputs.json constraints-inputs.json cold-entry-inputs.json red-recovery-inputs.json fault-operations.json` 六份同版数据。独立保管方先核每份来源和原始字节。用于核查的外部脚本不传给模块，也不执行。九份数据只进入 `oracle.json.directory`，外层仍为上述十件。以下片段只在内存中核结构，不接受路径或命令。
+
+~~~python
+from isolated.directory import read_actions
+compiled = read_actions(originals=raw_by_name, references_by_name=independent_pins)
+~~~
+
+`raw_by_name` 是上述九个文件名到 `bytes` 的字典，`independent_pins` 是同键的独立 SHA-256 引用。返回的 `definitions` 逐条列出 `stable_id logical_key probe parameters`。候选按常规项 1 至 209、六项独立附测、最后一次显式保存排列。`listing` 的每组状态紧跟所在主项，步号从 0 开始。共 210 项、180 组的 702 态和另列 6 附测，`observed=None`。`program` 固定定义和九份摘要，`pins` 固定各有序键和到达代次。软件按有限动作、数字参数、角色、顺序和权限校验，独立方仍须核实完整文字与来源。
+
+`oracle.json.directory={references,originals,mapping}`，前两项为同一摘要表和能逐字节还原的 UTF-8 原文字符串表。`mapping` 依 `definitions` 的顺序给出 216 条 `{case,step,stable_id}`。每项将自己的 `case step` 与对应定义的 `probe parameters` 合成 `bindings.candidate` 的一条映射。组中各态属于一次动作，不拆成独立请求。独立方另外提供判据、红版和晋级映射。脱敏动作及其摘要没有验收结论或写权限。
+
+签发人单独核准 `plan.json.operations={program,controls,switch,restore,save}`。`program` 必须对应同一份编译结果，`controls` 按 [ALTER](isolated/directory.py) 顺序列出允许的五种受控操作。三个整数上限均为 1，只适用于候选的对应步骤。任何缺项或冲突都在受理前停止。受理后各项仍需控制器的有效短时批准。重开根据冻结的键、操作及原件逐项复核，不能凭总数或新传入的操作补齐。
 
 `result["files"]` 只有 `flow.json requirement.json field.json previous.json` 四个文件名及对应原始字节。`anchors` 是同键摘要表。`recovery` 是拟恢复配置字节，摘要等于前版记录的 `configuration`。`matrix` 分列计划检查点、乱序组、状态、附测及故障注入计数，`budget` 是三处容量的峰值估算。`deployment_authorized` 始终为 `False`。控制器持有人独立核查来源、身份、保管权限、判据和摘要，独占落盘后再按原流程取证、签名和受理。库不生成 `grant`、隔离证明、批准、候选、验收收据或裁定。
 
@@ -73,7 +86,7 @@ result = read_intake(root=R, repo=APP, source=source, references=references, ori
 |---|---|
 | `version authority` | 整数 `1` 和字符串 `anonymous-public-read-create-private-vz-retire-owned`。这两个字段描述被审定的动作范围，不能单独授权。 |
 | `vm` | `{cpu,memory,root,data}` 四个整数，分别表示 vCPU 数和内存、系统盘、数据盘的 GiB 数。至少 2 核。四项最大值分别为 128、512、1024、4096，且必须通过计划和实测预算。 |
-| `freeze` | 编译时生成的 `references inspector binding directory bounds`。`binding` 固定本单、位置、版本、两条分支、角色和判据引用。直连和代理均强制核对，重开时按原单复算。公开模式首次及重开都拒绝已有引擎路径。 |
+| `freeze` | 编译时生成的 `references inspector binding directory bounds operations`。`binding` 固定本单、位置、版本、两条分支、角色和判据引用。直连和代理均强制核对，重开时按原单复算。公开模式首次及重开都拒绝已有引擎路径。 |
 | `bounds` | 逐项核准的原材料与容量分项，原样保留。其规范摘要等于 `freeze.bounds`。 |
 | `sources.probe_index` | 唯一 MCR 父索引的原始 UTF-8 文本，摘要必须与冻结引用相同。准备前、首次取物、只读验物均核唯一平台、子摘要、长度和媒体类型。 |
 | 可选 `egress` | 仅限带 `freeze` 的本单 Docker Hub 取物。默认直连，精确格式见下文。 |
@@ -206,17 +219,31 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 
 ## 实测与独立判定
 
-只在全新且关键表为空的合成库中初始化两个目录快照。当前快照有 1000 个部门，含同名异路径、百条之后的目标、已匹配与未匹配代表及既有一条合成配置。`probe.Catalog(local.name)` 按本单唯一站点名派生新部门名、外部 ID、完整路径及成员标识。三组使用等价数据和不同的全新卷。合成 Relay 仅在本组回环 `8181` 服务，应用监听组内 `8082`。浏览器和直接 API 只访问组内 `127.0.0.1:8081` 的固定转发入口。该入口记录写入意图并转发同一镜像的正式服务，不提供自制页面。随机生成的管理员和普通用户通过应用正式 `/api/v1/auth/login`、`/api/v1/auth/me` 登录和核验，使用该服务真实签发的会话。不会直签令牌、复用浏览器配置、请求开发路由或在宿主端监听。
+公开准备路径使用 [directory.sql](isolated/directory.sql) 和 `probe.Directory(local.name)`。空库按降序插入 1000 个合成部门，名称排序以外部 ID 打破平局。第 3 与 4 名同名异父，第 5 名仅有未匹配代表，第 101 和 999 名有各自独立的名称和外部 ID。第二来源复用根及目标外部 ID，名称不同。主来源有两行已启用和未启用的配置，第二来源有一行。核回来源时间、成员、用户、代表、内容摘要、配置行与写入审计，禁止启用通知、同步和调度。三组使用等价数据和不同的全新卷。合成 Relay 仅在本组回环 `8181` 服务，应用监听组内 `8082`。浏览器和直接 API 只访问组内 `127.0.0.1:8081` 的固定转发入口。该入口记录写入意图并转发同一镜像的正式服务，不提供自制页面。随机生成的管理员和普通用户通过应用正式 `/api/v1/auth/login`、`/api/v1/auth/me` 登录和核验，使用该服务真实签发的会话。不会直签令牌、复用浏览器配置、请求开发路由或在宿主端监听。
 
 每组初始化前固化 `fixture-intent` 和 `login-intent`。登录只尝试一次，按角色先记录意图，再由 `setup-login` 先后实发两组登录 POST 和身份核对 GET。`login-events` 保留顺序、状态码、角色及首次错误，`login-counts` 单列四次已确认请求，缺失或失败即停。登录请求体、响应体、临时密码、会话和个人标识不进入原件。该步骤不计入业务检查点。验物时复读原始登录事件，不重复登录。
 
 独立角色按以下格式冻结业务输入，测量端不读取判据文件。
 
 1. `requirement.json={description,oracle}`。`description` 去掉两端空白后为 1 至 32768 个字符。各 ID 和需求的 `expect` 为 1 至 512 个可打印字符，不能全是空白。`oracle={executor,requirements,cases}`，`executor=policy.executor(adapter,"candidate",bindings.candidate)`，即 `fingerprint({adapter,slot:"candidate",bindings:bindings.candidate})`。`requirements` 以需求 ID 为键，每项 `{expect,positive,negative}` 为判据文字、非空正例 ID 数组、非空反例 ID 数组。全部 case 恰好归属一次。`cases` 是 `{id,steps}` 的有序数组，`steps` 为 `{id,mode,expect}` 的有序数组。`mode` 取 `read` 或 `write`。上层语法允许 HTTP 状态或向量摘要，本模块实际回传 `fingerprint(result.vector)`，对应预期必须按冻结向量填写，不能把状态码当成实测向量。
-2. `field.json.bindings={red,candidate,promoted}`。`candidate` 顺序与上面的 case/step 展开序列逐条对应。只有 `browser.save browser.source` 是写步骤，分别只允许一次。`red` 必须恰含候选中同一条无参数只读映射，限 `policy.BASELINE_READS`。`control.red={index,case,step,defect}` 的缺陷值与修复预期分别冻结。`promoted` 对每个需求 ID 以其为 case，提供 `positive negative side_effects` 各一条只读映射，不带故障注入。判据和用例私下由独立方保管。
+2. `field.json.bindings={red,candidate,promoted}`。`candidate` 顺序与上面的 case/step 展开序列逐条对应。只有 `browser.save browser.source` 是写步骤，分别只允许一次。`red` 必须恰含候选中同一条只读映射。公开准备路径仅允许序号 2 的 `browser.entry`，历史路径仅限 `policy.BASELINE_READS` 无参数项。`control.red={index,case,step,defect}` 的缺陷值与修复预期分别冻结。`promoted` 对每个需求 ID 以其为 case，提供 `positive negative side_effects` 各一条只读映射，不带故障注入。判据和用例私下由独立方保管。
 3. 在候选形成后，控制器把已冻结内容与 `version=1 start commit tree` 一并锚定在 `reviews-<round 十六进制>/suite.json`。只有独立验物端核 `formal.inspected` 的套件对应关系。`matrix.directory_contract(bindings.candidate)` 是 210 个常规检查点、180 组 702 态及 6 个附测的精确清单入口。它不能补出具体分组、放行顺序、控件、状态、红版和修复预期。缺任一独立判据时不得推定已判定。
 
-每个映射值是有序数组。每项含 `case step probe`，`browser.race` 与 `browser.focus` 另需 `parameters`，`browser.save` 可选固定交错顺序。实际枚举见 [matrix.py](isolated/matrix.py)。以下契约适用[审批配置](../docs/contracts/quota-reset.md)与[集合导航](../docs/contracts/collection-navigation.md)。
+每条当前映射恰含 `case step probe parameters`，参数由 [scenarios.recipe](isolated/scenarios.py) 导出，实测只接受已核准的同版参数。[Session](isolated/interaction.py) 驱动正式页面，[check_capture](isolated/evidence.py) 与 [observation](isolated/observations.py) 从单份原流重算。每步先核同一实例的直接前项，保存前重核全部 215 条前序证据。首次失败、未知或缺件不能跳过。
+
+| 顺序 | 当前动作 |
+|---|---|
+| 1、2 | 直接 API 读三页及五种带选中值的查找。入口对照先核回环负控、版本和就绪，导航审批设置，等待配置 GET 及挂载，静置 700 毫秒，只点击一次入口。保留请求路径与查询键、末页路径、来源 ID、驱动和脱敏进程退出状态。未修版、晋级对照和同摘要恢复共用这一条入口，不计入候选分母。 |
+| 3 至 11 | 暂停浏览器时钟核两种防抖时序，按原步骤推进。第六页、名称、外部 ID、完整路径、原始路径、跨页和冷启动分别取证。冷启动只在新上下文访问管理用户页，携带目标部门参数，省略视图参数，必须取得对应查询。 |
+| 12 | 在候选合成库中仅更改第二来源完成时间。两次离开、重入、选取并直接查回。确认切换后异常退出时仍尝试一次获准还原。若已发出还原或结果未知，不重发。核对原时间和全库配置，保留两条独占标记。 |
+| 13 至 29 | 两代搜索和翻页、未匹配代表、同名部门、第三页受控失败及取消扣留后的真实重试、普通用户权限、只选择不保存、移动端、键盘与预加载分别观察。 |
+| 30 至 209 | 正式页面依次选择两个或三个部门，逐代取得实际候选 GET。按冻结顺序放行，记录放行前和每次收件渲染后的状态。合计 180 组 702 态。 |
+| 211 至 216 | 两种触屏宽度、桌面及移动键盘、真实时钟下的焦点对照和点击附测。分开保留实际上下文、输入、焦点、可见文本和盒尺寸，不增判定阈值。 |
+| 210 | 最后从真实候选选择本单代表，核通知关闭。可信点击后重新核源，单次 PUT 的真实回包、独立 GET、库读和页面刷新须可重查。前后通知设置须保持不变。 |
+
+每次受控改动均先保留状态为 200 的实际上游及其正文。仅按核准操作逐代放行原文、给实际候选的显示名加本单代号、读取同一来源真实未匹配代表并标记，或返回单独记录的本地 503。保留 `alter` 和最终正文、HTTP 状态及 `delivery`，逐个重算来源、标记、顺序和摘要。受控 503 是指定观察的一部分。意外断网不算成功收件，独立中断注入不能补入原分母。每个动作的等待上限为 6 秒，冻结时钟响应等待上限为 2500 毫秒，跨页缺席核对上限为 1200 毫秒。未知结果不能重试。
+
+以下表格仅说明历史探针的词汇和兼容读取。新的公开受理禁止用它们替换上述映射。
 
 | 观察 | 实际操作 |
 |---|---|
@@ -243,7 +270,7 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 
 每个完整浏览器步骤在 `begin` 后先执行一次回环 Relay 的 `GET /health`。响应必须紧跟请求并引用同一序号，状态为 200，内联字节数和摘要按同版 [Relay 响应](isolated/relay.py) 重算，不记录明文。随后才核对身份。登录和纯 API 步骤没有这组事件，也没有浏览器网络回调。Relay 计量单列，不能证明真实出站。
 
-复核端按每条 `service.seq` 关联后续事件的 `request`，允许不同请求交错完成。浏览器 `response` 必须明确记录原路径和通道。正式页面及每个同源 `/assets/*.js` 都要有 GET、同路径的 `browser` 通道 200 响应和随后唯一的 `asset`，保留正数字节数和摘要。业务接口的浏览器响应另有同请求的原始 `body`。仅冻结探针允许暂缓的 GET 可以使用 `controlled` 通道，须先按同一请求和序号取得 `upstream` 并原样 `release`，再核对浏览器状态码及正文摘要。注入中断单独记录。直接 API 和 Relay 的响应沿用原有内联格式。缺件、重复、错序或串用其他请求的证明均不计检查点。首次冲突保留原始事件和失败，不生成成功证明。重开重算关联，`verify` 另核持有端同一原件的字节。
+复核端按每条 `service.seq` 关联后续事件的 `request`，允许不同请求交错完成。浏览器 `response` 必须明确记录原路径和通道。正式页面及每个同源 `/assets/*.js` 都要有 GET、同路径的 `browser` 通道 200 响应和随后唯一的 `asset`，保留正数字节数和摘要。业务接口的浏览器响应另有同请求的原始 `body`。仅冻结探针允许暂缓的 GET 可以使用 `controlled` 通道，须先按同一请求和序号取得 `upstream` ，再按核准操作核对 `release`，再核对浏览器状态码及正文摘要。注入中断单独记录。直接 API 和 Relay 的响应沿用原有内联格式。缺件、重复、错序或串用其他请求的证明均不计检查点。首次冲突保留原始事件和失败，不生成成功证明。重开重算关联，`verify` 另核持有端同一原件的字节。
 
 `requestfailed` 产生的 `network` 错误必须归属唯一请求。同一请求不能同时有失败和成功交付。完整注入须先有 `injection`，再有一次该请求的网络失败，紧随同一请求和索引的 `delivery(failed=true)`。页面脚本错误单列为 `page-error`。性能上报或其他请求在转发前被拦截时，失败回调引用本次 `filtered` 或拦截错误的序号，不能借用业务请求。只有性能上报允许按过滤处理。
 
@@ -259,7 +286,7 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 
 每个请求的原始意图包含本单锚、受理操作、批准、角色、范围、语义键及开始时间。`field/once-<摘要>` 使用排他创建，换随机数、批准或令牌不能重置构建、创建、保存、切源和收尾占用。容器内另有独立的单次写标记。请求被接受后失去回包，只走同一请求的 `original` 和 `wait`。已知失败、空间缺口、未知写入和部分事件保留在原目录。索引撕裂、占用存在而终态缺失、来源不可重查或时间冲突时，禁止补造成功、点击、重建、重发或自动清理。
 
-仅限已知失败、原事件完整、确认无写入且与预期不符的直接 API 读，才能由不同角色另行核准一次 `resume-read`。原步骤和续领步骤分别保管，不改变原结果。未知、超时、原件缺失、未派发、浏览器或任何写均不能续领。未经授权的操作标为未执行，缺原件或独立结论标为未判定。本机准入和现场观测均不能证明生产实拉、人工批准、业务通过或发布授权。
+当前公开准备路径禁止续领或拼接中断观察。以下限制只用于历史版本。仅限已知失败、原事件完整、确认无写入且与预期不符的直接 API 读，才能由不同角色另行核准一次 `resume-read`。原步骤和续领步骤分别保管，不改变原结果。未知、超时、原件缺失、未派发、浏览器或任何写均不能续领。未经授权的操作标为未执行，缺原件或独立结论标为未判定。本机准入和现场观测均不能证明生产实拉、人工批准、业务通过或发布授权。
 
 ## 定向离线复现
 
@@ -270,6 +297,15 @@ python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest
 ~~~
 
 完整准备模块的测试名为 `test_delivery_isolated_prepare`。其中 `Port` 另外使用真实 `FieldJob`、`field_result`、授权语法、首次执行标记和 `public_baseline` 原件核对。缺少对应控制器或接口时导入失败。测试请求、角色和观测值均不能用于现场。
+
+逐键适配的定向合成检查使用下列命令。网络与外部进程由测试阻断。通过只说明软件可处理相应合成输入和冲突，正式判据、现场原件及业务结论仍由各自独立角色提供。
+
+~~~sh
+python3 -IBS -c 'import sys,unittest; sys.path.insert(0,"deploy/test"); unittest.main(module=None,verbosity=2)' \
+  test_delivery_isolated_directory.Program test_delivery_isolated_catalog.Layout \
+  test_delivery_isolated_drivers.Drivers test_delivery_isolated_observations.Observed \
+  test_delivery_isolated_session.Reopen
+~~~
 
 在全新独立工位用外部审定的 `C T AE_TOOL AE_CRITERIA` 固定同一版本。本地须已有 `C` 和历史红版两个完整快照，以及红版直接父提交和该父树的目录对象。Git 在控制器读取红版版本时仍会解析这些目录，不复制该父提交的额外业务文件。以下命令拒绝懒取或替换，不找远程。第一条使用离线输入覆盖只读编译、现场接口与代理拒绝例。第二条[历史起点检查](test/test_delivery_isolated_seed.py)仅在没有远端、替换对象或共享对象库的临时 Git 库中生成合成测试起点，先配置专属空钩子，再分离检出红版、精确覆盖受信路径、验证唯一父和业务树、执行同版编译与隔离导入，并在独立测试索引拒绝缺件、混版、额外文件、越界或链接。退出即销毁该测试库。最后一条核原工具门禁。三条命令均不启动控制器或实际现场。
 

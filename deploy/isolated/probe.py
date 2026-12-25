@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 BASE = "/api/v1"
 OPTIONS = BASE + "/admin/users/department-options"
@@ -18,6 +18,9 @@ LEGACY = BASE + "/admin/directory/departments"
 CONFIGS = BASE + "/admin/quota-reset/approver-configs"
 CANDIDATES = BASE + "/admin/quota-reset/approver-candidates"
 ME = BASE + "/auth/me"
+NOTIFY = BASE + "/admin/quota-reset/notification-settings"
+READY = BASE + "/health/ready"
+VERSION = BASE + "/system/version"
 ORIGIN = "http://127.0.0.1:8081"
 INPUTS = Path("/tmp/fixture-inputs")
 SESSIONS = Path("/tmp/synthetic-sessions")
@@ -56,8 +59,64 @@ class Catalog:
         return [self.dept(number), self.path(number), person, True]
 
 
+class Directory(Catalog):
+    """Generated together with directory.sql. Source and user ids are read back, never guessed."""
+
+    def __init__(self, site):
+        super().__init__(site)
+        self.target, self.other, self.name = self.dept(999), self.dept(5), self.label(999)
+        self.deb = self.name[:-2], self.name[:-1]
+        self.queries = {}
+
+    def label(self, n):
+        return "Department " + self.key + f"{3 if n == 4 else n:04d}"
+
+    def path(self, n):
+        return (self.label(1 if n % 2 else 2) + " / " if n > 2 else "") + self.label(n)
+
+    def raw(self, n):
+        return "raw-" + self.key + f"{n:04d}"
+
+    def alternate(self, n):
+        return "Alternate " + self.key + f"{n:04d}"
+
+    def account(self, suffix):
+        return ("admin-" + self.key + "owner" if suffix == "admin" else "user-" + self.key + suffix)
+
+    def marker(self, number, generation):
+        return "M" + hashlib.sha256(f"{self.key}{number}/{generation}".encode()).hexdigest()[:16]
+
+    def inventory(self):
+        """Same hash as the projection of stored rows in physical insertion order."""
+        parts = []
+        for n in range(1000, 0, -1):
+            rep = {3: "a", 4: "b", 5: "missing", 101: "a", 999: "a"}.get(n)
+            parent = self.dept(1 if n % 2 else 2) if n > 2 else ""
+            parts.append("|".join([self.dept(n), self.label(n), parent, self.raw(n),
+                                   "member-" + self.key + rep if rep else ""]))
+        for n in (1, 999):
+            parts.append("|".join([self.dept(n), self.alternate(n), self.dept(1) if n == 999 else "",
+                                   self.raw(n), "member-" + self.key + "other" if n == 999 else ""]))
+        return checksum("\n".join(parts).encode())
+
+    def expected(self, sources, people, switched=False, saved=False):
+        a, b = sources
+        rep, peer, second, other, admin = people
+        primary = [self.row(3, rep), [self.dept(4), self.path(4), second, False]]
+        if saved:
+            primary.append(self.row(999, rep))
+        alternate = [[self.target, self.alternate(1) + " / " + self.alternate(999), other, True]]
+        members = [[source, "member-" + self.key + role, self.dept(rank), person,
+                    self.account(role) + "@example.com"]
+                   for source, role, rank, person in ((a, "a", 3, rep), (a, "a", 101, rep), (a, "a", 999, rep),
+                          (a, "b", 4, second), (a, "missing", 5, None), (a, "peer", 3, peer), (b, "other", 999, other))]
+        return dict(sources=sources, people=people, source=b if switched else a,
+                    rows=alternate if switched else primary, all=[[a, *r] for r in primary] + [[b, *r] for r in alternate],
+                    inventory=self.inventory(), members=members, disabled=True)
+
+
 # Imports expose the vocabulary to the host. Inside a container the site is mandatory.
-CATALOG = Catalog(os.environ["AE_ISOLATED_SITE"] if __name__ == "__main__" else None)
+CATALOG = (Directory if PREPARED else Catalog)(os.environ["AE_ISOLATED_SITE"] if __name__ == "__main__" else None)
 TARGET, OTHER, NAME, QUERIES = CATALOG.target, CATALOG.other, CATALOG.name, CATALOG.queries
 
 
@@ -78,6 +137,7 @@ class Capture:
         self.seq = 0
         self.first_error = None
         self.started = time.monotonic_ns()
+        self.entries = []
 
     def record(self, event, **data):
         self.seq += 1
@@ -89,6 +149,8 @@ class Capture:
         self.file.write(raw)
         self.file.flush()
         os.fsync(self.file.fileno())
+        if PREPARED:
+            self.entries.append(json.loads(raw))
         return self.seq
 
 
@@ -100,9 +162,17 @@ def event(kind, **data):
 def body_fact(path, raw):
     fact = dict(size=len(raw), sha=checksum(raw))
     # Never collect browser headers, session, auth or unrelated administrator responses.
-    if path.split("?", 1)[0] in (OPTIONS, LEGACY, CANDIDATES, CONFIGS):
+    if path.split("?", 1)[0] in (OPTIONS, LEGACY, CANDIDATES, CONFIGS, VERSION, READY):
         fact["body"] = raw.decode()
     return fact
+
+
+def disabled_notice(raw):
+    data = json.loads(raw)
+    check(data["code"] == 200 and data["data"] == dict(enabled=False, channel="generic_webhook",
+                                                        url="", auth_type="none")
+          and data["data"]["enabled"] is False)
+    return data["data"]
 
 
 def check(condition):
@@ -135,6 +205,8 @@ def call(path, token=None, login=None, port=8081):
         event("response", request=rid, status=reply.status, **fact)
         if reply.status >= 400:
             event("error", request=rid, status=reply.status)
+        if PREPARED and path == NOTIFY and reply.status == 200:
+            event("notification", request=rid, settings=disabled_notice(raw))
         return reply.status, json.loads(raw)
     finally:
         conn.close()
@@ -220,6 +292,11 @@ def authenticated(role):
     token = json.loads(SESSIONS.read_bytes())[role]
     status, body = call(ME, token)
     check(status == 200 and body["data"]["role"] == role)
+    if PREPARED:
+        user = body["data"]
+        check(user["username"] == CATALOG.account("admin" if role == "admin" else "a")
+              and user["email"] == user["username"] + "@example.com" and type(user["id"]) is int)
+        event("principal", role=role, user=user["id"])
     return token
 
 
@@ -250,11 +327,38 @@ DB_AUDIT = """SELECT json_build_object(
                         FROM quota_reset_approver_configs), '[]'::json));"""
 
 
+READ_DIRECTORY = "SELECT sample FROM ae_directory_read;"
+
+
+def adjustment(change):
+    # Compare against the exact prior offset. There is no retry after a lost COMMIT response.
+    old, new = {"switch": (-1, 1), "restore": (1, -1)}[change]
+    return f"""BEGIN;
+LOCK TABLE directory_sync_runs IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+DECLARE modified integer;
+BEGIN
+    UPDATE directory_sync_runs r SET completed_at = active.completed_at + interval '{new} seconds'
+    FROM directory_sources s, directory_sync_runs active, directory_sources main
+    WHERE r.id=s.last_successful_run_id AND r.source_id=s.id AND s.name='Secondary {CATALOG.key}'
+      AND active.id=main.last_successful_run_id AND active.source_id=main.id AND main.name='Primary {CATALOG.key}'
+      AND r.completed_at=active.completed_at + interval '{old} seconds';
+    GET DIAGNOSTICS modified = ROW_COUNT;
+    IF modified <> 1 THEN RAISE EXCEPTION 'wrong fixture time'; END IF;
+END $$;
+COMMIT;
+""" + READ_DIRECTORY
+
+
 def database(change=None):
     env = dict(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", PSQL_HISTORY="/dev/null")
     if change in (None, "audit"):
         env["PGOPTIONS"] = "-c default_transaction_read_only=on"
-        sql = DB_READ if change is None else DB_AUDIT
+        sql = (READ_DIRECTORY if PREPARED else DB_READ) if change is None else DB_AUDIT
+    elif PREPARED:
+        check(ACTIVE.probe == "browser.source" and os.environ["AE_ISOLATED_SLOT"] == "candidate")
+        sql = adjustment(change)
+        (RECEIPTS / ("source-" + change)).touch(exist_ok=False)
     else:
         check(ACTIVE.probe == "browser.source" and os.environ["AE_ISOLATED_SLOT"] == "candidate")
         old, new = {"switch": ("Synthetic Directory", "Synthetic Alternate"),
@@ -287,7 +391,11 @@ COMMIT;
                 check(cur.pgresult.ntuples == 1 and cur.pgresult.nfields == 1)
                 raw = cur.pgresult.get_value(0, 0)
         event("database-response", operation=change or "read", raw=raw.decode())
-        return json.loads(raw)
+        report = json.loads(raw)
+        if change != "audit":
+            report.pop("stamp")
+            report.pop("clock")
+        return report
     result = subprocess.run(["/usr/bin/psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
                              "-U", "ae", "-d", "ae"], input=sql.encode(), env=env, check=True,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
@@ -361,8 +469,135 @@ def browser_reply(path, method, status, raw):
     return item
 
 
+def lookup(term=None, page=1, selected=None):
+    args = dict(page=page, page_size=20)
+    if selected:
+        args.update(selected_id=selected)
+    if term:
+        args.update(q=term)
+    return OPTIONS + "?" + urlencode(args)
+
+
+def denied_calls(cat, source):
+    return [lookup(), LEGACY + "?" + urlencode(dict(source_id=source)), candidates(source, cat.dept(3)),
+            CONFIGS, NOTIFY]
+
+
+def candidates(source, dept):
+    return CANDIDATES + "?" + urlencode(dict(source_id=source, department_external_id=dept))
+
+
+def matrix_calls(cat):
+    return [lookup(page=n) for n in (1, 6, 50)] + [
+        lookup(q, selected=cat.dept(101)) for q in
+        (cat.label(3), cat.name, cat.target, cat.raw(999), cat.path(999))]
+
+
+def transform(cat, number, index, variant, raw):
+    """Only a successful AE response can be held. Never turn a service error into a success."""
+    data = json.loads(raw)
+    check(data.get("code") == 200 and isinstance(data.get("data"), dict))
+    if variant == "real":
+        return 200, raw
+    if variant == "error":
+        return 503, encode(dict(code=503, message="Isolated controlled failure"))
+    values = data["data"]
+    marker = cat.marker(number, index + 1)
+    if variant == "ok":
+        check(type(values["items"]) is list and values["items"])
+        for item in values["items"]:
+            check(type(item["display_name"]) is str and item["display_name"])
+            item["display_name"] = marker + " " + item["display_name"]
+    else:
+        check(variant == "diagnostic" and not values["items"] and len(values["unmatched_representatives"]) == 1)
+        item = values["unmatched_representatives"][0]
+        check(item["directory_member_external_id"] == "member-" + cat.key + "missing")
+        item["display_name"] = marker
+    return 200, encode(data)
+
+
+def compact_db(sample):
+    return {k: v for k, v in sample.items() if k not in ("stamp", "clock")}
+
+
+def entry_data(entries):
+    """Only paths and query names cross the redaction boundary."""
+    requests = [[r["method"], r["path"], r["query_keys"]] for r in entries
+                if r.get("channel") == "browser" and r["event"] == "service"]
+    point, = [r for r in entries if r["event"] == "attached"]
+    end, = [r for r in entries if r["event"] == "location"]
+    config, = [r for r in entries if r["event"] == "body" and r["request"] == point["request"]]
+    return dict(requests=requests, location=end["path"], source=config_data(json.loads(config["body"]))["source"])
+
+
+REDACT = """import json,sys
+d=json.load(sys.stdin)
+r=[[method,path.split('?',1)[0],sorted(keys)] for method,path,keys in d['requests']]
+print(json.dumps(dict(requests=r,location=d['location'].split('?',1)[0],source=int(d['source']))))
+"""
+
+
+def redact_entry():
+    result = subprocess.run([sys.executable, "-IBS", "-c", REDACT], input=encode(entry_data(ACTIVE.entries)),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, env={})
+    event("redacted", status=result.returncode, data=json.loads(result.stdout) if result.returncode == 0 else None)
+    check(result.returncode == 0)
+
+
+def project_capture(entries, params):
+    """No expected values. Same decoding of original bytes at collection and on the host."""
+    def take(kind):
+        return [r for r in entries if r["event"] == kind]
+
+    services = {r["seq"]: r for r in take("service")}
+    direct = [r for r in take("response") if services[r["request"]]["channel"] == "api"]
+    calls = [(services[r["request"]]["path"], r) for r in direct]
+    conf = [config_data(json.loads(r["body"])) for path, r in calls if path == CONFIGS and r["status"] == 200]
+    db = [compact_db(json.loads(r["raw"])) for r in take("database-response")]
+    bodies = {r["request"]: r["body"] for r in take("body")}
+    replies = []
+    for row in take("response"):
+        rid = row["request"]
+        if rid in bodies:
+            request = services[rid]
+            replies.append(browser_reply(request["path"], request["method"], row["status"], bodies[rid]))
+    puts = [r for r in services.values() if r["method"] == "PUT"]
+    deny = params["number"] == 24
+    states = {r["point"]: r["state"] for r in take("state")}
+    controls = [[r["name"], r["state"]] for r in take("view")]
+    vector = dict(before=None if deny else conf[0], after=None if deny else conf[-1], db_before=db[0], db_after=db[-1],
+                  put=json.loads(puts[0]["body"]) if puts else None, blocked=[], responses=replies, views=controls,
+                  location=take("location")[0]["path"], direct=[
+                      [path, row["status"], json.loads(row["body"]) if path.startswith(OPTIONS) else None]
+                      for path, row in calls if path not in (ME, CONFIGS) or deny and path == CONFIGS])
+    if params["number"] == 2:
+        vector["entry"] = take("redacted")[0]["data"]
+    if params["number"] == 11:
+        vector.update(cold=states["cold-resolved"], lookups=[parse_qs(r["query"], keep_blank_values=True)
+                      for r in services.values() if r["channel"] == "browser" and r["path"] == OPTIONS])
+    if params["number"] == 210:
+        vector.update(put_status=take("put-response")[0]["status"], readback=conf[1], database=db[1],
+                      refresh_get=config_data(json.loads(bodies[take("attached")[-1]["request"]])),
+                      notices=[r["settings"] for r in take("notification")])
+    if "variants" in params:
+        vector.update(states={point: states[point] for point in
+                      ["issued", *("release-" + str(k) for k in params["order"])]})
+        if "group" in params:
+            vector.update(group=params["group"], fault=params["abort"])
+    return vector
+
+
 def api(command):
     token = authenticated("user" if command == "api.deny" else "admin")
+    if command == "api.matrix":
+        check(PREPARED)
+        before = database()
+        starts = configs(token)
+        data = []
+        for path in matrix_calls(CATALOG):
+            status, body = call(path, token)
+            data.append([path, status, body])
+        return dict(before=starts, after=configs(token), db_before=before, db_after=database(), direct=data)
     if command == "api.deny":
         return {path: call(path, token)[0] for path in (OPTIONS, CONFIGS, CANDIDATES)}
     before = configs(token)

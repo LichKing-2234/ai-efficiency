@@ -46,14 +46,35 @@ def validate_network(result):
     return result
 
 
-def fixture_sql(site):
+def fixture_sql(site, prepared=False):
     token = Catalog(site).key
     require(token, "missing-isolated-site")
-    return script("fixture.sql").replace("__KEY__", token).encode()
+    sql = script("fixture.sql")
+    if prepared:
+        sql = (sql[:sql.index("INSERT INTO directory_sources")] + script("directory.sql") + "\n"
+               + sql[sql.index("-- Synthetic database only."):].rstrip().removesuffix(";")
+               + " AND s.name = 'Primary __KEY__';\n")
+    return sql.replace("__KEY__", token).encode()
 
 
-def fixture(site):
-    return sha256(fixture_sql(site))
+def fixture(site, prepared=False):
+    return sha256(fixture_sql(site, prepared))
+
+
+def probe_source(probe, params):
+    scripts = ["probe.py"]
+    if probe.startswith("browser."):
+        if "number" in params:
+            scripts.append("interaction.py")
+        scripts.append("browser.py")
+    return "\n".join(map(script, scripts))
+
+
+def driver_exit(facts, holder, probe, params, key, prefix=""):
+    if probe == "browser.entry":
+        value = facts.get(prefix + "driver-exit")
+        require(type(value["status"]) is int and value == dict(key=key, holder=holder, status=0,
+                code=sha256(probe_source(probe, params).encode())), "wrong-entry-driver")
 
 
 def unaffected(machine, baseline, instances, *, builder=None):
@@ -261,7 +282,7 @@ class Station:
         self.health(holder, proof)
         self.active()
         site = self.s["local"]["name"]
-        seed = fixture_sql(site)
+        seed = fixture_sql(site, "managed" in self.s)
         db = resources["postgres"]["id"]
         self.facts.save("fixture-intent", dict(site=site, script=sha256(seed), postgres=db))
         count = self.machine.docker("exec", "-i", db, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
@@ -323,7 +344,7 @@ class Station:
         holder = instance["resources"]["probe"]["id"]
         key = fingerprint([creation.key, "setup-login", holder])[7:]
         raw = creation.raw("login-events")
-        require(creation.get("fixture-intent") == dict(site=site, script=fixture(site),
+        require(creation.get("fixture-intent") == dict(site=site, script=fixture(site, "managed" in self.s),
                 postgres=instance["resources"]["postgres"]["id"])
                 and creation.get("login-intent") == dict(key=key, probe=holder, app=cid)
                 and self.capture(holder, key) == raw and creation.get("login-counts") == check_capture(
@@ -370,14 +391,14 @@ class Station:
         require(self.runtime(instance, proof) == observed, "changed-isolated-instance")
 
     def collect(self, holder, probe, params, key, prefix=""):
-        code = script("probe.py")
-        if probe.startswith("browser."):
-            code += "\n" + script("browser.py")
+        code = probe_source(probe, params)
         try:
             result = self.machine.run_probe(holder, code, probe, key, canonical(params).decode())
         except Blocked as error:
             # Read what the original process wrote. Never send the command again.
             self.facts.save(prefix + "probe-error", dict(reason=error.reason))
+            if probe == "browser.entry":
+                self.facts.save(prefix + "driver-error", dict(key=key, status=error.details.get("exit_code")))
             try:
                 partial = self.capture(holder, key)
                 if partial:
@@ -386,6 +407,9 @@ class Station:
                 reason = problem.reason if isinstance(problem, Blocked) else type(problem).__name__
                 self.facts.save(prefix + "capture-error", dict(reason=reason))
             raise
+        if probe == "browser.entry":
+            # run_probe returns only after the pinned docker exec subprocess exited with zero.
+            self.facts.save(prefix + "driver-exit", dict(key=key, holder=holder, status=0, code=sha256(code.encode())))
         self.facts.save(prefix + "response", fields(result, "vector trace", "failure"))
         raw = self.capture(holder, key)
         self.facts.save(prefix + "events", raw)

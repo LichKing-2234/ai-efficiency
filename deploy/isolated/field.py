@@ -11,7 +11,7 @@ from delivery.common import Blocked, MAX_AGE, decode, digest, fields, fingerprin
 from delivery.flow import directory, frame, raw_file
 
 from . import formal, policy, preparation, refs, store
-from .actions import Station, select_probe, unaffected
+from .actions import Station, driver_exit, select_probe, unaffected
 from .capacity import backing_identity
 from .evidence import check_capture
 from .matrix import READS, program
@@ -156,6 +156,9 @@ def measurement(ctx, facts, station, verify):
     expected = dict(request=facts.key, claim=task, instance=fingerprint(instance), probe=probe, parameters=params,
                     classification="fault" if params.get("abort") is not None else "live")
     require(facts.get("measurement") == expected, "wrong-isolated-measurement")
+    if getattr(ctx, "plan", None):
+        require(facts.get("directory-step") == directory_step(ctx, facts, instance), "wrong-directory-step")
+        driver_exit(facts, instance["resources"]["probe"]["id"], probe, params, facts.key[7:])
     if task["mode"] == "write":
         require(facts.owner(ctx.scope["anchor"], ["write", probe]) == facts.key, "wrong-write-reservation")
     if task["mode"] == "write" or ctx.baseline is not None:
@@ -185,9 +188,52 @@ def measurement_record(result):
 
 def measurement_proof(facts):
     names = ["before", "measurement", "response", "events", "counts"]
+    names.extend(k for k in ("directory-step", "driver-exit") if k in facts.index)
     if "write-audit" in facts.index:
         names.extend(("witness-before", "witness-after", "write-audit"))
     return {key: facts.index[key] for key in names}
+
+
+def directory_step(ctx, facts, instance):
+    """A measured predecessor is mandatory. Before the one save, recheck the entire local prefix."""
+    freeze = ctx.plan["freeze"]
+    mapping = freeze["directory"]["mapping"]
+    probes = program(ctx.bindings["candidate"])
+    sequence = list(probes)
+    location = sequence.index((ctx.args["case"], ctx.args["step"]))
+
+    def step(i):
+        case, name = sequence[i]
+        operation, args = probes[case, name]
+        row = mapping[i]
+        require((row["case"], row["step"]) == (case, name), "wrong-directory-mapping")
+        arrivals = [None, *[k+1 for k in args["order"]]] if operation == "browser.race" else []
+        return dict(program=freeze["directory"]["program"], case=case, step=name, stable_id=row["stable_id"],
+                    number=args["number"], generations=arrivals)
+
+    current = step(location)
+    latest = facts
+    first = 0 if current["number"] == 210 else max(0, location-1)
+    for i in reversed(range(first, location)):
+        case, name = sequence[i]
+        prior = latest.prior(["measure", case, name])
+        record = prior.get("measurement")
+        op, params = probes[case, name]
+        claim = record["claim"]
+        require(prior.intent["actor"] == ctx.flow["control"]["field_actors"]["measure"]
+                and prior.intent["action"] == "measure" and prior.intent["arguments"] == fingerprint(claim)
+                and (claim["case"], claim["step"], claim["instance"]) == (case, name, instance["id"])
+                and record == dict(request=prior.key, claim=claim, instance=fingerprint(instance), probe=op,
+                                   parameters=params, classification="live")
+                and prior.get("directory-step") == step(i) and "measurement-incomplete" not in prior.index
+                and "write-audit" in prior.index and prior.get("measurement-proof") == measurement_proof(prior),
+                "missing-directory-predecessor")
+        driver_exit(prior, instance["resources"]["probe"]["id"], op, params, prior.key[7:])
+        observed = prior.get("response")
+        require("failure" not in observed and check_capture(prior.raw("events"), prior.key[7:], op, params,
+                observed, site=ctx.site["local"]["name"]) == prior.get("counts"), "unobserved-directory-step")
+        latest = prior
+    return current
 
 
 def sample(facts, **values):
@@ -299,7 +345,10 @@ def execute(ctx, facts):
                                       **{k: stop[k] for k in ("case", "step", "instance", "token")}))
     else:
         require(action == "measure", "unsupported-field-action")
-        station.measure(assigned(ctx, facts), inspection(ctx, facts), ctx.args)
+        instance = assigned(ctx, facts)
+        if fresh:
+            facts.save("directory-step", directory_step(ctx, facts, instance))
+        station.measure(instance, inspection(ctx, facts), ctx.args)
         facts.save("after-inventory", unaffected(station.machine, baseline, groups, builder=builder))
         facts.save(measurement_record(facts.get("response")), measurement_proof(facts))
 

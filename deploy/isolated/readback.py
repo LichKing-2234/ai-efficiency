@@ -2,10 +2,10 @@
 from delivery.common import canonical, decode, fingerprint, require, sha256
 
 from . import formal
-from .actions import Station
+from .actions import Station, driver_exit
 from .evidence import check_capture
 from .matrix import READS, program
-from .policy import BASELINE_ACTIONS, BASELINE_READS, RED
+from .policy import BASELINE_ACTIONS, RED, baseline_read
 from .resources import script
 
 
@@ -30,6 +30,7 @@ def read_one(station, instance, database, case, step, probe, params, *, collect=
         facts.save(prefix + "after", station.machine.run_probe(holder, script("probe.py"), "read-fixture"))
     require(facts.owner(facts.intent["order"], effect) == facts.key, "wrong-site-read-owner")
     raw, result = facts.raw(prefix + "events"), facts.get(prefix + "response")
+    driver_exit(facts, holder, probe, params, key, prefix)
     counts = check_capture(raw, key, probe, params, result, site=ctx.site["local"]["name"])
     require("failure" not in result and counts == facts.get(prefix + "counts")
             and counts["unconfirmed"] == counts["put"] == 0
@@ -38,6 +39,8 @@ def read_one(station, instance, database, case, step, probe, params, *, collect=
     proof = dict(request=facts.key, phase=phase, instance=fingerprint(instance), case=case, step=step,
                  probe=probe, parameters=params, actual=fingerprint(result["vector"]),
                  **{k: facts.index[prefix + k] for k in ("events", "response", "counts", "before", "after")})
+    if probe == "browser.entry":
+        proof["driver"] = facts.index[prefix + "driver-exit"]
     if collect:
         facts.save(prefix + "proof", proof)
     require(facts.get(prefix + "proof") == proof, "changed-site-proof")
@@ -110,11 +113,13 @@ def check_candidate_write(before, after, site, name, key, raw, result):
                     "wrong-deployed-payload")
         if "failure" not in result:
             require(len(dispatched) == final["attempts"] == 1, "missing-deployed-write")
-    if "failure" not in result and name.startswith("browser."):
+            if "all" in result["vector"].get("db_before", {}):
+                require(final["committed"] == 1, "missing-deployed-commit")
+    if "failure" not in result and (name.startswith("browser.") or name == "api.matrix"):
         vector = result["vector"]
         for side, sample in (("db_before", before), ("db_after", after)):
             data = vector[side]
-            expected = [[data["source"], *row] for row in data["rows"]]
+            expected = data.get("all", [[data["source"], *row] for row in data["rows"]])
             require(sorted(sample["database"]["rows"]) == sorted(expected), "changed-write-readback")
     return dict(before=initial, after=final)
 
@@ -153,7 +158,7 @@ def baseline(ctx, facts, proof=None, *, collect=False, verify=False):
             and facts.intent["order"] == ctx.scope["anchor"], "unapproved-baseline-reads")
     case, step = subject["case"], subject["step"]
     probe, params = program(ctx.bindings["candidate"])[case, step]
-    require(probe in BASELINE_READS and not params, "unsupported-baseline-read")
+    require(baseline_read(probe, params, bool(getattr(ctx, "plan", None))), "unsupported-baseline-read")
     origin = facts if start else facts.prior(["provision"])
     creation = facts.prior(["promote"]) if green else origin
     deployed = proof if green else old
@@ -222,7 +227,7 @@ def baseline(ctx, facts, proof=None, *, collect=False, verify=False):
             facts.save(name, entry)
         require(canonical(facts.get(name)) == canonical(entry), "wrong-comparison-source")
     require(first["data"] == last["data"] and after["committed"] == after["attempts"] == 0
-            and before["rows"] == fingerprint([[database["source"], *row] for row in database["rows"]]),
+            and before["rows"] == fingerprint(database.get("all", [[database["source"], *row] for row in database["rows"]])),
             "business-save-detected")
     if collect or verify:
         require(station.runtime(instance, deployed) == runtime, "changed-comparison-app")

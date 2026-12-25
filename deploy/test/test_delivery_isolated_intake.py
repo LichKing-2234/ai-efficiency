@@ -7,9 +7,8 @@ from unittest.mock import Mock, patch
 
 import test_delivery_controller as controller
 import test_delivery_isolated as unit
-import test_delivery_isolated_execution as execution
+import test_delivery_isolated_directory as directory
 import test_delivery_isolated_field as ports
-import test_delivery_isolated_keys as keys
 import test_delivery_isolated_prepare as prep
 import test_delivery_public as public
 from delivery import native_process, private_field, private_order
@@ -43,17 +42,15 @@ def sample(source, seed, *, proxy=False):
     plan["limits"]["images"]["candidate"]["packed"] = 3*capacity.MIB
     if proxy:
         plan["egress"] = route(control["field_actors"]["preflight"])
-    candidate = execution.rows()
-    candidate[2]["probe"], candidate[3]["probe"] = "browser.source", "browser.save"
+    candidate, bundle, plan["operations"] = directory.sample()
     cases = [dict(id=r["case"], steps=[dict(id=r["step"], expect=sha(("test", r["case"])),
                   mode="write" if r["probe"] in matrix.WRITES else "read")]) for r in candidate]
-    promoted = [dict(case="example", step=step, probe=probe) for step, probe in
-                (("positive", "api.name"), ("negative", "api.deny"), ("side_effects", "api.restore"))]
+    promoted = directory.promoted(candidate)
     coverage = dict(expect="synthetic directory example", positive=[r["id"] for r in cases if r["id"] != "deny"],
                     negative=["deny"])
     oracle = dict(version=1, source=source, inspector=sha("example-oracle-custodian"),
                   description="Offline example only", cases=cases, requirements=dict(example=coverage),
-                  bindings=dict(candidate=candidate, promoted=promoted), directory=keys.sample(candidate),
+                  bindings=dict(candidate=candidate, promoted=promoted), directory=bundle,
                   red=dict(case="name", step="query", defect=sha("example-defect")))
     previous = dict(version=1, source=source, origin=policy.RED, platform="linux/arm64",
                     revision="example-revision", index=sha256(toy.index), child=toy.images["previous"])
@@ -175,7 +172,7 @@ class Intake(unit.Offline):
                 rows = oracle["directory"]["mapping"]
                 rows[0], rows[1] = rows[1], rows[0]
             elif change == "move-generation":
-                row.update(order=[0, 1], states=["issued", "release-0", "release-1"])
+                row["order"].reverse()
             else:
                 row["group"] = "foreign-example"
             args["originals"]["oracle.json"] = wire(oracle)
@@ -270,8 +267,9 @@ class Intake(unit.Offline):
                 ("oracle", lambda d: d["bindings"]["candidate"].pop(), "incomplete-directory-matrix"),
                 ("oracle", lambda d: d["cases"][0]["steps"][0].update(mode="write"), "wrong-application-suite"),
                 ("oracle", lambda d: d["bindings"]["promoted"].pop(), "incomplete-site-coverage"),
-                ("oracle", lambda d: d["bindings"]["candidate"][2].update(probe="api.open"), "missing-isolated"),
-                ("oracle", lambda d: d["red"].update(defect=d["cases"][0]["steps"][0]["expect"]), "invalid-red"),
+                ("plan", lambda d: d["operations"].update(restore=0), "wrong-directory-permissions"),
+                ("oracle", lambda d: d["bindings"]["candidate"][2].update(probe="api.open"), "wrong-directory-action"),
+                ("oracle", lambda d: d["red"].update(defect=d["cases"][1]["steps"][0]["expect"]), "invalid-red"),
                 ("oracle", lambda d: d["red"].update(case="read-1", step="read"), "read-only-isolated-slot")):
             name = key + ".json"
             obj = decode(self.kw["originals"][name])

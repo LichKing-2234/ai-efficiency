@@ -1,13 +1,13 @@
 """Derive the private Colima observations from scoped original bytes only."""
 from delivery.assurance import frozen_suite
-from delivery.common import digest, fields, fingerprint, require, validate_order
+from delivery.common import canonical, digest, fields, fingerprint, require, validate_order
 from delivery.flow import directory, raw_file
 
 from .actions import fixture, validate_health, validate_network
 from .capacity import resources
 from .matrix import READS, program
 from .policy import build_spec, project
-from .probe import Catalog
+from .probe import Catalog, Directory
 
 
 def observed(facts, record):
@@ -69,6 +69,14 @@ def live(ctx, facts, instance, *, starting):
 def seed(facts):
     data = facts.get("seed")
     site, db = data["site"], data["database"]
+    if "sources" in db:
+        sources, people = db["sources"], db["people"]
+        require(type(sources) is type(people) is list and len(sources) == len(set(sources)) == 2
+                and len(people) == len(set(people)) == 5 and all(type(x) is int and x > 0 for x in sources + people)
+                and canonical(data) == canonical(dict(site=site, script=fixture(site, prepared=True), count=1000,
+                    roles=["admin", "user"], database=Directory(site).expected(sources, people))),
+                "wrong-isolated-fixture")
+        return data
     person = db["rows"][0][2]
     require(all(type(x) is int and x > 0 for x in (person, db["source"]))
             and data == dict(site=site, script=fixture(site), count=1000, roles=["admin", "user"],

@@ -132,9 +132,8 @@ def temporary(test):
 class Base(unit.Offline):
     def setUp(self):
         super().setUp()
-        import test_delivery_isolated_execution as example
-        import test_delivery_isolated_keys as keys
-        from isolated import frozen, intake
+        import test_delivery_isolated_directory as demo
+        from isolated import directory, intake
         self.root = temporary(self)
         self.public = Public()
         clients = {k: sha(k) for k in ("docker", "colima", "limactl", "compose", "buildx")}
@@ -143,9 +142,9 @@ class Base(unit.Offline):
         self.limits = dict(capacity.FLOORS, images=sizes)
         old = dict(index=sha256(self.public.index), child=self.public.images["previous"],
                    reproduce=dict(storage="local-oci", origin=policy.RED))
-        candidate = example.rows()
+        candidate, bundle, operations = demo.sample()
         freeze = dict(references={k: sha(k) for k in intake.INPUTS}, inspector=sha("example-inspector"),
-                      binding=sha("synthetic-control"), directory=frozen.bind(keys.sample(candidate), candidate))
+                      binding=sha("synthetic-control"), directory=directory.bind(bundle, candidate), operations=operations)
         freeze["references"][public_inputs.PROBE_INDEX] = sha256(self.public.probe_index.encode())
         freeze["bounds"] = fingerprint(self.public.bounds())
         self.plan = dict(version=1, authority=preparation.AUTHORITY, sources=self.public.sources, freeze=freeze,
@@ -663,8 +662,10 @@ class Port(ProcessBoundary, Base):
         self.addCleanup(caller.doCleanups)
 
         def pins():
-            caller.config = dict(self.config, version=2, bindings=dict(candidate=example.rows(),
-                red=example.rows()[:1], promoted=caller.config["bindings"]["promoted"]))
+            import test_delivery_isolated_directory as demo
+            candidate = self.config["bindings"]["candidate"]
+            caller.config = dict(self.config, version=2, bindings=dict(candidate=candidate,
+                red=candidate[1:2], promoted=demo.promoted(candidate)))
             previous = self.config["inputs"]["previous"]
             caller.old.update(commit=policy.RED["commit"], image=previous["child"], tag=policy.RED["version"],
                               configuration=sha256(preparation.recovery(caller.config, caller.local)))

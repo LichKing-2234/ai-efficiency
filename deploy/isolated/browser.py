@@ -39,9 +39,18 @@ def same_target(request, response):
 def permit_put(payload, before, choice, catalog=CATALOG):
     if type(payload) is not dict or set(payload) != {"mode", "items"} or payload["mode"] != "replace_all":
         return False
-    if (type(choice) is not list or len(choice) != 4 or choice != catalog.row(101, choice[2])
-            or type(choice[2]) is not int or choice[2] <= 0 or choice[3] is not True
-            or before != [catalog.row(1, choice[2])] or type(before[0][2]) is not int or before[0][3] is not True):
+    if (type(choice) is not list or len(choice) != 4 or choice != catalog.row(999 if hasattr(catalog, "marker") else 101, choice[2])
+            or type(choice[2]) is not int or choice[2] <= 0 or choice[3] is not True):
+        return False
+    if hasattr(catalog, "marker"):
+        if (type(before) is not list or len(before) != 2 or type(before[1]) is not list or len(before[1]) != 4
+                or type(before[1][2]) is not int or before[1][2] <= 0 or before[1][2] == choice[2]
+                or before[1][3] is not False or before != [
+                    catalog.row(3, choice[2]), [catalog.dept(4), catalog.path(4), before[1][2], False]]):
+            return False
+    elif before != [catalog.row(1, choice[2])]:
+        return False
+    if type(before[0][2]) is not int or before[0][3] is not True:
         return False
     keys = ["department_external_id", "department_display_path", "approver_user_id", "enabled"]
     items = payload["items"]
@@ -54,7 +63,8 @@ def permit_put(payload, before, choice, catalog=CATALOG):
 
 
 async def fetch_once(api, route, rid):
-    upstream = await route.fetch(max_redirects=0, max_retries=0, timeout=8000)
+    timeout = 6000 if getattr(api, "PREPARED", False) is True else 8000
+    upstream = await route.fetch(max_redirects=0, max_retries=0, timeout=timeout)
     if not same_target(route.request, upstream):
         api.event("error", request=rid, reason="unattributed-upstream")
         await route.abort()
@@ -81,12 +91,14 @@ async def interactions(page):
     return await page.evaluate_handle("""() => {
         const entries = []
         function observe(e) {
-            const target = e.target.closest?.('[data-testid]')?.dataset.testid
-            if (!target || !/^(admin-department-picker|quota-reset-(department|approver|save))/.test(target)) return
+            const id = e.target.closest?.('[data-testid]')?.dataset.testid
             const key = ['Enter', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)
                 ? e.key : null
+            const target = /^(admin-department-picker|quota-reset-(department|approver|save))/.test(id) ? id : null
+            if (!target && !key && e.type !== 'pointerdown') return
             entries.push({input_type: e.type, target, key, pointer: e.pointerType || null,
                           trusted: e.isTrusted, at_us: Math.round(e.timeStamp * 1000),
+                          ...(e.type === 'pointerdown' ? {x: e.clientX, y: e.clientY} : {}),
                           next: !!e.target.closest?.('.btn-next')})
         }
         for (const type of ['focusin', 'focusout', 'pointerdown', 'touchstart', 'keydown', 'click', 'input'])
@@ -106,6 +118,7 @@ class Window:
         self.send = [asyncio.Event() for _ in self.ready]
         self.done = [asyncio.Event() for _ in self.ready]
         self.pending = {}
+        self.source = self.token = None
 
     def matches(self, path, method):
         target = race_path(self.params["race"])
@@ -116,11 +129,30 @@ class Window:
         self.count += 1
         self.pending[rid] = index
         upstream, anchor = await hold_response(self.api, route, path, rid, index)
+        variants = self.params.get("variants")
+        if variants:
+            self.api.check(upstream.status == 200)
+            variant = variants[index]
+            original = await upstream.body()
+            self.api.check(self.api.checksum(original) == anchor)
+            diagnostic = None
+            if variant == "diagnostic":
+                # Fetch the actual unmatched record, independently of the held request.
+                diagnostic = self.api.ACTIVE.seq + 1
+                status, data = self.api.call(self.api.candidates(self.source, self.api.CATALOG.other), self.token)
+                self.api.check(status == 200)
+                original = self.api.encode(data)
+            status, body = self.api.transform(self.api.CATALOG, self.params["number"], index, variant, original)
         self.ready[index].set()
-        await asyncio.wait_for(self.send[index].wait(), 30)
+        await asyncio.wait_for(self.send[index].wait(), 6 if variants else 30)
         if index == self.params["abort"]:
             self.api.event("injection", request=rid, index=index, fault="abort-after-read")
             await route.abort()
+        elif variants and variant != "real":
+            self.api.event("alter", request=rid, index=index, kind_name=variant, diagnostic=diagnostic,
+                           status=status, **self.api.body_fact(path, body))
+            self.api.event("release", request=rid, index=index, sha=self.api.checksum(body))
+            await route.fulfill(status=status, content_type="application/json", body=body)
         else:
             self.api.event("release", request=rid, index=index, sha=anchor)
             await route.fulfill(response=upstream)
@@ -135,19 +167,19 @@ class Window:
 
     async def wait(self, group, index):
         self.api.event("wait", point=group, index=index)
-        await asyncio.wait_for(getattr(self, group)[index].wait(), 10)
+        await asyncio.wait_for(getattr(self, group)[index].wait(), 6 if "variants" in self.params else 10)
         self.api.event("resume", point=group, index=index)
 
 
 class Traffic:
-    """Only forward real requests. A held GET is released unchanged after its successor."""
+    """Forward actual requests, recording the upstream and any explicitly controlled delivery."""
 
     def __init__(self, api, command, before, params):
         self.api, self.command, self.before = api, command, before
         self.params = params
         self.body_tasks = []
         self.replies = {}
-        self.window = Window(api, params) if command == "browser.race" else None
+        self.window = Window(api, params) if command == "browser.race" or "variants" in params else None
         self.seen, self.responses, self.blocked = [], [], []
         self.ids, self.controlled, self.aborted = {}, set(), {}
         self.put = self.choice = self.last_input = self.clicks = None
@@ -204,13 +236,22 @@ class Traffic:
         tracked = path in (self.api.OPTIONS, self.api.LEGACY, self.api.CONFIGS, self.api.CANDIDATES)
         if tracked and not tracked_query(url.query):
             return await self.block(route, "unexpected-query")
-        rid = self.api.event("service", channel="browser", method=req.method, path=path,
+        keys = {}
+        if "number" in self.params:
+            keys = dict(query_keys=sorted(parse_qs(url.query, keep_blank_values=True)))
+            if path in ("/admin/users", "/settings"):
+                if not set(keys["query_keys"]) <= {"section", "department_id", "view"}:
+                    return await self.block(route, "unexpected-navigation")
+                keys["document"] = url.query
+        rid = self.api.event("service", channel="browser", method=req.method, path=path, **keys,
                              query=url.query if tracked else "", body=req.post_data if req.method == "PUT" else None)
         self.ids[req] = rid
         if checking:
             self.pre_save = rid
         if tracked:
             elapsed = (time.monotonic_ns() - self.last_input) // 1000000 if self.last_input else None
+            if "number" in self.params:
+                elapsed = None  # The original stream records both monotonic and frozen-clock boundaries.
             self.seen.append(dict(path=path, query=params, method=req.method, elapsed_ms=elapsed))
             if self.window and self.window.matches(path, req.method):
                 self.controlled.add(rid)
@@ -302,12 +343,18 @@ class Traffic:
                 self.api.event("dom", **row)
 
 
-async def snapshot(page, api, name):
+async def snapshot(page, api, name, *, emit=True):
     state = await page.evaluate("""() => {
         const id = name => document.querySelector('[data-testid="' + name + '"]')
         const text = name => id(name)?.textContent?.trim() ?? null
         const fields = selector => [...document.querySelectorAll(selector)]
             .filter(e => e.getClientRects().length).map(e => e.textContent.trim()).slice(0, 25)
+        const boxes = [...document.querySelectorAll('[data-testid^=admin-department-picker], [data-testid^=quota-reset-approver], [data-testid=quota-reset-save-approvers], .btn-next')]
+            .filter(e => e.getClientRects().length).map(e => {
+                const {x,y,width,height} = e.getBoundingClientRect()
+                return [e.classList.contains('btn-next') ? 'next' : e.dataset.testid, !!e.disabled,
+                        Math.round(x), Math.round(y), Math.round(width), Math.round(height)]
+            })
         return {
             focused: document.activeElement?.closest('[data-testid]')?.dataset.testid ?? null,
             focused_tag: document.activeElement?.tagName ?? null,
@@ -325,9 +372,19 @@ async def snapshot(page, api, name):
             rows: fields('[data-approver-config-row]'),
             errors: fields('[role=alert]'),
             width: innerWidth, scroll: document.documentElement.scrollWidth,
+            boxes, height: innerHeight, section: document.querySelectorAll('[data-testid=quota-reset-approval-settings]').length,
+            errorText: text('admin-department-picker-error'),
+            selected: text('quota-reset-approver-select'),
+            fullChoices: [...document.querySelectorAll('[data-testid^=quota-reset-approver-option-]')].map(e => e.textContent.trim()),
+            entry: document.querySelectorAll('[data-testid=quota-reset-department-select]').length,
+            address: location.pathname,
         }
     }""")
-    api.event("state", point=name, state=state)
+    if not isinstance(getattr(api, "CATALOG", None), getattr(api, "Directory", ())):
+        for key in ("boxes", "height", "section", "errorText", "selected", "fullChoices", "entry", "address"):
+            state.pop(key, None)
+    if emit:
+        api.event("state", point=name, state=state)
     return state
 
 
@@ -670,12 +727,23 @@ async def exercise(page, traffic):
 async def browser(api, command):
     from playwright.async_api import async_playwright
 
-    api.network()
     params = json.loads(sys.argv[3])
+    numbered = "number" in params
+    net = api.network()
+    if numbered:
+        api.check(api.PREPARED)
+        api.event("network-check", network=net)
     token = api.authenticated("user" if command == "browser.deny" else "admin")
     before = api.configs(token) if command != "browser.deny" else None
     database_before = api.database()
-    if command in ("browser.source", "browser.save"):
+    if numbered:
+        api.check(database_before == api.CATALOG.expected(database_before["sources"], database_before["people"]))
+        api.check(before is None or before == {k: database_before[k] for k in ("source", "rows")})
+        if command == "browser.save":
+            api.call(api.NOTIFY, token)
+        if command == "browser.entry":
+            api.check(api.call(api.VERSION, token)[0] == 200 and api.call(api.READY, token)[0] == 200)
+    elif command in ("browser.source", "browser.save"):
         api.check(database_before["name"] == "Synthetic Directory"
                   and database_before["source"] == before["source"] and database_before["rows"] == before["rows"])
     mobile = (params.get("device", "touch") == "touch" if command == "browser.focus"
@@ -686,16 +754,28 @@ async def browser(api, command):
         chromium = await playwright.chromium.launch(headless=True, args=["--disable-background-networking"])
         try:
             context = await chromium.new_context(storage_state=state, service_workers="block",
-                                                 viewport={"width": params.get("width", 390 if mobile else 1280), "height": 844},
+                                                 viewport={"width": params.get("width", 390 if mobile else 1280),
+                                                           "height": params.get("height", 844)},
                                                  is_mobile=mobile, has_touch=mobile)
             context.set_default_timeout(6000)
             await context.route("**/*", traffic.route)
             page = await context.new_page()
+            if numbered:
+                api.event("context", viewport=page.viewport_size,
+                          touch=await page.evaluate("navigator.maxTouchPoints > 0"))
             page.on("response", traffic.response)
             page.on("pageerror", lambda error: api.event("error", failure="page-error"))
             page.on("requestfailed", traffic.failed)
             try:
-                vector = await exercise(page, traffic)
+                if numbered:
+                    if __name__ != "__main__":
+                        from .interaction import Session as driver
+                    else:
+                        driver = Session
+                    await driver(page, traffic, token, database_before).run()
+                    vector = {}
+                else:
+                    vector = await exercise(page, traffic)
                 await wait_for(api, "complete", page.wait_for_load_state("networkidle"))
                 vector["responses"] = await traffic.results()
             except Exception as error:
@@ -705,9 +785,20 @@ async def browser(api, command):
                 return dict(failure=type(error).__name__, trace=traffic.seen,
                             vector=dict(blocked=traffic.blocked, put=traffic.put))
             await context.close()
+            if numbered:
+                await traffic.finish_bodies()
+                api.check(not traffic.blocked)
+                api.event("closed")
         finally:
             traffic.release.set()
             await chromium.close()
+    if numbered:
+        if before:
+            api.configs(token)
+        api.database()
+        if command == "browser.entry":
+            api.redact_entry()
+        return dict(vector=api.project_capture(api.ACTIVE.entries, params), trace=traffic.seen)
     vector.update(blocked=traffic.blocked, put=traffic.put, before=before,
                   after=api.configs(token) if before else None, db_before=database_before, db_after=api.database())
     return dict(vector=vector, trace=traffic.seen)

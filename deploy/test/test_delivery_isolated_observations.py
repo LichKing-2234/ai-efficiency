@@ -1,0 +1,484 @@
+"""Offline event examples, not live receipts. Every identity and payload is synthetic."""
+from urllib.parse import urlsplit, parse_qs
+
+import test_delivery_isolated as unit
+from test_delivery_isolated_catalog import SITE
+from delivery.common import Blocked, fingerprint, decode, canonical
+from isolated import actions, evidence, field, interaction as ui, probe as a, relay, scenarios
+
+
+KEY = "3" * 64
+
+
+def settings(data):
+    keys = "department_external_id department_display_path approver_user_id enabled".split()
+    return dict(code=200, data=dict(current_directory_source_id=data["source"],
+                                    items=[dict(zip(keys, r)) for r in data["rows"]]))
+
+
+def fixture_reply(path, cat, data, *, denied=False):
+    if path == a.ME:
+        name = cat.account("a" if denied else "admin")
+        return dict(code=200, data=dict(username=name, email=name+"@example.com", id=1 if denied else 5,
+                                        role="user" if denied else "admin"))
+    if denied:
+        return dict(code=403)
+    u = urlsplit(path)
+    query = parse_qs(u.query)
+    if u.path == a.CONFIGS:
+        return settings(data)
+    if u.path == a.CANDIDATES:
+        if query.get("department_external_id") == [cat.dept(5)]:
+            return dict(code=200, data=dict(items=[], unmatched_representatives=[
+                dict(directory_member_external_id="member-"+cat.key+"missing", display_name="Sample")]))
+        return dict(code=200, data=dict(items=[dict(directory_member_external_id="member-"+cat.key+"a",
+                                                     user_id=1, display_name="Sample")]))
+    if u.path == a.OPTIONS:
+        return dict(code=200, data=dict(items=[dict(external_id=cat.target)], page=int(query.get("page", [1])[0]),
+                                        page_size=20, total=1000, selected=None))
+    if u.path == a.NOTIFY:
+        return dict(code=200, data=dict(enabled=False, channel="generic_webhook", url="", auth_type="none"))
+    return dict(code=200, data=dict(enabled=False))
+
+
+def state(params, **more):
+    return dict(focused=None, focused_tag="BODY", focused_next=False, label="sample", pager=None, query=None,
+                open=None, options=[], disabled=None, save=None, diagnostics=None, choices=[], rows=[],
+                errors=[], width=params["width"], height=params["height"], scroll=params["width"],
+                boxes=[], section=1, errorText=None, selected=None, fullChoices=[], entry=1, address="/settings") | more
+
+
+def raw(rows):
+    return b"".join(canonical(e)+b"\n" for e in rows)
+
+
+class Stream:
+    def __init__(self, n, site=SITE, key=KEY):
+        self.probe, self.p = scenarios.recipe(n, fingerprint(["sample", n]))
+        self.n, self.cat, self.site = n, a.Directory(site), site
+        self.rows, self.trace, self.db = [], [], self.data()
+        self.key = key
+        self.time, self.tick, self.holds = 0, 1000, []
+        self.query = None
+        self.emit("begin", key=key, probe=self.probe, dataset=self.cat.key, at_ns=1)
+        if n == 1:
+            self.matrix()
+        else:
+            self.browser()
+        self.emit("end", first_error=next((e["seq"] for e in self.rows if e["event"] == "error"), None),
+                  at_ns=10**12, result=fingerprint(self.result))
+
+    def data(self, switch=False, save=False):
+        return self.cat.expected([10, 11], [1, 2, 3, 4, 5], switch, save)
+
+    def emit(self, event, **kwargs):
+        self.time += 1
+        seq = len(self.rows)+1
+        self.rows.append(dict(event=event, seq=seq, us=self.time, **kwargs))
+        return seq
+
+    def state(self, label):
+        self.emit("state", point=label, state=self.snapshot())
+
+    def snapshot(self):
+        return state(self.p, query=self.query, address="/admin/users" if self.n == 11 else "/settings")
+
+    def exchange(self, path, method="GET", body=None, hold=False):
+        u = urlsplit(path)
+        tracked = u.path in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY)
+        args = dict(query_keys=sorted(parse_qs(u.query)))
+        if u.path in ("/settings", "/admin/users"):
+            args["document"] = u.query
+        rid = self.emit("service", method=method, channel="browser", path=u.path, body=body,
+                        query=u.query if tracked else "", **args)
+        if tracked:
+            self.trace.append(dict(path=u.path, method=method, query=parse_qs(u.query), elapsed_ms=None))
+        b = a.encode(fixture_reply(path, self.cat, self.db))
+        fact = a.body_fact(u.path, b)
+        if hold:
+            i = len(self.holds)
+            self.emit("upstream", request=rid, index=i, status=200, **fact)
+            kind = self.p["variants"][i]
+            diag = None
+            if kind == "diagnostic":
+                diag = len(self.rows)+1
+                b = a.encode(self.direct(a.candidates(self.db["source"], self.cat.other)))
+            status, sent = a.transform(self.cat, self.n, i, kind, b)
+            self.holds.append((rid, u.path, status, sent, diag))
+        else:
+            if method == "PUT":
+                self.emit("write-upstream", request=rid, status=200, **fact)
+            self.emit("response", request=rid, status=200, channel="browser", path=u.path)
+            if tracked:
+                self.emit("body", request=rid, **fact)
+            else:
+                self.emit("asset", request=rid, path=u.path, **fact)
+            if method == "PUT":
+                self.emit("put-response", request=rid, status=200, **fact)
+        return rid
+
+    def direct(self, path):
+        rid = self.emit("service", method="GET", channel="api", path=path)
+        data = fixture_reply(path, self.cat, self.db, denied=self.n == 24)
+        status = data["code"]
+        self.emit("response", request=rid, status=status, **({} if path == a.ME else a.body_fact(path, a.encode(data))))
+        if path == a.ME:
+            self.emit("principal", user=data["data"]["id"], role=data["data"]["role"])
+        if status >= 400:
+            self.emit("error", request=rid, status=status)
+        elif path == a.NOTIFY:
+            self.emit("notification", request=rid, settings=a.disabled_notice(a.encode(data)))
+        return data
+
+    def database(self, op="read"):
+        self.emit("database-request", operation=op)
+        data = dict(self.db, clock=[3000000, 4000000 if self.db["source"] == 11 else 2000000],
+                    stamp=[len(self.db["all"]), "1"*32 if len(self.db["all"]) == 3 else "2"*32])
+        self.emit("database-response", operation=op, raw=a.encode(data).decode())
+
+    def matrix(self):
+        self.direct(a.ME)
+        self.database()
+        self.direct(a.CONFIGS)
+        data = [[path, 200, self.direct(path)] for path in a.matrix_calls(self.cat)]
+        self.direct(a.CONFIGS)
+        self.database()
+        cfg = a.config_data(settings(self.db))
+        self.result = dict(trace=[], vector=dict(before=cfg, after=cfg, db_before=self.db, db_after=self.db, direct=data))
+
+    def pause(self, point, **kwargs):
+        self.emit("wait", point=point, **kwargs)
+        self.emit("resume", point=point, **kwargs)
+
+    def navigation(self, destination, point):
+        self.emit("wait", point=point)
+        self.exchange(destination)
+        self.exchange("/assets/example.js")
+        self.emit("resume", point=point)
+        if self.n not in (11, 24):
+            self.emit("attached", request=self.exchange(a.CONFIGS), path="/settings")
+
+    def browser(self):
+        rid = self.emit("service", channel="relay", method="GET", path="/health")
+        self.emit("response", request=rid, status=200, **a.body_fact("/health", relay.reply_body(200)))
+        self.emit("network-check", network=dict(interfaces=["lo"], socket=False, outbound="no-route", relay=200))
+        self.direct(a.ME)
+        if self.n != 24:
+            self.direct(a.CONFIGS)
+        self.database()
+        if self.n == 210:
+            self.direct(a.NOTIFY)
+        if self.n == 2:
+            self.direct(a.VERSION)
+            self.direct(a.READY)
+        self.emit("context", viewport=dict(width=self.p["width"], height=self.p["height"]),
+                  touch=self.p["device"] == "touch")
+        if self.n in (3, 4):
+            self.emit("clock", start=self.tick)
+        destination = ui.navigation(self.cat, self.n)
+        self.emit("navigate", path=destination)
+        self.navigation(destination, "navigate")
+        for i, step in enumerate(ui.steps(self.p)):
+            self.emit("action", index=i, name=step)
+            self.perform(step)
+            self.emit("view", index=i, name=step, state=self.snapshot(),
+                      tick=self.tick if self.n in (3, 4) else None)
+        self.emit("location", path=urlsplit(destination).path)
+        self.pause("complete")
+        self.emit("closed")
+        if self.n != 24:
+            self.direct(a.CONFIGS)
+        self.database()
+        if self.n == 2:
+            self.emit("redacted", status=0, data=a.entry_data(self.rows))
+        self.result = dict(trace=self.trace, vector=a.project_capture(self.rows, self.p))
+
+    def dom(self, target, kind="click", key=None, touch=False, next_button=False):
+        self.emit("dom", input_type=kind, key=key, target=target, trusted=True, at_us=self.time, next=next_button,
+                  pointer="mouse" if kind == "pointerdown" else None,
+                  **(dict(x=2, y=2) if kind == "pointerdown" else {}))
+
+    def control(self, step):
+        if step == "hold":
+            self.state("open")
+        elif step.startswith("issue-"):
+            i = int(step[6:])
+            kind, arg = ui.issue(self.p, i, self.cat)
+            if kind == "choose":
+                self.perform("open")
+                self.dom(ui.PICKER+"option-"+self.cat.dept(arg))
+                path = a.candidates(10, self.cat.dept(arg))
+            elif kind == "find":
+                self.query = arg
+                self.dom(ui.PICKER+"search", "input")
+                path = a.lookup(arg)
+            else:
+                self.dom(ui.PICKER+"pagination", next_button=True)
+                path = a.lookup(page=arg)
+            self.exchange(path, hold=True)
+            self.pause("ready", index=i)
+            self.state("pending-"+str(i))
+        else:
+            self.state("issued")
+            for i in self.p["order"]:
+                rid, path, status, sent, diagnostic = self.holds[i]
+                self.emit("wait", point="done", index=i)
+                fact = a.body_fact(path, sent)
+                kind = self.p["variants"][i]
+                if kind != "real":
+                    self.emit("alter", request=rid, index=i, kind_name=kind, diagnostic=diagnostic, status=status, **fact)
+                self.emit("release", request=rid, index=i, sha=fact["sha"])
+                self.emit("response", request=rid, path=path, channel="controlled", status=status)
+                if status >= 400:
+                    self.emit("error", request=rid, status=status)
+                self.emit("body", request=rid, **fact)
+                self.emit("delivery", request=rid, index=i, failed=False)
+                self.emit("resume", point="done", index=i)
+                self.pause("render")
+                self.state("release-"+str(i))
+            self.pause("settle")
+            self.state("settled")
+
+    def perform(self, step):
+        if step == "hold" or step.startswith("issue-") or step == "deliver":
+            self.control(step)
+        elif step == "cold":
+            self.state("cold-entry")
+            self.exchange(a.lookup(selected=self.cat.target))
+            self.pause("cold-readback")
+            self.state("cold-resolved")
+        elif step in ("switch", "restore"):
+            self.db = self.data(switch=step == "switch")
+            self.database(step)
+        elif step == "restored":
+            self.database()
+        elif step == "enter":
+            self.navigation(ui.SETTINGS, "revisit")
+        elif step == "lookup":
+            self.direct(a.lookup(self.cat.label(3), selected=self.cat.target))
+        elif step == "save":
+            choice = self.cat.row(999, 1)
+            self.emit("intent", target=ui.SAVE, choice=choice)
+            self.dom(ui.SAVE)
+            self.emit("interaction", action="click", target=ui.SAVE, trusted=True)
+            self.exchange(a.CONFIGS)
+            self.pause("save-source")
+            self.db = self.data(save=True)
+            payload = dict(mode="replace_all", items=settings(self.db)["data"]["items"])
+            self.exchange(a.CONFIGS, "PUT", a.encode(payload).decode())
+            self.direct(a.ME)
+            self.direct(a.CONFIGS)
+            self.database()
+            self.state("after-save")
+        elif step == "reload":
+            self.emit("refresh", path=ui.SETTINGS)
+            self.navigation(ui.SETTINGS, "revisit")
+            self.state("after-refresh")
+        elif step == "notifications":
+            self.direct(a.NOTIFY)
+        elif step == "permissions":
+            for path in a.denied_calls(self.cat, 10):
+                self.direct(path)
+        elif step in ("open", "tap", "tap-again", "trigger"):
+            self.dom(ui.TRIGGER, "touchstart" if step.startswith("tap") else "click", touch=step.startswith("tap"))
+            self.exchange(a.lookup())
+        elif step.startswith("next-") or step in ("tap-next", "retry"):
+            self.dom(ui.PICKER+"pagination", "touchstart" if step == "tap-next" else "click", next_button=True)
+            self.exchange(a.lookup(page=int(step[-1]) if step.startswith("next-") else (2 if step == "tap-next" else 3)))
+        elif step.startswith("find-"):
+            self.query = ui.terms(self.cat)[step[5:]]
+            self.dom(ui.PICKER+"search", "input")
+            self.exchange(a.lookup(self.query))
+        elif step in ("prefix", "term"):
+            self.query = self.cat.deb[int(step == "term")]
+            self.dom(ui.PICKER+"search", "input")
+        elif step.startswith("advance-"):
+            self.tick += int(step[8:])
+            if step == "advance-1":
+                self.exchange(a.lookup(self.query))
+        elif step.startswith("wait-"):
+            self.time += int(step[5:])*1000
+        elif step == "received" and self.n in (214, 216):
+            self.exchange(a.lookup(self.query))
+        elif step == "pointer":
+            self.emit("pointer", x=2, y=2, box=dict(x=1, y=1, width=2, height=2))
+            self.dom(ui.PICKER+"pagination", "pointerdown", next_button=True)
+        elif step.startswith("choose-") or step in ("offered", "tap-option"):
+            rank = int(step[7:]) if step.startswith("choose-") else (21 if step == "tap-option" else 999)
+            self.dom(ui.PICKER+"option-"+self.cat.dept(rank), "touchstart" if step == "tap-option" else "click")
+            self.exchange(a.candidates(self.db["source"], self.cat.dept(rank)))
+        elif step == "approver":
+            self.dom(ui.APPROVER+"select")
+        elif step in ("first", "representative"):
+            self.dom(ui.APPROVER+"option-1")
+        elif step == "focus":
+            self.dom(ui.TRIGGER, "focusin")
+        elif step.startswith("key-"):
+            self.dom(ui.TRIGGER, "keydown", step[4:])
+            if step == "key-Enter" and self.query is None:
+                self.exchange(a.lookup())
+            elif step == "key-Enter" and self.n == 28:
+                self.exchange(a.candidates(10, self.cat.dept(4)))
+
+    def check(self):
+        return evidence.check_capture(raw(self.rows), self.key, self.probe, self.p, self.result, site=self.site)
+
+    def row(self, event):
+        return next(e for e in self.rows if e["event"] == event)
+
+    def reanchor(self):
+        self.result["vector"] = a.project_capture(self.rows, self.p)
+        self.rows[-1]["result"] = fingerprint(self.result)
+
+    def replace(self, kind, **kwargs):
+        row = self.row(kind)
+        row.update(kwargs)
+        return row
+
+
+class Observed(unit.Offline):
+    def test_contradictions_survive_recomputed_vector_and_transport_hashes(self):
+        for n, problem in ((210, "old-put"), (210, "notice-change"), (211, "wrong-touch"),
+                           (12, "missing-revisit"), (28, "no-selection"), (5, "foreign-state"),
+                           (2, "unexpected-input"), (27, "wrong-context")):
+            with self.subTest(n=n, problem=problem):
+                s = Stream(n)
+                s.check()
+                if problem == "old-put":
+                    rid = s.row("put-response")["request"]
+                    for e in s.rows:
+                        if e.get("request") == rid and "body" in e:
+                            e.update(a.body_fact(a.CONFIGS, canonical(settings(s.data()))))
+                elif problem == "notice-change":
+                    rid = [e["seq"] for e in s.rows if e.get("path") == a.NOTIFY][-1]
+                    s.rows[rid].update(sha="sha256:"+"b"*64)
+                elif problem == "wrong-touch":
+                    s.replace("dom", pointer="mouse")
+                elif problem == "missing-revisit":
+                    next(e for e in s.rows if e.get("point") == "revisit")["point"] = "replay"
+                elif problem == "no-selection":
+                    self.assertTrue(any(e.get("path") == a.CANDIDATES for e in s.rows))
+                    for e in s.rows:
+                        if e.get("path") == a.CANDIDATES and e["event"] == "service":
+                            e["query"] = a.candidates(10, s.cat.dept(101)).split("?")[1]
+                            s.trace[-1]["query"] = parse_qs(e["query"])
+                elif problem == "foreign-state":
+                    s.replace("view", state=state(s.p, address="/admin/users"))
+                elif problem == "unexpected-input":
+                    s.replace("dom", target=ui.TRIGGER+"-unrelated")
+                else:
+                    s.replace("context", touch=False)
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    s.check()
+
+    def test_network_error_is_not_authorized_error_and_no_serial_issuance(self):
+        for kind in ("real", "error", "ok", "diagnostic"):
+            n = dict(real=13, error=16, ok=30, diagnostic=34)[kind]
+            for fault in ("wrong-channel", "network", "wrong-request", "late", "delivery", "mixed"):
+                with self.subTest(kind=kind, fault=fault):
+                    stream = Stream(n)
+                    upstream = stream.row("upstream")
+                    rid = upstream["request"]
+                    response = next(r for r in stream.rows if r.get("request") == rid and r["event"] == "response")
+                    if fault == "wrong-channel":
+                        response.update(channel="browser")
+                    elif fault == "network":
+                        marker = next(r for r in stream.rows if r.get("point") == "issued")
+                        marker.clear()
+                        marker.update(event="error", seq=stream.rows.index(marker)+1,
+                                      us=stream.rows.index(marker)+1, failure="network", request=rid)
+                        stream.rows[-1]["first_error"] = marker["seq"]
+                    elif fault == "late":
+                        ready = next(r for r in stream.rows if r.get("point") == "ready" and r["event"] == "resume")
+                        i, j = upstream["seq"], ready["seq"]
+                        stream.rows[i-1], stream.rows[j-1] = ready, upstream
+                        ready.update(seq=i, us=i)
+                        upstream.update(seq=j, us=j)
+                    elif fault == "wrong-request":
+                        request = stream.rows[rid-1]
+                        request["query"] += "&page=8"
+                        request["query_keys"] = sorted(parse_qs(request["query"]))
+                        item = next(r for r in stream.trace if r["path"] == request["path"]
+                                    and r["query"] == parse_qs(request["query"].rsplit("&", 1)[0]))
+                        item.update(query=parse_qs(request["query"]))
+                    elif fault == "delivery":
+                        stream.replace("delivery", failed=True)
+                    else:
+                        stream.replace("release", index=5)
+                    with self.assertRaises(Blocked):
+                        stream.check()
+
+    def test_unanchored_business_error_or_mark_even_with_consistent_delivery_and_vector(self):
+        for n in (16, 23, 30, 34):
+            stream = Stream(n)
+            change = stream.row("alter")
+            rid = change["request"]
+            original = decode(change["body"].encode())
+            value = canonical(dict(original, unauthorized=True))
+            fact = a.body_fact(stream.rows[rid-1]["path"], value)
+            for item in stream.rows:
+                if item.get("request") == rid:
+                    if item["event"] in ("alter", "body"):
+                        item.update(fact)
+                    if item["event"] == "release":
+                        item.update(sha=fact["sha"])
+            stream.reanchor()
+            with self.subTest(n=n), self.assertRaises(Blocked):
+                stream.check()
+
+    def test_same_count_inputs_wrong_source_time_boundary_actor_or_response(self):
+        for n, kind, wrong in [
+            (1, "principal", dict(user=1)), (24, "principal", dict(role="admin")),
+            (2, "redacted", dict(status=1)), (2, "attached", dict(request=2)),
+            (3, "clock", dict(start=0)), (4, "pointer", dict(x=4)), (5, "view", dict(name="next-6")),
+            (6, "dom", dict(trusted=False)), (11, "navigate", dict(path="/admin/users?view=users")),
+            (12, "database-response", dict(raw='{"clock":[3,2]}')),
+            (23, "alter", dict(kind_name="ok")), (34, "alter", dict(diagnostic=0)),
+            (49, "state", dict(point="issued")), (210, "interaction", dict(trusted=False)),
+            (211, "dom", dict(input_type="click")), (213, "dom", dict(target="unrelated")),
+            (216, "pointer", dict(y=0))]:
+            stream = Stream(n)
+            stream.replace(kind, **wrong)
+            with self.subTest(n=n, event=kind), self.assertRaises(Blocked):
+                stream.check()
+
+    def test_lost_original_or_capture_failure_has_no_observation(self):
+        stream = Stream(23)
+        stream.rows = stream.rows[:stream.row("upstream")["seq"]]
+        stream.result = dict(failure="TimeoutError", trace=stream.trace, vector={})
+        first = stream.emit("error", failure="TimeoutError")
+        stream.emit("end", result=fingerprint(stream.result), first_error=first, at_ns=10**12)
+        stats = stream.check()
+        self.assertEqual((stats["checkpoints"], stats["groups"], stats["states"]), (0, 0, 0))
+        self.assertEqual(field.measurement_record(stream.result), "measurement-incomplete")
+        stream.rows.pop()
+        with self.assertRaises(Blocked):
+            stream.check()
+
+    def test_driver_is_always_the_frozen_module_list(self):
+        for command, params in (scenarios.recipe(2), scenarios.recipe(1)):
+            code = actions.probe_source(command, params)
+            compile(code, "<isolated-probe>", "exec")
+            self.assertEqual("class Session:" in code, command.startswith("browser."))
+            self.assertLess(len(code.encode()), 128*1024)
+
+    def test_plain_api_and_real_page_roles(self):
+        for n in (1, 2, 11, 12, 24, 210):
+            with self.subTest(n=n):
+                self.assertEqual(Stream(n).check()["checkpoints"], 1)
+
+    def test_multiple_lengths_orders_adaptations_and_retry(self):
+        for n in (13, 16, 17, 20, 23, 30, 34, 35, 47, 48, 209):
+            with self.subTest(n=n):
+                stream = Stream(n)
+                counts = stream.check()
+                self.assertEqual(counts["checkpoints"], 1)
+                self.assertEqual(counts["states"], len(stream.p["order"])+1 if n >= 30 else 0)
+
+    def test_actions_and_separate_controls(self):
+        for n in (*range(3, 11), 21, 22, 25, 26, 27, 28, 29, *scenarios.AUXILIARY):
+            with self.subTest(n=n):
+                counts = Stream(n).check()
+                self.assertEqual(counts["checkpoints"], int(n < 211))
+                self.assertEqual(counts["supplement"], None if n < 211 else scenarios.FOCUS[n-211])

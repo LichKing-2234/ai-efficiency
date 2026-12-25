@@ -2,17 +2,23 @@
 from delivery.common import fields, identifier, require
 
 from .probe import QUERIES
+from . import scenarios
 
 READS = {*QUERIES, "api.candidates", "api.unmatched", "api.deny", "browser.open", "browser.search",
          "browser.page", "browser.restore", "browser.cold", "browser.deny", "browser.mobile",
          "browser.keyboard", "browser.reorder", "browser.aba", "browser.race", "browser.focus"}
 WRITES = {"browser.save", "browser.source"}
+READS.update(set(scenarios.NAMES.values()) - WRITES)
 FOCUS = ("tap-open", "tap-next", "tap-disabled", "tab", "enter", "escape")
-SUPPLEMENTS = ("touch-390", "touch-360", "tab-desktop", "focus-control", "tab-mobile", "focus-click")
+SUPPLEMENTS = scenarios.FOCUS
 RACES = ("search", "page", "cold", "candidate", "source")
 
 
 def parameters(probe, value):
+    if type(value) is dict and "number" in value:
+        return scenarios.parameters(probe, value)
+    require(probe not in {"api.matrix", "browser.entry", "browser.debounce", "browser.browse", "browser.target",
+                          "browser.twins", "browser.retry", "browser.pick", "browser.preload"}, "missing-directory-action")
     if probe == "browser.save" and value:
         fields(value, "sequence")
         require(value["sequence"] == "late-source", "invalid-save-sequence")
@@ -95,6 +101,9 @@ def inventory(bindings):
 def directory_contract(bindings):
     """The published denominators only. No inferred thresholds or generated expected results."""
     totals = inventory(bindings)
+    if any("number" in b.get("parameters", {}) for b in bindings):
+        require(tuple(b.get("parameters", {}).get("number") for b in bindings) == scenarios.SEQUENCE,
+                "incomplete-directory-matrix")
     require((totals["checkpoints"], totals["groups"], totals["states"]) == (210, 180, 702)
             and len(totals["focus"]) == len(SUPPLEMENTS) and set(totals["focus"]) == set(SUPPLEMENTS),
             "incomplete-directory-matrix")
