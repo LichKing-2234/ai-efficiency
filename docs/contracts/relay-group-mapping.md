@@ -43,12 +43,18 @@ and Migration Source are never implicitly interchangeable.
 ## Tree workbench
 
 The administrator page opens the tree workbench by default. `?view=list`
-selects the list. Tree edits and pending transfers stay in the browser until
-review. The tree defaults to preview mode, which blocks applying changes and
-retrying failed operations. Enabling editing in the review dialog preserves
-the draft, rebuilds the preview and requires a separate confirmation. The
-`?safe=0` entry remains available. Server authorization and relationship checks
-apply independently of that browser setting.
+selects the list. The old `safe` parameter has no effect. Editing and copying
+change only the browser draft. Apply requests a full review. Only the final
+confirmation submits the batch. Server authorization, fingerprints and
+relationship checks remain mandatory. The independent account panel also
+requires explicit confirmation before adopting an unmanaged account pool.
+
+The left column holds member search and plan actions. The tree on the right
+uses page scrolling, with Move, Copy and Undo above its groups. Search matches names, email and local user IDs from
+the displayed rosters, including drafts and unopened mappings. Missing names
+can be supplemented from the scoped user search. Selecting a result expands
+and highlights every occurrence of that ID and scrolls to the first, without
+changing the active plan. The operator can jump to each occurrence.
 
 Pending cross-mapping member changes are previewed on each destination before
 confirmation. The dialog shows the destination's subscription and Key changes.
@@ -71,8 +77,15 @@ from the latest baseline before edits can resume. A confirmed tree batch
 closes the independent account panel when it affects that mapping. The panel
 shows the current unlocked mapping's Relay bindings and is read-only once
 Account management is initialized; an uninitialized mapping offers only
-`Adopt Current`, against the same baseline. If the Execute response times out,
-the workbench requires a fresh mapping read before reopening the panel.
+`Adopt Current`, against the same baseline. The final button stays busy during submission and
+readback. After a write the tree requests refreshed full mappings and
+reopens the active plan. Until that succeeds it suppresses the old change
+count and locks editing. The tree can retry interrupted read requests twice,
+including preview POSTs. An interrupted Execute response has an unknown
+outcome. The workbench never automatically replays that write. If no new
+baseline can be established, keep the draft and offer a read-only refresh
+or explicit discard. If the server reports an ongoing operation, poll until
+it settles and then reopen the plan. Reconnecting retries pending reads only.
 
 The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
 local index. The summary starts a background warm-up of provider facts.
@@ -106,7 +119,8 @@ draft intact. Confirmed writes keep their own post-write reconciliation.
 Dragging a member inside a mapping that is not open reads that mapping's plan
 without installing it. Picking up the member starts the read, and hovering a
 group of the same mapping starts it if needed. The reads reuse the prefetch
-slots, abort rules and safe-mode Global Rank omission. While the read runs, or
+slots, abort rules and initial Global Rank omission. The pending drop target
+shows an animated loading indicator. While the read runs, or
 after it fails, the drop frame stays red and says so, including the failure
 reason. Hovering again or dropping on a failed frame retries the read. The
 frame turns green only after the plan is ready, and only a drop on a green
@@ -929,15 +943,15 @@ global usage are ready. All candidates use the UTC instant captured after the
 global read and ranking for those windows. Providers without Group usage use
 global usage for candidate costs and load it before building candidates.
 Execution loads global usage before reading candidate relationships live.
-The read-only tree requests the optional `omit_global_rank` projection on
+The tree requests the optional `omit_global_rank` projection on
 Replan. For an active Mapping without an active Relationship Operation and with
 per-user Group usage, Replan skips the provider-wide stats and trend used only
 for the list's Token rank, and marks the response `global_rank_omitted`. It
 captures one UTC time after selecting the candidates and before building their
 relationships or usage. All scoped costs, including unmanaged members, use its
 30-day date window and hourly peaks apply its completed-hour cutoff. The tree
-uses this projection only in its read-only workbench and keeps its prefetch
-separate from the complete review. A resolved prefetch is reusable only while
+uses this projection only for opening and prefetching plans. It always
+requests a complete review before confirmation. A resolved prefetch is reusable only while
 its mapping revision and eligibility still match. List, execution and retry
 still use complete plans. Providers without per-user Group usage retain the aggregate usage read
 needed for candidate costs. Mappings with ongoing operations keep their existing

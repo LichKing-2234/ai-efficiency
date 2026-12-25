@@ -169,3 +169,10 @@ export function isRequestTimeout(error: unknown): boolean {
   if (typed.code === 'ECONNABORTED' || typed.code === 'ETIMEDOUT') return true
   return /timeout of \d+ms exceeded/i.test(typed.message ?? '')
 }
+
+// A changed connection can drop the response even after the server commits.
+export function isNetworkInterruption(error: unknown): boolean {
+  const e = error as { response?: unknown; code?: string; message?: string } | null
+  return !!e && !e.response && (isRequestTimeout(e) || e.code === 'ERR_NETWORK'
+    || /^(?:network error|net::ERR_NETWORK_CHANGED)$/i.test(e.message ?? ''))
+}

@@ -1697,7 +1697,7 @@ describe('RelayPlanningView', () => {
 		expect(errorMessage).toHaveBeenCalledWith('target subscription is required before binding API keys')
 	})
 
-	it('treats an execute request timeout as a durable operation that keeps running', async () => {
+	it('reports an unknown outcome when the request times out without a visible operation', async () => {
 		const infoMessage = vi.spyOn(ElMessage, 'info').mockImplementation(() => undefined as any)
 		const errorMessage = vi.spyOn(ElMessage, 'error').mockImplementation(() => undefined as any)
 		const { wrapper, relayPlanning } = await mountView()
@@ -1713,7 +1713,7 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 
 		expect(errorMessage).not.toHaveBeenCalled()
-		expect(infoMessage).toHaveBeenCalledWith(expect.stringContaining('durable Relationship Operation'))
+		expect(infoMessage).toHaveBeenCalledWith(expect.stringContaining('Check the latest mapping'))
 	})
 
 	it('polls mappings until a durable Relationship Operation settles', async () => {
@@ -2346,7 +2346,7 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/')
 	})
 
-	it('hides the read-only banner but keeps preview-only mode in safe preview', async () => {
+	it('ignores the old safe query and keeps draft-first editing', async () => {
 		window.history.replaceState({}, '', '/?view=tree&safe=1')
 		const mapping = structuredClone(existingMapping)
 		const { wrapper } = await mountView([mapping], false)
@@ -2409,12 +2409,12 @@ describe('RelayPlanningView', () => {
 		await input.trigger('keydown.enter')
 		expect(target.text()).toContain('SDK Framework-openai-renamed')
 		expect(neighbor.text()).toBe(neighborBefore)
-		expect(wrapper.text()).toContain('预览改动（1 处改动）')
+		expect(wrapper.text()).toContain('应用改动（1 处改动）')
 
 		await wrapper.get('[data-testid="tree-undo"]').trigger('click')
 		expect(target.text()).toContain(originalName)
 		expect(neighbor.text()).toBe(neighborBefore)
-		expect(wrapper.text()).not.toContain('预览改动（1 处改动）')
+		expect(wrapper.text()).not.toContain('应用改动（1 处改动）')
 		expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
 		window.history.replaceState({}, '', '/')
 	})
@@ -2461,11 +2461,11 @@ describe('RelayPlanningView', () => {
 		try {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
-			const button = wrapper.findAll('button').find((item) => item.text() === '预览改动')!
+			const button = wrapper.findAll('button').find((item) => item.text() === '应用改动')!
 			await button.trigger('click')
 			await flushPromises()
 			expect(button.attributes('aria-busy')).toBe('true')
-			expect(dispatched).toHaveBeenCalledWith('review', true)
+			expect(dispatched).toHaveBeenCalledWith('review', undefined)
 			expect(dispatched).toHaveBeenCalledWith('prefetch', true)
 			expect(canceled).not.toHaveBeenCalled()
 			if (switchMapping) {
@@ -2930,7 +2930,7 @@ describe('RelayPlanningView', () => {
 				expect(wrapper.get('[data-testid="tree-group-9-0"]').attributes('data-selected')).toBe('true')
 				expect(treeButton(inspector, /^应用改动$/).exists()).toBe(true)
 				if (state === 'preview fails') expect(errors).toHaveBeenCalledWith('synthetic B preview unavailable')
-				const foregroundB = api.previewRelayReplan.mock.calls.filter(([id, request, signal]: [number, object, AbortSignal?]) => id === 10 && signal && Object.keys(request).length === 0)
+				const foregroundB = api.previewRelayReplan.mock.calls.filter(([id, request, signal]: [number, object, AbortSignal?]) => id === 10 && signal && Object.keys(request).every(key => key === 'omit_global_rank'))
 				expect(foregroundB).toHaveLength(state === 'preview fails' ? 3 : 2) // prefetch and target baseline precede execution
 			}
 			expect(api.executeRelayReplan).toHaveBeenCalledTimes(movesAccount ? 3 : 2)
@@ -3044,7 +3044,180 @@ describe('RelayPlanningView', () => {
 		}
 	})
 
-	it('switches from preview to editing without losing the draft or executing the rank-free review', async () => {
+	it('stages a cross-plan copy and reconciles a lost receipt without copying again', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const a = treeMapping(9, 'Source')
+		const b = { ...treeMapping(10, 'Destination'), baseline_revision: 3 }
+		const api = await import('@/api/relayPlanning') as any
+		let applied = false
+		api.previewRelayReplan.mockImplementation(async (id: number, request: any) => {
+			const response = treePlanResponse(id === 9 ? a : b, request.assignments)
+			if (applied && id === 10) response.data.data.assignments[0].user_ids = [1]
+			return response
+		})
+		const { wrapper } = await mountView([a, b])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			wrapper.getComponent({ name: 'RelayTreeWorkbench' }).vm.$emit('copy-member-mapping', {
+				sourceMappingID: 9, userID: 1, mappingID: 10, groupID: 102, userName: 'Ada',
+			})
+			await flushPromises()
+			await wrapper.get('[data-testid="confirm-copy-member"]').trigger('click')
+			await flushPromises()
+			expect(api.executeRelayReplan).not.toHaveBeenCalled()
+			await treeButton(wrapper, /^应用改动/).trigger('click')
+			await flushPromises()
+			expect(api.executeRelayReplan).not.toHaveBeenCalled()
+			api.executeRelayReplan.mockImplementationOnce(async () => {
+				applied = true
+				api.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [a, { ...b, member_assignments: { 1: 102 }, baseline_revision: 4 }] } } })
+				throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' })
+			})
+			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
+			await flushPromises()
+			expect(api.executeRelayReplan).toHaveBeenCalledTimes(1)
+			expect(api.executeRelayReplan.mock.calls[0][1].member_actions['1'].mode).toBe('add_additionally')
+			expect(treeButton(wrapper, /^应用改动$/).exists()).toBe(true)
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('keeps polling an in-flight write after disconnect and reopens its settled plan', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = { ...treeMapping(9, 'Source'), baseline_revision: 5 }
+		const api = await import('@/api/relayPlanning') as any
+		api.previewRelayReplan.mockImplementation(async (_: number, req: any) => treePlanResponse(mapping, req.assignments))
+		const { wrapper } = await mountView([mapping])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await renameTreeFixtureGroup(wrapper, 9, 'Committed')
+			await treeButton(wrapper, /^应用改动/).trigger('click')
+			await flushPromises()
+			api.executeRelayReplan.mockRejectedValueOnce(Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' }))
+			api.listRelayGroupMappings.mockResolvedValueOnce({ data: { data: { items: [{
+				...mapping, alignment: 'operating', active_operation: { ...interruptedOperation, lifecycle: 'applying' },
+			}] } } })
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
+			await flushPromises()
+			expect(wrapper.text()).toContain('服务端正在执行')
+			expect(wrapper.text()).not.toContain('1 处改动')
+			api.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [{ ...mapping, baseline_revision: 6 }] } } })
+			const applied = treePlanResponse(mapping)
+			Object.assign(applied.data.data.assignments[0], { target_group_name: 'Committed', current_target_group_name: 'Committed' })
+			api.previewRelayReplan.mockResolvedValue(applied)
+			await vi.advanceTimersByTimeAsync(5200)
+			expect(wrapper.text()).not.toContain('服务端正在执行')
+			expect(wrapper.text()).toContain('Committed')
+			expect(treeButton(wrapper, /^应用改动$/).attributes('disabled')).toBeUndefined()
+			expect(api.executeRelayReplan).toHaveBeenCalledTimes(1)
+		} finally {
+			vi.useRealTimers()
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('retains a disconnected draft until a read confirms a change or the operator discards it', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = { ...treeMapping(9, 'Source'), baseline_revision: 5 }
+		const api = await import('@/api/relayPlanning') as any
+		api.previewRelayReplan.mockImplementation(async (_: number, req: any) => treePlanResponse(mapping, req.assignments))
+		const { wrapper } = await mountView([mapping])
+		const prompt = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await renameTreeFixtureGroup(wrapper, 9, 'Local only')
+			await treeButton(wrapper, /^应用改动/).trigger('click')
+			await flushPromises()
+			api.executeRelayReplan.mockRejectedValueOnce(Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' }))
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+			await wrapper.get('[data-testid="confirm-tree-execution"]').trigger('click')
+			await vi.advanceTimersByTimeAsync(2000)
+			vi.useRealTimers()
+			const discard = wrapper.get('[data-testid="tree-discard-unknown"]')
+			expect(wrapper.text()).toContain('提交结果尚未确认')
+			expect(wrapper.text()).not.toContain('1 处改动')
+			await discard.trigger('click')
+			await flushPromises()
+			expect(wrapper.text()).toContain('Local only')
+			await discard.trigger('click')
+			await flushPromises()
+			expect(wrapper.text()).not.toContain('Local only')
+			expect(treeButton(wrapper, /^应用改动$/).attributes('disabled')).toBeUndefined()
+			expect(api.executeRelayReplan).toHaveBeenCalledTimes(1)
+		} finally {
+			vi.useRealTimers()
+			prompt.mockRestore()
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it.each(['review', 'write', 'refresh', 'offline'])('recovers a changed network during %s without replaying a write', async (stage) => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = { ...treeMapping(9, 'Department Alpha'), baseline_revision: 10 }
+		const latest = { ...mapping, baseline_revision: 11 }
+		const nextPlan = treePlanResponse(mapping).data.data
+		Object.assign(nextPlan.assignments[0], { target_group_name: 'Project Gamma', current_target_group_name: 'Project Gamma' })
+		const { wrapper, relayPlanning: api } = await mountView([mapping])
+		const write = deferredValue<unknown>()
+		const network = () => Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' })
+		const message = vi.spyOn(ElMessage, 'error')
+		try {
+			api.previewRelayReplan.mockImplementation(async (_: number, req: any) => treePlanResponse(mapping, req.assignments))
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await renameTreeFixtureGroup(wrapper, 9, 'Project Gamma')
+			if (stage === 'review') api.previewRelayReplan.mockRejectedValueOnce(network())
+			await treeButton(wrapper, /^应用改动/).trigger('click')
+			await vi.waitFor(() => expect(wrapper.find('[data-testid="confirm-tree-execution"]').exists()).toBe(true))
+			expect(api.executeRelayReplan).not.toHaveBeenCalled()
+			api.executeRelayReplan.mockReturnValueOnce(write.promise)
+			const confirm = wrapper.get('[data-testid="confirm-tree-execution"]')
+			expect(confirm.attributes('disabled'), wrapper.get('[data-testid="relay-plan-diff"]').text()).toBeUndefined()
+			await confirm.trigger('click')
+			expect(api.executeRelayReplan).toHaveBeenCalledTimes(1)
+			await flushPromises()
+			const busy = wrapper.get('[data-testid="confirm-tree-execution"]')
+			expect(busy.attributes('aria-busy'), busy.html()).toBe('true')
+			expect(busy.text()).toContain('等待结果')
+			await busy.trigger('click')
+			api.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [latest] } } })
+			api.previewRelayReplan.mockResolvedValue({ data: { data: nextPlan } })
+			if (stage === 'refresh') api.previewRelayReplan.mockRejectedValueOnce(network())
+			if (stage === 'offline') api.previewRelayReplan.mockRejectedValue(network())
+			if (stage === 'write') write.reject(network())
+			else write.resolve({ data: { data: { plan: nextPlan, mapping: latest } } })
+			await vi.waitFor(() => expect(wrapper.find('[data-testid="confirm-tree-execution"]').exists()).toBe(false), { timeout: 4000 })
+			const inspector = wrapper.get('[data-testid="relay-tree-inspector"]')
+			expect(inspector.text()).not.toContain('处改动')
+			expect(api.listRelayGroupMappings).toHaveBeenCalledWith(undefined, false, true)
+			if (stage === 'offline') {
+				expect(inspector.text()).toContain('已应用')
+				expect(inspector.text()).toContain('未能')
+				api.previewRelayReplan.mockResolvedValue({ data: { data: nextPlan } })
+				expect(inspector.find('[data-testid="tree-baseline-retry"]').exists()).toBe(true)
+				window.dispatchEvent(new Event('online'))
+				await flushPromises()
+			}
+			expect(inspector.find('[data-testid="tree-baseline-retry"]').exists()).toBe(false)
+			expect(treeButton(inspector, /^应用改动$/).exists()).toBe(true)
+			expect(message).not.toHaveBeenCalledWith('Network Error')
+			expect(api.executeRelayReplan).toHaveBeenCalledTimes(1)
+		} finally {
+			message.mockRestore()
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('keeps edits local and requests a full review immediately without a mode switch', async () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const mapping = treeMapping(9, 'Department Alpha')
 		const api = await import('@/api/relayPlanning') as any
@@ -3060,19 +3233,17 @@ describe('RelayPlanningView', () => {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
 			await renameTreeFixtureGroup(wrapper, 9, 'Project Gamma')
-			await treeButton(wrapper, /^预览改动/).trigger('click')
+			await treeButton(wrapper, /^应用改动/).trigger('click')
 			await flushPromises()
-			expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
-			await wrapper.get('[data-testid="diff-enable-editing"]').trigger('click')
-			await flushPromises()
+			expect(wrapper.find('[data-testid="diff-enable-editing"]').exists()).toBe(false)
 			const last = api.previewRelayReplan.mock.lastCall[1]
 			expect(last.omit_global_rank).toBeUndefined()
 			expect(last.assignments[0].target_group_name).toBe('Project Gamma')
 			expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeUndefined()
 			expect(api.executeRelayReplan).not.toHaveBeenCalled()
 			await treeButton(wrapper, /^返回调整$/).trigger('click')
-			await wrapper.get('[data-testid="tree-edit-toggle"]').trigger('click')
-			expect(treeButton(wrapper, /^预览改动/).exists()).toBe(true)
+			expect(wrapper.find('[data-testid="tree-edit-toggle"]').exists()).toBe(false)
+			expect(treeButton(wrapper, /^应用改动/).exists()).toBe(true)
 			expect(api.executeRelayReplan).not.toHaveBeenCalled()
 		} finally {
 			wrapper.unmount()
@@ -3082,9 +3253,9 @@ describe('RelayPlanningView', () => {
 
 	it.each([
 		['/?view=tree', true],
-		['/?view=tree&safe=0', false],
+		['/?view=tree&safe=0', true],
 		['/?view=list', false],
-	])('requests the rank-free preview only for the read-only tree (%s)', async (url, omitRank) => {
+	])('omits rank on initial tree loads and fetches a full plan for confirmation (%s)', async (url, omitRank) => {
 		window.history.replaceState({}, '', url)
 		const mapping = structuredClone(existingMapping)
 		const replan = structuredClone({
@@ -3105,14 +3276,13 @@ describe('RelayPlanningView', () => {
 		const requests = relayPlanning.previewRelayReplan.mock.calls.filter(([id]: [number]) => id === mapping.id)
 		expect(requests.length).toBeGreaterThan(0)
 		for (const [, request] of requests) expect(request.omit_global_rank).toBe(omitRank ? true : undefined)
-		if (url === '/?view=tree') {
-			await wrapper.findAll('button').find((button) => button.text() === '预览改动')!.trigger('click')
+		if (url.includes('view=tree')) {
+			await wrapper.findAll('button').find((button) => button.text() === '应用改动')!.trigger('click')
 			await flushPromises()
 			expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(mapping.id, expect.objectContaining({
-				omit_global_rank: true,
 				assignments: [expect.objectContaining({ target_group_id: 101 })],
 			}), expect.any(AbortSignal))
-			expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+			expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeUndefined()
 		}
 		wrapper.unmount()
 		window.history.replaceState({}, '', '/')
@@ -3136,7 +3306,7 @@ describe('RelayPlanningView', () => {
 		relayPlanning.previewRelayReplan.mockClear().mockImplementationOnce(() => new Promise((_resolve, reject) => {
 			failPreview = reject
 		}))
-		const button = wrapper.findAll('button').find((item) => item.text() === '预览改动')!
+		const button = wrapper.findAll('button').find((item) => item.text() === '应用改动')!
 		await button.trigger('click')
 		expect(button.text()).toBe('正在核对预览…')
 		expect(button.attributes('aria-busy')).toBe('true')
@@ -3146,7 +3316,7 @@ describe('RelayPlanningView', () => {
 
 		failPreview(new Error('synthetic Relay dependency failure'))
 		await flushPromises()
-		expect(button.text()).toBe('预览改动')
+		expect(button.text()).toBe('应用改动')
 		expect(wrapper.find('[data-testid="relay-plan-diff"]').exists()).toBe(false)
 		await button.trigger('click')
 		await flushPromises()
@@ -3154,7 +3324,7 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.previewRelayReplan).toHaveBeenLastCalledWith(mapping.id, expect.objectContaining({
 			assignments: [expect.objectContaining({ target_group_id: 101, user_ids: [1] })],
 		}), expect.any(AbortSignal))
-		expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+		expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeUndefined()
 		expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
 		wrapper.unmount()
 		window.history.replaceState({}, '', '/')
@@ -3245,7 +3415,7 @@ describe('RelayPlanningView', () => {
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
 			const inspector = wrapper.get('[data-testid="relay-tree-inspector"]')
-			const base = safe === '1' ? '预览改动' : '应用改动'
+			const base = '应用改动'
 			expect(treeButton(inspector, new RegExp(`^${base}`)).text()).toBe(base)
 			expect(wrapper.get('[data-testid="tree-group-plan-accounts-9-0"]').text()).toBe('方案账号 12')
 			expect(inspector.get('[data-testid="tree-inspector-plan-accounts"]').text()).toBe('方案账号12')
@@ -3339,7 +3509,7 @@ describe('RelayPlanningView', () => {
 		expect(draftGroup.text()).toContain('SDK Framework-openai-draft')
 		await wrapper.get('[data-testid="tree-undo"]').trigger('click')
 		expect(draftGroup.text()).toContain('SDK Framework-openai-01')
-		const treeAction = wrapper.findAll('button').find((button) => button.text().includes('预览改动（3 处改动）'))
+		const treeAction = wrapper.findAll('button').find((button) => button.text().includes('应用改动（3 处改动）'))
 		expect(treeAction).toBeTruthy()
 		await treeAction!.trigger('click')
 		await flushPromises()
@@ -3392,7 +3562,7 @@ describe('RelayPlanningView', () => {
 
 		it.each([
 			['/?view=tree', { omit_global_rank: true }],
-			['/?view=tree&safe=0', {}],
+			['/?view=tree&safe=0', { omit_global_rank: true }],
 		])('turns the red loading frame green once the mapping is ready and then moves the member (%s)', async (search, request) => {
 			const { wrapper, api, b, held } = await setup(search)
 			try {
@@ -3575,7 +3745,7 @@ describe('RelayPlanningView', () => {
 			await flushPromises()
 			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
 			await flushPromises()
-			await treeButton(wrapper, /^应用改动|^预览改动/).trigger('click')
+			await treeButton(wrapper, /^应用改动/).trigger('click')
 			await flushPromises()
 			const diff = wrapper.get('[data-testid="relay-plan-diff"]')
 			expect(diff.text()).toContain('账号信息加载中')

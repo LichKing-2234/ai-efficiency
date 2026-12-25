@@ -88,6 +88,7 @@ declare module 'vue' {
     RelayCopyMemberDialog: typeof import('./components/admin/relay-planning/RelayCopyMemberDialog.vue')['default']
     RelayPlanDiffDialog: typeof import('./components/admin/relay-planning/RelayPlanDiffDialog.vue')['default']
     RelayTreeGroupMetrics: typeof import('./components/admin/relay-planning/RelayTreeGroupMetrics.vue')['default']
+    RelayTreeMemberSearch: typeof import('./components/admin/relay-planning/RelayTreeMemberSearch.vue')['default']
     RelayTreeWorkbench: typeof import('./components/admin/relay-planning/RelayTreeWorkbench.vue')['default']
     ReportingReadinessGuide: typeof import('./components/activity/ReportingReadinessGuide.vue')['default']
     RepositoryOperationsSection: typeof import('./components/repos/RepositoryOperationsSection.vue')['default']

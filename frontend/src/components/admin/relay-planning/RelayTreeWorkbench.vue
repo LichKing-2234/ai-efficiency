@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { relayPlanningContainment } from '@/api/relayPlanning'
 import { treeAccountPools } from './treeAccountPools'
 import RelayTreeGroupMetrics from './RelayTreeGroupMetrics.vue'
+import RelayTreeMemberSearch, { type TreeSearchMember } from './RelayTreeMemberSearch.vue'
 import type { TreeAccountMetric } from '@/composables/useRelayTreeMetrics'
 import type {
   RelayPlanningAccount,
@@ -125,6 +126,10 @@ const emit = defineEmits<{
 
 const activeTab = ref<'unassigned' | 'removed' | 'unmanaged'>('unassigned')
 const treeRoot = ref<HTMLElement | null>(null)
+const toolsHost = shallowRef<HTMLElement | null>(null)
+onMounted(() => {
+  toolsHost.value = document.getElementById('relay-tree-tools')
+})
 const selectedEntity = ref<TreeSelection | null>(null)
 const entityClipboard = ref<TreeClipboard | null>(null)
 const dragCopyLatched = ref(false)
@@ -163,12 +168,16 @@ const candidateByID = computed(() => {
   return map
 })
 
+const resolvedProfiles = ref(new Map<number, { username: string; email: string }>())
+function resolveProfile(id: number, username: string, email: string) {
+  resolvedProfiles.value.set(id, { username, email })
+}
 const memberProfiles = computed(() => {
-  const profiles = new Map<number, { username?: string; email?: string }>()
+  const profiles = new Map<number, { username?: string; email?: string }>(resolvedProfiles.value)
   for (const mapping of props.mappings) {
     for (const [rawUserID, profile] of Object.entries(mapping.member_labels ?? {})) {
       const userID = Number(rawUserID)
-      if (userID > 0) profiles.set(userID, profile)
+      if (userID > 0 && (profile.username || profile.email)) profiles.set(userID, profile)
     }
   }
   return profiles
@@ -177,7 +186,7 @@ const memberProfiles = computed(() => {
 function memberName(userID: number): string {
   const candidate = candidateByID.value.get(userID)
   const profile = memberProfiles.value.get(userID)
-  return candidate?.username || candidate?.email || profile?.username || profile?.email || `用户 #${userID}`
+  return candidate?.username || profile?.username || candidate?.email || profile?.email || `用户 #${userID}`
 }
 
 function memberEmail(userID: number): string {
@@ -536,6 +545,41 @@ const departments = computed<TreeDepartment[]>(() => {
     .filter((department) => department.platforms.length > 0)
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
 })
+
+// The rendered rosters already include draft edits, pending transfers and
+// unopened Mapping summaries. Locating a member must never install a plan.
+const searchMembers = computed(() => {
+  const members = new Map<number, TreeSearchMember>()
+  for (const department of departments.value) {
+    for (const platform of department.platforms) {
+      for (const group of platform.groups) {
+        const location = { key: selectionKey(platform, group), label: `${department.name} · ${group.name}` }
+        for (const { id, name, email } of group.members) {
+          const member = members.get(id)
+          if (member) member.locations.push(location)
+          else {
+            const missingProfile = platform.mapping && !email && name === `用户 #${id}`
+              ? { provider_id: platform.mapping.provider_id, platform: platform.platform }
+              : undefined
+            members.set(id, { id, name, email, locations: [location], missingProfile })
+          }
+        }
+      }
+    }
+  }
+  return members
+})
+const locatedUserID = ref<number>()
+
+async function locateMember(member: TreeSearchMember | null, key?: string) {
+  locatedUserID.value = member?.id
+  if (!member || !key) return
+  const next = new Set(expandedGroups.value)
+  for (const location of member.locations) next.add(location.key)
+  expandedGroups.value = next
+  await nextTick()
+  treeRoot.value?.querySelector<HTMLElement>(`[data-tree-member="${key}:${member.id}"]`)?.scrollIntoView?.({ block: 'center' })
+}
 
 const activeMapping = computed(() => props.mappings.find((mapping) => mapping.id === props.activeMappingId) ?? null)
 const unassigned = computed(() => (props.plan?.candidates ?? []).filter((candidate) => (
@@ -1191,10 +1235,17 @@ function failedLoadText(state: MappingLoadState): string {
   return `方案加载失败：${state.message || '未知错误'}。移出后再移入，或在此松手重试`
 }
 
-function unloadedMemberDrop(platform: TreePlatform, group: TreeGroup): { ready: boolean; text: string; tone: string; textTone: string } {
+interface DropHint {
+  text: string
+  tone: string
+  textTone: string
+  loading?: boolean
+}
+
+function unloadedMemberDrop(platform: TreePlatform, group: TreeGroup): DropHint & { ready: boolean } {
   const state = platform.mapping ? props.mappingLoadStates?.[platform.mapping.id] : undefined
   const red = (text: string) => ({ ready: false, text, ...redTone })
-  if (!state || state.status === 'loading') return red('正在加载方案…')
+  if (!state || state.status === 'loading') return { ...red('正在加载方案…'), loading: true }
   if (state.status === 'failed') return red(failedLoadText(state))
   if (state.status === 'blocked') return red(state.message || '这个方案暂时不能打开')
   if (props.activeDraftDirty) return red('当前方案有未应用改动，先应用或撤销后再操作其他方案')
@@ -1203,7 +1254,7 @@ function unloadedMemberDrop(platform: TreePlatform, group: TreeGroup): { ready: 
   return { ready: true, text: '移动至该组', tone: 'border-emerald-400 bg-emerald-50/80', textTone: 'text-emerald-800' }
 }
 
-function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; tone: string; textTone: string } | null {
+function dropHint(platform: TreePlatform, group: TreeGroup): DropHint | null {
   if (dragOverGroup.value !== groupKey(platform, group)) return null
   if (!draggingAccountID.value && !draggingUserID.value) return null
   if (props.draftBusyText) return { text: props.draftBusyText, ...redTone }
@@ -1236,8 +1287,7 @@ function dropHint(platform: TreePlatform, group: TreeGroup): { text: string; ton
     return { text: '新方案成员暂不支持跨方案拖入已有方案', tone: 'border-red-300 bg-red-50/70', textTone: 'text-red-700' }
   }
   if (draggingMember && isUnloadedSameMappingMemberDrag(platform)) {
-    const state = unloadedMemberDrop(platform, group)
-    return { text: state.text, tone: state.tone, textTone: state.textTone }
+    return unloadedMemberDrop(platform, group)
   }
   if (!platform.active) {
     if (draggingMember) {
@@ -1552,7 +1602,7 @@ function dropOnRemoved(event: DragEvent) {
     if (pendingAccountDrag.value.transferID) {
       emit('retarget-account-transfer', { id: pendingAccountDrag.value.transferID, cancel: true })
     } else {
-      emit('notify', '账号不能拖到底部移出。')
+      emit('notify', '不能把账号拖到「已移出」。')
     }
     clearDragState()
     return
@@ -1593,25 +1643,25 @@ function selectMapping(platform: TreePlatform) {
 }
 
 function reviewLockedMessage() {
-  emit('notify', '当前方案有待继续的操作，成员调整已锁定；请先在右侧处理。')
+  emit('notify', '当前方案有待继续的操作，成员调整已锁定；请先处理未完成的操作。')
 }
 </script>
 
 <template>
-  <section ref="treeRoot" tabindex="-1" class="rounded-lg border border-slate-200 bg-white shadow-sm outline-none" data-testid="relay-tree-workbench" @keydown="handleTreeKeydown">
-    <div class="flex flex-wrap items-center gap-2 border-b border-slate-100 px-4 py-3">
-      <div class="text-sm font-semibold text-slate-900">Relay 分组树</div>
-      <span class="text-xs text-slate-500">{{ activeMapping ? `${activeMapping.department_name} · ${activeMapping.platform}` : plan ? `${plan.department_name} · ${plan.platform}` : '选择一个方案开始' }}</span>
-      <div class="ml-auto flex items-center gap-1.5">
-        <span class="text-[10px] text-slate-400">拖拽</span>
-        <div class="flex overflow-hidden rounded border border-slate-200 bg-slate-50 p-0.5 text-[10px]" data-testid="tree-drag-mode">
-          <button type="button" class="rounded px-1.5 py-0.5" :class="dragMode === 'move' ? 'bg-white font-semibold text-emerald-700 shadow-sm' : 'text-slate-500'" @click.stop="dragMode = 'move'">移动</button>
-          <button type="button" class="rounded px-1.5 py-0.5" :class="dragMode === 'copy' ? 'bg-white font-semibold text-amber-700 shadow-sm' : 'text-slate-500'" @click.stop="dragMode = 'copy'">复制</button>
-        </div>
-        <button v-if="canUndo" type="button" class="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50" data-testid="tree-undo" @click="emit('undo')">撤销</button>
+  <section ref="treeRoot" tabindex="-1" class="min-w-0 outline-none" data-testid="relay-tree-workbench" @keydown="handleTreeKeydown">
+    <Teleport :to="toolsHost ?? 'body'" :disabled="!toolsHost">
+      <div class="rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+        <RelayTreeMemberSearch :members="searchMembers" @locate="locateMember" @profile="resolveProfile" />
       </div>
+    </Teleport>
+    <div class="sticky top-0 z-20 mb-2 flex flex-wrap items-center gap-2 bg-slate-50 py-1.5 md:-top-6 lg:-top-8" data-testid="tree-drag-toolbar">
+      <span class="text-xs font-medium text-slate-600">拖拽</span>
+      <div role="group" aria-label="拖拽方式" class="flex gap-0.5 rounded-md bg-slate-200/80 p-0.5 text-xs" data-testid="tree-drag-mode">
+        <button type="button" class="rounded px-3 py-1" :aria-pressed="dragMode === 'move'" :class="dragMode === 'move' ? 'bg-white font-semibold text-emerald-700 shadow-sm' : 'text-slate-600'" @click.stop="dragMode = 'move'">移动</button>
+        <button type="button" class="rounded px-3 py-1" :aria-pressed="dragMode === 'copy'" :class="dragMode === 'copy' ? 'bg-white font-semibold text-amber-700 shadow-sm' : 'text-slate-600'" @click.stop="dragMode = 'copy'">复制</button>
+      </div>
+      <button v-if="canUndo" type="button" class="rounded border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100" data-testid="tree-undo" @click="emit('undo')">撤销</button>
     </div>
-
     <div v-if="entityClipboard" class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-blue-100 bg-blue-50 px-4 py-1.5 text-[10px] text-blue-700" data-testid="tree-clipboard-hint">
       <span class="font-medium">已{{ entityClipboard.mode === 'copy' ? '复制' : '剪切' }}{{ entityKindLabel(entityClipboard.kind) }} {{ entityClipboard.name }}</span>
       <span class="text-blue-600/80">选择分组后按 {{ copyKey }}V {{ entityClipboard.mode === 'copy' ? '复制' : '移动' }}</span>
@@ -1626,10 +1676,10 @@ function reviewLockedMessage() {
 
     <div v-if="loading" class="px-4 py-10 text-center text-sm text-slate-400">加载中…</div>
     <div v-else-if="!departments.length" class="px-4 py-10 text-center text-sm text-slate-400">
-      还没有分组方案。点右上角「新建方案」开始。
+      还没有分组方案。点「新建方案」开始。
     </div>
 
-    <div v-else class="max-h-[calc(100vh-330px)] space-y-3 overflow-y-auto px-3 py-3">
+    <div v-else class="space-y-3">
       <div v-for="department in departments" :key="department.key" class="space-y-1">
         <div class="flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-semibold text-slate-900">
           <span class="flex h-5 w-5 items-center justify-center rounded bg-blue-100 text-[9px] font-bold text-blue-700">部</span>
@@ -1695,7 +1745,7 @@ function reviewLockedMessage() {
                 <template v-else>
                   <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                     <span class="shrink-0 whitespace-nowrap">上游账号 · {{ group.hasPendingAccounts ? '含待应用改动' : '方案账号' }}</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.accountsKnown ? group.accounts.length : (detailsLoading ? '…' : '—') }}</span>
-                    <span v-if="!platform.active" class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">只读 · 编辑请点分组加载</span>
+                    <span v-if="!platform.active" class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">点击分组加载方案详情</span>
                   </div>
                   <div v-if="group.accountsKnown && group.accounts.length" class="mb-2 space-y-0.5">
                     <div v-for="account in group.accounts" :key="account.id" class="rounded px-1 py-0.5" @click="selectAccount(platform, group, account)">
@@ -1724,7 +1774,7 @@ function reviewLockedMessage() {
 
                 <div class="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold text-slate-500">
                   <span class="shrink-0 whitespace-nowrap">成员</span><span class="shrink-0 rounded bg-slate-100 px-1 text-[9px]">{{ group.members.length }}</span>
-                  <span class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">{{ platform.active ? '拖到其他分组会移动；用上方「移动 / 复制」切换拖拽模式；拖到底部移出' : '成员可拖到其他方案；用上方「移动 / 复制」切换模式；同方案操作请先加载分组' }}</span>
+                  <span class="ml-auto w-full text-right font-normal text-slate-400 sm:w-auto">{{ platform.active ? '拖动可调整分组，拖到「已移出」可移除成员' : '拖动成员时，等待目标分组变绿再松手' }}</span>
                 </div>
                 <div v-if="group.members.length" class="space-y-0.5">
                   <div
@@ -1734,6 +1784,8 @@ function reviewLockedMessage() {
                     :class="memberRowClass(platform, group, member)"
                     :draggable="!reviewLocked && (platform.active || Boolean(platform.mapping))"
                     :data-testid="`tree-member-${member.id}`"
+                    :data-tree-member="`${selectionKey(platform, group)}:${member.id}`"
+                    :data-search-hit="locatedUserID === member.id ? 'true' : undefined"
                     @dragstart="member.pendingTransfer ? startPendingTransferDrag($event, member.pendingTransfer) : startDrag($event, member.id, groupKey(platform, group), platform.mapping?.id ?? null, member.name)"
                     @dragend="clearDragState()"
                     @click="selectMember(platform, group, member)"
@@ -1749,8 +1801,11 @@ function reviewLockedMessage() {
                 </div>
                 <div v-else class="text-[10px] text-slate-400">还没有成员</div>
               </div>
-              <div v-if="dropHint(platform, group)" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-md border-2" :class="dropHint(platform, group)!.tone">
-                <span class="pointer-events-none text-[12px] font-semibold drop-shadow-sm" :class="dropHint(platform, group)!.textTone">{{ dropHint(platform, group)!.text }}</span>
+              <div v-if="dropHint(platform, group)" role="status" class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-md border-2" :class="dropHint(platform, group)!.tone">
+                <span class="inline-flex items-center gap-1.5 text-xs font-semibold drop-shadow-sm" :class="dropHint(platform, group)!.textTone">
+                  <span v-if="dropHint(platform, group)!.loading" aria-hidden="true" class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent motion-reduce:animate-none"></span>
+                  {{ dropHint(platform, group)!.text }}
+                </span>
               </div>
             </div>
           </div>
@@ -1759,12 +1814,13 @@ function reviewLockedMessage() {
     </div>
 
 
+    <Teleport :to="toolsHost ?? 'body'" :disabled="!toolsHost">
     <div v-if="activeMapping || plan" class="border-t border-slate-100 bg-slate-50/60 px-3 py-2">
       <div class="flex gap-1">
         <button type="button" class="rounded-t px-2 py-1 text-[10px] font-semibold" :class="activeTab === 'unassigned' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'unassigned'">
           未分配 <span class="rounded bg-slate-100 px-1 text-[9px]">{{ unassigned.length }}</span>
         </button>
-        <button type="button" class="rounded-t px-2 py-1 text-[10px] font-semibold" :class="activeTab === 'removed' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'removed'">
+        <button type="button" @dragover.prevent @drop="dropOnRemoved" class="rounded-t px-2 py-1 text-[10px] font-semibold" :class="activeTab === 'removed' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'removed'">
           已移出 <span class="rounded bg-slate-100 px-1 text-[9px]">{{ removedMembers.length }}</span>
         </button>
         <button type="button" class="rounded-t px-2 py-1 text-[10px] font-semibold" :class="activeTab === 'unmanaged' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'" @click="activeTab = 'unmanaged'">
@@ -1772,9 +1828,9 @@ function reviewLockedMessage() {
         </button>
       </div>
 
-      <div class="rounded-b border border-slate-100 bg-white p-2">
+      <div class="max-h-44 overflow-y-auto rounded-b border border-slate-100 bg-white p-2">
         <div v-if="activeTab === 'unassigned'">
-          <div class="mb-1 text-[10px] text-slate-500">拖到上方分组即可加入；也可以把分组里的成员拖到这里移出。</div>
+          <div class="mb-1 text-[10px] text-slate-500">将成员拖到目标分组即可加入。</div>
           <div class="flex flex-wrap gap-1">
             <span
               v-for="candidate in unassigned"
@@ -1793,8 +1849,8 @@ function reviewLockedMessage() {
           <div v-if="removedMembers.length" class="space-y-1">
             <div v-for="member in removedMembers" :key="member.id" class="flex items-center gap-2 rounded border border-red-100 bg-red-50/60 px-2 py-1 text-[11px]">
               <span class="flex h-4 w-4 items-center justify-center rounded-full bg-red-100 text-[8px] font-bold text-red-700">{{ member.name.slice(0, 1) }}</span>
-              <span class="font-medium text-slate-700">{{ member.name }}</span>
-              <select class="ml-auto h-6 rounded border border-red-200 bg-white px-1 text-[10px] text-red-700" :value="member.source ?? ''" @change="setRemovalSource(member.id, ($event.target as HTMLSelectElement).value)">
+              <span class="min-w-0 truncate font-medium text-slate-700" :title="member.name">{{ member.name }}</span>
+              <select class="ml-auto h-6 max-w-[65%] rounded border border-red-200 bg-white px-1 text-[10px] text-red-700" :value="member.source ?? ''" @change="setRemovalSource(member.id, ($event.target as HTMLSelectElement).value)">
                 <option value="">选择去向</option>
                 <option :value="0">仅移出（不回旧组）</option>
                 <option v-for="group in sourceGroups" :key="group.group_id" :value="Number(group.group_id)">回「{{ group.group_name }}」</option>
@@ -1818,5 +1874,13 @@ function reviewLockedMessage() {
         </div>
       </div>
     </div>
+    </Teleport>
   </section>
 </template>
+
+<style scoped>
+[data-search-hit] {
+  background-color: #fef3c7;
+  box-shadow: inset 3px 0 0 #d97706;
+}
+</style>

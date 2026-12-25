@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import * as relayPlanning from '@/api/relayPlanning'
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
 
@@ -76,6 +77,193 @@ const plan = {
 }
 
 describe('RelayTreeWorkbench', () => {
+  it('resolves an unlabeled member through read-only search and never inserts people missing from the tree', async () => {
+    const search = vi.spyOn(relayPlanning, 'searchRelayPlanningUsers').mockResolvedValue({
+      data: { data: { items: [
+        { user_id: 7, username: '林七', email: 'seven@example.com', selectable: false },
+        { user_id: 8, username: '林八', email: 'eight@example.com', selectable: true },
+      ] } },
+    } as Awaited<ReturnType<typeof relayPlanning.searchRelayPlanningUsers>>)
+    vi.useFakeTimers()
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        providers, mappings: [{ ...mapping, member_assignments: { '7': 101 } }], plan: null, activeMappingId: null,
+        selectedUserIds: new Set<number>(), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    try {
+      const field = wrapper.get('[role="combobox"]')
+      await field.setValue('林')
+      await vi.advanceTimersByTimeAsync(350)
+      expect(search).toHaveBeenCalledWith(expect.objectContaining({ q: '林', provider_id: 7, platform: 'openai' }))
+      expect(wrapper.findAll('[role="option"]')).toHaveLength(1)
+      await field.trigger('keydown', { key: 'Enter' })
+      expect(wrapper.get('[data-search-hit="true"]').text()).toContain('林七')
+      expect(wrapper.emitted('select-mapping')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      search.mockRestore()
+    }
+  })
+
+  it('ignores a late name lookup when the operator has selected a different member', async () => {
+    type Lookup = Awaited<ReturnType<typeof relayPlanning.searchRelayPlanningUsers>>
+    let resolve!: (value: Lookup) => void
+    const search = vi.spyOn(relayPlanning, 'searchRelayPlanningUsers').mockReturnValue(new Promise<Lookup>(done => { resolve = done }))
+    vi.useFakeTimers()
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        providers, mappings: [{ ...mapping, member_labels: { '1': { username: '张三' } } }], plan: null, activeMappingId: null,
+        selectedUserIds: new Set<number>(), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    try {
+      const field = wrapper.get('[role="combobox"]')
+      await field.setValue('赵')
+      await vi.advanceTimersByTimeAsync(350)
+      expect(search).toHaveBeenCalledTimes(1)
+      await field.setValue('#1')
+      await field.trigger('keydown', { key: 'Enter' })
+      resolve({ data: { data: { items: [{ user_id: 2, username: '赵六', email: 'zhao@example.com', selectable: true }] } } } as Lookup)
+      await vi.advanceTimersByTimeAsync(350)
+      expect(search).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('[role="listbox"]').exists()).toBe(false)
+      expect(wrapper.get('[data-search-hit]').text()).toContain('张三')
+      expect(wrapper.text()).not.toContain('赵六')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      search.mockRestore()
+    }
+  })
+
+  it('searches the current draft destinations of a pending move or copy without loading the plans', async () => {
+    const lookup = vi.spyOn(relayPlanning, 'searchRelayPlanningUsers')
+    const move = {
+      id: 'move-1', mode: 'move' as const, userID: 1, userName: '张三',
+      sourceMappingID: 9, sourceMappingName: '基础资源', sourceGroupIndex: 0, sourceGroupName: '基础资源-01',
+      targetMappingID: 10, targetMappingName: '目标部门', targetGroupIndex: 0, targetGroupID: 102, targetGroupName: '目标-01',
+    }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        providers, mappings: [mapping, { ...mapping, id: 10, group_ids: [102], member_assignments: {} }],
+        plan, activeMappingId: 9, pendingTransfers: [move],
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    try {
+      const field = wrapper.get('[role="combobox"]')
+      await field.setValue('ZHANG@')
+      expect(wrapper.get('[role="option"]').text()).toContain('1 处')
+      await field.trigger('keydown', { key: 'Enter' })
+      expect(wrapper.get('[data-search-hit]').attributes('data-tree-member')).toBe('10:0:1')
+      await wrapper.setProps({ pendingTransfers: [{ ...move, mode: 'copy' }] })
+      await field.setValue('张')
+      expect(wrapper.get('[role="option"]').text()).toContain('2 处')
+      await field.trigger('keydown', { key: 'Enter' })
+      expect(wrapper.findAll('[data-search-hit]')).toHaveLength(2)
+      expect(wrapper.emitted('select-mapping')).toBeUndefined()
+      expect(lookup).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      lookup.mockRestore()
+    }
+  })
+
+  it('locates all occurrences of one member without confusing names or replacing a dirty plan', async () => {
+    const scroll = vi.fn()
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scroll
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        providers, activeMappingId: 9, plan, activeDraftDirty: true,
+        mappings: [
+          mapping,
+          { ...mapping, id: 10, group_ids: [102], member_assignments: { '1': 102, '4': 102 },
+            member_labels: { '4': { username: '张三', email: 'other@example.com' } } },
+        ],
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    try {
+      await wrapper.get('[data-testid="tree-group-toggle-9-0"]').trigger('click')
+      expect(wrapper.find('[data-testid="tree-member-1"]').exists()).toBe(false)
+      await wrapper.get('[role="combobox"]').setValue('张三')
+      expect(wrapper.findAll('[role="option"]')).toHaveLength(2)
+      await wrapper.get('[data-testid="tree-search-option-1"]').trigger('click')
+      await flushPromises()
+      const hits = wrapper.findAll('[data-search-hit="true"]')
+      expect(hits.map(row => row.attributes('data-testid'))).toEqual(['tree-member-1', 'tree-member-1'])
+      expect(scroll.mock.contexts[0]).toBe(hits[0].element)
+      await wrapper.get('[data-testid="tree-search-location-10:0"]').trigger('click')
+      await flushPromises()
+      expect(scroll.mock.contexts[1]).toBe(hits[1].element)
+      expect(wrapper.emitted('select-mapping')).toBeUndefined()
+      expect(wrapper.emitted('focus-mapping')).toBeUndefined()
+      await wrapper.get('[data-testid="tree-search-clear"]').trigger('click')
+      expect(wrapper.find('[data-search-hit]').exists()).toBe(false)
+      expect(wrapper.findAll('[data-testid="tree-member-1"]')).toHaveLength(2)
+    } finally {
+      wrapper.unmount()
+      HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+
+  it('keeps the drag switch above the scrolling tree and search in the sidebar', async () => {
+    const tools = document.createElement('aside')
+    tools.id = 'relay-tree-tools'
+    document.body.append(tools)
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        providers, mappings: [mapping], activeMappingId: 9, plan, canUndo: true,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    try {
+      await flushPromises()
+      expect(tools.querySelector('[data-testid="tree-member-search"]')).not.toBeNull()
+      expect(tools.querySelector('[data-testid="tree-drag-mode"]')).toBeNull()
+      expect(tools.textContent).toContain('未分配')
+      const bar = wrapper.get('[data-testid="tree-drag-toolbar"]')
+      expect(bar.classes()).toContain('sticky')
+      expect(bar.get('[data-testid="tree-drag-mode"]').text()).toContain('移动复制')
+      await bar.get('[data-testid="tree-undo"]').trigger('click')
+      expect(wrapper.emitted('undo')).toHaveLength(1)
+      expect(wrapper.find('[data-testid="tree-member-1"]').exists()).toBe(true)
+      expect(wrapper.find('.overflow-y-auto').exists()).toBe(false)
+      expect(wrapper.classes()).not.toContain('border')
+    } finally {
+      wrapper.unmount()
+      tools.remove()
+    }
+  })
+
+  it('animates a pending drop until the unopened plan is ready', async () => {
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        providers, mappings: [{ ...mapping, group_ids: [101, 102] }], activeMappingId: null, plan: null,
+        selectedUserIds: new Set<number>(), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {} } })
+    const target = wrapper.get('[data-testid="tree-group-9-1"]')
+    await target.trigger('dragenter')
+    await wrapper.setProps({ mappingLoadStates: { 9: { status: 'loading' } } })
+    expect(target.get('[role="status"]').text()).toContain('正在加载方案')
+    expect(target.find('.animate-spin').exists()).toBe(true)
+    await wrapper.setProps({ mappingLoadStates: { 9: { status: 'ready' } } })
+    expect(target.text()).toContain('移动至该组')
+    expect(target.find('.animate-spin').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('shows the Relay bindings as one plan Account count across a delayed selection', async () => {
     const current = Array.from({ length: 13 }, (_, i) => ({ ...accounts[0], id: 11 + i, name: 'Account-' + (11 + i) }))
     const desired = [{ account_id: 11, priority: 1 }]
@@ -272,14 +460,17 @@ describe('RelayTreeWorkbench', () => {
     await checkbox.setValue(false)
     expect(wrapper.emitted('toggle-unmanaged')?.[0]).toEqual([201, false])
   })
-  it('disables the final confirmation in read-only preview', () => {
+  it('locks the dialog while checking the result', () => {
     const wrapper = mount(RelayPlanDiffDialog, {
-      props: { modelValue: true, plan, mapping, providers, readOnly: true },
+      props: { modelValue: true, plan, mapping, providers, busyText: '正在应用，等待结果…' },
       global: { stubs: { teleport: true } },
     })
     const button = wrapper.get('[data-testid="confirm-tree-execution"]')
     expect(button.attributes('disabled')).toBeDefined()
-    expect(button.text()).toBe('只读预览')
+    expect(button.text()).toContain('等待结果')
+    expect(button.attributes('aria-busy')).toBe('true')
+    expect(button.find('[role="status"]').exists()).toBe(true)
+    expect(wrapper.get('[aria-label="关闭"]').attributes('disabled')).toBeDefined()
   })
 
   it('renders account quota, concurrency and group health when metrics are available', () => {
@@ -781,7 +972,6 @@ describe('RelayCopyMemberDialog', () => {
         sourceMapping: mapping,
         userID: 1,
         userName: '张三',
-        readOnly: false,
       },
       global: { stubs: { teleport: true } },
     })
@@ -804,7 +994,6 @@ describe('RelayCopyMemberDialog', () => {
         userName: '张三',
         initialTargetMappingId: 10,
         initialTargetGroupId: 103,
-        readOnly: false,
       },
       global: { stubs: { teleport: true } },
     })
@@ -814,7 +1003,7 @@ describe('RelayCopyMemberDialog', () => {
     expect(wrapper.emitted('confirm')?.[0]?.[0]).toMatchObject({ mapping: { id: 10 }, groupID: 103 })
   })
 
-  it('disables copy in read-only preview', () => {
+  it('offers to stage a copy without applying it immediately', () => {
     const wrapper = mount(RelayCopyMemberDialog, {
       props: {
         modelValue: true,
@@ -823,13 +1012,12 @@ describe('RelayCopyMemberDialog', () => {
         sourceMapping: mapping,
         userID: 1,
         userName: '张三',
-        readOnly: true,
       },
       global: { stubs: { teleport: true } },
     })
     const confirm = wrapper.get('[data-testid="confirm-copy-member"]')
-    expect(confirm.attributes('disabled')).toBeDefined()
-    expect(confirm.text()).toBe('只读预览')
+    expect(confirm.attributes('disabled')).toBeUndefined()
+    expect(confirm.text()).toBe('加入草稿')
   })
 
   it('shows a reviewed removal destination without asking for it again', () => {

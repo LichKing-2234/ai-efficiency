@@ -18,7 +18,6 @@ const props = defineProps<{
   userName: string
   initialTargetMappingId?: number | null
   initialTargetGroupId?: number | null
-  readOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -87,13 +86,13 @@ function handleTargetMappingChange(event: Event) {
               </select>
             </label>
             <div class="rounded border border-blue-100 bg-blue-50 px-3 py-2 text-[11px] leading-5 text-blue-800">
-              复制会在目标方案里新增一条订阅关系；原方案的组和订阅保持不变。确认后才会写 Relay。
+              复制会在目标方案里新增一条订阅关系；原方案的组和订阅保持不变。先加入草稿，在“确认调整”中统一执行。
             </div>
           </template>
         </div>
         <footer class="flex justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
           <button type="button" class="h-8 rounded border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700" @click="emit('update:modelValue', false); emit('cancel')">取消</button>
-          <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-copy-member" :disabled="readOnly || !targetMapping || !targetGroupID" @click="targetMapping && targetGroupID && emit('confirm', { mapping: targetMapping, groupID: targetGroupID })">{{ readOnly ? '只读预览' : '确认复制' }}</button>
+          <button type="button" class="h-8 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300" data-testid="confirm-copy-member" :disabled="!targetMapping || !targetGroupID" @click="targetMapping && targetGroupID && emit('confirm', { mapping: targetMapping, groupID: targetGroupID })">加入草稿</button>
         </footer>
       </div>
     </div>

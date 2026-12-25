@@ -11,7 +11,7 @@ import type {
   RelayPlanningUserSearchItem,
   RelayPlanningUserSearchPage,
 } from '@/api/relayPlanning'
-import { isRequestTimeout } from '@/api/client'
+import { isNetworkInterruption } from '@/api/client'
 
 // Accounts sharing a target carry no scheduling preference over each other, so
 // AI Efficiency reviews and submits every account relationship at this priority.
@@ -872,7 +872,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
         confirmDialogOpen.value = false
       }
       if (refreshedPlan !== undefined) return { kind: 'stale' as const }
-      if (isRequestTimeout(error)) return { kind: 'detached' as const }
+      if (isNetworkInterruption(error)) return { kind: 'detached' as const }
       throw error
     } finally {
       executing.value = false
