@@ -603,6 +603,41 @@ describe('AdminRelayAccountsView', () => {
     }
   })
 
+  it.each([true, false])('drops expired copy targets only when filtered (filtered: %s)', async filtered => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2098-12-31T23:59:59Z'))
+    const { wrapper, relayPlanning } = await mountView()
+    try {
+      const page = structuredClone(diffPage)
+      Object.assign(page.items[1]!, { reset_credits_available: 1, reset_credit_expiries: ['2099-01-01T00:00:00Z'] })
+      Object.assign(page.items[3]!, { reset_credits_available: 1, reset_credit_expiries: ['2099-01-02T00:00:00Z'] })
+      await choosePlatformAndBaseline(wrapper)
+      relayPlanning.listRelayAccountConfigurations.mockResolvedValueOnce({ data: { data: page } })
+      await wrapper.get('[data-testid="groups-only"]').trigger('click')
+      await flushPromises()
+      const filter = wrapper.get('[data-testid="reset-credits-filter"]')
+      if (filtered) await filter.setValue('1')
+      for (const id of [12, 14]) {
+        await wrapper.get(`[data-testid="select-target-${id}"] input`).setValue(true)
+      }
+      await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+      expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(true)
+      const calls = relayPlanning.listRelayAccountConfigurations.mock.calls.length
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(!filtered)
+      expect(wrapper.get('[data-testid="deviation-summary"]').text()).toContain(filtered ? '1 target(s) selected' : '2 target(s) selected')
+      if (filtered) await filter.setValue('')
+      const selected = (id: number) => (wrapper.get(`[data-testid="select-target-${id}"] input`).element as HTMLInputElement).checked
+      expect(selected(12)).toBe(!filtered)
+      expect(selected(14)).toBe(true)
+      expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenCalledTimes(calls)
+      expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
   it('shows the cached reset-credit count and marks an unqueried account', async () => {
     const { wrapper } = await mountView()
     await choosePlatformAndBaseline(wrapper)

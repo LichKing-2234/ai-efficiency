@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { liveCredits, useExpiryClock } from '@/composables/useQuotaReadings'
 import { CopyDocument, Odometer, Refresh, Setting } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
@@ -120,6 +120,10 @@ const groupCopyOptions = computed(() => copyGroups.value
   : {})
 const baselineGroups = computed(() => baselineItem.value ? orderedGroupIDs(baselineItem.value.account) : [])
 const selectedItems = computed(() => deviatingItems.value.filter((item) => selectedTargetIDs.value.has(item.account.id)))
+// Expiring credits can narrow the working set without a filter change event.
+watch(now, () => {
+  if (resetCreditsFilter.value && selectedItems.value.length < selectedTargetIDs.value.size) pruneSelection()
+})
 const confirmationRows = computed(() => selectedItems.value.map(item => {
   const before = orderedGroupIDs(item.account)
   const after = baselineGroups.value

@@ -234,6 +234,8 @@ The browser owns one generation-aware session:
   authentication options and refresh calls bypass this check.
 - A server 401 can trigger one refresh and retry if the request has not already
   refreshed. A late 401 may reuse the same session's completed rotation.
+  Relay account copy opts out of this replay. The page can refresh its
+  comparison after an error, but submitting again requires a new confirmation.
   The client never retries a write on an ambiguous transport failure.
 - Rotation requires the captured generation and token pair to remain current.
   Requests waiting on a refresh recheck the generation and access token at
