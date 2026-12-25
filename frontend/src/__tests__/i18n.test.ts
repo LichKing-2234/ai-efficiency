@@ -5,6 +5,7 @@ import { relayPlanningMessages } from '@/locales/relayPlanning'
 import { directoryOffboardingMessages } from '@/locales/directoryOffboarding'
 import { opsMonitoringMessages } from '@/locales/opsMonitoring'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
+import { poolUsageMessages } from '@/locales/poolUsage'
 import { teamAccountsMessages } from '@/locales/teamAccounts'
 import { createI18nControllerForTest, type Locale } from '@/i18n'
 import type { Messages } from '@/locales/en-US'
@@ -225,6 +226,7 @@ describe('i18n locale loading', () => {
       ...Object.keys(opsMonitoringMessages['en-US']),
       ...Object.keys(ownerAccountsMessages['en-US']),
       ...Object.keys(teamAccountsMessages['en-US']),
+      ...Object.keys(poolUsageMessages['en-US']).map(key => 'poolUsage.' + key),
     ].sort()
     const chineseKeys = [
       ...Object.keys(zhCN),
@@ -233,10 +235,13 @@ describe('i18n locale loading', () => {
       ...Object.keys(opsMonitoringMessages['zh-CN']),
       ...Object.keys(ownerAccountsMessages['zh-CN']),
       ...Object.keys(teamAccountsMessages['zh-CN']),
+      ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(1992)
-    expect(chineseKeys).toHaveLength(1992)
+    expect(englishKeys).toHaveLength(2034)
+    expect(chineseKeys).toHaveLength(2034)
+    expect(englishKeys).toContain('poolUsage.tokenShare')
+    expect(chineseKeys).toContain('poolUsage.costShare')
     expect(englishKeys).toContain('relayPlanning.operationUnconfirmed')
     expect(englishKeys).toContain('relayPlanning.newPlanAdditional')
     expect(chineseKeys).toContain('relayPlanning.newPlanAdditional')

@@ -60,6 +60,12 @@ USER_ROUTE_CASES = (
         "state_selectors": ("[data-subscription-row]", "[data-model-row]"),
     },
     {
+        "path": "/usage/pools",
+        "selector": "[data-testid='pool-overview']",
+        "state_selectors": ("[data-testid='pool-ranking']",),
+        "fit_selectors": ("[data-testid='usage-center-tabs'] .el-segmented__item-label",),
+    },
+    {
         "path": "/usage/quota-reset",
         "selector": "[data-testid='quota-reset-queue-selector']",
         "state_selectors": ("[data-testid='quota-reset-row-1']",),
@@ -411,6 +417,13 @@ def mock_matrix_api(route, role):
         **no_credits_source, "users": [], "departments": [], "key_count": 0,
         "requested_users": 0, "counted_users": 0,
     }
+    if path == "/api/v1/user/pool-usage/trend":
+        query = parse_qs(urlparse(route.request.url).query)
+        date = query["start_date"][0]
+        if query.get("granularity") == ["hour"]:
+            date += " 00:00"
+        fulfill_json(route, {"items": [{"date": date, "total_tokens": 124, "actual_cost": 7}]})
+        return
     if path == "/api/v1/user/team-usage/organization" and parse_qs(urlparse(route.request.url).query).get("parent_department_external_id") == ["team-alpha"]:
         fulfill_json(route, {
             **snapshot,
@@ -426,6 +439,16 @@ def mock_matrix_api(route, role):
         "/api/v1/user/usage/stats": {"available": True, "stats": usage_snapshot["stats"]},
         "/api/v1/user/usage/kiro": {
             **no_credits_source, "key_found": False, "lifetime_credits": 0, "lifetime_requests": 0,
+        },
+        "/api/v1/user/pool-usage/pools": {
+            "items": [{"group_id": 77, "name": "Pool Alpha", "platform": "openai"}],
+        },
+        "/api/v1/user/pool-usage/ranking": {
+            "items": [{
+                "user_id": 7, "display_name": "Alice", "is_self": True,
+                "total_tokens": 124, "actual_cost": 7,
+            }],
+            "total_tokens": 124, "actual_cost": 7,
         },
         "/api/v1/user/team-usage/credits": team_credits,
         "/api/v1/user/team-usage/subjects/7/usage/credits": team_credits,
@@ -1090,8 +1113,8 @@ def usage_center_navigation_is_stable(page):
         return True
     return tabs.locator(".el-segmented__item-label > span").evaluate_all("""labels => {
         const text = labels.map((label) => label.textContent.trim()).join(',')
-        return text === 'My Usage,Team Overview,Reset Requests'
-            || text === '我的用量,团队概览,重置申请'
+        return text === 'My Usage,Pool Overview,Department Management,Reset Requests'
+            || text === '我的用量,号池概览,部门管理,重置申请'
     }
     """)
 

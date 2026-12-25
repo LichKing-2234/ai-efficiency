@@ -1,7 +1,7 @@
 # Usage and Quota Contract
 
 This contract describes personal AI Usage, the shared usage-window preference,
-peer and representative scopes, Team Usage/member views, quota presentation, OAuth pool
+pool and representative scopes, Team Usage/member views, quota presentation, OAuth pool
 projection, and delegated rate-multiplier control. Read it before changing
 usage range semantics, representative authorization, quota display, or member
 multiplier writes.
@@ -17,7 +17,7 @@ used by the existing usage row contract.
 
 ## Shared AI Usage Window
 
-Personal, Team, and selected-member AI Usage share one browser-profile
+Personal, pool, department, and selected-member AI Usage share one browser-profile
 preference with exactly three values: `today`, `7d`, and `30d`. Missing,
 invalid, or unreadable storage falls back to `30d`.
 
@@ -33,13 +33,13 @@ identity or usage data.
 Activity ranges remain URL-owned with their separate presets/custom dates.
 Activity never reads or writes the AI Usage preference.
 
-Personal AI Usage and Team Overview also support a custom selection. The
+Personal AI Usage, Pool Overview and Department Management also support a custom selection. The
 custom dates apply only to the current view. They never rewrite the saved
 preset or transfer to another view. The dates are inclusive. Single-day
 picks use hourly granularity and longer ranges use daily granularity. Future dates are not selectable. The two date
 controls always mirror the effective range, so selecting 今天/7 天/30 天 fills
 them with the corresponding start and end dates, and editing either date moves
-the selection to the custom range. Both AI Usage and Team Overview share one
+the selection to the custom range. The views share one
 range control component. The quota card's subscription-window line follows the
 same span rule as the backend, so a one-day pick shows the daily quota, up to
 seven days shows the weekly quota, and longer picks show the monthly quota.
@@ -200,56 +200,65 @@ No current snapshot or no representative roots yields no delegated scope.
 Redis or another optimization failure falls back to PostgreSQL; an
 authoritative error fails closed.
 
-Directory-only rows remain visible in Team Overview with stable directory
+Directory-only rows remain visible in Department Management with stable directory
 identity and `selectable=false`. They may resolve exact-email Relay usage for
 read-only overview aggregation, but member detail and mutation require a
 positive scoped local user and Relay binding.
 
 ## Team and Member Views
 
-Personal `/usage` is current-user-only. The same Team Overview tab (团队概览)
-and `/usage/team` route serve members and representatives. Tab discovery
-uses `GET /user/team-usage/scope`. A non-representative can receive
-`can_view_peers: true` from a local check of the viewer. This grants no
-representative capability. Organization account management remains a separate
-permission and can also make the tab visible.
+Personal `/usage` is current-user-only. Pool Overview (号池概览) at
+`/usage/pools` is open to signed-in users. Department Management (部门管理)
+at `/usage/team` preserves representative functionality and organization
+account management. A bookmark to that page redirects to Pool Overview for a
+member who has neither role. Department sharing through the two former
+peer endpoints has been removed.
 
-### Read-only peer overview
+### Pool Overview
 
-- Only a non-representative with an active personal account, a current
-  Directory match and a verified Relay binding can read peers. The server
-  derives direct department memberships from the viewer. It includes the
-  viewer and each active member sharing at least one of those departments
-  once. There is no expansion to parents, children or Relay groups. A
-  multi-department member contributes their whole personal total once.
-- The current source/run and explicit memberships take precedence over a
-  legacy primary department. Shared accounts, disabled users, successfully
-  offboarded users and unverified identities are excluded. The primary Relay
-  directory check matches active IDs and emails using a provider/version
-  cache with a 60-second lifetime. Both reads independently revalidate the
-  scope, including the provider version and member bindings, before release.
-- `GET /user/team-usage/peers` returns only local row ID, display name,
-  self marker and selected-window Token total. `GET /user/team-usage/peers/credits`
-  returns only the matching row ID and complete Credits total. Both return
-  `items` and disallow browser caching. Neither accepts a target identity
-  or department to broaden access. No email, Relay ID, cost, quota, activity
-  detail or member link is exposed.
-- The shared date control supports presets and up to 30 inclusive calendar
-  days for peers. Hourly granularity is limited to a single day. The Token
-  read uses authorized prewarm data or one bounded batch trend. Credits
-  load independently using daily totals even for a single-day selection.
-  The team Credits cache separates hourly buckets from daily totals and
-  includes both local and Relay bindings. Unavailable or partial values
-  are null. A complete zero stays zero. The summary reports coverage for incomplete totals.
-- The list is bounded at 500 eligible local accounts before Relay validation.
-  Larger rosters return 422 without truncation. Name search, ranking and
-  indexed pagination operate on the returned list. A changed scope (409),
-  denied request (403), or oversized roster clears both projections.
+- `GET /user/pool-usage/pools` lists active primary-provider Relay groups
+  owned by active group mappings that match the platform and the actor's
+  valid subscription. Department and administrator roles do not expand
+  this scope. A member can switch between their eligible pools.
+- `GET /user/pool-usage/ranking` requires `group_id`. Both this request and
+  the trend request use inclusive `start_date` and `end_date`, `timezone`
+  and `granularity`. The limit is 30 calendar days, with hourly data for
+  a single day. Relay labels buckets in its database time zone. Relay
+  includes 24 hours from midnight on the final date. The browser highlights
+  that difference when daylight saving time changes on the last day.
+- Both reads check the current primary provider, the requesting identity,
+  active pool subscriptions and the current Directory before querying
+  usage. The service checks the scope again before returning results.
+  The roster includes active, matched personal AE accounts in this pool
+  whose Relay ID and normalized email agree. Offboarded users and disabled
+  bindings are excluded. When Relay omits nested subscription identities,
+  the fallback identity directory may be cached for up to one minute.
+  Subscription authorization is never served from a stale directory.
+  More than 500 verified members returns 422.
+- The ranking lists local ID, display name, a self marker, Token total
+  and actual charges in USD. Complete empty results count as zero.
+  No Relay identity, email, key, quota or request details are returned.
+  The primary source is Relay `/admin/dashboard/user-breakdown` filtered
+  by group. At the 200-row upstream limit, a separate pool series supplies
+  the full denominator and at most three workers fill missing authorized
+  rows from per-user series. A failed completion cannot yield a partial
+  ranking with invented zeros.
+- `GET /user/pool-usage/trend` requires `group_id`. Omitting `user_id`
+  gives the pool series. A positive AE user ID must resolve inside the
+  current pool. Relay `/admin/dashboard/trend` receives the group and,
+  for an individual, that person's Relay user ID. Unfiltered per-user
+  trends and provider-wide prewarming cannot provide pool totals.
+- Token and cost shares use separate denominators for the entire pool,
+  including usage by former members. Ranking shares cover the selected
+  range. Chart shares use the corresponding hour or day. Search, pagination
+  and the selection of up to five chart lines never change the denominator.
+  A zero denominator has no percentage. Inconsistent buckets are left
+  blank until the underlying series agree. Ranking ties share rank.
 
 ### Representative overview
 
 Representatives retain their existing subtree and a dedicated selected-member
-route for one authorized local member. Their Team Overview:
+route for one authorized local member. Their Department Management page offers the following features.
 
 - Uses the shared Today/7 Days/30 Days range for summary, ranking, trend,
   members, and organization branches.
@@ -476,7 +485,7 @@ once before the deduplicated batch usage read.
   current facts.
 - A stale request generation cannot overwrite a newer browser range or
   selection.
-- Team Overview returns explicit unavailable reasons rather than ranking a
+- Department Management returns explicit unavailable reasons rather than ranking a
   truncated scope as complete.
 - Provider capability absence disables the affected read/write without
   broadening scope or falling back to another user/provider.

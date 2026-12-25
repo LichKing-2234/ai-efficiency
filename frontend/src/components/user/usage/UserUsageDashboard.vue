@@ -7,7 +7,7 @@
         class="inline-flex items-center rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
       >
         <span aria-hidden="true" class="mr-1">←</span>
-        {{ t('usageDashboard.backToTeamOverview') }}
+        {{ t('usageDashboard.backToDepartmentManagement') }}
       </RouterLink>
     </div>
 

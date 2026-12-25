@@ -51,7 +51,7 @@ type Service struct {
 	// subjects against the relay user directory, and the four sections load
 	// concurrently; without this each section pages the whole directory.
 	directory     overviewDirectoryCache
-	peerDirectory overviewDirectoryCache
+	poolDirectory poolDirectoryCache
 }
 
 type ServiceOptions struct {
@@ -157,15 +157,6 @@ func (s *Service) Scope(ctx context.Context, actorUserID int) (*ScopeResponse, e
 	response := &ScopeResponse{
 		IsRepresentative: scope.IsRepresentative,
 		Departments:      append([]representativescope.DepartmentScope(nil), scope.Departments...),
-	}
-	if !scope.IsRepresentative {
-		// Tab discovery consults only the actor's local records, never Relay
-		// or the list of peers. The read endpoints repeat authorization.
-		_, err := s.peerDepartments(ctx, actorUserID, scope)
-		if err != nil && !errors.Is(err, ErrPeerScopeDenied) {
-			return nil, err
-		}
-		response.CanViewPeers = err == nil
 	}
 	return response, nil
 }

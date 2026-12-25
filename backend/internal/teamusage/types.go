@@ -46,7 +46,6 @@ func (e *ForbiddenError) Error() string {
 
 type ScopeResponse struct {
 	IsRepresentative bool                                  `json:"is_representative"`
-	CanViewPeers     bool                                  `json:"can_view_peers,omitempty"`
 	Departments      []representativescope.DepartmentScope `json:"departments"`
 }
 

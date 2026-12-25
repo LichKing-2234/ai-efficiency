@@ -1019,7 +1019,7 @@ describe('DashboardView', () => {
     expect(wrapper.get('h1').text()).toBe('Member Usage')
     expect(wrapper.text()).toContain('Member Usage')
     expect(wrapper.text()).toContain('alice@example.com')
-    expect(wrapper.text()).toContain('Team Overview')
+    expect(wrapper.text()).toContain('Department Management')
     expect(wrapper.text().match(/Member Usage/g) ?? []).toHaveLength(1)
     expect(wrapper.find('[data-testid="usage-center-tabs"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="usage-subject-selector"]').exists()).toBe(false)
@@ -1063,7 +1063,7 @@ describe('DashboardView', () => {
     expect(controls.className).toContain('shrink-0')
   })
 
-  it('shows an explicit team overview return link on canonical member route', async () => {
+  it('shows an explicit department management return link on canonical member route', async () => {
     const { getUserProviders } = await import('@/api/user')
     const { getUserUsageDashboard } = await import('@/api/userUsage')
     const { listTeamUsageSubjects, getTeamUsageSubjectDashboard } = await import('@/api/teamUsage')
@@ -1094,11 +1094,11 @@ describe('DashboardView', () => {
     await flushPromises()
 
     const backLink = wrapper.get('[data-testid="member-usage-back"]')
-    expect(backLink.text()).toContain('Back to Team Overview')
+    expect(backLink.text()).toContain('Back to Department Management')
     expect(backLink.attributes('href')).toBe('/usage/team')
     const returnAreaText = backLink.element.parentElement?.textContent ?? ''
     expect(returnAreaText).not.toContain('AI Usage Center')
-    expect(wrapper.text()).toContain('Team Overview')
+    expect(wrapper.text()).toContain('Department Management')
     expect(wrapper.text().match(/Member Usage/g) ?? []).toHaveLength(1)
   })
 

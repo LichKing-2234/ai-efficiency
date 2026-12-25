@@ -46,6 +46,7 @@ const router = createRouter({
       name: 'Usage',
       component: () => import('@/views/DashboardView.vue'),
       children: [
+        { path: 'pools', name: 'UsagePools', component: () => import('@/views/PoolOverviewView.vue') },
         { path: 'team', name: 'UsageTeam', component: () => import('@/views/TeamOverviewView.vue') },
         { path: 'quota-reset', name: 'UsageQuotaReset', component: () => import('@/views/QuotaResetView.vue') },
         { path: 'accounts', name: 'usage-accounts', component: () => import('@/views/OwnerAccountsView.vue') },

@@ -1257,20 +1257,7 @@ export interface TeamUsageOrganizationResponse extends TeamUsageSnapshotFreshnes
 
 export interface TeamUsageScopeResponse {
   is_representative: boolean
-  can_view_peers?: boolean
   departments: TeamUsageDepartment[]
-}
-
-export interface TeamUsagePeer {
-  user_id: number
-  display_name: string
-  is_self: boolean
-  total_tokens: number | null
-}
-
-export interface TeamUsagePeerCredits {
-  user_id: number
-  credits: number | null
 }
 
 export interface ListTeamUsageSubjectsResponse {
