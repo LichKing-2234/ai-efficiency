@@ -45,6 +45,43 @@ func TestCreateRequestRequiresActiveSubscriptionAndReason(t *testing.T) {
 	}
 }
 
+func TestOptionsAndCreateRequireEnabledPrimaryProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		enabled, primary bool
+	}{
+		{"disabled primary", false, true},
+		{"enabled secondary", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := testdb.Open(t)
+			requester := createQuotaResetUser(t, ctx, client, "alice", "alice@example.com", intPtr(1001), "user")
+			row := createQuotaResetRelayProvider(t, ctx, client)
+			row.Update().SetEnabled(tc.enabled).SetIsPrimary(tc.primary).ExecX(ctx)
+			resolved := 0
+			svc := NewService(client, providerResolverFunc(func(context.Context, int) (relay.Provider, error) {
+				resolved++
+				return &fakeQuotaResetProvider{subscriptions: []relay.UserSubscription{
+					activeQuotaResetSubscription(42, "Group Alpha"),
+					activeQuotaResetSubscriptionWithGroup(43, &relay.Group{ID: 43, Name: "Group Beta", Platform: "openai"}),
+				}}, nil
+			}), nil, nil)
+
+			if options, err := svc.Options(ctx, requester.ID); options != nil || !errors.Is(err, ErrProviderUnsupported) {
+				t.Errorf("Options() returned options = %t, error = %v", options != nil, err)
+			}
+			input := CreateRequestInput{RequesterUserID: requester.ID, GroupID: "42", Reason: "Retry build"}
+			if req, err := svc.CreateRequest(ctx, input); req != nil || !errors.Is(err, ErrProviderUnsupported) {
+				t.Errorf("CreateRequest() returned a request = %t, error = %v", req != nil, err)
+			}
+			if resolved != 0 || client.QuotaResetRequest.Query().ExistX(ctx) || client.QuotaResetRequestEvent.Query().ExistX(ctx) {
+				t.Error("an unavailable primary must not resolve a Relay client or write a request or event")
+			}
+		})
+	}
+}
+
 func TestOptionsIncludeUnlimitedGroupsButExcludeInvalidOrInactiveSubscriptions(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
