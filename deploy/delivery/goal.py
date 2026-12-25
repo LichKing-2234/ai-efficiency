@@ -562,7 +562,10 @@ class Goal:
         require("origin_route" in self.config, "wrong-goal-segment")
         with self.journal(readonly=True) as log:
             require("segment" in self._handover, "wrong-goal-segment")
-            return segment.status(self.config, self._handover, log.events)
+            return self.position(log)
+
+    def position(self, log):
+        return segment.status(self.config, self._handover, log.events, retired_views=self._recovery.get("retired", ()))
 
     def reconcile_segment(self):
         """Record an independent disposition. Never issue or amend a business fact here."""
@@ -578,7 +581,7 @@ class Goal:
             at = now_ms()
             require(at < route["until"], "expired-goal-route")
             append(log, "segment-reconciled", ruling, at=at)
-            return segment.status(self.config, self._handover, log.events)
+            return self.position(log)
 
     def stage_inputs(self, log, records, originals, closed_at, observed):
         # Write ahead of proof I/O and joint validation. A failed check
@@ -597,15 +600,16 @@ class Goal:
                 # An unrelated or malformed input has no authority over the
                 # holder. The strict ingestion pass below still rejects it.
                 continue
-        eligible = segment.scoped(self.config, records, batch)
-        new = {ref: batch[ref] for ref in eligible if ref not in waiting and ref not in excluded}
-        if new:
-            append(log, "segment-input", new)
+        groups = segment.presentations(log.events, waiting)
+        eligible = {k: batch[k] for k in segment.scoped(self.config, records, batch) if k not in excluded}
+        # Preserve the actual joint presentation, not just its unseen delta.
+        # A duplicate cannot move the cursor. A newly witnessed link must.
+        if eligible and not any(eligible.keys() <= group for group in groups):
+            append(log, "segment-input", eligible)
         require(excluded.isdisjoint(batch), "excluded-goal-input")
-        for event in log.events:
-            if event["action"] == "segment-input":
-                group = event["data"].keys() & waiting.keys()
-                require(group.isdisjoint(batch) or group <= batch.keys(), "incomplete-goal-resubmission")
+        for group in groups:
+            require(group.isdisjoint(batch) or group <= batch.keys(), "incomplete-goal-resubmission")
+        return waiting
 
     def verify_dispositions(self, log, records):
         decisions = [row for row in records.values() if row["kind"] == "dispatch-reviewed"]
@@ -615,6 +619,10 @@ class Goal:
         reserved = set(segment.references((self.config, self._handover, records, [
             e["data"] for e in log.events if e["action"] in ("handover", "dispatch-conflict", "segment-reconciled")
         ])))
+        for entry in log.events:
+            if entry["action"] in ("route-seen", "route-conflict", "route-stale"):
+                controls, _ = segment.route_controls(self, entry["data"]["route"], verify_proof)
+                reserved.update(controls)
         for row in decisions:
             case = next(e["data"] for e in log.events if e["action"] == "dispatch-conflict"
                         and fingerprint(e) == row["ref"])
@@ -625,7 +633,8 @@ class Goal:
             proof = digest(fields(frame(raw), "kind manifest ref at proof")["proof"])
             expected = transfer.dispatch_review(self.config, m, ref=row["ref"], at=row["at"], proof=proof)
             require(expected == raw and proof not in reserved, "wrong-goal-review")
-            verify_proof(self, dict(proof=proof))
+            require(segment.output_keys(verify_proof(self, dict(proof=proof))).isdisjoint(reserved),
+                    "reused-goal-proof")
             reserved.add(proof)
 
     def ingest(self, log, originals, *, initial=False):
@@ -633,8 +642,7 @@ class Goal:
         closed_at = min((r["at"] for r in records.values() if r["kind"] in facts.CLOSED), default=None)
         limited = not initial and "segment" in getattr(self, "_handover", {})
         observed = now_ms() if limited else None
-        if limited and originals:
-            self.stage_inputs(log, records, originals, closed_at, observed)
+        waiting = self.stage_inputs(log, records, originals, closed_at, observed) if limited and originals else {}
         added = {}
         for anchor, raw in originals:
             require(sha256(raw) == digest(anchor), "wrong-goal-original")
@@ -664,6 +672,7 @@ class Goal:
             added[anchor] = row
         if added and limited:
             segment.check_records(self, self._recovery, added, verify_proof)
+            segment.check_peers(waiting, added)
         if added and "handover" not in self.config:
             # Direct observation has no projected batch with which to
             # refine this bound. Handover checks the complete set below.
@@ -748,7 +757,16 @@ class Goal:
             if error.reason == "revoked-goal-route":
                 append(log, "route-revoked", error.details["revocation"])
             raise
-        change = routing.transition(log.events, row)
+        try:
+            change = routing.transition(log.events, row)
+        except Blocked as error:
+            # A genuine, superseded comparison is still an old source. It
+            # must never lower the watermark or count as permission to send.
+            if (error.reason == "stale-goal-route" and "segment" in self._handover
+                    and not any(isinstance(e["data"], dict) and e["data"].get("route") == row
+                                for e in log.events)):
+                append(log, "route-stale", dict(route=row))
+            raise
         if change:
             append(log, change, dict(route=row))
             require(change == "route-seen", "conflicting-goal-route")
@@ -847,7 +865,7 @@ class Goal:
             sender["route"] = self.route_snapshot(log)
             if "segment" in self._handover:
                 review = self._review
-                segment.current(segment.status(c, self._handover, log.events), review, now_ms())
+                segment.current(self.position(log), review, now_ms())
                 segment.check_prompt(c, review, level, scope)
         attempt = dict(level=level, key=key, goal=c["goal"], to=recipient, issued_at=now_ms(), plan=state["plan"],
                        gap_since=state["gap_since"], **sender)
@@ -899,7 +917,7 @@ class Goal:
     def segment_review(self, log, timeline, records, observations, state):
         """A changed ledger, even a late original, needs fresh independent coverage."""
         m = self._handover
-        status = state["segment"] = segment.status(self.config, m, log.events)
+        status = state["segment"] = self.position(log)
         try:
             segment.recovery(timeline, self._recovery, records, observations)
             self.route_snapshot(log)

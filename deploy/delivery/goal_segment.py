@@ -6,7 +6,7 @@ write a holder record, change an address or supply an operational permission.
 import re
 
 from . import goal_access as access, goal_facts as facts, goal_handover as transfer, goal_native as native
-from .common import digest, fields, fingerprint, identifier, require, sha256
+from .common import Blocked, digest, fields, fingerprint, identifier, require, sha256
 from .flow import frame, wire
 
 BOUNDARY_PROOFS = "lineage exclusive intents queue returns work waits decisions closures revocations"
@@ -146,6 +146,8 @@ def originals(ctx, data, verify, events=()):
             check_records(ctx, evidence, event["data"], verify)
         if event["action"] == "segment-reconciled":
             verify_ruling(ctx, m, event["data"], evidence, verify)
+    if any(event["action"] == "segment-reconciled" for event in events):
+        evidence["retired"] = review_history(ctx, m, events, verify)
     return evidence
 
 
@@ -233,6 +235,39 @@ def scoped(c, records, batch):
         yield ref
 
 
+def presentations(events, waiting):
+    """Connected submissions, including earlier pending members seen together later."""
+    if not waiting:
+        return []
+    groups = []
+    for event in events:
+        if event["action"] != "segment-input":
+            continue
+        presented = set(event["data"])
+        separate = []
+        for group in groups:
+            if presented.isdisjoint(group):
+                separate.append(group)
+            else:
+                presented.update(group)
+        groups = [*separate, presented]
+    return [group & waiting.keys() for group in groups if not group.isdisjoint(waiting)]
+
+
+def check_peers(waiting, added):
+    """Old delta-only checkpoints can still show two claims to one exclusive slot."""
+    def slot(row):
+        kind = row["kind"]
+        if kind in ("verifier-bound", "execution-bound", "direct"):
+            return kind
+        if kind in ("notice-result", "dispatch-reviewed"):
+            return kind, row["ref"]
+
+    selected = {slot(row) for row in added.values()} - {None}
+    require(all(slot(waiting[key]) not in selected for key in waiting.keys() - added.keys()),
+            "incomplete-goal-resubmission")
+
+
 def checkpoints(m, events):
     """Only confirmed facts or a bound custody ruling can clear presented originals."""
     waiting, excluded, heads, retired = {}, set(), {m["head"]}, set()
@@ -259,14 +294,14 @@ def checkpoints(m, events):
     return waiting, excluded, heads, retired
 
 
-def status(c, m, events):
+def status(c, m, events, *, retired_views=()):
     value, changed = cursor(m, events)
     waiting, _, _, retired = checkpoints(m, events)
     result = dict(mode="limited", unverified=[c["received_at"], m["segment"]["start"]],
                   received=m["received"], verified_from=m["segment"]["start"], boundary=m["segment"]["boundary"],
                   cursor=value, changed_at=changed, through=m["at"], pending=True)
     if events:  # Keep the immutable import receipt byte-compatible.
-        result.update(pending_inputs=sorted(waiting), retired_heads=sorted(retired))
+        result.update(pending_inputs=sorted(waiting), retired_heads=sorted(retired.union(retired_views)))
         cases, decisions = transfer.disputes(events, {k: row for e in events if e["action"] == "facts"
                                                     for k, row in e["data"].items()})
         if cases.keys() - decisions.keys():
@@ -297,6 +332,63 @@ def verify_ruling(ctx, m, data, recovery, verify):
         verify(ctx, dict(proof=ref))
 
 
+def route_controls(ctx, route, verify):
+    """A witnessed lease is control evidence even if it expired before the next check."""
+    raw = verify(ctx, dict(proof=route["permission"]))
+    reserved = set(references(route))
+    for entry in (route, route["owner"], route["origin"]):
+        reserved.update((sha256(wire(entry)), fingerprint(entry)))
+    try:
+        comparison = frame(raw)
+    except (Blocked, ValueError, RecursionError):
+        # An opaque permission is still reserved. It cannot certify a head.
+        return reserved, None
+    reserved.update(references(comparison))
+    return reserved, comparison
+
+
+def review_history(ctx, m, events, verify):
+    """Replay in order. Do not infer source freshness from a successful check or send."""
+    manifest = sha256(wire(m))
+    mapping = frame(verify(ctx, ctx.config["origin_route"]))
+    boundary = frame(verify(ctx, dict(proof=m["segment"]["boundary"])))
+    reserved = set(references((ctx.config, m, mapping, boundary, manifest)))
+    seen, retired, leases = {}, set(), set()
+    for event in events:
+        kind, data = event["action"], event["data"]
+        if kind == "check":
+            continue
+        if isinstance(data, dict) and "route" in data:
+            route = data["route"]
+            key = fingerprint(route)
+            if key not in leases:
+                leases.add(key)
+                controls, view = route_controls(ctx, route, verify)
+                reserved.update(controls)
+                if view and view.get("manifest") == manifest:
+                    try:
+                        head = digest(view.get("head"))
+                    except Blocked:
+                        continue  # No valid head, but the control bytes remain reserved.
+                    seen.setdefault(head, set()).add(route["permission"])
+        if kind == "segment-reconciled":
+            review = data["review"]
+            head = review["head"]
+            # A read of these same ruling bytes (including an interrupted
+            # comparison) is harmless. A different view of H makes H old.
+            require(seen.get(head) == {sha256(wire(review))}, "wrong-goal-ruling")
+            retired.update(seen.keys() - {head})
+            for proof in data["excluded"].values():
+                raw = verify(ctx, dict(proof=proof))
+                require(output_keys(raw).isdisjoint(reserved), "reused-goal-proof")
+        if kind == "facts":
+            for row in data.values():
+                if row["kind"] == "dispatch-reviewed":
+                    reserved.add(digest(frame(verify(ctx, row))["proof"]))
+        reserved.update(references(data))
+    return retired
+
+
 def ruling(ctx, m, events, row, at, verify):
     """Reconcile only disputed inputs. No replacement or removal of an accepted fact."""
     waiting, _, heads, _ = checkpoints(m, events)
@@ -308,12 +400,8 @@ def ruling(ctx, m, events, row, at, verify):
     require(type(excluded) is dict and excluded.keys() <= waiting.keys(), "wrong-goal-ruling")
     data = dict(review=row, excluded=excluded)
     verify_ruling(ctx, m, data, ctx._recovery, verify)
-    # The original comparison, disputed material and adjudication are distinct.
-    boundary = frame(verify(ctx, dict(proof=m["segment"]["boundary"])))
-    mapping = frame(verify(ctx, ctx.config["origin_route"]))
-    reserved = references((ctx.config, m, row, waiting, boundary, mapping, [e["data"] for e in events
-                           if e["action"] in ("handover", "facts", "segment-reconciled")]))
-    require(set(excluded.values()).isdisjoint(reserved), "reused-goal-proof")
+    ctx._recovery["retired"] = review_history(
+        ctx, m, [*events, dict(action="segment-reconciled", data=data)], verify)
     return data
 
 

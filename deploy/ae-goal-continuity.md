@@ -132,11 +132,13 @@ state = watch.check("resume")
 
 首批格式和 `handover` 前缀不变。交接后，持锁的已验真观察席在校验补件原文和联合核算前，先把同一目标、来源合格的新投影按摘要写入 `segment-input`。此时 `cursor` 即已改变。该事件保留待核材料，不参与执行、退出或尝试计数。通过全部核查才以 `facts` 采信。同批冲突不能拆开部分采信。已见的冲突、缺页或中断使旧核验失效。`segment_status()` 的 `pending_inputs` 列未核销摘要，`retired_heads` 列已退役的来源头。即使重新打开、空输入、重交首批或换发逐级比较件，仍有待核材料就只查原账。已入账的停止、尝试和未决结果原样保留。
 
-缺项补齐后可按原 `check(..., originals=...)` 重交同批原件及补件。已采信的事实不重复入账。实际恢复会按原时点重算。只有经独立复查证实交错或无效的材料才能按下列步骤排除。真实冲突尚未裁清时不能办理排除，也不能覆盖既有事实。
+同一批中先前已待核的投影也随新件记入 `segment-input`。重叠的提交按共同出现的关系联核，重复或调序不刷新位置。先前只留有单项记录时，原本就只能绑定一次的验收席、执行域、直接履职及同一对象的处置或回执也不能任选其一。缺项补齐后可按原 `check(..., originals=...)` 重交这一组尚待核的原件及补件。无关的独立退出等证据仍可单独核实。已采信的事实不重复入账。实际恢复会按原时点重算。只有经独立复查证实交错或无效的材料才能按下列步骤排除。真实冲突尚未裁清时不能办理排除，也不能覆盖既有事实。
 
 1. 原独立保管方按当前 `segment_status()` 的位置核原账。用新来源头及逐件独立依据生成 `goal_segment.reconciliation(config, raw, head=new_head, cursor=position["cursor"], at=checked, excluded=excluded)`。其中 `excluded` 将每个要排除的待核摘要映射到不同的排除依据原件摘要，不能用待核材料自身或旧授权。把比较件和依据保留在 `proofs`。
 2. 保管方按原 `review` 和原址授权流程固定同一头、位置和时刻，将本次比较件摘要用于 `proofs["coverage"]`，另核本次权限和唯一占有，`prompt=None`。只在原授权域核定，不改原锚、持有人、原交接或地址。
 3. 原观察席调用 `Goal.reconcile_segment()`，按原身份、位置、有效期与独立原件核对。成功只记 `segment-reconciled` 并交回新位置，不能发送。旧来源头不再生效。未排除的原件仍须核实，已排除的不能再入账。结果未知先查原位置和日志。全部核清后仍须另取绑定新位置的核验及对应级别的批准。已占用的级别不重发。
+
+裁定和重开按原日志复核曾见的授权、两端见证、比较件及所引底账。这些原件及其摘要不能兼作独立排除依据。已核来源但比现有核验更早的授权首次另记 `route-stale`，不降低原时限、不启用也不计尝试。同一清单已见的来源头即使在待核期间、过期、发生冲突或未获准发送，也不能换位置或换时间变作新裁定头。允许重读同一份当前裁定。新裁定使先前的头退役，不能重新引用它们逐级批准。缺少相应原件时停查。
 
 尚未获锁、调用未交到本席或耐久记录前中断的材料，程序无法从空日志还原。外部保管方须保留原件、暂停旧核验并核对交接结果。忙返回不证明收件。旧软件未记录的冲突同样须由保管方补核，不能用旧版解释新增事件。
 
@@ -249,6 +251,8 @@ state = watch.check("resume")
 只核有限后段、旧权排他、迟到原件、当前核验和逐级防重可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment.py' -v`。
 
 只核产出与控制材料分离、冲突后独立复查、进程中断及重开可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment_recheck.py' -v`。
+
+只核已见授权与原依据、来源头退役及重复合交的待核关系可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_custody.py' -v`。
 
 只核空根到独立交接可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_handover.py' -k blank_root -v`。去掉 `-k blank_root` 可一并核持有人冲突、授权、历史、时钟和两级原收端。
 

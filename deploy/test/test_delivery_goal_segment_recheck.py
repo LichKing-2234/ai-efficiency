@@ -206,7 +206,8 @@ class Recheck(unittest.TestCase):
             rule(f, 1800206, cursor=sha("old cursor"))
             with self.assertRaises(Blocked):
                 f.watch().reconcile_segment()
-            rule(f, 1800207, instead={entries[0][0]: frame(entries[0][1])["proof"]})
+            proof_head = sha("new source for the conflicting proof")
+            rule(f, 1800207, head=proof_head, instead={entries[0][0]: frame(entries[0][1])["proof"]})
             with self.assertRaisesRegex(Blocked, "reused-goal-proof"):
                 f.watch().reconcile_segment()
             self.assertFalse(f.g.events("segment-reconciled") or f.g.sent)
@@ -215,7 +216,8 @@ class Recheck(unittest.TestCase):
             current = f.watch().reconcile_segment()
             self.assertNotEqual(current["cursor"], old["cursor"])
             self.assertFalse(current["pending_inputs"])
-            self.assertEqual(current["retired_heads"], [f.h.batch.head])
+            self.assertEqual(current["retired_heads"], sorted(
+                (f.h.batch.head, sha("another independently checked source"), proof_head)))
             self.assertEqual(len(f.g.events("segment-reconciled")), 1)
             self.assertEqual(f.g.check(1800208)["wake"], "read-original")
             with self.assertRaises(Blocked):
