@@ -531,8 +531,11 @@ and require a fresh review. A baseline that has left Composite also returns
 HTTP 409 on list or apply when group copying is off. The page clears that
 baseline and loads the remaining accounts without retrying the write.
 Other validation errors (HTTP 422) keep the current baseline. A failed
-comparison clears the target selection. A manual reload retains the chosen
-copy mode and excluded settings even while the list is empty. The server derives the
+comparison or submission closes confirmation and clears the target selection.
+After a submission error the page reads the accounts again because the
+upstream write may have completed before verification failed. It never
+resubmits the copy. Reloading retains the chosen copy mode and excluded
+settings even while the list is empty. The server derives the
 destination from the fresh baseline. The single Relay bulk update omits
 `group_ids` for settings-only
 copies, sends the complete ordered list for a replacement, and sends an
