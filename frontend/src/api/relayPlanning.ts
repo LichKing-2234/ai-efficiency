@@ -388,7 +388,9 @@ export function applyRelayAccountConfiguration(data: AccountCopyOptions & {
   ignore_keys?: string[]
   expected_group_ids?: Record<number, number[]>
 }) {
-  return client.post<ApiResponse<RelayPlanningAccountConfigurationApplyResponse>>('/admin/relay-planning/account-configurations/apply', data)
+  return client.post<ApiResponse<RelayPlanningAccountConfigurationApplyResponse>>(
+    '/admin/relay-planning/account-configurations/apply', data, { skipAuthReplay: true },
+  )
 }
 
 export function previewRelayPlan(data: RelayPlanningRequest, signal?: AbortSignal) {

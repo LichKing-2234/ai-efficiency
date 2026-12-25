@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import axios from 'axios'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import client from '@/api/client'
-import { executeRelayMappingRepair, confirmRelayPlanningRecovery } from '@/api/relayPlanning'
+import { applyRelayAccountConfiguration, executeRelayMappingRepair, confirmRelayPlanningRecovery } from '@/api/relayPlanning'
 import {
   clearBrowserSession,
   readBrowserSession,
@@ -103,6 +103,20 @@ describe('real Axios retry adapter boundary', () => {
     })).rejects.toBeDefined()
     expect(adapter).toHaveBeenCalledTimes(1)
     expect(adapter.mock.calls[0][0].url).toBe('/admin/relay-planning/mappings/1/repair/execute')
+    expect(refresh).not.toHaveBeenCalled()
+  })
+
+  it('sends an account copy only once even if the server returns 401', async () => {
+    replaceBrowserSession({ accessToken: testToken(600), refreshToken: 'refresh-a' })
+    const refresh = vi.spyOn(axios, 'post').mockResolvedValue(refreshResponse('token-b', 'refresh-b'))
+    const adapter = vi.fn<AxiosAdapter>(async config => { throw unauthorized(config) })
+    client.defaults.adapter = adapter
+    await expect(applyRelayAccountConfiguration({
+      provider_id: 1, platform: 'composite', baseline_account_id: 11, target_account_ids: [12],
+      copy_groups: true, groups_only: true, expected_group_ids: { 11: [42, 41], 12: [43] },
+    })).rejects.toBeDefined()
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(adapter.mock.calls[0][0].url).toBe('/admin/relay-planning/account-configurations/apply')
     expect(refresh).not.toHaveBeenCalled()
   })
 

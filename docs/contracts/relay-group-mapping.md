@@ -479,7 +479,9 @@ page to display and filter by. That count is projected on its own field, clamped
 to the credits that have not expired, and stays outside the allow-list: it is
 never compared against the baseline, never written to an account, and never
 stored. The display-only `reset_credit_expiries` list lets an open page
-update the count and its filter when a credit expires. A missing snapshot
+update the count and its filter when a credit expires. If expiry removes a
+selected target from the filter, the page deselects that target and closes
+confirmation. Clearing the filter cannot restore the old selection. A missing snapshot
 or a positive count without any verifiable expiry stays unknown.
 
 Comparison reads a key at the provider's own default as equal whether an account
@@ -534,7 +536,7 @@ Other validation errors (HTTP 422) keep the current baseline. A failed
 comparison or submission closes confirmation and clears the target selection.
 After a submission error the page reads the accounts again because the
 upstream write may have completed before verification failed. It never
-resubmits the copy. Reloading retains the chosen copy mode and excluded
+resubmits the copy, including after an HTTP 401. Reloading retains the chosen copy mode and excluded
 settings even while the list is empty. The server derives the
 destination from the fresh baseline. The single Relay bulk update omits
 `group_ids` for settings-only
