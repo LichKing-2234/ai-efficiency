@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_directory as sample
-from test_delivery_isolated_observations import Stream, SITE, VERSION, raw
+from test_delivery_isolated_observations import Stream, SITE, VERSION, raw, ui
 from test_delivery_isolated_catalog import model
 from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
@@ -31,6 +31,7 @@ class Reopen(unit.Offline):
         self.calls, self.originals = [], {}
         self.damage = False
         self.interpret = None
+        self.amend_frame = None
         owner = self
         prior = store.Facts.prior
 
@@ -87,6 +88,8 @@ class Reopen(unit.Offline):
             stream.replace("principal", role="user")
         if self.interpret and params["number"] == 2:
             self.interpret(stream)
+        if self.amend_frame:
+            self.amend_frame(stream)
         if params["number"] == 210:
             if self.misroute:
                 stream.replace("refresh", path="/admin/users")
@@ -155,6 +158,61 @@ class Reopen(unit.Offline):
         self.assertNotIn("measurement-proof", facts.index)
         self.assertEqual(out["data"]["reason"], "wrong-directory-refresh")
 
+    def supplement(self, issue):
+        def amend(stream):
+            frame = stream.row("view")["state"]
+            trigger = issue == "expanded"
+            name = ui.TRIGGER if trigger else ui.PICKER+"option-"+stream.cat.dept(1)
+            label = stream.cat.path(1)
+            if trigger:
+                frame["open"] = "true"
+            else:
+                frame["signals"]["options"] = [[name, issue != "hidden", label]]
+            if issue != "missing":
+                if not trigger:
+                    frame["options"] = [label]
+                visibility = "hidden" if issue in ("opposite", "hidden") else "visible"
+                frame["boxes"] = [[name, False, 10, 10, 20, 20]]
+                frame["surfaces"] = [[name, visibility, True, None]]
+                frame["signals"]["details"] = [[name, "button" if trigger else "option",
+                    None, None, "false" if trigger else None, 20, 20, 20, 20]]
+            stream.reanchor()
+        self.amend_frame = amend
+        job = self.job(211)
+        with patch.object(field, "directory_step", return_value=dict(number=211)):
+            out = field.perform(job)
+            facts = store.Facts(self.root, job.accepted["request"]).load()
+            field.wait(job, 1)
+            self.assertEqual(field.original(job), out)
+            self.assertEqual(field.verify(job), out)
+            with self.assertRaises(Blocked):
+                field.perform(job)
+        self.assertEqual(self.calls, [211])
+        self.assertEqual(self.audit["database"]["writes"], [])
+        self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+        if issue in ("hidden", "visible"):
+            self.assertEqual(out["data"].get("outcome"), "observed", out["data"])
+            self.assertEqual(out["data"]["actual"], facts.get("business")["actual"])
+            self.assertIn("measurement-proof", facts.index)
+        else:
+            self.assertEqual(out["outcome"], "unknown", out["data"])
+            self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
+
+    def test_missing_visible_option_box_is_never_creditable(self):
+        self.supplement("missing")
+
+    def test_opposite_visibility_is_never_creditable(self):
+        self.supplement("opposite")
+
+    def test_conflicting_trigger_is_never_creditable(self):
+        self.supplement("expanded")
+
+    def test_actual_hidden_option_is_a_measured_product_state(self):
+        self.supplement("hidden")
+
+    def test_same_frame_visible_option_can_be_reopened(self):
+        self.supplement("visible")
+
     def test_approved_refresh_keeps_one_dispatch_across_reopen(self):
         out, facts = self.save(False)
         self.assertEqual(out["data"].get("outcome"), "observed", out["data"])
@@ -168,7 +226,7 @@ class Reopen(unit.Offline):
         self.assertEqual(self.calls, [210])
 
     def entry(self, change):
-        expected = business.expectation(definition=definition(2), values=synthetic_entry())
+        expected = business.expectation(definition=definition(2), predicates=synthetic_entry())
         self.interpret = change
         self.assertEqual(field.perform(self.job(1))["data"]["outcome"], "observed")
         job = self.job(2)

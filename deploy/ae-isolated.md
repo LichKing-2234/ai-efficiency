@@ -243,22 +243,35 @@ R = 4 × (database + cache + browser + 4 × scratch + 16 MiB + evidence)
 
 每次受控改动均先保留状态为 200 的实际上游及其正文。仅按核准操作逐代放行原文、给实际候选的显示名加本单代号、读取同一来源真实未匹配代表并标记，或返回单独记录的本地 503。保留 `alter` 和最终正文、HTTP 状态及 `delivery`，逐个重算来源、标记、顺序和摘要。受控 503 是指定观察的一部分。意外断网不算成功收件，独立中断注入不能补入原分母。每个动作的等待上限为 6 秒，冻结时钟响应等待上限为 2500 毫秒，跨页缺席核对上限为 1200 毫秒。未知结果不能重试。
 
-### 编号动作的业务值
+### 编号动作的业务谓词
 
-保管方在受理前独立准备每键的业务值，连同红版缺陷值、预期及其形成依据一并保管。外层十件、`directory` 的九份原文和原有步骤格式不变。只把编译出的摘要写进相应步骤和红版字段。不得从一次实测、此前结果或测量端的意见反推预期。
+保管方在受理前依据合同独立准备每键的业务谓词，连同红版缺陷、版本和形成依据一并保管。外层十件、`directory` 的九份原文和原有步骤格式不变。只把编译出的摘要写进相应步骤和红版字段。不得从一次实测、此前结果或测量端的意见反推预期。
 
 ```python
-from isolated.business import fields_for, expectation
+from isolated.business import predicates_for, expectation, compile_predicates
 
 d = compiled["definitions"][1]  # 由同版 read_actions 校验过的入口
-schema = fields_for(definition=d)
-expected = expectation(definition=d, values=independent_green)
-defect = expectation(definition=d, values=independent_red)
+schema = predicates_for(definition=d)
+expected = expectation(definition=d, predicates=independent_green)
+defect = expectation(definition=d, predicates=independent_red)
+bound = compile_predicates(originals=originals, references_by_name=references,
+                           candidate=independent_packets, red=independent_red)
 ```
 
-[synthetic_entry](test/test_delivery_isolated_business.py) 提供无运行依赖的最小合成字典。配套定义为 `definition(2)`。正式冻结使用每行实际定义和各自独立判据。编译器核必需键、字段类型和同版动作形状，按 `fingerprint({schema:"directory-behavior-v1",definition:d,values:values})` 锚定。完整定义含稳定键、逻辑键、探针、编号、动作参数和到达顺序。值的业务正确性、预期的完整来源与权限由独立方核实。缺依据时不能以默认空数组、通配符或一次合成值代替。
+[synthetic_entry](test/test_delivery_isolated_business.py) 和 `definition(2)` 是不依赖运行结果的合成示例。`predicates_for` 返回 `{schema:"directory-predicates-v1",binding:fingerprint(d),checks:{关系名:允许值列表}}`。完整定义绑定稳定键、逻辑键、探针、编号、动作参数和到达顺序。独立方在各列表中按已核依据选一个同类型标量，替换列表，构成该项的包。列表顺序没有默认值含义。每个关系都必填。不得传表达式、选择器、可执行代码、忽略符、观测向量或通过标志。版本、绑定、键集合和类型均须一致，整数不能代替布尔值。`expectation` 校验后返回整个包的 `fingerprint`。
 
-| 字段 | 冻结和重算的单位 |
+`compile_predicates` 的前两项与 `read_actions` 相同。它重核原文及 216 个定义，逐个编译按原顺序排列的包和第 2 项独立的红版包，拒绝缺件、移位、混版和红绿同摘要。返回 `{program,steps:[{stable_id,expect}],defect}`。保管方按相同程序、顺序和键核对映射，将输出摘要分别绑定到原 `steps[].expect` 与 `red.defect`，在首动作前冻结原文和引用。若合同无法确定某关系，须停在独立核定环节。编译不会验证外部依据、签发或建立订单。
+
+[固定关系目录](isolated/predicates.py) 只从动作定义选关系，观测结果不能增删关系。单值域用于强制约束，多值域供独立方表达具体预期。行为相同的页面可以有不同的 DOM、请求交错、像素、无关文字和错误条数。
+
+- 请求按用途区分直接 API、页面、核源、扣留和放行。逐项计算查询词及页次、选中回读、外部 ID 对应的完整路径、同名区别、来源和成员归属。选中项已缓存时允许保留回显而不额外发选中查询。权限另核原始状态。
+- 每次动作有独立原件。`generation/g` 核上游、变体和到达位置。`state/pending-i`、`issued`、`release-i` 和 `settled` 关联最新已发代次和实际放行次序。旧代即使部门相同也不能代替新代，网络中断不能充当已送达的受控业务错误。
+- 六个附测分开记录。编号键盘路径从真实页面用 Tab 导航，先取得可信键事件和触发器焦点变更，再按定义用按键或逐键输入。禁用快捷聚焦、脚本派发和鼠标代键盘。浏览器由 Enter 产生的点击必须同目标、有在先可信按键、零点击计数且没有指针来源。触屏两项使用真实触摸输入，点击对照只在指定动作允许鼠标。原流保留输入来源、焦点、标题、列表滚动、控件盒和截断读数，不自定宽度容差。
+- 同帧按文档顺序核选项名称、显示、盒、表面、文字和控件明细。隐藏节点可没有布局盒，可见节点缺盒、配对属性冲突或同一触发器展开属性不符均阻断。完整但显示错误、被遮挡或禁用的控件仍可产生业务差异。末次保存分开复核 PUT、直接 GET、数据库和刷新读回。
+
+下表列出 `fields_for` 描述的完整观测投影，供核验追溯。它不作为预期输入。
+
+| 字段 | 保留和重算的单位 |
 |---|---|
 | `role database` | 核实主体。逐次记录操作、来源、配置行数、与初始行版本戳是否相等。原始 DB 保留两个完成时间、全来源配置、成员与部门、配置表条数和按 id 与 xmin 算出的戳。执行前不用猜 ID、时间或戳。 |
 | `api browser` | 直接 API 依次记录端点、查询多值、状态、业务正文。正式浏览器业务请求另列动作位置、方法、端点、查询、收件通道、状态及正文。端点映射见 [ENDPOINTS](isolated/business.py)。选项正文按业务码、页、页长、总数、顺序条目及选中项记录，条目为外部 ID、名称和完整路径。候选正文区分成员与未匹配代表，记录成员 ID、用户角色、代表位、展示名和邮箱。 |
@@ -269,7 +282,9 @@ defect = expectation(definition=d, values=independent_red)
 
 角色和标识按 [Symbols](isolated/business.py) 映射。来源是 `A B`，用户是 `rep peer second other admin`，部门按排序位生成 `D`、`P`、`N`、`raw` 和 `altP`、`altN`。同名保留不同外部 ID 和完整路径。根名与自身路径相同，归入路径。成员、邮箱与生成标记有独立标识。对照公开语言资源区分占位、空态、加载、候选失败、受控错误与代表标记。原文另存，无法识别的文本只归为 `other`，不能据此证明某个指定文案或未绑定控件符合要求。
 
-核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name)`。先校验单份完整事件、实际动作和回包，再返回 `actual vector events values`。后三项是完整原始向量指纹、逐行原流的字节摘要和业务值。首轮固定于 `business` 原件，重开、前序核查、红绿与恢复对照均从原流再算。相同业务值可以有不同像素和原流摘要。业务差异由原控制器比较冻结摘要后记为失败，缺证或不安全保持未知或阻断。未执行不补测。
+核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name)`。先校验单份完整事件、实际动作和回包，再返回 `actual checks vector events projection values`。`actual` 只覆盖版本、定义绑定和复算的关系值 `checks`。`vector`、`events` 和 `projection` 分别是完整向量、逐行原流字节和诊断投影 `values` 的摘要。首次封存在 `business` 原件。重开、前序核查、红绿与恢复对照均从原流再算。
+
+独立核验方另可调用 `judge(definition=d, predicates=packet, frozen=anchored_digest, raw=events_bytes, key=request_key, result=response, site=local_name)`。它先核判据包与原先受理的摘要一致，从原流重算上述各项，另给出 `frozen matched differences`。差异按关系名列出。调用者须从先前独立保管的原件取得摘要、请求、角色和现场身份，不能以自报摘要证明预先冻结。实测端不读取判据包。原控制器继续按已冻结摘要结算，完整业务偏差记失败，来源冲突、未确认、缺证、越权保持未知或阻断。不可重发、拼接或用事后预期补测。
 
 同参数的 `observations_for` 只读展开动作、DOM、状态、请求索引、响应正文、受控收发和 DB 原件。附加同一候选请求已核封的 `facts` 才从前后见证重核服务端写入，否则 `writes=None`。完整绑定仍须经过 `verify` 的原持有端复核。普通输入不能签发权限、充当服务端见证或为测量评分。
 

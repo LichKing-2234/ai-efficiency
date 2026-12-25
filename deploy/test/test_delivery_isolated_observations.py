@@ -206,6 +206,7 @@ class Stream:
 
     def dom(self, target, kind="click", key=None, touch=False, next_button=False):
         self.emit("dom", input_type=kind, key=key, target=target, trusted=True, at_us=self.time, next=next_button,
+                  detail=1 if kind == "click" else None,
                   tag="INPUT" if kind == "input" else "BUTTON", role=None, related=None, related_tag=None,
                   page_ms=self.tick, value=self.query if kind == "input" else None,
                   pointer="mouse" if kind == "pointerdown" else None,
@@ -300,10 +301,14 @@ class Stream:
             self.exchange(a.lookup(page=int(step[-1]) if step.startswith("next-") else (2 if step == "tap-next" else 3)))
         elif step.startswith("find-"):
             self.query = ui.terms(self.cat)[step[5:]]
+            if self.n == 28:
+                self.dom(ui.PICKER+"search", "keydown")
             self.dom(ui.PICKER+"search", "input")
             self.exchange(a.lookup(self.query))
         elif step in ("prefix", "term"):
             self.query = self.cat.deb[int(step == "term")]
+            if self.n in (214, 216):
+                self.dom(ui.PICKER+"search", "keydown")
             self.dom(ui.PICKER+"search", "input")
         elif step.startswith("advance-"):
             self.tick += int(step[8:])
@@ -325,6 +330,7 @@ class Stream:
         elif step in ("first", "representative"):
             self.dom(ui.APPROVER+"option-1")
         elif step == "focus":
+            self.dom(None, "keydown", "Tab")
             self.dom(ui.TRIGGER, "focusin")
         elif step.startswith("key-"):
             self.dom(ui.TRIGGER, "keydown", step[4:])

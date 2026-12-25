@@ -53,7 +53,8 @@ def steps(p):
              "key-ArrowDown", "key-Home", "key-ArrowDown", "key-Enter"],
         29: ["wait-700", *open_target, "wait-800"],
         210: [*open_target, "approver", "representative", "save", "reload", "notifications"],
-        214: ["open", "term", "received"], 216: ["open", "term", "pointer", "received"],
+        214: ["focus", "key-Enter", "term", "received"],
+        216: ["focus", "key-Enter", "term", "pointer", "received"],
     }[n]
 
 
@@ -194,6 +195,22 @@ class Session:
         await traffic.finish_bodies()
         await self.view("after-save")
 
+    async def tab_to_trigger(self):
+        # The enclosing action has the same six-second deadline as other page actions.
+        # Do not force focus, click a substitute or activate any intervening element.
+        while True:
+            await self.page.keyboard.press("Tab")
+            if await self.trigger.evaluate("e => e === document.activeElement"):
+                return
+
+    async def type_search(self, text):
+        if self.n not in (28, 214, 216):
+            await self.search.fill(text)
+            return
+        await self.page.wait_for_function("""() => document.activeElement?.closest('[data-testid]')
+            ?.dataset.testid === 'admin-department-picker-search'""")
+        await self.page.keyboard.type(text)
+
     async def perform(self, step):
         page, api, cat = self.page, self.api, self.cat
         if step in ("hold", "deliver") or step.startswith("issue-"):
@@ -211,7 +228,7 @@ class Session:
         elif step.startswith("next-") or step in ("tap-next", "retry"):
             await self.browse(self.next.tap if step == "tap-next" else self.next.click)
         elif step.startswith("find-"):
-            await self.browse(lambda: self.search.fill(terms(cat)[step[5:]]))
+            await self.browse(lambda: self.type_search(terms(cat)[step[5:]]))
         elif step.startswith("choose-"):
             await self.choose(int(step[7:]))
         elif step == "offered":
@@ -227,7 +244,7 @@ class Session:
                 self.area.get_by_test_id(APPROVER + "option-" + str(self.db["people"][0])))
             await choice.click()
         elif step == "focus":
-            await self.trigger.focus()
+            await self.tab_to_trigger()
         elif step.startswith("key-"):
             pressed = step[4:]
             if pressed == "Enter" and await self.trigger.evaluate("e => e === document.activeElement"):
@@ -243,7 +260,7 @@ class Session:
             await asyncio.sleep(int(step[5:])/1000)
         elif step in ("prefix", "term"):
             self.term_start = len(self.t.responses)
-            await self.search.fill(cat.deb[int(step == "term")])
+            await self.type_search(cat.deb[int(step == "term")])
         elif step == "pointer":
             box = await self.next.bounding_box()
             api.check(box and box["width"] and box["height"])

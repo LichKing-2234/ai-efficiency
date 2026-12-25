@@ -196,6 +196,7 @@ def signals(state):
             and all(type(value[k]) in (int, float) for k in ("x", "y"))
             and type(details) is list and len(details) == len(state["boxes"])
             and all(type(d) is list and len(d) == 9 and d[0] == b[0]
+                    and (d[2] is None or d[2] == d[3])
                     and all(optional_text(x) for x in d[1:5]) and all(type(x) is int and x >= 0 for x in d[5:])
                     for d, b in zip(details, state["boxes"])), "wrong-directory-layout")
     listing, picker = value["list"], value["approver"]
@@ -211,11 +212,41 @@ def signals(state):
             and all(value[k] is None or line(value[k]) for k in ("diagnostic", "following"))
             and (value["diagnostic"][2] if value["diagnostic"] else None) == state["diagnostics"],
             "wrong-directory-content")
-    # Both copies are read in a single page.evaluate. Hidden options can have no client rects.
-    visible = [b[0] for b in state["boxes"] if b[0].startswith(ui.PICKER+"option-")]
-    items = [r for r in value["options"] if r[0] in visible]
-    require([r[0] for r in items] == visible and [r[2] for r in items][:25] == state["options"],
-            "wrong-directory-options")
+    controls = list(zip(state["boxes"], state["surfaces"], details))
+    # One evaluate() sampled these nodes in document order. display:none can omit a
+    # rectangle. CSS visibility:hidden can still have a rectangle, but cannot be shown.
+    def option(name):
+        return type(name) is str and (name.startswith(ui.PICKER+"option-") or name == ui.PICKER+"all")
+
+    boxes = [(b[0], s[1] == "visible") for b, s, _ in controls if option(b[0])]
+    texts = []
+    i = 0
+    for name, shown, text in value["options"]:
+        require(option(name), "unknown-directory-option")
+        if i < len(boxes) and boxes[i] == (name, shown):
+            i += 1
+            if name != ui.PICKER+"all":
+                texts.append(text)
+        else:
+            require(not shown, "unboxed-directory-option")
+    require(i == len(boxes) and texts[:25] == state["options"], "wrong-directory-options")
+
+    for box, surface, detail in controls:
+        name = box[0]
+        if name == ui.TRIGGER:
+            require(detail[4] == state["open"], "conflicting-directory-expansion")
+        elif name == ui.SAVE or name == "next":
+            require(box[1] is state["save" if name == ui.SAVE else "disabled"], "conflicting-directory-disabled")
+        elif name == ui.APPROVER+"select":
+            require(picker == [surface[1] == "visible", not box[1]], "conflicting-directory-approver")
+        elif name == "quota-reset-unmatched-representatives":
+            require(value["diagnostic"] and value["diagnostic"][:2] == [name, surface[1] == "visible"],
+                    "conflicting-directory-diagnostic")
+    if picker and picker[0]:
+        require(any(b[0] == ui.APPROVER+"select" for b, _, _ in controls), "unboxed-directory-approver")
+    if value["diagnostic"] and value["diagnostic"][1]:
+        require(any(b[0] == "quota-reset-unmatched-representatives" for b, _, _ in controls),
+                "unboxed-directory-diagnostic")
 
 
 def shape(state):
@@ -243,13 +274,36 @@ def interaction(step, sample, p, cat, db, previous):
                 "click", "input") and type(e["trusted"]) is type(e["next"]) is bool
                 and type(e["at_us"]) is int and e["at_us"] >= 0
                 and type(e["page_ms"]) is int and e["page_ms"] > 0
+                and all(e[k] is None or re.match(r"^(admin-department-picker|quota-reset-(department|approver|save))",
+                                                 e[k]) for k in ("target", "related"))
                 and all(optional_text(e[k]) for k in ("tag", "role", "related", "related_tag", "value"))
+                and (type(e["detail"]) is int and e["detail"] >= 0 if e["input_type"] == "click"
+                     else e["detail"] is None)
                 and (e["value"] is None or e["target"] == ui.PICKER+"search" and e["input_type"] == "input")
                 and (e["input_type"] != "touchstart" or p["device"] == "touch"
                      and e["pointer"] in (None, "touch")) for e in dom), "wrong-directory-input")
 
     def trigger(e):
         return e["target"] in (ui.TRIGGER, ui.TRIGGER+"-label", ui.TRIGGER+"-content")
+
+    if p["number"] in (28, 213, 214, 215, 216) and step != "pointer":
+        require(not any(e["input_type"] in ("pointerdown", "touchstart") for e in dom),
+                "non-keyboard-interaction")
+        clicks = [e for e in dom if e["input_type"] == "click"]
+        # Chromium can synthesize a trusted click on Enter. Require the preceding
+        # native key and a zero click count, never a pointer in a keyboard action.
+        if clicks:
+            require(len(clicks) == 1 and step == "key-Enter" and clicks[0]["trusted"]
+                    and clicks[0]["detail"] == 0 and not clicks[0]["pointer"]
+                    and any(e["input_type"] == "keydown" and e["key"] == "Enter" and e["trusted"]
+                            and e["seq"] < clicks[0]["seq"] and e["target"] == clicks[0]["target"]
+                            for e in dom), "non-keyboard-activation")
+        if step in ("term", "find-twin"):
+            typed = [e for e in dom if e["input_type"] in ("keydown", "input")]
+            require(typed and all(e["target"] == ui.PICKER+"search" and e["trusted"] for e in typed)
+                    and all(i and typed[i-1]["input_type"] == "keydown" and typed[i-1]["key"] is None
+                            for i, e in enumerate(typed) if e["input_type"] == "input"),
+                    "non-keyboard-search")
 
     def clicked(test_id, kind="click", *, prefix=False, next_button=False):
         require(any(e["trusted"] is True and e["input_type"] == kind
@@ -310,7 +364,10 @@ def interaction(step, sample, p, cat, db, previous):
         if step == "key-Enter" and p["number"] == 28 and previous["query"] == cat.label(3):
             query(a.CANDIDATES)
     elif step == "focus":
-        clicked(ui.TRIGGER, "focusin", prefix=True)
+        keys = [e for e in dom if e["input_type"] == "keydown"]
+        require(keys and all(e["key"] == "Tab" and e["trusted"] for e in keys)
+                and any(e["input_type"] == "focusin" and trigger(e) and e["trusted"]
+                        and e["seq"] > keys[-1]["seq"] for e in dom), "missing-native-tab-focus")
     elif step == "pointer":
         event = one(sample, "pointer")
         box = event["box"]

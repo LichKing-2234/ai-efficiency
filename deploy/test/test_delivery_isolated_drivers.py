@@ -12,6 +12,28 @@ from isolated import browser, interaction, probe, scenarios
 
 
 class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
+    async def test_native_tab_and_text_do_not_call_focus_click_or_fill(self):
+        for n in (28, 213, 214, 215, 216):
+            with self.subTest(n=n):
+                name, params = scenarios.recipe(n)
+                page = Mock()
+                page.keyboard.press = AsyncMock()
+                page.keyboard.type = AsyncMock()
+                page.wait_for_function = AsyncMock()
+                session = interaction.Session(page, browser.Traffic(probe, name, {}, params), None, {})
+                session.trigger.evaluate = AsyncMock(side_effect=[False, True])
+                session.trigger.click = AsyncMock()
+                session.trigger.focus = AsyncMock()
+                session.search.fill = AsyncMock()
+                await session.perform("focus")
+                self.assertEqual([c.args for c in page.keyboard.press.await_args_list], [("Tab",), ("Tab",)])
+                if n in (214, 216, 28):
+                    await session.type_search("test-value")
+                    page.keyboard.type.assert_awaited_once_with("test-value")
+                session.trigger.focus.assert_not_called()
+                session.trigger.click.assert_not_called()
+                session.search.fill.assert_not_called()
+
     async def test_held_generations_only_signal_after_body_receipt(self):
         for n in (13, 20, 23, 31, 49, 69, 209):
             with self.subTest(number=n):

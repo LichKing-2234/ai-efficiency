@@ -4,9 +4,10 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import test_delivery_isolated as unit
+import test_delivery_isolated_directory as sample
 from test_delivery_isolated_observations import Stream, VERSION, raw, settings, ui, a
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
-from isolated import business, scenarios
+from isolated import business, directory, scenarios
 
 
 def definition(n):
@@ -21,24 +22,145 @@ def read(stream):
 
 
 def synthetic_entry():
-    # Specified before any observation, with no site name, generated ids, dates, DOM coordinates or copy.
-    db = ["read", "A", 3, True]
-    cfg = [200, "A", [["D3", "P3", "rep", True], ["D4", "P4", "second", False]]]
-    view = dict(section=1, legacy=1, label="other", controls=[], options=[], selected=None, choices=[],
-                candidates=[], rows=[], diagnostic=None, errors=[], error=None, pager=None, next=None,
-                save=None, expanded=None, query=None, overflow=False, focus=[None, False, "BODY"],
-                approver=None, notices=[], active=None, listbox=None)
-    return dict(role="admin", database=[db, db], location="/settings", page_errors=0,
-                inputs=[["1:trigger", "click", ui.TRIGGER, None, True, None]],
-                api=[["me", {}, 200, None], ["configs", {}, 200, cfg], ["version", {}, 200, 200],
-                     ["ready", {}, 200, "ready"], ["configs", {}, 200, cfg]],
-                browser=[["initial", "GET", "configs", {}, "browser", 200, cfg],
-                         ["1:trigger", "GET", "options", {"page": ["1"], "page_size": ["20"]},
-                          "browser", 200, [200, 1, 20, 1000, [["D999", None, None]], None]]],
-                **{"view/0:wait-700": view, "view/1:trigger": view})
+    # A complete synthetic predicate packet, built without a stream or a runtime.
+    return dict(schema="directory-predicates-v1", binding=fingerprint(definition(2)), checks={
+        "principal": "admin", "database": True, "location": True, "entry.attached": True,
+        "entry.before": "none", "entry.clicked": "picker", "entry.after": "paged",
+        "entry.expanded": False, "entry.no-members": True,
+    })
 
 
 class Business(unit.Offline):
+    def test_static_program_requires_all_bound_predicates_and_a_distinct_red(self):
+        originals, refs = sample.encode(sample.documents())
+        inputs = dict(originals=originals, references_by_name=refs)
+        plan = directory.read_actions(**inputs)
+        # Structural round trip only. These synthetic packets are never used as acceptance answers.
+        specs = [business.predicates_for(definition=d) for d in plan["definitions"]]
+        for p in specs:
+            p["checks"] = {k: v[0] for k, v in p["checks"].items()}
+        red = deepcopy(specs[1])
+        red["checks"]["entry.clicked"] = "legacy"
+        compiled = business.compile_predicates(**inputs, candidate=specs, red=red)
+        self.assertEqual(compiled["program"], plan["program"])
+        self.assertEqual([s["stable_id"] for s in compiled["steps"]], [d["stable_id"] for d in plan["definitions"]])
+        self.assertEqual(len(set(row["expect"] for row in compiled["steps"])), 216)
+        for moved in (specs[:-1], [specs[-1], *specs[1:]], [specs[1], specs[0], *specs[2:]]):
+            with self.assertRaises(Blocked):
+                business.compile_predicates(**inputs, candidate=moved, red=red)
+        with self.assertRaises(Blocked):
+            business.compile_predicates(**inputs, candidate=specs, red=specs[1])
+        for name in ("generation/2.upstream", "state/release-1.marker", "state/pending-0.approver"):
+            changed = deepcopy(specs[29])
+            changed["checks"]["unrelated"] = changed["checks"].pop(name)
+            with self.assertRaises(Blocked):
+                business.expectation(definition=plan["definitions"][29], predicates=changed)
+
+    def test_precommitted_predicates_ignore_noise_but_reject_substitution(self):
+        d, spec = definition(2), synthetic_entry()
+        frozen = business.expectation(definition=d, predicates=spec)
+        s = Stream(2)
+
+        def judge(p=spec):
+            return business.judge(definition=d, predicates=p, frozen=frozen, raw=raw(s.rows),
+                                  key=s.key, result=s.result, site=s.site)
+
+        original = judge()
+        self.assertTrue(original["matched"])
+        first = s.row("view")["state"]
+        first.update(focused_tag="DIV", label="translated placeholder")
+        s.row("dom")["target"] = ui.TRIGGER+"-label"
+        s.reanchor()
+        second = judge()
+        self.assertEqual(original["actual"], second["actual"])
+        self.assertNotEqual(original["vector"], second["vector"])
+        self.assertNotEqual(original["projection"], second["projection"])
+        first["section"] = 0
+        s.reanchor()
+        mismatch = judge()
+        self.assertFalse(mismatch["matched"])
+        self.assertEqual(mismatch["differences"], ["entry.attached"])
+        self.assertEqual(mismatch, judge())
+        changed = deepcopy(spec)
+        changed["checks"]["entry.after"] = "none"
+        with self.assertRaisesRegex(Blocked, "changed-business-predicates"):
+            judge(changed)
+        del first["signals"]["details"]
+        s.reanchor()
+        with self.assertRaises(Blocked):
+            judge()
+
+    def test_nonessential_focus_tag_does_not_decide_a_cold_lookup(self):
+        s = Stream(11)
+        before = read(s)
+        s.row("view")["state"]["focused_tag"] = "DIV"
+        s.reanchor()
+        after = read(s)
+        self.assertEqual(before["actual"], after["actual"])
+        self.assertNotEqual(before["vector"], after["vector"])
+
+    def test_unrelated_page_error_and_focus_transitions_are_retained_only(self):
+        class Extra(Stream):
+            def perform(self, step):
+                super().perform(step)
+                if step == "wait-700":
+                    self.emit("error", failure="page-error")
+                    self.dom(None, "focusin")
+
+        expected = business.expectation(definition=definition(2), predicates=synthetic_entry())
+        sample = Extra(2)
+        seen = read(sample)
+        self.assertEqual(seen["actual"], expected)
+        self.assertEqual(seen["values"]["page_errors"], 1)
+        self.assertEqual(sample.rows[-1]["first_error"], sample.row("error")["seq"])
+        self.assertNotEqual(seen["events"], read(Stream(2))["events"])
+
+    def test_member_generation_and_visible_path_are_relations_not_coincidences(self):
+        s = Stream(30)
+        names = business.Symbols(s.cat, s.db, s.p)
+        marker = s.cat.marker(30, 1)
+        items = [dict(user_id=i, email=s.cat.account(tag)+"@example.com", representative=i == 1,
+                      directory_member_external_id="member-"+s.cat.key+tag,
+                      display_name=marker+" Person "+s.cat.key+tag)
+                 for i, tag in enumerate(("a", "peer"), 1)]
+        def reply():
+            return names.reply(a.CANDIDATES, canonical(dict(code=200, data=dict(items=items))).decode())
+
+        self.assertTrue(business.rules.membership(reply(), 3, generation="G1"))
+        self.assertFalse(business.rules.membership(reply(), 3, generation="G2"))
+        self.assertFalse(business.rules.membership(reply(), 3, "B", "G1"))
+        items[0]["user_id"] = 2
+        self.assertFalse(business.rules.membership(reply(), 3, generation="G1"))
+        frame = dict(options=[[ui.PICKER+"option-D3", True, ["P3", "D3"]],
+                              [ui.PICKER+"option-D4", True, ["P4", "D4"]]])
+        self.assertTrue(business.rules.offered(frame, [3, 4]))
+        frame["options"][0][-1][0] = "P4"
+        self.assertFalse(business.rules.offered(frame, [3, 4]))
+        frame["options"][0] = [ui.PICKER+"option-D3", False, ["P3", "D3"]]
+        self.assertFalse(business.rules.offered(frame, [3, 4]))
+
+    def test_keyboard_needs_native_tab_focus_and_no_pointer_or_substitute_click(self):
+        for n, change in ((213, "focus"), (215, "keydown"), (214, "pointer"), (216, "typing"),
+                          (28, "click"), (213, "untrusted")):
+            with self.subTest(n=n, change=change):
+                s = Stream(n)
+                events = [r for r in s.rows if r["event"] == "dom"]
+                if change == "focus":
+                    events[1]["target"] = ui.PICKER+"search"
+                elif change == "keydown":
+                    events[0]["key"] = "Enter"
+                elif change == "untrusted":
+                    events[1]["trusted"] = False
+                elif change == "typing":
+                    next(r for r in events if r["input_type"] == "keydown"
+                         and r["target"] == ui.PICKER+"search")["input_type"] = "focusin"
+                else:
+                    events[1].update(input_type="pointerdown" if change == "pointer" else "click",
+                                     pointer="mouse", detail=1 if change == "click" else None)
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    read(s)
+
     def test_symbolic_values_preserve_full_paths_members_and_business_messages(self):
         s = Stream(22)
         names = business.Symbols(s.cat, s.db, s.p)
@@ -71,7 +193,7 @@ class Business(unit.Offline):
                 args = (ctx, facts, s.probe, s.p, s.key)
                 kwargs = dict(prefix="read-", purpose=purpose)
                 original = business.confirmed(*args, collect=True, **kwargs)
-                self.assertEqual(original, business.expectation(definition=definition(2), values=synthetic_entry()))
+                self.assertEqual(original, business.expectation(definition=definition(2), predicates=synthetic_entry()))
                 self.assertEqual(business.confirmed(*args, **kwargs), original)
                 runtime["commit"] = "7"*40
                 with self.assertRaisesRegex(Blocked, "wrong-directory-runtime"):
@@ -89,7 +211,7 @@ class Business(unit.Offline):
                 view.update(boxes=[[ui.TRIGGER, False, 5, 10, 120, 28]],
                             surfaces=[[ui.TRIGGER, "visible", True, None]],
                             focused=ui.TRIGGER, focused_tag="BUTTON", open="true")
-                details = [ui.TRIGGER, "combobox", s.cat.path(3), None, "true", 120, 205, 28, 28]
+                details = [ui.TRIGGER, "combobox", None, s.cat.path(3), "true", 120, 205, 28, 28]
                 view["signals"].update(details=[details], list=[0, 23, 340, 340, 128, 530, "listbox"])
                 s.reanchor()
                 original = business.observations_for(definition=definition(n), raw=raw(s.rows), key=s.key,
@@ -105,9 +227,15 @@ class Business(unit.Offline):
                 s.reanchor()
                 self.assertEqual(read(s)["actual"], first["actual"])
                 self.assertNotEqual(read(s)["vector"], first["vector"])
-                details[2] = s.cat.path(4)
+                details[3] = s.cat.path(4)
                 s.reanchor()
                 self.assertNotEqual(read(s)["actual"], first["actual"])
+                details[2] = s.cat.path(3)
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    read(s)
+                details[2] = None
+                s.reanchor()
                 del s.row("dom")["related"]
                 with self.assertRaises(Blocked):
                     read(s)
@@ -163,21 +291,27 @@ class Business(unit.Offline):
                     self.assertEqual(s.check()["put"], 1)
 
     def test_independent_entry_has_no_dependency_on_originals(self):
-        d, values = definition(2), synthetic_entry()
-        expected = business.expectation(definition=d, values=values)
+        d, spec = definition(2), synthetic_entry()
+        expected = business.expectation(definition=d, predicates=spec)
         s = Stream(2)
         facts = read(s)
-        self.assertEqual(facts["values"], values)
+        self.assertEqual(facts["checks"], spec["checks"])
+        self.assertEqual(facts["projection"], fingerprint(facts["values"]))
         self.assertEqual(facts["actual"], expected)
         self.assertEqual(facts["vector"], fingerprint(s.result["vector"]))
         self.assertEqual(facts["events"], sha256(raw(s.rows)))
         self.assertNotEqual(facts["actual"], facts["vector"])
         wrong = dict(d, stable_id="another")
-        self.assertNotEqual(expected, business.expectation(definition=wrong, values=values))
-        for bad in ({"passed": True}, dict(values, actual=expected), dict(values, role=True),
-                    dict(values, **{"view/0:wait-700": {}})):
+        with self.assertRaises(Blocked):
+            business.expectation(definition=wrong, predicates=spec)
+        for bad in ({"passed": True}, dict(spec, actual=expected), dict(spec, schema="arbitrary"),
+                    dict(spec, checks={}), dict(spec, checks={"ignore": "*"}), facts["values"],
+                    dict(spec, checks=dict(spec["checks"], database=1)),
+                    dict(spec, checks=dict(spec["checks"], database=False)),
+                    dict(spec, checks=dict(spec["checks"], location="True")),
+                    dict(spec, checks=dict(spec["checks"], **{"entry.before": "exec()"}))):
             with self.assertRaises(Blocked):
-                business.expectation(definition=d, values=bad)
+                business.expectation(definition=d, predicates=bad)
 
     def test_pixels_are_evidence_but_visibility_occlusion_and_disabled_matter(self):
         s = Stream(27)
@@ -256,10 +390,11 @@ class Business(unit.Offline):
                         self.assertEqual(item[:2], [position+1, p["variants"][i]])
                     with self.assertRaises(Blocked):
                         business.fields_for(definition=dict(d, stable_id="unrelated"))
-                    moved = dict(result["values"])
-                    moved["state/elsewhere"] = moved.pop("state/issued")
+                    moved = business.predicates_for(definition=d)
+                    moved["checks"] = {k: v[0] for k, v in moved["checks"].items()}
+                    moved["checks"]["elsewhere"] = moved["checks"].pop("state/issued.target")
                     with self.assertRaises(Blocked):
-                        business.expectation(definition=d, values=moved)
+                        business.expectation(definition=d, predicates=moved)
 
     def test_releases_display_only_observed_markers_and_diagnostic_members(self):
         s = Stream(next(n for n in scenarios.SERIES if scenarios.recipe(n, fingerprint("key"))[1]["variants"]
@@ -267,7 +402,11 @@ class Business(unit.Offline):
         first = read(s)
         frame = next(r for r in s.rows if r.get("point") == "release-1")["state"]
         frame["diagnostics"] = s.cat.marker(s.n, 2)
-        frame["signals"]["diagnostic"] = ["quota-reset-unmatched-representatives", True, frame["diagnostics"]]
+        name = "quota-reset-unmatched-representatives"
+        frame["boxes"] = [[name, False, 10, 10, 60, 12]]
+        frame["surfaces"] = [[name, "visible", True, None]]
+        frame["signals"]["details"] = [[name, None, None, None, None, 60, 60, 12, 12]]
+        frame["signals"]["diagnostic"] = [name, True, frame["diagnostics"]]
         s.reanchor()
         measured = read(s)
         self.assertNotEqual(first["actual"], measured["actual"])

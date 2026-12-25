@@ -1,11 +1,11 @@
-"""Independent pre-run business values and post-run reconstruction. No dispatch or verdict."""
+"""Freeze typed predicates before admission and independently re-read sealed observations."""
 import re
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from delivery.common import Blocked, canonical, decode, fields, fingerprint, identifier, require, sha256
 
-from . import frozen, interaction, probe, scenarios
+from . import frozen, interaction, predicates as rules, probe, scenarios
 from .evidence import check_capture
 from .observations import entry_identity, rows
 
@@ -93,12 +93,39 @@ def validate(kind, value):
     return type(value) is list and all(type(row) is list and len(row) == width for row in value)
 
 
-def expectation(*, definition, values):
-    """Compile independently authored facts to the value compared by the existing acceptance controller."""
-    names = fields_for(definition=definition)
-    require(type(values) is dict and values.keys() == names.keys()
-            and all(validate(kind, values[name]) for name, kind in names.items()), "invalid-business-values")
-    return fingerprint(dict(schema="directory-behavior-v1", definition=definition, values=values))
+def packet(definition, checks):
+    return dict(schema="directory-predicates-v1", binding=fingerprint(definition), checks=checks)
+
+
+def predicates_for(*, definition):
+    """Return domains, never default expectations. No evidence, selectors or callbacks as inputs."""
+    fields_for(definition=definition)
+    return packet(definition, rules.relations(definition["parameters"]))
+
+
+def expectation(*, definition, predicates):
+    """Compile a complete, independently authored key. Only the digest enters the suite."""
+    schema = predicates_for(definition=definition)
+    fields(predicates, "schema binding checks")
+    requested, domains = predicates["checks"], schema["checks"]
+    require(predicates["schema"] == schema["schema"] and predicates["binding"] == schema["binding"]
+            and type(requested) is dict and requested.keys() == domains.keys()
+            and all(any(type(requested[k]) is type(v) and requested[k] == v for v in domain)
+                    for k, domain in domains.items()), "invalid-business-predicates")
+    return fingerprint(predicates)
+
+
+def compile_predicates(*, originals, references_by_name, candidate, red):
+    """Custodian side only. Re-read the approved program before compiling the ordered suite."""
+    from .directory import read_actions
+    actions = read_actions(originals=originals, references_by_name=references_by_name)
+    definitions = actions["definitions"]
+    require(type(candidate) is list and len(candidate) == len(definitions), "incomplete-business-suite")
+    steps = [dict(stable_id=d["stable_id"], expect=expectation(definition=d, predicates=p))
+             for d, p in zip(definitions, candidate)]
+    defect = expectation(definition=definitions[1], predicates=red)
+    require(defect != steps[1]["expect"], "indistinguishable-business-baseline")
+    return dict(program=actions["program"], steps=steps, defect=defect)
 
 
 class Symbols:
@@ -184,8 +211,10 @@ class Symbols:
             _, visibility, hit, selected = surface
             visible = visibility == "visible" and w > 0 and h > 0
             inside = 0 <= x and x+w <= data["width"] and 0 <= y and y+h <= data["height"]
+            titles = ["matches-label" if name == interaction.TRIGGER and t and t == data["label"]
+                      else self.value(t) for t in details[2:4]]
             controls.append([self.control(name), not disabled, visible, inside, hit, selected,
-                             details[1], self.value(details[2]), self.value(details[3]), details[4]])
+                             details[1], *titles, details[4]])
         notices = []
         for name in ("messages", "alerts", "diagnostic", "following"):
             lines = signals[name] if name in ("messages", "alerts") else [signals[name]]
@@ -354,10 +383,25 @@ def recompute(*, definition, raw, key, result, site):
     events = verified_events(definition, raw, key, result, site)
     try:
         values = project(events, definition["parameters"], probe.Directory(site))
-        return dict(actual=expectation(definition=definition, values=values), vector=fingerprint(result["vector"]),
-                    events=sha256(raw), values=values)
+        names = fields_for(definition=definition)
+        require(values.keys() == names.keys() and all(validate(kind, values[k]) for k, kind in names.items()),
+                "incomplete-business-observation")
+        checks = rules.relations(definition["parameters"], values)
+        # Out-of-domain observations are real product differences. Never compile
+        # them as an expectation or discard the underlying vector.
+        return dict(actual=fingerprint(packet(definition, checks)), vector=fingerprint(result["vector"]),
+                    events=sha256(raw), projection=fingerprint(values), values=values, checks=checks)
     except (ValueError, TypeError, IndexError, KeyError, AttributeError, RecursionError):
         raise Blocked("incomplete-business-observation") from None
+
+
+def judge(*, definition, predicates, frozen, raw, key, result, site):
+    """Read-only inspector. The expected digest must come from the previously anchored suite."""
+    require(expectation(definition=definition, predicates=predicates) == frozen, "changed-business-predicates")
+    proof = recompute(definition=definition, raw=raw, key=key, result=result, site=site)
+    differences = [k for k, v in predicates["checks"].items() if canonical(v) != canonical(proof["checks"][k])]
+    require((not differences) == (proof["actual"] == frozen), "inconsistent-business-comparison")
+    return dict(frozen=frozen, differences=sorted(differences), matched=not differences, **proof)
 
 
 def confirmed(ctx, facts, name, params, key, *, prefix="", collect=False, purpose=None):

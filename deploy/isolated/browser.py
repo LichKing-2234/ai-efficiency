@@ -98,11 +98,13 @@ async def interactions(page, *, detailed=False):
             const key = ['Enter', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)
                 ? e.key : null
             const target = ref(e.target)
-            if (!target && !key && e.type !== 'pointerdown') return
+            if (!target && !key && e.type !== 'pointerdown' &&
+                !(detailed && ['focusin','focusout','touchstart','click'].includes(e.type))) return
             entries.push({input_type: e.type, target, key, pointer: e.pointerType || null,
                           trusted: e.isTrusted, at_us: Math.round(e.timeStamp * 1000),
                           ...(detailed ? {tag:e.target.tagName ?? null, role:e.target.getAttribute?.('role') ?? null,
                             related:ref(e.relatedTarget), related_tag:e.relatedTarget?.tagName ?? null,
+                            detail:e.type === 'click' ? e.detail : null,
                             page_ms:Date.now(), value:e.type === 'input' && target === 'admin-department-picker-search'
                                 ? e.target.value ?? null : null} : {}),
                           ...(e.type === 'pointerdown' ? {x: e.clientX, y: e.clientY} : {}),
@@ -384,7 +386,7 @@ async def snapshot(page, api, name, *, emit=True):
                 list:list ? [list.scrollLeft, list.scrollTop, list.clientWidth, list.scrollWidth,
                     list.clientHeight, list.scrollHeight, list.getAttribute('role')] : null,
                 active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
-                options:[...(menu?.querySelectorAll('[role=option]') ?? [])].map(read),
+                options:[...document.querySelectorAll('[data-testid^=admin-department-picker-option-], [data-testid=admin-department-picker-all]')].map(read),
                 messages:[...(menu?.querySelectorAll('[data-testid], [role=status], [role=alert], [aria-busy], [role=listbox] > p') ?? [])]
                     .filter(e => !e.matches('[role=option]')).map(read),
                 alerts:[...document.querySelectorAll('[role=alert]')].map(read),
@@ -401,8 +403,9 @@ async def snapshot(page, api, name, *, emit=True):
                 ?? id('admin-department-picker-search')?.querySelector('input')?.value ?? null,
             open: id('admin-department-picker-trigger')?.getAttribute('aria-expanded') ?? null,
             options: fields('[data-testid^=admin-department-picker-option-]'),
-            disabled: document.querySelector('[data-testid=admin-department-picker-pagination] .btn-next')?.disabled ?? null,
-            save: id('quota-reset-save-approvers')?.disabled ?? null,
+            disabled: (() => { const e = id('admin-department-picker-pagination')?.querySelector('.btn-next')
+                               return e ? disabled(e) : null })(),
+            save: id('quota-reset-save-approvers') ? disabled(id('quota-reset-save-approvers')) : null,
             diagnostics: text('quota-reset-unmatched-representatives'),
             choices: fields('[data-testid^=quota-reset-approver-option-]'),
             rows: fields('[data-approver-config-row]'),
