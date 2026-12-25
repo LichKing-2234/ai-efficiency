@@ -48,7 +48,8 @@ def fixture_reply(path, cat, data, *, denied=False):
 
 
 def state(params, **more):
-    signals = dict(details=[], page_ms=1000, x=0, y=0, list=None, active=None, options=[], messages=[],
+    signals = dict(details=[], page_ms=1000, x=0, y=0, list=None, list_owner=None, list_focus=False,
+                   active=None, options=[], messages=[],
                    alerts=[], diagnostic=None, approver=None, following=None)
     return dict(focused=None, focused_tag="BODY", focused_next=False, label="sample", pager=None, query=None,
                 open=None, options=[], disabled=None, save=None, diagnostics=None, choices=[], rows=[],
@@ -206,6 +207,7 @@ class Stream:
 
     def dom(self, target, kind="click", key=None, touch=False, next_button=False):
         self.emit("dom", input_type=kind, key=key, target=target, trusted=True, at_us=self.time, next=next_button,
+                  node=1 if target == ui.TRIGGER else 2,
                   detail=1 if kind == "click" else None,
                   tag="INPUT" if kind == "input" else "BUTTON", role=None, related=None, related_tag=None,
                   page_ms=self.tick, value=self.query if kind == "input" else None,

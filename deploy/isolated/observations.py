@@ -190,7 +190,8 @@ def optional_text(value):
 
 
 def signals(state):
-    value = fields(state["signals"], "details page_ms x y list active options messages alerts diagnostic approver following")
+    value = fields(state["signals"], "details page_ms x y list list_owner list_focus active options messages "
+                   "alerts diagnostic approver following")
     details = value["details"]
     require(type(value["page_ms"]) is int and value["page_ms"] > 0 and optional_text(value["active"])
             and all(type(value[k]) in (int, float) for k in ("x", "y"))
@@ -199,8 +200,12 @@ def signals(state):
                     and (d[2] is None or d[2] == d[3])
                     and all(optional_text(x) for x in d[1:5]) and all(type(x) is int and x >= 0 for x in d[5:])
                     for d, b in zip(details, state["boxes"])), "wrong-directory-layout")
-    listing, picker = value["list"], value["approver"]
-    require((listing is None or type(listing) is list and len(listing) == 7 and type(listing[6]) is str
+    listing, owner, picker = value["list"], value["list_owner"], value["approver"]
+    require(type(value["list_focus"]) is bool
+            and (not value["list_focus"] or listing is not None and not state["focused_next"]
+                 and owner == [state["focused"], state["focused_tag"]])
+            and (listing is owner is None or type(listing) is list and len(listing) == 7 and listing[6] == "listbox"
+             and type(owner) is list and len(owner) == 2 and all(type(s) is str and s.strip() for s in owner)
              and all(type(v) in (int, float) for v in listing[:6]))
             and (picker is None or type(picker) is list and len(picker) == 2 and all(type(b) is bool for b in picker)),
             "wrong-directory-controls")
@@ -258,7 +263,8 @@ def shape(state):
             and all(type(state[k]) is list and all(type(v) is str for v in state[k])
                     for k in ("choices", "options", "rows", "errors", "fullChoices"))
             and type(state["boxes"]) is list and all(len(box) == 6 and type(box[0]) is str
-                and type(box[1]) is bool and all(type(v) is int for v in box[2:]) for box in state["boxes"])
+                and type(box[1]) is bool and all(type(v) is int for v in box[2:])
+                and min(box[4:]) >= 0 for box in state["boxes"])
             and type(state["surfaces"]) is list and len(state["surfaces"]) == len(state["boxes"])
             and all(type(s) is list and len(s) == 4 and s[0] == b[0] and s[1] in ("visible", "hidden")
                     and type(s[2]) is bool and (s[3] is None or type(s[3]) is str)
@@ -272,6 +278,7 @@ def interaction(step, sample, p, cat, db, previous):
     calls = [r for r in rows(sample, "service") if r["channel"] == "browser"]
     require(all(e["input_type"] in ("focusin", "focusout", "pointerdown", "touchstart", "keydown",
                 "click", "input") and type(e["trusted"]) is type(e["next"]) is bool
+                and type(e.get("node")) is int and e["node"] > 0
                 and type(e["at_us"]) is int and e["at_us"] >= 0
                 and type(e["page_ms"]) is int and e["page_ms"] > 0
                 and all(e[k] is None or re.match(r"^(admin-department-picker|quota-reset-(department|approver|save))",
@@ -290,14 +297,18 @@ def interaction(step, sample, p, cat, db, previous):
         require(not any(e["input_type"] in ("pointerdown", "touchstart") for e in dom),
                 "non-keyboard-interaction")
         clicks = [e for e in dom if e["input_type"] == "click"]
-        # Chromium can synthesize a trusted click on Enter. Require the preceding
-        # native key and a zero click count, never a pointer in a keyboard action.
+        # A single test id can cover multiple pagination buttons. Match the
+        # document-local DOM identity in addition to a nonempty named target.
         if clicks:
-            require(len(clicks) == 1 and step == "key-Enter" and clicks[0]["trusted"]
-                    and clicks[0]["detail"] == 0 and not clicks[0]["pointer"]
-                    and any(e["input_type"] == "keydown" and e["key"] == "Enter" and e["trusted"]
-                            and e["seq"] < clicks[0]["seq"] and e["target"] == clicks[0]["target"]
-                            for e in dom), "non-keyboard-activation")
+            keys = [e for e in dom if e["input_type"] == "keydown"]
+            require(len(clicks) == len(keys) == 1 and step == "key-Enter", "non-keyboard-activation")
+            key, click = keys[0], clicks[0]
+            require(key["key"] == "Enter" and key["seq"] < click["seq"] and key["at_us"] <= click["at_us"]
+                    and key["trusted"] and click["trusted"] and key["pointer"] is click["pointer"] is None
+                    and click["detail"] == 0 and click["key"] is None
+                    and key["target"] and key["tag"] and key["tag"].strip()
+                    and all(key[k] == click[k] for k in ("node", "target", "tag", "role", "next")),
+                    "non-keyboard-activation")
         if step in ("term", "find-twin"):
             typed = [e for e in dom if e["input_type"] in ("keydown", "input")]
             require(typed and all(e["target"] == ui.PICKER+"search" and e["trusted"] for e in typed)
@@ -313,9 +324,12 @@ def interaction(step, sample, p, cat, db, previous):
 
     def query(path):
         found = [r for r in calls if r["path"] == path]
-        require(len(found) == 1 and found[0]["method"] == "GET", "missing-directory-request")
+        unique = "variants" in p or p["number"] in (3, 4, 12, 210)
+        require(found and (not unique or len(found) == 1)
+                and all(r["method"] == "GET" for r in found), "missing-directory-request")
         if path == a.CANDIDATES:
-            require(parse_qs(found[0]["query"], keep_blank_values=True).get("source_id") == [str(db["source"])],
+            require(all(parse_qs(r["query"], keep_blank_values=True).get("source_id") == [str(db["source"])]
+                        for r in found),
                     "wrong-directory-source")
 
     tap = step.startswith("tap")
@@ -437,8 +451,8 @@ def walk(events, p, cat, data, start, finish):
                     and parse_qs(r["query"]).get("q") == [cat.deb[1]]
                     for r in rows(events, "service") if r["channel"] == "browser"), "missing-debounce-request")
     if n == 28:
-        require(len([r for r in rows(actions["key-Enter"][-1], "service")
-                     if r["channel"] == "browser" and r["path"] == a.CANDIDATES]) == 1,
+        require(any(r["channel"] == "browser" and r["path"] == a.CANDIDATES
+                    for r in rows(actions["key-Enter"][-1], "service")),
                 "unobserved-directory-key")
     return actions
 

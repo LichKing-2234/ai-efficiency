@@ -1134,7 +1134,8 @@ class PublicJobs(ports.Lineage):
         order["intent"]["base"] = self.scope["base"] = order["main"]
         if "prepare" in self.config:
             from isolated import intake, preparation
-            self.config["prepare"]["freeze"]["binding"] = intake.binding(order)
+            freeze = self.config["prepare"]["freeze"]
+            freeze["binding"] = intake.binding(order, freeze["retention"])
             self.old["configuration"] = sha256(preparation.recovery(self.config, self.local))
             previous = order["intent"]["previous_release"]
             previous["evidence"] = sha256(wire(self.old))

@@ -90,6 +90,12 @@ async def interactions(page, *, detailed=False):
     """Observe the real controls without injecting inputs, changing handlers or exporting credentials."""
     return await page.evaluate_handle("""detailed => {
         const entries = []
+        const nodes = new WeakMap()
+        let serial = 0
+        const node = el => {
+            if (!nodes.has(el)) nodes.set(el, ++serial)
+            return nodes.get(el)
+        }
         const ref = el => {
             const id = el?.closest?.('[data-testid]')?.dataset.testid
             return /^(admin-department-picker|quota-reset-(department|approver|save))/.test(id) ? id : null
@@ -102,7 +108,7 @@ async def interactions(page, *, detailed=False):
                 !(detailed && ['focusin','focusout','touchstart','click'].includes(e.type))) return
             entries.push({input_type: e.type, target, key, pointer: e.pointerType || null,
                           trusted: e.isTrusted, at_us: Math.round(e.timeStamp * 1000),
-                          ...(detailed ? {tag:e.target.tagName ?? null, role:e.target.getAttribute?.('role') ?? null,
+                          ...(detailed ? {node:node(e.target), tag:e.target.tagName ?? null, role:e.target.getAttribute?.('role') ?? null,
                             related:ref(e.relatedTarget), related_tag:e.relatedTarget?.tagName ?? null,
                             detail:e.type === 'click' ? e.detail : null,
                             page_ms:Date.now(), value:e.type === 'input' && target === 'admin-department-picker-search'
@@ -385,6 +391,8 @@ async def snapshot(page, api, name, *, emit=True):
                 details, page_ms:Date.now(), x:scrollX, y:scrollY,
                 list:list ? [list.scrollLeft, list.scrollTop, list.clientWidth, list.scrollWidth,
                     list.clientHeight, list.scrollHeight, list.getAttribute('role')] : null,
+                list_owner:list ? [list.closest('[data-testid]')?.dataset.testid ?? null, list.tagName] : null,
+                list_focus:!!list && document.activeElement === list,
                 active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
                 options:[...document.querySelectorAll('[data-testid^=admin-department-picker-option-], [data-testid=admin-department-picker-all]')].map(read),
                 messages:[...(menu?.querySelectorAll('[data-testid], [role=status], [role=alert], [aria-busy], [role=listbox] > p') ?? [])]

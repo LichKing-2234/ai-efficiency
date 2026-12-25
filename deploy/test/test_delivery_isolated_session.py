@@ -14,6 +14,55 @@ from isolated import actions, business, directory, field, policy, preparation, s
 from test_delivery_isolated_business import definition, synthetic_entry
 
 
+def activation(issue):
+    class EnterStream(Stream):
+        def dom(self, target, kind="click", key=None, **options):
+            super().dom(target, kind, key, **options)
+            if key != "Enter" or getattr(self, "added", False):
+                return
+            if issue == "pager" and not getattr(self, "opening", False):
+                self.opening = True
+                return
+            self.added = True
+            press = self.rows[-1]
+            if issue in ("both", "unnamed", "press"):
+                press["target"] = None
+            if issue == "repeat-key":
+                super().dom(target, "keydown", "Enter")
+            super().dom(target)
+            click = self.rows[-1]
+            click["detail"] = 0
+            if issue in ("both", "unnamed", "click"):
+                click["target"] = None
+            if issue in ("both", "tag"):
+                click["tag"] = "A"
+            elif issue == "pager":
+                for row in (press, click):
+                    row.update(target=ui.PICKER+"pagination", next=True, node=3)
+            elif issue == "missing-tag":
+                press["tag"] = click["tag"] = None
+            elif issue == "pointer":
+                click["pointer"] = "mouse"
+            elif issue == "count":
+                click["detail"] = 1
+            elif issue == "untrusted":
+                click["trusted"] = False
+            elif issue == "other":
+                click["target"] = ui.PICKER+"search"
+            elif issue == "node":
+                click["node"] += 1
+            elif issue == "missing":
+                del press["node"]
+            elif issue == "repeat-click":
+                super().dom(target)
+                self.rows[-1]["detail"] = 0
+            elif issue == "role":
+                click["role"] = "link"
+            elif issue == "earlier":
+                click["at_us"] = press["at_us"] - 1
+    return EnterStream
+
+
 class Reopen(unit.Offline):
     """No authority, Git, controller, process, socket or browser. The order and machine edges are doubles."""
 
@@ -23,7 +72,8 @@ class Reopen(unit.Offline):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
         self.rows, source, ops = sample.sample()
-        self.freeze = dict(directory=directory.bind(source, self.rows), operations=ops)
+        self.freeze = dict(directory=directory.bind(source, self.rows), operations=ops,
+                           retention=[None] * len(self.rows), inspector=fingerprint("inspector"))
         self.actor = fingerprint("actor")
         self.instance = dict(id=SITE+"-candidate", resources=dict(probe=dict(id="sample")))
         self.audit = dict(database=dict(writes=[], active=True, rows=model()["all"]),
@@ -212,6 +262,52 @@ class Reopen(unit.Offline):
 
     def test_same_frame_visible_option_can_be_reopened(self):
         self.supplement("visible")
+
+    def test_enter_activation_must_identify_one_real_target_on_first_and_reopen(self):
+        for issue in ("matched", "pager", "both", "unnamed", "press", "click", "tag", "role", "other",
+                      "missing", "missing-tag", "node", "repeat-key", "repeat-click", "earlier",
+                      "count", "pointer", "untrusted"):
+            with self.subTest(issue=issue), TemporaryDirectory() as scratch, \
+                    patch(__name__+".Stream", activation(issue)), \
+                    patch.object(field, "directory_step", return_value=dict(number=213)):
+                self.root = Path(scratch).resolve()
+                self.calls, self.originals = [], {}
+                job = self.job(213)
+                reply = field.perform(job)
+                facts = store.Facts(self.root, job.accepted["request"]).load()
+                field.wait(job, 1)
+                self.assertEqual(field.original(job), reply)
+                self.assertEqual(field.verify(job), reply)
+                with self.assertRaises(Blocked):
+                    field.perform(job)
+                self.assertEqual(self.calls, [213])
+                self.assertEqual(self.audit["database"]["writes"], [])
+                self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+                if issue in ("matched", "pager"):
+                    self.assertEqual(reply["data"].get("outcome"), "observed", reply)
+                    self.assertEqual(facts.get("business")["actual"], reply["data"]["actual"])
+                    self.assertIn("measurement-proof", facts.index)
+                else:
+                    self.assertEqual(reply["outcome"], "unknown", reply)
+                    self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
+
+    def test_removed_scope_never_reclassifies_a_measured_key_on_reopen(self):
+        spec = synthetic_entry()
+        scope = dict(binding=spec["binding"], inspector=self.freeze["inspector"],
+                     basis=fingerprint("prior-synthetic-scope"), relations=["entry.expanded"])
+        self.freeze["retention"][1] = spec["record_only"] = scope
+        del spec["checks"]["entry.expanded"]
+        expected = business.expectation(definition=definition(2), predicates=spec)
+        reply, facts, full = self.entry(None)
+        self.assertNotEqual(full, expected)
+        self.assertEqual(reply["data"]["actual"], expected)
+        self.assertEqual(facts.get("business")["recorded"], {"entry.expanded": False})
+        self.freeze["retention"][1] = None
+        job = self.job(2)
+        for read in (field.original, field.verify):
+            with self.assertRaises(Blocked):
+                read(job)
+        self.assertEqual(self.calls, [1, 2])
 
     def test_approved_refresh_keeps_one_dispatch_across_reopen(self):
         out, facts = self.save(False)

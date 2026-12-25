@@ -19,6 +19,13 @@ def one(items):
     return items[0] if len(items) == 1 else None
 
 
+def same_reads(items):
+    """Count separately, but never let a good reply hide a different query, channel or result."""
+    if items and all(canonical(row) == canonical(items[0]) for row in items[1:]):
+        return items[0]
+    return None
+
+
 def control(frame, name):
     return one([row for row in frame["controls"] if row[0] == name])
 
@@ -41,6 +48,8 @@ def title(frame):
 
 
 def focus(frame):
+    if frame["focus"][3]:
+        return "listbox"
     if frame["focus"][1]:
         return "next"
     name = frame["focus"][0]
@@ -162,9 +171,12 @@ class Catalog:
         self.p, self.n = p, p["number"]
         self.v = values
         self.out = {}
+        self.recordable = []
 
-    def add(self, name, read, allowed=REQUIRED):
+    def add(self, name, read, allowed=REQUIRED, *, recordable=False):
         require(name not in self.out, "duplicate-business-relation")
+        if recordable:
+            self.recordable.append(name)
         self.out[name] = list(allowed) if self.v is None else read()
 
     def browser(self, endpoint, phase=None, method="GET"):
@@ -209,9 +221,9 @@ class Catalog:
             old = [r for r in self.browser("legacy") if r[0] in phases]
             if not page and not old:
                 return "none"
-            if len(page) == 1 and not old and matches_query(page[0]) and page[0][5] == 200:
+            if same_reads(page) and not old and matches_query(page[0]) and page[0][5] == 200:
                 return "paged"
-            if len(old) == 1 and not page and old[0][5] == 200 and old[0][3] in (
+            if same_reads(old) and not page and old[0][5] == 200 and old[0][3] in (
                     {"source_id": ["A"]}, {"source_id": ["A"], "q": [""]}):
                 return "legacy"
             return "other"
@@ -221,16 +233,19 @@ class Catalog:
         self.add("entry.clicked", click, ("picker", "legacy"))
         self.add("entry.before", lambda: request("initial", "0:wait-700"), ("none", "legacy", "paged"))
         self.add("entry.after", lambda: request("1:trigger"), ("none", "legacy", "paged"))
-        self.add("entry.expanded", lambda: self.v["view/1:trigger"]["expanded"] == "true", BOOLEAN)
+        self.add("entry.single", lambda: all(
+            sum(r[0] in phases for r in self.browser(endpoint)) <= 1
+            for endpoint in ("options", "legacy") for phases in (("initial", "0:wait-700"), ("1:trigger",))),
+            recordable=True)
+        self.add("entry.expanded", lambda: self.v["view/1:trigger"]["expanded"] == "true", BOOLEAN, recordable=True)
         self.add("entry.no-members", lambda: not self.browser("candidates"))
 
     def cold(self):
-        def lookup():
-            return one(self.browser("options"))
-
-        self.add("cold.lookup", lambda: matches_query(lookup(), echo="D999"))
-        self.add("cold.response", lambda: selected(lookup(), 999))
-        self.add("cold.once", lambda: len(self.browser("options")) == 1)
+        self.add("cold.lookup", lambda: bool(self.browser("options")) and all(
+            matches_query(r, echo="D999") for r in self.browser("options")))
+        self.add("cold.response", lambda: bool(self.browser("options")) and all(
+            selected(r, 999) for r in self.browser("options")))
+        self.add("cold.once", lambda: len(self.browser("options")) == 1, recordable=True)
         self.add("cold.no-input", lambda: not self.v["inputs"])
         self.add("cold.resolved", lambda: self.v["state/cold-resolved"]["label"] == "P999")
         self.add("cold.stable", lambda: self.v["view/0:cold"]["label"] == "P999")
@@ -275,17 +290,42 @@ class Catalog:
         if self.n == 28:
             queries += 2
             members += 1
+        regular = self.n not in (3, 4, 12, 210) and "variants" not in self.p
+        if regular:
+            # The count alone need not be a criterion. A request still has
+            # to belong to this action and all its peers must agree.
+            lookups = {f"{i}:{s}" for i, s in enumerate(steps) if s.startswith(("next-", "find-"))
+                       or s in ("open", "tap", "tap-again", "tap-next", "retry")}
+            choices = {f"{i}:{s}" for i, s in enumerate(steps)
+                       if s.startswith("choose-") or s in ("offered", "tap-option")}
+            if self.n == 28:
+                lookups.update(("1:key-Enter", "3:key-Enter"))
+                choices.add("8:key-Enter")
+            if self.n in (213, 214, 215, 216):
+                lookups.add("1:key-Enter")
+            if self.n in (213, 215):
+                lookups.add("4:key-Enter")
+            if self.n in (214, 216):
+                lookups.update(f"{i}:{s}" for i, s in enumerate(steps) if s in ("term", "received", "pointer"))
+
+            def owned(endpoint, phases):
+                calls = self.browser(endpoint)
+                return all(r[0] in phases and r[4] == "browser" for r in calls) and all(
+                    same_reads(self.browser(endpoint, phase)) for phase in {r[0] for r in calls})
+
+            self.add("read-actions", lambda: owned("options", lookups) and owned("candidates", choices))
         if self.n in (213, 215):
             # Tab, Tab, Enter can advance the pager. The second Enter is a
             # distinct action from opening the picker.
-            self.add("keyboard.pager", lambda: len(self.browser("options", "4:key-Enter")), (0, 1))
+            self.add("keyboard.pager", lambda: len(self.browser("options", "4:key-Enter")), (0, 1), recordable=True)
             self.add("keyboard.only", lambda: all(r[0] in ("1:key-Enter", "4:key-Enter")
                                                   for r in self.browser("options")))
         else:
             if self.n in (214, 216):
                 queries += 1
-            self.add("option-count", lambda: len(self.browser("options")) == queries)
-        self.add("candidate-count", lambda: len(self.browser("candidates")) == members)
+            self.add("option-count", lambda: len(self.browser("options")) == queries, recordable=regular)
+        self.add("candidate-count", lambda: len(self.browser("candidates")) == members,
+                 recordable=members > 0 and regular)
 
     def save(self):
         def correct(reply):
@@ -332,8 +372,11 @@ class Catalog:
         def frame():
             return self.v[key]
 
+        # The numbered issued/release states are never selectable for removal.
+        intermediate = key.startswith("state/pending-") or key in ("state/open", "state/settled")
+
         def check(name, reader, allowed=BOOLEAN):
-            self.add(key+"."+name, lambda: reader(frame()), allowed)
+            self.add(key+"."+name, lambda: reader(frame()), allowed, recordable=intermediate)
 
         if latest is None:
             check("quiet", lambda f: not markers(f) and not f["diagnostic"] and not f["error"], REQUIRED)
@@ -389,11 +432,11 @@ class Catalog:
             total = len(ranks)
 
         def reply():
-            return one(self.browser("options", phase))
+            return same_reads(self.browser("options", phase))
 
         self.add(view+".lookup", lambda: matches_query(reply(), page, term) or
                  (echo is not None and matches_query(reply(), page, term, f"D{echo}") and selected(reply(), echo)))
-        self.add(view+".open", lambda: self.v[view]["expanded"] == "true")
+        self.add(view+".open", lambda: self.v[view]["expanded"] == "true", recordable=True)
         if term:
             self.add(view+".term", lambda: self.v[view]["query"] == term)
         if term in ("P999", "raw999"):
@@ -405,7 +448,7 @@ class Catalog:
         if echo:
             self.add(view+".retained", lambda: self.v[view]["label"] == f"P{echo}")
         if n in (5, 10, 23) or step in ("tap-next", "tap"):
-            self.add(view+".pager", lambda: str(page) in (self.v[view]["pager"] or []))
+            self.add(view+".pager", lambda: str(page) in (self.v[view]["pager"] or []), recordable=True)
         if step == "retry":
             self.add(view+".unheld", lambda: bool(reply() and reply()[4] == "browser"))
             self.add(view+".cleared", lambda: not self.v[view]["error"])
@@ -414,12 +457,12 @@ class Catalog:
         view = "view/"+phase
 
         def reply():
-            return one(self.browser("candidates", phase))
+            return same_reads(self.browser("candidates", phase))
 
         self.add(view+".department", lambda: candidates(reply(), rank, source))
         self.add(view+".members", lambda: bool(reply() and reply()[5] == 200 and membership(reply()[6], rank, source)))
         self.add(view+".label", lambda: self.v[view]["label"] == department(rank, source)[2])
-        self.add(view+".closed", lambda: self.v[view]["expanded"] == "false")
+        self.add(view+".closed", lambda: self.v[view]["expanded"] == "false", recordable=True)
         if rank == 5:
             self.add(view+".missing", lambda: bool(self.v[view]["diagnostic"]) and not enabled(self.v[view], CHOICE))
         elif rank in (3, 4, 101, 999):
@@ -429,26 +472,26 @@ class Catalog:
         def box():
             return control(self.v[key], name)
 
-        for i, attr in enumerate(("enabled", "visible", "inside", "hit"), 1):
-            self.add(key+"/"+name+"."+attr, lambda: bool(box() and box()[i]), BOOLEAN)
+        for i, attr in ((1, "enabled"), (2, "visible"), (10, "inside-x"), (11, "inside-y"), (4, "hit")):
+            self.add(key+"/"+name+"."+attr, lambda: bool(box() and box()[i]), BOOLEAN, recordable=True)
 
     def auxiliary(self, key, step):
         def frame():
             return self.v[key]
 
-        self.add(key+".title", lambda: title(frame()), ("label", "untitled", "absent"))
-        self.add(key+".expanded", lambda: frame()["expanded"] == "true", BOOLEAN)
+        self.add(key+".title", lambda: title(frame()), ("label", "untitled", "absent"), recordable=True)
+        self.add(key+".expanded", lambda: frame()["expanded"] == "true", BOOLEAN, recordable=True)
         if self.n not in (211, 212):
             self.add(key+".focus", lambda: focus(frame()),
-                     ("next", "trigger", "search", "option", "pager", "outside"))
+                     ("next", "trigger", "search", "listbox", "option", "pager", "outside"), recordable=True)
         if step in ("tap", "tap-again", "tap-next", "key-Enter", "received"):
-            self.add(key+".listbox", lambda: frame()["listbox"] == "listbox", BOOLEAN)
-            self.add(key+".option-roles", lambda: option_roles(frame()))
+            self.add(key+".listbox", lambda: frame()["listbox"] == "listbox", BOOLEAN, recordable=True)
+            self.add(key+".option-roles", lambda: option_roles(frame()), recordable=True)
         if self.n in (211, 212, 215):
-            self.add(key+".overflow", lambda: frame()["overflow"], BOOLEAN)
+            self.add(key+".overflow", lambda: frame()["overflow"], BOOLEAN, recordable=True)
         if step in ("term", "pointer", "received"):
-            self.add(key+".typed", lambda: frame()["query"] == "term", BOOLEAN)
-            self.add(key+".disabled", lambda: frame()["next"] is True, BOOLEAN)
+            self.add(key+".typed", lambda: frame()["query"] == "term", BOOLEAN, recordable=step != "received")
+            self.add(key+".disabled", lambda: frame()["next"] is True, BOOLEAN, recordable=True)
         if step in ("tap", "key-Enter", "pointer", "term"):
             self.layout(key, "next")
         if step == "focus":
@@ -469,7 +512,7 @@ class Catalog:
             if step in ("leave", "switch", "restore"):
                 self.add(key+".left", lambda: not frame()["section"])
                 continue
-            self.add(key+".attached", lambda: frame()["section"] == 1)
+            self.add(key+".attached", lambda: frame()["section"] == 1, recordable=True)
             if n in scenarios.AUXILIARY or n == 28:
                 self.auxiliary(key, step)
             if n == 27 and step == "geometry":
@@ -539,3 +582,16 @@ class Catalog:
 
 def relations(params, values=None):
     return Catalog(params, values).run()
+
+
+def domains(params):
+    catalog = Catalog(params, None)
+    checks = catalog.run()
+    # At least one containment relation for geometry and one actual focus
+    # observation after navigating to the trigger must still be judged.
+    groups = []
+    if params["number"] == 27:
+        groups.append(sorted(k for k in checks if k.endswith((".inside-x", ".inside-y"))))
+    if params["number"] in (28, 213, 214, 215, 216):
+        groups.append(sorted(k for k in checks if k.endswith(".focus") and not k.startswith("view/0:")))
+    return dict(checks=checks, recordable=sorted(catalog.recordable), coverage=groups)

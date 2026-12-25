@@ -144,6 +144,7 @@ class Base(unit.Offline):
                    reproduce=dict(storage="local-oci", origin=policy.RED))
         candidate, bundle, operations = demo.sample()
         freeze = dict(references={k: sha(k) for k in intake.INPUTS}, inspector=sha("example-inspector"),
+                      retention=[None] * len(candidate),
                       binding=sha("synthetic-control"), directory=directory.bind(bundle, candidate), operations=operations)
         freeze["references"][public_inputs.PROBE_INDEX] = sha256(self.public.probe_index.encode())
         freeze["bounds"] = fingerprint(self.public.bounds())

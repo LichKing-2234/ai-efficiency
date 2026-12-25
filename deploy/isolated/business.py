@@ -3,7 +3,7 @@ import re
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-from delivery.common import Blocked, canonical, decode, fields, fingerprint, identifier, require, sha256
+from delivery.common import Blocked, canonical, decode, digest, fields, fingerprint, identifier, require, sha256
 
 from . import frozen, interaction, predicates as rules, probe, scenarios
 from .evidence import check_capture
@@ -78,9 +78,10 @@ def validate(kind, value):
         return (all(type(value[name]) is list for name in
                     ("controls", "options", "choices", "candidates", "rows", "errors", "focus", "notices"))
                 and all(type(value[name]) is int for name in ("section", "legacy"))
-                and type(value["overflow"]) is bool and len(value["focus"]) == 3
-                and type(value["focus"][1]) is bool
-                and all(type(c) is list and len(c) == 10 and type(c[0]) is str
+                and type(value["overflow"]) is bool and len(value["focus"]) == 4
+                and type(value["focus"][1]) is type(value["focus"][3]) is bool
+                and all(type(c) is list and len(c) == 12 and type(c[0]) is str
+                        and type(c[10]) is type(c[11]) is bool
                         and all(type(b) is bool for b in c[1:5]) for c in value["controls"])
                 and all(value[name] is None or type(value[name]) is bool for name in ("next", "save")))
     if kind == "text":
@@ -93,26 +94,49 @@ def validate(kind, value):
     return type(value) is list and all(type(row) is list and len(row) == width for row in value)
 
 
-def packet(definition, checks):
-    return dict(schema="directory-predicates-v1", binding=fingerprint(definition), checks=checks)
+SCHEMA = "directory-predicates-v2"
+
+
+def packet(definition, checks, record_only):
+    # Commit separately to the compared values. The field needs the scope,
+    # never the independent expected values or their private rationale.
+    return dict(schema=SCHEMA, binding=fingerprint(definition), checks=fingerprint(checks), record_only=record_only)
 
 
 def predicates_for(*, definition):
     """Return domains, never default expectations. No evidence, selectors or callbacks as inputs."""
     fields_for(definition=definition)
-    return packet(definition, rules.relations(definition["parameters"]))
+    return dict(schema=SCHEMA, binding=fingerprint(definition), **rules.domains(definition["parameters"]))
+
+
+def retained(schema, scope, inspector=None):
+    if scope is None:
+        return set()
+    fields(scope, "binding inspector basis relations")
+    subject = digest(scope["inspector"])
+    require(scope["binding"] == schema["binding"] and (inspector is None or subject == inspector)
+            and digest(scope["basis"]) not in {subject, schema["binding"], sha256(b""), fingerprint(None),
+                                               fingerprint(""), fingerprint({}), fingerprint([])},
+            "unbound-record-only")
+    names = scope["relations"]
+    require(type(names) is list and names and all(type(k) is str for k in names)
+            and names == sorted(set(names)) and set(names) <= set(schema["recordable"])
+            and all(set(group) - set(names) for group in schema["coverage"]),
+            "invalid-record-only")
+    return set(names)
 
 
 def expectation(*, definition, predicates):
     """Compile a complete, independently authored key. Only the digest enters the suite."""
     schema = predicates_for(definition=definition)
-    fields(predicates, "schema binding checks")
+    fields(predicates, "schema binding checks record_only")
+    excluded = retained(schema, predicates["record_only"])
     requested, domains = predicates["checks"], schema["checks"]
     require(predicates["schema"] == schema["schema"] and predicates["binding"] == schema["binding"]
-            and type(requested) is dict and requested.keys() == domains.keys()
+            and type(requested) is dict and requested and requested.keys() == domains.keys() - excluded
             and all(any(type(requested[k]) is type(v) and requested[k] == v for v in domain)
-                    for k, domain in domains.items()), "invalid-business-predicates")
-    return fingerprint(predicates)
+                    for k, domain in domains.items() if k not in excluded), "invalid-business-predicates")
+    return fingerprint(packet(definition, requested, predicates["record_only"]))
 
 
 def compile_predicates(*, originals, references_by_name, candidate, red):
@@ -124,8 +148,50 @@ def compile_predicates(*, originals, references_by_name, candidate, red):
     steps = [dict(stable_id=d["stable_id"], expect=expectation(definition=d, predicates=p))
              for d, p in zip(definitions, candidate)]
     defect = expectation(definition=definitions[1], predicates=red)
-    require(defect != steps[1]["expect"], "indistinguishable-business-baseline")
-    return dict(program=actions["program"], steps=steps, defect=defect)
+    require(red["record_only"] == candidate[1]["record_only"] and defect != steps[1]["expect"],
+            "indistinguishable-business-baseline")
+    projected = [packet(d, p["checks"], p["record_only"]) for d, p in zip(definitions, candidate)]
+    require(len({p["record_only"]["inspector"] for p in projected if p["record_only"]}) <= 1,
+            "mixed-business-inspector")
+    selection = dict(schema=SCHEMA, program=actions["program"], steps=projected, red=fingerprint(red["checks"]))
+    return dict(program=actions["program"], steps=steps, defect=defect, selection=selection)
+
+
+def definitions(directory):
+    for i, n in enumerate(scenarios.SEQUENCE):
+        stable = directory["mapping"][i]["stable_id"]
+        name, params = scenarios.recipe(n, fingerprint(stable))
+        yield dict(stable_id=stable, logical_key=directory["logical"][i], probe=name, parameters=params)
+
+
+def bind_selection(oracle, directory):
+    """Intake rechecks each step digest and retains only the pre-authorized record-only scopes."""
+    selection = fields(oracle["selection"], "schema program steps red")
+    commitments = selection["steps"]
+    suite = [s for case in oracle["cases"] for s in case["steps"]]
+    require(selection["schema"] == SCHEMA and selection["program"] == directory["program"]
+            and type(commitments) is list and len(commitments) == len(suite) == len(scenarios.SEQUENCE),
+            "unbound-business-selection")
+    scopes = []
+    for d, row, step in zip(definitions(directory), commitments, suite):
+        fields(row, "schema binding checks record_only")
+        require(row["schema"] == SCHEMA and row["binding"] == fingerprint(d)
+                and digest(row["checks"]) not in (fingerprint({}), fingerprint(None), sha256(b""))
+                and fingerprint(row) == step["expect"], "wrong-business-commitment")
+        retained(predicates_for(definition=d), row["record_only"], oracle["inspector"])
+        scopes.append(row["record_only"])
+    red = dict(commitments[1], checks=digest(selection["red"]))
+    require(red["checks"] not in (fingerprint({}), fingerprint(None), sha256(b""))
+            and fingerprint(red) == oracle["red"]["defect"] and red != commitments[1], "invalid-red-commitment")
+    return scopes
+
+
+def verify_scopes(freeze):
+    scopes = freeze["retention"]
+    require(type(scopes) is list and len(scopes) == len(scenarios.SEQUENCE), "incomplete-business-scopes")
+    for d, scope in zip(definitions(freeze["directory"]), scopes):
+        if scope is not None:
+            retained(predicates_for(definition=d), scope, freeze["inspector"])
 
 
 class Symbols:
@@ -210,11 +276,12 @@ class Symbols:
             name, disabled, x, y, w, h = box
             _, visibility, hit, selected = surface
             visible = visibility == "visible" and w > 0 and h > 0
-            inside = 0 <= x and x+w <= data["width"] and 0 <= y and y+h <= data["height"]
+            inside_x = 0 <= x and x+w <= data["width"]
+            inside_y = 0 <= y and y+h <= data["height"]
             titles = ["matches-label" if name == interaction.TRIGGER and t and t == data["label"]
                       else self.value(t) for t in details[2:4]]
-            controls.append([self.control(name), not disabled, visible, inside, hit, selected,
-                             details[1], *titles, details[4]])
+            controls.append([self.control(name), not disabled, visible, inside_x and inside_y, hit, selected,
+                             details[1], *titles, details[4], inside_x, inside_y])
         notices = []
         for name in ("messages", "alerts", "diagnostic", "following"):
             lines = signals[name] if name in ("messages", "alerts") else [signals[name]]
@@ -231,7 +298,7 @@ class Symbols:
                     pager=None if data["pager"] is None else re.findall(r"[0-9]+", data["pager"]),
                     next=data["disabled"], save=data["save"], expanded=data["open"],
                     query=self.value(data["query"]), overflow=data["scroll"] > data["width"],
-                    focus=[self.control(data["focused"]), data["focused_next"], data["focused_tag"]],
+                    focus=[self.control(data["focused"]), data["focused_next"], data["focused_tag"], signals["list_focus"]],
                     approver=signals["approver"], notices=notices, active=self.control(signals["active"]),
                     listbox=signals["list"][-1] if signals["list"] else None)
 
@@ -378,7 +445,7 @@ def observations_for(*, definition, raw, key, result, site, facts=None):
                 controlled=[r for r in events if r["event"] in ("upstream", "alter", "release", "delivery")])
 
 
-def recompute(*, definition, raw, key, result, site):
+def recompute(*, definition, raw, key, result, site, record_only=None):
     """Check the full original before interpreting any behavioral value, including on reopen."""
     events = verified_events(definition, raw, key, result, site)
     try:
@@ -386,11 +453,16 @@ def recompute(*, definition, raw, key, result, site):
         names = fields_for(definition=definition)
         require(values.keys() == names.keys() and all(validate(kind, values[k]) for k, kind in names.items()),
                 "incomplete-business-observation")
-        checks = rules.relations(definition["parameters"], values)
+        schema = predicates_for(definition=definition)
+        excluded = retained(schema, record_only)
+        complete = rules.relations(definition["parameters"], values)
+        require(complete.keys() == schema["checks"].keys(), "incomplete-business-relations")
+        checks = {k: v for k, v in complete.items() if k not in excluded}
         # Out-of-domain observations are real product differences. Never compile
         # them as an expectation or discard the underlying vector.
-        return dict(actual=fingerprint(packet(definition, checks)), vector=fingerprint(result["vector"]),
-                    events=sha256(raw), projection=fingerprint(values), values=values, checks=checks)
+        return dict(actual=fingerprint(packet(definition, checks, record_only)), vector=fingerprint(result["vector"]),
+                    events=sha256(raw), projection=fingerprint(values), values=values, checks=checks,
+                    record_only=record_only, recorded={k: complete[k] for k in sorted(excluded)})
     except (ValueError, TypeError, IndexError, KeyError, AttributeError, RecursionError):
         raise Blocked("incomplete-business-observation") from None
 
@@ -398,7 +470,8 @@ def recompute(*, definition, raw, key, result, site):
 def judge(*, definition, predicates, frozen, raw, key, result, site):
     """Read-only inspector. The expected digest must come from the previously anchored suite."""
     require(expectation(definition=definition, predicates=predicates) == frozen, "changed-business-predicates")
-    proof = recompute(definition=definition, raw=raw, key=key, result=result, site=site)
+    proof = recompute(definition=definition, raw=raw, key=key, result=result, site=site,
+                      record_only=predicates["record_only"])
     differences = [k for k, v in predicates["checks"].items() if canonical(v) != canonical(proof["checks"][k])]
     require((not differences) == (proof["actual"] == frozen), "inconsistent-business-comparison")
     return dict(frozen=frozen, differences=sorted(differences), matched=not differences, **proof)
@@ -406,7 +479,14 @@ def judge(*, definition, predicates, frozen, raw, key, result, site):
 
 def confirmed(ctx, facts, name, params, key, *, prefix="", collect=False, purpose=None):
     raw = facts.raw(prefix+"events")
-    proof = recompute(definition=definition_for(ctx.plan, name, params), raw=raw,
+    definition = definition_for(ctx.plan, name, params)
+    freeze = ctx.plan["freeze"]
+    require(type(freeze.get("retention")) is list and len(freeze["retention"]) == len(scenarios.SEQUENCE),
+            "incomplete-business-scopes")
+    scope = freeze["retention"][scenarios.SEQUENCE.index(params["number"])]
+    if scope is not None:
+        retained(predicates_for(definition=definition), scope, digest(freeze["inspector"]))
+    proof = recompute(definition=definition, raw=raw, record_only=scope,
                       key=key, result=facts.get(prefix+"response"), site=ctx.site["local"]["name"])
     if params["number"] == 2:
         if purpose == "site-read":

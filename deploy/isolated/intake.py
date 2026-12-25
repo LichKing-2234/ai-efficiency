@@ -9,7 +9,7 @@ from delivery.common import ROOT, commit, digest, fields, fingerprint, identifie
 from delivery.flow import LIMIT, directory, frame, wire
 
 from . import directory as directory_plan
-from . import formal, matrix, policy, preparation, profile, public_inputs, refs
+from . import business, formal, matrix, policy, preparation, profile, public_inputs, refs
 
 RELEASES = frozenset({public_inputs.PROBE_INDEX, *public_inputs.PYPI.values()})
 INPUTS = RELEASES | {"plan.json", "oracle.json", "previous-source.json"}
@@ -41,7 +41,7 @@ def inputs(source, references, originals):
     require(previous["origin"] == policy.RED and previous["platform"] == PLATFORM
             and identifier(previous["revision"]) and digest(previous["index"]) != digest(previous["child"])
             and plan["order"]["release"] != policy.RED["version"], "wrong-red-predecessor")
-    oracle = record("oracle", "inspector description requirements cases bindings red directory")
+    oracle = record("oracle", "inspector description requirements cases bindings red directory selection")
     fields(oracle["bindings"], "candidate promoted")
     fields(oracle["red"], "case step defect")
     text = oracle["description"]
@@ -49,16 +49,16 @@ def inputs(source, references, originals):
     return plan, previous, oracle
 
 
-def binding(flow):
+def binding(flow, retention):
     # Exclude both hashes which depend on this binding (field and previous.configuration).
     control = {k: v for k, v in flow["control"].items() if k != "field"}
-    return fingerprint(dict(control=control, **{k: flow[k] for k in (
+    return fingerprint(dict(control=control, retention=fingerprint(retention), **{k: flow[k] for k in (
         "version", "id", "node", "authority", "release", "source", "main", "workspace", "lane", "scm")}))
 
 
 def check_freeze(prepare):
     require("freeze" in prepare, "missing-intake-freeze")
-    freeze = fields(prepare["freeze"], "references inspector binding directory bounds operations")
+    freeze = fields(prepare["freeze"], "references inspector binding directory bounds operations retention")
     require(digest(freeze["bounds"]) == fingerprint(prepare["bounds"]), "wrong-volume-freeze")
     directory_plan.operations(freeze)
     check_refs(freeze["references"])
@@ -69,7 +69,7 @@ def check_freeze(prepare):
 
 def verify_freeze(prepare, flow):
     freeze = check_freeze(prepare)
-    require(digest(freeze["binding"]) == binding(flow), "wrong-intake-binding")
+    require(digest(freeze["binding"]) == binding(flow, freeze["retention"]), "wrong-intake-binding")
     control = flow["control"]
     identity = SimpleNamespace(config=control)
     conflicts = {private_order.PrivateOrder.actor(identity, "implement"), *control["field_actors"].values()}
@@ -112,6 +112,7 @@ def compile_inputs(root, repo, source, adapter, references, originals):
     digest(red["defect"])
     baseline = [r for r in rows["candidate"] if all(r[k] == red[k] for k in ("case", "step"))]
     require(len(baseline) == 1, "wrong-red-comparison")
+    retention = business.bind_selection(oracle, directory_keys)
     control = dict(plan["control"], version=2, repository_id=public_order.REPOSITORY_ID,
                    default=dict(ref="main", commit=source["commit"]), red=red,
                    requirement=sha256(wire(requirement)))
@@ -119,7 +120,8 @@ def compile_inputs(root, repo, source, adapter, references, originals):
                 main=seed, source=source, control=control, workspace=sha256(os.fsencode(root)), before=None)
     prepare = dict(version=1, authority=preparation.AUTHORITY, vm=plan["vm"], bounds=plan["bounds"],
                    sources=public_inputs.release_sources({k: originals[k] for k in RELEASES}),
-                   freeze=dict(references=references, inspector=oracle["inspector"], binding=binding(flow),
+                   freeze=dict(references=references, inspector=oracle["inspector"], retention=retention,
+                               binding=binding(flow, retention),
                                directory=directory_keys, bounds=fingerprint(plan["bounds"]),
                                operations=plan["operations"]))
     if "egress" in plan:

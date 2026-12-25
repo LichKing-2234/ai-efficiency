@@ -41,7 +41,7 @@ result = read_intake(root=R, repo=APP, source=source, references=references, ori
 |---|---|
 | `plan.json` | `seed order control clients limits vm bounds operations`，可选 `egress`。`order` 恰含 `id node release authority`，`authority` 取外部可信签发人文件的字节摘要。`control` 遵循[私有字段](ae-private-controller.md#订单的-control)和[公开差异](ae-public-controller.md#订单范围与签发)，去掉由库计算的 `version repository_id default requirement field red`。两条公开引用、人员和主体、工作流摘要与 ID、费用零增量、资源与能力由授权方先查实。`clients limits vm bounds operations` 见下文。 |
 | `previous-source.json` | `origin platform index child revision`。`origin` 精确等于 [policy.RED](isolated/policy.py)，`platform=linux/arm64`。独立保管方从原构建记录及受核发行元数据取得不可变索引、该平台子摘要和前版标识。配置、实际程序和运行事实不得预填。 |
-| `oracle.json` | `inspector description requirements cases bindings red directory`。`inspector` 是独立判据保管主体的摘要。`description requirements cases` 用[实测与独立判定](#实测与独立判定)定义的完整格式。`bindings` 恰含 `candidate promoted`。`red` 恰含 `case step defect`，由库从候选映射选出同一条只读步骤。独立判据须给出全部预期，包括与修复预期不同的红版观测。不给默认阈值。 |
+| `oracle.json` | `inspector description requirements cases bindings red directory selection`。`inspector` 是独立判据保管主体的摘要。`description requirements cases` 用[实测与独立判定](#实测与独立判定)定义的完整格式。`bindings` 恰含 `candidate promoted`。`red` 恰含 `case step defect`，由库从候选映射选出同一条只读步骤。`selection` 来自[编号动作的业务谓词](#编号动作的业务谓词)的同版预编译。独立判据须给出全部应判关系的预期，包括与修复预期不同的红版观测。不给默认阈值。 |
 
 只核冻结键时用 [frozen.read_keys](isolated/frozen.py) 的关键字参数 `originals`、`references`。分别给出 `keys.json`、`race-steps-702.jsonl` 和 `aux-6.json` 的原始字节及独立摘要。检查有序键摘要、连续组和步号、到达代次排列、附测顺序与零写入约束。没有动作表时 `items` 和 `observed` 都为空值，不产生验收计数。
 
@@ -86,7 +86,7 @@ compiled = read_actions(originals=raw_by_name, references_by_name=independent_pi
 |---|---|
 | `version authority` | 整数 `1` 和字符串 `anonymous-public-read-create-private-vz-retire-owned`。这两个字段描述被审定的动作范围，不能单独授权。 |
 | `vm` | `{cpu,memory,root,data}` 四个整数，分别表示 vCPU 数和内存、系统盘、数据盘的 GiB 数。至少 2 核。四项最大值分别为 128、512、1024、4096，且必须通过计划和实测预算。 |
-| `freeze` | 编译时生成的 `references inspector binding directory bounds operations`。`binding` 固定本单、位置、版本、两条分支、角色和判据引用。直连和代理均强制核对，重开时按原单复算。公开模式首次及重开都拒绝已有引擎路径。 |
+| `freeze` | 编译时生成的 `references inspector binding directory bounds operations retention`。`binding` 固定本单、位置、版本、两条分支、角色、判据引用和逐键的仅留证范围。直连和代理均强制核对，重开时按原单复算。公开模式首次及重开都拒绝已有引擎路径。 |
 | `bounds` | 逐项核准的原材料与容量分项，原样保留。其规范摘要等于 `freeze.bounds`。 |
 | `sources.probe_index` | 唯一 MCR 父索引的原始 UTF-8 文本，摘要必须与冻结引用相同。准备前、首次取物、只读验物均核唯一平台、子摘要、长度和媒体类型。 |
 | 可选 `egress` | 仅限带 `freeze` 的本单 Docker Hub 取物。默认直连，精确格式见下文。 |
@@ -254,19 +254,36 @@ d = compiled["definitions"][1]  # 由同版 read_actions 校验过的入口
 schema = predicates_for(definition=d)
 expected = expectation(definition=d, predicates=independent_green)
 defect = expectation(definition=d, predicates=independent_red)
-bound = compile_predicates(originals=originals, references_by_name=references,
+bound = compile_predicates(originals=raw_by_name, references_by_name=independent_pins,
                            candidate=independent_packets, red=independent_red)
+oracle["selection"] = bound["selection"]
 ```
 
-[synthetic_entry](test/test_delivery_isolated_business.py) 和 `definition(2)` 是不依赖运行结果的合成示例。`predicates_for` 返回 `{schema:"directory-predicates-v1",binding:fingerprint(d),checks:{关系名:允许值列表}}`。完整定义绑定稳定键、逻辑键、探针、编号、动作参数和到达顺序。独立方在各列表中按已核依据选一个同类型标量，替换列表，构成该项的包。列表顺序没有默认值含义。每个关系都必填。不得传表达式、选择器、可执行代码、忽略符、观测向量或通过标志。版本、绑定、键集合和类型均须一致，整数不能代替布尔值。`expectation` 校验后返回整个包的 `fingerprint`。
+[synthetic_entry](test/test_delivery_isolated_business.py) 和 `definition(2)` 是不依赖运行结果的合成示例。`predicates_for` 返回 `{schema:"directory-predicates-v2",binding:fingerprint(d),checks:{关系名:允许值列表},recordable:[关系名],coverage:[[关系名]]}`。定义绑定稳定键、逻辑键、探针、编号、动作参数和到达顺序。目录中没有默认答案。独立保管方在受理前逐键决定以下四类事实。
 
-`compile_predicates` 的前两项与 `read_actions` 相同。它重核原文及 216 个定义，逐个编译按原顺序排列的包和第 2 项独立的红版包，拒绝缺件、移位、混版和红绿同摘要。返回 `{program,steps:[{stable_id,expect}],defect}`。保管方按相同程序、顺序和键核对映射，将输出摘要分别绑定到原 `steps[].expect` 与 `red.defect`，在首动作前冻结原文和引用。若合同无法确定某关系，须停在独立核定环节。编译不会验证外部依据、签发或建立订单。
+| 处理方式 | 边界 |
+|---|---|
+| 必须比较 | `checks` 中不在 `recordable` 的全部关系，以及未获明确仅留证签准的关系。每个 `coverage` 组至少保留一项比较。代次、交付与编号组放行前及各次放行后的核心关系、权限、单写和读回不能删减。 |
+| 执行前提 | 角色、授权、实际动作、请求归属和同源、真实时序、原件完整性和一致性总要核查。缺证或冲突停在未知，不按业务偏差给分。 |
+| 仅留证 | 只可在 `recordable` 中逐名选择合同要求留原件而不判值的关系。例如额外中间快照中的界面细节或未规定的普通 GET 总数。相同动作内的重复读取保留各自独立的完整收发，逐份核来源、查询、通道和业务结果。核源、受控代次、防抖、切源、保存和恢复的原约束不受影响。 |
+| 尚未决定 | 缺原文、签准或业务预期时，独立方停止编译。未决不能填入仅留证、默认值或任意通过条件。编译和静态列举都不产生实测或通过计数。 |
+
+每项只提交 `{schema,binding,checks,record_only}`。前两项取自目录。`record_only=null` 表示全部比较。否则它恰为 `{binding,inspector,basis,relations}`，分别是本项定义摘要、与 `oracle.inspector` 相同的独立主体摘要、该主体在首动作前对本键及这些关系作出的非空签准原件 SHA-256、按名称排序且无重复的非空明细。签准方须事先确认该范围符合业务合同，独立核实原件、身份、签准权限和时间，再固定引用。摘要本身不能证明签准。不得提交私下依据或凭据。禁止通配、全忽略、移用其他键、跳过原件检验或事后选择。每一项 `checks` 恰含其余全部关系，每个值必须是目录对应列表中同类型的标量，整数不能代替布尔值。没有表达式、回调、选择器或通过标志。
+
+~~~python
+packet = dict(schema=schema["schema"], binding=schema["binding"],
+              checks=independent_comparisons, record_only=approved_scope)
+step_digest = expectation(definition=d, predicates=packet)
+~~~
+
+`expectation` 给出 `fingerprint({schema,binding,checks:fingerprint(checks),record_only})`。`compile_predicates` 的前两项与 `read_actions` 相同。它重核原文和 216 个定义，逐个编译同序的包及第 2 项独立的红版包。红绿必须同范围、不同预期。输出 `{program,steps:[{stable_id,expect}],defect,selection}`。保管方逐项核对映射，把摘要分别写入 `cases[].steps[].expect` 和 `red.defect`，同时原样写入 `selection={schema,program,steps,red}`。这里的 `steps` 是上述 216 个取指纹前的对象，只含比较值摘要和范围。`red` 是红版比较值摘要。冻结十件原文与独立引用后，`read_intake` 逐键核程序、主体、范围及其与步骤和红版摘要的对应。受理端在 `field.json` 的 `prepare.freeze.retention` 仅固定 216 个同序范围，纳入原绑定。实测方不读取预期值。旧版包不得混用。
 
 [固定关系目录](isolated/predicates.py) 只从动作定义选关系，观测结果不能增删关系。单值域用于强制约束，多值域供独立方表达具体预期。行为相同的页面可以有不同的 DOM、请求交错、像素、无关文字和错误条数。
 
 - 请求按用途区分直接 API、页面、核源、扣留和放行。逐项计算查询词及页次、选中回读、外部 ID 对应的完整路径、同名区别、来源和成员归属。选中项已缓存时允许保留回显而不额外发选中查询。权限另核原始状态。
 - 每次动作有独立原件。`generation/g` 核上游、变体和到达位置。`state/pending-i`、`issued`、`release-i` 和 `settled` 关联最新已发代次和实际放行次序。旧代即使部门相同也不能代替新代，网络中断不能充当已送达的受控业务错误。
-- 六个附测分开记录。编号键盘路径从真实页面用 Tab 导航，先取得可信键事件和触发器焦点变更，再按定义用按键或逐键输入。禁用快捷聚焦、脚本派发和鼠标代键盘。浏览器由 Enter 产生的点击必须同目标、有在先可信按键、零点击计数且没有指针来源。触屏两项使用真实触摸输入，点击对照只在指定动作允许鼠标。原流保留输入来源、焦点、标题、列表滚动、控件盒和截断读数，不自定宽度容差。
+- 六个附测分开记录。编号键盘路径从真实页面用 Tab 导航，先取得可信键事件和触发器焦点变更，再按定义用按键或逐键输入。禁用快捷聚焦、脚本派发和鼠标代键盘。Enter 不一定触发点击。若产生点击，同一动作内须恰有一对先后可信的 Enter 与零计数无指针点击。`node` 是观察器按文档用 WeakMap 分配给实际目标元素的正整数。同一对的节点、非空目标名、非空标签、角色和下一页标识均须一致，不能只凭共享的分页容器名或缺失字段推定同一。触屏两项使用真实触摸输入，点击对照只在指定动作允许鼠标。
+- `.inside-x`、`.inside-y` 各自核控件边缘是否在该轴的实测视口内。选定横向关系不会替纵向指定预期。原流保留控件盒、标题、截断、列表滚动和输入焦点，不加尺寸容差。`.focus=listbox` 须有同帧列表、实际活动元素等于列表的 `signals.list_focus`，以及与焦点一致的 `signals.list_owner` 控件名和标签。列表存在、选项高亮和搜索框聚焦分别记录，不能代替实际列表焦点。
 - 同帧按文档顺序核选项名称、显示、盒、表面、文字和控件明细。隐藏节点可没有布局盒，可见节点缺盒、配对属性冲突或同一触发器展开属性不符均阻断。完整但显示错误、被遮挡或禁用的控件仍可产生业务差异。末次保存分开复核 PUT、直接 GET、数据库和刷新读回。
 
 下表列出 `fields_for` 描述的完整观测投影，供核验追溯。它不作为预期输入。
@@ -282,7 +299,7 @@ bound = compile_predicates(originals=originals, references_by_name=references,
 
 角色和标识按 [Symbols](isolated/business.py) 映射。来源是 `A B`，用户是 `rep peer second other admin`，部门按排序位生成 `D`、`P`、`N`、`raw` 和 `altP`、`altN`。同名保留不同外部 ID 和完整路径。根名与自身路径相同，归入路径。成员、邮箱与生成标记有独立标识。对照公开语言资源区分占位、空态、加载、候选失败、受控错误与代表标记。原文另存，无法识别的文本只归为 `other`，不能据此证明某个指定文案或未绑定控件符合要求。
 
-核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name)`。先校验单份完整事件、实际动作和回包，再返回 `actual checks vector events projection values`。`actual` 只覆盖版本、定义绑定和复算的关系值 `checks`。`vector`、`events` 和 `projection` 分别是完整向量、逐行原流字节和诊断投影 `values` 的摘要。首次封存在 `business` 原件。重开、前序核查、红绿与恢复对照均从原流再算。
+核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name, record_only=approved_scope)`。先校验单份完整事件、实际动作和回包，再重算全体关系。返回 `actual checks record_only recorded vector events projection values`。`actual` 按上述同一算法使用实际比较值，`recorded` 另存只留证关系的实际值。`vector`、`events` 和 `projection` 分别是完整向量、逐行原流字节和诊断投影 `values` 的摘要。首次封存在 `business` 原件。重开、前序核查、红绿与恢复对照均按本项原先冻结的范围从原流再算。手工传给复算函数的范围不能变更已受理的绑定。
 
 独立核验方另可调用 `judge(definition=d, predicates=packet, frozen=anchored_digest, raw=events_bytes, key=request_key, result=response, site=local_name)`。它先核判据包与原先受理的摘要一致，从原流重算上述各项，另给出 `frozen matched differences`。差异按关系名列出。调用者须从先前独立保管的原件取得摘要、请求、角色和现场身份，不能以自报摘要证明预先冻结。实测端不读取判据包。原控制器继续按已冻结摘要结算，完整业务偏差记失败，来源冲突、未确认、缺证、越权保持未知或阻断。不可重发、拼接或用事后预期补测。
 

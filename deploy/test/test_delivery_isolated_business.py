@@ -23,11 +23,23 @@ def read(stream):
 
 def synthetic_entry():
     # A complete synthetic predicate packet, built without a stream or a runtime.
-    return dict(schema="directory-predicates-v1", binding=fingerprint(definition(2)), checks={
+    return dict(schema=business.SCHEMA, binding=fingerprint(definition(2)), record_only=None, checks={
         "principal": "admin", "database": True, "location": True, "entry.attached": True,
         "entry.before": "none", "entry.clicked": "picker", "entry.after": "paged",
-        "entry.expanded": False, "entry.no-members": True,
+        "entry.expanded": False, "entry.no-members": True, "entry.single": True,
     })
+
+
+def synthetic_packet(d):
+    schema = business.predicates_for(definition=d)
+    return dict(schema=schema["schema"], binding=schema["binding"], record_only=None,
+                checks={k: v[0] for k, v in schema["checks"].items()})
+
+
+def retain(packet, *relations):
+    scope = dict(inspector=fingerprint("synthetic-inspector"), basis=fingerprint("synthetic-basis"),
+                 binding=packet["binding"], relations=sorted(relations))
+    return dict(packet, record_only=scope, checks={k: v for k, v in packet["checks"].items() if k not in relations})
 
 
 class Business(unit.Offline):
@@ -36,9 +48,7 @@ class Business(unit.Offline):
         inputs = dict(originals=originals, references_by_name=refs)
         plan = directory.read_actions(**inputs)
         # Structural round trip only. These synthetic packets are never used as acceptance answers.
-        specs = [business.predicates_for(definition=d) for d in plan["definitions"]]
-        for p in specs:
-            p["checks"] = {k: v[0] for k, v in p["checks"].items()}
+        specs = [synthetic_packet(d) for d in plan["definitions"]]
         red = deepcopy(specs[1])
         red["checks"]["entry.clicked"] = "legacy"
         compiled = business.compile_predicates(**inputs, candidate=specs, red=red)
@@ -50,6 +60,18 @@ class Business(unit.Offline):
                 business.compile_predicates(**inputs, candidate=moved, red=red)
         with self.assertRaises(Blocked):
             business.compile_predicates(**inputs, candidate=specs, red=specs[1])
+        green = retain(specs[1], "entry.expanded")
+        pair = [specs[0], green, *specs[2:]]
+        with self.assertRaisesRegex(Blocked, "indistinguishable-business-baseline"):
+            business.compile_predicates(**inputs, candidate=pair, red=red)
+        old = retain(red, "entry.expanded")
+        checked = business.compile_predicates(**inputs, candidate=pair, red=old)
+        self.assertEqual(checked["selection"]["steps"][1]["record_only"], green["record_only"])
+        self.assertNotEqual(checked["steps"][1]["expect"], checked["defect"])
+        pair[2] = retain(pair[2], "view/0:open.open")
+        pair[2]["record_only"]["inspector"] = fingerprint("second-person")
+        with self.assertRaisesRegex(Blocked, "mixed-business-inspector"):
+            business.compile_predicates(**inputs, candidate=pair, red=old)
         for name in ("generation/2.upstream", "state/release-1.marker", "state/pending-0.approver"):
             changed = deepcopy(specs[29])
             changed["checks"]["unrelated"] = changed["checks"].pop(name)
@@ -89,6 +111,118 @@ class Business(unit.Offline):
         s.reanchor()
         with self.assertRaises(Blocked):
             judge()
+
+    def test_signed_scope_is_exact_nonempty_and_never_a_default_or_wildcard(self):
+        d = definition(2)
+        packet = retain(synthetic_entry(), "entry.expanded")
+        scope = packet["record_only"]
+        business.expectation(definition=d, predicates=packet)
+        for change in (dict(relations=[]), dict(relations=["*"]), dict(relations=["entry.clicked"]),
+                       dict(relations=["entry.expanded"]*2), dict(binding=fingerprint("other")),
+                       dict(relations=["entry.single", "entry.expanded"]), dict(basis=""),
+                       dict(basis=sha256(b"")), dict(basis=fingerprint({})), dict(inspector=""),
+                       dict(reason="unknown"), dict(basis=scope["binding"])):
+            with self.subTest(change=change), self.assertRaises(Blocked):
+                business.expectation(definition=d, predicates=dict(packet, record_only=dict(scope, **change)))
+        for bad in (dict(packet, record_only=None), dict(packet, checks={}),
+                    dict(packet, checks=synthetic_entry()["checks"]),
+                    dict(packet, checks=dict(packet["checks"], principal=None))):
+            with self.assertRaises(Blocked):
+                business.expectation(definition=d, predicates=bad)
+        for n in (27, 28, 213, 214, 215, 216):
+            d = definition(n)
+            catalog = business.predicates_for(definition=d)
+            for group in catalog["coverage"]:
+                self.assertTrue(group)
+                with self.subTest(n=n), self.assertRaises(Blocked):
+                    business.expectation(definition=d, predicates=retain(synthetic_packet(d), *group))
+
+    def test_approved_record_only_reads_every_reply_and_still_rejects_missing_evidence(self):
+        class Repeated(Stream):
+            def perform(self, step):
+                super().perform(step)
+                if step == "trigger":
+                    self.exchange(a.lookup())
+
+        d = definition(2)
+        spec = retain(synthetic_entry(), "entry.single", "entry.expanded")
+        frozen = business.expectation(definition=d, predicates=spec)
+
+        def judge(s, packet=spec):
+            return business.judge(definition=d, predicates=packet, frozen=frozen, raw=raw(s.rows),
+                                  key=s.key, result=s.result, site=s.site)
+
+        single, double = Stream(2), Repeated(2)
+        first, second = judge(single), judge(double)
+        self.assertTrue(first["matched"] and second["matched"])
+        self.assertNotEqual(first["events"], second["events"])
+        self.assertTrue(first["recorded"]["entry.single"])
+        self.assertFalse(second["recorded"]["entry.single"])
+        self.assertNotEqual(read(single)["actual"], read(double)["actual"])
+        with self.assertRaisesRegex(Blocked, "changed-business-predicates"):
+            judge(double, synthetic_entry())
+        extra = [r for r in double.rows if r.get("path") == a.OPTIONS and r["event"] == "service"][-1]
+        extra["query"] = a.lookup(page=2).split("?")[1]
+        double.trace[-1]["query"] = parse_qs(extra["query"])
+        double.reanchor()
+        self.assertEqual(judge(double)["differences"], ["entry.after"])
+        del double.row("view")["state"]["open"]
+        double.reanchor()
+        with self.assertRaises(Blocked):
+            judge(double)
+
+    def test_scopes_cannot_replace_generations_observed_states_or_save_reads(self):
+        for n, name in ((30, "generation/2.arrival"), (30, "state/issued.target"),
+                        (30, "state/release-0.marker"), (11, "cold.resolved"), (24, "deny/options"),
+                        (210, "save.put"), (210, "save.direct"), (210, "save.stored"), (210, "save.refresh")):
+            d = definition(n)
+            packet = synthetic_packet(d)
+            self.assertIn(name, packet["checks"])
+            with self.subTest(n=n, name=name), self.assertRaises(Blocked):
+                business.expectation(definition=d, predicates=retain(packet, name))
+        d = definition(30)
+        spec = retain(synthetic_packet(d), "state/pending-0.approver", "state/settled.error")
+        business.expectation(definition=d, predicates=spec)
+        stream = Stream(30)
+        args = dict(definition=d, key=stream.key, result=stream.result, site=stream.site,
+                    record_only=spec["record_only"])
+        proof = business.recompute(**args, raw=raw(stream.rows))
+        self.assertEqual(set(proof["recorded"]), set(spec["record_only"]["relations"]))
+        frame = next(r for r in stream.rows if r.get("point") == "pending-0")
+        del frame["state"]["signals"]["details"]
+        stream.reanchor()
+        with self.assertRaises(Blocked):
+            business.recompute(**args, raw=raw(stream.rows))
+
+    def test_scoped_get_count_never_exempts_ownership_source_or_semantics(self):
+        d = definition(25)
+        packet = retain(synthetic_packet(d), "option-count", "candidate-count")
+        business.expectation(definition=d, predicates=packet)
+
+        def measure(change):
+            class Extra(Stream):
+                def perform(self, step):
+                    super().perform(step)
+                    if step == "open" and change == "repeat":
+                        self.exchange(a.lookup())
+                    if step == "open" and change == "different":
+                        self.exchange(a.lookup(page=2))
+                    if step == "choose-999" and change == "mixed":
+                        self.exchange(a.candidates(self.db["sources"][1], self.cat.target))
+                    if step == "first" and change == "stray":
+                        self.exchange(a.lookup())
+            sample = Extra(25)
+            return business.recompute(definition=d, record_only=packet["record_only"], raw=raw(sample.rows),
+                                      key=sample.key, result=sample.result, site=sample.site)
+
+        first, repeated = measure("single"), measure("repeat")
+        self.assertEqual(first["actual"], repeated["actual"])
+        self.assertTrue(first["recorded"]["option-count"])
+        self.assertFalse(repeated["recorded"]["option-count"])
+        for change in ("different", "stray"):
+            self.assertFalse(measure(change)["checks"]["read-actions"])
+        with self.assertRaisesRegex(Blocked, "wrong-directory-source"):
+            measure("mixed")
 
     def test_nonessential_focus_tag_does_not_decide_a_cold_lookup(self):
         s = Stream(11)
@@ -177,7 +311,8 @@ class Business(unit.Offline):
     def test_reopen_entry_uses_the_runtime_from_the_right_read_only_phase(self):
         s = Stream(2)
         ctx = SimpleNamespace(site=dict(local=dict(name=s.site)),
-                              plan=dict(freeze=dict(directory=dict(mapping=[{}, dict(stable_id="example-2")],
+                              plan=dict(freeze=dict(retention=[None] * 216,
+                                                    directory=dict(mapping=[{}, dict(stable_id="example-2")],
                                                                    logical=["unit-1", "unit-2"]))))
         for purpose in ("site-read", "comparison"):
             with self.subTest(purpose=purpose):
@@ -212,7 +347,8 @@ class Business(unit.Offline):
                             surfaces=[[ui.TRIGGER, "visible", True, None]],
                             focused=ui.TRIGGER, focused_tag="BUTTON", open="true")
                 details = [ui.TRIGGER, "combobox", None, s.cat.path(3), "true", 120, 205, 28, 28]
-                view["signals"].update(details=[details], list=[0, 23, 340, 340, 128, 530, "listbox"])
+                view["signals"].update(details=[details], list=[0, 23, 340, 340, 128, 530, "listbox"],
+                                       list_owner=[ui.PICKER+"menu", "DIV"])
                 s.reanchor()
                 original = business.observations_for(definition=definition(n), raw=raw(s.rows), key=s.key,
                                                       result=s.result, site=s.site)
@@ -334,6 +470,69 @@ class Business(unit.Offline):
         with self.assertRaises(Blocked):
             read(s)
 
+    def test_axis_containment_can_be_bound_independently_of_a_second_axis(self):
+        d = definition(27)
+        prefix = "view/1:geometry/"+ui.TRIGGER
+        x, y = prefix+".inside-x", prefix+".inside-y"
+        spec = retain(synthetic_packet(d), y)
+        business.expectation(definition=d, predicates=spec)
+        s = Stream(27)
+        state = next(row["state"] for row in s.rows if row["event"] == "view" and row["name"] == "geometry")
+        box = [ui.TRIGGER, False, 5, 8, 100, 22]
+        state.update(boxes=[box], surfaces=[[ui.TRIGGER, "visible", True, None]])
+        state["signals"]["details"] = [[ui.TRIGGER, None, None, None, None, 100, 100, 22, 22]]
+
+        def measure(left, top):
+            box[2:4] = [left, top]
+            s.reanchor()
+            return business.recompute(definition=d, record_only=spec["record_only"],
+                                      raw=raw(s.rows), key=s.key, result=s.result, site=s.site)
+
+        within = measure(state["width"]-100, state["height"]-22)
+        below = measure(5, state["height"]-21)
+        left = measure(-1, 8)
+        self.assertEqual(within["actual"], below["actual"])
+        self.assertNotEqual(within["events"], below["events"])
+        self.assertTrue(within["recorded"][y])
+        self.assertFalse(below["recorded"][y])
+        self.assertTrue(below["checks"][x])
+        self.assertFalse(left["checks"][x])
+        self.assertNotEqual(within["actual"], left["actual"])
+
+    def test_listbox_focus_is_distinct_from_list_presence_and_active_option(self):
+        d = definition(213)
+        key = "view/1:key-Enter.focus"
+        spec = synthetic_packet(d)
+        spec["checks"][key] = "listbox"
+        business.expectation(definition=d, predicates=spec)
+        s = Stream(213)
+        frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["index"] == 1)
+        frame.update(focused=ui.PICKER+"menu", focused_tag="DIV")
+        signals = frame["signals"]
+        signals.update(list=[0, 0, 80, 80, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"],
+                       active=ui.PICKER+"option-"+s.cat.dept(3))
+        s.reanchor()
+        self.assertEqual(read(s)["checks"][key], "outside")
+        signals["list_focus"] = True
+        s.reanchor()
+        self.assertEqual(read(s)["checks"][key], "listbox")
+        for change in (dict(list=None), dict(list_focus=1), dict(list_owner=[ui.TRIGGER, "BUTTON"])):
+            old = dict(signals)
+            signals.update(change)
+            s.reanchor()
+            with self.assertRaises(Blocked):
+                read(s)
+            signals.update(old)
+        frame["focused_next"] = True
+        s.reanchor()
+        with self.assertRaises(Blocked):
+            read(s)
+        frame["focused_next"] = False
+        del signals["list_focus"]
+        s.reanchor()
+        with self.assertRaises(Blocked):
+            read(s)
+
     def test_cold_lookup_and_echo_are_product_facts(self):
         class Idle(Stream):
             def exchange(self, path, *args, **kwargs):
@@ -390,8 +589,7 @@ class Business(unit.Offline):
                         self.assertEqual(item[:2], [position+1, p["variants"][i]])
                     with self.assertRaises(Blocked):
                         business.fields_for(definition=dict(d, stable_id="unrelated"))
-                    moved = business.predicates_for(definition=d)
-                    moved["checks"] = {k: v[0] for k, v in moved["checks"].items()}
+                    moved = synthetic_packet(d)
                     moved["checks"]["elsewhere"] = moved["checks"].pop("state/issued.target")
                     with self.assertRaises(Blocked):
                         business.expectation(definition=d, predicates=moved)
