@@ -1910,7 +1910,7 @@ describe('TeamOverviewMemberTrendChart', () => {
     })
 
     expect(wrapper.text()).toContain('Charlie')
-    expect(wrapper.text()).toContain('Team usage is temporarily unavailable.')
+    expect(wrapper.text()).toContain('Usage trends are temporarily unavailable.')
     expect(wrapper.text()).not.toContain('provider_error')
   })
 

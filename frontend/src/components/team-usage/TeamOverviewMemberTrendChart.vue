@@ -325,7 +325,7 @@ function formatTokenTooltipValue(value: unknown) {
 
 function reasonLabel(reason: string | null | undefined) {
   if (reason === 'scope_too_large') return t('teamUsage.scopeTooLarge')
-  return t('teamUsage.unavailable')
+  return t('teamUsage.trendUnavailable')
 }
 
 function seriesTotalCost(series: { points: Array<{ actual_cost: number }> }) {

@@ -440,6 +440,7 @@ const enUS = {
   'teamUsage.loadMoreDepartments': 'Load more departments',
   'teamUsage.loadMoreMembers': 'Load more members',
   'teamUsage.scopeTooLarge': 'Team usage is unavailable for this scope size.',
+  'teamUsage.trendUnavailable': 'Usage trends are temporarily unavailable.',
   'teamUsage.unavailable': 'Team usage is temporarily unavailable.',
   'teamUsage.summaryUnavailable': 'Selected range totals are temporarily unavailable.',
   'teamUsage.updating': 'Updating team usage...',
