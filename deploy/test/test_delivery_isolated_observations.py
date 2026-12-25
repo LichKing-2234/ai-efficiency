@@ -48,9 +48,9 @@ def fixture_reply(path, cat, data, *, denied=False):
 
 
 def state(params, **more):
-    signals = dict(details=[], page_ms=1000, x=0, y=0, list=None, list_owner=None, list_focus=False,
+    signals = dict(details=[], watch=None, page_ms=1000, x=0, y=0, list=None, list_owner=None, list_focus=False,
                    active=None, options=[], members=[], messages=[], message_nodes=[], loading=[],
-                   alerts=[], diagnostic=None, approver=None, following=None)
+                   alerts=[], diagnostic=None, approver=None, panel=None, empty=[], hints=[], following=None)
     return dict(focused=None, focused_tag="BODY", focused_next=False, label="sample", pager=None, query=None,
                 open=None, options=[], disabled=None, save=None, diagnostics=None, choices=[], rows=[],
                 errors=[], width=params["width"], height=params["height"], scroll=params["width"],
@@ -88,11 +88,17 @@ class Stream:
         return seq
 
     def state(self, label):
+        if label == "pending-1" and self.p["race"] != "candidate":
+            self.watch = 0
         self.emit("state", point=label, state=self.snapshot())
 
     def snapshot(self):
         view = state(self.p, query=self.query, address="/admin/users" if self.n == 11 else "/settings")
         view["signals"]["page_ms"] = self.tick
+        if hasattr(self, "watch"):
+            cut = [self.p["order"][self.watch-3], 0, self.time] if self.watch in (3, 4) else None
+            view["signals"]["watch"] = dict(slot=self.watch, cursor=0, at=self.time, changes=[], truncated=False, cut=cut)
+            self.watch += 1
         return view
 
     def exchange(self, path, method="GET", body=None, hold=False):

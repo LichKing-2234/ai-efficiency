@@ -1,5 +1,7 @@
 """Reopen the fixed input program from original exchanges. No expectations, authority or dispatch."""
 import re
+from math import floor, ceil
+from decimal import Decimal, localcontext
 from urllib.parse import parse_qs, urlsplit
 
 from delivery.common import canonical, decode, fields, require
@@ -189,16 +191,142 @@ def optional_text(value):
     return value is None or type(value) is str
 
 
+def coordinate(text):
+    # Chromium reports finite CSS pixel values. Preserve the given decimal,
+    # without rounding it through an integer box or accepting JSON floats.
+    require(type(text) is str and re.fullmatch(
+        r"-?(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,20})?(?:e-[1-9][0-9]?)?", text),
+        "invalid-directory-coordinate")
+    return Decimal(text)
+
+
+def edges(box, detail):
+    x, y, width, height = box[2:]
+    raw = detail[9][3]
+    require(type(raw) is list and len(raw) == 4, "missing-directory-edges")
+    l, t, r, b = map(coordinate, raw)
+    require(l <= r and t <= b and (floor(l), floor(t)) == (x, y)
+            and width == (ceil(r)-x if l < r else 0)
+            and height == (ceil(b)-y if t < b else 0), "conflicting-directory-edges")
+    return l, t, r, b
+
+
+def edge_offsets(state):
+    """Signed outward excess in CSS pixels, in L T R B order."""
+    result = []
+    with localcontext() as context:
+        context.prec = 160
+        for box, detail in zip(state["boxes"], state["signals"]["details"]):
+            l, t, r, b = edges(box, detail)
+            result.append([format(v, "f") if v else "0" for v in
+                           (-l, -t, r-state["width"], b-state["height"])])
+    return result
+
+
+def _span(rect, edge, chain, axis, travel):
+    low, high = rect[axis], rect[axis+2]
+    for port in chain:
+        if high <= low:
+            return False
+        overflow = port[5+axis]
+        if overflow == "visible":
+            continue
+        if travel and port[0] in ("list", "panel") and overflow in ("auto", "scroll", "overlay"):
+            offset = port[7][axis]
+            distance = port[7][axis+2]-port[3+axis]
+            low, high = low+offset-distance, high+offset
+        low = max(low, port[1+axis])
+        high = min(high, port[1+axis]+port[3+axis])
+    return max(low, 0) < min(high, edge)
+
+
+def scrollport(clip):
+    require(type(clip) is list and len(clip) == 8 and clip[0] in ("clip", "list", "panel")
+            and all(type(i) is int and i >= 0 for i in clip[3:5])
+            and all(mode in ("auto", "scroll", "overlay", "visible", "hidden", "clip") for mode in clip[5:7]),
+            "wrong-directory-clipping")
+    if clip[0] == "clip":
+        require(clip[7] is None and clip[5:7] != ["visible", "visible"], "wrong-directory-clipping")
+    else:
+        scroll = clip[7]
+        require(type(scroll) is list and len(scroll) == 4 and all(type(i) is int for i in scroll)
+                and all(0 <= scroll[j] <= scroll[j+2]-clip[j+3] for j in (0, 1)), "wrong-directory-scroll")
+    return [clip[0], coordinate(clip[1]), coordinate(clip[2]), *clip[3:]]
+
+
+def layout(state):
+    with localcontext() as context:
+        context.prec = 160
+        return _layout(state)
+
+
+def _layout(state):
+    """Intersect inner clips before allowing travel in a measured outer scrollport."""
+    signals = state["signals"]
+    listing = signals["list"]
+    panel = signals["panel"]
+    result = []
+    ports = {}
+    for box, surface, detail in zip(state["boxes"], state["surfaces"], signals["details"]):
+        name, disabled = box[:2]
+        slot, raw, probes, _ = detail[9]
+        require(type(raw) is list and type(probes) is list and all(type(b) is bool for b in probes),
+                "wrong-directory-clipping")
+        rect = edges(box, detail)
+        chain = [scrollport(c) for c in raw]
+        owners = [c[0] for c in chain if c[0] != "clip"]
+        require(len(owners) <= 1, "ambiguous-directory-scrollport")
+        for clip in raw:
+            if clip[0] == "clip":
+                continue
+            require(ports.setdefault(clip[0], clip) == clip, "conflicting-directory-scrollport")
+            if clip[0] == "list":
+                require(listing and signals["list_owner"][0] == ui.PICKER+"menu"
+                        and clip[3:5] == listing[2:5:2] and clip[7] == listing[:2]+listing[3:6:2],
+                        "wrong-directory-scrollport")
+            else:
+                require(panel and panel["port"] == clip, "wrong-member-scrollport")
+
+        def intersects(travel):
+            return (_span(rect, state["width"], chain, 0, travel) and
+                    _span(rect, state["height"], chain, 1, travel))
+
+        styled, hit = surface[1] == "visible", surface[2]
+        overlap = intersects(False)
+        visible = styled and overlap
+        scroll = styled and not overlap and bool(owners) and intersects(True)
+        option = name.startswith(ui.PICKER+"option-") or name == ui.PICKER+"all"
+        require((type(slot) is int and slot >= 0) if option else slot is None, "wrong-directory-option-index")
+        if option:
+            require(owners == (["list"] if listing is not None else []), "unbound-directory-list")
+        if name.startswith(ui.APPROVER+"option-"):
+            require(owners == (["panel"] if panel and panel["port"] else []), "unbound-member-list")
+        if hit:
+            for axis in (0, 1):
+                middle = (rect[axis]+rect[axis+2])/2
+                bounds = [(0, state[("width", "height")[axis]])]
+                bounds.extend((c[1+axis], c[3+axis]) for c in chain if c[5+axis] != "visible")
+                require(overlap and all(l <= middle < l+extent for l, extent in bounds),
+                        "conflicting-directory-hit")
+        require(len(probes) == (4 if overlap else 0), "wrong-directory-fragments")
+        # A missed centre is not complete occlusion. If no part of a
+        # positive intersection is witnessed, a visibility claim is unknown.
+        exposed = visible and (hit or any(probes))
+        result.append((slot, exposed, scroll, exposed and not disabled and hit))
+    return result
+
+
 def signals(state):
     value = fields(state["signals"], "details page_ms x y list list_owner list_focus active options messages "
-                   "alerts diagnostic approver following members loading message_nodes")
+                   "alerts diagnostic approver following members loading message_nodes panel empty watch hints")
     details = value["details"]
     require(type(value["page_ms"]) is int and value["page_ms"] > 0 and optional_text(value["active"])
             and all(type(value[k]) in (int, float) for k in ("x", "y"))
             and type(details) is list and len(details) == len(state["boxes"])
-            and all(type(d) is list and len(d) == 9 and d[0] == b[0]
+            and all(type(d) is list and len(d) == 10 and d[0] == b[0]
                     and (d[2] is None or d[2] == d[3])
-                    and all(optional_text(x) for x in d[1:5]) and all(type(x) is int and x >= 0 for x in d[5:])
+                    and all(optional_text(x) for x in d[1:5]) and all(type(x) is int and x >= 0 for x in d[5:9])
+                    and type(d[9]) is list and len(d[9]) == 4
                     for d, b in zip(details, state["boxes"])), "wrong-directory-layout")
     listing, owner, picker = value["list"], value["list_owner"], value["approver"]
     require(type(value["list_focus"]) is bool
@@ -225,18 +353,61 @@ def signals(state):
             and loading == [i for i, node in enumerate(nodes)
                             if node == ["P", True] and value["messages"][i][0] is None],
             "wrong-directory-loading")
+    empty = value["empty"]
+    require(type(empty) is list and all(type(i) is int for i in empty)
+            and empty == [i for i, row in enumerate(value["messages"]) if row[0] == ui.PICKER+"empty"]
+            and len(empty) <= 1 and all(nodes[i] == ["P", True] for i in empty), "wrong-directory-empty")
     controls = list(zip(state["boxes"], state["surfaces"], details))
+    panel = value["panel"]
+    require((panel is None) == (picker is None), "missing-directory-panel")
+    if panel is not None:
+        fields(panel, "id owned expanded filter selection selected focus port rows point wheel prefix")
+        for position in (panel["point"], panel["wheel"]):
+            require(position is None or type(position) is list and len(position) == 2
+                    and all(type(i) is int and 0 <= i < state[k]
+                            for i, k in zip(position, ("width", "height"))), "wrong-directory-panel-point")
+        require(type(panel["prefix"]) is bool and (panel["wheel"] is None or panel["port"]),
+                "wrong-directory-panel")
+        require(type(panel["owned"]) is bool and optional_text(panel["id"])
+                and (not panel["owned"] or panel["id"] and panel["id"].strip())
+                and panel["expanded"] in ("true", "false", None)
+                and optional_text(panel["filter"]) and optional_text(panel["selection"])
+                and type(panel["selected"]) is list and all(type(t) is str for t in panel["selected"])
+                and panel["focus"] in ("input", "inside", "body", "other")
+                and (panel["focus"] != "body" or state["focused_tag"] == "BODY")
+                and (panel["focus"] != "input" or state["focused_tag"] == "INPUT"
+                     and state["focused"] == ui.APPROVER+"select")
+                and type(panel["rows"]) is list and all(type(b) is bool for b in panel["rows"])
+                and (panel["port"] is None or panel["owned"] and scrollport(panel["port"])[0] == "panel"),
+                "wrong-directory-panel")
     # One evaluate() sampled these nodes in document order. display:none can omit a
     # rectangle. CSS visibility:hidden can still have a rectangle, but cannot be shown.
     def option(name):
         return type(name) is str and (name.startswith(ui.PICKER+"option-") or name == ui.PICKER+"all")
 
-    boxes = [(b[0], s[1] == "visible") for b, s, _ in controls if option(b[0])]
+    notices = value["messages"]+value["alerts"]+[v for v in (value["diagnostic"], value["following"]) if v]
+    slots = value["hints"]
+    require(type(slots) is list and len(slots) == len(notices), "missing-directory-hint")
+    indices = {}
+    for i, ((name, styled, text), slot) in enumerate(zip(notices, slots)):
+        if slot is None:
+            require(not styled, "unboxed-directory-hint")
+            continue
+        require(type(slot) is int and 0 <= slot < len(controls), "wrong-directory-hint")
+        box, surface, _ = controls[slot]
+        first = indices.setdefault(slot, i)
+        require(box[0] == (name if name is not None else "notice-"+str(first))
+                and (surface[1] == "visible") is styled and notices[first] == notices[i],
+                "conflicting-directory-hint")
+    require(all(not row[0].startswith("notice-") or i in indices for i, (row, _, _) in enumerate(controls)),
+            "orphan-directory-hint")
+    geometry = layout(state)
+    boxes = [(geometry[i][0], b[0], s[1] == "visible") for i, (b, s, _) in enumerate(controls) if option(b[0])]
     texts = []
     i = 0
-    for name, shown, text in value["options"]:
+    for slot, (name, shown, text) in enumerate(value["options"]):
         require(option(name), "unknown-directory-option")
-        if i < len(boxes) and boxes[i] == (name, shown):
+        if i < len(boxes) and boxes[i] == (slot, name, shown):
             i += 1
             if name != ui.PICKER+"all":
                 texts.append(text)
@@ -253,7 +424,15 @@ def signals(state):
     require([m[3] for m in members if m[3] is not None] == indices
             and [m[2] for m in members if m[3] is not None][:25] == state["choices"],
             "wrong-directory-member-order")
-    for name, shown, _, index in members:
+    if panel is not None:
+        require(len(panel["rows"]) == len(members)
+                and all(not owned or panel["owned"] for owned in panel["rows"])
+                and [s[0] for _, s, _ in controls if s[0].startswith(prefix) and s[3] == "true"]
+                == [k for k in panel["selected"] if any(m[0] == k and m[3] is not None for m in members)]
+                and all(any(m[0] == k for m in members) for k in panel["selected"]),
+                "conflicting-directory-panel")
+    for n, (name, shown, _, index) in enumerate(members):
+        require(not shown or panel and panel["rows"][n], "unowned-directory-member")
         if index is None:
             require(not shown, "unboxed-directory-member")
         else:
@@ -271,8 +450,21 @@ def signals(state):
         elif name == "quota-reset-unmatched-representatives":
             require(value["diagnostic"] and value["diagnostic"][:2] == [name, surface[1] == "visible"],
                     "conflicting-directory-diagnostic")
+    hints = [s for b, s, _ in controls if b[0] == ui.PICKER+"empty"]
+    require(len(hints) <= len(empty) and (not empty or not value["messages"][empty[0]][1] or hints)
+            and (not hints or (hints[0][1] == "visible") is value["messages"][empty[0]][1]),
+            "conflicting-directory-empty")
     selectors = sum(b[0] == ui.APPROVER+"select" for b, _, _ in controls)
     require(selectors <= 1, "ambiguous-directory-approver")
+    if panel and panel["point"] is not None:
+        picker_box, = [row for row in controls if row[0][0] == ui.APPROVER+"select"]
+        l, t, r, b = edges(picker_box[0], picker_box[2])
+        require(panel["point"] == [floor((l+r)/2), floor((t+b)/2)]
+                and picker_box[1][1] == "visible", "wrong-panel-centre")
+    if panel and panel["wheel"] is not None:
+        port = scrollport(panel["port"])
+        require(all(port[1+i] <= v < port[1+i]+port[3+i] for i, v in enumerate(panel["wheel"])),
+                "wrong-panel-wheel")
     if picker and picker[0]:
         require(selectors == 1, "unboxed-directory-approver")
     if value["diagnostic"] and value["diagnostic"][1]:
@@ -280,10 +472,11 @@ def signals(state):
                 "unboxed-directory-diagnostic")
 
 
-def shape(state):
+def shape(state, params):
     nullable = ("focused", "focused_tag", "label", "pager", "query", "open", "diagnostics", "errorText", "selected")
     require(type(state) is dict and all(state[k] is None or type(state[k]) is str for k in nullable)
             and all(type(state[k]) is int for k in ("width", "height", "scroll", "entry", "section"))
+            and (state["width"], state["height"]) == (params["width"], params["height"])
             and type(state["address"]) is str and type(state["focused_next"]) is bool
             and all(state[k] is None or type(state[k]) is bool for k in ("disabled", "save"))
             and all(type(state[k]) is list and all(type(v) is str for v in state[k])
@@ -303,7 +496,8 @@ def interaction(step, sample, p, cat, db, previous):
     dom = rows(sample, "dom")
     calls = [r for r in rows(sample, "service") if r["channel"] == "browser"]
     require(all(e["input_type"] in ("focusin", "focusout", "pointerdown", "touchstart", "keydown",
-                "click", "input") and type(e["trusted"]) is type(e["next"]) is bool
+                "click", "input", "wheel") and (e["input_type"] != "wheel" or step == "deliver"
+                and p.get("race") == "candidate") and type(e["trusted"]) is type(e["next"]) is bool
                 and type(e.get("node")) is int and e["node"] > 0
                 and type(e["at_us"]) is int and e["at_us"] >= 0
                 and type(e["page_ms"]) is int and e["page_ms"] > 0
@@ -445,7 +639,7 @@ def walk(events, p, cat, data, start, finish):
                 "wrong-directory-action")
         sample = events[enter["seq"]-1:leave["seq"]]
         actions.setdefault(step, []).append(sample)
-        shape(leave["state"])
+        shape(leave["state"], p)
         require(type(enter["page_ms"]) is int and enter["page_ms"] > 0 and
                 (not clocked or enter["page_ms"] == tick), "wrong-directory-page-clock")
         if n != 24 and step not in ("leave", "switch", "restore"):
@@ -481,6 +675,42 @@ def walk(events, p, cat, data, start, finish):
                     for r in rows(actions["key-Enter"][-1], "service")),
                 "unobserved-directory-key")
     return actions
+
+
+def inspections(events, params, cat, sample):
+    accounted = set()
+    for anchor in rows(sample, "state"):
+        if not anchor["point"].startswith("release-"):
+            continue
+        index = int(anchor["point"][8:])
+        segments = []
+        pos = anchor["seq"]
+        while True:
+            op, amount = ui.inspection_step(params, index, cat, anchor["state"], segments)
+            if op in ("inactive", "unknown", "done"):
+                break
+            require(op != "stop", "changed-panel-premise")
+            after = pos
+            while events[after]["event"] == "dom":
+                after += 1
+            segment = events[after]
+            require(segment["event"] == "panel" and segment["seq"] < sample[-1]["seq"]
+                    and set(segment) == {"event", "seq", "us", "index", "operation", "origin", "amount", "state"}
+                    and type(segment["index"]) is type(segment["origin"]) is type(segment["amount"]) is int
+                    and (segment["index"], segment["origin"], segment["operation"], segment["amount"]) ==
+                    (index, anchor["seq"], op, amount), "wrong-panel-operation")
+            before = (segments or [anchor])[-1]["state"]
+            require(ui.panel_input(events[pos:after], op, amount, before), "wrong-panel-input")
+            shape(segment["state"], params)
+            require(segment["state"]["signals"]["page_ms"] >= before["signals"]["page_ms"],
+                    "reversed-panel-observation")
+            segments.append(segment)
+            accounted.update(range(pos+1, after+2))
+            pos = segment["seq"]
+    require(all(r["seq"] in accounted for r in rows(events, "panel"))
+            and not rows(sample, "service")
+            and all(r["seq"] in accounted or r["input_type"] in ("focusin", "focusout") for r in rows(sample, "dom")),
+            "unbound-panel-event")
 
 
 def stages(events, actions, p):
@@ -553,7 +783,7 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
             and close["seq"]+1 == (db[-2]["seq"] if n == 24 else direct[-1]["seq"])
             and all(r["seq"] < close["seq"] for r in browser), "wrong-directory-session")
     require(all(r["seq"] < close["seq"] for r in events if r["event"] in
-                ("asset", "body", "dom", "state", "filtered", "delivery", "alter", "intent", "interaction")
+                ("asset", "body", "dom", "state", "panel", "filtered", "delivery", "alter", "intent", "interaction")
                 or r.get("channel") in ("browser", "controlled")), "late-directory-events")
     frames = rows(events, "attached")
     require(len(frames) == (0 if n in (11, 24) else len(docs)), "missing-directory-section")
@@ -616,6 +846,53 @@ def requests_refresh_get(browser, frame):
                and r["path"] == a.CONFIGS and not r["query"] for r in browser)
 
 
+def history(events, params):
+    """No extra scheduled samples. Require every interval and every passive batch in order."""
+    monitored = params.get("race") in ("page", "search") and len(params["order"]) == 2
+    names = (["pending-1", "issue-1", "issued", *("release-"+str(i) for i in params["order"]),
+              "settled", "deliver"] if monitored else [])
+    cursor = slot = stamp = 0
+    for row in events:
+        if row["event"] not in ("view", "state", "panel"):
+            continue
+        state = row["state"]
+        item = state["signals"]["watch"]
+        if row.get("point", row.get("name")) not in names:
+            require(item is None, "foreign-directory-watch")
+            continue
+        fields(item, "slot cursor at changes truncated cut")
+        require(slot < len(names) and names[slot] == row.get("point", row.get("name"))
+                and all(type(item[k]) is int for k in ("slot", "cursor", "at"))
+                and item["slot"] == slot and item["truncated"] is False
+                and type(item["changes"]) is list, "wrong-directory-watch")
+        cut = item["cut"]
+        if names[slot].startswith("release-"):
+            require(type(cut) is list and len(cut) == 3 and all(type(v) is int for v in cut)
+                    and cut[0] == int(names[slot][8:]) and cursor <= cut[1] <= item["cursor"]
+                    and stamp <= cut[2] <= item["at"], "missing-directory-release-cut")
+        else:
+            require(cut is None, "foreign-directory-release-cut")
+        for change in item["changes"]:
+            fields(change, "ordinal at cause removed state")
+            cursor += 1
+            require(type(change["ordinal"]) is int and change["ordinal"] == cursor
+                    and type(change["at"]) is int and change["at"] >= stamp
+                    and (cut is None or (change["at"] <= cut[2] if cursor <= cut[1] else change["at"] >= cut[2]))
+                    and change["cause"] in ("mutation", "scroll")
+                    and type(change["removed"]) is list
+                    and all(type(k) is str and k.startswith(ui.PICKER+"option-") for k in change["removed"])
+                    and (not change["removed"] or change["cause"] == "mutation"),
+                    "wrong-directory-change")
+            stamp = change["at"]
+            sub = change["state"]
+            shape(sub, params)
+            require(sub["signals"]["watch"] is None and sub["address"] == state["address"],
+                    "foreign-directory-change")
+        require(item["cursor"] == cursor and item["at"] >= stamp, "incomplete-directory-watch")
+        slot, stamp = slot+1, item["at"]
+    require(slot == len(names), "missing-directory-watch")
+
+
 def observation(events, probe, params, cat, requests, responses, result):
     n = params["number"]
     direct = [r for r in requests.values() if r["channel"] == "api"]
@@ -628,5 +905,8 @@ def observation(events, probe, params, cat, requests, responses, result):
     actions = session(events, params, cat, direct, browser, responses, result, db, data)
     response_window(events, params, cat, requests, responses, data[0]["source"], actions)
     for view in rows(events, "state"):
-        shape(view["state"])
+        shape(view["state"], params)
+    history(events, params)
+    if params.get("race") == "candidate":
+        inspections(events, params, cat, actions["deliver"][0])
     require(canonical(result["vector"]) == canonical(a.project_capture(events, params)), "changed-directory-vector")

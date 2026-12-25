@@ -113,11 +113,13 @@ async def interactions(page, *, detailed=False):
                             detail:e.type === 'click' ? e.detail : null,
                             page_ms:Date.now(), value:e.type === 'input' && target === 'admin-department-picker-search'
                                 ? e.target.value ?? null : null} : {}),
-                          ...(e.type === 'pointerdown' ? {x: e.clientX, y: e.clientY} : {}),
+                          ...(e.type === 'pointerdown' || e.type === 'wheel' ? {x: e.clientX, y: e.clientY} : {}),
+                          ...(e.type === 'wheel' ? {delta:e.deltaY, mode:e.deltaMode} : {}),
                           next: !!e.target.closest?.('.btn-next')})
         }
         for (const type of ['focusin', 'focusout', 'pointerdown', 'touchstart', 'keydown', 'click', 'input'])
             document.addEventListener(type, observe, {capture: true, passive: true})
+        if (detailed) document.addEventListener('wheel',observe,{capture:true,passive:true})
         return () => entries.splice(0)
     }""", detailed)
 
@@ -200,6 +202,7 @@ class Traffic:
         self.put = self.choice = self.last_input = self.clicks = None
         self.controls = None
         self.saving = False
+        self.inspecting = False
         self.pre_save = None
         self.source_ready = asyncio.Event()
         self.hold_source = False
@@ -211,6 +214,8 @@ class Traffic:
         return await route.abort()
 
     async def route(self, route):
+        if self.inspecting:
+            return await self.block(route, "observation-request")
         req = route.request
         url = urlsplit(req.url)
         params = parse_qs(url.query, keep_blank_values=self.command == "browser.cold")
@@ -358,8 +363,7 @@ class Traffic:
                 self.api.event("dom", **row)
 
 
-async def snapshot(page, api, name, *, emit=True):
-    state = await page.evaluate("""() => {
+SNAPSHOT = """() => {
         const id = name => document.querySelector('[data-testid="' + name + '"]')
         const text = name => id(name)?.textContent?.trim() ?? null
         const fields = selector => [...document.querySelectorAll(selector)]
@@ -375,43 +379,126 @@ async def snapshot(page, api, name, *, emit=True):
         const combo = menu?.querySelector('input[role=combobox]')
         const approver = id('quota-reset-approver-select')
         const next = approver?.nextElementSibling
+        const inputs = approver ? [...approver.querySelectorAll('input[role=combobox]')] : []
+        const chooser = inputs.length === 1 ? inputs[0] : null
+        const panelId = chooser?.getAttribute('aria-controls')
+        const popup = panelId ? document.getElementById(panelId) : null
+        const owned = !!popup && popup.getAttribute('role') === 'listbox' &&
+            approver.contains(popup) && document.querySelectorAll('#'+CSS.escape(panelId)).length===1
+        const members = [...document.querySelectorAll('[data-testid^=quota-reset-approver-option-]')]
+        const selection = approver?.querySelector('.el-select__selection')
+        let scroller = null
+        if (owned) {
+            for (let p=popup; p && p!==approver; p=p.parentElement) {
+                if (['auto','scroll','overlay'].includes(getComputedStyle(p).overflowY)) {
+                    scroller=p
+                    break
+                }
+            }
+        }
+        const alerts = [...document.querySelectorAll('[role=alert]')]
+        const diagnostic = id('quota-reset-unmatched-representatives')
+        const following = next && !next.matches('[role=alert]') && next !== diagnostic &&
+            !next.querySelector('input, textarea, button, [role=alert]') ? next : null
+        const hints = [...notices, ...alerts, ...[diagnostic,following].filter(Boolean)]
         const details = []
         const surfaces = []
         const positions = new Map()
-        const boxes = [...document.querySelectorAll('[data-testid^=admin-department-picker], [data-testid^=quota-reset-approver], [data-testid=quota-reset-save-approvers], [data-testid=quota-reset-unmatched-representatives], [data-testid=quota-reset-department-select], [data-testid=admin-department-picker-pagination] .btn-next')]
-            .filter(e => e.getClientRects().length).map((e, index) => {
+        const options = [...document.querySelectorAll('[data-testid^=admin-department-picker-option-], [data-testid=admin-department-picker-all]')]
+        const ordinals = new Map(options.map((e,i) => [e,i]))
+        // Keep the clipping ancestors in inner-to-outer order. Only the
+        // measured list can supply scroll travel, never a page-wide guess.
+        const ports = new Map()
+        const clips = e => {
+            const chain = []
+            for (let p=e.parentElement; p && p!==document.documentElement; p=p.parentElement) {
+                if (!ports.has(p)) {
+                    const {overflowX:ox, overflowY:oy} = getComputedStyle(p)
+                    const {left,top} = p.getBoundingClientRect()
+                    const kind = p===list ? 'list' : p===scroller ? 'panel' : 'clip'
+                    ports.set(p, kind==='clip' && ox==='visible' && oy==='visible' ? null :
+                        [kind, String(left+p.clientLeft), String(top+p.clientTop),
+                         p.clientWidth, p.clientHeight, ox, oy,
+                         kind==='clip' ? null : [p.scrollLeft,p.scrollTop,p.scrollWidth,p.scrollHeight]])
+                }
+                if (ports.get(p)) chain.push(ports.get(p))
+            }
+            return chain
+        }
+        const owns = (e,x,y) => e.contains(document.elementFromPoint(x,y))
+        // A missed centre does not decide whether any fragment is exposed.
+        // Sample the clipped portion without scrolling, clicking or focusing.
+        const fragments = (e,box,chain) => {
+            let [l,t,w,h] = box, r = Math.min(innerWidth,l+w), b = Math.min(innerHeight,t+h)
+            l = Math.max(l,0)
+            t = Math.max(t,0)
+            for (const [,sx,sy,width,height,ox,oy] of chain) {
+                const x=Number(sx), y=Number(sy)
+                if (ox!=='visible') { l=Math.max(l,x); r=Math.min(r,x+width) }
+                if (oy!=='visible') { t=Math.max(t,y); b=Math.min(b,y+height) }
+            }
+            if (r<=l || b<=t) return []
+            return [1,3].flatMap(i => [1,3].map(j => owns(e,l+(r-l)*i/4,t+(b-t)*j/4)))
+        }
+        const named = [...document.querySelectorAll('[data-testid^=admin-department-picker], [data-testid^=quota-reset-approver], [data-testid=quota-reset-save-approvers], [data-testid=quota-reset-unmatched-representatives], [data-testid=quota-reset-department-select], [data-testid=admin-department-picker-pagination] .btn-next')]
+        const boxes = [...new Set([...named,...hints])].filter(e => e.getClientRects().length).map((e, index) => {
                 positions.set(e, index)
-                const {x,y,width,height} = e.getBoundingClientRect()
-                const id = e.classList.contains('btn-next') ? 'next' : e.dataset.testid
-                const hit = document.elementFromPoint(x+width/2,y+height/2)
+                const {left:x,top:y,right,bottom,width,height} = e.getBoundingClientRect()
+                const id = e.classList.contains('btn-next') ? 'next' : e.dataset.testid ?? 'notice-'+hints.indexOf(e)
+                const hit = owns(e,x+width/2,y+height/2)
+                const visible = shown(e)
                 const title = e.hasAttribute('title') ? e : e.querySelector('[title]')
-                details.push([id, e.getAttribute('role'), e.getAttribute('title'), title?.getAttribute('title') ?? null,
-                              e.getAttribute('aria-expanded'), e.clientWidth, e.scrollWidth, e.clientHeight, e.scrollHeight])
-                surfaces.push([id,shown(e) ? 'visible' : 'hidden',!!hit && e.contains(hit),e.getAttribute('aria-selected')])
                 // JSON evidence uses integers. Round outwards so fractional
                 // overflow cannot disappear at either viewport edge.
                 const left = Math.floor(x), top = Math.floor(y)
-                return [id, disabled(e), left, top,
-                        width ? Math.ceil(x+width)-left : 0, height ? Math.ceil(y+height)-top : 0]
+                const rect = [left, top, width ? Math.ceil(right)-left : 0, height ? Math.ceil(bottom)-top : 0]
+                const chain = clips(e)
+                const samples = fragments(e,[x,y,width,height],chain)
+                const edges = [x,y,right,bottom].map(String)
+                details.push([id, e.getAttribute('role'), e.getAttribute('title'), title?.getAttribute('title') ?? null,
+                              e.getAttribute('aria-expanded'), e.clientWidth, e.scrollWidth, e.clientHeight, e.scrollHeight,
+                              [ordinals.get(e) ?? null,chain,samples,edges]])
+                surfaces.push([id,visible ? 'visible' : 'hidden',hit,e.getAttribute('aria-selected')])
+                return [id, disabled(e), ...rect]
             })
+        if (scroller && !ports.has(scroller)) clips(popup.firstElementChild ?? popup)
+        const centre = e => {
+            if (!e || !shown(e)) return null
+            const {x,y,width,height} = e.getBoundingClientRect()
+            const a = Math.floor(x+width/2), b = Math.floor(y+height/2)
+            const on = document.elementFromPoint(a,b)
+            return width>0 && height>0 && e.contains(on) &&
+                (e === scroller || (on.closest('.el-select__wrapper') && !on.closest('[role=option],button,.el-select__clear')))
+                ? [a,b] : null
+        }
+        const focus = document.activeElement
+        const panel = !approver ? null : {
+            point:centre(approver), wheel:centre(scroller), prefix:!!approver.querySelector('.el-select__prefix'),
+            id: panelId || null, owned, expanded:chooser?.getAttribute('aria-expanded') ?? null,
+            filter:chooser?.value ?? null, selection:selection?.textContent.trim() ?? null,
+            selected:members.filter(e => e.getAttribute('aria-selected')==='true').map(e=>e.dataset.testid),
+            focus:focus===chooser ? 'input' : focus===document.body ? 'body' :
+                approver.contains(focus) ? 'inside' : 'other',
+            port:ports.get(scroller) ?? null, rows:members.map(e=>owned && popup.contains(e))
+        }
         return {
             signals: {
-                details, page_ms:Date.now(), x:scrollX, y:scrollY,
+                watch:null, details, page_ms:Date.now(), x:scrollX, y:scrollY,
                 list:list ? [list.scrollLeft, list.scrollTop, list.clientWidth, list.scrollWidth,
                     list.clientHeight, list.scrollHeight, list.getAttribute('role')] : null,
                 list_owner:list ? [list.closest('[data-testid]')?.dataset.testid ?? null, list.tagName] : null,
                 list_focus:!!list && document.activeElement === list,
                 active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
-                options:[...document.querySelectorAll('[data-testid^=admin-department-picker-option-], [data-testid=admin-department-picker-all]')].map(read),
-                members:[...document.querySelectorAll('[data-testid^=quota-reset-approver-option-]')]
-                    .map(e => [...read(e), positions.get(e) ?? null]),
+                options:options.map(read),
+                panel, members:members.map(e => [...read(e), positions.get(e) ?? null]),
+                empty:notices.flatMap((e,i) => e.dataset.testid==='admin-department-picker-empty' ? [i] : []),
                 messages:notices.map(read),
                 message_nodes:notices.map(e => [e.tagName, e.parentElement === list]),
                 loading:notices.flatMap((e, i) => e.parentElement === list && e.matches('p:not([data-testid])') ? [i] : []),
-                alerts:[...document.querySelectorAll('[role=alert]')].map(read),
-                diagnostic:id('quota-reset-unmatched-representatives') ? read(id('quota-reset-unmatched-representatives')) : null,
+                hints:hints.map(e=>positions.get(e) ?? null),
+                alerts:alerts.map(read), diagnostic:diagnostic ? read(diagnostic) : null,
                 approver:approver ? [shown(approver), !disabled(approver)] : null,
-                following:next && !next.querySelector('input, textarea, button') ? read(next) : null
+                following:following ? read(following) : null
             },
             focused: document.activeElement?.closest('[data-testid]')?.dataset.testid ?? null,
             focused_tag: document.activeElement?.tagName ?? null,
@@ -437,7 +524,66 @@ async def snapshot(page, api, name, *, emit=True):
             entry: document.querySelectorAll('[data-testid=quota-reset-department-select]').length,
             address: location.pathname,
         }
+    }"""
+
+
+async def watch_directory(page):
+    """Watch picker DOM commits in the existing sample intervals without polling or driving the UI."""
+    return await page.evaluate_handle("""() => {
+        const read = """ + SNAPSHOT + """
+        const now = () => Math.round(performance.now()*1000)
+        const picker = '[data-testid=admin-department-picker-menu]'
+        const option = '[data-testid^=admin-department-picker-option-]'
+        let slot=0, ordinal=0, changes=[], size=0, truncated=false, cut=null
+        function record(cause, removed) {
+            if (truncated) return
+            const item = {ordinal:++ordinal, at:now(), cause, removed, state:read()}
+            size += JSON.stringify(item).length
+            if (size > 8*1024*1024) truncated=true
+            else changes.push(item)
+        }
+        const near = e => e?.closest?.(picker) || e?.matches?.(picker) || e?.querySelector?.(picker)
+        function collect(batch) {
+            const removed=[]
+            let relevant=false
+            for (const change of batch) {
+                const target=change.target.parentElement
+                if (change.target.closest?.(picker) || target?.closest(picker) ||
+                    [...change.removedNodes,...change.addedNodes].some(near)) relevant=true
+                for (const node of change.removedNodes) {
+                    if (node.matches?.(option)) removed.push(node.dataset.testid)
+                    for (const row of node.querySelectorAll?.(option) ?? []) removed.push(row.dataset.testid)
+                }
+            }
+            if (relevant || removed.length) record('mutation', removed)
+        }
+        const observer = new MutationObserver(collect)
+        observer.observe(document, {subtree:true,childList:true,attributes:true,characterData:true})
+        const scroll = e => { if (e.target===document || near(e.target)) record('scroll',[]) }
+        document.addEventListener('scroll',scroll,{capture:true,passive:true})
+        return final => {
+            collect(observer.takeRecords())
+            if (Number.isInteger(final)) {
+                // A cursor, not a render wait or an extra prescribed view.
+                cut=[final,ordinal,now()]
+                return
+            }
+            const state = read()
+            state.signals.watch={slot:slot++,cursor:ordinal,at:now(),changes,truncated,cut}
+            cut=null
+            changes=[]
+            if (final) {
+                observer.disconnect()
+                document.removeEventListener('scroll',scroll,true)
+            }
+            return state
+        }
     }""")
+
+
+async def snapshot(page, api, name, *, emit=True, history=None):
+    state = (await page.evaluate(SNAPSHOT) if history is None else
+             await history.evaluate("(read,final) => read(final)", name == "deliver"))
     if not isinstance(getattr(api, "CATALOG", None), getattr(api, "Directory", ())):
         for key in ("boxes", "surfaces", "signals", "height", "section", "errorText", "selected", "fullChoices", "entry", "address"):
             state.pop(key, None)

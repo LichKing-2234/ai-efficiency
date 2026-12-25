@@ -34,6 +34,68 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                 session.trigger.click.assert_not_called()
                 session.search.fill.assert_not_called()
 
+    async def test_observe_closed_panel_uses_only_native_input_and_never_repeats(self):
+        from test_delivery_isolated_business import inspection_stream
+        for issue in ("normal", "filtered", "disabled", "held", "focus", "selection", "untrusted", "outbound"):
+            with self.subTest(issue=issue):
+                s, frames = inspection_stream(48)
+                start = frames["release-2"]
+                panels = [row for row in s.rows if row["event"] == "panel"]
+                inputs, previous = [], panels[0]["origin"]
+                for event in panels:
+                    inputs.append([{k: v for k, v in r.items() if k not in ("event", "us", "seq")}
+                                   for r in s.rows[previous:event["seq"]-1]])
+                    previous = event["seq"]
+                if issue == "untrusted":
+                    inputs[0][0]["trusted"] = False
+                elif issue == "filtered":
+                    start["signals"]["panel"]["filter"] = "existing"
+                elif issue == "disabled":
+                    start["signals"]["approver"][1] = False
+                elif issue == "selection":
+                    panels[0]["state"]["signals"]["panel"]["prefix"] = True
+                elif issue == "focus":
+                    panels[0]["state"]["signals"]["panel"]["focus"] = "other"
+                page = Mock(wait_for_function=AsyncMock(), evaluate=AsyncMock(side_effect=[e["state"] for e in panels]))
+                page.mouse.move, page.mouse.click, page.mouse.wheel = AsyncMock(), AsyncMock(), AsyncMock()
+                page.keyboard.press = AsyncMock()
+                with tempfile.TemporaryFile() as raw, patch.multiple(
+                        probe, PREPARED=True, ACTIVE=probe.Capture(raw, s.probe), CATALOG=s.cat):
+                    traffic = browser.Traffic(probe, s.probe, s.db, s.p)
+                    traffic.controls = Mock(evaluate=AsyncMock(side_effect=inputs))
+                    session = interaction.Session(page, traffic, None, s.db)
+                    probe.event("state", point="release-2", state=start)
+                    if issue == "outbound":
+                        route = Mock(abort=AsyncMock(), continue_=AsyncMock(), fetch=AsyncMock())
+                        async def unexpected(*args):
+                            await traffic.route(route)
+                        page.mouse.click.side_effect = unexpected
+                    if issue in ("selection", "focus", "untrusted", "outbound"):
+                        with self.assertRaises(RuntimeError):
+                            await session.inspect(2, start)
+                        self.assertEqual(page.mouse.click.await_count, 1)
+                        self.assertEqual(probe.ACTIVE.entries[-1]["operation"], "open")
+                        page.mouse.wheel.assert_not_called()
+                        page.keyboard.press.assert_not_called()
+                        if issue == "outbound":
+                            route.abort.assert_awaited_once()
+                            route.fetch.assert_not_called()
+                            route.continue_.assert_not_called()
+                    else:
+                        await session.inspect(0 if issue == "held" else 2, start)
+                        if issue == "normal":
+                            page.mouse.click.assert_awaited_once_with(90, 36)
+                            self.assertEqual([c.args for c in page.mouse.wheel.await_args_list], [(0, 40), (0, -40)])
+                            page.keyboard.press.assert_awaited_once_with("Escape")
+                            self.assertEqual([r["operation"] for r in probe.ACTIVE.entries if r["event"] == "panel"],
+                                             ["open", "advance", "back", "close"])
+                        else:
+                            page.mouse.click.assert_not_called()
+                            page.keyboard.press.assert_not_called()
+                            page.mouse.wheel.assert_not_called()
+                    self.assertFalse(traffic.inspecting)
+                    self.assertFalse(any(r["event"] == "service" for r in probe.ACTIVE.entries))
+
     async def test_held_generations_only_signal_after_body_receipt(self):
         for n in (13, 20, 23, 31, 49, 69, 209):
             with self.subTest(number=n):
@@ -44,6 +106,7 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
         cat = probe.Directory(SITE)
         db = cat.expected([10, 11], [1, 2, 3, 4, 5])
         page = Mock(evaluate=AsyncMock(side_effect=lambda _: state(params)), wait_for_load_state=AsyncMock())
+        page.evaluate_handle = AsyncMock(return_value=Mock(evaluate=AsyncMock(side_effect=lambda *_: state(params))))
         traffic = browser.Traffic(probe, command, db, params)
         tasks, deliveries = [], []
 

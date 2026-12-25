@@ -7,14 +7,14 @@ from delivery.common import Blocked, canonical, decode, digest, fields, fingerpr
 
 from . import frozen, interaction, predicates as rules, probe, scenarios
 from .evidence import check_capture
-from .observations import entry_identity, rows
+from .observations import edge_offsets, entry_identity, layout, rows
 
 
 ENDPOINTS = {probe.ME: "me", probe.CONFIGS: "configs", probe.CANDIDATES: "candidates",
              probe.OPTIONS: "options", probe.LEGACY: "legacy", probe.NOTIFY: "notifications",
              probe.VERSION: "version", probe.READY: "ready"}
-VIEW = ("section legacy label controls options selected members choices available candidates rows diagnostic errors error "
-        "pager next save expanded query overflow focus approver notices listbox active loading held content")
+VIEW = ("section legacy label controls options option_layout selected members choices available candidates rows diagnostic errors error "
+        "pager next save expanded query overflow focus approver notices listbox active loading held content edge_offsets empty presented inspection trail received exposure selected_member")
 COPY = {
     "placeholder": ("Select department", "选择部门"),
     "unselected": ("Department", "部门"),
@@ -23,6 +23,7 @@ COPY = {
     "loading": ("Loading...", "加载中..."),
     "load-error": ("Failed to load departments.", "加载部门失败。"),
     "candidates-error": ("Failed to load approvers. Select the department again.", "审批人加载失败，请重新选择部门。"),
+    "no-departments": ("No departments in the latest directory snapshot.", "最新组织架构快照中没有部门。"),
     "no-candidates": ("No active matched members for this department", "该部门暂无活跃且已匹配的成员"),
     "controlled-error": ("Isolated controlled failure",),
 }
@@ -76,10 +77,17 @@ def validate(kind, value):
     if kind == "view":
         fields(value, VIEW)
         return (all(type(value[name]) is list for name in
-                    ("controls", "options", "members", "choices", "available", "candidates", "rows",
+                    ("controls", "options", "option_layout", "members", "choices", "available", "candidates", "rows",
                      "errors", "focus", "notices"))
+                and len(value["options"]) == len(value["option_layout"])
+                and len(value["controls"]) == len(value["edge_offsets"]) == len(value["exposure"])
+                and value["inspection"] in ("inactive", "done", "unknown", "sampled")
+                and type(value["presented"]) is list and type(value["trail"]) is list
+                and all(len(row) == 5 and (row[0] is None or type(row[0]) is int)
+                        and all(type(flag) is bool for flag in row[1:]) for row in value["option_layout"])
                 and all(type(value[name]) is int for name in ("section", "legacy"))
-                and type(value["overflow"]) is type(value["loading"]) is bool and len(value["focus"]) == 4
+                and type(value["overflow"]) is bool and (value["loading"] is None or type(value["loading"]) is bool)
+                and len(value["focus"]) == 4
                 and type(value["held"]) is list and all(type(g) is int and g > 0 for g in value["held"])
                 and type(value["focus"][1]) is type(value["focus"][3]) is bool
                 and all(type(c) is list and len(c) == 12 and type(c[0]) is str
@@ -313,15 +321,14 @@ class Symbols:
             return candidate+(self.user(int(number)) if re.fullmatch(r"[1-9][0-9]*", number) else "unknown")
         return name
 
-    def view(self, data, held):
+    def view(self, data, held, received=()):
         signals = data["signals"]
+        geometry = layout(data)
         controls = []
-        in_view = []
-        for box, surface, details in zip(data["boxes"], data["surfaces"], signals["details"]):
+        for box, surface, details, (_, visible, _, _) in zip(
+                data["boxes"], data["surfaces"], signals["details"], geometry):
             name, disabled, x, y, w, h = box
-            _, visibility, hit, selected = surface
-            visible = visibility == "visible" and w > 0 and h > 0
-            in_view.append(visible and x < data["width"] and y < data["height"] and x+w > 0 and y+h > 0)
+            _, _, hit, selected = surface
             inside_x = 0 <= x and x+w <= data["width"]
             inside_y = 0 <= y and y+h <= data["height"]
             titles = ["matches-label" if name == interaction.TRIGGER and t and t == data["label"]
@@ -331,45 +338,81 @@ class Symbols:
         # A centre hit on a row says nothing about an overlay on the picker.
         # Use its own unique, name-bound box/surface from this evaluation.
         picker = rules.one([i for i, c in enumerate(controls) if c[0] == rules.CHOICE])
-        actionable = (picker is not None and in_view[picker] and controls[picker][1]
-                      and controls[picker][4] and signals["approver"] == [True, True])
+        actionable = picker is not None and geometry[picker][3] and signals["approver"] == [True, True]
         members = []
         for name, _, text, index in signals["members"]:
             shown = usable = False
             if index is not None:
-                item = controls[index]
-                shown = in_view[index]
-                usable = shown and item[1] and item[4] and actionable
-            members.append([self.control(name), self.displayed(text), index, shown, usable])
+                shown = geometry[index][1]
+                usable = geometry[index][3] and actionable
+            members.append([self.control(name), self.displayed(text), index, shown, usable,
+                            index is not None and controls[index][1], index is not None and controls[index][4]])
+        slots = {slot: i for i, (slot, *_) in enumerate(geometry) if slot is not None}
+        option_layout = []
+        for slot, (_, styled, _) in enumerate(signals["options"]):
+            index = slots.get(slot)
+            flags = geometry[index][1:] if index is not None else (False, False, False)
+            option_layout.append([index, styled, *flags])
         # A comparison of two observed fields must not collapse different
         # unknown strings to the same symbolic "other". Do not compare whole
         # frames or ask the custodian to predict these raw content digests.
         content = {k: fingerprint(data[k]) for k in ("label", "query", "pager", "selected", "diagnostics")}
-        content["options"] = fingerprint([[key, text] for key, shown, text in signals["options"]
-                                           if shown and key.startswith(rules.OPTION)])
+        for label, flag in (("styled", 1), ("options", 2)):
+            content[label] = fingerprint([[key, text] for (key, _, text), info in zip(signals["options"], option_layout)
+                                          if info[flag] and key.startswith(rules.OPTION)])
         for key, index in (("members", None), ("visible", 3), ("available", 4)):
             content[key] = fingerprint([[node[0], node[2]] for node, member in zip(signals["members"], members)
                                         if index is None or member[index]])
+        exposure = ["hidden" if s[1] == "hidden" else "exposed" if g[1] else "scrollable" if g[2] else
+                    "empty" if not b[4] or not b[5] else "unproven" if d[9][2] else "clipped"
+                    for b, s, d, g in zip(data["boxes"], data["surfaces"], signals["details"], geometry)]
         notices = []
         for name in ("messages", "alerts", "diagnostic", "following"):
             lines = signals[name] if name in ("messages", "alerts") else [signals[name]]
-            notices.extend([name, self.control(line[0]), line[1], self.displayed(line[2])]
-                           for line in lines if line is not None)
+            for line in lines:
+                if line is not None:
+                    slot = signals["hints"][len(notices)]
+                    shown = slot is not None and geometry[slot][1]
+                    if slot is not None and exposure[slot] == "unproven":
+                        shown = None
+                    notices.append([name, self.control(line[0]), shown, self.displayed(line[2])])
+        hints = signals["empty"]
+        empty = None
+        if hints:
+            _, styled, text = signals["messages"][hints[0]]
+            empty = [styled, notices[hints[0]][2], self.displayed(text)]
+        changes = []
+        if signals["watch"]:
+            cut = signals["watch"]["cut"]
+            for change in signals["watch"]["changes"]:
+                # The callback occurred between two reads. Do not assign an
+                # unwitnessed request state or a JS writer to that instant.
+                changes.append([change["ordinal"], change["at"], change["cause"],
+                                [self.control(k) for k in change["removed"]], self.view(change["state"], []),
+                                cut is not None and change["ordinal"] <= cut[1]])
+        panel = signals["panel"]
+        selection = panel["selection"] if panel and panel["selection"] is not None else data["selected"]
+        unread = any(row[2] is not None and exposure[row[2]] == "unproven" for row in members)
         return dict(section=data["section"], legacy=data["entry"], label=self.value(data["label"]),
-                    controls=controls, options=[[self.control(k), visible, self.displayed(text)]
-                                                for k, visible, text in signals["options"]],
+                    controls=controls, options=[[self.control(k), info[2], self.displayed(text)]
+                                                for (k, _, text), info in zip(signals["options"], option_layout)],
+                    option_layout=option_layout, edge_offsets=edge_offsets(data), empty=empty,
+                    inspection="unknown" if unread else "inactive", presented=members, trail=changes,
+                    received=list(received),
+                    exposure=exposure, selected_member=bool(panel and (panel["prefix"] or panel["selected"])),
                     members=members, choices=[m[1] for m in members if m[3]],
                     available=[m[1] for m in members if m[4]], candidates=[m[1] for m in members],
-                    selected=self.displayed(data["selected"]), rows=[self.displayed(x) for x in data["rows"]],
+                    selected=self.displayed(selection), rows=[self.displayed(x) for x in data["rows"]],
                     diagnostic=self.displayed(data["diagnostics"]), errors=[self.displayed(x) for x in data["errors"]],
                     error=self.displayed(data["errorText"]),
                     pager=None if data["pager"] is None else re.findall(r"[0-9]+", data["pager"]),
                     next=data["disabled"], save=data["save"], expanded=data["open"],
                     query=self.value(data["query"]), overflow=data["scroll"] > data["width"],
                     focus=[self.control(data["focused"]), data["focused_next"], data["focused_tag"], signals["list_focus"]],
-                    approver=signals["approver"], notices=notices, active=self.control(signals["active"]),
+                    approver=signals["approver"] if picker is None else [geometry[picker][1], controls[picker][1]],
+                    notices=notices, active=self.control(signals["active"]),
                     listbox=signals["list"][-1] if signals["list"] else None,
-                    loading=any(signals["messages"][i][1] for i in signals["loading"]), held=held, content=content)
+                    loading=rules.observed_any(notices[i][2] for i in signals["loading"]), held=held, content=content)
 
     def query(self, query):
         def parameter(k, v):
@@ -420,15 +463,47 @@ class Symbols:
 def window_frames(events):
     """Join every sample to requests already issued and not yet delivered. Not a DOM indicator."""
     generation = {r["request"]: r["index"]+1 for r in rows(events, "upstream")}
-    active = {}
+    active, received, sent = {}, [], {}
     for r in events:
         if r["event"] == "service" and r["seq"] in generation:
             active[r["seq"]] = generation[r["seq"]]
+        elif r["event"] == "release":
+            sent[r["request"]] = r["seq"]
         elif r["event"] == "delivery":
             require(active.pop(r["request"], None) == r["index"]+1, "wrong-directory-receipt")
-        elif r["event"] in ("state", "view"):
-            yield dict(frame=r["seq"], held=[[rid, g] for rid, g in active.items()])
+            received.append([r["request"], r["index"]+1, sent[r["request"]], r["seq"]])
+        elif r["event"] in ("state", "view", "panel"):
+            yield dict(frame=r["seq"], held=[[rid, g] for rid, g in active.items()], received=received[:])
     require(not active, "missing-directory-receipt")
+
+
+def presentation(frame, anchor, segments, names, cat, params):
+    """Do not union DOM across releases. Combine exposure only in the same ordered open list."""
+    index = int(anchor["point"][8:])
+    status, _ = interaction.inspection_step(params, index, cat, anchor["state"], segments)
+    if not segments:
+        if frame["inspection"] != "unknown":
+            frame["inspection"] = status
+        return
+    frame["inspection"] = "sampled"
+    visible = [e for e in segments if e["operation"] != "close"]
+    opened = ([anchor] if segments[0]["operation"] != "open" else []) + visible
+    readings = [names.view(e["state"], frame["held"]) for e in opened]
+    observed = []
+    for rows_at_index in zip(*(reading["members"] for reading in readings)):
+        first = rows_at_index[0]
+        # Each flag needs its own witness. In particular the combined
+        # availability bit was computed on one row and picker in one frame.
+        observed.append([*first[:3], *(any(m[i] for m in rows_at_index) for i in (3, 4)),
+                         *(any(m[3] and m[i] for m in rows_at_index) for i in (5, 6))])
+        if not observed[-1][3] and any(row[2] is not None and reading["exposure"][row[2]] == "unproven"
+                                       for row, reading in zip(rows_at_index, readings)):
+            frame["inspection"] = "unknown"
+    frame["presented"] = observed
+    frame["trail"] = [[e["seq"], e["operation"], e["amount"]] for e in segments]
+    for key, index in (("visible", 3), ("available", 4)):
+        frame["content"][key] = fingerprint([[row[0], row[2]] for row, flags in
+            zip(opened[0]["state"]["signals"]["members"], observed) if flags[index]])
 
 
 def project(events, params, cat):
@@ -451,15 +526,23 @@ def project(events, params, cat):
     responses = {r["request"]: r for r in rows(events, "response")}
     bodies = {r["request"]: r["body"] for r in rows(events, "body")}
     upstream = {r["request"]: r for r in rows(events, "upstream")}
-    held = {f["frame"]: [g for _, g in f["held"]] for f in window_frames(events)}
+    timeline = {f["frame"]: f for f in window_frames(events)}
+
+    def frame_for(row):
+        timing = timeline[row["seq"]]
+        return names.view(row["state"], [g for _, g in timing["held"]], timing["received"])
+
     phase = "initial"
     for r in events:
         if r["event"] in ("action", "view"):
             phase = f"{r['index']}:{r['name']}"
             if r["event"] == "view":
-                values["view/"+phase] = names.view(r["state"], held[r["seq"]])
+                values["view/"+phase] = frame_for(r)
         elif r["event"] == "state":
-            values["state/"+r["point"]] = names.view(r["state"], held[r["seq"]])
+            frame = values["state/"+r["point"]] = frame_for(r)
+            if params.get("race") == "candidate" and r["point"].startswith("release-"):
+                presentation(frame, r, [e for e in rows(events, "panel") if e["origin"] == r["seq"]],
+                             names, cat, params)
         elif r["event"] == "dom" and r["input_type"] in ("keydown", "input", "touchstart", "click"):
             values["inputs"].append([phase, r["input_type"], names.control(r["target"]), r["key"],
                                      r["trusted"], names.value(r["value"])])
@@ -525,7 +608,7 @@ def observations_for(*, definition, raw, key, result, site, facts=None):
         writes = after["data"]["ingress"][len(before["data"]["ingress"]):]
     return dict(api=api, requests=requests, replies=replies, database=db, writes=writes,
                 actions=rows(events, "action"), dom=rows(events, "dom"),
-                frames=[r for r in events if r["event"] in ("view", "state")], timeline=list(window_frames(events)),
+                frames=[r for r in events if r["event"] in ("view", "state", "panel")], timeline=list(window_frames(events)),
                 controlled=[r for r in events if r["event"] in ("upstream", "alter", "release", "delivery")])
 
 
@@ -546,6 +629,7 @@ def recompute(*, definition, raw, key, result, site, record_only=None):
         # them as an expectation or discard the underlying vector.
         return dict(actual=fingerprint(packet(definition, checks, record_only)), vector=fingerprint(result["vector"]),
                     events=sha256(raw), projection=fingerprint(values), values=values, checks=checks,
+                    unproven=sorted(k for k, v in checks.items() if v in (None, "unproven", "unknown")),
                     record_only=scope_copy(record_only), recorded={k: complete[k] for k in sorted(excluded)})
     except (ValueError, TypeError, IndexError, KeyError, AttributeError, RecursionError):
         raise Blocked("incomplete-business-observation") from None

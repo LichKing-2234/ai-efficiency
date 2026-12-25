@@ -77,6 +77,107 @@ def steps_module():
     return ui
 
 
+def panel_input(events, operation, amount, before):
+    """Only the native, witnessed action associated with this child capture."""
+    panel = before["signals"]["panel"]
+    picker = APPROVER+"select"
+    if not all(e["event"] == "dom" and e["trusted"] and
+                e["input_type"] in ("focusin", "focusout", "pointerdown", "click", "keydown", "wheel")
+                and not e["next"] for e in events):
+        return False
+    inputs = [e for e in events if not e["input_type"].startswith("focus")]
+    if not (all(e["target"] == picker for e in events if e["input_type"].startswith("focus"))
+            and all(a["at_us"] <= b["at_us"] for a, b in zip(events, events[1:]))):
+        return False
+    if operation == "open":
+        return ([e["input_type"] for e in inputs] == ["pointerdown", "click"]
+                and all(e["target"] == picker and e["key"] is None for e in inputs)
+                and inputs[0]["pointer"] == "mouse" and inputs[1]["pointer"] in (None, "mouse")
+                and [inputs[0]["x"], inputs[0]["y"]] == panel["point"] and inputs[1]["detail"] == 1
+                and (panel["focus"] == "input" or any(e["input_type"] == "focusin" and e["tag"] == "INPUT"
+                     and inputs[0]["seq"] < e["seq"] for e in events)))
+    elif operation == "close":
+        return (len(inputs) == 1 and inputs[0]["target"] == picker and inputs[0]["tag"] == "INPUT"
+                and inputs[0]["input_type"] == "keydown" and inputs[0]["key"] == "Escape"
+                and inputs[0]["pointer"] is None)
+    else:
+        return (len(inputs) == 1 and inputs[0]["input_type"] == "wheel"
+                and inputs[0]["target"] in [picker, *[row[0] for row in before["signals"]["members"]]]
+                and inputs[0]["key"] is None and inputs[0]["mode"] == 0
+                and type(inputs[0]["delta"]) is int and inputs[0]["delta"] == amount
+                and [inputs[0]["x"], inputs[0]["y"]] == panel["wheel"])
+
+
+def inspection_step(params, index, cat, anchor, segments):
+    """One deterministic read-only decision, shared by the driver and original reader."""
+    order = params["order"]
+    latest = len(order)-1
+    done, unknown, stop = ("done", 0), ("unknown", 0), ("stop", 0)
+    if (params["race"] != "candidate" or latest not in order[:order.index(index)+1]
+            or params["variants"][latest] != "ok" or anchor["signals"]["approver"] != [True, True]):
+        return "inactive", 0
+    start = anchor["signals"]["panel"]
+    if not start or start["expanded"] not in ("true", "false"):
+        return unknown
+    closed = start["expanded"] == "false"
+    if not closed and not segments and (not start["port"] or start["port"][7][3] == start["port"][4]):
+        # Reading an already open, complete list needs no input. Judge the
+        # selected department and the other product facts independently.
+        return done if start["owned"] and all(start["rows"]) else unknown
+    if (not start["id"] or start["filter"] != "" or start["prefix"] or start["selected"]
+            or start["selection"] is None or start["focus"] not in ("body", "input")
+            or anchor["label"] != cat.path(issue(params, latest, cat)[1]) or anchor["open"] == "true"):
+        return unknown
+    if closed and not segments:
+        nodes = [r for r in anchor["surfaces"] if r[0] == APPROVER+"select"]
+        return ("open", 0) if len(nodes) == 1 and nodes[0][2] and start["point"] else unknown
+
+    # A revealed list can contain a different set of *rendered* children
+    # than a dormant popup. All open samples must belong to the same list.
+    opened = segments[0]["state"] if closed else anchor
+    current = segments[-1]["state"] if segments else anchor
+    panel = current["signals"]["panel"]
+    if not panel:
+        return stop
+    if segments:
+        action = segments[-1]["operation"]
+        def identities(state):
+            return [(name, text) for name, _, text, _ in state["signals"]["members"]]
+
+        if (any(current[k] != anchor[k] for k in
+                ("address", "width", "height", "label", "query", "open", "save", "rows", "diagnostics"))
+                or any(current["signals"][k] != anchor["signals"][k] for k in ("x", "y", "approver"))
+                or any(panel[k] != start[k] for k in ("id", "filter", "selection", "selected", "prefix"))
+                or action == "close" and identities(current) and identities(current) != identities(opened)
+                or panel["focus"] != "input" or panel["expanded"] != ("false" if action == "close" else "true")):
+            return stop
+        if action == "close":
+            return done
+        if action in ("advance", "back"):
+            prior = segments[-2]["state"] if len(segments) > 1 else anchor
+            before = prior["signals"]["panel"]["port"]
+            after = panel["port"]
+            if (not before or not after or before[:7] != after[:7] or before[7][0] != after[7][0]
+                    or before[7][2:] != after[7][2:] or after[7][1] != before[7][1]+segments[-1]["amount"]
+                    or current["signals"]["members"] != opened["signals"]["members"]):
+                return stop
+    if not panel["owned"] or not all(panel["rows"]):
+        return stop if segments else unknown
+    port = panel["port"]
+    if port:
+        top, height = port[7][1], port[4]
+        bottom = port[7][3]-height
+        initial = opened["signals"]["panel"]["port"][7][1]
+        if bottom and (height <= 0 or not panel["wheel"] or not 0 <= top <= bottom or initial):
+            return stop if segments else unknown
+        returning = bool(segments and segments[-1]["operation"] == "back")
+        if not returning and top < bottom:
+            return "advance", min(height, bottom-top)
+        if top:
+            return "back", -min(height, top)
+    return ("close", 0) if closed else done
+
+
 class Session:
     def __init__(self, page, traffic, token, db):
         self.page, self.t, self.api, self.token = page, traffic, traffic.api, token
@@ -90,11 +191,12 @@ class Session:
         self.next = self.area.get_by_test_id(PICKER + "pagination").locator(".btn-next")
         self.switched = False
         self.term_start = None
+        self.history = None
         if traffic.window:
             traffic.window.source, traffic.window.token = db["source"], token
 
     async def view(self, point):
-        return await self.ui.snapshot(self.page, self.api, point)
+        return await self.ui.snapshot(self.page, self.api, point, history=self.history)
 
     async def navigate(self, destination, reload=False):
         page = self.page
@@ -141,6 +243,55 @@ class Session:
         await (await loaded.value).finished()
         await self.t.finish_bodies()
 
+    async def inspect(self, index, anchor):
+        """Keep the held replies locked through the entire same-generation observation."""
+        segments = []
+        origin = self.api.ACTIVE.seq
+        guarded = self.t.inspecting
+        self.t.inspecting = True
+        try:
+            while True:
+                op, amount = inspection_step(self.p, index, self.cat, anchor, segments)
+                self.api.check(op != "stop" and not self.t.blocked)
+                if op in ("inactive", "unknown", "done"):
+                    return
+                before = segments[-1]["state"] if segments else anchor
+                panel = before["signals"]["panel"]
+                first = self.api.ACTIVE.seq
+                try:
+                    if op == "open":
+                        await self.page.mouse.click(*panel["point"])
+                    elif op == "close":
+                        await self.page.keyboard.press("Escape")
+                    else:
+                        await self.page.mouse.move(*panel["wheel"])
+                        await self.page.mouse.wheel(0, amount)
+                    # Wait only for this input to take effect, within the existing
+                    # action deadline. Never retry, force focus, or write scrollTop.
+                    await self.page.wait_for_function("""([id,op,top]) => {
+                        const root=document.querySelector('[data-testid=quota-reset-approver-select]')
+                        const input=root?.querySelector('input[role=combobox]')
+                        if (input?.getAttribute('aria-controls') !== id) return true
+                        const list=document.getElementById(id)
+                        if (op==='close') return input.getAttribute('aria-expanded')==='false'
+                        if (op==='open') return input.getAttribute('aria-expanded')==='true' &&
+                            list?.getClientRects().length && list.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
+                        for (let p=list; p && p!==root; p=p.parentElement) {
+                            if (['auto','scroll','overlay'].includes(getComputedStyle(p).overflowY))
+                                return p.scrollTop !== top
+                        }
+                        return true
+                    }""", arg=[panel["id"], op, panel["port"][7][1] if panel["port"] else None])
+                finally:
+                    await self.t.record_controls()
+                    state = await self.ui.snapshot(self.page, self.api, op, emit=False)
+                    segment = dict(origin=origin, index=index, operation=op, amount=amount, state=state)
+                    self.api.event("panel", **segment)
+                    segments.append(segment)
+                self.api.check(panel_input(self.api.ACTIVE.entries[first:-1], op, amount, before))
+        finally:
+            self.t.inspecting = guarded
+
     async def control(self, step):
         window = self.t.window
         if step == "hold":
@@ -157,15 +308,28 @@ class Session:
             else:
                 await self.search.fill(arg)
             await window.wait("ready", i)
+            if i == 1 and self.p["race"] != "candidate":
+                self.history = await self.ui.watch_directory(self.page)
             await self.view("pending-" + str(i))
         else:
+            # All candidate GETs are already held. Keep the guard through
+            # close, between receipts, settling and the last action read.
+            if self.p["race"] == "candidate":
+                self.t.inspecting = True
             await self.view("issued")
             for i in self.p["order"]:
+                if self.history is not None:
+                    await self.history.evaluate("(mark,index) => mark(index)", i)
+                self.api.check(not self.t.blocked)
                 window.send[i].set()
                 await window.wait("done", i)
                 await self.ui.wait_for(self.api, "render", asyncio.wait_for(self.page.evaluate(
                     "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))"), 6))
-                await self.view("release-" + str(i))
+                if self.p["race"] == "candidate":
+                    await self.t.record_controls()
+                anchor = await self.view("release-" + str(i))
+                if self.p["race"] == "candidate":
+                    await self.inspect(i, anchor)
             window.active = False
             await self.ui.wait_for(self.api, "settle", self.page.wait_for_load_state("networkidle"))
             await self.view("settled")
@@ -339,7 +503,7 @@ class Session:
                 api.event("action", index=i, name=step, page_ms=await page.evaluate("Date.now()"))
                 await asyncio.wait_for(self.perform(step), 2.5 if step == "received" and self.n in (3, 4) else 6)
                 await self.t.record_controls()
-                state = await self.ui.snapshot(page, api, step, emit=False)
+                state = await self.ui.snapshot(page, api, step, emit=False, history=self.history)
                 api.event("view", index=i, name=step, state=state,
                           tick=await page.evaluate("Date.now()") if self.n in (3, 4) else None)
         finally:

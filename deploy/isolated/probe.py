@@ -583,7 +583,7 @@ def project_capture(entries, params):
         vector.update(states={point: states[point] for point in
                       ["issued", *("release-" + str(k) for k in params["order"])]})
         if "group" in params:
-            vector.update(group=params["group"], fault=params["abort"])
+            vector.update(group=params["group"], fault=params["abort"], panels=take("panel"))
     return vector
 
 

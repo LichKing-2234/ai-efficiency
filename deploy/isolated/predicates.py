@@ -72,8 +72,14 @@ def focus(frame):
     return "outside"
 
 
-def options(frame):
-    return [(k[len(OPTION):], text) for k, shown, text in frame["options"] if shown and k.startswith(OPTION)]
+def options(frame, layer="visible"):
+    result = []
+    for (k, shown, text), (_, styled, visible, scroll, usable) in zip(frame["options"], frame["option_layout"]):
+        require(shown is visible, "conflicting-department-visibility")
+        if k.startswith(OPTION) and {"dom": True, "styled": styled, "visible": visible,
+                                    "reachable": visible or scroll, "usable": usable}[layer]:
+            result.append((k[len(OPTION):], text))
+    return result
 
 
 def department(rank, source="A"):
@@ -88,10 +94,17 @@ def option_set(data, ranks, source="A"):
 
 
 def offered(frame, ranks, source="A"):
-    # A path and its own external id must be on the same visible option.
+    # A single target has to be in view. A page is not a demand to fit
+    # twenty buttons simultaneously inside the list's scrollport.
     shown = options(frame)
-    return [d for d, _ in shown] == [f"D{i}" for i in ranks] and all(
-        tokens == [department(i, source)[2], d] for i, (d, tokens) in zip(ranks, shown))
+    items = options(frame, "reachable") if len(ranks) > 1 else shown
+    expected = [(f"D{i}", [department(i, source)[2], f"D{i}"]) for i in ranks]
+    return bool(shown or not ranks) and items == expected == options(frame, "styled")
+
+
+def uncertain_options(frame):
+    return any(slot is not None and frame["exposure"][slot] == "unproven"
+               for slot, *_ in frame["option_layout"])
 
 
 def member_roles(rank, source="A"):
@@ -156,7 +169,7 @@ def generation_tags(text):
 
 def markers(frame, *, include_hidden=False):
     # A dormant option is neither the selection nor a displayed generation.
-    values = [frame["selected"], *frame["choices"]]
+    values = [frame["selected"], *frame["choices"], *[m[1] for m in frame["presented"] if m[3]]]
     if include_hidden:
         values.extend([frame["diagnostic"], *frame["candidates"]])
     else:
@@ -164,21 +177,39 @@ def markers(frame, *, include_hidden=False):
     return sorted({s for row in values if row for s in generation_tags(row)})
 
 
+def observed_any(values):
+    """An inconclusive exposure cannot establish absence."""
+    samples = list(values)
+    return True if any(samples) else None if None in samples else False
+
+
+def observed_all(samples):
+    return False if False in samples else None if None in samples else True
+
+
 def messages(frame, *names):
-    values = [t for _, _, shown, t in frame["notices"] if shown]
+    found = [shown for _, _, shown, text in frame["notices"] if text and any(word in names for word in text)]
     error = control(frame, ui.PICKER+"error")
-    if error and error[2]:
-        values.append(frame["error"])
-    return any(word in names for tokens in values if tokens for word in tokens)
+    if error and frame["error"] and any(word in names for word in frame["error"]):
+        found.append(error[2])
+    return observed_any(found)
+
+
+def empty_hint(frame):
+    hint = frame["empty"]
+    if hint and hint[0] and hint[2] == ["no-departments"]:
+        return hint[1]
+    return False
 
 
 def picker_error(frame):
-    # The picker also exposes a named error panel. An unfamiliar message
-    # inside that panel must not make an observed error disappear.
+    # A named error panel also counts when its message is unfamiliar.
     key = ui.PICKER+"error"
-    return (any(c[0] == key and c[2] for c in frame["controls"])
-            or any(k == key and shown for _, k, shown, _ in frame["notices"])
-            or messages(frame, "load-error", "controlled-error"))
+    found = [None if exposure == "unproven" else c[2]
+             for c, exposure in zip(frame["controls"], frame["exposure"]) if c[0] == key]
+    found.extend(shown for _, k, shown, _ in frame["notices"] if k == key)
+    found.append(messages(frame, "load-error", "controlled-error"))
+    return observed_any(found)
 
 
 def members_displayed(frame, roles):
@@ -194,16 +225,20 @@ def member_ids(frame, roles, position=None):
 
 
 def option_roles(frame):
-    rows = [c for c in frame["controls"] if c[0].startswith(OPTION) and c[2]]
-    return len(rows) == len(options(frame)) and all(
+    rows = [frame["controls"][i] for i, styled, *_ in frame["option_layout"]
+            if styled and frame["controls"][i][0].startswith(OPTION)]
+    return all(
         c[6] == "option" and c[5] in ("true", "false") and
-        c[8] and tokens and c[8] == tokens[0] for c, (_, tokens) in zip(rows, options(frame)))
+        c[8] and tokens and c[8] == tokens[0] for c, (_, tokens) in zip(rows, options(frame, "styled")))
 
 
 def member_set(frame, position, roles, generation):
     """Classify one ordered set, never inferring an option from the response alone."""
-    index = {"dom": None, "choices": 3, "available": 4}[position]
-    rows = [(m[0], m[1]) for m in frame["members"] if index is None or m[index]]
+    index = {"dom": None, "choices": 3, "available": 4, "enabled": 5, "hit": 6}[position]
+    if index is not None and frame["inspection"] == "unknown":
+        return "unproven"
+    source = frame["members"] if index is None else frame["presented"]
+    rows = [(m[0], m[1]) for m in source if index is None or (m[3] and m[index])]
     if not rows:
         return "empty"
     expected = [(ui.APPROVER+"option-"+role, [generation, "person:"+role, "email:"+role]
@@ -213,6 +248,99 @@ def member_set(frame, position, roles, generation):
     if len(rows) == 1 and rows[0] in expected:
         return roles[expected.index(rows[0])]
     return "other"
+
+
+def browse_history(p, values, views, facts):
+    """Evidence about observable effects, never an inference about an invisible JS write."""
+    order = p["order"]
+    pending = [values["state/pending-1"], values[views["issue-1"]], values["state/issued"]]
+    arrivals = [values[f"state/release-{i}"] for i in order]
+    tail = [values["state/settled"], values[views["deliver"]]]
+    samples = pending + arrivals + tail
+    require(all(f["held"] == [1, 2] and not f["received"] for f in pending)
+            and all([r[1]-1 for r in f["received"]] == order[:pos+1] for pos, f in enumerate(arrivals))
+            and all(not f["held"] and f["received"] == arrivals[-1]["received"] for f in tail),
+            "wrong-directory-held-window")
+    # Both bodies, their delivery order and the actual input are required.
+    # No equality of two rendered views can establish the source of either.
+    source = True
+    for i in (0, 1):
+        g = values[f"generation/{i+1}"]
+        variant = p["variants"][i]
+        source &= (g[:2] == [order.index(i)+1, variant]
+                   and page_reply([200, g[2]], *browse_page(p, i))
+                   and (g[2] == g[3] if variant == "real" else g[3] == 503))
+    _, older, _ = browse_page(p, 0)
+    _, current, _ = browse_page(p, 1)
+    old = {token for i in older for token in department(i)}
+    fresh = {token for i in current for token in department(i)}
+
+    def contains(f, tokens):
+        return any(key in tokens or tokens.intersection(text) for key, text in options(f, "styled"))
+
+    def delayed(previous, frame, differences):
+        # Only independently attributable completion of the current request
+        # can explain a change after an older delivery. A change to the input,
+        # an unexplained page number, or a new spinner is not that completion.
+        return (source and offered(frame, current) and not offered(previous, current)
+                and not frame["loading"] and not frame["empty"]
+                and differences <= {"options", "pager", "disabled", "loading", "empty"}
+                and ("pager" not in differences or frame["pager"] is None)
+                and ("disabled" not in differences or frame["next"] is None))
+
+    before = [entry[4] for entry in arrivals[order.index(0)]["trail"] if entry[5]]
+    prior = before[-1] if before else (pending[-1] if order[0] == 0 else arrivals[0])
+    condition = ("unproven" if not source or uncertain_options(prior) else "held" if order[0] == 0
+                 else "presented" if offered(prior, current) else "awaiting-paint")
+    seen = problem = lost = deferred = premature = False
+    unknown = not source
+    previous = None
+    for pos, anchor in enumerate(samples):
+        interval = [entry[3:] for entry in anchor["trail"]] + [([], anchor, False)]
+        for removed, frame, before_cut in interval:
+            # A batch drained before this release still belongs to the
+            # preceding interval, even if the next sample has both replies.
+            at = pos - int(before_cut)
+            obsolete = at == 3 if order[0] == 0 else at >= 4
+            delivered = any(row[1] == 2 for row in samples[at]["received"])
+            shown = offered(frame, current)
+            changed = bool(previous and facts["options"](frame) != facts["options"](previous))
+            error = picker_error(frame)
+            if (error or contains(frame, old)
+                    or not delivered and contains(frame, fresh)
+                    or p["race"] == "search" and frame["query"] == department(older[0])[1]):
+                problem = True
+            if error is None or empty_hint(frame) is None or frame["loading"] is None:
+                unknown = True
+            if uncertain_options(frame):
+                unknown = True
+            elif seen and not shown:
+                lost = True
+            if seen and any(k.startswith(OPTION) and k[len(OPTION):] in fresh for k in removed):
+                # A removal and reinsertion within one callback is not a
+                # measured repaint, but does preclude proving preservation.
+                unknown = True
+            if contains(frame, fresh) and (not delivered or
+                    options(frame, "styled") != [(f"D{i}", [department(i)[2], f"D{i}"]) for i in current]):
+                premature = True
+            if obsolete:
+                differences = {name for name, read in facts.items() if read(frame) != read(previous)}
+                if differences:
+                    if delivered and not seen and changed and delayed(previous, frame, differences):
+                        deferred = True
+                    else:
+                        unknown = True
+            seen |= shown
+            previous = frame
+    if not seen or facts["options"](pending[-1]) == facts["options"](tail[-1]):
+        unknown = True
+    effect = ("regressed" if lost else "conflict" if problem or premature else "unproven" if unknown
+              else "deferred" if deferred else "preserved")
+    unaffected = None if effect == "unproven" else effect in ("preserved", "deferred")
+    return dict(condition=condition, effect=effect, unaffected=unaffected,
+                visible=offered(tail[-1], current),
+                applied=bool(source and seen and not lost and not premature
+                             and facts["options"](pending[-1]) != facts["options"](tail[-1])))
 
 
 class Catalog:
@@ -436,10 +564,11 @@ class Catalog:
             kind = self.p["variants"][latest] if latest in released else "pending"
             check("target", lambda f: f["label"] == f"P{rank}", REQUIRED)
             check("approver", lambda f: f["approver"] == [True, kind == "ok"], REQUIRED)
-            check("no-selection", lambda f: not f["selected"] or f["selected"] == ["select-member"], REQUIRED)
+            check("no-selection", lambda f: not f["selected_member"]
+                  and (not f["selected"] or f["selected"] == ["select-member"]), REQUIRED)
             check("error", lambda f: messages(f, "candidates-error", "controlled-error"))
-            check("diagnostic", lambda f: bool(f["diagnostic"] and current in f["diagnostic"] and any(
-                name == "diagnostic" and shown for name, _, shown, _ in f["notices"])))
+            check("diagnostic", lambda f: observed_any(shown for name, _, shown, text in f["notices"]
+                                                      if name == "diagnostic" and text and current in text))
             roles = ()
             subsets = ("empty",)
             if kind == "ok":
@@ -452,11 +581,13 @@ class Catalog:
                 return member_set(frame(), position, roles, current)
 
             def attributable(f):
+                if f["inspection"] == "unknown":
+                    return None
                 # A dormant row may outlive a previously delivered generation,
                 # but cannot bear the mark of a still-held or failed response.
                 owners = {f"G{i+1}": {ui.APPROVER+"option-"+r for r in member_roles(CANDIDATE_RANKS[i])}
                           for i in released if self.p["variants"][i] == "ok"}
-                for name, text, *_ in f["members"]:
+                for name, text, *_ in f["members"] + f["presented"]:
                     tags = generation_tags(text)
                     if len(tags) > 1 or any(name not in owners.get(g, ()) for g in tags):
                         return False
@@ -467,10 +598,18 @@ class Catalog:
             point = key.split("/")[1]
             self.add("dom/"+point+".choices", lambda: members("dom"),
                      ("current",) if roles else ("empty",), recordable=True)
-            for subset in ("choices", "available"):
+            for subset in ("choices", "available", "enabled", "hit"):
                 self.add("presentation/"+point+"."+subset, lambda: members(subset), subsets, recordable=True)
+            self.add("presentation/"+point+".inspection", lambda: frame()["inspection"],
+                     ("inactive", "done", "sampled"), recordable=True)
+            self.add("presentation/"+point+".empty-hint", lambda: observed_any(
+                shown for name, _, shown, text in frame()["notices"]
+                if name == "following" and text == ["no-candidates"]),
+                     BOOLEAN, recordable=True)
 
             def marker(f):
+                if f["inspection"] == "unknown":
+                    return "unproven"
                 seen = markers(f)
                 if not seen:
                     return "none"
@@ -482,11 +621,12 @@ class Catalog:
             check("error", lambda f: messages(f, "load-error", "controlled-error"))
             check("query", lambda f: f["query"] == ("N999" if latest else
                   "N101" if self.p["race"] == "search" else ""))
-            check("target", lambda f: offered(f, [999]))
-            check("stale", lambda f: any(d in ("D101", "D21") for d, _ in options(f)))
+            check("target", lambda f: None if uncertain_options(f) else offered(f, [999]))
+            check("stale", lambda f: any(d in ("D101", "D21") for d, _ in options(f, "styled")))
             check("next-disabled", lambda f: f["next"] is True)
             check("next-present", lambda f: f["next"] is not None)
             check("query-present", lambda f: f["query"] is not None)
+            check("empty-hint", empty_hint)
             check("loading", lambda f: f["loading"])
 
     def race(self):
@@ -511,18 +651,27 @@ class Catalog:
                          diagnostic=lambda f: f["content"]["diagnostics"],
                          error=lambda f: messages(f, "candidates-error", "controlled-error"))
         else:
-            facts = dict(loading=lambda f: f["loading"], query=lambda f: f["content"]["query"],
+            facts = dict(loading=lambda f: f["loading"], empty=empty_hint, query=lambda f: f["content"]["query"],
                          options=lambda f: f["content"]["options"], pager=lambda f: f["content"]["pager"],
                          disabled=lambda f: f["next"],
                          error=lambda f: messages(f, "load-error", "controlled-error"))
 
         def compare(point, before, after):
+            def same(name, read):
+                pair = [read(self.v[k]) for k in (before, after)]
+                if name in ("loading", "empty", "error") and None in pair:
+                    return None
+                return pair[0] == pair[1]
+
+            def transition():
+                pair = [self.v[k]["loading"] for k in (before, after)]
+                return None if None in pair else "-".join("on" if v else "off" for v in pair)
+
             for name, read in facts.items():
-                self.add(f"change/{point}.same-{name}", lambda: read(self.v[before]) == read(self.v[after]),
+                self.add(f"change/{point}.same-{name}", lambda: same(name, read),
                          BOOLEAN, recordable=True)
             if not series:
-                self.add(f"change/{point}.loading", lambda: "-".join(
-                    "on" if self.v[key]["loading"] else "off" for key in (before, after)),
+                self.add(f"change/{point}.loading", transition,
                     ("off-off", "off-on", "on-on", "on-off"), recordable=True)
 
         # Each issue owns its pending snapshot. Issued is the last snapshot
@@ -540,7 +689,7 @@ class Catalog:
         compare("settled", points[-1], "state/settled")
         points.append("state/settled")
         if self.n == 23:
-            self.add("window/before-retry.error", lambda: any(facts["error"](self.v[k]) for k in
+            self.add("window/before-retry.error", lambda: observed_any(facts["error"](self.v[k]) for k in
                      ("state/release-0", "state/settled", "view/4:deliver")), BOOLEAN, recordable=True)
             compare("retry", "view/4:deliver", "view/5:retry")
             self.add("view/5:retry.loading", lambda: self.v["view/5:retry"]["loading"], BOOLEAN, recordable=True)
@@ -559,10 +708,10 @@ class Catalog:
                     "wrong-directory-held-window")
         if self.n in scenarios.BROWSE:
             self.browse_effects(order, facts, dict(zip(actions, views)))
-        for name in (("error",) if series else ("loading", "error")):
-            self.add("all-frames/"+name, lambda: any(facts[name](self.v[k]) for k in all_frames),
+        for name in (("error",) if series else ("loading", "error", "empty")):
+            self.add("all-frames/"+name, lambda: observed_any(facts[name](self.v[k]) for k in all_frames),
                      BOOLEAN, recordable=True)
-            self.add("window/"+name, lambda: any(facts[name](self.v[k]) for k in points),
+            self.add("window/"+name, lambda: observed_any(facts[name](self.v[k]) for k in points),
                      BOOLEAN, recordable=True)
             for i in range(len(order)):
                 def samples():
@@ -570,51 +719,17 @@ class Catalog:
                     require(captured, "missing-directory-held-frame")
                     return captured
 
-                self.add(f"window/held-{i}."+name, lambda: any(samples()), BOOLEAN, recordable=True)
-                self.add(f"window/held-{i}.throughout-"+name, lambda: all(samples()), BOOLEAN, recordable=True)
+                self.add(f"window/held-{i}."+name, lambda: observed_any(samples()), BOOLEAN, recordable=True)
+                self.add(f"window/held-{i}.throughout-"+name, lambda: observed_all(samples()), BOOLEAN, recordable=True)
 
     def browse_effects(self, order, facts, views):
-        """Compare the two response lifetimes without prescribing a particular render tick."""
-        if self.v is not None:
-            pending = [self.v["state/pending-1"], self.v[views["issue-1"]], self.v["state/issued"]]
-            arrivals = [self.v[f"state/release-{i}"] for i in order]
-            tail = [self.v["state/settled"], self.v[views["deliver"]]]
-            require(all(f["held"] == [1, 2] for f in pending) and not tail[-1]["held"],
-                    "wrong-directory-held-window")
-            samples = pending + arrivals + tail
-            # A later current delivery can legitimately replace an older view.
-            # If the obsolete response arrived last, include both final reads.
-            stale = [pending[-1], arrivals[0]] if order[0] == 0 else arrivals + tail
-            _, older, _ = browse_page(self.p, 0)
-            _, current, _ = browse_page(self.p, 1)
-
-        def contains(frame, ranks):
-            # A lone stale id or label mixed into an otherwise fresh page
-            # also matters. Do not look only for an exact, entire old page.
-            tokens = {token for i in ranks for token in department(i)}
-            return any(key in tokens or tokens.intersection(text) for key, text in options(frame))
-
-        def unaffected():
-            return (all(read(f) == read(stale[0]) for f in stale[1:] for read in facts.values())
-                    and all(not picker_error(f) and not contains(f, older)
-                            and not (2 in f["held"] and contains(f, current))
-                            and (self.p["race"] != "search" or f["query"] != department(older[0])[1])
-                            for f in samples))
-
-        def applied():
-            # No early, transient or withdrawn attribution to the current
-            # delivery. Check every witnessed sample, not just the last view.
-            seen = False
-            for frame in samples:
-                shown = offered(frame, current)
-                if (shown and 2 in frame["held"]) or (not shown and (seen or contains(frame, current))):
-                    return False
-                seen = shown
-            return seen and facts["options"](pending[-1]) != facts["options"](tail[-1])
-
-        self.add("window/obsolete.unaffected", unaffected)
-        self.add("window/latest.visible", lambda: offered(tail[-1], current))
-        self.add("window/latest.applied", applied, recordable=True)
+        result = None if self.v is None else browse_history(self.p, self.v, views, facts)
+        self.add("window/obsolete.condition", lambda: result["condition"],
+                 ("held", "presented", "awaiting-paint"), recordable=True)
+        self.add("window/obsolete.effect", lambda: result["effect"], ("preserved", "deferred"), recordable=True)
+        self.add("window/obsolete.unaffected", lambda: result["unaffected"])
+        self.add("window/latest.visible", lambda: result["visible"])
+        self.add("window/latest.applied", lambda: result["applied"], recordable=True)
 
     def browse(self, phase, step, index, source):
         n = self.n
@@ -637,6 +752,7 @@ class Catalog:
         self.add(view+".lookup", lambda: matches_query(reply(), page, term) or
                  (echo is not None and matches_query(reply(), page, term, f"D{echo}") and selected(reply(), echo)))
         self.add(view+".open", lambda: self.v[view]["expanded"] == "true", recordable=True)
+        self.add(view+".empty-hint", lambda: empty_hint(self.v[view]), BOOLEAN, recordable=True)
         if term:
             self.add(view+".term", lambda: self.v[view]["query"] == term)
         if term in ("P999", "raw999"):
@@ -672,8 +788,14 @@ class Catalog:
         def box():
             return control(self.v[key], name)
 
+        def measure(i):
+            item = box()
+            if item and i == 2 and self.v[key]["exposure"][self.v[key]["controls"].index(item)] == "unproven":
+                return None
+            return bool(item and item[i])
+
         for i, attr in ((1, "enabled"), (2, "visible"), (10, "inside-x"), (11, "inside-y"), (4, "hit")):
-            self.add(key+"/"+name+"."+attr, lambda: bool(box() and box()[i]), BOOLEAN, recordable=True)
+            self.add(key+"/"+name+"."+attr, lambda: measure(i), BOOLEAN, recordable=True)
 
     def auxiliary(self, key, step):
         def frame():
@@ -736,11 +858,14 @@ class Catalog:
                 roles = ["rep", "peer"] if n == 21 else ["rep"]
                 self.add(key+".choices", lambda: members_displayed(frame(), roles))
                 self.add(key+".available", lambda: member_ids(frame(), roles, 4), BOOLEAN, recordable=True)
+                for attr, idx in (("row-enabled", 5), ("row-hit", 6)):
+                    self.add(key+"."+attr, lambda: [m[0] for m in frame()["members"] if m[3] and m[idx]]
+                             == [ui.APPROVER+"option-"+role for role in roles], BOOLEAN, recordable=True)
             elif step in ("first", "representative", "wait-400"):
                 self.add(key+".selection", lambda: "person:rep" in (frame()["selected"] or []))
                 self.add(key+".save-enabled", lambda: frame()["save"] is False)
             elif step == "absent":
-                self.add(key+".other-page", lambda: all(d != "D999" for d, _ in options(frame())))
+                self.add(key+".other-page", lambda: all(d != "D999" for d, _ in options(frame(), "dom")))
             elif step == "key-Escape" and n == 10:
                 self.add(key+".retained", lambda: frame()["label"] == "P999")
             elif step == "key-Enter" and index == 8 and n == 28:

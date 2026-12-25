@@ -11,8 +11,9 @@ from test_delivery_isolated_catalog import model
 from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
 from isolated import actions, business, directory, field, policy, preparation, store
-from test_delivery_isolated_business import (controlled_frames, controlled_packet, controlled_reply, definition,
-                                             loading_frame, member_frame, synthetic_entry)
+from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
+                                             controlled_reply, definition, geometry, inspected_frames, loading_frame,
+                                             member_frame, move_target, synthetic_entry)
 
 
 def activation(issue):
@@ -227,7 +228,8 @@ class Reopen(unit.Offline):
                 frame["boxes"] = [[name, False, 10, 10, 20, 20]]
                 frame["surfaces"] = [[name, visibility, True, None]]
                 frame["signals"]["details"] = [[name, "button" if trigger else "option",
-                    None, None, "false" if trigger else None, 20, 20, 20, 20]]
+                    None, None, "false" if trigger else None, 20, 20, 20, 20,
+                    geometry(frame["boxes"][0], None if trigger else 0)]]
             stream.reanchor()
         self.amend_frame = amend
         job = self.job(211)
@@ -342,7 +344,10 @@ class Reopen(unit.Offline):
     def test_precommitted_cross_frame_and_usable_sets_match_the_same_original_on_reopen(self):
         for n, issue in ((13, "plain"), (14, "stale"), (13, "missing"), (30, "plain"),
                          (39, "plain"), (30, "covered"), (39, "covered"), (39, "conflict"),
-                         (30, "retained"), (39, "retained"), (39, "missing-hit")):
+                         (30, "retained"), (39, "retained"), (39, "missing-hit"),
+                         (13, "zero"), (14, "outside"), (13, "restore"), (13, "move"), (14, "partial"),
+                         (13, "bounds"), (14, "lost-history"), (48, "inspected"), (183, "inspected"),
+                         (48, "cross-release"), (48, "wrong-focus"), (48, "wheel-input")):
             with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
                     patch.object(field, "directory_step", return_value=dict(number=n)), \
                     patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
@@ -351,14 +356,29 @@ class Reopen(unit.Offline):
                 job = self.job(n)
                 step = self.rows[n-1]
                 d = business.definition_for(job.ctx.plan, step["probe"], step["parameters"])
-                spec = controlled_packet(d, compare_hits=issue not in ("retained", "missing-hit"))
+                spec = (browse_packet(d, "direct" if n == 13 and issue != "missing" else "window") if n in (13, 14)
+                        else controlled_packet(d, compare_hits=issue not in ("retained", "missing-hit")))
                 spec["record_only"]["inspector"] = self.freeze["inspector"]
                 self.freeze["retention"][n-1] = spec["record_only"]
                 expected = business.expectation(definition=d, predicates=spec)
 
                 def amend(s):
-                    frames = controlled_frames(s)
-                    if issue == "stale":
+                    frames = inspected_frames(s) if n in (48, 183) else controlled_frames(s)
+                    if issue in ("zero", "outside", "move", "partial"):
+                        move_target(frames["view:deliver"], issue)
+                    elif issue == "restore":
+                        move_target(frames["release-0"], "outside")
+                    elif issue == "bounds":
+                        frames["view:deliver"]["boxes"][0][4] = 0
+                    elif issue == "lost-history":
+                        del frames["view:deliver"]["signals"]["watch"]
+                    elif issue == "cross-release":
+                        s.row("panel")["origin"] -= 1
+                    elif issue == "wrong-focus":
+                        s.row("panel")["state"]["signals"]["panel"]["focus"] = "body"
+                    elif issue == "wheel-input":
+                        next(e for e in s.rows if e.get("input_type") == "wheel")["delta"] *= -1
+                    elif issue == "stale":
                         loading_frame(frames["release-0"])
                     elif issue == "missing":
                         del frames["release-1"]["signals"]["loading"]
@@ -371,7 +391,8 @@ class Reopen(unit.Offline):
                     s.reanchor()
 
                 self.amend_frame = amend
-                reply = field.perform(job)
+                with patch(__name__+".Stream", InspectedStream if n in (48, 183) else Stream):
+                    reply = field.perform(job)
                 facts = store.Facts(self.root, job.accepted["request"]).load()
                 field.wait(job, 1)
                 self.assertEqual(reply, field.original(job))
@@ -381,7 +402,8 @@ class Reopen(unit.Offline):
                 self.assertEqual(self.calls, [n])
                 self.assertEqual(self.audit["database"]["writes"], [])
                 self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
-                if issue in ("missing", "conflict", "missing-hit"):
+                if issue in ("missing", "conflict", "missing-hit", "bounds", "lost-history",
+                             "cross-release", "wrong-focus", "wheel-input"):
                     self.assertEqual(reply["outcome"], "unknown")
                     self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
                     continue
@@ -389,7 +411,10 @@ class Reopen(unit.Offline):
                 inspection = business.judge(definition=d, predicates=spec, frozen=expected, key=facts.key[7:],
                                             raw=facts.raw("events"), result=facts.get("response"), site=SITE)
                 self.assertEqual(inspection["actual"], reply["data"]["actual"])
-                self.assertIs(inspection["matched"], issue in ("plain", "retained"))
+                self.assertIs(inspection["matched"], issue in ("plain", "retained", "move", "partial", "inspected"))
+                if issue in ("zero", "outside", "restore", "move", "partial"):
+                    self.assertIs(inspection["checks"]["window/latest.visible"], issue not in ("zero", "outside"))
+                    self.assertIs(inspection["checks"]["window/obsolete.unaffected"], issue in ("move", "partial"))
                 self.assertEqual(inspection["checks"], facts.get("business")["checks"])
                 if issue == "covered":
                     self.assertEqual(inspection["differences"], ["presentation/release-1.available"])

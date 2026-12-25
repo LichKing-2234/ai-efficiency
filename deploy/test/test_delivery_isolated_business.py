@@ -43,6 +43,18 @@ def retain(packet, *relations):
     return dict(packet, record_only=scope, checks={k: v for k, v in packet["checks"].items() if k not in relations})
 
 
+def geometry(box, slot=None, *, clips=None, probes=None):
+    x, y, width, height = box[2:]
+    return [slot, clips or [], [True]*4 if probes is None else probes,
+            list(map(str, [x, y, x+width, y+height]))]
+
+
+def panel(expanded, count):
+    return dict(id="input-panel", owned=True, expanded="true" if expanded else "false",
+                filter="", selection="", selected=[], focus="body", port=None, rows=[True]*count,
+                point=None, wheel=None, prefix=False)
+
+
 def member_frame(s, frame, *, shown=True, hit=True, disabled=False, marker=""):
     name = ui.APPROVER+"option-"+str(s.db["people"][0])
     label = marker+"Person "+s.cat.key+"a · "+s.cat.account("a")+"@example.com · Representative"
@@ -51,16 +63,34 @@ def member_frame(s, frame, *, shown=True, hit=True, disabled=False, marker=""):
         frame["boxes"].append([target, False if button else disabled, 8, 12, 90, 18])
         frame["surfaces"].append([target, "visible" if button or shown else "hidden", button or hit, None])
         frame["signals"]["details"].append([target, "combobox" if button else "option",
-                                              None, None, None, 90, 90, 18, 18])
-    frame["signals"].update(approver=[True, True], members=[[name, shown, label, 1]])
+                                              None, None, None, 90, 90, 18, 18, geometry(frame['boxes'][-1])])
+    frame["signals"].update(approver=[True, True], panel=panel(True, 1), members=[[name, shown, label, 1]])
     frame["choices"] = [label]
     frame["fullChoices"] = [label]
     return frame
 
 
+def notice(frame, *, clips=None):
+    hints = frame["signals"]["hints"]
+    key = "notice-"+str(len(hints))
+    box = [key, False, 5, 3, 70, 18]
+    hints.append(len(frame["boxes"]))
+    frame["boxes"].append(box)
+    frame["surfaces"].append([key, "visible", True, None])
+    frame["signals"]["details"].append([key, None, None, None, None, 70, 70, 18, 18,
+                                           geometry(box, clips=clips)])
+
+
 def loading_frame(frame, visible=True):
-    frame["signals"].update(list=[0, 0, 80, 80, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"],
+    for d in frame["signals"]["details"]:
+        if d[9][0] is not None:
+            d[9][1] = [["list", "0", "0", 320, 100, "auto", "auto", [0, 0, 320, 160]]]
+    frame["signals"].update(list=[0, 0, 320, 320, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"],
                             messages=[[None, visible, "Loading..."]], message_nodes=[["P", True]], loading=[0])
+    if visible:
+        notice(frame, clips=[["list", "0", "0", 320, 100, "auto", "auto", [0, 0, 320, 160]]])
+    else:
+        frame["signals"]["hints"].append(None)
 
 
 def controlled_packet(d, *, compare_hits=True):
@@ -113,7 +143,8 @@ def departments(s, f, ranks):
         f["options"].append(text)
         f["boxes"].append([key, False, 10, 20, 200, 32])
         f["surfaces"].append([key, "visible", True, "false"])
-        f["signals"]["details"].append([key, "option", None, None, None, 200, 200, 32, 32])
+        f["signals"]["details"].append([key, "option", None, None, None, 200, 200, 32, 32,
+                                          geometry(f["boxes"][-1], len(f["signals"]["options"])-1)])
 
 
 def member(s, f, generation, person, *, hidden=False):
@@ -122,13 +153,14 @@ def member(s, f, generation, person, *, hidden=False):
     text = s.cat.marker(s.n, generation)+" Person "+s.cat.key+suffix+" · "+s.cat.account(suffix)+"@example.com"
     if person != 2:
         text += " · Representative"
+    f["signals"]["panel"]["rows"].append(True)
     f["signals"]["members"].append([key, not hidden, text, None if hidden else len(f["boxes"])])
     f["fullChoices"].append(text)
     if not hidden:
         f["choices"].append(text)
         f["boxes"].append([key, False, 10, 60+person*40, 160, 32])
         f["surfaces"].append([key, "visible", True, "false"])
-        f["signals"]["details"].append([key, "option", None, None, None, 160, 160, 32, 32])
+        f["signals"]["details"].append([key, "option", None, None, None, 160, 160, 32, 32, geometry(f["boxes"][-1])])
 
 
 def controlled_frames(s):
@@ -152,9 +184,10 @@ def controlled_frames(s):
             key = ui.APPROVER+"select"
             f["label"] = s.cat.path(4 if latest == 2 else 3)
             f["signals"]["approver"] = [True, received]
+            f["signals"]["panel"] = panel(received, 0)
             f["boxes"].append([key, not received, 10, 20, 160, 32])
             f["surfaces"].append([key, "visible", True, None])
-            f["signals"]["details"].append([key, "combobox", None, None, None, 160, 160, 32, 32])
+            f["signals"]["details"].append([key, "combobox", None, None, None, 160, 160, 32, 32, geometry(f["boxes"][-1])])
             if received:
                 for person in ([3] if latest == 2 else [1, 2]):
                     member(s, f, latest, person)
@@ -168,7 +201,418 @@ def controlled_stream(n):
     return s, controlled_frames(s)
 
 
+class InspectedStream(Stream):
+    """One native opening and two non-overlapping visible slices at the same release."""
+
+    def state(self, label):
+        super().state(label)
+        if not label.startswith("release-"):
+            return
+        i = int(label[8:])
+        order = self.p["order"]
+        if 2 not in order[:order.index(i)+1]:
+            return
+        anchor = len(self.rows)
+        picker = ui.APPROVER+"select"
+        for action, amount in (("open", 0), ("advance", 40), ("back", -40), ("close", 0)):
+            if action == "open":
+                self.dom(picker, "pointerdown")
+                self.rows[-1].update(x=90, y=36)
+                self.dom(picker, "focusin")
+                self.rows[-1].update(tag="INPUT")
+                self.dom(picker)
+            elif action == "close":
+                self.dom(picker, "keydown", "Escape")
+                self.rows[-1].update(tag="INPUT")
+            else:
+                self.dom(picker, "wheel")
+                self.rows[-1].update(x=100, y=120, delta=amount, mode=0)
+            self.emit("panel", origin=anchor, index=i, operation=action, amount=amount, state=self.snapshot())
+
+
+def inspected_frames(s):
+    frames = controlled_frames(s)
+    for segment in (r for r in s.rows if r["event"] == "panel"):
+        key = "release-"+str(segment["index"])
+        anchor = frames[key]
+        op = segment["operation"]
+        if op == "open":
+            full = deepcopy(anchor)
+            for lines in (anchor["boxes"], anchor["surfaces"], anchor["signals"]["details"]):
+                del lines[1:]
+            anchor["choices"], anchor["fullChoices"], anchor["signals"]["members"] = [], [], []
+            anchor["signals"]["panel"] = dict(panel(False, 0), point=[90, 36])
+        state = segment["state"] = deepcopy(anchor if op == "close" else full)
+        control = state["signals"]["panel"]
+        control["focus"] = "input"
+        state.update(focused=ui.APPROVER+"select", focused_tag="INPUT")
+        if op == "close":
+            continue
+        offset = int(op == "advance")*40
+        port = ["panel", "0", "100", 200, 40, "hidden", "auto", [0, offset, 200, 80]]
+        control.update(port=port, wheel=[100, 120])
+        for i in (1, 2):
+            box = state["boxes"][i]
+            box[3] = 100+(i-1)*40-offset
+            hit = box[3] == 100
+            state["surfaces"][i][2] = hit
+            state["signals"]["details"][i][9] = geometry(box, clips=[deepcopy(port)], probes=None if hit else [])
+    s.reanchor()
+    return frames
+
+
+def inspection_stream(n):
+    with patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+        s = InspectedStream(n)
+    return s, inspected_frames(s)
+
+
+def browse_packet(d, route):
+    if route == "window":
+        return controlled_packet(d)
+    packet = synthetic_packet(d)
+    record = set(business.predicates_for(definition=d)["recordable"])
+    order = d["parameters"]["order"]
+    for pos, i in enumerate(order):
+        name = f"state/release-{i}.target"
+        packet["checks"][name] = 1 in order[:pos+1]
+        record.remove(name)
+    return retain(packet, *record)
+
+
+def move_target(f, issue):
+    box = f["boxes"][0]
+    if issue == "zero":
+        box[4] = 0
+    elif issue == "outside":
+        box[3] = f["height"]+30
+    elif issue == "move":
+        box[3] += 4
+    hit = issue in ("plain", "move")
+    f["surfaces"][0][2] = hit
+    f["signals"]["details"][0][9] = geometry(box, 0, probes=None if hit else (
+        [False]*4 if issue == "obscured" else [False, True, False, False] if issue == "partial" else []))
+
+
 class Business(unit.Offline):
+    def test_delivered_target_needs_actual_exposure_on_both_frozen_paths(self):
+        for n in (13, 14):
+            for route in ("direct", "window"):
+                d = definition(n)
+                compare = self.comparison(n, browse_packet(d, route))
+                for issue in ("plain", "move", "partial", "obscured", "zero", "outside"):
+                    with self.subTest(n=n, route=route, issue=issue):
+                        s, frames = controlled_stream(n)
+                        move_target(frames["view:deliver"], issue)
+                        proof = compare(s)
+                        shown = issue in ("plain", "move", "partial")
+                        self.assertIs(proof["matched"], shown)
+                        self.assertIs(proof["checks"]["window/latest.visible"], shown)
+                        if issue == "obscured":
+                            self.assertIn("window/obsolete.unaffected", proof["unproven"])
+                        v = proof["values"]["view/4:deliver"]
+                        self.assertEqual(v["option_layout"][0][:3], [0, True, shown])
+                        self.assertIs(v["option_layout"][0][4], issue in ("plain", "move"))
+                        self.assertEqual(len(business.rules.options(v, "dom")), 1)
+                        self.assertNotEqual(proof["events"], proof["actual"])
+
+    def test_each_scrollport_is_measured_and_cannot_defeat_fixed_clipping(self):
+        s, frames = controlled_stream(13)
+        f = frames["view:open"]
+        f["signals"].update(list=[0, 0, 320, 320, 80, 800, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        for i, box in enumerate(f["boxes"]):
+            box[3] = 40*i
+            clip = ["list", "0", "0", 320, 80, "hidden", "auto", [0, 0, 320, 800]]
+            f["surfaces"][i][2] = i < 2
+            f["signals"]["details"][i][9] = geometry(box, i, clips=[clip], probes=None if i < 2 else [])
+        def project():
+            s.reanchor()
+            return read(s)["values"]["view/0:open"]
+        page = project()
+        self.assertEqual([len(business.rules.options(page, layer)) for layer in ("visible", "reachable")], [2, 20])
+        self.assertTrue(business.rules.offered(page, range(1, 21)))
+        # A non-scrollable inner clip travels with the row and remains clipped.
+        chain = f["signals"]["details"][3][9][1]
+        chain.insert(0, ["clip", "0", "0", 320, 80, "visible", "hidden", None])
+        self.assertFalse(business.rules.offered(project(), range(1, 21)))
+        chain.pop(0)
+        chain[0][-1][1] = 1
+        with self.assertRaises(Blocked):
+            project()
+        chain[0][-1][1] = 0
+        f["surfaces"][3][2] = True
+        with self.assertRaises(Blocked):
+            project()
+
+    def test_strict_subpixel_edges_and_occlusion_are_rechecked_independently(self):
+        s = Stream(27)
+        frame = next(r["state"] for r in s.rows if r.get("name") == "geometry" and r["event"] == "view")
+        departments(s, frame, [3])
+        box = frame["boxes"][0]
+        box[2], box[4] = frame["width"]-100, 101
+        details = frame["signals"]["details"][0]
+        details[9] = geometry(box, 0)
+        prefix = "view/1:geometry/first-option."
+        for excess in (".125", ".015625"):
+            details[9][3][2] = str(frame["width"])+excess
+            s.reanchor()
+            measured = read(s)
+            self.assertEqual(measured["values"]["view/1:geometry"]["edge_offsets"][0][2], "0"+excess)
+            self.assertFalse(measured["checks"][prefix+"inside-x"])
+            self.assertTrue(measured["checks"][prefix+"visible"])
+            self.assertTrue(measured["checks"][prefix+"inside-y"])
+        details[9][3][2] = str(frame["width"])
+        s.reanchor()
+        with self.assertRaisesRegex(Blocked, "conflicting-directory-edges"):
+            read(s)
+        box[4] = 100
+        s.reanchor()
+        self.assertTrue(read(s)["checks"][prefix+"inside-x"])
+        for invalid in ("NaN", "1e999", "0x1", 0, False):
+            details[9][3][0] = invalid
+            s.reanchor()
+            with self.assertRaises(Blocked):
+                read(s)
+
+    def test_browse_history_separates_delay_regression_unidentified_and_uncaptured(self):
+        for route in ("direct", "window"):
+            compare = self.comparison(13, browse_packet(definition(13), route))
+            for point in ("release-0", "settled", "view:deliver"):
+                with self.subTest(route=route, point=point):
+                    s, frames = controlled_stream(13)
+                    frame = frames[point]
+                    batch = deepcopy(frame)
+                    batch["signals"]["watch"] = None
+                    move_target(batch, "outside")
+                    watch = frame["signals"]["watch"]
+                    watch["changes"] = [dict(ordinal=1, at=watch["at"], cause="mutation", removed=[], state=batch)]
+                    for f in frames.values():
+                        other = f["signals"]["watch"]
+                        if other and other["slot"] >= watch["slot"]:
+                            other["cursor"] = 1
+                    withdrawn = compare(s)
+                    self.assertTrue(withdrawn["checks"]["window/latest.visible"])
+                    self.assertEqual(withdrawn["recorded"]["window/obsolete.effect"], "regressed")
+                    self.assertFalse(withdrawn["matched"])
+                    batch["boxes"][0] = frame["boxes"][0][:]
+                    move_target(batch, "plain")
+                    watch["changes"][0]["removed"] = [batch["boxes"][0][0]]
+                    unknown = compare(s)
+                    self.assertIsNone(unknown["checks"]["window/obsolete.unaffected"])
+                    self.assertEqual(unknown["recorded"]["window/obsolete.effect"], "unproven")
+                    self.assertFalse(unknown["matched"])
+                    watch["changes"].clear()
+                    with self.assertRaises(Blocked):
+                        compare(s)
+            s, frames = controlled_stream(13)
+            latest = frames["release-1"]
+            for group in (latest["boxes"], latest["surfaces"], latest["options"],
+                          latest["signals"]["options"], latest["signals"]["details"]):
+                group.clear()
+            delayed = compare(s)
+            self.assertTrue(delayed["checks"]["window/obsolete.unaffected"])
+            self.assertEqual(delayed["recorded"]["window/obsolete.condition"], "awaiting-paint")
+            self.assertEqual(delayed["recorded"]["window/obsolete.effect"], "deferred")
+            self.assertIs(delayed["matched"], route == "window")
+            frames["release-0"]["query"] = "unrelated"
+            self.assertIsNone(compare(s)["checks"]["window/obsolete.unaffected"])
+
+    def test_closed_panel_open_scroll_return_and_escape_are_one_release(self):
+        for n in (48, 183):
+            compare = self.comparison(n)
+            s, _ = inspection_stream(n)
+            inspected = compare(s)
+            self.assertTrue(inspected["matched"], inspected["differences"])
+            for index in s.p["order"][s.p["order"].index(2):]:
+                point = "release-"+str(index)
+                f = inspected["values"]["state/"+point]
+                self.assertEqual(f["members"], [])
+                self.assertEqual(len(f["presented"]), 2)
+                self.assertEqual([row[1] for row in f["trail"]], ["open", "advance", "back", "close"])
+                self.assertEqual(inspected["checks"]["presentation/"+point+".choices"], "current")
+                self.assertEqual(inspected["recorded"]["dom/"+point+".choices"], "empty")
+            counts = s.check()
+            self.assertEqual((counts["checkpoints"], counts["groups"], counts["states"], counts["put"]),
+                             (1, 1, 4, 0))
+            self.assertEqual((counts["release"], counts["upstream"]), (3, 3))
+
+    def test_before_release_cursor_separates_held_from_delivered_and_unknown(self):
+        d = definition(13)
+        spec = controlled_packet(d)
+        condition = "window/obsolete.condition"
+        effect = "window/obsolete.effect"
+        for key, value in ((condition, "presented"), (effect, "preserved")):
+            spec["record_only"]["relations"].remove(key)
+            spec["checks"][key] = value
+        compare = self.comparison(13, spec)
+        same_look = Stream(13)
+        controlled_frames(same_look)
+        wrong_body = compare(same_look)
+        self.assertFalse(wrong_body["matched"])
+        self.assertTrue({condition, effect, "window/obsolete.unaffected"} <= set(wrong_body["unproven"]))
+        spec["checks"][effect] = "unproven"
+        with self.assertRaises(Blocked):
+            business.expectation(definition=d, predicates=spec)
+        spec["checks"][effect] = "preserved"
+        for index in (0, 1):
+            s, frames = controlled_stream(13)
+            frame = frames["release-"+str(index)]
+            watch = frame["signals"]["watch"]
+            batch = deepcopy(frame)
+            batch["signals"]["watch"] = None
+            watch["changes"] = [dict(ordinal=1, at=watch["at"], cause="mutation", removed=[], state=batch)]
+            for f in frames.values():
+                other = f["signals"]["watch"]
+                if other and other["slot"] >= watch["slot"]:
+                    other["cursor"] = 1
+                    if other["cut"]:
+                        other["cut"][1] = 1
+            if index == 0:
+                # Delayed display of the new result, drained before the
+                # older request was released. It was already present at cut.
+                previous = frames["release-1"]
+                for group in (previous["boxes"], previous["surfaces"], previous["options"],
+                              previous["signals"]["options"], previous["signals"]["details"]):
+                    group.clear()
+            verdict = compare(s)
+            self.assertIs(verdict["matched"], index == 0)
+            if index:
+                self.assertEqual(verdict["checks"][effect], "conflict")
+            watch["cut"][1] = 0
+            later = compare(s)
+            self.assertIs(later["matched"], index == 1)
+            if not index:
+                self.assertEqual(later["checks"][effect], "deferred")
+                self.assertEqual(later["checks"][condition], "awaiting-paint")
+            for broken in (None, [1-index, 0, watch["at"]], [index, 2, watch["at"]], [index, 0, -1]):
+                watch["cut"] = broken
+                with self.assertRaises(Blocked):
+                    compare(s)
+
+    def test_panel_children_cannot_borrow_an_input_or_change_the_release(self):
+        compare = self.comparison(48)
+        for issue in ("target", "jump", "filter", "focus", "identity", "selection", "query",
+                      "panel", "end", "trust", "wheel", "owner", "step", "role", "point", "on-close"):
+            with self.subTest(issue=issue):
+                s, frames = inspection_stream(48)
+                opened, scroll, returned, closed = (r for r in s.rows if r["event"] == "panel")
+                f = scroll["state"]
+                panel_data = f["signals"]["panel"]
+                if issue == "target":
+                    f["label"] = "unrelated"
+                elif issue == "jump":
+                    scroll["amount"] += 1
+                elif issue == "filter":
+                    closed["state"]["signals"]["panel"]["filter"] = "changed"
+                elif issue == "on-close":
+                    member(s, closed["state"], 1, 1, hidden=True)
+                elif issue == "selection":
+                    panel_data["prefix"] = True
+                elif issue == "focus":
+                    f["focused_tag"] = "BUTTON"
+                elif issue == "identity":
+                    f["fullChoices"][0] = f["signals"]["members"][0][2] = "swapped"
+                elif issue == "query":
+                    frames["release-2"]["query"] = "changed"
+                elif issue == "end":
+                    closed["operation"] = "open"
+                elif issue == "panel":
+                    panel_data["id"] = "another"
+                elif issue == "trust":
+                    s.rows[opened["seq"]-2]["trusted"] = False
+                elif issue == "wheel":
+                    s.rows[scroll["seq"]-2]["target"] = ui.SAVE
+                elif issue == "owner":
+                    returned["origin"] -= 1
+                elif issue == "step":
+                    opened["index"] -= 1
+                elif issue == "point":
+                    frames["release-2"]["signals"]["panel"]["point"][1] += 1
+                else:
+                    panel_data["rows"][0] = False
+                with self.assertRaises(Blocked):
+                    compare(s)
+
+    def test_row_enabled_and_hit_are_independent_of_the_displayed_subset(self):
+        for issue in ("enabled", "disabled", "miss"):
+            s, frames = controlled_stream(30)
+            f = frames["release-1"]
+            f["boxes"][1][1] = issue == "disabled"
+            f["surfaces"][1][2] = issue != "miss"
+            s.reanchor()
+            proof = read(s)
+            key = "presentation/release-1."
+            self.assertEqual(proof["checks"][key+"choices"], "current")
+            self.assertEqual(proof["checks"][key+"enabled"], "empty" if issue == "disabled" else "current")
+            self.assertEqual(proof["checks"][key+"hit"], "empty" if issue == "miss" else "current")
+            self.assertEqual(proof["checks"][key+"available"], "current" if issue == "enabled" else "empty")
+
+    def test_unresolved_exposure_is_not_a_witness_of_an_empty_set(self):
+        s, frames = controlled_stream(30)
+        frame = frames["release-1"]
+        frame["surfaces"][1][2] = False
+        frame["signals"]["details"][1][9][2] = [False]*4
+        spec = controlled_packet(definition(30))
+        for name in ("choices", "available"):
+            spec["checks"]["presentation/release-1."+name] = "empty"
+        spec["checks"]["state/release-1.marker"] = "none"
+        observed = self.comparison(30, spec)(s)
+        self.assertFalse(observed["matched"])
+        self.assertIn("state/release-1.choices", observed["unproven"])
+        self.assertEqual(observed["values"]["state/release-1"]["inspection"], "unknown")
+
+    def test_candidate_empty_hint_is_not_an_alert_or_a_diagnostic(self):
+        s, frames = controlled_stream(30)
+        frame = frames["issued"]
+        text = "No active matched members for this department"
+        signals = frame["signals"]
+        signals["following"] = [None, True, text]
+        notice(frame)
+        def checks():
+            s.reanchor()
+            return read(s)["checks"]
+        self.assertTrue(checks()["presentation/issued.empty-hint"])
+        self.assertFalse(checks()["state/issued.error"])
+        self.assertFalse(checks()["state/issued.diagnostic"])
+        frame["surfaces"][-1][2] = False
+        signals["details"][-1][9][2] = [False]*4
+        self.assertIsNone(checks()["presentation/issued.empty-hint"])
+        signals["alerts"].append(signals["following"])
+        signals["following"] = None
+        self.assertFalse(checks()["presentation/issued.empty-hint"])
+
+    def test_empty_hint_is_measured_separately_from_loading_and_failures(self):
+        s, frames = controlled_stream(14)
+        frame = frames["issued"]
+        loading_frame(frame, visible=False)
+        key = ui.PICKER+"empty"
+        frame["signals"]["messages"].append([key, True, "No departments in the latest directory snapshot."])
+        frame["signals"]["message_nodes"].append(["P", True])
+        frame["signals"]["empty"] = [1]
+        frame["signals"]["hints"].append(len(frame["boxes"]))
+        box = [key, False, 4, 25, 200, 38]
+        clip = ["list", "0", "0", 320, 100, "auto", "auto", [0, 0, 320, 160]]
+        frame["signals"]["details"].append([key, None, None, None, None, 200, 200, 38, 38,
+                                             geometry(box, clips=[clip])])
+        frame["boxes"].append(box)
+        frame["surfaces"].append([key, "visible", True, None])
+        s.reanchor()
+        checks = read(s)["checks"]
+        self.assertTrue(checks["state/issued.empty-hint"])
+        self.assertFalse(checks["state/issued.error"])
+        self.assertFalse(checks["state/issued.loading"])
+        frame["surfaces"][-1][2] = False
+        frame["signals"]["details"][-1][9][2] = [False]*4
+        s.reanchor()
+        checks = read(s)["checks"]
+        for key in ("state/issued.empty-hint", "window/empty", "change/release-0.same-empty",
+                    "window/obsolete.unaffected"):
+            self.assertIsNone(checks[key])
+        frame["signals"]["empty"] = []
+        s.reanchor()
+        with self.assertRaises(Blocked):
+            read(s)
+
     def test_scoped_program_keeps_each_issued_and_release_sample_without_forcing_geometry(self):
         source, refs = sample.encode(sample.documents())
         inputs = dict(originals=source, references_by_name=refs)
@@ -289,12 +733,13 @@ class Business(unit.Offline):
                     loading_frame(f)
                 elif change == "error":
                     f["signals"]["alerts"].append([None, True, "Isolated controlled failure"])
+                    notice(f)
                 elif change == "panel":
                     key = ui.PICKER+"error"
                     f["errorText"] = "another failure"
                     f["boxes"].append([key, False, 0, 0, 40, 50])
                     f["surfaces"].append([key, "visible", True, None])
-                    f["signals"]["details"].append([key, None, None, None, None, 40, 40, 50, 50])
+                    f["signals"]["details"].append([key, None, None, None, None, 40, 40, 50, 50, geometry(f["boxes"][-1])])
                 elif change in ("early", "page", "mixed"):
                     departments(s, f, {"early": [999], "page": [37], "mixed": [3, 999]}[change])
                 elif change == "withdrawn":
@@ -415,6 +860,9 @@ class Business(unit.Offline):
                         f["boxes"][0][4] = 0
                     if issue == "outside":
                         f["boxes"][0][2] = f["width"]
+                    if issue in ("zero", "outside"):
+                        f["surfaces"][0][2] = False
+                        f["signals"]["details"][0][9] = geometry(f["boxes"][0], probes=[])
                     if issue == "foreign":
                         f["surfaces"][0][0] = f["surfaces"][1][0]
                     if issue == "duplicate":
@@ -827,12 +1275,17 @@ class Business(unit.Offline):
         s = Stream(13)
         frame = next(e["state"] for e in s.rows if e.get("point") == "issued")
         frame["signals"]["alerts"] = [[None, True, "Loading..."]]
+        notice(frame)
         loading_frame(s.row("view")["state"])
         s.reanchor()
         checks = read(s)["checks"]
         self.assertFalse(checks["window/loading"])
         self.assertTrue(checks["all-frames/loading"])
         self.assertFalse(checks["state/issued.next-present"])
+        frame["signals"]["alerts"] = []
+        frame["signals"]["hints"].clear()
+        for part in (frame["boxes"], frame["surfaces"], frame["signals"]["details"]):
+            part.clear()
         loading_frame(frame)
         for bad in ([], [False], [-1], [1], [0, 0]):
             frame["signals"]["loading"] = bad
@@ -866,6 +1319,7 @@ class Business(unit.Offline):
                              disabled=issue == "disabled")
                 if issue == "offscreen":
                     frame["boxes"][1][2] = frame["width"]
+                    frame["signals"]["details"][1][9] = geometry(frame["boxes"][1], probes=[])
                 elif issue == "picker-covered":
                     frame["surfaces"][0][2] = False
                 elif issue == "detached":
@@ -1005,10 +1459,12 @@ class Business(unit.Offline):
         items[0]["user_id"] = 2
         self.assertFalse(business.rules.membership(reply(), 3, generation="G1"))
         frame = dict(options=[[ui.PICKER+"option-D3", True, ["P3", "D3"]],
-                              [ui.PICKER+"option-D4", True, ["P4", "D4"]]])
+                              [ui.PICKER+"option-D4", True, ["P4", "D4"]]],
+                     option_layout=[[i, True, True, False, True] for i in (0, 1)])
         self.assertTrue(business.rules.offered(frame, [3, 4]))
         frame["options"][0][-1][0] = "P4"
         self.assertFalse(business.rules.offered(frame, [3, 4]))
+        frame["option_layout"][0][1:] = [False]*4
         frame["options"][0] = [ui.PICKER+"option-D3", False, ["P3", "D3"]]
         self.assertFalse(business.rules.offered(frame, [3, 4]))
 
@@ -1103,7 +1559,7 @@ class Business(unit.Offline):
                 view.update(boxes=[[ui.TRIGGER, False, 5, 10, 120, 28]],
                             surfaces=[[ui.TRIGGER, "visible", True, None]],
                             focused=ui.TRIGGER, focused_tag="BUTTON", open="true")
-                details = [ui.TRIGGER, "combobox", None, s.cat.path(3), "true", 120, 205, 28, 28]
+                details = [ui.TRIGGER, "combobox", None, s.cat.path(3), "true", 120, 205, 28, 28, geometry(view["boxes"][0])]
                 view["signals"].update(details=[details], list=[0, 23, 340, 340, 128, 530, "listbox"],
                                        list_owner=[ui.PICKER+"menu", "DIV"])
                 s.reanchor()
@@ -1210,7 +1666,8 @@ class Business(unit.Offline):
         s = Stream(27)
         view = next(e for e in s.rows if e.get("name") == "geometry" and e["event"] == "view")
         def observation(x, *, width=100, disabled=False, visibility="visible", hit=True):
-            view["state"]["signals"]["details"] = [[ui.TRIGGER, None, None, None, None, width, width, 20, 20]]
+            geom = geometry([ui.TRIGGER, disabled, x, 72, width, 20], probes=None if width else [])
+            view["state"]["signals"]["details"] = [[ui.TRIGGER, None, None, None, None, width, width, 20, 20, geom]]
             view["state"].update(boxes=[[ui.TRIGGER, disabled, x, 72, width, 20]],
                                  surfaces=[[ui.TRIGGER, visibility, hit, None]])
             s.reanchor()
@@ -1219,7 +1676,7 @@ class Business(unit.Offline):
         self.assertNotEqual(first["vector"], moved["vector"])
         self.assertNotEqual(first["events"], moved["events"])
         self.assertEqual(first["actual"], moved["actual"])
-        for changed in (observation(300), observation(32, width=0), observation(32, disabled=True),
+        for changed in (observation(300), observation(32, width=0, hit=False), observation(32, disabled=True),
                         observation(32, visibility="hidden"), observation(32, hit=False)):
             self.assertNotEqual(first["actual"], changed["actual"])
         view["state"]["surfaces"].clear()
@@ -1237,10 +1694,11 @@ class Business(unit.Offline):
         state = next(row["state"] for row in s.rows if row["event"] == "view" and row["name"] == "geometry")
         box = [ui.TRIGGER, False, 5, 8, 100, 22]
         state.update(boxes=[box], surfaces=[[ui.TRIGGER, "visible", True, None]])
-        state["signals"]["details"] = [[ui.TRIGGER, None, None, None, None, 100, 100, 22, 22]]
+        state["signals"]["details"] = [[ui.TRIGGER, None, None, None, None, 100, 100, 22, 22, geometry(box)]]
 
         def measure(left, top):
             box[2:4] = [left, top]
+            state["signals"]["details"][0][9] = geometry(box)
             s.reanchor()
             return business.recompute(definition=d, record_only=spec["record_only"],
                                       raw=raw(s.rows), key=s.key, result=s.result, site=s.site)
@@ -1266,7 +1724,8 @@ class Business(unit.Offline):
                 names = [ui.PICKER+"all", *(ui.PICKER+"option-"+s.cat.dept(i) for i in (21, 22))]
                 frame["boxes"] = [[k, False, 0, 40, 100, 16] for k in names]
                 frame["surfaces"] = [[k, "visible", True, None] for k in names]
-                frame["signals"]["details"] = [[k, "option", None, None, None, 100, 100, 16, 16] for k in names]
+                frame["signals"]["details"] = [[k, "option", None, None, None, 100, 100, 16, 16,
+                                                  geometry(frame["boxes"][i], i)] for i, k in enumerate(names)]
                 frame["options"] = [s.cat.path(i) for i in (21, 22)]
                 frame["signals"]["options"] = [[k, True, text]
                                                   for k, text in zip(names, ["all", *frame["options"]])]
@@ -1275,10 +1734,15 @@ class Business(unit.Offline):
                 for attr in ("inside-x", "inside-y", "visible", "enabled", "hit"):
                     self.assertIs(normal["checks"][prefix+attr], True)
                 frame["signals"]["options"].insert(1, [names[1], False, frame["options"][0]])
+                for row in frame["signals"]["details"][1:]:
+                    row[9][0] += 1
                 s.reanchor()
                 self.assertFalse(read(s)["checks"][prefix+"visible"])
                 del frame["signals"]["options"][1]
+                for row in frame["signals"]["details"][1:]:
+                    row[9][0] -= 1
                 frame["boxes"][1][1:4] = [True, -1, 40]
+                frame["signals"]["details"][1][9] = geometry(frame["boxes"][1], 1)
                 s.reanchor()
                 moved = read(s)
                 self.assertIs(moved["checks"][prefix+"inside-x"], False)
@@ -1395,8 +1859,9 @@ class Business(unit.Offline):
         name = "quota-reset-unmatched-representatives"
         frame["boxes"] = [[name, False, 10, 10, 60, 12]]
         frame["surfaces"] = [[name, "visible", True, None]]
-        frame["signals"]["details"] = [[name, None, None, None, None, 60, 60, 12, 12]]
+        frame["signals"]["details"] = [[name, None, None, None, None, 60, 60, 12, 12, geometry(frame["boxes"][0])]]
         frame["signals"]["diagnostic"] = [name, True, frame["diagnostics"]]
+        frame["signals"]["hints"] = [0]
         s.reanchor()
         measured = read(s)
         self.assertNotEqual(first["actual"], measured["actual"])

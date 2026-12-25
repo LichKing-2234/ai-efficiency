@@ -287,20 +287,45 @@ step_digest = expectation(definition=d, predicates=packet)
 - 请求按用途区分直接 API、页面、核源、扣留和放行。逐项计算查询词及页次、选中回读、外部 ID 对应的完整路径、同名区别、来源和成员归属。选中项已缓存时允许保留回显而不额外发选中查询。权限另核原始状态。
 - 每次动作有独立原件。`generation/g` 核上游、变体和到达位置。`state/pending-i`、`issued`、`release-i` 和 `settled` 关联最新已发代次和实际放行次序。旧代即使部门相同也不能代替新代，网络中断不能充当已送达的受控业务错误。
 - 13 至 20 项浏览，首次放行和最终观察各有一个 `coverage` 组。组内可直接比较对应 `state` 或 `change`，也可在执行前选定 `window/latest.applied` 覆盖两组，把没有单独业务断言的瞬时关系逐名签准仅留证。此关系从最新请求的 pending、该动作回读、issued、按实收次序的两次放行、settled 一直核到 deliver 动作回读。未收件不能出现最新结果的标识或路径。收件后展示了完整目标就不能撤回，前后可见选项内容必须有变化。每一帧和请求的归属仍须从原流重算。
-- 两种选择都必须核 `window/obsolete.unaffected` 和 `window/latest.visible`。前者在上述各采样点排除过期查询、旧结果及加载错误。过期收件与其紧前帧逐项比较查询、可见选项、分页、禁用、加载和错误。旧代最后到时，还须与 settled 和动作末帧一致。旧代先到时，新代收件可以更新结果。后者核动作末帧实际可见目标的外部 ID 与完整路径。仅末帧正确不能弥补中途的冲突。
+- 两种选择都必须核 `window/obsolete.unaffected` 和 `window/latest.visible`。前者按实收顺序、双份上游、送达正文、查询和观察窗口排查旧结果、撤回、过期查询和错误。后者核 deliver 最后一帧真实露出的完整路径与外部 ID。收件不等于渲染完成。各帧位置可以变化，不能用相邻两帧相同或最后一帧恢复替代整个窗口的证据。
 - 23 项重试须比较放行后到重试前的错误状态，另核受控失败、未扣留的重试和实回。30 至 209 项逐个 `issued` 和 `release-i` 比较目标、选择控件显示与启用、未选中、错误、诊断、候选归属和代次标记。额外阶段和整段比较不能更改 180 组 702 态分母。
 - `change/issue-i` 比较扣留开始或上次 pending 到本次 pending。`change/release-i` 从 issued 或上一个实际收件后的帧比到本次收件后的帧，按放行次序定位，`i` 仍是从 0 起的发出序号。`change/settled` 对照末次放行，`change/retry` 对照重试前后。`.same-*` 逐项比较查询、选项、分页、禁用、错误或成员与选择变化。浏览的 `.loading` 按前后组合为 `off-off off-on on-on on-off`。`signals.loading` 是本帧选择器列表内无测试标识的直接段落在 `signals.messages` 的索引，依据其实际可见性取值。其他页面提示、控件禁用或请求未完均不能代替加载提示。
 - `window/loading`、`window/error` 汇总从扣留开始到末动作的所有具名状态和动作回读中是否曾出现对应提示。`all-frames/` 下的同名关系还包括扣留前的动作回读。浏览和重试有加载提示观测，审批竞态另核审批控件和错误。`window/held-i.loading` 和 `window/held-i.throughout-loading` 分别核该代已发未送达期间是否有一帧或每帧显示加载，错误同理。每代必须有对应采样。`observations_for` 返回的 `timeline` 将每帧序号与当时的 `[请求序号,从 1 起算的代次]` 对应，投影的 `held` 保留代次。整段关系只描述实际采样点，不推断采样间隙。每次受控上游、放行、收件与原始帧仍全部必需。
 - 浏览和重试用 `.next-present`、`.query-present` 区分分页和搜索控件缺席与禁用、空值。`same-query`、`same-options`、`same-pager` 等内容变化由 `content` 中该字段的原文摘要重算，包括各选项的标识和文本。比较的是指定字段前后一致性，无需预知整个页面。两个不同的未识别文本不会因为都映射成 `other` 而被认作相同。是否存在与内容是否变化分别签准。
-- 审批候选的 `signals.members` 逐个保存 DOM 顺序、控件名、可见标志、原文及对应的零基布局下标。无框隐藏节点的下标为 null。与 `fullChoices`、有布局的 `choices`、框及表面同帧对账。投影 `members` 逐行列出控件、符号文本、下标、视口内可见和可用标志。`candidates` 为完整 DOM 列表，`choices` 为有面积、显示且与视口相交的列表。`available` 要求行与选择控件各自可见、启用且各自中心命中自身或子节点。选择控件按唯一名称定位，行按对应下标和名称定位。两处 `surfaces` 命中单独保留，遮挡产生可用性差异，错绑、缺测或歧义导致证据不足。打开审批人选择框后按 `view/i:approver.choices` 及 `.available` 核展示和可用成员。
+- 审批候选的 `signals.members` 逐个保存 DOM 顺序、控件名、可见标志、原文及对应的零基布局下标。无框隐藏节点的下标为 null。与 `fullChoices`、有布局的 `choices`、框及表面同帧对账。投影 `members` 逐行列出控件、符号文本、下标、视口内露出、可用、行启用和行中心命中标志。`candidates` 为完整 DOM 列表，`choices` 为有正面积且经视口、祖先裁切和实际命中核实的露出列表。`available` 要求行与选择控件各自可见、启用且各自中心命中自身或子节点。选择控件按唯一名称定位，行按对应下标和名称定位。两处 `surfaces` 命中单独保留，遮挡产生可用性差异，错绑、缺测或歧义导致证据不足。打开审批人选择框后按 `view/i:approver.choices` 及 `.available` 核展示和可用成员。
 - 移动端 `view/1:geometry/first-option` 与触屏或移动键盘对应动作中的 `first-option` 使用列表首个部门节点，排除“全部”，不因隐藏、禁用、越界或遮挡改取下一条。与其他具名控件同样提供 `.inside-x .inside-y .visible .enabled .hit`。按实测矩形向外取整数边界，零宽高仍为零。
 - 六个附测分开记录。编号键盘路径从真实页面用 Tab 导航，先取得可信键事件和触发器焦点变更，再按定义用按键或逐键输入。禁用快捷聚焦、脚本派发和鼠标代键盘。Enter 不一定触发点击。若产生点击，同一动作内须恰有一对先后可信的 Enter 与零计数无指针点击。`node` 是观察器按文档用 WeakMap 分配给实际目标元素的正整数。同一对的节点、非空目标名、非空标签、角色和下一页标识均须一致，不能只凭共享的分页容器名或缺失字段推定同一。触屏两项使用真实触摸输入，点击对照只在指定动作允许鼠标。
 - `.inside-x`、`.inside-y` 各自核控件边缘是否在该轴的实测视口内。选定横向关系不会替纵向指定预期。原流保留控件盒、标题、截断、列表滚动和输入焦点，不加尺寸容差。`.focus=listbox` 须有同帧列表、实际活动元素等于列表的 `signals.list_focus`，以及与焦点一致的 `signals.list_owner` 控件名和标签。列表存在、选项高亮和搜索框聚焦分别记录，不能代替实际列表焦点。
 - 同帧按文档顺序核选项名称、显示、盒、表面、文字和控件明细。隐藏节点可没有布局盒，可见节点缺盒、配对属性冲突或同一触发器展开属性不符均阻断。完整但显示错误、被遮挡或禁用的控件仍可产生业务差异。末次保存分开复核 PUT、直接 GET、数据库和刷新读回。
 
+#### 显示、滚动与实际命中
+
+[同帧读取](isolated/browser.py) 依次记录 DOM 成员、样式、原始边界、裁切链和命中。`signals.details[i][9]` 对应 `boxes[i]` 和 `surfaces[i]`，含部门节点顺序号或 null、由内到外的裁切祖先、裁切后四个象限中心是否命中自身或后代、`getBoundingClientRect()` 的 left、top、right、bottom 十进制原值字符串。保留原控件中心的独立命中。无正面积交集时没有象限读数。相矛盾的命中、测量缺项、裁切所属列表或向外取整框不符均拒绝。重算按原值交叉核对整数边界和视口，`edge_offsets` 依左上右下保留向外为正的差值。横纵分别严格判定，亚像素越界也不舍入放过。
+
+[布局复核](isolated/observations.py) 从实测视口逐层扣除各轴裁切。`exposure` 依次区分样式隐藏、零面积、被裁掉、列表内可滚动到、相交但尚未证实露出和实际露出。中心未命中时，仍可由同帧局部命中证明露出。所有采样点未命中不能证明完全不可见。只有所属列表的真实可滚动轴和实测余量能提供滚动范围，不能跨越另一层固定裁切。
+
+[options](isolated/predicates.py) 的 `dom styled visible reachable usable` 分别返回全部、样式显示、有露出证据、露出或按列表尺寸可达、启用且中心命中的部门行。`option_layout` 保留对应下标和各项布尔值。单一目标须在本帧露出，整页还核至少有实际展示、其余行有对应可达范围及全部有序身份和路径。可达范围不证明实际滚到过，也不要求所有行同时在屏。移动端仍按首个部门节点取证。样式显示、DOM 存在、命中、启用分别留存。
+
+`signals.hints` 将提示与同帧几何读数绑定。部门空结果读列表内独立具名段落，审批候选空结果读选择框紧邻的非告警文案。`.empty-hint`、加载、错误和诊断分别核准。提示未能确证露出时，不能据此证明相应提示从未出现，也不能把两次未证比较为相同。
+
+#### 浏览窗口的时序证据
+
+[watch_directory](isolated/browser.py) 从最新请求已扣留到 deliver 末帧被动记录部门菜单的 DOM 变化批次和相关滚动。没有新业务动作、等待时长或固定帧数。原 `signals.watch` 含观察点、连续游标、单调时刻、截断标志和各批原态。每次放行前只清点已观察到的变化，`cut` 为发出下标、此前最后批次号和浏览器时刻。重算核游标顺序、时刻和放行代次，丢批、截断或无法对账即阻断。`trail` 记录批次、时刻、来源、被移除的选项、该批投影和是否在此次放行前。`received` 按实收顺序列出请求号、代次、放行和收件事件号。批次本身不冒充独立收件。
+
+- `window/obsolete.condition` 区分新请求仍被扣留（`held`）、已送达并展示（`presented`）和已送达但展示待证（`awaiting-paint`）。`window/obsolete.effect` 可分别预先比较原有展示受到保护（`preserved`）和新代有独立来源的延迟呈现（`deferred`）。仅后者可解释与新代完整结果相符、没有独立冲突的加载收尾和分页消失。两项可事前单列留证，不能代替两个必判关系。
+- 目击已展示的新结果撤回时记 `regressed`，即使随后恢复也保留差异。旧结果或提前出现的新结果等冲突记 `conflict`。只有相同外观却缺乏对应来源、同批移除后恢复未见中间画面、无法解释的变化或未证露出，均不得推出无影响。`unproven` 和 null 不能编译为合格预期。结论只及实际收件和记录到的现象，不证明具体 JavaScript 写入者、不可见的同值写入或未采到的瞬间。
+
+#### 同次收件内的候选观察
+
+[inspection_step](isolated/interaction.py) 在 30 至 209 的原放行观察点先留原态。只有当前目标代的成功响应已送达、控件显示且启用，才考虑查看。尚被扣留、失败、诊断或禁用时不点击。已展开且无滚动需要时直接读取。其他情形先核菜单归属、实际目标、空筛选、无选择或前缀、焦点和前置状态，收起时还须有控件自身安全命中。不能确认时记未证，不用网络正文代替候选。
+
+需要展开时，在原六秒动作边界内经真实指针打开一次。只对同一滚动容器按实际高度和剩余距离用滚轮分段查看并返回原滚动位置。仅本次打开的菜单用 Escape 收起。每次 `panel` 绑定原 `state/release-i` 的事件号、代次下标、操作、位移、可信原生输入及操作后完整快照。原已展开列表保持展开。允许原焦点由文档进入本选择器输入框，焦点事件与实际目标分别留证。禁止直接设焦点、清空已有筛选、键入、选择或强写滚动位置。核对部门、已有选择、筛选、视口、滚动归属、列表顺序及下次放行前提。副作用、超时、失联或新增请求均保留现状并停止，不能通过还原应用状态、重发、补段或另取一轮修补。
+
+[inspections](isolated/observations.py) 重开仍核同一操作链。[presentation](isolated/business.py) 只汇合同一次收件、同一展开列表、相同身份和顺序各行有实证的展示。行与选择框的联合可用性必须在同一个视图成立，不拼接不同帧的命中。`presentation/<点>.enabled` 与 `.hit` 分别核展示行的启用与中心命中，普通打开动作有 `.row-enabled`、`.row-hit`。`.inspection` 区分不需操作、原态已足够和有分段证据的情况。子操作既不增加检查点也不替代原 180 组 702 态和 6 项附测。保存仍仅限绿色末次唯一显式提交和四处回读。
+
 #### 审批候选的比较范围
 
-每个固定点分别有一个覆盖组 `[dom/<点>.choices, presentation/<点>.choices]`。前者比较全部 DOM 成员及其代次，后者比较可见成员。二者可同时比较，也可经独立事前签准将其中一个仅留证。每组须至少比较一个。`presentation/<点>.available` 单列可用集合，不能单独替代该组。三者都从同一帧的有序原件计算。各点可选值以 `predicates_for` 为准。
+每个固定点分别有一个覆盖组 `[dom/<点>.choices, presentation/<点>.choices]`。前者比较全部 DOM 成员及其代次，后者比较可见成员。二者可同时比较，也可经独立事前签准将其中一个仅留证。每组须至少比较一个。`presentation/<点>.available` 单列可用集合，不能单独替代该组。DOM 按原态计算，展示与可用按同一观察点的有序原件重算。各点可选值以 `predicates_for` 为准。
 
 | 比较项 | 重算依据 |
 |---|---|
@@ -308,7 +333,7 @@ step_digest = expectation(definition=d, predicates=packet)
 | `presentation/<点>.choices` 和 `.available` | `empty` 表示该集合实测为空，`current` 表示本代完整有序集合。两人集合还可分别绑定仅有 `rep` 或仅有 `peer`。错人、错序、错代的 `other` 不可编作预期。 |
 | `state/<点>.choices` 和 `.marker` | 两项始终比较。带代次的行须属于该点已经交付的对应成功代次和成员。显示行即使被挡或禁用也须核对本代角色、标识、展示名、邮箱及代表位。标记从选中内容、可见诊断和可见行重算。正常收件后可事前区分展示了本代标记与无展示标记，隐藏行不证明已展示。上游和送达正文中的代次与成员仍另行必核。 |
 
-例如某点仅要求展示及控件启用时，可将 `dom/<点>.choices`、`presentation/<点>.available` 同时逐名列入已签准的 `record_only.relations`，保留 `presentation/<点>.choices` 和必判关系。是否比较每段的 `.same-members`、`.same-visible`、`.same-available` 也分别事前绑定。未比较的值仍在 `recorded` 中，原件及投影有独立摘要。缺失的几何证据不能以签准范围豁免。合成示例见 [controlled_packet 和比较测试](test/test_delivery_isolated_business.py) 及[重开复算](test/test_delivery_isolated_session.py)。
+例如某点仅要求展示及控件启用时，可将 `dom/<点>.choices`、`presentation/<点>.available` 同时逐名列入已签准的 `record_only.relations`，保留 `presentation/<点>.choices` 和必判关系。是否比较每段的 `.same-members`、`.same-visible`、`.same-available` 也分别事前绑定。未比较的值仍在 `recorded` 中，原件及投影有独立摘要。缺失的几何证据不能以签准范围豁免。两种浏览路径的匿名例见 `browse_packet`，分段观察见 `inspection_stream`。合成示例见 [controlled_packet 和比较测试](test/test_delivery_isolated_business.py) 及[重开复算](test/test_delivery_isolated_session.py)。
 
 #### 观测投影与复核
 
@@ -325,7 +350,7 @@ step_digest = expectation(definition=d, predicates=packet)
 
 角色和标识按 [Symbols](isolated/business.py) 映射。来源是 `A B`，用户是 `rep peer second other admin`，部门按排序位生成 `D`、`P`、`N`、`raw` 和 `altP`、`altN`。同名保留不同外部 ID 和完整路径。根名与自身路径相同，归入路径。成员、邮箱与生成标记有独立标识。对照公开语言资源区分占位、空态、加载、候选失败、受控错误与代表标记。原文另存，无法识别的文本只归为 `other`，不能据此证明某个指定文案或未绑定控件符合要求。
 
-核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name, record_only=approved_scope)`。先校验单份完整事件、实际动作和回包，再重算全体关系。返回 `actual checks record_only recorded vector events projection values`。`actual` 按上述同一算法使用实际比较值，`recorded` 另存只留证关系的实际值。`vector`、`events` 和 `projection` 分别是完整向量、逐行原流字节和诊断投影 `values` 的摘要。首次封存在 `business` 原件。重开、前序核查、红绿与恢复对照均按本项原先冻结的范围从原流再算。手工传给复算函数的范围不能变更已受理的绑定。
+核验方在同版受信加载后调用 `recompute(definition=d, raw=events_bytes, key=request_key, result=response, site=local_name, record_only=approved_scope)`。先校验单份完整事件、实际动作和回包，再重算全体关系。返回 `actual checks record_only recorded unproven vector events projection values`。`unproven` 单列比较中尚未确证的关系，不能据此匹配合格预期。`actual` 按上述同一算法使用实际比较值，`recorded` 另存只留证关系的实际值。`vector`、`events` 和 `projection` 分别是完整向量、逐行原流字节和诊断投影 `values` 的摘要。首次封存在 `business` 原件。重开、前序核查、红绿与恢复对照均按本项原先冻结的范围从原流再算。手工传给复算函数的范围不能变更已受理的绑定。
 
 独立核验方另可调用 `judge(definition=d, predicates=packet, frozen=anchored_digest, raw=events_bytes, key=request_key, result=response, site=local_name)`。它先核判据包与原先受理的摘要一致，从原流重算上述各项，另给出 `frozen matched differences`。差异按关系名列出。调用者须从先前独立保管的原件取得摘要、请求、角色和现场身份，不能以自报摘要证明预先冻结。实测端不读取判据包。原控制器继续按已冻结摘要结算，完整业务偏差记失败，来源冲突、未确认、缺证、越权保持未知或阻断。不可重发、拼接或用事后预期补测。
 

@@ -29,6 +29,8 @@ def _page_events(probe, params):
             kinds.add("redacted")
         if "variants" in params:
             kinds.update(("upstream", "alter", "release", "delivery"))
+            if params["race"] == "candidate":
+                kinds.add("panel")
         if probe == "browser.save":
             kinds.update(("refresh", "intent", "interaction", "write-upstream", "put-response"))
         return kinds
