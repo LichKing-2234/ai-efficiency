@@ -38,6 +38,76 @@ Template Group, optional Migration Source Group, and every existing Target are
 independent IDs. Each must exist on the selected Provider and Platform. Template
 and Migration Source are never implicitly interchangeable.
 
+## Tree workbench
+
+The administrator page opens the tree workbench by default. `?view=list`
+selects the list. Tree edits and pending transfers stay in the browser until
+review. The tree defaults to preview mode, which blocks applying changes and
+retrying failed operations. The administrator can explicitly select
+`?safe=0` for the confirmation workflow. Server authorization and relationship
+checks apply independently of that browser setting.
+
+Leaving the page aborts in-flight workbench Preview, Replan, and tree
+prefetch requests. When the plan review invalidates a foreground preview it
+also aborts that request. Prefetches for other mappings can still finish
+while the workbench is open. Draft edits wait for the selected mapping to
+load, and a failed selection returns to the current draft. A confirmed
+batch proceeds with its reviewed writes and required preflight reads even
+when the operator selects another mapping or leaves the page. A queued
+selection uses the refreshed mapping after the batch. If the post-write
+mapping read fails, the workbench keeps the draft locked and offers a refresh
+from the latest baseline before edits can resume. A confirmed tree batch
+closes the independent account editor when it affects that mapping. The editor
+initializes from the current unlocked mapping, treats a null desired account
+list as empty, and saves only against the same baseline. Closing discards
+outstanding searches for that draft. If the Execute response times out, the
+workbench requires a fresh mapping read before allowing account edits again.
+
+The tree requests `GET /admin/relay-planning/mappings?summary=true` for the
+local index. The summary starts a background warm-up of provider facts.
+The tree keeps the same all-Provider scope across summaries, retries and
+refreshes. The Provider selected in a form does not filter the tree. If the
+detail collection is unavailable, the local index stays visible with a retry.
+An incomplete collection of Account pools cannot establish the total count.
+
+The tree header and inspector distinguish two counts. **方案账号** counts
+saved assignments for initialized Targets and uses reviewed draft Accounts
+while a plan is open. **Relay 关联** counts the latest observed same-Platform
+bindings, including unschedulable Accounts. The inspector sums bindings across
+Targets, so a shared Account counts once for each binding. New Targets have
+no upstream count. Missing facts show a pending or unavailable state. A
+verified empty pool has a count of zero. Expanding an inactive Target shows
+its upstream list. Opening the plan shows a loading message until the plan's
+list is available. A pending transfer is labeled separately.
+
+Only the first visible active OpenAI mapping warms a plan on initial load.
+A 180 ms hover can request another plan, with at most two background reads
+in flight. Direct selection does not wait for the hover timer. It reuses a
+matching in-flight prefetch and validates the mapping before installing the
+result. A changed mapping cannot supersede the active draft in this way.
+Manual refresh discards speculative results, including when Relay changed
+without advancing the local baseline revision. A newer saved revision reloads
+an untouched open plan. When that revision conflicts with local edits,
+the workbench preserves the draft and blocks application until the operator
+explicitly discards the local edits and reloads. A canceled discard leaves the
+draft intact. Confirmed writes keep their own post-write reconciliation.
+
+The admin-only `GET /admin/relay-planning/week-usage` keeps its existing
+Relay-ID keys for callers that omit `key_by`. The tree opts into
+`key_by=user_id` and requires the response to echo that value. The service
+joins the observations to local user IDs and reports only the range cost
+for the seven UTC dates ending today. A missing range stays unknown. An
+observed zero is displayed as zero. The tree only displays a group sum
+when every displayed member has an observation. These advisory amounts
+stay outside reviewed mutation requests.
+
+The page shares an in-flight weekly read and reuses a successful nonempty
+response for up to ten seconds from request start, within one Provider and
+UTC date. Explicit refresh bypasses reuse. Health, quota and capacity reads
+start independently when a plan opens. At most three group capacity reads
+run concurrently. Changing plans or leaving the page cancels superseded
+monitoring reads. Incomplete observations never establish a group total.
+
 ## Initial Preview
 
 An initial Preview selects Provider, department, Platform, Template Group,
@@ -702,15 +772,41 @@ Preview/Replan use one request-scoped provider-wide identity/subscription
 snapshot for candidate validation, Managed Mapping Member and Relay-only
 unmanaged membership, effects, retry, and fingerprint construction. Group and
 Account collections load once; each relevant user's API Keys load at most once.
-Directory facts are resolved once per mapping-list request. These facts are
-discarded after the request and are not cross-request authorization or
-relationship caches.
+Directory facts are resolved once per mapping-list request. Provider Group,
+relationship, and Account facts are reconstructible upstream snapshots and may
+be served from a cross-request read cache (5 minutes for Groups, 2 minutes for
+relationships and Accounts). An explicit `refresh=true` mapping-list request
+invalidates those facts before reading. The mapping list and Preview/Replan may use that
+cache; confirmation and execution force fresh upstream reads, validate the
+relationship fingerprint, and invalidate the cached facts after writes. Cached
+facts never authorize a write.
 
-The mapping list begins Provider Group, relationship, Account, and Directory
+The full mapping list begins Provider Group, relationship, Account, and Directory
 reads concurrently; upstream read count scales with Relay pagination and
 Provider/Platform count, not managed-mapping count. Provider-wide usage that
 feeds only the global Token rank remains advisory and may use a valid Team Usage
-prewarm full hit. Per-candidate Platform-scoped cost, Token totals, request
+prewarm full hit. When the Provider exposes per-user Group usage, Preview reads
+global usage concurrently with bounded candidate workers. Each candidate may
+start its Group usage and hourly trend reads once its own relationships and the
+global usage are ready. All candidates use the UTC instant captured after the
+global read and ranking for those windows. Providers without Group usage use
+global usage for candidate costs and load it before building candidates.
+Execution loads global usage before reading candidate relationships live.
+The read-only tree requests the optional `omit_global_rank` projection on
+Replan. For an active Mapping without an active Relationship Operation and with
+per-user Group usage, Replan skips the provider-wide stats and trend used only
+for the list's Token rank, and marks the response `global_rank_omitted`. It
+captures one UTC time after selecting the candidates and before building their
+relationships or usage. All scoped costs, including unmanaged members, use its
+30-day date window and hourly peaks apply its completed-hour cutoff. The tree
+uses this projection only in its read-only workbench and keeps its prefetch
+separate from the complete review. A resolved prefetch is reusable only while
+its mapping revision and eligibility still match. List, execution and retry
+still use complete plans. Providers without per-user Group usage retain the aggregate usage read
+needed for candidate costs. Mappings with ongoing operations keep their existing
+review path.
+
+Per-candidate Platform-scoped cost, Token totals, request
 counts, and the peak-hour request rate use the Provider's per-user Group usage
 and hourly trend reads, add one bounded read per candidate inside the existing
 candidate worker fan-out, and never change relationship authority or the

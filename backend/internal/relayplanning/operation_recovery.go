@@ -91,6 +91,9 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 		_ = s.blockRecovery(ctx, operation.ID, attempt.ID, step.ID, blocker)
 		return nil, blocker
 	}
+	// Recovery converges Relay relationships and Accounts; cached provider facts
+	// are stale even when a later step fails after an earlier write succeeded.
+	defer s.invalidateProviderFacts(ctx, operation.ProviderID, operation.Platform)
 	for _, step := range steps {
 		if err := s.convergeRecoveryStep(ctx, provider, step, req.Direction, operation.Platform); err != nil {
 			var blocker *ExternalRecoveryBlockerError

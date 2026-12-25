@@ -152,8 +152,9 @@ export interface OpsMonitoringProxyTestParams {
   force?: boolean
 }
 
-export function getOpsMonitoringGroups(params: OpsMonitoringGroupsParams) {
+export function getOpsMonitoringGroups(params: OpsMonitoringGroupsParams, signal?: AbortSignal) {
   return client.get<ApiResponse<OpsMonitoringGroupsData>>('/admin/ops-monitoring/groups', {
+    ...(signal && { signal }),
     params: {
       provider_id: params.provider_id,
       window: params.window,
@@ -164,8 +165,8 @@ export function getOpsMonitoringGroups(params: OpsMonitoringGroupsParams) {
   })
 }
 
-export function getOpsMonitoringGroupAccounts(groupId: number, params: { provider_id: number }) {
-  return client.get<ApiResponse<OpsMonitoringAccountsData>>(`/admin/ops-monitoring/groups/${groupId}/accounts`, { params })
+export function getOpsMonitoringGroupAccounts(groupId: number, params: { provider_id: number }, signal?: AbortSignal) {
+  return client.get<ApiResponse<OpsMonitoringAccountsData>>(`/admin/ops-monitoring/groups/${groupId}/accounts`, { params, ...(signal && { signal }) })
 }
 
 /**

@@ -308,6 +308,76 @@ This path-based decision prevents proxy host or scheme rewriting from creating
 a same-route redirect loop. Approval and device verification remain protected
 API operations even though the browser entry pages themselves are public.
 
+## Tibo Quota service identity
+
+The server registers `POST /api/v1/identity/wecom/resolve` only on a dedicated
+TLS listener when `tibo_identity.enabled` is true. The listener address is an
+explicit loopback or private IP and a port distinct from public HTTP and
+metrics. Startup with the flag enabled requires a usable TLS certificate and
+key, the trust and credential mounts below, a fixed tenant, Bot and issuer,
+and a configured directory source and snapshot age. Startup exits if the
+enabled listener cannot be configured or bound. The listener uses a separate,
+bounded pool with the existing PostgreSQL identity and requires a UTF8
+database. The private lookup adds no schema requirement. The listener drains on the
+same shutdown signal as the other AE listeners. TLS key pairs are loaded at
+start and rotated by restarting the configured instance.
+
+The `tibo_identity` block accepts `listen_address`, `tls_cert_file`,
+`tls_key_file`, `tenant`, `bot_id`, `issuer`, `bearer_file`, `jwks_file`,
+`jwks_valid_until` (an RFC3339 timestamp), `directory_source_id`,
+`snapshot_max_age_seconds`, and the optional IANA `usage_timezone`.
+Matching `AE_TIBO_IDENTITY_*` variables can supply these settings through the
+normal config loader. Private deployment still requires an approved access
+policy, trust projection and workload credentials.
+
+Tibo Quota authenticates with a dedicated Bearer credential scoped to this
+route, one tenant and one Bot. The private ingress and managed secret mount
+must restrict access to the authorized service. The handler reads the
+current mounted credential for every request so removal or atomic replacement
+revokes the old value. A separate, trusted StaticSpaces signer attests that the
+email came from current same-enterprise callback conversion and a unique,
+active Authentik directory match independently confirmed by exact email
+lookup. Signing authorization belongs to that workload. Quota forwards the
+assertion under its own credential.
+
+The compact JWT profile requires header `typ=ae-tibo-wecom-identity+jwt`,
+`alg=RS256` and one `kid`. It requires the configured `iss`, the single
+`aud=ae-tibo-wecom-identity`, integer Unix `iat` and `exp`, and
+`jti`, `tenant`, `bot_id`, `userid`, `email` and `callback_ref`.
+The issuer assigns `jti` per proof. `callback_ref` is an opaque stable
+reference derived from the authenticated WeCom message ID, tenant, Bot and
+fixed version domain. The signer issues once within 60 seconds of first
+trusted receipt of that callback. The proof lifetime is capped at 60 seconds
+with zero verifier clock leeway. AE matches tenant and userid to the request,
+and tenant and Bot to fixed service configuration.
+
+Verification reads only the preconfigured managed public JWKS. Each usable key
+has a unique `kid`, `use=sig` and `alg=RS256`. Each trust projection has
+an independently configured deadline. Atomic publication can overlap two
+keys during rotation. Removal revokes a key for subsequent requests. Keep
+the prior key only through its last valid proof, or remove it immediately on
+revocation. Expired or unreadable trust material fails closed. These choices
+follow [JWT](https://www.rfc-editor.org/rfc/rfc7519.html),
+[JWK](https://www.rfc-editor.org/rfc/rfc7517.html) and
+[JWT Best Current Practices](https://www.rfc-editor.org/rfc/rfc8725.html).
+
+The first valid proof atomically reserves a hashed tenant, Bot and callback
+reference in shared Auth State Redis before the account lookup. The marker
+persists for 125 seconds, covering the maximum reissue window, assertion
+lifetime and five seconds of deployment clock-skew budget. All replicas
+must use the same namespace and preserve markers over that interval.
+Redis errors and duplicate reservations deny access. A reissue carries the
+same reference even when its `jti` changes. Each replica admits up to two
+concurrent private lookups without queuing and limits new lookups to four
+per second with a burst of two. Saturation fails as `503 unavailable` before
+reserving the callback. The service returns
+`Cache-Control: no-store` without issuing an AE session or opening a Relay
+session. Optional usage requests return an unavailable status after successful
+identity verification. Credentials, assertions,
+identity fields and bodies must be absent from application, proxy and tracing logs.
+See the [Directory Sync contract](directory-sync.md#tibo-account-reconciliation)
+for account checks and results.
+
 ## Current Limitations
 
 - Interactive login completion requires the shared auth state store. Flows

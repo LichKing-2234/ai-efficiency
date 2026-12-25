@@ -120,6 +120,52 @@ Removing only one duplicate declaration does not remove the effective
 relationship. Shared readers return ordinary domain facts and keep Ent/query
 details inside the Directory facts module.
 
+## Tibo account reconciliation
+
+The optional private Tibo Quota handler accepts one `tenant`, one converted
+`userid`, one `identity_assertion` and an optional boolean `include_usage`. Only the
+[verified StaticSpaces assertion](auth-and-oauth.md#tibo-quota-service-identity)
+can supply the email. AE pins the enabled full-company source and uses the
+current successful snapshot. A newer apply, stale or incomplete data, or a
+snapshot with warnings or invalid member rows causes the lookup to fail closed.
+
+In one read-only repeatable-read transaction, AE selects the current member
+by the snapshot's canonical email and verifies its active status. The AE
+account must match the signed email byte for byte and agree with the
+snapshot's persisted, unique local-user match. Organization accounts,
+disabled users and succeeded offboarding actions deny verification. Running
+or partially failed offboarding denies verification until the account status
+is certain. Existing session freshness floors retain their login semantics.
+
+An authenticated match returns `status=verified`, the signed `tenant`
+and `userid` for response correlation, current `source_id` and `run_id`
+for snapshot provenance, `active=true` for the compatibility check,
+`ae_user_id` for stable account selection and `email` for Quota's verified
+self lookup. Error bodies contain only the status. The handler returns
+`404 missing`, `403 inactive`, `409 conflict` or `503 unavailable`
+for lookup failures. It returns `400 invalid_request` for invalid input,
+`401 unauthorized` for rejected service credentials, and `403 unauthorized`
+for out-of-scope identity or invalid proof. Replay returns `409 conflict`.
+Each request uses fresh proof and snapshot reads.
+
+The private lookup checks the normalized email against current local accounts
+inside the same read-only repeatable-read transaction. PostgreSQL returns at
+most two records containing the account ID, email and login policy. The key
+matches Directory Sync's Unicode simple lowercase and whitespace trimming
+independently of the database locale. A verified identity still requires
+exact signed email bytes, the sole account ID to match the snapshot binding,
+and the configured source to be current and unambiguous. The transaction has
+a short statement and request deadline. A timeout returns `503 unavailable`.
+
+An authenticated Quota request with `include_usage: true` receives
+`usage.status=unavailable` after successful identity verification. AE retains
+the verified identity and omits `total_requests`. If an IANA `usage_timezone`
+is configured, AE includes the current date in that timezone and its name.
+The private route performs only the directory and AE account checks. It does
+not read Relay credentials or obtain a user or administrator session. Identity
+failures keep their existing status and error body. The default identity
+response omits `usage`.
+
 ## Administrator Organization Views
 
 Admin Users and other organization consumers resolve the current snapshot

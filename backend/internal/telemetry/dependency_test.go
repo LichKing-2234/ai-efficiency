@@ -487,3 +487,47 @@ func assertDependencyPrivacy(t *testing.T, entry observer.LoggedEntry, fields ma
 		}
 	}
 }
+
+func TestRelayDependencyLogsOnlyStaticDashboardRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		method, path, route string
+	}{
+		{http.MethodGet, "/api/v1/admin/dashboard/users-trend", "dashboard_users_trend"},
+		{http.MethodPost, "/api/v1/admin/dashboard/users-usage", "dashboard_users_usage"},
+		{http.MethodGet, "/api/v1/admin/dashboard/groups", "dashboard_groups"},
+		{http.MethodGet, "/api/v1/admin/dashboard/trend", "dashboard_trend"},
+		{http.MethodGet, "/api/v1/admin/dashboard/users-usage", ""},
+		{http.MethodGet, "/api/v1/admin/dashboard/groups/private-path", ""},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			core, observed := observer.New(zap.InfoLevel)
+			next := &fakeDependencyTransport{roundTrip: func(*http.Request) (*http.Response, error) {
+				return nil, context.DeadlineExceeded
+			}}
+			ctx := WithRequestID(context.Background(), "request-alpha")
+			request, err := http.NewRequestWithContext(ctx, tc.method,
+				"https://relay.example.com"+tc.path+"?user_id=741&token=private-token", strings.NewReader("private-body"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("X-API-Key", "private-key")
+			_, err = WrapDependency(zap.New(core), "test-release", "relay", "http_request")(next).RoundTrip(request)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("got %v, want original timeout", err)
+			}
+			entry := requireSingleDependencyEvent(t, observed)
+			fields := entry.ContextMap()
+			if tc.route == "" {
+				if fields["relay_route"] != nil {
+					t.Fatal("unexpected route label")
+				}
+			} else {
+				assertDependencyField(t, fields, "relay_route", tc.route)
+			}
+			assertDependencyField(t, fields, "operation", "http_request")
+			assertDependencyField(t, fields, "error_class", "timeout")
+			assertDependencyPrivacy(t, entry, fields, "/api/v1/admin/", "private-path", "user_id", "741",
+				"private-token", "private-body", "private-key", "relay.example.com")
+		})
+	}
+}

@@ -136,12 +136,57 @@ func (h *RelayPlanningHandler) Execute(c *gin.Context) {
 
 func (h *RelayPlanningHandler) ListMappings(c *gin.Context) {
 	providerID, _ := strconv.Atoi(strings.TrimSpace(c.Query("provider_id")))
-	items, err := h.service.ListMappings(c.Request.Context(), providerID)
+	summary := strings.EqualFold(strings.TrimSpace(c.Query("summary")), "true") || strings.TrimSpace(c.Query("summary")) == "1"
+	refresh := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") || strings.TrimSpace(c.Query("refresh")) == "1"
+	if refresh {
+		h.service.RefreshProviderFacts(c.Request.Context(), providerID)
+	}
+	var (
+		items []relayplanning.Mapping
+		err   error
+	)
+	if summary {
+		items, err = h.service.ListMappingSummaries(c.Request.Context(), providerID)
+	} else {
+		items, err = h.service.ListMappings(c.Request.Context(), providerID)
+	}
 	if err != nil {
 		pkg.Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	pkg.Success(c, gin.H{"items": items})
+	if summary {
+		// The summary response is already written; fill the provider-facts
+		// cache in the background so the first full mapping or Replan click is
+		// not the request that pays for Relay reads.
+		h.service.WarmProviderFacts(c.Request.Context(), items)
+	}
+}
+
+func (h *RelayPlanningHandler) WeekUsage(c *gin.Context) {
+	providerID, err := strconv.Atoi(c.Query("provider_id"))
+	if err != nil || providerID <= 0 {
+		pkg.Error(c, http.StatusBadRequest, "provider_id is required")
+		return
+	}
+	read := h.service.WeekUsage
+	keyBy := c.Query("key_by")
+	if keyBy == "user_id" {
+		read = h.service.MemberWeekUsage
+	} else if keyBy != "" {
+		pkg.Error(c, http.StatusBadRequest, "unsupported week usage key")
+		return
+	}
+	usage, err := read(c.Request.Context(), providerID)
+	if err != nil {
+		pkg.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	result := gin.H{"items": usage}
+	if keyBy != "" {
+		result["key_by"] = keyBy
+	}
+	pkg.Success(c, result)
 }
 
 func (h *RelayPlanningHandler) AuditLegacyMigration(c *gin.Context) {
@@ -354,20 +399,12 @@ func (h *RelayPlanningHandler) Replan(c *gin.Context) {
 		pkg.Error(c, http.StatusBadRequest, "invalid mapping id")
 		return
 	}
-	var req struct {
-		DepartmentID      string                                `json:"department_id"`
-		SelectedUserIDs   []int                                 `json:"selected_user_ids"`
-		Assignments       []relayplanning.Assignment            `json:"assignments"`
-		MemberSources     map[string]int64                      `json:"member_sources"`
-		RemovedUserIDs    []int                                 `json:"removed_user_ids"`
-		MemberActions     map[string]relayplanning.MemberAction `json:"member_actions"`
-		AdoptRelayUserIDs []int64                               `json:"adopt_relay_user_ids"`
-	}
+	var req relayplanning.ReplanPreviewRequest
 	if err := c.ShouldBindJSON(&req); err != nil && err != io.EOF {
 		pkg.Error(c, http.StatusBadRequest, "invalid replan request")
 		return
 	}
-	plan, err := h.service.Replan(c.Request.Context(), id, req.SelectedUserIDs, req.Assignments, req.MemberSources, req.RemovedUserIDs, req.MemberActions, req.AdoptRelayUserIDs, req.DepartmentID)
+	plan, err := h.service.PreviewReplan(c.Request.Context(), id, req)
 	if err != nil {
 		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
 		return

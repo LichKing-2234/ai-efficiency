@@ -117,8 +117,8 @@ the score is group-scoped, the page labels it as the group health score and says
 it includes the whole group's TTFT and infrastructure.
 
 The same subset is attached to each managed pool row in
-`/user/usage/group-pool-usage` as `group_ops`, so the OAuth pool tooltip shows the
-identical number.
+`/user/usage/group-pool-usage` as `group_ops`. The OAuth pool tooltip displays
+the group's upstream error rate and TTFT p99 and omits the health score.
 
 ## Staging owner impersonation
 

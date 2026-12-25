@@ -25,6 +25,7 @@ import (
 	"github.com/ai-efficiency/backend/internal/adminusers"
 	"github.com/ai-efficiency/backend/internal/directoryfacts"
 	"github.com/ai-efficiency/backend/internal/directorysync"
+	"github.com/ai-efficiency/backend/internal/readcache"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/teamusage"
 )
@@ -65,6 +66,18 @@ type Service struct {
 	users         *adminusers.Service
 	prewarmReader prewarmUsageReader
 	now           func() time.Time
+	cache         *Cache
+	// factsWarmMu guards the single-flight/cooldown state for warming provider
+	// facts after the mapping summary response.
+	factsWarmMu      sync.Mutex
+	factsWarmRunning bool
+	factsWarmAt      time.Time
+	// In-process request coalescing keeps a page load from issuing the same
+	// expensive Relay read from the summary warm, the full mapping list, and a
+	// Replan preview at the same time.
+	groupsFlights       readcache.FlightGroup[[]relay.Group]
+	relationshipFlights readcache.FlightGroup[[]relay.UserRelationship]
+	accountFlights      readcache.FlightGroup[[]relay.Account]
 }
 
 type providerRelationshipSnapshot struct {
@@ -134,6 +147,48 @@ func NewService(client *ent.Client, resolver ProviderResolver, prewarmReader *te
 	return &Service{client: client, resolver: resolver, users: adminusers.NewService(client), prewarmReader: prewarmReader, now: time.Now}
 }
 
+// WithCache attaches the optional provider-facts read cache. It returns the
+// receiver so wiring sites can keep service construction chainable.
+// RefreshProviderFacts discards cached Relay facts for the providers represented
+// by the current mappings. It backs the explicit "refresh mappings" action so a
+// longer cache TTL never makes that button a no-op.
+func (s *Service) RefreshProviderFacts(ctx context.Context, providerID int) {
+	if s == nil || s.cache == nil {
+		return
+	}
+	query := s.client.RelayGroupMapping.Query()
+	if providerID > 0 {
+		query = query.Where(relaygroupmapping.ProviderIDEQ(providerID))
+	}
+	rows, err := query.All(ctx)
+	if err != nil {
+		return
+	}
+	platformsByProvider := make(map[int]map[string]struct{})
+	for _, row := range rows {
+		if platformsByProvider[row.ProviderID] == nil {
+			platformsByProvider[row.ProviderID] = make(map[string]struct{})
+		}
+		if platform := strings.TrimSpace(row.Platform); platform != "" {
+			platformsByProvider[row.ProviderID][platform] = struct{}{}
+		}
+	}
+	for currentProviderID, platforms := range platformsByProvider {
+		names := make([]string, 0, len(platforms))
+		for platform := range platforms {
+			names = append(names, platform)
+		}
+		s.invalidateProviderFacts(ctx, currentProviderID, names...)
+	}
+}
+
+func (s *Service) WithCache(cache *Cache) *Service {
+	if s != nil {
+		s.cache = cache
+	}
+	return s
+}
+
 type PreviewRequest struct {
 	ProviderID                    int                     `json:"provider_id"`
 	DepartmentID                  string                  `json:"department_id"`
@@ -150,6 +205,11 @@ type PreviewRequest struct {
 	MemberActions                 map[string]MemberAction `json:"member_actions,omitempty"`
 	ExistingMappingID             int                     `json:"existing_mapping_id"`
 	allowUnreviewedRemovalSources map[int]bool
+	omitGlobalRank                bool
+	// bypassFactsCache forces live Relay reads for facts that are otherwise
+	// cached. Execution paths set it so the confirmed relationship
+	// fingerprint always reflects what Relay currently holds.
+	bypassFactsCache bool
 }
 
 type MemberAction struct {
@@ -202,6 +262,7 @@ type Candidate struct {
 	Username      string  `json:"username"`
 	Email         string  `json:"email"`
 	RangeCost     float64 `json:"range_cost"`
+	WeekCost      float64 `json:"week_cost"`
 	RangeTokens   int64   `json:"range_tokens"`
 	RangeRequests int64   `json:"range_requests"`
 	UsageKnown    bool    `json:"usage_known"`
@@ -296,6 +357,7 @@ type Plan struct {
 	MappingID                 int                   `json:"mapping_id,omitempty"`
 	RelationshipFingerprint   string                `json:"relationship_fingerprint"`
 	AccountsReviewed          bool                  `json:"accounts_reviewed"`
+	GlobalRankOmitted         bool                  `json:"global_rank_omitted,omitempty"`
 	relationshipSnapshot      relationshipSnapshot
 	executionBlockers         []replanRosterBlocker
 	unavailableTargetGroupIDs []int64
@@ -356,6 +418,11 @@ type UnmanagedMember struct {
 	RangeCost      float64 `json:"range_cost"`
 }
 
+type MemberProfile struct {
+	Username string `json:"username"`
+	Email    string `json:"email"`
+}
+
 type Mapping struct {
 	ID                           int                           `json:"id"`
 	ProviderID                   int                           `json:"provider_id"`
@@ -370,6 +437,7 @@ type Mapping struct {
 	Status                       string                        `json:"status"`
 	WeeklyCostTarget             float64                       `json:"weekly_cost_target"`
 	MemberAssignments            map[string]int64              `json:"member_assignments,omitempty"`
+	MemberLabels                 map[string]MemberProfile      `json:"member_labels,omitempty"`
 	MemberSources                map[string]int64              `json:"member_sources,omitempty"`
 	AccountManagementInitialized bool                          `json:"account_management_initialized"`
 	DesiredAccounts              map[string][]AccountIntent    `json:"desired_accounts"`
@@ -751,7 +819,7 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 	relationshipReads.Add(1)
 	go func() {
 		defer relationshipReads.Done()
-		groups, groupsErr = lister.ListPlatformGroups(ctx)
+		groups, groupsErr = s.loadProviderGroups(ctx, req.ProviderID, lister, req.bypassFactsCache)
 	}()
 	if req.ExistingMappingID > 0 {
 		_, supported := p.(relay.UserRelationshipSnapshotReader)
@@ -759,7 +827,7 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 			relationshipReads.Add(1)
 			go func() {
 				defer relationshipReads.Done()
-				facts.relationships, relationshipsErr = loadProviderRelationshipSnapshot(ctx, p)
+				facts.relationships, relationshipsErr = s.loadProviderRelationshipSnapshot(ctx, req.ProviderID, p, req.bypassFactsCache)
 			}()
 		}
 	}
@@ -767,7 +835,7 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		relationshipReads.Add(1)
 		go func() {
 			defer relationshipReads.Done()
-			facts.accounts.accounts, facts.accounts.err = accountReader.ListAccountsForPlatform(ctx, req.Platform)
+			facts.accounts.accounts, facts.accounts.err = s.loadProviderAccounts(ctx, req.ProviderID, accountReader, req.Platform, req.bypassFactsCache)
 		}()
 	} else {
 		facts.accounts.err = fmt.Errorf("relay provider does not support account relationship reading")
@@ -883,7 +951,15 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 			users = filtered
 		}
 	}
-	candidates, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID)
+	// The tree displays scoped capacity but does not display global rank.
+	// Other previews and live execution keep the complete usage path.
+	var projectedUsageAt time.Time
+	if req.omitGlobalRank && req.ExistingMappingID > 0 && !req.bypassFactsCache {
+		if _, scoped := p.(relay.TeamUserGroupUsageProvider); scoped {
+			projectedUsageAt = s.currentTime()
+		}
+	}
+	candidates, err := s.buildCandidates(ctx, p, facts, req.ProviderID, providerConfig.ConfigurationVersion, users, source, groups, req.MemberSources, req.Platform, req.DepartmentID, req.bypassFactsCache, projectedUsageAt)
 	if err != nil {
 		return nil, fmt.Errorf("build relay planning candidates: %w", err)
 	}
@@ -914,7 +990,11 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		if err != nil {
 			return nil, fmt.Errorf("load pending relay planning targets: %w", err)
 		}
-		unmanagedMembers, err = s.loadUnmanagedMembers(ctx, p, facts, providerConfig.ConfigurationVersion, mapping, platformGroupIDSet(groups, req.Platform), s.currentTime())
+		unmanagedUsageAt := projectedUsageAt
+		if unmanagedUsageAt.IsZero() {
+			unmanagedUsageAt = s.currentTime()
+		}
+		unmanagedMembers, err = s.loadUnmanagedMembers(ctx, p, facts, providerConfig.ConfigurationVersion, mapping, platformGroupIDSet(groups, req.Platform), unmanagedUsageAt)
 		if err != nil {
 			return nil, fmt.Errorf("load unmanaged relay members: %w", err)
 		}
@@ -1004,8 +1084,9 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		TemplateGroupID: template.ID, TemplateGroupName: template.Name,
 		SourceGroupID: source.ID, SourceGroupName: source.Name, WeeklyCostTarget: req.WeeklyCostTarget,
 		RecommendedCount: recommended, GroupCount: count, Candidates: candidates, Assignments: assignments, TemplateAccounts: templateAccounts,
-		UnmanagedMembers: unmanagedMembers,
-		Warnings:         uniqueStrings(warnings), GeneratedAt: time.Now().UTC(),
+		UnmanagedMembers:  unmanagedMembers,
+		GlobalRankOmitted: !projectedUsageAt.IsZero(),
+		Warnings:          uniqueStrings(warnings), GeneratedAt: time.Now().UTC(),
 		AccountsReviewed:          mapping == nil || mapping.AccountManagementInitialized || assignmentsReviewAccounts(req.Assignments),
 		executionBlockers:         replanBlockers,
 		unavailableTargetGroupIDs: unavailableTargetGroupIDs,
@@ -1465,6 +1546,9 @@ func (s *Service) Execute(ctx context.Context, req ExecuteRequest) (*ExecutionRe
 	if strings.TrimSpace(req.OperationKey) == "" {
 		return nil, fmt.Errorf("operation_key is required")
 	}
+	// Execution must confirm the plan against what Relay currently holds, never
+	// a cached snapshot, so the initial plan reads provider facts live.
+	req.bypassFactsCache = true
 	plan, err := s.Preview(ctx, req.PreviewRequest)
 	if err != nil {
 		var existing *ExistingMappingError
@@ -1487,6 +1571,7 @@ func (s *Service) Execute(ctx context.Context, req ExecuteRequest) (*ExecutionRe
 	if err := durable.dispatch(ctx); err != nil {
 		return nil, err
 	}
+	defer s.invalidateProviderFacts(ctx, req.ProviderID, plan.Platform)
 	p, err := s.resolver.Resolve(ctx, req.ProviderID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve relay provider: %w", err)
@@ -2713,6 +2798,29 @@ func sortTargetChangeSummary(summary *TargetChangeSummary) {
 	})
 }
 
+// ListMappingSummaries returns the local mapping index without provider groups,
+// relationship snapshots, Account pools, or alignment reads. The tree workbench
+// uses it for first paint and then loads the full mapping in the background.
+func (s *Service) ListMappingSummaries(ctx context.Context, providerID int) ([]Mapping, error) {
+	query := s.client.RelayGroupMapping.Query().Order(ent.Asc(relaygroupmapping.FieldID))
+	if providerID > 0 {
+		query = query.Where(relaygroupmapping.ProviderIDEQ(providerID))
+	}
+	rows, err := query.All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list relay group mapping summaries: %w", err)
+	}
+	out := make([]Mapping, 0, len(rows))
+	for _, row := range rows {
+		mapping := mappingFromEnt(row)
+		mapping.Alignment = "unknown"
+		mapping.AccountPools = nil
+		out = append(out, mapping)
+	}
+	s.attachMappingMemberLabels(ctx, out)
+	return out, nil
+}
+
 func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, error) {
 	query := s.client.RelayGroupMapping.Query().Order(ent.Asc(relaygroupmapping.FieldID))
 	if providerID > 0 {
@@ -2753,18 +2861,19 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 		if facts.provider == nil {
 			continue
 		}
+		providerID := currentProviderID
 		if lister, ok := facts.provider.(relay.PlatformGroupLister); ok {
 			dependencies.Add(1)
-			go func(facts *mappingProviderFacts) {
+			go func(facts *mappingProviderFacts, providerID int) {
 				defer dependencies.Done()
-				facts.groups, _ = lister.ListPlatformGroups(ctx)
-			}(facts)
+				facts.groups, _ = s.loadProviderGroups(ctx, providerID, lister, false)
+			}(facts, providerID)
 		}
 		dependencies.Add(1)
-		go func(facts *mappingProviderFacts) {
+		go func(facts *mappingProviderFacts, providerID int) {
 			defer dependencies.Done()
-			facts.relationships, _ = loadMappingRelationshipFacts(ctx, s.client, facts.provider)
-		}(facts)
+			facts.relationships, _ = s.loadMappingRelationshipFacts(ctx, providerID, facts.provider, false)
+		}(facts, providerID)
 		reader, ok := facts.provider.(relay.AccountRelationshipReader)
 		if !ok {
 			continue
@@ -2773,10 +2882,10 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 			result := &accountListResult{}
 			facts.accounts[normalizedPlatform] = result
 			dependencies.Add(1)
-			go func(result *accountListResult, platform string) {
+			go func(result *accountListResult, providerID int, platform string) {
 				defer dependencies.Done()
-				result.accounts, result.err = reader.ListAccountsForPlatform(ctx, platform)
-			}(result, platform)
+				result.accounts, result.err = s.loadProviderAccounts(ctx, providerID, reader, platform, false)
+			}(result, providerID, platform)
 		}
 	}
 	dependencies.Wait()
@@ -2847,6 +2956,7 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 	if err := s.decorateMappingOperationState(ctx, out); err != nil {
 		return nil, err
 	}
+	s.attachMappingMemberLabels(ctx, out)
 	return out, nil
 }
 
@@ -3136,14 +3246,14 @@ func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req Mapping
 }
 
 func loadProviderRelationshipSnapshot(ctx context.Context, provider relay.Provider) (*providerRelationshipSnapshot, error) {
-	reader, ok := provider.(relay.UserRelationshipSnapshotReader)
-	if !ok {
-		return nil, fmt.Errorf("relay provider does not support relationship snapshot reading")
-	}
-	relationships, err := reader.ListUserRelationships(ctx)
+	relationships, err := readProviderRelationships(ctx, provider)
 	if err != nil {
-		return nil, fmt.Errorf("read provider relationship snapshot: %w", redactProviderReadError(err))
+		return nil, err
 	}
+	return newProviderRelationshipSnapshot(relationships), nil
+}
+
+func newProviderRelationshipSnapshot(relationships []relay.UserRelationship) *providerRelationshipSnapshot {
 	snapshot := &providerRelationshipSnapshot{relationships: relationships, byUserID: make(map[int64]relay.UserRelationship, len(relationships))}
 	for index := range snapshot.relationships {
 		relationship := &snapshot.relationships[index]
@@ -3158,7 +3268,7 @@ func loadProviderRelationshipSnapshot(ctx context.Context, provider relay.Provid
 		}
 		snapshot.byUserID[relationship.User.ID] = *relationship
 	}
-	return snapshot, nil
+	return snapshot
 }
 
 func projectedRenewalExpiry(base time.Time, renewalDays int) time.Time {
@@ -3250,6 +3360,7 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 		return nil, fmt.Errorf("relay provider does not support idempotent subscription writing")
 	}
 	result := &MappingRenewalExecution{MappingID: id, RenewalDays: req.RenewalDays, OperationKey: strings.TrimSpace(req.OperationKey), Members: make([]MappingRenewalMemberResult, len(items))}
+	defer s.invalidateProviderFacts(ctx, row.ProviderID, row.Platform)
 	executeItem := func(index int) {
 		item := items[index]
 		action := item.reviewed.PlannedAction
@@ -3302,6 +3413,9 @@ func (s *Service) ExecuteMappingRenewal(ctx context.Context, id int, req Mapping
 	}
 	close(jobs)
 	workers.Wait()
+	// The readback preview below must observe the relationships the writes just
+	// produced; drop cached facts before it runs.
+	s.invalidateProviderFacts(ctx, row.ProviderID, row.Platform)
 	result.Preview, err = s.PreviewMappingRenewal(ctx, id, MappingRenewalPreviewRequest{RenewalDays: &req.RenewalDays})
 	if err != nil {
 		result.PreviewError = err.Error()
@@ -3718,21 +3832,73 @@ func (s *Service) departmentSuggestions(ctx context.Context, providerID int, pla
 	return suggestions
 }
 
+// ReplanPreviewRequest is the read-only Replan input. Execution uses its own
+// request and cannot accept this advisory projection.
+type ReplanPreviewRequest struct {
+	DepartmentID      string                  `json:"department_id"`
+	SelectedUserIDs   []int                   `json:"selected_user_ids"`
+	Assignments       []Assignment            `json:"assignments"`
+	MemberSources     map[string]int64        `json:"member_sources"`
+	RemovedUserIDs    []int                   `json:"removed_user_ids"`
+	MemberActions     map[string]MemberAction `json:"member_actions"`
+	AdoptRelayUserIDs []int64                 `json:"adopt_relay_user_ids"`
+	OmitGlobalRank    bool                    `json:"omit_global_rank"`
+}
+
 func (s *Service) Replan(ctx context.Context, mappingID int, selected []int, assignments []Assignment, memberSources map[string]int64, removedUserIDs []int, memberActions map[string]MemberAction, adoptRelayUserIDs []int64, departmentIDs ...string) (*Plan, error) {
+	req := ReplanPreviewRequest{
+		SelectedUserIDs: selected, Assignments: assignments, MemberSources: memberSources,
+		RemovedUserIDs: removedUserIDs, MemberActions: memberActions, AdoptRelayUserIDs: adoptRelayUserIDs,
+	}
+	if len(departmentIDs) > 0 {
+		req.DepartmentID = departmentIDs[0]
+	}
+	return s.PreviewReplan(ctx, mappingID, req)
+}
+
+func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPreviewRequest) (*Plan, error) {
 	row, err := s.client.RelayGroupMapping.Get(ctx, mappingID)
 	if err != nil {
 		return nil, fmt.Errorf("load relay group mapping: %w", err)
 	}
-	memberSources, allowUnreviewedRemovalSources, err := memberSourcesWithRemovalRetries(row.OperationState, memberSources, removedUserIDs)
+	memberSources, allowUnreviewedRemovalSources, err := memberSourcesWithRemovalRetries(row.OperationState, req.MemberSources, req.RemovedUserIDs)
 	if err != nil {
 		return nil, fmt.Errorf("restore removal retry source: %w", err)
 	}
-	memberActions = memberActionsWithRetries(row.OperationState, memberActions)
-	departmentID := row.DepartmentExternalID
-	if len(departmentIDs) > 0 && strings.TrimSpace(departmentIDs[0]) != "" {
-		departmentID = strings.TrimSpace(departmentIDs[0])
+	memberActions := memberActionsWithRetries(row.OperationState, req.MemberActions)
+	departmentID := strings.TrimSpace(req.DepartmentID)
+	if departmentID == "" {
+		departmentID = row.DepartmentExternalID
 	}
-	return s.Preview(ctx, PreviewRequest{ProviderID: row.ProviderID, DepartmentID: departmentID, Platform: row.Platform, TemplateGroupID: row.TemplateGroupID, SourceGroupID: row.SourceGroupID, WeeklyCostTarget: row.WeeklyCostTarget, GroupCount: len(row.GroupIds), SelectedUserIDs: selected, Assignments: assignments, MemberSources: memberSources, RemovedUserIDs: removedUserIDs, MemberActions: memberActions, AdoptRelayUserIDs: adoptRelayUserIDs, ExistingMappingID: mappingID, allowUnreviewedRemovalSources: allowUnreviewedRemovalSources})
+	omitRank := false
+	// Legacy retries may still be recorded on an active Mapping row.
+	if req.OmitGlobalRank && row.Status == "active" && !replanHasLegacyRetry(row.OperationState) {
+		owned, ownershipErr := s.client.RelationshipOperationMapping.Query().Where(
+			relationshipoperationmapping.MappingIDEQ(row.ID), relationshipoperationmapping.ActiveEQ(true),
+		).Exist(ctx)
+		omitRank = ownershipErr == nil && !owned
+	}
+	return s.Preview(ctx, PreviewRequest{
+		ProviderID: row.ProviderID, DepartmentID: departmentID, Platform: row.Platform,
+		TemplateGroupID: row.TemplateGroupID, SourceGroupID: row.SourceGroupID,
+		WeeklyCostTarget: row.WeeklyCostTarget, GroupCount: len(row.GroupIds),
+		SelectedUserIDs: req.SelectedUserIDs, Assignments: req.Assignments, MemberSources: memberSources,
+		RemovedUserIDs: req.RemovedUserIDs, MemberActions: memberActions, AdoptRelayUserIDs: req.AdoptRelayUserIDs,
+		ExistingMappingID: mappingID, allowUnreviewedRemovalSources: allowUnreviewedRemovalSources,
+		omitGlobalRank: omitRank,
+	})
+}
+
+func replanHasLegacyRetry(state map[string]map[string]string) bool {
+	if state["operation"]["status"] == "needs_retry" {
+		return true
+	}
+	for key := range state {
+		if key != "operation" && operationStateNeedsRetry(state, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func memberSourcesWithRemovalRetries(operationState map[string]map[string]string, memberSources map[string]int64, removedUserIDs []int) (map[string]int64, map[int]bool, error) {
@@ -4090,6 +4256,9 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 		return nil, fmt.Errorf("restore removal retry source for execution: %w", err)
 	}
 	req.MemberActions = memberActionsWithRetries(mapping.OperationState, req.MemberActions)
+	// Execution must confirm the plan against what Relay currently holds, never
+	// a cached snapshot, so the Replan confirmation reads provider facts live.
+	req.bypassFactsCache = true
 	plan, err := s.Preview(ctx, req.PreviewRequest)
 	if err != nil {
 		if stale := stalePlanFromPreviewError(req.ExpectedRelationshipFingerprint, err); stale != nil {
@@ -4129,6 +4298,7 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	if err := durable.dispatch(ctx); err != nil {
 		return nil, err
 	}
+	defer s.invalidateProviderFacts(ctx, req.ProviderID, plan.Platform)
 	p, err := s.resolver.Resolve(ctx, mapping.ProviderID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve relay provider for replan: %w", err)
@@ -5471,7 +5641,7 @@ func validateMemberSourceGroups(memberSources map[string]int64, groups []relay.G
 	return nil
 }
 
-func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string) ([]Candidate, error) {
+func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, providerID int, providerVersion int64, users []*ent.User, source relay.Group, groups []relay.Group, memberSources map[string]int64, platform, departmentID string, live bool, projectedUsageAt time.Time) ([]Candidate, error) {
 	// Resolve every candidate's display department in one candidate-bounded
 	// read. Membership warnings stay on the exact effective-hierarchy
 	// computation, so dangling memberships keep warning exactly as before.
@@ -5483,9 +5653,108 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	if err != nil {
 		return nil, fmt.Errorf("load candidate department memberships: %w", err)
 	}
+	// Preview can start relationship reads while global usage is in flight.
+	// Execution keeps the original sampling order for live relationship facts.
+	_, scoped := p.(relay.TeamUserGroupUsageProvider)
+	overlap := scoped && !live && projectedUsageAt.IsZero()
+	cancel := func() {}
+	if overlap {
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
+	var stats map[int64]relay.TeamUserUsageStats
+	var ranks map[int64]int
+	var usageErr error
+	var now time.Time
+	usageReady := make(chan struct{})
+	loadUsage := func() {
+		defer close(usageReady)
+		ranks, stats, usageErr = s.loadCandidateGlobalUsage(ctx, p, providerID, providerVersion)
+		if usageErr != nil {
+			cancel()
+			return
+		}
+		// Use the same UTC instant for every candidate, after the global read
+		// and ranking, even if some relationship reads are still in flight.
+		now = s.currentTime()
+	}
+	if !projectedUsageAt.IsZero() {
+		now = projectedUsageAt
+		close(usageReady)
+	} else if overlap {
+		go loadUsage()
+	} else {
+		loadUsage()
+		if usageErr != nil {
+			return nil, usageErr
+		}
+	}
+
+	platformGroupIDs := platformGroupIDSet(groups, platform)
+	out := make([]Candidate, len(users))
+	readCandidates(len(users), func(index int) {
+		if ctx.Err() != nil {
+			return
+		}
+		u := users[index]
+		candidateSource := source
+		if sourceID, overridden := memberSources[strconv.Itoa(u.ID)]; overridden {
+			candidateSource = relay.Group{}
+			for _, group := range groups {
+				if group.ID == sourceID {
+					candidateSource = group
+					break
+				}
+			}
+		}
+		candidate := s.buildCandidateRelationships(ctx, p, requestFacts, u, candidateSource, platform, departmentWarnings[u.ID], departmentsByUserID[u.ID])
+		select {
+		case <-usageReady:
+		case <-ctx.Done():
+			return
+		}
+		loadCandidateUsage(ctx, p, &candidate, platformGroupIDs, stats, ranks, now)
+		out[index] = candidate
+	})
+	<-usageReady
+	if usageErr != nil {
+		return nil, usageErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].RangeCost > out[j].RangeCost || (out[i].RangeCost == out[j].RangeCost && out[i].UserID < out[j].UserID)
+	})
+	return out, nil
+}
+
+// readCandidates bounds concurrent candidate reads and joins the workers
+// before Preview uses the candidate results.
+func readCandidates(count int, read func(int)) {
+	jobs := make(chan int, count)
+	for index := 0; index < count; index++ {
+		jobs <- index
+	}
+	close(jobs)
+	workerCount := min(count, maxCandidateWorkers)
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for worker := 0; worker < workerCount; worker++ {
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				read(index)
+			}
+		}()
+	}
+	workers.Wait()
+}
+
+func (s *Service) loadCandidateGlobalUsage(ctx context.Context, p relay.Provider, providerID int, providerVersion int64) (map[int64]int, map[int64]relay.TeamUserUsageStats, error) {
 	allUsers, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).Order(ent.Asc(user.FieldID)).Limit(maxPlanningUsers).All(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load users for global token ranking: %w", err)
+		return nil, nil, fmt.Errorf("load users for global token ranking: %w", err)
 	}
 	ids := make([]int64, 0, len(allUsers))
 	for _, u := range allUsers {
@@ -5495,11 +5764,7 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	}
 	stats, err := s.loadUsageStats(ctx, p, providerID, providerVersion, ids)
 	if err != nil {
-		return nil, fmt.Errorf("load 30-day usage: %w", err)
-	}
-	globalStats := stats
-	if len(globalStats) == 0 {
-		globalStats = stats
+		return nil, nil, fmt.Errorf("load 30-day usage: %w", err)
 	}
 	rankIDs := make([]int64, 0, len(ids))
 	for _, id := range ids {
@@ -5515,52 +5780,10 @@ func (s *Service) buildCandidates(ctx context.Context, p relay.Provider, request
 	for i, id := range rankIDs {
 		ranks[id] = i + 1
 	}
-	platformGroupIDs := platformGroupIDSet(groups, platform)
-	now := s.currentTime()
-	out := make([]Candidate, len(users))
-	jobs := make(chan struct {
-		index int
-		user  *ent.User
-	}, len(users))
-	for index, u := range users {
-		jobs <- struct {
-			index int
-			user  *ent.User
-		}{index: index, user: u}
-	}
-	close(jobs)
-	workerCount := maxCandidateWorkers
-	if len(users) < workerCount {
-		workerCount = len(users)
-	}
-	var workers sync.WaitGroup
-	workers.Add(workerCount)
-	for worker := 0; worker < workerCount; worker++ {
-		go func() {
-			defer workers.Done()
-			for job := range jobs {
-				candidateSource := source
-				if sourceID, overridden := memberSources[strconv.Itoa(job.user.ID)]; overridden {
-					candidateSource = relay.Group{}
-					for _, group := range groups {
-						if group.ID == sourceID {
-							candidateSource = group
-							break
-						}
-					}
-				}
-				out[job.index] = s.buildCandidate(ctx, p, requestFacts, job.user, candidateSource, platform, departmentWarnings[job.user.ID], platformGroupIDs, departmentsByUserID[job.user.ID], globalStats, ranks, now)
-			}
-		}()
-	}
-	workers.Wait()
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].RangeCost > out[j].RangeCost || (out[i].RangeCost == out[j].RangeCost && out[i].UserID < out[j].UserID)
-	})
-	return out, nil
+	return ranks, stats, nil
 }
 
-func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, platformGroupIDs map[int64]struct{}, departments []*adminusers.Department, globalStats map[int64]relay.TeamUserUsageStats, ranks map[int64]int, now time.Time) Candidate {
+func (s *Service) buildCandidateRelationships(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, departments []*adminusers.Department) Candidate {
 	candidate := Candidate{UserID: u.ID, Username: u.Username, Email: u.Email, Eligible: false, Selected: true, replanUnavailableReason: replanRosterUnavailableIdentity}
 	if len(departments) > 0 && departments[0] != nil {
 		candidate.Department = &CandidateDepartment{
@@ -5599,28 +5822,6 @@ func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestF
 		return candidate
 	}
 	candidate.replanUnavailableReason = 0
-	if scoped, ok := p.(relay.TeamUserGroupUsageProvider); ok {
-		if rows, usageErr := scoped.GetUserGroupUsage(ctx, candidate.RelayUserID, thirtyDayUsageParams(now)); usageErr != nil {
-			candidate.UsageKnown = false
-		} else {
-			totals := platformGroupUsage(rows, platformGroupIDs)
-			candidate.RangeCost = totals.Cost
-			candidate.RangeTokens = totals.Tokens
-			candidate.RangeRequests = totals.Requests
-			candidate.UsageKnown = true
-		}
-	} else {
-		stat, usageKnown := globalStats[candidate.RelayUserID]
-		candidate.UsageKnown = usageKnown
-		candidate.RangeCost = usageCost(stat)
-		candidate.RangeTokens = usageTokens(stat)
-	}
-	candidate.PeakHourRequests = loadPeakHourlyRequests(ctx, p, candidate.RelayUserID, now)
-	if candidate.PeakHourRequests != nil {
-		rpm := *candidate.PeakHourRequests / 60
-		candidate.RpmPeak = &rpm
-	}
-	candidate.GlobalTokenRank = ranks[candidate.RelayUserID]
 	candidate.relationshipSubscriptions = facts.relationshipSubscriptions
 	candidate.relationshipAPIKeys = facts.relationshipAPIKeys
 	candidate.relationshipObservedAPIKeys = facts.relationshipObservedAPIKeys
@@ -5644,11 +5845,42 @@ func (s *Service) buildCandidate(ctx context.Context, p relay.Provider, requestF
 	} else if candidate.SourceGroupID > 0 && candidate.MigratableKeyCount == 0 {
 		candidate.Warnings = append(candidate.Warnings, "no migratable AE-managed API key")
 	}
-	if !candidate.UsageKnown {
-		candidate.Warnings = append(candidate.Warnings, "30-day usage is unknown; capacity may be underestimated")
-	}
 	candidate.Selected = candidate.Eligible
 	return candidate
+}
+
+func loadCandidateUsage(ctx context.Context, p relay.Provider, candidate *Candidate, platformGroupIDs map[int64]struct{}, globalStats map[int64]relay.TeamUserUsageStats, ranks map[int64]int, now time.Time) {
+	if ctx.Err() != nil || candidate.replanUnavailableReason == replanRosterUnavailableIdentity {
+		return
+	}
+	if scoped, ok := p.(relay.TeamUserGroupUsageProvider); ok {
+		if rows, usageErr := scoped.GetUserGroupUsage(ctx, candidate.RelayUserID, thirtyDayUsageParams(now)); usageErr != nil {
+			candidate.UsageKnown = false
+		} else {
+			totals := platformGroupUsage(rows, platformGroupIDs)
+			candidate.RangeCost = totals.Cost
+			candidate.RangeTokens = totals.Tokens
+			candidate.RangeRequests = totals.Requests
+			candidate.UsageKnown = true
+		}
+	} else {
+		stat, usageKnown := globalStats[candidate.RelayUserID]
+		candidate.UsageKnown = usageKnown
+		candidate.RangeCost = usageCost(stat)
+		candidate.RangeTokens = usageTokens(stat)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	candidate.PeakHourRequests = loadPeakHourlyRequests(ctx, p, candidate.RelayUserID, now)
+	if candidate.PeakHourRequests != nil {
+		rpm := *candidate.PeakHourRequests / 60
+		candidate.RpmPeak = &rpm
+	}
+	candidate.GlobalTokenRank = ranks[candidate.RelayUserID]
+	if candidate.relationshipGroupErr == nil && !candidate.UsageKnown {
+		candidate.Warnings = append(candidate.Warnings, "30-day usage is unknown; capacity may be underestimated")
+	}
 }
 
 type candidateRelayFacts struct {
@@ -5921,6 +6153,88 @@ func usageStatsAt(ctx context.Context, p relay.Provider, ids []int64, now time.T
 		result[id] = relay.TeamUserUsageStats{UserID: id, RangeActualCost: &cost, RangeTotalTokens: &tokens, TotalActualCost: cost, TotalTokens: &tokens}
 	}
 	return result, nil
+}
+
+func sevenDayUsageParams(now time.Time) relay.TeamUsageSummaryParams {
+	now = now.UTC()
+	return relay.TeamUsageSummaryParams{
+		StartDate: now.AddDate(0, 0, -6).Format(time.DateOnly),
+		EndDate:   now.Format(time.DateOnly), Granularity: "day", Timezone: "UTC",
+	}
+}
+
+// WeekUsage returns advisory 7-day member spend for the tree. It is a separate
+// bounded read so normal plan previews never wait on the slow usage provider.
+func (s *Service) WeekUsage(ctx context.Context, providerID int) (map[int64]float64, error) {
+	return s.weekUsage(ctx, providerID, false)
+}
+
+// MemberWeekUsage uses the local IDs in member_assignments. A missing range
+// is unknown, including when the provider only returned an all-time total.
+func (s *Service) MemberWeekUsage(ctx context.Context, providerID int) (map[int64]float64, error) {
+	return s.weekUsage(ctx, providerID, true)
+}
+
+func (s *Service) weekUsage(ctx context.Context, providerID int, byMember bool) (map[int64]float64, error) {
+	p, err := s.resolver.Resolve(ctx, providerID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve relay provider: %w", err)
+	}
+	users, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).
+		Select(user.FieldID, user.FieldRelayUserID).Order(ent.Asc(user.FieldID)).Limit(maxPlanningUsers).All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load users for weekly usage: %w", err)
+	}
+	ids := make([]int64, 0, len(users))
+	for _, item := range users {
+		if item.RelayUserID != nil && *item.RelayUserID > 0 {
+			ids = append(ids, int64(*item.RelayUserID))
+		}
+	}
+	stats := loadWeekUsageStats(ctx, p, ids)
+	out := make(map[int64]float64, len(stats))
+	if byMember {
+		for _, member := range users {
+			if member.RelayUserID == nil || *member.RelayUserID <= 0 {
+				continue
+			}
+			id := int64(*member.RelayUserID)
+			stat, ok := stats[id]
+			if ok && (stat.UserID == 0 || stat.UserID == id) && stat.RangeActualCost != nil {
+				out[int64(member.ID)] = *stat.RangeActualCost
+			}
+		}
+		return out, nil
+	}
+	for id, stat := range stats {
+		out[id] = usageCost(stat)
+	}
+	return out, nil
+}
+
+// loadWeekUsageStats returns an empty map when the bounded batch read fails.
+// Absence of a value is distinct from a successful observation of zero.
+func loadWeekUsageStats(ctx context.Context, p relay.Provider, ids []int64) map[int64]relay.TeamUserUsageStats {
+	result := make(map[int64]relay.TeamUserUsageStats)
+	batch, ok := p.(relay.TeamUsageSummaryProvider)
+	if !ok || len(ids) == 0 {
+		return result
+	}
+	params := sevenDayUsageParams(time.Now().UTC())
+	for start := 0; start < len(ids); start += 500 {
+		end := start + 500
+		if end > len(ids) {
+			end = len(ids)
+		}
+		stats, err := batch.GetBatchUserUsageStats(ctx, ids[start:end], params)
+		if err != nil {
+			return map[int64]relay.TeamUserUsageStats{}
+		}
+		for id, stat := range stats {
+			result[id] = stat
+		}
+	}
+	return result
 }
 
 func thirtyDayUsageParams(now time.Time) relay.TeamUsageSummaryParams {
@@ -6314,6 +6628,59 @@ func desiredAccountsForGroupIDs(assignments []Assignment, groupIDs []int64) map[
 	return desired
 }
 
+func (s *Service) attachMappingMemberLabels(ctx context.Context, mappings []Mapping) {
+	ids := make(map[string]struct{})
+	for _, mapping := range mappings {
+		for userID := range mapping.MemberAssignments {
+			ids[userID] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	userIDs := make([]int, 0, len(ids))
+	for raw := range ids {
+		if id, err := strconv.Atoi(raw); err == nil && id > 0 {
+			userIDs = append(userIDs, id)
+		}
+	}
+	if len(userIDs) == 0 {
+		return
+	}
+	users, err := s.client.User.Query().Where(user.IDIn(userIDs...)).All(ctx)
+	if err != nil {
+		return
+	}
+	labels := make(map[string]MemberProfile, len(users))
+	for _, user := range users {
+		labels[strconv.Itoa(user.ID)] = MemberProfile{Username: user.Username, Email: user.Email}
+	}
+	assignMappingMemberLabels(mappings, labels)
+}
+
+// assignMappingMemberLabels scopes the resolved member profiles to each
+// Mapping's own member assignments. Sharing one full member_labels map across
+// every Mapping made the list payload grow quadratically with mapping count.
+func assignMappingMemberLabels(mappings []Mapping, labels map[string]MemberProfile) {
+	for index := range mappings {
+		if len(mappings[index].MemberAssignments) == 0 || len(labels) == 0 {
+			mappings[index].MemberLabels = nil
+			continue
+		}
+		scoped := make(map[string]MemberProfile, len(mappings[index].MemberAssignments))
+		for userID := range mappings[index].MemberAssignments {
+			if profile, found := labels[userID]; found {
+				scoped[userID] = profile
+			}
+		}
+		if len(scoped) == 0 {
+			mappings[index].MemberLabels = nil
+			continue
+		}
+		mappings[index].MemberLabels = scoped
+	}
+}
+
 func mappingFromEnt(row *ent.RelayGroupMapping) Mapping {
 	return Mapping{ID: row.ID, ProviderID: row.ProviderID, DepartmentID: row.DepartmentExternalID, DepartmentName: row.DepartmentName, SourceDepartmentIDs: mergeDepartmentIDs(row.SourceDepartmentIds, row.DepartmentExternalID), Platform: row.Platform, TemplateGroupID: row.TemplateGroupID, TemplateGroupName: row.TemplateGroupName, SourceGroupID: row.SourceGroupID, SourceGroupName: row.SourceGroupName, GroupIDs: append([]int64(nil), row.GroupIds...), Status: row.Status, WeeklyCostTarget: row.WeeklyCostTarget, MemberAssignments: cloneInt64Map(row.MemberAssignments), MemberSources: cloneInt64Map(row.MemberSources), AccountManagementInitialized: row.AccountManagementInitialized, DesiredAccounts: accountIntentsFromStorage(row.DesiredAccounts), OperationState: cloneOperationState(row.OperationState), BaselineRevision: row.BaselineRevision, UpdatedAt: row.UpdatedAt}
 }
@@ -6637,20 +7004,20 @@ type mappingRelationshipFacts struct {
 	organizationRelayUserIDs map[int64]struct{}
 }
 
-func loadMappingRelationshipFacts(ctx context.Context, client *ent.Client, provider relay.Provider) (*mappingRelationshipFacts, error) {
-	if provider == nil || client == nil {
+func (s *Service) loadMappingRelationshipFacts(ctx context.Context, providerID int, provider relay.Provider, bypassCache bool) (*mappingRelationshipFacts, error) {
+	if provider == nil || s.client == nil {
 		return nil, nil
 	}
-	organizationRelayUserIDs, orgErr := loadOrganizationAccountRelayUserIDs(ctx, client)
+	organizationRelayUserIDs, orgErr := loadOrganizationAccountRelayUserIDs(ctx, s.client)
 	if orgErr != nil {
 		return nil, orgErr
 	}
 	if _, ok := provider.(relay.UserRelationshipSnapshotReader); ok {
-		snapshot, err := loadProviderRelationshipSnapshot(ctx, provider)
+		snapshot, err := s.loadProviderRelationshipSnapshot(ctx, providerID, provider, bypassCache)
 		if err != nil {
 			return nil, fmt.Errorf("load provider relationship snapshot for mappings: %w", err)
 		}
-		facts, err := mappingRelationshipFactsFromSnapshot(ctx, client, snapshot)
+		facts, err := mappingRelationshipFactsFromSnapshot(ctx, s.client, snapshot)
 		if facts != nil {
 			facts.organizationRelayUserIDs = organizationRelayUserIDs
 		}
@@ -6675,7 +7042,7 @@ func loadMappingRelationshipFacts(ctx context.Context, client *ent.Client, provi
 	if err != nil {
 		return nil, err
 	}
-	localUsers, err := client.User.Query().Where(user.RelayUserIDNotNil()).All(ctx)
+	localUsers, err := s.client.User.Query().Where(user.RelayUserIDNotNil()).All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load local Relay user bindings: %w", err)
 	}

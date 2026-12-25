@@ -30,6 +30,46 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestRelayPlanningRoutesRequireAdminForReadAndWrite(t *testing.T) {
+	env := setupTestEnvWithProvider(t)
+	member, err := env.client.User.Create().
+		SetUsername("member").
+		SetEmail("member@example.com").
+		SetAuthSource("sub2api_sso").
+		SetRole("user").
+		Save(context.Background())
+	if err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	memberToken := issueTokenForUser(t, env, member.ID, member.Username, "user")
+
+	for _, route := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/admin/relay-planning/week-usage"},
+		{http.MethodPost, "/api/v1/admin/relay-planning/mappings/1/replan/execute"},
+	} {
+		for _, actor := range []struct {
+			name   string
+			token  string
+			status int
+		}{
+			{"anonymous", "", http.StatusUnauthorized},
+			{"member", memberToken, http.StatusForbidden},
+			// Missing inputs must reach handler validation only for the administrator.
+			{"admin", env.token, http.StatusBadRequest},
+		} {
+			t.Run(route.method+"/"+actor.name, func(t *testing.T) {
+				response := doRequestWithToken(env, route.method, route.path, nil, actor.token)
+				if response.Code != actor.status {
+					t.Fatalf("status = %d, want %d; body: %s", response.Code, actor.status, response.Body)
+				}
+			})
+		}
+	}
+}
+
 type relayPlanningResolverFunc func(context.Context, int) (relay.Provider, error)
 
 func (f relayPlanningResolverFunc) Resolve(ctx context.Context, providerID int) (relay.Provider, error) {
