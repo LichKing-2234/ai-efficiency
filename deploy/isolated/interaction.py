@@ -153,13 +153,54 @@ def target_matches(name, tag, next_button=False):
             and not name.startswith(APPROVER+"option-"))
 
 
+def document_reference(state, name):
+    """A resolved test id must exist in every complete lookup for that id in this read."""
+    if not name:
+        return True
+    signals = state["signals"]
+    # Both queries cover the document, including nodes without layout boxes.
+    # Neither the first 25 texts nor the owned/visible rows are that set.
+    if name.startswith(APPROVER+"option-"):
+        return any(row[0] == name for row in signals["members"])
+    if name.startswith(PICKER+"option-") or name == PICKER+"all":
+        return any(row[0] == name for row in signals["options"])
+    if name == SECTION:
+        return state["section"] > 0
+    if name == "quota-reset-department-select":
+        return state["entry"] > 0
+    if name == APPROVER+"select":
+        return signals["panel"] is not None
+    # Empty text and false are readings. A missing attribute (e.g. the
+    # trigger's aria-expanded) alone cannot prove that its node is absent.
+    key = {PICKER+"pagination": "pager", TRIGGER+"-label": "label", PICKER+"error": "errorText",
+           "quota-reset-unmatched-representatives": "diagnostics", SAVE: "save"}.get(name)
+    return key is None or state[key] is not None
+
+
 def focus_matches(state):
     """All projections of this activeElement must describe one possible ancestry."""
     name, tag, next_button = state["focused"], state["focused_tag"], state["focused_next"]
     signals = state["signals"]
     listing, panel = signals["list_focus"], signals["panel"]
     focus = panel["focus"] if panel else None
-    if not target_matches(name, tag, next_button):
+    owner = signals["list_owner"]
+    if ((owner is None) != (signals["list"] is None) or (panel is None) != (signals["approver"] is None)
+            or panel is not None and len(panel["rows"]) != len(signals["members"])):
+        return False
+    if (not target_matches(name, tag, next_button) or not document_reference(state, name)
+            or not document_reference(state, signals["active"])):
+        return False
+    if next_button and name == PICKER+"pagination" and state["disabled"] is None:
+        return False
+    # The list is looked up inside the department menu even when inactive.
+    # Its nearest named ancestor need not be the active element's ancestor.
+    siblings = (SECTION, SAVE, "quota-reset-unmatched-representatives")
+    if owner is not None:
+        ancestor, kind = owner
+        if (not ancestor or kind in (None, "BODY", "HTML") or ancestor in siblings or ancestor.startswith(APPROVER)
+                or department_control(ancestor) and ancestor != PICKER+"menu"):
+            return False
+    if listing and (next_button or signals["list"] is None or owner != [name, tag]):
         return False
     if tag in (None, "BODY", "HTML"):
         return not listing and (panel is None or focus == ("body" if tag == "BODY" else "other"))
@@ -168,16 +209,11 @@ def focus_matches(state):
 
     # closest(testid) can be a wrapper. A named ancestor alone never
     # identifies the input, the listbox or the pagination button.
-    selector = APPROVER+"select"
-    department = department_control(name)
-    sibling = name in (SECTION, SAVE, "quota-reset-unmatched-representatives")
-    if listing and (next_button or signals["list"] is None or signals["list_owner"] != [name, tag]
-                    or sibling or (name or "").startswith(APPROVER) or department and name != PICKER+"menu"):
-        return False
     if panel is None:
-        return name != selector
+        return True
+    selector = APPROVER+"select"
     if focus in ("inside", "input"):
-        if name is None or department or sibling or next_button or listing:
+        if name is None or department_control(name) or name in siblings or next_button or listing:
             return False
         return focus == "inside" or tag == "INPUT" and name == selector and panel["filter"] is not None
     # A row in the selector's own popup is inside it. An unowned node

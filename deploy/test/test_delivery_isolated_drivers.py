@@ -36,8 +36,9 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
 
     async def test_observe_closed_panel_uses_only_native_input_and_never_repeats(self):
         from test_delivery_isolated_business import inspection_stream
+        missing = {"before-open": 0, "opened": 1, "advanced": 2, "returned": 3, "closed": 4}
         for issue in ("normal", "filtered", "disabled", "held", "focus", "selection", "untrusted", "outbound",
-                      "alias", "body", "pager", "scroll", "centre"):
+                      "alias", "body", "pager", "scroll", "centre", *missing):
             with self.subTest(issue=issue):
                 s, frames = inspection_stream(48)
                 start = frames["release-2"]
@@ -65,6 +66,10 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                     panels[int(issue == "scroll")]["state"]["focused_next"] = True
                 elif issue == "centre":
                     panels[-1]["state"]["surfaces"][0][2] = False
+                elif issue in missing:
+                    index = missing[issue]
+                    frame = panels[index-1]["state"] if index else start
+                    frame["signals"]["active"] = interaction.PICKER+"option-absent"
                 page = Mock(wait_for_function=AsyncMock(), evaluate=AsyncMock(side_effect=[e["state"] for e in panels]))
                 page.mouse.move, page.mouse.click, page.mouse.wheel = AsyncMock(), AsyncMock(), AsyncMock()
                 page.keyboard.press = AsyncMock()
@@ -79,11 +84,11 @@ class Drivers(unit.Offline, unittest.IsolatedAsyncioTestCase):
                         async def unexpected(*args):
                             await traffic.route(route)
                         page.mouse.click.side_effect = unexpected
-                    if issue in ("body", "scroll", "centre"):
+                    if issue in ("body", "scroll", "centre") or issue in missing:
                         with self.assertRaises(RuntimeError):
                             await session.inspect(2, start)
                         # Retain the contradiction, then stop before any further input.
-                        count = {"body": 0, "scroll": 2, "centre": 4}[issue]
+                        count = {"body": 0, "scroll": 2, "centre": 4, **missing}[issue]
                         self.assertEqual(probe.ACTIVE.entries[-1]["state"], panels[count-1]["state"] if count else start)
                         self.assertEqual(page.mouse.click.await_count, int(count > 0))
                         self.assertEqual(page.mouse.wheel.await_count, min(2, max(count-1, 0)))

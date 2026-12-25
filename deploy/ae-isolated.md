@@ -304,6 +304,10 @@ step_digest = expectation(definition=d, predicates=packet)
 
 [采集器](isolated/browser.py) 在每份快照中只读取一次 `document.activeElement`。`focused_tag` 是该节点的标签，`focused` 是最近的具名祖先或节点本身的标识，`focused_next` 来自同一节点到 `.btn-next` 的查找。部门列表的 `signals.list_focus` 和审批选择框的 `signals.panel.focus` 也使用该节点。焦点在文档主体时不能同时落在内部控件。审批选择框的输入或内部节点不能同时属于部门列表、翻页按钮或保存控件。列表有活动选项不代表列表获得焦点，同一具名祖先也不能证明焦点一定在它的输入框上。
 
+`focused` 以及搜索框经 `aria-activedescendant` 和 `getElementById` 实际解析到的 `signals.active` 分别核对。凡指向审批候选，其完整标识须在本帧 `signals.members` 内。部门选项和“全部”须在 `signals.options` 内。两份清单按当前文档采集，包括无布局盒的节点，不能用可见子集、前 25 条文本、另一控件的同尾号或上一帧的行代替。存在本身不证明可见、可点、已选或属于当前弹层。若所有同名候选都在已核归属的弹层内，落在其中一行或其后代的焦点不能同时在选择框外。同名行归属不明时仍按原有观察步骤核定，缺少必需的展示归属保留未证。
+
+[部门控件](../frontend/src/components/admin/AdminDepartmentPicker.vue) 展开后可由搜索输入框持有焦点，同时高亮另一行。列表即使未获焦点也在菜单内，不能归到触发器、分页或[审批选择框](../frontend/src/components/settings/QuotaResetApprovalSettings.vue)。命中分页容器名时须有同帧分页文本读数，另有下一页祖先时须有下一页按钮的禁用状态读数。空文本、禁用、未命中中心与节点缺失分开处理。控件缺少某个属性也不能据此推断控件不存在。
+
 [身份核对](isolated/interaction.py) 按各次读取分别执行，包含动作视图、收件原态、展开、滚动、返回、收起和被动采到的变化。原生事件的目标与关联元素各自核对标签和祖先。不同读取间可发生焦点转移或控件重建，不用先前事件或后续快照补写当前状态。采集先保留原帧再停止有冲突的操作。重开和独立复算同样核对原帧，失败前缀只核已留下的快照，不要求补采后续动作。
 
 #### 显示、滚动与实际命中

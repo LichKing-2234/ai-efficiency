@@ -630,6 +630,8 @@ class Business(unit.Offline):
                 s, frames = inspection_stream(48)
                 f = frames["settled"]
                 f.update(focused=name, focused_tag=tag, focused_next=next_button)
+                if name == pagination:
+                    f.update(pager="Page 1", disabled=False)
                 f["signals"]["panel"]["focus"] = focus
                 s.reanchor()
                 if valid:
@@ -637,6 +639,117 @@ class Business(unit.Offline):
                 else:
                     with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
                         read(s)
+
+    def test_focus_references_the_document_not_the_visible_or_owned_subset(self):
+        compare = self.comparison(48)
+        s, frames = inspection_stream(48)
+        f = frames["settled"]
+        signals = f["signals"]
+        name = signals["members"][0][0]
+        f.update(focused=name, focused_tag="LI")
+        signals["panel"]["focus"] = "inside"
+        first = compare(s)
+        self.assertTrue(first["matched"])
+        f["focused"] = name+"-absent"
+        with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+            compare(s)
+        # A child has the row's nearest test id, not necessarily its tag.
+        f.update(focused=name, focused_tag="SPAN")
+        f["surfaces"][1][2] = False
+        child = compare(s)
+        self.assertTrue(child["matched"])
+        self.assertNotEqual(child["events"], first["events"])
+        self.assertEqual(child["values"]["state/settled"]["members"][0][3:5], [True, False])
+        # An incomplete map cannot decide which of the rows the popup owns.
+        signals["panel"]["rows"].pop()
+        self.assertFalse(ui.focus_matches(f))
+        with self.assertRaisesRegex(Blocked, "conflicting-directory-panel"):
+            compare(s)
+        signals["panel"]["rows"].append(True)
+        # A dormant row can have no box. It may have the same id as an
+        # exposed row, but membership alone does not identify the popup.
+        member(s, f, 1, 1, hidden=True)
+        signals["panel"]["focus"] = "other"
+        with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+            compare(s)
+        signals["panel"]["rows"][-1] = False
+        self.assertIsNone(compare(s)["values"]["state/settled"]["members"][-1][2])
+
+    def test_resolved_references_use_their_own_selector_and_full_document(self):
+        s = Stream(213)
+        frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["index"] == 1)
+        signals = frame["signals"]
+        frame.update(focused=ui.PICKER+"search", focused_tag="INPUT", query="", open="true")
+        signals.update(list=[0, 0, 320, 320, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        departments(s, frame, range(1, 28))
+        del frame["options"][25:]
+        last = signals["options"][-1][0]
+        signals["active"] = last
+        s.reanchor()
+        counts = s.check()
+        self.assertEqual((counts["checkpoints"], counts["supplement"]), (0, s.p["supplement"]))
+        self.assertEqual(read(s)["checks"]["view/1:key-Enter.focus"], "search")
+        # The two selectors cannot substitute for each other even with an identical suffix.
+        for missing in (ui.APPROVER+"option-"+s.cat.dept(27), ui.PICKER+"all", last+"-absent"):
+            with self.subTest(missing=missing):
+                signals["active"] = missing
+                s.reanchor()
+                with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                    s.check()
+                signals["active"] = last
+                frame["focused"] = missing
+                s.reanchor()
+                with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                    read(s)
+        signals["options"].append([ui.PICKER+"all", False, "All"])
+        frame.update(focused=ui.PICKER+"all", focused_tag="BUTTON")
+        s.reanchor()
+        read(s)
+        self.assertFalse(signals["list_focus"])
+        signals["list_owner"] = None
+        self.assertFalse(ui.focus_matches(frame))
+        s.reanchor()
+        with self.assertRaisesRegex(Blocked, "wrong-directory-controls"):
+            read(s)
+        signals["list_owner"] = [ui.PICKER+"menu", "DIV"]
+        for wrong in (ui.TRIGGER, ui.PICKER+"pagination", ui.APPROVER+"select", ui.SAVE):
+            with self.subTest(owner=wrong):
+                signals["list_owner"][0] = wrong
+                self.assertFalse(ui.focus_matches(frame))
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    read(s)
+
+    def test_resolved_control_requires_existence_not_visibility_or_activation(self):
+        for name, field, present, absent in (
+                (ui.SECTION, "section", 1, 0), ("quota-reset-department-select", "entry", 1, 0),
+                (ui.SAVE, "save", False, None), (ui.TRIGGER+"-label", "label", "", None),
+                (ui.PICKER+"error", "errorText", "", None), (ui.PICKER+"pagination", "pager", "", None),
+                ("quota-reset-unmatched-representatives", "diagnostics", "", None)):
+            with self.subTest(name=name):
+                s = Stream(213)
+                f = s.row("view")["state"]
+                f.update(focused=name, focused_tag="SPAN")
+                f[field] = present
+                if field == "diagnostics":
+                    f["signals"].update(diagnostic=[name, False, ""], hints=[None])
+                s.reanchor()
+                read(s)
+                f[field] = absent
+                if field == "diagnostics":
+                    f["signals"].update(diagnostic=None, hints=[])
+                s.reanchor()
+                with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                    read(s)
+        s = Stream(213)
+        f = s.row("view")["state"]
+        f.update(focused=ui.PICKER+"pagination", focused_tag="SPAN", focused_next=True, pager="Page 1", disabled=True)
+        s.reanchor()
+        read(s)
+        f["disabled"] = None
+        s.reanchor()
+        with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+            read(s)
 
     def test_passive_change_has_its_own_focus_even_when_parent_is_consistent(self):
         s, frames = controlled_stream(13)
@@ -654,9 +767,15 @@ class Business(unit.Offline):
         s.reanchor()
         with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
             read(s)
+        child.update(focused=parent["signals"]["options"][0][0], focused_tag="BUTTON")
+        child.update(boxes=[], surfaces=[], options=[])
+        child["signals"].update(details=[], options=[])
+        s.reanchor()
+        with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+            read(s)
 
     def test_failure_keeps_zero_counts_but_cannot_hide_a_contradictory_snapshot(self):
-        for issue in ("timeout", "hit", "focus"):
+        for issue in ("timeout", "hit", "focus", "reference"):
             with self.subTest(issue=issue):
                 s, frames = inspection_stream(48)
                 last = next(e for e in s.rows if e.get("operation") == "close")
@@ -665,6 +784,8 @@ class Business(unit.Offline):
                     last["state"]["surfaces"][0][2] = False
                 if issue == "focus":
                     frames["release-2"]["focused"] = ui.TRIGGER
+                if issue == "reference":
+                    last["state"]["signals"]["active"] = ui.APPROVER+"option-absent"
                 s.result = dict(failure="TimeoutError", trace=s.trace, vector={})
                 error = s.emit("error", failure="TimeoutError")
                 s.emit("end", result=fingerprint(s.result), first_error=error, at_ns=10**12)
@@ -673,7 +794,8 @@ class Business(unit.Offline):
                     self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states")], [0, 0, 0])
                     self.assertEqual(counts["first_error"], error)
                 else:
-                    with self.assertRaisesRegex(Blocked, "conflicting-directory-"+issue):
+                    reason = "focus" if issue == "reference" else issue
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-"+reason):
                         s.check()
 
     def test_before_release_cursor_separates_held_from_delivered_and_unknown(self):
@@ -2009,8 +2131,9 @@ class Business(unit.Offline):
         frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["index"] == 1)
         frame.update(focused=ui.PICKER+"menu", focused_tag="DIV")
         signals = frame["signals"]
-        signals.update(list=[0, 0, 80, 80, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"],
+        signals.update(list=[0, 0, 320, 320, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"],
                        active=ui.PICKER+"option-"+s.cat.dept(3))
+        departments(s, frame, [3])
         s.reanchor()
         self.assertEqual(read(s)["checks"][key], "outside")
         signals["list_focus"] = True

@@ -16,7 +16,7 @@ from delivery.local_acceptance import LocalProgress
 from isolated import actions, business, directory, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, definition, failure_frames, geometry, inspected_frames, loading_frame,
-                                             member_frame, move_target, synthetic_entry)
+                                             member, member_frame, move_target, synthetic_entry)
 
 
 def activation(issue):
@@ -603,11 +603,14 @@ class Reopen(unit.Offline):
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
         for n, issue in ((48, "valid"), (48, "centre"), (48, "body"), (48, "pager"),
+                         (48, "member"), (48, "missing-member"), (183, "missing-option"),
+                         (183, "unattributed"), (48, "unowned"),
                          (183, "scroll"), (183, "fractional")):
+            cls = Stream if issue == "unowned" else InspectedStream
             with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
                     patch.object(field, "directory_step", return_value=dict(number=n)), \
                     patch("test_delivery_isolated_observations.fixture_reply", controlled_reply), \
-                    patch(__name__+".Stream", InspectedStream):
+                    patch(__name__+".Stream", cls):
                 self.root = Path(scratch).resolve()
                 self.calls, self.originals = [], {}
                 job = self.job(n)
@@ -620,10 +623,30 @@ class Reopen(unit.Offline):
                 frozen = self.local_claim(job, expected)
 
                 def amend(s):
-                    anchor = inspected_frames(s)["release-2"]
+                    if issue == "unowned":
+                        anchor = controlled_frames(s)["release-2"]
+                        member(s, anchor, 1, 1, hidden=True)
+                        anchor.update(focused=anchor["signals"]["members"][-1][0], focused_tag="LI")
+                        panel = anchor["signals"]["panel"]
+                        panel.update(focus="other")
+                        panel["rows"][-1] = False
+                        s.reanchor()
+                        return
+                    frames = inspected_frames(s)
+                    anchor = frames["release-2"]
+                    settled = frames["settled"]
                     panels = [r["state"] for r in s.rows if r["event"] == "panel"]
                     close = panels[-1]
-                    if issue in ("centre", "fractional"):
+                    if issue in ("member", "missing-member"):
+                        name = settled["signals"]["members"][0][0]
+                        settled.update(focused=name if issue == "member" else ui.APPROVER+"option-3", focused_tag="LI")
+                        settled["signals"]["panel"]["focus"] = "inside"
+                    elif issue == "missing-option":
+                        settled["signals"]["active"] = ui.PICKER+"option-"+s.cat.dept(3)
+                    elif issue == "unattributed":
+                        settled.update(focused=None, focused_tag="DIV")
+                        settled["signals"]["panel"]["focus"] = "other"
+                    elif issue in ("centre", "fractional"):
                         close["surfaces"][0][2] = False
                         if issue == "fractional":
                             close["signals"]["details"][0][9][3][0] = "10.125"
@@ -644,11 +667,20 @@ class Reopen(unit.Offline):
                 self.assertEqual(self.calls, [n])
                 self.assertEqual(self.audit["database"]["writes"], [])
                 self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
-                if issue in ("valid", "fractional"):
-                    self.assertEqual(reply["data"]["outcome"], "observed")
+                if issue in ("valid", "fractional", "member", "unattributed", "unowned"):
                     alternate = deepcopy(spec)
                     alternate["checks"]["state/release-2.error"] = True
-                    self.independent_read(job, frozen, reply["data"], spec, alternate, expected, "passed", [], [])
+                    if issue == "unowned":
+                        self.assertEqual(reply["data"]["outcome"], "unknown")
+                        self.assertIsNone(reply["data"]["actual"])
+                        self.assertNotIn("measurement-proof", facts.index)
+                        self.assertIn("measurement-incomplete", facts.index)
+                        gap = ["presentation/release-2.available", "presentation/release-2.choices",
+                               "state/release-2.choices", "state/release-2.marker"]
+                        self.independent_read(job, frozen, reply["data"], spec, alternate, expected, "unknown", gap, [])
+                    else:
+                        self.assertEqual(reply["data"]["outcome"], "observed")
+                        self.independent_read(job, frozen, reply["data"], spec, alternate, expected, "passed", [], [])
                     continue
 
                 reason = "conflicting-directory-" + ("hit" if issue == "centre" else "focus")
