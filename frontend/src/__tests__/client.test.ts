@@ -479,6 +479,17 @@ describe('Axios client interceptors', () => {
       )
     })
 
+    it('does not expire identity hydration on a transient refresh failure after a 401', async () => {
+      const session = replaceBrowserSession({ accessToken: 'token-a', refreshToken: 'refresh-a' })
+      axiosHarness.axiosPost.mockRejectedValue({ code: 'ERR_NETWORK' })
+      axiosHarness.getHandler = rejectWith401
+      const auth = useAuthStore()
+      await expect(auth.ensureUser()).resolves.toBeNull()
+      expect(readBrowserSession()).toEqual(session)
+      expect(auth.isAuthenticated).toBe(true)
+      expect(auth.user).toBeNull()
+    })
+
     it('expires a matching session once after final refresh failure without navigating', async () => {
       replaceBrowserSession({ accessToken: 'token-a', refreshToken: 'refresh-a' })
       const generationA = readBrowserSession().generation
@@ -486,7 +497,7 @@ describe('Axios client interceptors', () => {
       const expiryEvents: Array<{ expiredGeneration: number; clearedGeneration: number }> = []
       const stop = onAuthExpiry((event) => expiryEvents.push(event))
       const initialHref = window.location.href
-      axiosHarness.axiosPost.mockRejectedValue(new Error('refresh failed'))
+      axiosHarness.axiosPost.mockRejectedValue({ response: { status: 401 } })
       axiosHarness.getHandler = rejectWith401
 
       await expect(auth.ensureUser()).resolves.toBeNull()
@@ -566,7 +577,7 @@ describe('Axios client interceptors', () => {
       const expireSession = async () => {
         const request = client.get('/repos')
         await vi.waitFor(() => expect(axiosHarness.axiosPost).toHaveBeenCalledTimes(1))
-        refresh.reject(new Error('refresh failed'))
+        refresh.reject({ response: { status: 401 } })
         await expect(request).rejects.toBeDefined()
         await vi.waitFor(() => expect(readBrowserSession().accessToken).toBeNull())
       }
@@ -609,7 +620,7 @@ describe('Axios client interceptors', () => {
       await harness.router.push('/usage')
       const request = client.get('/repos')
       await vi.waitFor(() => expect(axiosHarness.axiosPost).toHaveBeenCalledTimes(1))
-      refresh.reject(new Error('refresh failed'))
+      refresh.reject({ response: { status: 401 } })
       await expect(request).rejects.toBeDefined()
       await new Promise((resolve) => setTimeout(resolve, 0))
       expect(harness.router.currentRoute.value.fullPath).toBe('/usage')
@@ -649,7 +660,7 @@ describe('Axios client interceptors', () => {
       axiosHarness.axiosPost.mockReturnValue(refresh.promise)
       const request = client.get('/repos')
       await vi.waitFor(() => expect(axiosHarness.axiosPost).toHaveBeenCalledTimes(1))
-      refresh.reject(new Error('refresh failed'))
+      refresh.reject({ response: { status: 401 } })
       await expect(request).rejects.toBeDefined()
       expect(harness.router.currentRoute.value.fullPath).toBe('/usage')
 
@@ -694,7 +705,7 @@ describe('Axios client interceptors', () => {
       axiosHarness.axiosPost.mockReturnValue(refresh.promise)
       const request = client.get('/repos')
       await vi.waitFor(() => expect(axiosHarness.axiosPost).toHaveBeenCalledTimes(1))
-      refresh.reject(new Error('refresh failed'))
+      refresh.reject({ response: { status: 401 } })
       await expect(request).rejects.toBeDefined()
       expect(harness.router.currentRoute.value.fullPath).toBe('/usage')
       expect(harness.loaders.login).not.toHaveBeenCalled()
@@ -741,7 +752,7 @@ describe('Axios client interceptors', () => {
 
       await harness.router.push(path)
       await vi.waitFor(() => expect(axiosHarness.axiosPost).toHaveBeenCalledTimes(1))
-      refresh.reject(new Error('refresh failed'))
+      refresh.reject({ response: { status: 401 } })
 
       await vi.waitFor(() => expect(readBrowserSession().accessToken).toBeNull())
       await vi.waitFor(() => expect(harness.router.currentRoute.value.name).toBe(expectedName))
@@ -761,7 +772,7 @@ describe('Axios client interceptors', () => {
 
       await harness.router.push('/oauth/device')
       await vi.waitFor(() => expect(axiosHarness.axiosPost).toHaveBeenCalledTimes(1))
-      refresh.reject(new Error('refresh failed'))
+      refresh.reject({ response: { status: 401 } })
       await vi.waitFor(() => expect(harness.router.currentRoute.value.name).toBe('Login'))
       expect(harness.router.currentRoute.value.query.redirect).toBe('/oauth/device')
       replaceSpy.mockClear()
@@ -819,7 +830,7 @@ describe('Axios client interceptors', () => {
       await vi.waitFor(() => expect(harness.loaders.oauthDevice).toHaveBeenCalledTimes(1))
       await vi.waitFor(() => expect(axiosHarness.axiosPost).toHaveBeenCalledTimes(1))
 
-      refresh.reject(new Error('refresh failed'))
+      refresh.reject({ response: { status: 401 } })
       await vi.waitFor(() => expect(readBrowserSession().accessToken).toBeNull())
       expect(harness.router.currentRoute.value.fullPath).toBe('/usage')
 

@@ -374,7 +374,7 @@ func (s *Service) readSummarySnapshotForRequest(ctx context.Context, request *sp
 		origin, handled, loadErr := s.loadPrewarmFirstScopeOrigin(loadCtx, request)
 		if handled {
 			if loadErr == nil {
-				return SummaryOriginLoadResult{Snapshot: buildSummarySnapshotFromScopeOrigin(request.scope, request.params, origin)}, nil
+				return SummaryOriginLoadResult{Snapshot: buildSummarySnapshotFromScopeOrigin(request.scope, request.params, origin), SnapshotErr: origin.sourceErr}, nil
 			}
 			if isHardSnapshotOriginError(loadErr) {
 				return SummaryOriginLoadResult{}, loadErr
@@ -449,7 +449,7 @@ func (s *Service) readMembersSnapshotForRequest(ctx context.Context, request *sp
 		origin, handled, loadErr := s.loadPrewarmFirstScopeOrigin(loadCtx, request)
 		if handled {
 			if loadErr == nil {
-				return MembersOriginLoadResult{Snapshot: buildMembersSnapshotFromScopeOrigin(request.params, origin)}, nil
+				return MembersOriginLoadResult{Snapshot: buildMembersSnapshotFromScopeOrigin(request.params, origin), SnapshotErr: origin.sourceErr}, nil
 			}
 			if isHardSnapshotOriginError(loadErr) {
 				return MembersOriginLoadResult{}, loadErr

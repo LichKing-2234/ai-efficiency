@@ -204,6 +204,13 @@ Team Overview:
   multi-membership member to appear in each direct department branch.
 - Shows team/member/department usage and availability states, but never quota
   cards, subscription rows, or multiplier controls.
+- On a prewarm miss, a shared read starts the authorized statistics batches
+  and trend in parallel. The default 10-second trend deadline fits inside
+  the 16-second shared read and 29-second snapshot refresh. A trend timeout
+  preserves known usage and marks the trend unavailable. Each section may
+  serve an eligible stale snapshot. Partial results never replace a healthy
+  snapshot or populate the shared cache. An authorization failure, canceled
+  request or missing primary statistics cannot be treated as a trend outage.
 
 Selected-member detail revalidates the target against current scope and reads
 usage through Relay admin aggregate capabilities rather than impersonating the

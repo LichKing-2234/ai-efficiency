@@ -271,4 +271,18 @@ func TestRelayPlanningTreePreviewProjectionKeepsReviewedRelationships(t *testing
 		len(backing.assigned) != 0 || len(backing.bound) != 0 {
 		t.Fatalf("execute must use complete live precheck and reject stale Key facts before writing, status=%d body=%s", execute.Code, execute.Body)
 	}
+	// A fully reviewed tree plan never needs the provider-wide ranking. Even
+	// with ranking down, execution must still catch changed live Key facts.
+	provider.batchErr = errors.New("ranking unavailable")
+	review := read(`{"omit_global_rank":true,` + zero + "}")
+	body := fmt.Sprintf(`{"omit_global_rank":true,"operation_key":"tree-reviewed","expected_relationship_fingerprint":%q,"expected_effects_fingerprint":%q,%s}`,
+		review["relationship_fingerprint"], review["effects_fingerprint"], zero)
+	backing.keys[42] = []relay.APIKey{{ID: 73, UserID: 42, GroupID: 101, Status: "active"}}
+	batchBefore = provider.batchCalls.Load()
+	groupBefore := provider.groupCalls.Load()
+	if got := send(path+"/execute", body); got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "API Key relationships changed") ||
+		provider.batchCalls.Load() != batchBefore || provider.groupCalls.Load() <= groupBefore || len(backing.assigned)+len(backing.bound) != 0 {
+		t.Fatalf("scoped execution lost live preflight or consulted global rank: status=%d batch=%d body=%s", got.Code, provider.batchCalls.Load()-batchBefore, got.Body)
+	}
+
 }

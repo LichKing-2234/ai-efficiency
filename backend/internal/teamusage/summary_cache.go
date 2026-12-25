@@ -113,7 +113,9 @@ func applySnapshotCacheDefaults(options *SnapshotCacheOptions) {
 		options.CommandTimeout = 100 * time.Millisecond
 	}
 	if options.RefreshTimeout <= 0 {
-		options.RefreshTimeout = 10 * time.Second
+		// Discovery, prewarm lookup and the shared origin have separate
+		// budgets. Keep the outer deadline inside the 35s HTTP request.
+		options.RefreshTimeout = 29 * time.Second
 	}
 	if options.LeaseTTL <= 0 {
 		options.LeaseTTL = 45 * time.Second

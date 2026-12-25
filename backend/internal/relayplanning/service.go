@@ -109,6 +109,7 @@ type planningAPIKeyResult struct {
 }
 
 type planningRequestFacts struct {
+	groups              []relay.Group
 	activeGroupsByUser  map[int64][]int64
 	checkAllSubscribers bool
 	relationships       *providerRelationshipSnapshot
@@ -589,6 +590,7 @@ type DepartmentSuggestion struct {
 
 type ExecuteRequest struct {
 	PreviewRequest
+	OmitGlobalRank                  bool   `json:"omit_global_rank,omitempty"`
 	OperationKey                    string `json:"operation_key"`
 	ExpectedRelationshipFingerprint string `json:"expected_relationship_fingerprint"`
 	ExpectedEffectsFingerprint      string `json:"expected_effects_fingerprint"`
@@ -888,6 +890,10 @@ func sameRelayIdentity(username, email string, relayUserID int64, remote *relay.
 }
 
 func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error) {
+	return s.previewWithFacts(ctx, req, newPlanningRequestFacts())
+}
+
+func (s *Service) previewWithFacts(ctx context.Context, req PreviewRequest, facts *planningRequestFacts) (*Plan, error) {
 	req = normalizeRequest(req)
 	if err := validateRequest(req); err != nil {
 		return nil, fmt.Errorf("validate relay planning request: %w", err)
@@ -907,7 +913,6 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 	if !ok {
 		return nil, fmt.Errorf("relay provider does not support group listing")
 	}
-	facts := newPlanningRequestFacts()
 	var groups []relay.Group
 	var groupsErr, relationshipsErr error
 	var relationshipReads sync.WaitGroup
@@ -942,6 +947,7 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 	if relationshipsErr != nil {
 		return nil, fmt.Errorf("list Relay user relationships: %w", relationshipsErr)
 	}
+	facts.groups = groups
 	template, err := findSourceGroup(groups, req.TemplateGroupID, req.Platform)
 	if err != nil {
 		return nil, fmt.Errorf("resolve template group: %w", err)
@@ -1057,9 +1063,9 @@ func (s *Service) Preview(ctx context.Context, req PreviewRequest) (*Plan, error
 		}
 	}
 	// The tree displays scoped capacity but does not display global rank.
-	// Other previews and live execution keep the complete usage path.
+	// This never changes the freshness of any relationship read.
 	var projectedUsageAt time.Time
-	if req.omitGlobalRank && req.ExistingMappingID > 0 && !req.bypassFactsCache {
+	if req.omitGlobalRank && req.ExistingMappingID > 0 {
 		if _, scoped := p.(relay.TeamUserGroupUsageProvider); scoped {
 			projectedUsageAt = s.currentTime()
 		}
@@ -3225,7 +3231,7 @@ func (facts *mappingDirectoryFacts) suggestions(rows []*ent.RelayGroupMapping, m
 	return out
 }
 
-func (s *Service) GetMapping(ctx context.Context, id int) (*Mapping, error) {
+func (s *Service) loadMappingRow(ctx context.Context, id int) (*Mapping, error) {
 	if id <= 0 {
 		return nil, fmt.Errorf("mapping id is required")
 	}
@@ -3234,31 +3240,42 @@ func (s *Service) GetMapping(ctx context.Context, id int) (*Mapping, error) {
 		return nil, fmt.Errorf("get relay group mapping: %w", err)
 	}
 	mapping := mappingFromEnt(row)
-	var groups []relay.Group
-	if listed, groupsErr := s.listPlatformGroups(ctx, mapping.ProviderID); groupsErr == nil {
-		groups = listed
+	return &mapping, nil
+}
+
+func (s *Service) GetMapping(ctx context.Context, id int) (*Mapping, error) {
+	mapping, err := s.loadMappingRow(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-	groupLabels := groupWarningLabels(groups)
+	groups, _ := s.listPlatformGroups(ctx, mapping.ProviderID)
+	var accounts *accountListResult
 	if s.resolver != nil {
 		if provider, resolveErr := s.resolver.Resolve(ctx, mapping.ProviderID); resolveErr == nil {
 			if reader, ok := provider.(relay.AccountRelationshipReader); ok {
-				if accounts, accountErr := reader.ListAccountsForPlatform(ctx, mapping.Platform); accountErr == nil {
-					mapping.AccountPools = accountPools(mapping, accounts)
-					alignDesiredAccounts(&mapping, mapping.AccountPools)
-					mapping.Warnings = append(mapping.Warnings, accountPoolAdvisories(mapping.AccountPools, groupLabels, accountWarningLabels(accounts))...)
-				}
+				accounts = &accountListResult{}
+				accounts.accounts, accounts.err = reader.ListAccountsForPlatform(ctx, mapping.Platform)
 			}
 		}
 	}
+	s.populateMappingDetails(ctx, mapping, groups, accounts)
+	return mapping, nil
+}
+
+func (s *Service) populateMappingDetails(ctx context.Context, mapping *Mapping, groups []relay.Group, accounts *accountListResult) {
+	if accounts != nil && accounts.err == nil {
+		mapping.AccountPools = accountPools(*mapping, accounts.accounts)
+		alignDesiredAccounts(mapping, mapping.AccountPools)
+		mapping.Warnings = append(mapping.Warnings, accountPoolAdvisories(mapping.AccountPools, groupWarningLabels(groups), accountWarningLabels(accounts.accounts))...)
+	}
 	if groups != nil {
-		mapping.Warnings = append(mapping.Warnings, mappingAvailabilityWarnings(mapping, groups)...)
+		mapping.Warnings = append(mapping.Warnings, mappingAvailabilityWarnings(*mapping, groups)...)
 	}
 	if departmentErr := s.validateDepartment(ctx, mapping.DepartmentID); departmentErr != nil {
 		mapping.Warnings = append(mapping.Warnings, fmt.Sprintf("department %s is unavailable", warningRefText(mapping.DepartmentID, mapping.DepartmentName)))
 		mapping.DepartmentSuggestions = s.departmentSuggestions(ctx, mapping.ProviderID, mapping.Platform, mapping.DepartmentID)
 	}
 	mapping.Warnings = uniqueStrings(mapping.Warnings)
-	return &mapping, nil
 }
 
 func (s *Service) PreviewMappingRenewal(ctx context.Context, id int, req MappingRenewalPreviewRequest) (*MappingRenewalPreview, error) {
@@ -4017,8 +4034,7 @@ func (s *Service) departmentSuggestions(ctx context.Context, providerID int, pla
 	return suggestions
 }
 
-// ReplanPreviewRequest is the read-only Replan input. Execution uses its own
-// request and cannot accept this advisory projection.
+// ReplanPreviewRequest is the read-only Replan input.
 type ReplanPreviewRequest struct {
 	DepartmentID      string                  `json:"department_id"`
 	SelectedUserIDs   []int                   `json:"selected_user_ids"`
@@ -4055,14 +4071,7 @@ func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPr
 	if departmentID == "" {
 		departmentID = row.DepartmentExternalID
 	}
-	omitRank := false
-	// Legacy retries may still be recorded on an active Mapping row.
-	if req.OmitGlobalRank && row.Status == "active" && !replanHasLegacyRetry(row.OperationState) {
-		owned, ownershipErr := s.client.RelationshipOperationMapping.Query().Where(
-			relationshipoperationmapping.MappingIDEQ(row.ID), relationshipoperationmapping.ActiveEQ(true),
-		).Exist(ctx)
-		omitRank = ownershipErr == nil && !owned
-	}
+	omitRank := req.OmitGlobalRank && s.canOmitReplanRank(ctx, row.ID, row.Status, row.OperationState)
 	return s.Preview(ctx, PreviewRequest{
 		ProviderID: row.ProviderID, DepartmentID: departmentID, Platform: row.Platform,
 		TemplateGroupID: row.TemplateGroupID, SourceGroupID: row.SourceGroupID,
@@ -4072,6 +4081,18 @@ func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPr
 		ExistingMappingID: mappingID, allowUnreviewedRemovalSources: allowUnreviewedRemovalSources,
 		omitGlobalRank: omitRank,
 	})
+}
+
+// Keep retries and active operations on their full review path. Uncertain
+// ownership always falls back to the full plan.
+func (s *Service) canOmitReplanRank(ctx context.Context, mappingID int, status string, state map[string]map[string]string) bool {
+	if status != "active" || replanHasLegacyRetry(state) {
+		return false
+	}
+	owned, err := s.client.RelationshipOperationMapping.Query().Where(
+		relationshipoperationmapping.MappingIDEQ(mappingID), relationshipoperationmapping.ActiveEQ(true),
+	).Exist(ctx)
+	return err == nil && !owned
 }
 
 func replanHasLegacyRetry(state map[string]map[string]string) bool {
@@ -4411,7 +4432,7 @@ func blockUnrelatedLegacyMutation(row *ent.RelayGroupMapping) error {
 func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteRequest) (*ExecutionResult, error) {
 	ctx, cancel := OperationContext(ctx)
 	defer cancel()
-	mapping, err := s.GetMapping(ctx, mappingID)
+	mapping, err := s.loadMappingRow(ctx, mappingID)
 	if err != nil {
 		return nil, fmt.Errorf("load mapping for replan execution: %w", err)
 	}
@@ -4430,6 +4451,9 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	req.DepartmentID = strings.TrimSpace(req.DepartmentID)
 	if req.Platform == "" {
 		req.Platform = mapping.Platform
+	}
+	if req.ProviderID != mapping.ProviderID || !strings.EqualFold(strings.TrimSpace(req.Platform), mapping.Platform) {
+		return nil, fmt.Errorf("replan provider and platform must match the mapping")
 	}
 	if req.SourceGroupID == 0 {
 		req.SourceGroupID = mapping.SourceGroupID
@@ -4450,7 +4474,17 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	// Execution must confirm the plan against what Relay currently holds, never
 	// a cached snapshot, so the Replan confirmation reads provider facts live.
 	req.bypassFactsCache = true
-	plan, err := s.Preview(ctx, req.PreviewRequest)
+	// Only a reviewed, explicit assignment can drop the display-only rank.
+	// Preview still requires scoped usage support, and both fingerprints are
+	// checked against the fresh plan before any write.
+	req.omitGlobalRank = req.OmitGlobalRank && len(req.Assignments) > 0 &&
+		strings.TrimSpace(req.ExpectedRelationshipFingerprint) != "" && strings.TrimSpace(req.ExpectedEffectsFingerprint) != "" &&
+		s.canOmitReplanRank(ctx, mapping.ID, mapping.Status, mapping.OperationState)
+	// Build the mapping and its preflight from one fresh observation. A
+	// separate GetMapping would fetch Groups and Accounts twice and could
+	// compare the reviewed edits to an older set of bindings.
+	facts := newPlanningRequestFacts()
+	plan, err := s.previewWithFacts(ctx, req.PreviewRequest, facts)
 	if err != nil {
 		if stale := stalePlanFromPreviewError(req.ExpectedRelationshipFingerprint, err); stale != nil {
 			return nil, stale
@@ -4463,6 +4497,7 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	if err := validateEffectsFingerprint(req.ExpectedEffectsFingerprint, plan); err != nil {
 		return nil, err
 	}
+	s.populateMappingDetails(ctx, mapping, facts.groups, &facts.accounts)
 	// A truncated assignment list must never silently discard ownership or
 	// return provenance. Only a reviewed removal may omit a managed member.
 	remaining := cloneInt64Map(mapping.MemberAssignments)
