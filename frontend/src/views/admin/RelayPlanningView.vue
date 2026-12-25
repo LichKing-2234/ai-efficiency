@@ -51,6 +51,8 @@ import { readRelayState } from '@/composables/relayPlanningReads'
 import { useMediaQuery, useWideContentLayout } from '@/composables/useMediaQuery'
 import { useRelayPlanningWorkflow, type RelayPlanningExecuteRequest } from '@/composables/useRelayPlanningWorkflow'
 import RelayTreeWorkbench from '@/components/admin/relay-planning/RelayTreeWorkbench.vue'
+import RelayMappingRepairItems from '@/components/admin/relay-planning/RelayMappingRepairItems.vue'
+import RelayMappingRepairDialog from '@/components/admin/relay-planning/RelayMappingRepairDialog.vue'
 import RelayPlanDiffDialog from '@/components/admin/relay-planning/RelayPlanDiffDialog.vue'
 import RelayCopyMemberDialog from '@/components/admin/relay-planning/RelayCopyMemberDialog.vue'
 import type { MappingLoadState } from '@/components/admin/relay-planning/mappingLoad'
@@ -70,8 +72,6 @@ const treeMode = ref(typeof window === 'undefined' || new URLSearchParams(window
 const createPlanOpen = ref(false)
 const createStep = ref<1 | 2 | 3>(1)
 const treeConfirmOpen = ref(false)
-const treeRepairing = ref(false)
-const treeIssueOpen = ref(false)
 const treeIssueMapping = ref<RelayPlanningMapping | null>(null)
 
 const selectedTreeMappingID = ref<number | null>(null)
@@ -90,7 +90,7 @@ const openedTreeMapping = shallowRef<RelayPlanningMapping | null>(null)
 const treeBaselineRefreshing = ref(false)
 const treeRefreshError = ref('')
 const awaitingTreeOperation = ref(false)
-type WriteState = 'applied' | 'unknown' | 'interrupted'
+type WriteState = 'applied' | 'unknown' | 'interrupted' | 'repair-unknown'
 const treeWriteState = ref<WriteState | null>(null)
 const uncertainMapping = shallowRef<RelayPlanningMapping | null>(null)
 const treeAppliedRefreshing = computed(() => treeBaselineRefreshing.value && treeWriteState.value === 'applied')
@@ -103,7 +103,7 @@ const treeSubmissionText = computed(() => {
 const transferReviewLoading = ref(false)
 const transferReviews = shallowRef<Awaited<ReturnType<typeof previewMemberTransfers>>>([])
 const transferSummaries = computed(() => transferReviews.value.flatMap(({ planOut }) => planOut.target_summaries ?? []))
-const treeDraftBusy = computed(() => transferReviewLoading.value || treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
+const treeDraftBusy = computed(() => treeIssueMapping.value !== null || transferReviewLoading.value || treePlanLoading.value || treeApplication.value !== null || treeBaselineOutdated.value)
 const treeBusyText = computed(() => {
 	if (transferReviewLoading.value) return '正在核对目标方案，请稍候'
 	if (treePlanLoading.value) return '方案还在加载，变绿后再放下'
@@ -317,6 +317,7 @@ const treeIssue = computed(() => {
 	const mapping = treeInspectorMapping.value
 	if (!mapping) return null
 	if (containmentMode(mapping) !== 'none') return { title: containmentTitle(mapping), description: t(containmentMode(mapping) === 'resume_exact' ? 'relayPlanning.exactResumeHelp' : 'relayPlanning.manualInterventionHelp') }
+	if (recoveryAvailable(mapping, 'resume') || recoveryAvailable(mapping, 'restore')) return { title: operationLifecycleText(mapping), description: '' }
 	if (mapping.alignment === 'drifted') return { title: t('relayPlanning.alignmentDrifted'), description: mapping.alignment_differences?.map(translateWarning).join('; ') ?? '' }
 	if (mapping.active_operation?.lifecycle === 'blocked_external') return { title: t('relayPlanning.externalBlocker'), description: t('relayPlanning.externalBlockerDetail', { type: mapping.active_operation.external_blocker?.resource_type || '-', id: mapping.active_operation.external_blocker?.resource_id || '-' }) }
 	return null
@@ -370,7 +371,7 @@ function containmentTitle(mapping: RelayPlanningMapping) {
 }
 
 function mappingLocked(mapping: RelayPlanningMapping) {
-	return containmentMode(mapping) !== 'none' || mapping.alignment === 'operating' || mapping.alignment === 'drifted'
+	return containmentMode(mapping) !== 'none' || mapping.alignment === 'operating' || mapping.alignment === 'drifted' || mapping.alignment === 'unknown'
 }
 
 function alignmentText(mapping: RelayPlanningMapping) {
@@ -690,7 +691,7 @@ function addTreeGroup() {
 }
 
 function repairTreeIssue(mapping: RelayPlanningMapping) {
-	if (treeRepairing.value || treeDraftBusy.value) return
+	if (treeDraftBusy.value) return
 	if (recoveryAvailable(mapping, 'resume')) {
 		void reviewRecovery(mapping, 'resume')
 		return
@@ -703,56 +704,49 @@ function repairTreeIssue(mapping: RelayPlanningMapping) {
 		ElMessage.warning(containmentTitle(mapping))
 		return
 	}
+	if (containmentMode(mapping) === 'resume_exact') {
+		void replan(mapping)
+		return
+	}
 	treeIssueMapping.value = mapping
-	treeIssueOpen.value = true
 }
 
-interface TreeIssueRow {
-	kind: string
-	member: string
-	memberID: string
-	current: string
-	expected: string
-	note: string
-}
+// A repair is reviewed against saved assignments. Do not discard or mix in
+// unsaved edits, including queued transfers between other mappings.
+const repairDraftPending = computed(() => treeHasPlanChanges.value
+	|| pendingTransfers.value.length > 0 || pendingAccountTransfers.value.length > 0)
 
-function parseTreeIssue(raw: string): TreeIssueRow {
-	const unmanaged = raw.match(/^(?:unmanaged relay member|unmanaged member)\s+(\d+)\s+\((.*?)\)\s+in target group\s+(\d+)\s+\((.*)\)$/)
-	if (unmanaged) {
-		return { kind: '未纳管成员', member: unmanaged[2], memberID: unmanaged[1], current: unmanaged[4], expected: '—', note: 'Relay 中存在，平台未纳管；修复时只加订阅' }
-	}
-	const wrong = raw.match(/^member\s+(\d+)\s+\((.*?)\)\s+is subscribed to target group\s+(\d+)\s+\((.*?)\)\s+instead of\s+(\d+)\s+\((.*)\)$/)
-	if (wrong) {
-		return { kind: '分组不一致', member: wrong[2], memberID: wrong[1], current: wrong[4], expected: wrong[6], note: '当前订阅在错误分组' }
-	}
-	const missing = raw.match(/^mapping member\s+(\d+)\s+\((.*?)\)\s+is missing from target group\s+(\d+)\s+\((.*)\)$/)
-	if (missing) {
-		return { kind: '成员缺失', member: missing[2], memberID: missing[1], current: '—', expected: missing[4], note: '平台有映射，Relay 里缺少订阅' }
-	}
-	return { kind: '其他', member: '—', memberID: '', current: '—', expected: '—', note: translateWarning(raw) }
-}
-
-const treeIssueRows = computed<TreeIssueRow[]>(() => {
-	const rows = (treeIssueMapping.value?.alignment_differences ?? []).map(parseTreeIssue)
-	return rows.length ? rows : [{ kind: '其他', member: '—', memberID: '', current: '—', expected: '—', note: 'Relay 当前关系与平台保存的映射不一致。' }]
-})
-const treeIssueSummary = computed(() => {
-	const counts = new Map<string, number>()
-	for (const row of treeIssueRows.value) counts.set(row.kind, (counts.get(row.kind) ?? 0) + 1)
-	return Array.from(counts.entries()).map(([kind, count]) => `${kind} ${count}`).join(' · ')
+// Only use Mapping messages for issues not covered by the fresh subscription
+// inspection. In particular, "instead of" does not prove the target is absent.
+const repairAdvisories = computed(() => {
+	const differences = treeIssueMapping.value?.alignment_differences ?? []
+	return differences.flatMap(raw => {
+		if (/^(unmanaged (relay )?member |member .* is subscribed to target group |mapping member .* is missing from target group )/.test(raw)) return []
+		if (raw === 'Account relationship readback is unavailable') return ['无法读取 Relay 账号绑定。请先检查 Relay 连接，再刷新分组映射。']
+		const reason = translateWarning(raw)
+		if (raw.startsWith('department ')) return [reason + '。请先核对组织架构中的部门归属和目录同步状态。订阅修复不会更改方案归属。']
+		if (raw.includes('group') || raw.startsWith('relay groups unavailable')) return [reason + '。请在 Relay 核对分组是否存在且可用，再刷新分组映射。']
+		if (raw.includes('multiple mappings')) return [reason + '。请在分组树中搜索该成员，核对各方案的归属。']
+		return [reason]
+	})
 })
 
-async function startTreeRepair() {
-	const mapping = treeIssueMapping.value
-	if (!mapping || treeRepairing.value || treeDraftBusy.value) return
-	treeIssueOpen.value = false
-	treeRepairing.value = true
-	ElMessage.info('正在读取与 Relay 的差异…')
-	try {
-		await replan(mapping)
-	} finally {
-		treeRepairing.value = false
+type RepairOutcome = 'applied' | 'refresh' | 'repair-unknown'
+
+async function finishTreeRepair(result: RepairOutcome, message: string, mapping = treeIssueMapping.value) {
+	treeIssueMapping.value = null
+	if (!mapping || pagePreviewController.signal.aborted) return
+	if (result === 'applied') ElMessage.success(message)
+	else ElMessage.warning(message)
+	if (!treeMode.value) {
+		await loadMappings({ full: true, refresh: true }).catch(() => {})
+		return
 	}
+	// Repairs change Relay, not the AE assignment or its revision.
+	treeWriteState.value = result === 'refresh' ? 'interrupted' : result
+	uncertainMapping.value = mapping
+	treeBaselineOutdated.value = true
+	await refreshTreeBaseline()
 }
 
 function invalidateTreePrefetch() {
@@ -1396,6 +1390,7 @@ async function refreshTreeBaseline(discardUnverified = false) {
 	invalidateTreePrefetch()
 	const state = treeWriteState.value
 	let verified = false
+	let missingSubscriptions = false
 	try {
 		// A summary only contains local assignments. Request fresh Relay facts,
 		// then rebuild the plan before exposing a new count or accepting edits.
@@ -1405,8 +1400,10 @@ async function refreshTreeBaseline(discardUnverified = false) {
 			const read = await loadMappings({ full: true, refresh: true })
 			if (read === null || pagePreviewController.signal.aborted) return false
 			const current = before && mappings.value.find(item => item.id === before.id)
+			missingSubscriptions = Boolean(state !== 'unknown' && before && (!current || current.alignment === 'unknown') && !current?.active_operation)
+			if (missingSubscriptions) continue
 			const active = activeMapping.value ?? (activeMappingID.value === null && plan.value ? existingMappingFor(plan.value) : null)
-			if (state === 'unknown') {
+			if (state === 'unknown' || state === 'repair-unknown') {
 				const watched = current ?? active
 				if (watched && isOperatingMapping(watched)) {
 					awaitingTreeOperation.value = true
@@ -1414,6 +1411,8 @@ async function refreshTreeBaseline(discardUnverified = false) {
 					return false
 				}
 			}
+			if (state === 'repair-unknown' && !current?.active_operation && current?.alignment !== 'aligned'
+				&& (!discardUnverified || current?.alignment !== 'drifted')) continue
 			if (!discardUnverified && state === 'unknown') {
 				if (current && sameTreeBaseline(before, current) && !current.active_operation && !replanLocked(current)) continue
 				if (before ? !current : !active) continue
@@ -1442,11 +1441,11 @@ async function refreshTreeBaseline(discardUnverified = false) {
 		return false
 	} finally {
 		if (!verified && !awaitingTreeOperation.value) {
-			treeRefreshError.value = state === 'applied'
-				? '改动已应用，未能读取 Relay 最新状态。请重试刷新，无需再次提交。'
-				: state === 'unknown'
-					? '连接中断，提交结果尚未确认。请重试刷新，避免重复提交。'
-					: '未能读取 Relay 最新状态，请重试刷新。'
+			if (missingSubscriptions) treeRefreshError.value = '无法读取 Relay 成员订阅，请重试刷新后再核对。不要重复提交。'
+			else if (state === 'repair-unknown') treeRefreshError.value = '修复结果尚未确认。请重试刷新，核对 Relay 最新状态，避免重复提交。'
+			else if (state === 'applied') treeRefreshError.value = '改动已应用，未能读取 Relay 最新状态。请重试刷新，无需再次提交。'
+			else if (state === 'unknown') treeRefreshError.value = '连接中断，提交结果尚未确认。请重试刷新，避免重复提交。'
+			else treeRefreshError.value = '未能读取 Relay 最新状态，请重试刷新。'
 		}
 		treeBaselineRefreshing.value = false
 		scheduleOperationPoll()
@@ -1507,6 +1506,12 @@ async function refreshPageMappings() {
 		} catch {
 			return
 		}
+	}
+	if (treeWriteState.value === 'repair-unknown') {
+		// This explicit re-read may expose any remaining drift for a new review;
+		// never switch the administrator into a replan after a lost receipt.
+		await refreshTreeBaseline(true)
+		return
 	}
 	if (!await refreshTreeBaseline()) return
 	if (treeDraftConflict.value) {
@@ -1623,9 +1628,13 @@ async function reviewRecovery(mapping: RelayPlanningMapping, direction: 'resume'
 	}
 }
 
+const repairRecovery = computed(() => Boolean(recoveryPreview.value?.repair_items?.length))
+const repairRecoveryBlocked = computed(() => repairRecovery.value && treeMode.value && repairDraftPending.value)
+const repairBlockerMessage = '订阅或 API Key 关系已变化，已停止执行。请人工核对 Relay 和方案中的成员归属。'
+
 async function confirmRecovery() {
 	const preview = recoveryPreview.value
-	if (!preview || preview.external_blocker || recoveryConfirming.value) return
+	if (!preview || preview.external_blocker || repairRecoveryBlocked.value || recoveryConfirming.value) return
 	recoveryConfirming.value = true
 	recoveryError.value = ''
 	try {
@@ -1633,11 +1642,43 @@ async function confirmRecovery() {
 			direction: preview.direction,
 			expected_baseline_revisions: preview.baseline_revisions,
 			expected_relationship_fingerprint: preview.relationship_fingerprint,
-		})
+		}, repairRecovery.value)
+		if (repairRecovery.value) {
+			recoveryDialogOpen.value = false
+			await finishTreeRepair('applied', '修复已完成，正在刷新分组映射。', recoveryMapping.value)
+			return
+		}
 		ElMessage.success(t(preview.direction === 'resume' ? 'relayPlanning.resumeCompleted' : 'relayPlanning.restoreCompleted'))
 		recoveryDialogOpen.value = false
 		await loadMappings()
 	} catch (requestError) {
+		const { response } = requestError as {
+			response?: { status?: number; data?: { details?: {
+				error_code?: string
+				current_preview?: RelayPlanningRecoveryPreview
+			} } }
+		}
+		const details = response?.data?.details
+		if (preview.repair_items?.length) {
+			// Recovery can commit individual steps before the server reports an
+			// error. Never keep the previous confirmation live after an attempt.
+			if (!response?.status || response.status === 408 || response.status === 422 || response.status >= 500) {
+				recoveryDialogOpen.value = false
+				recoveryPreview.value = null
+				await finishTreeRepair('repair-unknown', '修复结果尚未确认，正在核对 Relay，未自动重复提交。', recoveryMapping.value)
+				return
+			}
+			if (response.status === 409 && details?.error_code === 'relationship_operation_blocked_external') {
+				recoveryPreview.value = null
+				recoveryError.value = repairBlockerMessage
+				return
+			}
+			if (!details?.current_preview?.repair_items?.length) {
+				recoveryPreview.value = null
+				recoveryError.value = '修复未完成，请关闭后重新核对当前订阅。'
+				return
+			}
+		}
 		if (isRequestTimeout(requestError)) {
 			// The recovery may still be running server-side; refresh and let the
 			// operation poller report the real outcome instead of a false failure.
@@ -1649,10 +1690,7 @@ async function confirmRecovery() {
 				return
 			}
 		}
-		const typed = requestError as { response?: { status?: number; data?: { details?: { current_preview?: RelayPlanningRecoveryPreview }; message?: string } } }
-		if (typed.response?.status === 409 && typed.response.data?.details?.current_preview) {
-			recoveryPreview.value = typed.response.data.details.current_preview
-		}
+		if (response?.status === 409 && details?.current_preview) recoveryPreview.value = details.current_preview
 		recoveryError.value = requestErrorMessage(requestError, t('relayPlanning.recoveryConfirmFailed'))
 	} finally {
 		recoveryConfirming.value = false
@@ -2603,7 +2641,8 @@ async function submitRebind() {
 
 function refreshAfterReconnect() {
 	if (treeMode.value && treeBaselineOutdated.value && treeWriteState.value && !treeDraftConflict.value) {
-		void refreshPageMappings()
+		if (treeWriteState.value === 'repair-unknown') void refreshTreeBaseline()
+		else void refreshPageMappings()
 	}
 }
 
@@ -2770,6 +2809,10 @@ onBeforeUnmount(() => {
               <el-button class="w-full" :disabled="!plan || reviewLocked || treeInspectorDraftDisabled" @click="addTreeGroup">+ 新增分组</el-button>
             </div>
 
+            <p v-if="treeInspectorMapping?.alignment === 'unknown' && treeInspectorMapping.warnings?.length && !treeDetailsLoading && !treeBaselineOutdated"
+               role="alert" class="mt-3 rounded-md bg-amber-50 p-3 text-xs text-amber-900">
+              {{ treeInspectorMapping.warnings.map(translateWarning).join(' ') }}
+            </p>
             <div v-if="treeIssue && !treeBaselineOutdated" class="mt-3 rounded-md border border-amber-200 bg-amber-50/60 p-3" data-testid="tree-issue-card">
               <div class="flex items-start gap-2">
                 <span class="mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded-full bg-amber-400 text-[9px] font-bold text-white">!</span>
@@ -2777,7 +2820,10 @@ onBeforeUnmount(() => {
                   <div class="text-xs font-semibold text-slate-800">{{ treeIssue.title }}</div>
                 </div>
               </div>
-              <el-button class="mt-2" size="small" type="primary" plain :loading="treeRepairing" :disabled="treeRepairing || treeDraftBusy" @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
+              <p v-if="treeInspectorMapping?.active_operation?.lifecycle === 'blocked_external'" class="mt-2 text-xs text-amber-900">
+                {{ treeInspectorMapping.active_operation.external_blocker?.resource_type === 'repair' ? repairBlockerMessage : treeIssue.description }}
+              </p>
+              <el-button v-else class="mt-2" size="small" type="primary" plain :disabled="treeDraftBusy" @click="treeInspectorMapping && repairTreeIssue(treeInspectorMapping)">查看并修复</el-button>
             </div>
 
             <el-button v-if="plan" class="mt-3 w-full" type="success" :loading="confirming || transferReviewLoading || !!treeSubmissionText" :aria-busy="confirming || transferReviewLoading || !!treeSubmissionText" :aria-label="treeConfirmLabel" :disabled="treeConfirmationDisabled" @click="requestTreeConfirmation">
@@ -3202,13 +3248,19 @@ onBeforeUnmount(() => {
 				<el-alert v-if="recoveryError" data-testid="recovery-error" type="error" :closable="false" show-icon :title="recoveryError" />
 				<template v-if="recoveryPreview">
 					<el-alert v-if="recoveryPreview.resume_only" class="mb-3" type="warning" :closable="false" show-icon :title="t('relayPlanning.resumeOnly')" />
-					<el-alert v-if="recoveryPreview.external_blocker" data-testid="recovery-external-blocker" class="mb-3" type="error" :closable="false" show-icon :title="t('relayPlanning.externalBlocker')" :description="t('relayPlanning.externalBlockerDetail', { type: recoveryPreview.external_blocker.resource_type, id: recoveryPreview.external_blocker.resource_id })" />
+					<el-alert v-if="recoveryPreview.external_blocker?.resource_type === 'repair'" data-testid="recovery-external-blocker" class="mb-3" type="error" :closable="false" show-icon :title="repairBlockerMessage" />
+					<el-alert v-else-if="recoveryPreview.external_blocker" data-testid="recovery-external-blocker" class="mb-3" type="error" :closable="false" show-icon :title="t('relayPlanning.externalBlocker')" :description="t('relayPlanning.externalBlockerDetail', { type: recoveryPreview.external_blocker.resource_type, id: recoveryPreview.external_blocker.resource_id })" />
 					<dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
 						<dt class="text-slate-500">{{ t('relayPlanning.operation') }}</dt><dd class="break-all font-medium text-slate-900">#{{ recoveryPreview.operation.id }}</dd>
 						<dt class="text-slate-500">{{ t('relayPlanning.direction') }}</dt><dd class="font-medium text-slate-900">{{ t(recoveryPreview.direction === 'resume' ? 'relayPlanning.continueToTarget' : 'relayPlanning.restoreBaseline') }}</dd>
 						<dt class="text-slate-500">{{ t('relayPlanning.affectedMappings') }}</dt><dd class="break-all font-medium text-slate-900">{{ recoveryPreview.operation.affected_mapping_ids.join(', ') }}</dd>
 					</dl>
-					<div class="mt-4 max-h-64 divide-y divide-slate-200 overflow-y-auto border-y border-slate-200">
+					<template v-if="recoveryPreview.repair_items?.length">
+						<p class="my-3 text-sm">以下是此前确认的修复清单。再次确认后只继续未完成的操作。</p>
+						<p v-if="repairRecoveryBlocked" class="mb-2 text-sm text-amber-800">请先应用或撤销草稿。</p>
+						<RelayMappingRepairItems :items="recoveryPreview.repair_items" :validity-days="recoveryPreview.repair_validity_days" />
+					</template>
+					<div v-else class="mt-4 max-h-64 divide-y divide-slate-200 overflow-y-auto border-y border-slate-200">
 						<div v-for="step in recoveryPreview.operation.steps" :key="step.id" class="flex flex-wrap items-start justify-between gap-3 py-3 text-sm">
 							<span class="min-w-0"><span class="block break-all font-medium text-slate-900">{{ step.step_key }}</span><span class="block break-words text-xs text-slate-500">{{ step.relationship_type }} · {{ step.action }}</span></span>
 							<el-tag size="small" :type="step.lifecycle === 'blocked_external' || step.lifecycle === 'failed' ? 'danger' : step.lifecycle === 'readback_verified' ? 'success' : 'info'">{{ step.lifecycle }}</el-tag>
@@ -3219,7 +3271,7 @@ onBeforeUnmount(() => {
 			<template #footer>
 				<div class="flex flex-wrap justify-end gap-2">
 					<el-button :disabled="recoveryConfirming" @click="recoveryDialogOpen = false">{{ t('relayPlanning.cancel') }}</el-button>
-					<el-button data-testid="confirm-recovery" :type="recoveryDirection === 'restore' ? 'warning' : 'primary'" :loading="recoveryConfirming" :disabled="!recoveryPreview || Boolean(recoveryPreview.external_blocker)" @click="confirmRecovery">{{ t('relayPlanning.confirmRecovery') }}</el-button>
+					<el-button data-testid="confirm-recovery" :type="recoveryDirection === 'restore' ? 'warning' : 'primary'" :loading="recoveryConfirming" :disabled="!recoveryPreview || repairRecoveryBlocked || Boolean(recoveryPreview.external_blocker)" @click="confirmRecovery">{{ t('relayPlanning.confirmRecovery') }}</el-button>
 				</div>
 			</template>
 		</el-drawer>
@@ -3280,35 +3332,14 @@ onBeforeUnmount(() => {
         @confirm="confirmTreeCopy"
         @cancel="copyDialogOpen = false"
       />
-      <el-dialog v-model="treeIssueOpen" data-testid="tree-issue-dialog" title="关系漂移" append-to-body align-center width="min(100%, 52rem)">
-        <div class="space-y-3 text-sm text-slate-600">
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span class="text-slate-500">{{ treeIssueMapping?.department_name }} · {{ platformLabel(treeIssueMapping?.platform) }}</span>
-            <span class="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700">{{ treeIssueSummary }}</span>
-          </div>
-          <div>平台保存的映射和 Relay 当前关系不一致。开始修复会先加载当前关系，不会自动写 Relay。</div>
-          <div class="max-h-72 overflow-auto rounded border border-slate-200">
-            <table class="w-full min-w-[680px] text-left text-[11px]" data-testid="tree-issue-table">
-              <thead class="sticky top-0 bg-slate-50 text-[10px] text-slate-500">
-                <tr><th class="w-[104px] whitespace-nowrap px-3 py-2 font-semibold">类型</th><th class="px-3 py-2 font-semibold">成员</th><th class="px-3 py-2 font-semibold">当前分组</th><th class="px-3 py-2 font-semibold">平台目标</th><th class="px-3 py-2 font-semibold">说明</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="(row, index) in treeIssueRows" :key="index" class="border-t border-slate-100 align-top">
-                  <td class="whitespace-nowrap px-3 py-2"><span class="whitespace-nowrap rounded px-1.5 py-0.5 text-[9px] font-semibold" :class="row.kind === '未纳管成员' ? 'bg-amber-50 text-amber-700' : row.kind === '分组不一致' ? 'bg-red-50 text-red-700' : row.kind === '成员缺失' ? 'bg-red-50 text-red-700' : 'bg-slate-100 text-slate-600'">{{ row.kind }}</span></td>
-                  <td class="px-3 py-2"><div class="break-all text-slate-700">{{ row.member }}</div><div v-if="row.memberID" class="mt-0.5 text-[9px] text-slate-400">#{{ row.memberID }}</div></td>
-                  <td class="px-3 py-2 text-slate-600">{{ row.current }}</td>
-                  <td class="px-3 py-2 text-slate-600">{{ row.expected }}</td>
-                  <td class="px-3 py-2 text-slate-500">{{ row.note }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-        <template #footer>
-          <el-button :disabled="treeRepairing" @click="treeIssueOpen = false">取消</el-button>
-          <el-button type="primary" :loading="treeRepairing" @click="startTreeRepair">开始修复</el-button>
-        </template>
-      </el-dialog>
+      <RelayMappingRepairDialog
+        v-if="treeIssueMapping"
+        :mapping="treeIssueMapping"
+        :draft-pending="repairDraftPending"
+        :advisories="repairAdvisories"
+        @close="treeIssueMapping = null"
+        @finish="finishTreeRepair"
+      />
 
       <el-dialog
         v-if="treeMode"

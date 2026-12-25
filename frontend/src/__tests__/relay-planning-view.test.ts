@@ -23,6 +23,8 @@ vi.mock('@/api/relayPlanning', async (importOriginal) => ({
   previewRelayMappingRenewal: vi.fn(),
   previewRelayPlan: vi.fn(),
   previewRelayReplan: vi.fn(),
+  previewRelayMappingRepair: vi.fn(),
+  executeRelayMappingRepair: vi.fn(),
 	previewRelayPlanningRecovery: vi.fn(),
 	rebindRelayGroupMapping: vi.fn(),
 	saveRelayDesiredAccounts: vi.fn(),
@@ -2339,7 +2341,7 @@ describe('RelayPlanningView', () => {
 			direction: 'resume',
 			expected_baseline_revisions: { '9': 1 },
 			expected_relationship_fingerprint: 'sha256:recovery-preview',
-		})
+		}, false)
 	})
 
 	it('shows exact external blocker without a recovery or generic retry command', async () => {
@@ -2728,27 +2730,346 @@ describe('RelayPlanningView', () => {
 		expect(relayPlanning.executeRelayReplan).toHaveBeenCalledTimes(1)
 	})
 
+	function repairFixture() {
+		const mapping = { ...treeMapping(1, 'Team Alpha'), group_ids: [25, 40], member_assignments: { '133': 40 }, alignment: 'drifted' }
+		const item = {
+			id: 'extra-25', user_id: 133, relay_user_id: 1133, member: 'member133@example.com',
+			target_group_id: 40, target_group_name: 'Team 04', target_active: true,
+			source_group_id: 25, source_group_name: 'Team 01', subscription_id: 501,
+			api_key_ids: [] as number[], action: 'remove', reason: '',
+		}
+		const preview = { mapping_id: 1, relationship_fingerprint: 'observed-v1', validity_days: 365, items: [item], warnings: [] as string[] }
+		return { mapping, item, preview }
+	}
+
+	it('repairs the reviewed extra subscription only after final confirmation without opening a replan', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, preview } = repairFixture()
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			const execution = deferredValue<object>()
+			relayPlanning.executeRelayMappingRepair.mockReturnValueOnce(execution.promise)
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
+			const row = wrapper.get('[data-testid="tree-issue-table"] tbody tr')
+			expect(row.text()).toContain('保留 Team 04（#40）')
+			expect(row.text()).toContain('取消 Team 01（#25）')
+			expect(row.text()).toContain('不移动 API Key')
+			expect((row.get('input').element as HTMLInputElement).checked).toBe(false)
+			expect(treeButton(wrapper, /^开始修复$/).attributes('disabled')).toBeDefined()
+			await row.get('input').setValue(true)
+			await treeButton(wrapper, /^开始修复$/).trigger('click')
+			await flushPromises()
+			expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
+			expect(wrapper.get('[data-testid="tree-issue-table"]').text()).toContain('订阅 #501')
+			const confirm = treeButton(wrapper, /^确认修复$/)
+			await confirm.trigger('click')
+			await confirm.trigger('click')
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledTimes(1)
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledWith(1, {
+				expected_relationship_fingerprint: 'observed-v1', item_ids: ['extra-25'], operation_key: expect.any(String),
+			})
+			expect(wrapper.text()).toContain('正在修复')
+			relayPlanning.listRelayGroupMappings.mockResolvedValueOnce({ data: { data: { items: [{ ...mapping, alignment: 'aligned' }] } } })
+			execution.resolve({ data: { data: { mapping_id: 1, operation_id: 17, applied: 1 } } })
+			await flushPromises()
+			expect(relayPlanning.listRelayGroupMappings).toHaveBeenLastCalledWith(undefined, false, true)
+			expect(wrapper.find('[data-testid="tree-issue-card"]').exists()).toBe(false)
+			expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
 	it.each([true, false])('reports a repair preview failure only on the open page (leaving: %s)', async (leaving) => {
 		window.history.replaceState({}, '', '/?view=tree')
-		const mapping = { ...treeMapping(10, 'Department Beta'), alignment: 'drifted' as const }
+		const { mapping } = repairFixture()
 		const { wrapper, relayPlanning } = await mountView([mapping])
-		const preview = deferredValue<ReturnType<typeof treePlanResponse>>()
-		relayPlanning.previewRelayReplan.mockImplementationOnce(() => preview.promise)
-		const warning = vi.spyOn(ElMessage, 'warning')
+		const preview = deferredValue<object>()
+		relayPlanning.previewRelayMappingRepair.mockImplementationOnce(() => preview.promise)
 		const errors = vi.spyOn(ElMessage, 'error')
 		await treeButton(wrapper, /^查看并修复$/).trigger('click')
-		await treeButton(wrapper, /^开始修复$/).trigger('click')
 		await flushPromises()
+		expect(wrapper.text()).toContain('正在核对 Relay 当前订阅')
 		if (leaving) wrapper.unmount()
 		preview.reject(new Error('synthetic repair failure'))
 		await flushPromises()
-		expect(warning).not.toHaveBeenCalled()
-		if (leaving) expect(errors).not.toHaveBeenCalled()
-		else {
-			expect(errors).toHaveBeenCalledWith('synthetic repair failure')
+		expect(errors).not.toHaveBeenCalled()
+		expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
+		if (!leaving) {
+			expect(wrapper.get('[role="alert"]').text()).toContain('synthetic repair failure')
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: { ...repairFixture().preview, items: [], warnings: ['未纳管成员不在本方案修复范围。'] } } })
+			await treeButton(wrapper, /^重新检查$/).trigger('click')
+			await flushPromises()
+			expect(wrapper.text()).toContain('未纳管成员不在本方案修复范围')
+			expect(wrapper.text()).toContain('未发现可自动修复')
 			wrapper.unmount()
 		}
 		window.history.replaceState({}, '', '/')
+	})
+
+	it('reviews only selected repairs, explains blocked items and clears choices after a stale preview', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, item, preview } = repairFixture()
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			const blocked = { ...item, id: 'blocked', action: 'blocked', reason: '无法核实成员身份' }
+			const move = { ...item, id: 'wrong', user_id: 15, action: 'move', target_active: false, api_key_ids: [703, 710] }
+			const add = { ...item, id: 'missing', user_id: 16, action: 'add', target_active: false, subscription_id: 0, source_group_id: 0 }
+			relayPlanning.previewRelayMappingRepair
+				.mockResolvedValueOnce({ data: { data: { ...preview, items: [item, blocked, move, add] } } })
+				.mockResolvedValueOnce({ data: { data: { ...preview, relationship_fingerprint: 'observed-v2' } } })
+			relayPlanning.executeRelayMappingRepair.mockRejectedValueOnce({ response: { status: 409, data: { details: { error_code: 'stale_relay_repair' } } } })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			const rows = wrapper.findAll('[data-testid="tree-issue-table"] tbody tr')
+			expect(rows).toHaveLength(4)
+			expect(rows[1].text()).toContain('无法核实成员身份')
+			expect(rows[1].get('input').attributes('disabled')).toBeDefined()
+			expect(rows[2].text()).toContain('补开 Team 04（#40） · 365 天')
+			expect(rows[2].text()).toContain('API Key #703、#710 从 Team 01（#25） 移至 Team 04（#40）')
+			expect(rows[3].text()).not.toContain('取消')
+			await rows[0].get('input').setValue(true)
+			await rows[2].get('input').setValue(true)
+			await treeButton(wrapper, /^开始修复$/).trigger('click')
+			expect(wrapper.findAll('[data-testid="tree-issue-table"] tbody tr')).toHaveLength(2)
+			await treeButton(wrapper, /^确认修复$/).trigger('click')
+			await flushPromises()
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledTimes(1)
+			expect(relayPlanning.executeRelayMappingRepair.mock.calls[0][1].item_ids).toEqual(['extra-25', 'wrong'])
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(2)
+			expect(wrapper.text()).toContain('请根据最新清单重新选择')
+			expect((wrapper.get('[data-testid="tree-issue-table"] input').element as HTMLInputElement).checked).toBe(false)
+			expect(treeButton(wrapper, /^开始修复$/).attributes('disabled')).toBeDefined()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('keeps an unsaved tree draft intact while inspecting a subscription repair', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const mapping = { ...treeMapping(9, 'Department Alpha'), alignment: 'drifted' }
+		const api = await import('@/api/relayPlanning') as any
+		api.previewRelayReplan.mockResolvedValue(treePlanResponse(mapping))
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			await renameTreeFixtureGroup(wrapper, 9, 'Draft Alpha')
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: { ...repairFixture().preview, mapping_id: 9 } } })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			expect(wrapper.text()).toContain('请先应用或撤销草稿')
+			expect(wrapper.get('[data-testid="tree-issue-table"] input').attributes('disabled')).toBeDefined()
+			await treeButton(wrapper.get('[data-testid="tree-issue-dialog"]'), /^取消$/).trigger('click')
+			expect(wrapper.get('[data-testid="tree-group-head-9-0"]').text()).toContain('Draft Alpha')
+			expect(wrapper.find('[data-testid="tree-undo"]').exists()).toBe(true)
+			expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('refreshes a lost repair receipt even when AE assignment and revision remain unchanged', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, preview } = repairFixture()
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			relayPlanning.executeRelayMappingRepair.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+			await treeButton(wrapper, /^开始修复$/).trigger('click')
+			relayPlanning.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [{ ...mapping, alignment: 'aligned' }] } } })
+			await treeButton(wrapper, /^确认修复$/).trigger('click')
+			await flushPromises()
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledTimes(1)
+			expect(treeButton(wrapper, /^续期$/).attributes('disabled')).toBeUndefined()
+			expect(wrapper.text()).not.toContain('放弃草稿并重载')
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('does not report alignment when subscription readback is unavailable after a verified repair', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, preview } = repairFixture()
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			relayPlanning.executeRelayMappingRepair.mockResolvedValueOnce({ data: { data: { mapping_id: 1, operation_id: 7, applied: 1 } } })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+			await treeButton(wrapper, /^开始修复$/).trigger('click')
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+			const unknown = { ...mapping, alignment: 'unknown', warnings: ['无法读取 Relay 成员订阅，请刷新后再核对。'] }
+			relayPlanning.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [unknown] } } })
+			await treeButton(wrapper, /^确认修复$/).trigger('click')
+			await flushPromises()
+			await vi.advanceTimersByTimeAsync(1750)
+			await flushPromises()
+			expect(wrapper.get('[data-testid="relay-tree-inspector"]').text()).toContain('无法读取 Relay 成员订阅')
+			expect(wrapper.get('[data-testid="tree-baseline-retry"]').text()).toContain('重试刷新')
+			expect(treeButton(wrapper, /^续期$/).attributes('disabled')).toBeDefined()
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledTimes(1)
+		} finally {
+			vi.useRealTimers()
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('keeps an ambiguous repair pending on unchanged drift until a new explicit read', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, preview } = repairFixture()
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			relayPlanning.executeRelayMappingRepair.mockRejectedValueOnce({ code: 'ETIMEDOUT' })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+			await treeButton(wrapper, /^开始修复$/).trigger('click')
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+			relayPlanning.listRelayGroupMappings.mockClear()
+			await treeButton(wrapper, /^确认修复$/).trigger('click')
+			await flushPromises()
+			expect(wrapper.find('[data-testid="tree-issue-card"]').exists()).toBe(false)
+			await vi.advanceTimersByTimeAsync(1750)
+			await flushPromises()
+			expect(relayPlanning.listRelayGroupMappings).toHaveBeenCalledTimes(3)
+			expect(wrapper.text()).toContain('修复结果尚未确认')
+			expect(wrapper.find('[data-testid="tree-discard-unknown"]').exists()).toBe(false)
+			await wrapper.get('[data-testid="tree-baseline-retry"]').trigger('click')
+			await flushPromises()
+			expect(wrapper.find('[data-testid="tree-issue-card"]').exists()).toBe(true)
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledTimes(1)
+		} finally {
+			vi.useRealTimers()
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('explains non-subscription drift without duplicating stale subscription warnings', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, preview } = repairFixture()
+		const alignment_differences = [
+			'department 1683921 (Old Department) is unavailable', 'template group 42 (Template) is unavailable',
+			'Account relationship readback is unavailable', 'mapping member 133 (stale@example.com) is missing from target group 40',
+			'unmanaged relay member 1999 (stale@example.com) in target group 25',
+			'member 133 (stale@example.com) is subscribed to target group 25 instead of 40',
+		]
+		const { wrapper, relayPlanning } = await mountView([{ ...mapping, alignment_differences }])
+		try {
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]').text()
+			expect(dialog).toContain('1683921')
+			expect(dialog).toContain('组织架构')
+			expect(dialog).toContain('Template')
+			expect(dialog).toContain('账号绑定')
+			expect(dialog).not.toContain('stale@example.com')
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it.each([true, false])('explains reviewed recovery details for the interrupted repair (blocked: %s)', async (blocked) => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, item } = repairFixture()
+		const active_operation = { ...interruptedOperation, supported_directions: ['resume'], affected_mapping_ids: [1] }
+		const { wrapper, relayPlanning } = await mountView([{ ...mapping, alignment: 'operating', active_operation }])
+		try {
+			const recovery = {
+				...recoveryPreview, operation: active_operation, repair_items: [item], resume_only: true,
+				external_blocker: blocked ? { resource_type: 'repair', resource_id: 133 } : undefined,
+			}
+			relayPlanning.previewRelayPlanningRecovery.mockResolvedValueOnce({ data: { data: recovery } })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			const drawer = wrapper.get('[data-testid="recovery-dialog"]')
+			expect(drawer.text()).toContain('订阅 #501')
+			expect(drawer.text()).not.toContain(interruptedOperation.steps[0].step_key)
+			if (blocked) {
+				expect(drawer.text()).toContain('请人工核对')
+				expect(drawer.get('[data-testid="confirm-recovery"]').attributes('disabled')).toBeDefined()
+			} else {
+				expect(drawer.text()).toContain('只继续未完成的操作')
+				await drawer.get('[data-testid="confirm-recovery"]').trigger('click')
+				expect(relayPlanning.confirmRelayPlanningRecovery).toHaveBeenCalledWith(77, expect.objectContaining({ direction: 'resume' }), true)
+			}
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it.each([422, 502, 409])('invalidates a reviewed repair recovery after HTTP %s', async status => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, item } = repairFixture()
+		const active_operation = { ...interruptedOperation, supported_directions: ['resume'], affected_mapping_ids: [1] }
+		const { wrapper, relayPlanning } = await mountView([{ ...mapping, alignment: 'operating', active_operation }])
+		try {
+			const recovery = { ...recoveryPreview, operation: active_operation, repair_items: [item], resume_only: true }
+			relayPlanning.previewRelayPlanningRecovery.mockResolvedValueOnce({ data: { data: recovery } })
+			const details = { error_code: 'relationship_operation_blocked_external', resource_type: 'repair', resource_id: 1133 }
+			relayPlanning.confirmRelayPlanningRecovery.mockRejectedValueOnce({ response: { status, data: status === 409 ? { details } : {} } })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			relayPlanning.listRelayGroupMappings.mockClear()
+			await wrapper.get('[data-testid="confirm-recovery"]').trigger('click')
+			await flushPromises()
+			if (status === 409) {
+				expect(wrapper.get('[data-testid="recovery-dialog"]').text()).toContain('请人工核对')
+				expect(wrapper.get('[data-testid="confirm-recovery"]').attributes('disabled')).toBeDefined()
+			} else {
+				expect(relayPlanning.listRelayGroupMappings).toHaveBeenCalledWith(undefined, false, true)
+				expect(wrapper.findAllComponents(ElDrawer).some(drawer => drawer.props('modelValue'))).toBe(false)
+			}
+			expect(relayPlanning.confirmRelayPlanningRecovery).toHaveBeenCalledTimes(1)
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('reads server state without replaying a lost repair response and offers only supported recovery', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, preview } = repairFixture()
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			relayPlanning.executeRelayMappingRepair.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+			await treeButton(wrapper, /^开始修复$/).trigger('click')
+			const active_operation = { id: 17, lifecycle: 'interrupted', supported_directions: ['resume'] }
+			relayPlanning.listRelayGroupMappings.mockResolvedValueOnce({ data: { data: { items: [{ ...mapping, alignment: 'operating', active_operation }] } } })
+			await treeButton(wrapper, /^确认修复$/).trigger('click')
+			await flushPromises()
+			expect(relayPlanning.listRelayGroupMappings).toHaveBeenLastCalledWith(undefined, false, true)
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledTimes(1)
+			expect(wrapper.get('[data-testid="relay-tree-inspector"]').text()).toContain('继续未完成操作')
+			expect(wrapper.get('[data-testid="relay-tree-inspector"]').text()).not.toContain('恢复原基线')
+			await treeButton(wrapper, /^查看并修复$/).trigger('click')
+			expect(relayPlanning.previewRelayPlanningRecovery).toHaveBeenCalledWith(17, 'resume')
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
 	})
 
 	it.each(['available', 'locked', 'removed', 'preview fails', 'list unavailable', 'list unavailable with a drawer', 'late details', 'write fails', 'cancel queued selection'])('uses the write refresh for queued tree selections (%s)', async (state) => {

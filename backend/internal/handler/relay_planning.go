@@ -502,3 +502,55 @@ func writeRelayPlanningExistingMappingError(c *gin.Context, err error) bool {
 	})
 	return true
 }
+
+func (h *RelayPlanningHandler) PreviewMappingRepair(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		pkg.Error(c, http.StatusBadRequest, "方案编号无效")
+		return
+	}
+	result, err := h.service.PreviewMappingRepair(c.Request.Context(), id)
+	if err != nil {
+		writeRepairError(c, err, false)
+		return
+	}
+	pkg.Success(c, result)
+}
+
+func (h *RelayPlanningHandler) ExecuteMappingRepair(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	var req relayplanning.MappingRepairRequest
+	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil {
+		pkg.Error(c, http.StatusBadRequest, "请核对方案和选中的修复项")
+		return
+	}
+	actor := appauth.GetUserContext(c)
+	if actor == nil || actor.UserID <= 0 {
+		pkg.Error(c, http.StatusUnauthorized, "请重新登录")
+		return
+	}
+	req.InitiatedByUserID = actor.UserID
+	result, err := h.service.ExecuteMappingRepair(c.Request.Context(), id, req)
+	if err != nil {
+		writeRepairError(c, err, true)
+		return
+	}
+	pkg.Success(c, result)
+}
+
+func writeRepairError(c *gin.Context, err error, executing bool) {
+	var active *relayplanning.ActiveRelationshipOperationError
+	var legacy *relayplanning.LegacyOperationConflictError
+	switch {
+	case errors.Is(err, relayplanning.ErrStaleRepair):
+		pkg.ErrorWithDetails(c, http.StatusConflict, relayplanning.ErrStaleRepair.Error(), gin.H{"error_code": "stale_relay_repair", "retryable": false})
+	case errors.As(err, &active) || errors.As(err, &legacy):
+		pkg.ErrorWithDetails(c, http.StatusConflict, "方案存在未完成的操作，请刷新并查看处理进度。", gin.H{"error_code": "active_operation", "retryable": false})
+	case errors.Is(err, relayplanning.ErrInvalidRepair):
+		pkg.Error(c, http.StatusBadRequest, relayplanning.ErrInvalidRepair.Error())
+	case executing:
+		pkg.Error(c, http.StatusUnprocessableEntity, "修复结果尚未确认，请刷新方案查看实际状态和未完成操作。")
+	default:
+		pkg.Error(c, http.StatusBadGateway, "暂时无法核对 Relay 订阅和 Key，请稍后重新查看。")
+	}
+}

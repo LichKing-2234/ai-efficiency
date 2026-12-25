@@ -5951,3 +5951,63 @@ func TestGetUserKeepsInactiveSubscribedGroupWithStatus(t *testing.T) {
 		t.Fatalf("subscribed groups mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestRemoveReviewedSubscriptionPinsExactID(t *testing.T) {
+	var deletes atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/users/42/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"data":[{"id":77,"user_id":42,"group_id":5,"status":"active"},{"id":78,"user_id":42,"group_id":6,"status":"active"}]}`)
+	})
+	mux.HandleFunc("/api/v1/admin/subscriptions/77", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("method %s", r.Method)
+		}
+		deletes.Add(1)
+		fmt.Fprint(w, `{"code":0,"data":{}}`)
+	})
+	writer := newTestProvider(t, mux).(interface {
+		RemoveReviewedSubscription(context.Context, int64, relay.ReviewedSubscription, relay.ReviewedSubscription) error
+	})
+	src := relay.ReviewedSubscription{ID: 77, GroupID: 5, Expiry: time.Time{}.Format(time.RFC3339Nano)}
+	dst := relay.ReviewedSubscription{ID: 78, GroupID: 6, Expiry: src.Expiry}
+	for i := 0; i < 4; i++ {
+		source, target := src, dst
+		switch i {
+		case 0:
+			source.ID = 76
+		case 1:
+			source.Expiry = "changed"
+		case 2:
+			target.GroupID = 7
+		case 3:
+			target.ID = 79
+		}
+		if err := writer.RemoveReviewedSubscription(context.Background(), 42, source, target); err == nil || deletes.Load() != 0 {
+			t.Fatalf("replacement deleted: %v", err)
+		}
+	}
+	if err := writer.RemoveReviewedSubscription(context.Background(), 42, src, dst); err != nil || deletes.Load() != 1 {
+		t.Fatalf("reviewed removal: %v", err)
+	}
+}
+
+func TestRepairCreationDoesNotAcceptConcurrentSubscription(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/subscriptions/assign", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"reason":"SUBSCRIPTION_ALREADY_EXISTS"}`)
+	})
+	p := newTestProvider(t, mux)
+	if err := p.(interface {
+		AssignSubscriptionForUser(context.Context, int64, int64, int) error
+	}).AssignSubscriptionForUser(context.Background(), 42, 5, 365); err != nil {
+		t.Errorf("ordinary assign: %v", err)
+	}
+	if err := p.(interface {
+		CreateRepairSubscription(context.Context, int64, int64, int, string) error
+	}).CreateRepairSubscription(context.Background(), 42, 5, 365, "ae-repair-1-42-5"); err == nil {
+		t.Fatal("concurrent creation incorrectly accepted")
+	}
+}

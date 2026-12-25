@@ -90,6 +90,8 @@ declare module 'vue' {
     QuotaResetRequestModal: typeof import('./components/quota-reset/QuotaResetRequestModal.vue')['default']
     QuotaResetWorkflowTimeline: typeof import('./components/quota-reset/QuotaResetWorkflowTimeline.vue')['default']
     RelayCopyMemberDialog: typeof import('./components/admin/relay-planning/RelayCopyMemberDialog.vue')['default']
+    RelayMappingRepairDialog: typeof import('./components/admin/relay-planning/RelayMappingRepairDialog.vue')['default']
+    RelayMappingRepairItems: typeof import('./components/admin/relay-planning/RelayMappingRepairItems.vue')['default']
     RelayPlanDiffDialog: typeof import('./components/admin/relay-planning/RelayPlanDiffDialog.vue')['default']
     RelayTreeGroupMetrics: typeof import('./components/admin/relay-planning/RelayTreeGroupMetrics.vue')['default']
     RelayTreeMemberSearch: typeof import('./components/admin/relay-planning/RelayTreeMemberSearch.vue')['default']

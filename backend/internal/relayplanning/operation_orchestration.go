@@ -361,7 +361,7 @@ func (execution *durableExecution) verifyStep(ctx context.Context, key string, e
 func (s *Service) verifyInitialOperationSteps(ctx context.Context, provider relay.Provider, execution *durableExecution, platform string) error {
 	steps, err := execution.client.RelationshipOperationStep.Query().Where(
 		relationshipoperationstep.OperationIDEQ(execution.operationID),
-	).All(ctx)
+	).Order(ent.Asc(relationshipoperationstep.FieldID)).All(ctx)
 	if err != nil {
 		return fmt.Errorf("load Relationship Operation steps for initial readback: %w", err)
 	}

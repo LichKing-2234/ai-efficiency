@@ -91,10 +91,11 @@ type accountListResult struct {
 }
 
 type mappingProviderFacts struct {
-	provider      relay.Provider
-	groups        []relay.Group
-	relationships *mappingRelationshipFacts
-	accounts      map[string]*accountListResult
+	relationshipErr error
+	provider        relay.Provider
+	groups          []relay.Group
+	relationships   *mappingRelationshipFacts
+	accounts        map[string]*accountListResult
 }
 
 type mappingDirectoryFacts struct {
@@ -339,6 +340,7 @@ func (assignment Assignment) MarshalJSON() ([]byte, error) {
 }
 
 type Plan struct {
+	RepairItems               []MappingRepairItem   `json:"repair_items,omitempty"`
 	ProviderID                int                   `json:"provider_id"`
 	DepartmentID              string                `json:"department_id"`
 	DepartmentName            string                `json:"department_name"`
@@ -3063,7 +3065,7 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 		dependencies.Add(1)
 		go func(facts *mappingProviderFacts, providerID int) {
 			defer dependencies.Done()
-			facts.relationships, _ = s.loadMappingRelationshipFacts(ctx, providerID, facts.provider, false)
+			facts.relationships, facts.relationshipErr = s.loadMappingRelationshipFacts(ctx, providerID, facts.provider, false)
 		}(facts, providerID)
 		reader, ok := facts.provider.(relay.AccountRelationshipReader)
 		if !ok {
@@ -3144,6 +3146,15 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 	}
 	if err := s.decorateMappingOperationState(ctx, out); err != nil {
 		return nil, err
+	}
+	for i := range out {
+		facts := providerFacts[out[i].ProviderID]
+		if facts.relationshipErr != nil || facts.provider == nil {
+			if out[i].Alignment != "operating" {
+				out[i].Alignment = "unknown"
+			}
+			out[i].Warnings = append(out[i].Warnings, "无法读取 Relay 成员订阅，请刷新后再核对。")
+		}
 	}
 	s.attachMappingMemberLabels(ctx, out)
 	return out, nil

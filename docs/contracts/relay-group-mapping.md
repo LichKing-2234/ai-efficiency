@@ -884,9 +884,9 @@ direction, revision map, and fingerprint; changed facts return categorized HTTP
 409 with the current Preview before any write.
 
 The Relay Planning UI displays Alignment separately from Operation Lifecycle.
-Operating Mappings remain locked. An unowned drifted Mapping may open the
-existing Replan review to reconcile Relay with its saved baseline; its other
-maintenance actions remain locked. Active Operations provide distinct `Continue
+Operating Mappings remain locked. An unowned drifted Mapping can open a separate
+subscription repair review. Ordinary Replan remains a local draft. Other
+maintenance actions stay locked. Active Operations provide distinct `Continue
 to Target` and `Restore Baseline` review commands only when supported. Resume-only
 effects are disclosed. `blocked_external` shows the exact safe resource type and
 ID with no recovery or generic retry command. Legacy compatibility state remains
@@ -917,6 +917,37 @@ Destination and source mapping changes commit in one local transaction. A local
 persistence failure rolls back every affected mapping and returns structured
 `failed`, `rolled_back`, and `skipped` results rather than a half-saved transfer.
 `operation_state` is current retry state, not an audit event stream.
+
+## Repairing managed subscriptions
+
+The admin tree reads `POST /mappings/:id/repair/preview` under the Relay
+Planning API. The server reads the saved mapping, current groups, bindings,
+active subscriptions and relevant Key IDs. The response identifies additions,
+extra subscriptions, wrong groups and blockers. Unmanaged users and unrelated
+groups never become repair targets. No item starts selected. Starting a repair
+opens the final review. Closing it writes nothing and leaves local edits intact.
+
+Only explicit confirmation calls `POST /mappings/:id/repair/execute` with
+the reviewed fingerprint, nonempty item IDs and an operation key. The server
+recomputes the items without consulting a client target. Stale reviews return
+409 before dispatch. Disabled or ambiguous identities, shared groups,
+non-active subscriptions, conflicting assignments and an empty managed target
+account pool cannot be repaired automatically. Service-side checks also run
+when resuming. A change after dispatch can interrupt a partial repair.
+
+One durable operation owns the mapping. Only a missing target receives a
+365-day subscription. An existing target is preserved without renewal.
+Selected source Keys move by exact ID after the target is verified. Source
+removal uses the reviewed subscription ID after Key readback. An unselected
+extra subscription is left alone. The operation never rewrites the saved
+assignments, sources, baseline revision or account bindings. Resume uses the
+original selection, observed target and immutable steps. Deletion cannot
+restore an original subscription ID or its usage history, so repair is
+resume-only. Changed dependencies require a new review or manual inspection.
+
+After confirmation the tree reloads server facts. The mapping may still
+have differences if the operator selected only some items. Failure to read
+the current state keeps a visible message and a read-only refresh action.
 
 ## Mapping Renewal
 

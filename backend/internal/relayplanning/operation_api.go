@@ -2,6 +2,7 @@ package relayplanning
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -35,6 +36,8 @@ type RelationshipOperationSummary struct {
 }
 
 type RecoveryPreview struct {
+	RepairItems             []MappingRepairItem          `json:"repair_items,omitempty"`
+	RepairValidityDays      int                          `json:"repair_validity_days,omitempty"`
 	Operation               RelationshipOperationSummary `json:"operation"`
 	Direction               RecoveryDirection            `json:"direction"`
 	BaselineRevisions       map[string]int64             `json:"baseline_revisions"`
@@ -166,6 +169,14 @@ func (s *Service) PreviewRecovery(ctx context.Context, operationID int, directio
 		return nil, err
 	}
 	preview := &RecoveryPreview{Operation: *summary, Direction: direction, BaselineRevisions: map[string]int64{}, ResumeOnly: !containsString(operation.SupportedDirections, string(RecoveryRestore)), ObservedFacts: []map[string]any{}}
+	if _, repair := operation.TargetSnapshot["repair_items"]; repair {
+		var plan Plan
+		if err := decodeJSONMap(operation.TargetSnapshot, &plan); err != nil {
+			return nil, err
+		}
+		preview.RepairItems = plan.RepairItems
+		preview.RepairValidityDays = defaultValidityDays
+	}
 	for _, owner := range owners {
 		preview.BaselineRevisions[strconv.Itoa(owner.MappingID)] = owner.BaselineRevision
 	}
@@ -178,6 +189,21 @@ func (s *Service) PreviewRecovery(ctx context.Context, operationID int, directio
 	} else if blocker != nil {
 		preview.ExternalBlocker = map[string]any{"resource_type": blocker.ResourceType, "resource_id": blocker.ResourceID, "relationship": blocker.Relationship}
 		preview.RelationshipFingerprint = jsonFingerprint(map[string]any{"operation_id": operationID, "direction": direction, "baseline_revisions": preview.BaselineRevisions, "facts": preview.ObservedFacts, "external_blocker": preview.ExternalBlocker})
+		return preview, nil
+	}
+	if len(preview.RepairItems) > 0 {
+		for _, step := range steps {
+			fact, checkErr := s.reconcileRepairStep(ctx, provider, step, operation.Platform, true)
+			if errors.Is(checkErr, ErrStaleRepair) || errors.Is(checkErr, ErrInvalidRepair) {
+				preview.ExternalBlocker = map[string]any{"resource_type": "repair", "resource_id": int64PointerValue(step.RelayUserID), "relationship": step.StepKey}
+				break
+			}
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			preview.ObservedFacts = append(preview.ObservedFacts, fact)
+		}
+		preview.RelationshipFingerprint = jsonFingerprint(preview)
 		return preview, nil
 	}
 	facts, err := observeRecoveryFacts(ctx, provider, operation.Platform, steps)

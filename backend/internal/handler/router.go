@@ -692,6 +692,8 @@ func setupRouter(
 			relayPlanningGroup.GET("/operations/:operation_id", relayPlanningHandler.GetOperation)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/preview", relayPlanningHandler.PreviewRecovery)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/confirm", relayPlanningHandler.ConfirmRecovery)
+			relayPlanningGroup.POST("/mappings/:id/repair/preview", relayPlanningHandler.PreviewMappingRepair)
+			relayPlanningGroup.POST("/mappings/:id/repair/execute", relayPlanningHandler.ExecuteMappingRepair)
 			relayPlanningGroup.POST("/mappings/:id/renewal/preview", relayPlanningHandler.PreviewMappingRenewal)
 			relayPlanningGroup.POST("/mappings/:id/renewal/execute", relayPlanningHandler.ExecuteMappingRenewal)
 			relayPlanningGroup.PUT("/mappings/:id/rebind", relayPlanningHandler.Rebind)

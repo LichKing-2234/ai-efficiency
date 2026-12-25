@@ -274,6 +274,32 @@ type UserSubscription struct {
 	Group               *Group     `json:"group,omitempty"`
 }
 
+// Include exact subscription IDs and expiry, never volatile usage counters or
+// API key secrets. A renewal or a replacement at the same group invalidates review.
+type ReviewedSubscription struct {
+	ID, GroupID int64
+	Expiry      string
+}
+
+// ReviewSubscription distinguishes missing subscriptions (zero ID) from unsafe data.
+func ReviewSubscription(subs []UserSubscription, uid, gid int64, now time.Time) (ReviewedSubscription, bool) {
+	var fact ReviewedSubscription
+	for _, sub := range subs {
+		group := sub.GroupID
+		if group == 0 && sub.Group != nil {
+			group = sub.Group.ID
+		}
+		if group != gid {
+			continue
+		}
+		if fact.ID != 0 || sub.ID <= 0 || sub.UserID != uid || !strings.EqualFold(sub.Status, "active") || (!sub.ExpiresAt.IsZero() && !sub.ExpiresAt.After(now)) {
+			return ReviewedSubscription{}, false
+		}
+		fact = ReviewedSubscription{sub.ID, gid, sub.ExpiresAt.UTC().Format(time.RFC3339Nano)}
+	}
+	return fact, true
+}
+
 // UserRelationship is one provider-directory identity with the complete
 // subscription facts returned on the same page.
 type UserRelationship struct {

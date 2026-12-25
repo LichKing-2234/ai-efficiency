@@ -157,6 +157,8 @@ export interface RelayPlanningOperation {
 }
 
 export interface RelayPlanningRecoveryPreview {
+	repair_items?: RelayMappingRepairItem[]
+	repair_validity_days?: number
 	operation: RelayPlanningOperation
 	direction: 'resume' | 'restore'
 	baseline_revisions: Record<string, number>
@@ -417,8 +419,54 @@ export function previewRelayPlanningRecovery(operationId: number, direction: 're
 	return client.post<ApiResponse<RelayPlanningRecoveryPreview>>(`/admin/relay-planning/operations/${operationId}/recovery/preview`, { direction })
 }
 
-export function confirmRelayPlanningRecovery(operationId: number, data: { direction: 'resume' | 'restore'; expected_baseline_revisions: Record<string, number>; expected_relationship_fingerprint: string }) {
-	return client.post<ApiResponse<RelayPlanningRecoveryResult>>(`/admin/relay-planning/operations/${operationId}/recovery/confirm`, data)
+export function confirmRelayPlanningRecovery(operationId: number, data: { direction: 'resume' | 'restore'; expected_baseline_revisions: Record<string, number>; expected_relationship_fingerprint: string }, repair = false) {
+	return client.post<ApiResponse<RelayPlanningRecoveryResult>>(`/admin/relay-planning/operations/${operationId}/recovery/confirm`, data, { skipAuthReplay: repair })
+}
+
+export interface RelayMappingRepairItem {
+  id: string
+  user_id: number
+  relay_user_id: number
+  member: string
+  target_group_id: number
+  target_group_name: string
+  target_active: boolean
+  source_group_id: number
+  source_group_name: string
+  subscription_id: number
+  api_key_ids: number[]
+  action: 'add' | 'remove' | 'move' | 'blocked'
+  reason: string
+}
+
+export interface RelayMappingRepairPreview {
+  mapping_id: number
+  relationship_fingerprint: string
+  validity_days: number
+  items: RelayMappingRepairItem[]
+  warnings: string[]
+}
+
+export function canSelectRelayRepair(item: RelayMappingRepairItem) {
+  if (!item.id || item.target_group_id <= 0 || !Array.isArray(item.api_key_ids)) return false
+  if (item.action === 'add') return !item.target_active && item.source_group_id === 0 && !item.api_key_ids.length
+  return (item.action === 'move' || item.action === 'remove') && item.source_group_id > 0
+    && item.source_group_id !== item.target_group_id && item.subscription_id > 0
+    && item.target_active === (item.action === 'remove')
+}
+
+export function previewRelayMappingRepair(id: number, signal?: AbortSignal) {
+  return client.post<ApiResponse<RelayMappingRepairPreview>>(`/admin/relay-planning/mappings/${id}/repair/preview`, {}, { signal })
+}
+
+export function executeRelayMappingRepair(id: number, data: {
+  expected_relationship_fingerprint: string
+  item_ids: string[]
+  operation_key: string
+}) {
+  return client.post<ApiResponse<{ mapping_id: number; operation_id: number; applied: number }>>(
+    `/admin/relay-planning/mappings/${id}/repair/execute`, data, { skipAuthReplay: true },
+  )
 }
 
 export function previewRelayMappingRenewal(id: number, data: { renewal_days: number }) {

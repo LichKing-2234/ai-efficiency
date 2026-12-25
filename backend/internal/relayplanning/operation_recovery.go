@@ -386,26 +386,33 @@ func (s *Service) convergeRecoveryStep(ctx context.Context, provider relay.Provi
 	}
 	var effect map[string]any
 	var err error
-	switch step.RelationshipType {
-	case "managed_member":
-		effect = map[string]any{
-			"direction":       string(direction),
-			"action":          step.Action,
-			"local_user_id":   intPointerValue(step.LocalUserID),
-			"relay_user_id":   int64PointerValue(step.RelayUserID),
-			"source_group_id": int64PointerValue(step.SourceGroupID),
-			"target_group_id": int64PointerValue(step.TargetGroupID),
+	if _, repair := step.ExpectedResult["repair"]; repair {
+		if direction != RecoveryResume {
+			return ErrInvalidRepair
 		}
-	case "group":
-		effect, err = recoverGroupStep(ctx, provider, step, desiredSide)
-	case "account_group":
-		effect, err = recoverAccountStep(ctx, provider, step, desiredSide, platform)
-	case "subscription":
-		effect, err = recoverSubscriptionStep(ctx, provider, step, desiredSide)
-	case "api_keys":
-		effect, err = recoverAPIKeyStep(ctx, provider, step, desiredSide)
-	default:
-		err = fmt.Errorf("unsupported relationship type %q", step.RelationshipType)
+		effect, err = s.reconcileRepairStep(ctx, provider, step, platform, false)
+	} else {
+		switch step.RelationshipType {
+		case "managed_member":
+			effect = map[string]any{
+				"direction":       string(direction),
+				"action":          step.Action,
+				"local_user_id":   intPointerValue(step.LocalUserID),
+				"relay_user_id":   int64PointerValue(step.RelayUserID),
+				"source_group_id": int64PointerValue(step.SourceGroupID),
+				"target_group_id": int64PointerValue(step.TargetGroupID),
+			}
+		case "group":
+			effect, err = recoverGroupStep(ctx, provider, step, desiredSide)
+		case "account_group":
+			effect, err = recoverAccountStep(ctx, provider, step, desiredSide, platform)
+		case "subscription":
+			effect, err = recoverSubscriptionStep(ctx, provider, step, desiredSide)
+		case "api_keys":
+			effect, err = recoverAPIKeyStep(ctx, provider, step, desiredSide)
+		default:
+			err = fmt.Errorf("unsupported relationship type %q", step.RelationshipType)
+		}
 	}
 	if err != nil {
 		_, _ = s.client.RelationshipOperationStep.UpdateOneID(step.ID).SetLifecycle(relationshipoperationstep.LifecycleFailed).Save(dbCtx)
@@ -630,6 +637,21 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 	steps, err := s.client.RelationshipOperationStep.Query().Where(relationshipoperationstep.OperationIDEQ(operation.ID)).All(dbCtx)
 	if err != nil {
 		return err
+	}
+	// A repair converges Relay to the existing mapping. It must never promote
+	// an empty replan roster or rewrite the saved member sources on resume.
+	if len(plan.RepairItems) > 0 {
+		if len(owners) != 1 || owners[0].MappingID != plan.MappingID {
+			return ErrStaleRepair
+		}
+		current, err := s.client.RelayGroupMapping.Get(dbCtx, plan.MappingID)
+		if err != nil {
+			return err
+		}
+		if current.BaselineRevision != owners[0].BaselineRevision {
+			return ErrStaleRepair
+		}
+		return s.finishRecovery(dbCtx, operation.ID, attemptID, relationshipoperation.LifecycleApplied, RecoveryResume)
 	}
 	// Older operations carry the reviewed transfer direction only on the
 	// member step. Match that member and group against the affected baseline,

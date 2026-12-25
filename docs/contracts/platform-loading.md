@@ -235,6 +235,10 @@ or later, and stops reporting on logout, a different login, an unobserved
 token change, or unavailable browser storage. Optional samples never
 trigger a refresh or retry. The backend remains the authorization boundary.
 
+Relay subscription repair confirmation and its recovery confirmation may
+refresh credentials before dispatch. Neither is replayed after HTTP 401.
+An uncertain response prompts a bounded readback without a second write.
+
 Metric labels and structured events exclude request IDs as labels, raw paths or
 queries, request/response bodies, SQL parameters, user identity, email, cache
 keys or values, Relay IDs, credentials, tokens, and unredacted downstream

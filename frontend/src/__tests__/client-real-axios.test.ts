@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import axios from 'axios'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import client from '@/api/client'
+import { executeRelayMappingRepair, confirmRelayPlanningRecovery } from '@/api/relayPlanning'
 import {
   clearBrowserSession,
   readBrowserSession,
@@ -90,6 +91,30 @@ describe('real Axios retry adapter boundary', () => {
     expect(adapter).toHaveBeenCalledTimes(reads.length + 1)
     expect(adapter.mock.calls.filter(([req]) => req.method === 'post')).toHaveLength(1)
     expect(readBrowserSession().generation).toBe(session.generation)
+  })
+
+  it('never replays confirmed subscription repairs on a server 401', async () => {
+    replaceBrowserSession({ accessToken: testToken(600), refreshToken: 'refresh-a' })
+    const refresh = vi.spyOn(axios, 'post').mockResolvedValue(refreshResponse('token-b', 'refresh-b'))
+    const adapter = vi.fn<AxiosAdapter>(async config => { throw unauthorized(config) })
+    client.defaults.adapter = adapter
+    await expect(executeRelayMappingRepair(1, {
+      expected_relationship_fingerprint: 'review', item_ids: ['25'], operation_key: 'once',
+    })).rejects.toBeDefined()
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(adapter.mock.calls[0][0].url).toBe('/admin/relay-planning/mappings/1/repair/execute')
+    expect(refresh).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('avoids a 401 replay only for repair recovery (repair: %s)', async repair => {
+    replaceBrowserSession({ accessToken: testToken(600), refreshToken: 'refresh-a' })
+    vi.spyOn(axios, 'post').mockResolvedValue(refreshResponse('token-b', 'refresh-b'))
+    const adapter = vi.fn<AxiosAdapter>(async config => { throw unauthorized(config) })
+    client.defaults.adapter = adapter
+    await expect(confirmRelayPlanningRecovery(17, {
+      direction: 'resume', expected_baseline_revisions: { '1': 1 }, expected_relationship_fingerprint: 'review',
+    }, repair)).rejects.toBeDefined()
+    expect(adapter).toHaveBeenCalledTimes(repair ? 1 : 2)
   })
 
   it('uses the already rotated token for a late 401 without another refresh', async () => {

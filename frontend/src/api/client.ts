@@ -19,6 +19,13 @@ const client = axios.create({
   },
 })
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    /** Refresh expiring credentials before dispatch, but never resend this request. */
+    skipAuthReplay?: boolean
+  }
+}
+
 type AuthenticatedRequestConfig = InternalAxiosRequestConfig & {
   _authGeneration?: number
   _retry?: boolean
@@ -155,6 +162,7 @@ client.interceptors.response.use(
       || !originalRequest
       || capturedGeneration === undefined
       || isCredentialAuthEndpoint(originalRequest.url)
+      || originalRequest.skipAuthReplay
       || originalRequest._retry
     ) {
       return Promise.reject(error)

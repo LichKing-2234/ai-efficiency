@@ -2580,6 +2580,7 @@ type defaultSubscriptionSetting struct {
 }
 
 type subscriptionAssignment struct {
+	RequireNew   bool
 	GroupID      int64
 	ValidityDays int
 	Notes        string
@@ -3336,6 +3337,15 @@ func (s *sub2apiRelay) AssignSubscriptionForUserWithOperationKey(ctx context.Con
 	return s.assignSubscriptionForUser(ctx, userID, groupID, validityDays, operationKey)
 }
 
+// CreateRepairSubscription must not adopt another writer's concurrent
+// subscription as permission to migrate Keys and cancel the source.
+func (s *sub2apiRelay) CreateRepairSubscription(ctx context.Context, userID, groupID int64, days int, key string) error {
+	if userID <= 0 || groupID <= 0 || days <= 0 || strings.TrimSpace(key) == "" {
+		return fmt.Errorf("invalid repair subscription")
+	}
+	return s.assignSubscription(ctx, userID, subscriptionAssignment{GroupID: groupID, ValidityDays: days, OperationKey: key, Notes: "assigned by ai-efficiency admin", RequireNew: true})
+}
+
 func (s *sub2apiRelay) assignSubscriptionForUser(ctx context.Context, userID, groupID int64, validityDays int, operationKey string) error {
 	if userID <= 0 {
 		return fmt.Errorf("assign subscription: user id is required")
@@ -3454,7 +3464,31 @@ func (s *sub2apiRelay) RemoveSubscriptionForUser(ctx context.Context, userID, gr
 		return fmt.Errorf("remove subscription: %w", err)
 	}
 
-	resp, err := s.doAdminRequest(ctx, http.MethodDelete, fmt.Sprintf("/api/v1/admin/subscriptions/%d", subscription.ID), nil)
+	return s.deleteSubscription(ctx, subscription.ID)
+}
+
+// RemoveReviewedSubscription deletes only the reviewed subscription. A lookup
+// by group alone could pick a new subscription created after confirmation.
+func (s *sub2apiRelay) RemoveReviewedSubscription(ctx context.Context, userID int64, source, target ReviewedSubscription) error {
+	if userID <= 0 || source.ID <= 0 || target.ID <= 0 || source.ID == target.ID || source.GroupID <= 0 || target.GroupID <= 0 || source.GroupID == target.GroupID {
+		return fmt.Errorf("missing reviewed subscription identity")
+	}
+	subs, err := s.ListUserSubscriptions(ctx, userID)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	for _, expected := range []ReviewedSubscription{source, target} {
+		current, ok := ReviewSubscription(subs, userID, expected.GroupID, now)
+		if !ok || current != expected {
+			return fmt.Errorf("reviewed subscription changed")
+		}
+	}
+	return s.deleteSubscription(ctx, source.ID)
+}
+
+func (s *sub2apiRelay) deleteSubscription(ctx context.Context, subscriptionID int64) error {
+	resp, err := s.doAdminRequest(ctx, http.MethodDelete, fmt.Sprintf("/api/v1/admin/subscriptions/%d", subscriptionID), nil)
 	if err != nil {
 		return fmt.Errorf("remove subscription: %w", err)
 	}
@@ -3634,7 +3668,7 @@ func (s *sub2apiRelay) assignSubscription(ctx context.Context, userID int64, ite
 		if readErr != nil {
 			return fmt.Errorf("assign subscription: unexpected status %d", resp.StatusCode)
 		}
-		if isExistingSubscriptionAlreadyAssigned(resp.StatusCode, body) {
+		if !item.RequireNew && isExistingSubscriptionAlreadyAssigned(resp.StatusCode, body) {
 			return nil
 		}
 		return fmt.Errorf("assign subscription: unexpected status %d%s", resp.StatusCode, relayErrorMessageSuffixFromData(body))
