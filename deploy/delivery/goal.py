@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import goal_access as access, goal_direct as direct, goal_facts as facts, goal_native as native
-from . import goal_coverage as coverage, goal_handover as transfer, goal_route as routing
+from . import goal_coverage as coverage, goal_handover as transfer, goal_route as routing, goal_segment as segment
 from .common import ROOT, Blocked, digest, fingerprint, require, sha256
 from .flow import directory, frame, raw_file, wire
 from .journal import locked
@@ -112,7 +112,8 @@ def check_attempts(ctx, manifest, records, sources, attempts):
 
 def checked_timeline(c, records, observations, at):
     state = facts.replay(c, records, observations, at)
-    missing = coverage.pending(records, observations, at) if "coverage" in c else []
+    limited = "audit_from" in c
+    missing = coverage.pending(records, observations, at, all_assignments=limited) if "coverage" in c or limited else []
     if missing:
         # Never invent an end from an expired read. Keep the independently
         # known prefix and defer accounting from the first unresolved duty.
@@ -130,7 +131,7 @@ def handed_over(ctx, records, ref):
     require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
     sources = projections(ctx, records, ref=ref).get(ref)
     require(sources, "goal-observation-unavailable")
-    if "coverage" in records[ref]:
+    if "coverage" in records[ref] or "segment" in getattr(ctx, "_handover", {}):
         # Retain affirmative history across release and reopen. Its current
         # validity is checked separately, including a later, shorter reading.
         return projected_history(ctx, ref, records[ref], sources)
@@ -368,6 +369,8 @@ def due(state, attempts, at):
     for level, deadline in pending(state, attempts):
         if at >= deadline:
             return level, state["gap_since"]
+    if "segment" in state:
+        return None  # No additional authority to issue guidance on the limited path.
     # Guidance is scoped to a newly evidenced blocker, even while another
     # executor is working. An owner reminder in the same check already covers it.
     advised = {ref for a in attempts if a["level"] != "origin" and not a.get("historical")
@@ -382,6 +385,9 @@ def summary(state):
     # Keep identities, evidence and dispatch keys out of the CLI response.
     keys = ("closed", "can_return", "gap_since", "covered", "indeterminate", "next_at", "issued", "foreground", "wake")
     result = {k: state[k] for k in keys if k in state}
+    if "segment" in state:
+        result["segment"] = {k: state["segment"][k] for k in
+                             ("mode", "unverified", "verified_from", "through", "pending")}
     result.update(unknown_notices=len(state["unresolved"]), refused_notices=len(state["rejected"]),
                   missed=[item["level"] for item in state["missed"]])
     if state["closed"] is None:
@@ -417,7 +423,7 @@ class Goal:
             verify_proof(self, grant)
 
     @contextmanager
-    def journal(self, role="observer", *, importing=None):
+    def journal(self, role="observer", *, importing=None, readonly=False):
         # Serialize creation, observations, final recheck and at most one send.
         # Never hold either lock while waiting for a future wake.
         fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -443,9 +449,16 @@ class Goal:
                     self._entry = transfer.reopen(self, log.events, verify_proof)
                     if self._entry is None:
                         require(importing, "missing-goal-handover")
+                        self._handover = importing
                     else:
                         self._handover = self._entry["data"]["manifest"]
-                put(marker, fingerprint(first).encode())
+                        require(not importing or self._handover == importing, "wrong-goal-handover")
+                        if "segment" in self._handover:
+                            self._recovery = segment.originals(self, self._entry["data"], verify_proof)
+                if readonly:
+                    require(raw_file(marker) == fingerprint(first).encode(), "missing-goal-history")
+                else:
+                    put(marker, fingerprint(first).encode())
                 yield log
         except BlockingIOError:
             raise Blocked("goal-busy") from None
@@ -454,7 +467,14 @@ class Goal:
 
     def handover(self, expected, raw, *, originals, observations=(), attempts=()):
         """Import once under the observer's own grant, without issuing anything."""
-        m = transfer.batch(self, expected, raw, originals, observations, attempts)
+        return self._import(expected, raw, originals, observations, attempts, limited=False)
+
+    def handover_segment(self, expected, raw, *, originals, observations, attempts=()):
+        """Explicitly limited history on the same original holder. Never a second enrollment."""
+        return self._import(expected, raw, originals, observations, attempts, limited=True)
+
+    def _import(self, expected, raw, originals, observations, attempts, *, limited):
+        m = transfer.batch(self, expected, raw, originals, observations, attempts, limited=limited)
         verify_proof(self, m)
         with self.journal(importing=m) as log:
             if self._entry is None:
@@ -467,23 +487,42 @@ class Goal:
                 for row in rows:
                     verify_proof(self, row)
                 readings = check_attempts(self, m, records, sources, rows)
+                data = dict(manifest=m, records=records, attempts=rows)
+                if limited:
+                    evidence = segment.originals(self, data, verify_proof)
+                    segment.recovery(transfer.timeline(self.config, m, records), evidence, records, readings)
                 access.bind(self, "observer", now_ms)
                 transfer.holder(self, raw)
-                data = dict(manifest=m, records=records, attempts=rows)
                 if "origin_route" in self.config:
                     require(self.config["origin_route"]["at"] <= m["at"], "wrong-goal-route-window")
                     data["route"] = self.route_snapshot(log)
+                    if limited:
+                        review = self._review
+                        segment.current(segment.status(self.config, m, ()), review, now_ms())
+                        require(review["head"] == m["head"] and review["prompt"] is None, "wrong-goal-review")
                 cutoff = now_ms()
                 require("route" not in data or cutoff < data["route"]["until"], "expired-goal-route")
                 require(m["at"] <= cutoff < m["until"], "expired-goal-handover")
                 transfer.coverage(records, sources, m["at"], cutoff)
-                require(not coverage.pending(records, readings, cutoff), "incomplete-goal-coverage")
+                require(not coverage.pending(records, readings, cutoff, all_assignments=limited),
+                        "incomplete-goal-coverage")
                 append(log, "handover", data, at=cutoff)
                 self._entry = log.events[-1]
             else:
                 self.ingest(log, ())
             entry = self._entry
-            return dict(head=fingerprint(entry), holder=m["holder"], cutoff=entry["at"])
+            result = dict(head=fingerprint(entry), holder=m["holder"], cutoff=entry["at"])
+            if limited:
+                # This is the immutable import receipt, never the current dispatch permission.
+                result["segment"] = segment.status(self.config, m, ())
+            return result
+
+    def segment_status(self):
+        """Read-only custody cursor. It cannot certify completeness or authorize a prompt."""
+        require("origin_route" in self.config, "wrong-goal-segment")
+        with self.journal(readonly=True) as log:
+            require("segment" in self._handover, "wrong-goal-segment")
+            return segment.status(self.config, self._handover, log.events)
 
     def ingest(self, log, originals, *, initial=False):
         records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
@@ -589,6 +628,8 @@ class Goal:
             append(log, change, dict(route=row))
             require(change == "route-seen", "conflicting-goal-route")
         require(row["at"] <= now_ms() < row["until"], "expired-goal-route")
+        if "segment" in self._handover:
+            self._review = segment.authorized(self, self._handover, row, verify_proof)
         return row
 
     def routed_send(self, log, attempt):
@@ -612,6 +653,11 @@ class Goal:
             append(log, "submitted", dict(key=attempt["key"], at=submitted), at=submitted)
             self.before_send()
             try:
+                if "segment" in self._handover:
+                    first = transfer.reopen(self, log.events, verify_proof)
+                    require(first == self._entry, "wrong-goal-history")
+                    segment.originals(self, first["data"], verify_proof)
+                    self.ingest(log, ())
                 require(self.route_snapshot(log) == attempt["route"] and not os.path.lexists(self.cancel)
                         and submitted <= now_ms() < attempt["route"]["until"], "goal-send-suppressed")
             except READ_ERRORS:
@@ -674,6 +720,10 @@ class Goal:
         if "origin_route" in c:
             require(not any(a["key"] == key for a in history(log, "issue")), "conflicting-goal-attempt")
             sender["route"] = self.route_snapshot(log)
+            if "segment" in self._handover:
+                review = self._review
+                segment.current(segment.status(c, self._handover, log.events), review, now_ms())
+                segment.check_prompt(c, review, level, scope)
         attempt = dict(level=level, key=key, goal=c["goal"], to=recipient, issued_at=now_ms(), plan=state["plan"],
                        gap_since=state["gap_since"], **sender)
         if level == "blocked" and "handover" in c:
@@ -721,6 +771,23 @@ class Goal:
                 return True
         return any(r.get("message") == result["message"] for r in prior)
 
+    def segment_review(self, log, timeline, records, observations, state):
+        """A changed ledger, even a late original, needs fresh independent coverage."""
+        m = self._handover
+        status = state["segment"] = segment.status(self.config, m, log.events)
+        try:
+            segment.recovery(timeline, self._recovery, records, observations)
+            self.route_snapshot(log)
+            review = self._review
+            require(not state["indeterminate"], "incomplete-goal-coverage")
+            segment.current(status, review, now_ms())
+            return review
+        except READ_ERRORS:
+            # Never infer uncovered time (including missed notices) from
+            # incomplete coverage. Keep the original effects for lookup.
+            state.update(indeterminate=True, covered=False, active=[], gap_since=None, gaps=[])
+            return None
+
     def tick(self, event, originals, checked, unavailable):
         with self.journal() as log:
             if os.path.lexists(self.cancel):
@@ -738,25 +805,40 @@ class Goal:
                 verify_proof(self, row)
                 observations = closing_observations(self, log, records, row["at"])
                 final = checked_timeline(timeline, records, observations, row["at"])
+                if "audit_from" in timeline:
+                    self.segment_review(log, timeline, records, observations, final)
                 attempts = attributed_attempts(log, timeline, records, observations, final)
-                deferred = {k: final[k] for k in ("pending_coverage", "indeterminate")
-                            if final.get("pending_coverage")}
+                deferred = {k: final[k] for k in ("pending_coverage", "indeterminate", "segment")
+                            if final.get(k)}
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
                             **deferred, **accounting(log, final, attempts, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
             state = checked_timeline(timeline, records, observations, at)
+            limited = "audit_from" in timeline
+            if limited:
+                review = self.segment_review(log, timeline, records, observations, state)
             attempts = attributed_attempts(log, timeline, records, observations, state)
             state["order"] = next((r["order"] for r in records.values() if r["kind"] == "admitted"), None)
             state["unresolved"] = sorted({a["key"] for a in attempts} - accounted(log))
             paused = False
             if "handover" in self.config:
                 entry = self._entry
-                state["audit_through"] = entry["at"]
+                if not limited:
+                    state["audit_through"] = entry["at"]
                 state["historical_blocks"] = [k for k, r in records.items()
                                               if r["kind"] == "blocked" and r["at"] <= entry["at"]]
                 paused = state["unresolved"] or state["indeterminate"]
+            action = None if paused else due(state, attempts, at)
+            if limited and action:
+                try:
+                    segment.check_prompt(self.config, review, *action)
+                except Blocked:
+                    state["segment"]["pending"] = state["indeterminate"] = paused = True
+                    action = None
             deadlines = [t for _, t in pending(state, attempts) if not paused or t > at]
+            if limited and review:
+                deadlines.append(review["until"])
             if state["expiry"] is not None:
                 deadlines.append(state["expiry"])
             if "supervision" in self.config:
@@ -770,7 +852,6 @@ class Goal:
                                  if ref in latest and latest[ref]["fresh_until"] > at)
             state["next_at"] = min(deadlines, default=None)
             append(log, "check", dict(event=event, state=state))
-            action = None if paused else due(state, attempts, at)
             sent = self.issue(log, state, action, checked) if action else None
             if not sent:  # After issue, check reopens the journal before returning any state.
                 state.update(accounting(log, state, attempts))

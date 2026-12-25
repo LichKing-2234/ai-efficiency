@@ -357,6 +357,11 @@ def replay(c, facts, observations, now):
     # Group simultaneous transitions before deciding whether a gap exists.
     # Discovery times, check calls and message timestamps never create coverage.
     times = {c["received_at"], now, *ends.values(), *(f["at"] for f in facts.values())}
+    if "audit_from" in c:
+        # Earlier facts can carry into the boundary, but the time before
+        # that affirmative recovery cannot be used to infer a gap.
+        start = c["audit_from"]
+        times = {min(start, now), *(t for t in times if t >= start)}
     gap, gaps = None, []
     for at in sorted(t for t in times if t <= now):
         # Work obscured by a failed read can neither authorize a return

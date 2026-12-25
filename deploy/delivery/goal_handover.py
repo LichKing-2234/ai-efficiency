@@ -21,21 +21,26 @@ def inventory(originals, observations, attempts):
                 observations=keys(observations), attempts=keys(attempts))
 
 
-def manifest(c, root, batch, *, at, until, proof):
-    """Called in original custody after source verification. This creates no authority."""
+def contents(c, root, batch, at, until, proof):
+    """Both modes use exactly the same original addresses and batch inventory."""
     require(c["handover"]["registry"] == directory(root.parent) and c["location"] == directory(root),
             "wrong-goal-holder")
-    raw = wire(dict(version=1, goal=batch.goal, anchor=batch.anchor, head=batch.head, holder=batch.holder,
-                    received=batch.received, at=at, until=until, proof=proof,
-                    **inventory(batch.originals, batch.observations, batch.attempts)))
+    return dict(goal=batch.goal, anchor=batch.anchor, head=batch.head, holder=batch.holder,
+                received=batch.received, at=at, until=until, proof=proof,
+                **inventory(batch.originals, batch.observations, batch.attempts))
+
+
+def manifest(c, root, batch, *, at, until, proof):
+    """Called in original custody after full source verification. This creates no authority."""
+    raw = wire(dict(version=1, **contents(c, root, batch, at, until, proof)))
     header(c, raw)
     return raw
 
 
-def header(c, raw):
+def header(c, raw, *, limited=False):
     m = fields(frame(raw), "version goal anchor head holder received at until proof "
-               "originals observations attempts")
-    require("handover" in c and type(m["version"]) is int and m["version"] == 1
+               "originals observations attempts" + (" segment" if limited else ""))
+    require("handover" in c and type(m["version"]) is int and m["version"] == (2 if limited else 1)
             and m["goal"] == c["goal"] and m["anchor"] == sha256(wire(c))
             and m["holder"] == c["handover"]["holder"]
             and type(m["at"]) is type(m["until"]) is int
@@ -43,18 +48,25 @@ def header(c, raw):
             and native.milliseconds(m["received"]) == c["received_at"], "wrong-goal-handover")
     for key in ("anchor", "head", "holder", "proof"):
         digest(m[key])
+    if limited:
+        s = fields(m["segment"], "start boundary")
+        require("origin_route" in c and type(s["start"]) is int and c["received_at"] < s["start"] <= m["at"]
+                and digest(s["boundary"]), "wrong-goal-segment")
     return m
 
 
 def timeline(c, m, records):
     # The original string stays pinned. Only the first gap needs a conservative start.
     witnessed = min([m["at"], *(r["at"] for r in records.values())])
-    return dict(c, received_at=native.observed_end(m["received"], witnessed))
+    timeline = dict(c, received_at=native.observed_end(m["received"], witnessed))
+    if "segment" in m:
+        timeline["audit_from"] = m["segment"]["start"]
+    return timeline
 
 
 def commitment(c, raw):
     """Return the independent custodian's comparison bytes, without enrolling a holder."""
-    m = header(c, raw)
+    m = header(c, raw, limited="segment" in frame(raw))
     return "goal-holder-" + digest(m["goal"])[7:], wire(dict(
         anchor=m["anchor"], holder=m["holder"], head=m["head"], expected=sha256(raw)))
 
@@ -68,9 +80,9 @@ def holder(ctx, raw):
         raise Blocked("missing-goal-holder") from None
 
 
-def batch(ctx, expected, raw, originals, observations, attempts):
+def batch(ctx, expected, raw, originals, observations, attempts, *, limited=False):
     require(digest(expected) == sha256(raw), "wrong-goal-handover")
-    m = header(ctx.config, raw)
+    m = header(ctx.config, raw, limited=limited)
     holder(ctx, raw)
     index = inventory(originals, observations, attempts)
     require(all(m[k] == index[k] for k in index), "incomplete-goal-batch")
@@ -222,8 +234,15 @@ def verify_attempts(c, records, readings, rows):
     closed = min((r["at"] for r in records.values() if r["kind"] in facts.CLOSED), default=None)
     for row in sorted(rows, key=lambda r: r["issued_at"]):
         level, gap, issued = row["level"], row["gap_since"], row["issued_at"]
-        start = facts.replay(c, records, readings, issued)["gap_since"]
-        require(same_gap(c, records, readings, issued, gap, start) and (closed is None or issued < closed)
+        if issued < c.get("audit_from", 0):
+            # Keep the original key and outcome for reconciliation. The
+            # earlier timeline cannot certify a gap or discharge a later one.
+            start = gap
+        else:
+            start = facts.replay(c, records, readings, issued)["gap_since"]
+            require(gap >= c.get("audit_from", 0) and same_gap(c, records, readings, issued, gap, start),
+                    "conflicting-goal-attempt")
+        require((closed is None or issued < closed)
                 and (start, level) not in used and row.get("message") not in messages
                 and row.get("request") not in requests and row["proof"] not in proofs,
                 "conflicting-goal-attempt")

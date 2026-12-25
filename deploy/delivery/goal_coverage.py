@@ -184,9 +184,10 @@ def recency(obs):
     return obs["observed"], -obs["fresh_until"]
 
 
-def pending(records, observations, at):
-    """An expired grant or a failed read cannot certify the end of foreign work."""
-    claims = {ref: row for ref, row in records.items() if "coverage" in row and row["at"] <= at}
+def pending(records, observations, at, *, all_assignments=False):
+    """An expired grant or a failed read cannot certify the end of unresolved work."""
+    claims = {ref: row for ref, row in records.items() if row["kind"] == "assigned"
+              and ("coverage" in row or all_assignments) and row["at"] <= at}
     if not claims:
         return []
     confirmed, fresh, ended, losses = set(), {}, set(), {}
@@ -198,7 +199,7 @@ def pending(records, observations, at):
         ref = obs["ref"]
         if ref not in claims:
             continue
-        key = claims[ref]["coverage"]
+        key = claims[ref].get("coverage", claims[ref]["dispatchId"])
         if obs["state"] in ("exited", "task-ended"):
             confirmed.add(ref)
             ended.add(key)
@@ -208,6 +209,6 @@ def pending(records, observations, at):
         elif obs["state"] == "lost" and obs.get("reason") == "goal-capability-revoked":
             losses[key] = max(losses.get(key, 0), obs["at"])
     return sorted(ref for ref, row in claims.items() if ref not in confirmed or (
-        ref not in releases and row["coverage"] not in ended
-        and row["at"] > losses.get(row["coverage"], 0)
+        ref not in releases and row.get("coverage", row["dispatchId"]) not in ended
+        and row["at"] > losses.get(row.get("coverage", row["dispatchId"]), 0)
         and at >= min(row["until"], fresh[ref]["fresh_until"])))

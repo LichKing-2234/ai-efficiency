@@ -101,6 +101,30 @@ state = watch.check("resume")
 
 未知尝试或当前可能有承接却无法核实，交回 `read-original`，不开新动作。首批未知结果只接受原协调方核原账后的 `notice-result`，`ref` 指原尝试 bytes 摘要。有原请求号时必须完全一致，无号时不补造。结果只可为带消息号的 `accepted queued` 或不带消息号的明确 `rejected`，同一尝试只能补一次。保留最早未知、原件和结果时刻。旧路径的本次发送可凭独立收件对账。带 `origin_route` 的发送必须先由原发端核准原回包，再由各自收端独立核收。丢失、未见、缺号、状态查询完成均不授权重发。
 
+### 有独立恢复依据的有限后段
+
+只有原委托明确允许且旧缺页能与后段完全切开时，才可在同一目标的首次交接选择[有限接口](delivery/goal_segment.py)。它沿用原委托字节、首次投递原串、同一外锚、原持有人、受派观察席、`origin_route` 双端和原有验收分母。不得把缺页批次交给完整接口。已经交接或已有外部固定件时只能比对原账，不能切模式、另开实例、迁根、重受理或另找发件人。直接模式与隔离收件保持各自原合同。
+
+原保管方必须能独立核实全部代次连续性、当前唯一占有、旧授权和发送能力失效、重开和恢复排他、队列与迟到原件不再影响后段。旧进程已退、未读到消息、空目录等均不足为据。交界须有同目标实际履职及其原始进展，另有对应的受命身份、任务和派发原件。登记、仅派单、续令、回复、监督和普通待问均不能划界。由各域核齐交界时仍可能生效的执行、等待、本人待决、终态、撤权和全部已知尝试。缺件能否排除影响由原独立保管方据原件裁定。无法裁定或旧空档可能与后段相连时只查原账。
+
+沿用首批的第 1、2 步。此时 `Batch` 和核验头只证明从实际恢复至首批实核截止的完整性，另保留跨界影响和旧尝试。每份独立依据按摘要交入 `proofs`。保管方按以下次序形成比较件。
+
+1. `boundary` 为规范字节，含 `goal target anchor holder head received through owner origin observer recovery epochs carried proofs`。其中 `through` 等于首批实核截止，`observer` 为原受派席投影的 `fingerprint`。`proofs` 逐项给出 `lineage exclusive intents queue returns work waits decisions closures revocations` 的不同原件摘要，涵盖代次、排他、在途和各类交界状态或其不适用依据。`carried` 为所有交界时点及以前的已交事实摘要升序表，含按 `goal_handover.observation` 转换的观察。更晚看到的原件也参加回算。
+2. `epochs` 为非空的旧代清单，每代有唯一 `run generation`。确未授予发送能力的给出独立 `unissued` 依据摘要。其余逐代固定 `retired_at` 及 `grant send reopen recover` 四份失效依据摘要和该代 `attempts` 的原字节摘要升序表。所有代次合起来恰好覆盖首批尝试且无重复，原尝试不得晚于该代失效时刻。交界前的尝试只记原键和结果，不能证明旧空档或抵扣后段。跨界同键、重叠不清或未知回执不得追发。
+3. `recovery` 含 `at claim observation role proof`。交界 `at` 取有据实际开始时刻，`claim` 指同刻 `assigned` 的摘要，`observation` 指同一职责的原生观察投影字节摘要，`role` 为 `implementation review verification` 之一。独立 `proof` 指规范业务进展投影，含 `goal target holder run generation taskId dispatchId session identity role stage next at until action source`。其中 `identity` 对应观察的原生身份摘要，`action=business-progress` 只标明原件类别，`source` 必须另指独立核过的实际业务产出原件。交界时仍须有该项有效执行。仅有状态或投影字段不能证明业务发生。
+4. 用 `raw = goal_segment.manifest(config, root, batch, at=through, until=expiry, proof=coverage, boundary=boundary)` 固定版本 2。按同一 `goal_handover.commitment(config, raw)` 独占固定原持有人。首批和之后每次核验都由原保管方复核两个原收端、唯一持有人及从交界至当次核验的完整原账。调用 `goal_segment.review(config, raw, head=head, cursor=cursor, at=checked, until=expiry, proofs=proofs, prompt=prompt)` 取得规范比较件。`proofs` 分别引用当次 `permission coverage exclusive` 原件。比较件保存在 `proofs`，其摘要用作下文原 `goal_route.lease` 的 `permission`，核验时刻和期限必须相同。首批用原 `batch.head`、`cursor=sha256(raw)` 和 `prompt=None`。比较函数不签发、授权或写保管域。
+
+```python
+receipt = watch.handover_segment(sha256(raw), raw, originals=batch.originals,
+                                  observations=batch.observations, attempts=batch.attempts)
+position = watch.segment_status()
+state = watch.check("resume")
+```
+
+导入、只读位置和检查结果均保留 `mode=limited`、投递原串、`unverified`、`verified_from` 和交界摘要。导入回执和检查在 `segment` 内返回这些值。未知区间从原始投递至交界前，不能算全期通过，也不推断早段欠发。导入无发送，重复导入只返回原回执。`segment_status()` 只读原账给出当前 `cursor changed_at`，不批准动作，默认 `pending`。独立核验须绑定这个位置及核到的来源头。新事实、实际尝试、回执或处理改变位置。失联、缺证、既有授权回退、迟到事实推翻交界或核验过期时停止，保留原账。后补证据须重新核准，未决先查原件。已知终态仍停，不借结案补发。
+
+仅对仍未恢复的后段空档，从最后有效承接实际结束算两级时点。有效等待、本人待决、独立执行及终态仍按原规则共同判定。接入前已经过的时间照计，已恢复的区间只审计。到点后、每级发前，保管方还须核清既有占位、旧代冲突、当前路由及全部最新事实，在当次比较件单独固定 `prompt={level, gap_since, key}`，键仍为 `fingerprint([goal, level, gap_since])`。未获该级核验只返回 `read-original`。占位后须重新核验下一位置，不能以同一比较件跨两级。阻断仍列可做项，不另发其他类型消息。已发、明确拒绝、未确认及发前抑制均保留原占位。原收端核收与处理不授予执行权。独占保管、真实原件的语义和时限内持续覆盖需要外部保证，软件不能从摘要推断它们，更不能保证检查与外部发送原子。
+
 ### 执行域与等待
 
 原协调方核原 Run 的任务和派发。登记另一执行域时，先由原协调方核准该目标唯一订单和不同的执行协调者，固定 `execution-bound`。原负责人在该域的 `assigned` 或 `wait` 增加 `authority=sha256(binding_bytes)`。只由获准执行协调者核本域任务和派发，调用 `goal_access.project(..., authority=binding_bytes)`，以自己的 `by` 交付 `observed`。任务、派发、会话、代次、原件与生效次序必须吻合。投影函数本身只作最小化，不授权查询或证明谁调用了它。观察席只核自己的席位和可信宿主交接的投影，不能自认执行、替换协调者或转读另一 Run。此路径不改变控制器的同 Run 挂接要求。
@@ -190,6 +214,8 @@ state = watch.check("resume")
 只核原址、授权时限、缺回包对账和独立核收可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_route.py' -v`。
 
 只核跨域职责、历史等待、空档重算和缺证停查可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_coverage.py' -v`。
+
+只核有限后段、旧权排他、迟到原件、当前核验和逐级防重可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment.py' -v`。
 
 只核空根到独立交接可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_handover.py' -k blank_root -v`。去掉 `-k blank_root` 可一并核持有人冲突、授权、历史、时钟和两级原收端。
 

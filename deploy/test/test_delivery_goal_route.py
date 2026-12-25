@@ -26,6 +26,11 @@ def second(ms):
 
 class Routed(unittest.TestCase):
     def setUp(self):
+        self.prepare()
+        self.h.seal(*self.h.ended())
+        self.publish(100, self.until)
+
+    def prepare(self):
         caller = patch.dict(os.environ, ORCA_TERMINAL_HANDLE="")
         caller.start()
         self.addCleanup(caller.stop)
@@ -51,8 +56,6 @@ class Routed(unittest.TestCase):
         raw = wire(self.approval)
         self.c["origin_route"] = route.mapping(self.c, raw)
         self.assertEqual(self.h.proof(raw), self.c["origin_route"]["proof"])
-        self.h.seal(*self.h.ended())
-        self.publish(100, self.until)
 
     def capture(self, role, ms, until=None):
         with self.as_role(role), patch.object(route.time, "time_ns", return_value=(START + ms) * 1_000_000):
