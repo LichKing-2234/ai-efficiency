@@ -4,7 +4,7 @@ import re
 from types import SimpleNamespace
 
 from . import goal_coverage, goal_native as native, orca
-from .common import decode, digest, fields, fingerprint, require, sha256
+from .common import digest, fields, fingerprint, require, sha256
 from .flow import frame, wire
 from .peers import UUID, check_dispatch, session
 
@@ -61,14 +61,34 @@ def scope(c, claim, authority):
     return dict(c, **{key: authority[key] for key in ("run", "generation", "coordinator")})
 
 
-def project(c, assigned, task, show, at, until, *, authority=None):
-    """Reduce an authorized coordinator's Task and Dispatch. No coordinator call or mail."""
+def subject(c, assigned, authority):
     row = frame(assigned)
+    require(row["goal"] == c["goal"] and row["kind"] in ("assigned", "wait"), "wrong-goal-projection")
     if "coverage" in row:
         goal_coverage.validate(c, c.get("coverage"))
-    c = scope(c, row, frame(authority) if authority is not None else None)
+    return scope(c, row, frame(authority) if authority is not None else None), row
+
+
+def unlinked(c, assigned, task, at, until, *, authority=None):
+    """Hold a cleared index for corroboration. It cannot prove progress or an exit."""
+    c, row = subject(c, assigned, authority)
+    require("handover" in c and row["kind"] == "assigned" and native.task_binding(c, row, task)
+            and type(at) is type(until) is int and row["at"] <= at < until <= c["supervision"]["until"],
+            "wrong-goal-projection")
+    status, clock = task["status"], task["completed_at"]
+    source = native.index_source(c, row, status, clock)
+    if clock is not None:
+        native.observed_end(clock, at)
+    obs = dict(state="unlinked", source=source, status=status, task_clock=clock)
+    return wire(dict(goal=c["goal"], run=c["run"], generation=c["generation"], coordinator=c["coordinator"],
+                     ref=sha256(assigned), at=at, until=until, observation=obs))
+
+
+def project(c, assigned, task, show, at, until, *, authority=None, dispatch=None):
+    """Reduce originals in the authorized source domain. Never fetch another seat's records."""
+    c, row = subject(c, assigned, authority)
     require(show is not None, "goal-observation-unavailable")
-    observation = native.inspect(SimpleNamespace(config=c), [task], {}, row, original=show)
+    observation = native.inspect(SimpleNamespace(config=c), [task], {}, row, original=show, dispatch=dispatch)
     require(type(at) is int and observation["started"] <= row["at"] <= at, "invalid-goal-observation")
     if "clock" in observation:
         observation["at"] = native.observed_end(observation["clock"], at)
@@ -83,7 +103,16 @@ def projected(c, entry, claim, raw):
             and type(p["at"]) is type(p["until"]) is int and p["at"] == entry["at"]
             and p["ref"] == entry["ref"] and p["at"] < p["until"] <= c["supervision"]["until"],
             "wrong-goal-projection")
-    obs = fields(p["observation"], "state started identity handle source", "clock at reason mail also")
+    obs = p["observation"]
+    if obs["state"] == "unlinked":
+        fields(obs, "state status task_clock source")
+        require("handover" in c and claim["kind"] == "assigned" and claim["at"] <= p["at"]
+                and obs["source"] == native.index_source(c, claim, obs["status"], obs["task_clock"]),
+                "wrong-goal-projection")
+        if obs["task_clock"] is not None:
+            native.observed_end(obs["task_clock"], p["at"])
+        return dict(obs, observed=p["at"])
+    fields(obs, "state started identity handle source", "clock at reason mail also linkage")
     require(type(obs["started"]) is int and obs["started"] <= claim["at"] <= p["at"]
             and digest(obs["identity"]) and digest(obs["source"]) and digest(obs["handle"]),
             "invalid-goal-observation")
@@ -98,7 +127,36 @@ def projected(c, entry, claim, raw):
                 and (obs["at"] == end or ("handover" not in c and obs["at"] == native.milliseconds(obs["clock"])))
                 and (obs["state"] != "lost" or obs["reason"] == "goal-capability-revoked"),
                 "invalid-goal-observation")
+    if "linkage" in obs:
+        link = fields(obs["linkage"], "index status dispatch")
+        clock = obs["clock"] if obs["state"] == "task-ended" else obs.get("also", {}).get("task-ended")
+        require((obs["state"] in ("exited", "lost") or
+                 (obs["state"] == "task-ended" and "lost" in obs.get("also", {})))
+                and digest(link["dispatch"])
+                and link["index"] == native.index_source(c, claim, link["status"], clock),
+                "wrong-goal-projection")
     return dict(obs, observed=p["at"], fresh_until=p["until"])
+
+
+def pending_links(scopes, records, notices, sources):
+    """Never infer a Dispatch exit from the Task index or extend an old active read."""
+    if not notices:
+        return []
+    keys = {ref: goal_coverage.binding(domain, records[ref]) for ref, domain in scopes.items()}
+    confirmed = {}
+    for ref, observations in sources.items():
+        for obs in observations:
+            if "linkage" in obs:
+                confirmed.setdefault(keys[ref], []).append(obs)
+    pending = set()
+    for ref, notice in notices:
+        key = keys[ref]
+        if not any(o["observed"] >= notice["observed"] and (
+                o["linkage"]["index"] == notice["source"] or
+                (notice["task_clock"] is None and notice["status"] in ("dispatched", o["linkage"]["status"])))
+                for o in confirmed.get(key, ())):
+            pending.add(key)
+    return [ref for ref, key in keys.items() if key in pending]
 
 
 def bind(ctx, role, clock):
@@ -129,16 +187,7 @@ def bind(ctx, role, clock):
     # task. Keep only the comparisons, never the brief or capability data.
     result, _ = native.local_read(ctx, "dispatch-show", "--task", own["taskId"])
     d = result["dispatch"]
-    scope = d["host_scope"]
-    if type(scope) is str:
-        scope = decode(scope.encode())
-    require(d["run_id"] == c["run"] and type(d["consumer_generation"]) is int
-            and d["consumer_generation"] == c["generation"]
-            and d["id"] == own["dispatchId"] and d["task_id"] == own["taskId"]
-            and d["assignee_handle"] == own["handle"] and scope == {"kind": "local", "hostId": "local"}
-            and session(d["creator_orca_session_id"]) == session(c["coordinator"])
-            and session(d["assignee_orca_session_id"]) == session(own["session"])
-            and d["process_incarnation"] == "structured:" + session(own["session"])
+    require(native.dispatch_binding(c, own, d) == own["handle"]
             and d["status"] == "dispatched" and d["completed_at"] is None
             and d["capability_revoked_at"] is None and d["termination_reason"] is None,
             "wrong-goal-membership")

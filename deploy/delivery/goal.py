@@ -63,7 +63,7 @@ def verify_proof(ctx, row):
 
 def projections(ctx, records, *, closing=None, added=()):
     """Use the same authorized originals for live observation and historical accounting."""
-    sources, identities, clocks = {}, {}, {}
+    sources, identities, clocks, notices = {}, {}, {}, []
     scopes = {ref: access.scope(ctx.config, claim, records.get(claim.get("authority")))
               for ref, claim in records.items() if claim["kind"] in facts.WORK}
 
@@ -86,6 +86,15 @@ def projections(ctx, records, *, closing=None, added=()):
             continue
         ref = entry["ref"]
         obs = access.projected(scopes[ref], entry, records[ref], verify_proof(ctx, entry))
+        if obs["state"] == "unlinked":
+            if obs["task_clock"] is not None:
+                # Pin the original Task field without counting it as a
+                # Dispatch exit until the missing linkage is demonstrated.
+                field = coverage.binding(scopes[ref], records[ref]), "task-ended"
+                require(clocks.setdefault(field, obs["task_clock"]) == obs["task_clock"],
+                        "conflicting-goal-clock")
+            notices.append((ref, obs))
+            continue
         readings = native.readings(obs, entry["at"])
         require(all(o.get("at", entry["at"]) >= records[ref]["at"] for o in readings), "invalid-goal-observation")
         if closing is not None and key in added:
@@ -97,6 +106,7 @@ def projections(ctx, records, *, closing=None, added=()):
         linked = coverage.linked_ends(records, scopes, sources, workers, bind)
         for ref, readings in linked:
             sources[ref].extend(readings)
+    ctx._pending_links = access.pending_links(scopes, records, notices, sources)
     return sources
 
 
@@ -120,7 +130,7 @@ def check_attempts(ctx, manifest, records, sources, attempts):
     return readings
 
 
-def checked_timeline(c, records, observations, at, disputes=()):
+def checked_timeline(c, records, observations, at, disputes=(), pending_links=()):
     state = facts.replay(c, records, observations, at)
     limited = "audit_from" in c
     missing = coverage.pending(records, observations, at, all_assignments=limited) if "coverage" in c or limited else []
@@ -130,6 +140,8 @@ def checked_timeline(c, records, observations, at, disputes=()):
         ends = facts.dispatch_ends(records, observations)
         missing = [k for k in missing if not (end := ends.get(facts.dispatch_key(records[k])))
                    or records[k]["at"] < end["at"]]
+    if pending_links:
+        missing = sorted(set(missing).union(pending_links))
     if missing:
         # Never invent an end from an expired read. Keep the independently
         # known prefix and defer accounting from the first unresolved duty.
@@ -522,6 +534,7 @@ class Goal:
                 require(m["at"] <= now_ms() < m["until"], "expired-goal-handover")
                 records = self.ingest(log, transfer.entries(self.root, originals, observations), initial=True)
                 sources = projections(self, records, added=records)
+                require(not self._pending_links, "goal-link-unresolved")
                 require(not facts.progress_conflicts(records, sources)[0], "closed-goal-dispatch")
                 rows = [transfer.prior(self.config, r, m["at"]) for r in attempts]
                 for row in rows:
@@ -696,6 +709,7 @@ class Goal:
                 if row["kind"] == "released" and records.get(row["ref"], {}).get("kind") == "direct":
                     direct.check_exit(verify_proof(self, records[row["ref"]]), row, verify_proof(self, row))
         self._disputes = {}
+        self._pending_links = []
         self._reviewed_dispatch = any(r["kind"] == "dispatch-reviewed" for r in added.values())
         if not initial:
             # A wait, decision or release can change the historical timeline
@@ -929,7 +943,7 @@ class Goal:
             # Never infer uncovered time (including missed notices) from
             # incomplete coverage. Keep the original effects for lookup.
             state.update(indeterminate=True, covered=False, gap_since=None, gaps=[])
-            if not state.get("pending_dispatches"):
+            if not state.get("pending_dispatches") and not self._pending_links:
                 state["active"] = []
             return None
 
@@ -949,7 +963,7 @@ class Goal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
                 verify_proof(self, row)
                 observations = closing_observations(self, log, records, row["at"])
-                final = checked_timeline(timeline, records, observations, row["at"], self._disputes)
+                final = checked_timeline(timeline, records, observations, row["at"], self._disputes, self._pending_links)
                 if "audit_from" in timeline:
                     self.segment_review(log, timeline, records, observations, final)
                 attempts = attributed_attempts(log, timeline, records, observations, final)
@@ -959,7 +973,7 @@ class Goal:
                             **deferred, **accounting(log, final, attempts, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
-            state = checked_timeline(timeline, records, observations, at, self._disputes)
+            state = checked_timeline(timeline, records, observations, at, self._disputes, self._pending_links)
             limited = "audit_from" in timeline
             if limited:
                 review = self.segment_review(log, timeline, records, observations, state)

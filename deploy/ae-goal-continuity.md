@@ -148,6 +148,14 @@ state = watch.check("resume")
 
 原持有人确有可达的交回路径时，原负责人可为依赖、权限或失败阻断交接 `holder-wait`，附独立核验的通道原件。受派模式在首批历史核对、`entrusted`、`before-return` 和恢复时都只把本席的 `holder-wait` 计作可唤醒等待。确需本人决定的 `decision` 仍单独核验。受派席每次核自己的在役派发及 `check --dispatch … --peek --types handoff`，按已有 `wait_ms` 预算用非消费等待接收唤醒。单一登记、另一派发的结束或普通来信不产生有效解除。原负责人在确认解除后提交对应 `released`。监听失效、早退和有效期届满均不得继续覆盖，读取暂缺只交回原账复核。其他独立阶段照常计算。软件本身不运行后台转发器，也不能担保一个已退出的前台收到跨会话唤醒。
 
+#### 已收回关联的原任务
+
+在有权核该来源的原域按原 `taskId` 取唯一的 Task 原行。即使另有执行者仍在执，也要单独核实每个已登记任务。若 `dispatch_id` 和 `assignee_handle` 均明示为 `null`，不要回填原行或按终端名找替代者。独立核同一任务的 `dispatch-show --task` 与原派发的 `worker-show --dispatch`。仅在两次原生读取成功、原始来源和权限有效时，给原 `goal_access.project(..., authority=...)` 增加关键字 `dispatch=dispatch_result["dispatch"]`。其中 `dispatch_result` 是已核成功信封的 `result`，`show` 仍是完整的 worker-show 结果。旧等待的 `goal_coverage.wakeup(..., task=task, show=show, dispatch=...)` 用同一原件，仍须核原消息发端及任务、派发号。原关联未收回时保留原调用。
+
+核验 Task 原文摘要、原域和代次、两端会话、任务和派发号、结构化句柄、本机范围、进程、工作区、启动原串及对应的完成和撤权原串。独立派发未证实完成或撤权时不能只凭双空关联认定离开，也不能沿用宿主的存活外观。只有撤权时只作截断，后续仍可补入独立完成。Task 的结束钟与派发结束钟分别核对，即使只差一毫秒也保存各自原串。新增投影的 `observation.linkage` 只保留索引摘要、状态和派发所核字段的摘要。原协调直读仅为本域已核双空的任务补读本派发。受派观察席不作跨域读取。
+
+初次交接前缺件先停。首批后如双空原行已核而独立补证未齐或有矛盾，来源方用 `goal_access.unlinked(config, assigned_bytes, task, at, until, authority=...)` 交原 `observed` 通道，无执行域时省略 `authority`。这份投影只保留待核索引及已有的 Task 终钟，不能证明派发已结束、履职或失联。原持有人按 `check(..., originals=...)` 持久记录后，`pending_coverage` 标出受影响的职责。重开、过期、重交旧在执观察均不能解除。须补同一派发、同一原索引的独立核验，观察时刻不早于待核件。未有原钟时可后补。原端若无法核对任务归属或未能交入，须停止沿用旧核验并查原账。程序无法从空输入推断外域发生了什么。
+
 ### 受理前的只读来源和已结束等待
 
 在原保管域核齐全量来源后，先固定原持有人，再用 [goal_coverage](delivery/goal_coverage.py) 的 `config["coverage"] = goal_coverage.pin(config, work=tuple(grants), waits=tuple(waits))` 纳入新委托，最后算外锚和首批清单。两组均为规范 bytes。原 `Batch`、`manifest`、`handover` 和 `check` 的参数不变。已有根不增补此字段。每项职责和等待都须在首批有对应投影，缺页或来源未决时不得提交一份声称完整的空清单。
@@ -247,6 +255,8 @@ state = watch.check("resume")
 只核同派发的等待与执行相交、原钟联核和唤醒归属可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_wakes.py' -v`。
 
 只核永久退出与进展的先后、异源精度和原账复核可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_progress.py' -v`。
+
+只核任务收回两项关联、独立派发补证及待核恢复可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_linkage.py' -v`。
 
 只核有限后段、旧权排他、迟到原件、当前核验和逐级防重可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_segment.py' -v`。
 

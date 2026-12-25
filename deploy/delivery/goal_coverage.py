@@ -103,7 +103,7 @@ def wake_clock(wait, clock):
     require(latest >= wait["at"] and native.milliseconds(clock) <= wait["woke_at"], "wrong-historical-wake")
 
 
-def wakeup(c, wait, bound_run, message, *, task=None, show=None):
+def wakeup(c, wait, bound_run, message, *, task=None, show=None, dispatch=None):
     """The old listener's custodian reduces a verified wait result, never a current inbox."""
     wait_fields(c, wait)
     require("wake" not in wait and bound_run["id"] == wait["run"]
@@ -118,16 +118,16 @@ def wakeup(c, wait, bound_run, message, *, task=None, show=None):
         require(task is not None and show is not None, "missing-historical-worker")
         handle, payload = worker_message(row)
         check_dispatch(payload)
-        require(payload["outcome"] in ("succeeded", "failed") and handle == task["assignee_handle"],
-                "wrong-historical-wake")
+        require(payload["outcome"] in ("succeeded", "failed"), "wrong-historical-wake")
         assignment = dict(session=wait["session"], taskId=payload["taskId"], dispatchId=payload["dispatchId"],
                           spec=sha256(task["spec"].encode()))
         observer = c["supervision"]["seats"]["observer"]
         require(handle != observer["handle"] and assignment["dispatchId"] != observer["dispatchId"]
                 and assignment["taskId"] != observer["taskId"], "supervision-is-not-work")
         ctx = SimpleNamespace(config={k: wait[k] for k in DOMAIN})
-        obs = native.inspect(ctx, [task], {}, assignment, original=show)
-        require(obs["state"] in ("exited", "task-ended"), "wrong-historical-wake")
+        obs = native.inspect(ctx, [task], {}, assignment, original=show, dispatch=dispatch)
+        require(obs["state"] in ("exited", "task-ended") and obs["handle"] == fingerprint(handle),
+                "wrong-historical-wake")
         # The same Dispatch can be the resolver for a different stage.
         # Retain its actual fields, separately from the listener's wake time.
         terminal = dict(spec=assignment["spec"], dispatch_clock=show["dispatch"]["dispatchedAt"],
@@ -135,7 +135,7 @@ def wakeup(c, wait, bound_run, message, *, task=None, show=None):
         data.update(worker=obs["source"], identity=obs["identity"], taskId=assignment["taskId"],
                     dispatchId=assignment["dispatchId"], terminal=terminal)
     else:
-        require(task is show is None, "wrong-historical-wake")
+        require(task is show is dispatch is None, "wrong-historical-wake")
     validate_wake(wait, data)
     return wire(data)
 
