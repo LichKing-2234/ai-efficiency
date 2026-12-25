@@ -28,6 +28,7 @@ def validate(config, site, actors):
     base = policy.validated(config, site, actors, root)
     raw = raw_file(root / "flow.json")
     flow = decode(raw)
+    policy.check_lane(flow, config)
     control, target = flow["control"], flow["intent"]["target"]
     require(flow["lane"] in ("private", policy.PUBLIC) and flow["before"] is None and flow["workspace"] == base["workspace"]
             and all(site[k] == control[k] for k in site) and control["field_actors"] == actors
@@ -322,6 +323,7 @@ def reduce(ctx, facts, *, verify):
         failure = fields(facts.get("failure"), "reason")
         return facts.result(failure, "failed" if action in ("preflight", "observe", "resume-read") else "unknown")
     if getattr(ctx, "plan", None):
+        facts.volume(4 * ctx.base["limits"]["evidence"])
         preparation.resume(ctx, facts, verify=verify)
     if action == "preflight":
         data = formal.preflight(ctx, facts)
@@ -400,8 +402,13 @@ def perform(job):
     facts.begin(job, operation(ctx), now)
     inspection_data = None
     try:
+        if getattr(ctx, "plan", None):
+            facts.volume(4 * ctx.base["limits"]["evidence"], pending=True)
         inspection_data = execute(ctx, facts)
+        if getattr(ctx, "plan", None):
+            facts.volume(4 * ctx.base["limits"]["evidence"], pending=True)
     except ERRORS as error:
+        inspection_data = None
         # Never echo argv, input bytes, stderr, credentials, host paths or response bodies.
         if isinstance(error, Blocked) and "capacity" in error.details:
             facts.save("shortfall", error.details["capacity"])

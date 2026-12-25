@@ -9,6 +9,7 @@ import test_delivery_controller as controller
 import test_delivery_isolated as unit
 import test_delivery_isolated_execution as execution
 import test_delivery_isolated_field as ports
+import test_delivery_isolated_keys as keys
 import test_delivery_isolated_prepare as prep
 import test_delivery_public as public
 from delivery import native_process, private_field, private_order
@@ -31,13 +32,15 @@ def sample(source, seed, *, proxy=False):
     for name in intake.DERIVED:
         del control[name]
     raw, _, _, _ = prep.ReleaseCompatibility.metadata()
+    toy = prep.Public()
     plan = dict(version=1, source=source, seed=seed, control=control,
                 order=dict(id="local-example-order", node="example-node", release="v0.0.0-example",
                            authority=sha("example-issuer")),
                 clients={k: sha(k) for k in ("docker", "colima", "limactl", "compose", "buildx")},
                 limits=dict(capacity.FLOORS, images={k: dict(packed=capacity.MIB, unpacked=2*capacity.MIB)
                                                      for k in capacity.IMAGES}),
-                vm=dict(cpu=2, memory=5, root=12, data=24))
+                bounds=toy.bounds(), vm=dict(cpu=2, memory=5, root=12, data=24))
+    plan["limits"]["images"]["candidate"]["packed"] = 3*capacity.MIB
     if proxy:
         plan["egress"] = route(control["field_actors"]["preflight"])
     candidate = execution.rows()
@@ -50,16 +53,16 @@ def sample(source, seed, *, proxy=False):
                     negative=["deny"])
     oracle = dict(version=1, source=source, inspector=sha("example-oracle-custodian"),
                   description="Offline example only", cases=cases, requirements=dict(example=coverage),
-                  bindings=dict(candidate=candidate, promoted=promoted),
+                  bindings=dict(candidate=candidate, promoted=promoted), directory=keys.sample(candidate),
                   red=dict(case="name", step="query", defect=sha("example-defect")))
     previous = dict(version=1, source=source, origin=policy.RED, platform="linux/arm64",
-                    revision="example-revision", index=sha("example-index"), child=sha("example-child"))
+                    revision="example-revision", index=sha256(toy.index), child=toy.images["previous"])
     raw.update({"plan.json": wire(plan), "oracle.json": wire(oracle), "previous-source.json": wire(previous)})
     return dict(source=source, originals=raw, references={k: sha256(v) for k, v in raw.items()})
 
 
 class Intake(unit.Offline):
-    """Only Git is substituted. The historical check below exercises the actual checkouts."""
+    """Toy upstream pins and Git. The historical check below exercises the actual checkouts."""
 
     def setUp(self):
         super().setUp()
@@ -67,6 +70,9 @@ class Intake(unit.Offline):
         self.source = dict(commit="a"*40, tree="b"*40, tool=tool_version(), criteria=sha256(CRITERIA.read_bytes()))
         self.seed = "c"*40
         self.kw = sample(self.source, self.seed, proxy=True)
+        pins = patch.dict(public_inputs.IMAGE_PINS, prep.Public().pins)
+        pins.start()
+        self.addCleanup(pins.stop)
         self.git = {("--show-toplevel",): os.fsencode(self.repo) + b"\n",
                     ("--symbolic-full-name", "HEAD"): b"HEAD\n", ("HEAD",): self.seed.encode() + b"\n",
                     ("--porcelain=v1", "--ignored", "--untracked-files=all"): b"", ("-vz",): b"H file\0"}
@@ -126,6 +132,97 @@ class Intake(unit.Offline):
         (self.root / "flow.json").write_bytes(wire(dict(flow, id="another-example-order")))
         with self.assertRaisesRegex(Blocked, "wrong-intake-binding"):
             ports.field_adapter().validate(field, site, c["field_actors"])
+
+    def test_direct_and_connect_both_require_complete_freeze_before_any_effect(self):
+        from isolated import preparation
+        for proxy in (False, True):
+            for change in ("missing", "references", "inspector", "directory"):
+                with self.subTest(proxy=proxy, change=change):
+                    files = self.compile(sample(self.source, self.seed, proxy=proxy))["files"]
+                    cfg, flow, old = (decode(files[k+".json"]) for k in ("field", "flow", "previous"))
+                    prepare, c = cfg["prepare"], flow["control"]
+                    if change == "missing":
+                        del prepare["freeze"]
+                    elif change == "references":
+                        del prepare["freeze"]["references"]["plan.json"]
+                    elif change == "directory":
+                        prepare["freeze"]["directory"]["mapping"].reverse()
+                    else:
+                        prepare["freeze"]["inspector"] = c["field_actors"]["measure"]
+                    # Keep unrelated anchors consistent. The freeze itself must cause the refusal.
+                    old["configuration"] = sha256(preparation.recovery(cfg, c["local"]))
+                    files["previous.json"], files["field.json"] = wire(old), wire(cfg)
+                    flow["intent"]["previous_release"]["evidence"] = sha256(files["previous.json"])
+                    c["field"] = sha256(files["field.json"])
+                    files["flow.json"] = wire(flow)
+                    for name, raw in files.items():
+                        path = self.root / name
+                        path.touch(mode=0o600)
+                        path.write_bytes(raw)
+                    site = {k: c[k] for k in ("local", "field", "capacity")}
+                    with self.assertRaises(Blocked):
+                        ports.field_adapter().validate(cfg, site, c["field_actors"])
+                    self.assertFalse((self.root / "field").exists())
+
+    def test_intake_refuses_equal_counts_without_matching_frozen_inputs(self):
+        for change in ("missing", "swap", "move-generation", "group"):
+            args = sample(self.source, self.seed)
+            oracle = decode(args["originals"]["oracle.json"])
+            row = oracle["bindings"]["candidate"][30]["parameters"]
+            if change == "missing":
+                del oracle["directory"]
+            elif change == "swap":
+                rows = oracle["directory"]["mapping"]
+                rows[0], rows[1] = rows[1], rows[0]
+            elif change == "move-generation":
+                row.update(order=[0, 1], states=["issued", "release-0", "release-1"])
+            else:
+                row["group"] = "foreign-example"
+            args["originals"]["oracle.json"] = wire(oracle)
+            args["references"]["oracle.json"] = sha256(wire(oracle))
+            with self.subTest(change=change), self.assertRaises(Blocked):
+                self.compile(args)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_anchored_metadata_and_itemized_caps_cannot_be_replaced_by_claimed_totals(self):
+        for change in ("red", "tiny", "candidate", "mixed", "lost-parent", "overlay", "ceiling",
+                       "missing-proof", "unknown", "guest", "wheel", "ambiguous", "absent"):
+            data = sample(self.source, self.seed)
+            plan = decode(data["originals"]["plan.json"])
+            slots = plan["limits"]["images"]
+            evidence, caps = plan["bounds"], plan["bounds"]["ceilings"]
+            if change == "red":
+                slots["red"]["packed"] -= 1
+            elif change == "tiny":
+                for slot in slots.values():
+                    slot.update(packed=1, unpacked=1)
+            elif change == "candidate":
+                slots["candidate"]["packed"] -= 1
+            elif change == "mixed":
+                evidence["manifests"]["builder"] = evidence["manifests"]["redis"]
+            elif change == "lost-parent":
+                evidence["previous_index"] += " "
+            elif change == "overlay":
+                caps["probe_overlay"]["bytes"] = slots["probe"]["packed"]
+            elif change == "ceiling":
+                plan["limits"]["evidence"] += 1
+            elif change == "missing-proof":
+                del caps["database"]["origin"]
+            elif change == "unknown":
+                caps["build"]["bytes"] = None
+            elif change == "guest":
+                caps["data_used"]["bytes"] = plan["vm"]["data"]*capacity.GIB
+            elif change == "wheel":
+                caps["packages"]["bytes"] = 1
+            elif change == "ambiguous":
+                caps["previous"]["origin"] = sha256(evidence["previous_index"].encode())
+            else:
+                del plan["bounds"]
+            data["originals"]["plan.json"] = wire(plan)
+            data["references"]["plan.json"] = sha256(wire(plan))
+            with self.subTest(change=change), self.assertRaises(Blocked):
+                self.compile(data)
+        self.assertFalse(list(self.root.iterdir()))
 
     def test_raw_anchors_cannot_move_and_seed_must_be_clean_detached(self):
         rows = self.kw["originals"]

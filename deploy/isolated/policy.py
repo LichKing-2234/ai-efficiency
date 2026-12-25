@@ -293,6 +293,11 @@ def validate_inputs(config, site, actors, root):
                 limits=config["limits"], adapter=config["adapter"], executors=executors)
 
 
+def check_lane(flow, config):
+    # Older orders stay on their original tool. A new public call cannot select a pre-existing daemon.
+    require((flow["lane"] == PUBLIC) == ("prepare" in config), "dedicated-profile-required")
+
+
 def originals(root, flow, config, platform):
     from .artifact import pinned_original
     from .resources import previous_configuration
@@ -309,9 +314,8 @@ def originals(root, flow, config, platform):
     require(bool(plan) == (flow["lane"] == PUBLIC), "wrong-baseline-lane")
     if "prepare" in config:
         from .preparation import recovery
-        if "freeze" in config["prepare"]:
-            from .intake import verify_freeze
-            verify_freeze(config["prepare"], flow)
+        from .intake import verify_freeze
+        verify_freeze(config["prepare"], flow)
         image = inputs["previous"]
         require(plan and plan["storage"] == "local-oci" and image["child"] == previous["image"]
                 and sha256(recovery(config, flow["control"]["local"])) == old["configuration"],
@@ -387,6 +391,7 @@ class Scope:
         c, intent = flow["control"], validate_order(flow["intent"], starting=True)
         self.site = {key: c[key] for key in ("local", "field", "capacity")}
         self.config = config = job.config
+        check_lane(flow, config)
         base = validated(config, self.site, c["field_actors"], root)
         name, t = c["local"]["name"], intent["target"]
         require(t == dict(context=name, namespace=name, workload="ae", container="app",

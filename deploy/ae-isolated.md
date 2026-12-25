@@ -39,9 +39,11 @@ result = read_intake(root=R, repo=APP, source=source, references=references, ori
 
 | 其余键 | 除 `version source` 外的完整字段 |
 |---|---|
-| `plan.json` | `seed order control clients limits vm`，可选 `egress`。`order` 恰含 `id node release authority`，`authority` 取外部可信签发人文件的字节摘要。`control` 遵循[私有字段](ae-private-controller.md#订单的-control)和[公开差异](ae-public-controller.md#订单范围与签发)，去掉由库计算的 `version repository_id default requirement field red`。两条公开引用、人员和主体、工作流摘要与 ID、费用零增量、资源与能力由授权方先查实。`clients limits vm` 见下表。 |
+| `plan.json` | `seed order control clients limits vm bounds`，可选 `egress`。`order` 恰含 `id node release authority`，`authority` 取外部可信签发人文件的字节摘要。`control` 遵循[私有字段](ae-private-controller.md#订单的-control)和[公开差异](ae-public-controller.md#订单范围与签发)，去掉由库计算的 `version repository_id default requirement field red`。两条公开引用、人员和主体、工作流摘要与 ID、费用零增量、资源与能力由授权方先查实。`clients limits vm bounds` 见下文。 |
 | `previous-source.json` | `origin platform index child revision`。`origin` 精确等于 [policy.RED](isolated/policy.py)，`platform=linux/arm64`。独立保管方从原构建记录及受核发行元数据取得不可变索引、该平台子摘要和前版标识。配置、实际程序和运行事实不得预填。 |
-| `oracle.json` | `inspector description requirements cases bindings red`。`inspector` 是独立判据保管主体的摘要。`description requirements cases` 用[实测与独立判定](#实测与独立判定)定义的完整格式。`bindings` 恰含 `candidate promoted`。`red` 恰含 `case step defect`，由库从候选映射选出同一条只读步骤。独立判据须给出全部预期，包括与修复预期不同的红版观测。不给默认阈值。 |
+| `oracle.json` | `inspector description requirements cases bindings red directory`。`inspector` 是独立判据保管主体的摘要。`description requirements cases` 用[实测与独立判定](#实测与独立判定)定义的完整格式。`bindings` 恰含 `candidate promoted`。`red` 恰含 `case step defect`，由库从候选映射选出同一条只读步骤。独立判据须给出全部预期，包括与修复预期不同的红版观测。不给默认阈值。 |
+
+只核冻结键时用 [frozen.read_keys](isolated/frozen.py) 的关键字参数 `originals`、`references`。分别给出 `keys.json`、`race-steps-702.jsonl` 和 `aux-6.json` 的原始字节及独立摘要。检查有序键摘要、连续组和步号、到达代次排列、附测顺序与零写入约束。没有动作表时 `items` 和 `observed` 都为空值，不产生验收计数。编译时 `directory` 含 `references originals mapping`，此处原件值是逐字节可还原的 UTF-8 字符串，映射按顺序给出 210 条 `{case,step,stable_id}`。组键、每一步到达代次和 6 个附测均随原件独立复核，额外故障不补主分母。
 
 `result["files"]` 只有 `flow.json requirement.json field.json previous.json` 四个文件名及对应原始字节。`anchors` 是同键摘要表。`recovery` 是拟恢复配置字节，摘要等于前版记录的 `configuration`。`matrix` 分列计划检查点、乱序组、状态、附测及故障注入计数，`budget` 是三处容量的峰值估算。`deployment_authorized` 始终为 `False`。控制器持有人独立核查来源、身份、保管权限、判据和摘要，独占落盘后再按原流程取证、签名和受理。库不生成 `grant`、隔离证明、批准、候选、验收收据或裁定。
 
@@ -71,7 +73,9 @@ result = read_intake(root=R, repo=APP, source=source, references=references, ori
 |---|---|
 | `version authority` | 整数 `1` 和字符串 `anonymous-public-read-create-private-vz-retire-owned`。这两个字段描述被审定的动作范围，不能单独授权。 |
 | `vm` | `{cpu,memory,root,data}` 四个整数，分别表示 vCPU 数和内存、系统盘、数据盘的 GiB 数。至少 2 核。四项最大值分别为 128、512、1024、4096，且必须通过计划和实测预算。 |
-| `freeze` | 编译时生成的 `references inspector binding`。`binding` 固定本单、位置、版本、两条分支、角色和判据引用。重开时按原单复算。 |
+| `freeze` | 编译时生成的 `references inspector binding directory bounds`。`binding` 固定本单、位置、版本、两条分支、角色和判据引用。直连和代理均强制核对，重开时按原单复算。公开模式首次及重开都拒绝已有引擎路径。 |
+| `bounds` | 逐项核准的原材料与容量分项，原样保留。其规范摘要等于 `freeze.bounds`。 |
+| `sources.probe_index` | 唯一 MCR 父索引的原始 UTF-8 文本，摘要必须与冻结引用相同。准备前、首次取物、只读验物均核唯一平台、子摘要、长度和媒体类型。 |
 | 可选 `egress` | 仅限带 `freeze` 的本单 Docker Hub 取物。默认直连，精确格式见下文。 |
 | `sources.images` | 恰含 `builder postgres redis probe`，值是四个不同的 `linux/arm64` 单平台子清单摘要。前面三项和对应配置固定于 [IMAGE_PINS](isolated/public_inputs.py)，最后一项从独立核实的 MCR 原索引唯一选出。 |
 | `sources.go` | `{version,digest}` 对应 [Go 1.24.3 的 arm64 发行记录](https://github.com/docker-library/golang/blob/96f7058a054cc34157a97d877ecd65c574f500b8/versions.json)。仅允许 `https://go.dev/dl/go1.24.3.linux-arm64.tar.gz` 和官方 `dl.google.com` 跳转，SHA-256 为 `a463cb59382bd7ae7d8f4c68846e73c4d589f223c589ac76871b66811ded7836`。 |
@@ -166,7 +170,13 @@ result = read_intake(root=R, repo=APP, source=source, references=references, ori
 - 受管客体须回读[该版 core 内置的 Docker Engine 28.4.0](https://github.com/abiosoft/colima-core/blob/572a95aada3168294303ef58fe34ba29e65aa524/.github/workflows/release.yml)、本单主机名、引擎 ID 和 `driver-type=io.containerd.snapshotter.v1`，只有标准 `bridge host none` 三个空网络，无容器、卷、旧镜像。配置、磁盘、网络、负控、实际引擎或插件不能核实时，在任何镜像导入前停。不会改共享设置、升级工具或重启另一实例。
 - 按 [Docker Engine 1.51 API](https://github.com/moby/moby/blob/v28.4.0/docs/api/v1.51.yaml) 分别核实本地 ID 与清单。每个获准清单和配置只准匹配一条无标签清单行。以该本地 ID 查 `Descriptor`，须指向原平台子摘要。只有此时才能用该 ID 和 `--pull=never` 创建容器。再验运行容器的 `Image`、`ImageManifestDescriptor`、实际应用程序和运行版本。单给配置 ID、导入时改写清单或混入额外标签都会停。 `helper-images` 与 `owned-images` 分别保留实际 `rows` 和按本地 ID 索引的 `descriptors`。删除前重新读取清单，收口复验时按原始前版和候选验物记录逐对核对。
 - 离线构建器以 UID 1000 运行，`/src /work` 在专属层内。只对依赖副本将 npm 解析路径改为已验本地包，执行 `npm ci --offline`。Go 只从专属 `file://` 代理填充本次模块缓存，验和后关闭代理构建。业务构建只在 `build` 中执行一次。探针从只读层装入 Playwright 和 psycopg 二进制驱动，直接通过本组回环读取 PostgreSQL 原始 JSON。真实登录、服务和浏览器仍在本单容器内执行。
-- `limits` 按字节给出七组 `images` 的 `packed unpacked` 上界，顺序为 `builder postgres redis probe previous red candidate`。其余字段 `source build database cache browser evidence scratch reserve` 最低为 32、2048、256、64、512、128、256、1024 MiB。预算保守按四组并存预留，不抵扣缓存命中。公开模式实际共三组，前版与红版是同一个实例。若没有可信上界则停。
+- `limits` 按字节给出七组 `images` 的 `packed unpacked` 上界，顺序为 `builder postgres redis probe previous red candidate`。其余字段 `source build database cache browser evidence scratch reserve` 最低为 32、2048、256、64、512、128、256、1024 MiB。预算保守按四组并存预留，不抵扣缓存命中。公开模式实际共三组，前版与红版是同一个实例，两槽限额强制相等、分别计入。若没有可信上界则停。
+
+签前由保管人提供 [bounds](isolated/bounds.py)，恰含整数 `version=1`、`previous_index`、`manifests`、`ceilings`。前版索引和五份子清单均为原始 UTF-8 文本，键为 `previous builder probe postgres redis`。按前版与四个公开来源逐份核摘要和描述符，逐层加总原始传输字节，不能用传输总量推算展开空间。
+
+`ceilings` 的每项均为 `{origin,bytes}`。前者为独立核准依据的 SHA-256，后者为正整数字节上界。键恰含上述八个非镜像限额（逐项相等）、五份基础镜像展开量、`builder_overlay probe_overlay` 两份派生层、`packages` 所有工具及离线包（含 wheel 和生成的模块信息）、`candidate` 单次构建可执行文件上界、`root_used data_used` 客体各卷基础占用上界。候选另留 1 MiB 归档空间。两份辅助层同时占用传输槽和展开槽。取物时独立扣减软件包、基础层、派生层额度。按序执行时在每个动作前后和复核时用本单原件文件元数据检查累计证据占用，失败原件仍保留。虚机规划需分别容纳客体基础占用、需求与预留，启动后以实际可用块复核。
+
+独立签发人须先核每项依据的原字节、所属版本和适用范围，连同上界冻结 `references["plan.json"]`。缺依据、不能证明数据库卷或构建临时峰值、无法保证留存与恢复时均停。实现方自填摘要不能建立信任。纯计算 `preparation.budget` 仅用于算术核对，正式 `validate_plan` 和 `read_intake` 还校验原文、分项和客体占用。软件不把文件计量解释为卷级强制配额或未来实测。
 
 ~~~text
 P = 七个 packed 之和

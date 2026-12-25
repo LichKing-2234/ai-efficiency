@@ -2,10 +2,10 @@
 import os
 import time
 
-from delivery.common import digest, fields, fingerprint, require
+from delivery.common import digest, fields, fingerprint, require, sha256
 from delivery.flow import wire
 
-from . import capacity, colima, materials, policy, profile, public_inputs
+from . import bounds, capacity, colima, materials, policy, profile, public_inputs
 from .capacity import GIB, MIB
 
 AUTHORITY = "anonymous-public-read-create-private-vz-retire-owned"
@@ -34,8 +34,10 @@ def budget(limits, vm):
 
 
 def validate_plan(config, required):
-    plan = fields(config["prepare"], "version authority vm sources", "freeze egress")
-    require("egress" not in plan or "freeze" in plan, "unbound-public-egress")
+    from . import frozen, intake
+    plan = fields(config["prepare"], "version authority vm sources bounds", "freeze egress")
+    freeze = intake.check_freeze(plan)
+    frozen.verify(freeze["directory"], config["bindings"]["candidate"])
     require(type(plan["version"]) is int and plan["version"] == 1 and plan["authority"] == AUTHORITY,
             "missing-profile-authority")
     for pin in fields(config["clients"], "colima docker limactl compose buildx").values():
@@ -47,11 +49,24 @@ def validate_plan(config, required):
             and min(vm["data"], vm["root"]) * GIB >= required["disk_bytes"] + config["limits"]["reserve"],
             "insufficient-planned-profile")
     public_inputs.validate_sources(plan["sources"])
+    parent = sha256(plan["sources"]["probe_index"].encode())
+    require(parent == freeze["references"][public_inputs.PROBE_INDEX], "wrong-probe-index")
     old = fields(fields(config["inputs"], "previous")["previous"], "index child reproduce")
     require(old["reproduce"] == dict(origin=policy.RED, storage="local-oci")
-            and len({digest(old["index"]), digest(old["child"]), policy.RED["record"],
-                     *plan["sources"]["images"].values()}) == 7, "wrong-prepared-predecessor")
-    return budget(config["limits"], vm)
+            and len({digest(old["index"]), digest(old["child"]), policy.RED["record"], parent,
+                     *plan["sources"]["images"].values()}) == 8, "wrong-prepared-predecessor")
+    return approved_peak(config["limits"], plan, old)
+
+
+def approved_peak(limits, plan, previous):
+    peak = budget(limits, plan["vm"])
+    certified = bounds.validate(plan, previous, limits)
+    return bounds.guest(peak, plan["vm"], certified)
+
+
+def planned(ctx):
+    return approved_peak(ctx.base["limits"], ctx.plan,
+                         dict(index=ctx.baseline["index"], child=ctx.baseline["image"]))
 
 
 def recovery(config, local):
@@ -75,7 +90,7 @@ def available(ctx, report, *, prepared=False):
     fields(report["disk"], "device free")
     fields(report["sample"], "cpu_millis memory_bytes")
     vm = ctx.plan["vm"]
-    peak = budget(ctx.base["limits"], vm)
+    peak = planned(ctx)
     require(digest(report["vacant"]) and report["clients"] == fingerprint(ctx.base["clients"])
             and report["budget"] == peak, "wrong-preparation-sample")
     host = report["sample"]
@@ -94,7 +109,7 @@ def host(ctx, *, prepared=False):
     machine = instance(ctx)
     report = dict(disk=capacity.local_disk(ctx.job.root), sample=capacity.host_sample(),
                   vacant=machine.vacant(), clients=profile.checked_clients(ctx.base["clients"]),
-                  budget=budget(ctx.base["limits"], ctx.plan["vm"]))
+                  budget=planned(ctx))
     available(ctx, report, prepared=prepared)
     return report
 
