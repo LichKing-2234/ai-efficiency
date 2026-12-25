@@ -54,6 +54,10 @@ def sample(source, seed, *, proxy=False, retain=False):
                                     relations=["entry.expanded"])
         del entry["checks"]["entry.expanded"]
     red = dict(packets[1], checks={**packets[1]["checks"], "entry.clicked": "legacy"})
+    if retain:
+        red["record_only"] = dict(red["record_only"], basis=sha("red-example-basis"), relations=["entry.single"])
+        del red["checks"]["entry.single"]
+        red["checks"]["entry.expanded"] = False
     compiled = business.compile_predicates(**inputs, candidate=packets, red=red)
     cases = [dict(id=r["case"], steps=[dict(id=r["step"], expect=s["expect"],
                   mode="write" if r["probe"] in matrix.WRITES else "read")])
@@ -134,13 +138,18 @@ class Intake(unit.Offline):
         oracle = decode(args["originals"]["oracle.json"])
         step = oracle["selection"]["steps"][1]
         scopes = prepare["freeze"]["retention"]
-        self.assertEqual(scopes, [None, step["record_only"]] + [None] * 214)
-        self.assertNotIn(step["checks"].encode(), files["field.json"])
+        old = oracle["selection"]["red"]
+        pair = dict(candidate=step["record_only"], red=old["record_only"])
+        self.assertEqual(scopes, [None, pair] + [None] * 214)
+        for row in (old, step):
+            for commitment in row["checks"].values():
+                self.assertNotIn(commitment.encode(), files["field.json"])
         intake.verify_freeze(prepare, flow)
-        scopes[1] = None
-        with self.assertRaisesRegex(Blocked, "wrong-intake-binding"):
-            intake.verify_freeze(prepare, flow)
-        for change in ("missing", "stale", "other", "swap", "program", "short", "empty", "foreign"):
+        for side in ("candidate", "red"):
+            with patch.dict(scopes[1], {side: None}), self.assertRaisesRegex(Blocked, "wrong-intake-binding"):
+                intake.verify_freeze(prepare, flow)
+        for change in ("missing", "stale", "other", "swap", "program", "short", "empty", "foreign",
+                       "red-absent", "red-reused", "red-field", "red-basis", "red-actor", "red-scope", "red-random"):
             obj = decode(args["originals"]["oracle.json"])
             selected = obj["selection"]
             first = selected["steps"][1]
@@ -154,12 +163,29 @@ class Intake(unit.Offline):
                 selected["steps"].pop()
             elif change == "swap":
                 selected["steps"][1], selected["steps"][2] = selected["steps"][2], first
+            elif change.startswith("red-"):
+                baseline = selected["red"]
+                if change == "red-absent":
+                    del baseline["record_only"]
+                elif change == "red-reused":
+                    baseline["checks"]["entry.clicked"] = first["checks"]["entry.clicked"]
+                elif change == "red-field":
+                    del baseline["checks"]["entry.after"]
+                elif change == "red-random":
+                    baseline["checks"]["entry.clicked"] = sha("not-a-domain-value")
+                elif change == "red-actor":
+                    baseline["record_only"]["inspector"] = sha("another-person")
+                elif change == "red-scope":
+                    baseline["record_only"]["relations"] = ["entry.clicked"]
+                else:
+                    baseline["record_only"]["basis"] = sha("late")
+                if change != "red-basis":
+                    obj["red"]["defect"] = fingerprint(baseline)
             else:
                 first["record_only"].update({"other": dict(inspector=sha("unapproved")),
                                              "empty": dict(basis=sha256(b"")),
                                              "foreign": dict(relations=["entry.clicked"])}[change])
                 obj["cases"][1]["steps"][0]["expect"] = fingerprint(first)
-                obj["red"]["defect"] = fingerprint(dict(first, checks=selected["red"]))
             raw = wire(obj)
             with self.subTest(change=change), patch.dict(args["originals"], {"oracle.json": raw}), \
                     patch.dict(args["references"], {"oracle.json": sha256(raw)}), self.assertRaises(Blocked):

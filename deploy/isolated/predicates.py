@@ -9,6 +9,7 @@ from . import interaction as ui, scenarios
 
 
 OPTION = ui.PICKER + "option-"
+FIRST_OPTION = "first-option"
 SEARCH = ui.PICKER + "search"
 CHOICE = ui.APPROVER + "select"
 BOOLEAN = (True, False)
@@ -27,6 +28,12 @@ def same_reads(items):
 
 
 def control(frame, name):
+    if name == FIRST_OPTION:
+        # Bind the first department in DOM order. Do not skip a disabled,
+        # clipped or hidden row in favour of a later, better-looking one.
+        name = next((k for k, _, _ in frame["options"] if k.startswith(OPTION)), None)
+        if sum(k == name for k, _, _ in frame["options"]) != 1:
+            return None
     return one([row for row in frame["controls"] if row[0] == name])
 
 
@@ -145,9 +152,14 @@ def messages(frame, *names):
 
 def members_displayed(frame, roles):
     rows = frame["choices"]
-    return len(rows) == len(roles) and all(
+    return member_ids(frame, roles, 3) and len(rows) == len(roles) and all(
         "person:"+role in text and "email:"+role in text and ("representative" in text) == (role != "peer")
         for role, text in zip(roles, rows))
+
+
+def member_ids(frame, roles, position=None):
+    nodes = [m[0] for m in frame["members"] if position is None or m[position]]
+    return nodes == [ui.APPROVER+"option-"+role for role in roles]
 
 
 def option_roles(frame):
@@ -157,11 +169,11 @@ def option_roles(frame):
         c[8] and tokens and c[8] == tokens[0] for c, (_, tokens) in zip(rows, options(frame)))
 
 
-def identities(frame, rank, generation):
-    """Every displayed candidate must belong to this selection and generation."""
+def identities(frame, rank, generation, position=None):
+    """Match the requested DOM, visible or usable subset, including node identity."""
     roles = ["rep", "peer"] if rank == 3 else ["second"]
-    rows = frame["candidates"]
-    return len(rows) == len(roles) and all(
+    rows = frame[{None: "candidates", 3: "choices", 4: "available"}[position]]
+    return member_ids(frame, roles, position) and len(rows) == len(roles) and all(
         text == [generation, "person:"+role, "email:"+role] + ([] if role == "peer" else ["representative"])
         for role, text in zip(roles, rows))
 
@@ -372,8 +384,9 @@ class Catalog:
         def frame():
             return self.v[key]
 
-        # The numbered issued/release states are never selectable for removal.
-        intermediate = key.startswith("state/pending-") or key in ("state/open", "state/settled")
+        # The fixed state denominator belongs only to the candidate series.
+        # Browse/retry still need every frame and delivery in the original.
+        intermediate = self.n not in scenarios.SERIES or key.split("/")[1] not in self.p["states"]
 
         def check(name, reader, allowed=BOOLEAN):
             self.add(key+"."+name, lambda: reader(frame()), allowed, recordable=intermediate)
@@ -393,6 +406,15 @@ class Catalog:
                 name == "diagnostic" and shown for name, _, shown, _ in f["notices"])))
             check("choices", lambda f: identities(f, rank, current) if kind == "ok" else not f["candidates"],
                   REQUIRED)
+            for subset, index in (("choices", 3), ("available", 4)):
+                def offered_members():
+                    if not frame()[subset]:
+                        return "empty"
+                    return ("current" if kind == "ok" and identities(frame(), rank, current, index)
+                            else "other")
+
+                self.add("presentation/"+key[6:]+"."+subset, offered_members, ("empty", "current"),
+                         recordable=True)
             check("marker", lambda f: "none" if not markers(f) else
                   "current" if markers(f) == [current] else "stale:" + ",".join(markers(f)),
                   ("current",) if kind in ("ok", "diagnostic") else ("none",))
@@ -403,7 +425,9 @@ class Catalog:
             check("target", lambda f: offered(f, [999]))
             check("stale", lambda f: any(d in ("D101", "D21") for d, _ in options(f)))
             check("next-disabled", lambda f: f["next"] is True)
-            check("loading", lambda f: messages(f, "loading"))
+            check("next-present", lambda f: f["next"] is not None)
+            check("query-present", lambda f: f["query"] is not None)
+            check("loading", lambda f: f["loading"])
 
     def race(self):
         order = self.p["order"]
@@ -415,6 +439,77 @@ class Catalog:
         for pos, i in enumerate(order):
             self.state(f"state/release-{i}", len(order)-1, order[:pos+1])
         self.state("state/settled", len(order)-1, order)
+        self.transitions(order)
+
+    def transitions(self, order):
+        """Use the witnessed arrival order, including a late response to an older request."""
+        series = self.n in scenarios.SERIES
+        if series:
+            facts = dict(approver=lambda f: f["approver"], members=lambda f: f["content"]["members"],
+                         visible=lambda f: f["content"]["visible"], available=lambda f: f["content"]["available"],
+                         selection=lambda f: f["content"]["selected"], target=lambda f: f["content"]["label"],
+                         diagnostic=lambda f: f["content"]["diagnostics"],
+                         error=lambda f: messages(f, "candidates-error", "controlled-error"))
+        else:
+            facts = dict(loading=lambda f: f["loading"], query=lambda f: f["content"]["query"],
+                         options=lambda f: f["content"]["options"], pager=lambda f: f["content"]["pager"],
+                         disabled=lambda f: f["next"],
+                         error=lambda f: messages(f, "load-error", "controlled-error"))
+
+        def compare(point, before, after):
+            for name, read in facts.items():
+                self.add(f"change/{point}.same-{name}", lambda: read(self.v[before]) == read(self.v[after]),
+                         BOOLEAN, recordable=True)
+            if not series:
+                self.add(f"change/{point}.loading", lambda: "-".join(
+                    "on" if self.v[key]["loading"] else "off" for key in (before, after)),
+                    ("off-off", "off-on", "on-on", "on-off"), recordable=True)
+
+        # Each issue owns its pending snapshot. Issued is the last snapshot
+        # before the first release, then each release follows the previous one.
+        points = ["state/open"]
+        for i in range(len(order)):
+            current = f"state/pending-{i}"
+            compare(f"issue-{i}", points[-1], current)
+            points.append(current)
+        points.append("state/issued")
+        for i in order:
+            current = f"state/release-{i}"
+            compare(f"release-{i}", points[-1], current)
+            points.append(current)
+        compare("settled", points[-1], "state/settled")
+        points.append("state/settled")
+        if self.n == 23:
+            self.add("window/before-retry.error", lambda: any(facts["error"](self.v[k]) for k in
+                     ("state/release-0", "state/settled", "view/4:deliver")), BOOLEAN, recordable=True)
+            compare("retry", "view/4:deliver", "view/5:retry")
+            self.add("view/5:retry.loading", lambda: self.v["view/5:retry"]["loading"], BOOLEAN, recordable=True)
+            self.add("view/5:retry.error", lambda: facts["error"](self.v["view/5:retry"]), BOOLEAN, recordable=True)
+        # Include the action receipts between named states. This quantifies
+        # only captured frames and never infers a continuous-time observation.
+        actions = ui.steps(self.p)
+        views = [f"view/{i}:{s}" for i, s in enumerate(actions)]
+        all_frames = points + views
+        points.extend(views[actions.index("hold"):])
+        if self.v is not None:
+            require(all(self.v[f"state/pending-{i}"]["held"] == list(range(1, i+2)) for i in range(len(order)))
+                    and self.v["state/issued"]["held"] == list(range(1, len(order)+1))
+                    and all(self.v[f"state/release-{i}"]["held"] == sorted(j+1 for j in order[pos+1:])
+                            for pos, i in enumerate(order)) and not self.v["state/settled"]["held"],
+                    "wrong-directory-held-window")
+        for name in (("error",) if series else ("loading", "error")):
+            self.add("all-frames/"+name, lambda: any(facts[name](self.v[k]) for k in all_frames),
+                     BOOLEAN, recordable=True)
+            self.add("window/"+name, lambda: any(facts[name](self.v[k]) for k in points),
+                     BOOLEAN, recordable=True)
+            for i in range(len(order)):
+                def samples():
+                    captured = [facts[name](self.v[k]) for k in points if i+1 in self.v[k]["held"]]
+                    require(captured, "missing-directory-held-frame")
+                    return captured
+
+                self.add(f"window/held-{i}."+name, lambda: any(samples()), BOOLEAN, recordable=True)
+                self.add(f"window/held-{i}.throughout-"+name, lambda: all(samples()), BOOLEAN, recordable=True)
 
     def browse(self, phase, step, index, source):
         n = self.n
@@ -487,6 +582,8 @@ class Catalog:
         if step in ("tap", "tap-again", "tap-next", "key-Enter", "received"):
             self.add(key+".listbox", lambda: frame()["listbox"] == "listbox", BOOLEAN, recordable=True)
             self.add(key+".option-roles", lambda: option_roles(frame()), recordable=True)
+            if self.n in (211, 212, 215):
+                self.layout(key, FIRST_OPTION)
         if self.n in (211, 212, 215):
             self.add(key+".overflow", lambda: frame()["overflow"], BOOLEAN, recordable=True)
         if step in ("term", "pointer", "received"):
@@ -517,7 +614,8 @@ class Catalog:
                 self.auxiliary(key, step)
             if n == 27 and step == "geometry":
                 self.add(key+".fits", lambda: not frame()["overflow"])
-                for name in (ui.TRIGGER, ui.PICKER+"menu", SEARCH, ui.PICKER+"pagination", "next", ui.SAVE):
+                for name in (ui.TRIGGER, ui.PICKER+"menu", SEARCH, FIRST_OPTION, ui.PICKER+"pagination", "next",
+                             ui.SAVE):
                     self.layout(key, name)
             if step in ("open", "tap", "tap-again", "tap-next", "retry") or step.startswith(("next-", "find-")):
                 self.browse(phase, step, index, source)
@@ -530,7 +628,9 @@ class Catalog:
                 self.add(key+".switched-echo", lambda: selected(self.api("options")[0 if source == "B" else 1],
                                                                 999, source))
             elif step == "approver":
-                self.add(key+".choices", lambda: members_displayed(frame(), ["rep", "peer"] if n == 21 else ["rep"]))
+                roles = ["rep", "peer"] if n == 21 else ["rep"]
+                self.add(key+".choices", lambda: members_displayed(frame(), roles))
+                self.add(key+".available", lambda: member_ids(frame(), roles, 4), BOOLEAN, recordable=True)
             elif step in ("first", "representative", "wait-400"):
                 self.add(key+".selection", lambda: "person:rep" in (frame()["selected"] or []))
                 self.add(key+".save-enabled", lambda: frame()["save"] is False)
@@ -590,6 +690,15 @@ def domains(params):
     # At least one containment relation for geometry and one actual focus
     # observation after navigating to the trigger must still be judged.
     groups = []
+    if params["number"] in scenarios.BROWSE:
+        # The two observation points follow completion order, not generation number.
+        first, last = params["order"]
+        groups.append(sorted(k for k in checks if k.startswith((f"state/release-{first}.",
+                                                                 f"change/release-{first}."))))
+        groups.append(sorted(k for k in checks if k.startswith((f"state/release-{last}.", "state/settled.",
+                                                                 f"change/release-{last}."))))
+    if params["number"] == 23:
+        groups.append(["state/release-0.error", "state/settled.error", "window/before-retry.error"])
     if params["number"] == 27:
         groups.append(sorted(k for k in checks if k.endswith((".inside-x", ".inside-y"))))
     if params["number"] in (28, 213, 214, 215, 216):

@@ -191,7 +191,7 @@ def optional_text(value):
 
 def signals(state):
     value = fields(state["signals"], "details page_ms x y list list_owner list_focus active options messages "
-                   "alerts diagnostic approver following")
+                   "alerts diagnostic approver following members loading message_nodes")
     details = value["details"]
     require(type(value["page_ms"]) is int and value["page_ms"] > 0 and optional_text(value["active"])
             and all(type(value[k]) in (int, float) for k in ("x", "y"))
@@ -217,6 +217,14 @@ def signals(state):
             and all(value[k] is None or line(value[k]) for k in ("diagnostic", "following"))
             and (value["diagnostic"][2] if value["diagnostic"] else None) == state["diagnostics"],
             "wrong-directory-content")
+    loading, nodes = value["loading"], value["message_nodes"]
+    require(type(nodes) is list and len(nodes) == len(value["messages"])
+            and all(type(node) is list and len(node) == 2 and type(node[0]) is str and node[0]
+                    and type(node[1]) is bool and (not node[1] or listing is not None) for node in nodes)
+            and type(loading) is list and all(type(i) is int for i in loading)
+            and loading == [i for i, node in enumerate(nodes)
+                            if node == ["P", True] and value["messages"][i][0] is None],
+            "wrong-directory-loading")
     controls = list(zip(state["boxes"], state["surfaces"], details))
     # One evaluate() sampled these nodes in document order. display:none can omit a
     # rectangle. CSS visibility:hidden can still have a rectangle, but cannot be shown.
@@ -235,6 +243,22 @@ def signals(state):
         else:
             require(not shown, "unboxed-directory-option")
     require(i == len(boxes) and texts[:25] == state["options"], "wrong-directory-options")
+
+    members = value["members"]
+    prefix = ui.APPROVER+"option-"
+    require(type(members) is list and all(type(row) is list and len(row) == 4 and line(row[:3])
+            and row[0] and row[0].startswith(prefix) for row in members)
+            and [m[2] for m in members] == state["fullChoices"], "wrong-directory-members")
+    indices = [i for i, (box, _, _) in enumerate(controls) if box[0].startswith(prefix)]
+    require([m[3] for m in members if m[3] is not None] == indices
+            and [m[2] for m in members if m[3] is not None][:25] == state["choices"],
+            "wrong-directory-member-order")
+    for name, shown, _, index in members:
+        if index is None:
+            require(not shown, "unboxed-directory-member")
+        else:
+            require(type(index) is int and controls[index][0][0] == name
+                    and (controls[index][1][1] == "visible") is shown, "conflicting-directory-member")
 
     for box, surface, detail in controls:
         name = box[0]

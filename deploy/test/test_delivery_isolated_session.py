@@ -11,7 +11,7 @@ from test_delivery_isolated_catalog import model
 from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
 from isolated import actions, business, directory, field, policy, preparation, store
-from test_delivery_isolated_business import definition, synthetic_entry
+from test_delivery_isolated_business import definition, loading_frame, member_frame, synthetic_entry
 
 
 def activation(issue):
@@ -73,7 +73,8 @@ class Reopen(unit.Offline):
         self.root = Path(scratch.name).resolve()
         self.rows, source, ops = sample.sample()
         self.freeze = dict(directory=directory.bind(source, self.rows), operations=ops,
-                           retention=[None] * len(self.rows), inspector=fingerprint("inspector"))
+                           retention=[None, dict(red=None, candidate=None)] + [None] * (len(self.rows)-2),
+                           inspector=fingerprint("inspector"))
         self.actor = fingerprint("actor")
         self.instance = dict(id=SITE+"-candidate", resources=dict(probe=dict(id="sample")))
         self.audit = dict(database=dict(writes=[], active=True, rows=model()["all"]),
@@ -291,18 +292,64 @@ class Reopen(unit.Offline):
                     self.assertEqual(reply["outcome"], "unknown", reply)
                     self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
 
+    def test_loading_and_member_originals_reopen_without_new_measurement(self):
+        for n, issue in ((13, "loading"), (14, "missing"), (23, "wrong-index"),
+                         (25, "hidden"), (25, "contradiction"), (25, "usable")):
+            with self.subTest(n=n, issue=issue), TemporaryDirectory() as scratch, \
+                    patch.object(field, "directory_step", return_value=dict(number=n)):
+                self.root = Path(scratch).resolve()
+                self.calls, self.originals = [], {}
+
+                def amend(s):
+                    if n == 25:
+                        frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["name"] == "approver")
+                        member_frame(s, frame, shown=issue == "usable", hit=issue == "usable")
+                        if issue == "contradiction":
+                            frame["signals"]["members"][0][1] = True
+                    else:
+                        frame = next(e["state"] for e in s.rows if e.get("point") == "issued")
+                        loading_frame(frame)
+                        if issue == "missing":
+                            del frame["signals"]["loading"]
+                        if issue == "wrong-index":
+                            frame["signals"]["loading"] = [1]
+                    s.reanchor()
+
+                self.amend_frame = amend
+                job = self.job(n)
+                reply = field.perform(job)
+                facts = store.Facts(self.root, job.accepted["request"]).load()
+                field.wait(job, 1)
+                self.assertEqual(field.original(job), reply)
+                self.assertEqual(field.verify(job), reply)
+                with self.assertRaises(Blocked):
+                    field.perform(job)
+                self.assertEqual(self.calls, [n])
+                self.assertEqual(self.audit["database"]["writes"], [])
+                self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+                if issue in ("missing", "wrong-index", "contradiction"):
+                    self.assertEqual(reply["outcome"], "unknown", reply)
+                    self.assertFalse({"measurement-proof", "business"} & facts.index.keys())
+                else:
+                    self.assertEqual(reply["data"].get("outcome"), "observed", reply)
+                    checks = facts.get("business")["checks"]
+                    if n == 25:
+                        self.assertIs(checks["view/3:approver.choices"], issue == "usable")
+                    else:
+                        self.assertEqual(checks["change/release-1.loading"], "on-off")
+
     def test_removed_scope_never_reclassifies_a_measured_key_on_reopen(self):
         spec = synthetic_entry()
         scope = dict(binding=spec["binding"], inspector=self.freeze["inspector"],
                      basis=fingerprint("prior-synthetic-scope"), relations=["entry.expanded"])
-        self.freeze["retention"][1] = spec["record_only"] = scope
+        self.freeze["retention"][1]["candidate"] = spec["record_only"] = scope
         del spec["checks"]["entry.expanded"]
         expected = business.expectation(definition=definition(2), predicates=spec)
         reply, facts, full = self.entry(None)
         self.assertNotEqual(full, expected)
         self.assertEqual(reply["data"]["actual"], expected)
         self.assertEqual(facts.get("business")["recorded"], {"entry.expanded": False})
-        self.freeze["retention"][1] = None
+        self.freeze["retention"][1]["candidate"] = None
         job = self.job(2)
         for read in (field.original, field.verify):
             with self.assertRaises(Blocked):

@@ -370,13 +370,17 @@ async def snapshot(page, api, name, *, emit=True):
         const read = e => [e.dataset.testid ?? null, shown(e), e.textContent.trim()]
         const menu = id('admin-department-picker-menu')
         const list = menu?.querySelector('[role=listbox]')
+        const notices = [...(menu?.querySelectorAll('[data-testid], [role=status], [role=alert], [aria-busy], [role=listbox] > p') ?? [])]
+            .filter(e => !e.matches('[role=option]'))
         const combo = menu?.querySelector('input[role=combobox]')
         const approver = id('quota-reset-approver-select')
         const next = approver?.nextElementSibling
         const details = []
         const surfaces = []
+        const positions = new Map()
         const boxes = [...document.querySelectorAll('[data-testid^=admin-department-picker], [data-testid^=quota-reset-approver], [data-testid=quota-reset-save-approvers], [data-testid=quota-reset-unmatched-representatives], [data-testid=quota-reset-department-select], [data-testid=admin-department-picker-pagination] .btn-next')]
-            .filter(e => e.getClientRects().length).map(e => {
+            .filter(e => e.getClientRects().length).map((e, index) => {
+                positions.set(e, index)
                 const {x,y,width,height} = e.getBoundingClientRect()
                 const id = e.classList.contains('btn-next') ? 'next' : e.dataset.testid
                 const hit = document.elementFromPoint(x+width/2,y+height/2)
@@ -384,7 +388,11 @@ async def snapshot(page, api, name, *, emit=True):
                 details.push([id, e.getAttribute('role'), e.getAttribute('title'), title?.getAttribute('title') ?? null,
                               e.getAttribute('aria-expanded'), e.clientWidth, e.scrollWidth, e.clientHeight, e.scrollHeight])
                 surfaces.push([id,shown(e) ? 'visible' : 'hidden',!!hit && e.contains(hit),e.getAttribute('aria-selected')])
-                return [id, disabled(e), Math.round(x), Math.round(y), Math.round(width), Math.round(height)]
+                // JSON evidence uses integers. Round outwards so fractional
+                // overflow cannot disappear at either viewport edge.
+                const left = Math.floor(x), top = Math.floor(y)
+                return [id, disabled(e), left, top,
+                        width ? Math.ceil(x+width)-left : 0, height ? Math.ceil(y+height)-top : 0]
             })
         return {
             signals: {
@@ -395,8 +403,11 @@ async def snapshot(page, api, name, *, emit=True):
                 list_focus:!!list && document.activeElement === list,
                 active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
                 options:[...document.querySelectorAll('[data-testid^=admin-department-picker-option-], [data-testid=admin-department-picker-all]')].map(read),
-                messages:[...(menu?.querySelectorAll('[data-testid], [role=status], [role=alert], [aria-busy], [role=listbox] > p') ?? [])]
-                    .filter(e => !e.matches('[role=option]')).map(read),
+                members:[...document.querySelectorAll('[data-testid^=quota-reset-approver-option-]')]
+                    .map(e => [...read(e), positions.get(e) ?? null]),
+                messages:notices.map(read),
+                message_nodes:notices.map(e => [e.tagName, e.parentElement === list]),
+                loading:notices.flatMap((e, i) => e.parentElement === list && e.matches('p:not([data-testid])') ? [i] : []),
                 alerts:[...document.querySelectorAll('[role=alert]')].map(read),
                 diagnostic:id('quota-reset-unmatched-representatives') ? read(id('quota-reset-unmatched-representatives')) : null,
                 approver:approver ? [shown(approver), !disabled(approver)] : null,

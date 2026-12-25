@@ -276,12 +276,22 @@ packet = dict(schema=schema["schema"], binding=schema["binding"],
 step_digest = expectation(definition=d, predicates=packet)
 ~~~
 
-`expectation` 给出 `fingerprint({schema,binding,checks:fingerprint(checks),record_only})`。`compile_predicates` 的前两项与 `read_actions` 相同。它重核原文和 216 个定义，逐个编译同序的包及第 2 项独立的红版包。红绿必须同范围、不同预期。输出 `{program,steps:[{stable_id,expect}],defect,selection}`。保管方逐项核对映射，把摘要分别写入 `cases[].steps[].expect` 和 `red.defect`，同时原样写入 `selection={schema,program,steps,red}`。这里的 `steps` 是上述 216 个取指纹前的对象，只含比较值摘要和范围。`red` 是红版比较值摘要。冻结十件原文与独立引用后，`read_intake` 逐键核程序、主体、范围及其与步骤和红版摘要的对应。受理端在 `field.json` 的 `prepare.freeze.retention` 仅固定 216 个同序范围，纳入原绑定。实测方不读取预期值。旧版包不得混用。
+`expectation` 给出 `fingerprint({schema,binding,checks:committed,record_only})`。一般项的 `committed` 为 `fingerprint(checks)`。第 2 项及其红版对照用逐关系映射 `{k: fingerprint([binding,k,v]) for k,v in checks.items()}`。这两个包的定义与独立主体相同，可分别签准不同的仅留证关系和依据。每边均须完整比较其余关系，两边实际比较的交集中至少有一个关系值不同。仅变更依据或移除比较不能制造差异。小值域的摘要不能保密，判据及选择文件都由保管方私存。
+
+`compile_predicates` 的前两项与 `read_actions` 相同。它重核原文和 216 个定义，编译同序的包及独立的红版入口包，返回 `{program,steps:[{stable_id,expect}],defect,selection}`。保管方逐项核对映射，把摘要分别写入 `cases[].steps[].expect` 和 `red.defect`，同时原样写入 `selection={schema,program,steps,red}`。这里的 `steps` 是 216 个取指纹前的对象，`red` 是同结构的单个红版对象。输入、不同调用的输出和每项的关系清单各自独立。修改已发选择文件仍须被拒绝。旧版文件不得混用。
+
+冻结十件原文与独立引用后，`read_intake` 逐键核程序、主体、范围、入口关系的值域及其与步骤和红版摘要的对应。`bind_selection` 复核双方并按原顺序返回候选范围。`freeze_selection` 为 `field.json` 的 `prepare.freeze.retention` 固定 216 个同序范围，其中下标 1 为 `{candidate,red}`，两个值各自为签准范围或 null。候选实测与晋级使用前者，初次红版与恢复复验使用后者。服务端由已核行动确定使用哪侧。实测端不接收关系预期或承诺表。每个阶段有自己的完整原件，重开仍按原绑定和原流复算。
 
 [固定关系目录](isolated/predicates.py) 只从动作定义选关系，观测结果不能增删关系。单值域用于强制约束，多值域供独立方表达具体预期。行为相同的页面可以有不同的 DOM、请求交错、像素、无关文字和错误条数。
 
 - 请求按用途区分直接 API、页面、核源、扣留和放行。逐项计算查询词及页次、选中回读、外部 ID 对应的完整路径、同名区别、来源和成员归属。选中项已缓存时允许保留回显而不额外发选中查询。权限另核原始状态。
 - 每次动作有独立原件。`generation/g` 核上游、变体和到达位置。`state/pending-i`、`issued`、`release-i` 和 `settled` 关联最新已发代次和实际放行次序。旧代即使部门相同也不能代替新代，网络中断不能充当已送达的受控业务错误。
+- 13 至 20 项浏览及 23 项重试可逐名签准中间关系仅留证。浏览在首次放行和最终观察各至少比较一项。重试须比较放行后到重试前的错误状态，另核受控失败、未扣留的重试和实回。30 至 209 项的 `issued` 和各 `release-i` 下原有关系全部必判。额外阶段和整段比较不能更改 180 组 702 态分母。
+- `change/issue-i` 比较扣留开始或上次 pending 到本次 pending。`change/release-i` 从 issued 或上一个实际收件后的帧比到本次收件后的帧，按放行次序定位，`i` 仍是从 0 起的发出序号。`change/settled` 对照末次放行，`change/retry` 对照重试前后。`.same-*` 逐项比较查询、选项、分页、禁用、错误或成员与选择变化。浏览的 `.loading` 按前后组合为 `off-off off-on on-on on-off`。`signals.loading` 是本帧选择器列表内无测试标识的直接段落在 `signals.messages` 的索引，依据其实际可见性取值。其他页面提示、控件禁用或请求未完均不能代替加载提示。
+- `window/loading`、`window/error` 汇总从扣留开始到末动作的所有具名状态和动作回读中是否曾出现对应提示。`all-frames/` 下的同名关系还包括扣留前的动作回读。浏览和重试有加载提示观测，审批竞态另核审批控件和错误。`window/held-i.loading` 和 `window/held-i.throughout-loading` 分别核该代已发未送达期间是否有一帧或每帧显示加载，错误同理。每代必须有对应采样。`observations_for` 返回的 `timeline` 将每帧序号与当时的 `[请求序号,从 1 起算的代次]` 对应，投影的 `held` 保留代次。整段关系只描述实际采样点，不推断采样间隙。每次受控上游、放行、收件与原始帧仍全部必需。
+- 浏览和重试用 `.next-present`、`.query-present` 区分分页和搜索控件缺席与禁用、空值。`same-query`、`same-options`、`same-pager` 等内容变化由 `content` 中该字段的原文摘要重算，包括各选项的标识和文本。比较的是指定字段前后一致性，无需预知整个页面。两个不同的未识别文本不会因为都映射成 `other` 而被认作相同。是否存在与内容是否变化分别签准。
+- 审批候选的 `signals.members` 逐个保存 DOM 顺序、控件名、可见标志、原文及对应的零基布局下标。无框隐藏节点的下标为 null。与 `fullChoices`、有布局的 `choices`、框及表面同帧对账。投影 `members` 逐行列出控件、符号文本、下标、视口内可见和可用标志。`candidates` 为完整 DOM 列表，`choices` 为有面积、显示且与视口相交的列表，`available` 另需行与选择控件启用、选择控件可见且中心命中。审批竞态的 `state/*.choices` 保留完整节点及代次核对，`presentation/<点>.choices` 和 `.available` 分别比较可见与可用集合。打开审批人选择框后按 `view/i:approver.choices` 及 `.available` 核展示和可用成员。隐藏节点不能证明已展示。
+- 移动端 `view/1:geometry/first-option` 与触屏或移动键盘对应动作中的 `first-option` 使用列表首个部门节点，排除“全部”，不因隐藏、禁用、越界或遮挡改取下一条。与其他具名控件同样提供 `.inside-x .inside-y .visible .enabled .hit`。按实测矩形向外取整数边界，零宽高仍为零。
 - 六个附测分开记录。编号键盘路径从真实页面用 Tab 导航，先取得可信键事件和触发器焦点变更，再按定义用按键或逐键输入。禁用快捷聚焦、脚本派发和鼠标代键盘。Enter 不一定触发点击。若产生点击，同一动作内须恰有一对先后可信的 Enter 与零计数无指针点击。`node` 是观察器按文档用 WeakMap 分配给实际目标元素的正整数。同一对的节点、非空目标名、非空标签、角色和下一页标识均须一致，不能只凭共享的分页容器名或缺失字段推定同一。触屏两项使用真实触摸输入，点击对照只在指定动作允许鼠标。
 - `.inside-x`、`.inside-y` 各自核控件边缘是否在该轴的实测视口内。选定横向关系不会替纵向指定预期。原流保留控件盒、标题、截断、列表滚动和输入焦点，不加尺寸容差。`.focus=listbox` 须有同帧列表、实际活动元素等于列表的 `signals.list_focus`，以及与焦点一致的 `signals.list_owner` 控件名和标签。列表存在、选项高亮和搜索框聚焦分别记录，不能代替实际列表焦点。
 - 同帧按文档顺序核选项名称、显示、盒、表面、文字和控件明细。隐藏节点可没有布局盒，可见节点缺盒、配对属性冲突或同一触发器展开属性不符均阻断。完整但显示错误、被遮挡或禁用的控件仍可产生业务差异。末次保存分开复核 PUT、直接 GET、数据库和刷新读回。

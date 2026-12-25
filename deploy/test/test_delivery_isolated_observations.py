@@ -49,7 +49,7 @@ def fixture_reply(path, cat, data, *, denied=False):
 
 def state(params, **more):
     signals = dict(details=[], page_ms=1000, x=0, y=0, list=None, list_owner=None, list_focus=False,
-                   active=None, options=[], messages=[],
+                   active=None, options=[], members=[], messages=[], message_nodes=[], loading=[],
                    alerts=[], diagnostic=None, approver=None, following=None)
     return dict(focused=None, focused_tag="BODY", focused_next=False, label="sample", pager=None, query=None,
                 open=None, options=[], disabled=None, save=None, diagnostics=None, choices=[], rows=[],

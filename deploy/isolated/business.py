@@ -13,8 +13,8 @@ from .observations import entry_identity, rows
 ENDPOINTS = {probe.ME: "me", probe.CONFIGS: "configs", probe.CANDIDATES: "candidates",
              probe.OPTIONS: "options", probe.LEGACY: "legacy", probe.NOTIFY: "notifications",
              probe.VERSION: "version", probe.READY: "ready"}
-VIEW = ("section legacy label controls options selected choices candidates rows diagnostic errors error "
-        "pager next save expanded query overflow focus approver notices listbox active")
+VIEW = ("section legacy label controls options selected members choices available candidates rows diagnostic errors error "
+        "pager next save expanded query overflow focus approver notices listbox active loading held content")
 COPY = {
     "placeholder": ("Select department", "选择部门"),
     "unselected": ("Department", "部门"),
@@ -76,9 +76,11 @@ def validate(kind, value):
     if kind == "view":
         fields(value, VIEW)
         return (all(type(value[name]) is list for name in
-                    ("controls", "options", "choices", "candidates", "rows", "errors", "focus", "notices"))
+                    ("controls", "options", "members", "choices", "available", "candidates", "rows",
+                     "errors", "focus", "notices"))
                 and all(type(value[name]) is int for name in ("section", "legacy"))
-                and type(value["overflow"]) is bool and len(value["focus"]) == 4
+                and type(value["overflow"]) is type(value["loading"]) is bool and len(value["focus"]) == 4
+                and type(value["held"]) is list and all(type(g) is int and g > 0 for g in value["held"])
                 and type(value["focus"][1]) is type(value["focus"][3]) is bool
                 and all(type(c) is list and len(c) == 12 and type(c[0]) is str
                         and type(c[10]) is type(c[11]) is bool
@@ -97,10 +99,19 @@ def validate(kind, value):
 SCHEMA = "directory-predicates-v2"
 
 
+def scope_copy(scope):
+    # After retained() has checked the closed shape, only the names are nested.
+    return None if scope is None else dict(scope, relations=list(scope["relations"]))
+
+
 def packet(definition, checks, record_only):
-    # Commit separately to the compared values. The field needs the scope,
-    # never the independent expected values or their private rationale.
-    return dict(schema=SCHEMA, binding=fingerprint(definition), checks=fingerprint(checks), record_only=record_only)
+    # The entry needs a comparison on the intersection, independent of each
+    # side's signed scope. No expected values or commitments enter the field.
+    binding = fingerprint(definition)
+    committed = ({k: fingerprint([binding, k, v]) for k, v in checks.items()}
+                 if definition["parameters"]["number"] == 2 else fingerprint(checks))
+    return dict(schema=SCHEMA, binding=binding, checks=committed,
+                record_only=scope_copy(record_only))
 
 
 def predicates_for(*, definition):
@@ -126,8 +137,7 @@ def retained(schema, scope, inspector=None):
     return set(names)
 
 
-def expectation(*, definition, predicates):
-    """Compile a complete, independently authored key. Only the digest enters the suite."""
+def commitment(definition, predicates):
     schema = predicates_for(definition=definition)
     fields(predicates, "schema binding checks record_only")
     excluded = retained(schema, predicates["record_only"])
@@ -136,7 +146,18 @@ def expectation(*, definition, predicates):
             and type(requested) is dict and requested and requested.keys() == domains.keys() - excluded
             and all(any(type(requested[k]) is type(v) and requested[k] == v for v in domain)
                     for k, domain in domains.items() if k not in excluded), "invalid-business-predicates")
-    return fingerprint(packet(definition, requested, predicates["record_only"]))
+    return packet(definition, requested, predicates["record_only"])
+
+
+def expectation(*, definition, predicates):
+    """Compile a complete, independently authored key. Only the digest enters the suite."""
+    return fingerprint(commitment(definition, predicates))
+
+
+def distinct(candidate, red):
+    left, right = candidate["checks"], red["checks"]
+    require(any(left[k] != right[k] for k in left.keys() & right.keys()),
+            "indistinguishable-business-baseline")
 
 
 def compile_predicates(*, originals, references_by_name, candidate, red):
@@ -145,15 +166,14 @@ def compile_predicates(*, originals, references_by_name, candidate, red):
     actions = read_actions(originals=originals, references_by_name=references_by_name)
     definitions = actions["definitions"]
     require(type(candidate) is list and len(candidate) == len(definitions), "incomplete-business-suite")
-    steps = [dict(stable_id=d["stable_id"], expect=expectation(definition=d, predicates=p))
-             for d, p in zip(definitions, candidate)]
-    defect = expectation(definition=definitions[1], predicates=red)
-    require(red["record_only"] == candidate[1]["record_only"] and defect != steps[1]["expect"],
-            "indistinguishable-business-baseline")
-    projected = [packet(d, p["checks"], p["record_only"]) for d, p in zip(definitions, candidate)]
-    require(len({p["record_only"]["inspector"] for p in projected if p["record_only"]}) <= 1,
+    projected = [commitment(d, p) for d, p in zip(definitions, candidate)]
+    steps = [dict(stable_id=d["stable_id"], expect=fingerprint(row)) for d, row in zip(definitions, projected)]
+    baseline = commitment(definitions[1], red)
+    defect = fingerprint(baseline)
+    distinct(projected[1], baseline)
+    require(len({p["record_only"]["inspector"] for p in (*projected, baseline) if p["record_only"]}) <= 1,
             "mixed-business-inspector")
-    selection = dict(schema=SCHEMA, program=actions["program"], steps=projected, red=fingerprint(red["checks"]))
+    selection = dict(schema=SCHEMA, program=actions["program"], steps=projected, red=baseline)
     return dict(program=actions["program"], steps=steps, defect=defect, selection=selection)
 
 
@@ -164,25 +184,45 @@ def definitions(directory):
         yield dict(stable_id=stable, logical_key=directory["logical"][i], probe=name, parameters=params)
 
 
+def bound_scope(definition, row, expected, inspector, *, reason="wrong-business-commitment"):
+    fields(row, "schema binding checks record_only")
+    schema = predicates_for(definition=definition)
+    require(row["schema"] == SCHEMA and row["binding"] == schema["binding"]
+            and fingerprint(row) == expected, reason)
+    excluded = retained(schema, row["record_only"], inspector)
+    checks = row["checks"]
+    empty = (fingerprint({}), fingerprint(None), sha256(b""))
+    if definition["parameters"]["number"] == 2:
+        require(type(checks) is dict and checks.keys() == schema["checks"].keys() - excluded
+                and all(any(v == fingerprint([row["binding"], k, value]) for value in schema["checks"][k])
+                        for k, v in checks.items()), "invalid-entry-commitment")
+    else:
+        require(digest(checks) not in empty, "wrong-business-commitment")
+    return scope_copy(row["record_only"])
+
+
 def bind_selection(oracle, directory):
-    """Intake rechecks each step digest and retains only the pre-authorized record-only scopes."""
+    """Validate both sides and return the candidate scopes in the original program order."""
+    scopes = freeze_selection(oracle, directory)
+    scopes[1] = scopes[1]["candidate"]
+    return scopes
+
+
+def freeze_selection(oracle, directory):
+    """Intake keeps both independently verified read scopes, never the expectations."""
     selection = fields(oracle["selection"], "schema program steps red")
     commitments = selection["steps"]
     suite = [s for case in oracle["cases"] for s in case["steps"]]
     require(selection["schema"] == SCHEMA and selection["program"] == directory["program"]
             and type(commitments) is list and len(commitments) == len(suite) == len(scenarios.SEQUENCE),
             "unbound-business-selection")
-    scopes = []
-    for d, row, step in zip(definitions(directory), commitments, suite):
-        fields(row, "schema binding checks record_only")
-        require(row["schema"] == SCHEMA and row["binding"] == fingerprint(d)
-                and digest(row["checks"]) not in (fingerprint({}), fingerprint(None), sha256(b""))
-                and fingerprint(row) == step["expect"], "wrong-business-commitment")
-        retained(predicates_for(definition=d), row["record_only"], oracle["inspector"])
-        scopes.append(row["record_only"])
-    red = dict(commitments[1], checks=digest(selection["red"]))
-    require(red["checks"] not in (fingerprint({}), fingerprint(None), sha256(b""))
-            and fingerprint(red) == oracle["red"]["defect"] and red != commitments[1], "invalid-red-commitment")
+    ordered = list(definitions(directory))
+    scopes = [bound_scope(d, row, step["expect"], oracle["inspector"])
+              for d, row, step in zip(ordered, commitments, suite)]
+    red = selection["red"]
+    old = bound_scope(ordered[1], red, oracle["red"]["defect"], oracle["inspector"], reason="invalid-red-commitment")
+    distinct(commitments[1], red)
+    scopes[1] = dict(candidate=scopes[1], red=old)
     return scopes
 
 
@@ -190,6 +230,10 @@ def verify_scopes(freeze):
     scopes = freeze["retention"]
     require(type(scopes) is list and len(scopes) == len(scenarios.SEQUENCE), "incomplete-business-scopes")
     for d, scope in zip(definitions(freeze["directory"]), scopes):
+        if d["parameters"]["number"] == 2:
+            pair = fields(scope, "candidate red")
+            retained(predicates_for(definition=d), pair["red"], freeze["inspector"])
+            scope = pair["candidate"]
         if scope is not None:
             retained(predicates_for(definition=d), scope, freeze["inspector"])
 
@@ -269,7 +313,7 @@ class Symbols:
             return candidate+(self.user(int(number)) if number.isdecimal() else "unknown")
         return name
 
-    def view(self, data):
+    def view(self, data, held):
         signals = data["signals"]
         controls = []
         for box, surface, details in zip(data["boxes"], data["surfaces"], signals["details"]):
@@ -282,6 +326,24 @@ class Symbols:
                       else self.value(t) for t in details[2:4]]
             controls.append([self.control(name), not disabled, visible, inside_x and inside_y, hit, selected,
                              details[1], *titles, details[4], inside_x, inside_y])
+        members = []
+        for name, _, text, index in signals["members"]:
+            shown = usable = False
+            if index is not None:
+                _, _, x, y, w, h = data["boxes"][index]
+                item = controls[index]
+                shown = (item[2] and x < data["width"] and y < data["height"] and x+w > 0 and y+h > 0)
+                usable = shown and item[1] and item[4] and signals["approver"] == [True, True]
+            members.append([self.control(name), self.displayed(text), index, shown, usable])
+        # A comparison of two observed fields must not collapse different
+        # unknown strings to the same symbolic "other". Do not compare whole
+        # frames or ask the custodian to predict these raw content digests.
+        content = {k: fingerprint(data[k]) for k in ("label", "query", "pager", "selected", "diagnostics")}
+        content["options"] = fingerprint([[key, text] for key, shown, text in signals["options"]
+                                           if shown and key.startswith(rules.OPTION)])
+        for key, index in (("members", None), ("visible", 3), ("available", 4)):
+            content[key] = fingerprint([[node[0], node[2]] for node, member in zip(signals["members"], members)
+                                        if index is None or member[index]])
         notices = []
         for name in ("messages", "alerts", "diagnostic", "following"):
             lines = signals[name] if name in ("messages", "alerts") else [signals[name]]
@@ -290,8 +352,8 @@ class Symbols:
         return dict(section=data["section"], legacy=data["entry"], label=self.value(data["label"]),
                     controls=controls, options=[[self.control(k), visible, self.displayed(text)]
                                                 for k, visible, text in signals["options"]],
-                    choices=[self.displayed(x) for x in data["choices"]],
-                    candidates=[self.displayed(x) for x in data["fullChoices"]],
+                    members=members, choices=[m[1] for m in members if m[3]],
+                    available=[m[1] for m in members if m[4]], candidates=[m[1] for m in members],
                     selected=self.displayed(data["selected"]), rows=[self.displayed(x) for x in data["rows"]],
                     diagnostic=self.displayed(data["diagnostics"]), errors=[self.displayed(x) for x in data["errors"]],
                     error=self.displayed(data["errorText"]),
@@ -300,7 +362,8 @@ class Symbols:
                     query=self.value(data["query"]), overflow=data["scroll"] > data["width"],
                     focus=[self.control(data["focused"]), data["focused_next"], data["focused_tag"], signals["list_focus"]],
                     approver=signals["approver"], notices=notices, active=self.control(signals["active"]),
-                    listbox=signals["list"][-1] if signals["list"] else None)
+                    listbox=signals["list"][-1] if signals["list"] else None,
+                    loading=any(signals["messages"][i][1] for i in signals["loading"]), held=held, content=content)
 
     def query(self, query):
         def parameter(k, v):
@@ -348,6 +411,20 @@ class Symbols:
         return code
 
 
+def window_frames(events):
+    """Join every sample to requests already issued and not yet delivered. Not a DOM indicator."""
+    generation = {r["request"]: r["index"]+1 for r in rows(events, "upstream")}
+    active = {}
+    for r in events:
+        if r["event"] == "service" and r["seq"] in generation:
+            active[r["seq"]] = generation[r["seq"]]
+        elif r["event"] == "delivery":
+            require(active.pop(r["request"], None) == r["index"]+1, "wrong-directory-receipt")
+        elif r["event"] in ("state", "view"):
+            yield dict(frame=r["seq"], held=[[rid, g] for rid, g in active.items()])
+    require(not active, "missing-directory-receipt")
+
+
 def project(events, params, cat):
     db = [decode(r["raw"].encode()) for r in rows(events, "database-response")]
     names = Symbols(cat, db[0], params)
@@ -368,14 +445,15 @@ def project(events, params, cat):
     responses = {r["request"]: r for r in rows(events, "response")}
     bodies = {r["request"]: r["body"] for r in rows(events, "body")}
     upstream = {r["request"]: r for r in rows(events, "upstream")}
+    held = {f["frame"]: [g for _, g in f["held"]] for f in window_frames(events)}
     phase = "initial"
     for r in events:
         if r["event"] in ("action", "view"):
             phase = f"{r['index']}:{r['name']}"
             if r["event"] == "view":
-                values["view/"+phase] = names.view(r["state"])
+                values["view/"+phase] = names.view(r["state"], held[r["seq"]])
         elif r["event"] == "state":
-            values["state/"+r["point"]] = names.view(r["state"])
+            values["state/"+r["point"]] = names.view(r["state"], held[r["seq"]])
         elif r["event"] == "dom" and r["input_type"] in ("keydown", "input", "touchstart", "click"):
             values["inputs"].append([phase, r["input_type"], names.control(r["target"]), r["key"],
                                      r["trusted"], names.value(r["value"])])
@@ -441,7 +519,7 @@ def observations_for(*, definition, raw, key, result, site, facts=None):
         writes = after["data"]["ingress"][len(before["data"]["ingress"]):]
     return dict(api=api, requests=requests, replies=replies, database=db, writes=writes,
                 actions=rows(events, "action"), dom=rows(events, "dom"),
-                frames=[r for r in events if r["event"] in ("view", "state")],
+                frames=[r for r in events if r["event"] in ("view", "state")], timeline=list(window_frames(events)),
                 controlled=[r for r in events if r["event"] in ("upstream", "alter", "release", "delivery")])
 
 
@@ -462,7 +540,7 @@ def recompute(*, definition, raw, key, result, site, record_only=None):
         # them as an expectation or discard the underlying vector.
         return dict(actual=fingerprint(packet(definition, checks, record_only)), vector=fingerprint(result["vector"]),
                     events=sha256(raw), projection=fingerprint(values), values=values, checks=checks,
-                    record_only=record_only, recorded={k: complete[k] for k in sorted(excluded)})
+                    record_only=scope_copy(record_only), recorded={k: complete[k] for k in sorted(excluded)})
     except (ValueError, TypeError, IndexError, KeyError, AttributeError, RecursionError):
         raise Blocked("incomplete-business-observation") from None
 
@@ -484,6 +562,15 @@ def confirmed(ctx, facts, name, params, key, *, prefix="", collect=False, purpos
     require(type(freeze.get("retention")) is list and len(freeze["retention"]) == len(scenarios.SEQUENCE),
             "incomplete-business-scopes")
     scope = freeze["retention"][scenarios.SEQUENCE.index(params["number"])]
+    if params["number"] == 2:
+        pair = fields(scope, "candidate red")
+        side = {("measure", None): "candidate",
+                ("inspect-promotion", "site-read"): "candidate",
+                ("inspect-promotion", "comparison"): "candidate",
+                ("provision", "comparison"): "red",
+                ("inspect-restore", "comparison"): "red"}.get((facts.intent["action"], purpose))
+        require(side and bool(prefix) == (purpose is not None), "wrong-comparison-phase")
+        scope = pair[side]
     if scope is not None:
         retained(predicates_for(definition=definition), scope, digest(freeze["inspector"]))
     proof = recompute(definition=definition, raw=raw, record_only=scope,

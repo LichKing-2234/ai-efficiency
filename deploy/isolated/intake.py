@@ -112,7 +112,7 @@ def compile_inputs(root, repo, source, adapter, references, originals):
     digest(red["defect"])
     baseline = [r for r in rows["candidate"] if all(r[k] == red[k] for k in ("case", "step"))]
     require(len(baseline) == 1, "wrong-red-comparison")
-    retention = business.bind_selection(oracle, directory_keys)
+    retention = business.freeze_selection(oracle, directory_keys)
     control = dict(plan["control"], version=2, repository_id=public_order.REPOSITORY_ID,
                    default=dict(ref="main", commit=source["commit"]), red=red,
                    requirement=sha256(wire(requirement)))

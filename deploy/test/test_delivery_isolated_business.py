@@ -42,7 +42,88 @@ def retain(packet, *relations):
     return dict(packet, record_only=scope, checks={k: v for k, v in packet["checks"].items() if k not in relations})
 
 
+def member_frame(s, frame, *, shown=True, hit=True, disabled=False, marker=""):
+    name = ui.APPROVER+"option-"+str(s.db["people"][0])
+    label = marker+"Person "+s.cat.key+"a · "+s.cat.account("a")+"@example.com · Representative"
+    for target in (ui.APPROVER+"select", name):
+        button = target != name
+        frame["boxes"].append([target, False if button else disabled, 8, 12, 90, 18])
+        frame["surfaces"].append([target, "visible" if button or shown else "hidden", button or hit, None])
+        frame["signals"]["details"].append([target, "combobox" if button else "option",
+                                              None, None, None, 90, 90, 18, 18])
+    frame["signals"].update(approver=[True, True], members=[[name, shown, label, 1]])
+    frame["choices"] = [label]
+    frame["fullChoices"] = [label]
+    return frame
+
+
+def loading_frame(frame, visible=True):
+    frame["signals"].update(list=[0, 0, 80, 80, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"],
+                            messages=[[None, visible, "Loading..."]], message_nodes=[["P", True]], loading=[0])
+
+
 class Business(unit.Offline):
+    def test_projection_owns_each_scope_even_when_callers_share_lists(self):
+        rows, bundle, _ = sample.sample()
+        inputs = dict(originals={k: v.encode() for k, v in bundle["originals"].items()},
+                      references_by_name=bundle["references"])
+        ds = directory.read_actions(**inputs)["definitions"]
+        projected = directory.bind(bundle, rows)
+        packets = [synthetic_packet(d) for d in ds]
+        packets[1] = retain(synthetic_entry(), "entry.expanded")
+        red = dict(packets[1], checks={**packets[1]["checks"], "entry.clicked": "legacy"})
+        for i in (2, 3):
+            packets[i] = retain(packets[i], "view/0:open.open")
+        packets[3]["record_only"]["relations"] = packets[2]["record_only"]["relations"]
+        before = canonical([packets, red])
+        frozen = business.compile_predicates(**inputs, candidate=packets, red=red)
+        again = business.compile_predicates(**inputs, candidate=packets, red=red)
+        self.assertEqual(canonical([packets, red]), before)
+        snapshot = canonical(frozen)
+
+        def reopen():
+            oracle = dict(inspector=fingerprint("synthetic-inspector"), selection=frozen["selection"],
+                          cases=[dict(steps=frozen["steps"])], red=dict(defect=frozen["defect"]))
+            return business.freeze_selection(oracle, projected)
+
+        scopes = reopen()
+        packets[1]["record_only"]["basis"] = fingerprint("replacement")
+        red["record_only"]["relations"].append("entry.single")
+        packets[2]["record_only"]["relations"].clear()
+        self.assertEqual(snapshot, canonical(frozen))
+        self.assertEqual(scopes, reopen())
+        scopes[1]["candidate"]["relations"].clear()
+        self.assertEqual(scopes[1]["red"]["relations"], ["entry.expanded"])
+        self.assertEqual(snapshot, canonical(frozen))
+        self.assertNotEqual(scopes[1], reopen()[1])
+        original_inputs = canonical([packets, red])
+        copies = frozen["selection"]["steps"]
+        copies[1]["record_only"]["relations"].clear()
+        self.assertEqual(frozen["selection"]["red"]["record_only"]["relations"], ["entry.expanded"])
+        copies[1]["checks"].clear()
+        self.assertIn("entry.clicked", frozen["selection"]["red"]["checks"])
+        copies[2]["record_only"]["relations"].clear()
+        self.assertEqual(copies[3]["record_only"]["relations"], ["view/0:open.open"])
+        self.assertEqual(original_inputs, canonical([packets, red]))
+        self.assertEqual(snapshot, canonical(again))
+        with self.assertRaisesRegex(Blocked, "wrong-business-commitment"):
+            reopen()
+
+    def test_recomputed_scope_does_not_alias_signed_inputs_or_another_inspection(self):
+        d, s = definition(2), Stream(2)
+        spec = retain(synthetic_entry(), "entry.expanded")
+        frozen = business.expectation(definition=d, predicates=spec)
+        args = dict(definition=d, predicates=spec, frozen=frozen, raw=raw(s.rows), key=s.key,
+                    result=s.result, site=s.site)
+        a1, a2 = business.judge(**args), business.judge(**args)
+        self.assertEqual(a1, a2)
+        a1["record_only"]["relations"].clear()
+        self.assertEqual(a2, business.judge(**args))
+        spec["record_only"]["basis"] = fingerprint("late")
+        self.assertEqual(a2["record_only"]["basis"], fingerprint("synthetic-basis"))
+        with self.assertRaisesRegex(Blocked, "changed-business-predicates"):
+            business.judge(**args)
+
     def test_static_program_requires_all_bound_predicates_and_a_distinct_red(self):
         originals, refs = sample.encode(sample.documents())
         inputs = dict(originals=originals, references_by_name=refs)
@@ -62,12 +143,24 @@ class Business(unit.Offline):
             business.compile_predicates(**inputs, candidate=specs, red=specs[1])
         green = retain(specs[1], "entry.expanded")
         pair = [specs[0], green, *specs[2:]]
+        different = business.compile_predicates(**inputs, candidate=pair, red=red)
+        self.assertIsNone(different["selection"]["red"]["record_only"])
         with self.assertRaisesRegex(Blocked, "indistinguishable-business-baseline"):
-            business.compile_predicates(**inputs, candidate=pair, red=red)
+            business.compile_predicates(**inputs, candidate=pair, red=specs[1])
         old = retain(red, "entry.expanded")
         checked = business.compile_predicates(**inputs, candidate=pair, red=old)
         self.assertEqual(checked["selection"]["steps"][1]["record_only"], green["record_only"])
         self.assertNotEqual(checked["steps"][1]["expect"], checked["defect"])
+        old["record_only"]["basis"] = fingerprint("other-before-run")
+        checked = business.compile_predicates(**inputs, candidate=pair, red=old)
+        self.assertEqual(checked["selection"]["red"]["record_only"], old["record_only"])
+        identical = dict(old, checks=green["checks"])
+        with self.assertRaisesRegex(Blocked, "indistinguishable-business-baseline"):
+            business.compile_predicates(**inputs, candidate=pair, red=identical)
+        old["record_only"]["inspector"] = fingerprint("other-inspector")
+        with self.assertRaisesRegex(Blocked, "mixed-business-inspector"):
+            business.compile_predicates(**inputs, candidate=pair, red=old)
+        old = retain(red, "entry.expanded")
         pair[2] = retain(pair[2], "view/0:open.open")
         pair[2]["record_only"]["inspector"] = fingerprint("second-person")
         with self.assertRaisesRegex(Blocked, "mixed-business-inspector"):
@@ -194,6 +287,235 @@ class Business(unit.Offline):
         with self.assertRaises(Blocked):
             business.recompute(**args, raw=raw(stream.rows))
 
+    def test_browse_and_retry_intermediates_have_their_own_precommitted_coverage(self):
+        for n in (*scenarios.BROWSE, 23):
+            d = definition(n)
+            catalog = business.predicates_for(definition=d)
+            packet = synthetic_packet(d)
+            with self.subTest(n=n):
+                issued = [k for k in catalog["checks"] if k.startswith("state/issued.")]
+                self.assertTrue(issued)
+                first = "state/release-"+str(d["parameters"]["order"][0])
+                self.assertTrue(any(k.startswith(first+".") for k in catalog["coverage"][0]))
+                selected = retain(packet, *issued, first+".next-disabled")
+                business.expectation(definition=d, predicates=selected)
+                for group in catalog["coverage"]:
+                    with self.assertRaisesRegex(Blocked, "invalid-record-only"):
+                        business.expectation(definition=d, predicates=retain(packet, *group))
+                for mandatory in ("generation/1.arrival", "generation/1.upstream"):
+                    with self.assertRaises(Blocked):
+                        business.expectation(definition=d, predicates=retain(packet, mandatory))
+        for n in (30, 209):
+            d = definition(n)
+            catalog = business.predicates_for(definition=d)
+            for point in d["parameters"]["states"]:
+                names = [k for k in catalog["checks"] if k.startswith("state/"+point+".")]
+                self.assertTrue(names and not set(names).intersection(catalog["recordable"]))
+
+    def test_recorded_retry_frame_is_recomputed_and_never_replaces_delivery(self):
+        d, s = definition(23), Stream(23)
+        name = "state/issued.next-disabled"
+        change = "change/release-0.same-disabled"
+        scope = retain(synthetic_packet(d), name, change)["record_only"]
+
+        def measure(retention=scope):
+            s.reanchor()
+            return business.recompute(definition=d, record_only=retention, raw=raw(s.rows), key=s.key,
+                                      result=s.result, site=s.site)
+
+        before = measure()
+        issued = next(r["state"] for r in s.rows if r.get("point") == "issued")
+        issued["disabled"] = False
+        present = measure()
+        self.assertNotEqual(before["actual"], present["actual"])
+        self.assertTrue(present["checks"]["state/issued.next-present"])
+        next(r["state"] for r in s.rows if r.get("point") == "release-0")["disabled"] = False
+        before = measure()
+        single = retain(synthetic_packet(d), name)["record_only"]
+        prior = measure(single)
+        issued["disabled"] = True
+        changed = measure()
+        self.assertNotEqual(prior["actual"], measure(single)["actual"])
+        self.assertEqual(before["actual"], changed["actual"])
+        self.assertNotEqual(before["recorded"][name], changed["recorded"][name])
+        self.assertNotEqual(before["recorded"][change], changed["recorded"][change])
+        self.assertNotEqual(before["events"], changed["events"])
+        self.assertTrue(changed["checks"]["generation/1.controlled-error"])
+        self.assertTrue(changed["checks"]["view/5:retry.unheld"])
+        s.row("delivery")["failed"] = True
+        with self.assertRaises(Blocked):
+            measure()
+
+    def test_changes_follow_issued_and_arrival_order_with_a_separate_window(self):
+        for n in (13, 14, 17, 18, 23):
+            with self.subTest(n=n):
+                s = Stream(n)
+                frames = {e["point"]: e["state"] for e in s.rows if e["event"] == "state"}
+                first = str(s.p["order"][0])
+                loading_frame(frames["pending-0"])
+                loading_frame(frames["issued"])
+                loading_frame(frames["release-"+first], False)
+                frames["release-"+first]["query"] = s.cat.name
+                s.reanchor()
+                checks = read(s)["checks"]
+                self.assertEqual(checks["change/issue-0.loading"], "off-on")
+                self.assertEqual(checks["change/release-"+first+".loading"], "on-off")
+                self.assertTrue(checks["window/loading"])
+                self.assertTrue(checks["window/held-0.loading"])
+                self.assertFalse(checks["state/settled.loading"])
+                if n != 23:
+                    last = str(s.p["order"][1])
+                    key = "change/release-"+last+".same-query"
+                    frames["release-"+last]["query"] = s.cat.name
+                    s.reanchor()
+                    self.assertTrue(read(s)["checks"][key])
+                    frames["release-"+last]["query"] = s.cat.label(101)
+                    s.reanchor()
+                    self.assertFalse(read(s)["checks"][key])
+                else:
+                    self.assertTrue(checks["view/5:retry.unheld"])
+                    self.assertEqual(checks["change/retry.loading"], "off-off")
+                del frames["issued"]["signals"]["loading"]
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    read(s)
+
+    def test_received_generations_and_dom_loading_have_distinct_sources(self):
+        for n in (13, 14, 23, 30, 39, 209):
+            with self.subTest(n=n):
+                s = Stream(n)
+                order = s.p["order"]
+                issued = list(range(1, len(order)+1))
+                if n in (13, 14):
+                    loading_frame(next(e["state"] for e in s.rows if e.get("point") == "pending-0"))
+                    s.reanchor()
+                proof = read(s)
+                values = proof["values"]
+                self.assertEqual(values["state/issued"]["held"], issued)
+                self.assertFalse(values["state/issued"]["loading"])
+                if n in (13, 14):
+                    self.assertTrue(proof["checks"]["window/held-0.loading"])
+                    self.assertFalse(proof["checks"]["window/held-0.throughout-loading"])
+                    self.assertFalse(proof["checks"]["window/held-1.loading"])
+                raw_fields = business.observations_for(definition=definition(n), raw=raw(s.rows), key=s.key,
+                                                       result=s.result, site=s.site)
+                owners = {r["request"]: r["index"]+1 for r in s.rows if r["event"] == "upstream"}
+                self.assertEqual(len(raw_fields["timeline"]), len(raw_fields["frames"]))
+                for item, event in zip(raw_fields["timeline"], raw_fields["frames"]):
+                    self.assertEqual(item["frame"], event["seq"])
+                    for request, generation in item["held"]:
+                        self.assertEqual(owners[request], generation)
+                for index in order:
+                    issued.remove(index+1)
+                    self.assertEqual(values["state/release-"+str(index)]["held"], issued)
+                self.assertEqual(values["state/settled"]["held"], [])
+
+    def test_loading_needs_the_actual_list_message_and_not_an_unrelated_alert(self):
+        s = Stream(13)
+        frame = next(e["state"] for e in s.rows if e.get("point") == "issued")
+        frame["signals"]["alerts"] = [[None, True, "Loading..."]]
+        loading_frame(s.row("view")["state"])
+        s.reanchor()
+        checks = read(s)["checks"]
+        self.assertFalse(checks["window/loading"])
+        self.assertTrue(checks["all-frames/loading"])
+        self.assertFalse(checks["state/issued.next-present"])
+        loading_frame(frame)
+        for bad in ([], [False], [-1], [1], [0, 0]):
+            frame["signals"]["loading"] = bad
+            s.reanchor()
+            with self.subTest(bad=bad), self.assertRaisesRegex(Blocked, "wrong-directory-loading"):
+                read(s)
+
+    def test_stale_change_does_not_equate_different_unknown_labels(self):
+        s = Stream(13)
+        frames = {e["point"]: e["state"] for e in s.rows if e["event"] == "state"}
+        frames["release-1"].update(query="unknown-before", pager="Page 2")
+        frames["release-0"].update(query="unknown-after", pager="Group 2")
+        s.reanchor()
+        proof = read(s)
+        self.assertEqual(proof["values"]["state/release-1"]["query"], proof["values"]["state/release-0"]["query"])
+        self.assertFalse(proof["checks"]["change/release-0.same-query"])
+        self.assertFalse(proof["checks"]["change/release-0.same-pager"])
+        frames["release-0"].update(query="unknown-before", pager="Page 2")
+        s.reanchor()
+        checks = read(s)["checks"]
+        self.assertTrue(checks["change/release-0.same-query"])
+        self.assertTrue(checks["change/release-0.same-pager"])
+
+    def test_member_dom_visibility_and_usability_are_not_interchangeable(self):
+        for issue in ("usable", "hidden", "disabled", "covered", "offscreen", "detached", "different-id"):
+            with self.subTest(issue=issue):
+                s = Stream(25)
+                frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["name"] == "approver")
+                member_frame(s, frame, shown=issue not in ("hidden", "detached"), hit=issue == "usable",
+                             disabled=issue == "disabled")
+                if issue == "offscreen":
+                    frame["boxes"][1][2] = frame["width"]
+                elif issue == "detached":
+                    frame["signals"]["members"][0][3] = None
+                    frame["choices"].clear()
+                    for lines in (frame["boxes"], frame["surfaces"], frame["signals"]["details"]):
+                        lines.pop()
+                elif issue == "different-id":
+                    for line in (frame["boxes"][1], frame["surfaces"][1], frame["signals"]["details"][1],
+                                 frame["signals"]["members"][0]):
+                        line[0] = ui.APPROVER+"option-2"
+                s.reanchor()
+                proof = read(s)
+                values = proof["values"]["view/3:approver"]
+                self.assertEqual(len(values["members"]), 1)
+                self.assertEqual(len(values["candidates"]), 1)
+                self.assertIs(proof["checks"]["view/3:approver.choices"], issue in ("usable", "disabled", "covered"))
+                self.assertIs(proof["checks"]["view/3:approver.available"], issue == "usable")
+
+    def test_hidden_approver_generation_does_not_establish_visible_delivery(self):
+        s = Stream(30)
+        frame = next(e["state"] for e in s.rows if e.get("point") == "release-1")
+        member_frame(s, frame, shown=False, hit=False, marker=s.cat.marker(30, 2)+" ")
+        name = ui.APPROVER+"option-3"
+        label = s.cat.marker(30, 2)+" Person "+s.cat.key+"b · "+s.cat.account("b")+"@example.com · Representative"
+        for line in (frame["boxes"][1], frame["surfaces"][1], frame["signals"]["details"][1],
+                     frame["signals"]["members"][0]):
+            line[0] = name
+        frame["choices"][0] = frame["fullChoices"][0] = frame["signals"]["members"][0][2] = label
+        s.reanchor()
+        before = read(s)["checks"]
+        self.assertTrue(before["state/release-1.choices"])
+        self.assertEqual(before["presentation/release-1.choices"], "empty")
+        self.assertEqual(before["presentation/release-1.available"], "empty")
+        frame["surfaces"][1][1:3] = ["visible", True]
+        frame["signals"]["members"][0][1] = True
+        s.reanchor()
+        after = read(s)["checks"]
+        self.assertEqual(after["presentation/release-1.choices"], "current")
+        self.assertEqual(after["presentation/release-1.available"], "current")
+        self.assertFalse(after["change/release-1.same-visible"])
+
+    def test_member_index_text_and_visibility_must_reconcile_with_the_same_frame(self):
+        for issue in ("absent", "label", "not-boxed", "name", "hidden", "wrong-index", "boolean", "duplicate"):
+            with self.subTest(issue=issue):
+                s = Stream(25)
+                frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["name"] == "approver")
+                member_frame(s, frame)
+                member = frame["signals"]["members"][0]
+                if issue == "absent":
+                    del frame["signals"]["members"]
+                elif issue == "duplicate":
+                    frame["signals"]["members"].append(member)
+                    frame["fullChoices"].append(member[2])
+                elif issue == "label":
+                    frame["fullChoices"][0] = "unrelated"
+                elif issue == "name":
+                    member[0] = ui.APPROVER+"option-2"
+                elif issue == "hidden":
+                    member[1] = False
+                else:
+                    member[3] = {"not-boxed": None, "boolean": True, "wrong-index": 0}[issue]
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    read(s)
+
     def test_scoped_get_count_never_exempts_ownership_source_or_semantics(self):
         d = definition(25)
         packet = retain(synthetic_packet(d), "option-count", "candidate-count")
@@ -310,12 +632,19 @@ class Business(unit.Offline):
 
     def test_reopen_entry_uses_the_runtime_from_the_right_read_only_phase(self):
         s = Stream(2)
+        red = retain(synthetic_entry(), "entry.expanded")
+        green = retain(synthetic_entry(), "entry.single")
+        pair = dict(red=red["record_only"], candidate=green["record_only"])
         ctx = SimpleNamespace(site=dict(local=dict(name=s.site)),
-                              plan=dict(freeze=dict(retention=[None] * 216,
+                              plan=dict(freeze=dict(retention=[None, pair] + [None] * 214,
+                                                    inspector=fingerprint("synthetic-inspector"),
                                                     directory=dict(mapping=[{}, dict(stable_id="example-2")],
                                                                    logical=["unit-1", "unit-2"]))))
-        for purpose in ("site-read", "comparison"):
-            with self.subTest(purpose=purpose):
+        for phase, purpose, expected in (("provision", "comparison", red),
+                                         ("inspect-restore", "comparison", red),
+                                         ("inspect-promotion", "comparison", green),
+                                         ("inspect-promotion", "site-read", green)):
+            with self.subTest(purpose=purpose, phase=phase):
                 runtime = dict(VERSION)
                 data = {"read-response": s.result}
                 if purpose == "comparison":
@@ -323,13 +652,24 @@ class Business(unit.Offline):
                 def prior(effect):
                     self.assertEqual((purpose, effect), ("site-read", ["promote"]))
                     return {"site": dict(state=dict(runtime=runtime))}
-                facts = SimpleNamespace(save=data.__setitem__, get=data.__getitem__, prior=prior,
+                facts = SimpleNamespace(save=data.__setitem__, get=data.__getitem__, prior=prior, intent=dict(action=phase),
                                         raw=lambda key: {"read-events": raw(s.rows)}[key])
                 args = (ctx, facts, s.probe, s.p, s.key)
                 kwargs = dict(prefix="read-", purpose=purpose)
                 original = business.confirmed(*args, collect=True, **kwargs)
-                self.assertEqual(original, business.expectation(definition=definition(2), predicates=synthetic_entry()))
+                self.assertEqual(original, business.expectation(definition=definition(2), predicates=expected))
                 self.assertEqual(business.confirmed(*args, **kwargs), original)
+                if phase in ("provision", "inspect-restore"):
+                    with self.assertRaisesRegex(Blocked, "wrong-comparison-phase"):
+                        business.confirmed(*args, prefix="read-", purpose="site-read")
+                if purpose == "comparison":
+                    facts.intent["action"] = "inspect-promotion" if expected is red else "provision"
+                    with self.assertRaisesRegex(Blocked, "changed-business-observation"):
+                        business.confirmed(*args, **kwargs)
+                    facts.intent["action"] = "measure"
+                    with self.assertRaisesRegex(Blocked, "wrong-comparison-phase"):
+                        business.confirmed(*args, **kwargs)
+                    facts.intent["action"] = phase
                 runtime["commit"] = "7"*40
                 with self.assertRaisesRegex(Blocked, "wrong-directory-runtime"):
                     business.confirmed(*args, **kwargs)
@@ -498,6 +838,41 @@ class Business(unit.Offline):
         self.assertTrue(below["checks"][x])
         self.assertFalse(left["checks"][x])
         self.assertNotEqual(within["actual"], left["actual"])
+
+    def test_first_department_border_uses_the_same_frame_and_never_a_later_box(self):
+        for n, point in ((27, "geometry"), (211, "tap"), (212, "tap-next"), (215, "key-Enter")):
+            with self.subTest(n=n):
+                s = Stream(n)
+                event = next(e for e in s.rows if e["event"] == "view" and e["name"] == point)
+                frame = event["state"]
+                prefix = f'view/{event["index"]}:{point}/first-option.'
+                names = [ui.PICKER+"all", *(ui.PICKER+"option-"+s.cat.dept(i) for i in (21, 22))]
+                frame["boxes"] = [[k, False, 0, 40, 100, 16] for k in names]
+                frame["surfaces"] = [[k, "visible", True, None] for k in names]
+                frame["signals"]["details"] = [[k, "option", None, None, None, 100, 100, 16, 16] for k in names]
+                frame["options"] = [s.cat.path(i) for i in (21, 22)]
+                frame["signals"]["options"] = [[k, True, text]
+                                                  for k, text in zip(names, ["all", *frame["options"]])]
+                s.reanchor()
+                normal = read(s)
+                for attr in ("inside-x", "inside-y", "visible", "enabled", "hit"):
+                    self.assertIs(normal["checks"][prefix+attr], True)
+                frame["signals"]["options"].insert(1, [names[1], False, frame["options"][0]])
+                s.reanchor()
+                self.assertFalse(read(s)["checks"][prefix+"visible"])
+                del frame["signals"]["options"][1]
+                frame["boxes"][1][1:4] = [True, -1, 40]
+                s.reanchor()
+                moved = read(s)
+                self.assertIs(moved["checks"][prefix+"inside-x"], False)
+                self.assertIs(moved["checks"][prefix+"inside-y"], True)
+                self.assertIs(moved["checks"][prefix+"enabled"], False)
+                self.assertNotEqual(normal["actual"], moved["actual"])
+                for items in (frame["boxes"], frame["surfaces"], frame["signals"]["details"]):
+                    del items[1]
+                s.reanchor()
+                with self.assertRaises(Blocked):
+                    read(s)
 
     def test_listbox_focus_is_distinct_from_list_presence_and_active_option(self):
         d = definition(213)
