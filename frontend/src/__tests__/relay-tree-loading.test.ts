@@ -147,6 +147,8 @@ it('loads each selected group once and renders concurrency without waiting for h
 
 
 it('does not report outdated sweep credits or expired weekly quota over newer Relay facts', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-12-25T10:00:00Z'))
   const { wrapper, select } = await openTree([fixture(1)], req => {
     if (req.url?.endsWith('/account-quotas')) return { items: [{
       account: { id: 10 },
@@ -158,8 +160,6 @@ it('does not report outdated sweep credits or expired weekly quota over newer Re
       },
     }] }
   })
-  vi.useFakeTimers({ toFake: ['Date'] })
-  vi.setSystemTime(new Date('2026-12-25T10:00:00Z'))
   await select(1)
   for (const row of ['tree-account-metrics', 'tree-group-metrics']) {
     const metrics = wrapper.get(`[data-testid="${row}"]`).text()
