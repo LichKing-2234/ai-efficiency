@@ -430,11 +430,17 @@ def settle(ctx, key):
                     result = job.obtain()
                 if result is not None:
                     job.write("terminal", result)
+                    if getattr(ctx, "goal", None) is not None and "worker" in result:
+                        ctx.goal.boundary("task-exit")
                     return
+                goal = getattr(ctx, "goal", None)
+                limit = goal.wait_limit() if goal is not None else 300
                 remaining = ctx.policy["expires_at"] - int(time.time())
                 require(remaining > 0, "expired-private-grant")
                 with reading_original():
-                    job.wait(min(300, remaining))
+                    job.wait(min(limit, remaining))
+                if goal is not None:
+                    goal.boundary("native")
                 retries = 0
             except Blocked as error:
                 if error.reason == "native-evidence-pending":
@@ -639,11 +645,13 @@ def bootstrap(ctx, args):
         put(ready, wire(locations), exclusive=True)
 
 
-def control(args):
+def control(args, *, goal=None):
     require(args.grant and args.record is args.seal is args.authority_fd is args.adapter_fd is None
             and (args.head is None or args.resume or args.status)
             and 1 <= args.max_steps <= 256 and 1 <= args.timeout <= 900, "usage")
     ctx = PrivateOrder(args)
+    if goal is not None and not args.status:
+        goal.attach(ctx)
     fd = os.open(ctx.root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -654,3 +662,5 @@ def control(args):
         raise Blocked("flow-busy") from None
     finally:
         os.close(fd)
+        if goal is not None and not args.status:
+            goal.boundary("before-return")

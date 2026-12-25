@@ -1,0 +1,225 @@
+"""Goal evidence projections and event-time replay. No commands or wall clock here."""
+import re
+
+from .common import digest, fields, identifier, require
+from .peers import check_dispatch, session
+
+WORK = {"assigned", "wait"}
+HOLDS = WORK | {"blocked", "decision"}
+CLOSED = {"entity-accepted", "cancelled"}
+UNKNOWN = {"identity-unknown", "scope-unknown", "admission-unknown", "write-unknown"}
+EXTRA = {
+    "assigned": "stage next session taskId dispatchId spec until",
+    "wait": "stage blocker session taskId dispatchId spec until trigger",
+    "blocked": "stage reason resolver condition",
+    "decision": "stage blocker basis choices until",
+    "released": "ref reason",
+    "stage-done": "stage",
+    "admitted": "order",
+    "verifier-bound": "session",
+    "entity-accepted": "target",
+    "cancelled": "target",
+}
+
+
+def code(value):
+    require(re.fullmatch(r"[a-z][a-z0-9-]{0,39}", identifier(value)), "invalid-goal-step")
+    return value
+
+
+def address(value):
+    require(value == "orca_session_id:" + session(value), "invalid-goal-address")
+    return value
+
+
+def mandate(c):
+    fields(c, "version location goal received_at target owner origin coordinator run generation binaries stages",
+           "verifier")
+    require(type(c["version"]) is int and c["version"] == 1 and type(c["received_at"]) is int
+            and c["received_at"] > 0 and type(c["generation"]) is int and c["generation"] > 0
+            and re.fullmatch(r"run_[a-z0-9_-]+", identifier(c["run"])), "invalid-goal")
+    for name in ("owner", "origin", "coordinator"):
+        address(c[name])
+    if "verifier" in c:
+        require(address(c["verifier"]) not in (c["coordinator"], c["owner"]), "non-independent-goal-receipt")
+    digest(c["target"])
+    digest(fields(c["binaries"], "orca")["orca"])
+    stages = c["stages"]
+    require(type(stages) is dict and stages, "invalid-goal-stages")
+    for stage, step in stages.items():
+        code(stage)
+        code(fields(step, "next needs")["next"])
+        needs = step["needs"]
+        require(type(needs) is list and len(needs) == len(set(needs)) and set(needs) <= stages.keys(),
+                "invalid-goal-stages")
+    reached = set()
+    while len(reached) < len(stages):
+        more = {s for s, step in stages.items() if set(step["needs"]) <= reached} - reached
+        require(more, "circular-goal-stages")
+        reached.update(more)
+
+
+def validate(c, row, now):
+    kind = row["kind"]
+    require(kind in EXTRA, "not-goal-evidence")
+    fields(row, "goal at kind by proof " + EXTRA[kind])
+    authority = "origin" if kind in ("cancelled", "verifier-bound") else "owner"
+    if kind in ("released", "entity-accepted"):
+        address(row["by"])  # check the referenced resolver or verifier in the same batch
+    else:
+        require(row["by"] == c[authority], "wrong-goal-original")
+    require(row["goal"] == c["goal"] and type(row["at"]) is int
+            and c["received_at"] <= row["at"] <= now, "wrong-goal-original")
+    digest(row["proof"])
+    if "stage" in row:
+        require(row["stage"] in c["stages"], "wrong-goal-stage")
+    if "until" in row:
+        require(type(row["until"]) is int and row["at"] < row["until"], "invalid-goal-window")
+    if kind in WORK:
+        check_dispatch(row)
+        digest(row["spec"])
+        require(address(row["session"]) != c["coordinator"], "supervision-is-not-work")
+        if kind == "assigned":
+            require(row["next"] == c["stages"][row["stage"]]["next"], "wrong-goal-step")
+        else:
+            require(row["trigger"] == "worker_done", "non-waking-trigger")
+            digest(row["blocker"])
+    elif kind == "blocked":
+        address(row["resolver"])
+        require(row["reason"] in UNKNOWN | {"dependency", "permission", "failure", "user-decision"},
+                "invalid-goal-blocker")
+        code(row["condition"])
+        if row["reason"] in UNKNOWN:
+            require(row["condition"] == "read-original", "unknown-is-read-only")
+    elif kind == "decision":
+        digest(row["blocker"])
+        require(row["basis"] in ("permission", "cost", "scope", "irreversible")
+                and type(row["choices"]) is list and len(set(map(code, row["choices"]))) >= 2,
+                "not-user-decision")
+    elif kind == "released":
+        digest(row["ref"])
+        require(row["reason"] in ("resolved", "failed", "exited", "lost", "invalid-route", "answered"),
+                "invalid-goal-release")
+    elif kind == "admitted":
+        digest(row["order"])
+    elif kind == "verifier-bound":
+        require(address(row["session"]) not in (c["coordinator"], c["owner"]), "non-independent-goal-receipt")
+    elif kind in CLOSED:
+        require(row["target"] == c["target"], "wrong-goal-result")
+
+
+def cross_check(c, facts):
+    """A withdrawal can precede its source in delivery order, never in event time."""
+    orders, tasks, proofs = set(), {}, set()
+    verifiers = [(r["session"], r["at"]) for r in facts.values() if r["kind"] == "verifier-bound"]
+    if "verifier" in c:
+        verifiers.append((c["verifier"], c["received_at"]))
+    require(len(verifiers) <= 1, "goal-verifier-changed")
+    for row in facts.values():
+        require(row["proof"] not in proofs, "reused-goal-proof")
+        proofs.add(row["proof"])
+        kind = row["kind"]
+        if kind == "admitted":
+            orders.add(row["order"])
+        if kind == "entity-accepted":
+            require(verifiers and row["by"] == verifiers[0][0] and row["at"] >= verifiers[0][1],
+                    "wrong-goal-original")
+        if kind in WORK:
+            identity = [row[k] for k in ("taskId", "session", "stage", "spec", "kind")]
+            require(tasks.setdefault(row["dispatchId"], identity) == identity, "conflicting-goal-assignment")
+        if kind == "released":
+            source = facts.get(row["ref"])
+            if source:
+                require(source["kind"] in HOLDS and row["at"] >= source["at"], "wrong-goal-release")
+                if source["kind"] == "blocked":
+                    require(row["reason"] == "resolved" and row["by"] == source["resolver"],
+                            "unresolved-goal-blocker")
+                else:
+                    require(row["by"] == c["owner"], "wrong-goal-release")
+        if kind in ("wait", "decision"):
+            block = facts.get(row["blocker"])
+            if block:
+                require(block["kind"] == "blocked" and block["stage"] == row["stage"]
+                        and block["at"] <= row["at"], "wrong-goal-blocker")
+                if kind == "wait":
+                    require(block["resolver"] == row["session"] and block["reason"] != "user-decision",
+                            "wrong-goal-resolver")
+                else:
+                    require(block["resolver"] == c["origin"] and block["reason"] == "user-decision",
+                            "not-user-decision")
+    require(len(orders) <= 1, "goal-order-changed")
+
+
+def windows(facts, observations):
+    """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
+    ends, verified = {}, set()
+    for ref, row in facts.items():
+        if row["kind"] == "released":
+            old = row["ref"]
+            ends[old] = min(ends.get(old, row["at"]), row["at"])
+    exited, losses = {}, {}
+    for obs in observations:
+        ref = obs["ref"]
+        if obs["state"] == "exited":
+            dispatch = facts[ref]["dispatchId"]
+            require(exited.setdefault(dispatch, obs["at"]) == obs["at"], "conflicting-goal-exit")
+        if obs["state"] == "lost" and ref in verified:
+            losses.setdefault(facts[ref]["dispatchId"], []).append(obs["at"])
+        if obs["state"] in ("active", "exited"):
+            verified.add(ref)
+        if obs["state"] != "active":
+            ends[ref] = min(ends.get(ref, obs["at"]), obs["at"])
+    for ref, row in facts.items():
+        if "until" in row:
+            limit = min(ends.get(ref, row["until"]), row["until"])
+            dispatch = row.get("dispatchId")
+            # An older note arriving after disconnection cannot renew that
+            # worker. Only evidence originating strictly after loss can do so.
+            cutoff = min((t for t in losses.get(dispatch, ()) if t >= row["at"]), default=limit)
+            ends[ref] = min(limit, cutoff, exited.get(dispatch, limit))
+    return ends, verified
+
+
+def snapshot(c, facts, ends, verified, at):
+    stages = c["stages"]
+    current = {k: f for k, f in facts.items() if f["at"] <= at and (k not in ends or at < ends[k])}
+    blocks = {k: f for k, f in current.items() if f["kind"] == "blocked"}
+    held = {f["stage"] for f in blocks.values()}
+    finished = {f["stage"] for f in current.values() if f["kind"] == "stage-done"}
+    # A successful descendant cannot release an unresolved prerequisite.
+    done, free = set(), set()
+    while True:
+        ready = {s for s, step in stages.items() if s not in held and set(step["needs"]) <= done}
+        if ready <= done | free:
+            break
+        done.update(ready & finished)
+        free.update(ready - finished)
+    active = sorted(k for k, f in current.items()
+                    if f["kind"] == "assigned" and k in verified and f["stage"] in free)
+    waiting = {f["blocker"]: k for k, f in current.items()
+               if (f["kind"] == "decision" or (f["kind"] == "wait" and k in verified))
+               and f["blocker"] in blocks}
+    # An unrelated hold cannot hide work still available to the original owner.
+    covered = bool(active or (not free and blocks and blocks.keys() <= waiting.keys()))
+    plan = dict(available=[s + "/" + stages[s]["next"] for s in sorted(free)],
+                blocked={k: {a: f[a] for a in ("stage", "reason", "resolver", "condition")}
+                         for k, f in sorted(blocks.items())},
+                recovery="verify-entity-original" if not free and not blocks else None, return_to=c["owner"])
+    return dict(active=active, waiting=waiting, covered=covered, plan=plan)
+
+
+def replay(c, facts, observations, now):
+    ends, verified = windows(facts, observations)
+    # Group simultaneous transitions before deciding whether a gap exists.
+    # Discovery times, check calls and message timestamps never create coverage.
+    times = {c["received_at"], now, *ends.values(), *(f["at"] for f in facts.values())}
+    gap = None
+    for at in sorted(t for t in times if t <= now):
+        state = snapshot(c, facts, ends, verified, at)
+        if state["covered"]:
+            gap = None
+        elif gap is None:
+            gap = at
+    state["gap_since"] = gap
+    state["expiry"] = min((t for t in ends.values() if t > now), default=None)
+    return state
