@@ -9,7 +9,7 @@ WORK = {"assigned", "wait"}
 ENDED = {"exited", "task-ended"}
 LOSSES = {"wrong-goal-task", "wrong-goal-dispatch", "changed-goal-dispatch", "goal-worker-unavailable",
           "missing-goal-proof", "goal-listener-unavailable", "goal-capability-revoked", "direct-process-changed"}
-HOLDS = WORK | {"blocked", "decision", "direct"}
+HOLDS = WORK | {"blocked", "decision", "direct", "holder-wait"}
 CLOSED = {"entity-accepted", "cancelled"}
 UNKNOWN = {"identity-unknown", "scope-unknown", "admission-unknown", "write-unknown"}
 EXTRA = {
@@ -17,11 +17,14 @@ EXTRA = {
     "direct": "stage next until",
     "observed": "ref",
     "wait": "stage blocker session taskId dispatchId spec until trigger",
+    "holder-wait": "stage blocker holder channel trigger until",
     "blocked": "stage reason resolver condition",
     "decision": "stage blocker basis choices until",
     "released": "ref reason",
     "stage-done": "stage",
     "admitted": "order",
+    "execution-bound": "order run generation coordinator",
+    "notice-result": "ref status",
     "verifier-bound": "session",
     "entity-accepted": "target",
     "cancelled": "target",
@@ -46,7 +49,7 @@ def independent_verifier(c, value):
 
 def mandate(c):
     fields(c, "version location goal received_at target owner origin coordinator run generation binaries stages",
-           "verifier supervision direct")
+           "verifier supervision direct handover")
     require(type(c["version"]) is int and c["version"] == 1 and type(c["received_at"]) is int
             and c["received_at"] > 0 and type(c["generation"]) is int and c["generation"] > 0
             and re.fullmatch(r"run_[a-z0-9_-]+", identifier(c["run"])), "invalid-goal")
@@ -56,6 +59,11 @@ def mandate(c):
     digest(fields(c["binaries"], "orca")["orca"])
     if "supervision" in c:
         goal_access.validate(c)
+    if "handover" in c:
+        binding = fields(c["handover"], "registry holder")
+        require(digest(binding["registry"]) and digest(binding["holder"])
+                and c.get("supervision", {}).get("mode") == "original"
+                and c["owner"] == c["coordinator"] != c["origin"], "wrong-goal-handover")
     if "verifier" in c:
         independent_verifier(c, c["verifier"])
     if "direct" in c:
@@ -80,13 +88,14 @@ def mandate(c):
 def validate(c, row, now):
     kind = row["kind"]
     require(kind in EXTRA, "not-goal-evidence")
-    fields(row, "goal at kind by proof " + EXTRA[kind])
+    optional = "authority" if kind in WORK and "handover" in c else ""
+    fields(row, "goal at kind by proof " + EXTRA[kind], "request message" if kind == "notice-result" else optional)
     authority = "origin" if kind in ("cancelled", "verifier-bound", "direct") else "owner"
     if kind == "observed":
         authority = "coordinator"
         require(c.get("supervision", {}).get("mode") == "original" and digest(row["ref"]),
                 "wrong-goal-projection")
-    if kind in ("released", "entity-accepted"):
+    if kind in ("released", "entity-accepted", "observed"):
         address(row["by"])  # check the referenced resolver or verifier in the same batch
     else:
         require(row["by"] == c[authority], "wrong-goal-original")
@@ -99,6 +108,8 @@ def validate(c, row, now):
         require(type(row["until"]) is int and row["at"] < row["until"], "invalid-goal-window")
     if kind in WORK:
         check_dispatch(row)
+        if "authority" in row:
+            digest(row["authority"])
         digest(row["spec"])
         seats = c.get("supervision", {}).get("seats", {}).values()
         require(address(row["session"]) != c["coordinator"] and not any(
@@ -112,6 +123,11 @@ def validate(c, row, now):
     elif kind == "direct":
         require("direct" in c and all(row[k] == c["direct"][k] for k in ("stage", "next", "until")),
                 "wrong-direct-stage")
+    elif kind == "holder-wait":
+        require("handover" in c and digest(row["blocker"]) and digest(row["holder"])
+                and row["trigger"] == "handoff" and row["until"] <= c["supervision"]["until"]
+                and row["channel"] == "dispatch:" + c["supervision"]["seats"]["observer"]["dispatchId"],
+                "wrong-goal-channel")
     elif kind == "blocked":
         address(row["resolver"])
         require(row["reason"] in UNKNOWN | {"dependency", "permission", "failure", "user-decision"},
@@ -130,6 +146,14 @@ def validate(c, row, now):
                 "invalid-goal-release")
     elif kind == "admitted":
         digest(row["order"])
+    elif kind == "execution-bound":
+        require("handover" in c and digest(row["order"]) and type(row["generation"]) is int
+                and row["generation"] > 0 and re.fullmatch(r"run_[a-z0-9_-]+", identifier(row["run"]))
+                and row["run"] != c["run"] and address(row["coordinator"]) not in (
+                    c["owner"], c["origin"], c["supervision"]["seats"]["observer"]["session"]),
+                "wrong-goal-authority")
+    elif kind == "notice-result":
+        require("handover" in c and digest(row["ref"]), "wrong-goal-attempt")
     elif kind == "verifier-bound":
         independent_verifier(c, row["session"])
     elif kind in CLOSED:
@@ -145,6 +169,12 @@ def cross_check(c, facts):
     require(len(verifiers) <= 1, "goal-verifier-changed")
     if verifiers:
         independent_verifier(c, verifiers[0][0])
+    authorities = [r for r in facts.values() if r["kind"] == "execution-bound"]
+    require(len(authorities) <= 1, "changed-goal-authority")
+    for grant in authorities:
+        require(any(r["kind"] == "admitted" and r["order"] == grant["order"] and r["at"] <= grant["at"]
+                    for r in facts.values()) and not any(key == grant["coordinator"] for key, _ in verifiers),
+                "wrong-goal-authority")
     require(sum(row["kind"] == "direct" for row in facts.values()) <= 1, "duplicate-direct-operation")
     for row in facts.values():
         require(row["proof"] not in proofs, "reused-goal-proof")
@@ -155,11 +185,15 @@ def cross_check(c, facts):
         if kind == "observed":
             source = facts.get(row["ref"])
             require(source and source["kind"] in WORK and source["at"] <= row["at"], "wrong-goal-projection")
+            scope = goal_access.scope(c, source, facts.get(source.get("authority")))
+            require(row["by"] == scope["coordinator"], "wrong-goal-original")
         if kind == "entity-accepted":
             require(verifiers and row["by"] == verifiers[0][0] and row["at"] >= verifiers[0][1],
                     "wrong-goal-original")
         if kind in WORK:
-            identity = [row[k] for k in ("taskId", "session", "stage", "spec", "kind")]
+            scope = goal_access.scope(c, row, facts.get(row.get("authority")))
+            require(row["session"] != scope["coordinator"], "supervision-is-not-work")
+            identity = [row.get(k) for k in ("taskId", "session", "stage", "spec", "kind", "authority")]
             require(tasks.setdefault(row["dispatchId"], identity) == identity, "conflicting-goal-assignment")
         if kind == "released":
             source = facts.get(row["ref"])
@@ -170,15 +204,18 @@ def cross_check(c, facts):
                             "unresolved-goal-blocker")
                 else:
                     require(row["by"] == c["owner"], "wrong-goal-release")
-        if kind in ("wait", "decision"):
+        if kind in ("wait", "decision", "holder-wait"):
             block = facts.get(row["blocker"])
+            if kind == "holder-wait":
+                require(block and block["kind"] == "blocked" and block["resolver"] == c["owner"]
+                        and block["reason"] in ("dependency", "permission", "failure"), "wrong-goal-resolver")
             if block:
                 require(block["kind"] == "blocked" and block["stage"] == row["stage"]
                         and block["at"] <= row["at"], "wrong-goal-blocker")
                 if kind == "wait":
                     require(block["resolver"] == row["session"] and block["reason"] != "user-decision",
                             "wrong-goal-resolver")
-                else:
+                elif kind == "decision":
                     require(block["resolver"] == c["origin"] and block["reason"] == "user-decision",
                             "not-user-decision")
     require(len(orders) <= 1, "goal-order-changed")
@@ -193,6 +230,8 @@ def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
     ends, verified, losses = {}, set(), {}
     for ref, row in facts.items():
+        if row["kind"] == "holder-wait":
+            verified.add(ref)
         if row["kind"] == "released":
             old = row["ref"]
             ends[old] = min(ends.get(old, row["at"]), row["at"])
@@ -251,7 +290,7 @@ def snapshot(c, facts, ends, verified, at):
     active = sorted(k for k, f in current.items()
                     if f["kind"] in ("assigned", "direct") and k in verified and f["stage"] in free)
     waiting = {f["blocker"]: k for k, f in current.items()
-               if (f["kind"] == "decision" or (f["kind"] == "wait" and k in verified))
+               if (f["kind"] == "decision" or (f["kind"] in ("wait", "holder-wait") and k in verified))
                and f["blocker"] in blocks}
     # An unrelated hold cannot hide work still available to the original owner.
     covered = bool(active or (not free and blocks and blocks.keys() <= waiting.keys()))

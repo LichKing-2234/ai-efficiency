@@ -38,6 +38,7 @@ if not state["can_return"]:
 | `owner origin` | 原负责人及原委托会话。会话地址一律为 `orca_session_id:` 加小写 UUID |
 | `verifier`（可选） | 已确定的独立验收原件保管人。尚未确定时省略，后续只允许原委托方以原件绑定一次 |
 | `supervision`（可选） | 原协调方核定的同 Run 受派前台和有效期，见下文。省略时维持原协调方入口 |
+| `handover`（可选） | 原目标首次交接专用。只含原保管域标识 `registry` 和既有唯一持有人承诺摘要 `holder`。要求原负责人兼原协调者，原委托会话不同，受派模式为 `original` |
 | `direct`（可选） | 原委托预先核定的单个负责人直接操作，固定 `stage next subject until`，独立于订单 |
 | `stages` | 阶段名到 `{next,needs}` 的非空无环图。`next` 是核定的下一步标识，`needs` 是其前置阶段名数组。阶段、步骤、条件和选项为小写英文字母开头的字母、数字或短横线，最长 40 字符，只作提示，无命令解释 |
 
@@ -47,6 +48,9 @@ if not state["can_return"]:
 | --- | --- |
 | `assigned` | `stage next session taskId dispatchId spec until`。实际业务执行者、具体下一步及其有效依据。`spec` 是真实任务全文 UTF-8 字节摘要。失联后只有重新核实的新进展原件可续接 |
 | `observed` | `ref` 指经核定的业务分派。由原协调者交接下述专属事实，`at` 为实际观察毫秒。只用于受派前台的原目标模式 |
+| `execution-bound` | 仅首批交接模式。原协调方在已核 `admitted` 后，以同一 `order` 及独立的 `run generation coordinator` 原件绑定一次执行域 |
+| `holder-wait` | 仅首批交接模式。原负责人为其阻断投影固定 `stage blocker holder channel trigger until`，解除者须为原负责人。只接受已核定的持有人、观察席的固定 `dispatch:<派发号>` 和 `handoff` |
+| `notice-result` | 仅补首批中结果未知的原尝试。原协调方交 `ref status`，以及下述原账对应的 `request` 和 `message`。禁止变更尝试及其结果 |
 | `direct` | `stage next until` 与委托的直接操作严格一致。独立原委托方核实已发生的负责人操作后提供，`at` 为首次核实正在执行的毫秒 |
 | `blocked` | `stage reason resolver condition`。只封住该阶段和依赖项。身份、范围、受理或写入未知分别为 `identity-unknown scope-unknown admission-unknown write-unknown`，此时条件只能是 `read-original`。另有 `dependency permission failure user-decision` |
 | `wait` | `stage blocker session taskId dispatchId spec until trigger`。`blocker` 指原阻断，解除者必须是同一真实执行者，当前只认已核派发的 `worker_done`。不把被动状态、普通信件或无接收路径的定时描述算作等待 |
@@ -65,6 +69,37 @@ if not state["can_return"]:
 
 受派前台需要原协调专属事实时，原保管链用 `goal_access.project(config, assigned_bytes, task, show, at, until)` 从原生核查产生必要投影，按上述 `proof` 和 `observed` 交接。投影丢失、过期或无法核实，须沿原账重核。收到与投影匹配的终态后仍按真实终态时钟收口。其他派发的 `worker_done` 不会唤醒本席位，不能将它登记为本席位的有效等待。原协调与执行在不同 Run 时，原侧在已核受理后用 `check("admitted", originals=...)` 交接，执行端不读原 Run。`Goal.attach` 仍只接受同一协调者、同一 Run、同代次并已核受理的订单。
 
+## 首批交接与恢复
+
+仅对事先选定此模式的原委托使用[交接接口](delivery/goal_handover.py)。不改旧锚或旧日志。保管域是监护执行目录 `root` 的既有私有父目录。每个目标在同一保管域只能有一份外部固定件。生成次序如下。
+
+1. 原保管方先核原委托、受托席和持有人承诺，在 `mandate.handover` 只放 `registry=directory(root.parent)` 和 `holder`。按 `wire(mandate)` 原字节一次固定 `anchor=sha256(wire(mandate))`。此时还没有首批清单、来源头或清单摘要。原送达、范围接续及原生身份由原保管链核准。
+2. 原协调方仅在自己的授权域核查首批来源。受理侧只读 `Batch` 约定含 `goal anchor head holder received originals observations attempts`。前三个摘要分别指原目标、上述完整锚和独立核准的来源日志头。`holder` 必须等于原承诺，`received` 保留首次 UTC 投递原串，按原生格式换算的毫秒必须等于 `received_at`。受理侧的 `prepare(trust)` 没有导入、签发或发送语义。
+3. 原协调方用 `raw = goal_handover.manifest(config, root, batch, at=through, until=expiry, proof=coverage)` 生成规范字节。`through` 是首批实核截止，`expiry` 是首批导入许可上界，均在原受派有效期内。`coverage` 是外部独立核查覆盖范围、历史时段、当前状态、源进程和既有尝试的非空原件摘要，沿 `proofs` 复核。未核、缺页或未明范围不得固定。清单含 `version=1 goal anchor head holder received at until proof` 及三组按摘要排序的完整投影索引。
+4. 原受托方独立比对上述来源、职责和根头，按 `expected=sha256(raw)` 在 `root.parent` 独占固定 `goal-holder-<goal 的 64 位十六进制部分>`，内容仅为 `wire({anchor, holder, head, expected})`。`goal_handover.commitment(config, raw)` 只返回比较用的文件名和规范字节，不能建立信任、写件或批准导入。已有固定件只比对，禁止覆盖、移动保管域、另领或自签。私有权限不能隔离同 UID 写入者，唯一性依赖独立保管该域及外锚。
+5. 受派观察席用自己的真实身份调用下列接口。导入和重开均重读外部固定件；只给调用参数或本目录自制文件不能通过。独立保存返回的导入头，供后续比对。
+
+```python
+watch = Goal(root, anchor)
+receipt = watch.handover(expected, raw, originals=batch.originals,
+                         observations=batch.observations, attempts=batch.attempts)
+state = watch.check("resume")
+```
+
+`originals` 是非空的 `(sha256(raw), raw)` 元组序列，沿用上表规范投影，原件先由保管链交入 `proofs`。`observations` 是 `goal_access.project` 产生的规范 bytes 元组，按原分派引用自动构成 `observed`，不重复放入 `originals`。每个分派有对应观察，仍在执的必须有有效投影。当前状态不明时不能只交一个空列表。三个序列均用 tuple，按字节摘要核齐且不得重复。原始收发材料不经此接口外发。
+
+`attempts` 为规范 bytes 元组，每份只含 `goal level key gap_since issued_at status proof` 及确有的 `request message`。两级 `owner` 和 `origin` 分别核原截止及 `fingerprint([goal, level, gap_since])`。成功的 `accepted queued` 要有实际消息号，`unknown rejected` 不带消息号。早到的退出补件可前移真实空档，原发送键仍占用同一空档的相应级别。旧尝试在私有明细标为 `historical`，不推测当时的发件席，不代查他人请求。
+
+首批只在有效期内以一个 `handover` 事件记账，无发送。返回 `{head, holder, cutoff}`。其中 `head` 是该导入事件的固定头，区别于来源头和后续检查头；`cutoff` 是本次导入实际 UTC 毫秒。在受派许可内重交同一清单只返回原结果，不刷新截止。首批落盘前中断只能凭原件续接，撕裂、缺件、根头或授权冲突即停。已到或早于 `cutoff` 的时点只审计，未结束区间的历史欠发用 `ended_at=null` 和 `audit_through` 表示。之后的时点仍按原连续空档计算。先前阻断不倒发提示，恢复后再空档单独记录。
+
+未知尝试或当前可能有承接却无法核实，交回 `read-original`，不开新动作。首批未知结果只接受原协调方核原账后的 `notice-result`，`ref` 指原尝试 bytes 摘要。有原请求号时必须完全一致，无号时不补造。结果只可为带消息号的 `accepted queued` 或不带消息号的明确 `rejected`，同一尝试只能补一次。保留最早未知、原件和结果时刻。对本次发送，收端可通过下述独立收件解除不确定性。丢失、未见、缺号、状态查询完成均不授权重发。
+
+### 执行域与等待
+
+原协调方核原 Run 的任务和派发。登记另一执行域时，先由原协调方核准该目标唯一订单和不同的执行协调者，固定 `execution-bound`。原负责人在该域的 `assigned` 或 `wait` 增加 `authority=sha256(binding_bytes)`。只由获准执行协调者核本域任务和派发，调用 `goal_access.project(..., authority=binding_bytes)`，以自己的 `by` 交付 `observed`。任务、派发、会话、代次、原件与生效次序必须吻合。投影函数本身只作最小化，不授权查询或证明谁调用了它。观察席只核自己的席位和可信宿主交接的投影，不能自认执行、替换协调者或转读另一 Run。此路径不改变控制器的同 Run 挂接要求。
+
+原持有人确有可达的交回路径时，原负责人可为依赖、权限或失败阻断交接 `holder-wait`，附独立核验的通道原件。受派席每次核自己的在役派发及 `check --dispatch … --peek --types handoff`，按已有 `wait_ms` 预算用非消费等待接收唤醒。单一登记、另一派发的结束或普通来信不产生有效解除。原负责人在确认解除后提交对应 `released`。监听失效、早退和有效期届满均不得继续覆盖，读取暂缺只交回原账复核。其他独立阶段照常计算。软件本身不运行后台转发器，也不能担保一个已退出的前台收到跨会话唤醒。
+
 ## 负责人直接执行
 
 [直接操作来源](delivery/goal_direct.py)只支持委托明确指定的本版工具离线核验，固定 `subject` 中的 `commit tree tool criteria` 四值、原阶段、下一步和截止。仅当这是该目标已核定的真实工作时才能使用。由原负责人受信宿主在自己原有操作已启动后，将仍在运行的原始 `subprocess.Popen` 交给 `goal_direct.capture(config, child)`。只接受当前 Python 的 `-IBS`、同一检出的 `deploy/ae-delivery assure --offline` 及四个固定参数，完整 argv 由 `goal_direct.command(config)` 给出。监护器不启动此操作。
@@ -81,6 +116,8 @@ if not state["can_return"]:
 
 派发已有终态时采用 `completedAt`。派发结束钟暂缺时，已核身份的终态任务按 `completed_at` 立即计时。若整个派发暂不可读，须能从原日志复核任务的已绑定终端。原生时间保留原字串，亚毫秒向上取整。后到的更早退出可以前移起点，后到的存活外观、邮件、任务索引或处理时钟不能续期。明确失联以首次有据的观察或原始撤销时刻截断，补到真实结束原件时再核更早的界限。
 
+首批交接的原送达及新派发投影只有整秒时，原串给出的毫秒区间为该秒的 000 至 999。以区间上界和首次可证已发生时刻中较早者起算，后续重开不能把首次观察推迟。原送达可由已核实的更早事件或首批实核截止缩窄，终态按该份原生观察缩窄。带小数的时间继续使用原有进位规则。旧模式原件保留其已记录的有效时刻。
+
 首次观察已明确失联或 `released` 原件注明失联时，截断同一派发在该时刻及之前的全部进展，包括后到的旧进展。恢复可达后须有严格晚于失联的新进展。已退出的派发永不续接。在线与结案时均保留已核的撤权与退出原件，同批或分批补到更早的真实截止时前移空档和未提示级别的到点，不重发已占用的级别。仅仍在执的投影需要按新鲜期复查。
 
 读取失败单独记 `unknown`。原覆盖可能仍有效而无法确认时，`indeterminate=true`、`can_return=false`，不给出虚构的空档起点。前台交回 `wake=read-original` 或已有唤醒原因，由原会话沿原账补核。最迟在原有效期届满重新检查，未补齐时按可证的最晚结束界限防提前提示。合法补证还原真实时间轴，其他独立在执者仍单独核实。旧日志中可辨识的读错沿用相同规则，旧发送意图不清除。
@@ -95,14 +132,18 @@ if not state["can_return"]:
 
 结案重算 `missed` 时合并已核观察和原协调方的 `observed` 原件，不查询当前进程状态来猜测过去。以真实退出或失联时刻起算，到点与取消、验收或恢复同刻时不欠发。同批、逆序、重复或分批交入相同事实应得到相同明细。结案后仍在原授权内时，只接收已登记工作在结案时或之前生效的 `observed` 和 `released` 历史补证。补证的观察时刻可以较晚，退出、撤权或解除的有效时刻必须可核。只追加原件并重算历史，不改结案原件和时刻、不建立新工作、不补发。已经尝试的级别沿用原结果，拒绝和无回执分别保留。
 
-## 隔离收件核查
+## 原收端与隔离核查
+
+在已核首批的 `original` 模式，原协调者和原上游会话分别在自己原生环境中调用 `Goal(root, anchor).receive(message_id)`，随后用 `handle(message_id)` 独立记录本地处理。原协调者核自己当前 Run 和代次，再读 `check --run <原 Run> --all --types question`。原上游仅读自己当前绑定的 `check --all --types question`。原收方须命中完整原行、相同 Run、固定收发身份、原消息号、目标、级别、唯一引用、原文和创建时间窗。两级提示按空档起点核键。独立工作提示只交原负责人，按当时实际触发的阻断引用排序核键。没有可见的准确行、地址被改写、只剩其他信箱或权限过期时停止。不得改用其他身份、重发、从全 Run 搜集或用发送方转述代替核收。不能把早于交接的尝试补作本席实收。
 
 只在另获准的 `receipt-test` 中，两个收端分别在自己原派发上用同一隔离目录和外部锚调用 `Goal(root, anchor).receive(message_id)`。只读 `check --dispatch <自身派发> --all --types question`，包括已读原件，不确认邮件。校验消息号、Run、原收发映射、目标、级别、唯一键、原文及消息创建时钟。秒精度的原生时间仅证明该秒与发送区间相交。只有收端核到原件才记录 `received`。同一席位随后用 `handle(message_id)` 执行本地核查并记录一次 `handled` 或已关闭的无动作结果。重复调用只回读。收端记录仅证明该席位程序核对了原消息和处理事件，不证明人已读、业务恢复或原目标完成。
 
-原生发送成功回包可以给出 `result.messageId` 或完整的 `result.message.id`，两者同在时必须一致。允许可选的 `warning`，不能据此推断有 `requestId`。缺号、冲突或消息号与错误并存时只记未知并查原账。取得消息号或排队回执均不证明收件。收端按固定映射核 `from_handle` 的原 `structworker_…` 和 `to_handle` 的 `dispatch:ctx_…`。不从 `payload`、发送者自述或 `sender_pane_key` 推断身份，不要求消息行另带派发号。原生 `delivered_at` 不能代替本席位主动核对及处理的时间。
+原生发送成功回包可以给出 `result.messageId` 或完整的 `result.message.id`，两者同在时必须一致。允许可选的 `warning`。没有请求号也能核对有效消息号。`requestId`、`result.requestId` 和 `result.mutation.requestId` 一旦提供须合法且一致，只用于查原请求。缺消息号、请求号异常或矛盾、消息号与错误并存时只记未知并查原账。取得请求号、消息号或排队回执均不证明收件。隔离收端按固定映射核 `from_handle` 的原 `structworker_…` 和 `to_handle` 的 `dispatch:ctx_…`。不从 `payload`、发送者自述或 `sender_pane_key` 推断身份，不要求消息行另带派发号。原生 `delivered_at` 不能代替本席位主动核对及处理的时间。
 
 **能力界限**。本机没有跨所有会话的强制退出钩子。需原受监督方实际接入、保持前台调用或在原生事件到达时重入。进程全部退出、主机休眠、旧未读滞留或原会话不可达时，不能承诺墙钟准点唤醒。下次合法重入仍核原时点和已占用级别。请求回执、队列记录和前台提示均不能证明人已收件。没有后台服务、计划任务、额外 Run、业务派发或自动追发。
 
 ## 定向离线回归
 
 在仓根串行运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -v`。只用匿名合成原件、受控毫秒时钟、隔离临时目录和本地替身，覆盖两级边界、最后退出、其他真实职责、重开、崩溃、乱序、阻断、授权边界与最小命令协议。真实收发、原目标验收和守候可用性须另行独立核实。
+
+只核空根到独立交接可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_handover.py' -k blank_root -v`。去掉 `-k blank_root` 可一并核持有人冲突、授权、历史、时钟和两级原收端。

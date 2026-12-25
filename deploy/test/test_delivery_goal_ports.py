@@ -759,15 +759,17 @@ class Ports(unittest.TestCase):
                 return self.g.invoke(ctx, name, args, **kwargs)
             self.assertEqual(args[-2:], ["--json", "--full"])
             self.g.sent.append(args)
-            result = dict(message=self.mail(len(self.g.sent)))
+            result = dict(message=self.mail(len(self.g.sent)),
+                          mutation=dict(requestId="req_sample%d" % len(self.g.sent)))
             if len(self.g.sent) == 2:
-                result.update(messageId="msg_sample2", status="queued")
+                result.update(messageId="msg_sample2", requestId="req_sample2", status="queued")
             return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
 
         with patch.object(orca, "invoke", side_effect=send):
             state = self.g.check(1800000)
         self.assertEqual([n["status"] for n in state["notices"].values()], ["accepted", "queued"])
         self.assertEqual([r["message"] for r in self.g.events("receipt")], ["msg_sample1", "msg_sample2"])
+        self.assertEqual([r["request"] for r in self.g.events("receipt")], ["req_sample1", "req_sample2"])
         self.assertFalse(self.g.events("received"))
         self.assertFalse(self.g.events("handled"))
         self.g.received[:] = [self.mail(1)]
@@ -783,6 +785,10 @@ class Ports(unittest.TestCase):
         full = dict(id="msg_one")
         for rc, ok, result in (
                 (0, True, dict(messageId="msg_other", message=full)),
+                (0, True, dict(message=full, requestId="req_one", mutation=dict(requestId="req_two"))),
+                (0, True, dict(message=full, mutation=dict(requestId=""))),
+                (0, True, dict(message=full, mutation=dict(requestId=1))),
+                (0, True, dict(message=full, mutation="req_one")),
                 (0, True, dict(messageId="msg_one", message={})),
                 (0, True, dict(messageId="msg_one", message="msg_one")),
                 (0, True, dict(message=dict(id=""))),

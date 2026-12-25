@@ -9,10 +9,25 @@ WAKE = "worker_done,escalation,handoff,question,decision_gate"
 LEVELS = (("owner", 900_000), ("origin", 1_800_000))
 
 
+def valid_request(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
+
+
 def milliseconds(value):
     seconds, nanos = worker_time(value, completion="T" in value)
     # Never advance a deadline by rounding down a higher precision original.
     return seconds * 1000 + (nanos + 999_999) // 1_000_000
+
+
+def bounds(clock):
+    first = milliseconds(clock)
+    return first, first if "." in clock else first + 999
+
+
+def observed_end(clock, observed):
+    first, last = bounds(clock)
+    require(first <= observed, "invalid-goal-exit")
+    return min(last, observed)
 
 
 def tasks(ctx):
@@ -135,6 +150,12 @@ def listen(ctx, delay):
     return bool(result["messages"])
 
 
+def probe(ctx):
+    dispatch = ctx.config["supervision"]["seats"]["observer"]["dispatchId"]
+    result = orca.call(ctx, "check", "--dispatch", dispatch, "--peek", "--types", "handoff")
+    require(type(result.get("messages")) is list, "goal-listener-unavailable")
+
+
 def notice(attempt):
     level, key, plan = attempt["level"], attempt["key"], attempt["plan"]
     if attempt.get("mode") == "receipt-test":
@@ -170,11 +191,12 @@ def notify(ctx, attempt):
         raise Blocked("goal-notice-unknown", source=source) from None
     require(type(body) is dict and type(body.get("result") or {}) is dict, "goal-notice-unknown", source=source)
     result = body.get("result") or {}
-    request = body.get("requestId") or result.get("requestId")
-    require(not (body.get("requestId") and result.get("requestId") and body["requestId"] != result["requestId"]),
+    mutation = result.get("mutation", {})
+    require(type(mutation) is dict, "goal-notice-unknown", source=source)
+    ids = [row["requestId"] for row in (body, result, mutation) if "requestId" in row]
+    request = ids[0] if ids else None
+    require(not ids or (valid_request(request) and all(value == request for value in ids)),
             "goal-notice-unknown", source=source)
-    if not isinstance(request, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request):
-        request = None
     message = result.get("messageId")
     if "message" in result:
         # --full returns the message object. The short form can coexist

@@ -47,10 +47,24 @@ def validate(c):
         require(len({r[key] for r in seats.values()}) == len(seats), "duplicate-goal-seat")
 
 
-def project(c, assigned, task, show, at, until):
+def scope(c, claim, authority):
+    """Select only the original Run or the exact reference bound to this work."""
+    if "authority" not in claim:
+        require(authority is None, "wrong-goal-authority")
+        return c
+    require(authority and authority["kind"] == "execution-bound" and authority["goal"] == c["goal"]
+            and authority["by"] == c["coordinator"] and sha256(wire(authority)) == claim["authority"]
+            and authority["at"] <= claim["at"], "wrong-goal-authority")
+    return dict(c, **{key: authority[key] for key in ("run", "generation", "coordinator")})
+
+
+def project(c, assigned, task, show, at, until, *, authority=None):
     """Reduce an authorized coordinator's Task and Dispatch. No coordinator call or mail."""
     row = frame(assigned)
+    c = scope(c, row, frame(authority) if authority is not None else None)
     observation = native.inspect(SimpleNamespace(config=c), [task], {}, row, original=show)
+    if "clock" in observation:
+        observation["at"] = native.observed_end(observation["clock"], at)
     return wire(dict(goal=c["goal"], run=c["run"], generation=c["generation"], coordinator=c["coordinator"],
                      ref=sha256(assigned), at=at, until=until, observation=observation))
 
@@ -65,11 +79,15 @@ def projected(c, entry, claim, raw):
     require(type(obs["started"]) is int and obs["started"] <= claim["at"] <= p["at"]
             and digest(obs["identity"]) and digest(obs["source"]) and digest(obs["handle"]),
             "invalid-goal-observation")
+    require(all(fingerprint(seat["handle"]) != obs["handle"] for seat in c["supervision"]["seats"].values()),
+            "supervision-is-not-work")
     if obs["state"] == "active":
         require("clock" not in obs and "at" not in obs, "invalid-goal-observation")
     else:
+        end = native.observed_end(obs["clock"], p["at"])
         require(obs["state"] in ("exited", "task-ended", "lost")
-                and type(obs["at"]) is int and claim["at"] <= native.milliseconds(obs["clock"]) == obs["at"] <= p["at"]
+                and type(obs["at"]) is int and claim["at"] <= obs["at"] <= p["at"]
+                and (obs["at"] == end or ("handover" not in c and obs["at"] == native.milliseconds(obs["clock"])))
                 and (obs["state"] != "lost" or obs["reason"] == "goal-capability-revoked"),
                 "invalid-goal-observation")
     return dict(obs, observed=p["at"], fresh_until=p["until"])
@@ -82,6 +100,12 @@ def bind(ctx, role, clock):
         orca.binding(ctx)
         return
     grant = c["supervision"]
+    if "handover" in c and role in ("owner", "origin"):
+        require(role == recipient(c) and grant["at"] <= clock() < grant["until"], "wrong-goal-recipient")
+        if role == "owner":
+            orca.binding(ctx)
+        require(grant["at"] <= clock() < grant["until"], "expired-goal-delegation")
+        return
     require(role in grant["seats"] and grant["at"] <= clock() < grant["until"], "wrong-goal-delegation")
     own = grant["seats"][role]
     require(session(os.environ.get("ORCA_AGENT_SESSION_ID")) == session(own["session"]), "wrong-goal-caller")
@@ -109,8 +133,12 @@ def bind(ctx, role, clock):
     require(grant["at"] <= clock() < grant["until"], "expired-goal-delegation")
 
 
+def destination_role(level):
+    return "origin" if level == "origin" else "owner"
+
+
 def route(c, level):
-    role = "origin" if level == "origin" else "owner"
+    role = destination_role(level)
     grant = c.get("supervision")
     if not grant:
         return c[role], {}
@@ -126,37 +154,58 @@ def route(c, level):
 
 def recipient(c):
     grant = c.get("supervision")
-    require(grant and grant["mode"] == "receipt-test", "no-receipt-seat")
+    require(grant and (grant["mode"] == "receipt-test" or "handover" in c), "no-receipt-seat")
     actor = session(os.environ.get("ORCA_AGENT_SESSION_ID"))
-    matches = [role for role in ("owner", "origin") if session(grant["seats"][role]["session"]) == actor]
+    matches = [role for role in ("owner", "origin")
+               if session(c[role] if "handover" in c else grant["seats"][role]["session"]) == actor]
     require(len(matches) == 1, "wrong-goal-recipient")
     return matches[0]
+
+
+def issued_for(c, attempt, role):
+    if attempt.get("historical") or attempt["goal"] != c["goal"]:
+        return False
+    level = attempt["level"]
+    if level == "blocked":
+        scope = attempt.get("scope")
+        if role != "owner" or not scope or not set(scope) <= attempt["plan"]["blocked"].keys():
+            return False
+    else:
+        scope = attempt["gap_since"]
+        if level != role or scope + dict(native.LEVELS)[role] > attempt["issued_at"]:
+            return False
+    return attempt["key"] == fingerprint([c["goal"], level, scope])
 
 
 def receiver_mail(ctx, role, message, attempts, at):
     c = ctx.config
     seats = c["supervision"]["seats"]
-    own, sender = seats[role], seats["observer"]
+    sender = seats["observer"]
     require(isinstance(message, str) and re.fullmatch(r"msg_[a-z0-9_-]+", message), "invalid-goal-message")
-    inbox = orca.call(ctx, "check", "--dispatch", own["dispatchId"], "--all", "--types", "question")
+    address, extra = route(c, role)
+    if "handover" in c:
+        # No terminal override. The upstream session must see its own exact row.
+        args = ("--run", c["run"]) if role == "owner" else ()
+        recipients, destination = (address,), c[role]
+    else:
+        own = seats[role]
+        args = ("--dispatch", own["dispatchId"])
+        recipients, destination = (address, own["handle"]), own["dispatchId"]
+    inbox = orca.call(ctx, "check", *args, "--all", "--types", "question")
     rows = [m for m in inbox["messages"] if m.get("id") == message]
     require(len(rows) == 1, "missing-or-conflicting-goal-message")
     row = rows[0]
-    address, extra = route(c, role)
     require(row["run_id"] == c["run"] and row["type"] == "question"
             and row["from_handle"] in (sender["session"], sender["handle"], "dispatch:" + sender["dispatchId"])
-            and row["to_handle"] in (address, own["handle"]), "wrong-goal-message")
+            and row["to_handle"] in recipients, "wrong-goal-message")
     clock = row["created_at"]
-    created = native.milliseconds(clock)
+    created, latest = native.bounds(clock)
     # SQLite mail clocks may be second-precision; preserve the actual clock
     # and require overlap with the issue interval, never synthesize precision.
-    precision = 999 if "." not in clock else 0
-    matches = [a for a in attempts if a["level"] == role and a["goal"] == c["goal"]
-               and a["key"] == fingerprint([c["goal"], role, a["gap_since"]])
+    matches = [a for a in attempts if issued_for(c, a, role) and a["issued_at"] <= latest
                and a["to"] == address and all(a.get(k) == v for k, v in extra.items())
-               and a["gap_since"] + dict(native.LEVELS)[role] <= a["issued_at"] <= created + precision
                and created <= at and native.notice(a) == (row["subject"], row["body"])]
     require(len(matches) == 1, "wrong-goal-message")
-    return dict(key=matches[0]["key"], message=message, level=role, goal=c["goal"], clock=clock,
-                recipient=own["dispatchId"], source=fingerprint({k: row[k] for k in (
+    return dict(key=matches[0]["key"], message=message, level=matches[0]["level"], goal=c["goal"], clock=clock,
+                recipient=destination, source=fingerprint({k: row[k] for k in (
                     "id", "run_id", "type", "from_handle", "to_handle", "created_at", "subject", "body")}))
