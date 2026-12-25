@@ -1345,16 +1345,27 @@ export type QuotaResetStatus =
   | 'rejected'
   | 'cancelled'
 
+export interface QuotaResetOwnerGuide {
+  enabled: boolean
+  unavailable?: boolean
+  owners: {
+    name: string
+    self: boolean
+    credits: 'available' | 'none' | 'unknown'
+  }[] | null
+}
+
 export interface QuotaResetOptionGroup {
   group_id: string
   group_name: string
   platform: string
-  daily_usage_usd: number
-  weekly_usage_usd: number
-  monthly_usage_usd: number
+  daily_usage_usd: number | null
+  weekly_usage_usd: number | null
+  monthly_usage_usd: number | null
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  owner_reset?: QuotaResetOwnerGuide
 }
 
 export interface QuotaResetOptionsResponse {

@@ -45,7 +45,7 @@ func TestCreateRequestRequiresActiveSubscriptionAndReason(t *testing.T) {
 	}
 }
 
-func TestOptionsOnlyIncludesActiveSubscriptionsWithPositiveGroupLimit(t *testing.T) {
+func TestOptionsIncludeUnlimitedGroupsButExcludeInvalidOrInactiveSubscriptions(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
 	requester := createQuotaResetUser(t, ctx, client, "alice", "alice@example.com", intPtr(1001), "user")
@@ -63,6 +63,9 @@ func TestOptionsOnlyIncludesActiveSubscriptionsWithPositiveGroupLimit(t *testing
 		activeQuotaResetSubscriptionWithGroup(46, &relay.Group{ID: 46, Name: "Monthly", Platform: "openai", MonthlyLimitUSD: &monthly}),
 		activeQuotaResetSubscriptionWithGroup(47, nil),
 		{GroupID: 48, Status: "inactive", Group: &relay.Group{ID: 48, Name: "Inactive", Platform: "openai", DailyLimitUSD: &daily}},
+		activeQuotaResetSubscriptionWithGroup(49, &relay.Group{ID: 50, Name: "Mismatched", Platform: "openai"}),
+		activeQuotaResetSubscriptionWithGroup(0, &relay.Group{ID: 0, Name: "Invalid", Platform: "openai"}),
+		{UserID: 2002, GroupID: 51, Status: "active", Group: &relay.Group{ID: 51, Name: "Different user", Platform: "openai", MonthlyLimitUSD: &monthly}},
 	}}
 	svc := NewService(client, fakeProviderResolver(provider.ID, fake), NewApproverResolver(client), nil)
 
@@ -74,8 +77,16 @@ func TestOptionsOnlyIncludesActiveSubscriptionsWithPositiveGroupLimit(t *testing
 	for _, option := range options.Groups {
 		got = append(got, option.GroupID)
 	}
-	if want := []string{"44", "46", "45"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"44", "46", "42", "45", "43"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("option group IDs = %#v, want %#v", got, want)
+	}
+	if options.Groups[2].DailyUsageUSD == nil || *options.Groups[2].DailyUsageUSD != 10 || options.Groups[2].DailyLimitUSD != nil ||
+		options.Groups[3].WeeklyUsageUSD == nil || *options.Groups[3].WeeklyUsageUSD != 20 || *options.Groups[3].WeeklyLimitUSD != 20 {
+		t.Fatalf("missing subscription usage or limits: %+v", options.Groups)
+	}
+	_, err = svc.CreateRequest(ctx, CreateRequestInput{RequesterUserID: requester.ID, GroupID: "51", Reason: "Test"})
+	if !errors.Is(err, ErrInactiveSubscription) {
+		t.Fatalf("CreateRequest() for a different user's subscription returned %v", err)
 	}
 }
 

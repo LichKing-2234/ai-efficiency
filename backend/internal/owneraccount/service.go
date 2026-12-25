@@ -50,6 +50,7 @@ const (
 // long-running client factory.
 type ProviderRuntime interface {
 	OwnerAccounts(ctx context.Context, providerID int, configurationVersion int64, platform string) ([]relay.OwnerAccount, error)
+	CurrentOwnerAccounts(ctx context.Context, providerID int, configurationVersion int64, platform string) ([]relay.OwnerAccount, error)
 	InvalidateOwnerAccounts(providerID int, platform string)
 	Resolve(ctx context.Context, providerID int) (relay.Provider, error)
 	ResolveLongRunningEntity(row *ent.RelayProvider) (relay.Provider, error)
@@ -255,25 +256,22 @@ func ownedAccounts(all []relay.OwnerAccount, email string) []relay.OwnerAccount 
 // shadow account, a non-OpenAI platform, a non-OAuth type or a non-primary
 // provider never matches.
 func accountOwnedBy(account relay.OwnerAccount, email string) bool {
-	if email == "" {
+	if email == "" || !isOwnerAccount(account) {
 		return false
 	}
-	if normalizeEmail(account.Platform) != platformOpenAI {
-		return false
+	credential, name := ownerEmails(account)
+	return email == credential || email == name
+}
+
+func isOwnerAccount(account relay.OwnerAccount) bool {
+	return normalizeEmail(account.Platform) == platformOpenAI && normalizeEmail(account.Type) == "oauth" && !account.Shadow
+}
+
+func ownerEmails(account relay.OwnerAccount) (credential, name string) {
+	if isEmailShaped(account.Name) {
+		name = normalizeEmail(account.Name)
 	}
-	if normalizeEmail(account.Type) != "oauth" {
-		return false
-	}
-	if account.Shadow {
-		return false
-	}
-	if normalizeEmail(account.Email) == email {
-		return true
-	}
-	if isEmailShaped(account.Name) && normalizeEmail(account.Name) == email {
-		return true
-	}
-	return false
+	return normalizeEmail(account.Email), name
 }
 
 // normalizeEmail applies the only normalization the spec allows: trim and

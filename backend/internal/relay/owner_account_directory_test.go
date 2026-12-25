@@ -82,6 +82,7 @@ func TestListOwnerAccountsProjectsOnlyOwnerSafeFacts(t *testing.T) {
 		Shadow:           true,
 		Schedulable:      true,
 		RateLimitedUntil: &rateLimitedUntil,
+		GroupIDs:         []int64{22, 21, 23},
 		// Group 23 has no name in either embedded group object, so it is omitted
 		// instead of being rendered as a numeric ID.
 		Groups: []relay.OwnerAccountGroup{
