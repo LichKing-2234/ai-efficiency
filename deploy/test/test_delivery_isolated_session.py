@@ -16,7 +16,7 @@ from delivery.local_acceptance import LocalProgress
 from isolated import actions, business, directory, evidence, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, definition, failure_frames, geometry, inspected_frames, loading_frame,
-                                             member, member_frame, move_target, synthetic_entry)
+                                             member, member_frame, move_target, notice, synthetic_entry)
 
 
 def activation(issue):
@@ -602,7 +602,10 @@ class Reopen(unit.Offline):
             self.assertEqual(len(self.calls), 1)
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
-        plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name")
+        relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
+                     "peer-ancestor": "parent", "peer-hit": "hit"}
+        plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
+                 "external", "unboxed-pair", *relations)
         for n, issue in ((48, "valid"), (48, "centre"), (48, "body"), (48, "pager"),
                          (48, "member"), (48, "missing-member"), (183, "missing-option"),
                          (183, "unattributed"), *((48, key) for key in plain),
@@ -630,7 +633,33 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue == "unowned":
+                        if issue in relations or issue in ("external", "unboxed-pair"):
+                            signals = anchor["signals"]
+                            row = signals["members"][0]
+                            if issue == "owned-next":
+                                signals.update(following=row[:3], hints=[row[3]])
+                            elif issue == "owned-alert":
+                                signals["details"][row[3]][1] = "alert"
+                                signals.update(alerts=[row[:3]], candidate_alert=0, hints=[row[3]])
+                                anchor["errors"] = [row[2]]
+                            elif issue == "self":
+                                signals.update(following=[anchor["boxes"][0][0], True, anchor["selected"]], hints=[0])
+                            elif issue in ("external", "peer-ancestor", "peer-hit"):
+                                signals.update(following=[None, True, row[2]])
+                                notice(anchor)
+                                if issue == "peer-ancestor":
+                                    signals["details"][-1][9][1] = [["clip", "0", "0", 320, 500,
+                                                                     "hidden", "hidden", None]]
+                                elif issue == "peer-hit":
+                                    anchor["boxes"][-1][2:] = anchor["boxes"][row[3]][2:]
+                                    signals["details"][-1][9] = geometry(anchor["boxes"][-1])
+                            else:
+                                member(s, anchor, 1, 3, hidden=True)
+                                if issue == "unboxed-pair":
+                                    member(s, anchor, 1, 3, hidden=True)
+                                    panel["rows"][-1] = False
+                                signals.update(following=signals["members"][-1][:3], hints=[None])
+                        elif issue == "unowned":
                             member(s, anchor, 1, 1, hidden=True)
                             anchor.update(focused=anchor["signals"]["members"][-1][0], focused_tag="LI")
                             panel.update(focus="other")
@@ -681,10 +710,10 @@ class Reopen(unit.Offline):
                 self.assertEqual(self.audit["database"]["writes"], [])
                 self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
                 if issue in ("valid", "fractional", "member", "unattributed", "unowned",
-                             "empty-value", "single", "twins", "same-name"):
+                             "empty-value", "single", "twins", "same-name", "external", "unboxed-pair"):
                     alternate = deepcopy(spec)
                     alternate["checks"]["state/release-2.error"] = True
-                    if issue == "unowned":
+                    if issue in ("unowned", "unboxed-pair"):
                         self.assertEqual(reply["data"]["outcome"], "unknown")
                         self.assertIsNone(reply["data"]["actual"])
                         self.assertNotIn("measurement-proof", facts.index)
@@ -697,8 +726,8 @@ class Reopen(unit.Offline):
                         self.independent_read(job, frozen, reply["data"], spec, alternate, expected, "passed", [], [])
                     continue
 
-                reason = "conflicting-directory-" + ("panel" if issue in plain else
-                                                     "hit" if issue == "centre" else "focus")
+                reason = "conflicting-directory-" + relations.get(issue, "panel" if issue in plain else
+                                                                  "hit" if issue == "centre" else "focus")
                 self.assertEqual((reply["outcome"], reply["data"]["reason"]), ("unknown", reason))
                 self.assertFalse({"counts", "measurement-proof", "business"} & facts.index.keys())
                 with self.assertRaisesRegex(Blocked, reason):

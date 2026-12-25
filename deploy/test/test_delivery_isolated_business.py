@@ -82,6 +82,26 @@ def notice(frame, *, clips=None, role=None):
                                            geometry(box, clips=clips)])
 
 
+def hint_node(frame, name, text, *, role=None, clips=()):
+    i = len(frame["boxes"])
+    box = [name, False, 3, 57+i*20, 60, 15]
+    frame["boxes"].append(box)
+    frame["surfaces"].append([name, "visible", True, None])
+    frame["signals"]["details"].append([name, role, None, None, None, 60, 60, 15, 15,
+                                         geometry(box, clips=list(clips))])
+    return [name, True, text, i]
+
+
+def hint_queries(frame, *, messages=(), alerts=(), diagnostic=None, following=None, adjacent=None):
+    items = [node for node, tag, direct in messages]
+    refs = items + list(alerts) + [row for row in (diagnostic, following) if row]
+    frame["signals"].update(messages=[r[:3] for r in items], alerts=[r[:3] for r in alerts],
+                            message_nodes=[[tag, direct] for node, tag, direct in messages],
+                            candidate_alert=adjacent, diagnostic=diagnostic and diagnostic[:3],
+                            following=following and following[:3], hints=[r[3] for r in refs])
+    frame.update(diagnostics=diagnostic and diagnostic[2], errors=[r[2] for r in alerts if r[3] is not None][:25])
+
+
 def loading_frame(frame, visible=True):
     for d in frame["signals"]["details"]:
         if d[9][0] is not None:
@@ -326,6 +346,298 @@ class Business(unit.Offline):
                     check()
             else:
                 check()
+
+    def test_next_element_follows_the_whole_subtree_in_this_read_only(self):
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        d = f["signals"]
+        for row in ([ui.APPROVER+"select", True, f["selected"], 0], *d["members"]):
+            with self.subTest(slot=row[3]):
+                hint_queries(f, following=row)
+                self.assert_reading(f, conflict=True)
+        first = d["members"][0]
+        # Same caption and rectangle do not give a second box the first one's identity.
+        sibling = hint_node(f, ui.PICKER+"extra", first[2])
+        f["boxes"][-1][2:] = f["boxes"][1][2:]
+        f["surfaces"][-1][2] = False
+        d["details"][-1][9] = geometry(f["boxes"][-1], probes=[False]*4)
+        hint_queries(f, following=sibling)
+        self.assert_reading(f)
+        f["surfaces"][-1][2] = True
+        self.assert_reading(f, conflict=True)  # Sibling and popup row cannot both contain the hit element.
+        f["surfaces"][-1][2] = False
+        d["details"][-1][9][2][0] = True
+        self.assert_reading(f, conflict=True)
+        d["details"][-1][9][2][0] = False
+        member(s, f, 1, 3)
+        self.assert_reading(f, conflict=True)  # A named child follows the immediate sibling.
+        # The same slot number is free to identify another node in another read.
+        hint_queries(frames["issued"], following=hint_node(frames["issued"], ui.PICKER+"peer", first[2]))
+        self.assert_reading(frames["issued"])
+
+    def test_related_hits_need_an_exact_point_and_known_ancestry(self):
+        s = Stream(25)
+        f = member_frame(s, s.row("view")["state"])
+        self.assertEqual(f["boxes"][0][2:], f["boxes"][1][2:])
+        self.assert_reading(f)  # A row hit is also a hit inside the wrapper.
+        f["surfaces"][0][2] = False
+        self.assert_reading(f, conflict=True)
+        f["signals"]["details"][0][9][3][0] = "8.125"
+        self.assert_reading(f)  # Same rounded box but two different centres.
+        f["signals"]["details"][0][9][3][0] = "8"
+        f["surfaces"][1][2] = False
+        self.assert_reading(f)  # No centre hit required.
+        f["signals"]["details"][0][9][2][2] = False
+        self.assert_reading(f, conflict=True)
+        f["signals"]["details"][1][9][2][2] = False
+        self.assert_reading(f)
+
+    def test_passive_sample_parent_conflict_cannot_be_repaired_by_the_next_read(self):
+        s, frames = controlled_stream(14, waiting=False)
+        f = frames["issued"]
+        sub = deepcopy(f)
+        sub["signals"]["watch"] = None
+        member_frame(s, sub)
+        slot = f["signals"]["watch"]
+        slot["changes"] = [dict(ordinal=1, at=slot["at"], cause="mutation", removed=[], state=sub)]
+        for view in frames.values():
+            watch = view["signals"]["watch"]
+            if watch and watch["slot"] >= slot["slot"]:
+                watch["cursor"] = 1
+                if watch["cut"]:
+                    watch["cut"][1] = 1
+        driver = SimpleNamespace(api=SimpleNamespace(check=lambda value: require(value, "stopped")))
+        prefix = [dict(event="state", state=f)]
+        for conflict in (False, True):
+            if conflict:
+                hint_queries(sub, following=sub["signals"]["members"][0])
+            s.reanchor()
+            for operation in (lambda: ui.Session.check_frame(driver, f),
+                              lambda: observations.input_documents(prefix, {}, s.p, incomplete=True),
+                              lambda: read(s)):
+                if conflict:
+                    with self.assertRaisesRegex(Blocked, "stopped|conflicting-directory-tree"):
+                        operation()
+                else:
+                    operation()
+
+    def test_unboxed_sibling_needs_a_possible_distinct_occurrence_after_the_popup(self):
+        s, frames = controlled_stream(48)
+        f = frames["settled"]
+        d = f["signals"]
+        for _ in range(2):
+            member(s, f, 1, 3, hidden=True)
+            hidden = d["members"][-1]
+            hint_queries(f, following=hidden)
+            self.assert_reading(f, conflict=True)
+        d["panel"]["rows"][-1] = False
+        self.assert_reading(f)
+        hint_queries(f, alerts=[hidden], following=hidden)
+        self.assert_reading(f)
+        hint_queries(f, alerts=[hidden, hidden], following=hidden)
+        self.assert_reading(f, conflict=True)
+        hint_queries(f, alerts=[hidden, hidden], adjacent=0)
+        self.assert_reading(f, conflict=True)  # Only one match after the popup.
+        d["candidate_alert"] = 1
+        self.assert_reading(f)
+        f = frames["issued"]
+        member(s, f, 1, 3, hidden=True)
+        f["signals"]["panel"]["rows"][-1] = False
+        hint_queries(f, following=f["signals"]["members"][0])
+        f.update(focused=hidden[0], focused_tag="LI")
+        f["signals"]["panel"]["focus"] = "other"
+        self.assert_reading(f)
+        f["signals"]["panel"]["focus"] = "inside"
+        self.assert_reading(f, conflict=True)
+        # A counted control can have two nodes with the same test id and text.
+        row = [ui.SECTION, False, "same", None]
+        f["signals"]["panel"]["focus"] = "body"
+        f.update(focused=None, focused_tag="BODY", section=2)
+        hint_queries(f, alerts=[row], following=row)
+        self.assert_reading(f)
+        f["section"] = 1
+        self.assert_reading(f, conflict=True)
+
+    def test_next_alert_and_first_diagnostic_resolve_elements_not_names(self):
+        s, frames = controlled_stream(48)
+        f = frames["issued"]
+        key = "quota-reset-unmatched-representatives"
+        first = hint_node(f, key, "one", role="alert")
+        second = hint_node(f, key, "two", role="alert")
+        f["selected"] = "one"
+        hint_queries(f, alerts=[first, second], diagnostic=first, adjacent=1)
+        self.assert_reading(f)  # Only the first matching diagnostic is excluded.
+        f["surfaces"][2][1:3] = ["hidden", False]
+        f["signals"]["details"][2][9][2] = [False]*4
+        second[1] = f["signals"]["alerts"][1][1] = False
+        self.assert_reading(f)  # Distinct nodes need not share styles.
+        f["selected"] = ""
+        self.assert_reading(f, conflict=True)  # The intervening node is a child.
+        f["selected"] = "one"
+        f["signals"]["candidate_alert"] = 0
+        self.assert_reading(f, conflict=True)
+        hint_queries(f, alerts=[first, second], diagnostic=second)
+        self.assert_reading(f, conflict=True)
+        hint_queries(f, messages=[(first, "DIV", False)], alerts=[first, second], diagnostic=first)
+        self.assert_reading(f)  # One box in three different queries.
+        f = frames["settled"]
+        m = f["signals"]["members"][0]
+        f["signals"]["details"][m[3]][1] = "alert"
+        outer = hint_node(f, "external", "same", role="alert")
+        hint_queries(f, alerts=[m, outer], adjacent=1)
+        self.assert_reading(f)
+        hint_queries(f, alerts=[outer, m], adjacent=0)
+        self.assert_reading(f, conflict=True)
+
+    def test_combined_selector_orders_must_be_acyclic(self):
+        f = Stream(213).row("view")["state"]
+        x = hint_node(f, ui.PICKER+"a", "same", role="alert")
+        y = hint_node(f, ui.PICKER+"b", "same", role="status")
+        z = hint_node(f, "extra", "same", role="alert")
+        messages = [(y, "DIV", False), (z, "DIV", False)]
+        hint_queries(f, messages=messages, alerts=[x, z])
+        self.assert_reading(f)
+        hint_queries(f, messages=messages, alerts=[z, x])  # named x < y, menu y < z, alerts z < x
+        self.assert_reading(f, conflict=True)
+        # An appended hint can precede a named element in document order.
+        hint_queries(f, messages=messages[::-1], alerts=[x, z])
+        self.assert_reading(f)
+        f = Stream(213).row("view")["state"]
+        for n in range(2):
+            f["signals"]["options"].append([ui.PICKER+"option-"+str(n), False, "same"])
+        a, b = [r+[None] for r in f["signals"]["options"]]
+        hint_queries(f, alerts=[a, b], messages=[(a, "P", False), (b, "P", False)])
+        self.assert_reading(f)
+        hint_queries(f, alerts=[a, b], messages=[(b, "P", False), (a, "P", False)])
+        self.assert_reading(f, conflict=True)
+
+    def test_siblings_share_parent_and_menu_scope_even_when_one_is_an_alert(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        d = f["signals"]
+        d.update(list=[0, 0, 320, 320, 255, 600, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        scroll = ["list", "0", "0", 320, 255, "hidden", "auto", [0, 0, 320, 600]]
+        clip = ["clip", "0", "0", 320, 500, "hidden", "hidden", None]
+        d["details"][0][9][1] = [scroll]
+        wrapper = [ui.APPROVER+"select", True, f["selected"], 0]
+        alert = hint_node(f, ui.PICKER+"extra", "text", role="alert", clips=[scroll])
+        messages = [(wrapper, "DIV", True), (alert, "P", True)]
+        hint_queries(f, messages=messages, alerts=[alert], adjacent=0)
+        self.assert_reading(f)
+        d["message_nodes"][1][1] = False
+        self.assert_reading(f, conflict=True)
+        d["message_nodes"][0][1] = False
+        self.assert_reading(f)
+        d["details"][1][9][1].insert(0, clip)
+        self.assert_reading(f, conflict=True)
+        d["details"][1][9][1].pop(0)
+        for keep in (messages[:1], messages[1:]):
+            hint_queries(f, messages=keep, alerts=[alert], adjacent=0)
+            self.assert_reading(f, conflict=True)
+        hint_queries(f, messages=messages, alerts=[alert], adjacent=0)
+        d["messages"][0][2] = "unknown"
+        self.assert_reading(f, conflict=True)
+
+    def test_menu_contains_the_bound_popup_and_both_sibling_queries(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        d = f["signals"]
+        wrapper = [ui.APPROVER+"select", True, f["selected"], 0]
+        alert = hint_node(f, ui.PICKER+"extra", "text", role="alert")
+        messages = [(wrapper, "DIV", False), (alert, "P", False)]
+        hint_queries(f, messages=messages, alerts=[alert], adjacent=0)
+        self.assert_reading(f, conflict=True)  # An owned listbox must be found inside this menu.
+        d["panel"]["owned"] = False
+        self.assert_reading(f)
+        hint_queries(f, messages=messages[1:], alerts=[alert], adjacent=0)
+        self.assert_reading(f, conflict=True)
+        d.update(list=[0, 0, 320, 320, 255, 600, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        scroll = ["list", "0", "0", 320, 255, "hidden", "auto", [0, 0, 320, 600]]
+        for detail in d["details"]:
+            detail[9][1] = [scroll]
+        for key, kind in ((ui.PICKER+"empty", "empty"), (None, "loading")):
+            with self.subTest(kind=kind):
+                for items in (f["boxes"], f["surfaces"], d["details"]):
+                    items[-1][0] = key or "notice-1"
+                d["details"][-1][1] = None
+                following = [key, True, "text", 1]
+                hint_queries(f, messages=[(wrapper, "DIV", True), (following, "P", True)], following=following)
+                d.update(loading=[], empty=[])
+                d[kind] = [1]
+                self.assert_reading(f)
+                d["message_nodes"][0][1] = False
+                self.assert_reading(f, conflict=True)
+
+    def test_nested_members_cannot_be_siblings_or_borrow_department_scroll(self):
+        _, frames = controlled_stream(48)
+        f = frames["settled"]
+        d = f["signals"]
+        d.update(list=[0, 0, 320, 320, 255, 600, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        scroll = ["list", "0", "0", 320, 255, "hidden", "auto", [0, 0, 320, 600]]
+        for detail in d["details"]:
+            detail[9][1] = [scroll]
+        wrapper = [ui.APPROVER+"select", True, f["selected"], 0]
+        row = d["members"][0]
+        d["details"][1][1] = "status"
+        hint_queries(f, messages=[(wrapper, "DIV", True), (row, "DIV", False)])
+        self.assert_reading(f)
+        d["message_nodes"][1][1] = True
+        self.assert_reading(f, conflict=True)
+        hint_queries(f, messages=[(wrapper, "DIV", True)])
+        self.assert_reading(f, conflict=True)
+        d["details"][1][1] = "option"  # Excluded by the menu selector.
+        self.assert_reading(f)
+        f["boxes"][1][3] = 300
+        f["surfaces"][1][2] = False
+        d["details"][1][9] = geometry(f["boxes"][1], clips=[scroll], probes=[])
+        self.assert_reading(f)
+        self.assertEqual(observations.layout(f)[1][1:], (False, False, False))
+        d["details"][0][9][1] = []
+        self.assert_reading(f, conflict=True)
+
+    def test_clip_suffixes_and_subtree_intervals_require_the_same_ancestor(self):
+        _, frames = controlled_stream(48)
+        f = frames["release-2"]
+        d = f["signals"]
+        outer = ["clip", "0", "0", 320, 500, "hidden", "hidden", None]
+        inner = ["clip", "1", "1", 318, 460, "hidden", "hidden", None]
+        d["details"][0][9][1] = [outer]
+        for detail in d["details"][1:]:
+            detail[9][1] = [inner, outer]
+        self.assert_reading(f)
+        d["details"][2][9][1].pop()
+        self.assert_reading(f, conflict=True)
+        port = ["panel", "0", "0", 320, 255, "hidden", "auto", [0, 0, 320, 600]]
+        d["panel"]["port"] = port
+        for detail in d["details"][1:]:
+            detail[9][1] = [port, outer]
+        self.assert_reading(f)
+        d["details"][0][9][1] = [port, outer]
+        self.assert_reading(f, conflict=True)
+        d["details"][0][9][1] = [outer]
+        peer = hint_node(f, "extra", "external", clips=[port, outer])
+        hint_queries(f, following=peer)
+        self.assert_reading(f, conflict=True)
+
+        f = Stream(213).row("view")["state"]
+        f["signals"].update(list=[0, 0, 320, 320, 255, 600, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        scroll = ["list", "0", "0", 320, 255, "hidden", "auto", [0, 0, 320, 600]]
+        rows = [hint_node(f, ui.PICKER+k, k, clips=[scroll, outer]) for k in ("first", "middle", "last")]
+        hint_queries(f, messages=[(r, "DIV", i != 1) for i, r in enumerate(rows)])
+        chain = f["signals"]["details"][1][9][1]
+        chain.insert(0, inner)
+        self.assert_reading(f)  # A nested display between two direct children.
+        same = deepcopy(f)
+        same["boxes"][2][2:] = same["boxes"][0][2:]
+        same["signals"]["details"][2][9][3] = same["signals"]["details"][0][9][3]
+        self.assert_reading(same, conflict=True)
+        same["surfaces"][2][2] = False
+        same["signals"]["details"][2][9][2] = [False]*4
+        self.assert_reading(same)
+        chain.pop()
+        self.assert_reading(f, conflict=True)
+        chain.clear()
+        self.assert_reading(f, conflict=True)
 
     def test_combobox_wrapper_and_input_only_share_their_actual_sources(self):
         s, frames = controlled_stream(48)
@@ -1968,6 +2280,9 @@ class Business(unit.Offline):
                     frame["boxes"][1][2] = frame["width"]
                     frame["signals"]["details"][1][9] = geometry(frame["boxes"][1], probes=[])
                 elif issue == "picker-covered":
+                    # Cover the selector's own centre, not the same point as the row.
+                    frame["boxes"][1][3] += 42
+                    frame["signals"]["details"][1][9] = geometry(frame["boxes"][1])
                     frame["surfaces"][0][2] = False
                 elif issue == "detached":
                     frame["signals"]["members"][0][3] = None

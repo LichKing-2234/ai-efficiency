@@ -265,14 +265,14 @@ def _layout(state):
     signals = state["signals"]
     result = []
     ports = {}
-    for box, surface, detail in zip(state["boxes"], state["surfaces"], signals["details"]):
+    for index, (box, surface, detail) in enumerate(zip(state["boxes"], state["surfaces"], signals["details"])):
         name, disabled = box[:2]
         slot, raw, probes, _ = detail[9]
         require(type(raw) is list and type(probes) is list and all(type(b) is bool for b in probes),
                 "wrong-directory-clipping")
         rect = edges(box, detail)
         chain = [scrollport(c) for c in raw]
-        owners = ui.scroll_owners(signals, name, raw, ports, require)
+        owners = ui.scroll_owners(signals, name, raw, ports, require, index=index)
 
         def intersects(travel):
             return (_span(rect, state["width"], chain, 0, travel) and

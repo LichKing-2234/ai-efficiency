@@ -650,7 +650,7 @@ class Observed(unit.Offline):
         self.assertEqual(actions.probe_source("api.read", {}), base)
         self.assertEqual(actions.probe_source("browser.cold", {}), base+"\n"+browser)
         numbered = actions.probe_source(*scenarios.recipe(48, fingerprint("ordered")))
-        prefix = base+"\n"+actions.script("interaction.py")+"\n"
+        prefix = base+"\n"
         self.assertTrue(numbered.startswith(prefix))
         # Preserve the original positions and bytes of the browser entry,
         # traffic, listeners, DOM queries and history. No test-site code.
@@ -660,7 +660,13 @@ class Observed(unit.Offline):
                    for i in range(functions[key].lineno, functions[key].end_lineno+1)}
         expected = "".join("\n" if i in omitted else line
                            for i, line in enumerate(browser.splitlines(True), 1))
-        self.assertEqual(numbered, prefix+expected)
+        driver = numbered[len(prefix):-len(expected)-1]
+        self.assertEqual(numbered, prefix+driver+"\n"+expected)
+        original = ast.parse(actions.script("interaction.py"))
+        assembled = ast.parse(driver)
+        self.assertEqual(ast.dump(assembled), ast.dump(original))
+        self.assertEqual([[n.lineno, n.end_lineno] for n in ast.walk(assembled) if hasattr(n, "lineno")],
+                         [[n.lineno, n.end_lineno] for n in ast.walk(original) if hasattr(n, "lineno")])
         self.assertIn("def check_readings(", numbered)
         self.assertLess(len(numbered.encode()), 128*1024)
         compile(numbered, "<isolated-directory>", "exec")

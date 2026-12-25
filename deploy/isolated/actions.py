@@ -2,6 +2,7 @@
 import ast
 import secrets
 import time
+from functools import lru_cache
 
 from delivery.common import Blocked, canonical, digest, fields, fingerprint, identifier, require, sha256
 
@@ -62,6 +63,23 @@ def fixture(site, prepared=False):
     return sha256(fixture_sql(site, prepared))
 
 
+@lru_cache(maxsize=1)
+def _compact_driver(source):
+    """Fit the numbered driver into one argument without changing literals or source lines."""
+    tree = ast.parse(source)
+    literal = {i for n in ast.walk(tree) if isinstance(n, (ast.Constant, ast.JoinedStr))
+               for i in range(n.lineno+1, n.end_lineno+1)}
+    lines = source.splitlines(keepends=True)
+    for i, line in enumerate(lines, 1):
+        if i not in literal:
+            code = line.lstrip(" ")
+            indent = (len(line)-len(code))//4
+            lines[i-1] = "\n" if code.startswith("#") else " "*indent+code
+    compact = "".join(lines)
+    require(ast.dump(ast.parse(compact)) == ast.dump(tree), "changed-numbered-driver")
+    return compact
+
+
 def probe_source(probe, params):
     parts = [script("probe.py")]
     if probe.startswith("browser."):
@@ -79,7 +97,7 @@ def probe_source(probe, params):
                     lines[node.lineno-1:node.end_lineno] = ["\n"] * (node.end_lineno-node.lineno+1)
             require(not legacy, "missing-legacy-driver")
             browser = "".join(lines)
-            parts.append(script("interaction.py"))
+            parts.append(_compact_driver(script("interaction.py")))
         parts.append(browser)
     source = "\n".join(parts)
     require(len(source.encode()) < 128*1024, "isolated-probe-too-large")
