@@ -388,6 +388,63 @@ describe('AdminRelayAccountsView', () => {
     wrapper.unmount()
   })
 
+  it.each(['combined', 'partial', 'groups-only'])('retains %s choices but drops targets after a failed comparison', async (mode) => {
+    const { wrapper, relayPlanning } = await mountView()
+    await choosePlatformAndBaseline(wrapper)
+    if (mode === 'groups-only') {
+      await wrapper.get('[data-testid="groups-only"]').trigger('click')
+    } else {
+      await wrapper.get('[data-testid="copy-groups"] input').setValue(true)
+    }
+    await flushPromises()
+    if (mode === 'partial') {
+      await wrapper.get('[data-testid="include-key-model_mapping"] input').setValue(false)
+      await flushPromises()
+    }
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    const list = relayPlanning.listRelayAccountConfigurations
+    const selection = list.mock.calls.at(-1)![0]
+    list.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Comparison unavailable' } } })
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    expect(wrapper.text()).toContain('Comparison unavailable')
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(selection)
+    const checked = (name: string) => (wrapper.get(`[data-testid="${name}"] input`).element as HTMLInputElement).checked
+    expect(checked('copy-groups')).toBe(true)
+    expect(checked('include-key-model_mapping')).toBe(mode === 'combined')
+    expect(checked('include-key-extra.privacy_mode')).toBe(mode !== 'groups-only')
+    expect(checked('select-target-12')).toBe(false)
+    expect(wrapper.get('[data-testid="open-apply-dialog"]').attributes('disabled')).toBeDefined()
+    expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('requires new targets if a combined refresh loses every selected setting', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await choosePlatformAndBaseline(wrapper)
+    await wrapper.get('[data-testid="copy-groups"] input').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    const page = structuredClone(diffPage)
+    page.items[0]!.configuration = {}
+    page.items[1]!.diff = { matches: false, differing_keys: ['group_ids'] }
+    relayPlanning.listRelayAccountConfigurations.mockResolvedValueOnce({ data: { data: page } })
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="select-target-12"] input').element as HTMLInputElement).checked).toBe(false)
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenLastCalledWith(expect.objectContaining({
+      copy_groups: true, groups_only: true,
+    }))
+    expect((wrapper.get('[data-testid="include-key-model_mapping"] input').element as HTMLInputElement).checked).toBe(false)
+    wrapper.unmount()
+  })
+
   it('keeps the baseline on an unrelated validation error', async () => {
     const { wrapper, relayPlanning } = await mountView()
     await wrapper.get('[data-testid="platform-select"]').setValue('composite')

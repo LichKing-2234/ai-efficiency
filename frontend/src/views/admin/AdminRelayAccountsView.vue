@@ -50,7 +50,10 @@ const resetCreditsFilter = ref('')
 const applyDialogOpen = ref(false)
 const applyResults = ref<RelayPlanningAccountConfigurationApplyResult[] | null>(null)
 const ignoredKeys = ref<Set<string>>(new Set())
-const copyGroups = ref(false)
+// Keep the user's choice when a failed comparison temporarily empties the list.
+const groupCopyMode = ref<'off' | 'combined' | 'groups-only'>('off')
+const copyGroups = computed(() => groupCopyMode.value !== 'off')
+const groupsOnly = computed(() => groupCopyMode.value === 'groups-only')
 // A refresh supersedes reads; only context changes invalidate an in-flight copy.
 let comparisonRequest = 0
 let comparisonContext = 0
@@ -111,7 +114,6 @@ const baselineConfigurationRows = computed(() => {
   return rows.sort((left, right) => left.key.localeCompare(right.key))
 })
 const hasSelectedSettings = computed(() => baselineConfigurationRows.value.some(row => !isIgnoredKey(row.key)))
-const groupsOnly = computed(() => copyGroups.value && !hasSelectedSettings.value)
 const groupCopyLabel = computed(() => groupsOnly.value ? t('relayPlanning.groupsOnly') : t('relayPlanning.copySettingsAndGroups'))
 const groupCopyOptions = computed(() => copyGroups.value
   ? { copy_groups: true, ...(groupsOnly.value ? { groups_only: true } : {}) }
@@ -148,13 +150,18 @@ async function toggleIgnoreKey(key: string, include: boolean) {
   if (include) next.delete(key)
   else next.add(key)
   ignoredKeys.value = next
+  if (copyGroups.value) updateGroupCopyMode(true)
   invalidateComparison()
   await loadConfigurations()
 }
 
+function updateGroupCopyMode(include: boolean) {
+  groupCopyMode.value = !include ? 'off' : hasSelectedSettings.value ? 'combined' : 'groups-only'
+}
+
 async function toggleGroupCopy(include: boolean, only = false) {
   if (only) ignoredKeys.value = new Set(baselineConfigurationRows.value.map(row => row.key))
-  copyGroups.value = include
+  updateGroupCopyMode(include)
   invalidateComparison()
   await loadConfigurations()
 }
@@ -224,7 +231,7 @@ function resetBaseline(id: number) {
   baselineAccountID.value = id
   expandedDiffIDs.value = new Set()
   ignoredKeys.value = new Set()
-  copyGroups.value = false
+  groupCopyMode.value = 'off'
 }
 
 function resetView() {
@@ -267,6 +274,10 @@ async function loadConfigurations() {
     // A refresh can reveal new settings. Keep an explicit groups-only review
     // scoped to relationships, even when the baseline gains another key.
     if (onlyGroups) ignoredKeys.value = new Set(baselineConfigurationRows.value.map(row => row.key))
+    if (groupCopyMode.value === 'combined' && !hasSelectedSettings.value) {
+      groupCopyMode.value = 'groups-only'
+      selectedTargetIDs.value = new Set()
+    }
     pruneSelection()
   } catch (err: any) {
     if (request !== comparisonRequest) return
@@ -278,6 +289,7 @@ async function loadConfigurations() {
       return
     }
     items.value = []
+    selectedTargetIDs.value = new Set()
     error.value = err.response?.data?.message || err.message || t('relayPlanning.accountConfigLoadFailed')
   } finally {
     if (request === comparisonRequest) loading.value = false
