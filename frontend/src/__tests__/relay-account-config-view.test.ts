@@ -423,6 +423,52 @@ describe('AdminRelayAccountsView', () => {
     wrapper.unmount()
   })
 
+  it.each(['settings', 'combined', 'partial', 'groups-only', 'network'])('rechecks a failed %s submission without reusing its targets', async (mode) => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    if (mode === 'groups-only') {
+      await wrapper.get('[data-testid="groups-only"]').trigger('click')
+    } else if (mode !== 'settings') {
+      await wrapper.get('[data-testid="copy-groups"] input').setValue(true)
+    }
+    await flushPromises()
+    if (mode === 'partial') {
+      await wrapper.get('[data-testid="include-key-model_mapping"] input').setValue(false)
+      await flushPromises()
+    }
+    const list = relayPlanning.listRelayAccountConfigurations
+    const apply = relayPlanning.applyRelayAccountConfiguration
+    const selection = list.mock.calls.at(-1)![0]
+    const before = list.mock.calls.length
+    for (const id of [12, 14]) {
+      await wrapper.get(`[data-testid="select-target-${id}"] input`).setValue(true)
+    }
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    const reloaded = structuredClone(diffPage)
+    reloaded.items[3]!.account!.platform = 'anthropic'
+    list.mockResolvedValue({ data: { data: reloaded } })
+    apply.mockRejectedValueOnce(mode === 'network' ? new Error('Connection lost') : {
+      response: { status: 422, data: { message: 'Target platform changed' } },
+    })
+    await wrapper.get('[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ target_account_ids: [12, 14] }))
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    expect(list).toHaveBeenCalledTimes(before + 1)
+    expect(list).toHaveBeenLastCalledWith(selection)
+    expect((wrapper.get('[data-testid="select-target-14"] input').element as HTMLInputElement).disabled).toBe(true)
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(selection)
+    expect((wrapper.get('[data-testid="select-target-12"] input').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.get('[data-testid="open-apply-dialog"]').attributes('disabled')).toBeDefined()
+    expect(apply).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('requires new targets if a combined refresh loses every selected setting', async () => {
     const { wrapper, relayPlanning } = await mountView()
     await choosePlatformAndBaseline(wrapper)

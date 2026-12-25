@@ -413,11 +413,13 @@ async function confirmApply() {
         await clearBaseline()
         return
       }
-      invalidateComparison()
-      await loadConfigurations()
-      return
+    } else {
+      ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.copyFailedMessage'))
     }
-    ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.copyFailedMessage'))
+    // The upstream write may have succeeded before verification failed.
+    // Re-read the accounts and require new targets without repeating the write.
+    invalidateComparison()
+    await loadConfigurations()
   } finally {
     applying.value = false
   }
