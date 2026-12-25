@@ -40,6 +40,7 @@ if not state["can_return"]:
 | `supervision`（可选） | 原协调方核定的同 Run 受派前台和有效期，见下文。省略时维持原协调方入口 |
 | `handover`（可选） | 原目标首次交接专用。只含原保管域标识 `registry` 和既有唯一持有人承诺摘要 `holder`。要求原负责人兼原协调者，原委托会话不同，受派模式为 `original` |
 | `origin_route`（可选） | 只在新的 `original` 首批锚定前固定。仅为两个原收件方核准下述跨域地址与发件权限，不授予任务、监听其他域或业务权限 |
+| `coverage`（可选） | 新的 `original` 首批可固定其他域的受命工作和已结束的独立等待。只用于核算同一目标的覆盖区间 |
 | `direct`（可选） | 原委托预先核定的单个负责人直接操作，固定 `stage next subject until`，独立于订单 |
 | `stages` | 阶段名到 `{next,needs}` 的非空无环图。`next` 是核定的下一步标识，`needs` 是其前置阶段名数组。阶段、步骤、条件和选项为小写英文字母开头的字母、数字或短横线，最长 40 字符，只作提示，无命令解释 |
 
@@ -51,6 +52,7 @@ if not state["can_return"]:
 | `observed` | `ref` 指经核定的业务分派。由原协调者交接下述专属事实，`at` 为实际观察毫秒。只用于受派前台的原目标模式 |
 | `execution-bound` | 仅首批交接模式。原协调方在已核 `admitted` 后，以同一 `order` 及独立的 `run generation coordinator` 原件绑定一次执行域 |
 | `holder-wait` | 仅首批交接模式。原负责人为其阻断投影固定 `stage blocker holder channel trigger until`，解除者须为原负责人。只接受已核定的持有人、观察席的固定 `dispatch:<派发号>` 和 `handoff` |
+| `historical-wait` | 只随首批交接的旧等待，须同时固定原阻断、实际唤醒、时限和解除原件。不能续作当前等待 |
 | `notice-result` | 仅补首批中结果未知的原尝试。原协调方交 `ref status`，以及下述原账对应的 `request` 和 `message`。禁止变更尝试及其结果 |
 | `direct` | `stage next until` 与委托的直接操作严格一致。独立原委托方核实已发生的负责人操作后提供，`at` 为首次核实正在执行的毫秒 |
 | `blocked` | `stage reason resolver condition`。只封住该阶段和依赖项。身份、范围、受理或写入未知分别为 `identity-unknown scope-unknown admission-unknown write-unknown`，此时条件只能是 `read-original`。另有 `dependency permission failure user-decision` |
@@ -104,6 +106,16 @@ state = watch.check("resume")
 原协调方核原 Run 的任务和派发。登记另一执行域时，先由原协调方核准该目标唯一订单和不同的执行协调者，固定 `execution-bound`。原负责人在该域的 `assigned` 或 `wait` 增加 `authority=sha256(binding_bytes)`。只由获准执行协调者核本域任务和派发，调用 `goal_access.project(..., authority=binding_bytes)`，以自己的 `by` 交付 `observed`。任务、派发、会话、代次、原件与生效次序必须吻合。投影函数本身只作最小化，不授权查询或证明谁调用了它。观察席只核自己的席位和可信宿主交接的投影，不能自认执行、替换协调者或转读另一 Run。此路径不改变控制器的同 Run 挂接要求。
 
 原持有人确有可达的交回路径时，原负责人可为依赖、权限或失败阻断交接 `holder-wait`，附独立核验的通道原件。受派模式在首批历史核对、`entrusted`、`before-return` 和恢复时都只把本席的 `holder-wait` 计作可唤醒等待。确需本人决定的 `decision` 仍单独核验。受派席每次核自己的在役派发及 `check --dispatch … --peek --types handoff`，按已有 `wait_ms` 预算用非消费等待接收唤醒。单一登记、另一派发的结束或普通来信不产生有效解除。原负责人在确认解除后提交对应 `released`。监听失效、早退和有效期届满均不得继续覆盖，读取暂缺只交回原账复核。其他独立阶段照常计算。软件本身不运行后台转发器，也不能担保一个已退出的前台收到跨会话唤醒。
+
+### 受理前的只读来源和已结束等待
+
+在原保管域核齐全量来源后，先固定原持有人，再用 [goal_coverage](delivery/goal_coverage.py) 的 `config["coverage"] = goal_coverage.pin(config, work=tuple(grants), waits=tuple(waits))` 纳入新委托，最后算外锚和首批清单。两组均为规范 bytes。原 `Batch`、`manifest`、`handover` 和 `check` 的参数不变。已有根不增补此字段。每项职责和等待都须在首批有对应投影，缺页或来源未决时不得提交一份声称完整的空清单。
+
+每项职责原件由独立保管方核准 `goal target holder run generation coordinator role stage next session taskId dispatchId spec at until proof`。按实际受命的实现、复核、验收工作分别填 `implementation review verification`，`proof` 指独立核准范围的原件。原负责人把 `coverage=sha256(grant_bytes)` 加入限定时段内的 `assigned`，与 `authority` 互斥。只有相应来源协调者核本域的 Task、Dispatch 和真实身份，再用原 `goal_access.project(config, assigned_bytes, task, show, at, until)` 交 `observed`。授权摘要区分来源域、代次和派发，同一域同代同派发只能固定一次。范围、业务性质及来源完整性须由原保管方独立核查，函数不能证明调用者身份。这条路径不要求开单，不能建立执行域、改变收端、代查信箱、发出任务或签发写许可。
+
+并行职责以实际覆盖时段的并集计算，空隙独立计时。观察席、事项开放期、问答及只有登记或失联的记录均不能证明履职。已核在执和原解除可以还原历史。活跃状态按最新观察验证，同刻取更短的有效期。缺少新观察且没有可信终止或解除时保留 `pending_coverage` 和 `read-original`，不以过期时间冒充真实退出，不推断从该职责起的欠发，不新发。结案仍保留原终态，后续只按原件重算历史。失败完成、撤权、不同来源的精度补正、同源冲突和既有发送继续遵守原有规则。
+
+旧等待只计原时限内的实际区间。原负责人先备 `historical-wait` 的通用字段和 `stage blocker target holder run generation coordinator session trigger woke_at until`。`session` 为原解除者，`proof` 绑定独立核实的旧等待、触发条件与监听实际返回依据，`woke_at` 取原返回时刻。旧域保管方用 `goal_coverage.wakeup(config, wait, bound_run, message_bytes, task=task, show=show)` 约减本域原行。`worker_done` 核同派发的终态任务和派发，解除者本人的 `handoff` 不传任务和派发。保留返回 bytes 在 `proofs`，把其摘要作为 `wake` 加回等待再算该项 bytes。首批同时提交该等待、对应 `blocked` 与原负责人对等待的 `released`，实际阻断另由原解除者解除。等待最迟在原期限或真实唤醒两者较早时结束，有其他独立工作时不能掩盖空档。消息出现本身不能证明旧监听曾被唤醒。该投影不授权任何在场监听或当前交回。
 
 ## 负责人直接执行
 
@@ -168,6 +180,8 @@ state = watch.check("resume")
 在仓根串行运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -v`。只用匿名合成原件、受控毫秒时钟、隔离临时目录和本地替身，覆盖两级边界、最后退出、其他真实职责、重开、崩溃、乱序、阻断、授权边界与最小命令协议。真实收发、原目标验收和守候可用性须另行独立核实。
 
 只核原址、授权时限、缺回包对账和独立核收可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_route.py' -v`。
+
+只核跨域职责、历史等待、空档重算和缺证停查可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_coverage.py' -v`。
 
 只核空根到独立交接可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_handover.py' -k blank_root -v`。去掉 `-k blank_root` 可一并核持有人冲突、授权、历史、时钟和两级原收端。
 

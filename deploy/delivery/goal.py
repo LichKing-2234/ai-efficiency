@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import goal_access as access, goal_direct as direct, goal_facts as facts, goal_native as native
-from . import goal_handover as transfer, goal_route as routing
+from . import goal_coverage as coverage, goal_handover as transfer, goal_route as routing
 from .common import ROOT, Blocked, digest, fingerprint, require, sha256
 from .flow import directory, frame, raw_file, wire
 from .journal import locked
@@ -75,14 +75,15 @@ def projections(ctx, records, *, ref=None, closing=None, added=()):
         if closing is not None and key in added:
             require(any(o.get("at", entry["at"]) <= closing for o in readings), "post-close-goal-event")
         identity = (obs["identity"], obs["handle"], obs["started"])
-        require(identities.setdefault(claim["dispatchId"], identity) == identity, "changed-goal-dispatch")
+        dispatch = facts.dispatch_key(claim)
+        require(identities.setdefault(dispatch, identity) == identity, "changed-goal-dispatch")
         if "handover" in ctx.config:
             # Each projected clock identifies one native field, including
             # revocation whether standalone or a companion. Pin the original
             # string, not the bound narrowed by a whole-second witness.
             for reading in readings:
                 if "clock" in reading:
-                    source = (claim["dispatchId"], reading["state"])
+                    source = (dispatch, reading["state"])
                     clock = reading["clock"]
                     require(clocks.setdefault(source, clock) == clock, "conflicting-goal-clock")
         sources.setdefault(entry["ref"], []).extend(readings)
@@ -106,6 +107,22 @@ def check_attempts(ctx, manifest, records, sources, attempts):
                 for o in projected_history(ctx, ref, records[ref], values)]
     timeline = transfer.timeline(ctx.config, manifest, records)
     transfer.verify_attempts(timeline, records, readings, attempts)
+    return readings
+
+
+def checked_timeline(c, records, observations, at):
+    state = facts.replay(c, records, observations, at)
+    missing = coverage.pending(records, observations, at) if "coverage" in c else []
+    if missing:
+        # Never invent an end from an expired read. Keep the independently
+        # known prefix and defer accounting from the first unresolved duty.
+        cutoff = min(records[key]["at"] for key in missing)
+        state["active"] = [key for key in state["active"] if key not in missing]
+        if not state["active"] and state["plan"]["available"]:
+            state["covered"] = False
+        state.update(indeterminate=True, pending_coverage=missing, gap_since=None,
+                     gaps=[(s, e) for s, e in state["gaps"] if e <= cutoff])
+    return state
 
 
 def handed_over(ctx, records, ref):
@@ -113,6 +130,10 @@ def handed_over(ctx, records, ref):
     require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
     sources = projections(ctx, records, ref=ref).get(ref)
     require(sources, "goal-observation-unavailable")
+    if "coverage" in records[ref]:
+        # Retain affirmative history across release and reopen. Its current
+        # validity is checked separately, including a later, shorter reading.
+        return projected_history(ctx, ref, records[ref], sources)
     if all(o["state"] == "active" for o in sources):
         latest = max(sources, key=lambda o: o["observed"])
         require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
@@ -191,12 +212,12 @@ def refresh(ctx, log, records, unavailable):
             done = native.exits(ctx, claims.values())
         except READ_ERRORS:
             pass
-    identities = {records[o["ref"]]["dispatchId"]: o["identity"] for o in seen if "identity" in o}
-    bindings = {records[o["ref"]]["dispatchId"]: o for o in seen if "identity" in o and "handle" in o}
+    identities = {facts.dispatch_key(records[o["ref"]]): o["identity"] for o in seen if "identity" in o}
+    bindings = {facts.dispatch_key(records[o["ref"]]): o for o in seen if "identity" in o and "handle" in o}
     current_tasks = {}
     for ref, row in claims.items():
         prev = last.get(ref)
-        dispatch = row["dispatchId"]
+        dispatch = facts.dispatch_key(row)
         prior = bindings.get(dispatch, {})
         # Neither the Task fallback nor another claim's retained end can
         # prove progress before the same verified Dispatch first started.
@@ -392,6 +413,8 @@ class Goal:
                 and c["received_at"] <= now_ms(), "wrong-goal-mandate")
         if "origin_route" in c:
             routing.verify_mapping(self, verify_proof)
+        for grant in c.get("coverage", {}).get("work", {}).values():
+            verify_proof(self, grant)
 
     @contextmanager
     def journal(self, role="observer", *, importing=None):
@@ -438,11 +461,13 @@ class Goal:
             if len(log.events) == 1:
                 require(m["at"] <= now_ms() < m["until"], "expired-goal-handover")
                 records = self.ingest(log, transfer.entries(self.root, originals, observations), initial=True)
+                if "coverage" in self.config:
+                    coverage.complete(self, records, m["at"], verify_proof)
                 sources = projections(self, records)
                 rows = [transfer.prior(self.config, r, m["at"]) for r in attempts]
                 for row in rows:
                     verify_proof(self, row)
-                check_attempts(self, m, records, sources, rows)
+                readings = check_attempts(self, m, records, sources, rows)
                 access.bind(self, "observer", now_ms)
                 transfer.holder(self, raw)
                 data = dict(manifest=m, records=records, attempts=rows)
@@ -453,6 +478,7 @@ class Goal:
                 require("route" not in data or cutoff < data["route"]["until"], "expired-goal-route")
                 require(m["at"] <= cutoff < m["until"], "expired-goal-handover")
                 transfer.coverage(records, sources, m["at"], cutoff)
+                require(not coverage.pending(records, readings, cutoff), "incomplete-goal-coverage")
                 append(log, "handover", data, at=cutoff)
             else:
                 self.ingest(log, ())
@@ -490,8 +516,9 @@ class Goal:
         if added:
             ended = facts.dispatch_ends(records, history(log, "observation"))
             for row in added.values():
-                if row.get("dispatchId") in ended:
-                    require(row["at"] < ended[row["dispatchId"]]["at"], "closed-goal-dispatch")
+                dispatch = facts.dispatch_key(row)
+                if dispatch in ended:
+                    require(row["at"] < ended[dispatch]["at"], "closed-goal-dispatch")
         records.update(added)
         # Reopening an older journal must not ratify a conflicting verifier.
         facts.cross_check(self.config, records)
@@ -510,6 +537,8 @@ class Goal:
             # A wait, decision or release can change the historical timeline
             # without adding an observed row. Recheck imports on reopen, too.
             first = log.events[1]["data"] if "handover" in self.config else None
+            if "coverage" in self.config:
+                coverage.complete(self, records, first["manifest"]["at"], verify_proof)
             if first or any(row["kind"] == "observed" for row in added.values()):
                 sources = projections(self, records, closing=closed_at, added=added)
                 if first and first["attempts"]:
@@ -702,13 +731,15 @@ class Goal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
                 verify_proof(self, row)
                 observations = closing_observations(self, log, records, row["at"])
-                final = facts.replay(timeline, records, observations, row["at"])
+                final = checked_timeline(timeline, records, observations, row["at"])
                 attempts = attributed_attempts(log, timeline, records, observations, final)
+                deferred = {k: final[k] for k in ("pending_coverage", "indeterminate")
+                            if final.get("pending_coverage")}
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
-                            **accounting(log, final, attempts, row["at"])), None
+                            **deferred, **accounting(log, final, attempts, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
-            state = facts.replay(timeline, records, observations, at)
+            state = checked_timeline(timeline, records, observations, at)
             attempts = attributed_attempts(log, timeline, records, observations, state)
             state["order"] = next((r["order"] for r in records.values() if r["kind"] == "admitted"), None)
             state["unresolved"] = sorted({a["key"] for a in attempts} - accounted(log))
@@ -724,7 +755,11 @@ class Goal:
                 deadlines.append(state["expiry"])
             if "supervision" in self.config:
                 deadlines.append(self.config["supervision"]["until"])
-                latest = {o["ref"]: o for o in observations if "fresh_until" in o}
+                latest = {}
+                for obs in observations:
+                    if "fresh_until" in obs and obs["state"] == "active":
+                        ref = obs["ref"]
+                        latest[ref] = max(latest.get(ref, obs), obs, key=coverage.recency)
                 deadlines.extend(latest[ref]["fresh_until"] for ref in state["active"]
                                  if ref in latest and latest[ref]["fresh_until"] > at)
             state["next_at"] = min(deadlines, default=None)
@@ -901,7 +936,8 @@ class Goal:
             if (state.get("indeterminate") or unresolved) and not wake:
                 wake = "read-original"
             result = dict(state, issued=issued, foreground=foreground, wake=wake,
-                          can_return=state["closed"] is not None or (state["covered"] and not unresolved))
+                          can_return=state["closed"] is not None or (
+                              state["covered"] and not unresolved and not state.get("pending_coverage")))
             if state["next_at"] is not None and state["next_at"] <= now_ms():
                 event = "timeout"
                 continue

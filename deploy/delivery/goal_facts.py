@@ -1,7 +1,7 @@
 """Goal evidence projections and event-time replay. No commands or wall clock here."""
 import re
 
-from . import goal_access, goal_direct, goal_route
+from . import goal_access, goal_coverage, goal_direct, goal_route
 from .common import digest, fields, identifier, require
 from .peers import check_dispatch, session, worker_time
 
@@ -9,7 +9,7 @@ WORK = {"assigned", "wait"}
 ENDED = {"exited", "task-ended"}
 LOSSES = {"wrong-goal-task", "wrong-goal-dispatch", "changed-goal-dispatch", "goal-worker-unavailable",
           "missing-goal-proof", "goal-listener-unavailable", "goal-capability-revoked", "direct-process-changed"}
-HOLDS = WORK | {"blocked", "decision", "direct", "holder-wait"}
+HOLDS = WORK | {"blocked", "decision", "direct", "holder-wait", "historical-wait"}
 CLOSED = {"entity-accepted", "cancelled"}
 UNKNOWN = {"identity-unknown", "scope-unknown", "admission-unknown", "write-unknown"}
 EXTRA = {
@@ -18,6 +18,7 @@ EXTRA = {
     "observed": "ref",
     "wait": "stage blocker session taskId dispatchId spec until trigger",
     "holder-wait": "stage blocker holder channel trigger until",
+    "historical-wait": goal_coverage.WAIT + " wake",
     "blocked": "stage reason resolver condition",
     "decision": "stage blocker basis choices until",
     "released": "ref reason",
@@ -49,7 +50,7 @@ def independent_verifier(c, value):
 
 def mandate(c):
     fields(c, "version location goal received_at target owner origin coordinator run generation binaries stages",
-           "verifier supervision direct handover origin_route")
+           "verifier supervision direct handover origin_route coverage")
     require(type(c["version"]) is int and c["version"] == 1 and type(c["received_at"]) is int
             and c["received_at"] > 0 and type(c["generation"]) is int and c["generation"] > 0
             and re.fullmatch(r"run_[a-z0-9_-]+", identifier(c["run"])), "invalid-goal")
@@ -66,6 +67,8 @@ def mandate(c):
                 and c["owner"] == c["coordinator"] != c["origin"], "wrong-goal-handover")
     if "origin_route" in c:
         goal_route.validate(c, c["origin_route"])
+    if "coverage" in c:
+        goal_coverage.validate(c, c["coverage"])
     if "verifier" in c:
         independent_verifier(c, c["verifier"])
     if "direct" in c:
@@ -91,6 +94,8 @@ def validate(c, row, now):
     kind = row["kind"]
     require(kind in EXTRA, "not-goal-evidence")
     optional = "authority" if kind in WORK and "handover" in c else ""
+    if kind == "assigned" and "coverage" in c:
+        optional = "authority coverage"
     fields(row, "goal at kind by proof " + EXTRA[kind], "request message" if kind == "notice-result" else optional)
     authority = "origin" if kind in ("cancelled", "verifier-bound", "direct") else "owner"
     if kind == "observed":
@@ -110,6 +115,8 @@ def validate(c, row, now):
         require(type(row["until"]) is int and row["at"] < row["until"], "invalid-goal-window")
     if kind in WORK:
         check_dispatch(row)
+        if "coverage" in row:
+            goal_coverage.scope(c, row)
         if "authority" in row:
             digest(row["authority"])
         digest(row["spec"])
@@ -125,6 +132,9 @@ def validate(c, row, now):
     elif kind == "direct":
         require("direct" in c and all(row[k] == c["direct"][k] for k in ("stage", "next", "until")),
                 "wrong-direct-stage")
+    elif kind == "historical-wait":
+        require("coverage" in c, "wrong-historical-wait")
+        goal_coverage.wait_fields(c, row)
     elif kind == "holder-wait":
         require("handover" in c and digest(row["blocker"]) and digest(row["holder"])
                 and row["trigger"] == "handoff" and row["until"] <= c["supervision"]["until"]
@@ -163,9 +173,18 @@ def validate(c, row, now):
         require(row["target"] == c["target"], "wrong-goal-result")
 
 
+def dispatch_key(row):
+    # A pinned foreign scope uniquely binds Run, generation and Dispatch.
+    if "coverage" in row:
+        return row["coverage"], row["dispatchId"]
+    return row.get("dispatchId")
+
+
 def cross_check(c, facts):
     """A withdrawal can precede its source in delivery order, never in event time."""
-    orders, tasks, proofs = set(), {}, set()
+    orders, tasks = set(), {}
+    scopes = c.get("coverage", {}).get("work", {})
+    proofs = {grant["proof"] for grant in scopes.values()}
     verifiers = [(r["session"], r["at"]) for r in facts.values() if r["kind"] == "verifier-bound"]
     if "verifier" in c:
         verifiers.append((c["verifier"], c["received_at"]))
@@ -196,8 +215,12 @@ def cross_check(c, facts):
         if kind in WORK:
             scope = goal_access.scope(c, row, facts.get(row.get("authority")))
             require(row["session"] != scope["coordinator"], "supervision-is-not-work")
+            if "coverage" not in row:
+                require(not any(grant["run"] == scope["run"] and grant["generation"] == scope["generation"]
+                                and grant["dispatchId"] == row["dispatchId"] for grant in scopes.values()),
+                        "wrong-goal-coverage")
             identity = [row.get(k) for k in ("taskId", "session", "stage", "spec", "kind", "authority")]
-            require(tasks.setdefault(row["dispatchId"], identity) == identity, "conflicting-goal-assignment")
+            require(tasks.setdefault(dispatch_key(row), identity) == identity, "conflicting-goal-assignment")
         if kind == "released":
             source = facts.get(row["ref"])
             if source:
@@ -243,7 +266,7 @@ def dispatch_ends(facts, observations):
     ended = {}
     for obs in observations:
         if obs["state"] in ENDED:
-            dispatch = facts[obs["ref"]]["dispatchId"]
+            dispatch = dispatch_key(facts[obs["ref"]])
             if dispatch not in ended or exit_key(obs) < exit_key(ended[dispatch]):
                 ended[dispatch] = obs
     return ended
@@ -254,17 +277,19 @@ def windows(facts, observations):
     ends, verified, losses = {}, set(), {}
     # A verified start may arrive after the first read. A claim predating
     # that start cannot cover time or withdraw a later, valid assignment.
-    starts = {facts[o["ref"]]["dispatchId"]: o["started"] for o in observations
+    starts = {dispatch_key(facts[o["ref"]]): o["started"] for o in observations
               if "identity" in o and "started" in o and facts[o["ref"]]["kind"] in WORK}
     for ref, row in facts.items():
-        if row["kind"] == "holder-wait":
+        if row["kind"] in ("holder-wait", "historical-wait"):
             verified.add(ref)
+        if row["kind"] == "historical-wait":
+            ends[ref] = min(ends.get(ref, row["woke_at"]), row["woke_at"])
         if row["kind"] == "released":
             old = row["ref"]
             ends[old] = min(ends.get(old, row["at"]), row["at"])
             claim = facts.get(old, {})
             if claim.get("kind") in WORK and row["reason"] == "lost":
-                losses.setdefault(claim["dispatchId"], []).append(row["at"])
+                losses.setdefault(dispatch_key(claim), []).append(row["at"])
             if claim.get("kind") == "direct":
                 # Ingestion verifies both the independently scoped process
                 # observation and its matching native wait result.
@@ -272,7 +297,7 @@ def windows(facts, observations):
     exited, uncertain = dispatch_ends(facts, observations), set()
     for obs in observations:
         ref = obs["ref"]
-        if facts[ref]["at"] < starts.get(facts[ref].get("dispatchId"), 0):
+        if facts[ref]["at"] < starts.get(dispatch_key(facts[ref]), 0):
             continue
         if obs["state"] == "unknown" or (obs["state"] == "lost" and not lost(obs)):
             uncertain.add(ref)
@@ -281,7 +306,7 @@ def windows(facts, observations):
         # The first observation can already prove loss. A cutoff applies to
         # all older attestations, even ones whose proof arrives afterwards.
         if lost(obs) and facts[ref]["kind"] in WORK:
-            losses.setdefault(facts[ref]["dispatchId"], []).append(obs["at"])
+            losses.setdefault(dispatch_key(facts[ref]), []).append(obs["at"])
         if obs["state"] == "active" or obs["state"] in ENDED:
             verified.add(ref)
         if lost(obs):
@@ -289,7 +314,7 @@ def windows(facts, observations):
     for ref, row in facts.items():
         if "until" in row:
             limit = min(ends.get(ref, row["until"]), row["until"])
-            dispatch = row.get("dispatchId")
+            dispatch = dispatch_key(row)
             # An older note arriving after disconnection cannot renew that
             # worker. Only evidence originating strictly after loss can do so.
             cutoff = min((t for t in losses.get(dispatch, ()) if t >= row["at"]), default=limit)
@@ -316,7 +341,7 @@ def snapshot(c, facts, ends, verified, at):
     # Only the coordinator can hear another Dispatch's worker_done.
     wait_kind = "holder-wait" if "supervision" in c else "wait"
     waiting = {f["blocker"]: k for k, f in current.items()
-               if (f["kind"] == "decision" or (f["kind"] == wait_kind and k in verified))
+               if (f["kind"] == "decision" or (f["kind"] in (wait_kind, "historical-wait") and k in verified))
                and f["blocker"] in blocks}
     # An unrelated hold cannot hide work still available to the original owner.
     covered = bool(active or (not free and blocks and blocks.keys() <= waiting.keys()))

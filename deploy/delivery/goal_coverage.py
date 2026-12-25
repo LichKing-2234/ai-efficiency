@@ -1,0 +1,213 @@
+"""Read-only foreign work and closed historical waits under original custody."""
+import re
+from types import SimpleNamespace
+
+from . import goal_native as native
+from .common import decode, digest, fields, fingerprint, identifier, require, sha256
+from .flow import frame, wire
+from .peers import UUID, check_dispatch, session, worker_message
+
+IDENTITY = ("stage", "next", "session", "taskId", "dispatchId", "spec")
+DOMAIN = ("run", "generation", "coordinator")
+WAIT = "stage blocker target holder run generation coordinator session trigger woke_at until"
+
+
+def principal(value):
+    require(value == "orca_session_id:" + session(value), "wrong-goal-coverage")
+    return value
+
+
+def domain(c, row):
+    require("handover" in c and c["supervision"]["mode"] == "original"
+            and row["goal"] == c["goal"] and row["target"] == c["target"]
+            and row["holder"] == c["handover"]["holder"] and digest(row["proof"])
+            and re.fullmatch("run_[a-z0-9_-]+", identifier(row["run"]))
+            and type(row["generation"]) is int and row["generation"] > 0
+            and type(row["at"]) is type(row["until"]) is int
+            and c["received_at"] <= row["at"] < row["until"] and row["stage"] in c["stages"],
+            "wrong-goal-coverage")
+    observer = c["supervision"]["seats"]["observer"]["session"]
+    require(principal(row["session"]) not in (observer, row["coordinator"])
+            and principal(row["coordinator"]) != observer, "supervision-is-not-work")
+    if row["run"] == c["run"]:
+        require(row["generation"] == c["generation"] and row["coordinator"] == c["coordinator"],
+                "wrong-goal-coverage")
+    else:
+        require(row["coordinator"] != c["coordinator"], "wrong-goal-coverage")
+    route = c.get("origin_route", {})
+    if (row["run"], row["generation"]) == (route.get("run"), route.get("generation")):
+        require(row["coordinator"] == c["origin"], "wrong-goal-coverage")
+
+
+def validate(c, policy):
+    fields(policy, "work waits")
+    work, waits = policy["work"], policy["waits"]
+    require("handover" in c and type(work) is dict and type(waits) is list and (work or waits)
+            and all(digest(key) for key in waits) and waits == sorted(set(waits)), "wrong-goal-coverage")
+    owners, dispatches, proofs = {}, set(), set()
+    for ref, grant in work.items():
+        fields(grant, "goal target holder run generation coordinator role stage next session taskId "
+                      "dispatchId spec at until proof")
+        domain(c, grant)
+        check_dispatch(grant)
+        seat = c["supervision"]["seats"]["observer"]
+        identity = grant["run"], grant["generation"]
+        dispatch = (*identity, grant["dispatchId"])
+        require(sha256(wire(grant)) == digest(ref) and grant["run"] != c["run"]
+                and owners.setdefault(identity, grant["coordinator"]) == grant["coordinator"]
+                and grant["role"] in ("implementation", "review", "verification")
+                and grant["next"] == c["stages"][grant["stage"]]["next"] and digest(grant["spec"])
+                and grant["session"] not in (c["coordinator"], c["origin"])
+                and grant["dispatchId"] != seat["dispatchId"] and grant["taskId"] != seat["taskId"]
+                and dispatch not in dispatches and grant["proof"] not in proofs, "wrong-goal-coverage")
+        dispatches.add(dispatch)
+        proofs.add(grant["proof"])
+
+
+def pin(c, *, work=(), waits=()):
+    """Comparison value for a new mandate, before the anchor. Creates no files or grants."""
+    require(type(work) is tuple and type(waits) is tuple, "wrong-goal-coverage")
+    policy = dict(work={sha256(raw): frame(raw) for raw in work}, waits=sorted(map(sha256, waits)))
+    require(len(policy["work"]) == len(work), "duplicate-goal-source")
+    validate(c, policy)
+    for raw in waits:
+        row = frame(raw)
+        wait_fields(c, row)
+        digest(row["wake"])
+    return policy
+
+
+def scope(c, claim):
+    """Only the referenced native Task and Dispatch may be projected in this domain."""
+    grant = c.get("coverage", {}).get("work", {}).get(digest(claim["coverage"]))
+    require(grant and claim["kind"] == "assigned" and "authority" not in claim
+            and claim["goal"] == c["goal"] and claim["by"] == c["owner"]
+            and all(claim[k] == grant[k] for k in IDENTITY)
+            and type(claim["at"]) is type(claim["until"]) is int
+            and grant["at"] <= claim["at"] < claim["until"] <= grant["until"]
+            and grant["proof"] != digest(claim["proof"]), "wrong-goal-coverage")
+    return dict(c, **{k: grant[k] for k in DOMAIN})
+
+
+def wait_fields(c, row):
+    fields(row, "goal kind at by proof " + WAIT, "wake")
+    domain(c, row)
+    require(row["kind"] == "historical-wait" and row["by"] == c["owner"]
+            and row["trigger"] in ("worker_done", "handoff") and digest(row["blocker"])
+            and type(row["woke_at"]) is int and row["at"] <= row["woke_at"], "wrong-historical-wait")
+
+
+def wake_clock(wait, clock):
+    seconds, nanos = native.raw_time(clock)
+    latest = seconds * 1000 + (nanos // 1_000_000 if "." in clock else 999)
+    require(latest >= wait["at"] and native.milliseconds(clock) <= wait["woke_at"], "wrong-historical-wake")
+
+
+def wakeup(c, wait, bound_run, message, *, task=None, show=None):
+    """The old listener's custodian reduces a verified wait result, never a current inbox."""
+    wait_fields(c, wait)
+    require("wake" not in wait and bound_run["id"] == wait["run"]
+            and type(bound_run["consumer_generation"]) is int
+            and bound_run["consumer_generation"] == wait["generation"], "wrong-historical-wait")
+    row = decode(message)
+    require(row["type"] == wait["trigger"] and row["run_id"] == wait["run"]
+            and row["to_handle"] == "run:" + wait["run"] and "from" not in row, "wrong-historical-wake")
+    data = dict(wait=fingerprint(wait), source=sha256(message), message=row["id"],
+                sender=row["from_handle"], created_at=row["created_at"])
+    if wait["trigger"] == "worker_done":
+        require(task is not None and show is not None, "missing-historical-worker")
+        handle, payload = worker_message(row)
+        check_dispatch(payload)
+        require(payload["outcome"] in ("succeeded", "failed") and handle == task["assignee_handle"],
+                "wrong-historical-wake")
+        assignment = dict(session=wait["session"], taskId=payload["taskId"], dispatchId=payload["dispatchId"],
+                          spec=sha256(task["spec"].encode()))
+        observer = c["supervision"]["seats"]["observer"]
+        require(handle != observer["handle"] and assignment["dispatchId"] != observer["dispatchId"]
+                and assignment["taskId"] != observer["taskId"], "supervision-is-not-work")
+        ctx = SimpleNamespace(config={k: wait[k] for k in DOMAIN})
+        obs = native.inspect(ctx, [task], {}, assignment, original=show)
+        require(obs["state"] in ("exited", "task-ended"), "wrong-historical-wake")
+        wake_clock(wait, obs["clock"])
+        data.update(worker=obs["source"], identity=obs["identity"], taskId=assignment["taskId"],
+                    dispatchId=assignment["dispatchId"])
+    else:
+        require(task is show is None, "wrong-historical-wake")
+    validate_wake(wait, data)
+    return wire(data)
+
+
+def validate_wake(row, data):
+    base = "wait source message sender created_at"
+    if row["trigger"] == "worker_done":
+        fields(data, base + " worker identity taskId dispatchId")
+        check_dispatch(data)
+        require(digest(data["worker"]) and digest(data["identity"])
+                and re.fullmatch("structworker_" + UUID, identifier(data["sender"])), "wrong-historical-wake")
+    else:
+        fields(data, base)
+        require(data["sender"] == row["session"], "wrong-historical-wake")
+    wake_clock(row, data["created_at"])
+    require(data["wait"] == fingerprint({k: v for k, v in row.items() if k != "wake"})
+            and digest(data["source"]) and re.fullmatch("msg_[a-z0-9_-]+", identifier(data["message"])),
+            "wrong-historical-wake")
+
+
+def complete(ctx, records, through, verify):
+    """All independently pinned sources are mandatory. Historical waits can never be live."""
+    policy = ctx.config["coverage"]
+    work = {row["coverage"] for row in records.values() if "coverage" in row}
+    waits = {ref for ref, row in records.items() if row["kind"] == "historical-wait"}
+    require(work == policy["work"].keys() and waits == set(policy["waits"]), "incomplete-goal-coverage")
+    owners = {(g["run"], g["generation"]): g["coordinator"] for g in policy["work"].values()}
+    messages = set()
+    for ref in waits:
+        row = records[ref]
+        wait_fields(ctx.config, row)
+        block = records.get(row["blocker"])
+        releases = [r for r in records.values() if r["kind"] == "released" and r["ref"] == ref]
+        require(owners.setdefault((row["run"], row["generation"]), row["coordinator"]) == row["coordinator"]
+                and block and block["kind"] == "blocked" and block["stage"] == row["stage"]
+                and block["resolver"] == row["session"] and block["reason"] in ("dependency", "permission", "failure")
+                and block["at"] <= row["at"] and len(releases) == 1
+                and releases[0]["reason"] != "answered"
+                and row["woke_at"] <= releases[0]["at"] <= through, "incomplete-historical-wait")
+        data = frame(verify(ctx, dict(proof=digest(row["wake"]))))
+        validate_wake(row, data)
+        key = row["run"], row["generation"], data["message"]
+        require(key not in messages, "reused-historical-wake")
+        messages.add(key)
+
+
+def recency(obs):
+    # Two observations of the same instant can only attest their common interval.
+    return obs["observed"], -obs["fresh_until"]
+
+
+def pending(records, observations, at):
+    """An expired grant or a failed read cannot certify the end of foreign work."""
+    claims = {ref: row for ref, row in records.items() if "coverage" in row and row["at"] <= at}
+    if not claims:
+        return []
+    confirmed, fresh, ended, losses = set(), {}, set(), {}
+    releases = {}
+    for row in records.values():
+        if row["kind"] == "released" and row["at"] <= at:
+            releases[row["ref"]] = min(row["at"], releases.get(row["ref"], at))
+    for obs in observations:
+        ref = obs["ref"]
+        if ref not in claims:
+            continue
+        key = claims[ref]["coverage"]
+        if obs["state"] in ("exited", "task-ended"):
+            confirmed.add(ref)
+            ended.add(key)
+        elif obs["state"] == "active" and obs["observed"] <= releases.get(ref, at):
+            confirmed.add(ref)
+            fresh[ref] = max(fresh.get(ref, obs), obs, key=recency)
+        elif obs["state"] == "lost" and obs.get("reason") == "goal-capability-revoked":
+            losses[key] = max(losses.get(key, 0), obs["at"])
+    return sorted(ref for ref, row in claims.items() if ref not in confirmed or (
+        ref not in releases and row["coverage"] not in ended
+        and row["at"] > losses.get(row["coverage"], 0)
+        and at >= min(row["until"], fresh[ref]["fresh_until"])))

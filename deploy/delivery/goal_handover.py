@@ -203,7 +203,7 @@ def same_gap(c, records, readings, issued, gap, start, *, known=None):
     # a recovery or a loss must still participate in identifying the segment.
     original = [r for r in readings if not (
         r["state"] == "exited" and r not in known and r["at"] == start
-        and facts.exit_key(r)[0] == gap and records[r["ref"]]["dispatchId"] in indexed)]
+        and facts.exit_key(r)[0] == gap and facts.dispatch_key(records[r["ref"]]) in indexed)]
     return len(original) < len(readings) and facts.replay(c, records, original, issued)["gap_since"] == gap
 
 

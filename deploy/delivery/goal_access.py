@@ -3,7 +3,7 @@ import os
 import re
 from types import SimpleNamespace
 
-from . import goal_native as native, orca
+from . import goal_coverage, goal_native as native, orca
 from .common import decode, digest, fields, fingerprint, require, sha256
 from .flow import frame, wire
 from .peers import UUID, check_dispatch, session
@@ -49,6 +49,9 @@ def validate(c):
 
 def scope(c, claim, authority):
     """Select only the original Run or the exact reference bound to this work."""
+    if "coverage" in claim:
+        require(authority is None, "wrong-goal-authority")
+        return goal_coverage.scope(c, claim)
     if "authority" not in claim:
         require(authority is None, "wrong-goal-authority")
         return c
@@ -61,6 +64,8 @@ def scope(c, claim, authority):
 def project(c, assigned, task, show, at, until, *, authority=None):
     """Reduce an authorized coordinator's Task and Dispatch. No coordinator call or mail."""
     row = frame(assigned)
+    if "coverage" in row:
+        goal_coverage.validate(c, c.get("coverage"))
     c = scope(c, row, frame(authority) if authority is not None else None)
     require(show is not None, "goal-observation-unavailable")
     observation = native.inspect(SimpleNamespace(config=c), [task], {}, row, original=show)
