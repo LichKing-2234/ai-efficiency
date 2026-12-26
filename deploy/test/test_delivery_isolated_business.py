@@ -1,5 +1,6 @@
 """Pre-run synthetic assertions and reconstruction from one sealed synthetic stream."""
 from copy import deepcopy
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -248,10 +249,65 @@ def member_text(s, frame, whole, rows):
     frame["selected"] = (prefix+" "+whole).strip()
 
 
+def focus_chain(frame, names, *, own=None, apart=False, alias=None):
+    """A row, zero or more menu descendants and a combobox in one synchronous read."""
+    d = frame["signals"]
+    key, _, label, slot = d["members"][0]
+    row = frame["boxes"][slot]
+    messages = []
+    for j, name in enumerate((*names, own)):
+        chooser = j == len(names)
+        word = "" if chooser else label[-(2+3*(len(names)-j)):]
+        node = hint_node(frame, "notice-"+str(j) if name is None else name, word,
+                         role="combobox" if chooser else None)
+        node[0] = name
+        box = frame["boxes"][node[3]]
+        box[2:] = row[2:]
+        if apart and not chooser:
+            box[2] += 10
+            box[4] = 20
+        d["details"][node[3]][5:] = [box[4], box[4], box[5], box[5], geometry(box)]
+        messages.append((node, "INPUT" if chooser else "SPAN", False))
+    d["details"][-1][4] = d["panel"]["expanded"]
+    hint_queries(frame, messages=messages)
+    if alias is not None:
+        d["members"].insert(alias, [key, False, "", None])
+        d["panel"]["rows"].insert(alias, True)
+        frame["fullChoices"].insert(alias, "")
+    d["panel"]["focus"] = "input"
+    frame.update(focused=key, focused_tag="INPUT", focused_next=False)
+
+
 def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
     details = signals["details"]
+    if case in ("paging-parent", "paging-apart", "paging-hint", "literal-next"):
+        focus_chain(frame, ())
+        row = signals["members"][0]
+        box = ["next", False, *frame["boxes"][row[3]][2:]]
+        if case == "paging-apart":
+            box[3] = 50
+        frame.update(pager="page", disabled=False)
+        slot = signals["hints"][0] if case == "literal-next" else row[3]
+        frame["boxes"].insert(slot, box)
+        frame["surfaces"].insert(slot, ["next", "visible", True, None])
+        details.insert(slot, ["next", None, None, None, None, 160, 160, 32, 32, geometry(box)])
+        for member_row in signals["members"]:
+            member_row[3] += int(member_row[3] >= slot)
+        signals["hints"][0] += 1
+        if case in ("paging-hint", "literal-next"):
+            for seq in (frame["boxes"], frame["surfaces"], details):
+                seq[signals["hints"][0]][0] = "notice-1"
+            signals["messages"].insert(0, ["next", True, row[2]])
+            signals["message_nodes"].insert(0, ["SPAN", False])
+            signals["hints"].insert(0, slot)
+        return
+    if case in ("nearer", "farther", "apart", "intervening", "too-late"):
+        focus_chain(frame, ("caption",), apart=case == "apart", alias={"intervening": 1, "too-late": 2}.get(case))
+        if case == "nearer":
+            frame["focused"] = "caption"
+        return
     if case in ("combobox", "outer-expanded", "other-element", "inner-expanded", "focus-self", "focus-outer"):
         child = hint_node(frame, ui.APPROVER+"field", "", role="combobox")
         for seq in (frame["boxes"], frame["surfaces"], details):
@@ -1750,6 +1806,117 @@ class Business(unit.Offline):
                         for operation in (s.check, lambda: read(s), lambda: compare(s)):
                             with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
                                 operation()
+
+    def test_nearest_focus_uses_one_occurrence_for_the_entire_chain(self):
+        for n in (48, 183):
+            compare = self.comparison(n)
+            for case in ("nearer", "farther", "apart", "intervening", "too-late"):
+                with self.subTest(n=n, case=case):
+                    s, frames = controlled_stream(n)
+                    f = frames["release-2"]
+                    shared_read(s, f, case)
+                    s.reanchor()
+                    conflict = case in ("farther", "too-late")
+                    self.assert_reading(f, conflict=conflict)
+                    if conflict:
+                        for operation in (s.check, lambda: read(s), lambda: compare(s)):
+                            with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                                operation()
+                    else:
+                        self.assertEqual(s.check()["checkpoints"], 1)
+                        self.assertTrue(compare(s)["matched"])
+
+    def test_short_focus_chains_distinguish_named_and_anonymous_elements(self):
+        # The full row query rules out another occurrence. At one point
+        # successively shorter words force nesting. At separate points
+        # the spans may form a sibling branch before the input instead.
+        _, frames = controlled_stream(48)
+        for depth in range(3):
+            for names in product((None, "caption", "nested"), repeat=depth):
+                for own, apart in product((None, "caption"), (False, True)):
+                    f = deepcopy(frames["release-2"])
+                    focus_chain(f, names, own=own, apart=apart)
+                    row = f["focused"]
+                    nearest = own or (row if apart else next((n for n in reversed(names) if n), row))
+                    for claim in dict.fromkeys((row, nearest, "unmeasured")):
+                        with self.subTest(names=names, own=own, apart=apart, claim=claim):
+                            f["focused"] = claim
+                            # An unmeasured nearer id cannot be excluded
+                            # unless the input itself has an attribute.
+                            invalid = claim != nearest and (own is not None or claim == row)
+                            self.assert_reading(f, conflict=invalid)
+
+    def test_focused_next_needs_the_class_not_the_literal_hint_id(self):
+        # A box preceding the first row is from the original controls
+        # query. A hint appended after that query can have id "next"
+        # without being a button. Separate points need not imply ancestry.
+        for case in ("paging-parent", "paging-apart", "paging-hint", "literal-next"):
+            with self.subTest(case=case):
+                s, frames = controlled_stream(48)
+                f = frames["release-2"]
+                shared_read(s, f, case)
+                s.reanchor()
+                conflict = case in ("paging-parent", "paging-hint")
+                self.assert_reading(f, conflict=conflict)
+                if conflict:
+                    with self.assertRaises(Blocked):
+                        read(s)
+                else:
+                    self.assertEqual(s.check()["checkpoints"], 1)
+
+    def test_closest_focus_combines_text_ranges_across_distinct_hit_points(self):
+        _, frames = controlled_stream(48)
+        for word, first, conflict in (("abcd", "caption", True), ("abcd", "", True),
+                                      ("abcd", None, False), ("abcdcd", "caption", False)):
+            with self.subTest(word=word, first=first):
+                f = deepcopy(frames["release-2"])
+                focus_chain(f, (first, None))
+                d = f["signals"]
+                d["members"][0][2] = f["fullChoices"][0] = f["choices"][0] = word
+                f["selected"] = " ".join(f["fullChoices"])
+                d["messages"][0][2], d["messages"][1][2] = "bcd", "cd"
+                # The first span hits the row centre, the other span
+                # and input hit a different point in that row. Only a
+                # separate 'cd' lets the first span remain a sibling.
+                for j, slot in enumerate(d["hints"]):
+                    box = f["boxes"][slot]
+                    box[2:] = [40, 102, 20, 12] if j else [80, 110, 20, 12]
+                    d["details"][slot][5:] = [20, 20, 12, 12, geometry(box)]
+                self.assert_reading(f, conflict=conflict)
+
+    def test_equal_text_needs_actual_order_and_aliases_need_a_common_position(self):
+        _, frames = controlled_stream(48)
+        for pos in (None, 1, 2):
+            f = deepcopy(frames["release-2"])
+            focus_chain(f, ("caption",))
+            d = f["signals"]
+            d["messages"][0][2] = d["members"][0][2]
+            if pos is not None:
+                # A named control has a true document-order position.
+                # A plain hint appended after the controls does not.
+                key = ui.APPROVER+"caption"
+                d["messages"][0][0] = key
+                for seq in (f["boxes"], f["surfaces"], d["details"]):
+                    seq.insert(pos, seq.pop(d["hints"][0]))
+                    seq[pos][0] = key
+                d["hints"][0] = pos
+                for member in d["members"]:
+                    member[3] += int(member[3] >= pos)
+            self.assert_reading(f, conflict=pos == 2)
+        f = deepcopy(frames["release-2"])
+        focus_chain(f, ("caption",), alias=1)
+        d = f["signals"]
+        d["members"].append([f["focused"], False, "", None])
+        d["panel"]["rows"].append(True)
+        f["fullChoices"].append("")
+        # One namesake fits the text but is too late. A different
+        # occurrence is early enough but cannot fit under the caption.
+        for size in (6, 3):
+            d["members"][1][2] = f["fullChoices"][1] = d["members"][0][2][-size:]
+            self.assert_reading(f, conflict=size == 6)
+        d["panel"]["focus"] = "inside"  # A different input may be active.
+        f["focused"] = d["members"][0][0]
+        self.assert_reading(f)
 
     def test_focus_uses_tag_role_and_containment_not_a_name_or_earlier_read(self):
         s, frames = controlled_stream(48)

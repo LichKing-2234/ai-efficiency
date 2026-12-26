@@ -354,7 +354,7 @@ def text_ranges(whole, nodes, text, precedes, descendants, possible, hits):
 
 
 def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier,
-              excluded, covered, require):
+              excluded, covered, buttons, require, *, nearest=None):
     """Join positive samples by exact point, then reconcile their whole ancestor chains."""
     d = state["signals"]
     panel = d["panel"]
@@ -370,6 +370,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     if panel:
         text[wrapper] = state["selected"]
         descendants[wrapper] = children.copy()
+        if nearest is not None:
+            descendants[nearest] = set()
         if panel["selection"]:
             # The selection element may also be a row. No order relative
             # to the popup is recorded for this query.
@@ -398,8 +400,11 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     combos = {i for i, tag in tags.items() if tag == "INPUT" and i in chains and d["details"][i][1] == "combobox"}
     focused = state["focused"]
     input_focus = panel and panel["focus"] == "input"
+    named = (chains.keys() - readings.keys() - buttons) | {n for n, row in readings.items() if row[0] is not None}
     wrong_focus = set()
     if input_focus:
+        if not state["focused_next"]:
+            wrong_focus.update(buttons & combos)
         for node in combos:
             # read() contains dataset.testid, unlike the generated box
             # label for an unnamed hint. Only a recorded direct parent
@@ -445,6 +450,9 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                 or not missed.get(a, set()).isdisjoint(positive.get(b, ()))):
             return False
         inner = descendants.get(wrapper, set())
+        if (input_focus and not state["focused_next"] and a in buttons and b in combos
+                and (a in inner or b in inner)):
+            return False
         if a == wrapper and b in combos and panel["filter"] is not None and (
                 b in wrong_focus or d["details"][b][4] != panel["expanded"] or (inner & combos) - {b}):
             return False
@@ -462,6 +470,16 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         more = span({node} | below) - {node}
         for child in below:
             more.update(descendants.get(child, ()))
+        if nearest is not None:
+            # In one trial the *same* occurrence must be under the
+            # wrapper, above the input, and below every other named
+            # ancestor of that input. Also constrain placements tried
+            # for text overlap, not just edges forced by hit testing.
+            active = descendants[wrapper] & combos if input_focus else set()
+            if node == nearest:
+                more.update(active - {node})
+            elif node == wrapper or node in named and active & below:
+                more.add(nearest)
         if node not in siblings and more & siblings:
             more.update(siblings)
         # An ancestor outside a known subtree that reaches into
@@ -556,7 +574,13 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                     below.add(child)
                     earlier.setdefault(child, set()).add(node)
                     changed = True
-        for group in by_point.values():
+        groups = list(by_point.values())
+        if nearest is not None and input_focus:
+            # Ancestors of the same input form a single chain even if
+            # the input itself has no positive hit.
+            for item in descendants[wrapper] & combos:
+                groups.append({a for a, below in descendants.items() if item in below})
+        for group in groups:
             for a, b in combinations(group, 2):
                 if b in descendants.get(a, ()) or a in descendants.get(b, ()):
                     continue
@@ -584,16 +608,37 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     # Only complete queries can rule out another namesake. A focused
     # row or ancestor must fit in the same subtree as the active node,
     # including containment forced by a shared hit or an ordered span.
+    if nearest is not None or not panel:
+        return
     refs = {n for n in (*sequences["members"], *sequences["departments"]) if readings[n][0] == focused}
-    if panel and refs:
-        within = descendants[wrapper]
-        if panel["focus"] in ("inside", "input"):
-            inputs = within & combos if input_focus else ()
-            valid = any(can_nest(wrapper, n) and all(n == i or can_nest(n, i) for i in inputs)
-                        and (n in within or fits_text(wrapper, placement(wrapper, {n}))) for n in refs)
-        else:
-            valid = not refs <= within
-        require(valid, "conflicting-directory-focus")
+    if not refs:
+        return
+    within = descendants[wrapper]
+    if panel["focus"] not in ("inside", "input"):
+        require(not refs <= within, "conflicting-directory-focus")
+        return
+    inputs = within & combos if input_focus else set()
+    if refs & (inputs or within):
+        return  # The input itself, or an inside reference without a known active node.
+
+    class Impossible(Exception):
+        pass
+
+    def trial(valid, reason):
+        if not valid:
+            raise Impossible
+
+    # A failed placement must not stop the probe or constrain a later
+    # namesake. Reuse the same closure, once per eligible occurrence.
+    for node in refs:
+        if can_nest(wrapper, node) and all(can_nest(node, i) for i in inputs):
+            try:
+                tree_hits(state, wrapper, peer, within, direct, chains, ports, sequences, readings,
+                          {k: v.copy() for k, v in earlier.items()}, excluded, covered, buttons, trial, nearest=node)
+            except Impossible:
+                continue
+            return
+    require(False, "conflicting-directory-focus")
 
 
 def selected_members(members, surfaces, selected):
@@ -875,6 +920,11 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
     ports = {kind: {i for i in boxes if any(c[0] == kind for c in chains[i])} for kind in ("list", "panel")}
     ordered = [i for i, (box, _, _) in enumerate(controls)
                if named(box[0]) or box[0] == "next" and i not in assigned]
+    # The original controls form a prefix. Only there does "next"
+    # prove .btn-next. An appended hint can have that literal test id.
+    if ordered:
+        ordered = list(range(ordered[-1]+1))
+    buttons = {i for i in ordered if controls[i][0][0] == "next"}
     sequences, readings, bounds = query_nodes(state, controls, departments, members, groups, require)
     messages, alerts = sequences["messages"], sequences["alerts"]
     wrapper, peer, siblings, children, earlier = picker_bounds(
@@ -935,7 +985,7 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
                        for n in candidates) for node in alerts[forced[0]:forced[-1]+1])
 
     tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier,
-              excluded, covered, require)
+              excluded, covered, buttons, require)
 
 
 def directory_hints(state, controls, departments, members, require):

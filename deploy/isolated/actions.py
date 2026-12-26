@@ -73,11 +73,20 @@ def _compact_driver(source):
                for i in range(n.lineno+1, n.end_lineno+1)}
     # Only implicit continuations can lose their entire indentation.
     # Blank lines and line comments also emit NL outside a statement.
-    continued = {t.end[0]+1 for t in tokenize.generate_tokens(StringIO(source).readline)
-                 if t.type == tokenize.NL and t.line.strip() and not t.line.lstrip().startswith("#")}
+    continued, commas = set(), {}
+    formatted = {n.lineno for n in ast.walk(tree) if isinstance(n, ast.JoinedStr)}
+    for t in tokenize.generate_tokens(StringIO(source).readline):
+        if t.type == tokenize.NL and t.line.strip() and not t.line.lstrip().startswith("#"):
+            continued.add(t.end[0]+1)
+        # Only Python separators, never a comma in a literal or an
+        # f-string debug expression. Apply offsets from right to left.
+        if t.type == tokenize.OP and t.string == "," and t.end[0] not in formatted:
+            commas.setdefault(t.end[0], []).append(t.end[1])
     lines = source.splitlines(keepends=True)
     for i, line in enumerate(lines, 1):
         if i not in literal:
+            for end in reversed(commas.get(i, ())):
+                line = line[:end]+line[end:].lstrip(" ")
             code = line.lstrip(" ")
             indent = 0 if i in continued else (len(line)-len(code))//4
             lines[i-1] = "\n" if code.startswith("#") else " "*indent+code

@@ -675,6 +675,11 @@ class Observed(unit.Offline):
         self.assertLess(len(numbered.encode()), 128*1024)
         compile(numbered, "<isolated-directory>", "exec")
 
+    def test_driver_compaction_preserves_literal_commas_and_debug_expressions(self):
+        source = 'x, y = "a, b", """c, d\ne, f"""\nvalue = f"{(x, y)=}"\n'
+        self.assertEqual(actions._compact_driver(source),
+                         'x,y = "a, b","""c, d\ne, f"""\nvalue = f"{(x, y)=}"\n')
+
     def test_plain_api_and_real_page_roles(self):
         for n in (1, 2, 11, 12, 24, 210):
             with self.subTest(n=n):
