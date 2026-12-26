@@ -724,12 +724,25 @@ def refusal(parts, status):
         return code
 
 
-def send_evidence(raw, binding, known=None):
+def send_evidence(raw, binding, known=None, *, copies=()):
     """Preserve each independent fact before deciding whether the command succeeded."""
     prior = tuple(known or ())
     parts, commands, messages, supported = send_layers(raw)
     facts, conflicts = mail_facts(messages, commands)
     signals, invalid, mixed = delivery_signals((*commands, *messages), facts, prior)
+    if copies:
+        # Compare every attributable copy as one sender observation. Only
+        # the current reply can supply a required field or prove success.
+        # A previous malformed reply may constrain it without having to
+        # parse as a success itself (e.g. explicit null vs absent status).
+        all_commands, all_messages = list(commands), list(messages)
+        for old_commands, old_messages in copies:
+            all_commands.extend(old_commands)
+            all_messages.extend(old_messages)
+        combined, disputed = mail_facts(all_messages, all_commands)
+        conflicts.update(disputed)
+        signals, _, contrary = delivery_signals((*all_commands, *all_messages), combined, prior)
+        mixed |= contrary
     # Only documented request fields can authorize a lookup. An inconsistent
     # echo anywhere on this command invalidates that lookup as well.
     echo = facts.get("request")
@@ -760,15 +773,15 @@ def send_evidence(raw, binding, known=None):
     return parts, messages, supported, details
 
 
-def send_result(reply, *, mapped=False, binding=None, known=None):
+def send_result(reply, *, mapped=False, binding=None, known=None, copies=()):
     code = getattr(reply, "returncode", None)
     return send_bytes(reply.stdout, mapped=mapped, failed=code != 0 if type(code) is int else None,
-                      binding=binding, known=known)
+                      binding=binding, known=known, copies=copies)
 
 
-def send_bytes(raw, *, mapped, failed=False, binding=None, known=None):
+def send_bytes(raw, *, mapped, failed=False, binding=None, known=None, copies=()):
     """Check the command bytes, including those retained under an earlier successful exit."""
-    parts, messages, supported, details = send_evidence(raw, binding, known)
+    parts, messages, supported, details = send_evidence(raw, binding, known, copies=copies)
     require(parts and not details.get("conflict") and not details.get("invalid_delivery")
             and not details.get("delivery_conflict") and type(failed) is bool, "goal-notice-unknown", **details)
     body, result = parts[:2]

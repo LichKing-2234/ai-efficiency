@@ -7,6 +7,7 @@ from unittest.mock import patch
 import test_delivery_goal_handover as transfer
 import test_delivery_goal_ports as ports
 import test_delivery_goal_route as routes
+import test_delivery_goal_segment as segment
 from test_delivery_goal_closing import fixture
 from delivery import goal, goal_native as native, goal_route as route, orca
 from delivery.common import Blocked
@@ -16,7 +17,340 @@ from delivery.flow import frame, wire
 STAMP = routes.second(routes.START)
 
 
+def lost(f, role="owner", *, prefix=b""):
+    f.h.accept()
+    if role == "origin":
+        f.g.check(900200)
+        with f.as_role("owner"):
+            f.read("owner")
+            f.watch().handle(f.rows["owner"]["id"])
+
+    def timeout(ctx, name, args, **kw):
+        reply = f.invoke(ctx, name, args, **kw)
+        if args[1] != "send":
+            return reply
+        if not prefix:
+            raise subprocess.TimeoutExpired("send", 1)
+        f.assertTrue(reply.stdout.startswith(prefix))
+        raise Blocked("native-read-unavailable", **kw["timeout_evidence"](prefix))
+
+    with patch.object(orca, "invoke", side_effect=timeout):
+        key, = f.g.check(900200 if role == "owner" else 1800200)["unresolved"]
+    return key, f.g.events("issue")[-1]
+
+
 class DeliverySignals(unittest.TestCase):
+    def test_limited_seen_return_moves_the_cursor_but_cannot_settle_an_issue(self):
+        with fixture(segment.Limited) as f:
+            f.build()
+            f.accept()
+            f.review(900200, "owner")
+            with patch.object(f.r, "reply", side_effect=subprocess.TimeoutExpired("send", 1)):
+                key, = f.g.check(900200)["unresolved"]
+            attempt, = f.g.events("issue")
+            f.r.record(attempt, f.r.results["owner"])
+            before = f.watch().segment_status()["cursor"]
+            write = goal.append
+
+            def stop(log, action, data, **kw):
+                if action == "receipt":
+                    raise InterruptedError
+                write(log, action, data, **kw)
+
+            with patch.object(goal, "append", side_effect=stop), self.assertRaises(InterruptedError):
+                f.watch().recover(key)
+            with f.watch().journal(readonly=True) as log:
+                self.assertNotIn(key, goal.accounted(log))
+                self.assertEqual(log.events[-1]["action"], "return-seen")
+                cursor = goal.fingerprint(log.events[-1])
+            self.assertNotEqual(cursor, before)
+            state = f.g.check(900201)
+            self.assertEqual((state["segment"]["cursor"], state["unresolved"]), (cursor, [key]))
+            self.assertEqual(f.g.events("check")[-1]["state"]["unresolved"], [key])
+            self.assertFalse(f.watch().recover(key)["duplicate"])
+            self.assertFalse(f.g.check(1800200)["issued"])
+            f.review(1800201, "origin")
+            self.assertEqual(f.g.check(1800201)["issued"], ["origin"])
+            self.assertEqual(len(f.g.sent), 2)
+
+    def test_direct_send_survives_an_interrupted_write_without_a_different_return(self):
+        with fixture(routes.Routed) as f:
+            f.h.accept()
+            write = goal.append
+
+            def interrupted(log, action, data, **kw):
+                write(log, action, data, **kw)
+                if action == "return-seen":
+                    raise InterruptedError
+
+            with patch.object(goal, "append", side_effect=interrupted), self.assertRaises(InterruptedError):
+                f.g.check(900200)
+            issued, = f.g.events("issue")
+            key = issued["key"]
+            self.assertEqual(f.g.check(1800200)["unresolved"], [key])
+            self.assertFalse(f.g.events("unknown") or f.g.events("receipt"))
+            self.assertNotIn("request-show", f.calls)
+            saved = f.results["owner"]
+            f.record(issued, wire(dict(frame(saved), queued=True)))
+            with self.assertRaises(Blocked):
+                f.watch().recover(key)
+            f.record(issued, saved)
+            self.assertFalse(f.watch().recover(key)["duplicate"])
+            self.assertEqual(len(f.g.events("return-seen")), 1)
+            self.assertEqual(len(f.g.sent), 1)
+
+    def test_sender_copies_share_facts_but_cannot_lend_each_other_required_fields(self):
+        for earlier, later, expected in (
+                (dict(ok=False), {}, None), (dict(status="failed"), {}, None),
+                (dict(status="sent"), dict(status="accepted"), None),
+                (dict(accepted=False), {}, None), (dict(refused=True), {}, None),
+                (dict(rejected=True), dict(refused=False), None),
+                (dict(error=dict(code="denied")), {}, None),
+                (dict(replayed=True), {}, None), (dict(replayed=0), {}, None),
+                (dict(delivered_at=STAMP), {}, None), (dict(delivered=True), {}, None),
+                (dict(queued=True), dict(queued=False), None),
+                (dict(queued=1), dict(queued=True), None),
+                (dict(delivery_contract=None), {}, None), (dict(requestId="req_other"), {}, None),
+                (dict(id="msg_other"), {}, None), (dict(created_at=STAMP), {}, None),
+                (dict(error=None, delivered=False), dict(status="accepted"), False),
+                (dict(status="queued"), {}, True), (dict(queued=True), dict(status="accepted"), True)):
+            with self.subTest(earlier=earlier, later=later), fixture(routes.Routed) as f:
+                key, attempt = lost(f, prefix=b'{"')
+                first = frame(f.results["owner"])
+                del first["ok"]  # A comparable copy, never a successful command.
+                first["result"]["mutation"] = {}
+                first["result"]["message"].update(earlier)
+                f.record(attempt, wire(first))
+                for _ in range(2):
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                self.assertEqual(len(f.g.events("unknown")), 2)
+                saved = f.results["owner"]
+                f.record(attempt, wire(dict(frame(saved), mutation=later)))
+                if expected is None:
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    f.record(attempt, saved)
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    self.assertFalse(f.g.events("receipt"))
+                    self.assertEqual(f.g.check(1800200)["unresolved"], [key])
+                else:
+                    self.assertIs(f.watch().recover(key)["queued"], expected)
+                    self.assertEqual(f.g.check(900201)["notices"][key]["status"],
+                                     "queued" if expected else "accepted")
+                    with f.as_role("owner"):
+                        self.assertFalse(f.read("owner")["duplicate"])
+                self.assertEqual(len(f.g.sent), 1)
+                self.assertNotIn("request-show", f.calls)
+
+    def test_return_switch_during_a_native_read_is_not_a_receipt(self):
+        for stage in ("recover", "receive", "handle"):
+            with self.subTest(stage=stage), fixture(routes.Routed) as f:
+                key, attempt = lost(f)
+                packet = frame(f.results["owner"])
+                packet["result"]["status"] = "accepted"
+                original = wire(packet)
+                f.record(attempt, original)
+                packet["result"]["status"] = None
+                if stage != "recover":
+                    f.watch().recover(key)
+                if stage == "handle":
+                    with f.as_role("owner"):
+                        f.read("owner")
+                reads = 0
+
+                def replace(ctx, name, args, **kw):
+                    nonlocal reads
+                    if args[1] == ("dispatch-show" if stage == "recover" else "run-current"):
+                        reads += 1
+                        if reads == 2:
+                            f.record(attempt, wire(packet))
+                    return f.invoke(ctx, name, args, **kw)
+
+                with patch.object(orca, "invoke", side_effect=replace), self.assertRaises(Blocked):
+                    if stage == "recover":
+                        f.watch().recover(key)
+                    else:
+                        with f.as_role("owner"):
+                            if stage == "receive":
+                                f.read("owner")
+                            else:
+                                f.watch().handle(f.rows["owner"]["id"])
+                self.assertEqual(reads, 2)
+                self.assertFalse(f.g.events(dict(recover="receipt", receive="received", handle="handled")[stage]))
+                with self.assertRaises(Blocked):
+                    f.watch().recover(key)
+                f.record(attempt, original)
+                self.assertEqual(f.g.check(1800200)["unresolved"], [key])
+                self.assertEqual(len(f.g.sent), 1)
+
+    def test_last_identity_read_can_interrupt_but_not_replace_a_verified_return(self):
+        for changed in ("same", "conflict", "supplement"):
+            with self.subTest(changed=changed), fixture(routes.Routed) as f:
+                key, attempt = lost(f, prefix=b'{"ok":')
+                packet = frame(f.results["owner"])
+                if changed != "supplement":
+                    packet["result"]["status"] = "accepted"
+                f.record(attempt, wire(packet))
+                reads = 0
+
+                def interrupted(ctx, name, args, **kw):
+                    nonlocal reads
+                    if args[1] == "dispatch-show":
+                        reads += 1
+                        if reads == 2:
+                            raise SystemExit
+                    return f.invoke(ctx, name, args, **kw)
+
+                with patch.object(orca, "invoke", side_effect=interrupted), self.assertRaises(SystemExit):
+                    f.watch().recover(key)
+                self.assertFalse(f.g.events("receipt"))
+                if changed != "same":
+                    # Even a compatible but substituted full stdout can
+                    # constrain the next one, without replacing our pin.
+                    for status in (("accepted", None) if changed == "supplement" else ("queued",)):
+                        packet["result"]["status"] = status
+                        f.record(attempt, wire(packet))
+                        with self.assertRaises(Blocked):
+                            f.watch().recover(key)
+                    f.record(attempt, f.results["owner"])
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                else:
+                    self.assertFalse(f.watch().recover(key)["duplicate"])
+                state = f.g.check(1800200)
+                self.assertEqual(state["unresolved"], [] if changed == "same" else [key])
+                self.assertEqual(len(f.g.sent), 2 if changed == "same" else 1)
+
+    def test_a_later_lookup_cannot_replace_a_bound_return(self):
+        for change in ("when", "missing", "reversed", "unrelated"):
+            with self.subTest(change=change), fixture(routes.Routed) as f:
+                key, attempt = lost(f)
+                saved = frame(f.results["owner"])
+                first = frame(f.results["owner"])
+                first["result"]["status"] = None
+                if change in ("reversed", "unrelated"):
+                    saved["result"]["status"] = "accepted"
+                    f.record(attempt, wire(saved))
+                    f.watch().recover(key)
+                    if change == "unrelated":
+                        first["result"]["message"]["body"] = "another question"
+                else:
+                    f.record(attempt, wire(first))
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                f.g.now += 1
+                if change == "when":
+                    f.record(attempt, wire(first), at=f.g.now)
+                elif change == "missing":
+                    # A temporary gap must not discard the next attributable observation.
+                    (f.g.root / "proofs" / goal.sha256(wire(first))[7:]).unlink()
+                    other = frame(f.results["owner"])
+                    other["status"] = "sent"
+                    f.record(attempt, wire(other))
+                else:
+                    f.record(attempt, wire(first))
+                with self.assertRaises(Blocked):
+                    f.watch().recover(key)
+                f.h.proof(wire(first))
+                f.record(attempt, wire(saved))
+                if change == "unrelated":
+                    self.assertTrue(f.watch().recover(key)["duplicate"])
+                    self.assertEqual(f.g.check(1800200)["issued"], ["origin"])
+                    continue
+                with self.assertRaises(Blocked):
+                    f.watch().recover(key)
+                state = f.g.check(1800200)
+                self.assertEqual((state["unresolved"], state["issued"], len(f.g.sent)), ([key], [], 1))
+
+    def test_lost_send_compares_the_same_observation_across_reopens(self):
+        for n, role in enumerate(("owner", "origin"), 1):
+            for first, second, conflict in (
+                    (dict(ok=True, status=None), "accepted", True),
+                    (dict(ok=False, status="failed"), "accepted", True),
+                    (dict(ok=True, status=None), None, False)):
+                with self.subTest(role=role, first=first, second=second), fixture(routes.Routed) as f:
+                    key, attempt = lost(f, role)
+                    tick = 900000 * n + 200
+                    packet = frame(f.results[role])
+                    packet["ok"] = first["ok"]
+                    packet["result"]["status"] = first["status"]
+                    f.record(attempt, wire(packet))
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    packet = frame(f.results[role])
+                    if second is not None:
+                        packet["result"]["status"] = second
+                    f.record(attempt, wire(packet))
+                    for duplicate in (False, True):
+                        if conflict:
+                            with self.assertRaises(Blocked):
+                                f.watch().recover(key)
+                        else:
+                            self.assertIs(f.watch().recover(key)["duplicate"], duplicate)
+                        with f.as_role(role):
+                            mid = f.rows[role]["id"]
+                            if conflict:
+                                with self.assertRaises(Blocked):
+                                    f.read(role)
+                                with self.assertRaises(Blocked):
+                                    f.watch().handle(mid)
+                            else:
+                                self.assertIs(f.read(role)["duplicate"], duplicate)
+                                self.assertIs(f.watch().handle(mid)["duplicate"], duplicate)
+                    for at in ((1800199, 1800200) if n == 1 else (tick + 1, tick + 2)):
+                        state = f.g.check(at)
+                        self.assertEqual(state["unresolved"], [key] if conflict else [])
+                        self.assertEqual(state["issued"], ["origin"] if not conflict and at == 1800200 else [])
+                    self.assertEqual(len(f.g.sent), n if conflict else 2)
+                    self.assertEqual(len(f.g.events("handled")), n - int(conflict))
+                    self.assertNotIn("request-show", f.calls)
+
+    def test_recovered_receipt_still_depends_on_its_earlier_send_originals(self):
+        for stage in ("receipt", "received", "handled"):
+            with self.subTest(stage=stage), fixture(routes.Routed) as f:
+                key, attempt = lost(f)
+                saved = f.results["owner"]
+                packet = frame(saved)
+                packet["result"]["status"] = None
+                early = wire(packet)
+                f.record(attempt, early)
+                with self.assertRaises(Blocked):
+                    f.watch().recover(key)
+                f.record(attempt, saved)
+                self.assertFalse(f.watch().recover(key)["duplicate"])
+                mid = f.rows["owner"]["id"]
+                with f.as_role("owner"):
+                    if stage != "receipt":
+                        f.read("owner")
+                    if stage == "handled":
+                        f.watch().handle(mid)
+                receipt = f.g.events("receipt")
+                path = f.g.root / "proofs" / goal.sha256(early)[7:]
+                path.unlink()
+                with self.assertRaises(Blocked):
+                    f.watch().recover(key)
+                with f.as_role("owner"):
+                    if stage == "handled":
+                        self.assertTrue(f.read("owner")["duplicate"])
+                        self.assertTrue(f.watch().handle(mid)["duplicate"])
+                    else:
+                        with self.assertRaises(Blocked):
+                            f.read("owner")
+                        with self.assertRaises(Blocked):
+                            f.watch().handle(mid)
+                state = f.g.check(1800200)
+                self.assertEqual((state["unresolved"], state["issued"]), ([key], []))
+                self.assertEqual(f.g.events("receipt"), receipt)
+                f.h.proof(early)
+                self.assertTrue(f.watch().recover(key)["duplicate"])
+                with f.as_role("owner"):
+                    self.assertIs(f.read("owner")["duplicate"], stage != "receipt")
+                    self.assertIs(f.watch().handle(mid)["duplicate"], stage == "handled")
+                self.assertEqual(f.g.check(1800201)["issued"], ["origin"])
+                self.assertEqual(len(f.g.sent), 2)
+
     def test_each_command_and_its_direct_message_observe_the_same_delivery(self):
         data = dict(ok=True, mutation={}, result=dict(message=dict(id="msg_one"),
                                                      mutation=dict(requestId="req_one", replayed=False)),
@@ -183,10 +517,7 @@ class DeliverySignals(unittest.TestCase):
     def test_lost_return_compares_all_identified_copies_before_recovery(self):
         for case in ("missing", "moved", "mixed", "contrary", "incomplete-primary"):
             with self.subTest(case=case), fixture(routes.Routed) as f:
-                f.h.accept()
-                with patch.object(f, "reply", side_effect=subprocess.TimeoutExpired("send", 1)):
-                    key, = f.g.check(900200)["unresolved"]
-                attempt, = f.g.events("issue")
+                key, attempt = lost(f)
                 packet = frame(f.results["owner"])
                 data = packet["result"]
                 data["status"] = None
@@ -316,3 +647,5 @@ class DeliverySignals(unittest.TestCase):
                         self.assertEqual(again["issued"], [] if mode == "original" and case == "mixed" else ["origin"])
                         self.assertFalse(g.check(1800201)["issued"])
                         self.assertEqual(len(g.sent), len(again["issued"]) + 1)
+                        self.assertFalse(g.events("return-seen"))
+                        self.assertEqual(g.events("check")[-1]["state"]["unresolved"], again["unresolved"])

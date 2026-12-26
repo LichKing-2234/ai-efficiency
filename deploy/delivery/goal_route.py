@@ -204,9 +204,9 @@ def original_message(raw, accepted):
     return row
 
 
-def result(c, attempt, reply, submitted, at, *, known=None):
+def result(c, attempt, reply, submitted, at, *, known=None, copies=()):
     """A full send response proves at most acceptance, never the recipient's own observation."""
-    accepted = native.send_result(reply, mapped=True, binding=(c, attempt), known=known)
+    accepted = native.send_result(reply, mapped=True, binding=(c, attempt), known=known, copies=copies)
     try:
         row = original_message(reply.stdout, accepted)
         require(submitted is not None, "goal-notice-unknown")
@@ -219,12 +219,12 @@ def result(c, attempt, reply, submitted, at, *, known=None):
     except (Blocked, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         # A missing primary field invalidates the proof, not the independent
         # facts visible on this attempt. Keep the same comparison as on timeout.
-        _, _, _, details = native.send_evidence(reply.stdout, (c, attempt), known)
+        _, _, _, details = native.send_evidence(reply.stdout, (c, attempt), known, copies=copies)
         raise Blocked("goal-notice-unknown", **details) from None
 
 
-def original(ctx, attempt, record, submitted, clock, verify, *, known=()):
-    """Recheck the exact original send process result, never a replay or request status."""
+def return_source(ctx, attempt, record, submitted, clock, verify, known):
+    """Authenticate a candidate source before comparing it with other custody lookups."""
     fields(record, "anchor attempt at returncode proof")
     require(record["anchor"] == ctx.anchor and record["attempt"] == fingerprint(attempt)
             and type(record["at"]) is int and submitted <= record["at"] <= clock()
@@ -233,7 +233,6 @@ def original(ctx, attempt, record, submitted, clock, verify, *, known=()):
     raw = verify(ctx, record)
     for old in known:
         if "custody" in old:
-            # A failed lookup is comparison evidence, not the send process.
             continue
         # Only a timeout can yield a prefix. All completed calls pin the
         # full byte digest, including prior versions without a length.
@@ -242,8 +241,36 @@ def original(ctx, attempt, record, submitted, clock, verify, *, known=()):
                 and (old.get("empty") or old.get("source") in (None, sha256(raw[:size])))
                 and old.get("observed", record["at"]) == record["at"]
                 and old.get("returncode", 0) == record["returncode"], "conflicting-goal-receipt")
+    return raw
+
+
+def compare_return(ctx, attempt, record, submitted, raw, verify, known):
+    """Each comparable attachment belongs to this one send, including its observation time."""
+    copies, custody = [], sha256(wire(record))
+    for old in known:
+        if "custody" not in old:
+            continue
+        require(type(old["returncode"]) is int and old["returncode"] == record["returncode"],
+                "wrong-goal-send-proof")
+        # Re-open the exact source even for older, lossy summaries. The
+        # record was a canonical frame, so all five fields can be verified.
+        previous = dict(record, at=old["observed"], proof=old["source"])
+        require(sha256(wire(previous)) == old["custody"], "wrong-goal-send-proof")
+        if old["custody"] == custody:
+            continue
+        require(old["observed"] == record["at"], "conflicting-goal-receipt", delivery_conflict=True)
+        _, commands, messages, _ = native.send_layers(verify(ctx, previous))
+        require(any(native.matches_notice(ctx.config, attempt, row, complete=True) for row in messages),
+                "wrong-goal-send-proof")
+        copies.append((commands, messages))
     reply = SimpleNamespace(returncode=record["returncode"], stdout=raw)
-    return result(ctx.config, attempt, reply, submitted, record["at"], known=known)
+    return result(ctx.config, attempt, reply, submitted, record["at"], known=known, copies=copies)
+
+
+def original(ctx, attempt, record, submitted, clock, verify, *, known=()):
+    """Recheck the exact original send process result, never a replay or request status."""
+    raw = return_source(ctx, attempt, record, submitted, clock, verify, known)
+    return compare_return(ctx, attempt, record, submitted, raw, verify, known)
 
 
 def _checked_send(ctx, row, source, verify):

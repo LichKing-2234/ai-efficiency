@@ -11,8 +11,8 @@ from .flow import frame, wire
 
 BOUNDARY_PROOFS = "lineage exclusive intents queue returns work waits decisions closures revocations"
 CURRENT_PROOFS = "permission coverage exclusive"
-CHANGES = {"facts", "issue", "submitted", "suppressed", "unknown", "rejected", "receipt", "received", "handled",
-           "request-status", "segment-input", "segment-reconciled", "dispatch-conflict"}
+CHANGES = {"facts", "issue", "submitted", "return-seen", "suppressed", "unknown", "rejected", "receipt", "received",
+           "handled", "request-status", "segment-input", "segment-reconciled", "dispatch-conflict"}
 
 
 def manifest(c, root, batch, *, at, until, proof, boundary):
