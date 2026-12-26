@@ -1,4 +1,5 @@
 """Evidence completeness only. Whether the observed behavior is correct belongs to the oracle."""
+import json
 from urllib.parse import parse_qs, urlencode
 
 from delivery.common import Blocked, canonical, decode, digest, fingerprint, require, sha256
@@ -6,10 +7,11 @@ from delivery.common import Blocked, canonical, decode, digest, fingerprint, req
 from .browser import application_path, deployed_asset, permit_put, race_path, tracked_query
 from .matrix import READS, WRITES, parameters
 from .probe import (BASE, CANDIDATES, CONFIGS, HTTP_CLOCK, LEGACY, ME, NOTIFY, OPTIONS, READY, VERSION, Catalog,
-                    Directory, body_fact, browser_reply, compact_db, config_data, option_data)
+                    Directory, body_fact, browser_reply, compact_db, config_data, disabled_notice, option_data)
 from .relay import reply_body
 
 
+DIRECT_LIMIT = 4 * 1024 * 1024  # probe.call reads one extra byte before emitting any response.
 _BODY = {"size", "sha", "body"}
 _BROWSER_PAYLOAD = {
     "alter": _BODY | {"index", "status", "kind_name", "diagnostic"},
@@ -205,23 +207,96 @@ def _network_error(row, events, requests, linked, aborted, complete):
     prior["network"] = row
 
 
-def _direct_reply(row, request, business, complete):
+def returned_calls(events):
+    """Synchronous reads known to have passed json.loads, even on an interrupted trace."""
+    if "failure" not in events[-2] or events[-2]["event"] != "error":
+        return None  # Normal completion requires all of them.
+    # browser() may log a second error and drain callbacks. Session.run()
+    # can restore a source in finally. Neither proves the failed call returned.
+    progress, returned = False, set()
+    probe = events[0].get("probe", "")
+    for row in reversed(events):
+        kind = row["event"]
+        if kind in ("network-check", "identity", "principal", "notification", "context", "navigate",
+                    "action", "view", "location", "closed", "refresh", "login-intent") or (
+                kind == "database-request" and row.get("operation") != "restore"):
+            progress = True
+        elif kind == "alter" and type(row.get("diagnostic")) is int:
+            returned.add(row["diagnostic"])
+        elif kind == "service" and row.get("channel") in ("api", "relay"):
+            # An independent diagnostic runs inside a held route. Only its
+            # own transformation proves that it resumed, not the main action.
+            if (type(probe) is str and probe.startswith("browser.") and probe != "browser.deny"
+                    and type(row.get("path")) is str and row["path"].split("?")[0] == CANDIDATES):
+                continue
+            if progress:
+                returned.add(row["seq"])
+            progress = True
+    return returned
+
+
+def direct_sizes(events, end, parsed):
+    """Possible raw lengths of a synchronous response ending at 1-based seq end."""
+    request, reply, following = events[end-2:end+1]
+    path = request["path"]
+    minimum = int(parsed)  # Even a scalar JSON value needs a byte.
+    if path == ME and following["event"] == "principal":
+        role, user = following.get("role"), following.get("user")
+        require(reply["status"] == 200 and role in ("admin", "user") and type(user) is int,
+                "wrong-directory-actor")
+        # account() inserts the same ASCII dataset key in both strings.
+        name = Directory(None).account("admin" if role == "admin" else "a")
+        data = dict(username=name, email=name+"@example.com", role=role, id=user)
+        dataset = events[0].get("dataset")
+        require(type(dataset) is str, "wrong-directory-actor")
+        minimum = len(canonical(dict(data=data))) + 2 * len(dataset)
+    if path == NOTIFY and following["event"] == "notification":
+        require(reply["status"] == 200 and following.get("request") == request["seq"],
+                "wrong-notification-read")
+        encoded = canonical(dict(code=200, data=following.get("settings")))
+        try:
+            disabled_notice(encoded)
+        except (KeyError, TypeError, RuntimeError):
+            raise Blocked("wrong-notification-read") from None
+        minimum = len(encoded)
+    # The loopback forwarder strips transfer framing. HTTPConnection reads
+    # no payload for these statuses, even if a length header was present.
+    maximum = 0 if reply["status"] in (204, 304) else DIRECT_LIMIT
+    if "size" in reply:
+        size = reply["size"]
+        require(type(size) is int and minimum <= size <= maximum, "wrong-direct-size")
+        return range(size, size+1)
+    return range(minimum, maximum+1)
+
+
+def _direct_reply(row, request, raw, events, parsed, numbered):
     """probe.call emits one synchronous inline response. Session bodies stay private."""
     keys = {"event", "seq", "us", "request", "status"}
     relay = request["channel"] == "relay"
-    if relay or business or request["path"] == NOTIFY:
+    if request["path"] not in (ME, BASE + "/auth/login"):
         keys.update(("size", "sha"))
-    if business:
+    if raw is not None:
         keys.add("body")
     require(row["event"] == "response" and row.keys() == keys
             and row["seq"] == request["seq"] + 1, "wrong-direct-response")
-    if relay:
-        require(type(row["size"]) is int and row["size"] >= 0 and digest(row["sha"]), "wrong-relay-response")
-        if complete or row["status"] == 200:
-            fact = body_fact("/health", reply_body(200))
-            require(row["status"] == 200 and all(row[k] == v for k, v in fact.items()), "wrong-relay-response")
-    if request["path"] == NOTIFY:
-        require(type(row["size"]) is int and row["size"] > 0 and digest(row["sha"]), "wrong-notification-read")
+    direct_sizes(events, row["seq"], parsed)
+    if "size" in row and raw is None:
+        require((row["size"] == 0) == (digest(row["sha"]) == sha256(b"")), "wrong-direct-size")
+    if parsed and numbered:
+        if request["path"] == NOTIFY and row["status"] == 200:
+            require(events[row["seq"]]["event"] == "notification", "wrong-notification-read")
+        if request["path"] == ME:
+            require(row["status"] == 200 and events[row["seq"]]["event"] == "principal", "wrong-directory-actor")
+    if raw is not None and parsed:
+        # Match json.loads(raw), including JSON whitespace and byte encodings.
+        # The stricter event decoder and the browser callback have different inputs.
+        try:
+            json.loads(raw)
+        except (ValueError, RecursionError):
+            raise Blocked("invalid-direct-json") from None
+    if relay and (parsed or row["status"] == 200):
+        fact = body_fact("/health", reply_body(200))
+        require(row["status"] == 200 and all(row[k] == v for k, v in fact.items()), "wrong-relay-response")
 
 
 def _close(events, probe, complete):
@@ -249,6 +324,7 @@ def _requests(events, params, result):
     requests, responses, linked = {}, {}, {}
     probe = events[0]["probe"]
     complete = "failure" not in result
+    returned = returned_calls(events) if not complete else None
     if not complete:
         require(type(result["failure"]) is str and result["failure"] and events[-2]["event"] == "error"
                 and events[-2].keys() == {"seq", "us", "event", "failure"}
@@ -294,6 +370,7 @@ def _requests(events, params, result):
         require(event not in prior, "duplicate-probe-response")
         if event in ("response", "upstream", "alter", "write-upstream", "put-response", "source-upstream"):
             require(type(row.get("status")) is int and 200 <= row["status"] <= 599, "invalid-probe-status")
+        raw = None
         business = request["path"].split("?")[0] in (OPTIONS, CONFIGS, CANDIDATES, LEGACY, READY, VERSION)
         if "body" in _BROWSER_PAYLOAD.get(event, ()) or (
                 event == "response" and business and request["channel"] == "api"):
@@ -306,7 +383,7 @@ def _requests(events, params, result):
         if request["channel"] == "browser":
             _browser_event(row, request, prior, controlled_path, params)
         else:
-            _direct_reply(row, request, business, complete)
+            _direct_reply(row, request, raw, events, returned is None or rid in returned, "number" in params)
         prior[event] = row
         if event == "response":
             responses[rid] = row

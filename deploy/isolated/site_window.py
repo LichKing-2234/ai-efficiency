@@ -8,7 +8,7 @@ from delivery.flow import frame
 
 from . import probe, relay
 from .browser import deployed_asset
-from .evidence import check_http_clock
+from .evidence import DIRECT_LIMIT, check_http_clock, direct_sizes, returned_calls
 from .resources import script
 
 
@@ -83,14 +83,23 @@ def startup(lines, site, end):
     header = fields(lines[0][1], "event at_ns site slot")
     require(header["event"] == "open" and header["slot"] == "promoted" and header["site"] == site,
             "wrong-site-ingress")
+    # relay.serve writes both accounts in this order. login() must extract a
+    # token field, then the exact role and address. No token value is retained.
+    setup = []
+    for role in ("admin", "user"):
+        identity = dict(role=role, email=relay.account(role, site)+"@example.com")
+        setup.extend([("POST", relay.route(relay.LOGIN), dict(tokens=dict(access_token=0))),
+                      ("GET", relay.route(probe.ME), identity)])
     login = []
     for _, r, reply in exchanges(lines[1:], header["at_ns"], end):
+        require(reply is None or reply["sha"] is reply["encoding"] is None, "wrong-site-response")
         if r["method"] == "GET" and r["target"] in (relay.route(probe.BASE+"/health/live"), relay.route(probe.READY)):
             continue
         require(reply and reply["status"] == 200, "wrong-site-setup")
-        login.append((r["method"], r["target"]))
-    require(login == [("POST", relay.route(relay.LOGIN)), ("GET", relay.route(probe.ME))]*2,
-            "wrong-site-setup")
+        login.append((r["method"], r["target"], reply["size"]))
+    require(len(login) == len(setup) and all(
+        method == verb and target == route and len(canonical(dict(data=data))) <= size <= DIRECT_LIMIT
+        for (method, target, size), (verb, route, data) in zip(login, setup)), "wrong-site-setup")
 
 
 def _assign(calls, receipts, *, reverse=False):
@@ -101,7 +110,7 @@ def _assign(calls, receipts, *, reverse=False):
         receipts = [(-stamp, token, size, offset) for stamp, token, size, offset in reversed(receipts)]
     openings = sorted(calls, reverse=True)
     deadlines = sorted(((end, rid) for _, end, _, _, rid in calls), reverse=True)
-    ready, paired = defaultdict(list), {}
+    ready, paired, inline = defaultdict(list), {}, None
     for stamp, token, size, offset in receipts:
         while deadlines and deadlines[-1][1] in paired:
             deadlines.pop()
@@ -111,14 +120,18 @@ def _assign(calls, receipts, *, reverse=False):
         # the journal. A later call cannot open across an unmatched end.
         while openings and openings[-1][0][0] <= stamp and openings[-1][0] < limit:
             _, end, key, wanted, rid = openings.pop()
-            heappush(ready[key, wanted], (end, rid))
-        # Take the earliest closing compatible interval. An overlapping
-        # browser call can take a later receipt, never the converse if its
-        # window would expire. Direct calls run synchronously inside any
-        # overlapping browser interval and can also require a raw size.
-        choices = [ready[token, k] for k in (None, size) if ready[token, k]]
-        require(choices, "wrong-site-receive")
-        _, rid = heappop(min(choices, key=lambda q: q[0]))
+            if wanted is None:
+                heappush(ready[key], (end, rid))
+            else:
+                # Adjacent service/response events leave room for at most
+                # one open direct read, nested inside any overlapping page call.
+                require(inline is None, "wrong-site-read-order")
+                inline = (key, wanted, rid)
+        if inline and inline[0] == token and size in inline[1]:
+            rid, inline = inline[2], None
+        else:
+            require(ready[token], "wrong-site-receive")
+            _, rid = heappop(ready[token])
         paired[rid] = offset
     return paired
 
@@ -147,6 +160,7 @@ def link(lines, events, start, end):
         actual.append((request["at_ns"], token, reply["size"], offset))
 
     calls, direct = [], set()
+    returned = returned_calls(events)
     linked = defaultdict(dict)
     for i, e in enumerate(events, 1):
         kind = e["event"]
@@ -168,7 +182,7 @@ def link(lines, events, start, end):
             require(finish == rid + 1, "wrong-site-read-order")
             direct.add(rid)
             target = relay.route(r["path"])
-            size = reply.get("size")
+            size = direct_sizes(events, finish, returned is None or rid in returned)
             sample = reply
         else:
             require(r["channel"] == "browser", "wrong-site-route")

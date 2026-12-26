@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import test_delivery_isolated as unit
 import test_delivery_isolated_intake as supplied
 from test_delivery_isolated_business import definition, synthetic_entry, synthetic_packet
-from test_delivery_isolated_observations import Stream, VERSION, raw, settings
+from test_delivery_isolated_observations import Stream, VERSION, fixture_reply, raw, settings
 from test_delivery_isolated_prepare import temporary
 from delivery import assurance, peers, workflow
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
@@ -103,9 +103,11 @@ class Guest:
         test.addCleanup(self.audit_log.tail.close)
         test.addCleanup(self.audit_log.traffic.close)
         self.call("GET", probe.READY, response())
-        for _ in range(2):
-            self.call("POST", relay.LOGIN, response())
-            self.call("GET", probe.ME, response())
+        for role in ("admin", "user"):
+            login = dict(data=dict(tokens=dict(access_token="sample")))
+            identity = dict(data=dict(role=role, email=relay.account(role, site)+"@example.com"))
+            self.call("POST", relay.LOGIN, response(size=len(canonical(login))))
+            self.call("GET", probe.ME, response(size=len(canonical(identity))))
 
     def call(self, method, path, reply, pending=False):
         request = self.audit_log.mark("receive", method=method, target=relay.route(path))
@@ -160,6 +162,9 @@ class Guest:
             if r["channel"] == "browser":
                 target += "?" + r.get("document", r["query"])
             fact = response(reply["status"], reply.get("size", 0))
+            if r["channel"] == "api" and target == probe.ME:
+                identity = fixture_reply(target, stream.cat, stream.db, denied=n == 24)
+                fact["size"] = 1 if self.change.get("short_identity") else len(canonical(identity))
             if r["seq"] in assets:
                 fact["size"] = assets[r["seq"]]["size"] + 1
                 if self.change.get("empty_asset") and r["path"].endswith(".js"):
@@ -562,6 +567,7 @@ class Site(unit.Offline):
         for change, reason in (("write", "site-write-attempt"), ("missing", "pending-site-response"),
                                ("extra", "unmatched-site-ingress"), ("swapped", "wrong-site-receive"),
                                ("early", "wrong-site-receive"), ("empty_asset", "empty-site-asset"),
+                               ("short_identity", "wrong-site-receive"),
                                ("conflict", "unmatched-site-ingress"), ("source_change", "changed-site-projection"),
                                ("notice_change", "changed-site-projection"), ("config_change", "changed-site-projection")):
             with self.subTest(change):
@@ -672,7 +678,7 @@ class Ingress(unit.Offline):
             return n, dict(event="receive", at_ns=n, method="GET", target=relay.route(path))
 
         def complete(n, target):
-            return n, dict(event="complete", at_ns=n, request=target, reply=response())
+            return n, dict(event="complete", at_ns=n, request=target, reply=response(size=256))
 
         lines = [receive(2, probe.ME), complete(3, 2), receive(4, "/script"),
                  receive(5, "/page"), complete(6, 5), complete(7, 4)]
@@ -727,8 +733,79 @@ class Ingress(unit.Offline):
         emit("end", at_ns=45)
         offsets = [append("receive", at, method="GET", target=relay.route(path)) for at, path in traffic]
         for offset in reversed(offsets):
-            append("complete", 46, request=offset, reply=response())
+            append("complete", 46, request=offset, reply=response(size=256))
         return lines, events
+
+    def test_setup_requires_room_for_each_login_and_its_own_identity(self):
+        site = self.s["local"]["name"]
+        guest = Guest(self, site)
+        ledger = [frame(b) for b in (guest.path / "site-traffic").read_bytes().splitlines(keepends=True)]
+        minimum = []
+        for role in ("admin", "user"):
+            minimum.extend([len(b'{"data":{"tokens":{"access_token":0}}}'),
+                            len(canonical(dict(data=dict(role=role, email=relay.account(role, site)+"@example.com"))))])
+
+        def check(index, size, **change):
+            lines, offset, i = [], 0, -1  # The first exchange is a separate health poll.
+            for event in deepcopy(ledger):
+                if event["event"] == "complete":
+                    event["request"] = lines[-1][0]
+                    if i == index:
+                        event["reply"].update(size=size, **change)
+                    i += 1
+                lines.append((offset, event))
+                offset += len(wire(event))
+            site_window.startup(lines, site, time.time_ns())
+
+        for i, floor in enumerate(minimum):
+            for n in (floor, floor+1, 4194304):
+                check(i, n)
+            for n in (0, 1, floor-1, 4194305):
+                with self.subTest(i=i, n=n), self.assertRaises(Blocked):
+                    check(i, n)
+        with self.assertRaises(Blocked):
+            check(0, 256, encoding="identity")
+
+    def test_origin_can_be_identified_by_private_reply_bounds_in_either_order(self):
+        site = self.s["local"]["name"]
+        for number in (2, 24):
+            s = Read(number, site, "a"*64, {})
+            actor = s.row("principal")
+            identity = fixture_reply(probe.ME, s.cat, s.db, denied=number == 24)
+            minimum = len(canonical(dict(data=identity["data"])))
+            path = probe.ME
+            # A page call surrounds the synchronous read. The two receives are
+            # indistinguishable on timing, target and status alone.
+            lines, log = self.intervals([("browser", path, 10, 30), ("api", path, 15, 20)],
+                                        [(16, path), (17, path)], after=False)
+            log[0]["dataset"] = s.cat.key
+            direct = next(e for e in log if e.get("channel") == "api" and e["at_ns"] == 15)
+            log.insert(direct["seq"]+1, dict(actor))
+            for i, event in enumerate(log, 1):
+                event["seq"] = i
+
+            def check():
+                # All receive offsets precede all completes in this fixture.
+                journal, cursor = [], 0
+                for _, item in lines:
+                    journal.append((cursor, item))
+                    cursor += len(wire(item))
+                site_window.link(journal, log, 0, 46)
+
+            first, second = (r["reply"] for _, r in lines if r["event"] == "complete"
+                             and r["request"] != lines[0][0])
+            for a, b in ((first, second), (second, first)):
+                for size in (minimum, minimum+1, 4194304):
+                    a["size"] = size
+                    for other in (0, 1, minimum-1, 4194305):
+                        b["size"] = other
+                        check()
+                    b["size"] = minimum
+                    with self.assertRaisesRegex(Blocked, "ambiguous-site-ingress"):
+                        check()
+                a["size"], b["size"] = minimum-1, 4194305
+                with self.assertRaisesRegex(Blocked, "wrong-site-receive"):
+                    check()
 
     def test_each_receipt_belongs_to_its_call_even_on_both_sides_of_a_page(self):
         # Moving the complete pair before /me returns preserves order, payloads and multiplicities.
@@ -904,6 +981,89 @@ class Ingress(unit.Offline):
         del s.row("response")["at_ns"]
         with self.assertRaisesRegex(Blocked, "wrong-site-clock"):
             checked(True)
+
+    def test_notification_sizes_cover_only_the_direct_read_and_its_retained_projection(self):
+        for number in (24, 210):
+            s = Read(number, self.s["local"]["name"], "a"*64, {"notice": 500})
+            replies = [s.rows[r["seq"]] for r in s.rows if r.get("channel") == "api" and r["path"] == probe.NOTIFY]
+            body = b"0" if number == 24 else canonical(fixture_reply(probe.NOTIFY, s.cat, s.db))
+            for n in (len(body), len(body)+1, 4194304, len(body)-1, 4194305):
+                with self.subTest(number=number, size=n):
+                    for reply in replies:
+                        reply.update(probe.body_fact(probe.NOTIFY, body[:n].ljust(n)))
+                    s.reanchor()
+                    if len(body) <= n <= 4194304:
+                        s.check()
+                    else:
+                        with self.assertRaises(Blocked):
+                            s.check()
+            for reply in replies:
+                reply.update(size=1, sha=sha256(b""))
+            with self.assertRaises(Blocked):
+                s.check()
+
+    def test_direct_json_is_parsed_after_the_inline_response_and_http_error(self):
+        def sample(path, body, *, cut=False, continued=False, handler=False):
+            s = Read(24, self.s["local"]["name"], "a"*64, {})
+            call = next(r for r in s.rows if r.get("channel") == "api" and urlsplit(r["path"]).path == path)
+            rid = call["seq"]
+            s.rows[rid].update(probe.body_fact(path, body))
+            if not cut:
+                s.reanchor()
+            else:
+                # HTTP 403 and its error survive even when the final JSON parse fails.
+                s.rows = s.rows[:rid+2+int(continued)]
+                s.result = dict(failure="JSONDecodeError", trace=[], vector={})
+                if handler:
+                    s.emit("error", failure=s.result["failure"])  # browser() before execute()
+                s.emit("error", failure=s.result["failure"])
+                s.emit("end", first_error=s.row("error")["seq"], result=fingerprint(s.result), at_ns=10**12)
+            return s.check()
+
+        for path in (probe.LEGACY, probe.NOTIFY):
+            self.assertEqual(sample(path, b"", cut=True)["checkpoints"], 0)
+            self.assertEqual(sample(path, b"", cut=True, handler=True)["checkpoints"], 0)
+            with self.assertRaises(Blocked):
+                sample(path, b"0".ljust(4194305), cut=True)
+        for body in (b" \t0\n", b"\xef\xbb\xbf0", b"0".ljust(4194304)):
+            sample(probe.LEGACY, body)
+        for body in (b"", b"{", b"0".ljust(4194305)):
+            with self.assertRaises(Blocked):
+                sample(probe.LEGACY, body)
+        with self.assertRaises(Blocked):
+            sample(probe.LEGACY, b"{", cut=True, continued=True)
+
+    def test_a_partial_save_can_stop_at_the_notification_but_cannot_skip_its_projection(self):
+        for continued in (False, True):
+            s = Read(210, self.s["local"]["name"], "a"*64, {})
+            rid = s.row("notification")["request"]
+            context = s.row("context")
+            s.rows = s.rows[:rid+1]
+            s.rows[rid].update(probe.body_fact(probe.NOTIFY, b""))
+            if continued:
+                s.emit("context", viewport=context["viewport"], touch=context["touch"])
+            s.result = dict(failure="JSONDecodeError", trace=[], vector={})
+            first = s.emit("error", failure=s.result["failure"])
+            s.emit("end", first_error=first, result=fingerprint(s.result), at_ns=10**12)
+            if continued:
+                with self.assertRaises(Blocked):
+                    s.check()
+            else:
+                self.assertEqual(s.check()["checkpoints"], 0)
+
+    def test_bodyless_direct_status_can_end_an_attempt_without_a_value(self):
+        for status in (204, 304):
+            s = Read(24, self.s["local"]["name"], "a"*64, {})
+            rid = next(e["seq"] for e in s.rows if e.get("path") == probe.NOTIFY)
+            s.rows = s.rows[:rid+1]
+            s.result = dict(failure="JSONDecodeError", trace=[], vector={})
+            s.emit("error", failure=s.result["failure"])
+            s.emit("end", first_error=s.row("error")["seq"], result=fingerprint(s.result), at_ns=10**12)
+            s.rows[rid].update(status=status, **probe.body_fact(probe.NOTIFY, b""))
+            self.assertEqual(s.check()["checkpoints"], 0)
+            s.rows[rid].update(probe.body_fact(probe.NOTIFY, b"0"))
+            with self.assertRaises(Blocked):
+                s.check()
 
     def test_page_notification_facts_do_not_prove_or_replace_the_five_direct_denials(self):
         d = definition(24)
