@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -466,8 +467,8 @@ class Handover(unittest.TestCase):
 
     def test_unmapped_send_and_reconciliation_share_one_identity(self):
         for mode in ("ordinary", "receipt-test", "original"):
-            for disputed in (0, 1, 2):
-                with self.subTest(mode=mode, disputed=disputed):
+            for disputed, partial in product((0, 1, 2), (False, True)):
+                with self.subTest(mode=mode, disputed=disputed, partial=partial):
                     if mode == "original":
                         h = Handover()
                         h.setUp()
@@ -485,6 +486,7 @@ class Handover(unittest.TestCase):
 
                     def send(ctx, name, args, **kw):
                         if args[1] == "request-show":
+                            self.assertFalse(partial and args[5] in ("req_other", "req_%d" % disputed))
                             return SimpleNamespace(returncode=0, stdout=wire(dict(
                                 ok=True, result=dict(requestId=args[5], state="completed"))))
                         if args[1] != "send":
@@ -498,6 +500,11 @@ class Handover(unittest.TestCase):
                         else:
                             row = p.mail(n)
                         rows.append(row)
+                        if partial:
+                            request = "req_%d" % n
+                            msg = dict(row, requestId="req_other" if disputed == n else request)
+                            return SimpleNamespace(returncode=0, stdout=wire(dict(
+                                ok=True, requestId=request, result=dict(message=msg, mutation=None))))
                         result = dict(message=row, mutation=dict(requestId="req_%d" % n))
                         echo = dict(row, id="msg_other" if disputed == n else row["id"])
                         return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, message=echo, result=result)))
@@ -508,10 +515,20 @@ class Handover(unittest.TestCase):
                             conflict = disputed == n
                             state = g.check(t)
                             key = g.events("issue")[-1]["key"]
-                            self.assertEqual(state["notices"][key]["status"], "unknown" if conflict else "accepted")
+                            notice = state["notices"][key]
+                            self.assertEqual(notice["status"], "unknown" if conflict or partial else "accepted")
                             row = rows[-1]
+                            if partial:
+                                unknown = notice["unknown"]
+                                self.assertEqual(unknown["message"], row["id"])
+                                self.assertEqual(unknown["request"], None if conflict else "req_%d" % n)
+                                self.assertEqual(unknown["reason"] == "conflicting-identifiers", conflict)
                             g.received[:] = [row]
-                            if mode != "ordinary":
+                            if mode == "ordinary" and partial:
+                                for updates in (dict(id="msg_else"), dict(requestId="req_wrong")):
+                                    with patch.dict(row, updates):
+                                        self.assertIn(key, g.check(t)["unresolved"])
+                            elif mode != "ordinary":
                                 who = (p.c[role] if mode == "original"
                                        else p.c["supervision"]["seats"][role]["session"])
                                 with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=who):
@@ -521,8 +538,9 @@ class Handover(unittest.TestCase):
                                         with patch.dict(row, updates), self.assertRaises(Blocked):
                                             p.goal().receive(row["id"])
                                     if conflict:
-                                        with self.assertRaises(Blocked):
-                                            p.goal().receive(row["id"])
+                                        for updates in ({}, dict(requestId="req_%d" % n)):
+                                            with patch.dict(row, updates), self.assertRaises(Blocked):
+                                                p.goal().receive(row["id"])
                                         with self.assertRaises(Blocked):
                                             p.goal().handle(row["id"])
                                     else:
@@ -530,6 +548,8 @@ class Handover(unittest.TestCase):
                                             row.update(request_id="req_2", requestId="req_2")
                                         self.assertFalse(p.goal().receive(row["id"])["duplicate"])
                                         self.assertFalse(p.goal().handle(row["id"])["duplicate"])
+                                        self.assertTrue(p.goal().receive(row["id"])["duplicate"])
+                                        self.assertTrue(p.goal().handle(row["id"])["duplicate"])
                             again = g.check(t + 1)
                             self.assertFalse(again["issued"])
                             self.assertEqual(len(g.sent), n)

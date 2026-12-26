@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import test_delivery_goal as sample
-from delivery import goal, goal_access as access, goal_direct as direct, orca
+from delivery import goal, goal_access as access, goal_direct as direct, native_process, orca
 from delivery.common import Blocked, sha256
 from delivery.flow import frame, wire
 
@@ -870,6 +870,169 @@ class Ports(unittest.TestCase):
         self.assertIsNone(caught.exception.details.get("request"))
         echo_only["result"]["messageId"] = row["id"]
         self.assertIsNone(parse(echo_only)["request"])
+
+    def test_partial_envelope_collects_independent_facts_before_any_verdict(self):
+        send = goal.native.send_bytes
+        msg = dict(id="msg_one", created_at=iso(START), from_handle="structworker_sample")
+        bad = (None, "", False, 1, [], "invalid")
+        # Only structural validity changes. Neither order nor one bad container
+        # can hide the remaining command or its direct message fields.
+        for layer in ("result", "mutation", "result.mutation", "message", "result.message"):
+            for value in bad:
+                for conflict in ("request", "message", "sender", None):
+                    with self.subTest(layer=layer, value=value, conflict=conflict):
+                        data = dict(ok=True, requestId="req_one", result=dict(message=dict(msg)),
+                                    mutation={}, message=dict(msg))
+                        parent = data["result"] if "." in layer else data
+                        parent[layer.split(".")[-1]] = value
+                        survivor = data["result"]["message"] if layer == "message" else data["message"]
+                        survivor.update(request_id="req_else" if conflict == "request" else "req_one")
+                        data.update(message_id="msg_else" if conflict == "message" else msg["id"],
+                                    fromHandle="structworker_else" if conflict == "sender" else msg["from_handle"])
+                        with self.assertRaisesRegex(Blocked, "goal-notice-unknown") as caught:
+                            send(wire(data), mapped=False)
+                        d = caught.exception.details
+                        self.assertEqual(d["source"], sha256(wire(data)))
+                        self.assertEqual(bool(d.get("conflict")), conflict is not None)
+                        self.assertEqual(d.get("request"), None if conflict == "request" else "req_one")
+                        self.assertEqual(d.get("message"), None if conflict == "message" else "msg_one")
+                        self.assertEqual(d["echoes"]["created_at"], msg["created_at"])
+                        self.assertEqual(d["echoes"].get("from_handle"),
+                                         None if conflict == "sender" else msg["from_handle"])
+
+    def test_partial_identifiers_do_not_erase_siblings_or_authorize_alias_lookups(self):
+        for invalid in (None, "", False, 1, [], {}, " "):
+            for field in ("id", "requestId", "to_handle"):
+                if field == "to_handle" and type(invalid) is str:
+                    continue
+                msg = dict(id="msg_one", requestId="req_one", created_at=iso(START))
+                msg[field] = invalid
+                data = dict(ok=False, result=dict(message=msg, error="busy", mutation=None))
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(Blocked) as caught:
+                    goal.native.send_bytes(wire(data), mapped=False, failed=True)
+                d = caught.exception.details
+                self.assertEqual(caught.exception.reason, "goal-notice-unknown")
+                self.assertTrue(d.get("conflict"))
+                self.assertIsNone(d.get("request"))
+                self.assertEqual(d.get("message"), None if field == "id" else "msg_one")
+                self.assertEqual(d["echoes"].get("request"), None if field == "requestId" else "req_one")
+                self.assertEqual(d["echoes"]["created_at"], msg["created_at"])
+        # A supplementary request is a constraint, never permission to query it.
+        for mutation in (None, {}, {"requestId": "req_one"}):
+            data = dict(ok=True, result=dict(message=dict(id="msg_one", requestId="req_one")),
+                        mutation=mutation)
+            if mutation is None:
+                with self.assertRaises(Blocked) as caught:
+                    goal.native.send_bytes(wire(data), mapped=False)
+                data = caught.exception.details
+            else:
+                data = goal.native.send_bytes(wire(data), mapped=False)
+            self.assertIsNone(data.get("request"))
+            self.assertEqual(data["echoes"]["request"], "req_one")
+            with self.assertRaises(Blocked):
+                goal.native.check_mail(dict(id="msg_one", request_id="req_else"), [data])
+            goal.native.check_mail(dict(id="msg_one"), [data])
+
+    def test_rejected_json_can_only_constrain_a_later_original(self):
+        # Duplicate keys and non-integer numbers fail the strict wire reader.
+        # A second, lossy dict decode must not choose which request was sent.
+        for extra in (b'"mutation":1.5', b'"mutation":null,"mutation":{}',
+                      b'"requestId":"req_one","requestId":"req_other"'):
+            raw = (b'{"ok":true,"requestId":"req_one","result":{"message":{"id":"msg_one",'
+                   b'"request_id":"req_other"},' + extra + b'}}')
+            with self.subTest(extra=extra), self.assertRaises(Blocked) as caught:
+                goal.native.send_bytes(raw, mapped=False)
+            self.assertTrue(caught.exception.details.get("conflict"))
+            self.assertEqual(caught.exception.details.get("message"), "msg_one")
+            self.assertIsNone(caught.exception.details.get("request"))
+        for raw in (b'', b'{"result":', b'not a json response', b'[]'):
+            with self.subTest(raw=raw), self.assertRaises(Blocked) as caught:
+                goal.native.send_bytes(raw, mapped=False)
+            self.assertEqual(caught.exception.details.get("source"), sha256(raw))
+            self.assertFalse(any(caught.exception.details.get(k) for k in ("message", "request", "conflict")))
+
+    def test_partial_stream_compares_only_complete_members_on_the_original_paths(self):
+        head = (b' {"requestId":"req_one","metadata":{"message":{"id":"msg_else"}},'
+                b'"res\\u0075lt":{"message":{"payload":"\\"requestId\\":\\"req_other\\"",'
+                b'"id":"msg_one","request_id":"req_')
+        for tail, conflict in ((b'oth', False), (b'one","body":"unfinished', False),
+                               (b'other"', True), (b'other"},"mutation":', True),
+                               (b'other"},"warning":"\\', True), (b'other"}}}\xff', True),
+                               (b'other"}}}\ntrailing', True)):
+            with self.subTest(tail=tail), self.assertRaises(Blocked) as caught:
+                goal.native.send_bytes(head + tail, mapped=False)
+            d = caught.exception.details
+            self.assertEqual((d["message"], d["request"], bool(d.get("conflict"))), ("msg_one", None, conflict))
+            if not conflict:
+                self.assertEqual(d["echoes"]["request"], "req_one")
+
+    def test_partial_timeout_stdout_constrains_but_never_decides_a_send(self):
+        for case in ("conflict", "complete", "denied"):
+            with self.subTest(case=case):
+                p = Ports()
+                p.setUp()
+                self.addCleanup(p.doCleanups)
+                seats = p.delegate("receipt-test")
+                data = dict(ok=True, result=dict(message=dict(id="msg_sample1")))
+                if case == "conflict":
+                    data.update(requestId="req_original")
+                    data["result"].update(mutation=None, message=dict(id="msg_sample1", request_id="req_other"))
+                if case == "denied":
+                    data = dict(ok=False, error=dict(code="busy"))
+                raw = wire(data)
+
+                def timeout(ctx, name, args, **kw):
+                    if args[1] != "send":
+                        return p.g.invoke(ctx, name, args, **kw)
+                    p.g.sent.append(args)
+                    error = subprocess.TimeoutExpired(["fixture"], 30, output=raw)
+                    with patch.object(native_process, "program", return_value="fixture"), \
+                            patch.object(subprocess, "run", side_effect=error):
+                        return native_process.invoke(ctx, name, args, **kw)
+
+                with patch.object(orca, "invoke", side_effect=timeout):
+                    key, = p.g.check(900000)["unresolved"]
+                    unknown, = p.g.events("unknown")
+                    self.assertEqual(unknown["source"], sha256(raw))
+                    self.assertEqual(unknown["reason"] == "conflicting-identifiers", case == "conflict")
+                    self.assertFalse(p.g.events("rejected") or p.g.events("receipt"))
+                    p.g.received[:] = [p.mail(1)]
+                    with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=seats["owner"]["session"]):
+                        if case == "conflict":
+                            with self.assertRaises(Blocked):
+                                p.goal().receive("msg_sample1")
+                        elif case == "complete":
+                            self.assertFalse(p.goal().receive("msg_sample1")["duplicate"])
+                    self.assertEqual(p.g.check(900001)["unresolved"], [] if case == "complete" else [key])
+                    self.assertEqual(len(p.g.sent), 1)
+
+    def test_partial_first_id_cannot_confirm_another_attempt(self):
+        seats = self.delegate("receipt-test")
+
+        def same(ctx, name, args, **kw):
+            if args[1] != "send":
+                return self.g.invoke(ctx, name, args, **kw)
+            self.g.sent.append(args)
+            result = dict(messageId="msg_sample1")
+            if len(self.g.sent) == 1:
+                result["mutation"] = None
+            return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
+
+        with patch.object(orca, "invoke", side_effect=same):
+            self.g.check(900000)
+            state = self.g.check(1800000)
+            self.assertEqual(len(state["unresolved"]), 2)
+            self.assertEqual([u["message"] for u in self.g.events("unknown")], ["msg_sample1"] * 2)
+            self.assertEqual(self.g.events("unknown")[-1]["reason"], "reused-message")
+            self.g.received[:] = [dict(self.mail(2), id="msg_sample1")]
+            with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=seats["origin"]["session"]), self.assertRaises(Blocked):
+                self.goal().receive("msg_sample1")
+            first = dict(self.mail(1), created_at=iso(START + 900000))
+            self.g.received[:] = [first]
+            with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=seats["owner"]["session"]):
+                self.assertFalse(self.goal().receive("msg_sample1")["duplicate"])
+            self.assertEqual(len(self.g.check(1800001)["unresolved"]), 1)
+            self.assertEqual(len(self.g.sent), 2)
 
     def test_ambiguous_full_send_never_retries_or_downgrades_to_refusal(self):
         full = dict(id="msg_one")

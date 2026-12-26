@@ -262,7 +262,7 @@ def temporary_github_read(result, codes, *, watch=None):
     return not getattr(result, "stdout", None) and TRANSPORT_ERROR.fullmatch(gh_diagnostic(stderr)) is not None
 
 
-def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None, issue=None):
+def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None, issue=None, timeout_evidence=None):
     env = environment(name)
     watch = watch_id(name, args)
     if name in ("gh", "git"):
@@ -284,6 +284,10 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None, 
                                 input=data, stdin=subprocess.DEVNULL if data is None else None,
                                 capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as error:
+        # A timed-out send has no exit result. Only return its caller's
+        # non-echoing comparison evidence, never the process or its output.
+        if name == "orca" and timeout_evidence is not None and error.stdout:
+            raise Blocked(unavailable, **timeout_evidence(error.stdout)) from None
         if name in ("gh", "git"):
             codes = github_status(name, error, watch=watch)
             # A git transport can emit ordinary transfer progress on stderr.

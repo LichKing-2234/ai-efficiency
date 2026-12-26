@@ -441,6 +441,169 @@ class Routed(unittest.TestCase):
                         self.assertEqual(again["notices"][key]["status"], "unknown" if conflict else "handled")
                         self.assertEqual((again["issued"], len(f.g.sent)), ([], n))
 
+    def test_partial_send_on_both_routes_binds_the_original_and_never_reissues(self):
+        for n, role in enumerate(("owner", "origin"), 1):
+            for case in ("consistent", "conflict", "echo-only"):
+                with self.subTest(role=role, case=case):
+                    f = Routed()
+                    f.setUp()
+                    self.addCleanup(f.doCleanups)
+                    f.h.accept()
+                    if n == 2:
+                        f.g.check(900200)
+
+                    def partial(recipient, data):
+                        request = data["mutation"]["requestId"]
+                        row = dict(data["message"], requestId="req_else" if case == "conflict" else request)
+                        body = dict(ok=True, result=dict(message=row, mutation=None))
+                        if case != "echo-only":
+                            body["requestId"] = request
+                        return SimpleNamespace(returncode=0, stdout=wire(body))
+
+                    f.reply = partial
+                    tick = n * 900000 + 200
+                    state = f.g.check(tick)
+                    key, = state["unresolved"]
+                    mid = f.rows[role]["id"]
+                    unknown = state["notices"][key]["unknown"]
+                    self.assertEqual(unknown["message"], mid)
+                    self.assertEqual(unknown["request"], "req_" + role if case == "consistent" else None)
+                    self.assertEqual(unknown["reason"] == "conflicting-identifiers", case == "conflict")
+                    if case == "echo-only":
+                        self.assertEqual(unknown["echoes"]["request"], "req_" + role)
+                    # The same malformed packet cannot be accepted by recover.
+                    # Nor can a different, superficially clean copy replace its bytes.
+                    attempt = f.g.events("issue")[-1]
+                    saved = f.results[role]
+                    bad = partial(role, frame(saved)["result"]).stdout
+                    self.assertEqual(unknown["source"], sha256(bad))
+                    for raw in (bad, saved):
+                        f.record(attempt, raw)
+                        with self.assertRaises(Blocked):
+                            f.watch().recover(key)
+                        with f.as_role(role):
+                            with self.assertRaises(Blocked):
+                                f.read(role)
+                            with self.assertRaises(Blocked):
+                                f.watch().handle(mid)
+                        again = f.g.check(1800201)
+                        self.assertEqual((again["unresolved"], again["issued"]), ([key], []))
+                        self.assertEqual("request-show" in f.calls, case == "consistent")
+                    self.assertEqual(len(f.g.events("receipt")), n - 1)
+                    self.assertFalse(f.g.events("received") or f.g.events("handled"))
+                    self.assertEqual(len(f.g.sent), n)
+
+    def test_partial_recovery_distinguishes_a_bound_conflict_from_an_unrelated_read(self):
+        for n, role in enumerate(("owner", "origin"), 1):
+            with self.subTest(role=role):
+                f = Routed()
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+                f.h.accept()
+                if n == 2:
+                    f.g.check(900200)
+                with patch.object(f, "reply", side_effect=Blocked("native-read-unavailable")):
+                    key, = f.g.check(n * 900000 + 200)["unresolved"]
+                attempt = f.g.events("issue")[-1]
+                saved = f.results[role]
+                packet = frame(saved)
+                packet["requestId"] = "req_" + role
+                packet["result"]["mutation"] = None
+                row = packet["result"]["message"]
+                row["request_id"] = "req_other"
+                for field in ("from_handle", "to_handle", "run_id", "subject", "body"):
+                    with patch.dict(row, {field: "unrelated"}):
+                        f.record(attempt, wire(packet))
+                        with self.assertRaises(Blocked):
+                            f.watch().recover(key)
+                    self.assertEqual(len(f.g.events("unknown")), 1)
+                bad = wire(packet)
+                for raw in (bad, bad, saved):
+                    f.record(attempt, raw)
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    with f.as_role(role), self.assertRaises(Blocked):
+                        f.read(role)
+                    state = f.g.check(1800201)
+                    self.assertEqual((state["unresolved"], state["issued"]), ([key], []))
+                first, conflict = f.g.events("unknown")
+                self.assertEqual(first["reason"], "send-unconfirmed")
+                self.assertEqual((conflict["reason"], conflict["source"], conflict["message"], conflict["request"]),
+                                 ("conflicting-identifiers", sha256(bad), row["id"], None))
+                self.assertFalse(f.g.events("received") or f.g.events("handled"))
+                self.assertEqual((len(f.g.sent), len(f.g.events("receipt"))), (n, n - 1))
+
+    def test_partial_recovery_remembers_comparisons_without_granting_a_query(self):
+        for case in ("duplicate", "number", "different", "same"):
+            with self.subTest(case=case):
+                f = Routed()
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+                f.h.accept()
+                with patch.object(f, "reply", side_effect=Blocked("native-read-unavailable")):
+                    key, = f.g.check(900200)["unresolved"]
+                attempt, = f.g.events("issue")
+                original = f.results["owner"]
+                packet = frame(original)
+                packet["requestId"] = "req_other" if case == "different" else "req_owner"
+                packet["result"]["message"]["request_id"] = (
+                    "req_conflict" if case in ("duplicate", "number") else packet["requestId"])
+                packet["result"]["mutation"] = None
+                raw = wire(packet)
+                if case == "duplicate":
+                    raw = raw.replace(b'"mutation":null', b'"mutation":null,"mutation":{}')
+                if case == "number":
+                    raw = raw.replace(b'"mutation":null', b'"mutation":1.5')
+                f.record(attempt, raw)
+                for _ in range(2):
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    self.assertEqual(f.g.check(900201)["unresolved"], [key])
+                self.assertNotIn("request-show", f.calls)
+                _, copy = f.g.events("unknown")
+                self.assertEqual((copy["source"], copy["message"]), (sha256(raw), f.rows["owner"]["id"]))
+                self.assertEqual(copy["reason"] == "conflicting-identifiers", case in ("duplicate", "number"))
+                f.record(attempt, original)
+                if case == "same":
+                    self.assertFalse(f.watch().recover(key)["duplicate"])
+                    self.assertTrue(f.watch().recover(key)["duplicate"])
+                else:
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    self.assertEqual(f.g.events("unknown")[-1]["reason"], "conflicting-identifiers")
+                state = f.g.check(900202)
+                self.assertEqual(state["unresolved"], [] if case == "same" else [key])
+                self.assertFalse(f.g.events("received") or f.g.events("handled"))
+                self.assertEqual(len(f.g.sent), 1)
+
+    def test_partial_timeout_needs_the_exact_prefix_and_an_independent_success(self):
+        self.h.accept()
+
+        def interrupted(ctx, name, args, **kw):
+            answer = self.invoke(ctx, name, args, **kw)
+            if args[1] == "send":
+                fragment = answer.stdout[:len(answer.stdout) // 2]
+                raise Blocked("native-read-unavailable", **kw["timeout_evidence"](fragment))
+            return answer
+
+        with patch.object(orca, "invoke", side_effect=interrupted):
+            key, = self.g.check(900200)["unresolved"]
+        attempt, = self.g.events("issue")
+        raw = self.results["owner"]
+        self.assertEqual(self.g.events("unknown")[0]["source"], sha256(raw[:len(raw) // 2]))
+        self.record(attempt, b" " + raw)
+        with self.assertRaises(Blocked):
+            self.watch().recover(key)
+        self.record(attempt, raw, returncode=1)
+        with self.assertRaises(Blocked):
+            self.watch().recover(key)
+        self.assertEqual(self.g.check(900201)["unresolved"], [key])
+        self.record(attempt, raw)
+        self.assertFalse(self.watch().recover(key)["duplicate"])
+        self.assertTrue(self.watch().recover(key)["duplicate"])
+        self.assertFalse(self.g.events("received") or self.g.events("handled"))
+        self.assertEqual(len(self.g.sent), 1)
+
     def test_full_response_requires_original_not_replay_or_an_alias(self):
         for changes in (dict(run_id="run_sample"), dict(to_handle=self.c["origin"]),
                         dict(from_handle=self.c["coordinator"]), dict(from_handle=self.seat["session"]),

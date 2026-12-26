@@ -590,6 +590,24 @@ def accounted(log):
             for r in history(log, name)}
 
 
+def earlier_message(log, key, message):
+    """An observed identifier constrains later attempts, never the original one."""
+    for event in log.events:
+        row = event["data"]
+        if event["action"] == "issue" and row["key"] == key:
+            break
+        if event["action"] == "unknown" and row.get("message") == message:
+            return True
+    return False
+
+
+def notice_record(key, details, reason):
+    """Keep observations for comparison independently of the command verdict."""
+    return dict(key=key, source=details.get("source"), request=details.get("request"),
+                reason="conflicting-identifiers" if details.get("conflict") else reason,
+                **{k: details[k] for k in ("message", "echoes") if k in details})
+
+
 def accounting(log, state, attempts, unresolved, closed_at=None):
     """Return private, replayable per-level facts, including missed deadlines at closure."""
     notices = {a["key"]: dict(level=a["level"], issued_at=a["issued_at"], gap_since=a["gap_since"],
@@ -1062,7 +1080,8 @@ class Goal:
         try:
             result = routing.result(self.config, attempt, reply, submitted, observed)
         except Blocked as error:
-            error.details.update(returncode=reply.returncode, observed=observed)
+            code = getattr(reply, "returncode", None)
+            error.details.update(returncode=code if type(code) is int else None, observed=observed)
             raise
         try:
             routing.retain(self, reply.stdout)
@@ -1074,7 +1093,8 @@ class Goal:
 
     def resolve(self, log, attempts, checked):
         receipts = accounted(log)
-        unknown = {r["key"]: r for r in history(log, "unknown")}
+        # An unsuccessful recovery lookup cannot authorize a new request query.
+        unknown = {r["key"]: r for r in history(log, "unknown") if "custody" not in r}
         prior = {r["key"]: r for r in history(log, "request-status")}
         for a in attempts:
             key = a["key"]
@@ -1100,7 +1120,7 @@ class Goal:
                 result = native.reconcile(self, a, (unknown[key],) if key in unknown else ())
             except READ_ERRORS:
                 continue
-            if not any(r["message"] == result["message"] for r in history(log, "receipt") + history(log, "received")):
+            if not self.reused(log, key, result):
                 append(log, "receipt", dict(result, key=key))
                 receipts.add(key)
         pending = {a["key"] for a in attempts} - receipts
@@ -1152,32 +1172,28 @@ class Goal:
                 return level
             details = error.details if isinstance(error, Blocked) else {}
             rejected = isinstance(error, Blocked) and error.reason == "goal-notice-rejected"
-            row = dict(
-                key=key, request=details.get("request"), source=details.get("source"),
-                reason=details.get("reason_code") if rejected else "send-unconfirmed")
-            if details.get("conflict"):
-                row["reason"] = "conflicting-identifiers"
-            row.update({k: details[k] for k in ("message", "echoes") if k in details})
+            row = notice_record(key, details, details.get("reason_code") if rejected else "send-unconfirmed")
             if "route" in attempt:
-                row.update({k: details[k] for k in ("observed", "returncode", "empty") if k in details})
+                row.update({k: details[k] for k in ("observed", "returncode", "empty", "prefix_bytes") if k in details})
             append(log, "rejected" if rejected else "unknown", row)
             return level
-        if self.reused(log, result):
-            row = dict(key=key, request=result.get("request"), source=result["source"], reason="reused-message")
+        if self.reused(log, key, result):
+            row = notice_record(key, result, "reused-message")
             if "route" in attempt:
-                row.update(message=result["message"], observed=result["observed"])
+                row["observed"] = result["observed"]
             append(log, "unknown", row)
         else:
             append(log, "receipt", dict(result, key=key))
         return level
 
-    def reused(self, log, result):
+    def reused(self, log, key, result):
         prior = history(log, "receipt") + history(log, "received")
         if "origin_route" in self.config:
             prior += history(log, "rejected")
             if any(r.get("request") == result["request"] for r in prior):
                 return True
-        return any(r.get("message") == result["message"] for r in prior)
+        return (any(r.get("message") == result["message"] for r in prior)
+                or earlier_message(log, key, result["message"]))
 
     def segment_review(self, log, timeline, records, observations, state):
         """A changed ledger, even a late original, needs fresh independent coverage."""
@@ -1283,17 +1299,24 @@ class Goal:
                 return dict(prior[0], duplicate=True)
             starts = [r["at"] for r in history(log, "submitted") if r["key"] == key]
             require(len(starts) == 1 and key not in accounted(log), "wrong-goal-attempt")
+            known = [r for r in history(log, "unknown") if r["key"] == key]
+            require(not any(r.get("reason") in ("conflicting-identifiers", "reused-message") for r in known),
+                    "conflicting-goal-receipt")
             self.route_snapshot(log)
             raw = routing.external(self, "goal-return-" + key[7:])
             record = frame(raw)
-            result = routing.original(self, attempt, record, starts[0], now_ms, verify_proof)
-            for old in history(log, "unknown"):
-                if old["key"] == key:
-                    require(all(old.get(k) in (None, result[k]) for k in ("message", "request", "observed"))
-                            and (old.get("empty") or old.get("source") in (None, result["source"]))
-                            and old.get("returncode", 0) == record["returncode"],
-                            "conflicting-goal-receipt")
-            require(not self.reused(log, result), "conflicting-goal-receipt")
+            try:
+                result = routing.original(self, attempt, record, starts[0], now_ms, verify_proof, known=known)
+            except Blocked as error:
+                # Only the independently bound original can supply a missing
+                # sender observation. Never overwrite an existing source.
+                d = error.details
+                if d.get("identified") and not any(r.get("source") == d["source"] for r in known):
+                    row = notice_record(key, d, "send-unconfirmed")
+                    row.update(observed=record["at"], returncode=record["returncode"], custody=sha256(raw))
+                    append(log, "unknown", row)
+                raise
+            require(not self.reused(log, key, result), "conflicting-goal-receipt")
             access.bind(self, "observer", now_ms)
             current = self.route_snapshot(log)
             at = now_ms()
@@ -1337,7 +1360,8 @@ class Goal:
                 row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms(),
                                            history(log, "receipt") + history(log, "unknown"))
             key = row["key"]
-            require(not any(r["key"] == key for r in history(log, "received") + history(log, "rejected"))
+            require(not earlier_message(log, key, message)
+                    and not any(r["key"] == key for r in history(log, "received") + history(log, "rejected"))
                     and all((r["message"] == message) == (r["key"] == key) for r in history(log, "receipt")),
                     "conflicting-goal-receipt")
             row["at"] = now_ms()

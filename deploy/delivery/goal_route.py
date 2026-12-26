@@ -176,14 +176,10 @@ def mail_digest(row):
 
 def message(c, attempt, row, request, start, at):
     """Validate the native envelope, not caller-provided aliases or payload text."""
-    role = "origin" if attempt["level"] == "origin" else "owner"
-    run = c["origin_route"]["run"] if role == "origin" else c["run"]
     facts = native.check_mail(row, (dict(request=request),))
     proof = mail_digest(row)
-    require(row["run_id"] == run and row["to_handle"] == "run:" + run
-            and row["from_handle"] == c["origin_route"]["sender"][role] and row["type"] == "question"
-            and facts.get("delivery_contract", "current_delivery") == "current_delivery"
-            and (row["subject"], row["body"]) == native.notice(attempt),
+    require(native.matches_notice(c, attempt, facts)
+            and facts.get("delivery_contract", "current_delivery") == "current_delivery",
             "wrong-goal-message")
     first, last = interval(row["created_at"])
     lower, upper = start * 1_000_000, (at + 1) * 1_000_000
@@ -208,30 +204,44 @@ def original_message(raw, accepted):
     return row
 
 
-def result(c, attempt, reply, submitted, at):
+def result(c, attempt, reply, submitted, at, *, known=None):
     """A full send response proves at most acceptance, never the recipient's own observation."""
-    accepted = native.send_result(reply, mapped=True)
+    accepted = native.send_result(reply, mapped=True, binding=(c, attempt), known=known)
     try:
         row = original_message(reply.stdout, accepted)
         require(submitted is not None, "goal-notice-unknown")
         proof = message(c, attempt, row, accepted["request"], submitted, at)
         require(at < attempt["route"]["until"], "expired-goal-route")
+        accepted.pop("echoes", None)  # Validated mapped receipts retain the full original.
+        accepted.pop("identified", None)
         return dict(accepted, mail=proof, clock=row["created_at"], delivered_at=row["delivered_at"],
                     submitted=submitted, observed=at)
     except (Blocked, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        raise Blocked("goal-notice-unknown", request=accepted["request"], message=accepted["message"],
-                      source=accepted["source"]) from None
+        details = {k: accepted[k] for k in ("request", "message", "source", "echoes", "identified") if k in accepted}
+        raise Blocked("goal-notice-unknown", **details) from None
 
 
-def original(ctx, attempt, record, submitted, clock, verify):
+def original(ctx, attempt, record, submitted, clock, verify, *, known=()):
     """Recheck the exact original send process result, never a replay or request status."""
     fields(record, "anchor attempt at returncode proof")
     require(record["anchor"] == ctx.anchor and record["attempt"] == fingerprint(attempt)
             and type(record["at"]) is int and submitted <= record["at"] <= clock()
             and type(record["returncode"]) is int and record["returncode"] == 0
             and digest(record["proof"]), "wrong-goal-send-proof")
-    reply = SimpleNamespace(returncode=record["returncode"], stdout=verify(ctx, record))
-    return result(ctx.config, attempt, reply, submitted, record["at"])
+    raw = verify(ctx, record)
+    for old in known:
+        if "custody" in old:
+            # A failed lookup is comparison evidence, not the send process.
+            continue
+        # Only a timeout can yield a prefix. All completed calls pin the
+        # full byte digest, including prior versions without a length.
+        size = old.get("prefix_bytes", len(raw))
+        require(type(size) is int and 0 < size <= len(raw)
+                and (old.get("empty") or old.get("source") in (None, sha256(raw[:size])))
+                and old.get("observed", record["at"]) == record["at"]
+                and old.get("returncode", 0) == record["returncode"], "conflicting-goal-receipt")
+    reply = SimpleNamespace(returncode=record["returncode"], stdout=raw)
+    return result(ctx.config, attempt, reply, submitted, record["at"], known=known)
 
 
 def verify_sent(ctx, row, source, verify):
