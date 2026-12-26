@@ -285,6 +285,33 @@ describe('DashboardView', () => {
     expect(wrapper.text()).not.toContain('example-model')
   })
 
+  it('shows the range while a slow stats read completes automatically', async () => {
+    const next = deferred<any>()
+    ;(getUserUsageDashboard as any).mockResolvedValueOnce({ data: { data: { ...usageSnapshot, stats: null } } })
+    ;(getUserUsageStats as any).mockImplementationOnce((_: unknown, signal: AbortSignal, pending: () => void) => {
+      expect(signal.aborted).toBe(false)
+      pending()
+      return next.promise
+    })
+    const router = createTestRouter()
+    await router.push('/usage')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    const card = () => wrapper.get('[data-testid="usage-stats-duration"]').text()
+    expect(card()).toContain('Stats will appear automatically')
+    expect(card()).not.toContain('unavailable')
+    expect(wrapper.get('[data-testid="personal-stats-status"] button').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('1.55K')
+    next.resolve({ data: { data: { available: true, stats: usageSnapshot.stats } } })
+    await flushPromises()
+    expect(card()).toContain('850ms')
+    expect(card()).not.toContain('automatically')
+    expect(getUserUsageDashboard).toHaveBeenCalledTimes(1)
+    expect(getUserUsageGroupQuotas).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('retries all-time stats without changing the dated snapshot or quota, and refreshes the range independently', async () => {
     const next = deferred<any>()
     const old = { ...usageSnapshot.usage_freshness, cache_status: 'stale' }

@@ -441,14 +441,18 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
   unavailable sections from valid empty arrays. A partial result is returned
   only to current callers and does not replace a complete cached generation.
   If both sections fail, normal snapshot error and stale fallback rules apply.
-- `GET /user/usage/stats` serves the all-time stats projection from its own read
-  model (fresh 5 minutes, stale 1 hour) and answers `available: false` plus an
-  error reason when the Relay stats query cannot complete, so the cards show an
-  unavailable state instead of blanking the page. Timeouts report `timeout`.
-  Other read errors report `unavailable` without exposing upstream details.
-- The all-time stats read has a 30-second deadline. The server sets the
-  dedicated client's response-header timeout to 30 seconds before applying
-  the Relay telemetry wrapper. Ordinary reads retain their configured limits.
+- `GET /user/usage/stats` serves the all-time response statistics and Relay
+  rates independently. Successful reads are fresh for five minutes from
+  completion and eligible for stale fallback for another hour.
+- Each call rechecks the current user and provider. It waits up to six seconds
+  for statistics. A longer read returns `available: false, pending: true`
+  without an error. The page keeps the rest usable and rechecks only stats
+  after two seconds, for up to 25 requests within 200 seconds. Unmount and
+  access loss cancel that loop. A date change can share the pending read.
+- A failed read without an eligible previous result returns `available: false`
+  with `timeout` or `unavailable`. It requires an explicit retry. Invalid Relay
+  credentials and permission denials clear personal data, including when the
+  denial arrives after a pending reply.
   An unavailable message describes only response statistics. The Token and
   Credits pair may wrap at its separator on narrow cards.
 

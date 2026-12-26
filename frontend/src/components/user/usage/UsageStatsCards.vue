@@ -13,6 +13,7 @@ const props = withDefaults(defineProps<{
   loading?: boolean
   trendUnavailable?: boolean
   statsError?: string
+  statsPending?: boolean
   credits?: number | null
 }>(), {
   hideCost: false,
@@ -125,7 +126,9 @@ function formatDuration(ms: number): string {
         </template>
         <template v-else>
           <p class="mt-2 text-xl font-semibold sm:text-2xl text-gray-400">--</p>
-          <p class="mt-1 text-xs text-gray-500">{{ props.statsError ? t('usageDashboard.statsUnavailable') : t('usageDashboard.loading') }}</p>
+          <p class="mt-1 text-xs text-gray-500" role="status">
+          {{ props.statsError ? t('usageDashboard.statsUnavailable') : props.statsPending ? t('usageDashboard.statsPending') : t('usageDashboard.loading') }}
+        </p>
         </template>
       </section>
     </template>

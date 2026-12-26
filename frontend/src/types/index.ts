@@ -991,6 +991,7 @@ export interface UserQuotaFreshness {
 }
 
 export interface UserUsageStatsResponse {
+  pending?: boolean
   stats: UserUsageDashboardStats | null
   available: boolean
   error?: string

@@ -144,6 +144,7 @@
         :loading="showSnapshotLoading"
         :trend-unavailable="!!currentSnapshot?.section_errors?.trend"
         :stats-error="statsError"
+        :stats-pending="statsPending"
         :credits="creditsForCard"
       />
       <div v-if="hasUsableUsage || showRangePlaceholders" class="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
@@ -246,6 +247,7 @@ const usageStats = ref<UserUsageDashboardStats | null>(null)
 const poolLoading = ref(false)
 const statsError = ref('')
 const statsLoading = ref(false)
+const statsPending = ref(false)
 const statsAsOf = ref<string | null>(null)
 const statsStale = ref(false)
 const snapshotPartial = computed(() => Boolean(snapshot.value?.section_errors?.models || snapshot.value?.section_errors?.trend))
@@ -358,6 +360,7 @@ function clearPersonalReads() {
   statsController?.abort()
   poolController?.abort()
   statsController = poolController = null
+  statsPending.value = false
   hasLoadedUsage.value = false
   usageStats.value = null
   personalQuotas.value = null
@@ -450,7 +453,9 @@ async function loadStats(params: UserUsageDashboardParams) {
   statsLoading.value = true
   statsError.value = ''
   try {
-    const { data } = (await getUserUsageStats(params, controller.signal)).data
+    const { data } = (await getUserUsageStats(params, controller.signal, () => {
+      if (!controller.signal.aborted) statsPending.value = true
+    })).data
     if (controller.signal.aborted) return
     if (data?.available && data.stats) {
       usageStats.value = data.stats
@@ -465,6 +470,7 @@ async function loadStats(params: UserUsageDashboardParams) {
     if (statsController === controller) {
       statsController = null
       statsLoading.value = false
+      statsPending.value = false
     }
   }
 }
