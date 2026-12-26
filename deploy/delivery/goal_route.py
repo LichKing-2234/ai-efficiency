@@ -168,17 +168,22 @@ def retain(ctx, raw):
     return source
 
 
+def mail_digest(row):
+    keys = ("id", "type", "run_id", "from_handle", "to_handle", "created_at", "subject", "body")
+    require(all(type(row.get(k)) is str for k in keys) and "delivered_at" in row, "wrong-goal-message")
+    return fingerprint({k: row[k] for k in keys})
+
+
 def message(c, attempt, row, request, start, at):
     """Validate the native envelope, not caller-provided aliases or payload text."""
     role = "origin" if attempt["level"] == "origin" else "owner"
     run = c["origin_route"]["run"] if role == "origin" else c["run"]
-    require(type(row) is dict and {"run_id", "to_handle", "from_handle", "type", "subject", "body",
-                                  "created_at", "delivered_at", "id"} <= row.keys()
-            and row.get("error") is None and row["run_id"] == run and row["to_handle"] == "run:" + run
+    facts = native.check_mail(row, (dict(request=request),))
+    proof = mail_digest(row)
+    require(row["run_id"] == run and row["to_handle"] == "run:" + run
             and row["from_handle"] == c["origin_route"]["sender"][role] and row["type"] == "question"
-            and ("delivery_contract" not in row or row["delivery_contract"] == "current_delivery")
-            and (row["subject"], row["body"]) == native.notice(attempt)
-            and all(row[k] == request for k in ("requestId", "request_id") if k in row),
+            and facts.get("delivery_contract", "current_delivery") == "current_delivery"
+            and (row["subject"], row["body"]) == native.notice(attempt),
             "wrong-goal-message")
     first, last = interval(row["created_at"])
     lower, upper = start * 1_000_000, (at + 1) * 1_000_000
@@ -189,23 +194,27 @@ def message(c, attempt, row, request, start, at):
         earliest, latest = interval(delivered)
         require(earliest < upper and max(first, lower) <= latest,
                 "wrong-goal-message-time")
-    return fingerprint({k: row[k] for k in (
-        "id", "type", "run_id", "from_handle", "to_handle", "created_at", "subject", "body")})
+    return proof
+
+
+def original_message(raw, accepted):
+    """Require the primary fields even when a supplementary copy happens to agree."""
+    data = decode(raw)["result"]
+    row = data.get("message")
+    require(type(row) is dict and row.get("id") == accepted["message"]
+            and row.get("delivery_contract") == "current_delivery"
+            and native.valid_request(accepted["request"])
+            and data.get("mutation", {}).get("requestId") == accepted["request"], "goal-notice-unknown")
+    return row
 
 
 def result(c, attempt, reply, submitted, at):
     """A full send response proves at most acceptance, never the recipient's own observation."""
     accepted = native.send_result(reply, mapped=True)
     try:
-        body = decode(reply.stdout)
-        data = body["result"]
-        mutation = data["mutation"]
-        request = accepted["request"]
-        require(native.valid_request(request) and mutation["requestId"] == request and submitted is not None,
-                "goal-notice-unknown")
-        row = data["message"]
-        require(row.get("delivery_contract") == "current_delivery", "wrong-goal-delivery")
-        proof = message(c, attempt, row, request, submitted, at)
+        row = original_message(reply.stdout, accepted)
+        require(submitted is not None, "goal-notice-unknown")
+        proof = message(c, attempt, row, accepted["request"], submitted, at)
         require(at < attempt["route"]["until"], "expired-goal-route")
         return dict(accepted, mail=proof, clock=row["created_at"], delivered_at=row["delivered_at"],
                     submitted=submitted, observed=at)
@@ -230,8 +239,22 @@ def verify_sent(ctx, row, source, verify):
     # Recheck its retained bytes before a new act, without changing history.
     saved = verify(ctx, dict(proof=source))
     accepted = native.send_bytes(saved, mapped=True)
-    require(accepted["message"] == row["message"] and accepted["request"] == row["request"],
+    sent = original_message(saved, accepted)
+    proof = mail_digest(sent)
+    require(accepted["message"] == row["message"] and accepted["request"] == row["request"]
+            and sent["created_at"] == row["clock"] and sent["delivered_at"] in (None, row["delivered_at"])
+            and row.get("mail", proof) == proof and source == row.get("sent", row["source"]),
             "wrong-goal-send-proof")
+    return proof
+
+
+def verify_received(ctx, row, verify):
+    proof = verify_sent(ctx, row, row["sent"], verify)
+    received = decode(verify(ctx, dict(proof=row["source"])))
+    facts = native.check_mail(received, (row,))
+    require(mail_digest(received) == proof and received["delivered_at"] == row["delivered_at"]
+            and facts.get("delivery_contract", "current_delivery") == "current_delivery",
+            "conflicting-goal-receipt")
 
 
 def read_mail(ctx, role, attempt, receipt, clock):

@@ -624,6 +624,9 @@ class Ports(unittest.TestCase):
         actual = self.mail(1)
         self.g.received[:] = [actual]
         with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(12)):
+            with patch.dict(actual, id="msg_unrelated"), self.assertRaises(Blocked):
+                self.goal().receive("msg_unrelated")
+            self.assertFalse(self.g.events("received"))
             self.goal().receive(actual["id"])
         cancel = self.g.record("cancelled", 900001, target=self.c["target"])
         self.assertFalse(self.g.check(900001, originals=[cancel])["unresolved"])
@@ -823,6 +826,51 @@ class Ports(unittest.TestCase):
         self.assertFalse(reopened["issued"])
         self.assertEqual(len(self.g.sent), 2)
 
+    def test_native_send_echoes_only_compare_at_command_and_message_boundaries(self):
+        native = goal.native
+        attempt = dict(level="owner", key=sample.sha("attempt"), plan=dict(available=[], blocked={}, recovery=None),
+                       goal=self.c["goal"], to=self.c["owner"])
+        subject, body = native.notice(attempt)
+        row = dict(id="msg_one", from_handle=self.c["coordinator"], to_handle=attempt["to"], type="question",
+                   run_id=self.c["run"], subject=subject, body=body, created_at=iso(START),
+                   delivered_at=None, delivery_contract="current_delivery")
+        different = dict(id="msg_else", request_id="req_else", from_handle=actor(7), error="quoted")
+
+        def parse(reply):
+            return native.send_bytes(wire(reply), mapped=False, binding=(self.c, attempt))
+
+        for location in ("top", "result", "mutation", "result.mutation"):
+            data = dict(ok=True, result=dict(message=row, mutation=dict(requestId="req_one", replayed=False)),
+                        mutation={}, metadata=dict(message=different), warning=different, id="trace")
+            data["result"].update(messageId=row["id"], pending_ask=different)
+            part = {"top": data, "result": data["result"], "mutation": data["mutation"],
+                    "result.mutation": data["result"]["mutation"]}[location]
+            part.update(message=dict(row, message_id=row["id"], request_id="req_one", payload=different),
+                        messageId="msg_one", requestId="req_one", error=None)
+            good = parse(data)
+            self.assertEqual((good["message"], good["request"]), ("msg_one", "req_one"))
+            for change in (dict(id="msg_other"), dict(message_id=False), dict(requestId="req_else"),
+                           dict(from_handle=actor(5)), dict(to_handle=actor(6)), dict(run_id="run_other"),
+                           dict(type="status"), dict(subject="other"), dict(body="other"), dict(error="denied"),
+                           dict(ok=False), dict(replayed=True), dict(accepted=False), dict(rejected=True)):
+                with self.subTest(location=location, change=change), patch.dict(part["message"], change):
+                    with self.assertRaisesRegex(Blocked, "goal-notice-unknown") as caught:
+                        parse(data)
+                    if "requestId" in change:
+                        self.assertIsNone(caught.exception.details.get("request"))
+            for change in (dict(message_id="msg_other"), dict(request_id="req_other"), dict(runId="run_other"),
+                           dict(fromHandle=actor(7)), dict(toHandle=actor(8)), dict(error=dict(code="busy"))):
+                with self.subTest(location=location, change=change), patch.dict(part, change):
+                    with self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                        parse(data)
+        # Additional identities cannot supply a missing primary field or a lookup capability.
+        echo_only = dict(ok=True, message=row, mutation=dict(requestId="req_one"), result={})
+        with self.assertRaisesRegex(Blocked, "goal-notice-unknown") as caught:
+            parse(echo_only)
+        self.assertIsNone(caught.exception.details.get("request"))
+        echo_only["result"]["messageId"] = row["id"]
+        self.assertIsNone(parse(echo_only)["request"])
+
     def test_ambiguous_full_send_never_retries_or_downgrades_to_refusal(self):
         full = dict(id="msg_one")
         for rc, ok, result, *lookups in (
@@ -848,6 +896,8 @@ class Ports(unittest.TestCase):
                 (0, True, dict(message=full, delivered="yes")),
                 (0, True, dict(message=full, accepted=False)),
                 (0, True, dict(message=full, status="queued", queued=False)),
+                (0, True, dict(message=full, status="queued", mutation=dict(queued=False))),
+                (0, True, dict(message=full, delivered=False, mutation=dict(delivered=True))),
                 (0, True, {}),
                 (1, False, dict(message=full, error="recipient_busy")),
                 (1, False, dict(error="recipient_busy", mutation=dict(error="unknown"))),

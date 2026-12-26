@@ -242,6 +242,12 @@ class Routed(unittest.TestCase):
                 self.watch().handle(mid)
             self.assertFalse(self.g.events("handled"))
             sample.store(source, wire(self.rows["origin"]).rstrip())
+            for conflict in (dict(messageId="msg_else"), dict(request_id="req_else"),
+                             dict(toHandle="run:run_sample"), {"from": self.c["origin"]}):
+                raw = wire(dict(self.rows["origin"], **conflict)).rstrip()
+                saved = dict(received, source=self.h.proof(raw))
+                with self.subTest(conflict=conflict), self.assertRaises(Blocked):
+                    route.verify_received(self.watch(), saved, goal.verify_proof)
             self.assertFalse(self.watch().handle(mid)["duplicate"])
         self.assertFalse(self.g.check(1800201)["issued"])
         self.assertEqual(len(self.g.sent), 2)
@@ -349,7 +355,13 @@ class Routed(unittest.TestCase):
                             dict(delivery_contract="other"), dict(type="reply", delivered_at=None),
                             dict(from_handle=self.c["coordinator"]), dict(to_handle=self.c["origin"]),
                             dict(to_handle="bot:alias"), dict(to_handle="run:run_sample"), dict(run_id="run_other"),
-                            dict(request_id="req_owner"), dict(delivered_at=None),
+                            dict(request_id="req_owner"), dict(requestId="req_origin", request_id="req_owner"),
+                            dict(messageId="msg_else"), dict(message_id=None), dict(runId="run_else"),
+                            dict(error="denied"), dict(ok=False), dict(rejected=True), dict(replayed=True),
+                            {"from": self.c["origin"]}, dict(fromHandle=self.c["coordinator"]),
+                            dict(toHandle="run:run_sample"), dict(delivered_at=None),
+                            dict(createdAt=sample.iso(START)), dict(deliveredAt=None),
+                            dict(deliveryContract="other"),
                             dict(delivered_at=sample.iso(self.g.now + 1)),
                             dict(created_at=sample.iso(self.g.now))):
                 with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(Blocked):
@@ -357,6 +369,7 @@ class Routed(unittest.TestCase):
             with patch.dict(self.routes, origin=("run_destination", 4)), self.assertRaises(Blocked):
                 self.watch().receive(mid)
             self.assertFalse(self.g.events("received"))
+            row.update(messageId=mid, requestId="req_origin", request_id="req_origin", fromHandle=row["from_handle"])
             self.assertFalse(self.read("origin")["duplicate"])
             with patch.dict(self.routes, origin=("run_drift", 3)), self.assertRaises(Blocked):
                 self.watch().handle(mid)
@@ -376,6 +389,57 @@ class Routed(unittest.TestCase):
         path = self.h.parent / ("goal-return-" + attempt["key"][7:])
         sample.store(path, wire(dict(record, **changes)), replace=path.exists())
         return path
+
+    def test_echoed_message_on_both_routes_and_the_retained_original(self):
+        for lost in (False, True):
+            for conflict in (False, True):
+                for n, role in enumerate(("owner", "origin"), 1):
+                    with self.subTest(role=role, lost=lost, conflict=conflict):
+                        f = Routed()
+                        f.setUp()
+                        self.addCleanup(f.doCleanups)
+                        f.h.accept()
+                        if n == 2:
+                            f.g.check(900200)
+
+                        def reply(recipient, data):
+                            echo = dict(data["message"])
+                            if conflict:
+                                echo["id"] = "msg_another"
+                            raw = wire(dict(ok=True, result=data, message=echo,
+                                            metadata=dict(message=dict(id="msg_trace"))))
+                            f.results[recipient] = raw
+                            if lost:
+                                raise Blocked("native-read-unavailable")
+                            return SimpleNamespace(returncode=0, stdout=raw)
+
+                        f.reply = reply
+                        tick = n * 900000 + 200
+                        state = f.g.check(tick)
+                        attempt = f.g.events("issue")[-1]
+                        key = attempt["key"]
+                        self.assertEqual(key in state["unresolved"], conflict or lost)
+                        mid = f.rows[role]["id"]
+                        if lost or conflict:
+                            f.record(attempt, f.results[role])
+                            if conflict:
+                                with self.assertRaises(Blocked):
+                                    f.watch().recover(key)
+                            else:
+                                self.assertFalse(f.watch().recover(key)["duplicate"])
+                                self.assertTrue(f.watch().recover(key)["duplicate"])
+                        with f.as_role(role):
+                            if conflict:
+                                with self.assertRaises(Blocked):
+                                    f.read(role)
+                                with self.assertRaises(Blocked):
+                                    f.watch().handle(mid)
+                            else:
+                                self.assertFalse(f.read(role)["duplicate"])
+                                self.assertFalse(f.watch().handle(mid)["duplicate"])
+                        again = f.g.check(tick + 1)
+                        self.assertEqual(again["notices"][key]["status"], "unknown" if conflict else "handled")
+                        self.assertEqual((again["issued"], len(f.g.sent)), ([], n))
 
     def test_full_response_requires_original_not_replay_or_an_alias(self):
         for changes in (dict(run_id="run_sample"), dict(to_handle=self.c["origin"]),
@@ -462,7 +526,32 @@ class Routed(unittest.TestCase):
             old["result"]["mutation"]["error"] = dict(code="permission_denied")
             with self.subTest(role=role), self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
                 route.verify_sent(self.watch(), receipt, self.h.proof(wire(old)), goal.verify_proof)
+            old = frame(raw)
+            old["message"] = dict(old["result"]["message"], id="msg_else")
+            with self.subTest(role=role), self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                route.verify_sent(self.watch(), receipt, self.h.proof(wire(old)), goal.verify_proof)
         self.assertFalse(self.g.events("received") or self.g.events("handled"))
+        self.assertEqual(len(self.g.sent), 2)
+
+    def test_first_send_proof_is_rechecked_before_a_later_level_without_reissuing(self):
+        self.h.accept()
+        self.g.check(900200)
+        receipt, = self.g.events("receipt")
+        key = receipt["key"]
+        path = self.g.root / "proofs" / receipt["source"][7:]
+        saved = path.read_bytes()
+        path.unlink()
+        for tick in (1800200, 1800201):
+            again = self.g.check(tick)
+            self.assertEqual((again["unresolved"], again["wake"], again["issued"]), ([key], "read-original", []))
+            self.assertEqual(again["notices"][key]["status"], "unknown")
+            self.assertEqual(self.g.events("receipt"), [receipt])
+            self.assertEqual(len(self.g.sent), 1)
+        sample.store(path, saved)
+        restored = self.g.check(1800202)
+        self.assertEqual((restored["unresolved"], restored["issued"]), ([], ["origin"]))
+        self.assertEqual(restored["notices"][key]["status"], "accepted")
+        self.assertFalse(self.g.check(1800203)["issued"])
         self.assertEqual(len(self.g.sent), 2)
 
     def test_extra_non_command_fields_and_null_errors_are_not_failures(self):
@@ -976,10 +1065,13 @@ goal.Goal(sys.argv[2],sys.argv[3]).receive(sys.argv[5])
             ("result", dict(mutation=dict(requestId="req_other")), False),
             ("top", dict(mutation=dict(requestId="req_other")), False),
             ("result", dict(request_id="req_other"), False),
+            ("top", dict(message=dict(request_id="req_other")), False),
+            ("result", dict(mutation=dict(message=dict(requestId="req_other"))), False),
             ("top", dict(mutation=None), False),
             ("result", dict(mutation=dict(error="refused")), False),
             ("result", dict(requestId=None), False),
             ("top", dict(queryId="query_trace", traceId="trace_only"), True),
+            ("result", dict(message=dict(request_id="req_origin", payload=dict(requestId="req_other"))), True),
             ("result", dict(mutation=dict(requestId="req_origin")), True),
             ("top", dict(requestId="req_origin", mutation=dict(requestId="req_origin")), True)
         )):

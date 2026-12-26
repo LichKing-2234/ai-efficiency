@@ -238,31 +238,28 @@ def issued_for(c, attempt, role):
     return attempt["key"] == fingerprint([c["goal"], level, scope])
 
 
-def receiver_mail(ctx, role, message, attempts, at):
+def receiver_mail(ctx, role, message, attempts, at, known=()):
     c = ctx.config
     require("origin_route" not in c, "missing-goal-route-proof")
     seats = c["supervision"]["seats"]
-    sender = seats["observer"]
     require(isinstance(message, str) and re.fullmatch(r"msg_[a-z0-9_-]+", message), "invalid-goal-message")
     address, extra = route(c, role)
     if "handover" in c:
         # No terminal override. The upstream session must see its own exact row.
         args = ("--run", c["run"]) if role == "owner" else ()
-        senders = (sender["session"], sender["handle"], "dispatch:" + sender["dispatchId"])
         destination = c[role]
     else:
         own = seats[role]
         args = ("--dispatch", own["dispatchId"])
-        senders = (sender["handle"],)
         destination = own["dispatchId"]
     inbox, _ = native.local_read(ctx, "check", *args, "--all", "--types", "question")
     rows = [m for m in orca.message_rows(inbox) if m.get("id") == message]
     require(len(rows) == 1, "missing-or-conflicting-goal-message")
     row = rows[0]
     required = ("id", "run_id", "type", "from_handle", "to_handle", "created_at", "subject", "body")
-    require(all(type(row.get(k)) is str for k in required) and row.get("error") is None
+    require(all(type(row.get(k)) is str for k in required)
             and row["run_id"] == c["run"] and row["type"] == "question"
-            and row["from_handle"] in senders and row["to_handle"] == address, "wrong-goal-message")
+            and row["from_handle"] in native.senders(c) and row["to_handle"] == address, "wrong-goal-message")
     clock = row["created_at"]
     created, latest = native.bounds(clock)
     # SQLite mail clocks may be second-precision; preserve the actual clock
@@ -271,5 +268,6 @@ def receiver_mail(ctx, role, message, attempts, at):
                and a["to"] == address and all(a.get(k) == v for k, v in extra.items())
                and created <= at and native.notice(a) == (row["subject"], row["body"])]
     require(len(matches) == 1, "wrong-goal-message")
+    native.check_mail(row, (r for r in known if r["key"] == matches[0]["key"]))
     return dict(key=matches[0]["key"], message=message, level=matches[0]["level"], goal=c["goal"], clock=clock,
                 recipient=destination, source=fingerprint({k: row[k] for k in required}))

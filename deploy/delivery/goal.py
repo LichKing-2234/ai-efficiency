@@ -590,7 +590,7 @@ def accounted(log):
             for r in history(log, name)}
 
 
-def accounting(log, state, attempts, closed_at=None):
+def accounting(log, state, attempts, unresolved, closed_at=None):
     """Return private, replayable per-level facts, including missed deadlines at closure."""
     notices = {a["key"]: dict(level=a["level"], issued_at=a["issued_at"], gap_since=a["gap_since"],
                               status="unknown", due_at=(a["gap_since"] + dict(native.LEVELS)[a["level"]]
@@ -607,6 +607,8 @@ def accounting(log, state, attempts, closed_at=None):
         n["status"] = name
         if name == "receipt":
             n["status"] = "inbox" if row["via"] == "inbox" else "queued" if row.get("queued") else "accepted"
+    for key in unresolved:
+        notices[key]["status"] = "unknown"  # Preserve the original event, not its disputed conclusion.
     gaps = list(state["gaps"])
     if closed_at is not None and state["gap_since"] is not None:
         gaps.append((state["gap_since"], closed_at))
@@ -623,7 +625,7 @@ def accounting(log, state, attempts, closed_at=None):
                       if start + delay <= cutoff and not any(
                           a["level"] == level and a["segment"] == start and a["issued_at"] <= cutoff
                           for a in attempts))
-    return dict(notices=notices, missed=missed, unresolved=sorted(notices.keys() - accounted(log)),
+    return dict(notices=notices, missed=missed, unresolved=unresolved,
                 rejected=sorted(k for k, n in notices.items() if n["status"] == "rejected"))
 
 
@@ -1072,20 +1074,21 @@ class Goal:
 
     def resolve(self, log, attempts, checked):
         receipts = accounted(log)
-        requests = {r["key"]: r.get("request") for r in history(log, "unknown")}
+        unknown = {r["key"]: r for r in history(log, "unknown")}
         prior = {r["key"]: r for r in history(log, "request-status")}
         for a in attempts:
             key = a["key"]
             if key in checked or key in receipts or a.get("historical"):
                 continue
             checked.add(key)
-            if requests.get(key):
+            request = unknown.get(key, {}).get("request")
+            if request:
                 # Even "absent" does not prove a send never happened. The
                 # original request is advisory, never a license to retry.
                 try:
                     if "route" in a:
                         self.route_snapshot(log)
-                    status = dict(native.request_status(self, requests[key]), key=key)
+                    status = dict(native.request_status(self, request, message=unknown[key].get("message")), key=key)
                     if "route" in a:
                         access.bind(self, "observer", now_ms)
                         self.route_snapshot(log)
@@ -1094,11 +1097,23 @@ class Goal:
                 if status and status != prior.get(key):
                     append(log, "request-status", status)
             try:
-                result = native.reconcile(self, a)
+                result = native.reconcile(self, a, (unknown[key],) if key in unknown else ())
             except READ_ERRORS:
                 continue
             if not any(r["message"] == result["message"] for r in history(log, "receipt") + history(log, "received")):
                 append(log, "receipt", dict(result, key=key))
+                receipts.add(key)
+        pending = {a["key"] for a in attempts} - receipts
+        # Reopening an older mapped journal must not release the next level
+        # on a disputed send. Only inspect the sender's own retained bytes.
+        if "origin_route" in self.config:
+            for row in history(log, "receipt"):
+                if "mail" in row:
+                    try:
+                        routing.verify_sent(self, row, row["source"], verify_proof)
+                    except READ_ERRORS:
+                        pending.add(row["key"])
+        return sorted(pending)
 
     def issue(self, log, state, action, checked):
         level, scope = action
@@ -1140,8 +1155,11 @@ class Goal:
             row = dict(
                 key=key, request=details.get("request"), source=details.get("source"),
                 reason=details.get("reason_code") if rejected else "send-unconfirmed")
+            if details.get("conflict"):
+                row["reason"] = "conflicting-identifiers"
+            row.update({k: details[k] for k in ("message", "echoes") if k in details})
             if "route" in attempt:
-                row.update({k: details[k] for k in ("message", "observed", "returncode", "empty") if k in details})
+                row.update({k: details[k] for k in ("observed", "returncode", "empty") if k in details})
             append(log, "rejected" if rejected else "unknown", row)
             return level
         if self.reused(log, result):
@@ -1192,7 +1210,7 @@ class Goal:
             timeline = self.config
             if "handover" in self.config:
                 timeline = transfer.timeline(self.config, self._handover, records)
-            self.resolve(log, history(log, "issue"), checked)
+            unresolved = self.resolve(log, history(log, "issue"), checked)
             terminal = [(k, v) for k, v in records.items() if v["kind"] in facts.CLOSED]
             if terminal:
                 ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
@@ -1207,7 +1225,7 @@ class Goal:
                                                   "indeterminate", "segment")
                             if final.get(k)}
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
-                            **deferred, **accounting(log, final, attempts, row["at"])), None
+                            **deferred, **accounting(log, final, attempts, unresolved, row["at"])), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
             state = checked_timeline(timeline, records, observations, at, self._disputes, self._pending_links,
@@ -1217,7 +1235,7 @@ class Goal:
                 review = self.segment_review(log, timeline, records, observations, state)
             attempts = attributed_attempts(log, timeline, records, observations, state)
             state["order"] = next((r["order"] for r in records.values() if r["kind"] == "admitted"), None)
-            state["unresolved"] = sorted({a["key"] for a in attempts} - accounted(log))
+            state["unresolved"] = unresolved
             paused = bool(state.get("pending_coverage"))
             if "handover" in self.config:
                 entry = self._entry
@@ -1247,7 +1265,7 @@ class Goal:
             append(log, "check", dict(event=event, state=state))
             sent = self.issue(log, state, action, checked) if action else None
             if not sent:  # After issue, check reopens the journal before returning any state.
-                state.update(accounting(log, state, attempts))
+                state.update(accounting(log, state, attempts, unresolved))
                 if "provisional_since" in state:
                     state["gap_since"] = state["provisional_since"]
             return dict(state, closed=None, head=log.head), sent
@@ -1261,6 +1279,7 @@ class Goal:
             attempt = attempts[0]
             prior = [r for r in history(log, "receipt") if r["key"] == key]
             if prior:
+                routing.verify_sent(self, prior[0], prior[0]["source"], verify_proof)
                 return dict(prior[0], duplicate=True)
             starts = [r["at"] for r in history(log, "submitted") if r["key"] == key]
             require(len(starts) == 1 and key not in accounted(log), "wrong-goal-attempt")
@@ -1309,11 +1328,14 @@ class Goal:
             if prior:
                 require(len(prior) == 1 and access.destination_role(prior[0]["level"]) == role,
                         "wrong-goal-recipient")
+                if "sent" in prior[0] and not any(r["key"] == prior[0]["key"] for r in history(log, "handled")):
+                    routing.verify_received(self, prior[0], verify_proof)
                 return dict(prior[0], duplicate=True)
             if "origin_route" in self.config:
                 row = self.routed_mail(log, role, message)
             else:
-                row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms())
+                row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms(),
+                                           history(log, "receipt") + history(log, "unknown"))
             key = row["key"]
             require(not any(r["key"] == key for r in history(log, "received") + history(log, "rejected"))
                     and all((r["message"] == message) == (r["key"] == key) for r in history(log, "receipt")),
@@ -1340,8 +1362,7 @@ class Goal:
             route = None
             if "origin_route" in self.config:
                 self.route_snapshot(log)
-                verify_proof(self, dict(proof=row["source"]))
-                routing.verify_sent(self, row, row["sent"], verify_proof)
+                routing.verify_received(self, row, verify_proof)
                 access.bind(self, role, now_ms)
                 route = self.route_snapshot(log)
             result = dict(message=message, key=row["key"], level=role, at=now_ms(), original=fingerprint(row),

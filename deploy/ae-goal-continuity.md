@@ -250,7 +250,18 @@ state = watch.check("resume")
 
 ### 见证顺序和查原账
 
-发件及对账核对原生回包顶层、`result` 及两者直接包含的 `mutation`。任一处非空错误与成功信号并存，或原消息、请求标识相互冲突，均不能确认成功。仅有一致的有效原请求号时可按号查询。允许空值 `error=null`、独立警告及消息载荷内的普通文本。映射模式在新增核收和处理前复核已保存的发件原文，旧记录保留，旧混合回包不能支持新的动作。
+发件及原回包复核只检查四处命令字段（顶层、`result`、`mutation`、`result.mutation`）及各处直接包含的 `message` 对象。同一事实在多处出现时，类型和值必须一致。额外副本只供比对，不能补足原位置缺失的必需字段。下表中的兼容拼写用于识别矛盾，不表示某一原生版本一定返回这些组合。
+
+| 事实 | 取值位置 | 同时核对的字段 |
+| --- | --- | --- |
+| 消息号 | 普通、隔离和旧原址取 `result.messageId` 或 `result.message.id`。映射原址必须有后者。信箱行必须有 `id` | 四处命令字段及直接消息对象的 `messageId`、`message_id`，消息对象和原行的 `id` 及上述两种拼写。命令自身的 `id` 不作消息号 |
+| 原请求号 | 只有顶层、`result` 或 `result.mutation` 的 `requestId` 能用于查原请求。映射原址必须有 `result.mutation.requestId` | 四处命令字段、直接消息对象和选中原行的 `requestId`、`request_id`。旧原行可以没有请求号，有则必须与已见的原号相符 |
+| 解析域与地址 | 以原绑定和尝试核 `run_id`、`from_handle`、`to_handle`。跨域二级按解析后的 B 核对 | 四处发件字段和消息对象中的同名值及 `runId`、`fromHandle`、`toHandle`。消息对象和原行另核 `from`、`to`。别名不能替代规定的字面地址 |
+| 内容与投递 | 消息对象及原行的 `type`、`subject`、`body`、`created_at`、`delivered_at`、`delivery_contract` | 同一回包内核对各副本及 `createdAt`、`deliveredAt`、`deliveryContract`。发端尚未投递的空值允许在收端取得实际投递时间 |
+
+明确失败与成功信号混合时保留未知。`error=null`、独立警告、`metadata`、`pending_ask`、跟踪号和 `payload` 内的引用不能代替或否定原件。原账读取先按原规则选出唯一行，再核该行与发件已知事实。不能先筛掉错号行来制造唯一命中。列表查询自身的请求号不属于其中的消息。
+
+首发未确认时保留可核的消息号、请求号及必要的比对字段。发件标识或来源本身互相矛盾时，不能从中任选一份核销。仅在查账时读到的错件不记为收件，仍可重新核对原件。重开映射原址账时，原观察席复核保留的发件字节。缺件或冲突保留原事件和占位，当前结果列为 `unknown`，不推进下一级。收方在未处理的核收重读和处理前复核发收两份原文，已处理的重复调用仅返回原记录。旧账只存摘要的位置无法还原当时未留存的字段。
 
 核收只选 `result.messages` 中同号唯一的原行。映射模式保存该对象从左花括号到右花括号的原始 UTF-8 字节，保留对象内部缩进和转义，排除数组分隔符和对象外空白。其他层的同名数组不能提供原件。各模式缺少规定的收发地址、创建时间等必需字段时，沿原账停查，不记收件、不重发。
 
@@ -275,6 +286,8 @@ state = watch.check("resume")
 在仓根串行运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -v`。只用匿名合成原件、受控毫秒时钟、隔离临时目录和本地替身，覆盖两级边界、最后退出、其他真实职责、重开、崩溃、乱序、阻断、授权边界与最小命令协议。真实收发、原目标验收和守候可用性须另行独立核实。
 
 只核原址、授权时限、缺回包对账和独立核收可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_route.py' -v`。
+
+只核各模式消息号、请求号与来源冲突，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -k inbox_binds -k unmapped_send -k native_send_echoes -k echoed_message -k retained_send -k first_send_proof -k query_metadata -v`。
 
 只核跨域职责、历史等待、空档重算和缺证停查可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_coverage.py' -v`。
 

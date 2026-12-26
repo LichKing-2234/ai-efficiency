@@ -405,7 +405,76 @@ def notify(ctx, attempt, *, guard=None):
     argv.extend(["--subject", subject, "--body", body, "--json", "--full"])
     ctx.before_send()
     reply = orca.invoke(ctx, "orca", argv, timeout=30, issue=guard or ctx.before_send)
-    return reply if mapped else send_result(reply)
+    return reply if mapped else send_result(reply, binding=(ctx.config, attempt))
+
+
+def senders(c):
+    if "supervision" not in c:
+        return (c["coordinator"],)
+    seat = c["supervision"]["seats"]["observer"]
+    if c["supervision"]["mode"] == "receipt-test":
+        return (seat["handle"],)
+    return seat["session"], seat["handle"], "dispatch:" + seat["dispatchId"]
+
+
+def request_echo(rows, known=None):
+    """An echo can contradict a request but cannot authorize a lookup."""
+    for row in rows:
+        for name in ("requestId", "request_id"):
+            if name in row:
+                value = row[name]
+                require(valid_request(value) and known in (None, value), "goal-notice-unknown")
+                known = value
+    return known
+
+
+def message_copies(parts):
+    return tuple(row["message"] for row in parts if type(row.get("message")) is dict)
+
+
+# Only these direct fields describe the same native message. A command's
+# own id, a pending question, quoted payload and tracing metadata do not.
+COMMAND_IDS = dict(messageId="id", message_id="id", run_id="run_id", runId="run_id",
+                   from_handle="from_handle", fromHandle="from_handle", to_handle="to_handle", toHandle="to_handle")
+MAIL_FIELDS = {**COMMAND_IDS, "id": "id", "from": "from_handle", "to": "to_handle",
+               "created_at": "created_at", "createdAt": "created_at",
+               "delivered_at": "delivered_at", "deliveredAt": "delivered_at",
+               "delivery_contract": "delivery_contract", "deliveryContract": "delivery_contract",
+               "type": "type", "subject": "subject", "body": "body"}
+
+
+def mail_facts(messages, parts=()):
+    facts = {}
+    for rows, names in ((parts, COMMAND_IDS), (messages, MAIL_FIELDS)):
+        for row in rows:
+            for alias in row.keys() & names.keys():
+                field, value = names[alias], row[alias]
+                require((type(value) is str or value is None and field in ("delivered_at", "delivery_contract"))
+                        and facts.setdefault(field, value) == value, "wrong-goal-message")
+    require("id" not in facts or re.fullmatch(r"msg_[a-z0-9_-]+", facts["id"]), "wrong-goal-message")
+    return facts
+
+
+def no_failure(row):
+    return (row.get("ok", True) is True and row.get("error") is None and row.get("replayed", False) is False
+            and row.get("accepted", True) is True and row.get("refused", False) is False
+            and row.get("rejected", False) is False)
+
+
+def check_mail(row, known):
+    """Compare a unique original row with the attempt, even after a lost reply."""
+    require(type(row) is dict and "id" in row and no_failure(row), "wrong-goal-message")
+    facts = mail_facts((row,))
+    request = request_echo((row,))
+    if request:
+        facts["request"] = request
+    for prior in known:
+        require(prior.get("reason") not in ("conflicting-identifiers", "reused-message")
+                and prior.get("message") in (None, facts["id"])
+                and (not request or prior.get("request") in (None, request))
+                and all(facts.get(k, v) == v for k, v in prior.get("echoes", {}).items()),
+                "conflicting-goal-receipt")
+    return facts
 
 
 def refusal(parts):
@@ -429,11 +498,11 @@ def refusal(parts):
         return code
 
 
-def send_result(reply, *, mapped=False):
-    return send_bytes(reply.stdout, mapped=mapped, failed=reply.returncode != 0)
+def send_result(reply, *, mapped=False, binding=None):
+    return send_bytes(reply.stdout, mapped=mapped, failed=reply.returncode != 0, binding=binding)
 
 
-def send_bytes(raw, *, mapped, failed=False):
+def send_bytes(raw, *, mapped, failed=False, binding=None):
     """Check the command bytes, including those retained under an earlier successful exit."""
     source = sha256(raw)
     try:
@@ -446,41 +515,59 @@ def send_bytes(raw, *, mapped, failed=False):
     # Only documented request fields can authorize a lookup. An inconsistent
     # echo anywhere on this command invalidates that lookup as well.
     supported = body, result, result.get("mutation", {})
-    ids = [r["requestId"] for r in supported if "requestId" in r]
-    request = ids[0] if ids else None
+    messages = message_copies(parts)
+    envelope = (*parts, *messages)
+    details = dict(source=source)
+    try:
+        echo = request_echo(envelope)
+        request = echo if any("requestId" in r for r in supported) else None
+        details["request"] = request
+        facts = mail_facts(messages, parts)
+        if binding:
+            c, attempt = binding
+            subject, text = notice(attempt)
+            expected = dict(run_id=c["run"], to_handle=attempt["to"], type="question", subject=subject, body=text)
+            require(all(facts.get(k, v) == v for k, v in expected.items())
+                    and ("from_handle" not in facts or facts["from_handle"] in senders(c)), "wrong-goal-message")
+    except Blocked:
+        raise Blocked("goal-notice-unknown", conflict=True, **details) from None
+    if "id" in facts:
+        details["message"] = facts["id"]
+    if not mapped:
+        echoes = {k: facts[k] for k in ("from_handle", "created_at", "delivered_at", "delivery_contract")
+                  if facts.get(k) is not None}
+        if echo and not request:
+            echoes["request"] = echo
+        if echoes:
+            details["echoes"] = echoes
+    require(all("message" not in r or type(r["message"]) is dict for r in parts),
+            "goal-notice-unknown", **details)
     full = result.get("message", {})
-    echoes = [r[k] for r in (*parts, full) if type(r) is dict for k in ("requestId", "request_id") if k in r]
-    require(not echoes or (valid_request(echoes[0]) and all(i == echoes[0] for i in echoes)),
-            "goal-notice-unknown", source=source)
-    require(type(full) is dict, "goal-notice-unknown", source=source, request=request)
     message = result.get("messageId", full.get("id"))
-    require((message is None or isinstance(message, str) and re.fullmatch(r"msg_[a-z0-9_-]+", message))
-            and ("message" not in result or message is not None and full.get("id") == message)
-            and all(r.get("messageId", message) == message for r in parts),
-            "goal-notice-unknown", source=source, request=request)
+    require("message" not in result or "id" in full, "goal-notice-unknown", **details)
     require((not mapped or any("replayed" in r for r in supported) or body.get("ok") is False)
-            and all(r.get("replayed", False) is False for r in parts)
-            and all(r.get("ok", body.get("ok")) is body.get("ok") for r in parts)
-            and all(type(r[k]) is bool for r in parts
+            and all(r.get("replayed", False) is False for r in envelope)
+            and all(r.get("ok", body.get("ok")) is body.get("ok") for r in envelope)
+            and all(type(r[k]) is bool for r in envelope
                     for k in ("accepted", "queued", "delivered", "refused", "rejected") if k in r),
-            "goal-notice-unknown", source=source, request=request, message=message)
+            "goal-notice-unknown", **details)
     status = result.get("status")
-    if (failed and body.get("ok") is False and message is None and (code := refusal(parts))
+    if (failed and body.get("ok") is False and not messages and "id" not in facts and (code := refusal(parts))
             and not any(r.get(k) for r in parts for k in ("accepted", "queued", "delivered"))):
         raise Blocked("goal-notice-rejected", reason_code=code, request=request, source=source)
-    require(not failed and body.get("ok") is True and full.get("error") is None
-            and all(r.get("error") is None and r.get("accepted", True)
-                    and not r.get("refused") and not r.get("rejected") for r in parts)
+    for key in ("queued", "delivered"):
+        signals = {r[key] for r in envelope if key in r}
+        if status == key:
+            signals.add(True)
+        require(len(signals) <= 1, "goal-notice-unknown", **details)
+    require(not failed and body.get("ok") is True and all(no_failure(r) for r in envelope)
             and status in (None, "accepted", "queued", "sent", "delivered")
-            and (status != "queued" or result.get("queued", True))
-            and (status != "delivered" or result.get("delivered", True))
             and message is not None,
-            "goal-notice-unknown", request=request, source=source)
-    return dict(message=message, source=source, via="send", request=request,
-                queued=result.get("queued") is True or status == "queued")
+            "goal-notice-unknown", **details)
+    return dict(details, via="send", queued=result.get("queued") is True or status == "queued")
 
 
-def request_status(ctx, request):
+def request_status(ctx, request, *, message=None):
     require(valid_request(request), "goal-notice-unknown")
     result, raw = local_read(ctx, "request-show", "--request", request)
     state = result.get("state", result.get("status"))
@@ -488,12 +575,15 @@ def request_status(ctx, request):
             and result.get("status", state) == state, "goal-notice-unknown")
     # The read has no mutation of its own. Its trace/query identifiers
     # are not a substitute for the original request in the result.
-    require(all(row[name] == request for row in orca.command_parts(decode(raw))
-                for name in ("requestId", "request_id") if name in row), "goal-notice-unknown")
+    parts = orca.command_parts(decode(raw))
+    copies = message_copies(parts)
+    request_echo((*parts, *copies), request)
+    facts = mail_facts(copies, parts)
+    require(message is None or facts.get("id", message) == message, "goal-notice-unknown")
     return dict(request=request, status=state, source=fingerprint(result))
 
 
-def reconcile(ctx, attempt):
+def reconcile(ctx, attempt, known=()):
     """A lost result can only be matched inside the original Run. Absence proves nothing."""
     c = ctx.config
     # Workers cannot consult the Run's mail or another Dispatch's inbox.
@@ -503,6 +593,6 @@ def reconcile(ctx, attempt):
     rows = [m for m in orca.message_rows(data) if m.get("run_id") == c["run"] and m.get("type") == "question"
             and m.get("from_handle") == c["coordinator"] and m.get("to_handle") == attempt["to"]
             and m.get("subject") == subject and m.get("body") == body]
-    require(len(rows) == 1 and rows[0].get("error") is None and type(rows[0].get("id")) is str
-            and re.fullmatch(r"msg_[a-z0-9_-]+", rows[0]["id"]), "goal-notice-unknown")
+    require(len(rows) == 1, "goal-notice-unknown")
+    check_mail(rows[0], known)
     return dict(message=rows[0]["id"], source=fingerprint(rows[0]), via="inbox")

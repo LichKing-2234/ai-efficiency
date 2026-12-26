@@ -627,6 +627,56 @@ class Continuity(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.check(1800000)["issued"], ["origin"])
 
+    def test_inbox_binds_the_original_request_even_after_a_completed_lookup(self):
+        for extra in ({}, dict(request_id="req_first"), dict(requestId="req_first", request_id="req_first")):
+            with self.subTest(extra=extra):
+                f = Continuity()
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+
+                def lost(ctx, name, args, **kw):
+                    if args[1] == "send":
+                        f.sent.append(args)
+                        result = dict(messageId="msg_found") if extra else {}
+                        return SimpleNamespace(returncode=1, stdout=wire(dict(
+                            ok=False, requestId="req_first", result=result)))
+                    if args[1] == "request-show":
+                        self.assertEqual(args[5], "req_first")
+                        result = dict(requestId=args[5], state="completed")
+                        if extra:
+                            result["messageId"] = "msg_other" if f.now == START + 900001 else "msg_found"
+                        return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
+                    if args[1] == "inbox":
+                        return SimpleNamespace(returncode=0, stdout=wire(dict(
+                            ok=True, requestId="query_trace", result=dict(messages=f.received))))
+                    return f.invoke(ctx, name, args, **kw)
+
+                with patch.object(orca, "invoke", side_effect=lost):
+                    key, = f.check(900000)["unresolved"]
+                    call, = f.sent
+                    row = dict(id="msg_found", type="question", from_handle=actor(1), to_handle=actor(2),
+                               subject=call[call.index("--subject")+1], body=call[call.index("--body")+1],
+                               run_id="run_sample", payload=dict(messageId="unrelated", requestId="quoted"))
+                    invalid = (dict(request_id="req_else"), dict(requestId="req_else"),
+                               dict(requestId="req_first", request_id="req_else"), dict(request_id=None),
+                               dict(messageId="msg_other"), dict(message_id=False),
+                               {"from": actor(5)}, dict(toHandle=actor(6)), dict(runId="run_else"))
+                    for change in ((dict(id="msg_other"),) if extra else invalid):
+                        with self.subTest(change=change):
+                            f.received[:] = [dict(row, **change)]
+                            state = f.check(900001)
+                            self.assertEqual((state["unresolved"], state["issued"]), ([key], []))
+                            self.assertFalse(f.events("receipt"))
+                    f.received[:] = [row, dict(row, requestId="req_other")]
+                    self.assertEqual(f.check(900001)["unresolved"], [key])
+                    self.assertEqual(bool(f.events("request-status")), not extra)
+                    f.received[:] = [dict(row, **extra)]
+                    self.assertFalse(f.check(900002)["unresolved"])
+                    self.assertEqual(f.events("request-status")[-1]["status"], "completed")
+                    self.assertEqual(f.events("receipt")[0]["via"], "inbox")
+                    self.assertFalse(f.check(900003)["issued"])
+                    self.assertEqual(len(f.sent), 1)
+
     def test_pre_send_crash_and_contention_are_fenced(self):
         def interrupt(ctx, attempt):
             with self.assertRaisesRegex(Blocked, "goal-busy"):

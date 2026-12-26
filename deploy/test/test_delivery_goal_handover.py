@@ -464,6 +464,83 @@ class Handover(unittest.TestCase):
         self.assertFalse(self.g.check(1800201)["issued"])
         self.assertEqual(len(self.g.sent), 2)
 
+    def test_unmapped_send_and_reconciliation_share_one_identity(self):
+        for mode in ("ordinary", "receipt-test", "original"):
+            for disputed in (0, 1, 2):
+                with self.subTest(mode=mode, disputed=disputed):
+                    if mode == "original":
+                        h = Handover()
+                        h.setUp()
+                        self.addCleanup(h.doCleanups)
+                        h.seal(*h.ended())
+                        h.accept()
+                        p = h.p
+                    else:
+                        p = ports.Ports()
+                        p.setUp()
+                        self.addCleanup(p.doCleanups)
+                        if mode == "receipt-test":
+                            p.delegate(mode)
+                    g, rows = p.g, []
+
+                    def send(ctx, name, args, **kw):
+                        if args[1] == "request-show":
+                            return SimpleNamespace(returncode=0, stdout=wire(dict(
+                                ok=True, result=dict(requestId=args[5], state="completed"))))
+                        if args[1] != "send":
+                            return g.invoke(ctx, name, args, **kw)
+                        g.sent.append(args)
+                        n = len(g.sent)
+                        if mode == "ordinary":
+                            row = dict(id="msg_sample%d" % n, from_handle=actor(1), run_id=p.c["run"],
+                                       to_handle=args[args.index("--to")+1], type="question",
+                                       subject=args[args.index("--subject")+1], body=args[args.index("--body")+1])
+                        else:
+                            row = p.mail(n)
+                        rows.append(row)
+                        result = dict(message=row, mutation=dict(requestId="req_%d" % n))
+                        echo = dict(row, id="msg_other" if disputed == n else row["id"])
+                        return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, message=echo, result=result)))
+
+                    with patch.object(orca, "invoke", side_effect=send):
+                        for n, role in enumerate(("owner", "origin"), 1):
+                            t = n * 900000 + 200
+                            conflict = disputed == n
+                            state = g.check(t)
+                            key = g.events("issue")[-1]["key"]
+                            self.assertEqual(state["notices"][key]["status"], "unknown" if conflict else "accepted")
+                            row = rows[-1]
+                            g.received[:] = [row]
+                            if mode != "ordinary":
+                                who = (p.c[role] if mode == "original"
+                                       else p.c["supervision"]["seats"][role]["session"])
+                                with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=who):
+                                    for updates in (dict(requestId="req_wrong"), dict(message_id="msg_else"),
+                                                    dict(request_id="req_%d" % n, requestId="req_else"),
+                                                    {"to": actor(99)}, dict(fromHandle=actor(99))):
+                                        with patch.dict(row, updates), self.assertRaises(Blocked):
+                                            p.goal().receive(row["id"])
+                                    if conflict:
+                                        with self.assertRaises(Blocked):
+                                            p.goal().receive(row["id"])
+                                        with self.assertRaises(Blocked):
+                                            p.goal().handle(row["id"])
+                                    else:
+                                        if n == 2:
+                                            row.update(request_id="req_2", requestId="req_2")
+                                        self.assertFalse(p.goal().receive(row["id"])["duplicate"])
+                                        self.assertFalse(p.goal().handle(row["id"])["duplicate"])
+                            again = g.check(t + 1)
+                            self.assertFalse(again["issued"])
+                            self.assertEqual(len(g.sent), n)
+                            self.assertEqual(key in again["unresolved"], conflict)
+                            if conflict:
+                                proof = g.events("receipt") + g.events("received")
+                                self.assertNotIn(key, [r["key"] for r in proof])
+                                if mode == "original":
+                                    self.assertFalse(g.check(1800202)["issued"])
+                                    break
+
     def test_uncertain_nested_request_readback_cannot_sign_for_recipient(self):
         self.seal(*self.ended())
         self.accept()
