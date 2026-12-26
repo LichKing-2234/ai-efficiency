@@ -40,7 +40,12 @@ const transferOpen = ref(false)
 const transferAccount = ref<TeamAccountSummary | null>(null)
 const keyCounts = ref<Record<number, number>>({})
 const session = useTeamSession()
-const reads = useTeamAccountReads(session, { withdraw: removeDeniedAccount, demote: loseOwnership, update: updateCard })
+const reads = useTeamAccountReads(session, {
+  withdraw: removeDeniedAccount,
+  demote: loseOwnership,
+  replace: replaceMember,
+  update: updateCard,
+})
 const { loginAs, pendingAccountID, cancelLogin } = useTeamAccountLogin(session, reads.start)
 const access = inject(teamAccess, null)
 const refreshedDetail = ref<{ data: TeamAccountDetail; latest: () => boolean } | null>(null)
@@ -53,7 +58,7 @@ const canCreate = computed(() => scope.value?.is_representative === true)
 const membershipKnown = ref(false)
 // A pending list or an already submitted creation can still grant access.
 const confirmedEmpty = computed(() => (
-  membershipKnown.value && !loading.value && !creating.value && accounts.value.length === 0
+  membershipKnown.value && !loading.value && !creating.value && accounts.value.length === 0 && !reads.awaitingDetail()
 ))
 watch([scope, confirmedEmpty], ([value, empty]) => {
   if (!session.current()) return
@@ -101,6 +106,11 @@ function replaceAccounts(items: TeamAccountSummary[], revokedOwnerID?: number) {
     transferOpen.value = false
     transferAccount.value = null
   }
+}
+
+function replaceMember(account: TeamAccountSummary) {
+  replaceAccounts([...accounts.value.filter(item => item.id !== account.id), account])
+  membershipKnown.value = true
 }
 
 function removeDeniedAccount(id: number) {
@@ -185,13 +195,15 @@ async function loadAccounts(initial?: TeamAccountSummary[]) {
 async function hydrateKeyCounts(items: TeamAccountSummary[], generation: number | null) {
   await Promise.allSettled(items.map(async (account) => {
     if (!session.current(generation)) return
-    const read = reads.start(account.id)
+    const read = reads.start(account.id, 'detail')
     try {
       const data = (await getTeamAccount(account.id, read.current)).data.data
-      if (!data || !read.accept(data)) return
+      if (!data || !(await read.accept(data)) || !read.latest()) return
       if (detailSelected(account.id)) refreshedDetail.value = { data, latest: read.latest }
     } catch (error) {
       read.fail(error, 'count')
+    } finally {
+      read.finish()
     }
   }))
 }
@@ -233,8 +245,7 @@ async function submitCreate() {
       return
     }
     if (acceptCreated(created.id)) {
-      replaceAccounts([...accounts.value.filter(item => item.id !== created.id), created])
-      membershipKnown.value = true
+      replaceMember(created)
       if (!present) void hydrateKeyCounts([created], generation)
     }
     // A concurrent list may already have loaded a fresher copy. Complete
@@ -274,9 +285,16 @@ function openDetail(account: TeamAccountSummary) {
 
 function updateCard(detail: TeamAccountDetail, present: boolean) {
   const index = accounts.value.findIndex(account => account.id === detail.id)
-  if (index < 0) return
-  const next = [...accounts.value]
   const { keys, managers, available_groups, ...summary } = detail
+  if (index < 0) {
+    // Only an accepted later member read can restore the card. The old
+    // dialog and its operations stay closed.
+    if (summary.status !== 'active') return
+    replaceMember(summary)
+    keyCounts.value[detail.id] = keys?.length ?? 0
+    return
+  }
+  const next = [...accounts.value]
   const prior = accounts.value[index]!
   const { owner_user_id, owner_username, owner_email, owner_disabled } = detail
   // A card-only result must not replace the label or error in a later

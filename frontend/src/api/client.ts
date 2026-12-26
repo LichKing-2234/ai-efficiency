@@ -40,6 +40,8 @@ type RefreshFlight = {
 }
 
 let refreshFlight: RefreshFlight | null = null
+// Keep the actual dispatched pair out of Axios config and error logging.
+const teamRetries = new WeakMap<InternalAxiosRequestConfig, BrowserSessionSnapshot>()
 const guardedAdapters = new WeakMap<AxiosAdapter, AxiosAdapter>()
 let latestRotation: { from: string | null; to: string | null } | null = null
 onBrowserSessionTransition(({ kind, previous, current }) => {
@@ -92,6 +94,9 @@ function guardAdapter(config: AuthenticatedRequestConfig) {
     // the fresh token on its first send.
     if (expectedAuthorization !== `Bearer ${session.accessToken}`) config._retry = true
     adapterConfig.headers.Authorization = `Bearer ${session.accessToken}`
+    if (config._retry && config.isRequestCurrent && /^\/user\/(?:team-accounts|team-usage)(?:\/|$)/.test(config.url ?? '')) {
+      teamRetries.set(adapterConfig, session)
+    }
     return adapter(adapterConfig)
   }
   guardedAdapters.set(guardedAdapter, adapter)
@@ -185,11 +190,25 @@ client.interceptors.response.use(
       || capturedGeneration === undefined
       || isCredentialAuthEndpoint(originalRequest.url)
       || originalRequest.skipAuthReplay
-      || originalRequest._retry
     ) {
       return Promise.reject(error)
     }
 
+    if (originalRequest._retry) {
+      const dispatched = teamRetries.get(originalRequest)
+      if (dispatched) {
+        assertCurrent(originalRequest)
+        if (!sameBrowserSession(dispatched, readBrowserSession())) {
+          // A stale 401 is not evidence that this member lost access.
+          throw new Error('authenticated retry session is no longer current')
+        }
+        const data = error.response.data
+        if (data?.code === 401 && data.message === 'invalid or expired token') {
+          expireBrowserSession(dispatched.generation)
+        }
+      }
+      return Promise.reject(error)
+    }
     assertCurrent(originalRequest)
     const captured = readBrowserSession()
     if (captured.generation !== capturedGeneration || !captured.accessToken) {

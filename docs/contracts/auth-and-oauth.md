@@ -251,6 +251,11 @@ The browser owns one generation-aware session:
   the observed transition from its bound token in the same generation.
   Sending with that refreshed token consumes the single refresh allowance.
   A storage replacement or a lost operation owner never qualifies.
+- After the refresh allowance is spent, a protected team account or team
+  usage request still owned by the page expires the session on the auth
+  middleware's invalid-token 401 only for the exact generation and token
+  pair sent. A rejection from an earlier rotation cannot withdraw current
+  membership. Resource denials and temporary failures do not end the login.
 - Logout or terminal expiry clears both tokens, advances the generation, and
   resets session-owned application resources.
 - A current-user read belongs to the browser session that requested it.

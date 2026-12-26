@@ -198,14 +198,19 @@ A transient refresh failure keeps only still-authorized cards. An explicit
 owner-only rejection closes the old ownership controls and refreshes the
 card without removing manager access. Only active accounts belong on the
 member page, including when the viewer is an administrator. Administrator
-console access to inactive details is unchanged.
+console access to inactive details is unchanged. A global administrator
+detail alone does not prove membership. When neither the owner nor a
+listed manager identifies the viewer, the member list resolves access.
+A missing manager profile alone does not revoke it. If the list confirms
+a different owner, the old detail cannot populate the new controls.
 
 Lists, background counts and open details share per-account request order.
 A denial withdraws the card immediately at the denying request's position
 in that order. A later successful list may restore membership, even when
-already in flight. A failed list cannot restore it. Navigation waits for
-an outstanding list or submitted creation before concluding that the last
-account is gone. Creation requires representative access at dispatch.
+already in flight. A failed list cannot restore it. A newer active detail
+that proves membership can also restore a withdrawn card and its count
+without reopening the old dialog. Navigation waits for these still-relevant
+reads or a submitted creation before concluding that the last account is gone. Creation requires representative access at dispatch.
 A successful creation establishes ownership for the initiating session
 even if representative access has since ended. It cannot reopen dismissed
 controls or override newer membership evidence for the same account.

@@ -289,7 +289,7 @@ watch(() => props.refreshedDetail, snapshot => {
 
 async function loadDetail(accountID: number) {
   if (!stillOpen() || props.accountId !== accountID) return
-  const read = begin?.(accountID)
+  const read = begin?.(accountID, 'detail')
   const requestSeq = ++detailRequestSeq
   detailLoading.value = true
   detailError.value = ''
@@ -298,7 +298,7 @@ async function loadDetail(accountID: number) {
     const data = response.data.data
     // Card data belongs to the section. Closing this dialog only invalidates
     // its local presentation, not a newer authorized account snapshot.
-    if (data && read && !read.accept(data)) return
+    if (data && read && (!(await read.accept(data)) || !read.latest())) return
     if (requestSeq !== detailRequestSeq || !stillOpen()) return
     if (!data || data.id !== accountID) {
       if (read && !read.fail(null, 'dialog')) return
@@ -320,6 +320,7 @@ async function loadDetail(accountID: number) {
     // one-time key secret that was just revealed.
     detailError.value = teamAccountErrorMessage(error, t('teamAccounts.detailLoadFailed'))
   } finally {
+    read?.finish()
     if (requestSeq === detailRequestSeq && stillOpen()) {
       detailLoading.value = false
     }
