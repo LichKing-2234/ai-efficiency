@@ -8,6 +8,7 @@ import { getTeamUsageScope } from '@/api/teamUsage'
 import { getOwnerAccountScope } from '@/api/ownerAccounts'
 import { listTeamAccounts } from '@/api/teamAccountList'
 import { useI18n } from '@/i18n'
+import { useTeamSession } from '@/composables/useTeamSession'
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
@@ -27,22 +28,26 @@ const activeTab = computed(() => {
   return 'personal'
 })
 
+const session = useTeamSession()
 let scopeRequest = 0
 async function discoverTeamAccess() {
+  if (!session.current()) return
+  const generation = session.generation.value
   const request = ++scopeRequest
+  const current = () => request === scopeRequest && session.current(generation)
   teamMode.value = 'loading'
   try {
     const { data: scope } = (await getTeamUsageScope()).data
-    if (request !== scopeRequest) return
+    if (!current()) return
     if (scope?.is_representative === true) {
       teamMode.value = 'representative'
       return
     }
     const accounts = await listTeamAccounts()
-    if (request !== scopeRequest) return
+    if (!current()) return
     teamMode.value = (accounts.data.data?.items?.length ?? 0) > 0 ? 'accounts' : 'none'
   } catch {
-    if (request === scopeRequest) teamMode.value = 'error'
+    if (current()) teamMode.value = 'error'
   }
 }
 
@@ -52,17 +57,28 @@ watch([() => route.name, teamMode], ([name, mode]) => {
   if (name === 'UsageTeam' && mode === 'none') void router.replace({ name: 'UsagePools' })
 })
 
-watch(isUsageCenterRoute, (active, _, onCleanup) => {
-  if (!active) return
+watch([isUsageCenterRoute, session.generation], ([active, generation], _, onCleanup) => {
+  teamMode.value = 'loading'
+  hasOwnerAccountsScope.value = false
+  if (!active || generation == null) return
   onCleanup(() => { scopeRequest++ })
   void discoverTeamAccess()
   void getOwnerAccountScope()
     .then((response) => {
+      if (!session.current(generation)) return
       const data = response.data.data
       hasOwnerAccountsScope.value = (data?.account_count ?? 0) > 0
         || (auth.isAdmin && data?.impersonation_enabled === true)
     })
-    .catch(() => { hasOwnerAccountsScope.value = false })
+    .catch(() => { if (session.current(generation)) hasOwnerAccountsScope.value = false })
+}, { immediate: true })
+
+// Re-enter through the route's identity guard if a different tab replaced
+// storage. Never mount a new team's data under the previous tab's identity.
+watch([activeTab, session.external], ([tab, external]) => {
+  if (tab === 'team' && external) {
+    window.location.reload()
+  }
 }, { immediate: true })
 </script>
 

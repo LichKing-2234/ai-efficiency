@@ -1,0 +1,48 @@
+import { onScopeDispose, ref } from 'vue'
+import { onBrowserSessionTransition, readBrowserSession } from '@/auth/browserSession'
+import { useAuthStore } from '@/stores/auth'
+
+// Storage can change before its event is delivered. Check it again at each
+// response boundary, and accept only rotations observed by this tab.
+export function useTeamSession() {
+  const auth = useAuthStore()
+  let session = readBrowserSession()
+  const generation = ref<number | null>(session.generation)
+  const external = ref(false)
+  let disposed = false
+
+  function current(expected = generation.value) {
+    if (disposed || expected == null || expected !== generation.value) return false
+    const stored = readBrowserSession()
+    if (stored.generation !== session.generation || stored.accessToken !== session.accessToken
+      || stored.refreshToken !== session.refreshToken || auth.token !== stored.accessToken) {
+      external.value = true
+      generation.value = null
+      return false
+    }
+    return true
+  }
+
+  const stop = onBrowserSessionTransition(({ kind, previous, current: next }) => {
+    if (kind === 'rotate' && (previous.accessToken !== session.accessToken
+      || previous.refreshToken !== session.refreshToken || generation.value == null)) {
+      external.value = true
+      generation.value = null
+      return
+    }
+    external.value = false
+    session = next
+    generation.value = next.accessToken ? next.generation : null
+  })
+  const check = () => { current() }
+  window.addEventListener('storage', check)
+  window.addEventListener('focus', check)
+  onScopeDispose(() => {
+    disposed = true
+    stop()
+    window.removeEventListener('storage', check)
+    window.removeEventListener('focus', check)
+  })
+  check()
+  return { generation, current, external }
+}

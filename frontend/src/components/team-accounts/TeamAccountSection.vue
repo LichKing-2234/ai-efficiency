@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import TeamAccountDetailDialog from './TeamAccountDetailDialog.vue'
 import TeamAccountTransferDialog from './TeamAccountTransferDialog.vue'
 import { createTeamAccount, getTeamAccount, listTeamAccounts } from '@/api/teamAccounts'
 import { getTeamUsageScope } from '@/api/teamUsage'
-import { getUserProviders } from '@/api/user'
+import { useTeamSession } from '@/composables/useTeamSession'
 import { useTeamAccountLogin } from '@/composables/useTeamAccountLogin'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
@@ -13,6 +13,7 @@ import { teamAccountsMessages } from '@/locales/teamAccounts'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import {
   formatTeamAccountTimestamp,
+  isTeamAccountAccessDenied,
   teamAccountErrorMessage,
   teamAccountStatusLabelKey,
   teamAccountStatusTagType,
@@ -36,20 +37,54 @@ const selectedAccount = ref<TeamAccountSummary | null>(null)
 const transferOpen = ref(false)
 const transferAccount = ref<TeamAccountSummary | null>(null)
 const keyCounts = ref<Record<number, number>>({})
-const { loginAs, pendingAccountID } = useTeamAccountLogin()
+const session = useTeamSession()
+const { loginAs, pendingAccountID } = useTeamAccountLogin(session)
 const isRepresentative = ref(false)
 const representativeDepartments = ref<{ external_id: string; name: string; display_path: string }[]>([])
 const scopeLoaded = ref(false)
 
+let listRequest = 0
 
-onMounted(() => {
+function replaceAccounts(items: TeamAccountSummary[]) {
+  accounts.value = items
+  if (!items.some(item => item.id === selectedAccountID.value)) {
+    detailOpen.value = false
+    selectedAccount.value = null
+    selectedAccountID.value = null
+  }
+  if (!items.some(item => item.id === transferAccount.value?.id)) {
+    transferOpen.value = false
+    transferAccount.value = null
+  }
+}
+
+function removeDeniedAccount(id: number) {
+  replaceAccounts(accounts.value.filter(account => account.id !== id))
+  delete keyCounts.value[id]
+}
+
+watch(session.generation, generation => {
+  keyCounts.value = {}
+  listRequest++
+  replaceAccounts([])
+  loading.value = false
+  creating.value = false
+  createOpen.value = false
+  error.value = ''
+  createError.value = ''
+  createForm.departmentExternalId = ''
+  isRepresentative.value = false
+  scopeLoaded.value = false
+  representativeDepartments.value = []
+  if (generation == null) return
   void loadAccounts()
-  void loadScope()
-})
+  void loadScope(generation)
+}, { immediate: true })
 
-async function loadScope() {
+async function loadScope(generation: number) {
   try {
     const response = await getTeamUsageScope()
+    if (!session.current(generation)) return
     const scope = response.data.data
     isRepresentative.value = scope?.is_representative ?? false
     representativeDepartments.value = (scope?.departments ?? []).map((department) => ({
@@ -58,15 +93,15 @@ async function loadScope() {
       display_path: department.display_path,
     }))
   } catch {
+    if (!session.current(generation)) return
     isRepresentative.value = false
     representativeDepartments.value = []
   } finally {
-    scopeLoaded.value = true
+    if (session.current(generation)) scopeLoaded.value = true
   }
 }
 
 const canCreate = computed(() => isRepresentative.value)
-
 
 // Members who neither manage an account nor represent a department never see the
 // section; showing an empty block would only add noise to their usage page.
@@ -79,22 +114,32 @@ const singleRepresentedDepartment = computed(() => (
 ))
 
 async function loadAccounts() {
+  if (!session.current()) return
+  const generation = session.generation.value
+  const request = ++listRequest
+  const current = () => request === listRequest && session.current(generation)
   loading.value = true
   error.value = ''
   try {
     const response = await listTeamAccounts()
-    accounts.value = response.data.data?.items ?? []
-    void hydrateKeyCounts(accounts.value)
+    if (!current()) return
+    keyCounts.value = {}
+    replaceAccounts(response.data.data?.items ?? [])
+    void hydrateKeyCounts(accounts.value, current)
   } catch (e: unknown) {
-    // Keep the last good list: a failed refresh must not unmount the section
-    // (and with it the error message) for managers who are not representatives.
+    if (!current()) return
+    // Only a transient failure can retain the previous list.
+    if (isTeamAccountAccessDenied(e)) {
+      replaceAccounts([])
+      keyCounts.value = {}
+    }
     error.value = teamAccountErrorMessage(e, t('teamAccounts.loadFailed'))
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
-async function hydrateKeyCounts(items: TeamAccountSummary[]) {
+async function hydrateKeyCounts(items: TeamAccountSummary[], current: () => boolean) {
   // The list contract has no key count, so fill it from each detail without
   // blocking the card grid. Failures leave the count unknown until the user
   // opens the account.
@@ -102,10 +147,12 @@ async function hydrateKeyCounts(items: TeamAccountSummary[]) {
     try {
       const response = await getTeamAccount(account.id)
       const data = response.data.data
-      if (!data) return
+      if (!current() || !data || keyCounts.value[account.id] != null) return
       keyCounts.value = { ...keyCounts.value, [account.id]: data.keys?.length ?? 0 }
-    } catch {
-      // The detail drawer reports access or availability errors when opened.
+    } catch (error) {
+      if (current() && isTeamAccountAccessDenied(error) && keyCounts.value[account.id] == null) {
+        removeDeniedAccount(account.id)
+      }
     }
   }))
 }
@@ -122,7 +169,8 @@ function closeCreate() {
 }
 
 async function submitCreate() {
-  if (creating.value) return
+  if (creating.value || !session.current()) return
+  const generation = session.generation.value
   creating.value = true
   createError.value = ''
   try {
@@ -131,6 +179,7 @@ async function submitCreate() {
     const response = await createTeamAccount({
       department_external_id: createForm.departmentExternalId.trim() || undefined,
     })
+    if (!session.current(generation)) return
     const created = response.data.data
     ElMessage.success(t('teamAccounts.createSuccess'))
     createOpen.value = false
@@ -141,6 +190,7 @@ async function submitCreate() {
       await loadAccounts()
     }
   } catch (e: unknown) {
+    if (!session.current(generation)) return
     const message = teamAccountErrorMessage(e, t('teamAccounts.createFailed'))
     if (message.includes('already has a team account')) {
       createError.value = t('teamAccounts.departmentTaken')
@@ -150,7 +200,7 @@ async function submitCreate() {
       createError.value = message
     }
   } finally {
-    creating.value = false
+    if (session.current(generation)) creating.value = false
   }
 }
 
@@ -161,6 +211,7 @@ function openDetail(account: TeamAccountSummary) {
 }
 
 function handleDetailUpdated(detail: TeamAccountDetail) {
+  if (!session.current() || !detailOpen.value || selectedAccountID.value !== detail.id) return
   keyCounts.value = { ...keyCounts.value, [detail.id]: detail.keys.length }
   const index = accounts.value.findIndex((account) => account.id === detail.id)
   if (index >= 0) {
@@ -383,14 +434,19 @@ function handleTransferred() {
     </ElDialog>
 
     <TeamAccountDetailDialog
+      v-if="selectedAccountID != null"
+      :key="selectedAccountID"
       v-model="detailOpen"
       :account-id="selectedAccountID"
       :account="selectedAccount"
+      :is-current="session.current"
+      @access-denied="removeDeniedAccount"
       @updated="handleDetailUpdated"
       @transfer-requested="openTransfer"
     />
 
     <TeamAccountTransferDialog
+      v-if="transferAccount"
       v-model="transferOpen"
       :account="transferAccount"
       @transferred="handleTransferred"

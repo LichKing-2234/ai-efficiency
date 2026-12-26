@@ -161,6 +161,20 @@ suspension, transfer, and manager management. The admin console page follows the
 directory offboarding interaction: search, card list, typed confirmation for
 transfer and suspend, and an audit drawer.
 
+### Session changes in the usage center
+
+Department access, account cards, key counts and open dialogs belong to the
+current browser session. A replacement clears the previous view and repeats
+access discovery. Logout or expiry clears it without loading a new list.
+A local token rotation keeps the same session. When another tab changes the
+stored credentials, the team route reloads through the identity guard.
+Pending reads check the stored session again before displaying results.
+
+A transient list refresh failure keeps the current session's cards. A denied
+list clears them. An account removed from a successful refresh or denied on
+detail read loses its card and open dialog. Late responses cannot restore a
+previous list or replace newer counts.
+
 ## Boundaries
 
 - One team account per department.

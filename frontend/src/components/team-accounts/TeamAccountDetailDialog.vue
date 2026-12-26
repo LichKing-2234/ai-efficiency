@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 // These helpers are imported as JS, not resolved from templates, so their
 // Element Plus styles are not pulled in automatically.
@@ -34,6 +34,7 @@ import {
   formatTeamAccountCost,
   formatTeamAccountNumber,
   formatTeamAccountTimestamp,
+  isTeamAccountAccessDenied,
   teamAccountErrorMessage,
   teamAccountEventLabelKey,
   teamAccountKeyStatusLabelKey,
@@ -58,6 +59,7 @@ const props = withDefaults(defineProps<{
   accountId: number | null
   account?: TeamAccountSummary | null
   surface?: 'account' | 'admin'
+  isCurrent?: () => boolean
 }>(), {
   account: null,
   surface: 'account',
@@ -66,6 +68,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   updated: [detail: TeamAccountDetail]
+  'access-denied': [id: number]
   'transfer-requested': [account: TeamAccountSummary]
 }>()
 
@@ -94,9 +97,16 @@ const usageError = ref('')
 const events = ref<TeamAccountEvent[]>([])
 const eventsLoading = ref(false)
 const eventsError = ref('')
+let credentialsRequestSeq = 0
 let detailRequestSeq = 0
 let usageRequestSeq = 0
 let eventsRequestSeq = 0
+let disposed = false
+onScopeDispose(() => { disposed = true })
+
+function stillOpen() {
+  return !disposed && props.modelValue && (props.isCurrent?.() ?? true)
+}
 
 const api = computed(() => props.surface === 'admin'
   ? {
@@ -155,6 +165,7 @@ watch(
   () => [props.modelValue, props.accountId] as const,
   ([open, accountID]) => {
     if (!open) {
+      credentialsRequestSeq += 1
       detailRequestSeq += 1
       usageRequestSeq += 1
       eventsRequestSeq += 1
@@ -187,6 +198,8 @@ watch(
 )
 
 function resetTransientState() {
+  credentialsRequestSeq++
+  credentialsLoading.value = false
   credentials.value = null
   credentialsError.value = ''
   keyForm.groupId = detail.value?.available_groups?.[0]?.id ?? ''
@@ -215,7 +228,7 @@ async function loadDetail(accountID: number) {
   detailError.value = ''
   try {
     const response = await api.value.get(accountID)
-    if (requestSeq !== detailRequestSeq) return
+    if (requestSeq !== detailRequestSeq || !stillOpen()) return
     const data = response.data.data
     if (!data) {
       detail.value = null
@@ -232,12 +245,17 @@ async function loadDetail(accountID: number) {
     }
     emit('updated', detail.value)
   } catch (error: unknown) {
-    if (requestSeq !== detailRequestSeq) return
+    if (requestSeq !== detailRequestSeq || !stillOpen()) return
+    if (isTeamAccountAccessDenied(error)) {
+      detail.value = null
+      resetTransientState()
+      emit('access-denied', accountID)
+    }
     // Keep the last good snapshot: a transient refresh failure must not wipe the
     // one-time key secret that was just revealed.
     detailError.value = teamAccountErrorMessage(error, t('teamAccounts.detailLoadFailed'))
   } finally {
-    if (requestSeq === detailRequestSeq) {
+    if (requestSeq === detailRequestSeq && stillOpen()) {
       detailLoading.value = false
     }
   }
@@ -265,14 +283,14 @@ async function loadUsage(accountID: number | null = props.accountId) {
   usageError.value = ''
   try {
     const response = await api.value.usage(accountID, usageParams(usageRange.value))
-    if (requestSeq !== usageRequestSeq) return
+    if (requestSeq !== usageRequestSeq || !stillOpen()) return
     usage.value = response.data.data ?? null
   } catch (error: unknown) {
-    if (requestSeq !== usageRequestSeq) return
+    if (requestSeq !== usageRequestSeq || !stillOpen()) return
     usage.value = null
     usageError.value = teamAccountErrorMessage(error, t('teamAccounts.usage.loadFailed'))
   } finally {
-    if (requestSeq === usageRequestSeq) {
+    if (requestSeq === usageRequestSeq && stillOpen()) {
       usageLoading.value = false
     }
   }
@@ -284,14 +302,14 @@ async function loadEvents(accountID: number) {
   eventsError.value = ''
   try {
     const response = await api.value.events(accountID, 100)
-    if (requestSeq !== eventsRequestSeq) return
+    if (requestSeq !== eventsRequestSeq || !stillOpen()) return
     events.value = response.data.data?.items ?? []
   } catch (error: unknown) {
-    if (requestSeq !== eventsRequestSeq) return
+    if (requestSeq !== eventsRequestSeq || !stillOpen()) return
     events.value = []
     eventsError.value = teamAccountErrorMessage(error, t('teamAccounts.events.loadFailed'))
   } finally {
-    if (requestSeq === eventsRequestSeq) {
+    if (requestSeq === eventsRequestSeq && stillOpen()) {
       eventsLoading.value = false
     }
   }
@@ -323,15 +341,17 @@ async function revealCredentials() {
     credentials.value = null
     return
   }
+  const request = ++credentialsRequestSeq
+  const current = () => request === credentialsRequestSeq && stillOpen()
   credentialsLoading.value = true
   credentialsError.value = ''
   try {
     const response = await api.value.credentials(props.accountId)
-    credentials.value = response.data.data ?? null
+    if (current()) credentials.value = response.data.data ?? null
   } catch (error: unknown) {
-    credentialsError.value = teamAccountErrorMessage(error, t('teamAccounts.credentials.loadFailed'))
+    if (current()) credentialsError.value = teamAccountErrorMessage(error, t('teamAccounts.credentials.loadFailed'))
   } finally {
-    credentialsLoading.value = false
+    if (current()) credentialsLoading.value = false
   }
 }
 
@@ -380,6 +400,7 @@ async function revokeKey(keyID: number, name: string) {
     return
   }
   try {
+    if (!stillOpen()) return
     await api.value.revokeKey(props.accountId, keyID)
     ElMessage.success(t('teamAccounts.keys.revoked'))
     await loadDetail(props.accountId)
@@ -393,7 +414,7 @@ async function syncRelayName() {
   const account = detail.value
   if (!account || !isOwner.value || syncingName.value) return
   const surface = props.surface
-  const current = () => props.modelValue && props.accountId === account.id && props.surface === surface
+  const current = () => stillOpen() && props.accountId === account.id && props.surface === surface
   syncingName.value = true
   try {
     await ElMessageBox.confirm(
@@ -460,6 +481,7 @@ async function removeManager(userID: number, username: string) {
     return
   }
   try {
+    if (!stillOpen()) return
     await api.value.removeManager(props.accountId, userID)
     ElMessage.success(t('teamAccounts.managers.removed'))
     await loadDetail(props.accountId)

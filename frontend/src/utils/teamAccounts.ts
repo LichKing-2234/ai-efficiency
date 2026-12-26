@@ -2,6 +2,11 @@ import type { MessageKey } from '@/i18n'
 
 export type TeamAccountTagType = 'success' | 'warning' | 'danger' | 'info'
 
+export function isTeamAccountAccessDenied(error: unknown) {
+  const status = (error as { response?: { status?: number } })?.response?.status
+  return status === 401 || status === 403
+}
+
 const statusLabelKeys: Record<string, MessageKey> = {
   active: 'teamAccounts.status.active',
   suspended: 'teamAccounts.status.suspended',
