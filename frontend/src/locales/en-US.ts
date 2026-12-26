@@ -863,6 +863,7 @@ const enUS = {
   'auth.signingIn': 'Signing in...',
   'auth.devMode': 'DEV MODE',
   'auth.devLogin': 'Dev Login (Admin)',
+  'auth.profileLoadFailed': 'Signed in, but your profile could not be loaded. Reload the page to try again.',
   'auth.loginFailed': 'Login failed. Please try again.',
   'auth.devLoginFailed': 'Dev login failed.',
   'auth.redirectHelp': 'You will return to the requested workflow after sign-in.',

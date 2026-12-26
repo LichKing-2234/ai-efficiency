@@ -6,6 +6,7 @@ import {
   onBrowserSessionTransition,
   readBrowserSession,
   rotateBrowserSession,
+  sameBrowserSession,
 } from '@/auth/browserSession'
 import type { BrowserSessionSnapshot } from '@/auth/browserSession'
 
@@ -23,6 +24,8 @@ declare module 'axios' {
   interface AxiosRequestConfig {
     /** Refresh expiring credentials before dispatch, but never resend this request. */
     skipAuthReplay?: boolean
+    /** Opt-in operation lifetime, checked before auth, adapter dispatch and retry. */
+    isRequestCurrent?: () => boolean
   }
 }
 
@@ -37,15 +40,13 @@ type RefreshFlight = {
 }
 
 let refreshFlight: RefreshFlight | null = null
-const guardedRetryAdapters = new WeakSet<AxiosAdapter>()
+// Keep the actual dispatched pair out of Axios config and error logging.
+const teamRetries = new WeakMap<InternalAxiosRequestConfig, BrowserSessionSnapshot>()
+const guardedAdapters = new WeakMap<AxiosAdapter, AxiosAdapter>()
 let latestRotation: { from: string | null; to: string | null } | null = null
 onBrowserSessionTransition(({ kind, previous, current }) => {
   latestRotation = kind === 'rotate' ? { from: previous.accessToken, to: current.accessToken } : null
 })
-
-function sameSession(a: BrowserSessionSnapshot, b: BrowserSessionSnapshot) {
-  return a.generation === b.generation && a.accessToken === b.accessToken && a.refreshToken === b.refreshToken
-}
 
 function isCredentialAuthEndpoint(url?: string) {
   if (!url) {
@@ -55,28 +56,50 @@ function isCredentialAuthEndpoint(url?: string) {
     || url.startsWith('/auth/refresh') || url.startsWith('/auth/dev-login')
 }
 
-function guardRetryAdapter(config: AuthenticatedRequestConfig) {
-  if (typeof config.adapter === 'function' && guardedRetryAdapters.has(config.adapter)) {
-    return
+function assertCurrent(config: AuthenticatedRequestConfig) {
+  if (config.isRequestCurrent && !config.isRequestCurrent()) {
+    throw new Error('request owner is no longer current')
   }
+}
 
+// An owned request can still be waiting between binding and dispatch when
+// the session rotates. Only accept the exact transition observed in this tab.
+// The owner guard and generation check still apply to every attempt.
+function matchesAuthorization(config: AuthenticatedRequestConfig, expected: unknown, session: BrowserSessionSnapshot) {
+  return expected === `Bearer ${session.accessToken}` || (
+    !!config.isRequestCurrent && !!latestRotation?.from &&
+    expected === `Bearer ${latestRotation.from}` && latestRotation.to === session.accessToken
+  )
+}
+
+function guardAdapter(config: AuthenticatedRequestConfig) {
   const expectedGeneration = config._authGeneration
   const expectedAuthorization = config.headers.Authorization
-  const adapter = axios.getAdapter(config.adapter)
+  // A legitimate 401 retry has a new Authorization header. Wrap the original
+  // adapter once for this attempt, never the stale attempt's guard.
+  const adapter = (typeof config.adapter === 'function' && guardedAdapters.get(config.adapter))
+    || axios.getAdapter(config.adapter)
   const guardedAdapter: AxiosAdapter = (adapterConfig) => {
+    assertCurrent(config)
     const session = readBrowserSession()
     if (
       expectedGeneration === undefined
       || session.generation !== expectedGeneration
-      || expectedAuthorization !== `Bearer ${session.accessToken}`
+      || !matchesAuthorization(config, expectedAuthorization, session)
       || !session.accessToken
     ) {
       throw new Error('authenticated retry session is no longer current')
     }
+    // As with a pre-dispatch refresh, do not replay a write after adopting
+    // the fresh token on its first send.
+    if (expectedAuthorization !== `Bearer ${session.accessToken}`) config._retry = true
     adapterConfig.headers.Authorization = `Bearer ${session.accessToken}`
+    if (config._retry && config.isRequestCurrent && /^\/user\/(?:team-accounts|team-usage)(?:\/|$)/.test(config.url ?? '')) {
+      teamRetries.set(adapterConfig, session)
+    }
     return adapter(adapterConfig)
   }
-  guardedRetryAdapters.add(guardedAdapter)
+  guardedAdapters.set(guardedAdapter, adapter)
   config.adapter = guardedAdapter
 }
 
@@ -98,17 +121,17 @@ async function refreshAccessToken(captured: BrowserSessionSnapshot): Promise<str
     throw new Error('refresh response missing access token')
   }
   const refreshToken = data?.tokens?.refresh_token || data?.refresh_token || captured.refreshToken
-  if (!sameSession(captured, readBrowserSession())) return null
+  if (!sameBrowserSession(captured, readBrowserSession())) return null
   const rotated = rotateBrowserSession(captured.generation, { accessToken, refreshToken })
   return rotated?.accessToken ?? null
 }
 
 function sharedRefresh(session: BrowserSessionSnapshot) {
-  if (refreshFlight && sameSession(refreshFlight.session, session)) return refreshFlight.promise
+  if (refreshFlight && sameBrowserSession(refreshFlight.session, session)) return refreshFlight.promise
 
   const promise = refreshAccessToken(session).catch((error) => {
     const status = error?.response?.status
-    if ((status === 400 || status === 401 || status === 403) && sameSession(session, readBrowserSession())) {
+    if ((status === 400 || status === 401 || status === 403) && sameBrowserSession(session, readBrowserSession())) {
       expireBrowserSession(session.generation)
     }
     // Do not forward the refresh request (including its credentials) or turn
@@ -122,20 +145,23 @@ function sharedRefresh(session: BrowserSessionSnapshot) {
 }
 
 function afterRefresh(config: AuthenticatedRequestConfig, token: string | null) {
+  assertCurrent(config)
   const session = readBrowserSession()
-  if (!token || config._authGeneration !== session.generation || session.accessToken !== token) {
+  if (!token || !session.accessToken || config._authGeneration !== session.generation
+    || !matchesAuthorization(config, `Bearer ${token}`, session)) {
     throw new Error('authenticated request session is no longer current')
   }
   config._retry = true
-  config.headers.Authorization = `Bearer ${token}`
-  guardRetryAdapter(config)
+  config.headers.Authorization = `Bearer ${session.accessToken}`
+  guardAdapter(config)
   return config
 }
 
 client.interceptors.request.use((config: AuthenticatedRequestConfig) => {
+  assertCurrent(config)
   const session = readBrowserSession()
   if (config._retry) {
-    if (config.headers.Authorization !== `Bearer ${session.accessToken}`) {
+    if (!matchesAuthorization(config, config.headers.Authorization, session)) {
       throw new Error('authenticated retry session is no longer current')
     }
     return afterRefresh(config, session.accessToken)
@@ -145,10 +171,11 @@ client.interceptors.request.use((config: AuthenticatedRequestConfig) => {
     config.headers.Authorization = `Bearer ${session.accessToken}`
     config._authGeneration = session.generation
     if (session.refreshToken && !isCredentialAuthEndpoint(config.url)
-      && (isAccessTokenExpiring(session.accessToken) || (refreshFlight && sameSession(refreshFlight.session, session)))) {
+      && (isAccessTokenExpiring(session.accessToken) || (refreshFlight && sameBrowserSession(refreshFlight.session, session)))) {
       return sharedRefresh(session).then(token => afterRefresh(config, token))
     }
   }
+  if (config.isRequestCurrent) guardAdapter(config)
   return config
 })
 
@@ -163,11 +190,26 @@ client.interceptors.response.use(
       || capturedGeneration === undefined
       || isCredentialAuthEndpoint(originalRequest.url)
       || originalRequest.skipAuthReplay
-      || originalRequest._retry
     ) {
       return Promise.reject(error)
     }
 
+    if (originalRequest._retry) {
+      const dispatched = teamRetries.get(originalRequest)
+      if (dispatched) {
+        assertCurrent(originalRequest)
+        if (!sameBrowserSession(dispatched, readBrowserSession())) {
+          // A stale 401 is not evidence that this member lost access.
+          throw new Error('authenticated retry session is no longer current')
+        }
+        const data = error.response.data
+        if (data?.code === 401 && data.message === 'invalid or expired token') {
+          expireBrowserSession(dispatched.generation)
+        }
+      }
+      return Promise.reject(error)
+    }
+    assertCurrent(originalRequest)
     const captured = readBrowserSession()
     if (captured.generation !== capturedGeneration || !captured.accessToken) {
       return Promise.reject(error)

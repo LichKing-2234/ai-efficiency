@@ -3,6 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import TeamAccountUserPicker from './TeamAccountUserPicker.vue'
 import { transferAdminTeamAccount, transferTeamAccount } from '@/api/teamAccounts'
+import { useAccountRead } from '@/composables/useTeamAccountReads'
+import { useTeamSession } from '@/composables/useTeamSession'
 import { useI18n } from '@/i18n'
 import { teamAccountsMessages } from '@/locales/teamAccounts'
 import { createFeatureTranslator } from '@/utils/featureI18n'
@@ -13,13 +15,14 @@ const props = withDefaults(defineProps<{
   modelValue: boolean
   account: TeamAccountSummary | null
   mode?: 'user' | 'admin'
+  isSelected?: (id: number) => boolean
 }>(), {
   mode: 'user',
 })
 
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
-  transferred: [account: TeamAccountSummary]
+  transferred: [account: TeamAccountSummary, target: number]
 }>()
 
 const { t: baseT, locale } = useI18n()
@@ -42,9 +45,24 @@ const canTransfer = computed(() => (
   && !transferring.value
 ))
 
+const session = useTeamSession()
+const begin = useAccountRead()
+let version = 0
+let generation = session.generation.value
+function stillOpen() {
+  return props.modelValue && props.account != null && session.current(generation)
+    && (props.isSelected?.(props.account.id) ?? true)
+}
+
 watch(
-  () => props.modelValue,
-  (open) => {
+  () => [props.modelValue, props.account?.id, props.mode, session.generation.value] as const,
+  ([open, , , next], previous) => {
+    version++
+    if (open && previous && next !== previous[3]) {
+      emit('update:modelValue', false)
+      return
+    }
+    generation = next
     if (!open) return
     newOwnerUserID.value = null
     confirmation.value = ''
@@ -59,7 +77,9 @@ function close() {
 }
 
 async function submit() {
-  if (!props.account) return
+  if (!props.account || !stillOpen()) return
+  const request = version
+  const current = () => request === version && stillOpen()
   if (parsedOwnerUserID.value === null) {
     error.value = t('teamAccounts.transfer.ownerRequired')
     return
@@ -71,19 +91,22 @@ async function submit() {
   if (transferring.value) return
   transferring.value = true
   error.value = ''
+  const target = parsedOwnerUserID.value
+  const account = props.account
+  const operation = begin?.(account.id)
   try {
-    if (props.mode === 'admin') {
-      await transferAdminTeamAccount(props.account.id, parsedOwnerUserID.value)
-    } else {
-      await transferTeamAccount(props.account.id, parsedOwnerUserID.value)
-    }
+    const transfer = props.mode === 'admin' ? transferAdminTeamAccount : transferTeamAccount
+    const response = await transfer(account.id, target, current)
+    if (!current()) return
+    if (!response.data.data?.transferred) throw new Error(t('teamAccounts.transfer.failed'))
     ElMessage.success(t('teamAccounts.transfer.success'))
-    emit('transferred', props.account)
+    emit('transferred', account, target)
     emit('update:modelValue', false)
   } catch (e: unknown) {
-    error.value = teamAccountErrorMessage(e, t('teamAccounts.transfer.failed'))
+    if (operation && !operation.fail(e, 'owner')) return
+    if (current()) error.value = teamAccountErrorMessage(e, t('teamAccounts.transfer.failed'))
   } finally {
-    transferring.value = false
+    if (current()) transferring.value = false
   }
 }
 </script>
@@ -122,6 +145,7 @@ async function submit() {
           data-testid="team-account-transfer-owner"
           class="mt-1"
           :disabled="transferring"
+          :is-current="stillOpen"
           :mode="mode === 'admin' ? 'admin' : 'account'"
           :account-id="account?.id ?? null"
           purpose="transfer"

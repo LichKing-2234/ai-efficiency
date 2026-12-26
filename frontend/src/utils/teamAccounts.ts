@@ -2,6 +2,38 @@ import type { MessageKey } from '@/i18n'
 
 export type TeamAccountTagType = 'success' | 'warning' | 'danger' | 'info'
 
+export function isTeamAccountAccessDenied(error: unknown) {
+  const status = (error as { response?: { status?: number } })?.response?.status
+  return status === 401 || status === 403
+}
+
+// Account operations also return 403 for action-specific restrictions.
+// Only the membership and inactive-account errors revoke the entire card.
+export function isTeamMembershipLost(error: unknown) {
+  const response = (error as { response?: { status?: number; data?: { message?: string } } })?.response
+  return (response?.status === 403 && response.data?.message === 'you do not manage this team account')
+    || (response?.status === 404 && response.data?.message === 'team account not found')
+}
+
+export function isTeamOwnershipLost(error: unknown) {
+  const response = (error as { response?: { status?: number; data?: { message?: string } } })?.response
+  return response?.status === 403 && response.data?.message === 'only the account owner can do this'
+}
+
+export function isRepresentativeDenied(error: unknown, source: 'overview' | 'credits' | 'create') {
+  const response = (error as { response?: { status?: number; data?: { message?: string } } })?.response
+  if (response?.status !== 403) return false
+  const message = response.data?.message
+  if (source === 'create') return message === 'only a department representative can create a team account'
+  return message === 'not_representative' || (source === 'credits' && message === 'representative scope is required')
+}
+
+// The account detail endpoint hides suspended and orphaned accounts from
+// members. A missing key or a 404 from a different endpoint is not this signal.
+export function isTeamAccountDetailUnavailable(error: unknown) {
+  return isTeamAccountAccessDenied(error) || isTeamMembershipLost(error)
+}
+
 const statusLabelKeys: Record<string, MessageKey> = {
   active: 'teamAccounts.status.active',
   suspended: 'teamAccounts.status.suspended',
