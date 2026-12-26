@@ -272,6 +272,7 @@ class Coverage(unittest.TestCase):
         self.assertEqual(self.g.check(1000)["gap_since"], START+100)
         self.assertEqual(self.g.check(900100)["issued"], ["owner"])
         old = self.claim(grant, 50)
+        timely = self.observe(old, 75)
         previous = self.evidence(self.observe(old, 900110))
         self.assertFalse(self.g.check(900110, originals=[previous, old])["covered"])
         new = self.claim(grant, 900200)
@@ -281,6 +282,10 @@ class Coverage(unittest.TestCase):
         self.g.exit(8, 900250)
         exit_row = self.evidence(self.observe(new, 900260))
         state = self.g.check(900260, originals=[exit_row])
+        # The new lease ended. Its exit does not attest the old lease before revocation.
+        self.assertEqual((state["pending_coverage"], state["wake"]), ([old[0]], "read-original"))
+        self.assertFalse(state["missed"] or state["issued"])
+        state = self.g.check(900260, originals=[self.evidence(timely)])
         self.assertEqual((state["gap_since"], state["missed"]), (START+900250, []))
         self.assertEqual(self.g.check(1800250, originals=[previous, old, exit_row])["issued"], ["owner"])
         self.assertEqual(len(self.g.sent), 2)

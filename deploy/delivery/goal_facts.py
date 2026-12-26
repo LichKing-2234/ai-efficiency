@@ -4,13 +4,9 @@ from collections import Counter
 
 from . import goal_access, goal_coverage, goal_direct, goal_native as native, goal_route
 from .common import digest, fields, identifier, require
-from .goal_coverage import dispatch_key
+from .goal_coverage import ENDED, LOSSES, WORK, dispatch_key, lost
 from .peers import check_dispatch, session, worker_time
 
-WORK = {"assigned", "wait"}
-ENDED = {"exited", "task-ended"}
-LOSSES = {"goal-worker-unavailable",
-          "missing-goal-proof", "goal-listener-unavailable", "goal-capability-revoked", "direct-process-changed"}
 HOLDS = WORK | {"blocked", "decision", "direct", "holder-wait", "historical-wait"}
 CLOSED = {"entity-accepted", "cancelled"}
 UNKNOWN = {"identity-unknown", "scope-unknown", "admission-unknown", "write-unknown"}
@@ -276,11 +272,6 @@ def cross_check(c, facts):
     require(len(orders) <= 1, "goal-order-changed")
 
 
-def lost(obs):
-    # Pre-upgrade journals used "lost" for failed reads, too.
-    return obs["state"] == "lost" and obs.get("reason") in LOSSES
-
-
 def exit_key(obs):
     # Compare original ticks before rounding either source up. Whole-second
     # originals keep the conservative bound established by their witness.
@@ -332,12 +323,8 @@ def progress_conflicts(records, sources):
 def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
     closing, _ = closure(facts)
-    ends = goal_coverage.release_times(facts, closing)
-    verified, losses = set(), {}
-    # A verified start may arrive after the first read. A claim predating
-    # that start cannot cover time or withdraw a later, valid assignment.
-    starts = {dispatch_key(facts[o["ref"]]): o["started"] for o in observations
-              if "identity" in o and "started" in o and facts[o["ref"]]["kind"] in WORK}
+    ends, premature = goal_coverage.cutoffs(facts, observations, closing)
+    verified, late = set(), set()
     for ref, row in facts.items():
         if row["kind"] in ("holder-wait", "historical-wait"):
             verified.add(ref)
@@ -350,35 +337,36 @@ def windows(facts, observations):
     exited, uncertain = dispatch_ends(facts, observations), set()
     for obs in observations:
         ref = obs["ref"]
-        if facts[ref]["at"] < starts.get(dispatch_key(facts[ref]), 0):
+        if ref in premature:
             continue
         if obs["state"] == "unknown" or (obs["state"] == "lost" and not lost(obs)):
             uncertain.add(ref)
             continue
         uncertain.discard(ref)
-        # The first observation can already prove loss. A cutoff applies to
-        # all older attestations, even ones whose proof arrives afterwards.
-        if lost(obs) and facts[ref]["kind"] in WORK:
-            losses.setdefault(dispatch_key(facts[ref]), []).append(obs["at"])
-        if obs["state"] == "active" or obs["state"] in ENDED:
+        if facts[ref]["kind"] not in WORK:
+            if obs["state"] == "active":
+                verified.add(ref)
+            if lost(obs):
+                ends[ref] = min(ends.get(ref, obs["at"]), obs["at"])
+        elif goal_coverage.witnessed(obs, ends):
             verified.add(ref)
-        if lost(obs):
-            ends[ref] = min(ends.get(ref, obs["at"]), obs["at"])
+        elif obs["state"] == "active":
+            late.add(ref)
+    # A sighting after disconnection cannot prove past work. Retain the
+    # possible interval for conservative timing, never as an active duty.
+    uncertain.update(late - verified)
     if closing is not None:
         # A registration without a reading inside the interval or a
         # captured start alone proves neither a gap nor continuing work.
         seen = {o["ref"] for o in observations}
         uncertain.update(ref for ref, row in facts.items() if
-                         (row["kind"] in WORK and ref not in seen) or
+                         (row["kind"] in WORK and ref not in seen and ref not in premature) or
                          (row["kind"] == "direct" and ref not in verified))
     for ref, row in facts.items():
         if "until" in row:
             limit = min(ends.get(ref, row["until"]), row["until"])
             dispatch = dispatch_key(row)
-            # An older note arriving after disconnection cannot renew that
-            # worker. Only evidence originating strictly after loss can do so.
-            cutoff = min((t for t in losses.get(dispatch, ()) if t >= row["at"]), default=limit)
-            ends[ref] = min(limit, cutoff, exited[dispatch]["at"] if dispatch in exited else limit)
+            ends[ref] = min(limit, exited[dispatch]["at"]) if dispatch in exited else limit
     return ends, verified, uncertain
 
 

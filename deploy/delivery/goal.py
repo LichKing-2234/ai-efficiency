@@ -263,7 +263,7 @@ def checked_timeline(c, records, observations, at, disputes=(), pending_links=()
     if "supervision" not in c:
         review_timeline(c, records, observations, at, state)
     limited = "audit_from" in c
-    missing = coverage.pending(records, observations, at, all_assignments=limited) if "coverage" in c or limited else []
+    missing = coverage.pending(records, observations, at, all_assignments=limited) if "handover" in c else []
     if missing:
         # Unobserved registrations still need their own work evidence unless
         # a confirmed permanent exit proves their entire interval empty.
@@ -313,19 +313,25 @@ def handed_over(ctx, records, ref):
     require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
     sources = ctx._sources.get(ref) if "handover" in ctx.config else projections(ctx, records).get(ref)
     require(sources, "goal-observation-unavailable")
-    if "coverage" in records[ref] or "segment" in getattr(ctx, "_handover", {}):
-        # Retain affirmative history across release and reopen. Its current
-        # validity is checked separately, including a later, shorter reading.
-        return projected_history(ctx, ref, records[ref], sources)
-    if all(o["state"] == "active" for o in sources):
+    # Both handover modes need every original witness. A newer projection
+    # can limit freshness but cannot replace an earlier pre-loss reading.
+    if "handover" not in ctx.config and all(o["state"] == "active" for o in sources):
         latest = max(sources, key=coverage.recency)
         require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
         sources = [latest]
     return projected_history(ctx, ref, records[ref], sources)
 
 
+def witnessed_at(obs, at):
+    # A coordinator's native snapshot stores the observation time on the
+    # journal event. Keep the original bytes and the assignment start intact.
+    if obs["state"] == "active" and "identity" in obs and "observed" not in obs:
+        return dict(obs, observed=at)
+    return obs
+
+
 def retained(ctx, log, closed_at=None):
-    seen = [row["data"] for row in events(log) if row["action"] == "observation"
+    seen = [witnessed_at(row["data"], row["at"]) for row in events(log) if row["action"] == "observation"
             and (closed_at is None or facts.reading_at(row["data"], row["at"]) <= closed_at)]
     if "handover" not in ctx.config:
         return seen
@@ -457,7 +463,7 @@ def record_native(log, seen, prev, snapshot, readings, observed, recheck):
         if prev and (prev["state"] in facts.ENDED or facts.lost(prev)) and current["reason"] not in SOURCE_CONFLICTS:
             return  # Mere transport failure cannot contradict an established end.
     elif current["state"] == "active":
-        if prev == current or (prev and facts.lost(prev) and not recheck):
+        if prev and (prev == witnessed_at(current, prev.get("observed")) or (facts.lost(prev) and not recheck)):
             return
     elif facts.lost(current) and "clock" not in current:
         if prev and (prev["state"] in facts.ENDED or facts.lost(prev)) and not recheck:
@@ -471,7 +477,7 @@ def record_native(log, seen, prev, snapshot, readings, observed, recheck):
             return
     # All clocks from one native read survive interruption together.
     append(log, "observation", snapshot, at=observed)
-    seen.extend(readings)
+    seen.extend(witnessed_at(obs, observed) for obs in readings)
 
 
 def check_listener(row, failure):

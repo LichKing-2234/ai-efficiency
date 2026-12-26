@@ -11,6 +11,10 @@ from .peers import UUID, check_dispatch, session, worker_message
 IDENTITY = ("stage", "next", "session", "taskId", "dispatchId", "spec")
 DOMAIN = ("run", "generation", "coordinator")
 WAIT = "stage blocker target holder run generation coordinator session trigger woke_at until"
+WORK = {"assigned", "wait"}
+ENDED = {"exited", "task-ended"}
+LOSSES = {"goal-worker-unavailable", "missing-goal-proof", "goal-listener-unavailable",
+          "goal-capability-revoked", "direct-process-changed"}
 
 
 def principal(value):
@@ -222,29 +226,59 @@ def dispatch_key(row):
     return row.get("dispatchId")
 
 
-def release_times(records, through=None):
-    """Resolve original releases after scope and assignment checks, independent of delivery order."""
+def lost(obs):
+    # Pre-upgrade journals used "lost" for failed reads, too.
+    return obs["state"] == "lost" and obs.get("reason") in LOSSES
+
+
+def cutoffs(records, observations, through=None):
+    """Bind progress to its Dispatch before reducing explicit and native losses."""
+    starts = {dispatch_key(records[o["ref"]]): o["started"] for o in observations
+              if "identity" in o and "started" in o and records[o["ref"]]["kind"] in WORK}
+    premature = {ref for ref, row in records.items() if row["kind"] in WORK
+                 and row["at"] < starts.get(dispatch_key(row), 0)}
     released, losses = {}, {}
-    for row in records.values():
-        if row["kind"] != "released" or (through is not None and row["at"] > through):
-            continue
-        ref, at = row["ref"], row["at"]
+
+    def stop(ref, at, dispatch_loss):
+        if ref in premature or (through is not None and at > through):
+            return
         released[ref] = min(released.get(ref, at), at)
         claim = records.get(ref)
-        if row["reason"] == "lost" and claim and claim["kind"] in ("assigned", "wait"):
-            losses.setdefault(dispatch_key(claim), []).append(at)
+        if dispatch_loss and claim and claim["kind"] in WORK:
+            key = dispatch_key(claim)
+            if key in starts:  # No cross-claim effect until the original start is known.
+                losses.setdefault(key, []).append(at)
+
+    for row in records.values():
+        if row["kind"] == "released":
+            stop(row["ref"], row["at"], row["reason"] == "lost")
+    for obs in observations:
+        if lost(obs) and records[obs["ref"]]["kind"] in WORK:
+            stop(obs["ref"], obs["at"], True)
     if not losses:
-        return released
+        return released, premature
     for times in losses.values():
         times.sort()
     for ref, claim in records.items():
+        if claim["kind"] not in WORK or ref in premature:
+            continue
         times = losses.get(dispatch_key(claim))
         if times:
             # Later recovery starts a new lease. An equal start has no duration.
             i = bisect_left(times, claim["at"])
             if i < len(times):
                 released[ref] = min(released.get(ref, times[i]), times[i])
-    return released
+    return released, premature
+
+
+def witnessed(obs, releases):
+    """The cutoff can be shared. The evidence of work must belong to this registration."""
+    if obs["state"] == "active":
+        limit = releases.get(obs["ref"])
+        return limit is None or ("observed" in obs and obs["observed"] <= limit)
+    # Only a projection of the assignment itself carries its observation
+    # window. A linked historical wake supplies clocks, never work.
+    return obs["state"] in ENDED and ("observed" not in obs or "fresh_until" in obs)
 
 
 def linked_ends(records, scopes, sources, workers, bind):
@@ -306,26 +340,23 @@ def active_readings(observations):
 
 def pending(records, observations, at, *, all_assignments=False):
     """An expired grant or a failed read cannot certify the end of unresolved work."""
+    releases, _ = cutoffs(records, observations, at)
     claims = {ref: row for ref, row in records.items() if row["kind"] == "assigned"
-              and ("coverage" in row or all_assignments) and row["at"] <= at}
+              and ("coverage" in row or all_assignments or ref in releases) and row["at"] <= at}
     if not claims:
         return []
-    confirmed, fresh, ended, losses = set(), {}, set(), {}
-    releases = release_times(records, at)
+    confirmed, fresh, ended = set(), {}, set()
     for obs in observations:
         ref = obs["ref"]
         if ref not in claims:
             continue
-        key = dispatch_key(claims[ref])
-        if obs["state"] in ("exited", "task-ended"):
-            confirmed.add(ref)
-            ended.add(key)
-        elif obs["state"] == "active" and obs["observed"] <= releases.get(ref, at):
-            confirmed.add(ref)
+        if obs["state"] in ENDED:
+            ended.add(dispatch_key(claims[ref]))
+        if not witnessed(obs, releases) or (obs["state"] == "active" and obs["observed"] > at):
+            continue
+        confirmed.add(ref)
+        if obs["state"] == "active":
             fresh[ref] = max(fresh.get(ref, obs), obs, key=recency)
-        elif obs["state"] == "lost" and obs.get("reason") == "goal-capability-revoked":
-            losses[key] = max(losses.get(key, 0), obs["at"])
     return sorted(ref for ref, row in claims.items() if ref not in confirmed or (
         ref not in releases and dispatch_key(row) not in ended
-        and row["at"] > losses.get(dispatch_key(row), 0)
         and at >= min(row["until"], fresh[ref]["fresh_until"])))
