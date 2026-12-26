@@ -34,6 +34,11 @@ null in the options response. The dialog shows a dash for that window's usage
 and remaining balance. An explicit zero still means unused. The dialog suggests
 waiting only when every limited window has known usage strictly below 80%,
 including for fractional amounts. The suggestion never blocks creation.
+The quota request action imports its dialog with the page so an already
+loaded action stays usable across an asset rotation. Opening the dialog
+reads the current group options. Only an options read failure shows the
+options error. The page sends a request only on explicit submission.
+
 Users can type a reason before choosing a group. It belongs to their first
 selection if that group has a limit and is discarded if it is unlimited.
 Each limited group keeps a separate in-memory draft until the dialog closes.

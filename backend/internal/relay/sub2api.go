@@ -101,9 +101,15 @@ func (s envelopeStatus) messageSuffix() string {
 
 // NewSub2apiProvider creates a new relay provider backed by a sub2api instance.
 func NewSub2apiProvider(httpClient *http.Client, baseURL, apiKey, model string, logger *zap.Logger) Provider {
+	return NewSub2apiProviderWithStatsClient(httpClient, newUsageStatsClient(httpClient), baseURL, apiKey, model, logger)
+}
+
+// NewSub2apiProviderWithStatsClient lets the runtime configure the stats
+// transport before applying telemetry and share its pool across providers.
+func NewSub2apiProviderWithStatsClient(httpClient, statsClient *http.Client, baseURL, apiKey, model string, logger *zap.Logger) Provider {
 	return &sub2apiRelay{
 		client:      httpClient,
-		statsClient: newUsageStatsClient(httpClient),
+		statsClient: statsClient,
 		baseURL:     normalizeInferenceBaseURL(baseURL),
 		adminURL:    normalizeAdminBaseURL(baseURL),
 		apiKey:      strings.TrimSpace(apiKey),
@@ -112,15 +118,15 @@ func NewSub2apiProvider(httpClient *http.Client, baseURL, apiKey, model string, 
 	}
 }
 
-// newUsageStatsClient derives a client whose transport waits longer for
-// response headers. The shared client keeps its stricter health/read timeouts;
+// newUsageStatsClient derives a client for callers supplying a plain transport.
+// The shared client keeps its stricter health/read timeouts;
 // only the deliberately slow all-time stats read gets this budget.
 func newUsageStatsClient(base *http.Client) *http.Client {
 	if base == nil {
 		return nil
 	}
 	derived := *base
-	derived.Timeout = UserUsageStatsTimeout + 10*time.Second
+	derived.Timeout = UserUsageStatsClientTimeout
 	if transport, ok := base.Transport.(*http.Transport); ok {
 		cloned := transport.Clone()
 		cloned.ResponseHeaderTimeout = UserUsageStatsTimeout
@@ -4169,33 +4175,33 @@ func (s *sub2apiRelay) GetBatchUserUsageStats(ctx context.Context, userIDs []int
 // is inclusive and granularity is not a filter for this endpoint, so it is
 // never sent.
 func (s *sub2apiRelay) GetUserGroupUsage(ctx context.Context, relayUserID int64, params TeamUsageSummaryParams) ([]GroupUsageStat, error) {
-	// Upstream treats a missing user_id filter as "every user", so a non-positive
-	// ID must fail here instead of silently returning provider-wide group usage.
-	if relayUserID <= 0 {
-		return nil, fmt.Errorf("relay: user group usage: invalid Relay user ID %d", relayUserID)
-	}
-	query := url.Values{}
-	query.Set("user_id", strconv.FormatInt(relayUserID, 10))
-	if startDate := strings.TrimSpace(params.StartDate); startDate != "" {
-		query.Set("start_date", startDate)
-	}
-	if endDate := strings.TrimSpace(params.EndDate); endDate != "" {
-		query.Set("end_date", endDate)
-	}
-	if timezone := strings.TrimSpace(params.Timezone); timezone != "" {
-		query.Set("timezone", timezone)
-	}
-
 	var payload struct {
 		Groups []GroupUsageStat `json:"groups"`
 	}
-	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/dashboard/groups", query, &payload); err != nil {
-		return nil, fmt.Errorf("relay: user group usage: %w", err)
+	if err := s.readUserGroupUsage(ctx, relayUserID, UserUsageDashboardParams{
+		StartDate: params.StartDate, EndDate: params.EndDate, Timezone: params.Timezone,
+	}, &payload); err != nil {
+		return nil, err
 	}
 	if payload.Groups == nil {
 		return []GroupUsageStat{}, nil
 	}
 	return payload.Groups, nil
+}
+
+// readUserGroupUsage centralizes the user scope and window for both the
+// full breakdown and quota cards. Missing user_id means all users upstream.
+func (s *sub2apiRelay) readUserGroupUsage(ctx context.Context, relayUserID int64, params UserUsageDashboardParams, dst any) error {
+	if relayUserID <= 0 {
+		return fmt.Errorf("relay: user group usage: invalid Relay user ID %d", relayUserID)
+	}
+	query := url.Values{}
+	query.Set("user_id", strconv.FormatInt(relayUserID, 10))
+	addUserUsageDashboardQuery(query, params, false)
+	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/dashboard/groups", query, dst); err != nil {
+		return fmt.Errorf("relay: user group usage: %w", err)
+	}
+	return nil
 }
 
 // GetUserUsageTrend reads one Relay user's usage trend points for one explicit
@@ -4373,6 +4379,9 @@ func (s *sub2apiRelay) ReplaceGroupRateMultipliers(ctx context.Context, groupID 
 // query aggregates a user's entire history and can take tens of seconds for
 // heavy accounts, so it gets a much larger budget than the dashboard read.
 const UserUsageStatsTimeout = 30 * time.Second
+
+// UserUsageStatsClientTimeout leaves the per-read context in charge of the deadline.
+const UserUsageStatsClientTimeout = UserUsageStatsTimeout + 10*time.Second
 
 // ReadUserUsageStats reads only the stats projection, on its own budget.
 func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password string) (*UserUsageDashboardStats, error) {
@@ -4575,7 +4584,7 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 			result.Subscriptions = nil
 		} else {
 			// Best-effort enrichment: the quota card keeps working without it.
-			result.GroupRangeUsage = s.readGroupRangeUsage(ctx, request.RelayUserID, request.Params, result.APIKeys)
+			result.GroupRangeUsage = s.readGroupRangeUsage(originCtx, request.RelayUserID, request.Params, result.APIKeys)
 		}
 	}
 	return result, nil
@@ -4632,75 +4641,53 @@ func (s *sub2apiRelay) getAdminUsageStatsForUser(ctx context.Context, relayUserI
 	return &stats, nil
 }
 
-// getAdminUsageStatsForUserGroup reads one group's selected-range actual cost
-// for the subject. The admin stats endpoint accepts the same date range as the
-// personal trend read, so the quota card's range number and the usage chart
-// share one range definition. A group-less call is deliberately not used here:
-// the card is per group and multi-group users need their own split.
-func (s *sub2apiRelay) getAdminUsageStatsForUserGroup(ctx context.Context, relayUserID, groupID int64, params UserUsageDashboardParams) (*UserUsageDashboardStats, error) {
-	query := url.Values{}
-	query.Set("user_id", strconv.FormatInt(relayUserID, 10))
-	query.Set("group_id", strconv.FormatInt(groupID, 10))
-	addUserUsageDashboardQuery(query, params, false)
-	var stats UserUsageDashboardStats
-	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/usage/stats", query, &stats); err != nil {
-		return nil, fmt.Errorf("relay: group usage stats: %w", err)
-	}
-	return &stats, nil
-}
-
-const (
-	groupRangeUsageConcurrency = 4
-	groupRangeUsageTimeout     = 6 * time.Second
-)
-
-// readGroupRangeUsage reads the selected-range actual cost for every group that
-// can produce a quota card. It is best-effort: a failed group is omitted and the
-// card still renders its quota window values.
+// readGroupRangeUsage reads all active groups in one scoped query within the
+// origin deadline. Its failure must not discard the current quota windows.
 func (s *sub2apiRelay) readGroupRangeUsage(ctx context.Context, relayUserID int64, params UserUsageDashboardParams, keys []APIKey) map[string]float64 {
-	groupIDs := make([]int64, 0, len(keys))
-	seen := make(map[int64]struct{}, len(keys))
+	active := make(map[int64]bool)
 	for _, key := range keys {
-		if !strings.EqualFold(strings.TrimSpace(key.Status), "active") || key.Group == nil || key.Group.ID <= 0 {
-			continue
+		if strings.EqualFold(strings.TrimSpace(key.Status), "active") && key.Group != nil && key.Group.ID > 0 {
+			active[key.Group.ID] = true
 		}
-		if _, ok := seen[key.Group.ID]; ok {
-			continue
-		}
-		seen[key.Group.ID] = struct{}{}
-		groupIDs = append(groupIDs, key.Group.ID)
 	}
-	if len(groupIDs) == 0 {
+	if len(active) == 0 {
 		return nil
 	}
 
-	rangeCtx, cancel := context.WithTimeout(ctx, groupRangeUsageTimeout)
-	defer cancel()
-	var mu sync.Mutex
-	out := make(map[string]float64, len(groupIDs))
-	sem := make(chan struct{}, groupRangeUsageConcurrency)
-	var wg sync.WaitGroup
-	for _, groupID := range groupIDs {
-		groupID := groupID
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-rangeCtx.Done():
-				return
-			}
-			defer func() { <-sem }()
-			stats, err := s.getAdminUsageStatsForUserGroup(rangeCtx, relayUserID, groupID, params)
-			if err != nil || stats == nil {
-				return
-			}
-			mu.Lock()
-			out[strconv.FormatInt(groupID, 10)] = stats.TotalActualCost
-			mu.Unlock()
-		}()
+	// The upstream GROUP BY omits groups with no traffic. Only an explicit,
+	// complete array can establish zero for such a group. A reported row
+	// with an unknown actual cost must remain unavailable.
+	var payload struct {
+		Groups []struct {
+			ID   *int64   `json:"group_id"`
+			Cost *float64 `json:"actual_cost"`
+		} `json:"groups"`
 	}
-	wg.Wait()
+	if err := s.readUserGroupUsage(ctx, relayUserID, params, &payload); err != nil || payload.Groups == nil {
+		return nil
+	}
+	costs := make(map[int64]*float64, len(payload.Groups))
+	for _, row := range payload.Groups {
+		if row.ID == nil {
+			return nil
+		}
+		if !active[*row.ID] {
+			continue
+		}
+		if _, duplicate := costs[*row.ID]; duplicate {
+			return nil
+		}
+		costs[*row.ID] = row.Cost
+	}
+	out := make(map[string]float64, len(active))
+	for id := range active {
+		cost, reported := costs[id]
+		if !reported {
+			out[strconv.FormatInt(id, 10)] = 0
+		} else if cost != nil {
+			out[strconv.FormatInt(id, 10)] = *cost
+		}
+	}
 	if len(out) == 0 {
 		return nil
 	}

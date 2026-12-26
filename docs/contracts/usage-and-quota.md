@@ -114,10 +114,13 @@ derivation instead of relying on a pin parameter.
 The quota card separates two facts rather than conflating them:
 
 - **Selected range usage** is the group-filtered actual cost for the selected
-  start/end dates. It is read from the Relay admin usage stats with the same
-  range and timezone as the usage trend, so the card and the trend chart agree.
-  The read is best-effort: when it fails, the card marks the range value
-  unavailable and still renders the quota window facts.
+  start/end dates. One `/api/v1/admin/dashboard/groups` read uses the current
+  Relay user ID, inclusive dates and timezone of the usage trend. The adapter
+  keeps only active key groups and reads `actual_cost`. A complete array omits
+  groups with no traffic, so those groups have zero usage. A row missing its
+  actual cost stays unknown. If the array is absent, ambiguous or unavailable,
+  the card marks range usage unavailable and still shows quota window facts.
+  This read shares the origin deadline.
 - **Quota window used** is the subscription's current daily/weekly/monthly
   accumulation, together with the window start. The window start is always
   shown for subscription rows, including unlimited quotas, so the accumulation
@@ -354,11 +357,13 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
 - `GET /user/usage/stats` serves the all-time stats projection from its own read
   model (fresh 5 minutes, stale 1 hour) and answers `available: false` plus an
   error reason when the Relay stats query cannot complete, so the cards show an
-  unavailable state instead of blanking the page.
-- The all-time stats query is the slow one (tens of seconds for accounts with
-  over a million requests); it runs on a 30s budget with a derived HTTP client
-  whose response-header timeout matches, while the shared client keeps its
-  stricter limits.
+  unavailable state instead of blanking the page. Timeouts report `timeout`.
+  Other read errors report `unavailable` without exposing upstream details.
+- The all-time stats read has a 30-second deadline. The server sets the
+  dedicated client's response-header timeout to 30 seconds before applying
+  the Relay telemetry wrapper. Ordinary reads retain their configured limits.
+  An unavailable message describes only response statistics. The Token and
+  Credits pair may wrap at its separator on narrow cards.
 
 The personal view shows separate data times and refresh actions for the
 selected range (trend and models) and all-time response statistics. Each uses

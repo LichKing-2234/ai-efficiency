@@ -2042,6 +2042,7 @@ describe('DashboardView decoupled stats', () => {
     expect(wrapper.text()).not.toContain('Usage service is busy')
     expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).toContain('--')
     expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).toContain('Stats are unavailable')
+    expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).not.toContain('rest of the data')
     expect(wrapper.text()).toContain('30 Days Requests')
   })
 
