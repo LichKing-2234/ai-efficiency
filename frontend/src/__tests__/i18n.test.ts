@@ -247,11 +247,14 @@ describe('i18n locale loading', () => {
       ...Object.keys(quotaResetMessages['zh-CN']),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2182)
-    expect(chineseKeys).toHaveLength(2182)
+    expect(englishKeys).toHaveLength(2188)
+    expect(chineseKeys).toHaveLength(2188)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
     expect(englishKeys).toContain('usageDashboard.statsPending')
+    expect(englishKeys).toContain('usageDashboard.recentStats')
+    expect(englishKeys).toContain('usageDashboard.allStats')
+    expect(englishKeys).toContain('usageDashboard.incompleteStats')
     expect(englishKeys).toContain('adminReview.changed')
     expect(englishKeys).toContain('quotaReset.backToGroup')
     expect(englishKeys).toContain('ownerAccounts.reviewedUpdate')

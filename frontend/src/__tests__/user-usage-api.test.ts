@@ -21,6 +21,15 @@ describe('user usage API', () => {
   const params = { start_date: '2026-06-01', end_date: '2026-06-06', granularity: 'day', timezone: 'UTC' } as const
   const pending = { data: { data: { available: false, pending: true, stats: null } } }
 
+  it('reads recent stats once without requesting the all-time aggregation or a date range', async () => {
+    const controller = new AbortController()
+    const ready = { data: { data: { available: true, stats: { requests: 2, average_duration_ms: 100 } } } }
+    mockClient.get.mockResolvedValueOnce(ready)
+    expect(await getUserUsageStats(params, controller.signal, undefined, 'recent')).toBe(ready)
+    expect(mockClient.get).toHaveBeenCalledTimes(1)
+    expect(mockClient.get).toHaveBeenCalledWith('/user/usage/recent-stats', { signal: controller.signal })
+  })
+
   it('continues only pending stats and stops on a final result', async () => {
     vi.useFakeTimers()
     try {
