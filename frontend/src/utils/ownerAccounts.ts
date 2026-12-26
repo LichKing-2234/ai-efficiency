@@ -1,5 +1,13 @@
 import type { MessageKey } from '@/i18n'
 
+const observationMinutes = { quota: 15, referral: 10 } as const
+
+export function ownerObservationStale(kind: keyof typeof observationMinutes, observedAt: string | null | undefined, now: number) {
+  if (!observedAt) return false
+  const time = Date.parse(observedAt)
+  return !Number.isFinite(time) || now - time > observationMinutes[kind] * 60000
+}
+
 type Translate = (key: MessageKey, params?: Record<string, string | number>) => string
 
 export function ownerAccountDateTime(value: string | null | undefined, locale: string): string {

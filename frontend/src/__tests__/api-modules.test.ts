@@ -23,6 +23,7 @@ import { listDirectoryRuns } from '@/api/directory'
 import type { DirectoryRunPage, DirectoryRunSummary, DirectorySyncRun } from '@/types'
 import {
   disableAdminUserAccess,
+  previewAdminUserSubscriptionJob,
   startAdminUserSubscriptionJob,
   getAdminUserSubscriptionJob,
   getLatestAdminUserSubscriptionJob,
@@ -286,9 +287,12 @@ describe('admin users API', () => {
     }
     mockClient.post.mockResolvedValue({ data: { data: { id: 12, status: 'queued', phase: 'queued' } } })
 
-    await startAdminUserSubscriptionJob(payload)
+    await previewAdminUserSubscriptionJob(payload)
+    expect(mockClient.post).toHaveBeenCalledWith('/admin/users/subscription-jobs/preview', payload)
+    const reviewed = { ...payload, reviewed_revision: 'reviewed-v1' }
+    await startAdminUserSubscriptionJob(reviewed)
 
-    expect(mockClient.post).toHaveBeenCalledWith('/admin/users/subscription-jobs', payload)
+    expect(mockClient.post).toHaveBeenCalledWith('/admin/users/subscription-jobs', reviewed)
   })
 
   it('gets admin user subscription job progress', async () => {

@@ -266,6 +266,15 @@ describe('owner account list and pagination', () => {
     expect(listOwnerAccounts).toHaveBeenLastCalledWith({ page: 1, page_size: 100 })
   })
 
+  it('contracts a long account pager on narrow screens without changing the request', async () => {
+    installMatchMedia(false)
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([ownerAccount(1)], 318) as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="owner-accounts-pagination"]').attributes('layout')).toBe('prev, slot, next')
+    expect(listOwnerAccounts).toHaveBeenCalledTimes(1)
+  })
+
   it('omits navigation for a single page of results', async () => {
     vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([ownerAccount(1)], 1) as any)
     const { wrapper } = await createHarness('/usage/accounts')
@@ -516,6 +525,129 @@ describe('owner account sections', () => {
     expect(wrapper.text()).toContain('Account actions are disabled by the platform.')
   })
 
+  it('separates a list read from observation refresh and filters only the visible page by freshness', async () => {
+    const old = { ...ownerAccount(2).quota, observed_at: '2026-10-23T11:44:00Z' }
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([ownerAccount(1), ownerAccount(2, { quota: old })], 51) as any)
+    vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch([{ account_id: 1, usage: usagePayload }, { account_id: 2, usage: usagePayload }]) as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-reload-list"]').trigger('click')
+    await flushPromises()
+    expect(listOwnerAccounts).toHaveBeenCalledTimes(2)
+    expect(refreshOwnerAccountUsage).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="owner-filter-update"]').text()).toContain('1')
+    await wrapper.get('[data-testid="owner-filter-update"]').trigger('click')
+    expect(wrapper.find('[data-testid="owner-account-1"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="owner-account-status-2"]').text()).toContain('Needs update')
+    expect(wrapper.get('[data-testid="owner-account-status-2"]').text()).toContain('15 min')
+    expect(wrapper.get('[data-testid="owner-accounts-range"]').text()).toContain('51')
+    expect(wrapper.get('[data-testid="owner-update-page"]').text()).toContain('1')
+    expect(wrapper.find('[data-testid="owner-account-status-2"] time[datetime="2026-10-23T11:44:00Z"]').exists()).toBe(true)
+  })
+
+  it('refreshes accounts in order, skips cooldown, retains partial errors, and reads the list only once afterwards', async () => {
+    const blocked = ownerAccount(2, { refresh_cooldown_until: '2026-10-23T12:00:25Z' })
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([ownerAccount(1), blocked, ownerAccount(3)]) as any)
+    const pending = deferred<any>()
+    vi.mocked(refreshOwnerAccountUsage).mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ data: { data: { account_id: 3, usage: usagePayload } } } as any)
+    vi.mocked(refreshOwnerAccountQuota).mockResolvedValueOnce({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)
+      .mockRejectedValueOnce(axiosError(502))
+    vi.mocked(refreshOwnerAccountReferral).mockResolvedValueOnce({ data: { data: { account_id: 1, referral: ownerAccount(1).referral } } } as any)
+      .mockResolvedValueOnce({ data: { data: { account_id: 3, referral: ownerAccount(3).referral } } } as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    const batch = wrapper.get('[data-testid="owner-update-page"]')
+    await batch.trigger('click')
+    expect(batch.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="owner-account-history-1"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="owner-account-query-3"]').attributes('disabled')).toBeDefined()
+    expect(refreshOwnerAccountUsage).toHaveBeenCalledTimes(1)
+    pending.resolve({ data: { data: { account_id: 1, usage: usagePayload } } })
+    await flushPromises()
+    for (const read of [refreshOwnerAccountUsage, refreshOwnerAccountQuota, refreshOwnerAccountReferral]) {
+      expect(vi.mocked(read).mock.calls.map(args => args[0])).toEqual([1, 3])
+    }
+    expect(listOwnerAccounts).toHaveBeenCalledTimes(2)
+    expect(createOwnerAccountReset).not.toHaveBeenCalled()
+    expect(createOwnerAccountInvitation).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="owner-update-progress"]').text()).toContain('3 / 3')
+    await wrapper.get('[data-testid="owner-toggle-results"]').trigger('click')
+    expect(wrapper.get('[data-testid="owner-update-result-1"]').text()).toContain('Updated')
+    expect(wrapper.get('[data-testid="owner-update-result-2"]').text()).toContain('Cooldown')
+    expect(wrapper.get('[data-testid="owner-update-result-3"]').text()).toContain('Partial')
+    expect(wrapper.find('[data-testid="owner-account-quota-error-3"]').exists()).toBe(true)
+  })
+
+  it('keeps a previous unknown outcome visible after a fresh observation lifts only the server block', async () => {
+    const blocked = ownerAccount(1, { blocked_actions: [{ action: 'reset_credit', reason: 'unknown', operation_id: 77 }] })
+    vi.mocked(listOwnerAccounts).mockResolvedValueOnce(accountPage([blocked]) as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-filter-review"]').trigger('click')
+    expect(wrapper.get('[data-testid="owner-account-use-reset-1"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="owner-account-query-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="owner-account-unknown-1"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="owner-account-status-1"]').text()).toContain('Check history')
+    expect(wrapper.get('[data-testid="owner-account-history-1"]').text()).toContain('history')
+    expect(createOwnerAccountReset).not.toHaveBeenCalled()
+  })
+
+  it('prefers a newer server observation after the readback and fetches usage for newly listed accounts', async () => {
+    const next = ownerAccount(1)
+    next.quota.observed_at = '2026-10-23T11:59:55Z'
+    next.quota.reset_credits_remaining = 0
+    next.quota.reset_credit_expiries = []
+    next.referral.observed_at = '2026-10-23T11:59:55Z'
+    next.referral.remaining_invites = 1
+    vi.mocked(listOwnerAccounts).mockResolvedValueOnce(accountPage([ownerAccount(1)]) as any)
+      .mockResolvedValueOnce(accountPage([next, ownerAccount(2)]) as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-query-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="owner-account-quota-1"]').text()).toContain('0 remaining')
+    expect(wrapper.get('[data-testid="owner-account-referral-1"]').text()).toContain('1 invites remaining')
+    expect(wrapper.get('[data-testid="owner-account-use-reset-1"]').attributes('disabled')).toBeDefined()
+    expect(getOwnerAccountUsage).toHaveBeenLastCalledWith({ account_ids: [2] })
+  })
+
+  it('keeps both action-specific warnings and never sends a spend from a page refresh', async () => {
+    const blocked = ownerAccount(1, { blocked_actions: [
+      { action: 'reset_credit', reason: 'unknown', operation_id: 11 },
+      { action: 'send_invitation', reason: 'unknown', operation_id: 12 },
+    ] })
+    vi.mocked(listOwnerAccounts).mockResolvedValue(accountPage([blocked]) as any)
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-update-page"]').trigger('click')
+    await flushPromises()
+    const banner = wrapper.get('[data-testid="owner-account-unknown-1"]')
+    expect(banner.text()).toContain('may have consumed')
+    expect(banner.text()).toContain('may have been sent')
+    expect(createOwnerAccountReset).not.toHaveBeenCalled()
+    expect(createOwnerAccountInvitation).not.toHaveBeenCalled()
+  })
+
+  it('stops starting reads for the previous page after navigating during a refresh', async () => {
+    vi.mocked(listOwnerAccounts).mockResolvedValueOnce(accountPage([ownerAccount(1), ownerAccount(2)], 30) as any)
+      .mockResolvedValueOnce(accountPage([ownerAccount(21)], 30, 2) as any)
+    const pending = deferred<any>()
+    vi.mocked(refreshOwnerAccountUsage).mockReturnValueOnce(pending.promise)
+    const { wrapper, router } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-update-page"]').trigger('click')
+    await router.push('/usage/accounts?page=2')
+    await flushPromises()
+    pending.resolve({ data: { data: { account_id: 1, usage: usagePayload } } })
+    await flushPromises()
+    expect(refreshOwnerAccountUsage).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="owner-update-progress"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="owner-account-21"]').exists()).toBe(true)
+    expect(listOwnerAccounts).toHaveBeenCalledTimes(2)
+  })
+
   it('queries usage, quota and referral for one account and reloads its facts', async () => {
     const { wrapper } = await createHarness('/usage/accounts')
     await flushPromises()
@@ -697,6 +829,26 @@ describe('reset credit flow', () => {
 
     expect(wrapper.get('[data-testid="owner-account-operation-1"]').text()).toContain('2 window(s) reset')
     expect(wrapper.find('[data-testid="owner-account-use-reset-1"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('does not start another poll or reload after leaving the accounts page', async () => {
+    const pending = deferred<any>()
+    vi.mocked(getOwnerAccountOperation).mockReturnValueOnce(pending.promise)
+    const { wrapper, router } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-use-reset-1"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-reset-ack"] input').setValue(true)
+    await wrapper.get('[data-testid="owner-account-reset-confirm"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(getOwnerAccountOperation).toHaveBeenCalledTimes(1)
+    await router.push('/usage/team')
+    await flushPromises()
+    pending.resolve({ data: { data: { id: 77, account_id: 1, status: 'running' } } })
+    await vi.advanceTimersByTimeAsync(2200)
+    expect(getOwnerAccountOperation).toHaveBeenCalledTimes(1)
+    expect(listOwnerAccounts).toHaveBeenCalledTimes(1)
   })
 
   it('shows a persistent unknown banner and blocks reset until a successful query', async () => {
