@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
-	"github.com/ai-efficiency/backend/internal/activity"
 	"github.com/ai-efficiency/backend/internal/attributionclaim"
 	"github.com/ai-efficiency/backend/internal/attributionledger"
 	"github.com/ai-efficiency/backend/internal/auth"
@@ -64,7 +63,6 @@ type RouterOptions struct {
 	// Guide links are maintained outside the binary (Helm values → env vars) so
 	// documentation can be edited without a release.
 	GuidesConfig       config.GuidesConfig
-	ActivityCache      *activity.Cache
 	OpsMonitoringCache *opsmonitoring.Cache
 	// OwnerAccounts is the owner-account console service. It is required in
 	// production and may be nil in tests that do not exercise those routes.
@@ -312,20 +310,7 @@ func setupRouter(
 	if providerHandler != nil {
 		personalUsageService = personalusage.NewService(entClient, providerHandler, encryptionKey, options.PersonalUsageCache)
 	}
-	activityLedgerEpoch := ""
-	if protocol.LedgerEpoch == attributionledger.LedgerEpochFormalV2 {
-		activityLedgerEpoch = protocol.LedgerEpoch
-	}
-	activityService := activity.NewService(entClient, activity.ServiceOptions{
-		ScopeResolver: representativescope.NewWithCache(entClient, options.RepresentativeScopeCache),
-		CursorSecret:  options.TeamUsageCursorSecret,
-		V2LedgerEpoch: activityLedgerEpoch,
-		V2CutoverAt:   options.AttributionCutoverAt,
-		V2Denominator: &activityDenominatorResolver{personal: personalUsageService, team: teamUsageService, client: entClient, cache: options.ActivityCache},
-		V2DB:          sqlDB,
-	})
-	activityHandler := NewActivityHandler(activityService)
-	attributionHandler := NewAttributionHandler(installationService, attributionclaim.NewService(entClient, protocol), activityService)
+	attributionHandler := NewAttributionHandler(installationService, attributionclaim.NewService(entClient, protocol))
 	userSetupService := usersetup.NewService(entClient, providerHandler, encryptionKey)
 	userSetupHandler := NewUserSetupHandler(userSetupService)
 	adminUsersHandler := NewAdminUsersHandler(entClient, encryptionKey)
@@ -518,8 +503,6 @@ func setupRouter(
 			attributionReporterGroup.POST("/checkpoints/rewrite", checkpointHandler.CompactRewrite)
 		}
 	}
-
-	RegisterActivityRoutes(protected.Group("/activity"), activityHandler)
 
 	RegisterWorkItemsRoutes(protected, workItemsHandler)
 	RegisterWebVitalsRoutes(protected, options.WebVitalsHandler)

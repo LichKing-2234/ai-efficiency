@@ -29,6 +29,9 @@ func TestOrganizationProjectsRootAndIndependentlyPagedBranchCollections(t *testi
 	if root.Departments[0].ChildCount != 30 || !root.Departments[0].HasChildren || root.Departments[0].DirectMemberCount != 120 || root.Departments[0].AggregateMemberCount != 120 {
 		t.Fatalf("root department metadata = %+v", root.Departments[0])
 	}
+	if total := root.Departments[0].RangeTotalTokens; total == nil || *total != 120*121/2 {
+		t.Fatalf("root total must include all 120 members across pages: %+v", root.Departments[0])
+	}
 
 	branchParams := testOrganizationParams("department-root")
 	first, err := svc.Organization(context.Background(), 1, branchParams)
@@ -75,21 +78,6 @@ func TestOrganizationProjectsRootAndIndependentlyPagedBranchCollections(t *testi
 	}
 	if provider.trendCalls != 0 || len(provider.summaryRequestBatches) != 4 {
 		t.Fatalf("organization origin calls = trend %d stats %d, want 0/4 for independently batched root and child branches", provider.trendCalls, len(provider.summaryRequestBatches))
-	}
-}
-
-func TestDepartmentSummaryReturnsExactUnpaginatedSubtreeTokens(t *testing.T) {
-	svc, _, _ := newOrganizationTestService(t, 30, 120, nil, nil)
-	root, err := svc.Organization(context.Background(), 1, testOrganizationParams(""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	summary, err := svc.DepartmentSummary(context.Background(), 1, "department-root", testMembersParams().OverviewParams)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if summary.DepartmentExternalID != "department-root" || summary.RangeTotalTokens == nil || root.Departments[0].RangeTotalTokens == nil || *summary.RangeTotalTokens != *root.Departments[0].RangeTotalTokens {
-		t.Fatalf("department summary=%+v root=%+v", summary, root.Departments[0])
 	}
 }
 

@@ -130,7 +130,7 @@
           :action="usageErrorKind || snapshotPartial ? t('usageRead.retryPersonal') : t('usageRead.refreshPersonal')"
           @refresh="refreshSnapshot" />
         <UsageReadStatus data-testid="personal-stats-status" :label="t('usageRead.personalStats')"
-          :as-of="statsAsOf" :pending="statsLoading" :failed="!!statsError"
+          :as-of="previousAverage?.as_of ?? statsAsOf" :pending="statsLoading" :failed="!!statsError"
           :retained="!!usageStats" :stale="statsStale"
           :action="statsError ? t('usageRead.retryStats') : t('usageRead.refreshStats')"
           @refresh="loadStats(buildParams(rangeSelection))">
@@ -154,6 +154,7 @@
         :range-failed="!currentSnapshot && !!usageErrorKind"
         :stats-error="statsError"
         :stats-pending="statsPending"
+        :previous-average="previousAverage?.average_duration_ms"
         :credits="creditsForCard"
       />
       <div v-if="hasUsableUsage || showRangePlaceholders" class="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
@@ -198,6 +199,7 @@ import type {
   UserUsageDashboardSnapshot,
   UserUsageDashboardStats,
   UserRecentStats,
+  PreviousUsageAverage,
   UsageStatsScope,
   UserUsageGroupPoolUsageState,
   UserUsageGroupQuotaState,
@@ -262,6 +264,7 @@ const poolLoading = ref(false)
 const statsError = ref('')
 const statsLoading = ref(false)
 const statsPending = ref(false)
+const previousAverage = ref<PreviousUsageAverage>()
 const statsAsOf = ref<string | null>(null)
 const statsStale = ref(false)
 const snapshotPartial = computed(() => Boolean(snapshot.value?.section_errors?.models || snapshot.value?.section_errors?.trend))
@@ -376,6 +379,7 @@ function clearPersonalReads() {
   poolController?.abort()
   statsController = poolController = null
   statsPending.value = false
+  previousAverage.value = undefined
   hasLoadedUsage.value = false
   statsScope.value = 'recent'
   usageStats.value = null
@@ -471,6 +475,7 @@ function changeStatsScope(value: string | number | boolean) {
   statsAsOf.value = null
   statsStale.value = false
   statsPending.value = false
+  previousAverage.value = undefined
   void loadStats(buildParams(rangeSelection.value))
 }
 
@@ -483,8 +488,10 @@ async function loadStats(params: UserUsageDashboardParams) {
   statsLoading.value = true
   statsError.value = ''
   try {
-    const { data } = (await getUserUsageStats(params, controller.signal, () => {
-      if (!controller.signal.aborted) statsPending.value = true
+    const { data } = (await getUserUsageStats(params, controller.signal, (previous) => {
+      if (controller.signal.aborted) return
+      statsPending.value = true
+      previousAverage.value = previous
     }, statsScope.value)).data
     if (controller.signal.aborted) return
     if (data?.available && data.stats) {
@@ -501,6 +508,7 @@ async function loadStats(params: UserUsageDashboardParams) {
       statsController = null
       statsLoading.value = false
       statsPending.value = false
+      previousAverage.value = undefined
     }
   }
 }

@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ai-efficiency/backend/internal/activity"
 	"github.com/ai-efficiency/backend/internal/attributionclaim"
 	"github.com/ai-efficiency/backend/internal/attributionledger"
 	"github.com/ai-efficiency/backend/internal/auth"
@@ -26,18 +24,12 @@ const (
 type AttributionHandler struct {
 	installations *attributionledger.InstallationService
 	claims        *attributionclaim.Service
-	readiness     attributionReadinessService
 }
 
-type attributionReadinessService interface {
-	V2PersonalReadiness(context.Context, int) (activity.V2Readiness, error)
-}
-
-func NewAttributionHandler(installations *attributionledger.InstallationService, claims *attributionclaim.Service, readiness attributionReadinessService) *AttributionHandler {
+func NewAttributionHandler(installations *attributionledger.InstallationService, claims *attributionclaim.Service) *AttributionHandler {
 	return &AttributionHandler{
 		installations: installations,
 		claims:        claims,
-		readiness:     readiness,
 	}
 }
 
@@ -73,18 +65,14 @@ func (h *AttributionHandler) Status(c *gin.Context) {
 	}
 	response := attributionStatusResponse{State: state}
 	if state == attributionledger.ReportingSetupWaiting {
-		if h.readiness == nil {
-			pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, "reporting readiness unavailable", gin.H{"retryable": true})
-			return
-		}
-		readiness, err := h.readiness.V2PersonalReadiness(c.Request.Context(), uc.UserID)
+		latest, err := h.installations.LatestAcceptedAt(c.Request.Context(), uc.UserID)
 		if err != nil {
 			pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, "reporting readiness unavailable", gin.H{"retryable": true})
 			return
 		}
-		if readiness.State == "active" {
+		if latest != nil {
 			response.State = attributionledger.ReportingSetupActive
-			response.LatestAcceptedAt = readiness.LatestAcceptedAt
+			response.LatestAcceptedAt = latest
 		}
 	}
 	pkg.Success(c, response)

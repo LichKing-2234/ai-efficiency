@@ -2,7 +2,9 @@ package personalusage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,7 +90,7 @@ func TestStatsPendingDoesNotCrossBindingOrProviderVersions(t *testing.T) {
 	key := poolCacheDimensions{ProviderID: 1, ProviderVersion: 1, ActorID: 5, RelayUserID: 7, BindingVersion: 1}
 	unblock := make(chan struct{})
 	defer close(unblock)
-	pending, err := g.read(context.Background(), key, func(ctx context.Context) (*StatsResponse, error) {
+	pending, err := g.read(context.Background(), key, false, func(ctx context.Context, _ func(PreviousAverage)) (*StatsResponse, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -109,7 +111,7 @@ func TestStatsPendingDoesNotCrossBindingOrProviderVersions(t *testing.T) {
 	} {
 		other := key
 		change(&other)
-		result, err := g.read(context.Background(), other, func(context.Context) (*StatsResponse, error) {
+		result, err := g.read(context.Background(), other, false, func(context.Context, func(PreviousAverage)) (*StatsResponse, error) {
 			return &StatsResponse{Error: "separate"}, nil
 		})
 		if err != nil || result == nil || result.Error != "separate" {
@@ -123,7 +125,7 @@ func TestStatsCancelsBeforePendingHandoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
-	result, err := g.read(ctx, poolCacheDimensions{}, func(refresh context.Context) (*StatsResponse, error) {
+	result, err := g.read(ctx, poolCacheDimensions{}, false, func(refresh context.Context, _ func(PreviousAverage)) (*StatsResponse, error) {
 		cancel()
 		<-refresh.Done()
 		close(done)
@@ -159,5 +161,153 @@ func TestStatsCapacityAllowsFreshReads(t *testing.T) {
 	result, err = service.Stats(context.Background(), request)
 	if err != nil || result.Available || result.Pending || result.Error != "unavailable" || origin.statsReadCount() != 1 {
 		t.Fatalf("busy = %+v, %v", result, err)
+	}
+}
+
+func TestHistoryShowsPreviousAverageBeforeSlowRefreshFinishes(t *testing.T) {
+	for _, age := range []time.Duration{6 * time.Minute, 23 * time.Hour} {
+		t.Run(age.String(), func(t *testing.T) {
+			testHistoryPreview(t, age)
+		})
+	}
+}
+
+func testHistoryPreview(t *testing.T, age time.Duration) {
+	service, origin, userID, clock := createPersonalUsageFixture(t, true)
+	ctx := context.Background()
+	at := clock()
+	now := at
+	service.statsCache.now = func() time.Time { return now }
+	service.statsCache.store = newFakeUsageStore(service.statsCache.now)
+	request := Request{UserID: userID, Params: relay.UserUsageDashboardParams{
+		StartDate: "2026-07-01", EndDate: "2026-07-15", Granularity: "day", Timezone: "UTC",
+	}}
+	origin.stats = &relay.UserUsageDashboardStats{TotalRequests: 55, AverageDurationMs: 1250.5, Rpm: 19, Tpm: 880}
+	first, err := service.Stats(ctx, request)
+	if err != nil || !first.Available || first.AsOf == nil || !first.AsOf.Equal(at) {
+		t.Fatalf("seed = %+v, %v", first, err)
+	}
+	if age < usageStatsFreshTTL+usageStatsStaleTTL {
+		// Upgrades can inherit a complete entry without the new compact key.
+		store := service.statsCache.store.(*fakeUsageStore)
+		for key := range store.values {
+			if strings.HasSuffix(key, ":average") {
+				delete(store.values, key)
+			}
+		}
+	}
+	request.PreferPrevious = true
+	now = at.Add(age)
+	release := make(chan struct{})
+	unblocked := false
+	defer func() {
+		if !unblocked {
+			close(release)
+		}
+	}()
+	origin.statsGate = release
+	origin.stats = &relay.UserUsageDashboardStats{TotalRequests: 56, AverageDurationMs: 920.5, Rpm: 4, Tpm: 50}
+	service.statsRefresh.wait = 4 * time.Second
+	// The real browser can reattach to one job before its full result exists.
+	for i := 0; i < 2; i++ {
+		client, cancel := context.WithTimeout(ctx, 2*time.Second)
+		pending, err := service.Stats(client, request)
+		cancel()
+		if err != nil || !pending.Pending || pending.Stats != nil || pending.Available {
+			t.Fatalf("expected the previous average while Relay was still blocked, got %+v, %v", pending, err)
+		}
+		b, _ := json.Marshal(pending)
+		var wire struct {
+			Previous map[string]any `json:"previous"`
+		}
+		if err := json.Unmarshal(b, &wire); err != nil || len(wire.Previous) != 2 || wire.Previous["average_duration_ms"] != 1250.5 || wire.Previous["as_of"] != at.Format(time.RFC3339Nano) {
+			t.Fatalf("expected only the prior average and timestamp: %s", b)
+		}
+	}
+	close(release)
+	unblocked = true
+	request.PreferPrevious = false
+	replaced, err := service.Stats(ctx, request)
+	if err != nil || !replaced.Available || replaced.Pending || replaced.Stats.AverageDurationMs != 920.5 || !replaced.AsOf.Equal(now) || origin.statsReadCount() != 2 {
+		t.Fatalf("expected one completed refresh: %+v, %v, reads %d", replaced, err, origin.statsReadCount())
+	}
+}
+
+func TestStatsPreviousAverageLifetimeAndIsolation(t *testing.T) {
+	service, _, userID, clock := createPersonalUsageFixture(t, true)
+	ctx := context.Background()
+	at := clock()
+	now := at
+	cache := service.statsCache
+	cache.now = func() time.Time { return now }
+	store := newFakeUsageStore(cache.now)
+	cache.store = store
+	key := poolCacheDimensions{ActorID: userID, ProviderID: 3, ProviderVersion: 4, RelayUserID: 7, BindingVersion: 5}
+	base, err := cache.cacheKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := PreviousAverage{AverageDurationMs: 23.5, AsOf: at}
+	service.rememberAverage(ctx, key, previous)
+	entry := store.values[base+":average"]
+	var fields map[string]any
+	if len(store.values) != 1 || entry.ttl != 24*time.Hour || json.Unmarshal(entry.value, &fields) != nil || len(fields) != 2 {
+		t.Fatalf("unexpected preview cache contents or TTL: %v, %v", fields, entry.ttl)
+	}
+	now = at.Add(previousAverageTTL - time.Second)
+	if got, ok := service.previousAverage(ctx, key); !ok || got.AverageDurationMs != 23.5 || !got.AsOf.Equal(at) {
+		t.Fatalf("last preview = %+v, %v", got, ok)
+	}
+	for _, change := range []func(*poolCacheDimensions){
+		func(k *poolCacheDimensions) { k.ProviderID++ },
+		func(k *poolCacheDimensions) { k.ProviderVersion++ },
+		func(k *poolCacheDimensions) { k.ActorID++ },
+		func(k *poolCacheDimensions) { k.RelayUserID++ },
+		func(k *poolCacheDimensions) { k.BindingVersion++ },
+	} {
+		other := key
+		change(&other)
+		if _, ok := service.previousAverage(ctx, other); ok {
+			t.Fatal("preview crossed identity or version boundaries")
+		}
+	}
+	for _, offset := range []time.Duration{-time.Second, previousAverageTTL} {
+		now = at.Add(offset)
+		if _, ok := service.previousAverage(ctx, key); ok {
+			t.Fatalf("preview accepted at age %s", offset)
+		}
+	}
+	now = at.Add(7 * time.Hour)
+	for _, raw := range []string{`{}`, `{"as_of":"` + at.Format(time.RFC3339Nano) + `"}`,
+		`{"as_of":"` + at.Format(time.RFC3339Nano) + `","average_duration_ms":-1}`} {
+		store.values[base+":average"] = fakeStoreValue{value: []byte(raw)}
+		if _, ok := service.previousAverage(ctx, key); ok {
+			t.Fatal("malformed preview used as a measurement")
+		}
+	}
+}
+
+func TestStatsPreviousNeverExtendsStaleIfError(t *testing.T) {
+	service, origin, userID, clock := createPersonalUsageFixture(t, true)
+	ctx := context.Background()
+	now := clock()
+	service.statsCache.now = func() time.Time { return now }
+	service.statsCache.store = newFakeUsageStore(service.statsCache.now)
+	request := Request{UserID: userID, Params: relay.UserUsageDashboardParams{
+		StartDate: "2026-07-01", EndDate: "2026-07-15", Granularity: "day", Timezone: "UTC",
+	}}
+	if first, err := service.Stats(ctx, request); err != nil || !first.Available {
+		t.Fatalf("seed = %+v, %v", first, err)
+	}
+	now = now.Add(2 * time.Hour)
+	origin.statsErr = context.DeadlineExceeded
+	got, err := service.Stats(ctx, request)
+	if err != nil || got == nil || got.Available || got.Pending || got.Previous != nil || got.Stats != nil || got.Error != "timeout" {
+		t.Fatalf("preview used as final result: %+v, %v", got, err)
+	}
+	origin.statsErr = relay.ErrUsageForbidden
+	request.PreferPrevious = true
+	if got, err := service.Stats(ctx, request); !errors.Is(err, relay.ErrUsageForbidden) || got != nil {
+		t.Fatalf("preview used on denial: %+v, %v", got, err)
 	}
 }

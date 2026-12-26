@@ -282,7 +282,7 @@ func TestRuntimeUsageStatsKeepsBudgetInsideRelayTelemetry(t *testing.T) {
 		},
 	)
 	reader := clients.newRelayProvider("https://relay.example.com", "", "", zap.NewNop()).(relay.UserUsageStatsReader)
-	stats, err := reader.ReadUserUsageStats(context.Background(), "alice@example.com", "test-password")
+	stats, err := reader.ReadUserUsageStats(context.Background(), relay.UserUsageStatsRequest{Login: "alice@example.com", Password: "test-password", RelayUserID: 1})
 	if err != nil || stats == nil || stats.AverageDurationMs != 1250 {
 		t.Fatalf("stats = %+v, err = %v", stats, err)
 	}

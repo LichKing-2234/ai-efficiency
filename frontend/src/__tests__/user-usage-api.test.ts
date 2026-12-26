@@ -36,15 +36,22 @@ describe('user usage API', () => {
       const controller = new AbortController()
       const ready = { data: { data: { available: true, stats: { rpm: 2 } } } }
       const onPending = vi.fn()
-      mockClient.get.mockResolvedValueOnce(pending).mockResolvedValueOnce(pending).mockResolvedValueOnce(ready)
+      const previous = { average_duration_ms: 321, as_of: '2026-07-01T00:00:00Z' }
+      mockClient.get.mockResolvedValueOnce({ data: { data: { ...pending.data.data, previous } } })
+        .mockResolvedValueOnce(pending).mockResolvedValueOnce(ready)
       const result = getUserUsageStats(params, controller.signal, onPending)
       await vi.advanceTimersByTimeAsync(1999)
       expect(mockClient.get).toHaveBeenCalledTimes(1)
       await vi.advanceTimersByTimeAsync(2001)
       expect(await result).toBe(ready)
       expect(onPending).toHaveBeenCalledTimes(2)
+      expect(onPending).toHaveBeenNthCalledWith(1, previous)
+      expect(onPending).toHaveBeenNthCalledWith(2, undefined)
       expect(mockClient.get).toHaveBeenCalledTimes(3)
-      for (const call of mockClient.get.mock.calls) {
+      expect(mockClient.get.mock.calls[0]).toEqual([
+        '/user/usage/stats', { params: { ...params, prefer_previous: true }, signal: controller.signal },
+      ])
+      for (const call of mockClient.get.mock.calls.slice(1)) {
         expect(call).toEqual(['/user/usage/stats', { params, signal: controller.signal }])
       }
     } finally {
