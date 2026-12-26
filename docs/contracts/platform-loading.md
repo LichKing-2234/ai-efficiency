@@ -213,6 +213,8 @@ JSON, and SVG.
 
 - Gzip negotiation preserves existing `Vary` values and adds
   `Accept-Encoding`.
+- Missing files under `assets/` return HTTP 404 with `Cache-Control: no-store`
+  and an empty body for GET and HEAD. Browser routes retain the SPA fallback.
 - Hashed files under `assets/` use
   `public, max-age=31536000, immutable`.
 - HTML, SPA fallbacks, OAuth SPA entry responses, and non-hashed files use

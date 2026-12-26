@@ -2,49 +2,39 @@ package relay
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"sync"
+	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
 )
 
-func TestReadGroupRangeUsageQueriesEachActiveGroupOnce(t *testing.T) {
-	var mu sync.Mutex
-	queries := map[string]map[string]string{}
+func TestReadGroupRangeUsageOneScopedRead(t *testing.T) {
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/admin/usage/stats" {
+		calls.Add(1)
+		q := r.URL.Query()
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/admin/dashboard/groups" ||
+			q.Get("user_id") != "192" || q.Get("start_date") != "2026-12-06" ||
+			q.Get("end_date") != "2026-12-07" || q.Get("timezone") != "Asia/Shanghai" || len(q) != 4 {
+			t.Errorf("unexpected scoped read %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
 			return
 		}
-		query := r.URL.Query()
-		groupID := query.Get("group_id")
-		mu.Lock()
-		queries[groupID] = map[string]string{
-			"user_id":    query.Get("user_id"),
-			"start_date": query.Get("start_date"),
-			"end_date":   query.Get("end_date"),
-			"timezone":   query.Get("timezone"),
-		}
-		mu.Unlock()
-		cost := 12.5
-		if groupID == "43" {
-			cost = 0
-		}
-		if groupID == "45" {
-			http.Error(w, "boom", http.StatusInternalServerError)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"success": true,
-			"data":    map[string]any{"total_actual_cost": cost},
-		})
+		fmt.Fprint(w, `{"success":true,"data":{"groups":[
+            {"group_id":42,"actual_cost":12.5,"cost":99},
+            {"group_id":43,"actual_cost":0},
+            {"group_id":44,"actual_cost":77},
+            {"group_id":45,"cost":19},
+            {"group_id":46,"actual_cost":null},
+            {"group_id":0,"actual_cost":2}
+        ]}}`)
 	}))
-	t.Cleanup(server.Close)
-
+	defer server.Close()
 	provider := &sub2apiRelay{client: server.Client(), adminURL: server.URL, apiKey: "test-admin-key", logger: zap.NewNop()}
 	keys := []APIKey{
 		{ID: 1, Status: "active", Group: &Group{ID: 42}},
@@ -52,36 +42,47 @@ func TestReadGroupRangeUsageQueriesEachActiveGroupOnce(t *testing.T) {
 		{ID: 3, Status: "inactive", Group: &Group{ID: 44}},
 		{ID: 4, Status: "active", Group: &Group{ID: 42}},
 		{ID: 5, Status: "active", Group: &Group{ID: 45}},
+		{ID: 6, Status: "active", Group: &Group{ID: 46}},
+		{ID: 7, Status: "active", Group: &Group{ID: 47}},
 	}
-	got := provider.readGroupRangeUsage(context.Background(), 192, UserUsageDashboardParams{
-		StartDate: "2026-12-06",
-		EndDate:   "2026-12-07",
-		Timezone:  "Asia/Shanghai",
-	}, keys)
+	params := UserUsageDashboardParams{StartDate: "2026-12-06", EndDate: "2026-12-07", Timezone: "Asia/Shanghai", Granularity: "hour"}
+	got := provider.readGroupRangeUsage(context.Background(), 192, params, keys)
+	// A complete grouped query omits groups without traffic. A returned row
+	// without actual_cost, in contrast, does not establish a zero.
+	if want := map[string]float64{"42": 12.5, "43": 0, "47": 0}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("range usage = %#v, want %#v", got, want)
+	}
+	provider.readGroupRangeUsage(context.Background(), 0, params, keys)
+	provider.readGroupRangeUsage(context.Background(), 192, params, keys[2:3])
+	if calls.Load() != 1 {
+		t.Fatalf("expected exactly one grouped request, got %d", calls.Load())
+	}
+}
 
-	if len(got) != 2 || got["42"] != 12.5 || got["43"] != 0 {
-		t.Fatalf("range usage = %#v, want group 42 = 12.5 and group 43 = 0", got)
-	}
-	if _, ok := got["45"]; ok {
-		t.Fatalf("range usage = %#v, want failed group 45 omitted", got)
-	}
-	if _, ok := queries["44"]; ok {
-		t.Fatalf("inactive group 44 was queried: %#v", queries)
-	}
-	if len(queries) != 3 {
-		t.Fatalf("queried groups = %#v, want 42, 43 and 45 exactly once each", queries)
-	}
-	wantQuery := map[string]string{
-		"user_id":    "192",
-		"start_date": "2026-12-06",
-		"end_date":   "2026-12-07",
-		"timezone":   "Asia/Shanghai",
-	}
-	for groupID, query := range queries {
-		if query["user_id"] != wantQuery["user_id"] || query["start_date"] != wantQuery["start_date"] ||
-			query["end_date"] != wantQuery["end_date"] || query["timezone"] != wantQuery["timezone"] {
-			t.Fatalf("group %s query = %#v, want %#v", groupID, query, wantQuery)
-		}
+func TestReadGroupRangeUsageNeedsCompleteGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		want       map[string]float64
+	}{
+		{"no activity", `{"groups":[]}`, map[string]float64{"42": 0}},
+		{"absent", `{}`, nil},
+		{"null", `{"groups":null}`, nil},
+		{"no group id", `{"groups":[{"actual_cost":3}]}`, nil},
+		{"duplicate", `{"groups":[{"group_id":42,"actual_cost":1},{"group_id":42,"actual_cost":2}]}`, nil},
+		{"missing actual cost", `{"groups":[{"group_id":42,"cost":3}]}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"code":0,"data":%s}`, tc.data)
+			}))
+			defer server.Close()
+			p := &sub2apiRelay{client: server.Client(), adminURL: server.URL, apiKey: "test-admin-key", logger: zap.NewNop()}
+			params := UserUsageDashboardParams{StartDate: "2026-12-06", EndDate: "2026-12-07", Timezone: "UTC"}
+			got := p.readGroupRangeUsage(context.Background(), 192, params, []APIKey{{Status: "active", Group: &Group{ID: 42}}})
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }
 

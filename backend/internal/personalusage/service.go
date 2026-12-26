@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -159,17 +160,26 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 	if s.statsCache == nil {
 		stats, loadErr := load(ctx)
 		if loadErr != nil {
-			return &StatsResponse{Available: false, Error: "timeout"}, nil
+			return unavailableStats(loadErr), nil
 		}
 		asOf := s.cache.now()
 		return &StatsResponse{Stats: &stats, Available: true, AsOf: &asOf}, nil
 	}
 	result, cacheErr := s.statsCache.GetOrLoad(ctx, statsDimensions(subject), load)
 	if cacheErr != nil {
-		return &StatsResponse{Available: false, Error: "timeout"}, nil
+		return unavailableStats(cacheErr), nil
 	}
 	asOf := result.AsOf
 	return &StatsResponse{Stats: &result.Value, Available: true, AsOf: &asOf, CacheStatus: result.CacheStatus}, nil
+}
+
+func unavailableStats(err error) *StatsResponse {
+	reason := "unavailable"
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		reason = "timeout"
+	}
+	return &StatsResponse{Available: false, Error: reason}
 }
 
 func sectionErrorStrings(sectionErrors map[string]error) map[string]string {

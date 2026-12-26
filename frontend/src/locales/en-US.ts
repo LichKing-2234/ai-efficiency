@@ -349,7 +349,7 @@ const enUS = {
   'usageDashboard.unavailable': 'Usage dashboard is temporarily unavailable',
   'usageDashboard.staleSnapshot': 'Showing a recent snapshot while live usage is temporarily unavailable.',
   'usageDashboard.retryHelp': 'Try refreshing after checking your setup.',
-  'usageDashboard.statsUnavailable': 'Stats are unavailable right now (the rest of the data loaded)',
+  'usageDashboard.statsUnavailable': 'Stats are unavailable right now.',
   'usageDashboard.transientErrorTitle': 'Usage service is temporarily busy',
   'usageDashboard.transientErrorHelp': 'Could not load usage. Please try again later.',
   'usageDashboard.rateLimited': 'Too many requests',

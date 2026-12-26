@@ -1,17 +1,16 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { createQuotaResetRequest, getQuotaResetOptions } from '@/api/quotaReset'
 import { useI18n } from '@/i18n'
 import { useWorkItemsStore } from '@/stores/workItems'
 import type { QuotaResetOptionGroup } from '@/types'
+import QuotaResetRequestModal from './QuotaResetRequestModal.vue'
 
 defineProps<{ plain?: boolean }>()
 const emit = defineEmits<{ created: [] }>()
 
 const { t } = useI18n()
 const workItems = useWorkItemsStore()
-const loadModal = () => import('./QuotaResetRequestModal.vue')
-const QuotaResetRequestModal = defineAsyncComponent(loadModal)
 const groups = ref<QuotaResetOptionGroup[] | null>(null)
 const loading = ref(false)
 const submitting = ref(false)
@@ -22,7 +21,7 @@ async function open() {
   if (loading.value || submitting.value || groups.value) return
   loading.value = true
   try {
-    const [response] = await Promise.all([getQuotaResetOptions(), loadModal()])
+    const response = await getQuotaResetOptions()
     if (!disposed) groups.value = response.data.data?.groups ?? []
   } catch {
     if (!disposed) ElMessage.error(t('quotaReset.optionsLoadFailed'))

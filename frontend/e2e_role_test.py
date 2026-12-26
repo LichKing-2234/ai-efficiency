@@ -438,7 +438,8 @@ def mock_matrix_api(route, role):
         "/api/v1/user/team-accounts": {"items": []},
         "/api/v1/user/usage/stats": {"available": True, "stats": usage_snapshot["stats"]},
         "/api/v1/user/usage/kiro": {
-            **no_credits_source, "key_found": False, "lifetime_credits": 0, "lifetime_requests": 0,
+            **no_credits_source, "available": True, "configured": True, "status": "ok",
+            "key_found": True, "credits": 1_234_567.89, "lifetime_credits": 1_234_567.89, "lifetime_requests": 2,
         },
         "/api/v1/user/pool-usage/pools": {
             "items": [{"group_id": 77, "name": "Pool Alpha", "platform": "openai"}],
@@ -534,7 +535,10 @@ def mock_matrix_api(route, role):
             }],
             "members": [],
         },
-        "/api/v1/user/usage/dashboard": usage_snapshot,
+        "/api/v1/user/usage/dashboard": {
+            **usage_snapshot,
+            "trend": [{**usage_snapshot["trend"][0], "input_tokens": 1_234_567_835, "total_tokens": 1_234_567_890}],
+        },
         "/api/v1/user/usage/group-quotas": {
             "group_quotas": usage_snapshot["group_quotas"],
             "quota_freshness": {
@@ -1127,6 +1131,19 @@ def protected_shell_state(page, width):
     return sidebar.is_visible() and not menu.is_visible()
 
 
+def open_quota_after_asset_rotation(page):
+    # A tab that already loaded the action can lose access to the old build.
+    def unavailable(route):
+        route.fulfill(status=404, body="")
+
+    page.route("**/assets/*.js*", unavailable)
+    try:
+        page.get_by_test_id("open-quota-reset-request").click()
+        page.get_by_test_id("quota-reset-group-select").wait_for(state="visible")
+    finally:
+        page.unroute("**/assets/*.js*", unavailable)
+
+
 def exercise_route_control(page, exercise):
     if exercise == "activity-v2":
         width = page.evaluate("window.innerWidth")
@@ -1155,6 +1172,11 @@ def exercise_route_control(page, exercise):
             "Member Activity exposed personal reporting guidance"
         )
     if exercise == "usage-personal":
+        pair = page.get_by_test_id("usage-token-credits")
+        pair.wait_for(state="visible")
+        expected = page.evaluate("'1.23B/' + (1234567.89).toLocaleString(undefined, { minimumFractionDigits: 2 })")
+        if expected not in pair.text_content() or pair.evaluate("el => el.scrollWidth > el.clientWidth"):
+            return False, "Personal Token/Credits are missing or overflow their card"
         reads = []
         def record_usage_read(request):
             path = urlparse(request.url).path
@@ -1181,7 +1203,7 @@ def exercise_route_control(page, exercise):
         if not mobile:
             page.mouse.move(0, 0)
             details.wait_for(state="hidden")
-        page.locator("[data-testid='open-quota-reset-request']").click()
+        open_quota_after_asset_rotation(page)
         if mobile:
             details.wait_for(state="hidden")
         group_select = page.locator("[data-testid='quota-reset-group-select']")
@@ -1212,7 +1234,7 @@ def exercise_route_control(page, exercise):
         return opened, "Team organization view did not open"
     if exercise == "quota-user":
         page.locator("[data-testid='quota-reset-row-1']").wait_for(state="visible")
-        page.get_by_test_id("open-quota-reset-request").click()
+        open_quota_after_asset_rotation(page)
         select = page.get_by_test_id("quota-reset-group-select")
         select.click()
         limited = page.get_by_test_id("quota-reset-group-option-group-alpha")
