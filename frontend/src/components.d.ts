@@ -12,9 +12,6 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AccountQuotaPanel: typeof import('./components/admin/AccountQuotaPanel.vue')['default']
-    ActivityAnalytics: typeof import('./components/activity/ActivityAnalytics.vue')['default']
-    ActivityDateRange: typeof import('./components/activity/ActivityDateRange.vue')['default']
-    ActivityTeamTreeNode: typeof import('./components/activity/ActivityTeamTreeNode.vue')['default']
     AdminDepartmentPicker: typeof import('./components/admin/AdminDepartmentPicker.vue')['default']
     AdminSubscriptionResults: typeof import('./components/admin/AdminSubscriptionResults.vue')['default']
     AdminSubscriptionReview: typeof import('./components/admin/AdminSubscriptionReview.vue')['default']
@@ -35,8 +32,6 @@ declare module 'vue' {
     ElButton: typeof import('element-plus/es')['ElButton']
     ElCard: typeof import('element-plus/es')['ElCard']
     ElCheckbox: typeof import('element-plus/es')['ElCheckbox']
-    ElCollapse: typeof import('element-plus/es')['ElCollapse']
-    ElCollapseItem: typeof import('element-plus/es')['ElCollapseItem']
     ElConfigProvider: typeof import('element-plus/es')['ElConfigProvider']
     ElDialog: typeof import('element-plus/es')['ElDialog']
     ElDivider: typeof import('element-plus/es')['ElDivider']
@@ -87,7 +82,6 @@ declare module 'vue' {
     QuotaResetRequestList: typeof import('./components/quota-reset/QuotaResetRequestList.vue')['default']
     QuotaResetRequestModal: typeof import('./components/quota-reset/QuotaResetRequestModal.vue')['default']
     QuotaResetWorkflowTimeline: typeof import('./components/quota-reset/QuotaResetWorkflowTimeline.vue')['default']
-    ReportingReadinessGuide: typeof import('./components/activity/ReportingReadinessGuide.vue')['default']
     RepositoryOperationsSection: typeof import('./components/repos/RepositoryOperationsSection.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

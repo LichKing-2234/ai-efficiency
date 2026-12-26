@@ -20,9 +20,6 @@ vi.mock('@/api/user', () => ({
   getUserProviderModels: vi.fn(),
   testUserProvider: vi.fn(),
 }))
-vi.mock('@/api/attribution', () => ({
-	getReportingReadiness: vi.fn(),
-}))
 
 Object.assign(navigator, {
   clipboard: {
@@ -301,72 +298,11 @@ describe('UserView', () => {
     vi.stubGlobal('confirm', vi.fn(() => true))
   })
 
-  it('does not mount reporting setup or call readiness when the capability is off', async () => {
-    const attributionApi = await import('@/api/attribution')
-    const { wrapper } = await mountUserView()
+  it('keeps setup focused on provider access even when reporting capabilities are enabled', async () => {
+    const { wrapper } = await mountUserView({ setup_available: true, readiness_available: true })
+    expect(wrapper.find('[data-testid="primary-onboarding-flow"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="reporting-full-guide"]').exists()).toBe(false)
-    expect(attributionApi.getReportingReadiness).not.toHaveBeenCalled()
-  })
-
-  it('keeps v2 Activity reporting separate with the normal path and collapsed advanced commands', async () => {
-    const attributionApi = await import('@/api/attribution')
-    vi.mocked(attributionApi.getReportingReadiness).mockResolvedValue({
-      data: { data: { state: 'waiting_for_data', retryable: false } },
-    } as any)
-
-    const { wrapper } = await mountUserView({ setup_available: true, readiness_available: true })
-    const guide = wrapper.get('[data-testid="reporting-full-guide"]')
-    expect(guide.classes()).toContain('w-full')
-    expect(guide.text()).toContain('AI Coding Activity reporting')
-    expect(guide.text()).toContain('Codex HTTP reporting')
-    expect(guide.text()).toContain('Waiting for the first accepted commit')
-    const normal = guide.get('[data-testid="reporting-normal-commands"]')
-    expect(normal.text()).toContain('ae-cli login')
-    expect(normal.text()).toContain('ae-cli discover')
-    expect(normal.text()).not.toContain('ae-cli attribution enable')
-    expect(normal.text()).not.toContain('OTel')
-
-    const advanced = guide.get('[data-testid="reporting-advanced"]')
-    expect(advanced.classes()).toContain('el-collapse')
-    expect(advanced.classes()).not.toContain('px-4')
-    expect(advanced.get('[data-testid="reporting-advanced-title"]').classes()).toContain('px-4')
-    expect(advanced.get('[data-testid="reporting-advanced-content"]').classes()).toContain('px-4')
-    const trigger = advanced.get('.el-collapse-item__header')
-    expect(trigger.attributes('aria-expanded')).toBe('false')
-    expect(guide.text()).toContain('Advanced command reference')
-
-    await trigger.trigger('click')
-    await flushPromises()
-    expect(trigger.attributes('aria-expanded')).toBe('true')
-    expect(advanced.text()).toContain('ae-cli attribution status')
-    expect(advanced.text()).toContain('ae-cli doctor')
-    expect(advanced.text()).toContain('ae-cli sync')
-    expect(advanced.text()).toContain('ae-cli hooks status --uploads')
-    expect(advanced.text()).toContain('ae-cli init --hooks repo')
-    expect(advanced.text()).toContain('Use repo-local init only when managed global hooks are unavailable')
-    expect(advanced.text()).not.toContain('ae-cli attribution enable')
-    expect(guide.text()).not.toMatch(/Claude|Gemini|Kiro|WebSocket|OTel/)
-  })
-
-  it('shows setup without requesting readiness when only setup is available', async () => {
-    const attributionApi = await import('@/api/attribution')
-    const { wrapper } = await mountUserView({ setup_available: true, readiness_available: false })
-    expect(wrapper.get('[data-testid="reporting-full-guide"]').text()).toContain('AI Coding Activity reporting')
-    expect(attributionApi.getReportingReadiness).not.toHaveBeenCalled()
-  })
-
-  it('renders the reporting guide in Chinese without changing command semantics', async () => {
-    setLocale('zh-CN')
-    const attributionApi = await import('@/api/attribution')
-    vi.mocked(attributionApi.getReportingReadiness).mockResolvedValue({
-      data: { data: { state: 'active', retryable: false, latest_accepted_at: '2026-08-10T09:30:00Z' } },
-    } as any)
-    const { wrapper } = await mountUserView({ setup_available: true, readiness_available: true })
-    const guide = wrapper.get('[data-testid="reporting-full-guide"]')
-    expect(guide.text()).toContain('AI 开发动态上报')
-    expect(guide.text()).toContain('Codex 开发动态上报正常')
-    expect(guide.text()).toContain('ae-cli discover')
-    expect(guide.text()).not.toContain('ae-cli attribution enable')
+    expect(wrapper.text()).not.toContain('AI Coding Activity')
   })
 
   it('loads profile and provider data, selects primary provider by default, and renders group info', async () => {

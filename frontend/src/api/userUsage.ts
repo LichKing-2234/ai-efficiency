@@ -9,6 +9,7 @@ import type {
   UserUsageStatsResponse,
   UsageStatsScope,
   UserRecentStats,
+  PreviousUsageAverage,
 } from '@/types'
 
 export function getUserUsageDashboard(params: UserUsageDashboardParams, signal?: AbortSignal) {
@@ -35,7 +36,7 @@ function waitForStats(signal?: AbortSignal) {
 export async function getUserUsageStats(
   params: UserUsageDashboardParams,
   signal?: AbortSignal,
-  onPending?: () => void,
+  onPending?: (previous?: PreviousUsageAverage) => void,
   scope: UsageStatsScope = 'all',
 ) {
   if (scope === 'recent') {
@@ -47,12 +48,12 @@ export async function getUserUsageStats(
   for (let attempt = 0; attempt < 25 && Date.now() < deadline; attempt++) {
     signal?.throwIfAborted()
     const response = await client.get<ApiResponse<UserUsageStatsResponse>>('/user/usage/stats', {
-      params: { start_date, end_date, granularity, timezone },
+      params: { start_date, end_date, granularity, timezone, ...(attempt === 0 ? { prefer_previous: true } : {}) },
       signal,
     })
     if (!response.data.data?.pending) return response
     signal?.throwIfAborted()
-    onPending?.()
+    onPending?.(response.data.data.previous)
     await waitForStats(signal)
   }
   throw new Error('Usage stats refresh timed out')

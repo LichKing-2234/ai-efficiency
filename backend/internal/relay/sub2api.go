@@ -4384,7 +4384,7 @@ const usageLoginTimeout = 30 * time.Second
 const UserUsageStatsClientTimeout = UserUsageStatsTimeout + 10*time.Second
 
 // ReadUserUsageStats reads only the stats projection, on its own budget.
-func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password string) (*UserUsageDashboardStats, error) {
+func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, request UserUsageStatsRequest) (*UserUsageDashboardStats, error) {
 	statsCtx, cancel := context.WithTimeout(ctx, UserUsageStatsTimeout)
 	defer cancel()
 	client := s.statsClient
@@ -4392,10 +4392,16 @@ func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password s
 		client = s.client
 	}
 	loginCtx, cancelLogin := context.WithTimeout(statsCtx, usageLoginTimeout)
-	token, _, err := s.loginSessionTokenWithClient(loginCtx, client, login, password)
+	token, user, err := s.loginSessionTokenWithClient(loginCtx, client, request.Login, request.Password)
 	cancelLogin()
 	if err != nil {
 		return nil, fmt.Errorf("relay: login for usage stats: %w", err)
+	}
+	if user == nil || request.RelayUserID <= 0 || user.ID != request.RelayUserID {
+		return nil, ErrUsageOriginIdentityMismatch
+	}
+	if request.OnAuthenticated != nil {
+		request.OnAuthenticated()
 	}
 	return s.getUserUsageDashboardStatsWithClient(statsCtx, client, token)
 }

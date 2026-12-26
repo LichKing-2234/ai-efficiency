@@ -157,25 +157,32 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 	if !ok {
 		return &StatsResponse{Available: false, Error: "unsupported"}, nil
 	}
-	load := func(loadCtx context.Context) (relay.UserUsageDashboardStats, error) {
-		// Limit only expensive origin reads. Fresh cards are still served at capacity.
-		select {
-		case s.statsRefresh.slots <- struct{}{}:
-			defer func() { <-s.statsRefresh.slots }()
-		default:
-			return relay.UserUsageDashboardStats{}, errors.New("usage stats refresh capacity reached")
-		}
-		stats, err := reader.ReadUserUsageStats(loadCtx, subject.login, subject.password)
-		if err != nil {
-			return relay.UserUsageDashboardStats{}, err
-		}
-		if stats == nil {
-			return relay.UserUsageDashboardStats{}, errors.New("empty usage stats")
-		}
-		return *stats, nil
-	}
 	key := statsDimensions(subject)
-	response, err := s.statsRefresh.read(ctx, key, func(refreshCtx context.Context) (*StatsResponse, error) {
+	response, err := s.statsRefresh.read(ctx, key, request.PreferPrevious, func(refreshCtx context.Context, publish func(PreviousAverage)) (*StatsResponse, error) {
+		load := func(loadCtx context.Context) (relay.UserUsageDashboardStats, error) {
+			// Limit only expensive origin reads. Fresh cards are still served at capacity.
+			select {
+			case s.statsRefresh.slots <- struct{}{}:
+				defer func() { <-s.statsRefresh.slots }()
+			default:
+				return relay.UserUsageDashboardStats{}, errors.New("usage stats refresh capacity reached")
+			}
+			stats, err := reader.ReadUserUsageStats(loadCtx, relay.UserUsageStatsRequest{
+				Login: subject.login, Password: subject.password, RelayUserID: subject.relayUserID,
+				OnAuthenticated: func() {
+					if prior, ok := s.previousAverage(loadCtx, key); ok {
+						publish(prior)
+					}
+				},
+			})
+			if err != nil {
+				return relay.UserUsageDashboardStats{}, err
+			}
+			if stats == nil {
+				return relay.UserUsageDashboardStats{}, errors.New("empty usage stats")
+			}
+			return *stats, nil
+		}
 		var result auxCacheResult[relay.UserUsageDashboardStats]
 		var loadErr error
 		if s.statsCache != nil {
@@ -190,8 +197,15 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 			}
 			return unavailableStats(loadErr), nil
 		}
+		if result.CacheStatus == "miss" {
+			s.rememberAverage(refreshCtx, key, PreviousAverage{AverageDurationMs: result.Value.AverageDurationMs, AsOf: result.AsOf})
+		}
 		return &StatsResponse{Stats: &result.Value, Available: true, AsOf: &result.AsOf, CacheStatus: result.CacheStatus}, nil
 	})
+	if response != nil && response.Previous != nil && !response.Previous.usable(s.statsCache.now()) {
+		// Only pending responses carry a preview. They are per-waiter values.
+		response.Previous = nil
+	}
 	// Stale eligibility can expire between finishing and collecting a job.
 	if response != nil && response.CacheStatus == "stale" && response.AsOf != nil &&
 		!s.statsCache.now().Before(response.AsOf.Add(usageStatsFreshTTL+usageStatsStaleTTL)) {

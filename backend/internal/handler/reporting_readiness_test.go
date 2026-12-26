@@ -2,11 +2,13 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/attributionusagepoolcommit"
 	"github.com/ai-efficiency/backend/ent/reportinginstallation"
 	entuser "github.com/ai-efficiency/backend/ent/user"
@@ -118,7 +120,7 @@ func TestAttributionStatusAggregatesInstallationStateByUser(t *testing.T) {
 	assertState("waiting_for_data")
 }
 
-func TestAttributionStatusUsesFormalActivityReadinessAndLatestAcceptance(t *testing.T) {
+func TestAttributionStatusUsesFormalLedgerReadinessAndLatestAcceptance(t *testing.T) {
 	env := setupFullTestEnvWithOptions(t, RouterOptions{
 		AttributionSetupAvailable:     true,
 		AttributionReadinessAvailable: true,
@@ -216,9 +218,11 @@ func TestAttributionStatusReadinessFailureIsLocalAndRetryable(t *testing.T) {
 	if response := doFullRequest(env, http.MethodPut, "/api/v1/attribution/installations/"+installationID, map[string]any{"reporting_enabled": true}); response.Code != http.StatusOK {
 		t.Fatalf("enable installation: status=%d body=%s", response.Code, response.Body.String())
 	}
-	if err := env.sqlDB.Close(); err != nil {
-		t.Fatal(err)
-	}
+	env.client.AttributionUsagePool.Intercept(ent.InterceptFunc(func(ent.Querier) ent.Querier {
+		return ent.QuerierFunc(func(context.Context, ent.Query) (ent.Value, error) {
+			return nil, errors.New("acceptance unavailable")
+		})
+	}))
 	response := doFullRequest(env, http.MethodGet, "/api/v1/attribution/status", nil)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, body=%s", response.Code, response.Body.String())
@@ -244,7 +248,7 @@ func TestAttributionStatusInstallationFailureIsLocalAndRetryable(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/attribution/status", nil)
 	c.Set(platformauth.ContextKeyUser, &platformauth.UserContext{UserID: 1})
 	protocol := attributionledger.DefaultProtocolContract()
-	handler := NewAttributionHandler(attributionledger.NewInstallationService(nil, protocol), nil, nil)
+	handler := NewAttributionHandler(attributionledger.NewInstallationService(nil, protocol), nil)
 	handler.Status(c)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, body=%s", response.Code, response.Body.String())

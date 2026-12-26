@@ -7,7 +7,6 @@ import { useI18n } from '@/i18n'
 import {
   Bell,
   CopyDocument,
-  DataLine,
   Document,
   House,
   Monitor,
@@ -42,10 +41,6 @@ const usageLinkClass = computed(() => [
 const workItemsLinkClass = computed(() => [
   'flex min-h-11 items-center rounded-md px-3 py-2 text-sm font-medium hover:bg-gray-800',
   router.currentRoute.value.path.startsWith('/work-items') ? activeNavigationClass.value : '',
-])
-const activityLinkClass = computed(() => [
-  'flex min-h-11 items-center rounded-md px-3 py-2 text-sm font-medium hover:bg-gray-800',
-  router.currentRoute.value.path.startsWith('/activity') ? activeNavigationClass.value : '',
 ])
 
 onMounted(() => {
@@ -122,15 +117,6 @@ function handleNavigate() {
           :badge-style="{ position: 'static', transform: 'none' }"
           type="primary"
         />
-      </RouterLink>
-
-      <RouterLink
-        to="/activity"
-        :class="activityLinkClass"
-        @click="handleNavigate"
-      >
-        <el-icon class="mr-3"><DataLine /></el-icon>
-        {{ t('nav.activity') }}
       </RouterLink>
 
       <div

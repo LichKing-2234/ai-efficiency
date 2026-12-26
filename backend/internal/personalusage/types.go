@@ -51,12 +51,13 @@ type StatsResponse = statsResponse[relay.UserUsageDashboardStats]
 type RecentStatsResponse = statsResponse[relay.UserRecentStats]
 
 type statsResponse[T any] struct {
-	Stats       *T         `json:"stats"`
-	Available   bool       `json:"available"`
-	Pending     bool       `json:"pending,omitempty"`
-	Error       string     `json:"error,omitempty"`
-	AsOf        *time.Time `json:"as_of,omitempty"`
-	CacheStatus string     `json:"cache_status,omitempty"`
+	Previous    *PreviousAverage `json:"previous,omitempty"`
+	Stats       *T               `json:"stats"`
+	Available   bool             `json:"available"`
+	Pending     bool             `json:"pending,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	AsOf        *time.Time       `json:"as_of,omitempty"`
+	CacheStatus string           `json:"cache_status,omitempty"`
 }
 
 type GroupQuotaResponse struct {
@@ -73,6 +74,7 @@ type Request struct {
 	UserID             int
 	Params             relay.UserUsageDashboardParams
 	IncludeGroupQuotas bool
+	PreferPrevious     bool
 }
 
 type CacheKey struct {
