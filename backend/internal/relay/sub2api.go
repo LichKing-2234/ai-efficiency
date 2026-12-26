@@ -4819,7 +4819,11 @@ func (s *sub2apiRelay) getUserDashboardJSONWithClient(ctx context.Context, clien
 		envelopeStatus
 		Data json.RawMessage `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	var body io.Reader = resp.Body
+	if path == "/api/v1/usage" {
+		body = io.LimitReader(body, 4<<20)
+	}
+	if err := json.NewDecoder(body).Decode(&result); err != nil {
 		return fmt.Errorf("decode envelope: %w", err)
 	}
 	if !result.ok() {

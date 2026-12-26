@@ -85,9 +85,8 @@ func newAuxCache[T any](
 	if fresh <= 0 {
 		fresh = auxCacheFreshTTL
 	}
-	if stale <= 0 {
-		stale = auxCacheStaleTTL
-	}
+	// A zero stale window is fresh-only, as required for rolling rates.
+	stale = max(stale, 0)
 	refresh := auxCacheRefreshTimeout
 	if fresh >= usageStatsFreshTTL {
 		refresh = usageStatsRefreshTimeout

@@ -53,6 +53,25 @@ func (h *UserUsageHandler) Dashboard(c *gin.Context) {
 	pkg.Success(c, snapshot)
 }
 
+// RecentStats has a fixed window independent of browser date parameters.
+func (h *UserUsageHandler) RecentStats(c *gin.Context) {
+	userContext := auth.GetUserContext(c)
+	if userContext == nil {
+		pkg.Error(c, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if h == nil || h.service == nil {
+		pkg.Error(c, http.StatusUnprocessableEntity, "personal usage service is unavailable")
+		return
+	}
+	response, err := h.service.RecentStats(c.Request.Context(), userContext.UserID)
+	if err != nil {
+		writeUserUsageError(c, "get recent usage stats", err)
+		return
+	}
+	pkg.Success(c, response)
+}
+
 // Stats returns the standalone all-time stats projection. It is a section-level
 // read: failures come back as 200 with available=false so the page keeps
 // rendering the rest of the dashboard.

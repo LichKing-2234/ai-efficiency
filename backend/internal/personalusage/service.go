@@ -24,6 +24,7 @@ type Service struct {
 	poolCache     *auxCache[relay.UserUsageGroupPoolUsageState]
 	statsCache    *auxCache[relay.UserUsageDashboardStats]
 	statsRefresh  statsRefreshes
+	recentCache   *auxCache[recentSample]
 }
 
 type resolvedSubject struct {
@@ -59,6 +60,10 @@ func NewService(client *ent.Client, resolver ProviderResolver, encryptionKey str
 		service.statsCache = newAuxCache[relay.UserUsageDashboardStats](
 			cache.store, cache.options.Namespace, "usage-stats",
 			usageStatsFreshTTL, usageStatsStaleTTL, cache.options.Now, cache.options.StatsMetrics,
+		)
+		service.recentCache = newAuxCache[recentSample](
+			cache.store, cache.options.Namespace, "recent-stats",
+			recentStatsFreshTTL, 0, cache.options.Now, cache.options.RecentStatsMetrics,
 		)
 	}
 	return service
@@ -207,12 +212,15 @@ func usageAccessError(err error) error {
 }
 
 func unavailableStats(err error) *StatsResponse {
-	reason := "unavailable"
+	return &StatsResponse{Error: statsFailureCode(err)}
+}
+
+func statsFailureCode(err error) string {
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-		reason = "timeout"
+		return "timeout"
 	}
-	return &StatsResponse{Available: false, Error: reason}
+	return "unavailable"
 }
 
 func sectionErrorStrings(sectionErrors map[string]error) map[string]string {

@@ -39,6 +39,7 @@ const timestamp = computed(() => {
   <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 py-2">
     <div aria-live="polite" class="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 gap-y-1 leading-5">
       <strong class="text-sm font-medium text-slate-800">{{ label }}</strong>
+      <slot />
       <span class="text-xs" :class="pending ? 'text-blue-700' : failed || partial || stale ? 'text-amber-700' : 'text-emerald-700'">
         {{ status }}
       </span>
