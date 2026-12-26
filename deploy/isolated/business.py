@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 from delivery.common import Blocked, canonical, decode, digest, fields, fingerprint, identifier, require, sha256
 
 from . import frozen, interaction, predicates as rules, probe, scenarios
-from .evidence import check_capture
+from .evidence import check_capture, response_json
 from .observations import edge_offsets, entry_identity, layout, rows
 
 
@@ -438,10 +438,13 @@ class Symbols:
         return [[self.value(d), self.value(path), self.user(user), enabled]
                 for d, path, user, enabled in items]
 
-    def reply(self, path, raw):
+    def reply(self, path, raw, status):
         if raw is None:
             return None
-        reply = decode(raw.encode())
+        reply = response_json(raw)
+        if status != 200:
+            # An error can carry a code, but never projects a successful data shape.
+            return reply.get("code") if type(reply) is dict and type(reply.get("code")) is int else None
         if path == probe.READY:
             return reply["status"]
         code = reply.get("code")
@@ -557,19 +560,23 @@ def project(events, params, cat):
             reply = responses[rid]
             if r["channel"] == "api":
                 values["api"].append([ENDPOINTS[path.path], names.query(path.query), reply["status"],
-                                      names.reply(path.path, reply.get("body"))])
+                                      names.reply(path.path, reply.get("body"), reply["status"])])
             elif r["channel"] == "browser" and path.path in (
                     probe.OPTIONS, probe.CONFIGS, probe.CANDIDATES, probe.LEGACY, probe.NOTIFY):
                 # A page notification response has a status but no captured
                 # payload. Never substitute the separately authenticated API read.
-                content = None if path.path == probe.NOTIFY else names.reply(path.path, bodies[rid])
+                # browser_reply consumes only the status on errors. A controlled
+                # generation additionally owns the verified transform output.
+                content = None
+                if path.path != probe.NOTIFY and (reply["status"] == 200 or rid in upstream):
+                    content = names.reply(path.path, bodies[rid], reply["status"])
                 values["browser"].append([phase, r["method"], ENDPOINTS[path.path], names.query(r["query"]),
                                           reply["channel"], reply["status"], content])
                 if rid in upstream:
                     origin = upstream[rid]
                     i = origin["index"]
                     values[f"generation/{i+1}"] = [params["order"].index(i)+1, params["variants"][i],
-                                                   names.reply(path.path, origin["body"]), content]
+                                                   names.reply(path.path, origin["body"], origin["status"]), content]
     return values
 
 

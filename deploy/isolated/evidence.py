@@ -2,7 +2,8 @@
 import json
 from urllib.parse import parse_qs, urlencode
 
-from delivery.common import Blocked, canonical, decode, digest, fingerprint, require, sha256
+from delivery.common import (Blocked, canonical, decode, digest, fingerprint, invalid_number, require, sha256,
+                             unique_object)
 
 from .browser import application_path, deployed_asset, permit_put, race_path, tracked_query
 from .matrix import READS, WRITES, parameters
@@ -269,8 +270,14 @@ def direct_sizes(events, end, parsed):
     return range(minimum, maximum+1)
 
 
+def response_json(body):
+    """Replay a byte consumer of body_fact, retaining the strict key and number rules."""
+    return json.loads(body.encode("utf-8"), object_pairs_hook=unique_object,
+                      parse_float=invalid_number, parse_constant=invalid_number)
+
+
 def _direct_reply(row, request, raw, events, parsed, numbered):
-    """probe.call emits one synchronous inline response. Session bodies stay private."""
+    """Check the inline response and return whether call() could have returned a value."""
     keys = {"event", "seq", "us", "request", "status"}
     relay = request["channel"] == "relay"
     if request["path"] not in (ME, BASE + "/auth/login"):
@@ -286,17 +293,75 @@ def _direct_reply(row, request, raw, events, parsed, numbered):
         if request["path"] == NOTIFY and row["status"] == 200:
             require(events[row["seq"]]["event"] == "notification", "wrong-notification-read")
         if request["path"] == ME:
-            require(row["status"] == 200 and events[row["seq"]]["event"] == "principal", "wrong-directory-actor")
-    if raw is not None and parsed:
+            actor = events[row["seq"]]
+            role = "user" if events[0]["probe"] == "browser.deny" else "admin"
+            require(row["status"] == 200 and actor["event"] == "principal" and actor.get("role") == role,
+                    "wrong-directory-actor")
+        if request["path"] in (VERSION, READY):
+            require(row["status"] == 200, "unconfirmed-directory-api")
+    if raw is not None:
         # Match json.loads(raw), including JSON whitespace and byte encodings.
         # The stricter event decoder and the browser callback have different inputs.
         try:
-            json.loads(raw)
+            payload = json.loads(raw)
         except (ValueError, RecursionError):
-            raise Blocked("invalid-direct-json") from None
+            require(not parsed, "invalid-direct-json")
+            return False
+        if parsed and numbered and request["path"] == CONFIGS and events[0]["probe"] != "browser.deny":
+            # configs() consumes the fields before the caller can continue, even
+            # if a later request never returns. permissions uses call() directly.
+            require(row["status"] == 200, "unconfirmed-directory-api")
+            try:
+                config_data(payload)
+            except (KeyError, TypeError):
+                raise Blocked("incomplete-directory-observation") from None
     if relay and (parsed or row["status"] == 200):
         fact = body_fact("/health", reply_body(200))
         require(row["status"] == 200 and all(row[k] == v for k, v in fact.items()), "wrong-relay-response")
+    return row.get("size") != 0 and row["status"] not in (204, 304)
+
+
+def _failure_tail(events, end, result, params):
+    """Separate execute()'s terminal error from browser() and request-scoped callbacks."""
+    inner = [r for r in events[1:-2] if r["event"] == "error" and "request" not in r
+             and "failure" in r and r["failure"] != "page-error"]
+    vector = result.get("vector")
+    if end is None:
+        if not inner:
+            require("number" not in params or type(vector) is dict and "blocked" not in vector, "wrong-probe-failure")
+            return  # No interrupted call or browser handler is established.
+        end = inner[0]["seq"] - 1
+    else:
+        before = events[:end]
+        if not any(r["event"] == "navigate" for r in before) or any(
+                r["event"] == "closed" or r["event"] == "resume" and r.get("point") == "complete" for r in before):
+            # Legacy API attempts can retain a diagnostic vector. It is never compared.
+            require(not inner and end == len(events)-2 and ("number" not in params
+                    or result.get("trace") == [] and vector == {}), "wrong-direct-response")
+            return
+
+    # Session.run may first restore a switched source in finally. The browser
+    # handler then keeps its partial result and drains outstanding callbacks.
+    require(not any(r["event"] == "closed" for r in events)
+            and len(inner) == 1 and inner[0]["seq"] > end and inner[0].keys() == events[-2].keys()
+            and inner[0]["failure"] == result["failure"] and type(vector) is dict
+            and vector.keys() == {"blocked", "put"} and type(vector["blocked"]) is list
+            and type(result.get("trace")) is list, "wrong-probe-failure")
+    restored = []
+    for r in events[end:-2]:
+        kind = r["event"]
+        if kind in ("database-request", "database-response"):
+            require(r["seq"] < inner[0]["seq"] and params.get("number") == 12 and r.get("operation") == "restore",
+                    "wrong-direct-response")
+            restored.append(kind)
+        else:
+            require(kind in ("error", "asset", "dom", "filtered", "response", "body", "delivery", "upstream",
+                             "write-upstream", "source-upstream", "alter", "release", "injection"),
+                    "wrong-direct-response")
+    if restored:
+        changes = [r.get("operation") for r in events[:end] if r["event"] == "database-response"]
+        require(changes[-1:] == ["switch"] and restored in (["database-request"],
+                ["database-request", "database-response"]), "wrong-direct-response")
 
 
 def _close(events, probe, complete):
@@ -332,6 +397,7 @@ def _requests(events, params, result):
     controlled_path = _controlled_path(probe, params)
     aborted = set()
     navigated = False
+    stopped = None
     for row in events:
         event = row["event"]
         if event == "navigate":
@@ -347,18 +413,25 @@ def _requests(events, params, result):
                 require(navigated and row.keys() == {"seq", "us", "event", "failure"}, "wrong-page-error")
             else:
                 require(not complete and (navigated or row is events[-2]), "wrong-probe-failure")
+                if "request" in row and "failure" in row:
+                    rid = row["request"]
+                    require(type(rid) is int and rid in responses and requests[rid]["channel"] == "browser"
+                            and row.keys() == {"seq", "us", "event", "failure", "request"}
+                            and "failure" not in linked[rid], "wrong-probe-failure")
+                    linked[rid]["failure"] = row
                 if row.keys() == {"seq", "us", "event", "reason"}:
                     # Traffic.block aborts before dispatch. Only a failed trace can contain it.
                     aborted.add(row["seq"])
             continue
         if event == "service":
             require(_service_allowed(row, probe, "number" in params), "wrong-probe-request")
+            require(stopped is None, "wrong-direct-response")
             following = events[row["seq"]]
             if row["channel"] != "browser" and (following["event"] != "response"
                     or following.get("request") != row["seq"]):
-                # A synchronous call can only stop here by throwing back to execute().
-                require(row is events[-3], "wrong-direct-response")
+                require(not complete or row is events[-3], "wrong-direct-response")
                 require(not complete, "unconfirmed-service-request")
+                stopped = row["seq"]
             requests[row["seq"]] = row
             linked[row["seq"]] = {}
             continue
@@ -382,8 +455,9 @@ def _requests(events, params, result):
             require("body" not in row, "unexpected-probe-body")
         if request["channel"] == "browser":
             _browser_event(row, request, prior, controlled_path, params)
-        else:
-            _direct_reply(row, request, raw, events, returned is None or rid in returned, "number" in params)
+        elif not _direct_reply(row, request, raw, events, returned is None or rid in returned, "number" in params):
+            require(not complete, "unconfirmed-service-request")
+            stopped = row["seq"] + (row["status"] >= 400)
         prior[event] = row
         if event == "response":
             responses[rid] = row
@@ -400,7 +474,9 @@ def _requests(events, params, result):
         and err["seq"] == reply["seq"] + 1 and type(err["request"]) is int
         and err["request"] == reply["request"] and err["status"] == reply["status"]
         for err, reply in zip(errors, failed)), "wrong-http-error")
-    if complete:
+    if not complete:
+        _failure_tail(events, stopped, result, params)
+    else:
         for rid, request in requests.items():
             if request["channel"] != "browser":
                 continue
@@ -425,7 +501,7 @@ def _direct_observation(probe, direct, responses, vector, catalog):
         require(first["path"] == last["path"] == CONFIGS
                 and responses[first["seq"]]["seq"] < request["seq"]
                 and responses[request["seq"]]["seq"] < last["seq"], "wrong-source-read-order")
-        before, after = (config_data(decode(responses[e["seq"]]["body"].encode())) for e in (first, last))
+        before, after = (config_data(response_json(responses[e["seq"]]["body"])) for e in (first, last))
         if probe in catalog.queries:
             endpoint = OPTIONS
             params = dict(page=1, page_size=20)
@@ -438,7 +514,7 @@ def _direct_observation(probe, direct, responses, vector, catalog):
         require(request["path"] == endpoint + "?" + urlencode(params), "wrong-api-query")
         reply = responses[request["seq"]]
         observed = dict(params=params, status=reply["status"], unchanged=before == after,
-                        result=option_data(probe, decode(reply["body"].encode())))
+                        result=option_data(probe, response_json(reply["body"])))
     require(canonical(vector) == canonical(observed), "unverified-api-observation")
 
 
@@ -541,7 +617,7 @@ def _save(events, put, responses, vector, catalog):
         require(len(observed) == 1 and rid < start < ready < put["seq"] and observed[0]["seq"] < ready
                 and responses[rid]["status"] == 200
                 and responses[rid]["channel"] == "browser"
-                and config_data(decode(observed[0]["body"].encode())) == vector["before"], "changed-save-source")
+                and config_data(response_json(observed[0]["body"])) == vector["before"], "changed-save-source")
     upstream = [e for e in events if e["event"] == "write-upstream"]
     reply = responses[put["seq"]]
     require(len(upstream) == 1 and upstream[0]["request"] == put["seq"]
@@ -555,7 +631,7 @@ def _save(events, put, responses, vector, catalog):
     require(observed, "missing-write-readback")
     read = _config_read(events, responses, observed["seq"], "api")
     if catalog.key:
-        require(config_data(decode(events[read - 1]["body"].encode())) == vector["readback"],
+        require(config_data(response_json(events[read - 1]["body"])) == vector["readback"],
                 "changed-save-readback")
     def sample(e):
         value = decode(e["raw"].encode())
@@ -594,7 +670,7 @@ def _source(events, responses, vector, *, measured):
             "unverified-source-switch")
     checked = _config_read(events, responses, switched["seq"], "api")
     if measured:
-        require(config_data(decode(events[checked - 1]["body"].encode())) == vector["switched_get"],
+        require(config_data(response_json(events[checked - 1]["body"])) == vector["switched_get"],
                 "changed-source-readback")
     changed = _config_read(events, responses, checked, "browser")
     require(changed < restored["seq"], "missing-source-readback")
@@ -608,7 +684,7 @@ def _source(events, responses, vector, *, measured):
                 < states["source-restored"]["seq"] < final
                 and all(canonical(states[k]["state"]) == canonical(vector[v]) for k, v in (
                     ("draft", "draft"), ("source-change", "switched_page"), ("source-restored", "reloaded")))
-                and config_data(decode(events[final - 1]["body"].encode())) == vector["after"],
+                and config_data(response_json(events[final - 1]["body"])) == vector["after"],
                 "changed-source-readback")
 
 
@@ -767,7 +843,7 @@ def _page(events, browser, responses, path, probe, params, catalog, vector):
         if rid in bodies:
             reply = responses[rid]
             observed_replies.append((reply["seq"], browser_reply(
-                route, row["method"], reply["status"], bodies[rid]["body"])))
+                route, row["method"], reply["status"], bodies[rid]["body"].encode())))
     replies = sorted(observed_replies, key=lambda pair: pair[0])
     if refresh:
         require([r for seq, r in replies if seq < refresh[0]] == vector["before_refresh"],
@@ -787,7 +863,7 @@ def _page(events, browser, responses, path, probe, params, catalog, vector):
     observed.append(vector["db_after"])
     require(database == observed and (probe == "browser.save" or database[0] == database[-1]),
             "changed-browser-database")
-    api_reads = [config_data(decode(responses[e["seq"]]["body"].encode()))
+    api_reads = [config_data(response_json(responses[e["seq"]]["body"]))
                  for e in events if e["event"] == "service" and e["channel"] == "api" and e["path"] == CONFIGS]
     expected = [] if probe == "browser.deny" else [vector["before"], vector["after"]]
     if probe in ("browser.source", "browser.save"):
@@ -891,6 +967,12 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
     if "number" in params and probe.startswith("browser."):
         from .observations import input_documents
         input_documents(events, responses, params, incomplete="failure" in result)
+    if "number" in params and "failure" in result:
+        from .observations import direct_prefix
+        try:
+            direct_prefix(events, params, catalog, responses, result)
+        except (KeyError, ValueError, AttributeError, TypeError, StopIteration, RecursionError):
+            raise Blocked("wrong-directory-api") from None
     direct = [e for e in requests.values() if e["channel"] == "api"]
     browser = [e for e in requests.values() if e["channel"] == "browser"]
     relay = [e for e in requests.values() if e["channel"] == "relay"]

@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 from delivery.common import Blocked, canonical, decode, fields, require
 from . import interaction as ui, probe as a
 from .browser import current_config, input_node, tracked_query
+from .evidence import response_json
 
 
 def rows(events, kind):
@@ -57,7 +58,7 @@ def db_frames(events, n, cat):
 
 
 def same_config(raw, db, *, readback=False):
-    reply = decode(raw.encode())
+    reply = response_json(raw)
     cfg = a.config_data(reply)
     # A complete same-source readback may show a stale product result. The initial configuration
     # and the independent pre-PUT source check still have to match the trusted snapshot exactly.
@@ -67,7 +68,7 @@ def same_config(raw, db, *, readback=False):
 
 def entry_identity(events, runtime=None):
     replies = {e["request"]: e for e in rows(events, "response")}
-    direct = {r["path"]: decode(replies[r["seq"]]["body"].encode()) for r in rows(events, "service")
+    direct = {r["path"]: response_json(replies[r["seq"]]["body"]) for r in rows(events, "service")
               if r["channel"] == "api" and r["path"] in (a.VERSION, a.READY)}
     version, ready = direct[a.VERSION], direct[a.READY]
     actual = version["data"]["version"]
@@ -78,26 +79,76 @@ def entry_identity(events, runtime=None):
             == {"database", "redis", "relay"}, "wrong-directory-runtime")
 
 
+def _direct_order(p, cat, source):
+    """Caller and target of each API read, including both sides of browser()."""
+    n = p["number"]
+    yield "before", a.ME
+    if n == 24:
+        yield from (("permissions", path) for path in a.denied_calls(cat, source))
+        return
+    yield "before", a.CONFIGS
+    if n == 1:
+        yield from (("before", path) for path in a.matrix_calls(cat))
+    elif n == 2:
+        yield "before", a.VERSION
+        yield "before", a.READY
+    elif n == 12:
+        yield from [("lookup", a.lookup(cat.label(3), selected=cat.target))] * 2
+    elif n == 210:
+        yield "before", a.NOTIFY
+        yield "save", a.ME
+        yield "save", a.CONFIGS
+        yield "notifications", a.NOTIFY
+    for i, variant in enumerate(p.get("variants", ())):
+        if variant == "diagnostic":
+            yield "issue-"+str(i), a.candidates(source, cat.other)
+    yield ("before" if n == 1 else "closed"), a.CONFIGS
+
+
+def _check_trace(browser, n, trace):
+    tracked = [dict(method=r["method"], path=r["path"], query=parse_qs(r["query"], keep_blank_values=n == 11),
+                    elapsed_ms=None) for r in browser if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY)]
+    require(canonical(tracked) == canonical(trace), "wrong-directory-trace")
+
+
+def _permission_batch(batch, responses):
+    # No await between these calls. Only the final request of a prefix may lack a reply.
+    for earlier, following in zip(batch, batch[1:]):
+        reply = responses[earlier["seq"]]
+        require(reply["seq"] + 1 + (reply["status"] >= 400) == following["seq"], "unobserved-permissions")
+
+
+def direct_prefix(events, p, cat, responses, result):
+    """A failed read may omit a suffix, but cannot move an attempt to a different handler."""
+    phase, calls, batch = "before", [], []
+    for r in events:
+        kind = r["event"]
+        if kind in ("context", "navigate", "view"):
+            phase = None
+        elif kind == "action":
+            phase = r.get("name")
+            require(phase in ui.steps(p), "wrong-directory-api")
+        elif kind == "closed":
+            phase = kind
+        elif kind == "service" and r["channel"] == "api":
+            calls.append((phase, r["path"]))
+            if phase == "permissions":
+                batch.append(r)
+    source = None
+    if batch or any(phase and phase.startswith("issue-") for phase, _ in calls):
+        first = next(r for r in events if r["event"] == "database-response")
+        source = decode(first["raw"].encode())["source"]
+    require(calls == list(_direct_order(p, cat, source))[:len(calls)], "wrong-directory-api")
+    _permission_batch(batch, responses)
+    if "blocked" in result["vector"]:
+        browser = [r for r in rows(events, "service") if r["channel"] == "browser"]
+        _check_trace(browser, p["number"], result["trace"])
+
+
 def inline(events, p, cat, direct, responses, snapshots):
     n = p["number"]
-    source = snapshots[0]["source"]
     identity = rows(events, "principal")
-    expected = [a.ME]
-    if n == 24:
-        expected += a.denied_calls(cat, source)
-    else:
-        expected.append(a.CONFIGS)
-        if n == 1:
-            expected.extend(a.matrix_calls(cat))
-        elif n == 2:
-            expected.extend([a.VERSION, a.READY])
-        elif n == 12:
-            expected += [a.lookup(cat.label(3), selected=cat.target)]*2
-        elif n == 210:
-            expected.extend([a.NOTIFY, a.ME, a.CONFIGS, a.NOTIFY])
-        if "variants" in p:
-            expected += [a.candidates(source, cat.other)] * p["variants"].count("diagnostic")
-        expected.append(a.CONFIGS)
+    expected = [path for _, path in _direct_order(p, cat, snapshots[0]["source"])]
     require([r["path"] for r in direct] == expected and len(identity) == expected.count(a.ME), "wrong-directory-api")
     notices = rows(events, "notification")
     notice_facts = []
@@ -121,7 +172,7 @@ def inline(events, p, cat, direct, responses, snapshots):
             a.disabled_notice(canonical(dict(code=200, data=record["settings"])))
             notice_facts.append((reply["size"], reply["sha"]))
         elif path.startswith(a.OPTIONS+"?") and n != 24 and reply["status"] == 200:
-            payload = decode(reply["body"].encode())
+            payload = response_json(reply["body"])
             require(type(payload["data"]["items"]) is list and payload["code"] == 200, "missing-department-options")
     require(not notices and (n != 210 or len(set(notice_facts)) == 1), "changed-notification-read")
 
@@ -131,8 +182,8 @@ def matrix(events, cat, direct, responses, db, data, result):
     seen = [e["event"] for e in events[1:-1] if not (e["event"] == "error" and "status" in e)]
     require(seen == ["service", "response", "principal", "database-request", "database-response"]
             + ["service", "response"] * 10 + ["database-request", "database-response"], "wrong-directory-matrix")
-    before = a.config_data(decode(responses[direct[1]["seq"]]["body"].encode()))
-    calls = [[r["path"], responses[r["seq"]]["status"], decode(responses[r["seq"]]["body"].encode())]
+    before = a.config_data(response_json(responses[direct[1]["seq"]]["body"]))
+    calls = [[r["path"], responses[r["seq"]]["status"], response_json(responses[r["seq"]]["body"])]
              for r in direct[2:-1]]
     vector = dict(before=before, after=before, db_before=a.compact_db(data[0]), db_after=a.compact_db(data[-1]),
                   direct=calls)
@@ -162,7 +213,7 @@ def response_window(events, p, cat, requests, responses, source, actions):
         expected = urlsplit(path)
         require(prior["index"] == i and prior["status"] == 200 and request in fragment and prior in fragment
                 and request["path"] == expected.path and parse_qs(request["query"], keep_blank_values=True) ==
-                parse_qs(expected.query) and decode(prior["body"].encode())["code"] == 200,
+                parse_qs(expected.query) and response_json(prior["body"])["code"] == 200,
                 "wrong-directory-generation")
         raw = prior["body"].encode()
         diag = None
@@ -619,7 +670,7 @@ def source_recheck(events, params, cat, sample, db):
     # window. The asynchronous body task can drain until the browser closes.
     body = one([r for r in rows(events, "body") if r["request"] == rid], "body")
     require(receipt["failed"] is False and receipt["seq"] < marker["seq"] < anchor["seq"]
-            and current_config(a, decode(body["body"].encode()), db), "changed-failure-source")
+            and current_config(a, response_json(body["body"]), db), "changed-failure-source")
 
 
 def inspections(events, params, cat, sample, db):
@@ -748,9 +799,7 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
                     and tracked_query(r["query"]), "wrong-directory-query")
         else:
             require(not r["query"] and type(r["query_keys"]) is list, "unexpected-directory-query")
-    tracked = [dict(method=r["method"], path=r["path"], query=parse_qs(r["query"], keep_blank_values=n == 11),
-                    elapsed_ms=None) for r in browser if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY)]
-    require(canonical(tracked) == canonical(result["trace"]), "wrong-directory-trace")
+    _check_trace(browser, n, result["trace"])
     actions = walk(events, p, cat, data, frames[0]["seq"] if frames else pauses[1]["seq"], location["seq"])
     stages(events, actions, p)
     if n == 2:
@@ -770,11 +819,8 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
         # No await in the permission loop. Browser traffic may overlap
         # these reads, but its callbacks cannot split this synchronous run.
         batch = direct[1:]
-        replies = [responses[r["seq"]] for r in batch]
-        require(all(r in actions["permissions"][0] for r in batch)
-                and all(reply["seq"] + 1 + (reply["status"] >= 400) == following["seq"]
-                        for reply, following in zip(replies, batch[1:])),
-                "unobserved-permissions")
+        require(all(r in actions["permissions"][0] for r in batch), "unobserved-permissions")
+        _permission_batch(batch, responses)
     if n == 210:
         refresh = one(events, "refresh")
         reload = actions["reload"][0]

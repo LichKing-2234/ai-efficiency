@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_intake as supplied
-from test_delivery_isolated_business import definition, synthetic_entry, synthetic_packet
+from test_delivery_isolated_business import definition, read, synthetic_entry, synthetic_packet
 from test_delivery_isolated_observations import Stream, VERSION, fixture_reply, raw, settings
 from test_delivery_isolated_prepare import temporary
 from delivery import assurance, peers, workflow
@@ -624,6 +624,138 @@ class Site(unit.Offline):
         self.assertEqual(len(self.guest.witnesses), 1)
 
 
+class ResponseUse(unit.Offline):
+    @staticmethod
+    def call(s, path, index=0):
+        return [r["seq"] for r in s.rows if r.get("channel") == "api" and urlsplit(r["path"]).path == path][index]
+
+    def test_interrupted_call_uses_its_own_handlers_and_drains_prior_callbacks(self):
+        def cut(n, path, index, inner, *, change=None):
+            s = Stream(n)
+            rid = self.call(s, path, index)
+            s.rows = s.rows[:rid]
+            if change == "callback":
+                # One response was observed before the permission loop. Its body can finish later.
+                asset = s.row("asset")
+                s.rows[asset["seq"]-1] = dict(event="error", failure="page-error", seq=asset["seq"], us=asset["us"])
+            if change == "http":
+                s.emit("error", request=rid, status=403)
+            if change == "duplicate":
+                s.rows[rid-1]["path"] = s.rows[self.call(s, probe.OPTIONS)-1]["path"]
+            if change == "actor":
+                s.row("principal")["role"] = "admin"
+            if change in ("config", "version"):
+                prior = probe.CONFIGS if change == "config" else probe.VERSION
+                s.rows[self.call(s, prior)].update(probe.body_fact(prior, b"{}"))
+            if change == "restore":
+                s.database("restore")
+            if inner:
+                s.emit("error", failure="TimeoutError" if change == "different" else "RuntimeError")
+            if change == "extra":
+                s.emit("error", failure="RuntimeError")
+            if change == "callback":
+                s.emit("asset", **{k: v for k, v in asset.items() if k not in ("event", "seq", "us")})
+            if change == "continued":
+                s.direct(probe.CONFIGS)
+            if change == "late-restore":
+                s.database("restore")
+            requests = [r for r in s.rows if r["event"] == "service" and r["channel"] == "browser"
+                        and r["path"] in relay.TRACKED]
+            put = next((decode(r["body"].encode()) for r in requests if r["method"] == "PUT"), None)
+            s.result = dict(failure="RuntimeError", trace=s.trace[:len(requests)] if inner else [],
+                            vector=dict(blocked=[], put=put) if inner else {})
+            s.emit("error", failure="RuntimeError")
+            s.emit("end", result=fingerprint(s.result), first_error=s.row("error")["seq"], at_ns=10**12)
+            return s.check()
+
+        for n, path, i, inner in ((1, probe.OPTIONS, 0, False), (2, probe.READY, 0, False),
+                                  (24, probe.ME, 0, False), (24, probe.LEGACY, 0, True),
+                                  (210, probe.ME, 1, True), (210, probe.NOTIFY, 1, True),
+                                  (210, probe.CONFIGS, -1, False)):
+            with self.subTest(n=n, path=path, i=i):
+                counts = cut(n, path, i, inner)
+                self.assertEqual((counts["checkpoints"], counts["unconfirmed"]), (0, 1))
+                with self.assertRaises(Blocked):
+                    cut(n, path, i, not inner)
+        self.assertEqual(cut(24, probe.LEGACY, 0, True, change="callback")["error"], 4)
+        self.assertEqual(cut(12, probe.OPTIONS, 0, True, change="restore")["checkpoints"], 0)
+        with self.assertRaises(Blocked):
+            cut(12, probe.OPTIONS, 0, True, change="late-restore")
+        for change in ("continued", "different", "extra", "http", "duplicate", "actor"):
+            with self.subTest(change=change), self.assertRaises(Blocked):
+                cut(24, probe.LEGACY, 0, True, change=change)
+        # Only the status of VERSION was used at this point. configs() must already have returned.
+        self.assertEqual(cut(2, probe.READY, 0, False, change="version")["checkpoints"], 0)
+        with self.assertRaises(Blocked):
+            cut(2, probe.READY, 0, False, change="config")
+
+    def test_denial_status_does_not_claim_a_success_payload(self):
+        for path, key in ((probe.OPTIONS, "options"), (probe.LEGACY, "legacy"),
+                          (probe.CANDIDATES, "candidates"), (probe.CONFIGS, "configs")):
+            for status, body in ((403, b'{"code":403,"data":{}}'), (403, b'0'), (500, b'0')):
+                with self.subTest(path=path, status=status, body=body):
+                    s = Stream(24)
+                    rid = self.call(s, path)
+                    s.rows[rid].update(status=status, **probe.body_fact(path, body))
+                    s.rows[rid+1].update(status=status)
+                    s.reanchor()
+                    proof = read(s)
+                    self.assertEqual(proof["checks"]["deny/"+key], status)
+                    self.assertEqual("deny/"+key in proof["incompatible"], status != 403)
+                    self.assertEqual(site_effects.traffic(s.rows, 24, proof["values"])["permissions"], status == 403)
+
+    def test_page_error_requires_its_body_event_but_no_json_parse(self):
+        class Page(Stream):
+            def perform(self, step):
+                super().perform(step)
+                rid = self.exchange(probe.LEGACY+"?source_id=10")
+                self.rows.pop()
+                self.rows[-1].update(status=500)
+                self.emit("error", request=rid, status=500)
+                if body is not None:
+                    self.emit("body", request=rid, **probe.body_fact(probe.LEGACY, body))
+
+        for body in (b'{"code":500}', b'', b'{', None):
+            with self.subTest(body=body):
+                s = Page(24)
+                if body is None:
+                    with self.assertRaisesRegex(Blocked, "missing-browser-body"):
+                        read(s)
+                else:
+                    proof = read(s)
+                    self.assertTrue(proof["checks"]["deny.no-browser-data"])
+                    self.assertEqual(proof["values"]["browser"][-1][5], 500)
+
+    def test_byte_consumers_and_project_capture_string_consumers(self):
+        for n, path in ((2, probe.VERSION), (2, probe.READY), (1, probe.OPTIONS), (1, probe.CONFIGS),
+                        (24, probe.LEGACY), (24, probe.OPTIONS), (2, probe.CONFIGS)):
+            for encoding in ("utf-8-sig", "utf-16-le"):
+                with self.subTest(n=n, path=path, encoding=encoding):
+                    s = Stream(n)
+                    proof = read(s)
+                    reply = s.rows[self.call(s, path)]
+                    reply.update(probe.body_fact(path, reply["body"].encode(encoding)))
+                    if (n, path) in ((24, probe.OPTIONS), (2, probe.CONFIGS)):
+                        with self.assertRaises(ValueError):
+                            s.reanchor()
+                        with self.assertRaises(Blocked):
+                            read(s)
+                        # call() can finish. Only the later string projection fails, outside the page handler.
+                        s.rows.pop()
+                        s.result = dict(failure="JSONDecodeError", trace=[], vector={})
+                        s.emit("error", failure=s.result["failure"])
+                        s.emit("end", result=fingerprint(s.result), first_error=s.row("error")["seq"], at_ns=10**12)
+                        self.assertEqual(s.check()["checkpoints"], 0)
+                    else:
+                        self.assertEqual(read(s)["checks"], proof["checks"])
+        for key in (b'"code":200,', b'"other":0.5,', b'"other":NaN,'):
+            s = Stream(2)
+            reply = s.rows[self.call(s, probe.VERSION)]
+            reply.update(probe.body_fact(probe.VERSION, b'\xef\xbb\xbf{'+key+reply["body"][1:].encode()))
+            with self.subTest(key=key), self.assertRaisesRegex(Blocked, "duplicate-json-key|invalid-json-number"):
+                read(s)
+
+
 class Ingress(unit.Offline):
     def test_passive_bytes_and_failed_transfer_without_a_second_request(self):
         guest = Guest(self, self.s["local"]["name"])
@@ -1013,7 +1145,8 @@ class Ingress(unit.Offline):
             else:
                 # HTTP 403 and its error survive even when the final JSON parse fails.
                 s.rows = s.rows[:rid+2+int(continued)]
-                s.result = dict(failure="JSONDecodeError", trace=[], vector={})
+                s.result = dict(failure="JSONDecodeError", trace=s.trace if handler else [],
+                                vector=dict(blocked=[], put=None) if handler else {})
                 if handler:
                     s.emit("error", failure=s.result["failure"])  # browser() before execute()
                 s.emit("error", failure=s.result["failure"])
@@ -1021,17 +1154,19 @@ class Ingress(unit.Offline):
             return s.check()
 
         for path in (probe.LEGACY, probe.NOTIFY):
-            self.assertEqual(sample(path, b"", cut=True)["checkpoints"], 0)
+            # Both calls run in permissions. An outer-only stop cannot explain an empty reply there.
+            with self.assertRaisesRegex(Blocked, "wrong-probe-failure"):
+                sample(path, b"", cut=True)
             self.assertEqual(sample(path, b"", cut=True, handler=True)["checkpoints"], 0)
             with self.assertRaises(Blocked):
-                sample(path, b"0".ljust(4194305), cut=True)
+                sample(path, b"0".ljust(4194305), cut=True, handler=True)
         for body in (b" \t0\n", b"\xef\xbb\xbf0", b"0".ljust(4194304)):
             sample(probe.LEGACY, body)
         for body in (b"", b"{", b"0".ljust(4194305)):
             with self.assertRaises(Blocked):
                 sample(probe.LEGACY, body)
         with self.assertRaises(Blocked):
-            sample(probe.LEGACY, b"{", cut=True, continued=True)
+            sample(probe.LEGACY, b"{", cut=True, continued=True, handler=True)
 
     def test_a_partial_save_can_stop_at_the_notification_but_cannot_skip_its_projection(self):
         for continued in (False, True):
@@ -1056,7 +1191,8 @@ class Ingress(unit.Offline):
             s = Read(24, self.s["local"]["name"], "a"*64, {})
             rid = next(e["seq"] for e in s.rows if e.get("path") == probe.NOTIFY)
             s.rows = s.rows[:rid+1]
-            s.result = dict(failure="JSONDecodeError", trace=[], vector={})
+            s.result = dict(failure="JSONDecodeError", trace=s.trace, vector=dict(blocked=[], put=None))
+            s.emit("error", failure=s.result["failure"])
             s.emit("error", failure=s.result["failure"])
             s.emit("end", first_error=s.row("error")["seq"], result=fingerprint(s.result), at_ns=10**12)
             s.rows[rid].update(status=status, **probe.body_fact(probe.NOTIFY, b""))
