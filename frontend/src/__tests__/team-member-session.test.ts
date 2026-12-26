@@ -762,3 +762,119 @@ it.each([
     expect(has('detail-summary')).toBe(['new detail', 'new page', 'switched'].includes(mode))
     if (mode !== 'logout') expect(router.currentRoute.value.name).toBe(retained ? 'UsageTeam' : 'UsagePools')
   })
+
+it.each([
+  'count first', 'receipt first', 'new manager', 'late new manager', 'fresh list',
+  'conflict', 'conflict first', 'conflict manager', 'conflict unavailable', 'other conflict', 'temporary',
+  'conflict late list', 'wrong status', 'same owner',
+])('orders a submitted transfer against counts from an earlier list (%s)', async mode => {
+  const { w, click, handlers, has, router, count } = await team(false, true, { cards: [owned] })
+  const listReply = gate(), countReply = gate(), receipt = gate(), check = gate()
+  const success = vi.spyOn(ElMessage, 'success')
+  const conflict = mode.startsWith('conflict')
+  const retryable = ['other conflict', 'temporary', 'wrong status'].includes(mode)
+  const lateList = mode === 'conflict late list'
+  const self = mode === 'same owner'
+  const grant = mode.endsWith('new manager')
+  let lists = 0, counts = 0, writes = 0
+  handlers.set(list, async config => {
+    if (++lists === 1) {
+      await listReply.wait
+      return { items: [owned] }
+    }
+    if (mode === 'fresh list') return { items: [card] }
+    if (conflict) return { items: [] }
+    return reject(config, 503)
+  })
+  await click('reload')
+  expect(w.get(by('reload')).classes()).toContain('is-loading')
+  await click('card-71')
+  handlers.set(account, async config => {
+    counts++
+    if (lateList) return reject(config, 503)
+    if (counts === 1) {
+      await countReply.wait
+      return grant ? detail(4) : { ...detail(9, [{ ...manager, role: 'owner' }]), ...owned }
+    }
+    await check.wait
+    if (mode === 'conflict unavailable') return reject(config, 503)
+    return detail(5, mode === 'conflict manager' || mode === 'fresh list' ? [owner, manager] : [owner])
+  })
+  const target = self ? { id: 3, username: 'charlie' } : { id: 1, username: 'alice' }
+  handlers.set(account + '/user-options', () => ({ items: [target] }))
+  handlers.set(account + '/transfer', async config => {
+    expect(JSON.parse(config.data)).toEqual({ new_owner_user_id: target.id })
+    writes++
+    await receipt.wait
+    if (mode === 'temporary') return reject(config, 503)
+    if (conflict || retryable) {
+      const status = mode === 'wrong status' ? 503 : 409
+      const message = conflict || mode === 'wrong status' ? 'account ownership changed, reload and retry' : 'team account is not active'
+      throw Object.assign(new Error('conflict'), { config, response: { status, data: { message } } })
+    }
+    return { transferred: true }
+  })
+  await click('transfer')
+  const input = w.get(by('transfer-owner') + ' input')
+  await input.trigger('focus')
+  await input.setValue(target.username)
+  const option = '[data-testid="user-option-' + target.id + '"]'
+  await vi.waitFor(() => expect(w.find(option).exists()).toBe(true))
+  await w.get(option).trigger('mousedown')
+  await w.get(by('transfer-confirm-input')).setValue('Alpha')
+  await click('transfer-submit')
+  expect(writes).toBe(1)
+  if (lateList) {
+    receipt.release()
+    await flushPromises()
+    expect(has('transfer-submit') || has('transfer')).toBe(false)
+    expect(counts).toBe(1)
+    listReply.release()
+    await flushPromises()
+    expect(counts).toBe(1)
+    expect(has('card-71')).toBe(true)
+    expect(success).not.toHaveBeenCalled()
+    return
+  }
+  listReply.release()
+  await flushPromises()
+  expect(counts).toBe(1)
+  const earlyReceipt = mode === 'receipt first' || mode === 'late new manager' || mode === 'conflict first'
+  if (earlyReceipt) receipt.release()
+  else countReply.release()
+  await flushPromises()
+  if (mode === 'receipt first') expect(has('card-71')).toBe(false)
+  if (mode === 'new manager') expect(has('transfer-submit')).toBe(false)
+  receipt.release()
+  countReply.release()
+  await flushPromises()
+  if (conflict) {
+    expect(has('transfer-submit') || has('transfer')).toBe(false)
+    expect(has('card-71')).toBe(true)
+    expect(counts).toBe(2)
+  }
+  check.release()
+  await flushPromises()
+  await flushPromises()
+  const retained = self || grant || retryable || ['fresh list', 'conflict manager', 'conflict unavailable'].includes(mode)
+  const notified = !conflict && !retryable && mode !== 'new manager'
+  expect(success).toHaveBeenCalledTimes(notified ? 1 : 0)
+  success.mock.results[0]?.value.close()
+  expect(writes).toBe(1)
+  expect(lists).toBe(notified || mode === 'conflict' || mode === 'conflict first' ? 2 : 1)
+  if (self) {
+    // Self-transfer retains the card and Element Plus hides its mounted dialog.
+    expect(w.get(by('transfer-submit')).isVisible()).toBe(false)
+  } else expect(has('transfer-submit')).toBe(retryable)
+  if (retryable) {
+    expect(has('transfer-error')).toBe(true)
+    expect((w.get(by('transfer-submit')).element as HTMLButtonElement).disabled).toBe(false)
+  }
+  expect(has('card-71')).toBe(retained)
+  expect(has('login-as-71')).toBe(retained)
+  expect(router.currentRoute.value.name).toBe(retained ? 'UsageTeam' : 'UsagePools')
+  if (grant || mode === 'fresh list' || mode === 'conflict manager') {
+    expect(w.get(by('card-71')).text()).toContain('alice')
+    expect(count()).toBe(grant ? '4' : '5')
+  }
+})

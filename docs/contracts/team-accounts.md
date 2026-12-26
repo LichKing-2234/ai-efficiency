@@ -195,8 +195,16 @@ key does not withdraw the account. A successful transfer by the current owner
 to someone else removes the former owner's card before the list refresh.
 The mounted section accepts that receipt for the submitting session even
 if an ownership change closed the dialog and membership verification failed.
-A newer confirmed membership supersedes the transfer. A closed dialog
-cannot show a success message or trigger a follow-up refresh.
+A later read confirming the former owner as a manager under a different
+owner can restore membership. A snapshot of the original ownership taken
+before the transfer result cannot override success, even if a delayed list
+started its count read after submission. A closed dialog cannot show a
+success message or trigger a follow-up refresh.
+
+The transfer endpoint's explicit 409 `account ownership changed, reload and retry`
+retires the old owner actions and triggers a fresh membership check. It
+does not prove a successful transfer or loss of all membership. Other
+conflicts and transient failures leave the current dialog available for retry.
 Self-transfer and transfers on another owner's behalf require a fresh list.
 A transient refresh failure keeps only still-authorized cards. An explicit
 owner-only rejection closes the old ownership controls and refreshes the

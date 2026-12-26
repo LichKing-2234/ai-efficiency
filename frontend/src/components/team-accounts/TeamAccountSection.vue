@@ -188,7 +188,7 @@ async function loadAccounts(initial?: TeamAccountSummary[]) {
     if (!Array.isArray(items)) throw new Error('Missing department accounts')
     replaceAccounts(reconcile.apply(items, accounts.value))
     membershipKnown.value = true
-    const listed = new Set(items.map(item => item.id))
+    const listed = new Set(items.filter(reconcile.canHydrate).map(item => item.id))
     void hydrateKeyCounts(accounts.value.filter(item => listed.has(item.id)), generation, true)
   } catch (e: unknown) {
     if (!current() || !reconcile.current()) return

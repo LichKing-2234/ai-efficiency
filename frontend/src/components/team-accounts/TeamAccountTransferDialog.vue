@@ -109,7 +109,7 @@ async function submit() {
     emit('update:modelValue', false)
     ElMessage.success(t('teamAccounts.transfer.success'))
   } catch (e: unknown) {
-    if (operation && !operation.fail(e, 'owner')) return
+    if (operation && !operation.fail(e, 'transfer')) return
     if (current()) error.value = teamAccountErrorMessage(e, t('teamAccounts.transfer.failed'))
   } finally {
     if (current()) transferring.value = false

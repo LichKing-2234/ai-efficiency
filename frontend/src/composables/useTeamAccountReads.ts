@@ -2,7 +2,7 @@ import { inject, provide, shallowReactive, type InjectionKey } from 'vue'
 import { listTeamAccounts } from '@/api/teamAccounts'
 import { useAuthStore } from '@/stores/auth'
 import type { TeamAccountDetail, TeamAccountSummary } from '@/types'
-import { isTeamAccountDetailUnavailable, isTeamMembershipLost, isTeamOwnershipLost } from '@/utils/teamAccounts'
+import { isTeamAccountDetailUnavailable, isTeamMembershipLost, isTeamOwnershipLost, isTransferOwnershipConflict } from '@/utils/teamAccounts'
 import type { useTeamSession } from './useTeamSession'
 
 type Session = ReturnType<typeof useTeamSession>
@@ -12,7 +12,7 @@ type AccountRead = {
   transferred: (ownerID: number, target: number) => boolean
   finish: () => void
   latest: () => boolean
-  fail: (error: unknown, source?: 'dialog' | 'count' | 'owner') => boolean
+  fail: (error: unknown, source?: 'dialog' | 'count' | 'owner' | 'transfer') => boolean
 }
 const beginRead: InjectionKey<(id: number, kind?: 'detail') => AccountRead> = Symbol('team account read')
 export function useAccountRead() {
@@ -34,7 +34,9 @@ type AccountChanges = {
 export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   let sequence = 0
   const auth = useAuthStore()
-  const summary = shallowReactive(new Map<number, number>())
+  const summary = shallowReactive(new Map<number, { version: number; owner?: number }>())
+  const versionOf = (id: number) => summary.get(id)?.version ?? 0
+  const retired = new Map<number, { owner: number; through: number }>()
   const pending = shallowReactive(new Map<number, number>())
   const display = new Map<number, number>()
 
@@ -59,7 +61,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
       const proofs = new Map(items.map(item => [item.id, { version, owner: item.owner_user_id, accepted: 0 }]))
       for (const [read, id] of pending) {
         const proof = proofs.get(id)
-        if (read < version && read > (summary.get(id) ?? 0) && proof) {
+        if (read < version && read > versionOf(id) && proof) {
           verified.set(read, proof)
         }
       }
@@ -77,13 +79,18 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   function awaitingDetail() {
     for (const version of pendingLists) if (version > lastList) return true
     for (const [revision, id] of pending) {
-      if (revision > (summary.get(id) ?? 0)) return true
+      if (revision > versionOf(id)) return true
     }
     return false
   }
 
-  function record(id: number, revision: number) {
-    summary.set(id, revision)
+  function record(id: number, version: number, owner?: number) {
+    summary.set(id, { version, owner })
+  }
+
+  function obsoleteOwner(id: number, owner: number, revision: number) {
+    const change = retired.get(id)
+    return change !== undefined && change.owner === owner && revision <= change.through
   }
 
   function mutate(id: number) {
@@ -96,7 +103,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   function startCreate() {
     const revision = ++sequence
     return (id: number) => {
-      if ((summary.get(id) ?? 0) > revision) return false
+      if (versionOf(id) > revision) return false
       mutate(id)
       return true
     }
@@ -107,21 +114,38 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     const revision = ++sequence
     const actorID = auth.user?.id
     if (kind === 'detail') pending.set(revision, id)
-    const newerThan = (versions: Map<number, number>) =>
-      session.current(generation) && revision > (versions.get(id) ?? 0)
+    const current = () => session.current(generation) && revision > versionOf(id)
+    const canDisplay = () => session.current(generation) && revision > (display.get(id) ?? 0)
+
+    // A count spawned by an older list can start after submission but read
+    // the former owner before commit. Only that ownership is superseded
+    // through settlement. A new manager grant remains independent.
+    function canSettle(owner: number) {
+      const last = summary.get(id)
+      return session.current(generation) && (!last || last.version <= revision || last.owner === owner)
+    }
+    function retireOwner(owner: number) {
+      if (!canSettle(owner)) return false
+      retired.set(id, { owner, through: ++sequence })
+      const version = Math.max(revision, versionOf(id))
+      record(id, version)
+      display.set(id, Math.max(display.get(id) ?? 0, version))
+      return true
+    }
     function withdraw() {
-      if (!newerThan(summary)) return
+      if (!current()) return
       record(id, revision)
       display.set(id, Math.max(display.get(id) ?? 0, revision))
       changes.withdraw(id)
     }
     return {
-      current: () => newerThan(summary),
+      current,
       transferred(ownerID, target) {
         // The section owns a submitted transfer after its dialog closes.
         // A later confirmed membership takes precedence over a late receipt.
-        if (!newerThan(summary)) return false
-        if (actorID === ownerID && target !== ownerID) withdraw()
+        if (actorID !== ownerID || target === ownerID) return canSettle(ownerID)
+        if (!retireOwner(ownerID)) return false
+        changes.withdraw(id)
         return true
       },
       latest: () => session.current(generation) && display.get(id) === revision,
@@ -130,7 +154,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
         verified.delete(revision)
       },
       async accept(data) {
-        if (data.id !== id || !session.current(generation)) return false
+        if (data.id !== id || !session.current(generation) || obsoleteOwner(id, data.owner_user_id, revision)) return false
         // Admin detail reads can succeed for inactive accounts, but this
         // projection belongs only to the active membership list.
         if (data.status === 'suspended' || data.status === 'orphaned') {
@@ -138,7 +162,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
           return false
         }
         if ((ownerChange.get(id) ?? 0) > revision) return false
-        if (newerThan(summary)) {
+        if (current()) {
           const viewer = auth.user
           // A profile role cannot establish the scope of this response.
           const member = viewer && (data.owner_user_id === viewer.id
@@ -149,20 +173,21 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
             if (changes.observeOwner(data)) ownerChange.set(id, revision)
             await verify(revision, generation)
           } else {
-            record(id, revision)
+            record(id, revision, data.owner_user_id)
           }
         }
-        if (!session.current(generation) || (ownerChange.get(id) ?? 0) > revision) return false
-        if (summary.get(id) !== revision) {
+        if (!session.current(generation) || obsoleteOwner(id, data.owner_user_id, revision)
+          || (ownerChange.get(id) ?? 0) > revision) return false
+        if (versionOf(id) !== revision) {
           // A shared list confirms access, not the ordering of key counts.
           const proof = verified.get(revision)
-          if (!proof || proof.version !== summary.get(id) || proof.owner !== data.owner_user_id
+          if (!proof || proof.version !== versionOf(id) || proof.owner !== data.owner_user_id
             || proof.accepted > revision) return false
           proof.accepted = revision
         }
         // A newer transient error belongs to the dialog. It says nothing
         // about the last confirmed ownership and count on the card.
-        const present = newerThan(display)
+        const present = canDisplay()
         if (present) display.set(id, revision)
         changes.update(data, present)
         return present
@@ -173,15 +198,19 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
           withdraw()
           return false
         }
+        if (source === 'transfer' && (isTransferOwnershipConflict(error) || isTeamOwnershipLost(error))) {
+          if (actorID != null && retireOwner(actorID)) changes.demote(id)
+          return false
+        }
         if (source === 'owner' && isTeamOwnershipLost(error)) {
-          if (newerThan(summary)) {
+          if (current()) {
             record(id, revision)
             changes.demote(id)
           }
           return false
         }
         if (source !== 'dialog') return session.current(generation)
-        if (!newerThan(display)) return false
+        if (!canDisplay()) return false
         display.set(id, revision)
         return true
       },
@@ -192,6 +221,8 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     const revision = ++sequence
     return {
       current: () => revision > lastList,
+      // A superseded row cannot start a fresh count after a handover.
+      canHydrate: (item: TeamAccountSummary) => !obsoleteOwner(item.id, item.owner_user_id, revision),
       apply: (items: TeamAccountSummary[], existing: TeamAccountSummary[]) =>
         reconcileList(revision, items, existing),
     }
@@ -199,8 +230,14 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
 
   function reconcileList(revision: number, items: TeamAccountSummary[], existing: TeamAccountSummary[]) {
     lastList = revision
-    const byID = new Map(items.map(item => [item.id, item]))
-    for (const [id, version] of summary) {
+    const byID = new Map<number, TeamAccountSummary>()
+    const stale = new Set<number>()
+    for (const item of items) {
+      if (obsoleteOwner(item.id, item.owner_user_id, revision)) stale.add(item.id)
+      else byID.set(item.id, item)
+    }
+    for (const [id, { version }] of summary) {
+      if (stale.has(id)) continue
       if (version > revision) byID.delete(id)
       // Record an authoritative omission even for a card already removed
       // by an earlier denial while another detail is still outstanding.
@@ -208,13 +245,13 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     }
     for (const account of existing) {
       const id = account.id
-      if ((summary.get(id) ?? 0) > revision
+      if (versionOf(id) > revision || stale.has(id)
         || (byID.has(id) && (ownerChange.get(id) ?? 0) > revision)) {
         byID.set(id, account)
       }
     }
-    for (const id of byID.keys()) {
-      if ((summary.get(id) ?? 0) <= revision) record(id, revision)
+    for (const [id, item] of byID) {
+      if (versionOf(id) <= revision && !stale.has(id)) record(id, revision, item.owner_user_id)
     }
     return [...byID.values()]
   }
@@ -223,6 +260,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     verification = undefined
     pendingLists.clear()
     verified.clear()
+    retired.clear()
     ownerChange.clear()
     pending.clear()
     summary.clear()

@@ -20,6 +20,11 @@ export function isTeamOwnershipLost(error: unknown) {
   return response?.status === 403 && response.data?.message === 'only the account owner can do this'
 }
 
+export function isTransferOwnershipConflict(error: unknown) {
+  const response = (error as { response?: { status?: number; data?: { message?: string } } })?.response
+  return response?.status === 409 && response.data?.message === 'account ownership changed, reload and retry'
+}
+
 export function isRepresentativeDenied(error: unknown, source: 'overview' | 'credits' | 'create') {
   const response = (error as { response?: { status?: number; data?: { message?: string } } })?.response
   if (response?.status !== 403) return false
