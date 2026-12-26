@@ -541,6 +541,25 @@ def member_source(frame, *, inner=(), outer=(), visible=False):
     return d["details"][2][9][1]
 
 
+def wheel_notice(frame, query, *, wheel=(90, 140), text="", words=(), inner=False, leaf=False, top=124, height=32):
+    """One measured notice and an independently queried popup, without a department list."""
+    d = frame["signals"]
+    port = ["panel", "10", "90", 160, 100, "auto", "auto", [0, 0, 160, 100]]
+    name = {"menu": "caption", "diagnostic": ui.DIAGNOSTIC, "alert": "status-line"}[query]
+    row = hint_node(frame, name, text, role="alert" if query == "alert" else None)
+    box = frame["boxes"][row[3]]
+    box[2:] = [10, top, 160, height]
+    geom = geometry(box, clips=[deepcopy(port)] if inner else [])
+    d["details"][row[3]][5:] = [160, 160, height, height, geom]
+    hint_queries(frame, messages=[(row, "DIV", False)] if query == "menu" else [],
+                 diagnostic=row if query == "diagnostic" else None, alerts=[row] if query == "alert" else [])
+    d["members"] = [[ui.APPROVER+"option-"+str(i), False, word, None] for i, word in enumerate(words)]
+    frame.update(fullChoices=list(words), selected="".join(words))
+    d["panel"].update(port=None if leaf else port, rows=[True]*len(words), wheel=list(wheel) if wheel else None,
+                      fallback="popup" if leaf else None if inner else "child")
+    return row
+
+
 def anonymous_popup(frame, *, shared=False, gap=False, extra=0, inset=0):
     """The popup has a border box, but matches neither the box nor hint selector."""
     d = frame["signals"]
@@ -1310,6 +1329,82 @@ class Business(unit.Offline):
         d["details"][2][9] = geometry(box, clips=[clip])
         panel["wheel"] = [90, 144]
         self.assert_reading(f)
+
+    def test_wheel_hits_share_one_popup_even_without_a_list_or_a_cached_box(self):
+        for query in ("menu", "diagnostic", "alert"):
+            words = () if query == "menu" else ("B",)
+            for name, changes, conflict in (
+                    ("centre", {}, True), ("fragment", {"wheel": (50, 132)}, True),
+                    ("covered", {"wheel": None}, False), ("away", {"top": 210}, False),
+                    ("different point", {"height": 33}, False), ("inner", {"inner": True}, False),
+                    ("enclosing", {"text": "B"}, query == "menu")):
+                with self.subTest(query=query, name=name):
+                    s, frames = controlled_stream(48)
+                    f = frames["issued"]
+                    wheel_notice(f, query, words=words, **changes)
+                    s.reanchor()
+                    self.assert_reading(f, conflict=conflict)
+                    if conflict:
+                        for check in (s.check, lambda: read(s)):
+                            with self.assertRaises(Blocked):
+                                check()
+                    else:
+                        self.assertEqual(s.check()["states"], 4)
+                        self.assertFalse(read(s)["unproven"])
+
+    def test_popup_must_fit_all_notices_and_the_complete_menu_query(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        diagnostic = wheel_notice(f, "diagnostic", words=("B",), text="B")
+        alert = hint_node(f, "status-line", "B", role="alert")
+        f["boxes"][-1][2:] = f["boxes"][1][2:]
+        d = f["signals"]
+        d["details"][-1][5:] = deepcopy(d["details"][1][5:])
+        hint_queries(f, diagnostic=diagnostic, alerts=[alert])
+        self.assert_reading(f)  # Both boxes can enclose the same popup.
+        alert[2] = ""
+        hint_queries(f, diagnostic=diagnostic, alerts=[alert])
+        self.assert_reading(f, conflict=True)
+        # A strict descendant sees the port. It can be a sibling of the
+        # unboxed member while the diagnostic still encloses both.
+        d["details"][-1][9][1] = [deepcopy(d["panel"]["port"])]
+        d["panel"]["fallback"] = None
+        self.assert_reading(f)
+        diagnostic[2] = ""
+        hint_queries(f, diagnostic=diagnostic, alerts=[alert])
+        self.assert_reading(f, conflict=True)
+
+    def test_leaf_popup_role_survives_empty_and_unboxed_queries(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        wheel_notice(f, "menu", leaf=True)
+        self.assert_reading(f, conflict=True)
+        f["signals"]["panel"]["wheel"] = None
+        self.assert_reading(f)
+
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        d = f["signals"]
+        row = [ui.APPROVER+"option-a", False, "B", None]
+        d["members"] = [row]
+        f.update(selected="B", fullChoices=["B"])
+        hint_queries(f, messages=[(row, "SPAN", False)])
+        d["panel"].update(rows=[True], fallback="popup")
+        self.assert_reading(f, conflict=True)  # The only member must itself be the listbox.
+        d["panel"].update(fallback="child", port=["panel", "10", "90", 160, 100, "auto", "auto", [0, 0, 160, 100]])
+        self.assert_reading(f)  # The menu can be under the listbox.
+
+    def test_menu_crossing_the_source_boundary_also_needs_a_listbox(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        d = f["signals"]
+        caption = wheel_notice(f, "menu", words=("B",), wheel=None)
+        self.assert_reading(f)  # The caption can be in a separate menu.
+        hint_queries(f, messages=[(caption, "DIV", False), (d["members"][0], "SPAN", False)])
+        self.assert_reading(f, conflict=True)  # A descendant of the popup shares the same menu.
+        d["details"][1][9][1] = [deepcopy(d["panel"]["port"])]
+        d["panel"]["fallback"] = None
+        self.assert_reading(f)  # Now the entire menu can be inside.
 
     def test_leaf_floor_can_coincide_with_one_fragment_but_not_the_surface(self):
         _, frames = controlled_stream(48)

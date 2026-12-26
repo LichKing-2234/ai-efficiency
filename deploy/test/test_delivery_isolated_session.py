@@ -17,7 +17,7 @@ from isolated import actions, business, directory, evidence, field, policy, prep
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, definition, empty_popup, failure_frames, geometry,
                                              inspected_frames, loading_frame, member, member_frame, move_target, notice,
-                                             member_source, outer_source, shared_read, synthetic_entry)
+                                             member_source, outer_source, shared_read, synthetic_entry, wheel_notice)
 
 
 def activation(issue):
@@ -603,6 +603,16 @@ class Reopen(unit.Offline):
             self.assertEqual(len(self.calls), 1)
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
+        notices = {
+            "notice-menu": ("menu", {}),
+            "notice-covered": ("menu", dict(wheel=None)),
+            "notice-inner": ("menu", dict(inner=True)),
+            "notice-leaf": ("menu", dict(leaf=True)),
+            "notice-away": ("menu", dict(top=210)),
+            "notice-member": ("diagnostic", dict(words=("B",))),
+            "notice-contains": ("diagnostic", dict(words=("B",), text="B")),
+            "notice-fragment": ("alert", dict(words=("B",), wheel=(50, 132))),
+        }
         shared = {"centres": "hit", "fragments": "hit", "safe-option": "hit", "cross": "text", "gap": "text",
                   "menu": "text", "title": "title", "joint": "text", "inner-expanded": "hit",
                   "focus-outer": "focus", "farther": "focus", "too-late": "focus",
@@ -613,7 +623,8 @@ class Reopen(unit.Offline):
                   "split-missing": "list", "wheel-offset": "hit", "wheel-absent": "hit",
                   "owner-missing": "list", "port-direct": "list", "port-shared": "list",
                   "leaf-deleted": "hit", "leaf-skip": "list", "source-offset": "hit",
-                  "source-height": "list", "source-cached": "hit", "member-tail": "parent"}
+                  "source-height": "list", "source-cached": "hit", "member-tail": "parent",
+                  "notice-member": "hit", "notice-fragment": "hit"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
@@ -622,11 +633,12 @@ class Reopen(unit.Offline):
                       "popup-inner", "popup-earlier", "diagnostic-first", "diagnostic-other", "shared-live",
                       "split-live", "wheel-covered", "scroll-inner", "owner-spare", "port-gap", "port-border",
                       "leaf-hit", "leaf-covered", "leaf-fractional", "leaf-child",
-                      "source-box", "source-gap", "source-leaf", "member-box")
+                      "source-box", "source-gap", "source-leaf", "member-box",
+                      "notice-covered", "notice-inner", "notice-away", "notice-contains")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
-                 "external", "unboxed-pair", *compatible, *relations)
+                 "external", "unboxed-pair", "notice-menu", "notice-leaf", *compatible, *relations)
         for n, issue in ((48, "valid"), (48, "centre"), (48, "body"), (48, "pager"),
                          (48, "member"), (48, "missing-member"), (183, "missing-option"),
                          (183, "unattributed"), *((48, key) for key in plain),
@@ -654,7 +666,10 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue.startswith("source-"):
+                        if issue in notices:
+                            query, options = notices[issue]
+                            wheel_notice(frames["issued"], query, **options)
+                        elif issue.startswith("source-"):
                             p = outer_source(frames["issued"], leaf=issue == "source-leaf",
                                              gap=issue == "source-gap", cached=issue == "source-cached")
                             if issue in ("source-offset", "source-cached"):
@@ -770,6 +785,8 @@ class Reopen(unit.Offline):
 
                 reason = "conflicting-directory-" + relations.get(issue, "panel" if issue in plain else
                                                                   "hit" if issue == "centre" else "focus")
+                if issue in ("notice-menu", "notice-leaf"):
+                    reason = "missing-directory-list"
                 self.assertEqual((reply["outcome"], reply["data"]["reason"]), ("unknown", reason))
                 self.assertFalse({"counts", "measurement-proof", "business"} & facts.index.keys())
                 with self.assertRaisesRegex(Blocked, reason):

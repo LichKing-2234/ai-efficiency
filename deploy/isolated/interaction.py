@@ -24,6 +24,10 @@ SAVE = "quota-reset-save-approvers"
 DIAGNOSTIC = "quota-reset-unmatched-representatives"
 HIT_ERROR = "conflicting-directory-hit"
 TREE_ERROR = "conflicting-directory-tree"
+FOCUS_ERROR = "conflicting-directory-focus"
+LIST_ERROR = "conflicting-directory-list"
+NODE_ERROR = "conflicting-directory-node"
+PARENT_ERROR = "conflicting-directory-parent"
 SCROLL_Y = ("auto", "scroll", "overlay")
 
 
@@ -374,7 +378,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     owned = {n for n, flag in zip(sequences["members"], panel["rows"] if panel else ()) if flag}
     text = {node: row[2] for node, row in readings.items()}
     descendants = {}
-    leaf = None
+    leaf = wheel = None
+    outer, anchors = set(), set()
     positive, missed = {}, {}
     for i, detail in enumerate(d["details"]):
         # Only replay JS Number operations for sampling. Strict layout
@@ -387,6 +392,12 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     if panel:
         port = panel["port"]
         scope = ports[port[0]] if port else set()
+        if port or panel["fallback"]:
+            # A cached clip identifies every strictly interior box.
+            # Include the popup itself or, without local references,
+            # all its members. A fallback can have no interior box.
+            outer = chains.keys() - scope
+            anchors = scope | ({tree.popup} if tree else owned)
         text[wrapper] = state["selected"]
         descendants[wrapper] = children.copy()
         if nearest is not None:
@@ -434,24 +445,21 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             # entire chain, including an empty one. Inner clips are free.
             require(client_matches(d["details"][target], port)
                     and all(chains[i][chains[i].index(port)+1:] == chains[target] for i in scope),
-                    "conflicting-directory-list" if tree else "conflicting-directory-parent")
+                    LIST_ERROR if tree else PARENT_ERROR)
         if panel["wheel"] is not None:
-            point = tuple(panel["wheel"])
-            require(len(point) == 2 and all(type(x) is int and 0 <= x < state[k]
-                    for x, k in zip(point, ("width", "height"))), "wrong-directory-panel-point")
-            positive.setdefault(wrapper, set()).add(point)
+            wheel = tuple(panel["wheel"])
+            require(len(wheel) == 2 and all(type(x) is int and 0 <= x < state[k]
+                    for x, k in zip(wheel, ("width", "height"))), "wrong-directory-panel-point")
+            positive.setdefault(wrapper, set()).add(wheel)
             # centre() samples the border box. Without that box the
             # client rectangle cannot disprove a border hit. Only
             # inspection_step may authorize travel inside the client.
-            if tree:
-                # Every measured ancestor of the popup without this
-                # layer is the scroller or above it, even across gaps.
-                for i in chains.keys() - scope:
-                    if tree.contains(i, tree.popup):
-                        positive[i].add(point)
             if target is not None:
-                require(centre(state, target) == point, HIT_ERROR)
-                positive.setdefault(target, set()).add(point)
+                require(centre(state, target) == wheel, HIT_ERROR)
+                positive[target].add(wheel)
+            for i in outer:
+                if wheel in positive[i]:
+                    descendants.setdefault(i, set())
         elif (point := centre(state, target)) is not None:
             missed[target].add(point)
     if tree:
@@ -505,12 +513,24 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                 return inside
             inside = span(more)
 
+    def encloses(nodes, below):
+        # A subtree reaching the scroller's hit or one of its nodes
+        # cannot lie strictly inside it if a box lacks the port. This
+        # works both for a single box and the entire menu query.
+        boxes = outer.intersection(nodes)
+        return bool(boxes) and (not region.isdisjoint(below) or any(wheel in positive[i] for i in boxes))
+
     def menu_scope(nodes):
         # The menu itself has a test id. A closest *row* of the input
         # read by this query must be strictly below that named root.
         if nearest is not None and input_focus and descendants[wrapper] & combos:
             nodes = nodes | {nearest}
         inside = subtree(nodes)
+        # This query excludes the menu itself. If its strict descendants
+        # cross the port boundary, it must contain the popup. A leaf's
+        # sole owned member is the popup, even if it has no box.
+        if not tree and (leaf in inside or encloses(inside, inside)):
+            return None
         # Two subtrees sharing a descendant are nested. A member
         # outside the owned popup rules out the menu being inside it.
         # The whole popup (including its listbox) must then be covered.
@@ -587,6 +607,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             for scope in ports.values():
                 if node not in scope and more & scope:
                     more.update(scope)
+        if encloses((node,), more):
+            more.update(region - {node})
         return more - below
 
     def placement(node, extra):
@@ -627,8 +649,9 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         span, before, _, order = document_order([], earlier, require)
         previous = {}
         listing = subtree(ports["list"] | direct | (tree.listing if tree else set()))
-        require(all(not (descendants.get(n, set()) & direct) for n in listing), "conflicting-directory-parent")
-        require(listing & chains.keys() == ports["list"] and span(ports["panel"]) & chains.keys() == ports["panel"],
+        region = subtree(anchors)
+        require(all(not (descendants.get(n, set()) & direct) for n in listing), PARENT_ERROR)
+        require(listing & chains.keys() == ports["list"] and outer.isdisjoint(region - anchors),
                 "conflicting-directory-scrollport")
         popup = subtree(owned)
         menu = menu_scope(listing | set(sequences["messages"]) | (tree.menu if tree else set()))
@@ -645,8 +668,10 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                 below.update(more)
                 changed = True
             if node == wrapper:
-                require(below.isdisjoint(wrong_focus), "conflicting-directory-focus")
+                require(below.isdisjoint(wrong_focus), FOCUS_ERROR)
             points = positive.setdefault(node, set())
+            if wheel and encloses((node,), below):
+                points.add(wheel)
             for child in below:
                 points.update(positive.get(child, ()))
                 require(titles(node, child), "conflicting-directory-title")
@@ -662,16 +687,6 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             for node in by_point[tuple(panel["point"])]:
                 require(tags.get(node) != "BUTTON" and (node not in chains or d["details"][node][1] != "option"),
                         HIT_ERROR)
-        if panel and panel["wheel"]:
-            for node in (by_point[tuple(panel["wheel"])] & chains.keys()) - scope:
-                # The wheel hit belongs to the measured scroller. Any
-                # other containing box without that port is at or above it.
-                require(not tree or tree.contains(node, tree.popup), HIT_ERROR)
-                below = descendants.setdefault(node, set())
-                for child in scope - below:
-                    below.add(child)
-                    earlier.setdefault(child, set()).add(node)
-                    changed = True
         groups = list(by_point.values())
         if nearest is not None and input_focus:
             # Ancestors of the same input form a single chain even if
@@ -713,7 +728,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         return
     within = descendants[wrapper]
     if panel["focus"] not in ("inside", "input"):
-        require(not refs <= within, "conflicting-directory-focus")
+        require(not refs <= within, FOCUS_ERROR)
         return
     inputs = within & combos if input_focus else set()
     if refs & (inputs or within):
@@ -730,7 +745,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             except IncompatibleRead:
                 continue
             return
-    require(False, "conflicting-directory-focus")
+    require(False, FOCUS_ERROR)
 
 
 def selected_members(members, surfaces, selected):
@@ -884,7 +899,7 @@ class ListRead:
         self.tails = tails
 
         def check(ok):
-            require(ok, "conflicting-directory-list")
+            require(ok, LIST_ERROR)
 
         raw = d["list_refs"]
         check(type(raw) is list and len(raw) == 3 and all(type(a) is list for a in raw))
@@ -980,7 +995,7 @@ class ListRead:
         d = state["signals"]
 
         def check(ok):
-            require(ok, "conflicting-directory-list")
+            require(ok, LIST_ERROR)
 
         # Every known name, including closest() on an unboxed ancestor,
         # participates in the document queries by occurrence, not value.
@@ -1170,10 +1185,10 @@ def query_nodes(state, controls, departments, members, groups, require, tree):
         seq = sequences[source] = []
         for j, row in enumerate(rows):
             node = next(tree.refs) if tree else row[3] if row[3] is not None else (source, j)
-            require(not tree or (node if type(node) is int else None) == row[3], "conflicting-directory-node")
+            require(not tree or (node if type(node) is int else None) == row[3], NODE_ERROR)
             seq.append(node)
             occurrences.setdefault(tuple(row), set()).add(node)
-            require(readings.setdefault(node, row[:3]) == row[:3], "conflicting-directory-node")
+            require(readings.setdefault(node, row[:3]) == row[:3], NODE_ERROR)
     counts = {ENTRY: state["entry"], SECTION: state["section"]}
     d = state["signals"]
     slots = iter(d["hints"])
@@ -1187,7 +1202,7 @@ def query_nodes(state, controls, departments, members, groups, require, tree):
             if tree:
                 ref = next(tree.refs)
                 require((ref if type(ref) is int else None) == node and (not matches or ref in matches),
-                        "conflicting-directory-node")
+                        NODE_ERROR)
                 node = ref
             elif matches:
                 source = "members" if row[0].startswith(APPROVER) else "departments"
@@ -1197,12 +1212,12 @@ def query_nodes(state, controls, departments, members, groups, require, tree):
                 node = (group, j)
                 if counts.get(row[0]) == 1:
                     node = ("single", row[0])
-            require(readings.setdefault(node, row) == row, "conflicting-directory-node")
+            require(readings.setdefault(node, row) == row, NODE_ERROR)
             seq.append(node)
 
     if tree:
         for node, row in readings.items():
-            require(tree.names.setdefault(node, row[0]) == row[0], "conflicting-directory-list")
+            require(tree.names.setdefault(node, row[0]) == row[0], LIST_ERROR)
         known = Counter(tree.names.values())
         require(all(known[k] <= total for k, total in counts.items()), "wrong-directory-control-count")
         return sequences, readings, bounds
@@ -1425,14 +1440,14 @@ def check_tree(state, controls, assigned, ordered, sequences, readings, require,
         suffix = parent[0]
         require(all(chain == suffix for chain in parent)
                 and (not suffix or all(chains[i][-len(suffix):] == suffix for i in children & boxes)),
-                "conflicting-directory-parent")
+                PARENT_ERROR)
     direct = {node for node, pair in zip(messages, d["message_nodes"]) if pair[1]}
     notices = set(messages)
     sibling_direct = bool(direct & siblings)
     if sibling_direct:
         require(not ((siblings & notices) - direct)
                 and all(chains[i] and chains[i][0][0] == "list" for i in siblings & boxes),
-                "conflicting-directory-parent")
+                PARENT_ERROR)
 
     # Negative evidence from complete queries. These nodes cannot be
     # proper descendants of this menu, even if they are styled hidden.
@@ -1622,7 +1637,7 @@ def check_readings(state, require):
     require(state["disabled"] is None or state["pager"] is not None, "missing-directory-pagination")
     require(selectors <= 1, "ambiguous-directory-approver")
     require(not picker or not picker[0] or selectors == 1, "unboxed-directory-approver")
-    require(focus_matches(state), "conflicting-directory-focus")
+    require(focus_matches(state), FOCUS_ERROR)
 
 
 def panel_input(events, operation, amount, before):
