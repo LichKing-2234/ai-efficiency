@@ -2,7 +2,7 @@
 import { onMounted, onScopeDispose, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { captureSessionOwner } from '@/auth/browserSession'
-import { useAuthStore } from '@/stores/auth'
+import { LoginProfileError, useAuthStore } from '@/stores/auth'
 import { getAuthOptions } from '@/api/auth'
 import AuthShell from '@/components/AuthShell.vue'
 import { useI18n } from '@/i18n'
@@ -100,13 +100,19 @@ function reloadLogin() {
 }
 
 async function handleLogin() {
+  if (loading.value) return
+  const entry = router.currentRoute.value
+  const active = () => !disposed && router.currentRoute.value === entry
   error.value = ''
   loading.value = true
   try {
-    const user = await auth.login({ username: username.value, password: password.value, source: source.value })
-    if (user) router.push(resolveSafeRedirect(router.currentRoute.value.query.redirect))
+    const user = await auth.login({ username: username.value, password: password.value, source: source.value }, active)
+    if (user && active()) router.push(resolveSafeRedirect(entry.query.redirect))
   } catch (e: any) {
-    error.value = e.response?.data?.message || t('auth.loginFailed')
+    if (!active()) return
+    error.value = e instanceof LoginProfileError
+      ? t('auth.profileLoadFailed')
+      : e.response?.data?.message || t('auth.loginFailed')
   } finally {
     loading.value = false
   }

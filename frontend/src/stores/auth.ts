@@ -14,6 +14,8 @@ import { clearImpersonationReturn } from '@/auth/impersonation'
 import type { AuthTokenPayload } from '@/api/auth'
 import type { User, LoginRequest } from '@/types'
 
+export class LoginProfileError extends Error {}
+
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
   const tokenValue = ref<string | null>(readBrowserSession().accessToken)
@@ -46,7 +48,7 @@ export const useAuthStore = defineStore('auth', () => {
   const isAuthenticated = computed(() => !!token.value)
   const isAdmin = computed(() => user.value?.role === 'admin')
 
-  async function installLoginPayload(payload: AuthTokenPayload, attempt: number): Promise<User | null> {
+  async function installLoginPayload(payload: AuthTokenPayload, attempt: number, formActive?: () => boolean): Promise<User | null> {
     const accessToken = payload.tokens?.access_token || payload.token
     const refreshToken = payload.tokens?.refresh_token || payload.refresh_token || null
     if (!accessToken) {
@@ -58,8 +60,10 @@ export const useAuthStore = defineStore('auth', () => {
     clearImpersonationReturn()
     replaceBrowserSession({ accessToken, refreshToken })
     const installed = identityCurrent
-    const user = await ensureUser()
-    if (!installed() || attempt !== loginAttempt) return null
+    const current = () => installed() && attempt === loginAttempt && (!formActive || formActive())
+    const user = formActive ? await requestIdentity(current) : await ensureUser()
+    if (!current()) return null
+    if (formActive && !user) throw new LoginProfileError()
     if (user) {
       localStorage.removeItem('oidc_logout_requested')
     }
@@ -68,11 +72,12 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function signIn(
     load: () => Promise<AuthTokenPayload | null | undefined>,
-    oidcCurrent?: () => boolean,
+    { oidcCurrent, formActive }: { oidcCurrent?: () => boolean; formActive?: () => boolean } = {},
   ) {
     // A new explicit attempt supersedes an unfinished one. A suppressed
     // OIDC handoff is not a new sign-in attempt.
-    const allowed = () => !oidcCurrent || (oidcCurrent() && localStorage.getItem('oidc_logout_requested') !== '1')
+    const allowed = () => (!formActive || formActive())
+      && (!oidcCurrent || (oidcCurrent() && localStorage.getItem('oidc_logout_requested') !== '1'))
     if (!allowed()) return null
     const attempt = ++loginAttempt
     const owner = captureSessionOwner()
@@ -80,15 +85,15 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const payload = await load()
       if (!current() || !payload) return null
-      return installLoginPayload(payload, attempt)
+      return installLoginPayload(payload, attempt, formActive)
     } catch (error) {
       if (current()) throw error
       return null
     }
   }
 
-  function login(req: LoginRequest) {
-    return signIn(async () => (await apiLogin(req)).data.data)
+  function login(req: LoginRequest, formActive = () => true) {
+    return signIn(async () => (await apiLogin(req)).data.data, { formActive })
   }
 
   function devLogin() {
@@ -96,7 +101,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function completeOIDC(active = () => true) {
-    return signIn(async () => (await apiCompleteOIDC()).data.data, active)
+    return signIn(async () => (await apiCompleteOIDC()).data.data, { oidcCurrent: active })
   }
 
   // Never reuse a cached user or an in-flight /me from a previous tab identity.
@@ -109,9 +114,13 @@ export const useAuthStore = defineStore('auth', () => {
     resetSessionResources()
   }
 
-  function fetchMe(): Promise<User | null> {
+  function fetchMe() {
+    return requestIdentity()
+  }
+
+  function requestIdentity(formCurrent?: () => boolean): Promise<User | null> {
     syncIdentity()
-    const owner = identityCurrent
+    const owner = formCurrent ?? identityCurrent
     const captured = readBrowserSession()
     if (!captured.accessToken) {
       user.value = null
@@ -124,7 +133,14 @@ export const useAuthStore = defineStore('auth', () => {
     let request!: CurrentUserRequest
     const promise = (async (): Promise<User | null> => {
       try {
-        const res = await getMe(owner)
+        // Only an interactive form login retries transient profile errors.
+        // Share both reads in this flight. Never repeat the credential POST.
+        const res = await getMe(owner).catch(error => {
+          if (formCurrent && owner() && [500, 502, 503, 504].includes(error?.response?.status)) {
+            return getMe(owner)
+          }
+          throw error
+        })
         if (!owner()) {
           return null
         }

@@ -225,3 +225,92 @@ it.each(['current', 'same tab', 'storage', 'logout', 'left page', 'pending compl
       dispose()
     }
   })
+
+it.each([
+  'first success', 'recovered', '502', '503', '504', 'persistent', 'forbidden', 'expired', 'rotation',
+  'storage', 'logout', 'new intent', 'left', 'retry storage', 'retry logout', 'retry left', 'retry new intent', 'retry expired',
+])('recovers only the current form login profile (%s)', async mode => {
+  const first = gate(), retry = gate(), next = gate()
+  const auth = useAuthStore()
+  const reads: string[] = []
+  let submits = 0
+  client.defaults.adapter = async config => {
+    if (config.url === '/auth/options') return ok(config, { oidc_enabled: false })
+    if (config.url === '/auth/login') {
+      submits++
+      return ok(config, { token: 'fixture-a', user: alice })
+    }
+    if (config.url === '/auth/dev-login') {
+      await next.wait
+      return ok(config, { token: 'fixture-b' })
+    }
+    if (config.url !== '/auth/me') throw new Error('unexpected request')
+    if (config.headers.Authorization === 'Bearer fixture-b') return ok(config, { ...alice, id: 2 })
+    reads.push(config.headers.Authorization === 'Bearer fixture-a2' ? 'rotated' : 'initial')
+    if (reads.length === 1) await first.wait
+    else await retry.wait
+    if (mode === 'expired' || (mode === 'retry expired' && reads.length === 2)) throw denied(config)
+    if (mode === 'persistent' || (reads.length === 1 && mode !== 'first success')) {
+      throw Object.assign(new Error('profile'), { config, response: { status: mode === 'forbidden' ? 403 : Number(mode) || 500 } })
+    }
+    return ok(config, alice)
+  }
+  const component = { template: '<div />' }
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/login', name: 'Login', meta: { public: true }, component: LoginView },
+    { path: '/usage/team', name: 'UsageTeam', component },
+    { path: '/other', name: 'Other', meta: { public: true }, component },
+  ] })
+  const dispose = installAuthNavigationGuards(router)
+  await router.push('/login?redirect=/usage/team')
+  const view = mount(RouterView, { global: { plugins: [pinia, router] } })
+  try {
+    await flushPromises()
+    await view.get('input#username').setValue('alice')
+    await view.get('input#password').setValue('test-password')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    expect(reads).toEqual(['initial'])
+    if (mode.startsWith('retry ')) {
+      first.release()
+      await flushPromises()
+      expect(reads).toHaveLength(2)
+    }
+    if (mode.endsWith('storage')) externalLogin()
+    if (mode.endsWith('logout')) auth.logout()
+    if (mode.endsWith('left')) await router.push('/other')
+    if (mode === 'rotation') rotateBrowserSession(readBrowserSession().generation, {
+      accessToken: 'fixture-a2', refreshToken: 'refresh-a2',
+    })
+    const newer = mode.endsWith('new intent') ? auth.devLogin() : null
+    const before = readBrowserSession()
+    first.release()
+    retry.release()
+    await flushPromises()
+    await flushPromises()
+    const recovered = ['recovered', '502', '503', '504', 'rotation'].includes(mode)
+    const success = mode === 'first success' || recovered
+    const retried = mode.startsWith('retry ') || mode === 'persistent' || recovered
+    expect(submits).toBe(1)
+    expect(reads).toHaveLength(retried ? 2 : 1)
+    if (mode === 'rotation') expect(reads[1]).toBe('rotated')
+    expect(router.currentRoute.value.name).toBe(success ? 'UsageTeam' : mode.endsWith('left') ? 'Other' : 'Login')
+    expect(expired).toHaveBeenCalledTimes(mode.endsWith('expired') ? 1 : 0)
+    if (mode.endsWith('expired')) expect(readBrowserSession().accessToken).toBeNull()
+    else expect(readBrowserSession()).toEqual(before)
+    expect(view.find('.el-alert--error').exists()).toBe(['persistent', 'forbidden'].includes(mode))
+    if (mode === 'persistent') expect(view.text()).toContain('profile')
+    if (success) expect(auth.user).toEqual(alice)
+    if (newer) {
+      expect(auth.user).toBeNull()
+      next.release()
+      await expect(newer).resolves.toMatchObject({ id: 2 })
+    }
+  } finally {
+    first.release()
+    retry.release()
+    next.release()
+    view.unmount()
+    dispose()
+  }
+})

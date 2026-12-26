@@ -271,6 +271,11 @@ The browser owns one generation-aware session:
   completion belongs to the session and login navigation that began loading
   the sign-in options. Leaving that navigation or changing sessions while
   waiting for options prevents the old handoff and its redirect.
+- After a successful login form submission, the current session may retry
+  the profile GET once on HTTP 500, 502, 503 or 504. The login POST is
+  never repeated. The form follows the safe redirect only after a verified
+  profile. If the session remains current but the profile is unavailable,
+  the page suggests reloading. Other identity reads keep their own policy.
 - A protected route may render only after the still-current identity/role
   result permits it. Administrator routes fail closed until the role is known.
 

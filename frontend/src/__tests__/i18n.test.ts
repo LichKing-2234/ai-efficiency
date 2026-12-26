@@ -250,8 +250,8 @@ describe('i18n locale loading', () => {
       ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2265)
-    expect(chineseKeys).toHaveLength(2265)
+    expect(englishKeys).toHaveLength(2266)
+    expect(chineseKeys).toHaveLength(2266)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
     expect(englishKeys).toContain('usageDashboard.statsPending')
@@ -274,6 +274,8 @@ describe('i18n locale loading', () => {
     expect(englishKeys).toContain('user.ccSwitchSecretHint')
     expect(englishKeys).toContain('user.manualConfigEnvHint')
     expect(englishKeys).toContain('user.ccSwitchTutorialTitle')
+    expect(englishKeys).toContain('auth.profileLoadFailed')
+    expect(chineseKeys).toContain('auth.profileLoadFailed')
     expect(englishKeys).toContain('auth.oidcLoginRetry')
     expect(chineseKeys).toContain('auth.oidcLoginRetry')
     expect(chineseKeys).toContain('user.ccSwitchStep2')
