@@ -758,7 +758,8 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
         redacted = one(events, "redacted")
         require(redacted == events[-2] and redacted["status"] == 0
                 and canonical(redacted["data"]) == canonical(a.entry_data(events))
-                and db[1]["seq"] < direct[2]["seq"] < direct[3]["seq"] < navigation["seq"], "wrong-entry-redaction")
+                and db[1]["seq"] < direct[2]["seq"] < direct[3]["seq"]
+                < responses[direct[3]["seq"]]["seq"] < context["seq"], "wrong-entry-redaction")
     if n == 11:
         require(all(r["input_type"] in ("focusin", "focusout") for r in rows(events, "dom")),
                 "unexpected-cold-interaction")
@@ -766,7 +767,14 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
         require(all(doc in stage and frame in stage for doc, frame, stage in
                     zip(docs[1:], frames[1:], actions["enter"])), "wrong-switched-readback")
     if n == 24:
-        require(all(r in actions["permissions"][0] for r in direct[1:]), "unobserved-permissions")
+        # No await in the permission loop. Browser traffic may overlap
+        # these reads, but its callbacks cannot split this synchronous run.
+        batch = direct[1:]
+        replies = [responses[r["seq"]] for r in batch]
+        require(all(r in actions["permissions"][0] for r in batch)
+                and all(reply["seq"] + 1 + (reply["status"] >= 400) == following["seq"]
+                        for reply, following in zip(replies, batch[1:])),
+                "unobserved-permissions")
     if n == 210:
         refresh = one(events, "refresh")
         reload = actions["reload"][0]
@@ -778,10 +786,17 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
                 < refreshed["seq"] < location["seq"]
                 and refreshed["state"]["address"] == frames[1]["path"] == location["path"] == docs[1]["path"]
                 and requests_refresh_get(browser, frames[1]), "wrong-directory-refresh")
-        require(db[1]["seq"] < direct[2]["seq"] < navigation["seq"] and direct[-2] in actions["notifications"][0]
+        saved = one(events, "put-response")
+        # commit() records the completed PUT, then reads identity (including
+        # principal), configuration and DB before yielding to finish_bodies.
+        require(db[1]["seq"] < direct[2]["seq"] < responses[direct[2]["seq"]]["seq"] < context["seq"]
+                and direct[-2] in actions["notifications"][0]
                 and frames[1] in actions["reload"][0] and docs[1] in actions["reload"][0]
-                and all(r in actions["save"][0] for r in direct[3:5]) and one(events, "put-response")["status"] == 200
-                and same_config(one(events, "put-response")["body"], data[1], readback=True),
+                and all(r in actions["save"][0] for r in direct[3:5])
+                and saved["status"] == 200 and saved["seq"] + 1 == direct[3]["seq"]
+                and responses[direct[3]["seq"]]["seq"] + 2 == direct[4]["seq"]
+                and responses[direct[4]["seq"]]["seq"] + 1 == db[2]["seq"]
+                and same_config(saved["body"], data[1], readback=True),
                 "wrong-directory-save")
     return actions
 

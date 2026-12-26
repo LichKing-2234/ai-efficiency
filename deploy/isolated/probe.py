@@ -26,6 +26,7 @@ INPUTS = Path("/tmp/fixture-inputs")
 SESSIONS = Path("/tmp/synthetic-sessions")
 RECEIPTS = Path("/run/receipts")
 ACTIVE = None
+HTTP_CLOCK = ("service", "response", "upstream", "source-read", "source-upstream")
 PREPARED = __name__ == "__main__" and os.environ.get("AE_ISOLATED_PACKAGES") == "1"
 if PREPARED:
     sys.path.insert(0, "/opt/ae-python")
@@ -134,6 +135,7 @@ class Capture:
     def __init__(self, file, probe):
         self.file = file
         self.probe = probe
+        self.timed = PREPARED and probe != "setup-login" and os.environ["AE_ISOLATED_SLOT"] == "promoted"
         self.seq = 0
         self.first_error = None
         self.started = time.monotonic_ns()
@@ -144,6 +146,9 @@ class Capture:
         if event == "error" and self.first_error is None:
             self.first_error = self.seq
         row = dict(event=event, seq=self.seq, us=(time.monotonic_ns() - self.started) // 1000, **data)
+        # Same guest wall clock as Audit.mark. The monotonic offset has no shared epoch.
+        if self.timed and event in HTTP_CLOCK:
+            row["at_ns"] = time.time_ns()
         raw = encode(row) + b"\n"
         check(self.file.tell() + len(raw) <= 8 * 1024 * 1024)
         self.file.write(raw)
@@ -636,7 +641,7 @@ def execute(command, key, driver=None):
         event("begin", probe=command, key=key, dataset=CATALOG.key, at_ns=time.time_ns())
         try:
             if command in ("browser.save", "browser.source"):
-                check(os.environ["AE_ISOLATED_SLOT"] == "candidate")
+                check(slot == "candidate")
                 (RECEIPTS / command).touch(exist_ok=False)
             if command == "setup-login":
                 (RECEIPTS / command).touch(exist_ok=False)

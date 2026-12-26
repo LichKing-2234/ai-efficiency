@@ -1,11 +1,14 @@
 """One promoted ingress prefix, split at the existing read-only fixture samples."""
 import hashlib
-from collections import Counter
+from collections import Counter, defaultdict
+from heapq import heappop, heappush
 
 from delivery.common import canonical, decode, digest, fields, require
 from delivery.flow import frame
 
 from . import probe, relay
+from .browser import deployed_asset
+from .evidence import check_http_clock
 from .resources import script
 
 
@@ -44,8 +47,10 @@ def projection(data, site, database, started):
 def exchanges(lines, start, end):
     """Account for every opened exchange including overlapping requests and failed responses."""
     pending, closed = {}, []
+    offset, previous = -1, start
     for cursor, item in lines:
-        require(start <= item["at_ns"] <= end, "wrong-site-interval")
+        require(type(item["at_ns"]) is int and previous <= item["at_ns"] <= end, "wrong-site-interval")
+        previous = item["at_ns"]
         if item["event"] == "receive":
             fields(item, "event at_ns method target")
             target = item["target"]
@@ -65,6 +70,8 @@ def exchanges(lines, start, end):
                 require(type(reply["status"]) is type(reply["size"]) is int and reply["size"] >= 0
                         and 200 <= reply["status"] <= 599, "wrong-site-response")
             closed.append((rid, request, reply))
+        require(type(cursor) is int and cursor > offset, "wrong-site-offset")
+        offset = cursor
     require(not pending, "pending-site-response")
     return sorted(closed)
 
@@ -86,13 +93,42 @@ def startup(lines, site, end):
             "wrong-site-setup")
 
 
+def _assign(calls, receipts, *, reverse=False):
+    """Merge two ordered logs. No receive can skip the earliest outstanding response."""
+    if reverse:
+        calls = [((-end[0], -end[1]), (-start[0], -start[1]), token, size, rid)
+                 for start, end, token, size, rid in calls]
+        receipts = [(-stamp, token, size, offset) for stamp, token, size, offset in reversed(receipts)]
+    openings = sorted(calls, reverse=True)
+    deadlines = sorted(((end, rid) for _, end, _, _, rid in calls), reverse=True)
+    ready, paired = defaultdict(list), {}
+    for stamp, token, size, offset in receipts:
+        while deadlines and deadlines[-1][1] in paired:
+            deadlines.pop()
+        limit = deadlines[-1][0]
+        require(stamp <= limit[0], "wrong-site-receive")
+        # Sequence breaks a clock tie within the probe, byte order within
+        # the journal. A later call cannot open across an unmatched end.
+        while openings and openings[-1][0][0] <= stamp and openings[-1][0] < limit:
+            _, end, key, wanted, rid = openings.pop()
+            heappush(ready[key, wanted], (end, rid))
+        # Take the earliest closing compatible interval. An overlapping
+        # browser call can take a later receipt, never the converse if its
+        # window would expire. Direct calls run synchronously inside any
+        # overlapping browser interval and can also require a raw size.
+        choices = [ready[token, k] for k in (None, size) if ready[token, k]]
+        require(choices, "wrong-site-receive")
+        _, rid = heappop(min(choices, key=lambda q: q[0]))
+        paired[rid] = offset
+    return paired
+
+
 def link(lines, events, start, end):
-    # Direct calls are serial. The browser may issue concurrent GETs, so
-    # compare those as a multiset, without imposing a response FIFO.
+    check_http_clock(events)
     began, ended = events[0]["at_ns"], events[-1]["at_ns"]
     require(type(began) is type(ended) is int and start <= began <= ended <= end, "wrong-site-time")
     actual = []
-    for _, request, reply in exchanges(lines, began, end):
+    for offset, request, reply in exchanges(lines, began, end):
         require(request["at_ns"] <= ended and request["method"] == "GET" and reply is not None,
                 "unconfirmed-site-exchange")
         target = request["target"]
@@ -104,40 +140,65 @@ def link(lines, events, start, end):
             body = [reply["size"], digest(reply["sha"])]
         else:
             require(reply["encoding"] is reply["sha"] is None, "wrong-site-response")
-        actual.append(canonical([target, reply["status"], body]))
-    replies = {e["request"]: e for e in events if e["event"] == "response"}
-    bodies = {e["request"]: e for e in events if e["event"] == "body"}
-    leading, page, inline, trailing = [], [], [], []
-    phase = leading
-    for r in events:
-        if r["event"] == "context":
-            phase = page
-        elif r["event"] == "closed":
-            phase = trailing
+            # The browser requires a nonempty document or JS body. Its
+            # decoded length need not equal the encoded ingress length.
+            require(not deployed_asset(target[0]) or reply["size"] > 0, "empty-site-asset")
+        token = canonical([target, reply["status"], body])
+        actual.append((request["at_ns"], token, reply["size"], offset))
+
+    calls, direct = [], set()
+    linked = defaultdict(dict)
+    for i, e in enumerate(events, 1):
+        kind = e["event"]
+        if kind in ("response", "source-read", "source-upstream", "upstream", "body"):
+            rid = e["request"]
+            require(type(rid) is int and 0 < rid < i and events[rid-1]["event"] == "service"
+                    and kind not in linked[rid], "wrong-site-response")
+            linked[rid][kind] = (i, e)
+    for rid, r in enumerate(events, 1):
         if r["event"] != "service" or r["channel"] == "relay":
             continue
         require(r["method"] == "GET", "site-write-attempt")
+        parts = linked[rid]
+        require(r["seq"] == rid and "response" in parts, "unconfirmed-site-exchange")
+        finish, reply = parts["response"]
+        begin = (r["at_ns"], rid)
+        size = None
         if r["channel"] == "api":
+            require(finish == rid + 1, "wrong-site-read-order")
+            direct.add(rid)
             target = relay.route(r["path"])
+            size = reply.get("size")
+            sample = reply
         else:
+            require(r["channel"] == "browser", "wrong-site-route")
             target = relay.route(r["path"] + "?" + r.get("document", r["query"]), r["query_keys"])
-        reply = replies[r["seq"]]
+            require(("source-read" in parts) == ("source-upstream" in parts)
+                    and not ("upstream" in parts and "source-upstream" in parts), "wrong-site-response")
+            if "source-read" in parts:
+                i, marker = parts["source-read"]
+                begin = (marker["at_ns"], i)
+            # The ingress forwarded the original upstream, not a later
+            # release, injected failure, or transformed browser payload.
+            origin = parts.get("upstream") or parts.get("source-upstream")
+            if origin:
+                require(begin[1] < origin[0] < finish, "wrong-site-response")
+                finish, reply = origin
+                sample = reply
+            else:
+                sample = parts.get("body", (None, None))[1]
         body = None
         if target[0] in relay.TRACKED:
-            sample = reply if r["channel"] == "api" else bodies[r["seq"]]
+            require(sample is not None, "unconfirmed-site-exchange")
             body = [sample["size"], sample["sha"]]
         token = canonical([target, reply["status"], body])
-        phase.append(token)
-        if phase is page and r["channel"] == "api":
-            inline.append(token)
-    split = len(leading) + len(page)
-    middle = actual[len(leading):split]
-    require(leading and actual[:len(leading)] == leading and actual[split:] == trailing
-            and Counter(middle) == Counter(page), "unmatched-site-ingress")
-    # Permission checks run with a live page. A browser GET cannot stand
-    # in for a missing direct call, even when it hits the same endpoint.
-    remaining = iter(middle)
-    require(all(token in remaining for token in inline), "wrong-site-read-order")
+        calls.append((begin, (reply["at_ns"], finish), token, size, rid))
+    require(direct and Counter(c[2] for c in calls) == Counter(r[1] for r in actual), "unmatched-site-ingress")
+    first = _assign(calls, actual)
+    # The two sweeps give the earliest and latest possible synchronous
+    # assignments. Equivalent browser permutations do not matter.
+    last = _assign(calls, actual, reverse=True)
+    require(all(first[rid] == last[rid] for rid in direct), "ambiguous-site-ingress")
 
 
 class Window:

@@ -686,6 +686,7 @@ class Observed(unit.Offline):
             actions.driver_exit({"driver-exit": fact}, "isolated", *entry, KEY)
 
     def test_driver_compaction_preserves_literal_commas_and_debug_expressions(self):
+        self.assertEqual(actions._compact_driver('a = "# in a string"  # inline\n'), 'a="# in a string"\n')
         source = 'x, y = "a, b", """c, d\ne, f"""\nvalue = f"{(x, y)=}"\nvalid = x != "x == y" and y == "a = b"\n'
         self.assertEqual(actions._compact_driver(source),
                          'x,y="a, b","""c, d\ne, f"""\nvalue = f"{(x, y)=}"\nvalid=x!="x == y" and y=="a = b"\n')
@@ -699,6 +700,48 @@ class Observed(unit.Offline):
         for n in (1, 2, 11, 12, 24, 210):
             with self.subTest(n=n):
                 self.assertEqual(Stream(n).check()["checkpoints"], 1)
+
+    def test_synchronous_reads_cannot_cross_context_or_save_receipt(self):
+        def move(s, group, before):
+            times = [e["us"] for e in s.rows]
+            for part in group:
+                s.rows.remove(part)
+                s.rows.insert(s.rows.index(before), part)
+            indices = {e["seq"]: i for i, e in enumerate(s.rows, 1)}
+            for i, (e, us) in enumerate(zip(s.rows, times), 1):
+                e.update(seq=i, us=us)
+                if "request" in e:
+                    e["request"] = indices[e["request"]]
+            s.reanchor()
+
+        for n, path, reason in ((2, a.VERSION, "wrong-entry-redaction"), (2, a.READY, "wrong-entry-redaction"),
+                                (210, a.NOTIFY, "wrong-directory-save")):
+            s = Stream(n)
+            request = next(e for e in s.rows if e.get("path") == path)
+            move(s, [s.row("context")], request)
+            with self.subTest(path=path), self.assertRaisesRegex(Blocked, reason):
+                s.check()
+        for stage in ("intent", "put-response"):
+            s = Stream(210)
+            second = [e for e in s.rows if e.get("channel") == "api" and e["path"] == a.ME][1]
+            i = s.rows.index(second)
+            move(s, s.rows[i:i+3], s.row(stage))
+            with self.subTest(stage=stage), self.assertRaisesRegex(Blocked, "wrong-directory-save"):
+                s.check()
+        # PUT body handling can finish on either side of the synchronous
+        # identity/config/DB group, but never inside it.
+        for phase in ("after", "inside"):
+            s = Stream(210)
+            put = next(e for e in s.rows if e.get("method") == "PUT")
+            body = next(e for e in s.rows if e["event"] == "body" and e["request"] == put["seq"])
+            marker = (next(e for e in s.rows if e.get("point") == "after-save") if phase == "after" else
+                      [e for e in s.rows if e.get("channel") == "api" and e["path"] == a.CONFIGS][1])
+            move(s, [body], marker)
+            if phase == "after":
+                s.check()
+            else:
+                with self.assertRaisesRegex(Blocked, "wrong-directory-save"):
+                    s.check()
 
     def test_multiple_lengths_orders_adaptations_and_retry(self):
         for n in (13, 16, 17, 20, 23, 30, 34, 35, 47, 48, 209):

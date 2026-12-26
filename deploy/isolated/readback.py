@@ -47,7 +47,8 @@ def read_one(station, instance, database, case, step, probe, params, *, collect=
         window.boundary(station, holder, key, "after", collect=collect,
                         events=[decode(line) for line in raw.splitlines()])
     driver_exit(facts, holder, probe, params, key, prefix)
-    counts = check_capture(raw, key, probe, params, result, site=ctx.site["local"]["name"])
+    counts = check_capture(raw, key, probe, params, result, site=ctx.site["local"]["name"],
+                           promoted=phase == "inspect-promotion")
     require("failure" not in result and counts == facts.get(prefix + "counts")
             and counts["unconfirmed"] == counts["put"] == 0
             and (audited or facts.get(prefix + "before") == facts.get(prefix + "after") == database),

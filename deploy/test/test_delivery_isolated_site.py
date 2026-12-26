@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_intake as supplied
-from test_delivery_isolated_business import synthetic_entry, synthetic_packet
+from test_delivery_isolated_business import definition, synthetic_entry, synthetic_packet
 from test_delivery_isolated_observations import Stream, VERSION, raw, settings
 from test_delivery_isolated_prepare import temporary
 from delivery import assurance, peers, workflow
@@ -18,7 +18,7 @@ from delivery.common import Blocked, canonical, decode, fingerprint, sha256
 from delivery.field_port import FieldJob
 from delivery.flow import frame, wire
 from delivery.private_order import suite_for
-from isolated import actions, business, field, formal, policy, preparation, probe, promotion, readback, relay
+from isolated import actions, business, evidence, field, formal, policy, preparation, probe, promotion, readback, relay
 from isolated import scenarios, site_check, site_effects, site_probe, site_window, store
 
 
@@ -144,21 +144,38 @@ class Guest:
         rows[0]["at_ns"] = time.time_ns()
         replies = {r["request"]: r for r in rows if r["event"] == "response"}
         bodies = {r["request"]: r for r in rows if r["event"] == "body"}
+        assets = {r["request"]: r for r in rows if r["event"] == "asset"}
         requests = [r for r in rows if r["event"] == "service" and r["channel"] != "relay"]
         if self.change.get("swapped"):
             requests[:2] = reversed(requests[:2])
-        for r in requests:
+        issued = iter(requests)
+        for row in rows:
+            if row["event"] in ("service", "response", "source-read", "upstream", "source-upstream"):
+                row["at_ns"] = time.time_ns()
+            if row["event"] != "service" or row["channel"] == "relay":
+                continue
+            r = next(issued)
             target = r["path"]
             reply = replies[r["seq"]]
             if r["channel"] == "browser":
                 target += "?" + r.get("document", r["query"])
-            fact = response(reply["status"])
+            fact = response(reply["status"], reply.get("size", 0))
+            if r["seq"] in assets:
+                fact["size"] = assets[r["seq"]]["size"] + 1
+                if self.change.get("empty_asset") and r["path"].endswith(".js"):
+                    fact["size"] = 0
             if urlsplit(target).path in relay.TRACKED:
                 content = bodies.get(r["seq"], reply)
                 fact.update(size=content["size"], sha=content["sha"])
                 if self.change.get("conflict"):
                     fact["sha"] = fingerprint("unrelated")
             self.call(r["method"], target, fact)
+        if self.change.get("early"):
+            first = next(r for r in requests if r["channel"] == "browser")
+            # Preserve seq, all counts, the two wall bounds and the actual
+            # ingress bytes. Move just the last API reply and page opening.
+            last = requests[requests.index(first)-1]
+            replies[last["seq"]]["at_ns"] = first["at_ns"] = replies[first["seq"]]["at_ns"]
         if self.change.get("write"):
             assert not self.audit_log.allows("PUT", relay.SAVE, b"")
         if self.change.get("missing"):
@@ -543,7 +560,8 @@ class Site(unit.Offline):
 
     def test_missing_ack_and_unchanged_counts_do_not_prove_read_only(self):
         for change, reason in (("write", "site-write-attempt"), ("missing", "pending-site-response"),
-                               ("extra", "unmatched-site-ingress"), ("swapped", "unmatched-site-ingress"),
+                               ("extra", "unmatched-site-ingress"), ("swapped", "wrong-site-receive"),
+                               ("early", "wrong-site-receive"), ("empty_asset", "empty-site-asset"),
                                ("conflict", "unmatched-site-ingress"), ("source_change", "changed-site-projection"),
                                ("notice_change", "changed-site-projection"), ("config_change", "changed-site-projection")):
             with self.subTest(change):
@@ -647,6 +665,8 @@ class Ingress(unit.Offline):
                dict(event="context"), dict(service(5, "/page"), **browser), dict(service(6, "/script"), **browser),
                dict(event="response", request=6, status=200), dict(event="response", request=5, status=200),
                dict(event="closed"), dict(event="end", at_ns=25)]
+        for i, stamp in ((1, 2), (2, 3), (4, 3), (5, 4), (6, 6), (7, 7)):
+            log[i]["at_ns"] = stamp
 
         def receive(n, path):
             return n, dict(event="receive", at_ns=n, method="GET", target=relay.route(path))
@@ -663,6 +683,251 @@ class Ingress(unit.Offline):
             mutated[i][1][k] = value
             with self.subTest(i=i, k=k), self.assertRaises(Blocked):
                 site_window.link(mutated, log, 0, 30)
+
+    @staticmethod
+    def intervals(page, arrivals, *, after=True):
+        """Use independent clocks and real byte positions. Completion bookkeeping may lag even end."""
+        events, lines = [], []
+
+        def emit(kind, **data):
+            events.append(dict(seq=len(events)+1, event=kind, **data))
+            return len(events)
+
+        def request(channel, target, at):
+            extra = dict(query="", query_keys=[]) if channel == "browser" else {}
+            return emit("service", method="GET", path=target, channel=channel, at_ns=at, **extra)
+
+        def append(kind, at, **data):
+            offset = lines[-1][0] + len(wire(lines[-1][1])) if lines else 0
+            lines.append((offset, dict(event=kind, at_ns=at, **data)))
+            return offset
+
+        emit("begin", at_ns=1)
+        emit("response", request=request("api", probe.ME, 2), status=200, at_ns=8)
+        emit("context")
+        emit("navigate")
+        pending = []
+        for channel, path, begin, finish in page:
+            rid = request(channel, path, begin)
+            if channel == "api":
+                emit("response", request=rid, status=200, at_ns=finish)
+            else:
+                pending.append((finish, rid))
+        emit("resume", point="complete")
+        for finish, rid in sorted(pending):
+            emit("response", request=rid, status=200, at_ns=finish)
+            path = events[rid-1]["path"]
+            if path == "/settings" or path.endswith(".js"):
+                emit("asset", request=rid, path=path, size=31, sha=sha256(b"x"*31))
+        emit("closed")
+        traffic = [(4, probe.ME), *arrivals]
+        if after:
+            emit("response", request=request("api", probe.ME, 40), status=200, at_ns=44)
+            traffic.append((41, probe.ME))
+        emit("end", at_ns=45)
+        offsets = [append("receive", at, method="GET", target=relay.route(path)) for at, path in traffic]
+        for offset in reversed(offsets):
+            append("complete", 46, request=offset, reply=response())
+        return lines, events
+
+    def test_each_receipt_belongs_to_its_call_even_on_both_sides_of_a_page(self):
+        # Moving the complete pair before /me returns preserves order, payloads and multiplicities.
+        page = [("browser", probe.ME, 12, 25)]
+        lines, log = self.intervals(page, [(5, probe.ME)], after=False)
+        for _, complete in lines[2:]:
+            complete["at_ns"] = 6
+        with self.assertRaisesRegex(Blocked, "wrong-site-receive"):
+            site_window.link(lines, log, 0, 46)
+        for at in (12, 25):
+            site_window.link(*self.intervals(page, [(at, probe.ME)]), 0, 46)
+        lines, log = self.intervals(page, [(20, probe.ME)])
+        for i, stamp in ((0, 1), (0, 9), (1, 11), (1, 26), (2, 39), (2, 45)):
+            changed = deepcopy(lines)
+            changed[i][1]["at_ns"] = stamp
+            with self.subTest(i=i, stamp=stamp), self.assertRaisesRegex(Blocked, "wrong-site-receive"):
+                site_window.link(changed, log, 0, 46)
+        for stamp in (None, True, 7, 26):
+            changed = deepcopy(log)
+            call = next(r for r in changed if r.get("channel") == "browser")
+            if stamp is None:
+                del call["at_ns"]
+            else:
+                call["at_ns"] = stamp
+            with self.subTest(stamp=stamp), self.assertRaisesRegex(Blocked, "wrong-site-clock"):
+                site_window.link(lines, changed, 0, 46)
+
+    def test_simultaneous_page_calls_need_one_matching_not_fifo_or_per_call_existence(self):
+        page = [("browser", "/page", 10, 31), ("browser", "/page", 11, 17),
+                ("browser", "/page", 11, 17)]
+        site_window.link(*self.intervals(page, [(t, "/page") for t in (11, 11, 31)]), 0, 46)
+        with self.assertRaisesRegex(Blocked, "wrong-site-receive"):
+            site_window.link(*self.intervals(page, [(t, "/page") for t in (11, 18, 31)]), 0, 46)
+
+    def test_inline_api_and_page_matching_share_one_order_including_ties(self):
+        shared, other = probe.NOTIFY, probe.ME
+        calls = [("browser", shared, 10, 32), ("api", other, 15, 19), ("api", shared, 19, 21)]
+        # At the same instant only the last of two matching receipts can be the second direct call.
+        for stamps in ((19, 19, 19), (11, 16, 21), (16, 19, 30)):
+            paths = (shared, other, shared) if stamps[-1] <= 21 else (other, shared, shared)
+            site_window.link(*self.intervals(calls, list(zip(stamps, paths))), 0, 46)
+        for traffic in ([(12, shared), (19, other), (30, shared)],
+                        [(19, shared), (19, other), (30, shared)]):
+            with self.subTest(traffic=traffic), self.assertRaises(Blocked):
+                site_window.link(*self.intervals(calls, traffic), 0, 46)
+
+    def test_an_ambiguous_direct_origin_cannot_be_decided_by_greedy_pairing(self):
+        path = probe.NOTIFY
+        calls = [("browser", path, 10, 30), ("api", path, 15, 20)]
+        lines, log = self.intervals(calls, [(16, path), (17, path)])
+        with self.assertRaisesRegex(Blocked, "ambiguous-site-ingress"):
+            site_window.link(lines, log, 0, 46)
+        # The synchronous client reads raw bytes. Its size selects one of
+        # the receipts even though both times fall inside both intervals.
+        direct = next(r for r in log if r.get("channel") == "api" and r["path"] == path)
+        log[direct["seq"]]["size"] = 7
+        for i in (-2, -3):
+            actual = deepcopy(lines)
+            actual[i][1]["reply"]["size"] = 7
+            site_window.link(actual, log, 0, 46)
+
+    def test_serial_event_order_survives_identical_receive_times_and_delayed_end_records(self):
+        same = probe.NOTIFY
+        lines, log = self.intervals([("api", same, 19, 19), ("browser", same, 19, 19)],
+                                    [(19, same), (19, same)])
+        api, page = [e for e in log if e["event"] == "response"][1:3]
+        direct, browser = lines[-2][1]["reply"], lines[-3][1]["reply"]
+        api["status"] = page["status"] = direct["status"] = browser["status"] = 403
+        site_window.link(lines, log, 0, 46)
+        page["status"] = browser["status"] = 503
+        site_window.link(lines, log, 0, 46)
+        direct["status"], browser["status"] = browser["status"], direct["status"]
+        with self.assertRaisesRegex(Blocked, "wrong-site-receive"):
+            site_window.link(lines, log, 0, 46)
+
+    def test_asset_must_have_wire_bytes_but_compression_can_change_length(self):
+        for path in ("/settings", "/assets/page.js"):
+            lines, log = self.intervals([("browser", path, 15, 19)], [(16, path)])
+            reply = lines[-2][1]["reply"]
+            reply["size"] = 23
+            site_window.link(lines, log, 0, 46)
+            reply["size"] = 0
+            with self.subTest(path=path), self.assertRaisesRegex(Blocked, "empty-site-asset"):
+                site_window.link(lines, log, 0, 46)
+
+    def test_ingress_for_a_held_request_is_bounded_by_its_actual_upstream(self):
+        for source in (False, True):
+            path = probe.CONFIGS
+            lines, log = self.intervals([("browser", path, 10, 30)], [(16, path)], after=False)
+            req = next(r for r in log if r.get("channel") == "browser")["seq"]
+            origin = dict(event="source-upstream" if source else "upstream", request=req, at_ns=20,
+                          status=200, size=5, sha=sha256(b"input"))
+            log[req:req] = ([dict(event="source-read", request=req, at_ns=14)] if source else []) + [origin]
+            for seq, event in enumerate(log, 1):
+                event["seq"] = seq
+            lines[-2][1]["reply"] = response(200, 5, origin["sha"])
+            # A later browser callback cannot extend the dispatch window.
+            for stamp in ((14, 20) if source else (10, 20)):
+                lines[1][1]["at_ns"] = stamp
+                site_window.link(lines, log, 0, 46)
+            for stamp in ((13, 21) if source else (9, 21)):
+                lines[1][1]["at_ns"] = stamp
+                with self.subTest(source=source, at=stamp), self.assertRaisesRegex(Blocked, "wrong-site-receive"):
+                    site_window.link(lines, log, 0, 46)
+            lines[1][1]["at_ns"] = 16
+            other = deepcopy(lines)
+            other[-2][1]["reply"]["sha"] = sha256(b"other")
+            with self.assertRaisesRegex(Blocked, "unmatched-site-ingress"):
+                site_window.link(other, log, 0, 46)
+            if source:
+                for omit in ("source-read", "source-upstream"):
+                    partial = [row for row in log if row["event"] != omit]
+                    with self.assertRaisesRegex(Blocked, "wrong-site-response"):
+                        site_window.link(lines, partial, 0, 46)
+
+    def test_page_get_may_span_the_serial_permission_calls(self):
+        for middle in (False, True):
+            s = Read(24, self.s["local"]["name"], "a"*64, {"notice": 503})
+            q = next(r for r in s.rows if r.get("channel") == "browser" and r["path"] == probe.NOTIFY)
+            reply, error = s.rows[q["seq"]:q["seq"]+2]
+            calls = [r for r in s.rows if r.get("channel") == "api"][1:]
+            times = [r["us"] for r in s.rows]
+            s.rows.remove(q)
+            s.rows.insert(s.rows.index(calls[0]), q)
+            if middle:
+                for row in (reply, error):
+                    s.rows.remove(row)
+                    s.rows.insert(s.rows.index(calls[-1]), row)
+            refs = {r["seq"]: i for i, r in enumerate(s.rows, 1)}
+            for i, (r, t) in enumerate(zip(s.rows, times), 1):
+                r.update(seq=i, us=t)
+                if "request" in r:
+                    r["request"] = refs[r["request"]]
+            s.rows[-1]["first_error"] = s.row("error")["seq"]
+            s.reanchor()
+            if middle:
+                with self.assertRaisesRegex(Blocked, "unobserved-permissions"):
+                    s.check()
+            else:
+                s.check()
+
+    def test_promoted_receipt_uses_the_event_clock_and_preserves_the_raw_record(self):
+        for slot in ("promoted", "candidate", "red"):
+            with self.subTest(slot=slot), patch.dict(os.environ, AE_ISOLATED_SLOT=slot), \
+                    patch.object(probe, "PREPARED", True), patch.object(os, "fsync"), \
+                    patch.object(probe.time, "time_ns", side_effect=[9000, 9004]), \
+                    patch.object(probe.time, "monotonic_ns", side_effect=[90, 100090, 101090]):
+                out = BytesIO()
+                out.fileno = lambda: 7
+                capture = probe.Capture(out, "browser.entry")
+                capture.record("service", channel="api", path=probe.ME, method="GET")
+                capture.record("response", request=1, status=200)
+                rows = list(map(decode, out.getvalue().splitlines()))
+                self.assertEqual(rows, capture.entries)
+                self.assertEqual([r["us"] for r in rows], [100, 101])
+                self.assertEqual([r.get("at_ns") for r in rows], [9000, 9004] if slot == "promoted" else [None, None])
+
+    def test_numbered_slot_requires_its_own_clock_format(self):
+        s = Read(24, self.s["local"]["name"], "a"*64, {"notice": 403})
+
+        def checked(promoted):
+            return evidence.check_capture(raw(s.rows), s.key, s.probe, s.p, s.result, site=s.site, promoted=promoted)
+
+        counts = checked(False)
+        with self.assertRaisesRegex(Blocked, "wrong-site-clock"):
+            checked(True)
+        for row in s.rows:
+            if row["event"] in ("service", "response"):
+                row["at_ns"] = 20
+        self.assertEqual(checked(True), counts)
+        with self.assertRaisesRegex(Blocked, "wrong-site-clock"):
+            checked(False)
+        del s.row("response")["at_ns"]
+        with self.assertRaisesRegex(Blocked, "wrong-site-clock"):
+            checked(True)
+
+    def test_page_notification_facts_do_not_prove_or_replace_the_five_direct_denials(self):
+        d = definition(24)
+        packet = synthetic_packet(d)
+        anchor = business.expectation(definition=d, predicates=packet)
+        projections = {}
+        for status, direct in ((403, 403), (500, 403), (200, 403), (403, 500)):
+            s = Read(24, self.s["local"]["name"], "a"*64, {"notice": status})
+            if direct != 403:
+                q = next(r for r in s.rows if r.get("channel") == "api" and r["path"] == probe.NOTIFY)
+                reply, error = s.rows[q["seq"]:q["seq"]+2]
+                reply.update(status=direct, **probe.body_fact(probe.NOTIFY, canonical(dict(code=direct))))
+                error.update(status=direct)
+                s.reanchor()
+            proof = business.judge(definition=d, predicates=packet, frozen=anchor, raw=raw(s.rows),
+                                   key=s.key, result=s.result, site=s.site)
+            self.assertEqual(proof["values"]["browser"][0][-2:], [status, None])
+            self.assertEqual(proof["checks"]["deny.no-browser-data"], status >= 400)
+            self.assertEqual(proof["checks"]["deny/notifications"], direct)
+            self.assertEqual("deny/notifications" in proof["confirmed_differences"], direct != 403)
+            self.assertEqual(site_effects.traffic(s.rows, 24, proof["values"])["permissions"],
+                             status >= 400 and direct == 403)
+            projections[status, direct] = proof["projection"]
+        self.assertNotEqual(projections[403, 403], projections[500, 403])
 
     def test_effect_scope_and_wire_drivers(self):
         with self.assertRaisesRegex(Blocked, "missing-site-ingress"):

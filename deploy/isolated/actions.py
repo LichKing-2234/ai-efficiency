@@ -84,11 +84,13 @@ def _compact_driver(source, omit=()):
                for i in range(n.lineno+1, n.end_lineno+1)}
     # Only implicit continuations can lose their entire indentation.
     # Blank lines and line comments also emit NL outside a statement.
-    continued, trim = set(), {}
+    continued, trim, comments = set(), {}, {}
     formatted = {n.lineno for n in ast.walk(tree) if isinstance(n, ast.JoinedStr)}
     for t in tokenize.generate_tokens(StringIO(source).readline):
         if t.type == tokenize.NL and t.line.strip() and not t.line.lstrip().startswith("#"):
             continued.add(t.end[0]+1)
+        if t.type == tokenize.COMMENT and t.start[0] not in formatted:
+            comments[t.start[0]] = t.start[1]
         # Only token boundaries. A dot following a number may need its
         # space. Leave literal lines and f-string debug expressions intact.
         if t.type == tokenize.OP and t.string not in (".", "...") and t.end[0] not in formatted:
@@ -96,12 +98,14 @@ def _compact_driver(source, omit=()):
     lines = source.splitlines(keepends=True)
     for i, line in enumerate(lines, 1):
         if i not in literal:
+            if i in comments:
+                line = line[:comments[i]].rstrip(" ") + "\n"
             for start, end in reversed(trim.get(i, ())):
                 prefix = line[:start]
                 line = (prefix.rstrip(" ") if prefix.strip() else prefix)+line[start:end]+line[end:].lstrip(" ")
             code = line.lstrip(" ")
             indent = 0 if i in continued else (len(line)-len(code))//4
-            lines[i-1] = "\n" if code.startswith("#") else " "*indent+code
+            lines[i-1] = " "*indent+code
     compact = "".join(lines)
     require(ast.dump(ast.parse(compact)) == ast.dump(tree), "changed-numbered-driver")
     return compact
@@ -468,8 +472,9 @@ class Station:
         self.facts.save(prefix + "response", fields(result, "vector trace", "failure"))
         raw = self.capture(holder, key)
         self.facts.save(prefix + "events", raw)
-        self.facts.save(prefix + "counts", check_capture(raw, key, probe, params, result,
-                                                         site=self.s["local"]["name"]))
+        counts = check_capture(raw, key, probe, params, result, site=self.s["local"]["name"],
+                               promoted=self.s.get("slot") == "promoted")
+        self.facts.save(prefix + "counts", counts)
 
     def app(self, instance, proof):
         return resource(self.s, "app", holder=instance["resources"]["probe"]["id"], verified=proof)

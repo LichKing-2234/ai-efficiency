@@ -576,7 +576,9 @@ def project(events, params, cat):
 def verified_events(definition, raw, key, result, site):
     fields_for(definition=definition)
     require("failure" not in result, "unobserved-business-step")
-    check_capture(raw, key, definition["probe"], definition["parameters"], result, site=site)
+    # Neutral projection consumes either complete wire. The station and
+    # readback bind the required clock format to their actual slot.
+    check_capture(raw, key, definition["probe"], definition["parameters"], result, site=site, promoted=None)
     return [decode(line) for line in raw.splitlines()]
 
 

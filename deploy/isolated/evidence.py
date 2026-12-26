@@ -5,7 +5,7 @@ from delivery.common import Blocked, canonical, decode, digest, fingerprint, req
 
 from .browser import application_path, deployed_asset, permit_put, race_path, tracked_query
 from .matrix import READS, WRITES, parameters
-from .probe import (BASE, CANDIDATES, CONFIGS, LEGACY, ME, NOTIFY, OPTIONS, READY, VERSION, Catalog,
+from .probe import (BASE, CANDIDATES, CONFIGS, HTTP_CLOCK, LEGACY, ME, NOTIFY, OPTIONS, READY, VERSION, Catalog,
                     Directory, body_fact, browser_reply, compact_db, config_data, option_data)
 from .relay import reply_body
 
@@ -764,7 +764,19 @@ def _page(events, browser, responses, path, probe, params, catalog, vector):
                 "missing-page-readback")
 
 
-def check_capture(raw, key, probe, params, result, *, site=None):
+def check_http_clock(events):
+    """Only the promoted numbered wire has a guest clock on every HTTP boundary."""
+    previous = 0
+    for row in events:
+        if row["event"] in HTTP_CLOCK or row["event"] in ("begin", "end"):
+            stamp = row.get("at_ns")
+            require(type(stamp) is int and 0 < stamp >= previous, "wrong-site-clock")
+            previous = stamp
+        else:
+            require("at_ns" not in row, "wrong-site-clock")
+
+
+def check_capture(raw, key, probe, params, result, *, site=None, promoted=False):
     catalog = (Directory if "number" in params else Catalog)(site)
     parameters(probe, params)
     lines = raw.splitlines(keepends=True)
@@ -786,6 +798,17 @@ def check_capture(raw, key, probe, params, result, *, site=None):
     if probe == "browser.race" and site is not None and "failure" not in result:
         require([e.get("index") for e in events if e["event"] == "delivery"] == params["order"],
                 "missing-client-delivery")
+    if "number" in params:
+        # A neutral business reader has no slot. Both collection and readback
+        # know the slot and require its exact format. Keep the original bytes
+        # intact for the independent ingress join and the proof digest.
+        timed = any("at_ns" in row for row in events[1:-1])
+        if promoted is not None and any(row["event"] in HTTP_CLOCK for row in events):
+            require(timed is promoted, "wrong-site-clock")
+        if timed:
+            check_http_clock(events)
+            for row in events[1:-1]:
+                row.pop("at_ns", None)
     _interior(events, probe, params)
     requests, responses = _requests(events, params, result)
     if "number" in params and probe.startswith("browser."):
