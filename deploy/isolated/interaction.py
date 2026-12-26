@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from decimal import Decimal, localcontext
 from graphlib import CycleError, TopologicalSorter
+from itertools import combinations
 from math import floor
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -277,38 +278,210 @@ def hits_match(state):
     return point is None
 
 
-def tree_hits(state, wrapper, peer, children, direct, require):
-    """A point never identifies a node. Apply contains() only to proven tree relations."""
-    signals = state["signals"]
-    positive, missed = {}, set()
-    for i in children | direct | {wrapper, peer}:
-        if type(i) is not int:
-            continue
-        detail = signals["details"][i]
-        points = positive[i] = set()
-        # Replay the JS Number operations here only for point equality.
-        # The separate strict layout and boundary checks use Decimal.
+def text_ranges(whole, nodes, text, precedes, descendants, possible, hits):
+    """Fit trimmed descendant strings into one textContent, without crossing intervals."""
+    # The input is a topological order, not proof of order between different
+    # queries. Two descendants can share characters only by nesting. An
+    # earlier DOM node can enclose a later one, never the other way round.
+    # Propagate necessary lower bounds before trying alternatives. In
+    # particular, a repeated prefix must not cause a search through all
+    # its occurrences just to reject two incompatible words at the end.
+    first = {}
+    for node in nodes:
+        start = max((at if possible(other, node) else at+len(text[other])
+                     for other, at in first.items() if precedes(other, node)), default=0)
+        first[node] = whole.find(text[node], start)
+        if first[node] < 0:
+            return False
+    # Resolve scarce fragments first so ambiguity in an unrelated
+    # repeated run cannot multiply work on a conflicting pair. Search
+    # order never supplies document order, including for aliases.
+    nodes = sorted(nodes, key=lambda n: whole.count(text[n]))
+    placed = {}
+
+    def positions(node):
+        word = text[node]
+        start, limit = first[node], len(whole)
+        for other, (left, right) in placed.items():
+            if precedes(other, node):
+                start = max(start, left)
+                if node in descendants.get(other, ()):
+                    limit = min(limit, right)
+                elif not possible(other, node):
+                    start = max(start, right)
+            elif precedes(node, other):
+                limit = min(limit, left+len(word))
+                if other in descendants.get(node, ()):
+                    start = max(start, right-len(word))
+                elif not possible(node, other):
+                    limit = min(limit, left)
+            elif not hits.get(node, set()).isdisjoint(hits.get(other, ())):
+                # If neither direction of the chain is known, both
+                # directions were possible, so the two strings are equal.
+                start, limit = max(start, left), min(limit, right)
+        while (start := whole.find(word, start, limit)) >= 0:
+            end = start + len(word)
+            for other, (left, right) in placed.items():
+                if end <= left or right <= start:
+                    continue
+                if left <= start and end <= right and possible(other, node):
+                    continue
+                if start <= left and right <= end and possible(node, other):
+                    continue
+                break
+            else:
+                yield start, end
+            start += 1
+
+    # A repeat elsewhere can be legitimate. Do not commit to the first
+    # match or collapse identical nodes. Empty strings consume no text.
+    choices = []
+    while len(placed) < len(nodes):
+        node = nodes[len(placed)]
+        if len(choices) == len(placed):
+            choices.append(positions(node))
+        place = next(choices[-1], None)
+        if place is not None:
+            placed[node] = place
+        elif not placed:
+            return False
+        else:
+            choices.pop()
+            placed.popitem()
+    return True
+
+
+def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier, require):
+    """Join positive samples by exact point, then reconcile their whole ancestor chains."""
+    d = state["signals"]
+    panel = d["panel"]
+    text = {node: row[2] for node, row in readings.items()}
+    descendants = {}
+    positive, missed = {}, {}
+    for i, detail in enumerate(d["details"]):
+        # Only replay JS Number operations for sampling. Strict layout
+        # and boundary checks continue to use the original decimal strings.
+        positive[i], missed[i] = set(), set()
         for point, hit in zip(sampled_points(state, detail, float), [state["surfaces"][i][2], *detail[9][2]]):
-            if hit:
-                points.add(point)
-            elif i == wrapper:
-                missed.add(point)
-    if wrapper is not None:
-        subtree = positive.setdefault(wrapper, set())
-        for n in children:
-            subtree.update(positive.get(n, ()))
+            (positive if hit else missed)[i].add(point)
+    if panel:
+        text[wrapper] = state["selected"]
+        descendants[wrapper] = children.copy()
+        if panel["selection"]:
+            # The selection element may also be a row. No order relative
+            # to the popup is recorded for this query.
+            text["selection"] = panel["selection"]
+            descendants[wrapper].add("selection")
+            earlier["selection"] = {wrapper}
+            if peer is not None:
+                earlier[peer].add("selection")
         for key in ("point", "wheel"):
-            if signals["panel"][key] is not None:
-                subtree.add(tuple(signals["panel"][key]))
-        require(subtree.isdisjoint(missed) and subtree.isdisjoint(positive.get(peer, ())),
-                "conflicting-directory-hit")
-    # Distinct direct children of the same list cannot both contain
-    # the element at the very same point.
-    seen = set()
-    for n in direct:
-        hits = positive.get(n, ())
-        require(seen.isdisjoint(hits), "conflicting-directory-hit")
-        seen.update(hits)
+            if panel[key] is not None:
+                positive.setdefault(wrapper, set()).add(tuple(panel[key]))
+    # ECMAScript trim() removes exactly these characters from the ends.
+    # No separator, folding, normalization or truncation inside a string.
+    trim = "\t\n\v\f\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" + "".join(map(chr, range(8192, 8203)))
+    require(all(s == s.strip(trim) for s in (*text.values(), state["label"], state["errorText"],
+                state["pager"], *state["rows"]) if s is not None), "conflicting-directory-text")
+    owned = {n for n, flag in zip(sequences["members"], panel["rows"] if panel else ()) if flag}
+    outside = set(sequences["members"]) - owned
+    siblings = {n for n in (wrapper, peer) if n is not None}
+    if direct & siblings:
+        direct |= siblings
+    tags = {node: tag for node, (tag, _) in zip(sequences["messages"], d["message_nodes"])}
+
+    def precedes(a, b):
+        # Independent selectors do not acquire an order from the sort.
+        if a not in order or b not in order or order[a] >= order[b]:
+            return False
+        if b not in previous:
+            previous[b] = before(b)
+        return a in previous[b]
+
+    def possible(a, b):
+        # Necessary conditions for a to contain b. No converse from
+        # equal style, equal rectangles, shared captions or a missed hit.
+        if a == b or precedes(b, a) or a in descendants.get(b, ()):
+            return False
+        if (a in text and b in text and text[b] not in text[a]
+                or not missed.get(a, set()).isdisjoint(positive.get(b, ()))):
+            return False
+        inner = descendants.get(wrapper, ())
+        if (a in owned and b in outside or b in direct and (a in direct or a in ports["list"])
+                or a in inner and b in siblings or a == wrapper and b == peer
+                or a == peer and (b in inner or b == wrapper)):
+            return False
+        if a in sequences["following"] and (b in sequences["alerts"] or tags.get(b) in ("INPUT", "TEXTAREA", "BUTTON")):
+            return False
+        suffix = chains.get(a)
+        return not suffix or b not in chains or chains[b][-len(suffix):] == suffix
+
+    while True:
+        span, before, _, order = document_order([], earlier, require)
+        previous = {}
+        changed = False
+        for node, below in descendants.items():
+            more = span({node} | below) - {node}
+            for child in below:
+                more.update(descendants.get(child, ()))
+            if node not in siblings and more & siblings:
+                more.update(siblings)
+            # An ancestor outside a known subtree that reaches into
+            # it contains the whole subtree (possibly as its root).
+            if node in outside and more & owned:
+                more.update(owned)
+            if node in chains:
+                for scope in ports.values():
+                    if node not in scope and more & scope:
+                        more.update(scope)
+            if not more <= below:
+                for child in more - below:
+                    earlier.setdefault(child, set()).add(node)
+                below.update(more)
+                changed = True
+            points = positive.setdefault(node, set())
+            for child in below:
+                points.update(positive.get(child, ()))
+                require(possible(node, child), "conflicting-directory-hit")
+        by_point = {}
+        for node, points in positive.items():
+            require(points.isdisjoint(missed.get(node, ())), "conflicting-directory-hit")
+            for point in points:
+                by_point.setdefault(point, set()).add(node)
+        if panel and panel["point"]:
+            # Only the opening point excludes options and buttons. A
+            # wheel sample is taken on a different element, the scroller.
+            for node in by_point[tuple(panel["point"])]:
+                require(tags.get(node) != "BUTTON" and (node not in chains or d["details"][node][1] != "option"),
+                        "conflicting-directory-hit")
+        if panel and panel["wheel"] and ports["panel"]:
+            for node in (by_point[tuple(panel["wheel"])] & chains.keys()) - ports["panel"]:
+                # The wheel hit belongs to the measured scroller. Any
+                # other containing box without that port is at or above it.
+                below = descendants.setdefault(node, set())
+                for child in ports["panel"] - below:
+                    below.add(child)
+                    earlier.setdefault(child, set()).add(node)
+                    changed = True
+        for group in by_point.values():
+            for a, b in combinations(group, 2):
+                if b in descendants.get(a, ()) or a in descendants.get(b, ()):
+                    continue
+                ab, ba = possible(a, b), possible(b, a)
+                require(ab or ba, "conflicting-directory-hit")
+                if ab != ba:
+                    parent, child = (a, b) if ab else (b, a)
+                    descendants.setdefault(parent, set()).add(child)
+                    earlier.setdefault(child, set()).add(parent)
+                    changed = True
+        if not changed:
+            break
+    for node, below in descendants.items():
+        if node in text:
+            parts = sorted((n for n in below if text.get(n)), key=lambda n: order.get(n, -1))
+            require(text_ranges(text[node], parts, text, precedes, descendants, possible, positive),
+                    "conflicting-directory-text")
+    return span, descendants
 
 
 def selected_members(members, surfaces, selected):
@@ -392,15 +565,9 @@ def directory_rows(state, controls, require):
         require((port is None or panel["owned"] and port[0] == "panel"
                  and port[6] in ("auto", "scroll", "overlay"))
                 and (panel["wheel"] is None or port is not None), "wrong-directory-panel")
-    cursor = 0
-    for n, (name, shown, text, index) in enumerate(members):
+    for n, (name, shown, _, index) in enumerate(members):
         require(name.startswith(prefix), "wrong-directory-members")
         require(not shown or panel and panel["rows"][n], "unowned-directory-member")
-        if panel and panel["rows"][n]:
-            # Owned descendants occur in wrapper text in document order,
-            # even unboxed. Nested elements can share a starting offset.
-            cursor = state["selected"].find(text, cursor)
-            require(cursor >= 0, "conflicting-directory-panel")
         if index is None:
             require(not shown, "unboxed-directory-member")
         else:
@@ -418,7 +585,7 @@ def document_order(queries, earlier, require):
         for left, right in zip(seq, seq[1:]):
             earlier.setdefault(right, set()).add(left)
     try:
-        tuple(TopologicalSorter(earlier).static_order())
+        order = {n: i for i, n in enumerate(TopologicalSorter(earlier).static_order())}
     except CycleError:
         require(False, "conflicting-directory-order")
     later = {}
@@ -439,7 +606,7 @@ def document_order(queries, earlier, require):
         # The proper descendants of one node form a contiguous interval.
         return reach(nodes, earlier) & reach(nodes, later) if len(nodes) > 1 else set(nodes)
 
-    return span, lambda node: reach({node}, earlier), lambda node: reach({node}, later)
+    return span, lambda node: reach({node}, earlier), lambda node: reach({node}, later), order
 
 
 def query_nodes(state, controls, departments, members, groups, require):
@@ -541,7 +708,7 @@ def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, re
             if (row[0] == key and node != first
                     and (type(first) is int or node == peer or row != readings[first])):
                 earlier.setdefault(node, set()).add(first)
-    span, before, after = document_order([ordered, *sequences.values()], earlier, require)
+    span, before, after, _ = document_order([ordered, *sequences.values()], earlier, require)
     siblings = {node for node in (wrapper, peer) if node is not None}
     outside = before(wrapper) if panel else set()
     if peer is not None:
@@ -558,7 +725,7 @@ def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, re
             require(readings[wrapper][2] == state["selected"], "conflicting-directory-tree")
         for child in children:
             require(child not in readings or readings[child][2] in state["selected"], "conflicting-directory-tree")
-    return wrapper, peer, siblings, children, span
+    return wrapper, peer, siblings, children, earlier
 
 
 def directory_tree(state, controls, departments, members, groups, assigned, named, require):
@@ -571,7 +738,7 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
                if named(box[0]) or box[0] == "next" and i not in assigned]
     sequences, readings = query_nodes(state, controls, departments, members, groups, require)
     messages, alerts = sequences["messages"], sequences["alerts"]
-    wrapper, peer, siblings, children, span = picker_bounds(
+    wrapper, peer, siblings, children, earlier = picker_bounds(
         state, controls, ordered, ports["panel"], sequences, readings, require)
 
     # All clips of siblings are identical. Nested boxes may have extra
@@ -590,14 +757,23 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
                 and all(chains[i] and chains[i][0][0] == "list" for i in siblings & boxes),
                 "conflicting-directory-parent")
 
+    span, descendants = tree_hits(state, wrapper, peer, children, direct, chains, ports,
+                                  sequences, readings, earlier, require)
+
     def subtree(nodes):
         inside = span(nodes)
-        if siblings & inside:
-            inside = span(inside | siblings | children)
-        return inside
+        while True:
+            more = set(inside)
+            for node in inside:
+                more.update(descendants.get(node, ()))
+            if siblings & inside:
+                more.update(siblings)
+            if more == inside:
+                return inside
+            inside = span(more)
 
     listing = subtree(ports["list"] | direct)
-    require(not (listing & siblings and direct & children), "conflicting-directory-parent")
+    require(all(not (descendants.get(n, set()) & direct) for n in listing), "conflicting-directory-parent")
     require(listing & boxes == ports["list"] and span(ports["panel"]) & boxes == ports["panel"],
             "conflicting-directory-scrollport")
     # The menu query skips role=option. It cannot skip a named, status
@@ -618,7 +794,6 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
         require(role != "listbox" or d["list"] is not None, "conflicting-directory-message")
         if role != "option" and (has_id or role in ("status", "alert")):
             require(i in notices, "missing-directory-message")
-    tree_hits(state, wrapper, peer, children, direct, require)
 
 
 def directory_hints(state, controls, departments, members, require):

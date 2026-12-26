@@ -63,7 +63,7 @@ def fixture(site, prepared=False):
     return sha256(fixture_sql(site, prepared))
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
 def _compact_driver(source):
     """Fit the numbered driver into one argument without changing literals or source lines."""
     tree = ast.parse(source)
@@ -96,7 +96,7 @@ def probe_source(probe, params):
                     legacy.remove(node.name)
                     lines[node.lineno-1:node.end_lineno] = ["\n"] * (node.end_lineno-node.lineno+1)
             require(not legacy, "missing-legacy-driver")
-            browser = "".join(lines)
+            browser = _compact_driver("".join(lines))
             parts.append(_compact_driver(script("interaction.py")))
         parts.append(browser)
     source = "\n".join(parts)

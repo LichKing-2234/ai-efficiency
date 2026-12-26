@@ -161,10 +161,13 @@ def departments(s, f, ranks):
         key = ui.PICKER+"option-"+s.cat.dept(rank)
         text = s.cat.path(rank)+" "+s.cat.dept(rank)
         f["signals"]["options"].append([key, True, text])
+        top = 20 + 32*len(f["options"])
         f["options"].append(text)
-        f["boxes"].append([key, False, 10, 20, 200, 32])
+        f["boxes"].append([key, False, 10, top, 200, 32])
         f["surfaces"].append([key, "visible", True, "false"])
-        clips = [["list", "0", "0", 320, 100, "auto", "auto", [0, 0, 320, 160]]] if f["signals"]["list"] else []
+        listing = f["signals"]["list"]
+        clips = [["list", "0", "0", listing[2], listing[4], "auto", "auto",
+                  listing[:2]+listing[3:6:2]]] if listing else []
         f["signals"]["details"].append([key, "option", None, None, None, 200, 200, 32, 32,
                                           geometry(f["boxes"][-1], len(f["signals"]["options"])-1, clips=clips)])
 
@@ -225,6 +228,32 @@ def controlled_stream(n, *, waiting=True):
     with patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
         s = Stream(n)
     return s, controlled_frames(s, waiting=waiting)
+
+
+def shared_read(s, frame, case):
+    """Vary only the synchronous DOM evidence, before projecting the stream."""
+    signals = frame["signals"]
+    if case in ("centres", "fragments", "safe-option", "same-miss"):
+        slot = 1 if case == "safe-option" else 2
+        box = frame["boxes"][slot]
+        box[2:] = frame["boxes"][slot-1][2:]
+        if case == "fragments":
+            # The second centre misses. Its first quadrant is the other centre.
+            box[2:] = [80, 108, 40, 32]
+        if case == "safe-option":
+            signals["panel"]["point"] = [90, 36]
+        if case in ("fragments", "same-miss"):
+            frame["surfaces"][slot][2] = False
+        signals["details"][slot][9] = geometry(box, probes=[False]*4 if case == "same-miss" else None)
+        return
+    prefix = frame["selected"]
+    first, second, whole = {"cross": ("abcd", "cdef", "abcdef"),
+                            "nested": ("abcdef", "cde", "abcdef"),
+                            "later": ("abcd", "cdef", "abcdefcdef")}[case]
+    for text in (first, second):
+        member(s, frame, 1, 3, hidden=True)
+        signals["members"][-1][2] = frame["fullChoices"][-1] = text
+    frame["selected"] = prefix+" "+whole
 
 
 def failure_frames(s, *shown):
@@ -346,6 +375,174 @@ class Business(unit.Offline):
                     check()
             else:
                 check()
+
+    def test_shared_hit_or_partial_text_overlap_rechecked_from_originals(self):
+        for order in (48, 183):
+            for case in ("centres", "fragments", "safe-option", "cross", "nested", "later"):
+                with self.subTest(order=order, case=case):
+                    s, frames = controlled_stream(order)
+                    f = frames["release-2"]
+                    shared_read(s, f, case)
+                    s.reanchor()
+                    conflict = case not in ("nested", "later")
+                    self.assert_reading(f, conflict=conflict)
+                    if conflict:
+                        for operation in (s.check, lambda: read(s)):
+                            with self.assertRaisesRegex(Blocked, "conflicting-directory-(hit|text)"):
+                                operation()
+                    else:
+                        self.assertEqual(s.check()["states"], 4)
+                        self.assertFalse(read(s)["unproven"])
+
+    def test_exact_hits_form_a_chain_only_within_one_sample(self):
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        shared_read(s, f, "same-miss")
+        self.assert_reading(f)  # Overlapping control, all its queries missed.
+        d = f["signals"]
+        d["details"][2][9][2][0] = True
+        self.assert_reading(f, conflict=True)
+        # In document order the first node can contain a second, even
+        # with the same caption or no extra occurrence of that caption.
+        first = d["members"][0][2]
+        for part, valid in ((first, True), (first[2:5], True), ("", True),
+                            ("outside"+first, False), (first+"!", False)):
+            d["members"][1][2] = f["fullChoices"][1] = f["choices"][1] = part
+            f["selected"] = first if valid else first+" "+part
+            self.assert_reading(f, conflict=not valid)
+        d["members"][1][2] = f["fullChoices"][1] = f["choices"][1] = first
+        f["selected"] = first
+        f["surfaces"][2][2] = True
+        d["details"][1][9][2][0] = False
+        self.assert_reading(f, conflict=True)  # A different shared point proves nesting.
+        d["details"][1][9][2][0] = True
+        d["details"][1][9][1] = [["clip", "0", "0", 320, 500, "hidden", "hidden", None]]
+        self.assert_reading(f, conflict=True)  # The second box cannot skip an ancestor clip.
+        d["details"][2][9][1] = deepcopy(d["details"][1][9][1])
+        self.assert_reading(f)
+        self.assert_reading(frames["settled"])  # Earlier nesting is not a new requirement.
+
+    def test_text_fragments_can_nest_or_use_later_disjoint_occurrences(self):
+        for whole, parts, possible in (
+                ("a"*30+"bcd", ["a"]*30+["bc", "cd"], False),
+                ("x"*30+"abab", ["x"]*30+["aba", "b", "ab"], False),
+                ("x"*30+"abaab", ["x"]*30+["aba", "b", "ab"], True),
+                ("abcde", ["ab", "bc", "de"], False),
+                ("abcde", ["abcd", "bc", "de"], False),
+                ("abcde", ["abcde", "abc", "bc", "de"], True),
+                ("abcdbcde", ["abcd", "bc", "bcde"], True),
+                ("abcde", ["bc", "bcd"], False),
+                ("xyxyx", ["xyx", "yx", "xyx"], False),
+                ("xyxyxyx", ["xyx", "yx", "xyx"], True),
+                ("abc", ["abc", "abc", "", "bc"], True),
+                ("ab  cd", ["ab", "cd"], True),
+                ("ab  cd", ["ab cd"], False),
+                ("ab\t\ncd", ["ab\t\ncd"], True),
+                ("a\u00a0b", ["a b"], False),
+                ("ab", ["a", "b"], True),
+                ("a\u0085b", ["\u0085"], True),
+                ("a\ufeffb", ["\ufeff"], False)):
+            with self.subTest(whole=whole, parts=parts):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                for part in parts:
+                    member(s, f, 1, 3, hidden=True)
+                    f["signals"]["members"][-1][2] = f["fullChoices"][-1] = part
+                f["selected"] = whole
+                self.assert_reading(f, conflict=not possible)
+
+    def test_shared_hit_reconciles_different_queries_without_using_append_order(self):
+        s = Stream(213)
+        f = s.row("view")["state"]
+        departments(s, f, (1, 2))
+        d = f["signals"]
+        # The old fixture put two unrelated department rows at this point.
+        second = f["boxes"][1]
+        second[2:] = f["boxes"][0][2:]
+        d["details"][1][9] = geometry(second, 1)
+        self.assert_reading(f, conflict=True)
+        second[3] += 32
+        d["details"][1][9] = geometry(second, 1)
+        self.assert_reading(f)
+        # The external alert is appended after the named controls, but
+        # could be either above or below the first row in the actual tree.
+        label = f["options"][0]
+        alert = hint_node(f, "outside", label, role="alert")
+        f["boxes"][2][2:] = f["boxes"][0][2:]
+        d["details"][2][9] = geometry(f["boxes"][2])
+        for text, conflict in ((label, False), ("outer "+label, False), (label[1:5], False), ("other", True)):
+            alert[2] = text
+            hint_queries(f, alerts=[alert])
+            self.assert_reading(f, conflict=conflict)
+        f["surfaces"][2][2] = False
+        d["details"][2][9][2] = [False]*4
+        self.assert_reading(f)
+
+    def test_one_hit_binds_the_intervening_subtree_and_its_text_positions(self):
+        f = Stream(213).row("view")["state"]
+        outer, part, last = [hint_node(f, ui.PICKER+"note", word, role="alert")
+                             for word in ("abcdef", "abcd", "cdef")]
+        f["boxes"][2][2:] = f["boxes"][0][2:]
+        f["signals"]["details"][2][9] = geometry(f["boxes"][2])
+        for word, conflict in (("absent", True), ("abcd", True), ("ab", False), ("def", True),
+                               ("cdef", False), ("", False)):
+            part[2] = word
+            hint_queries(f, alerts=[outer, part, last])
+            self.assert_reading(f, conflict=conflict)
+        # Insertion of an independent occurrence makes the order possible.
+        outer[2], part[2] = "abcdefcdef", "abcd"
+        hint_queries(f, alerts=[outer, part, last])
+        self.assert_reading(f)
+
+    def test_selection_shares_text_but_has_no_fixed_order_relative_to_members(self):
+        s, frames = controlled_stream(48)
+        f = frames["issued"]
+        member(s, f, 1, 3, hidden=True)
+        d = f["signals"]
+        d["members"][0][2] = f["fullChoices"][0] = "abcd"
+        d["panel"]["selection"] = "cdef"
+        for whole, conflict in (("abcdef", True), ("cdefabcd", False), ("abcdefcdef", False)):
+            f["selected"] = whole
+            self.assert_reading(f, conflict=conflict)
+        d["panel"]["selection"] = "bc"
+        f["selected"] = "abcd"
+        self.assert_reading(f)
+
+    def test_inferred_ancestors_keep_hits_from_other_points_in_the_same_read(self):
+        f = Stream(213).row("view")["state"]
+        notes = []
+        for corner, size, word in ((10, 80, "above inside"), (15, 60, "inside"), (55, 20, "inside")):
+            row = hint_node(f, "extra", word, role="alert")
+            notes.append(row)
+            f["boxes"][-1][2:] = [corner, corner, size, size]
+            f["signals"]["details"][-1][9] = geometry(f["boxes"][-1])
+        hint_queries(f, alerts=notes)
+        self.assert_reading(f)
+        # The first two hit at (30,30) and the last two at (60,60).
+        # The middle box did not sample (70,70), but the outermost
+        # cannot miss there when the innermost recorded a hit.
+        f["signals"]["details"][0][9][2][3] = False
+        self.assert_reading(f, conflict=True)
+        f["signals"]["details"][2][9][2][3] = False
+        self.assert_reading(f)
+
+    def test_wheel_hit_identifies_the_scroller_scope_not_a_specific_row(self):
+        s, _ = inspection_stream(48)
+        f = next(e["state"] for e in s.rows if e["event"] == "panel" and e["operation"] == "open")
+        d = f["signals"]
+        alert = hint_node(f, "outer", d["members"][0][2], role="alert")
+        box = f["boxes"][alert[3]]
+        box[2:] = [99, 119, 2, 2]  # wheel centre, distinct from the two row centres
+        d["details"][-1][9] = geometry(box)
+        hint_queries(f, alerts=[alert])
+        self.assert_reading(f, conflict=True)  # Without the port it must contain both rows.
+        alert[2] = f["selected"]
+        hint_queries(f, alerts=[alert])
+        self.assert_reading(f)
+        d["details"][-1][9] = geometry(box, clips=[d["panel"]["port"]])
+        alert[2] = d["members"][0][2]
+        hint_queries(f, alerts=[alert])
+        self.assert_reading(f)
 
     def test_next_element_follows_the_whole_subtree_in_this_read_only(self):
         s, frames = controlled_stream(48)
@@ -805,6 +1002,11 @@ class Business(unit.Offline):
         self.assert_reading(f, conflict=True)
         d["hints"].pop()
         notice(f, role="alert")
+        # Both alert boxes used to claim the same hit. That would put
+        # the second alert inside the menu, where it isn't recorded.
+        self.assert_reading(f, conflict=True)
+        f["boxes"][1][3] += 25
+        d["details"][1][9] = geometry(f["boxes"][1])
         self.assert_reading(f)
         d["messages"].append([None, True, "A"])
         d["message_nodes"].append(["DIV", False])
@@ -1253,7 +1455,7 @@ class Business(unit.Offline):
         frame = next(e["state"] for e in s.rows if e["event"] == "view" and e["index"] == 1)
         signals = frame["signals"]
         frame.update(focused=ui.PICKER+"search", focused_tag="INPUT", query="", open="true")
-        signals.update(list=[0, 0, 320, 320, 100, 160, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        signals.update(list=[0, 0, 320, 320, 900, 960, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
         departments(s, frame, range(1, 28))
         del frame["options"][25:]
         last = signals["options"][-1][0]
@@ -1762,6 +1964,14 @@ class Business(unit.Offline):
                 self.assertEqual(strict(s)["differences"], [key])
                 member(s, frame, 1, 1)
                 frame["surfaces"][-1][2] = False
+                # The exposed stale row is a separate rendered element,
+                # even when the same person is in the current generation.
+                row = frame["boxes"][-1]
+                if any(b[2:] == row[2:] for b in frame["boxes"][:-1]):
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-hit"):
+                        compare(s)
+                row[3] = max(b[3]+b[5] for b in frame["boxes"][:-1])
+                frame["signals"]["details"][-1][9] = geometry(row)
                 exposed = compare(s)
                 self.assertFalse(exposed["matched"])
                 self.assertFalse(exposed["checks"]["state/"+point+".choices"])
@@ -2684,7 +2894,7 @@ class Business(unit.Offline):
                 frame = event["state"]
                 prefix = f'view/{event["index"]}:{point}/first-option.'
                 names = [ui.PICKER+"all", *(ui.PICKER+"option-"+s.cat.dept(i) for i in (21, 22))]
-                frame["boxes"] = [[k, False, 0, 40, 100, 16] for k in names]
+                frame["boxes"] = [[k, False, 0, 24+16*i, 100, 16] for i, k in enumerate(names)]
                 frame["surfaces"] = [[k, "visible", True, None] for k in names]
                 frame["signals"]["details"] = [[k, "option", None, None, None, 100, 100, 16, 16,
                                                   geometry(frame["boxes"][i], i)] for i, k in enumerate(names)]

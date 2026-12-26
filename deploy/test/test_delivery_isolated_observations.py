@@ -6,6 +6,7 @@ import test_delivery_isolated as unit
 from test_delivery_isolated_catalog import SITE
 from delivery.common import Blocked, fingerprint, decode, canonical
 from isolated import actions, evidence, field, interaction as ui, probe as a, relay, scenarios
+from isolated.browser import SNAPSHOT
 
 
 KEY = "3" * 64
@@ -652,21 +653,24 @@ class Observed(unit.Offline):
         numbered = actions.probe_source(*scenarios.recipe(48, fingerprint("ordered")))
         prefix = base+"\n"
         self.assertTrue(numbered.startswith(prefix))
-        # Preserve the original positions and bytes of the browser entry,
-        # traffic, listeners, DOM queries and history. No test-site code.
+        # Preserve the syntax tree, all source lines and every embedded
+        # script for both numbered modules. No test-site code.
         original = ast.parse(browser)
         functions = {node.name: node for node in original.body if isinstance(node, ast.AsyncFunctionDef)}
         omitted = {i for key in ("race", "focus", "exercise")
                    for i in range(functions[key].lineno, functions[key].end_lineno+1)}
         expected = "".join("\n" if i in omitted else line
                            for i, line in enumerate(browser.splitlines(True), 1))
-        driver = numbered[len(prefix):-len(expected)-1]
-        self.assertEqual(numbered, prefix+driver+"\n"+expected)
-        original = ast.parse(actions.script("interaction.py"))
-        assembled = ast.parse(driver)
-        self.assertEqual(ast.dump(assembled), ast.dump(original))
-        self.assertEqual([[n.lineno, n.end_lineno] for n in ast.walk(assembled) if hasattr(n, "lineno")],
-                         [[n.lineno, n.end_lineno] for n in ast.walk(original) if hasattr(n, "lineno")])
+        driver = actions.script("interaction.py")
+        code = numbered[len(prefix):].splitlines(True)
+        boundary = len(driver.splitlines())
+        self.assertEqual(code[boundary], "\n")
+        for source, part in ((driver, code[:boundary]), (expected, code[boundary+1:])):
+            original, assembled = ast.parse(source), ast.parse("".join(part))
+            self.assertEqual(ast.dump(assembled), ast.dump(original))
+            self.assertEqual([[n.lineno, n.end_lineno] for n in ast.walk(assembled) if hasattr(n, "lineno")],
+                             [[n.lineno, n.end_lineno] for n in ast.walk(original) if hasattr(n, "lineno")])
+        self.assertIn(SNAPSHOT, numbered)
         self.assertIn("def check_readings(", numbered)
         self.assertLess(len(numbered.encode()), 128*1024)
         compile(numbered, "<isolated-directory>", "exec")

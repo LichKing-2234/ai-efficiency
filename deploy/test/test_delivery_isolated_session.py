@@ -16,7 +16,7 @@ from delivery.local_acceptance import LocalProgress
 from isolated import actions, business, directory, evidence, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, definition, failure_frames, geometry, inspected_frames, loading_frame,
-                                             member, member_frame, move_target, notice, synthetic_entry)
+                                             member, member_frame, move_target, notice, shared_read, synthetic_entry)
 
 
 def activation(issue):
@@ -602,10 +602,11 @@ class Reopen(unit.Offline):
             self.assertEqual(len(self.calls), 1)
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
+        shared = {"centres": "hit", "fragments": "hit", "safe-option": "hit", "cross": "text"}
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
-                     "peer-ancestor": "parent", "peer-hit": "hit"}
+                     "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
-                 "external", "unboxed-pair", *relations)
+                 "external", "unboxed-pair", "nested", "later", *relations)
         for n, issue in ((48, "valid"), (48, "centre"), (48, "body"), (48, "pager"),
                          (48, "member"), (48, "missing-member"), (183, "missing-option"),
                          (183, "unattributed"), *((48, key) for key in plain),
@@ -633,7 +634,9 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue in relations or issue in ("external", "unboxed-pair"):
+                        if issue in shared or issue in ("nested", "later"):
+                            shared_read(s, anchor, issue)
+                        elif issue in relations or issue in ("external", "unboxed-pair"):
                             signals = anchor["signals"]
                             row = signals["members"][0]
                             if issue == "owned-next":
@@ -710,7 +713,8 @@ class Reopen(unit.Offline):
                 self.assertEqual(self.audit["database"]["writes"], [])
                 self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
                 if issue in ("valid", "fractional", "member", "unattributed", "unowned",
-                             "empty-value", "single", "twins", "same-name", "external", "unboxed-pair"):
+                             "empty-value", "single", "twins", "same-name", "external", "unboxed-pair",
+                             "nested", "later"):
                     alternate = deepcopy(spec)
                     alternate["checks"]["state/release-2.error"] = True
                     if issue in ("unowned", "unboxed-pair"):
