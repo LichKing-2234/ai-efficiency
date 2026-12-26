@@ -1,24 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
-import { previewAdminUserSubscriptionJob, startAdminUserSubscriptionJob } from '@/api/adminUsers'
+import { previewAdminUserSubscriptionJob } from '@/api/adminUsers'
 import { useMediaQuery } from '@/composables/useMediaQuery'
 import { matchesSubscriptionTarget, useSubscriptionLabels } from '@/composables/useSubscriptionLabels'
-import type { AdminManageSubscriptionsRequest, AdminSubscriptionJob, AdminSubscriptionJobPreview } from '@/types'
+import type { AdminManageSubscriptionsRequest, AdminSubscriptionJobPreview } from '@/types'
 
 const props = defineProps<{
   request: AdminManageSubscriptionsRequest
   group: string
   provider: string
   criteria: string[]
+  submitting: boolean
+  startJob: (request: AdminManageSubscriptionsRequest, revision: string) => Promise<void>
 }>()
-const emit = defineEmits<{ close: [], started: [job: AdminSubscriptionJob], uncertain: [] }>()
+const emit = defineEmits<{ close: [] }>()
 const { t, operationName, scopeName, userCount } = useSubscriptionLabels()
 const wide = useMediaQuery('(min-width: 540px)')
 const operation = computed(() => operationName(props.request.operation))
 const dangerous = computed(() => ['remove', 'reset_quota'].includes(props.request.operation))
 const preview = shallowRef<AdminSubscriptionJobPreview | null>(null)
 const loading = ref(false)
-const submitting = ref(false)
 const acknowledged = ref(false)
 const error = ref('')
 const expanded = ref(false)
@@ -26,7 +27,19 @@ const targets = computed(() => preview.value?.targets ?? [])
 const missing = computed(() => targets.value.filter(user => user.missing).length)
 const linked = computed(() => targets.value.filter(user => !user.missing && (user.relay_user_id ?? 0) > 0).length)
 const skipped = computed(() => targets.value.length - missing.value - linked.value)
-const canSubmit = computed(() => preview.value?.revision && linked.value > 0 && !submitting.value &&
+const sharedBindings = computed(() => {
+  const seen = new Set<number>()
+  const shared = new Set<number>()
+  if (props.request.operation !== 'extend') return shared
+  for (const user of targets.value) {
+    const id = user.relay_user_id
+    if (user.missing || !id || id < 0) continue
+    if (seen.has(id)) shared.add(id)
+    seen.add(id)
+  }
+  return shared
+})
+const canSubmit = computed(() => preview.value?.revision && linked.value > 0 && !props.submitting &&
   (!dangerous.value || acknowledged.value))
 const query = ref('')
 const page = ref(1)
@@ -46,7 +59,7 @@ function reviewError(err: any) {
 }
 
 async function review() {
-  if (loading.value || submitting.value) return
+  if (loading.value || props.submitting) return
   loading.value = true
   error.value = ''
   try {
@@ -62,23 +75,13 @@ async function review() {
 
 async function submit() {
   if (!canSubmit.value || !preview.value) return
-  submitting.value = true
   try {
-    const { data } = await startAdminUserSubscriptionJob({ ...props.request, reviewed_revision: preview.value.revision })
-    if (data.data?.id) emit('started', data.data)
-    else emit('uncertain')
+    await props.startJob(props.request, preview.value.revision)
   } catch (err: any) {
-    const status = err.response?.status
-    if (!status || status >= 500 || status === 408) {
-      emit('uncertain')
-      return
-    }
     preview.value = null
     acknowledged.value = false
     expanded.value = false
     error.value = reviewError(err)
-  } finally {
-    submitting.value = false
   }
 }
 onMounted(review)
@@ -122,6 +125,11 @@ onMounted(review)
             {{ expanded ? t('adminReview.collapse') : t('adminReview.roster') }}
           </ElButton>
         </div>
+        <p v-if="sharedBindings.size" role="alert" data-testid="subscription-shared-bindings"
+          class="max-h-28 overflow-y-auto rounded-md bg-amber-50 px-3 py-2 text-amber-900">
+          {{ t('adminReview.sharedRenewal') }}
+          <b v-for="id in sharedBindings" :key="id" class="ml-1 inline-block">#{{ id }}</b>
+        </p>
         <div v-if="expanded" class="rounded-md border border-gray-200 p-2">
           <ElInput
             v-model="query" clearable data-testid="subscription-roster-search"

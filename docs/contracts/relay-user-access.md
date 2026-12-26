@@ -496,7 +496,9 @@ uses the job target resolver, including the 500-user cap. It returns
 `targets` (user ID, username, email, Relay binding and missing flag) and an
 opaque `revision`. It neither inserts a job nor executes a subscription
 operation. The review identifies unmapped and missing users separately.
-Remove and reset require explicit acknowledgement in the dialog.
+The renewal review flags shared bindings across all roster pages. Each
+local target still runs separately. Remove and reset require explicit
+acknowledgement in the dialog.
 
 The UI sends `reviewed_revision` on job creation. The server rechecks access
 and group availability and resolves the targets again. If the reviewed
@@ -521,7 +523,9 @@ they do not edit local user identity.
 
 The synchronous batch and single-user add routes remain compatibility
 surfaces. The current frontend recovers the latest job on entry. A running job
-keeps its own progress while the user changes list filters. A failed poll can
+keeps its own progress while the user changes list filters. The page owns
+the in-flight submission and its receipt even if navigating between list
+filters closes the review dialog. A failed poll can
 be retried by job ID. A lost submission response offers a latest-job check
 without resubmitting. A latest-job lookup may refer to an earlier operation.
 The UI retains the uncertainty notice until the administrator has checked

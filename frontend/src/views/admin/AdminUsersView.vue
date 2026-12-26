@@ -26,7 +26,6 @@ import type {
   AdminDirectoryDepartmentSummary,
   AdminManageSubscriptionsRequest,
   AdminDepartmentOption,
-  AdminSubscriptionJob,
   AdminSubscriptionManageOperation,
   AdminSubscriptionManageScope,
   AdminUser,
@@ -86,7 +85,7 @@ const disableAccessDialog = reactive<{
 const disableAccessConfirmInput = ref<{ input?: HTMLInputElement } | null>(null)
 const {
   job: subscriptionJob, expanded: subscriptionPanelExpanded, checking, problem: jobError,
-  notify: showJobNotice, running, locked: subscriptionLocked, acceptJob, lostResponse, checkProgress,
+  notify: showJobNotice, running, locked: subscriptionLocked, submitting, submitReviewed, checkProgress,
   uncertain, canResume, resumeEditing,
 } = useAdminSubscriptionJobs()
 const selectedDepartment = ref<AdminDepartmentOption | null>(null)
@@ -107,7 +106,7 @@ const subscriptionForm = reactive<{
   group_id: '',
   days: 30,
 })
-const subscriptionPanelForcedOpen = computed(() => uncertain.value || (running.value && !jobError.value))
+const subscriptionPanelForcedOpen = computed(() => submitting.value || uncertain.value || (running.value && !jobError.value))
 const subscriptionToolsVisible = computed(() => subscriptionPanelExpanded.value || subscriptionPanelForcedOpen.value)
 const adminUsersWorkflow = useAdminUsersWorkflow({
   route,
@@ -374,16 +373,12 @@ async function showResults(failures = false) {
   await resultsPanel.value?.focusResults(failures)
 }
 
-function jobStarted(job: AdminSubscriptionJob) {
+async function startReviewedJob(request: AdminManageSubscriptionsRequest, revision: string) {
+  if (subscriptionLocked.value) return
+  await submitReviewed(request, revision)
   reviewOpen.value = false
-  acceptJob(job)
-  void showResults()
-}
-
-function jobUncertain() {
-  reviewOpen.value = false
-  lostResponse()
-  void showForm()
+  if (uncertain.value) await showForm()
+  else if (subscriptionJob.value) await showResults()
 }
 
 async function showForm() {
@@ -829,7 +824,7 @@ onBeforeUnmount(() => {
               data-testid="subscription-review-open" :type="dangerous ? 'danger' : 'primary'"
               :disabled="!canReview" @click="openReview"
             >
-              {{ running ? t('adminUsers.working') : t('adminReview.review') }}
+              {{ running || submitting ? t('adminUsers.working') : t('adminReview.review') }}
             </ElButton>
           </section>
           <div v-if="jobError" role="alert" class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md bg-amber-50 p-3 text-sm text-amber-900">
@@ -852,7 +847,7 @@ onBeforeUnmount(() => {
         <AdminSubscriptionReview
           v-if="reviewOpen && reviewPayload" :request="reviewPayload" :group="targetGroup"
           :provider="providerName(subscriptionForm.provider_id)" :criteria="criteria"
-          @close="reviewOpen = false" @started="jobStarted" @uncertain="jobUncertain"
+          :start-job="startReviewedJob" :submitting="submitting" @close="reviewOpen = false"
         />
         <Teleport to="body">
           <aside

@@ -1494,6 +1494,50 @@ describe('AdminUsersView', () => {
     expect(wrapper.find('[data-testid="subscription-review"]').exists()).toBe(false)
   })
 
+  it.each(['received', 'lost'])('tracks a %s receipt after history navigation dismisses the review', async result => {
+    const { startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const pending = deferred<any>()
+    ;(startAdminUserSubscriptionJob as any).mockImplementationOnce(() => pending.promise)
+    const { wrapper, router } = await mountAdminUsersView('/admin/users?q=previous')
+    await router.push('/admin/users?q=current')
+    await flushPromises()
+    await selectElementOption(wrapper, 'subscription-scope', 'subscription-scope-option-current-filter')
+    await openSubscriptionReview(wrapper)
+    await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
+    router.back()
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBe('previous')
+    expect(wrapper.find('[data-testid="subscription-review"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled')).toBeDefined()
+    await openSubscriptionReview(wrapper)
+    expect(wrapper.find('[data-testid="subscription-review"]').exists()).toBe(false)
+    expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith(expect.objectContaining({
+      filters: expect.objectContaining({ q: 'current' }), reviewed_revision: 'review-v1',
+    }))
+    if (result === 'lost') pending.reject(new Error('Lost response'))
+    else pending.resolve({ data: { data: subscriptionJob({ id: 97, status: 'running' }) } })
+    await flushPromises()
+    expect(wrapper.text()).toContain(result === 'lost' ? 'Submission status is unknown' : 'Task #97')
+    expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled')).toBeDefined()
+    expect(startAdminUserSubscriptionJob).toHaveBeenCalledTimes(1)
+  })
+
+  it('warns when two users in a renewal share a binding, even across roster pages', async () => {
+    const { previewAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const targets = Array.from({ length: 12 }, (_, index) => ({
+      user_id: index + 1, relay_user_id: index === 11 ? 721 : index + 721,
+    }))
+    ;(previewAdminUserSubscriptionJob as any).mockResolvedValueOnce({ data: { data: { targets, revision: 'shared' } } })
+    const { wrapper } = await mountAdminUsersView()
+    await selectElementOption(wrapper, 'subscription-scope', 'subscription-scope-option-current-filter')
+    await selectElementOption(wrapper, 'subscription-operation', 'subscription-operation-option-extend')
+    await openSubscriptionReview(wrapper)
+    const warning = wrapper.get('[data-testid="subscription-shared-bindings"]')
+    expect(warning.text()).toContain('#721')
+    expect(warning.text()).not.toContain('#722')
+    expect(warning.text()).toContain('more than once')
+  })
+
   it('requires a new roster and acknowledgement after a conflict and ignores duplicate confirmations', async () => {
     const { previewAdminUserSubscriptionJob, startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
     const pending = deferred<any>()
