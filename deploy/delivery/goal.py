@@ -833,10 +833,8 @@ class Goal:
             append(log, "segment-reconciled", ruling, at=at)
             return self.position(log)
 
-    def stage_inputs(self, log, records, originals, closed_at, observed):
-        # Write ahead of proof I/O and joint validation. A failed check
-        # must not leave the preceding per-prompt review usable on reopen.
-        waiting, excluded, _, _ = segment.checkpoints(self._handover, log.events)
+    def candidates(self, records, originals, closed_at, observed):
+        """Check envelope and scope only. These rows are not yet facts."""
         batch = {}
         for ref, raw in originals:
             try:
@@ -850,6 +848,12 @@ class Goal:
                 # An unrelated or malformed input has no authority over the
                 # holder. The strict ingestion pass below still rejects it.
                 continue
+        return batch
+
+    def stage_inputs(self, log, records, batch):
+        # Write ahead of proof I/O and joint validation. A failed check
+        # must not leave the preceding per-prompt review usable on reopen.
+        waiting, excluded, _, _ = segment.checkpoints(self._handover, log.events)
         groups = segment.presentations(log.events, waiting)
         eligible = {k: batch[k] for k in segment.scoped(self.config, records, batch) if k not in excluded}
         if "segment" not in self._handover:
@@ -862,10 +866,8 @@ class Goal:
         # A duplicate cannot move the cursor. A newly witnessed link must.
         if eligible and not any(eligible.keys() <= group for group in groups):
             append(log, "segment-input", eligible)
-        require(excluded.isdisjoint(batch), "excluded-goal-input")
-        for group in groups:
-            require(group.isdisjoint(batch) or group <= batch.keys(), "incomplete-goal-resubmission")
-        return waiting
+        partial = {k for group in groups if not group <= batch.keys() for k in group.intersection(batch)}
+        return waiting, excluded.intersection(batch), partial
 
     def verify_dispositions(self, log, records):
         decisions = [row for row in records.values() if row["kind"] == "dispatch-reviewed"]
@@ -970,20 +972,18 @@ class Goal:
                     rejected = rejected or Blocked("reused-goal-proof")
         return added, rejected
 
-    def ingest(self, log, originals, *, initial=False):
-        records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
-        closed_at, stop = facts.closure(records)
-        if stop and originals:
-            verify_proof(self, records[stop])
-        imported = not initial and "handover" in self.config
-        limited = imported and "segment" in self._handover
-        observed = now_ms()
-        waiting = self.stage_inputs(log, records, originals, closed_at, observed) if imported and originals else {}
-        added, rejected_evidence = self.additions(records, originals, closed_at, observed, initial)
-        if added and limited:
+    def validate_changes(self, log, records, added, waiting, initial):
+        """Read-only joint checks. Return a new dispute for the caller to journal."""
+        if added and not initial and "handover" in self.config and "segment" in self._handover:
             segment.check_records(self, self._recovery, added, verify_proof)
             segment.check_peers(waiting, added)
         if added and "handover" not in self.config:
+            # Handover rechecks all persisted proofs on open. A direct
+            # ledger must also verify the prior grant used by a new result.
+            if any(r["kind"] == "entity-accepted" for r in added.values()):
+                for grant in records.values():
+                    if grant["kind"] == "verifier-bound":
+                        verify_proof(self, grant)
             # Direct observation has no projected batch with which to
             # refine this bound. Handover checks the complete set below.
             ended = facts.dispatch_ends(records, history(log, "observation"))
@@ -991,7 +991,8 @@ class Goal:
                 dispatch = facts.dispatch_key(row)
                 if dispatch in ended:
                     require(row["at"] < ended[dispatch]["at"], "closed-goal-dispatch")
-        records.update(added)
+        if added:
+            records = records | added
         # Reopening an older journal must not ratify a conflicting verifier.
         facts.cross_check(self.config, records)
         if added:
@@ -1023,16 +1024,88 @@ class Goal:
                         inputs = {key: r for key, r in added.items()
                                   if facts.dispatch_key(records[r["ref"]] if r["kind"] == "observed" else r)
                                   in affected}
-                        append(log, "dispatch-conflict", dict(conflicts=new, inputs=inputs))
-                    require(not new and not rejected, "closed-goal-dispatch")
+                        return dict(conflicts=new, inputs=inputs)
+                    require(not rejected, "closed-goal-dispatch")
                     self.verify_dispositions(log, records)
                 if first and first["attempts"]:
                     check_attempts(self, first["manifest"], records, sources, first["attempts"])
-            if added:
-                append(log, "facts", added)
-            if first and not limited:
-                waiting = segment.checkpoints(self._handover, log.events)[0]
-                self._pending_inputs = segment.pending_full(self, waiting, records, sources, verify_proof, log.events)
+
+    def independent_stop(self, log, records, batch, observed, waiting, blocked):
+        """Only an explicitly submitted stop and its required authority may stand alone."""
+        stops = {k: r for k, r in batch.items() if r["kind"] in facts.CLOSED}
+        if not stops:
+            return {}
+        grants = {k: r for k, r in batch.items() if r["kind"] == "verifier-bound"}
+        if "verifier" in self.config or any(r["kind"] == "verifier-bound" for r in records.values()):
+            grants = {}
+        submitted = waiting | batch
+        uses = facts.proof_uses(self.config, (records | submitted).values())
+        confirmed = []
+        for key, row in stops.items():
+            unit = {key: row}
+            if row["kind"] == "entity-accepted" and grants:
+                # Do not choose a new verifier from mutually exclusive
+                # role assignments. A previously pinned verifier stays fixed.
+                if any(r["kind"] == "execution-bound" and r["coordinator"] == row["by"]
+                       and r["at"] <= row["at"] for r in submitted.values()):
+                    continue
+                unit.update(grants)
+            if blocked.intersection(unit) or any(uses[r["proof"]] != 1 for r in unit.values()):
+                continue
+            try:
+                added, _ = self.additions(records, [(k, wire(r)) for k, r in unit.items()], None, observed, False)
+                if not self.validate_changes(log, records, added, waiting, False):
+                    confirmed.append((row["at"], added))
+            except READ_ERRORS:
+                continue  # The original rejection still applies.
+        # Match additions' effective cut, including all same-time originals.
+        # A later outcome cannot introduce a new verifier after the cut.
+        cut = min((at for at, _ in confirmed), default=None)
+        return {k: r for at, rows in confirmed if at == cut for k, r in rows.items()}
+
+    def ingest(self, log, originals, *, initial=False):
+        records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
+        closed_at, stop = facts.closure(records)
+        if stop and originals:
+            verify_proof(self, records[stop])
+        imported = not initial and "handover" in self.config
+        observed = now_ms()
+        waiting, excluded, partial = {}, set(), set()
+        if imported and originals:
+            batch = self.candidates(records, originals, closed_at, observed)
+            waiting, excluded, partial = self.stage_inputs(log, records, batch)
+        dispute = isolated = None
+        try:
+            require(not excluded, "excluded-goal-input")
+            if partial:
+                # An interrupted presentation is never proof. Only an
+                # explicitly resubmitted, independently verified stop can
+                # be separated from its outstanding peers.
+                isolated = self.independent_stop(log, records, batch, observed, waiting, excluded)
+                require(partial <= isolated.keys(), "incomplete-goal-resubmission")
+            added, rejected_evidence = self.additions(records, originals, closed_at, observed, initial)
+            dispute = self.validate_changes(log, records, added, waiting, initial)
+            require(not dispute, "closed-goal-dispatch")
+        except READ_ERRORS:
+            # No append is inside the validation attempt. A lost write
+            # response always goes back to the original journal, never here.
+            if dispute:
+                append(log, "dispatch-conflict", dispute)
+                isolated = None
+            if not initial and not stop and originals:
+                if not imported:
+                    batch = self.candidates(records, originals, closed_at, observed)
+                if isolated is None:
+                    isolated = self.independent_stop(log, records, batch, observed, waiting, excluded)
+                if isolated:
+                    append(log, "facts", isolated)
+            raise
+        records.update(added)
+        if not initial and added:
+            append(log, "facts", added)
+        if imported and "segment" not in self._handover:
+            waiting = segment.checkpoints(self._handover, log.events)[0]
+            self._pending_inputs = segment.pending_full(self, waiting, records, self._sources, verify_proof, log.events)
         # Never roll back a verified stop because of an inadmissible
         # supplement. Only the jointly validated originals became facts.
         if rejected_evidence:
