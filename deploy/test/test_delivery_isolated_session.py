@@ -605,11 +605,12 @@ class Reopen(unit.Offline):
         shared = {"centres": "hit", "fragments": "hit", "safe-option": "hit", "cross": "text", "gap": "text",
                   "menu": "text", "title": "title", "joint": "text", "inner-expanded": "hit",
                   "focus-outer": "focus", "farther": "focus", "too-late": "focus",
-                  "paging-parent": "hit", "paging-hint": "hit"}
+                  "paging-parent": "hit", "paging-hint": "hit",
+                  "menu-missing": "focus", "menu-late": "focus", "menu-backward": "hit"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
-                      "paging-apart", "literal-next")
+                      "paging-apart", "literal-next", "menu-option", "menu-listed", "menu-unboxed", "menu-nearer")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",

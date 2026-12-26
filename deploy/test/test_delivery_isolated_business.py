@@ -1,6 +1,6 @@
 """Pre-run synthetic assertions and reconstruction from one sealed synthetic stream."""
 from copy import deepcopy
-from itertools import product
+from itertools import combinations_with_replacement, product
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -282,6 +282,24 @@ def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
     details = signals["details"]
+    if case in ("menu-missing", "menu-listed", "menu-option", "menu-unboxed",
+                "menu-late", "menu-nearer", "menu-backward"):
+        focus_chain(frame, (), alias={"menu-unboxed": 1, "menu-late": 2}.get(case))
+        row = signals["members"][0]
+        if case != "menu-option":
+            details[row[3]][1] = None
+        if case in ("menu-listed", "menu-backward"):
+            slot = signals["hints"][0]
+            at = int(case == "menu-backward")
+            for seq in (frame["boxes"], frame["surfaces"], details):
+                seq[slot][0] = "notice-"+str(1-at)
+            signals["messages"].insert(at, row[:3])
+            signals["message_nodes"].insert(at, ["LI", False])
+            signals["hints"].insert(at, row[3])
+        if case == "menu-nearer":
+            # An unmeasured role=option can carry this id below the menu.
+            frame["focused"] = "field"
+        return
     if case in ("paging-parent", "paging-apart", "paging-hint", "literal-next"):
         focus_chain(frame, ())
         row = signals["members"][0]
@@ -637,6 +655,29 @@ class Business(unit.Offline):
                 rows = [a, twin, b] if inside else [a, b]
                 hint_queries(f, messages=[(r, "DIV", False) for r in rows], alerts=[twin]*count)
                 self.assert_reading(f, conflict=not valid)
+
+    def test_all_small_menu_and_alert_projections_share_one_ordered_interval(self):
+        # Independently project one menu around a contiguous run of
+        # unboxed, repeated names. The menu can omit an option, but it
+        # cannot omit an alert. Any feasible projection is a valid witness.
+        order = "ababa"
+        legal = set()
+        for lo, hi in combinations_with_replacement(range(len(order)+1), 2):
+            for roles in product(("option", "status", "alert"), repeat=len(order)):
+                notices = "".join(order[i] for i in range(lo, hi) if roles[i] != "option")
+                alerts = "".join(key for key, role in zip(order, roles) if role == "alert")
+                legal.add((notices, alerts))
+
+        def row(key):
+            return [ui.PICKER+"option-"+key, False, key, None]
+
+        f = Stream(213).row("view")["state"]
+        f["signals"]["options"] = [row(k)[:3] for k in order]
+        for notices, alerts in product(sorted({a for a, _ in legal}), sorted({b for _, b in legal})):
+            with self.subTest(notices=notices, alerts=alerts):
+                hint_queries(f, messages=[(row(k), "SPAN", False) for k in notices],
+                             alerts=[row(k) for k in alerts])
+                self.assert_reading(f, conflict=(notices, alerts) not in legal)
 
     def test_hit_orientation_respects_titles_without_assuming_hint_append_order(self):
         for named in (True, False):
@@ -1806,6 +1847,92 @@ class Business(unit.Offline):
                         for operation in (s.check, lambda: read(s), lambda: compare(s)):
                             with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
                                 operation()
+
+    def test_menu_and_nearest_named_input_are_one_read(self):
+        for n in (48, 183):
+            compare = self.comparison(n)
+            for case in ("menu-missing", "menu-option", "menu-listed", "menu-backward",
+                         "menu-unboxed", "menu-late", "menu-nearer"):
+                with self.subTest(n=n, case=case):
+                    s, frames = controlled_stream(n)
+                    f = frames["release-2"]
+                    shared_read(s, f, case)
+                    s.reanchor()
+                    conflict = case in ("menu-missing", "menu-late", "menu-backward")
+                    self.assert_reading(f, conflict=conflict)
+                    if conflict:
+                        for operation in (s.check, lambda: read(s), lambda: compare(s)):
+                            with self.assertRaises(Blocked):
+                                operation()
+                    else:
+                        self.assertEqual(s.check()["checkpoints"], 1)
+                        self.assertTrue(compare(s)["matched"])
+
+    def test_menu_spanning_both_sides_of_the_popup_covers_all_members(self):
+        for listing, omitted, separate in product((False, True), repeat=3):
+            with self.subTest(listing=listing, omitted=omitted, separate=separate):
+                _, frames = controlled_stream(48)
+                f = frames["release-2"]
+                focus_chain(f, ())
+                d = f["signals"]
+                extra = [ui.APPROVER+"option-external", False, "", None]
+                d["members"].append(extra)
+                f["fullChoices"].append("")
+                d["panel"]["rows"].append(False)
+                d["hints"].append(None)
+                d["messages"].append(extra[:3])
+                d["message_nodes"].append(["SPAN", False])
+                if listing:
+                    # The first listbox may be an earlier unboxed sibling.
+                    d.update(list=[0, 0, 0, 0, 0, 0, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+                if omitted:
+                    d["details"][d["members"][1][3]][1] = None
+                if separate:
+                    # No shared hit or focus ties the menu to the popup.
+                    f.update(focused="outside", focused_tag="DIV")
+                    d["panel"]["focus"] = "other"
+                    slot = d["hints"][0]
+                    f["boxes"][slot][3] = 210
+                    d["details"][slot][9] = geometry(f["boxes"][slot])
+                self.assert_reading(f, conflict=not separate and (not listing or omitted))
+
+    def test_unboxed_notice_needs_a_shared_position_with_the_input(self):
+        # The branch before the input cannot straddle an omitted named
+        # box. A late namesake must fit inside the active row together
+        # with every intervening element, including those with empty text.
+        for early, late, alert in product((False, True), ("after", "before", "title"), (False, True)):
+            with self.subTest(early=early, late=late, alert=alert):
+                _, frames = controlled_stream(48)
+                f = frames["release-2"]
+                focus_chain(f, ())
+                d = f["signals"]
+                first, second = d["members"]
+                slot = d["hints"][0]
+                for seq in (f["boxes"], f["surfaces"], d["details"]):
+                    seq[slot][0] = "notice-1"
+                twin = [ui.APPROVER+"option-twin", False, "", None]
+                gap = [ui.APPROVER+"option-gap", False, 10, 60, 160, 32]
+                f["boxes"].insert(1, gap)
+                f["surfaces"].insert(1, [gap[0], "hidden", False, None])
+                d["details"].insert(1, [gap[0], "option" if early else None, None, None, None,
+                                        160, 160, 32, 32, geometry(gap, probes=[False]*4)])
+                first[3] += 1
+                second[3] += 1
+                f["choices"].insert(0, "")
+                if late == "title":
+                    d["details"][0][3] = "nested"
+                    d["details"][second[3]][2:4] = ["nested", "nested"]
+                    second[2] = f["choices"][-1] = ""
+                    f["selected"] = first[2]
+                rows = [twin, [gap[0], False, "", 1], first, second]
+                rows.insert(3 if late == "before" else 4, twin.copy())
+                d["members"] = rows
+                d["panel"]["rows"] = [True]*len(rows)
+                f["fullChoices"] = [row[2] for row in rows]
+                inp = [None, True, "", slot+1]
+                hint_queries(f, messages=[(twin, "SPAN", False), (inp, "INPUT", False)],
+                             alerts=[twin] if alert else [])
+                self.assert_reading(f, conflict=not early and late != "before")
 
     def test_nearest_focus_uses_one_occurrence_for_the_entire_chain(self):
         for n in (48, 183):

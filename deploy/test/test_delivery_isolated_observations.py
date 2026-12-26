@@ -651,10 +651,8 @@ class Observed(unit.Offline):
         self.assertEqual(actions.probe_source("api.read", {}), base)
         self.assertEqual(actions.probe_source("browser.cold", {}), base+"\n"+browser)
         numbered = actions.probe_source(*scenarios.recipe(48, fingerprint("ordered")))
-        prefix = base+"\n"
-        self.assertTrue(numbered.startswith(prefix))
         # Preserve the syntax tree, all source lines and every embedded
-        # script for both numbered modules. No test-site code.
+        # script for all three numbered modules. No test-site code.
         original = ast.parse(browser)
         functions = {node.name: node for node in original.body if isinstance(node, ast.AsyncFunctionDef)}
         omitted = {i for key in ("race", "focus", "exercise")
@@ -662,10 +660,11 @@ class Observed(unit.Offline):
         expected = "".join("\n" if i in omitted else line
                            for i, line in enumerate(browser.splitlines(True), 1))
         driver = actions.script("interaction.py")
-        code = numbered[len(prefix):].splitlines(True)
-        boundary = len(driver.splitlines())
-        self.assertEqual(code[boundary], "\n")
-        for source, part in ((driver, code[:boundary]), (expected, code[boundary+1:])):
+        code = numbered.splitlines(True)
+        first = len(base.splitlines())
+        second = first+1+len(driver.splitlines())
+        self.assertEqual((code[first], code[second]), ("\n", "\n"))
+        for source, part in ((base, code[:first]), (driver, code[first+1:second]), (expected, code[second+1:])):
             original, assembled = ast.parse(source), ast.parse("".join(part))
             self.assertEqual(ast.dump(assembled), ast.dump(original))
             self.assertEqual([[n.lineno, n.end_lineno] for n in ast.walk(assembled) if hasattr(n, "lineno")],
