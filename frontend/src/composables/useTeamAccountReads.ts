@@ -111,18 +111,14 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     return revision <= (ownership.get(id)?.retired.get(owner) ?? 0)
   }
 
-  function mutate(id: number) {
-    record(id, ++sequence)
-    display.set(id, sequence)
-  }
-
   // A list can already see a committed account while its create response
   // is in flight. Do not overwrite a subsequent grant or revive a denial.
   function startCreate() {
     const revision = ++sequence
-    return (id: number) => {
-      if (versionOf(id) > revision) return false
-      mutate(id)
+    return (created: TeamAccountSummary) => {
+      if (versionOf(created.id) > revision) return false
+      record(created.id, ++sequence, created.owner_user_id)
+      display.set(created.id, sequence)
       return true
     }
   }
@@ -225,15 +221,12 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
           withdraw()
           return false
         }
-        if (source === 'transfer' && (isTransferOwnershipConflict(error) || isTeamOwnershipLost(error))) {
+        // Every explicit loss of ownership invalidates the former owner's
+        // in-flight snapshots, even when the new owner is not yet known.
+        const ownerAction = source === 'owner' || source === 'transfer'
+        if ((ownerAction && isTeamOwnershipLost(error))
+          || (source === 'transfer' && isTransferOwnershipConflict(error))) {
           if (actorID != null && retireOwner(actorID)) changes.demote(id)
-          return false
-        }
-        if (source === 'owner' && isTeamOwnershipLost(error)) {
-          if (current()) {
-            record(id, revision)
-            changes.demote(id)
-          }
           return false
         }
         if (source !== 'dialog') return session.current(generation)

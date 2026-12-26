@@ -88,7 +88,8 @@ async function team(representative = false, admin = false, setup?: {
   const click = async (id: string) => { await w.get(by(id)).trigger('click'); await flushPromises() }
   const count = () => w.find(by('card-71') + ' dd').exists() ? w.get(by('card-71') + ' dd').text() : undefined
   const has = (id: string) => w.find(by(id)).exists()
-  expect(count()).toBe('7')
+  if (cards.length === 0) expect(has('card-71')).toBe(false)
+  else expect(count()).toBe('7')
   return { w, click, has, count, router, handlers, expired, initial }
 }
 
@@ -1139,3 +1140,148 @@ it.each([
   expect(w.get(by('card-71')).text()).toContain(finalOwner)
   expect(count()).toBe(finalCount)
 })
+
+it.each(['waiting', 'manager picker', 'prior first', 'new first', 'late list', 'restored', 'removed', 'temporary', 'other denial'])(
+  'honors an owner-only picker response across earlier reads (%s)', async mode => {
+    const { w, handlers, click, count, has, router } = await team(false, false, { cards: [owned] })
+    const delayedList = gate(), picker = gate(), prior = gate(), latest = gate()
+    const ownerDetail = { ...detail(1, [{ ...manager, role: 'owner' }]), ...owned }
+    const lateList = mode === 'late list'
+    const unchanged = mode === 'temporary' || mode === 'other denial'
+    let searching = false, answered = false, oldReads = 0, newReads = 0
+    handlers.set(list, async () => { await delayedList.wait; return { items: [owned] } })
+    handlers.set(account, async config => {
+      if (!searching) return ownerDetail
+      if (!answered) {
+        oldReads++
+        await prior.wait
+        return ownerDetail
+      }
+      newReads++
+      await latest.wait
+      if (mode === 'removed') return reject(config, 403)
+      return mode === 'restored' ? ownerDetail : detail(2)
+    })
+    handlers.set(account + '/user-options', async config => {
+      searching = true
+      await picker.wait
+      answered = true
+      const status = mode === 'temporary' ? 503 : 403
+      const message = mode === 'other denial' ? 'unavailable' : 'only the account owner can do this'
+      throw Object.assign(new Error(message), { config, response: { status, data: { message } } })
+    })
+    await click('reload')
+    await click('card-71')
+    const adding = mode === 'manager picker'
+    if (!adding) await click('transfer')
+    const input = w.get(by(adding ? 'manager-user-id' : 'transfer-owner') + ' input')
+    await input.trigger('focus')
+    await input.setValue('alice')
+    await vi.waitFor(() => expect(searching).toBe(true))
+    if (!lateList) {
+      delayedList.release()
+      await flushPromises()
+      expect(oldReads).toBe(1)
+    }
+    if (mode === 'prior first') {
+      prior.release()
+      await flushPromises()
+      expect(count()).toBe('1')
+    }
+    picker.release()
+    await flushPromises()
+    if (unchanged) {
+      prior.release()
+      await flushPromises()
+      expect(has('transfer-submit') && has('add-manager')).toBe(true)
+      expect(newReads).toBe(0)
+      expect(count()).toBe('1')
+      return
+    }
+    expect(has('transfer-submit') || has('detail-summary')).toBe(false)
+    expect(newReads).toBe(1)
+    expect(count()).toBe('—')
+    delayedList.release()
+    await flushPromises()
+    expect(newReads).toBe(1)
+    await click('card-71')
+    expect(newReads).toBe(2)
+    if (mode === 'new first') latest.release()
+    prior.release()
+    await flushPromises()
+    expect(has('transfer') || has('add-manager')).toBe(false)
+    expect(has('detail-summary')).toBe(false)
+    expect(has('detail-dialog')).toBe(mode !== 'new first')
+    expect(w.findAll(by('card-71') + ' dd')[1]!.text()).toBe(mode === 'new first' ? 'alice' : '—')
+    expect(count()).toBe(mode === 'new first' ? '2' : '—')
+    latest.release()
+    await flushPromises()
+    const removed = mode === 'removed'
+    expect(has('card-71')).toBe(!removed)
+    expect(router.currentRoute.value.name).toBe(removed ? 'UsagePools' : 'UsageTeam')
+    expect(has('transfer')).toBe(mode === 'restored')
+    expect(has('add-manager')).toBe(mode === 'restored')
+    if (!removed) expect(count()).toBe(mode === 'restored' ? '1' : '2')
+  })
+
+it.each(['failed', 'empty', 'manager', 'return', 'unchanged'])(
+  'records the initial owner when creating the first card (%s)', async mode => {
+    const { w, handlers, click, has, count } = await team(true, true, { cards: [] })
+    const first = gate(), earlier = gate()
+    const success = vi.spyOn(ElMessage, 'success')
+    let writes = 0, lists = 0, reads = 0
+    handlers.set(list, async config => {
+      if (config.method === 'post') {
+        writes++
+        return owned
+      }
+      if (++lists === 1) {
+        await earlier.wait
+        return { items: [owned] }
+      }
+      if (mode === 'empty') return { items: [] }
+      if (mode === 'manager') return { items: [card] }
+      return reject(config, 503)
+    })
+    const ownerDetail = { ...detail(3, [{ ...manager, role: 'owner' }]), ...owned }
+    handlers.set(account, async config => {
+      if (++reads > 1) return mode === 'unchanged' ? ownerDetail : reject(config, 503)
+      await first.wait
+      return mode === 'unchanged' ? ownerDetail : detail(2, [owner])
+    })
+    await click('create-open')
+    await click('create-submit')
+    expect(reads).toBe(1)
+    expect(w.get(by('card-71')).text()).toContain('charlie')
+    const close = w.get(by('detail-refresh')).element.nextElementSibling as HTMLButtonElement
+    close.click()
+    await flushPromises()
+    await click('reload')
+    expect(lists).toBe(1)
+    first.release()
+    await flushPromises()
+    expect(lists).toBe(mode === 'unchanged' ? 1 : 2)
+    const check = () => {
+      expect(has('detail-summary')).toBe(false)
+      expect(has('card-71')).toBe(mode !== 'empty')
+      if (mode === 'empty') return
+      expect(w.get(by('card-71')).text()).toContain(mode === 'unchanged' ? 'charlie' : 'alice')
+      expect(count()).toBe(mode === 'unchanged' ? '3' : mode === 'manager' ? '2' : '—')
+    }
+    check()
+    earlier.release()
+    await flushPromises()
+    check()
+    expect(reads).toBe(mode === 'unchanged' ? 2 : 1)
+    if (mode === 'return') {
+      handlers.set(list, () => ({ items: [owned] }))
+      handlers.set(account, () => ownerDetail)
+      await click('reload')
+      await click('card-71')
+      expect(count()).toBe('3')
+      expect(has('transfer') && has('add-manager')).toBe(true)
+    }
+    expect(writes).toBe(1)
+    expect(success).toHaveBeenCalledTimes(1)
+    success.mock.results[0]?.value.close()
+  })

@@ -199,8 +199,9 @@ A later read confirming the former owner as a manager under a different
 owner can restore membership. Ownership order is independent of the
 viewer. Each change invalidates in-flight lists and details showing the
 previous owner, including background counts. They cannot restore that
-owner or count after further changes or a failed membership check. A member list or detail requested after that observation can
-confirm a transfer back. The earlier receipt cannot revoke that new ownership.
+owner or count after further changes or a failed membership check.
+A member list or detail requested after that observation can confirm
+a transfer back. The earlier receipt cannot revoke that new ownership.
 Without an intervening change, an original-owner snapshot taken before
 the transfer result cannot override success, even if a delayed list
 started its count read after submission. A closed dialog cannot show a
@@ -213,8 +214,11 @@ conflicts and transient failures leave the current dialog available for retry.
 Self-transfer and transfers on another owner's behalf require a fresh list.
 A transient refresh failure keeps only still-authorized cards. An explicit
 owner-only rejection closes the old ownership controls and refreshes the
-card without removing manager access. Only active accounts belong on the
-member page, including when the viewer is an administrator. Administrator
+card without removing manager access. This rejection invalidates pending
+reads of the former owner immediately, including when it comes from a
+user search and the next owner is still unknown.
+Only active accounts belong on the member page, including when the viewer
+is an administrator. Administrator
 console access to inactive details is unchanged. An active detail proves
 membership when the viewer matches the owner or a listed manager. Otherwise
 the member page checks the complete member list, regardless of the cached
@@ -242,8 +246,10 @@ without reopening the old dialog. Navigation waits for these still-relevant
 reads or a submitted creation before concluding that the last account is
 gone. Creation requires representative access at dispatch.
 A successful creation establishes ownership for the initiating session
-even if representative access has since ended. It cannot reopen dismissed
-controls or override newer membership evidence for the same account.
+even if representative access has since ended. The initial owner returned
+by creation enters the same ordering as owners from lists and details.
+Creation cannot reopen dismissed controls or override newer membership
+evidence for the same account.
 An earlier list cannot remove the new card, replace newer ownership or
 reinstate lost access. Closing a detail dialog only stops dialog updates.
 Its current response can still update the card owner and key count,

@@ -263,7 +263,7 @@ async function submitCreate() {
       await loadAccounts()
       return
     }
-    if (acceptCreated(created.id)) {
+    if (acceptCreated(created)) {
       replaceMember(created)
       if (!present) void hydrateKeyCounts([created], generation)
     }
