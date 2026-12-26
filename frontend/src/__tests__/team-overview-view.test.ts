@@ -607,7 +607,7 @@ describe('TeamOverviewView', () => {
 
     expect(wrapper.find('[data-testid="team-overview-department-department-alpha"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="team-overview-department-department-product"]').exists()).toBe(true)
-    expect(mockGetTeamUsageOrganization).toHaveBeenNthCalledWith(3, expect.objectContaining({ department_cursor: 'root-page-2' }))
+    expect(mockGetTeamUsageOrganization).toHaveBeenNthCalledWith(3, expect.objectContaining({ department_cursor: 'root-page-2' }), expect.any(Function))
   })
 
   it('loads only the expanded branch and reuses it after collapse', async () => {
@@ -1243,9 +1243,9 @@ describe('TeamOverviewView', () => {
     })
     await flushPromises()
 
-    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }))
-    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }))
-    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }))
+    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
+    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
     expect(wrapper.text()).toContain('28.00 USD')
     expect(wrapper.text()).toContain('12.9K')
     expect(wrapper.find('[data-testid="team-overview-member-user-101"]').exists()).toBe(true)
@@ -1425,7 +1425,7 @@ describe('TeamOverviewView', () => {
     })
     await flushPromises()
 
-    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }))
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
     expect(wrapper.text()).toContain('Usage Trends')
     expect(wrapper.text()).not.toContain('Team and Top 12 token usage trend')
     expect(wrapper.find('header h1').exists()).toBe(false)
@@ -1637,10 +1637,10 @@ describe('TeamOverviewView', () => {
       end_date: expect.any(String),
       timezone: expect.any(String),
     })
-    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(params)
-    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(params)
-    expect(mockGetTeamUsageMembers).toHaveBeenCalledWith(params)
-    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(params)
+    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(params, expect.any(Function))
+    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(params, expect.any(Function))
+    expect(mockGetTeamUsageMembers).toHaveBeenCalledWith(params, expect.any(Function))
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(params, expect.any(Function))
     expect((wrapper.get('[data-test="range-today"] input').element as HTMLInputElement).checked).toBe(true)
   })
 

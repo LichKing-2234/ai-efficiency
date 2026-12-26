@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, inject, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import TeamAccountDetailDialog from './TeamAccountDetailDialog.vue'
 import TeamAccountTransferDialog from './TeamAccountTransferDialog.vue'
 import { createTeamAccount, getTeamAccount, listTeamAccounts } from '@/api/teamAccounts'
 import { getTeamUsageScope } from '@/api/teamUsage'
-import { getUserProviders } from '@/api/user'
+import { useTeamAccountReads } from '@/composables/useTeamAccountReads'
+import { teamAccess, useTeamSession } from '@/composables/useTeamSession'
 import { useTeamAccountLogin } from '@/composables/useTeamAccountLogin'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
@@ -13,11 +14,12 @@ import { teamAccountsMessages } from '@/locales/teamAccounts'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import {
   formatTeamAccountTimestamp,
+  isTeamAccountAccessDenied,
   teamAccountErrorMessage,
   teamAccountStatusLabelKey,
   teamAccountStatusTagType,
 } from '@/utils/teamAccounts'
-import type { TeamAccountDetail, TeamAccountSummary } from '@/types'
+import type { TeamAccountDetail, TeamAccountSummary, TeamUsageScopeResponse } from '@/types'
 
 const auth = useAuthStore()
 const currentUsername = computed(() => auth.user?.username ?? auth.user?.email ?? '')
@@ -36,81 +38,155 @@ const selectedAccount = ref<TeamAccountSummary | null>(null)
 const transferOpen = ref(false)
 const transferAccount = ref<TeamAccountSummary | null>(null)
 const keyCounts = ref<Record<number, number>>({})
-const { loginAs, pendingAccountID } = useTeamAccountLogin()
-const isRepresentative = ref(false)
-const representativeDepartments = ref<{ external_id: string; name: string; display_path: string }[]>([])
-const scopeLoaded = ref(false)
-
-
-onMounted(() => {
-  void loadAccounts()
-  void loadScope()
+const session = useTeamSession()
+const reads = useTeamAccountReads(session, removeDeniedAccount)
+const { loginAs, pendingAccountID, cancelLogin } = useTeamAccountLogin(session, reads.start)
+const access = inject(teamAccess, null)
+const refreshedDetail = ref<{ data: TeamAccountDetail; latest: () => boolean } | null>(null)
+// Dashboard owns the scope for the entire active route. Standalone mounts
+// resolve it themselves, without a second lookup inside the dashboard.
+const standaloneScope = ref<TeamUsageScopeResponse | null | undefined>()
+const scope = computed(() => access ? access.scope() : standaloneScope.value)
+const representativeDepartments = computed(() => scope.value?.departments ?? [])
+const canCreate = computed(() => scope.value?.is_representative === true)
+const confirmedEmpty = ref(false)
+watch([scope, confirmedEmpty], ([value, empty]) => {
+  if (!session.current()) return
+  if (!value?.is_representative) {
+    createOpen.value = false
+    createForm.departmentExternalId = ''
+    createError.value = ''
+    creating.value = false
+    if (value?.is_representative === false && empty) access?.empty()
+  }
 })
 
-async function loadScope() {
-  try {
-    const response = await getTeamUsageScope()
-    const scope = response.data.data
-    isRepresentative.value = scope?.is_representative ?? false
-    representativeDepartments.value = (scope?.departments ?? []).map((department) => ({
-      external_id: department.external_id,
-      name: department.name,
-      display_path: department.display_path,
-    }))
-  } catch {
-    isRepresentative.value = false
-    representativeDepartments.value = []
-  } finally {
-    scopeLoaded.value = true
+let listRequest = 0
+
+function detailSelected(id: number) {
+  return detailOpen.value && selectedAccountID.value === id
+}
+
+function transferSelected(id: number) {
+  return transferOpen.value && transferAccount.value?.id === id
+}
+
+function sameAccess(a: TeamAccountSummary, b: TeamAccountSummary) {
+  return a.id === b.id && a.owner_user_id === b.owner_user_id && a.status === b.status
+}
+
+function replaceAccounts(items: TeamAccountSummary[]) {
+  const byID = new Map(items.map(item => [item.id, item]))
+  const retained = (account: TeamAccountSummary | null) => {
+    const next = account && byID.get(account.id)
+    return account && next && sameAccess(next, account)
+  }
+  for (const prior of accounts.value) {
+    if (retained(prior)) continue
+    reads.invalidate(prior.id)
+    cancelLogin(prior.id)
+    delete keyCounts.value[prior.id]
+  }
+  accounts.value = items
+  if (!retained(selectedAccount.value)) {
+    detailOpen.value = false
+    selectedAccount.value = null
+    selectedAccountID.value = null
+    refreshedDetail.value = null
+  }
+  if (!retained(transferAccount.value)) {
+    transferOpen.value = false
+    transferAccount.value = null
   }
 }
 
-const canCreate = computed(() => isRepresentative.value)
+function removeDeniedAccount(id: number) {
+  replaceAccounts(accounts.value.filter(account => account.id !== id))
+  confirmedEmpty.value = accounts.value.length === 0
+}
 
+watch(session.generation, generation => {
+  keyCounts.value = {}
+  listRequest++
+  confirmedEmpty.value = false
+  replaceAccounts([])
+  reads.reset()
+  loading.value = false
+  creating.value = false
+  createOpen.value = false
+  error.value = ''
+  createError.value = ''
+  createForm.departmentExternalId = ''
+  standaloneScope.value = undefined
+  if (generation == null || !session.current(generation)) return
+  void loadAccounts(access?.takeInitialAccounts())
+  if (!access) void loadScope(generation)
+}, { immediate: true })
+
+async function loadScope(generation: number) {
+  try {
+    const response = await getTeamUsageScope(() => session.current(generation))
+    if (session.current(generation)) standaloneScope.value = response.data.data ?? null
+  } catch {
+    if (session.current(generation)) standaloneScope.value = null
+  }
+}
 
 // Members who neither manage an account nor represent a department never see the
 // section; showing an empty block would only add noise to their usage page.
-const showSection = computed(() => scopeLoaded.value && (
-  accounts.value.length > 0 || isRepresentative.value || Boolean(error.value)
+const showSection = computed(() => scope.value !== undefined && (
+  accounts.value.length > 0 || canCreate.value || Boolean(error.value)
 ))
 
 const singleRepresentedDepartment = computed(() => (
   representativeDepartments.value.length === 1 ? representativeDepartments.value[0] : null
 ))
 
-async function loadAccounts() {
+async function loadAccounts(initial?: TeamAccountSummary[]) {
+  if (!session.current()) return
+  const generation = session.generation.value
+  const request = ++listRequest
+  const reconcile = reads.startList()
+  const current = () => request === listRequest && session.current(generation)
   loading.value = true
   error.value = ''
   try {
-    const response = await listTeamAccounts()
-    accounts.value = response.data.data?.items ?? []
-    void hydrateKeyCounts(accounts.value)
+    const items = initial ?? (await listTeamAccounts(current)).data.data?.items
+    if (!current()) return
+    if (!Array.isArray(items)) throw new Error('Missing department accounts')
+    replaceAccounts(reconcile(items, accounts.value))
+    confirmedEmpty.value = accounts.value.length === 0
+    void hydrateKeyCounts(accounts.value, generation)
   } catch (e: unknown) {
-    // Keep the last good list: a failed refresh must not unmount the section
-    // (and with it the error message) for managers who are not representatives.
+    if (!current()) return
+    // Only a transient failure can retain the previous list.
+    if (isTeamAccountAccessDenied(e)) {
+      replaceAccounts([])
+      keyCounts.value = {}
+    }
     error.value = teamAccountErrorMessage(e, t('teamAccounts.loadFailed'))
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
-async function hydrateKeyCounts(items: TeamAccountSummary[]) {
-  // The list contract has no key count, so fill it from each detail without
-  // blocking the card grid. Failures leave the count unknown until the user
-  // opens the account.
+async function hydrateKeyCounts(items: TeamAccountSummary[], generation: number | null) {
   await Promise.allSettled(items.map(async (account) => {
+    if (!session.current(generation)) return
+    const read = reads.start(account.id)
     try {
-      const response = await getTeamAccount(account.id)
-      const data = response.data.data
-      if (!data) return
-      keyCounts.value = { ...keyCounts.value, [account.id]: data.keys?.length ?? 0 }
-    } catch {
-      // The detail drawer reports access or availability errors when opened.
+      const data = (await getTeamAccount(account.id, read.current)).data.data
+      if (!data || data.id !== account.id || !read.accept()) return
+      updateCard(data)
+      if (detailSelected(account.id)) refreshedDetail.value = { data, latest: read.latest }
+    } catch (error) {
+      read.fail(error, 'count')
     }
   }))
 }
 
-async function openCreate() {
+function openCreate() {
+  if (!canCreate.value || !session.current()) return
   createForm.departmentExternalId = singleRepresentedDepartment.value?.external_id ?? ''
   createError.value = ''
   createOpen.value = true
@@ -122,7 +198,9 @@ function closeCreate() {
 }
 
 async function submitCreate() {
-  if (creating.value) return
+  if (creating.value || !createOpen.value || !canCreate.value || !session.current()) return
+  const generation = session.generation.value
+  const current = () => canCreate.value && session.current(generation)
   creating.value = true
   createError.value = ''
   try {
@@ -130,7 +208,8 @@ async function submitCreate() {
     // derives the name and grants the Agent group.
     const response = await createTeamAccount({
       department_external_id: createForm.departmentExternalId.trim() || undefined,
-    })
+    }, current)
+    if (!current()) return
     const created = response.data.data
     ElMessage.success(t('teamAccounts.createSuccess'))
     createOpen.value = false
@@ -141,6 +220,7 @@ async function submitCreate() {
       await loadAccounts()
     }
   } catch (e: unknown) {
+    if (!current()) return
     const message = teamAccountErrorMessage(e, t('teamAccounts.createFailed'))
     if (message.includes('already has a team account')) {
       createError.value = t('teamAccounts.departmentTaken')
@@ -150,25 +230,33 @@ async function submitCreate() {
       createError.value = message
     }
   } finally {
-    creating.value = false
+    if (current()) creating.value = false
   }
 }
 
 function openDetail(account: TeamAccountSummary) {
+  if (!session.current() || !accounts.value.some(item => sameAccess(item, account))) return
+  refreshedDetail.value = null
   selectedAccount.value = account
   selectedAccountID.value = account.id
   detailOpen.value = true
 }
 
 function handleDetailUpdated(detail: TeamAccountDetail) {
-  keyCounts.value = { ...keyCounts.value, [detail.id]: detail.keys.length }
-  const index = accounts.value.findIndex((account) => account.id === detail.id)
-  if (index >= 0) {
-    const next = [...accounts.value]
-    next[index] = { ...next[index], ...detail }
-    accounts.value = next
-    if (selectedAccount.value?.id === detail.id) selectedAccount.value = next[index]
-  }
+  if (!session.current() || !detailSelected(detail.id)) return
+  updateCard(detail)
+}
+
+function updateCard(detail: TeamAccountDetail) {
+  const index = accounts.value.findIndex(account => account.id === detail.id)
+  if (index < 0) return
+  const next = [...accounts.value]
+  const { keys, managers, available_groups, ...summary } = detail
+  next[index] = { ...next[index], ...summary }
+  if (!sameAccess(accounts.value[index]!, next[index]!)) replaceAccounts(next)
+  else accounts.value = next
+  keyCounts.value[detail.id] = keys?.length ?? 0
+  if (selectedAccountID.value === detail.id) selectedAccount.value = next[index]!
 }
 
 function keyCount(account: TeamAccountSummary) {
@@ -177,11 +265,15 @@ function keyCount(account: TeamAccountSummary) {
 }
 
 function openTransfer(account: TeamAccountSummary) {
+  if (!session.current() || !detailSelected(account.id)) return
   transferAccount.value = account
   transferOpen.value = true
 }
 
-function handleTransferred() {
+function handleTransferred(account: TeamAccountSummary, target: number) {
+  if (account.owner_user_id === auth.user?.id && target !== auth.user.id) {
+    removeDeniedAccount(account.id)
+  }
   detailOpen.value = false
   transferOpen.value = false
   void loadAccounts()
@@ -203,7 +295,7 @@ function handleTransferred() {
         <ElButton
           data-testid="team-account-reload"
           :loading="loading"
-          @click="loadAccounts"
+          @click="loadAccounts()"
         >
           {{ t('teamAccounts.refreshAccounts') }}
         </ElButton>
@@ -293,6 +385,7 @@ function handleTransferred() {
     </div>
 
     <ElDialog
+      v-if="canCreate"
       :model-value="createOpen"
       data-testid="team-account-create-dialog"
       append-to-body
@@ -383,16 +476,23 @@ function handleTransferred() {
     </ElDialog>
 
     <TeamAccountDetailDialog
+      v-if="selectedAccountID != null"
+      :key="selectedAccountID"
       v-model="detailOpen"
       :account-id="selectedAccountID"
       :account="selectedAccount"
+      :is-selected="detailSelected"
+      :refreshed-detail="refreshedDetail"
       @updated="handleDetailUpdated"
       @transfer-requested="openTransfer"
     />
 
     <TeamAccountTransferDialog
+      v-if="transferAccount"
+      :key="transferAccount.id"
       v-model="transferOpen"
       :account="transferAccount"
+      :is-selected="transferSelected"
       @transferred="handleTransferred"
     />
   </section>

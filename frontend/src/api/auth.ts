@@ -18,7 +18,8 @@ export interface AuthOptions {
   oidc_label?: string
 }
 
-export function login(req: LoginRequest) {
+export function login(req: LoginRequest, isRequestCurrent?: () => boolean) {
+  if (isRequestCurrent) return client.post<ApiResponse<AuthTokenPayload>>('/auth/login', req, { isRequestCurrent })
   return client.post<ApiResponse<AuthTokenPayload>>('/auth/login', req)
 }
 

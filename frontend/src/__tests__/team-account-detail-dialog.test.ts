@@ -111,7 +111,7 @@ describe('TeamAccountDetailDialog permissions', () => {
     expect(api.syncTeamAccountRelayName).not.toHaveBeenCalled()
     await button.trigger('click')
     await flushPromises()
-    expect(api.syncTeamAccountRelayName).toHaveBeenCalledWith(6, mode === 'user' ? 'account' : 'admin')
+    expect(api.syncTeamAccountRelayName).toHaveBeenCalledWith(6, mode === 'user' ? 'account' : 'admin', expect.any(Function))
     expect(body.get('[data-testid="team-account-detail-summary"] code').text()).toBe('team-123')
     expect(body.get('[data-testid="team-account-relay-display-name"]').text()).toContain('Example / Platform (team-123)')
     confirm.mockRestore()
@@ -127,7 +127,7 @@ describe('TeamAccountDetailDialog permissions', () => {
     await body.get('[data-testid="team-account-add-manager"]').trigger('click')
     await flushPromises()
 
-    expect(api.addTeamAccountManager).toHaveBeenCalledWith(6, 448)
+    expect(api.addTeamAccountManager).toHaveBeenCalledWith(6, 448, expect.any(Function))
     expect(success).toHaveBeenCalledWith('该用户已经是管理员')
     success.mockRestore()
   })
