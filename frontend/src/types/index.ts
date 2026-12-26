@@ -1000,7 +1000,13 @@ export interface UserRecentStats {
   tpm: number
 }
 
+export interface PreviousUsageAverage {
+  average_duration_ms: number
+  as_of: string
+}
+
 export interface UserUsageStatsResponse<T = UserUsageDashboardStats> {
+  previous?: PreviousUsageAverage
   pending?: boolean
   stats: T | null
   available: boolean

@@ -27,10 +27,13 @@ type originProviderStub struct {
 	poolErr   error
 }
 
-func (s *originProviderStub) ReadUserUsageStats(ctx context.Context, _ string, _ string) (*relay.UserUsageDashboardStats, error) {
+func (s *originProviderStub) ReadUserUsageStats(ctx context.Context, request relay.UserUsageStatsRequest) (*relay.UserUsageDashboardStats, error) {
 	s.mu.Lock()
 	s.statsRead++
 	s.mu.Unlock()
+	if request.OnAuthenticated != nil && usageAccessError(s.statsErr) == nil {
+		request.OnAuthenticated()
+	}
 	if s.statsGate != nil {
 		select {
 		case <-s.statsGate:

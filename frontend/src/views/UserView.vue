@@ -5,7 +5,6 @@ import { useClientSetupProgress } from '@/composables/useClientSetupProgress'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { onboardingMessages } from '@/locales/onboarding'
 import AppLayout from '@/components/AppLayout.vue'
-import ReportingReadinessGuide from '@/components/activity/ReportingReadinessGuide.vue'
 import { createGroupCredential, getUserProviderModels, getUserProviders, regenerateGroupCredential, testUserProvider } from '@/api/user'
 import {
   isGroupAvailable,
@@ -119,7 +118,6 @@ const {
   dispose: disposeOnboardingWorkflow,
 } = onboardingWorkflow
 
-const reportingCapabilities = computed(() => auth.user?.reporting_capabilities)
 const selectedIsAgentGroup = computed(() => isAgentAccessGroup(selectedGroup.value?.group_name))
 const ccSwitchMethodTitle = computed(() => selectedIsAgentGroup.value ? t('user.appImportMethodTitle') : t('user.ccSwitchConfigMethodTitle'))
 const ccSwitchMethodHelp = computed(() => selectedIsAgentGroup.value ? t('user.appImportMethodHelp') : t('user.ccSwitchConfigMethodHelp'))
@@ -1232,12 +1230,6 @@ onBeforeUnmount(disposeOnboardingWorkflow)
           </div>
         </template>
       </ElDialog>
-
-      <ReportingReadinessGuide
-        v-if="reportingCapabilities?.setup_available"
-        variant="full"
-        :readiness-available="reportingCapabilities.readiness_available"
-      />
     </div>
   </AppLayout>
 </template>

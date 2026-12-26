@@ -11,7 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"entgo.io/ent/dialect/sql"
 	"github.com/ai-efficiency/backend/ent"
+	"github.com/ai-efficiency/backend/ent/attributionusagepool"
+	"github.com/ai-efficiency/backend/ent/attributionusagepoolcommit"
 	"github.com/ai-efficiency/backend/ent/reportinginstallation"
 	"github.com/google/uuid"
 )
@@ -57,6 +60,40 @@ func (s *InstallationService) SetupState(ctx context.Context, userID int) (Repor
 		return ReportingSetupDisabled, nil
 	}
 	return ReportingSetupRevoked, nil
+}
+
+// LatestAcceptedAt reports formal acceptance for the current user. Shadow
+// pools and inherited, non-counting links never establish reporting readiness.
+func (s *InstallationService) LatestAcceptedAt(ctx context.Context, userID int) (*time.Time, error) {
+	if s == nil || s.client == nil || userID <= 0 || s.protocol.LedgerEpoch != LedgerEpochFormalV2 {
+		return nil, fmt.Errorf("load reporting acceptance: formal ledger, client and user are required")
+	}
+	pool, err := s.client.AttributionUsagePool.Query().
+		Where(
+			attributionusagepool.LedgerEpochEQ(LedgerEpochFormalV2),
+			attributionusagepool.UserIDEQ(userID),
+			attributionusagepool.RelayProviderIDGT(0),
+			func(q *sql.Selector) {
+				links := sql.Table(attributionusagepoolcommit.Table)
+				q.Where(sql.Exists(sql.Select(links.C(attributionusagepoolcommit.FieldPoolID)).From(links).
+					Where(sql.And(
+						sql.ColumnsEQ(links.C(attributionusagepoolcommit.FieldPoolID), q.C(attributionusagepool.FieldID)),
+						sql.In(links.C(attributionusagepoolcommit.FieldRelationKind),
+							attributionusagepoolcommit.RelationKindDirect, attributionusagepoolcommit.RelationKindShared),
+					))))
+			},
+		).
+		Order(ent.Desc(attributionusagepool.FieldCreatedAt)).
+		Select(attributionusagepool.FieldCreatedAt).
+		First(ctx)
+	if ent.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load reporting acceptance: %w", err)
+	}
+	latest := pool.CreatedAt.UTC()
+	return &latest, nil
 }
 
 func (s *InstallationService) Ensure(ctx context.Context, userID int, installationID, label, clientVersion string) (InstallationCredentials, error) {
