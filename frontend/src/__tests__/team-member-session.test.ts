@@ -942,3 +942,95 @@ it.each([
     expect(count()).toBe(grant ? '4' : '5')
   }
 })
+
+it.each(['pending', 'failed', 'late list', 'late count start', 'empty', 'receipt first', 'manager', 'returned'])(
+  'keeps the observed owner across earlier list snapshots (%s)', async mode => {
+    const { w, click, handlers, has, count, router } = await team(false, true, { cards: [owned] })
+    const listReply = gate(), changed = gate(), snapshot = gate(), verification = gate(), receipt = gate()
+    const success = vi.spyOn(ElMessage, 'success')
+    let lists = 0, reads = 0, writes = 0
+    handlers.set(list, async config => {
+      if (++lists === 1) {
+        await listReply.wait
+        return { items: [owned] }
+      }
+      await verification.wait
+      if (mode === 'empty') return { items: [] }
+      if (mode === 'manager') return { items: [card] }
+      if (mode === 'returned') return { items: [owned] }
+      return reject(config, 503)
+    })
+    await click('reload')
+    await click('card-71')
+    handlers.set(account, async () => {
+      if (++reads === 1) {
+        await changed.wait
+        return detail(4, [owner])
+      }
+      const prior = { ...detail(1, [{ ...manager, role: 'owner' }]), ...owned }
+      await snapshot.wait
+      return prior
+    })
+    await click('detail-refresh')
+    if (mode !== 'late list' && mode !== 'late count start') {
+      listReply.release()
+      await flushPromises()
+      expect(reads).toBe(2)
+    }
+    handlers.set(account + '/user-options', () => ({ items: [{ id: 1, username: 'alice' }] }))
+    handlers.set(account + '/transfer', async config => {
+      expect(JSON.parse(config.data)).toEqual({ new_owner_user_id: 1 })
+      writes++
+      await receipt.wait
+      return { transferred: true }
+    })
+    await click('transfer')
+    const input = w.get(by('transfer-owner') + ' input')
+    await input.trigger('focus')
+    await input.setValue('alice')
+    await vi.waitFor(() => expect(w.find('[data-testid="user-option-1"]').exists()).toBe(true))
+    await w.get('[data-testid="user-option-1"]').trigger('mousedown')
+    await w.get(by('transfer-confirm-input')).setValue('Alpha')
+    await click('transfer-submit')
+    expect(writes).toBe(1)
+    if (mode === 'late count start') {
+      listReply.release()
+      await flushPromises()
+      expect(reads).toBe(2)
+    }
+    changed.release()
+    await flushPromises()
+    expect(lists).toBe(2)
+    expect(has('detail-summary') || has('transfer-submit')).toBe(false)
+    expect(w.get(by('card-71')).text()).toContain('alice')
+    expect(count()).toBe('—')
+    if (mode === 'receipt first') receipt.release()
+    if (mode === 'failed' || mode === 'empty') verification.release()
+    await flushPromises()
+    listReply.release()
+    snapshot.release()
+    await flushPromises()
+    expect(reads).toBe(mode === 'late list' ? 1 : 2)
+    if (mode === 'empty' || mode === 'receipt first') {
+      expect(has('card-71')).toBe(false)
+    } else {
+      expect(w.get(by('card-71')).text()).toContain('alice')
+      expect(count()).toBe('—')
+    }
+    verification.release()
+    await flushPromises()
+    receipt.release()
+    await flushPromises()
+    await flushPromises()
+    const retained = mode === 'manager' || mode === 'returned'
+    expect(has('card-71')).toBe(retained)
+    expect(has('login-as-71')).toBe(retained)
+    if (retained) {
+      expect(w.get(by('card-71')).text()).toContain(mode === 'manager' ? 'alice' : 'charlie')
+      expect(count()).toBe(mode === 'manager' ? '4' : '—')
+    }
+    expect(router.currentRoute.value.name).toBe(retained ? 'UsageTeam' : 'UsagePools')
+    expect(writes).toBe(1)
+    expect(lists).toBe(2)
+    expect(success).not.toHaveBeenCalled()
+  })

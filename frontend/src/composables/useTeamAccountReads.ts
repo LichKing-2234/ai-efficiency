@@ -36,7 +36,6 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   const auth = useAuthStore()
   const summary = shallowReactive(new Map<number, { version: number; owner?: number }>())
   const versionOf = (id: number) => summary.get(id)?.version ?? 0
-  const departedAt = new Map<number, number>()
   const retired = new Map<number, { owner: number; through: number }>()
   const pending = shallowReactive(new Map<number, number>())
   const display = new Map<number, number>()
@@ -86,13 +85,13 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   }
 
   // An accepted change can arrive on a read started before submission.
-  // Remember the observation boundary only for settling transfers. A later
-  // list or detail can prove a transfer back before the receipt arrives.
+  // Retire snapshots already in flight as soon as the change is visible.
+  // A read started afterwards can still prove a transfer back.
   function observeDeparture(id: number, nextOwner: number) {
     const prior = summary.get(id)
     if (prior?.owner == null || prior.owner !== auth.user?.id || prior.owner === nextOwner
-      || prior.version <= (departedAt.get(id) ?? 0)) return
-    departedAt.set(id, sequence)
+      || obsoleteOwner(id, prior.owner, prior.version)) return
+    retired.set(id, { owner: prior.owner, through: sequence })
   }
 
   function record(id: number, version: number, owner?: number) {
@@ -136,14 +135,13 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
       if (!session.current(generation)) return false
       const last = summary.get(id)
       if (!last || last.version <= revision) return true
-      const departure = departedAt.get(id) ?? 0
+      const departure = retired.get(id)?.through ?? 0
       return last.owner === owner && (departure < revision || last.version <= departure)
     }
     function retireOwner(owner: number) {
       if (!canSettle(owner)) return false
-      // A refresh started after the change may still be in flight.
-      const departure = departedAt.get(id) ?? 0
-      retired.set(id, { owner, through: departure >= revision ? departure : ++sequence })
+      // Do not move an observed boundary past a refresh started after it.
+      if (!obsoleteOwner(id, owner, revision)) retired.set(id, { owner, through: ++sequence })
       const version = Math.max(revision, versionOf(id))
       record(id, version)
       display.set(id, Math.max(display.get(id) ?? 0, version))
@@ -280,7 +278,6 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     verification = undefined
     pendingLists.clear()
     verified.clear()
-    departedAt.clear()
     retired.clear()
     ownerChange.clear()
     pending.clear()

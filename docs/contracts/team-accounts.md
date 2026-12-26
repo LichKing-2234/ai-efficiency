@@ -196,9 +196,11 @@ to someone else removes the former owner's card before the list refresh.
 The mounted section accepts that receipt for the submitting session even
 if an ownership change closed the dialog and membership verification failed.
 A later read confirming the former owner as a manager under a different
-owner can restore membership. Once the page observes the change of owner,
-a member list or detail requested after that observation can also confirm
-a transfer back. The earlier receipt cannot revoke that new ownership.
+owner can restore membership. Once the page observes a change of owner,
+an earlier list or count showing the former owner cannot restore the old
+label or key count, even while membership verification is pending or has
+failed. A member list or detail requested after that observation can
+confirm a transfer back. The earlier receipt cannot revoke that new ownership.
 Without an intervening change, an original-owner snapshot taken before
 the transfer result cannot override success, even if a delayed list
 started its count read after submission. A closed dialog cannot show a
