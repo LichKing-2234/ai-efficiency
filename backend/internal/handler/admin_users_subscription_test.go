@@ -107,6 +107,52 @@ func (f *adminUsersRelayFake) DisableUser(ctx context.Context, userID int64) err
 	return nil
 }
 
+func TestAdminUsersPreviewSubscriptionJobIsReadOnlyAndConflictsOnBindingChange(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	defer client.Close()
+	provider := client.RelayProvider.Create().SetName("test-provider").SetDisplayName("Example").
+		SetBaseURL("https://relay.example.com").SetAdminAPIKey("test-only").
+		SetDefaultModel("example-model").SetIsPrimary(true).SetEnabled(true).SaveX(ctx)
+	alice := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").
+		SetAuthSource("ldap").SetRole("user").SetRelayUserID(42).SaveX(ctx)
+	fakeRelay := &adminUsersRelayFake{
+		groups: []relay.Group{{ID: 42, Name: "Group Alpha", Platform: "openai", SubscriptionType: "subscription"}},
+	}
+	handler := NewAdminUsersHandler(client, adminUsersTestEncryptionKey, adminUsersProviderResolverFunc(func(context.Context, int) (relay.Provider, error) {
+		return fakeRelay, nil
+	}))
+	router := gin.New()
+	router.POST("/subscription-jobs/preview", handler.PreviewSubscriptionJob)
+	router.POST("/subscription-jobs", handler.StartSubscriptionJob)
+	body := map[string]any{"scope": "all_mapped", "operation": "remove", "provider_id": provider.ID, "group_id": "42"}
+	post := func(path string) *httptest.ResponseRecorder {
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(data))))
+		return w
+	}
+	w := post("/subscription-jobs/preview")
+	var response struct {
+		Data adminsubscription.JobPreview `json:"data"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil ||
+		len(response.Data.Targets) != 1 || response.Data.Targets[0].UserID != alice.ID || response.Data.Revision == "" {
+		t.Fatalf("preview status %d, body %s", w.Code, w.Body)
+	}
+	body["reviewed_revision"] = response.Data.Revision
+	client.User.UpdateOneID(alice.ID).SetRelayUserID(77).SaveX(ctx)
+	if got := post("/subscription-jobs"); got.Code != http.StatusConflict {
+		t.Fatalf("stale preview status %d, want 409", got.Code)
+	}
+	if len(fakeRelay.calls) != 0 || client.AdminSubscriptionJob.Query().CountX(ctx) > 0 {
+		t.Fatal("review touched operational state")
+	}
+}
+
 func TestAdminUsersStartSubscriptionJobReturnsQueuedWithoutWaitingForRelayMutation(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)

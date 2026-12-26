@@ -23,6 +23,7 @@ vi.mock('@/api/adminUsers', () => ({
   listAdminUserSubscriptionOptions: vi.fn(),
   manageAdminUserSubscriptions: vi.fn(),
   revealAdminUserRelayPassword: vi.fn(),
+  previewAdminUserSubscriptionJob: vi.fn(),
   startAdminUserSubscriptionJob: vi.fn(),
 }))
 
@@ -446,6 +447,11 @@ async function mountAdminUsersView(
   }
 }
 
+async function openSubscriptionReview(wrapper: VueWrapper) {
+  await wrapper.get('[data-testid="subscription-review-open"]').trigger('click')
+  await flushPromises()
+}
+
 function subscriptionJob(overrides: Record<string, any> = {}) {
   return {
     id: 12,
@@ -466,9 +472,16 @@ function subscriptionJob(overrides: Record<string, any> = {}) {
 }
 
 describe('AdminUsersView', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     setLocale('en-US')
     vi.resetAllMocks()
+    const { previewAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    ;(previewAdminUserSubscriptionJob as any).mockImplementation(async ({ user_ids = [7] }) => ({
+      data: { data: {
+        targets: user_ids.map((id: number) => ({ user_id: id, username: 'user-' + id, relay_user_id: id + 1000 })),
+        revision: 'review-v1',
+      } },
+    }))
     messageSuccess.mockImplementation(() => undefined as any)
     messageError.mockImplementation(() => undefined as any)
     matchMediaController = installMatchMedia(true)
@@ -528,6 +541,16 @@ describe('AdminUsersView', () => {
     await wrapper.get('[data-testid="admin-users-subscription-toggle"]').trigger('click')
 
     expect(wrapper.get('[data-testid="admin-users-subscription-tools"]').attributes('style')).toBe('')
+  })
+
+  it('opens the subscription form directly from the list without losing the selection', async () => {
+    const { wrapper } = await mountAdminUsersView()
+    await setElementCheckbox(wrapper, 'select-user-7')
+    const shortcut = wrapper.get('[data-testid="subscription-list-shortcut"]')
+    expect(shortcut.text()).toContain('1 user')
+    await shortcut.trigger('click')
+    expect(wrapper.get('[data-testid="admin-users-subscription-tools"]').attributes('style')).toBe('')
+    expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled')).toBeUndefined()
   })
 
   it('groups desktop user timestamps into one scannable cell', async () => {
@@ -1170,10 +1193,12 @@ describe('AdminUsersView', () => {
     await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
     await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
     await wrapper.get('[data-testid="subscription-days"]').setValue('60')
+    await openSubscriptionReview(wrapper)
     await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
     await flushPromises()
 
 	    expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      reviewed_revision: 'review-v1',
 	      scope: 'selected',
 	      user_ids: [7],
 	      operation: 'add',
@@ -1207,10 +1232,12 @@ describe('AdminUsersView', () => {
 	    await selectElementOption(wrapper, 'subscription-scope', 'subscription-scope-option-current-filter')
 	    await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
 	    await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
-	    await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
+	    await openSubscriptionReview(wrapper)
+    await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
 	    await flushPromises()
 
 	    expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      reviewed_revision: 'review-v1',
 	      scope: 'current_filter',
 	      filters: { q: '', department_id: 'dept-alpha', access_status: '' },
 	      operation: 'add',
@@ -1254,10 +1281,12 @@ describe('AdminUsersView', () => {
     await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
     await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
     await wrapper.get('[data-testid="subscription-days"]').setValue('14')
+    await openSubscriptionReview(wrapper)
     await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
     await flushPromises()
 
     expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      reviewed_revision: 'review-v1',
       scope: 'selected',
       user_ids: [7, 8],
       operation: 'extend',
@@ -1312,10 +1341,12 @@ describe('AdminUsersView', () => {
     await setElementCheckbox(wrapper, 'select-user-7')
     await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
     await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
+    await openSubscriptionReview(wrapper)
     await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
     await flushPromises()
 
     expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      reviewed_revision: 'review-v1',
       scope: 'selected',
       user_ids: [9, 7],
       operation: 'add',
@@ -1337,6 +1368,7 @@ describe('AdminUsersView', () => {
     await selectElementOption(wrapper, 'subscription-operation', 'subscription-operation-option-remove')
     await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
     await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
+    await openSubscriptionReview(wrapper)
     expect((wrapper.get('[data-testid="manage-subscriptions-submit"]').element as HTMLButtonElement).disabled).toBe(true)
 
     await setElementCheckbox(wrapper, 'confirm-remove-subscription')
@@ -1344,6 +1376,7 @@ describe('AdminUsersView', () => {
     await flushPromises()
 
     expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      reviewed_revision: 'review-v1',
       scope: 'all_mapped',
       operation: 'remove',
       provider_id: 3,
@@ -1363,6 +1396,7 @@ describe('AdminUsersView', () => {
     await selectElementOption(wrapper, 'subscription-operation', 'subscription-operation-option-reset-quota')
     await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
     await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
+    await openSubscriptionReview(wrapper)
     expect((wrapper.get('[data-testid="manage-subscriptions-submit"]').element as HTMLButtonElement).disabled).toBe(true)
 
     await setElementCheckbox(wrapper, 'confirm-reset-subscription-quota')
@@ -1370,6 +1404,7 @@ describe('AdminUsersView', () => {
     await flushPromises()
 
     expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      reviewed_revision: 'review-v1',
       scope: 'all_mapped',
       operation: 'reset_quota',
       provider_id: 3,
@@ -1389,11 +1424,13 @@ describe('AdminUsersView', () => {
     await selectElementOption(wrapper, 'subscription-operation', 'subscription-operation-option-reset-quota')
     await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
     await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
+    await openSubscriptionReview(wrapper)
     await setElementCheckbox(wrapper, 'confirm-reset-subscription-quota')
     await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
     await flushPromises()
 
     expect(startAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      reviewed_revision: 'review-v1',
       scope: 'selected',
       user_ids: [7],
       operation: 'reset_quota',
@@ -1409,14 +1446,184 @@ describe('AdminUsersView', () => {
     await selectElementOption(wrapper, 'subscription-operation', 'subscription-operation-option-reset-quota')
     await selectElementOption(wrapper, 'subscription-provider', 'subscription-provider-option-3')
     await selectElementOption(wrapper, 'subscription-group', 'subscription-group-option-42')
+    await openSubscriptionReview(wrapper)
     await setElementCheckbox(wrapper, 'confirm-reset-subscription-quota')
     expect((wrapper.get('[data-testid="manage-subscriptions-submit"]').element as HTMLButtonElement).disabled).toBe(false)
 
     await selectElementOption(wrapper, 'subscription-scope', 'subscription-scope-option-all-mapped')
     await flushPromises()
 
+    expect(wrapper.find('[data-testid="confirm-reset-subscription-quota"]').exists()).toBe(false)
+    await openSubscriptionReview(wrapper)
     expect((wrapper.get('[data-testid="confirm-reset-subscription-quota"]').get('input').element as HTMLInputElement).checked).toBe(false)
     expect((wrapper.get('[data-testid="manage-subscriptions-submit"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('reviews the entire filtered roster, including skipped and missing users, without starting a job', async () => {
+    const { previewAdminUserSubscriptionJob, startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const targets = Array.from({ length: 24 }, (_, index) => ({
+      user_id: index + 1, username: 'member-' + (index + 1), relay_user_id: index < 22 ? index + 71 : null, missing: index === 23,
+    }))
+    ;(previewAdminUserSubscriptionJob as any).mockResolvedValue({ data: { data: { targets, revision: 'v2' } } })
+    const { wrapper } = await mountAdminUsersView('/admin/users?department_id=dept-alpha&access_status=configured&q=member')
+    await selectElementOption(wrapper, 'subscription-scope', 'subscription-scope-option-current-filter')
+    const summary = wrapper.get('[data-testid="subscription-impact"]').text()
+    expect(summary).toContain('dept-alpha')
+    expect(summary).toContain('Configured')
+    expect(summary).toContain('member')
+    await openSubscriptionReview(wrapper)
+    expect(previewAdminUserSubscriptionJob).toHaveBeenCalledWith({
+      scope: 'current_filter', filters: { q: 'member', department_id: 'dept-alpha', access_status: 'configured' },
+      provider_id: 3, group_id: '42', operation: 'add', validity_days: 30,
+    })
+    const review = wrapper.get('[data-testid="subscription-review"]')
+    expect(review.text()).toContain('Group Alpha')
+    expect(review.text()).toContain('24 users')
+    expect(review.text()).toContain('22 linked')
+    expect(review.text()).toContain('1 will be skipped')
+    expect(review.text()).toContain('1 missing')
+    await wrapper.get('[data-testid="subscription-review-roster"]').trigger('click')
+    await flushPromises()
+    await paginationButton(wrapper, 'subscription-roster-pagination', 'next').trigger('click')
+    expect(review.text()).toContain('member-11')
+    await wrapper.get('[data-testid="subscription-roster-search"]').setValue('member-23')
+    expect(review.text()).toContain('member-23')
+    await wrapper.get('[data-testid="subscription-review-back"]').trigger('click')
+    await flushPromises()
+    expect(startAdminUserSubscriptionJob).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="subscription-review"]').exists()).toBe(false)
+  })
+
+  it('requires a new roster and acknowledgement after a conflict and ignores duplicate confirmations', async () => {
+    const { previewAdminUserSubscriptionJob, startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const pending = deferred<any>()
+    ;(startAdminUserSubscriptionJob as any).mockImplementationOnce(() => pending.promise)
+    const { wrapper } = await mountAdminUsersView()
+    await selectElementOption(wrapper, 'subscription-scope', 'subscription-scope-option-all-mapped')
+    await selectElementOption(wrapper, 'subscription-operation', 'subscription-operation-option-remove')
+    await openSubscriptionReview(wrapper)
+    await setElementCheckbox(wrapper, 'confirm-remove-subscription')
+    const submit = wrapper.get('[data-testid="manage-subscriptions-submit"]')
+    await Promise.all([submit.trigger('click'), submit.trigger('click')])
+    expect(startAdminUserSubscriptionJob).toHaveBeenCalledTimes(1)
+    pending.reject({ response: { status: 409 } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="subscription-review"]').text()).toContain('changed')
+    expect(wrapper.find('[data-testid="confirm-remove-subscription"]').exists()).toBe(false)
+    ;(previewAdminUserSubscriptionJob as any).mockResolvedValueOnce({ data: { data: {
+      targets: [{ user_id: 8, relay_user_id: 105 }], revision: 'review-v2',
+    } } })
+    await wrapper.get('[data-testid="subscription-review-reload"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="manage-subscriptions-submit"]').attributes('disabled')).toBeDefined()
+    expect(startAdminUserSubscriptionJob).toHaveBeenCalledTimes(1)
+    ;(startAdminUserSubscriptionJob as any).mockResolvedValueOnce({
+      data: { data: subscriptionJob({ status: 'completed', total_count: 1, processed_count: 1, success_count: 1 }) },
+    })
+    await setElementCheckbox(wrapper, 'confirm-remove-subscription')
+    await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
+    await flushPromises()
+    expect(startAdminUserSubscriptionJob).toHaveBeenLastCalledWith(expect.objectContaining({ reviewed_revision: 'review-v2' }))
+  })
+
+  it('never starts a job from an empty or expired preview', async () => {
+    const { previewAdminUserSubscriptionJob, startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const pending = deferred<any>()
+    ;(previewAdminUserSubscriptionJob as any).mockImplementationOnce(() => pending.promise)
+      .mockResolvedValueOnce({ data: { data: { targets: [], revision: 'v2' } } })
+    const { wrapper } = await mountAdminUsersView()
+    await selectElementOption(wrapper, 'subscription-scope', 'subscription-scope-option-all-mapped')
+    await openSubscriptionReview(wrapper)
+    await wrapper.get('[data-testid="subscription-review-back"]').trigger('click')
+    await openSubscriptionReview(wrapper)
+    pending.resolve({ data: { data: { targets: [{ user_id: 7, relay_user_id: 14 }], revision: 'v1' } } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="manage-subscriptions-submit"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="subscription-review"]').text()).toContain('0 users')
+    expect(startAdminUserSubscriptionJob).not.toHaveBeenCalled()
+  })
+
+  it('searches and pages past the sixth failure, retaining context after looking at a user', async () => {
+    const { getLatestAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const results = Array.from({ length: 14 }, (_, index) => ({
+      user_id: index + 1, username: index === 9 ? 'sarah' : 'member-' + index,
+      email: 'member-' + index + '@example.com', status: index < 10 ? 'failed' : 'success', message: 'Details ' + index,
+    }))
+    ;(getLatestAdminUserSubscriptionJob as any).mockResolvedValue({ data: { data: subscriptionJob({
+      results, total_count: 14, processed_count: 14, success_count: 4, failed_count: 10, status: 'completed',
+    }) } })
+    const { wrapper } = await mountAdminUsersView()
+    await wrapper.get('[data-testid="subscription-failures"]').trigger('click')
+    await flushPromises()
+    await paginationButton(wrapper, 'subscription-results-pagination', 'next').trigger('click')
+    expect(wrapper.find('[data-testid="subscription-result-11"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="subscription-result-10"] button').trigger('click')
+    await flushPromises()
+    const detail = wrapper.get('[data-testid="subscription-result-detail"]')
+    expect(detail.text()).toContain('sarah')
+    expect(detail.text()).toContain('Details 9')
+    expect(detail.text()).toContain('Group Alpha')
+    await wrapper.get('[data-testid="subscription-results-back"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="subscription-result-10"]').text()).toContain('sarah')
+    await wrapper.get('[data-testid="subscription-results-search"]').setValue('SARAH')
+    expect(wrapper.get('[data-testid="subscription-result-10"]').text()).toContain('sarah')
+    expect(wrapper.find('[data-testid="subscription-result-8"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="subscription-results-search"]').setValue('member-12@')
+    expect(wrapper.find('[data-testid="subscription-result-13"]').exists()).toBe(false)
+    await selectElementOption(wrapper, 'subscription-results-status', 'subscription-status-success')
+    expect(wrapper.get('[data-testid="subscription-result-13"]').text()).toContain('member-12')
+  })
+
+  it('does not mistake an earlier task or an empty lookup for a lost submission receipt', async () => {
+    const { getLatestAdminUserSubscriptionJob, startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const previous = subscriptionJob({ id: 43, status: 'completed', processed_count: 1, success_count: 1 })
+    ;(getLatestAdminUserSubscriptionJob as any).mockResolvedValue({ data: { data: previous } })
+    ;(startAdminUserSubscriptionJob as any).mockRejectedValueOnce(new Error('Connection lost'))
+    const { wrapper } = await mountAdminUsersView()
+    await setElementCheckbox(wrapper, 'select-user-7')
+    await openSubscriptionReview(wrapper)
+    await wrapper.get('[data-testid="manage-subscriptions-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subscription-job"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subscription-checked"]').exists()).toBe(false)
+    const check = async () => {
+      await wrapper.get('[data-testid="subscription-recheck"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Submission status is unknown')
+      expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled')).toBeDefined()
+    }
+    await check()
+    expect(wrapper.get('[data-testid="subscription-job"]').text()).toContain('Task #43')
+    ;(getLatestAdminUserSubscriptionJob as any).mockResolvedValueOnce({ data: { data: null } })
+    await check()
+    expect(wrapper.text()).toContain('No task was found')
+    expect(wrapper.find('[data-testid="subscription-job"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="subscription-checked"]').trigger('click')
+    expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled')).toBeUndefined()
+    expect(startAdminUserSubscriptionJob).toHaveBeenCalledTimes(1)
+    expect(getLatestAdminUserSubscriptionJob).toHaveBeenCalledTimes(3)
+  })
+
+  it('rechecks progress by job id after a polling failure even if the user changes filters', async () => {
+    vi.useFakeTimers()
+    const { getAdminUserSubscriptionJob, getLatestAdminUserSubscriptionJob, startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    ;(getLatestAdminUserSubscriptionJob as any).mockResolvedValue({
+      data: { data: subscriptionJob({ id: 73, status: 'running', total_count: 3, processed_count: 1 }) },
+    })
+    ;(getAdminUserSubscriptionJob as any).mockRejectedValueOnce(new Error('Read unavailable')).mockResolvedValueOnce({
+      data: { data: subscriptionJob({ id: 73, status: 'completed', total_count: 3, processed_count: 3, success_count: 3 }) },
+    })
+    const { wrapper } = await mountAdminUsersView()
+    await selectElementOption(wrapper, 'admin-users-access-status-filter', 'admin-users-access-status-option-disabled')
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(wrapper.text()).toContain('Read unavailable')
+    await wrapper.get('[data-testid="subscription-recheck"]').trigger('click')
+    await flushPromises()
+    expect(getAdminUserSubscriptionJob).toHaveBeenNthCalledWith(2, 73)
+    expect(wrapper.text()).toContain('Completed: 3 succeeded')
+    expect(startAdminUserSubscriptionJob).not.toHaveBeenCalled()
   })
 
   it('recovers the latest running subscription job on mount and keeps polling it', async () => {
@@ -1491,7 +1698,7 @@ describe('AdminUsersView', () => {
     expect(getAdminUserSubscriptionJob).not.toHaveBeenCalled()
   })
 
-  it('shows failed subscription results before truncating the preview to six users', async () => {
+  it('shows failed subscription results first on the initial six-row page', async () => {
     const { getLatestAdminUserSubscriptionJob } = await import('@/api/adminUsers')
     ;(getLatestAdminUserSubscriptionJob as any).mockResolvedValue({
       data: {

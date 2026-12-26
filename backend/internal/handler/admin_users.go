@@ -155,14 +155,15 @@ type adminDisableAccessRequest struct {
 }
 
 type adminManageSubscriptionsRequest struct {
-	Scope        string                         `json:"scope"`
-	UserIDs      []int                          `json:"user_ids"`
-	Filters      adminManageSubscriptionsFilter `json:"filters"`
-	Operation    string                         `json:"operation"`
-	ProviderID   int                            `json:"provider_id"`
-	GroupID      string                         `json:"group_id"`
-	ValidityDays int                            `json:"validity_days"`
-	Days         int                            `json:"days"`
+	ReviewedRevision *string                        `json:"reviewed_revision,omitempty"`
+	Scope            string                         `json:"scope"`
+	UserIDs          []int                          `json:"user_ids"`
+	Filters          adminManageSubscriptionsFilter `json:"filters"`
+	Operation        string                         `json:"operation"`
+	ProviderID       int                            `json:"provider_id"`
+	GroupID          string                         `json:"group_id"`
+	ValidityDays     int                            `json:"validity_days"`
+	Days             int                            `json:"days"`
 }
 
 type adminManageSubscriptionsFilter struct {
@@ -460,7 +461,15 @@ func (h *AdminUsersHandler) ListSubscriptionOptions(c *gin.Context) {
 	pkg.Success(c, gin.H{"providers": rows})
 }
 
+func (h *AdminUsersHandler) PreviewSubscriptionJob(c *gin.Context) {
+	h.handleSubscriptionJob(c, true)
+}
+
 func (h *AdminUsersHandler) StartSubscriptionJob(c *gin.Context) {
+	h.handleSubscriptionJob(c, false)
+}
+
+func (h *AdminUsersHandler) handleSubscriptionJob(c *gin.Context, previewOnly bool) {
 	if h.resolver == nil {
 		pkg.Error(c, http.StatusUnprocessableEntity, "relay provider resolver is not configured")
 		return
@@ -508,24 +517,32 @@ func (h *AdminUsersHandler) StartSubscriptionJob(c *gin.Context) {
 		return
 	}
 
-	job, err := h.subscriptionJobs.StartJob(c.Request.Context(), adminsubscription.StartJobRequest{
-		Scope:        req.Scope,
-		UserIDs:      req.UserIDs,
-		FilterQuery:  req.Filters.Q,
-		DepartmentID: req.Filters.DepartmentID,
-		AccessStatus: req.Filters.AccessStatus,
-		Operation:    req.Operation,
-		ProviderID:   req.ProviderID,
-		GroupID:      strconv.FormatInt(groupID, 10),
-		ValidityDays: req.ValidityDays,
-		Days:         req.Days,
-	})
-	if err != nil {
-		if errors.Is(err, adminusers.ErrInvalidAccessStatus) {
-			pkg.Error(c, http.StatusBadRequest, "access_status must be configured, disabled, or missing_credential")
+	jobRequest := adminsubscription.StartJobRequest{
+		ReviewedRevision: req.ReviewedRevision,
+		Scope:            req.Scope,
+		UserIDs:          req.UserIDs,
+		FilterQuery:      req.Filters.Q,
+		DepartmentID:     req.Filters.DepartmentID,
+		AccessStatus:     req.Filters.AccessStatus,
+		Operation:        req.Operation,
+		ProviderID:       req.ProviderID,
+		GroupID:          strconv.FormatInt(groupID, 10),
+		ValidityDays:     req.ValidityDays,
+		Days:             req.Days,
+	}
+	if previewOnly {
+		preview, err := h.subscriptionJobs.PreviewJob(c.Request.Context(), jobRequest)
+		if err != nil {
+			writeSubscriptionJobError(c, err)
 			return
 		}
-		pkg.Error(c, adminSubscriptionJobErrorStatus(err), err.Error())
+		pkg.Success(c, preview)
+		return
+	}
+
+	job, err := h.subscriptionJobs.StartJob(c.Request.Context(), jobRequest)
+	if err != nil {
+		writeSubscriptionJobError(c, err)
 		return
 	}
 
@@ -1028,7 +1045,18 @@ func adminSubscriptionJobResponseFromEnt(job *ent.AdminSubscriptionJob) adminSub
 	}
 }
 
+func writeSubscriptionJobError(c *gin.Context, err error) {
+	if errors.Is(err, adminusers.ErrInvalidAccessStatus) {
+		pkg.Error(c, http.StatusBadRequest, "access_status must be configured, disabled, or missing_credential")
+		return
+	}
+	pkg.Error(c, adminSubscriptionJobErrorStatus(err), err.Error())
+}
+
 func adminSubscriptionJobErrorStatus(err error) int {
+	if errors.Is(err, adminsubscription.ErrReviewChanged) {
+		return http.StatusConflict
+	}
 	var tooManyTargets *adminsubscription.TooManyTargetsError
 	if errors.As(err, &tooManyTargets) {
 		return http.StatusUnprocessableEntity

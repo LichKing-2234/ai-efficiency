@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
@@ -6,6 +6,9 @@ import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import UserView from '@/views/UserView.vue'
 import { setLocale } from '@/i18n'
+import { cleanupTeleportedContent, withTeleportedContent } from './helpers/teleport'
+
+afterEach(cleanupTeleportedContent)
 
 const messageSuccess = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as any)
 const messageError = vi.spyOn(ElMessage, 'error').mockImplementation(() => undefined as any)
@@ -210,7 +213,7 @@ async function mountUserView(reportingCapabilities?: { setup_available: boolean;
     },
   })
   await flushPromises()
-  return { wrapper, router, auth }
+  return { wrapper: withTeleportedContent(wrapper), router, auth }
 }
 
 async function mountUserViewWithProviders(providers: any[]) {
@@ -246,7 +249,7 @@ async function mountUserViewWithProviders(providers: any[]) {
     },
   })
   await flushPromises()
-  return { wrapper, router }
+  return { wrapper: withTeleportedContent(wrapper), router }
 }
 
 async function selectProviderModel(wrapper: any, label: string, value = label) {
@@ -278,6 +281,17 @@ async function selectAccessGroup(wrapper: any, groupID: string) {
 async function openConfigurationMethods(wrapper: any) {
   await openOnboardingStep(wrapper, 2)
   return wrapper.get('[data-testid="configuration-methods"]')
+}
+
+async function reviewedImport(wrapper: Awaited<ReturnType<typeof mountUserView>>['wrapper'], target: string) {
+  const trigger = wrapper.get(`[data-testid="ccswitch-import-${target}"]`)
+  expect(trigger.attributes('href')).toBeUndefined()
+  await trigger.trigger('click')
+  await flushPromises()
+  const href = wrapper.get('[data-testid="confirm-client-import"]').attributes('href') ?? ''
+  await wrapper.get('[data-testid="cancel-setup-action"]').trigger('click')
+  await flushPromises()
+  return href
 }
 
 describe('UserView', () => {
@@ -383,11 +397,9 @@ describe('UserView', () => {
     const stepButtons = [0, 1, 2].map((step) => wrapper.get(`[data-testid="onboarding-step-button-${step}"]`))
     expect(stepButtons.every((button) => button.classes().includes('el-button'))).toBe(true)
     expect(stepButtons.every((button) => button.element.tagName === 'BUTTON')).toBe(true)
-    expect(stepButtons.map((button) => button.text())).toEqual([
-      '1. Choose an access group',
-      '2. Create API key',
-      '3. Configure tools',
-    ])
+    expect(stepButtons[0]!.text()).toContain('Access & key')
+    expect(stepButtons[1]!.text()).toContain('Test connection')
+    expect(stepButtons[2]!.text()).toContain('Configure tools')
 
     await stepButtons[1].trigger('click')
     expect(wrapper.find('[data-testid="onboarding-step-1"]').exists()).toBe(true)
@@ -409,23 +421,14 @@ describe('UserView', () => {
     const { wrapper } = await mountUserView()
     await openOnboardingStep(wrapper, 0)
 
-    const groupOptions = wrapper.findAllComponents({ name: 'ElRadioButton' })
+    const groupOptions = wrapper.findAllComponents({ name: 'ElRadio' })
       .filter((component) => component.attributes('data-testid')?.startsWith('group-'))
     expect(groupOptions).toHaveLength(9)
-
-    const accessGroup = wrapper.findAllComponents({ name: 'ElRadioGroup' })
-      .find((component) => component.props('fill') === 'var(--el-color-primary-light-9)')
-    expect(accessGroup?.props('textColor')).toBe('var(--el-color-primary)')
-
-    const selectedIndicator = wrapper.get('[data-testid="group-indicator-43"]')
-    const alternateIndicator = wrapper.get('[data-testid="group-indicator-42"]')
-    expect(selectedIndicator.attributes('data-selected')).toBe('true')
-    expect(selectedIndicator.find('.bg-gray-900').exists()).toBe(true)
-    expect(alternateIndicator.attributes('data-selected')).toBe('false')
-    expect(alternateIndicator.find('.bg-gray-900').exists()).toBe(false)
-    expect(alternateIndicator.classes()).toEqual(
-      expect.arrayContaining(['h-5', 'w-5', 'rounded-full', 'border']),
-    )
+    expect(groupOptions.every((option) => option.props('border'))).toBe(true)
+    expect(wrapper.get('[data-testid="group-43"]').attributes('data-selected')).toBe('true')
+    expect(wrapper.get('[data-testid="group-42"]').attributes('data-selected')).toBe('false')
+    expect(wrapper.get('[data-testid="group-43"] input').element).toHaveProperty('checked', true)
+    expect(wrapper.get('[data-testid="group-42"] input').element).toHaveProperty('checked', false)
   })
 
   it('keeps existing-key onboarding on access-group selection until the key step is explicitly opened', async () => {
@@ -451,8 +454,8 @@ describe('UserView', () => {
 
     const { wrapper } = await mountUserView()
     const currentStep = () => wrapper
-      .findAll('[data-testid^="onboarding-step-trigger-"] .el-step__head')
-      .findIndex((step) => step.classes().includes('is-process'))
+      .findAll('[data-testid^="onboarding-step-button-"]')
+      .findIndex((step) => step.attributes('aria-current') === 'step')
 
     expect(wrapper.find('[data-testid="onboarding-step-0"]').exists()).toBe(true)
     expect(currentStep()).toBe(0)
@@ -478,7 +481,7 @@ describe('UserView', () => {
     await openConfigurationMethods(wrapper)
 
     expect(wrapper.find('[data-testid="configuration-methods"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid^="onboarding-step-trigger-"] .el-step__head.is-success')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="onboarding-step-button-1"]').attributes('data-complete')).toBe('false')
   })
 
   it('does not mark onboarding steps successful after a failed test while reviewing configuration or earlier steps', async () => {
@@ -493,11 +496,11 @@ describe('UserView', () => {
 
     expect(wrapper.text()).toContain('Connection failed')
     await openConfigurationMethods(wrapper)
-    expect(wrapper.findAll('[data-testid^="onboarding-step-trigger-"] .el-step__head.is-success')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="onboarding-step-button-1"]').attributes('data-complete')).toBe('false')
 
     await openOnboardingStep(wrapper, 1)
     expect(wrapper.find('[data-testid="onboarding-step-1"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid^="onboarding-step-trigger-"] .el-step__head.is-success')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="onboarding-step-button-1"]').attributes('data-complete')).toBe('false')
   })
 
   it('keeps the summary and primary action stacked until the wide-content breakpoint', async () => {
@@ -510,53 +513,85 @@ describe('UserView', () => {
     const stepHeader = wrapper.get('[data-testid="onboarding-step-header"]')
     const primaryAction = wrapper.get('[data-testid="primary-onboarding-action"]')
 
-    expect(pageGrid.classes()).toContain('xl:grid-cols-[320px_minmax(0,1fr)]')
+    expect(pageGrid.classes()).toContain('xl:grid-cols-[minmax(0,1fr)_300px]')
     expect(pageGrid.classes()).not.toContain('lg:grid-cols-[320px_minmax(0,1fr)]')
-    expect(summaryColumn.classes()).toContain('xl:order-1')
-    expect(onboardingColumn.classes()).toContain('xl:order-2')
+    expect(summaryColumn.classes()).toContain('order-2')
+    expect(onboardingColumn.classes()).toContain('order-1')
     expect(stepHeader.classes()).toContain('xl:flex-row')
     expect(primaryAction.classes()).toContain('w-full')
     expect(primaryAction.classes()).toContain('xl:w-auto')
   })
 
-  it('derives the initial step direction from content width without ResizeObserver', async () => {
-    const originalGetComputedStyle = window.getComputedStyle
-    const boundingBoxSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
-      .mockImplementation(function (this: HTMLElement) {
-        const width = this.dataset.testid === 'primary-onboarding-flow' ? 720 : 0
-        return {
-          x: 0,
-          y: 0,
-          width,
-          height: 0,
-          top: 0,
-          right: width,
-          bottom: 0,
-          left: 0,
-          toJSON: () => ({}),
-        }
-      })
-    const computedStyleSpy = vi.spyOn(window, 'getComputedStyle')
-      .mockImplementation((element: Element, pseudoElement?: string | null) => {
-        if ((element as HTMLElement).dataset.testid === 'primary-onboarding-flow') {
-          return {
-            paddingLeft: '20px',
-            paddingRight: '20px',
-            borderLeftWidth: '1px',
-            borderRightWidth: '1px',
-          } as CSSStyleDeclaration
-        }
-        return originalGetComputedStyle(element, pseudoElement)
-      })
+  it('shows one compact progress row with the current access context, never marking a skipped test passed', async () => {
+    const { wrapper } = await mountUserView()
+    expect(wrapper.get('[data-testid="onboarding-steps"]').classes()).toContain('grid-cols-3')
+    expect(wrapper.get('[data-testid="onboarding-step-0"]').text()).toContain('Production')
+    expect(wrapper.get('[data-testid="group-43"]').text()).toContain('anthropic')
+    expect(wrapper.get('[data-testid="group-42"]').text()).toContain('Needs setup')
+    await wrapper.get('[data-testid="skip-connection-test"]').trigger('click')
+    expect(wrapper.get('[data-testid="onboarding-step-button-1"]').text()).toContain('Skipped')
+    expect(wrapper.get('[data-testid="setup-summary"]').text()).toContain('Group Beta')
+    expect(wrapper.get('[data-testid="setup-summary"]').text()).toContain('Skipped')
+    await wrapper.get('[data-testid="change-access-group"]').trigger('click')
+    await selectAccessGroup(wrapper, '42')
+    expect(wrapper.find('[data-testid="skip-connection-test"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="onboarding-step-button-1"]').text()).toContain('Not tested')
+  })
 
-    try {
-      const { wrapper } = await mountUserView()
+  it('reviews the destination before importing, distinguishes a request from user confirmation and resets on change', async () => {
+    const { wrapper } = await mountUserView()
+    await openConfigurationMethods(wrapper)
+    expect(wrapper.find('a[href^="ccswitch:"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="start-client-import"]').trigger('click')
+    await flushPromises()
+    const review = wrapper.get('[data-testid="setup-action-review"]')
+    expect(review.text()).toContain('Group Beta')
+    expect(review.text()).toContain('Claude')
+    expect(review.text()).not.toContain('sk-existing')
+    expect(wrapper.get('[data-testid="confirm-client-import"]').attributes('href')).toContain('app=claude')
+    const confirm = wrapper.get('[data-testid="confirm-client-import"]')
+    confirm.element.addEventListener('click', event => event.preventDefault(), { once: true })
+    await confirm.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="setup-summary"]').text()).toContain('Check in client')
+    expect(wrapper.get('[data-testid="onboarding-step-button-2"]').attributes('data-complete')).toBe('false')
+    await wrapper.get('[data-testid="confirm-local-setup"]').trigger('click')
+    expect(wrapper.get('[data-testid="onboarding-step-button-2"]').attributes('data-complete')).toBe('true')
+    expect(wrapper.get('[data-testid="setup-summary"]').text()).toContain('Confirmed by you')
+    await wrapper.get('[data-testid="config-method-manual"]').trigger('click')
+    expect(wrapper.get('[data-testid="onboarding-step-button-2"]').attributes('data-complete')).toBe('false')
+  })
 
-      expect(wrapper.get('[data-testid="onboarding-steps"]').attributes('data-direction')).toBe('vertical')
-    } finally {
-      boundingBoxSpy.mockRestore()
-      computedStyleSpy.mockRestore()
-    }
+  it('advances only after successful copies and cancels a secret file without copying it', async () => {
+    const { wrapper } = await mountUserView()
+    await selectAccessGroup(wrapper, '44')
+    await openConfigurationMethods(wrapper)
+    await wrapper.get('[data-testid="config-method-manual"]').trigger('click')
+    const next = () => wrapper.get('[data-testid="copy-next-snippet"]')
+    expect(next().text()).toContain('1 / 2')
+    vi.mocked(navigator.clipboard.writeText).mockRejectedValueOnce(new Error('denied'))
+    await next().trigger('click')
+    await flushPromises()
+    expect(next().text()).toContain('1 / 2')
+    await next().trigger('click')
+    await flushPromises()
+    expect(next().text()).toContain('2 / 2')
+    await next().trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="setup-action-review"]').text()).toContain('auth.json')
+    expect(wrapper.text()).not.toContain('sk-existing-openai-123456')
+    await wrapper.get('[data-testid="cancel-setup-action"]').trigger('click')
+    expect(navigator.clipboard.writeText).toHaveBeenCalledTimes(2)
+    await next().trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="confirm-manual-config-copy"]').trigger('click')
+    await flushPromises()
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(expect.stringContaining('sk-existing-openai-123456'))
+    expect(wrapper.find('[data-testid="confirm-local-setup"]').exists()).toBe(true)
+    await openOnboardingStep(wrapper, 1)
+    await selectProviderModel(wrapper, 'GPT-5.4', 'gpt-other')
+    await openConfigurationMethods(wrapper)
+    expect(next().text()).toContain('1 / 2')
   })
 
   it('uses bordered Element Plus radio options for configuration-method selection', async () => {
@@ -569,6 +604,20 @@ describe('UserView', () => {
     expect(manualMethod!.props('border')).toBe(true)
     await manualMethod!.trigger('click')
     expect(wrapper.text()).toContain('Manual configuration values')
+  })
+
+  it('tracks keyboard changes emitted by the method radio group in both directions', async () => {
+    const { wrapper } = await mountUserView()
+    await openConfigurationMethods(wrapper)
+    const group = wrapper.findAllComponents({ name: 'ElRadioGroup' })
+      .find(component => component.find('[data-testid="config-method-manual"]').exists())!
+    group.vm.$emit('update:modelValue', 'manual')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Manual configuration values')
+    group.vm.$emit('update:modelValue', 'ccswitch')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ccswitch-download"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('Manual configuration values')
   })
 
   it('keeps configuration methods equal-height and recommends CC Switch by default', async () => {
@@ -594,10 +643,10 @@ describe('UserView', () => {
     expect(wrapper.text()).toContain('Your account')
     expect(wrapper.text()).toContain('Relay SSO')
     expect(wrapper.text()).toContain('AI access')
-    expect(wrapper.text()).toContain('1. Choose an access group')
+    expect(wrapper.text()).toContain('Access & key')
     expect(wrapper.text()).toContain('Ready to use')
-    expect(wrapper.text()).toContain('2. Create API key')
-    expect(wrapper.text()).toContain('3. Configure tools')
+    expect(wrapper.text()).toContain('Test connection')
+    expect(wrapper.text()).toContain('Configure tools')
     await openOnboardingStep(wrapper, 1)
     expect(wrapper.text()).toContain('Connection test')
     expect(wrapper.text()).not.toContain('Profile Summary')
@@ -797,7 +846,7 @@ describe('UserView', () => {
       .filter((component) => component.attributes('data-testid')?.startsWith('config-method-'))
     expect(methodOptions).toHaveLength(2)
     expect(methodGroup!.props('modelValue')).toBe('ccswitch')
-    expect(wrapper.get('[data-testid="ccswitch-import-codex"]').attributes('href')).toContain('app=codex')
+    expect(await reviewedImport(wrapper, 'codex')).toContain('app=codex')
 
     await wrapper.get('[data-testid="config-method-manual"]').trigger('click')
     await flushPromises()
@@ -856,8 +905,7 @@ describe('UserView', () => {
 
     await openConfigurationMethods(wrapper)
     await wrapper.get('[data-testid="config-method-ccswitch"]').trigger('click')
-    const claudeImport = wrapper.get('[data-testid="ccswitch-import-claude"]')
-    const href = claudeImport.attributes('href') ?? ''
+    const href = await reviewedImport(wrapper, 'claude')
     expect(href).toContain('app=claude')
     expect(href).toContain('configFormat=json')
     expect(href).not.toContain('model=claude-sonnet-4-6')
@@ -884,8 +932,7 @@ describe('UserView', () => {
 
     await openConfigurationMethods(wrapper)
     await wrapper.get('[data-testid="config-method-ccswitch"]').trigger('click')
-    const codexImport = wrapper.get('[data-testid="ccswitch-import-codex"]')
-    const href = codexImport.attributes('href') ?? ''
+    const href = await reviewedImport(wrapper, 'codex')
     expect(href).toContain('app=codex')
     expect(href).toContain('configFormat=json')
     expect(href).not.toContain('model=gpt-5.4')
@@ -920,8 +967,7 @@ describe('UserView', () => {
 
     await openConfigurationMethods(wrapper)
     await wrapper.get('[data-testid="config-method-ccswitch"]').trigger('click')
-    const geminiImport = wrapper.get('[data-testid="ccswitch-import-gemini"]')
-    const href = geminiImport.attributes('href') ?? ''
+    const href = await reviewedImport(wrapper, 'gemini')
     expect(href).toContain('app=gemini')
     expect(href).toContain('configFormat=json')
     expect(href).not.toContain('model=gemini-3.1-pro-preview')
@@ -950,7 +996,9 @@ describe('UserView', () => {
     expect(manualText).toContain('Kiro CLI config')
     expect(manualText).toContain('~/.kiro/settings/cli.json')
     expect(manualText).toContain('https://prod.example.com/kiro')
-    expect(manualText).toContain('KIRO_API_KEY')
+    expect(manualText).not.toContain('KIRO_API_KEY')
+    await wrapper.get('[data-testid="preview-kiro-cli-env"]').trigger('click')
+    expect(wrapper.text()).toContain('KIRO_API_KEY')
     expect(manualText).not.toContain('~/.claude/settings.json')
     expect(wrapper.find('[data-testid="manual-config-copy-kiro-cli-config"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="manual-config-copy-kiro-cli-env"]').exists()).toBe(true)
@@ -1003,8 +1051,8 @@ describe('UserView', () => {
     expect(panelText).not.toContain('Import to Claude')
     expect(panelText).not.toContain('Import to Gemini')
 
-    const hermesHref = wrapper.get('[data-testid="ccswitch-import-hermes"]').attributes('href') ?? ''
-    const openclawHref = wrapper.get('[data-testid="ccswitch-import-openclaw"]').attributes('href') ?? ''
+    const hermesHref = await reviewedImport(wrapper, 'hermes')
+    const openclawHref = await reviewedImport(wrapper, 'openclaw')
     expect(hermesHref).toContain('app=hermes')
     expect(hermesHref).toContain('endpoint=https%3A%2F%2Fprod.example.com%2Fv1')
     expect(hermesHref).toContain('apiKey=sk-existing-agent-openai-123456')
@@ -1193,6 +1241,7 @@ describe('UserView', () => {
 
     const message = wrapper.get('[data-testid="user-provider-test-message"]')
     expect(message.text()).toBe(diagnostic)
+    expect(wrapper.get('[data-testid="onboarding-step-header"]').text()).toContain(diagnostic)
     expect(wrapper.find('[data-testid="user-provider-test-relay-id"]').exists()).toBe(false)
     expect(message.classes()).toEqual(expect.arrayContaining(['max-h-64', 'overflow-y-auto', 'break-all', 'whitespace-pre-wrap']))
     expect(wrapper.find('[data-testid="onboarding-step-1"]').exists()).toBe(true)
@@ -1249,6 +1298,7 @@ describe('UserView', () => {
     {
       context: 'provider',
       switchContext: async (wrapper: any) => {
+        await wrapper.get('[data-testid="change-access-group"]').trigger('click')
         await wrapper.get('[data-testid="provider-1"]').trigger('click')
         await flushPromises()
       },
@@ -1281,7 +1331,7 @@ describe('UserView', () => {
     expect(wrapper.find('[data-testid="onboarding-step-0"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="onboarding-next-configuration"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Stale connection result')
-    expect(wrapper.get('[data-testid="onboarding-step-trigger-0"] .el-step__head').classes()).toContain('is-process')
+    expect(wrapper.get('[data-testid="onboarding-step-button-0"]').attributes('aria-current')).toBe('step')
   })
 
   it('loads model choices for the selected group platform', async () => {

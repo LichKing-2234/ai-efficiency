@@ -7,6 +7,37 @@ interface Member { id: string }
 interface Context { range: string }
 
 describe('useOrganizationBranches', () => {
+  it('refreshes previously loaded pages atomically with new cursors, retaining branches when a page fails', async () => {
+    const load = vi.fn()
+      .mockResolvedValueOnce({ departments: [{ id: 'a' }], members: [], nextDepartmentCursor: 'old' })
+      .mockResolvedValueOnce({ departments: [{ id: 'b' }], members: [] })
+      .mockResolvedValueOnce({ departments: [], members: [{ id: 'one' }] })
+      .mockResolvedValueOnce({ departments: [{ id: 'c' }], members: [], nextDepartmentCursor: 'new' })
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ departments: [{ id: 'c' }], members: [], nextDepartmentCursor: 'newer' })
+      .mockResolvedValueOnce({ departments: [{ id: 'b' }], members: [] })
+    const browser = useOrganizationBranches<Context, Department, Member>({
+      load, departmentKey: department => department.id, memberKey: member => member.id,
+    })
+    browser.reset({ range: '30d' })
+    await flushPromises()
+    browser.loadMoreDepartments(null)
+    browser.ensureBranch('b')
+    await flushPromises()
+    const pending = browser.refreshBranch(null)
+    expect(browser.rootBranch.value?.departments).toEqual([{ id: 'a' }, { id: 'b' }])
+    await pending
+    expect(load.mock.calls[4][1].departmentCursor).toBe('new')
+    expect(browser.rootBranch.value?.error).toBe(true)
+    expect(browser.rootBranch.value?.departments).toEqual([{ id: 'a' }, { id: 'b' }])
+    browser.retryBranch(null)
+    await flushPromises()
+    expect(load.mock.calls[6][1].departmentCursor).toBe('newer')
+    expect(browser.rootBranch.value?.departments).toEqual([{ id: 'c' }, { id: 'b' }])
+    expect(browser.branchFor('b')?.members).toEqual([{ id: 'one' }])
+    expect(browser.rootBranch.value?.error).toBe(false)
+  })
+
   it('loads and recovers one branch without leaking business DTOs into the shared state', async () => {
     const load = vi.fn()
       .mockResolvedValueOnce({

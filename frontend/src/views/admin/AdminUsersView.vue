@@ -1,31 +1,31 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
 import type { Directive } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
+import AdminSubscriptionReview from '@/components/admin/AdminSubscriptionReview.vue'
+import AdminSubscriptionResults from '@/components/admin/AdminSubscriptionResults.vue'
+import { useAdminSubscriptionJobs } from '@/composables/useAdminSubscriptionJobs'
+import { useSubscriptionLabels } from '@/composables/useSubscriptionLabels'
 import { useMediaQuery } from '@/composables/useMediaQuery'
 import { useAdminUsersWorkflow } from '@/composables/useAdminUsersWorkflow'
 import DepartmentTreeToggle from '@/components/DepartmentTreeToggle.vue'
 import {
   createAdminOrgAccount,
   disableAdminUserAccess,
-  getAdminUserSubscriptionJob,
-  getLatestAdminUserSubscriptionJob,
   listAdminUserDepartmentChildren,
   listAdminUsers,
   listAdminUserSubscriptionOptions,
   revealAdminUserRelayPassword,
-  startAdminUserSubscriptionJob,
 } from '@/api/adminUsers'
-import { useI18n } from '@/i18n'
-import { authSourceLabel, subscriptionResultStatusLabel, userRoleLabel } from '@/utils/displayLabels'
+import { authSourceLabel, userRoleLabel } from '@/utils/displayLabels'
 import { FULL_PAGE_SIZES } from '@/utils/pagination'
 import type {
   AdminAssignableSubscriptionProvider,
   AdminDirectoryDepartmentSummary,
   AdminManageSubscriptionsRequest,
-  AdminManageSubscriptionsResultRow,
+  AdminDepartmentOption,
   AdminSubscriptionJob,
   AdminSubscriptionManageOperation,
   AdminSubscriptionManageScope,
@@ -46,7 +46,7 @@ function tableAdminUser(row: unknown) {
   return row as AdminUser
 }
 
-const { t, locale } = useI18n()
+const { t, locale, operationName, scopeName, userCount } = useSubscriptionLabels()
 const route = useRoute()
 const router = useRouter()
 const departmentFilterLabelID = useId()
@@ -84,35 +84,31 @@ const disableAccessDialog = reactive<{
   messageType: '',
 })
 const disableAccessConfirmInput = ref<{ input?: HTMLInputElement } | null>(null)
-const subscriptionJob = ref<AdminSubscriptionJob | null>(null)
-const subscriptionPanelExpanded = ref(false)
+const {
+  job: subscriptionJob, expanded: subscriptionPanelExpanded, checking, problem: jobError,
+  notify: showJobNotice, running, locked: subscriptionLocked, acceptJob, lostResponse, checkProgress,
+  uncertain, canResume, resumeEditing,
+} = useAdminSubscriptionJobs()
+const selectedDepartment = ref<AdminDepartmentOption | null>(null)
+const reviewOpen = ref(false)
+const impact = ref<HTMLElement>()
+const resultsPanel = ref<InstanceType<typeof AdminSubscriptionResults>>()
+const offscreen = ref(false)
 const subscriptionForm = reactive<{
   scope: AdminSubscriptionManageScope
   operation: AdminSubscriptionManageOperation
   provider_id: number | null
   group_id: string
   days: number
-  confirmRemove: boolean
-  confirmResetQuota: boolean
-  loading: boolean
-  message: string
-  results: AdminManageSubscriptionsResultRow[]
 }>({
   scope: 'selected',
   operation: 'add',
   provider_id: null,
   group_id: '',
   days: 30,
-  confirmRemove: false,
-  confirmResetQuota: false,
-  loading: false,
-  message: '',
-  results: [],
 })
-const subscriptionPanelForcedOpen = computed(() => subscriptionForm.loading)
+const subscriptionPanelForcedOpen = computed(() => uncertain.value || (running.value && !jobError.value))
 const subscriptionToolsVisible = computed(() => subscriptionPanelExpanded.value || subscriptionPanelForcedOpen.value)
-let subscriptionJobPollTimer: number | undefined
-
 const adminUsersWorkflow = useAdminUsersWorkflow({
   route,
   router,
@@ -132,7 +128,6 @@ const adminUsersWorkflow = useAdminUsersWorkflow({
   },
   userLoadError: (err: any) => err.response?.data?.message || err.message || t('adminUsers.loadFailed'),
   departmentLoadError: (err: any) => err.response?.data?.message || err.message || t('adminUsers.departmentsLoadFailed'),
-  onTargetContextChange: clearSubscriptionFeedback,
 })
 const {
   rows,
@@ -140,6 +135,7 @@ const {
   loading,
   error,
   filters,
+  filteredCount,
   rootDepartments,
   departmentsLoading,
   departmentsError,
@@ -181,26 +177,63 @@ const showMobileUserRows = computed(() => filters.view === 'users' && rows.value
 const showDesktopUserRows = computed(() => filters.view === 'users' && rows.value.length > 0 && desktopUserRows.value)
 const bulkGroups = computed(() => subscriptionProviders.value.find((provider) => provider.id === subscriptionForm.provider_id)?.groups ?? [])
 const bulkUsesDays = computed(() => subscriptionForm.operation === 'add' || subscriptionForm.operation === 'extend')
-const bulkRequiresRemoveConfirmation = computed(() => subscriptionForm.operation === 'remove')
-const bulkRequiresResetConfirmation = computed(() => subscriptionForm.operation === 'reset_quota')
-const subscriptionResults = computed(() => subscriptionJob.value?.results ?? subscriptionForm.results)
-const visibleSubscriptionResults = computed(() => [...subscriptionResults.value]
-  .sort((left, right) => Number(right.status === 'failed') - Number(left.status === 'failed'))
-  .slice(0, 6))
+const dangerous = computed(() => ['reset_quota', 'remove'].includes(subscriptionForm.operation))
+const providerName = (id: number | null) => subscriptionProviders.value.find(p => p.id === id)?.display_name || (id ? `#${id}` : '')
+const groupName = (providerId: number | null, groupId: string) =>
+  subscriptionProviders.value.find(p => p.id === providerId)?.groups.find(g => g.group_id === groupId)?.group_name || (groupId ? `#${groupId}` : '')
+const targetGroup = computed(() => groupName(subscriptionForm.provider_id, subscriptionForm.group_id))
+const targetCount = computed(() => {
+  if (subscriptionForm.scope === 'selected') return selectedCount.value
+  if (subscriptionForm.scope === 'current_filter') return filteredCount.value
+  return null
+})
+const countLabel = computed(() => targetCount.value === null
+  ? t('adminReview.countLater') : userCount(targetCount.value))
+const criteria = computed(() => {
+  if (subscriptionForm.scope === 'selected') return [t('adminReview.onlySelected')]
+  if (subscriptionForm.scope === 'all_mapped') return [t('adminReview.allMapped')]
+  const labels: string[] = []
+  if (filters.q.trim()) labels.push(t('adminReview.search', { query: filters.q.trim() }))
+  if (filters.department_id) {
+    const option = selectedDepartment.value
+    const name = option?.external_id === filters.department_id ? option.display_path || option.name : ''
+    const department = name ? `${name} (${filters.department_id})` : filters.department_id
+    labels.push(t('adminReview.dept', { department }))
+  }
+  if (filters.access_status) labels.push(accessStatusText(filters.access_status as AdminUserAccessStatus))
+  if (!labels.length) labels.push(t('adminReview.noFilters'))
+  return [...labels, t('adminReview.allPages')]
+})
+const reviewHint = computed(() => {
+  if (targetCount.value === 0) return t(subscriptionForm.scope === 'selected' ? 'adminReview.needUsers' : 'adminReview.empty')
+  if ((targetCount.value ?? 0) > 500) return t('adminReview.tooMany')
+  if (!subscriptionForm.provider_id || !subscriptionForm.group_id) return t('adminReview.noGroup')
+  if (bulkUsesDays.value && (!Number.isSafeInteger(subscriptionForm.days) || subscriptionForm.days <= 0)) return t('adminReview.invalidDays')
+  return ''
+})
+const reviewPayload = computed<AdminManageSubscriptionsRequest | null>(() => {
+  if (filters.view !== 'users' || !subscriptionForm.provider_id || reviewHint.value) return null
+  const { scope, operation, provider_id, group_id, days } = subscriptionForm
+  return {
+    scope, operation, provider_id, group_id, ...buildBulkTarget(scope),
+    ...(operation === 'add' ? { validity_days: days } : operation === 'extend' ? { days } : {}),
+  }
+})
+const canReview = computed(() => !!reviewPayload.value && !subscriptionLocked.value && !subscriptionOptionsLoading.value && !loading.value)
+watch(reviewPayload, () => { reviewOpen.value = false })
+watch(impact, (element, _, cleanup) => {
+  offscreen.value = false
+  if (!element || typeof IntersectionObserver === 'undefined') return
+  const observer = new IntersectionObserver(([entry]) => { offscreen.value = !entry.isIntersecting })
+  observer.observe(element)
+  cleanup(() => observer.disconnect())
+}, { flush: 'post' })
+const dockVisible = computed(() => offscreen.value && !reviewOpen.value && (subscriptionToolsVisible.value || showJobNotice.value))
 const disableAccessConfirmMatches = computed(() => {
   if (!disableAccessDialog.user) return false
   return disableAccessDialog.confirmEmail.trim().toLowerCase() === disableAccessDialog.user.email.trim().toLowerCase()
 })
 const disableAccessCompleted = computed(() => disableAccessDialog.messageType === 'success')
-const canSubmitSubscriptionManagement = computed(() => {
-  if (subscriptionForm.loading || !subscriptionForm.provider_id || !subscriptionForm.group_id) return false
-  if (subscriptionForm.scope === 'selected' && selectedCount.value === 0) return false
-  if (bulkUsesDays.value && subscriptionForm.days <= 0) return false
-  if (subscriptionForm.operation === 'remove' && !subscriptionForm.confirmRemove) return false
-  if (subscriptionForm.operation === 'reset_quota' && !subscriptionForm.confirmResetQuota) return false
-  return true
-})
-
 async function loadSubscriptionOptions() {
   subscriptionOptionsLoading.value = true
   subscriptionOptionsError.value = ''
@@ -331,178 +364,66 @@ function ensureBulkSubscriptionDefaults() {
   }
 }
 
-function isActiveSubscriptionJob(job: AdminSubscriptionJob | null) {
-  return job?.status === 'queued' || job?.status === 'running'
+function openReview() {
+  if (canReview.value) reviewOpen.value = true
 }
 
-function subscriptionJobMessage(job: AdminSubscriptionJob) {
-  if (job.status === 'queued') {
-    return t('adminUsers.subscriptionJobQueued', { processed: job.processed_count, total: job.total_count })
-  }
-  if (job.status === 'running') {
-    return t('adminUsers.subscriptionJobRunning', { processed: job.processed_count, total: job.total_count })
-  }
-  if (job.status === 'completed') {
-    return t('adminUsers.subscriptionJobCompleted', {
-      success: job.success_count,
-      skipped: job.skipped_count,
-      failed: job.failed_count,
-    })
-  }
-  return t('adminUsers.subscriptionJobFailed', { message: job.last_error || t('adminUsers.unknownError') })
+async function showResults(failures = false) {
+  subscriptionPanelExpanded.value = true
+  await nextTick()
+  await resultsPanel.value?.focusResults(failures)
 }
 
-function stopSubscriptionJobPolling() {
-  if (subscriptionJobPollTimer) {
-    window.clearInterval(subscriptionJobPollTimer)
-    subscriptionJobPollTimer = undefined
-  }
+function jobStarted(job: AdminSubscriptionJob) {
+  reviewOpen.value = false
+  acceptJob(job)
+  void showResults()
 }
 
-function applySubscriptionJob(job: AdminSubscriptionJob) {
-  const wasActive = isActiveSubscriptionJob(subscriptionJob.value)
-  const isActive = isActiveSubscriptionJob(job)
-  subscriptionJob.value = job
-  subscriptionForm.results = job.results ?? []
-  subscriptionForm.message = subscriptionJobMessage(job)
-  subscriptionForm.loading = isActive
-  if (wasActive && !isActive) subscriptionPanelExpanded.value = true
-  if (!isActive) {
-    stopSubscriptionJobPolling()
-  }
+function jobUncertain() {
+  reviewOpen.value = false
+  lostResponse()
+  void showForm()
 }
 
-async function refreshSubscriptionJob(jobId: number) {
-  try {
-    const res = await getAdminUserSubscriptionJob(jobId)
-    const job = res.data.data
-    if (job) {
-      applySubscriptionJob(job)
-    }
-  } catch (err: any) {
-    stopSubscriptionJobPolling()
-    subscriptionForm.loading = false
-    subscriptionPanelExpanded.value = true
-    subscriptionForm.message = err.response?.data?.message || err.message || t('adminUsers.manageSubscriptionsFailed')
-  }
-}
-
-function startSubscriptionJobPolling(job: AdminSubscriptionJob) {
-  stopSubscriptionJobPolling()
-  if (!isActiveSubscriptionJob(job)) return
-  subscriptionJobPollTimer = window.setInterval(() => {
-    void refreshSubscriptionJob(job.id)
-  }, 1500)
-}
-
-async function recoverLatestSubscriptionJob() {
-  try {
-    const res = await getLatestAdminUserSubscriptionJob()
-    const job = res.data.data
-    if (job) {
-      applySubscriptionJob(job)
-      startSubscriptionJobPolling(job)
-    }
-  } catch {
-    // Latest-job recovery is best-effort; normal user loading errors stay visible separately.
-  }
-}
-
-function clearSubscriptionFeedback() {
-  stopSubscriptionJobPolling()
-  subscriptionJob.value = null
-  subscriptionForm.confirmRemove = false
-  subscriptionForm.confirmResetQuota = false
-  subscriptionForm.message = ''
-  subscriptionForm.results = []
+async function showForm() {
+  subscriptionPanelExpanded.value = true
+  await nextTick()
+  impact.value?.focus({ preventScroll: true })
+  impact.value?.scrollIntoView?.({ block: 'start' })
 }
 
 function setBulkProvider(value: string) {
   const parsed = Number(value)
   subscriptionForm.provider_id = Number.isFinite(parsed) && parsed > 0 ? parsed : null
   subscriptionForm.group_id = bulkGroups.value[0]?.group_id ?? ''
-  clearSubscriptionFeedback()
 }
 
 function setBulkGroup(value: string) {
   subscriptionForm.group_id = value
-  clearSubscriptionFeedback()
 }
 
 function setBulkDays(value: string) {
   const parsed = Number(value)
   subscriptionForm.days = Number.isFinite(parsed) ? parsed : 0
-  clearSubscriptionFeedback()
 }
 
 function setSubscriptionScope(value: string) {
   if (value === 'selected' || value === 'current_filter' || value === 'all_mapped') {
     subscriptionForm.scope = value
-    clearSubscriptionFeedback()
   }
 }
 
 function setSubscriptionOperation(value: string) {
   if (value === 'add' || value === 'extend' || value === 'remove' || value === 'reset_quota') {
     subscriptionForm.operation = value
-    subscriptionForm.confirmRemove = false
-    subscriptionForm.confirmResetQuota = false
     if (value === 'add' && subscriptionForm.days <= 0) subscriptionForm.days = 30
     if (value === 'extend' && subscriptionForm.days <= 0) subscriptionForm.days = 7
-    clearSubscriptionFeedback()
   }
-}
-
-function scopeSummaryLabel() {
-  if (subscriptionForm.scope === 'selected') {
-    return t('adminUsers.selectedUsersCount', { count: selectedCount.value })
-  }
-  if (subscriptionForm.scope === 'current_filter') {
-    if (filters.q.trim()) return t('adminUsers.currentFilterScopeWithQuery', { query: filters.q.trim() })
-    if (filters.department_id.trim()) return t('adminUsers.currentFilterScopeWithDepartment')
-    if (filters.access_status.trim()) return t('adminUsers.currentFilterScopeWithStatus', {
-      status: accessStatusText(filters.access_status as AdminUserAccessStatus),
-    })
-    return t('adminUsers.currentFilterScope')
-  }
-  return t('adminUsers.allMappedScope')
 }
 
 function operationDaysLabel() {
   return subscriptionForm.operation === 'extend' ? t('adminUsers.extensionDays') : t('adminUsers.validityDays')
-}
-
-async function submitSubscriptionManagement() {
-  if (!canSubmitSubscriptionManagement.value || !subscriptionForm.provider_id) return
-  const payload: AdminManageSubscriptionsRequest = {
-    scope: subscriptionForm.scope,
-    operation: subscriptionForm.operation,
-    provider_id: subscriptionForm.provider_id,
-    group_id: subscriptionForm.group_id,
-    ...buildBulkTarget(subscriptionForm.scope),
-  }
-  if (subscriptionForm.operation === 'add') {
-    payload.validity_days = subscriptionForm.days
-  } else if (subscriptionForm.operation === 'extend') {
-    payload.days = subscriptionForm.days
-  }
-
-  clearSubscriptionFeedback()
-  subscriptionForm.loading = true
-  try {
-    const res = await startAdminUserSubscriptionJob(payload)
-    const job = res.data.data
-    if (job) {
-      applySubscriptionJob(job)
-      startSubscriptionJobPolling(job)
-    } else {
-      subscriptionForm.loading = false
-      subscriptionForm.message = t('adminUsers.manageSubscriptionsFailed')
-    }
-  } catch (err: any) {
-    subscriptionForm.message = err.response?.data?.message || err.message || t('adminUsers.manageSubscriptionsFailed')
-    subscriptionForm.loading = false
-  }
 }
 
 const orgAccountDialog = reactive({
@@ -666,11 +587,9 @@ async function confirmDisableAccess() {
 onMounted(() => {
   void adminUsersWorkflow.start()
   void loadSubscriptionOptions()
-  void recoverLatestSubscriptionJob()
 })
 onBeforeUnmount(() => {
   adminUsersWorkflow.dispose()
-  stopSubscriptionJobPolling()
 })
 </script>
 
@@ -728,6 +647,7 @@ onBeforeUnmount(() => {
 	              :model-value="filters.department_id"
 	              :labelled-by="departmentFilterLabelID"
 	              @change="changeDepartmentFilter"
+                @select="selectedDepartment = $event"
 	            />
 	          </div>
           <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
@@ -762,18 +682,27 @@ onBeforeUnmount(() => {
 
       <div
         v-if="filters.view === 'users'"
+        ref="impact"
         data-testid="admin-users-subscription-panel"
-        class="order-5 rounded-lg bg-white p-4 shadow"
+        tabindex="-1"
+        class="order-5 scroll-mt-16 rounded-lg bg-white p-4 shadow focus-visible:outline-blue-500"
       >
-        <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+        <div class="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h2 class="text-sm font-semibold uppercase tracking-wide text-gray-900">{{ t('adminUsers.subscriptionManagement') }}</h2>
-            <p class="mt-1 text-sm text-gray-500">{{ scopeSummaryLabel() }}</p>
+            <p v-if="!subscriptionToolsVisible" class="mt-1 text-sm text-gray-500">{{ scopeName(subscriptionForm.scope) }} · {{ countLabel }}</p>
+            <ElButton
+              v-if="subscriptionJob?.failed_count" data-testid="subscription-failures" type="danger" link
+              class="mt-1" @click="showResults(true)"
+            >
+              {{ t('adminReview.failures', { count: subscriptionJob.failed_count }) }}
+            </ElButton>
           </div>
           <ElButton
             data-testid="admin-users-subscription-toggle"
             class="shrink-0"
             :disabled="subscriptionPanelForcedOpen"
+            :aria-expanded="subscriptionToolsVisible"
             @click="subscriptionPanelExpanded = !subscriptionPanelExpanded"
           >
             {{ subscriptionToolsVisible ? t('user.hide') : t('adminUsers.subscriptionManagement') }}
@@ -784,154 +713,186 @@ onBeforeUnmount(() => {
           v-show="subscriptionToolsVisible"
           data-testid="admin-users-subscription-tools"
         >
-          <div class="mt-4 flex justify-end">
-            <ElButton
-              data-testid="manage-subscriptions-submit"
-              type="primary"
-              :disabled="!canSubmitSubscriptionManagement"
-              @click="submitSubscriptionManagement"
-            >
-              {{ subscriptionForm.loading ? t('adminUsers.working') : t('adminUsers.applySubscriptionChange') }}
-            </ElButton>
-          </div>
-
           <ElAlert v-if="subscriptionOptionsError" class="mt-3" type="error" :closable="false" show-icon :title="subscriptionOptionsError" />
 
-        <div class="mt-4 grid gap-3 lg:grid-cols-[150px_150px_minmax(0,1fr)_minmax(0,1fr)_130px]">
-          <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
-            <span>{{ t('adminUsers.subscriptionScope') }}</span>
-            <ElSelect
-              data-testid="subscription-scope"
-              class="mt-1 w-full"
-              :model-value="subscriptionForm.scope"
-              :teleported="false"
-              :aria-label="t('adminUsers.subscriptionScope')"
-              :disabled="subscriptionForm.loading"
-              @change="setSubscriptionScope(String($event))"
-            >
-              <ElOption data-testid="subscription-scope-option-selected" value="selected" :label="t('adminUsers.scopeSelected')" />
-              <ElOption data-testid="subscription-scope-option-current-filter" value="current_filter" :label="t('adminUsers.scopeCurrentFilter')" />
-              <ElOption data-testid="subscription-scope-option-all-mapped" value="all_mapped" :label="t('adminUsers.scopeAllMapped')" />
-            </ElSelect>
-          </div>
+          <div class="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-[150px_150px_minmax(0,1fr)_minmax(0,1fr)_115px]">
+            <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
+              <span>{{ t('adminUsers.subscriptionScope') }}</span>
+              <ElSelect
+                data-testid="subscription-scope"
+                class="mt-1 w-full"
+                :model-value="subscriptionForm.scope"
+                :teleported="false"
+                :aria-label="t('adminUsers.subscriptionScope')"
+                :disabled="subscriptionLocked"
+                @change="setSubscriptionScope(String($event))"
+              >
+                <ElOption data-testid="subscription-scope-option-selected" value="selected" :label="t('adminUsers.scopeSelected')" />
+                <ElOption data-testid="subscription-scope-option-current-filter" value="current_filter" :label="t('adminUsers.scopeCurrentFilter')" />
+                <ElOption data-testid="subscription-scope-option-all-mapped" value="all_mapped" :label="t('adminUsers.scopeAllMapped')" />
+              </ElSelect>
+            </div>
 
-          <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
-            <span>{{ t('adminUsers.subscriptionOperation') }}</span>
-            <ElSelect
-              data-testid="subscription-operation"
-              class="mt-1 w-full"
-              :model-value="subscriptionForm.operation"
-              :teleported="false"
-              :aria-label="t('adminUsers.subscriptionOperation')"
-              :disabled="subscriptionForm.loading"
-              @change="setSubscriptionOperation(String($event))"
-            >
-              <ElOption data-testid="subscription-operation-option-add" value="add" :label="t('adminUsers.operationAdd')" />
-              <ElOption data-testid="subscription-operation-option-extend" value="extend" :label="t('adminUsers.operationExtend')" />
-              <ElOption data-testid="subscription-operation-option-remove" value="remove" :label="t('adminUsers.operationRemove')" />
-              <ElOption data-testid="subscription-operation-option-reset-quota" value="reset_quota" :label="t('adminUsers.operationResetQuota')" />
-            </ElSelect>
-          </div>
+            <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
+              <span>{{ t('adminUsers.subscriptionOperation') }}</span>
+              <ElSelect
+                data-testid="subscription-operation"
+                class="mt-1 w-full"
+                :model-value="subscriptionForm.operation"
+                :teleported="false"
+                :aria-label="t('adminUsers.subscriptionOperation')"
+                :disabled="subscriptionLocked"
+                @change="setSubscriptionOperation(String($event))"
+              >
+                <ElOption data-testid="subscription-operation-option-add" value="add" :label="t('adminUsers.operationAdd')" />
+                <ElOption data-testid="subscription-operation-option-extend" value="extend" :label="t('adminUsers.operationExtend')" />
+                <ElOption data-testid="subscription-operation-option-remove" value="remove" :label="t('adminUsers.operationRemove')" />
+                <ElOption data-testid="subscription-operation-option-reset-quota" value="reset_quota" :label="t('adminUsers.operationResetQuota')" />
+              </ElSelect>
+            </div>
 
-          <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
-            <span>{{ t('adminUsers.selectProvider') }}</span>
-            <ElSelect
-              data-testid="subscription-provider"
-              class="mt-1 w-full"
-              :model-value="subscriptionForm.provider_id ?? ''"
-              :teleported="false"
-              :aria-label="t('adminUsers.selectProvider')"
-              :disabled="subscriptionOptionsLoading || subscriptionForm.loading"
-              @change="setBulkProvider(String($event))"
-            >
-              <ElOption data-testid="subscription-provider-option-empty" value="" :label="t('adminUsers.selectProvider')" />
-              <ElOption
-                v-for="provider in subscriptionProviders"
-                :key="provider.id"
-                :data-testid="`subscription-provider-option-${provider.id}`"
-                :value="provider.id"
-                :label="provider.display_name"
+            <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
+              <span>{{ t('adminUsers.selectProvider') }}</span>
+              <ElSelect
+                data-testid="subscription-provider"
+                class="mt-1 w-full"
+                :model-value="subscriptionForm.provider_id ?? ''"
+                :teleported="false"
+                :aria-label="t('adminUsers.selectProvider')"
+                :disabled="subscriptionOptionsLoading || subscriptionLocked"
+                @change="setBulkProvider(String($event))"
+              >
+                <ElOption data-testid="subscription-provider-option-empty" value="" :label="t('adminUsers.selectProvider')" />
+                <ElOption
+                  v-for="provider in subscriptionProviders"
+                  :key="provider.id"
+                  :data-testid="`subscription-provider-option-${provider.id}`"
+                  :value="provider.id"
+                  :label="provider.display_name"
+                />
+              </ElSelect>
+            </div>
+
+            <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
+              <span>{{ t('adminUsers.selectGroup') }}</span>
+              <ElSelect
+                data-testid="subscription-group"
+                class="mt-1 w-full"
+                :model-value="subscriptionForm.group_id"
+                :teleported="false"
+                :aria-label="t('adminUsers.selectGroup')"
+                :disabled="subscriptionOptionsLoading || subscriptionLocked || bulkGroups.length === 0"
+                @change="setBulkGroup(String($event))"
+              >
+                <ElOption data-testid="subscription-group-option-empty" value="" :label="t('adminUsers.selectGroup')" />
+                <ElOption
+                  v-for="group in bulkGroups"
+                  :key="group.group_id"
+                  :data-testid="`subscription-group-option-${group.group_id}`"
+                  :value="group.group_id"
+                  :label="`${group.group_name} · ${group.platform}`"
+                />
+              </ElSelect>
+            </div>
+
+            <label v-if="bulkUsesDays" class="text-xs font-medium uppercase tracking-wide text-gray-500">
+              {{ operationDaysLabel() }}
+              <ElInput
+                data-testid="subscription-days"
+                class="mt-1 w-full"
+                type="number"
+                min="1"
+                :model-value="String(subscriptionForm.days)"
+                :disabled="subscriptionLocked"
+                @input="setBulkDays(String($event))"
               />
-            </ElSelect>
+            </label>
           </div>
 
-          <div class="text-xs font-medium uppercase tracking-wide text-gray-500">
-            <span>{{ t('adminUsers.selectGroup') }}</span>
-            <ElSelect
-              data-testid="subscription-group"
-              class="mt-1 w-full"
-              :model-value="subscriptionForm.group_id"
-              :teleported="false"
-              :aria-label="t('adminUsers.selectGroup')"
-              :disabled="subscriptionOptionsLoading || subscriptionForm.loading || bulkGroups.length === 0"
-              @change="setBulkGroup(String($event))"
-            >
-              <ElOption data-testid="subscription-group-option-empty" value="" :label="t('adminUsers.selectGroup')" />
-              <ElOption
-                v-for="group in bulkGroups"
-                :key="group.group_id"
-                :data-testid="`subscription-group-option-${group.group_id}`"
-                :value="group.group_id"
-                :label="`${group.group_name} · ${group.platform}`"
-              />
-            </ElSelect>
-          </div>
-
-          <label v-if="bulkUsesDays" class="text-xs font-medium uppercase tracking-wide text-gray-500">
-            {{ operationDaysLabel() }}
-            <ElInput
-              data-testid="subscription-days"
-              class="mt-1 w-full"
-              type="number"
-              min="1"
-              :model-value="String(subscriptionForm.days)"
-              :disabled="subscriptionForm.loading"
-              @input="setBulkDays(String($event))"
-            />
-          </label>
-        </div>
-
-        <ElCheckbox
-          v-if="bulkRequiresRemoveConfirmation"
-          data-testid="confirm-remove-subscription"
-          class="mt-3"
-          :model-value="subscriptionForm.confirmRemove"
-          :disabled="subscriptionForm.loading"
-          @change="subscriptionForm.confirmRemove = Boolean($event)"
-        >
-          {{ t('adminUsers.confirmRemoveSubscription') }}
-        </ElCheckbox>
-
-        <ElCheckbox
-          v-if="bulkRequiresResetConfirmation"
-          data-testid="confirm-reset-subscription-quota"
-          class="mt-3"
-          :model-value="subscriptionForm.confirmResetQuota"
-          :disabled="subscriptionForm.loading"
-          @change="subscriptionForm.confirmResetQuota = Boolean($event)"
-        >
-          {{ t('adminUsers.confirmResetSubscriptionQuota') }}
-        </ElCheckbox>
-
-        <ElAlert v-if="subscriptionForm.message" class="mt-3" type="info" :closable="false" :title="subscriptionForm.message" />
-        <div v-if="subscriptionJob" class="mt-3 flex flex-wrap gap-3 text-xs text-gray-500">
-          <span>{{ subscriptionJob.processed_count }} / {{ subscriptionJob.total_count }}</span>
-          <span>{{ t('adminUsers.subscriptionSuccessCount', { count: subscriptionJob.success_count }) }}</span>
-          <span>{{ t('adminUsers.subscriptionSkippedCount', { count: subscriptionJob.skipped_count }) }}</span>
-          <span>{{ t('adminUsers.subscriptionFailedCount', { count: subscriptionJob.failed_count }) }}</span>
-        </div>
-        <div v-if="visibleSubscriptionResults.length > 0" class="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-          <div
-            v-for="result in visibleSubscriptionResults"
-            :key="`${result.user_id}-${result.status}`"
-            :data-testid="`subscription-result-${result.user_id}`"
-            class="rounded-md border border-gray-200 p-2 text-xs"
+          <section
+            data-testid="subscription-impact" class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"
+            :class="dangerous ? 'border-amber-200 bg-amber-50' : 'border-blue-100 bg-blue-50'"
           >
-            <div class="font-medium text-gray-900">{{ result.username || result.email || `#${result.user_id}` }}</div>
-            <div class="mt-1 text-gray-500">{{ subscriptionResultStatusLabel(result.status, t) }}<span v-if="result.message"> · {{ result.message }}</span></div>
+            <div class="min-w-0 space-y-2 [overflow-wrap:anywhere]">
+              <div class="flex flex-wrap items-center gap-2">
+                <b class="text-sm text-gray-900">{{ operationName(subscriptionForm.operation) }} · {{ targetGroup || t('adminUsers.selectGroup') }}</b>
+                <span v-if="bulkUsesDays && subscriptionForm.days > 0" class="text-xs text-gray-600">{{ t('adminReview.days', { days: subscriptionForm.days }) }}</span>
+                <span class="text-sm font-semibold" :class="dangerous ? 'text-amber-800' : 'text-blue-800'">{{ countLabel }}</span>
+              </div>
+              <div class="flex flex-wrap gap-1.5 text-xs">
+                <span class="rounded border border-black/5 bg-white px-2 py-1 font-medium">{{ scopeName(subscriptionForm.scope) }}</span>
+                <span v-for="label in criteria" :key="label" class="rounded border border-black/5 bg-white px-2 py-1 text-gray-600">{{ label }}</span>
+              </div>
+              <p v-if="reviewHint && !running" class="text-xs text-gray-600">{{ reviewHint }}</p>
+            </div>
+            <ElButton
+              data-testid="subscription-review-open" :type="dangerous ? 'danger' : 'primary'"
+              :disabled="!canReview" @click="openReview"
+            >
+              {{ running ? t('adminUsers.working') : t('adminReview.review') }}
+            </ElButton>
+          </section>
+          <div v-if="jobError" role="alert" class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md bg-amber-50 p-3 text-sm text-amber-900">
+            <span class="[overflow-wrap:anywhere]">{{ jobError }}</span>
+            <div class="flex flex-wrap gap-2">
+              <ElButton data-testid="subscription-recheck" :loading="checking" @click="checkProgress()">
+                {{ uncertain && !running ? t('adminReview.latest') : t('adminReview.recheck') }}
+              </ElButton>
+              <ElButton v-if="canResume" data-testid="subscription-checked" class="!ml-0" @click="resumeEditing">
+                {{ t('adminReview.resume') }}
+              </ElButton>
+            </div>
           </div>
+          <AdminSubscriptionResults
+            v-if="subscriptionJob" :key="subscriptionJob.id" ref="resultsPanel" :job="subscriptionJob"
+            :group="groupName(subscriptionJob.provider_id, subscriptionJob.group_id)"
+            :provider="providerName(subscriptionJob.provider_id)"
+          />
         </div>
-        </div>
+        <AdminSubscriptionReview
+          v-if="reviewOpen && reviewPayload" :request="reviewPayload" :group="targetGroup"
+          :provider="providerName(subscriptionForm.provider_id)" :criteria="criteria"
+          @close="reviewOpen = false" @started="jobStarted" @uncertain="jobUncertain"
+        />
+        <Teleport to="body">
+          <aside
+            v-if="dockVisible" class="fixed inset-x-3 bottom-3 z-20 mx-auto flex max-w-xl items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm shadow-lg md:left-64 md:right-5"
+          >
+            <template v-if="showJobNotice">
+              <div data-testid="subscription-job-dock" role="status" class="min-w-0 flex-1">
+                <p v-if="jobError" class="line-clamp-2 text-amber-800">{{ jobError }}</p>
+                <template v-else-if="subscriptionJob">
+                  <b class="line-clamp-2 [overflow-wrap:anywhere]">{{ t('adminReview.task', { id: subscriptionJob.id }) }} · {{ operationName(subscriptionJob.operation) }} · {{ groupName(subscriptionJob.provider_id, subscriptionJob.group_id) }}</b>
+                  <p class="text-xs text-gray-600">
+                    {{ subscriptionJob.processed_count }} / {{ subscriptionJob.total_count }} ·
+                    {{ t('adminUsers.subscriptionFailedCount', { count: subscriptionJob.failed_count }) }}
+                  </p>
+                  <ElProgress
+                    v-if="running" class="mt-1" :show-text="false"
+                    :percentage="Math.round(subscriptionJob.processed_count * 100 / Math.max(1, subscriptionJob.total_count))"
+                  />
+                </template>
+              </div>
+              <div class="flex shrink-0 flex-col items-center gap-1 sm:flex-row">
+                <ElButton link type="primary" @click="jobError ? showForm() : showResults()">
+                  {{ running ? t('adminReview.progress') : t('adminReview.results') }}
+                </ElButton>
+                <ElButton v-if="!running || jobError" class="!ml-0" link @click="showJobNotice = false">{{ t('app.close') }}</ElButton>
+              </div>
+            </template>
+            <template v-else>
+              <div data-testid="subscription-scope-dock" class="min-w-0 flex-1">
+                <b class="line-clamp-2 [overflow-wrap:anywhere]">{{ operationName(subscriptionForm.operation) }} · {{ targetGroup }}</b>
+                <p class="text-xs text-gray-600">{{ scopeName(subscriptionForm.scope) }} · {{ countLabel }}</p>
+                <p v-if="subscriptionForm.scope === 'current_filter'" class="line-clamp-2 text-xs text-gray-600 [overflow-wrap:anywhere]" :title="criteria.join(' · ')">{{ criteria.join(' · ') }}</p>
+              </div>
+              <div class="flex shrink-0 flex-col items-center gap-2 sm:flex-row">
+                <ElButton link type="primary" @click="showForm">{{ t('adminReview.change') }}</ElButton>
+                <ElButton class="!ml-0" :type="dangerous ? 'danger' : 'primary'" :disabled="!canReview" @click="openReview">{{ t('adminReview.review') }}</ElButton>
+              </div>
+            </template>
+          </aside>
+        </Teleport>
       </div>
 
       <div v-if="filters.view === 'departments'" class="order-4 rounded-lg bg-white p-5 shadow">
@@ -1040,7 +1001,17 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="filters.view === 'users'" data-testid="admin-users-list-panel" class="order-4 rounded-lg bg-white p-5 shadow">
-        <h2 class="text-sm font-semibold uppercase tracking-wide text-gray-900">{{ t('adminUsers.localUsers') }}</h2>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold uppercase tracking-wide text-gray-900">{{ t('adminUsers.localUsers') }}</h2>
+          <div v-if="!subscriptionToolsVisible" class="flex flex-wrap gap-2">
+            <ElButton v-if="subscriptionJob?.failed_count" data-testid="subscription-list-failures" type="danger" link @click="showResults(true)">
+              {{ t('adminReview.failures', { count: subscriptionJob.failed_count }) }}
+            </ElButton>
+            <ElButton data-testid="subscription-list-shortcut" type="primary" link class="!ml-0" @click="showForm">
+              {{ t('adminUsers.subscriptionManagement') }}<span v-if="selectedCount && subscriptionForm.scope === 'selected'">&nbsp;· {{ countLabel }}</span>
+            </ElButton>
+          </div>
+        </div>
 
 	        <div v-if="showMobileUserRows" data-admin-user-list="mobile" class="mt-3 divide-y divide-slate-200 border-y border-slate-200">
 	          <div
@@ -1055,7 +1026,7 @@ onBeforeUnmount(() => {
                   :data-testid="`select-user-mobile-${row.id}`"
                   class="mt-1"
                   :model-value="selectedUserIds.has(row.id)"
-                  :disabled="subscriptionForm.loading"
+                  :disabled="subscriptionLocked"
                   @change="setUserSelected(row.id, Boolean($event))"
                 />
                 <span class="min-w-0">
@@ -1130,7 +1101,7 @@ onBeforeUnmount(() => {
                   data-testid="select-all-users"
                   :model-value="allVisibleSelected"
                   :indeterminate="visibleSelectionIndeterminate"
-                  :disabled="subscriptionForm.loading"
+                  :disabled="subscriptionLocked"
                   @change="setAllVisibleSelected(Boolean($event))"
                 />
               </template>
@@ -1139,7 +1110,7 @@ onBeforeUnmount(() => {
                   <ElCheckbox
                     :data-testid="`select-user-${row.id}`"
                     :model-value="selectedUserIds.has(row.id)"
-                    :disabled="subscriptionForm.loading"
+                    :disabled="subscriptionLocked"
                     @change="setUserSelected(row.id, Boolean($event))"
                   />
                 </span>

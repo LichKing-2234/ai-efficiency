@@ -6,6 +6,10 @@ import { directoryOffboardingMessages } from '@/locales/directoryOffboarding'
 import { opsMonitoringMessages } from '@/locales/opsMonitoring'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
 import { teamAccountsMessages } from '@/locales/teamAccounts'
+import { onboardingMessages } from '@/locales/onboarding'
+import { usageReadMessages } from '@/locales/usageRead'
+import { adminReviewMessages } from '@/locales/adminReview'
+import { quotaResetMessages } from '@/locales/quotaReset'
 import { createI18nControllerForTest, type Locale } from '@/i18n'
 import type { Messages } from '@/locales/en-US'
 
@@ -225,6 +229,10 @@ describe('i18n locale loading', () => {
       ...Object.keys(opsMonitoringMessages['en-US']),
       ...Object.keys(ownerAccountsMessages['en-US']),
       ...Object.keys(teamAccountsMessages['en-US']),
+      ...Object.keys(onboardingMessages['en-US']),
+      ...Object.keys(usageReadMessages['en-US']),
+      ...Object.keys(adminReviewMessages['en-US']),
+      ...Object.keys(quotaResetMessages['en-US']),
     ].sort()
     const chineseKeys = [
       ...Object.keys(zhCN),
@@ -233,10 +241,19 @@ describe('i18n locale loading', () => {
       ...Object.keys(opsMonitoringMessages['zh-CN']),
       ...Object.keys(ownerAccountsMessages['zh-CN']),
       ...Object.keys(teamAccountsMessages['zh-CN']),
+      ...Object.keys(onboardingMessages['zh-CN']),
+      ...Object.keys(usageReadMessages['zh-CN']),
+      ...Object.keys(adminReviewMessages['zh-CN']),
+      ...Object.keys(quotaResetMessages['zh-CN']),
     ].sort()
 
-    expect(englishKeys).toHaveLength(1974)
-    expect(chineseKeys).toHaveLength(1974)
+    expect(englishKeys).toHaveLength(2180)
+    expect(chineseKeys).toHaveLength(2180)
+    expect(englishKeys).toContain('onboarding.copyNext')
+    expect(englishKeys).toContain('usageRead.retryMembers')
+    expect(englishKeys).toContain('adminReview.changed')
+    expect(englishKeys).toContain('quotaReset.backToGroup')
+    expect(englishKeys).toContain('ownerAccounts.reviewedUpdate')
     expect(englishKeys).toContain('user.relayCorrelationId')
     expect(chineseKeys).toContain('user.relayCorrelationId')
     expect(englishKeys).toContain('user.ccSwitchStep2')

@@ -20,7 +20,11 @@ const emit = defineEmits<{
 const { t: baseT, locale } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'quotaReset.', quotaResetMessages)
 const selectedGroupID = ref('')
-const reason = ref('')
+const drafts = ref(new Map<string, string>())
+const reason = computed({
+  get: () => drafts.value.get(selectedGroupID.value) ?? '',
+  set: (value: string) => drafts.value.set(selectedGroupID.value, value),
+})
 const error = ref('')
 
 const periods = ['daily', 'weekly', 'monthly'] as const
@@ -53,6 +57,9 @@ const options = computed(() => props.groups.map(group => {
   return { ...group, windows, limits: windows.filter(window => window.limited) }
 }))
 const selectedGroup = computed(() => options.value.find(group => group.group_id === selectedGroupID.value))
+const savedGroups = computed(() => options.value.filter(group =>
+  group.group_id !== selectedGroupID.value && group.limits.length && drafts.value.get(group.group_id)?.trim(),
+))
 const showApplication = computed(() => selectedGroup.value
   ? selectedGroup.value.limits.length > 0
   : options.value.some(group => group.limits.length > 0))
@@ -62,17 +69,20 @@ const help = computed(() => {
   return t(showApplication.value ? 'quotaReset.modalHelp' : 'quotaReset.noLimit')
 })
 
-watch(selectedGroupID, () => {
+watch(selectedGroupID, (id, previous) => {
   error.value = ''
-  if (!showApplication.value) reason.value = ''
+  if (!previous && id) {
+    const unassigned = drafts.value.get('')
+    if (unassigned && selectedGroup.value?.limits.length) reason.value = unassigned
+    drafts.value.delete('')
+  }
 })
 
 watch(
   () => props.open,
-  (open) => {
-    if (!open) return
+  () => {
     selectedGroupID.value = ''
-    reason.value = ''
+    drafts.value.clear()
     error.value = ''
   },
   { immediate: true },
@@ -163,6 +173,20 @@ function submit() {
           </ElSelect>
         </div>
 
+        <div v-if="savedGroups.length" class="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+          <span>{{ t('quotaReset.drafts') }}</span>
+          <ElButton
+            v-for="group in savedGroups"
+            :key="group.group_id"
+            :data-testid="`quota-reset-return-${group.group_id}`"
+            class="!ml-0 !h-auto max-w-full !whitespace-normal break-all"
+            link
+            type="primary"
+            :disabled="props.submitting"
+            @click="selectedGroupID = group.group_id"
+          >{{ t('quotaReset.backToGroup', { name: group.group_name }) }}</ElButton>
+        </div>
+
         <div v-if="selectedGroup" data-testid="quota-reset-current-usage" class="rounded-lg bg-slate-50 px-3 py-2">
           <table class="w-full text-right text-xs tabular-nums text-slate-800 sm:text-sm">
             <thead class="text-slate-500">
@@ -218,12 +242,15 @@ function submit() {
         </ElButton>
         <ElButton
           data-testid="quota-reset-submit"
+          class="!h-auto max-w-full !whitespace-normal break-all"
           type="primary"
           :loading="props.submitting"
           :disabled="props.submitting || !showApplication"
           @click="submit"
         >
-          {{ props.submitting ? t('settings.saving') : t('quotaReset.submitRequest') }}
+          {{ props.submitting ? t('settings.saving') : selectedGroup?.limits.length
+            ? t('quotaReset.submitFor', { name: selectedGroup.group_name })
+            : t('quotaReset.submitRequest') }}
         </ElButton>
       </template>
   </ElDialog>

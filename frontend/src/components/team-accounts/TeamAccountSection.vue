@@ -194,20 +194,20 @@ function handleTransferred() {
     data-testid="team-account-section"
     class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5"
   >
-    <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+    <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="min-w-0">
         <h2 class="text-lg font-semibold text-slate-950">{{ t('teamAccounts.title') }}</h2>
         <p class="mt-1 text-sm text-slate-500">{{ t('teamAccounts.subtitle') }}</p>
       </div>
-      <div class="flex shrink-0 gap-2">
+      <div class="flex flex-wrap gap-2">
         <ElButton
           data-testid="team-account-reload"
           :loading="loading"
           @click="loadAccounts"
         >
-          {{ t('teamAccounts.refresh') }}
+          {{ t('teamAccounts.refreshAccounts') }}
         </ElButton>
-        <ElButton v-if="canCreate" data-testid="team-account-create-open" type="primary" @click="openCreate">
+        <ElButton v-if="canCreate" data-testid="team-account-create-open" class="!ml-0" type="primary" plain @click="openCreate">
           {{ t('teamAccounts.create') }}
         </ElButton>
       </div>
@@ -224,11 +224,9 @@ function handleTransferred() {
 
     <ElSkeleton v-if="loading && accounts.length === 0" :rows="3" animated />
 
-    <ElEmpty v-else-if="accounts.length === 0 && !error" :description="t('teamAccounts.empty')">
-      <ElButton v-if="canCreate" data-testid="team-account-empty-create" type="primary" @click="openCreate">
-        {{ t('teamAccounts.create') }}
-      </ElButton>
-    </ElEmpty>
+    <p v-else-if="accounts.length === 0 && !error" class="text-sm text-slate-500">
+      {{ t('teamAccounts.empty') }}
+    </p>
 
     <div v-else-if="accounts.length > 0" data-testid="team-account-grid" class="grid gap-3 md:grid-cols-2">
       <ElCard

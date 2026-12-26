@@ -13,6 +13,7 @@ import type {
   AdminUserDepartmentsResponse,
   AdminRelayPasswordRevealResponse,
   AdminSubscriptionJob,
+  AdminSubscriptionJobPreview,
   AdminSubscriptionOptionsResponse,
   AdminUsersListResponse,
   ApiResponse,
@@ -71,7 +72,11 @@ export function manageAdminUserSubscriptions(data: AdminManageSubscriptionsReque
   return client.post<ApiResponse<AdminManageSubscriptionsResponse>>('/admin/users/subscriptions/batch', data)
 }
 
-export function startAdminUserSubscriptionJob(data: AdminManageSubscriptionsRequest) {
+export function previewAdminUserSubscriptionJob(data: AdminManageSubscriptionsRequest) {
+  return client.post<ApiResponse<AdminSubscriptionJobPreview>>('/admin/users/subscription-jobs/preview', data)
+}
+
+export function startAdminUserSubscriptionJob(data: AdminManageSubscriptionsRequest & { reviewed_revision: string }) {
   return client.post<ApiResponse<AdminSubscriptionJob>>('/admin/users/subscription-jobs', data)
 }
 

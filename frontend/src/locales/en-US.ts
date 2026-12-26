@@ -6,6 +6,9 @@ import type { AccountQuotaMessageKey } from './accountQuota'
 import type { TeamAccountsMessageKey } from './teamAccounts'
 import type { QuotaResetMessageKey } from './quotaReset'
 import type { QuotaResetSettingsMessageKey } from './quotaResetSettings'
+import type { OnboardingMessageKey } from './onboarding'
+import type { UsageReadMessageKey } from './usageRead'
+import type { AdminReviewMessageKey } from './adminReview'
 
 const enUS = {
   'app.title': 'AI Efficiency',
@@ -223,6 +226,11 @@ const enUS = {
   'usageDashboard.embeddedTitle': 'My Usage',
   'usageDashboard.memberTitle': 'Member Usage',
   'usageDashboard.memberSubtitle': 'Usage and quota controls for this scoped member.',
+  'usageDashboard.rateLimited': 'Too many requests',
+  'usageDashboard.rateLimitedHelp': 'Wait a moment before trying again.',
+  'usageDashboard.forbidden': 'Usage access denied',
+  'usageDashboard.forbiddenHelp': 'Check the permissions for this account.',
+  'teamUsage.trendUnavailable': 'Usage trends are temporarily unavailable.',
   'usageDashboard.backToTeamOverview': 'Back to Team Overview',
   'usageDashboard.subtitle': 'View personal and team usage, and manage quota reset requests.',
   'usageDashboard.personalTab': 'My Usage',
@@ -523,7 +531,6 @@ const enUS = {
   'user.setupFlowTitle': 'Finish setup in 3 steps',
   'user.primaryFlowHelp': 'Start with the selected access group. Create an API key, verify the connection, then choose a configuration method.',
   'user.accessGroupHelp': 'Access groups decide which API key you can create and which AI tools can use it.',
-  'user.apiKeyStepTitle': '2. Create API key',
   'user.apiKeyStageHelp': 'Create or regenerate the API key for this group. Keep it hidden unless you need to copy or test it.',
   'user.runConnectionTest': 'Run connection test',
   'user.retryConnectionTest': 'Retry connection test',
@@ -548,7 +555,7 @@ const enUS = {
   'user.manualConfigPlatform': 'Platform',
   'user.manualConfigGroup': 'Group',
   'user.manualConfigApiKey': 'API key',
-  'user.manualConfigApiKeyHelp': 'Use the access group card below to reveal or copy the key only when you are configuring this machine.',
+  'user.manualConfigApiKeyHelp': 'Copy a file after confirming, or return to the connection test to manage your key.',
   'user.manualConfigMissingKeyPlaceholder': '<API key: create one first>',
   'user.manualConfigHiddenKeyPlaceholder': '<API key hidden; confirm copy to include it>',
   'user.manualConfigCodexConfig': 'Codex config',
@@ -1161,6 +1168,9 @@ export type MessageKey =
   | TeamAccountsMessageKey
   | QuotaResetMessageKey
   | QuotaResetSettingsMessageKey
+  | OnboardingMessageKey
+  | UsageReadMessageKey
+  | AdminReviewMessageKey
 export type Messages = { readonly [Key in keyof typeof enUS]: string }
 
 export default enUS

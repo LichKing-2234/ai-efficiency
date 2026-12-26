@@ -295,6 +295,16 @@ The workflow separates business facts from the visible step:
 - Success stays on the test step until the user explicitly advances. Failure
   keeps the selected group/key and offers retry.
 - Key regeneration invalidates the prior Connection Test result.
+- The compact progress row identifies the current step independently of the
+  completed steps. A skipped or failed test stays distinct from a passed test.
+  The current provider and group stay visible while testing and configuring.
+- A dialog identifies the selected group before revealing, copying or
+  regenerating a key, copying a secret-bearing file, or opening CC Switch.
+  Only the open review exposes the import link. Manual previews mask secrets.
+- File copy progress is local to the page. A successful clipboard write or a
+  requested import does not verify the local client. Only the user can mark
+  it checked. A change of source, group, key, protocol, model, client, or
+  configuration method clears this reminder and any pending confirmation.
 
 Provider, credential, model, and Connection Test requests use independent
 monotonic generations. A response from an older provider/group/key/model/
@@ -473,6 +483,24 @@ The provider must be enabled and expose the selected assignable subscription
 group. Invalid provider/group/scope/operation input rejects job creation. More
 than 500 targets is rejected before mutation.
 
+Before submitting, the admin UI sends the same scope, filters or selected
+IDs, operation, provider, group and days to
+`POST /api/v1/admin/users/subscription-jobs/preview`. This admin-only read
+uses the job target resolver, including the 500-user cap. It returns
+`targets` (user ID, username, email, Relay binding and missing flag) and an
+opaque `revision`. It neither inserts a job nor executes a subscription
+operation. The review identifies unmapped and missing users separately.
+Remove and reset require explicit acknowledgement in the dialog.
+
+The UI sends `reviewed_revision` on job creation. The server rechecks access
+and group availability and resolves the targets again. If the reviewed
+operation, scope, provider, group, duration, filters, ordered identities or
+bindings differ, the server rejects the change with HTTP 409 before creating
+a job. The UI discards the acknowledgement and offers a fresh review. A
+changed scope that exceeds the cap still returns 422. Existing clients that
+omit the revision retain their prior behavior. A revision is a comparison
+value. It grants no authority and does not reserve the roster.
+
 Unmapped targets become skipped results except in all-mapped scope, which
 excludes them before execution. Each mapped target has its own bounded Relay
 deadline; a target failure becomes a failed row and does not stop later
@@ -486,7 +514,14 @@ remain visible failures. Subscription jobs mutate Relay subscription state;
 they do not edit local user identity.
 
 The synchronous batch and single-user add routes remain compatibility
-surfaces. The current frontend starts jobs and polls their progress/results.
+surfaces. The current frontend recovers the latest job on entry. A running job
+keeps its own progress while the user changes list filters. A failed poll can
+be retried by job ID. A lost submission response offers a latest-job check
+without resubmitting. A latest-job lookup may refer to an earlier operation.
+The UI retains the uncertainty notice until the administrator has checked
+the lookup and explicitly returns to editing. Returning to editing does
+not submit a request. The result list includes every returned row, prioritizes
+failures, and preserves filters, search and page while a detail drawer is open.
 
 ## Security and Failure Boundaries
 
