@@ -26,7 +26,7 @@
         <ElButton
           :disabled="usageLoading"
           :loading="usageLoading"
-          @click="loadDashboard"
+          @click="loadDashboard()"
         >
           {{ t('usageDashboard.refresh') }}
         </ElButton>
@@ -75,7 +75,7 @@
       </router-link>
     </ElAlert>
 
-    <ElAlert v-else-if="usageErrorKind && !currentSnapshot" type="error" :closable="false" show-icon>
+    <ElAlert v-else-if="usageErrorKind && !currentSnapshot && !showIndependentStats" type="error" :closable="false" show-icon>
       <template #title>{{ usageErrorTitle }}</template>
       <p class="text-sm">{{ usageErrorHelp }}</p>
       <router-link v-if="usageErrorKind === 'credential' && !props.homeMode" to="/user" class="mt-4 inline-flex rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700">
@@ -86,7 +86,7 @@
         data-testid="usage-error-retry"
         type="primary"
         class="mt-4"
-        @click="loadDashboard"
+        @click="loadDashboard()"
       >
         {{ t('usageDashboard.errorRetry') }}
       </ElButton>
@@ -103,11 +103,11 @@
         <template #title>{{ usageErrorTitle }}</template>
         <p class="text-sm">{{ usageErrorHelp }}</p>
         <ElButton
-          v-if="props.memberRoute && showUsageErrorRetry"
+          v-if="(props.memberRoute || !currentSnapshot) && showUsageErrorRetry"
           data-testid="usage-partial-retry"
           type="primary"
           class="mt-4"
-          @click="loadDashboard"
+          @click="loadDashboard()"
         >
           {{ t('usageDashboard.errorRetry') }}
         </ElButton>
@@ -120,27 +120,38 @@
         show-icon
         :title="t('usageDashboard.staleSnapshot')"
       />
-      <section v-if="!props.memberRoute && currentSnapshot?.configured" class="divide-y divide-slate-100 rounded-lg border border-gray-200 bg-white px-3 py-1 sm:px-4">
-        <p class="py-2 text-xs text-slate-500">
+      <section v-if="!props.memberRoute && (currentSnapshot?.configured || showIndependentStats)" class="divide-y divide-slate-100 rounded-lg border border-gray-200 bg-white px-3 py-1 sm:px-4">
+        <p v-if="currentSnapshot?.configured" class="py-2 text-xs text-slate-500">
           {{ t('usageRead.window', { start: snapshotSelection.startDate, end: snapshotSelection.endDate }) }}
         </p>
-        <UsageReadStatus data-testid="personal-trend-status" :label="t('usageRead.personalTrend')"
+        <UsageReadStatus v-if="currentSnapshot?.configured" data-testid="personal-trend-status" :label="t('usageRead.personalTrend')"
           :as-of="currentSnapshot.usage_freshness?.as_of" :pending="usageLoading" :failed="!!usageErrorKind"
           :partial="snapshotPartial" :retained="true" :stale="usageIsStale"
           :action="usageErrorKind || snapshotPartial ? t('usageRead.retryPersonal') : t('usageRead.refreshPersonal')"
           @refresh="refreshSnapshot" />
         <UsageReadStatus data-testid="personal-stats-status" :label="t('usageRead.personalStats')"
           :as-of="statsAsOf" :pending="statsLoading" :failed="!!statsError"
-          :retained="!!(usageStats || currentSnapshot.stats)" :stale="statsStale"
+          :retained="!!usageStats" :stale="statsStale"
           :action="statsError ? t('usageRead.retryStats') : t('usageRead.refreshStats')"
-          @refresh="loadStats(buildParams(rangeSelection))" />
+          @refresh="loadStats(buildParams(rangeSelection))">
+          <ElSegmented
+            data-testid="personal-stats-scope"
+            class="max-w-full !min-h-11 md:!min-h-8"
+            :aria-label="t('usageDashboard.statsScope')"
+            :model-value="statsScope"
+            :options="statsOptions"
+            @change="changeStatsScope"
+          />
+        </UsageReadStatus>
       </section>
       <UsageStatsCards
-        :stats="usageStats ?? currentSnapshot?.stats ?? null"
+        :stats="props.memberRoute ? currentSnapshot?.stats ?? null : usageStats"
+        :stats-scope="props.memberRoute ? undefined : statsScope"
         :trend="currentSnapshot?.trend ?? []"
         :range-label="snapshotRangeLabel"
         :hide-cost="props.homeMode"
         :loading="showSnapshotLoading"
+        :range-failed="!currentSnapshot && !!usageErrorKind"
         :stats-error="statsError"
         :stats-pending="statsPending"
         :credits="creditsForCard"
@@ -186,6 +197,8 @@ import type {
   UserUsageDashboardParams,
   UserUsageDashboardSnapshot,
   UserUsageDashboardStats,
+  UserRecentStats,
+  UsageStatsScope,
   UserUsageGroupPoolUsageState,
   UserUsageGroupQuotaState,
   UserUsageKiroDay,
@@ -239,7 +252,12 @@ const route = useRoute()
 let requestGeneration = 0
 let usageController: AbortController | null = null
 let statsController: AbortController | null = null
-const usageStats = ref<UserUsageDashboardStats | null>(null)
+const statsScope = ref<UsageStatsScope>('recent')
+const statsOptions = computed(() => [
+  { label: t('usageDashboard.recentStats'), value: 'recent' },
+  { label: t('usageDashboard.allStats'), value: 'all' },
+])
+const usageStats = ref<UserUsageDashboardStats | UserRecentStats | null>(null)
 const poolLoading = ref(false)
 const statsError = ref('')
 const statsLoading = ref(false)
@@ -248,7 +266,8 @@ const statsAsOf = ref<string | null>(null)
 const statsStale = ref(false)
 const snapshotPartial = computed(() => Boolean(snapshot.value?.section_errors?.models || snapshot.value?.section_errors?.trend))
 const hasLoadedUsage = ref(!!props.initialSnapshot?.configured)
-const showRangePlaceholders = computed(() => usageLoading.value && hasLoadedUsage.value && !snapshot.value)
+const showIndependentStats = computed(() => !props.memberRoute && (!!usageStats.value || statsScope.value === 'all'))
+const showRangePlaceholders = computed(() => usageLoading.value && !snapshot.value && (hasLoadedUsage.value || showIndependentStats.value))
 const showSnapshotLoading = computed(() => usageLoading.value && (props.memberRoute || !snapshot.value))
 let snapshotTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 let quotaController: AbortController | null = null
@@ -358,6 +377,7 @@ function clearPersonalReads() {
   statsController = poolController = null
   statsPending.value = false
   hasLoadedUsage.value = false
+  statsScope.value = 'recent'
   usageStats.value = null
   personalQuotas.value = null
   personalPoolUsage.value = null
@@ -384,16 +404,16 @@ function isCanceled(error: any, signal: AbortSignal) {
 function handleRangeSelection(selection: UsageRangeSelection) {
   rangeSelection.value = selection
   if (selection.range !== 'custom') writeUsageWindowPreference(selection.range)
-  void loadDashboard()
+  void loadDashboard({ keepStats: true })
 }
 
-function loadDashboard(): Promise<void> {
+function loadDashboard({ keepStats = false } = {}): Promise<void> {
   const requestedRange = rangeSelection.value
   const generation = ++requestGeneration
   abortRangeRequests()
   return props.memberRoute
     ? loadMemberDashboard(generation, requestedRange)
-    : loadPersonalDashboard(generation, requestedRange)
+    : loadPersonalDashboard(generation, requestedRange, keepStats)
 }
 
 async function loadMemberDashboard(generation: number, requestedRange: UsageRangeSelection) {
@@ -440,6 +460,20 @@ async function loadMemberDashboard(generation: number, requestedRange: UsageRang
   }
 }
 
+// Scope changes cancel the old request, including any all-time rechecks.
+// Never label a result or timestamp from the other scope as current.
+function changeStatsScope(value: string | number | boolean) {
+  if ((value !== 'recent' && value !== 'all') || value === statsScope.value) return
+  statsController?.abort()
+  statsController = null
+  statsScope.value = value
+  usageStats.value = null
+  statsAsOf.value = null
+  statsStale.value = false
+  statsPending.value = false
+  void loadStats(buildParams(rangeSelection.value))
+}
+
 // These current-state reads are independent of the date range. Let an
 // in-flight request finish across range changes instead of restarting it.
 async function loadStats(params: UserUsageDashboardParams) {
@@ -451,7 +485,7 @@ async function loadStats(params: UserUsageDashboardParams) {
   try {
     const { data } = (await getUserUsageStats(params, controller.signal, () => {
       if (!controller.signal.aborted) statsPending.value = true
-    })).data
+    }, statsScope.value)).data
     if (controller.signal.aborted) return
     if (data?.available && data.stats) {
       usageStats.value = data.stats
@@ -525,7 +559,7 @@ async function loadPersonalSnapshot(generation: number, requestedRange: UsageRan
   }
 }
 
-async function loadPersonalDashboard(generation: number, requestedRange: UsageRangeSelection) {
+async function loadPersonalDashboard(generation: number, requestedRange: UsageRangeSelection, keepStats: boolean) {
   const params = buildParams(requestedRange)
   if (snapshotSelection.value.startDate !== requestedRange.startDate
     || snapshotSelection.value.endDate !== requestedRange.endDate || params.timezone !== snapshotTimezone) {
@@ -573,7 +607,11 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
       if (generation === requestGeneration) kiroLoading.value = false
     })
 
-  await Promise.allSettled([usageTask, quotaTask, kiroTask, loadStats(params), loadPool(params)])
+  // A chart change preserves the chosen scope, including a history read.
+  // If access was previously lost there is no response state to keep.
+  const preserveStats = keepStats && (usageStats.value || statsError.value || statsController)
+  const statsTask = preserveStats ? undefined : loadStats(params)
+  await Promise.allSettled([usageTask, quotaTask, kiroTask, statsTask, loadPool(params)])
 }
 
 async function handleMultiplierConfirm(event: { subjectUserId: number; groupID: string; payload: UpdateTeamUsageRateMultiplierRequest }) {

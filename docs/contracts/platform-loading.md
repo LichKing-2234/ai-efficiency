@@ -62,11 +62,10 @@ Refresh behavior preserves these invariants:
 
 ### Personal usage side reads
 
-The personal usage page makes four Relay-backed reads (snapshot, all-time
-stats, group quotas, OAuth pool usage), each with its own read model and section
-state; a slow or failing projection shows a section placeholder instead of
-failing the page. The dashboard snapshot
-has its own read model; group quotas (`/user/usage/group-quotas`) and OAuth pool
+The personal usage page requests the range snapshot, recent stats, group
+quotas and OAuth pool usage separately. Each has its own read model and
+section state. The response card does not wait for the range snapshot.
+Group quotas (`/user/usage/group-quotas`) and OAuth pool
 usage (`/user/usage/group-pool-usage`) have a shared auxiliary read model
 (`personal_group_quotas`, `personal_group_pool_usage`) keyed by provider and
 configuration version, actor, relay user, binding version, and (for quotas) the
@@ -74,7 +73,16 @@ requested window. Entries are fresh for 60 seconds and servable as stale for 15
 minutes, refresh single-flight with stale-if-error, and never cache an origin
 failure as a value. Pool usage is current state, so its key omits the window.
 
-All-time personal stats use the current provider ID and version, actor, Relay
+Recent stats (`/user/usage/recent-stats`) use a separate fresh-only
+`personal_recent_stats` cache for 30 seconds from completion, keyed by the
+same provider and binding dimensions as all-time stats. The cached `as_of`
+marks the end of the measured window, including on a cache hit. Concurrent
+misses share a load in process. The load has a ten-second budget including
+login, at most two ordered user usage reads, and a 4 MiB response limit per
+read. The browser issues a single request without polling or automatically
+starting an all-time aggregation. Raw usage rows are never cached.
+
+All-time personal stats load on demand. They use the current provider ID and version, actor, Relay
 user and binding version for both the Redis entry and the in-process refresh.
 The last caller leaving before a pending reply cancels that refresh. After a
 pending reply, the service owns one bounded refresh across requests. At most

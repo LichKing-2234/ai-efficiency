@@ -592,6 +592,7 @@ func setupRouter(
 			userUsageHandler := NewUserUsageHandler(personalUsageService)
 			userGroup.GET("/usage/dashboard", userUsageHandler.Dashboard)
 			userGroup.GET("/usage/stats", userUsageHandler.Stats)
+			userGroup.GET("/usage/recent-stats", userUsageHandler.RecentStats)
 			userGroup.GET("/usage/group-quotas", userUsageHandler.GroupQuotas)
 			userGroup.GET("/usage/group-pool-usage", userUsageHandler.GroupPoolUsage)
 			kiroUsageHandler := NewKiroUsageHandler(kiroCreditsService)
