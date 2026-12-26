@@ -5,6 +5,7 @@ import re
 
 from . import orca
 from .common import Blocked, decode, fingerprint, invalid_number, require, sha256
+from .orca import REFUSALS, no_failure, status_code
 from .peers import UUID, session, worker_message, worker_time
 
 WAKE = "worker_done,escalation,handoff,question,decision_gate"
@@ -34,10 +35,7 @@ def local_read(ctx, verb, *args, timeout=45):
         body = decode(reply.stdout)
     except (ValueError, RecursionError, AttributeError):
         raise Blocked("native-read-unavailable") from None
-    result = orca.read_result(body)
-    if verb in ("check", "inbox"):
-        require(all(no_failure(part) for part in orca.command_parts(body)), "native-read-unavailable")
-    return result, reply.stdout
+    return orca.read_result(body), reply.stdout
 
 
 def current_run(ctx, actor=None):
@@ -572,21 +570,6 @@ def mail_facts(messages, parts=()):
     for field in conflicts:
         facts.pop(field, None)
     return facts, conflicts
-
-
-REFUSALS = ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
-            "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
-            "invalid_argument")
-
-
-def status_code(value):
-    return value.lower().replace("-", "_").replace(" ", "_") if type(value) is str else None
-
-
-def no_failure(row):
-    return (row.get("ok", True) is True and row.get("error") is None and row.get("replayed", False) is False
-            and row.get("accepted", True) is True and row.get("refused", False) is False
-            and row.get("rejected", False) is False and status_code(row.get("status")) not in (*REFUSALS, "failed"))
 
 
 SEND_STATUSES = ("accepted", "queued", "sent", "delivered")

@@ -28,7 +28,8 @@ def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=Tr
     if verb == "worker-start":
         return result.returncode, body
     if strict:
-        require(type(body) is dict and body.get("ok") is True, "native-read-unavailable")
+        require(type(result.returncode) is int and type(body) is dict and body.get("ok") is True,
+                "native-read-unavailable")
         return read_result(body, "conflicting-native-read")
     require(body["ok"] is True, "native-read-unavailable")
     return body["result"]
@@ -83,11 +84,27 @@ def command_parts(body):
     return parts if all(type(row) is dict for row in parts) else ()
 
 
+REFUSALS = ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
+            "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
+            "invalid_argument")
+
+
+def status_code(value):
+    return value.lower().replace("-", "_").replace(" ", "_") if type(value) is str else None
+
+
+def no_failure(row):
+    return (row.get("ok", True) is True and row.get("error") is None and row.get("replayed", False) is False
+            and row.get("accepted", True) is True and row.get("refused", False) is False
+            and row.get("rejected", False) is False and status_code(row.get("status")) not in (*REFUSALS, "failed"))
+
+
 def read_result(body, reason="native-read-unavailable"):
+    # A successful command can describe a failed Task or a settled worker.
+    # Only the command layers, including both mutations, report read failure.
     parts = command_parts(body)
     require(parts and body.get("ok") is True and type(body.get("result")) is dict
-            and all(row.get("error") is None and row.get("ok", True) is True for row in parts),
-            reason)
+            and all(no_failure(row) for row in parts), reason)
     return body["result"]
 
 

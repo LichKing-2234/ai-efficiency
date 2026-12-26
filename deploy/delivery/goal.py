@@ -228,6 +228,27 @@ def review_timeline(c, records, observations, at, state):
     state.update(indeterminate=True, pending_coverage=sorted(affected), gap_since=None)
 
 
+def pending_subjects(c, records, waiting):
+    """Trace a hold to its subject without taking evidence from the pending group."""
+    known = records | waiting
+    rows = list(waiting.values())
+    if "audit_from" in c:
+        # The same original cannot attest two roles. Include the other
+        # users of a disputed proof, even under a different reference.
+        proofs = {row["proof"] for row in rows}
+        shared = [r for r in records.values() if r["proof"] in proofs]
+        rows.extend(shared)
+        grants = c.get("coverage", {}).get("work", {})
+        disputed = {ref for ref, grant in grants.items() if grant["proof"] in proofs}
+        # Only work referencing the unique execution binding depends on it.
+        orders = {r["order"] for r in known.values() if r["kind"] == "admitted"}
+        execution = (len(orders) > 1 or any(r["kind"] == "execution-bound" for r in rows)
+                     or any(r["kind"] == "admitted" for r in shared))
+        rows.extend(r for r in records.values() if r.get("coverage") in disputed
+                    or (execution and "authority" in r))
+    return [known.get(r["ref"], {}) if r["kind"] in ("observed", "released") else r for r in rows]
+
+
 def checked_timeline(c, records, observations, at, disputes=(), pending_links=(), pending_inputs=None):
     state = facts.replay(c, records, observations, at)
     if "supervision" not in c:
@@ -266,14 +287,15 @@ def checked_timeline(c, records, observations, at, disputes=(), pending_links=()
     if pending_inputs:
         # A missing peer may hide an earlier exit, recovery or effective
         # cancellation. It earns no credit and cannot erase other duties.
-        known = {**records, **pending_inputs}
-        subjects = [known.get(r["ref"], {}) if r["kind"] in ("observed", "released") else r
-                    for r in pending_inputs.values()]
-        affected = {facts.dispatch_key(r) for r in subjects if r.get("kind") in facts.WORK}
+        subjects = pending_subjects(c, records, pending_inputs)
+        affected = {facts.dispatch_key(r) for r in subjects
+                    if r.get("kind") in facts.WORK or r.get("kind") == "direct"}
         cutoff = min(r.get("at", c["received_at"]) for r in subjects)
         state["active"] = [ref for ref in state["active"] if facts.dispatch_key(records[ref]) not in affected]
-        state.update(indeterminate=True, covered=False, gap_since=None, pending_inputs=sorted(pending_inputs),
+        state.update(indeterminate=True, covered=False, gap_since=None,
                      gaps=[(s, e) for s, e in state["gaps"] if e <= cutoff])
+        if not limited:  # Limited custody lists the same keys under segment.
+            state["pending_inputs"] = sorted(pending_inputs)
     return state
 
 
@@ -1123,9 +1145,12 @@ class Goal:
         records.update(added)
         if not initial and added:
             append(log, "facts", added)
-        if imported and "segment" not in self._handover:
+        if imported:
             waiting = segment.checkpoints(self._handover, log.events)[0]
-            self._pending_inputs = segment.pending_full(self, waiting, records, self._sources, verify_proof, log.events)
+            # Limited custody needs an explicit ruling even on a frozen field.
+            if "segment" not in self._handover:
+                waiting = segment.pending_full(self, waiting, records, self._sources, verify_proof, log.events)
+            self._pending_inputs = waiting
         # Never roll back a verified stop because of an inadmissible
         # supplement. Only the jointly validated originals became facts.
         if rejected_evidence:
@@ -1195,12 +1220,15 @@ class Goal:
             self._review = segment.authorized(self, self._handover, row, verify_proof)
         return row
 
-    def routed_send(self, log, attempt):
-        submitted = None
+    def check_attempt_route(self, attempt):
         role = access.destination_role(attempt["level"])
         destination, sender = access.route(self.config, attempt["level"])
         require(access.issued_for(self.config, attempt, role) and attempt["to"] == destination
                 and all(attempt[k] == v for k, v in sender.items()), "wrong-goal-route")
+
+    def routed_send(self, log, attempt):
+        submitted = None
+        self.check_attempt_route(attempt)
 
         def guard():
             nonlocal submitted
@@ -1233,6 +1261,36 @@ class Goal:
             raise
         return result, reply.stdout
 
+    def check_request_access(self, log, attempt):
+        # Admission to the journal predates ingestion and possibly other
+        # reads. Check this observer and the current lease at each lookup.
+        access.bind(self, "observer", now_ms)
+        self.verify()
+        if "handover" in self.config:
+            transfer.holder(self, wire(self._handover))
+        if "origin_route" in self.config:
+            self.check_attempt_route(attempt)
+            self.route_snapshot(log)
+
+    def original_status(self, log, attempt, row):
+        key, request = attempt["key"], row["request"]
+        if "origin_route" in self.config:
+            # Recovery can constrain the original command, never grant or
+            # redirect a lookup, even after an interrupted receipt.
+            _, _, known = self.send_history(log, key)
+            identifiers = dict(request=request)
+            if "message" in row:
+                identifiers["id"] = row["message"]
+            require(native.agrees_with(identifiers, known) and not self.reused(log, key, row),
+                    "conflicting-goal-receipt")
+        self.check_request_access(log, attempt)
+        try:
+            status = dict(native.request_status(self, request, message=row.get("message")), key=key)
+        except READ_ERRORS:
+            status = None  # An inconclusive query does not rule out an independent inbox read.
+        self.check_request_access(log, attempt)
+        return status
+
     def resolve(self, log, attempts, checked, *, rechecked=None):
         receipts = accounted(log)
         # Only the original command can supply a queryable request id.
@@ -1244,27 +1302,13 @@ class Goal:
                 continue
             checked.add(key)
             row = unknown.get(key, {})
-            request = row.get("request")
-            if request:
+            if row.get("request"):
                 # Even "absent" does not prove a send never happened. The
                 # original request is advisory, never a license to retry.
                 try:
-                    if "route" in a:
-                        # Recovery can constrain that command, never grant or
-                        # redirect a lookup, even after an interrupted receipt.
-                        _, _, known = self.send_history(log, key)
-                        facts = dict(request=request)
-                        if "message" in row:
-                            facts["id"] = row["message"]
-                        require(native.agrees_with(facts, known) and not self.reused(log, key, row),
-                                "conflicting-goal-receipt")
-                        self.route_snapshot(log)
-                    status = dict(native.request_status(self, request, message=row.get("message")), key=key)
-                    if "route" in a:
-                        access.bind(self, "observer", now_ms)
-                        self.route_snapshot(log)
+                    status = self.original_status(log, a, row)
                 except READ_ERRORS:
-                    status = None
+                    continue  # A changed caller cannot consult the original inbox either.
                 if status and status != prior.get(key):
                     append(log, "request-status", status)
             try:
@@ -1379,11 +1423,9 @@ class Goal:
             segment.current(status, review, now_ms())
             return review
         except READ_ERRORS:
-            # Never infer uncovered time (including missed notices) from
-            # incomplete coverage. Keep the original effects for lookup.
+            # checked_timeline already withheld affected duties. Independent
+            # work is diagnostic only, never evidence of a gap or permission.
             state.update(indeterminate=True, covered=False, gap_since=None, gaps=[])
-            if not state.get("pending_dispatches") and not self._pending_links:
-                state["active"] = []
             return None
 
     def tick(self, event, originals, checked, unavailable):
