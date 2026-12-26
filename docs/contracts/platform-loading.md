@@ -204,7 +204,11 @@ Page loading follows these rules:
   granularity, timezone and subject. The cache does not grant access.
   It limits simultaneous origin measurement requests to six per process.
 - Department Management waits for role discovery before requesting
-  representative data. Concurrent cold reads of the same Relay directory
+  representative data. The overview and organization account section use
+  the same scope. A manager opening the team route directly reuses the
+  visibility check's list on that entry only. See the [session and account
+  refresh rules](team-accounts.md#session-changes-in-the-usage-center).
+  Concurrent cold reads of the same Relay directory
   share a bounded fetch. A canceled caller can stop waiting independently.
 - The personal usage dashboard imports only the organization account list for
   the team account visibility check. Team account actions, including Relay name

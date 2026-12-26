@@ -208,7 +208,7 @@ describe('team account pickers', () => {
     await new Promise((resolve) => setTimeout(resolve, 250))
     await flushPromises()
 
-    expect(api.listTeamAccountUserOptions).toHaveBeenCalledWith(3, 'mem', 'manager')
+    expect(api.listTeamAccountUserOptions).toHaveBeenCalledWith(3, 'mem', 'manager', expect.any(Function))
   })
 
   it('keeps transfer candidate search department-scoped', async () => {
@@ -225,7 +225,7 @@ describe('team account pickers', () => {
     await new Promise((resolve) => setTimeout(resolve, 250))
     await flushPromises()
 
-    expect(api.listTeamAccountUserOptions).toHaveBeenCalledWith(3, 'mem', 'transfer')
+    expect(api.listTeamAccountUserOptions).toHaveBeenCalledWith(3, 'mem', 'transfer', expect.any(Function))
   })
 
   it('Escape restores the committed user instead of clearing it', async () => {

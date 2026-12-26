@@ -242,10 +242,27 @@ The browser owns one generation-aware session:
   adapter dispatch. A rejected refresh credential expires its owning session.
   A transport error or temporary server failure stops the pending request and
   leaves credentials in place. A later request can try refreshing again.
+- Team requests can supply an operation ownership check. The client checks
+  it before binding the session, at adapter dispatch, and before a refresh
+  or retry resumes the operation. A replaced session or disposed operation
+  cannot send under another identity. This does not undo a request already
+  sent. If an owned request is still waiting for dispatch when the same
+  tab rotates its credentials, it can adopt the new access token only for
+  the observed transition from its bound token in the same generation.
+  Sending with that refreshed token consumes the single refresh allowance.
+  A storage replacement or a lost operation owner never qualifies.
 - Logout or terminal expiry clears both tokens, advances the generation, and
   resets session-owned application resources.
-- Concurrent current-user loads collapse within one generation; an older
-  response cannot restore identity after a newer login, logout, or expiry.
+- A current-user read belongs to the browser session that requested it.
+  Concurrent reads share work only while that owner remains current. A
+  locally observed rotation from its exact token pair preserves ownership.
+  A replacement in storage invalidates the old read even before a storage
+  event. Neither late identity data nor a terminal 401 from an earlier
+  bearer may replace or expire the current login.
+- Normal login, Dev Login and OIDC completion accept results only for the
+  latest pending sign-in that still owns the initiating session. Logout
+  and another tab's login invalidate pending results. The browser verifies
+  the installed session again before completing sign-in.
 - A protected route may render only after the still-current identity/role
   result permits it. Administrator routes fail closed until the role is known.
 

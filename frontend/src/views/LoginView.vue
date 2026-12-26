@@ -95,8 +95,8 @@ async function handleLogin() {
   error.value = ''
   loading.value = true
   try {
-    await auth.login({ username: username.value, password: password.value, source: source.value })
-    router.push(resolveSafeRedirect(router.currentRoute.value.query.redirect))
+    const user = await auth.login({ username: username.value, password: password.value, source: source.value })
+    if (user) router.push(resolveSafeRedirect(router.currentRoute.value.query.redirect))
   } catch (e: any) {
     error.value = e.response?.data?.message || t('auth.loginFailed')
   } finally {

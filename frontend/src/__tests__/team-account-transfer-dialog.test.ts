@@ -64,6 +64,6 @@ describe('TeamAccountTransferDialog', () => {
     await body().get('[data-testid="team-account-transfer-submit"]').trigger('click')
     await flushPromises()
 
-    expect(api.transferTeamAccount).toHaveBeenCalledWith(6, 448)
+    expect(api.transferTeamAccount).toHaveBeenCalledWith(6, 448, expect.any(Function))
   })
 })
