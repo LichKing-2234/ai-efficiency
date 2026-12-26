@@ -752,8 +752,9 @@ class Routed(unittest.TestCase):
                     other.doCleanups()
 
     def test_mixed_mutation_error_stays_unknown_on_both_routes_and_on_recovery(self):
-        variants = (dict(error=dict(code="permission_denied")), dict(status="rejected"), dict(accepted=False))
-        for (i, role), signal in product(enumerate(("owner", "origin"), 1), variants):
+        variants = ((dict(error=dict(code="permission_denied")), False), (dict(status="rejected"), False),
+                    (dict(accepted=False), False), (dict(status=None), True))
+        for (i, role), (signal, queryable) in product(enumerate(("owner", "origin"), 1), variants):
             with self.subTest(role=role, signal=signal):
                 f = Routed()
                 f.setUp()
@@ -784,7 +785,14 @@ class Routed(unittest.TestCase):
                         f.watch().handle(f.rows[role]["id"])
                 again = f.g.check(1800201)
                 self.assertEqual((again["unresolved"], again["issued"], again["wake"]), ([key], [], "read-original"))
-                self.assertEqual(f.g.events("request-status")[-1]["status"], "completed")
+                # An isolated unproven status leaves the original request readable.
+                # Explicit contradictions still retain its id, but stop new reads.
+                self.assertEqual(unknown["reason"], "send-unconfirmed" if queryable else "conflicting-delivery")
+                self.assertEqual(f.calls.count("request-show"), int(queryable))
+                if queryable:
+                    self.assertEqual(f.g.events("request-status")[-1]["status"], "completed")
+                else:
+                    self.assertFalse(f.g.events("request-status"))
                 self.assertEqual(len(f.g.events("receipt")), i - 1)
                 self.assertFalse(f.g.events("received") or f.g.events("handled"))
                 self.assertEqual((len(f.g.sent), len(f.g.events("issue"))), (i, i))

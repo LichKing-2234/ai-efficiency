@@ -17,9 +17,15 @@ from delivery.flow import frame, wire
 STAMP = routes.second(routes.START)
 
 
-def lost(f, role="owner", *, prefix=b""):
-    f.h.accept()
+def lost(f, role="owner", *, prefix=b"", limited=None):
+    if limited:
+        limited.build()
+        limited.accept()
+    else:
+        f.h.accept()
     if role == "origin":
+        if limited:
+            limited.review(900200, "owner")
         f.g.check(900200)
         with f.as_role("owner"):
             f.read("owner")
@@ -29,17 +35,182 @@ def lost(f, role="owner", *, prefix=b""):
         reply = f.invoke(ctx, name, args, **kw)
         if args[1] != "send":
             return reply
-        if not prefix:
+        captured = prefix(reply.stdout) if callable(prefix) else prefix
+        if not captured:
             raise subprocess.TimeoutExpired("send", 1)
-        f.assertTrue(reply.stdout.startswith(prefix))
-        raise Blocked("native-read-unavailable", **kw["timeout_evidence"](prefix))
+        f.assertTrue(reply.stdout.startswith(captured))
+        raise Blocked("native-read-unavailable", **kw["timeout_evidence"](captured))
 
+    tick = 900200 if role == "owner" else 1800200
+    if limited:
+        limited.review(tick, role)
     with patch.object(orca, "invoke", side_effect=timeout):
-        key, = f.g.check(900200 if role == "owner" else 1800200)["unresolved"]
+        key, = f.g.check(tick)["unresolved"]
     return key, f.g.events("issue")[-1]
 
 
 class DeliverySignals(unittest.TestCase):
+    def interrupt_recovery(self, f, attempt, raw):
+        f.record(attempt, raw)
+        write = goal.append
+
+        def stop(log, action, data, **kw):
+            write(log, action, data, **kw)
+            if action == "return-seen":
+                raise InterruptedError
+
+        with patch.object(goal, "append", side_effect=stop), self.assertRaises(InterruptedError):
+            f.watch().recover(attempt["key"])
+        with f.watch().journal(readonly=True) as log:
+            self.assertEqual(log.events[-1]["action"], "return-seen")
+            self.assertNotIn(attempt["key"], goal.accounted(log))
+
+    def test_original_request_reads_and_status_events_after_interrupted_recovery(self):
+        for cls in (routes.Routed, segment.Limited):
+            for role in ("owner", "origin"):
+                for kind in ("complete", "empty", "prefix", "no-recovery", "conflict"):
+                    with self.subTest(cls=cls, role=role, kind=kind), fixture(cls) as run:
+                        self.original_request_reads(run, role, kind)
+
+    def original_request_reads(self, run, role, kind):
+        limited = run if isinstance(run, segment.Limited) else None
+        f = run.r if limited else run
+        g, request = f.g, "req_" + role
+        if kind == "prefix":
+            def reply(recipient, result):
+                # Same request echoed before the truncation and in the complete original.
+                original = routes.response(result)
+                if recipient == role:
+                    original.stdout = wire(dict(frame(original.stdout), requestId=request))
+                    f.results[recipient] = original.stdout
+                return original
+
+            f.reply = reply
+
+        def capture(raw):
+            return raw[:raw.index(b'"message"')] if kind == "prefix" else raw
+
+        key, attempt = lost(f, role, prefix=b"" if kind == "empty" else capture, limited=limited)
+        raw, tick = f.results[role], attempt["issued_at"] - routes.START
+        independent = kind not in ("empty", "prefix")
+        observation, = g.events("unknown")
+        self.assertEqual(observation["request"], request if independent else None)
+        if kind == "prefix":
+            self.assertEqual(observation["echoes"]["request"], request)
+        if kind != "no-recovery":
+            self.interrupt_recovery(f, attempt, raw)
+        if kind == "conflict":
+            g.now += 1
+            f.record(attempt, raw, at=g.now)
+            with self.assertRaisesRegex(Blocked, "conflicting-goal-receipt"):
+                f.watch().recover(key)
+            self.assertEqual(g.events("unknown")[-1]["reason"], "conflicting-delivery")
+            f.record(attempt, raw)
+
+        calls = []
+
+        def audit(ctx, name, args, **kw):
+            if args[1] == "request-show":
+                calls.append(args)
+                return routes.response(dict(requestId=request, state="completed"))
+            return f.invoke(ctx, name, args, **kw)
+
+        expected = ["orchestration", "request-show", "--environment", "local",
+                    "--request", request, "--json", "--full"]
+        allowed = independent and kind != "conflict"
+        with patch.object(orca, "invoke", side_effect=audit):
+            for n in (1, 2, 3):
+                elapsed = tick + n if n < 3 else 1800203
+                if limited:
+                    limited.review(elapsed, "origin" if role == "owner" and n == 3 else None)
+                state = g.check(elapsed)
+                self.assertEqual(calls, [expected] * n if allowed else [])
+                self.assertEqual(len(g.events("request-status")), int(allowed))
+                self.assertEqual((state["unresolved"], state["issued"], state["notices"][key]["status"]),
+                                 ([key], [], "unknown"))
+                if limited:
+                    self.assertEqual(state["segment"]["pending"], allowed and n == 1)
+        with f.as_role(role), self.assertRaises(Blocked):
+            f.read(role)
+        with f.as_role(role), self.assertRaises(Blocked):
+            f.watch().handle(f.rows[role]["id"])
+        f.record(attempt, raw)
+        if kind == "conflict":
+            with self.assertRaises(Blocked):
+                f.watch().recover(key)
+        else:
+            result = f.watch().recover(key)
+            self.assertEqual((result["observed"], result["duplicate"]), (attempt["issued_at"], False))
+            self.assertTrue(f.watch().recover(key)["duplicate"])
+        # The audit intercepts every permitted query. Neither recovery nor
+        # either recipient can query a request independently of that check.
+        self.assertNotIn("request-show", f.calls)
+        count = 1 if role == "owner" else 2
+        self.assertEqual((len(g.events("issue")), len(g.events("submitted")), len(g.sent)), (count,) * 3)
+
+    def test_original_request_requires_a_current_observer_and_route_on_each_read(self):
+        with fixture(routes.Routed) as f:
+            key, attempt = lost(f, prefix=lambda raw: raw)
+            self.interrupt_recovery(f, attempt, f.results["owner"])
+            g = f.g
+            own, _ = g.workers[f.seat["dispatchId"]]
+            with f.as_role("owner"), self.assertRaises(Blocked):
+                g.check(900201)
+            with patch.dict(own, created_by_run_generation=2), self.assertRaises(Blocked):
+                g.check(900202)
+            self.assertNotIn("request-show", f.calls)
+            self.assertEqual(g.check(900203)["unresolved"], [key])
+            self.assertEqual(f.calls.count("request-show"), 1)
+            prior, = g.events("request-status")
+            self.assertEqual((prior["request"], prior["status"]), ("req_owner", "completed"))
+            f.publish(900204, routes.START + 900205)
+            self.assertEqual(g.check(900205)["unresolved"], [key])
+            self.assertEqual(f.calls.count("request-show"), 1)
+
+            def withdrawn(ctx, name, args, **kw):
+                reply = f.invoke(ctx, name, args, **kw)
+                if args[1] == "request-show":
+                    f.revoke()
+                    return routes.response(dict(requestId=args[5], state="pending"))
+                return reply
+
+            f.publish(900206, f.until)
+            with patch.object(orca, "invoke", side_effect=withdrawn):
+                self.assertEqual(g.check(900206)["unresolved"], [key])
+            for tick in (900207, 1800200):
+                state = g.check(tick)
+                self.assertEqual((state["unresolved"], state["issued"]), ([key], []))
+            self.assertEqual((f.calls.count("request-show"), g.events("request-status")), (2, [prior]))
+            self.assertFalse(g.events("receipt"))
+
+    def test_original_request_cannot_borrow_a_previous_level_or_outlive_a_conflict(self):
+        for case in ("request", "message", "destination", "clock"):
+            with self.subTest(case=case), fixture(routes.Routed) as f:
+                def reply(role, data):
+                    if role == "origin" and case == "request":
+                        data["mutation"]["requestId"] = "req_owner"
+                    if role == "origin" and case == "message":
+                        data["message"]["id"] = f.rows["owner"]["id"]
+                    if role == "origin" and case == "destination":
+                        data["message"]["to_handle"] = f.rows["owner"]["to_handle"]
+                    return routes.response(data)
+
+                f.reply = reply
+                key, attempt = lost(f, "origin", prefix=lambda raw: raw)
+                g = f.g
+                n = int(case == "clock")
+                self.assertEqual(g.check(1800201)["unresolved"], [key])
+                self.assertEqual(f.calls.count("request-show"), n)
+                if case == "clock":
+                    self.interrupt_recovery(f, attempt, f.results["origin"])
+                    f.record(attempt, f.results["origin"], at=g.now)
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    f.record(attempt, f.results["origin"])
+                self.assertEqual(g.check(1800202)["unresolved"], [key])
+                self.assertEqual((f.calls.count("request-show"), len(g.events("request-status"))), (n, n))
+                self.assertEqual((len(g.events("receipt")), len(g.sent)), (1, 2))
+
     def test_limited_seen_return_moves_the_cursor_but_cannot_settle_an_issue(self):
         with fixture(segment.Limited) as f:
             f.build()

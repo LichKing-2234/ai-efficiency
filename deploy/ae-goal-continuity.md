@@ -269,7 +269,7 @@ state = watch.check("resume")
 | 事实 | 取值位置 | 同时核对的字段 |
 | --- | --- | --- |
 | 消息号 | 普通、隔离和旧原址取 `result.messageId` 或 `result.message.id`。映射原址必须有后者。信箱行必须有 `id` | 四处命令字段及直接消息对象的 `messageId`、`message_id`，消息对象和原行的 `id` 及上述两种拼写。命令自身的 `id` 不作消息号 |
-| 原请求号 | 只有顶层、`result` 或 `result.mutation` 的 `requestId` 能用于查原请求。映射原址必须有 `result.mutation.requestId` | 四处命令字段、直接消息对象和选中原行的 `requestId`、`request_id`。旧原行可以没有请求号，有则必须与已见的原号相符 |
+| 原请求号 | 只有原发送回包顶层、`result` 或 `result.mutation` 的 `requestId` 能用于查原请求。映射原址确认发件成功必须有 `result.mutation.requestId` | 四处命令字段、直接消息对象和选中原行的 `requestId`、`request_id`。旧原行可以没有请求号，有则必须与已见的原号相符 |
 | 解析域与地址 | 以原绑定和尝试核 `run_id`、`from_handle`、`to_handle`。跨域二级按解析后的 B 核对 | 四处发件字段和消息对象中的同名值及 `runId`、`fromHandle`、`toHandle`。消息对象和原行另核 `from`、`to`。别名不能替代规定的字面地址 |
 | 内容与投递 | 消息对象及原行的 `type`、`subject`、`body`、`created_at`、`delivered_at`、`delivery_contract` | 同一回包内核对各副本及 `createdAt`、`deliveredAt`、`deliveryContract`。四处发件字段直接给出的 `delivered_at` 或 `deliveredAt` 也参与比对，不能补原消息缺失的字段 |
 
@@ -290,7 +290,11 @@ state = watch.check("resume")
 
 同一次发件的多次补核共用原观察毫秒。按每份已归属保管件的 `source` 重读原字节，复算其 `custody`，将历次副本中的标识、地址、题文、时钟、状态、受理、排队、投递、错误、拒绝、重放及 `ok` 一并核对。只有本次完整原件可以证明成功。先见 `status=null` 后见明确的 `accepted` 属于明示异值，后续再省略也不能消除冲突。若只见过空值，后来完整原件省略状态且其余事实自洽，则可以补核。已知排队仍按排队计。错锚、错尝试、不匹配的超时前缀或不能单独归属的回包不为该键增加事实。
 
-仅有 `origin_route` 的完整或有限首批，在导入后的本地 `issue` 和 `submitted` 之后，核到完整成功回包时先记 `return-seen`，固定 `key source observed returncode`，独立补核另含 `custody`。它只约束本次发件，有限后段的 `cursor` 随之改变。中断在此处时原键仍未决，不得沿用此前的 `check`、发起新请求查询或重发。末次核对通过并落下 `receipt` 才能按回执核算。旧账不补写这条记录。无首批、未映射首批和隔离核收均不产生此记录。
+仅有 `origin_route` 的完整或有限首批，在导入后的本地 `issue` 和 `submitted` 之后，核到完整成功回包时先记 `return-seen`，固定 `key source observed returncode`，独立补核另含 `custody`。在此中断，原键仍占位且未决，此前的 `check` 失效。不得重发、转入核收处理或推进下一级。有效原观察席仍可按同一观察毫秒复核同一原件，末核通过并落下 `receipt` 才按回执核算。有限后段须按变化后的 `cursor` 重核。旧账不补写这条记录。无首批、未映射首批和隔离核收均不产生此记录。
+
+映射原址查账只用本次原发件记录独立核准的唯一请求号。`return-seen`、保管补件、旧 `check`、查询状态和不完整前缀均不能授予查询权或改换原号。超时记录的 `prefix_bytes` 只表示捕获长度。若当次输出已能完整解码并从上表规定位置独立确定原号，单处状态未证不妨碍只读查该号。若仅从截断处之前读到回显，即使补件带有完整原号也不查询。原观察席每次须重核当前权限、绑定、代次及同次发件已见事实。标识或标志互斥、同次观察钟冲突、与其他尝试已占用的标识冲突时，保留原账并停止新查询。
+
+每次调用 `request-show --request` 都是一次实际读取，不要求每次空查都调用。同键与上一次相同的状态及来源摘要只记一次 `request-status`，不能从日志条数推断实际调用次数。状态变化或重复均不核销原键。有限后段新增状态记录也会改变 `cursor`。
 
 重开映射原址账时，原观察席复核保留的发件字节。原文可证的排队在当前结果中体现，原事件不改写。缺件、状态未证或冲突保留原事件和占位，当前结果列为 `unknown`，不推进下一级。收方在未处理的核收重读和处理前复核发收两份原文，已处理的重复调用仅返回原记录。旧账只存摘要的位置无法还原当时未留存的字段。
 
@@ -327,6 +331,8 @@ state = watch.check("resume")
 只核原址、授权时限、缺回包对账和独立核收可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_route.py' -v`。
 
 只核各层投递信号、排队、未决分级、多次补核、核验中断和原收端复核，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_signals.py' -v`。这些合成组合不证明真机曾返回相同字段。
+
+只核原号来源、补核中断、冲突停查、实际读取与状态记录的区别，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -k original_request -k mixed_mutation_error -k partial_send_on_both -k request_show -k completed_request_alone -v`。
 
 只核各模式消息号、请求号与来源冲突，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -k inbox_binds -k unmapped_send -k native_send_echoes -k echoed_message -k retained_send -k first_send_proof -k query_metadata -v`。
 

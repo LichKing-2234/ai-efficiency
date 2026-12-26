@@ -1235,7 +1235,7 @@ class Goal:
 
     def resolve(self, log, attempts, checked, *, rechecked=None):
         receipts = accounted(log)
-        # An unsuccessful recovery lookup cannot authorize a new request query.
+        # Only the original command can supply a queryable request id.
         unknown = {r["key"]: r for r in history(log, "unknown") if "custody" not in r}
         prior = {r["key"]: r for r in history(log, "request-status")}
         for a in attempts:
@@ -1243,14 +1243,23 @@ class Goal:
             if key in checked or key in receipts or a.get("historical"):
                 continue
             checked.add(key)
-            request = unknown.get(key, {}).get("request")
+            row = unknown.get(key, {})
+            request = row.get("request")
             if request:
                 # Even "absent" does not prove a send never happened. The
                 # original request is advisory, never a license to retry.
                 try:
                     if "route" in a:
+                        # Recovery can constrain that command, never grant or
+                        # redirect a lookup, even after an interrupted receipt.
+                        _, _, known = self.send_history(log, key)
+                        facts = dict(request=request)
+                        if "message" in row:
+                            facts["id"] = row["message"]
+                        require(native.agrees_with(facts, known) and not self.reused(log, key, row),
+                                "conflicting-goal-receipt")
                         self.route_snapshot(log)
-                    status = dict(native.request_status(self, request, message=unknown[key].get("message")), key=key)
+                    status = dict(native.request_status(self, request, message=row.get("message")), key=key)
                     if "route" in a:
                         access.bind(self, "observer", now_ms)
                         self.route_snapshot(log)
@@ -1350,6 +1359,9 @@ class Goal:
             prior += history(log, "rejected")
             if any(r.get("request") == result["request"] for r in prior):
                 return True
+            # An unconfirmed command can have a request id without a message id.
+            if "message" not in result:
+                return False
         return (any(r.get("message") == result["message"] for r in prior)
                 or earlier_message(log, key, result["message"]))
 
