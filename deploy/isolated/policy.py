@@ -259,6 +259,14 @@ def validated(config, site, actors, root):
     return base
 
 
+def promoted_reads(bindings):
+    """Only the existing non-mutating directory programs without controlled faults."""
+    probes = program(bindings)
+    require(all(name in READS and args.get("number") in (1, 2, 5, 6, 7, 8, 9, 10, 11, 21, 22, 24, 25, 26, 27, 28, 29)
+                and args.get("abort") is None for name, args in probes.values()), "unsupported-promoted-read")
+    return probes
+
+
 def validate_inputs(config, site, actors, root):
     """Structural checks shared by the in-memory compiler and the issued field path."""
     from delivery.local_acceptance import capacity, local_target
@@ -283,8 +291,7 @@ def validate_inputs(config, site, actors, root):
     fields(config["inputs"], "previous", "red")
     if "prepare" in config:
         from .preparation import validate_plan
-        require(all(args.get("number") in (1, 2, 5, 6, 7, 8, 9, 10, 11, 21, 22, 24, 25, 26, 27, 28, 29)
-                    for name, args in program(bindings["promoted"]).values()), "unsupported-promoted-read")
+        promoted_reads(bindings["promoted"])
         validate_plan(config, site["capacity"])
         if "egress" in config["prepare"]:
             from .egress import validate

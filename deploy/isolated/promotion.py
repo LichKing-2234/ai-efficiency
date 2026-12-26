@@ -11,6 +11,7 @@ from .matrix import program
 from .readback import baseline as red_baseline, read_one
 from .policy import SLOTS
 from .resources import check_resource, resource, script
+from .site_window import Window
 
 BEFORE = "prepare-promotion"
 ACTIVE = ("promote", "inspect-promotion")
@@ -26,14 +27,17 @@ def checks(ctx, facts, *, collect=False, verify=False):
     database = formal.seed(launched)["database"]
     station = Station(ctx, facts, "promoted")
     bindings = program(ctx.bindings["promoted"])
+    window = Window(ctx.site["local"]["name"], database) if getattr(ctx, "plan", None) else None
     result = {}
     for (case, kind), (probe, params) in bindings.items():
         require(kind in ("positive", "negative", "side_effects"), "unapproved-site-read")
         if collect and not result:
             station.active(first=True)
         result.setdefault(case, {})[kind] = read_one(station, instance, database, case, kind, probe, params,
-                                                     collect=collect, verify=verify)
-    if verify:
+                                                     collect=collect, verify=verify, window=window)
+    if verify and window is not None:
+        window.verify(station.machine, holder)
+    elif verify:
         require(station.machine.run_probe(holder, script("probe.py"), "read-fixture") == database,
                 "changed-site-data")
     require(result and all(set(row) == {"positive", "negative", "side_effects"} for row in result.values())

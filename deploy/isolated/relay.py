@@ -1,4 +1,5 @@
 """Synthetic loopback Relay. Runs inside the new network namespace only."""
+import fcntl
 import hashlib
 import http.client
 import json
@@ -10,12 +11,24 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 RECEIPTS = Path("/run/receipts")
 SAVE = "/api/v1/admin/quota-reset/approver-configs"
 LOGIN = "/api/v1/auth/login"
 HOP = {"connection", "content-length", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailer", "transfer-encoding", "upgrade"}
+TRACKED = {SAVE, "/api/v1/admin/quota-reset/approver-candidates",
+           "/api/v1/admin/users/department-options", "/api/v1/admin/directory/departments"}
+
+
+def route(path, keys=None):
+    """Same target projection as Traffic. No headers, login data or untracked query values."""
+    url = urlsplit(path)
+    if keys is None:
+        keys = sorted(parse_qs(url.query, keep_blank_values=True))
+    return [url.path, keys, "sha256:" + hashlib.sha256(url.query.encode()).hexdigest()
+            if url.path in TRACKED or url.path in ("/admin/users", "/settings") else None]
 
 
 class Audit:
@@ -25,6 +38,29 @@ class Audit:
         self.lock = threading.Lock()
         self.tail = (RECEIPTS / "ingress").open("xb", buffering=0)
         self.record(event="open", site=os.environ["AE_ISOLATED_SITE"], slot=os.environ["AE_ISOLATED_SLOT"])
+        self.traffic = None
+        if os.environ.get("AE_ISOLATED_PACKAGES") == "1" and os.environ["AE_ISOLATED_SLOT"] == "promoted":
+            self.traffic = (RECEIPTS / "site-traffic").open("xb", buffering=0)
+            self.mark("open", site=os.environ["AE_ISOLATED_SITE"], slot="promoted")
+
+    def mark(self, event, **values):
+        """The byte position identifies each receive, even for concurrent identical GETs."""
+        if self.traffic is None:
+            return None
+        with self.lock:
+            stream = self.traffic
+            # The probe appends its two existing DB samples under the same file lock.
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            try:
+                position = stream.seek(0, os.SEEK_END)
+                raw = json.dumps(dict(event=event, at_ns=time.time_ns(), **values), ensure_ascii=False,
+                                 sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                if stream.write(raw) != len(raw):
+                    raise OSError("short ingress record")
+                os.fsync(stream.fileno())
+                return position
+            finally:
+                fcntl.flock(stream, fcntl.LOCK_UN)
 
     def record(self, **entry):
         with self.lock:
@@ -59,6 +95,18 @@ class Ingress(BaseHTTPRequestHandler):
 
     def forward(self):
         self.close_connection = True
+        audit = self.server.audit
+        if audit.traffic is None:
+            return self.forward_once()
+        key = audit.mark("receive", method=self.command, target=route(self.path))
+        reply = None
+        try:
+            reply = self.forward_once()
+        finally:
+            # A rejected, truncated or interrupted request is not a complete exchange.
+            audit.mark("complete", request=key, reply=reply)
+
+    def forward_once(self):
         lengths = self.headers.get_all("Content-Length", [])
         if (self.headers.get("Host") != "127.0.0.1:8081" or not self.path.startswith("/")
                 or self.headers.get("Transfer-Encoding") or len(lengths) > 1
@@ -82,8 +130,18 @@ class Ingress(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(response.length))
             self.send_header("Connection", "close")
             self.end_headers()
+            tracked = self.server.audit.traffic is not None and urlsplit(self.path).path in TRACKED
+            body = hashlib.sha256() if tracked else None
+            size = 0
             while chunk := response.read(65536):
+                if body is not None:
+                    body.update(chunk)
+                size += len(chunk)
                 self.wfile.write(chunk)
+            if response.length in (None, 0):
+                return dict(status=response.status, size=size,
+                            sha="sha256:" + body.hexdigest() if body else None,
+                            encoding=response.getheader("Content-Encoding") if tracked else None)
         except (OSError, http.client.HTTPException):
             # Do not produce a fake service error, success page or retry.
             self.close_connection = True

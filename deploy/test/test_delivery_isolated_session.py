@@ -603,9 +603,10 @@ class Reopen(unit.Offline):
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
         shared = {"centres": "hit", "fragments": "hit", "safe-option": "hit", "cross": "text", "gap": "text",
-                  "menu": "text", "title": "title", "joint": "text"}
+                  "menu": "text", "title": "title", "joint": "text", "inner-expanded": "hit"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
-                      "listed", "own-title", "joint-later", "unbound-menu")
+                      "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
+                      "other-element")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",

@@ -391,6 +391,10 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     if direct & siblings:
         direct |= siblings
     tags = {node: tag for node, (tag, _) in zip(sequences["messages"], d["message_nodes"])}
+    # Only the menu query gives a tag, only its box gives a role. A
+    # non-null value proves a unique input under the wrapper. Apply the
+    # same constraint to forced and hypothetical subtree placements.
+    combos = {i for i, tag in tags.items() if tag == "INPUT" and i in chains and d["details"][i][1] == "combobox"}
 
     def subtree(nodes):
         inside = span(nodes)
@@ -426,7 +430,10 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         if (a in text and b in text and text[b] not in text[a]
                 or not missed.get(a, set()).isdisjoint(positive.get(b, ()))):
             return False
-        inner = descendants.get(wrapper, ())
+        inner = descendants.get(wrapper, set())
+        if a == wrapper and b in combos and panel["filter"] is not None and (
+                d["details"][b][4] != panel["expanded"] or (inner & combos) - {b}):
+            return False
         if (a in owned and b in outside or b in direct and a in listing or a in menu and b in excluded
                 or not titles(a, b)
                 or a in inner and b in siblings or a == wrapper and b == peer
@@ -467,6 +474,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                 return None
             below.update(more)
             more = extend(node, below)
+        if node == wrapper and panel["filter"] is not None and len(below & combos) > 1:
+            return None
         if node in listing and not below <= listing:
             inside = subtree(listing | below)
             if inside & chains.keys() != ports["list"] or below & direct:

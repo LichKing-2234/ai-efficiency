@@ -27,7 +27,7 @@ def synthetic_entry():
     return dict(schema=business.SCHEMA, binding=fingerprint(definition(2)), record_only=None, checks={
         "principal": "admin", "database": True, "location": True, "entry.attached": True,
         "entry.before": "none", "entry.clicked": "picker", "entry.after": "paged",
-        "entry.expanded": False, "entry.no-members": True, "entry.single": True,
+        "entry.expanded": False, "entry.no-members": True, "entry.single": True, "entry.source": True,
     })
 
 
@@ -252,6 +252,17 @@ def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
     details = signals["details"]
+    if case in ("combobox", "outer-expanded", "other-element", "inner-expanded"):
+        child = hint_node(frame, ui.APPROVER+"field", "", role="combobox")
+        for seq in (frame["boxes"], frame["surfaces"], details):
+            seq.insert(1, seq.pop())
+        child[3] = 1
+        for row in signals["members"]:
+            row[3] += 1
+        hint_queries(frame, messages=[(child, "DIV" if case == "other-element" else "INPUT", False)])
+        details[1][4] = "false" if case in ("inner-expanded", "other-element") else "true"
+        details[0][4] = "false" if case == "outer-expanded" else "true"
+        return
     if case in ("title", "empty-title", "inner-title", "own-title", "prior-title"):
         if case == "inner-title":
             details[1][3] = "nested"

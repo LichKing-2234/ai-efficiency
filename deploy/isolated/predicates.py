@@ -488,6 +488,15 @@ class Catalog:
             recordable=True)
         self.add("entry.expanded", lambda: self.v["view/1:trigger"]["expanded"] == "true", BOOLEAN, recordable=True)
         self.add("entry.no-members", lambda: not self.browser("candidates"))
+        self.add("entry.source", self.same_source)
+
+    def same_source(self):
+        # Both direct reads have already been matched to the two snapshots.
+        # A repeated GET is not a directory preload. Compare every observed
+        # reply with the actual source without inferring what the UI adopted.
+        source = self.api("configs")[0][3][1]
+        return observed_all([r[6][1] == source if r[5] == 200 and type(r[6]) is list and r[6][0] == 200
+                             else None for r in self.browser("configs")])
 
     def cold(self):
         self.add("cold.lookup", lambda: bool(self.browser("options")) and all(
@@ -496,6 +505,8 @@ class Catalog:
             selected(r, 999) for r in self.browser("options")))
         self.add("cold.once", lambda: len(self.browser("options")) == 1, recordable=True)
         self.add("cold.no-input", lambda: not self.v["inputs"])
+        self.add("cold.no-members", lambda: not self.browser("candidates"))
+        self.add("no-legacy", lambda: not self.browser("legacy"))
         self.add("cold.resolved", lambda: self.v["state/cold-resolved"]["label"] == "P999")
         self.add("cold.stable", lambda: self.v["view/0:cold"]["label"] == "P999")
 

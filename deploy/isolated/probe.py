@@ -662,7 +662,7 @@ def original(key):
     return dict(raw=raw.decode(), sha=checksum(raw))
 
 
-if __name__ == "__main__" and not sys.argv[1].startswith("browser."):
+if __name__ == "__main__" and not sys.argv[1].startswith(("browser.", "site-")):
     operation = sys.argv[1]
     if operation == "original":
         output = original(sys.argv[2])

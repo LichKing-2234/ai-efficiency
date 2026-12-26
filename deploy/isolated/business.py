@@ -558,8 +558,10 @@ def project(events, params, cat):
                 values["api"].append([ENDPOINTS[path.path], names.query(path.query), reply["status"],
                                       names.reply(path.path, reply.get("body"))])
             elif r["channel"] == "browser" and path.path in (
-                    probe.OPTIONS, probe.CONFIGS, probe.CANDIDATES, probe.LEGACY):
-                content = names.reply(path.path, bodies[rid])
+                    probe.OPTIONS, probe.CONFIGS, probe.CANDIDATES, probe.LEGACY, probe.NOTIFY):
+                # A page notification response has a status but no captured
+                # payload. Never substitute the separately authenticated API read.
+                content = None if path.path == probe.NOTIFY else names.reply(path.path, bodies[rid])
                 values["browser"].append([phase, r["method"], ENDPOINTS[path.path], names.query(r["query"]),
                                           reply["channel"], reply["status"], content])
                 if rid in upstream:
@@ -595,8 +597,8 @@ def observations_for(*, definition, raw, key, result, site, facts=None):
             api.append(dict(request=event, response=responses[rid]))
         elif event["channel"] == "browser":
             requests.append(dict(action_index=action, request=event))
-            if rid in bodies:
-                replies.append(dict(request_index=len(requests)-1, response=responses[rid], body=bodies[rid]))
+            if rid in bodies or event["path"] == probe.NOTIFY:
+                replies.append(dict(request_index=len(requests)-1, response=responses[rid], body=bodies.get(rid)))
     writes = None
     if facts is not None:
         from .readback import check_candidate_write, witness

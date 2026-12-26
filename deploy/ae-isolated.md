@@ -155,7 +155,7 @@ compiled = read_actions(originals=raw_by_name, references_by_name=independent_pi
 - `observe` 回读上版运行状态和实际容量，绑定 `challenge=start`。`verify-local` 按本机计划安装候选，原归档只导入一次。在另一组新卷和合成数据上复核运行子摘要、程序字节、健康、提交及隔离，产生 `colima-inspect`。只有专用的 `colima-ready` 可消费。普通 `merge`、`gate` 不接受。
 - `assign measure resume-read` 沿用同一个已核验的候选实例。每一步只接受本单的指派锚、认领令牌、冻结映射和执行器指纹。`measure` 执行本步骤冻结的读取或获准的受控写入，回传观测。独立角色对照预期裁定。
 - `prepare-promotion` 及以后要求同一授权明确列出 `post_merge=same-digest-verify-restore-close` 和逐项动作。P0 先核自然 PR 四项、实际 squash、专用集成分支读回和对应 push 四项。每步重查同一 `subject`，现场端核实本地合入提交的单亲基线、候选树、原验物结果和其他资源未变。`promote` 限准备观察后 300 秒内启动，只使用原候选平台子摘要，重新读取同一制品，不再构建或导入。在专属晋级组启动，核实后仅停本单上版应用，保留其原数据库、缓存和网络。
-- `inspect-promotion` 为每个需求执行当次只读的 `positive negative side_effects`，分别保存事件、服务响应、计量和数据库前后读数。控制器另行核准全新的 `independent-site-check`，其回执由 P0 的 `check_handoff` 核实。本模块不能签发此回执。
+- `inspect-promotion` 为每个需求执行当次只读的 `positive negative side_effects`，分别保存事件、服务响应、计量和数据库前后读数。控制器另行核准全新的 `independent-site-check`。P0 的 `check_handoff` 核对前手和制品，独判须另外核对下述整项原证。本模块不能签发控制器回执。
 - `restore` 仅停晋级应用并启动原上版应用 ID。`inspect-restore` 独立实查原组、启动时间、旧版及子摘要。`close` 逐个复核归属，停止并移除本次创建的容器和独占卷，保留本地制品与原件。先核同一空引擎基线、六个已批准无标签子镜像和磁盘归属，再正常停本单 profile。只在已确认停止后用限定本单的 `delete --data --force` 免交互移除其磁盘。`inspect-close` 独立核原清单、所有权和专属 profile、套接字、磁盘确已消失。未核实就不能宣布已恢复、已收口。
 
 ### 公开模式的同单对照
@@ -169,6 +169,41 @@ compiled = read_actions(originals=raw_by_name, references_by_name=independent_pi
 | `saves.json` | 从观测前开始的独立回环请求日志及 PostgreSQL 语句触发器提交记录。核两项计数均为零，且同范围业务行前后相同。提交后撤销仍能看见。 |
 
 三个投影按同一请求、受理操作、环境、夹具、实际实例和时间顺序关联。`original` 同时锚定探针侧的前后审计、运行读数和原始事件。`verify` 重读原事件文件、真实运行实例和实际审计状态。每次现场批准和最终独立裁定由控制器及独立角色提供，缺失时停在原操作。
+
+### 晋级的逐需求独判
+
+以下接口只供同版独立保管和核验使用。事前由独立判据方逐需求、逐栏选择判点，受托方核实委托、身份和时序，分别外持原文与两次绑定。没有可认证的原件、登记后同单回读、执行前外锚或独判接入时停止。单独调用这些函数不构成签发、受理、操作批准、验收或恢复授权。
+
+#### 先后与绑定
+
+用 [site_check](isolated/site_check.py) 的关键字接口。下文 `wire` 为规范 JSON 加一个 LF，`fingerprint` 对规范 JSON 本身计算，文件和收据摘要对原字节计算。所有摘要都带 `sha256:` 前缀。
+
+1. 登记前用 `precheck(*, source, commission, inspector, oracle, packet, anchor)`。四值 `source` 固定工具版，`commission` 是受保护原委托决定的摘要，不能取登记键或事后订单号。`inspector` 绑定独立判据保管人，`oracle` 是原 `oracle.json` 字节。`packet` 为 `wire({version:1,source,commission,inspector,oracle:sha256(oracle),nonce,checks})`，`anchor=sha256(packet)`。`nonce` 由受托方独立生成并保密，为新鲜的 32 字节随机量，以 64 位小写十六进制表示。格式检查不能证明熵、独立性或先后。保密包、判点及逐点承诺都不得写入开发、执行或量测可见的资料。
+2. `checks` 的键精确覆盖原需求。每项恰含 `positive negative side_effects` 三栏。各栏为 `{action,predicates,effects}`，`action=fingerprint(对应完整 promoted 行)`，含需求、栏名、探针及参数。以同版 [definition_for](isolated/business.py) 取得该编号的冻结动作，`predicates` 用原 `predicates_for` 和 `expectation` 的封闭比较域。`record_only` 必须同原动作的候选留证范围一致。`effects` 对 [effects_for(*, definition)](isolated/site_effects.py) 所列适用关系逐名取一个合法值，不能省略。正反及副作用分别取证，不能据一栏推定另一栏。
+3. `precheck` 只返回 `{version:1,source,commission,inspector,oracle:sha256(oracle),anchor,promoted:fingerprint(oracle解码后的bindings.promoted)}`。此时无需订单或回执。登记后受理程序按原输入生成四件，独立保管方调用 `bind(*, files, commission, inspector, packet, anchor)`。传原 `flow.json field.json requirement.json previous.json` 四个文件名到字节的映射。返回上述七项加 `order field requirement previous`，分别为四件的原字节摘要。受托方须与原预核七项逐一核对，并从原输入核受理重编和登记顺序，执行前独立固定 `binding=sha256(wire(返回对象))`。不把后锚回填四件，不能改用另一份包、补办或看过结果再绑定。
+
+#### 三次读取的来源
+
+- [promotion.checks](isolated/promotion.py) 按原映射顺序各取一次新读。允许复用已准的只读定义。执行键由本次请求、用途、阶段、需求和栏名派生，各有原操作下的独占登记。证明还绑定订单、实例、动作参数、原始事件、响应、计量、业务投影及两次边界读数。原合前测量、候选的真实单次保存和三阶段红绿对照各自保留。晋级的独立绿版对照须在所有栏之后，沿用同一实例的入口和审批审计。
+- [site_probe](isolated/site_probe.py) 复用原前后两次只读 SQL 的连接及各自同一快照，保留目录来源及取样、审批配置的行与语句审计、通知设置的非敏感字段和行版本。审批写尝试另查原回环入口，不靠事务成功数推断。版本和投影可证两次实读的差异，不能证明未采集字段或未观察瞬间的全部历史。禁止借此增加任何应用请求。
+- [site_window](isolated/site_window.py) 将晋级组被动记录的入口收发按字节游标接续。每次接收与自己的结束记录配对，核方法、路径、查询键、状态及受跟踪路由的查询与响应字节摘要。同步调用按顺序核对，页面并发读取按实际重数核对，保留原流归属，不猜相同请求的回包次序。独立健康探针、登录、页面及直接 API 分列。缺件、多出未归属请求、截断、在途未结、编码无法对应、原件冲突或写尝试都不得产生有效整项证明。持有端复核既有日志前缀与原采样，不能续写缺段。
+- 各动作分别核真实输入和收发。按适用范围核 20 条有界页、旧全量接口、等待期及主动动作内的请求。未授权直读保留原五类拒绝探针。页面通知 GET 另记状态，没有页面正文就不补造。起始页配置 GET 的来源逐个同该次直接核源比较。多一次配置 GET 本身不能证明预取、写入或页面采用了该来源。冷恢复独立核 `selected_id` 和对应回包、解析与零候选请求，主动选择的候选读和核源分列。只比较原冻结动作适用的关系。
+
+#### 封存和只读重开
+
+控制器须先核独判请求的 `measurements=[A]`，其中 `A=sha256(wire(T))`，`T` 为唯一完成的 `inspect-promotion` 终态，现场回执去掉 `operation` 后得到它。核原请求、操作者、独立身份、许可、制品、合入与先后，再由受托独判调用以下接口。外部须唯一固定原保管目录和原独判动作。
+
+```python
+seal(*, job, terminal, validator_request, commission, inspector, custody, packet, anchor, binding)
+locate(*, job, terminal, validator_request, commission, inspector, custody, packet, anchor, binding)
+reopen(*, job, terminal, validator_request, commission, inspector, custody, packet, anchor, binding, receipt)
+```
+
+`job` 是原现场检查的 `FieldJob`，`terminal=A`。`validator_request` 是另一次独判请求摘要，和 `T.request T.evidence A` 分开。`custody` 是独立私有绝对目录，与仓库、现场原件目录分离。首次仅 `seal` 可在 `custody/site-<T.request 的十六进制部分>/` 排他写入每项 `item-<fingerprint(需求键)的十六进制部分>.json`，最后写 `receipt.json`。回包失联只可按原绑定调用 `locate` 找回原件。已有独立收据时用 `reopen`。两者都只读重算，缺失、冲突或写入结局未知即停查原操作，不补封、不续领、不重测。
+
+返回 `{receipt,record,validator_checks,checks}`。`receipt=sha256(wire(record))`，整项原件和收据共同绑定两锚、同单主体、晋级、实例、请求、操作、终态、原证、独判请求、保管位置以及各栏唯一证明。逐点保留 `confirmed_differences` 和 `unproven`，可以并存。任一不空时 `record.must_stop=true`，两个成功投影均为空。只有完整通过时，`validator_checks[需求键]` 才提供原生 `positive negative check observed side_effects` 五字段，依次为原正反覆盖、整项原件摘要、正反两份证明的规范 JSON 字符串及副作用证明摘要。`checks[需求键]` 为原正反覆盖和 `evidence=sha256(wire({ac:需求键,**五字段}))`。该值对应原生 `op.proof`，与独判收据分开。控制器仍须核两份投影、外部原锚和真实独判回执。
+
+离线匿名入口为 `test_delivery_isolated_site.Site` 和 `test_delivery_isolated_site.Ingress`。只替换授权、部署、客体和外部原件等边界，不运行真实浏览器、服务或控制器。
 
 ## 容量与隔离
 
