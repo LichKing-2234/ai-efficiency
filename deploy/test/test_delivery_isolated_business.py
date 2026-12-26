@@ -230,6 +230,24 @@ def controlled_stream(n, *, waiting=True):
     return s, controlled_frames(s, waiting=waiting)
 
 
+def member_text(s, frame, whole, rows):
+    """Append dormant namesakes. None has no box, [] has a box with no clipping ancestors."""
+    prefix = frame["selected"]
+    d = frame["signals"]
+    for word, clips in rows:
+        member(s, frame, 1, 3, hidden=clips is None)
+        row = d["members"][-1]
+        row[1] = False
+        row[2] = frame["fullChoices"][-1] = word
+        if clips is not None:
+            box = frame["boxes"][-1]
+            box[3] = 60 + 40*row[3]
+            frame["choices"][-1] = word
+            frame["surfaces"][-1][1:3] = ["hidden", False]
+            d["details"][-1][9] = geometry(box, clips=clips, probes=[False]*4)
+    frame["selected"] = (prefix+" "+whole).strip()
+
+
 def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
@@ -245,6 +263,15 @@ def shared_read(s, frame, case):
         if case in ("fragments", "same-miss"):
             frame["surfaces"][slot][2] = False
         signals["details"][slot][9] = geometry(box, probes=[False]*4 if case == "same-miss" else None)
+        return
+    if case in ("gap", "suffix", "repeat", "boxless", "outside-gap"):
+        clip = ["clip", "0", "0", 320, 500, "hidden", "hidden", None]
+        inner = ["clip", "0", "0", 310, 400, "clip", "clip", None]
+        middle = {"suffix": [inner, clip], "boxless": None}.get(case, [])
+        member_text(s, frame, "abcdefcde" if case == "repeat" else "abcdef",
+                    [("abcdef", [clip]), ("", middle), ("cde", None)])
+        if case == "outside-gap":
+            signals["panel"]["rows"][-1] = False
         return
     prefix = frame["selected"]
     first, second, whole = {"cross": ("abcd", "cdef", "abcdef"),
@@ -378,13 +405,14 @@ class Business(unit.Offline):
 
     def test_shared_hit_or_partial_text_overlap_rechecked_from_originals(self):
         for order in (48, 183):
-            for case in ("centres", "fragments", "safe-option", "cross", "nested", "later"):
+            for case in ("centres", "fragments", "safe-option", "cross", "nested", "later",
+                         "gap", "suffix", "repeat", "boxless"):
                 with self.subTest(order=order, case=case):
                     s, frames = controlled_stream(order)
                     f = frames["release-2"]
                     shared_read(s, f, case)
                     s.reanchor()
-                    conflict = case not in ("nested", "later")
+                    conflict = case not in ("nested", "later", "suffix", "repeat", "boxless")
                     self.assert_reading(f, conflict=conflict)
                     if conflict:
                         for operation in (s.check, lambda: read(s)):
@@ -393,6 +421,73 @@ class Business(unit.Offline):
                     else:
                         self.assertEqual(s.check()["states"], 4)
                         self.assertFalse(read(s)["unproven"])
+
+    def test_text_nesting_must_fit_the_whole_document_interval(self):
+        outer = ["clip", "0", "0", 320, 500, "hidden", "hidden", None]
+        inner = ["clip", "0", "0", 310, 400, "clip", "clip", None]
+        a, ab = [outer], [inner, outer]
+        for whole, parts, valid in (
+                # A missing suffix anywhere in either forced subtree matters,
+                # even with an unboxed endpoint and several empty namesakes.
+                ("abcd", [("abcd", a), ("", None), ("", []), ("", ab), ("bc", None)], False),
+                ("abcd", [("abcd", a), ("", a), ("", ab), ("", None), ("bc", ab)], True),
+                ("abcd", [("abcd", a), ("bc", ab), ("", a), ("c", None)], False),
+                ("abcd", [("abcd", a), ("bc", ab), ("", ab), ("c", None)], True),
+                ("abcd", [("abcd", a), ("", [outer, inner]), ("bc", a)], False),
+                ("abcd", [("abcd", a), ("", [inner]), ("bc", None)], False),
+                ("abcd", [("abcd", None), ("", []), ("bc", None)], True),
+                ("abcd", [("abcd", None), ("", []), ("bc", a)], True),
+                ("abcd", [("abcd", a), ("", None), ("bc", [])], False),
+                # Empty strings do not force containment. Equal captions do
+                # only when there is no disjoint way to place the occurrences.
+                ("", [("", a), ("", []), ("", None)], True),
+                ("abcd", [("", []), ("abcd", a), ("bc", None), ("", [])], True),
+                ("abcd", [("abcd", a), ("", []), ("abcd", None)], False),
+                ("abcdabcd", [("abcd", a), ("", []), ("abcd", None)], True),
+                ("abab", [("abab", a), ("", []), ("ab", None)], False),
+                ("ababab", [("abab", a), ("", []), ("ab", None)], True),
+                ("ababa", [("abab", a), ("", []), ("ab", None)], False),
+                # The duplicate must actually fit before the next word.
+                ("abcdXbc", [("abcd", a), ("", []), ("bc", None), ("X", None)], False),
+                ("abcdbcX", [("abcd", a), ("", []), ("bc", None), ("X", None)], True),
+                ("abcd", [("abcd", a), ("", []), ("", a)], True)):
+            with self.subTest(whole=whole, parts=parts):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                member_text(s, f, whole, parts)
+                self.assert_reading(f, conflict=not valid)
+
+    def test_member_text_order_includes_other_named_boxes_but_not_unordered_reads(self):
+        clip = ["clip", "0", "0", 320, 500, "hidden", "hidden", None]
+        for end_box in (None, [clip]):
+            with self.subTest(end_box=end_box):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                member_text(s, f, "abcd", [("abcd", [clip])])
+                # This box is in the named query. Its text was not sampled.
+                slot = hint_node(f, ui.PICKER+"note", "")[3]
+                member_text(s, f, "", [("bc", end_box)])
+                # Without a box on the last member the note could follow
+                # both members. Its append index alone cannot order them.
+                self.assert_reading(f, conflict=end_box is not None)
+                f["signals"]["details"][slot][9][1] = [clip]
+                self.assert_reading(f)
+
+    def test_text_enclosure_preserves_hits_on_an_empty_intervening_node(self):
+        s, frames = controlled_stream(48)
+        f = frames["issued"]
+        member_text(s, f, "abcd", [("abcd", []), ("", []), ("bc", None)])
+        a, b, _ = f["signals"]["members"]
+        # B is visible. A may be hidden with a visible descendant.
+        b[1] = True
+        f["surfaces"][b[3]][1:3] = ["visible", True]
+        self.assert_reading(f)
+        box = f["boxes"][b[3]]
+        box[2:] = f["boxes"][a[3]][2:]
+        f["signals"]["details"][b[3]][9] = geometry(box, probes=[False]*4)
+        self.assert_reading(f, conflict=True)  # A missed B's centre.
+        f["selected"] += "bc"
+        self.assert_reading(f)  # B and C can both be outside A.
 
     def test_exact_hits_form_a_chain_only_within_one_sample(self):
         s, frames = controlled_stream(48)

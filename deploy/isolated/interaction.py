@@ -5,6 +5,7 @@ import json
 import time
 from collections import Counter
 from decimal import Decimal, localcontext
+from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations
 from math import floor
@@ -416,26 +417,30 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         suffix = chains.get(a)
         return not suffix or b not in chains or chains[b][-len(suffix):] == suffix
 
+    def extend(node, below):
+        more = span({node} | below) - {node}
+        for child in below:
+            more.update(descendants.get(child, ()))
+        if node not in siblings and more & siblings:
+            more.update(siblings)
+        # An ancestor outside a known subtree that reaches into
+        # it contains the whole subtree (possibly as its root).
+        if node in outside and more & owned:
+            more.update(owned)
+        if node in chains:
+            for scope in ports.values():
+                if node not in scope and more & scope:
+                    more.update(scope)
+        return more - below
+
     while True:
         span, before, _, order = document_order([], earlier, require)
         previous = {}
         changed = False
         for node, below in descendants.items():
-            more = span({node} | below) - {node}
-            for child in below:
-                more.update(descendants.get(child, ()))
-            if node not in siblings and more & siblings:
-                more.update(siblings)
-            # An ancestor outside a known subtree that reaches into
-            # it contains the whole subtree (possibly as its root).
-            if node in outside and more & owned:
-                more.update(owned)
-            if node in chains:
-                for scope in ports.values():
-                    if node not in scope and more & scope:
-                        more.update(scope)
-            if not more <= below:
-                for child in more - below:
+            more = extend(node, below)
+            if more:
+                for child in more:
                     earlier.setdefault(child, set()).add(node)
                 below.update(more)
                 changed = True
@@ -476,10 +481,27 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                     changed = True
         if not changed:
             break
+
+    @cache
+    def can_nest(node, child):
+        # Sharing characters implies ancestry for this placement only.
+        # Apply the same closure as a hit, including empty and unread
+        # nodes in every proven interval. Keep other occurrences viable.
+        if not possible(node, child):
+            return False
+        if child in descendants.get(node, ()):
+            return True
+        below = {child} | descendants.get(node, set())
+        while more := extend(node, below):
+            if not all(possible(node, n) for n in more):
+                return False
+            below.update(more)
+        return True
+
     for node, below in descendants.items():
         if node in text:
             parts = sorted((n for n in below if text.get(n)), key=lambda n: order.get(n, -1))
-            require(text_ranges(text[node], parts, text, precedes, descendants, possible, positive),
+            require(text_ranges(text[node], parts, text, precedes, descendants, can_nest, positive),
                     "conflicting-directory-text")
     return span, descendants
 

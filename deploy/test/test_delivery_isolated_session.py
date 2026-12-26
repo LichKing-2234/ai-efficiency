@@ -602,11 +602,12 @@ class Reopen(unit.Offline):
             self.assertEqual(len(self.calls), 1)
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
-        shared = {"centres": "hit", "fragments": "hit", "safe-option": "hit", "cross": "text"}
+        shared = {"centres": "hit", "fragments": "hit", "safe-option": "hit", "cross": "text", "gap": "text"}
+        compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
-                 "external", "unboxed-pair", "nested", "later", *relations)
+                 "external", "unboxed-pair", *compatible, *relations)
         for n, issue in ((48, "valid"), (48, "centre"), (48, "body"), (48, "pager"),
                          (48, "member"), (48, "missing-member"), (183, "missing-option"),
                          (183, "unattributed"), *((48, key) for key in plain),
@@ -634,7 +635,7 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue in shared or issue in ("nested", "later"):
+                        if issue in shared or issue in compatible:
                             shared_read(s, anchor, issue)
                         elif issue in relations or issue in ("external", "unboxed-pair"):
                             signals = anchor["signals"]
@@ -714,10 +715,10 @@ class Reopen(unit.Offline):
                 self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
                 if issue in ("valid", "fractional", "member", "unattributed", "unowned",
                              "empty-value", "single", "twins", "same-name", "external", "unboxed-pair",
-                             "nested", "later"):
+                             *compatible):
                     alternate = deepcopy(spec)
                     alternate["checks"]["state/release-2.error"] = True
-                    if issue in ("unowned", "unboxed-pair"):
+                    if issue in ("unowned", "unboxed-pair", "outside-gap"):
                         self.assertEqual(reply["data"]["outcome"], "unknown")
                         self.assertIsNone(reply["data"]["actual"])
                         self.assertNotIn("measurement-proof", facts.index)
