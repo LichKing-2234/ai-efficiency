@@ -343,11 +343,7 @@ function openTransfer(account: TeamAccountSummary) {
   transferOpen.value = true
 }
 
-function handleTransferred(account: TeamAccountSummary, target: number) {
-  if (account.owner_user_id === auth.user?.id && target !== auth.user.id) {
-    reads.mutate(account.id)
-    removeDeniedAccount(account.id)
-  }
+function handleTransferred() {
   detailOpen.value = false
   transferOpen.value = false
   void loadAccounts()

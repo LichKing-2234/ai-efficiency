@@ -9,6 +9,7 @@ type Session = ReturnType<typeof useTeamSession>
 type AccountRead = {
   current: () => boolean
   accept: (data: TeamAccountDetail) => Promise<boolean>
+  transferred: (ownerID: number, target: number) => boolean
   finish: () => void
   latest: () => boolean
   fail: (error: unknown, source?: 'dialog' | 'count' | 'owner') => boolean
@@ -104,6 +105,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   function start(id: number, kind?: 'detail'): AccountRead {
     const generation = session.generation.value
     const revision = ++sequence
+    const actorID = auth.user?.id
     if (kind === 'detail') pending.set(revision, id)
     const newerThan = (versions: Map<number, number>) =>
       session.current(generation) && revision > (versions.get(id) ?? 0)
@@ -115,6 +117,13 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     }
     return {
       current: () => newerThan(summary),
+      transferred(ownerID, target) {
+        // The section owns a submitted transfer after its dialog closes.
+        // A later confirmed membership takes precedence over a late receipt.
+        if (!newerThan(summary)) return false
+        if (actorID === ownerID && target !== ownerID) withdraw()
+        return true
+      },
       latest: () => session.current(generation) && display.get(id) === revision,
       finish: () => {
         pending.delete(revision)
@@ -221,5 +230,5 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   }
 
   provide(beginRead, start)
-  return { start, startList, startCreate, mutate, reset, awaitingDetail }
+  return { start, startList, startCreate, reset, awaitingDetail }
 }

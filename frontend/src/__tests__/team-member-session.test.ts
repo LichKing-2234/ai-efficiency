@@ -1,10 +1,11 @@
+import { ElMessage } from 'element-plus'
 import { afterEach, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import axios, { type InternalAxiosRequestConfig } from 'axios'
 import client from '@/api/client'
-import { onAuthExpiry, readBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
+import { clearBrowserSession, onAuthExpiry, readBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
 import { installAuthNavigationGuards } from '@/router/authGuard'
 import DashboardView from '@/views/DashboardView.vue'
 import TeamOverviewView from '@/views/TeamOverviewView.vue'
@@ -655,3 +656,109 @@ it.each([true, false])('shares one complete verification across ordinary member 
     expect(w.get(by('card-72') + ' dd').text()).toBe('5')
   }
 })
+
+it.each([
+  'success', 'unconfirmed', 'failed', 'new list', 'new detail', 'new page', 'switched', 'logout',
+  'failure while open', 'success while open', 'pending grant', 'pending failure',
+])(
+  'settles a submitted transfer when a slower detail closes its dialog (%s)', async mode => {
+    const { w, click, handlers, has, count, router } = await team(false, true, { cards: [owned] })
+    const slow = gate(), receipt = gate(), verification = gate()
+    const success = vi.spyOn(ElMessage, 'success')
+    const sent: unknown[] = []
+    let lists = 0
+    await click('card-71')
+    handlers.set(account, async () => {
+      await slow.wait
+      if (mode === 'failure while open') return { ...detail(7), ...owned }
+      return detail(2, [owner])
+    })
+    handlers.set(list, async config => {
+      lists++
+      if (mode.startsWith('pending')) await verification.wait
+      return mode === 'new list' || mode === 'pending grant' ? { items: [card] } : reject(config, 503)
+    })
+    handlers.set(account + '/user-options', () => ({ items: [{ id: 1, username: 'alice', email: 'alice@example.com' }] }))
+    handlers.set(account + '/transfer', async config => {
+      sent.push([config.method, JSON.parse(config.data)])
+      await receipt.wait
+      if (mode === 'failed' || mode === 'failure while open') return reject(config, 503)
+      return { transferred: mode !== 'unconfirmed' }
+    })
+    await click('detail-refresh')
+    expect(w.get(by('detail-refresh')).classes()).toContain('is-loading')
+    expect((w.get(by('transfer')).element as HTMLButtonElement).disabled).toBe(false)
+    await click('transfer')
+    const input = w.get(by('transfer-owner') + ' input')
+    await input.trigger('focus')
+    await input.setValue('alice')
+    await vi.waitFor(() => expect(w.find('[data-testid="user-option-1"]').exists()).toBe(true))
+    await w.get('[data-testid="user-option-1"]').trigger('mousedown')
+    await w.get(by('transfer-confirm-input')).setValue('Alpha')
+    await click('transfer-submit')
+    expect(sent).toEqual([['post', { new_owner_user_id: 1 }]])
+    if (mode === 'success while open') {
+      receipt.release()
+      await flushPromises()
+      await flushPromises()
+      slow.release()
+      await flushPromises()
+      expect(success).toHaveBeenCalledTimes(1)
+      success.mock.results[0]?.value.close()
+      expect(lists).toBe(1)
+      expect(has('card-71')).toBe(false)
+      expect(router.currentRoute.value.name).toBe('UsagePools')
+      return
+    }
+    if (mode === 'failure while open') {
+      receipt.release()
+      await flushPromises()
+      expect(has('transfer-error')).toBe(true)
+      expect(has('card-71')).toBe(true)
+      expect(lists).toBe(0)
+      expect(success).not.toHaveBeenCalled()
+      slow.release()
+      await flushPromises()
+      return
+    }
+    slow.release()
+    await flushPromises()
+    expect(lists).toBe(1)
+    expect(has('transfer-submit') || has('detail-summary')).toBe(false)
+    expect(w.get(by('card-71')).text()).toContain('alice')
+    if (mode === 'new detail' || mode === 'new page' || mode === 'switched') {
+      handlers.set(account, () => detail(5))
+      handlers.set(list, () => ({ items: [card] }))
+      if (mode === 'new page') {
+        await router.push('/usage/pools')
+        await router.push('/usage/team')
+        await vi.dynamicImportSettled()
+      }
+      if (mode === 'switched') replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+      await flushPromises()
+      await click('card-71')
+      expect(count()).toBe('5')
+    }
+    if (mode === 'logout') clearBrowserSession()
+    await flushPromises()
+    const requests = vi.fn()
+    client.defaults.adapter = requests
+    receipt.release()
+    await flushPromises()
+    await flushPromises()
+    if (mode.startsWith('pending')) {
+      expect(has('card-71') || has('login-as-71')).toBe(false)
+      verification.release()
+      await flushPromises()
+      await flushPromises()
+    }
+    expect(sent).toHaveLength(1)
+    expect(success).not.toHaveBeenCalled()
+    expect(requests).not.toHaveBeenCalled()
+    expect(has('transfer-submit')).toBe(false)
+    const retained = !['success', 'logout', 'pending failure'].includes(mode)
+    expect(has('card-71')).toBe(retained)
+    expect(has('login-as-71')).toBe(retained)
+    expect(has('detail-summary')).toBe(['new detail', 'new page', 'switched'].includes(mode))
+    if (mode !== 'logout') expect(router.currentRoute.value.name).toBe(retained ? 'UsageTeam' : 'UsagePools')
+  })

@@ -193,6 +193,10 @@ list is pending. A denied detail read, explicit membership rejection
 superseded by newer authorization. An action-specific rejection or missing
 key does not withdraw the account. A successful transfer by the current owner
 to someone else removes the former owner's card before the list refresh.
+The mounted section accepts that receipt for the submitting session even
+if an ownership change closed the dialog and membership verification failed.
+A newer confirmed membership supersedes the transfer. A closed dialog
+cannot show a success message or trigger a follow-up refresh.
 Self-transfer and transfers on another owner's behalf require a fresh list.
 A transient refresh failure keeps only still-authorized cards. An explicit
 owner-only rejection closes the old ownership controls and refreshes the

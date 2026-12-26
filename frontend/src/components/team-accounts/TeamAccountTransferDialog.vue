@@ -97,11 +97,17 @@ async function submit() {
   try {
     const transfer = props.mode === 'admin' ? transferAdminTeamAccount : transferTeamAccount
     const response = await transfer(account.id, target, current)
-    if (!current()) return
-    if (!response.data.data?.transferred) throw new Error(t('teamAccounts.transfer.failed'))
-    ElMessage.success(t('teamAccounts.transfer.success'))
+    if (response.data.data?.transferred !== true) throw new Error(t('teamAccounts.transfer.failed'))
+    // Applying the receipt can itself close the dialog. Only a live dialog
+    // at receipt time may notify the user and request a list refresh.
+    const present = current()
+    if (operation && !operation.transferred(account.owner_user_id, target)) return
+    if (!present) return
+    // Rendering the message can flush the removal of the last card.
+    // Start the live dialog's refresh before that can unmount its host.
     emit('transferred', account, target)
     emit('update:modelValue', false)
+    ElMessage.success(t('teamAccounts.transfer.success'))
   } catch (e: unknown) {
     if (operation && !operation.fail(e, 'owner')) return
     if (current()) error.value = teamAccountErrorMessage(e, t('teamAccounts.transfer.failed'))
