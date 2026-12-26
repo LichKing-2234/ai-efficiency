@@ -43,7 +43,17 @@ const session = useTeamSession()
 const reads = useTeamAccountReads(session, {
   withdraw: removeDeniedAccount,
   demote: loseOwnership,
-  replace: replaceMember,
+  reconcile: apply => {
+    replaceAccounts(apply(accounts.value))
+    membershipKnown.value = true
+  },
+  observeOwner(detail) {
+    const prior = accounts.value.find(item => item.id === detail.id)
+    if (!prior || prior.owner_user_id === detail.owner_user_id) return false
+    const { owner_user_id, owner_username, owner_email, owner_disabled } = detail
+    replaceMember({ ...prior, owner_user_id, owner_username, owner_email, owner_disabled })
+    return true
+  },
   update: updateCard,
 })
 const { loginAs, pendingAccountID, cancelLogin } = useTeamAccountLogin(session, reads.start)
@@ -174,17 +184,17 @@ async function loadAccounts(initial?: TeamAccountSummary[]) {
   error.value = ''
   try {
     const items = initial ?? (await listTeamAccounts(current)).data.data?.items
-    if (!current()) return
+    if (!current() || !reconcile.current()) return
     if (!Array.isArray(items)) throw new Error('Missing department accounts')
-    replaceAccounts(reconcile(items, accounts.value))
+    replaceAccounts(reconcile.apply(items, accounts.value))
     membershipKnown.value = true
     const listed = new Set(items.map(item => item.id))
-    void hydrateKeyCounts(accounts.value.filter(item => listed.has(item.id)), generation)
+    void hydrateKeyCounts(accounts.value.filter(item => listed.has(item.id)), generation, true)
   } catch (e: unknown) {
-    if (!current()) return
+    if (!current() || !reconcile.current()) return
     // Only a transient failure can retain the previous list.
     if (isTeamAccountAccessDenied(e)) {
-      replaceAccounts(reconcile([], accounts.value))
+      replaceAccounts(reconcile.apply([], accounts.value))
     }
     error.value = teamAccountErrorMessage(e, t('teamAccounts.loadFailed'))
   } finally {
@@ -192,13 +202,22 @@ async function loadAccounts(initial?: TeamAccountSummary[]) {
   }
 }
 
-async function hydrateKeyCounts(items: TeamAccountSummary[], generation: number | null) {
+async function hydrateKeyCounts(items: TeamAccountSummary[], generation: number | null, fromList = false) {
   await Promise.allSettled(items.map(async (account) => {
     if (!session.current(generation)) return
     const read = reads.start(account.id, 'detail')
     try {
       const data = (await getTeamAccount(account.id, read.current)).data.data
-      if (!data || !(await read.accept(data)) || !read.latest()) return
+      if (!data) return
+      // While the route hydrates identity, the member list already
+      // authorizes this exact row. A background count alone must never
+      // grant access, advance membership order or populate a dialog.
+      if (fromList && !auth.user && !detailSelected(account.id) && read.current()
+        && accounts.value.includes(account) && sameAccess(account, data)) {
+        keyCounts.value[account.id] = data.keys?.length ?? 0
+        return
+      }
+      if (!(await read.accept(data)) || !read.latest()) return
       if (detailSelected(account.id)) refreshedDetail.value = { data, latest: read.latest }
     } catch (error) {
       read.fail(error, 'count')
@@ -318,7 +337,8 @@ function keyCount(account: TeamAccountSummary) {
 }
 
 function openTransfer(account: TeamAccountSummary) {
-  if (!session.current() || !detailSelected(account.id)) return
+  if (!session.current() || !detailSelected(account.id) || account.owner_user_id !== auth.user?.id
+    || !accounts.value.some(item => sameAccess(item, account))) return
   transferAccount.value = account
   transferOpen.value = true
 }

@@ -201,8 +201,18 @@ member page, including when the viewer is an administrator. Administrator
 console access to inactive details is unchanged. A global administrator
 detail alone does not prove membership. When neither the owner nor a
 listed manager identifies the viewer, the member list resolves access.
-A missing manager profile alone does not revoke it. If the list confirms
-a different owner, the old detail cannot populate the new controls.
+A missing manager profile alone does not revoke it. While the identity
+lookup is pending or unavailable, a background count can fill the exact
+row authorized by the list without granting access or filling a dialog.
+Opening details without a known identity requires member verification.
+An explicit change of owner immediately retires the former owner's
+controls and confirmations, even if the membership check then fails.
+
+A successful member check covers the complete active account list. It
+reconciles all cards, including omissions, against newer per-account facts.
+Concurrent details may share a check started after them. Verification does
+not recursively trigger count reads. A temporary failure is not an empty
+list.
 
 Lists, background counts and open details share per-account request order.
 A denial withdraws the card immediately at the denying request's position
@@ -210,7 +220,8 @@ in that order. A later successful list may restore membership, even when
 already in flight. A failed list cannot restore it. A newer active detail
 that proves membership can also restore a withdrawn card and its count
 without reopening the old dialog. Navigation waits for these still-relevant
-reads or a submitted creation before concluding that the last account is gone. Creation requires representative access at dispatch.
+reads or a submitted creation before concluding that the last account is
+gone. Creation requires representative access at dispatch.
 A successful creation establishes ownership for the initiating session
 even if representative access has since ended. It cannot reopen dismissed
 controls or override newer membership evidence for the same account.

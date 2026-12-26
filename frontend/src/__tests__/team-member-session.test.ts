@@ -39,21 +39,31 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function team(representative = false, admin = false) {
+async function team(representative = false, admin = false, setup?: {
+  identity?: (config: InternalAxiosRequestConfig) => Promise<void>
+  cards?: (typeof card)[]
+}) {
   const initial = replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: 'refresh-a' })
   const pinia = createPinia()
   setActivePinia(pinia)
   const expired = vi.fn()
   dispose.push(() => disposePinia(pinia), onAuthExpiry(expired))
   const handlers = new Map<string, (config: InternalAxiosRequestConfig) => unknown>()
-  handlers.set('/auth/me', () => ({ id: 3, username: 'charlie', role: admin ? 'admin' : 'user', auth_source: 'ldap' }))
-  handlers.set('/user/team-usage/scope', () => ({ is_representative: representative, departments: [] }))
+  handlers.set('/auth/me', async config => {
+    await setup?.identity?.(config)
+    return { id: 3, username: 'charlie', role: admin ? 'admin' : 'user', auth_source: 'ldap' }
+  })
+  handlers.set('/user/team-usage/scope', () => ({ is_representative: representative, departments: representative ? [{ external_id: 'dept-new', name: 'Gamma', display_path: 'Example' }] : [] }))
   handlers.set('/user/team-usage/summary', () => ({ summary: { member_count: 12, relay_member_count: 11, range_actual_cost: 0, range_total_tokens: 0, today_actual_cost: 0, total_actual_cost: 0, unit_label: 'USD' } }))
   handlers.set('/user/team-usage/trend', () => ({ top_members: [], top_member_trend: { series: [] }, department_trend: { series: [] } }))
   const other = { ...card, id: 72, name: 'Beta' }
-  handlers.set(list, () => ({ items: representative && !admin ? [card, other] : [card] }))
-  handlers.set(list + '/72', () => ({ ...detail(4), ...other }))
-  handlers.set(account, () => detail(7))
+  const cards = setup?.cards ?? (representative && !admin ? [card, other] : [card])
+  handlers.set(list, () => ({ items: cards }))
+  for (const row of cards) handlers.set(list + '/' + row.id, () => ({
+    ...detail(row.id === 71 ? 7 : 4, row.owner_user_id === 3
+      ? [{ ...manager, role: 'owner' }, { ...owner, role: 'manager' }] : [owner, manager]),
+    ...row,
+  }))
   client.defaults.adapter = async config => {
     const handle = handlers.get(config.url!)
     const data = handle ? await handle(config) : { items: [], departments: [], account_count: 0 }
@@ -250,4 +260,239 @@ it.each(['granted', 'removed', 'owner changed'])('reconciles an admin recheck ag
     expect(count()).toBe('—')
   } else if (mode === 'granted') expect(count()).toBe('2')
   else expect(has('card-71')).toBe(false)
+})
+
+const second = { ...card, id: 72, name: 'Beta' }
+const owned = { ...card, owner_user_id: 3, owner_username: 'charlie' }
+
+it.each(['pending admin', 'failed', 'pending user', 'granted', 'known user', 'known admin'])(
+  'requires membership during background hydration (%s)', async mode => {
+    const identity = gate()
+    let reads = 0
+    const { has, click, handlers, count } = await team(true, !mode.endsWith('user'), {
+      identity: async config => {
+        reads++
+        if (mode === 'failed') return reject(config, 503)
+        if (!mode.startsWith('known')) await identity.wait
+      },
+    })
+    const allowed = ['granted', 'known user', 'known admin'].includes(mode)
+    const listPending = gate()
+    let calls = 0
+    handlers.set(list, async () => {
+      if (++calls === 1) await listPending.wait
+      return { items: allowed ? [card] : [] }
+    })
+    handlers.set(account, () => detail(5, mode === 'known admin' ? [owner, manager] : [owner]))
+    await click('reload')
+    await click('card-71')
+    listPending.release()
+    await flushPromises()
+    identity.release()
+    await flushPromises()
+    expect(reads).toBe(1)
+    expect(has('card-71')).toBe(allowed)
+    expect(has('detail-summary')).toBe(allowed)
+    expect(has('create-open')).toBe(true)
+    if (allowed) expect(count()).toBe('5')
+    if (mode.startsWith('known')) expect(calls).toBe(1)
+  })
+
+it.each(['empty', 'partial', 'keep target', 'regrant', 'transient'])(
+  'applies the full member recheck across cards (%s)', async mode => {
+    const { has, click, handlers, router } = await team(false, true, { cards: [card, second] })
+    const items = mode === 'partial' ? [second] : mode === 'keep target' ? [card] : []
+    handlers.set(list, config => mode === 'transient' ? reject(config, 503) : { items })
+    handlers.set(account, () => detail(5, [owner]))
+    await click('card-71')
+    await flushPromises()
+    expect(has('card-71')).toBe(mode === 'keep target' || mode === 'transient')
+    expect(has('card-72')).toBe(mode === 'partial' || mode === 'transient')
+    expect(has('detail-summary')).toBe(mode === 'keep target')
+    expect(router.currentRoute.value.name).toBe(items.length || mode === 'transient' ? 'UsageTeam' : 'UsagePools')
+    if (mode === 'regrant') {
+      handlers.set(list, () => ({ items: [second] }))
+      await router.push('/usage/team')
+      await flushPromises()
+      await click('card-72')
+      expect(has('reveal-credentials')).toBe(true)
+    }
+  })
+
+it.each(['transfer', 'confirm', 'retained', 'failed read', 'recovered'])(
+  'withdraws former owner controls independently of membership verification (%s)', async mode => {
+    const { click, handlers, has, w } = await team(true, true, { cards: [owned] })
+    await click('card-71')
+    expect(has('transfer')).toBe(true)
+    const delayed = gate()
+    handlers.set(list, async config => { await delayed.wait; return reject(config, 503) })
+    handlers.set(account, config => mode === 'failed read' ? reject(config, 503)
+      : mode === 'retained' ? { ...detail(3), ...owned } : detail(3, [owner]))
+    await click('detail-refresh')
+    const former = w.find(by('transfer'))
+    if (mode === 'confirm' && has('remove-manager-1')) await click('remove-manager-1')
+    if (mode === 'transfer' && former.exists()) await former.trigger('click')
+    delayed.release()
+    await flushPromises()
+    const retained = mode === 'retained' || mode === 'failed read'
+    expect(has('transfer')).toBe(retained)
+    expect(has('transfer-submit')).toBe(false)
+    expect(document.querySelector('.el-message-box')).toBeNull()
+    if (mode === 'recovered') {
+      handlers.set(list, () => ({ items: [owned] }))
+      handlers.set(account, () => ({ ...detail(4), ...owned }))
+      await click('reload')
+      await click('card-71')
+      expect(has('transfer')).toBe(true)
+    }
+  })
+
+it.each(['empty', 'manager', 'owner', 'failed 502', 'failed 503'])(
+  'invalidates old actions before the member snapshot settles (%s)', async mode => {
+    const { w, click, has, router, handlers } = await team(false, true, { cards: [owned] })
+    await click('card-71')
+    expect(has('transfer') && has('add-manager') && has('sync-relay-name')).toBe(true)
+    const pending = gate()
+    let calls = 0
+    handlers.set(account, () => detail(3, [owner]))
+    handlers.set(list, async config => {
+      calls++
+      await pending.wait
+      if (mode.startsWith('failed')) return reject(config, mode.endsWith('502') ? 502 : 503)
+      return { items: mode === 'empty' ? [] : [mode === 'owner' ? owned : card] }
+    })
+    const stale = w.get(by('transfer')).element as HTMLButtonElement
+    await click('detail-refresh')
+    expect.soft(has('transfer') || has('add-manager') || has('sync-relay-name')).toBe(false)
+    expect.soft(w.get(by('card-71')).text()).toContain('alice')
+    stale.click()
+    await flushPromises()
+    expect.soft(has('transfer-submit')).toBe(false)
+    pending.release()
+    await flushPromises()
+    await flushPromises()
+    expect(calls).toBe(1)
+    expect(has('transfer-submit') || has('transfer')).toBe(false)
+    expect(has('card-71')).toBe(mode !== 'empty')
+    expect(router.currentRoute.value.name).toBe(mode === 'empty' ? 'UsagePools' : 'UsageTeam')
+    if (mode === 'manager' || mode === 'owner') {
+      handlers.set(account, () => mode === 'owner' ? { ...detail(4), ...owned } : detail(4))
+      await click('card-71')
+      expect(has('transfer')).toBe(mode === 'owner')
+      expect(has('reveal-credentials')).toBe(true)
+    }
+  })
+
+it.each(['pending', 'me 500', 'me 503', 'confirmed', 'member'])(
+  'resolves an admin member snapshot without waiting for the layout (%s)', async mode => {
+    const me = gate()
+    const { has, handlers, click, router, count } = await team(false, true, {
+      identity: async config => {
+        if (mode !== 'confirmed') await me.wait
+        if (mode.startsWith('me')) return reject(config, mode === 'me 500' ? 500 : 503)
+      },
+    })
+    handlers.set(account, () => detail(9, [owner]))
+    handlers.set(list, () => ({ items: mode === 'member' ? [card] : [] }))
+    await click('card-71')
+    me.release()
+    await flushPromises()
+    await flushPromises()
+    expect(has('card-71')).toBe(mode === 'member')
+    expect(has('detail-summary')).toBe(mode === 'member')
+    expect(count()).toBe(mode === 'member' ? '9' : undefined)
+    expect(router.currentRoute.value.name).toBe(mode === 'member' ? 'UsageTeam' : 'UsagePools')
+  })
+
+it.each(['share', 'revoke', 'fresh grant', 'fresh denial', 'replacement'])(
+  'orders the whole member snapshot across two pending counts (%s)', async mode => {
+    const { w, handlers, click, has } = await team(true, true, { cards: [card, second] })
+    let lists = 0
+    const pending = gate()
+    handlers.set(list, async () => {
+      if (++lists === 1) return { items: [card, second] }
+      if (lists === 2) {
+        await pending.wait
+        return { items: mode === 'share' || mode === 'fresh denial' ? [card, second] : [] }
+      }
+      return { items: mode === 'fresh grant' ? [second] : [] }
+    })
+    handlers.set(account, () => detail(4, [owner]))
+    handlers.set(list + '/72', () => ({ ...detail(8, [owner]), ...second }))
+    await click('reload')
+    expect.soft(lists).toBe(2)
+    if (mode === 'replacement') localStorage.setItem('token', 'fixture-b')
+    if (mode.startsWith('fresh')) {
+      handlers.set(list + '/72', () => ({ ...detail(2), ...second }))
+      await click('reload')
+    }
+    pending.release()
+    await flushPromises()
+    expect(has('card-71')).toBe(mode === 'share')
+    expect(has('card-72')).toBe(mode === 'share' || mode === 'fresh grant')
+    if (mode === 'share') expect(w.get(by('card-71') + ' dd').text()).toBe('4')
+    if (has('card-72')) expect(w.get(by('card-72') + ' dd').text()).toBe(mode === 'share' ? '8' : '2')
+  })
+
+it.each(['transfer', 'confirmation'])('cancels an open owner action before the member snapshot returns (%s)', async mode => {
+  const { click, handlers, has } = await team(false, true, { cards: [owned] })
+  await click('card-71')
+  const change = gate(), verify = gate()
+  handlers.set(account, async () => { await change.wait; return detail(2, [owner]) })
+  handlers.set(list, async config => { await verify.wait; return reject(config, 502) })
+  const writes = vi.fn()
+  handlers.set(account + '/managers/1', writes)
+  handlers.set(account + '/transfer', writes)
+  await click('detail-refresh')
+  await click(mode === 'transfer' ? 'transfer' : 'remove-manager-1')
+  const confirm = document.querySelector<HTMLButtonElement>('.el-message-box__btns .el-button--primary')
+  if (mode === 'confirmation') expect(confirm).toBeTruthy()
+  else expect(has('transfer-submit')).toBe(true)
+  change.release()
+  await flushPromises()
+  expect.soft(has('transfer-submit')).toBe(false)
+  expect.soft(document.querySelector('.el-message-box')).toBeNull()
+  confirm?.click()
+  verify.release()
+  await flushPromises()
+  expect(writes).not.toHaveBeenCalled()
+  expect(has('transfer') || has('add-manager')).toBe(false)
+})
+
+it.each(['create', 'detail', 'replacement', 'older list'])('preserves newer facts around a pending member snapshot (%s)', async mode => {
+  const { w, handlers, click, has } = await team(true, true, { cards: [card, second] })
+  const earlier = gate(), verify = gate()
+  const extra = { ...card, id: 99, name: 'Gamma', department_external_id: 'dept-new', owner_user_id: 3, owner_username: 'charlie' }
+  let requests = 0
+  handlers.set(list, async config => {
+    if (config.method === 'post') return extra
+    if (++requests === 1 && mode === 'older list') {
+      await earlier.wait
+      return { items: [card, second, extra] }
+    }
+    await verify.wait
+    return { items: [] }
+  })
+  if (mode === 'older list') await click('reload')
+  handlers.set(account, () => detail(9, [owner]))
+  await click('card-71')
+  const close = w.get(by('detail-refresh')).element.nextElementSibling as HTMLButtonElement
+  close.click()
+  await flushPromises()
+  if (mode === 'detail') await click('card-72')
+  if (mode === 'create') {
+    handlers.set(list + '/99', () => ({ ...detail(2), ...extra }))
+    await click('create-open')
+    await click('create-submit')
+    expect(has('card-99')).toBe(true)
+  }
+  if (mode === 'replacement') replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+  verify.release()
+  await flushPromises()
+  earlier.release()
+  await flushPromises()
+  expect(has('card-71')).toBe(false)
+  expect(has('card-72')).toBe(mode === 'detail')
+  expect(has('card-99')).toBe(mode === 'create')
+  expect(has('transfer')).toBe(mode === 'create')
 })

@@ -1,5 +1,5 @@
 import { inject, provide, shallowReactive, type InjectionKey } from 'vue'
-import { listTeamAccounts } from '@/api/teamAccountList'
+import { listTeamAccounts } from '@/api/teamAccounts'
 import { useAuthStore } from '@/stores/auth'
 import type { TeamAccountDetail, TeamAccountSummary } from '@/types'
 import { isTeamAccountDetailUnavailable, isTeamMembershipLost, isTeamOwnershipLost } from '@/utils/teamAccounts'
@@ -19,9 +19,11 @@ export function useAccountRead() {
   return inject(beginRead, undefined)
 }
 
+type Reconcile = (existing: TeamAccountSummary[]) => TeamAccountSummary[]
 type AccountChanges = {
   withdraw: (id: number) => void
-  replace: (account: TeamAccountSummary) => void
+  reconcile: (apply: Reconcile) => void
+  observeOwner: (detail: TeamAccountDetail) => boolean
   demote: (id: number) => void
   update: (detail: TeamAccountDetail, present: boolean) => void
 }
@@ -37,9 +39,44 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   const pending = shallowReactive(new Map<number, number>())
   const display = new Map<number, number>()
 
+  let lastList = 0
+  const ownerChange = new Map<number, number>()
+  const verified = new Map<number, { version: number; owner: number; accepted: number }>()
+  const pendingLists = shallowReactive(new Set<number>())
+  let verification: { version: number; promise: Promise<void> } | undefined
+
+  // A verification has the same scope as a normal list but must not
+  // recursively trigger counts. Concurrent details can share a list
+  // started after them. It only validates details with a matching owner.
+  function verify(revision: number, generation: number | null) {
+    if (verification && verification.version > revision) return verification.promise
+    const version = ++sequence
+    const current = () => session.current(generation)
+    pendingLists.add(version)
+    const promise = listTeamAccounts(current).then(response => {
+      if (!current() || version < lastList) return
+      const items = response.data.data?.items
+      if (!Array.isArray(items)) throw new Error('Missing department accounts')
+      const proofs = new Map(items.map(item => [item.id, { version, owner: item.owner_user_id, accepted: 0 }]))
+      for (const [read, id] of pending) {
+        const proof = proofs.get(id)
+        if (read < version && read > (summary.get(id) ?? 0) && proof) {
+          verified.set(read, proof)
+        }
+      }
+      changes.reconcile(existing => reconcileList(version, items, existing))
+    }).finally(() => {
+      pendingLists.delete(version)
+      if (verification?.version === version) verification = undefined
+    })
+    verification = { version, promise }
+    return promise
+  }
+
   // A denial immediately removes the old card. Keep the route alive only
   // for detail reads that can still establish a subsequent grant.
   function awaitingDetail() {
+    for (const version of pendingLists) if (version > lastList) return true
     for (const [revision, id] of pending) {
       if (revision > (summary.get(id) ?? 0)) return true
     }
@@ -75,7 +112,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     const newerThan = (versions: Map<number, number>) =>
       session.current(generation) && revision > (versions.get(id) ?? 0)
     function confirm() {
-      if (!newerThan(membership)) return false
+      if (auth.user?.role !== 'user' || admin || !newerThan(membership)) return false
       membership.set(id, revision)
       return true
     }
@@ -89,7 +126,10 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
       current: () => newerThan(summary),
       latest: () => session.current(generation) && display.get(id) === revision,
       confirm,
-      finish: () => { pending.delete(revision) },
+      finish: () => {
+        pending.delete(revision)
+        verified.delete(revision)
+      },
       async accept(data) {
         if (data.id !== id || !session.current(generation)) return false
         // Admin detail reads can succeed for inactive accounts, but this
@@ -98,30 +138,28 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
           withdraw()
           return false
         }
-        if (!newerThan(summary)) return false
-        // Global admin detail can outlive membership. A manager omitted by
-        // a failed profile lookup is not a denial. Ask the member endpoint
-        // without starting another count hydration or advancing read order.
-        if ((admin || auth.isAdmin) && data.owner_user_id !== auth.user?.id
-          && !data.managers?.some(manager => manager.user_id === auth.user?.id)) {
-          const current = () => newerThan(summary)
-          const items = (await listTeamAccounts(current)).data.data?.items
-          if (!current()) return false
-          if (!Array.isArray(items)) throw new Error('Missing department accounts')
-          const member = items.find(item => item.id === id && item.status === 'active')
-          if (!member) {
-            withdraw()
-            return false
-          }
-          if (member.owner_user_id !== data.owner_user_id) {
-            // The list proves membership but supersedes this detail. Never
-            // populate the new owner's controls from the old snapshot.
+        if ((ownerChange.get(id) ?? 0) > revision) return false
+        if (newerThan(summary)) {
+          const viewer = auth.user
+          const unproven = !viewer || ((admin || viewer.role !== 'user') && data.owner_user_id !== viewer.id
+            && !data.managers?.some(manager => manager.user_id === viewer.id))
+          if (unproven) {
+            // The account row proves an ownership change immediately,
+            // even when manager profiles are missing and the list fails.
+            if (changes.observeOwner(data)) ownerChange.set(id, revision)
+            await verify(revision, generation)
+          } else {
             record(id, revision)
-            changes.replace(member)
-            return false
           }
         }
-        record(id, revision)
+        if (!session.current(generation) || (ownerChange.get(id) ?? 0) > revision) return false
+        if (summary.get(id) !== revision) {
+          // A shared list confirms access, not the ordering of key counts.
+          const proof = verified.get(revision)
+          if (!proof || proof.version !== summary.get(id) || proof.owner !== data.owner_user_id
+            || proof.accepted > revision) return false
+          proof.accepted = revision
+        }
         // A newer transient error belongs to the dialog. It says nothing
         // about the last confirmed ownership and count on the card.
         const present = newerThan(display)
@@ -152,28 +190,41 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
 
   function startList() {
     const revision = ++sequence
-    return (items: TeamAccountSummary[], existing: TeamAccountSummary[]) => {
-      const byID = new Map(items.map(item => [item.id, item]))
-      for (const [id, version] of summary) {
-        if (version > revision) byID.delete(id)
-        // Record an authoritative omission even for a card already removed
-        // by an earlier denial while another detail is still outstanding.
-        else if (!byID.has(id) && (membership.get(id) ?? 0) <= revision) record(id, revision)
-      }
-      for (const account of existing) {
-        const id = account.id
-        if ((summary.get(id) ?? 0) > revision || (!byID.has(id) && (membership.get(id) ?? 0) > revision)) {
-          byID.set(id, account)
-        }
-      }
-      for (const id of byID.keys()) {
-        if ((summary.get(id) ?? 0) <= revision) record(id, revision)
-      }
-      return [...byID.values()]
+    return {
+      current: () => revision > lastList,
+      apply: (items: TeamAccountSummary[], existing: TeamAccountSummary[]) =>
+        reconcileList(revision, items, existing),
     }
   }
 
+  function reconcileList(revision: number, items: TeamAccountSummary[], existing: TeamAccountSummary[]) {
+    lastList = revision
+    const byID = new Map(items.map(item => [item.id, item]))
+    for (const [id, version] of summary) {
+      if (version > revision) byID.delete(id)
+      // Record an authoritative omission even for a card already removed
+      // by an earlier denial while another detail is still outstanding.
+      else if (!byID.has(id) && (membership.get(id) ?? 0) <= revision) record(id, revision)
+    }
+    for (const account of existing) {
+      const id = account.id
+      if ((summary.get(id) ?? 0) > revision
+        || (byID.has(id) && (ownerChange.get(id) ?? 0) > revision)
+        || (!byID.has(id) && (membership.get(id) ?? 0) > revision)) {
+        byID.set(id, account)
+      }
+    }
+    for (const id of byID.keys()) {
+      if ((summary.get(id) ?? 0) <= revision) record(id, revision)
+    }
+    return [...byID.values()]
+  }
+
   function reset() {
+    verification = undefined
+    pendingLists.clear()
+    verified.clear()
+    ownerChange.clear()
     pending.clear()
     membership.clear()
     summary.clear()
