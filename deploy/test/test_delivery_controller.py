@@ -810,6 +810,14 @@ class Controls(unittest.TestCase):
         msg = b'{ "type": "worker_done", "body": "quoted } ] ,", "id": "msg_sample" }'
         raw = b'{"ok":true,"result":{"messages":[\n' + msg + b',\n' + msg + b']}}'
         self.assertEqual([m for _, m in orca.raw_messages(raw)], [msg, msg])
+        nested = (b' \n{"messages":[],"meta":[{"result":{"messages":[{}]}}],'
+                  b'"res\\u0075lt":{"body":"\\"messages\\":[", "m\\u0065ssages":[\t' + msg +
+                  b' \n]},"ok":true,"extra":{"messages":[]}} \r\n')
+        self.assertEqual([m for _, m in orca.raw_messages(nested)], [msg])
+        for invalid in (b'{"ok":true,"messages":[],"result":{}}', b'{"ok":true,"result":{"messages":[null]}}',
+                        b'{"ok":true,"result":{"messages":[],"mess\\u0061ges":[]}}'):
+            with self.subTest(raw=invalid), self.assertRaises(Blocked):
+                list(orca.raw_messages(invalid))
         with self.assertRaises(Blocked):
             list(orca.raw_messages(raw.replace(b'"id":', b'"id":0,"id":')))
         row = dict(from_handle="structworker_" + uid(1), run_id="run_one", to_handle="run:run_two",
