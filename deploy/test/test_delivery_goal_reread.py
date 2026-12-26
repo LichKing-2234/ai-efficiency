@@ -496,3 +496,138 @@ class CoordinatorReread(unittest.TestCase):
             with patch.dict(f.task, status="failed"), self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
                 f.g.check(640, originals=[f.evidence(linkage.project(f, 630))])
             self.assertFalse(f.g.sent)
+
+
+def task_read(f, status, at, kind="linked"):
+    with patch.dict(f.task, status=status):
+        if kind == "unlinked":
+            return access.unlinked(f.c, f.duty[1], f.task, START+at, START+2200000)
+        if kind == "cleared":
+            return linkage.project(f, at)
+        with patch.dict(f.task, dispatch_id=f.d["id"], assignee_handle=f.handle):
+            return f.observe(f.duty, at)
+
+
+class PendingTerminals(unittest.TestCase):
+    def test_task_outcomes_are_not_deduplicated_as_dispatch_clocks(self):
+        for limited in (False, True):
+            for batches in ("AB", "BA", "A B", "B A", "A A", "B B"):
+                with self.subTest(limited=limited, batches=batches), \
+                        linkage.example(suffix=limited, task_end=None) as f:
+                    original = task_read(f, "dispatched", 650)
+                    first = linkage.start(f, original, at=1000)
+                    rows = {k: f.evidence(task_read(f, status, 1200))
+                            for k, status in (("A", "completed"), ("B", "failed"))}
+                    conflict = "A" in batches and "B" in batches
+                    for i, batch in enumerate(batches.split()):
+                        inputs = [rows[k] for k in batch]
+                        if conflict and (i or len(batch) == 2):
+                            with self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
+                                f.g.check(1300+i, originals=inputs)
+                        else:
+                            f.g.check(1300+i, originals=inputs)
+                    self.assertEqual(f.segment.accept() if limited else f.h.accept(), first)
+                    if limited:
+                        f.segment.review(900500, "owner", gap=500)
+                    state = f.g.check(900500, "before-return")
+                    if not conflict:
+                        self.assertEqual((state["issued"], len(f.g.sent)), (["owner"], 1))
+                        continue
+                    expected = sorted(rows[k][0] for k in batches.split()[-1])
+                    for s in (state, f.g.check(900501)):
+                        self.assertEqual(s.get("segment", s).get("pending_inputs"), expected)
+                        self.assertEqual((s["indeterminate"], s["can_return"], s["wake"]),
+                                         (True, False, "read-original"))
+                        self.assertFalse(s["issued"] or s["missed"] or f.g.sent)
+                    status = "completed" if batches[0] == "A" else "failed"
+                    same = f.evidence(task_read(f, status, 1300+int(" " in batches)))
+                    self.assertFalse(f.g.check(900502, originals=[same])["issued"])
+                    later = f.evidence(task_read(f, status, 900503))
+                    result = f.g.check(900503, originals=[later])
+                    if limited:  # Only a separate ruling can exclude a pending input here.
+                        self.assertEqual(result["segment"]["pending_inputs"], expected)
+                        self.assertFalse(f.g.sent)
+                    else:
+                        self.assertEqual((result["gap_since"], result["issued"]), (START+500, ["owner"]))
+                        self.assertFalse(f.g.check(900504, originals=[later])["issued"])
+                        self.assertEqual(len(f.g.sent), 1)
+
+    def test_a_status_reread_cannot_discharge_a_missing_companion_clock(self):
+        for field in ("completed_at", "capabilityRevokedAt"):
+            with self.subTest(field=field), linkage.example(task_end=None, revoked=None) as f:
+                linkage.start(f, task_read(f, "dispatched", 650), at=1000)
+                source = f.task if field == "completed_at" else f.show["dispatch"]
+                clock = iso(START+501 if field == "completed_at" else START+499)
+                with patch.dict(source, {field: clock}):
+                    a = f.evidence(task_read(f, "failed", 1200))
+                b = f.evidence(task_read(f, "completed", 1200))
+                with self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
+                    f.g.check(1300, originals=[a, b])
+                confirmed = f.evidence(task_read(f, "completed", 1400))
+                state = f.g.check(900500, originals=[confirmed])
+                self.assertEqual(state["pending_inputs"], [a[0]])
+                self.assertFalse(f.g.sent)
+                with patch.dict(source, {field: clock}):
+                    complete = f.evidence(task_read(f, "completed", 1500))
+                result = f.g.check(900501, originals=[complete])
+                self.assertFalse(result["indeterminate"])
+                self.assertEqual(result["issued"], ["owner"])
+                self.assertFalse(f.g.check(900502, originals=[complete])["issued"])
+
+    def test_interrupted_first_value_is_not_a_conflict_until_the_opposite_is_presented(self):
+        for statuses in (("completed", "failed"), ("failed", "completed")):
+            with self.subTest(statuses=statuses), linkage.example(task_end=None) as f:
+                linkage.start(f, task_read(f, "dispatched", 650), at=1000)
+                a = f.evidence(task_read(f, statuses[0], 1200))
+                write = goal.append
+
+                def interrupt(log, action, data, **options):
+                    write(log, action, data, **options)
+                    if action == "segment-input":
+                        raise InterruptedError
+
+                with patch.object(goal, "append", side_effect=interrupt), self.assertRaises(InterruptedError):
+                    f.g.check(1300, originals=[a])
+                self.assertEqual(f.g.check(1301)["pending_inputs"], [a[0]])
+                b = f.evidence(task_read(f, statuses[1], 1400))
+                for at, rows in ((1400, [b]), (900500, []), (900501, [b])):
+                    state = f.g.check(at, originals=rows)
+                    self.assertEqual(state.get("pending_inputs"), [a[0]])
+                    self.assertTrue(state["indeterminate"])
+                    self.assertFalse(f.g.sent)
+                proof = f.evidence(task_read(f, statuses[1], 1401))
+                self.assertEqual(f.g.check(900502, originals=[proof])["issued"], ["owner"])
+                self.assertFalse(f.g.check(900503)["issued"])
+
+    def test_legacy_cleared_status_needs_independent_link_after_a_linked_disagreement(self):
+        with linkage.example(task_end=None) as f:
+            archived = frame(task_read(f, "completed", 650, "cleared"))
+            archived["observation"].pop("task_status")
+            linkage.start(f, wire(archived), at=1000)
+            failed = f.evidence(task_read(f, "failed", 1200))
+            with self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
+                f.g.check(1300, originals=[failed])
+            plain = f.evidence(task_read(f, "completed", 1400))
+            self.assertTrue(f.g.check(900500, originals=[plain])["indeterminate"])
+            self.assertFalse(f.g.sent)
+            link = f.evidence(task_read(f, "completed", 1401, "cleared"))
+            self.assertEqual(f.g.check(900501, originals=[link])["issued"], ["owner"])
+
+    def test_joint_disagreement_needs_a_fresh_link_when_either_index_was_cleared(self):
+        for kind in ("cleared", "unlinked"):
+            for status in ("completed", "failed"):
+                with self.subTest(kind=kind, status=status), linkage.example(task_end=None) as f:
+                    original = task_read(f, "dispatched", 650)
+                    linkage.start(f, original, at=1000)
+                    a = f.evidence(task_read(f, "completed", 1200, kind))
+                    b = f.evidence(task_read(f, "failed", 1200))
+                    with self.assertRaisesRegex(Blocked, "conflicting-goal-task-status"):
+                        f.g.check(1300, originals=[a, b])
+                    self.assertTrue(f.g.check(1301)["indeterminate"])
+                    plain = f.evidence(task_read(f, status, 1400))
+                    self.assertFalse(f.g.check(900500, originals=[plain])["issued"])
+                    self.assertTrue(f.g.check(900501)["indeterminate"])
+                    link = f.evidence(task_read(f, status, 900502, "cleared"))
+                    self.assertEqual(f.g.check(900502, originals=[link])["issued"], ["owner"])
+                    self.assertFalse(f.g.check(900503)["indeterminate"])
+                    self.assertEqual(len(f.g.sent), 1)

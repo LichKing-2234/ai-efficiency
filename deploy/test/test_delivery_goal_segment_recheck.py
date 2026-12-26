@@ -88,6 +88,44 @@ class Recheck(unittest.TestCase):
                         f.accept()
                 self.assertFalse(f.g.events("handover") or f.g.events("issue") or f.g.sent)
 
+    def test_endpoint_and_inner_observation_bytes_are_control_evidence(self):
+        for label in ("owner", "origin", "lease", "observation"):
+            for form in ("wire", "body", "digest"):
+                with self.subTest(label=label, form=form), setup() as f:
+                    duty = f.activity(8, 100, 200)
+                    if label == "observation":
+                        raw = wire(frame(duty[1])["observation"])
+                    elif label == "lease":
+                        raw = f.r.capture("origin", 1000)
+                    else:
+                        raw = f.r.capture(label, 10 if label == "owner" else 12)
+                        self.assertEqual(raw, wire(f.r.approval[label]))
+                    source = {"wire": raw, "body": raw.rstrip(), "digest": sha256(raw).encode()}[form]
+                    f.build(duty=duty, progress=dict(source=f.h.proof(source)))
+                    if label == "lease":
+                        self.assertEqual(raw, wire(frame(f.lease.read_bytes())["origin"]))
+                    for _ in range(2):
+                        with self.assertRaisesRegex(Blocked, "unproved-goal-recovery"):
+                            f.accept()
+                    self.assertFalse(f.g.events("handover") or f.g.events("issue") or f.g.sent)
+
+    def test_a_later_lease_cannot_turn_its_endpoint_into_work(self):
+        with setup() as f:
+            endpoint = f.r.capture("owner", 900200)
+            f.build(progress=dict(source=f.h.proof(endpoint)))
+            first = f.accept()
+            f.review(900200, "owner")
+            self.assertEqual(endpoint, wire(frame(f.lease.read_bytes())["owner"]))
+            for at in (900200, 900201):
+                self.assertEqual(f.g.check(at)["wake"], "read-original")
+                self.assertFalse(f.g.events("issue") or f.g.sent)
+            # The rejected lease never granted a prompt. A new comparison
+            # with independent endpoints can still authorize the same gap.
+            f.review(900202, "owner")
+            self.assertEqual(f.accept(), first)
+            self.assertEqual(f.g.check(900202)["issued"], ["owner"])
+            self.assertEqual(len(f.g.sent), 1)
+
     def test_late_reuse_of_an_output_as_control_evidence_is_not_admitted(self):
         with setup() as f:
             f.build()

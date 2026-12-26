@@ -95,11 +95,16 @@ def projections(ctx, records, *, events=()):
                     if not disputed:
                         bounds[source] = min(bounds.get(source, reading["at"]), reading["at"])
 
-    for entry in records.values():
+    # Keep the original event keys for the timing of a Task disagreement.
+    # Several observations can carry the same Dispatch clock.
+    task_inputs = []
+    for key, entry in records.items():
         if entry["kind"] != "observed":
             continue
         ref = entry["ref"]
         obs = access.projected(scopes[ref], entry, records[ref], verify_proof(ctx, entry))
+        if native.task_terminal(obs):
+            task_inputs.append((key, facts.dispatch_key(records[ref]), obs))
         if obs["state"] == "unlinked":
             bind_terminal(statuses, coverage.binding(scopes[ref], records[ref]), obs["status"])
             if obs["task_clock"] is not None:
@@ -119,6 +124,9 @@ def projections(ctx, records, *, events=()):
         linked = coverage.linked_ends(records, scopes, sources, workers, bind)
         for ref, readings in linked:
             sources[ref].extend(readings)
+            if readings and native.task_terminal(readings[0]):
+                # Historical waits are fixed in the initial inventory.
+                task_inputs.append((None, facts.dispatch_key(records[ref]), readings[0]))
     if events:
         # An unaccepted snapshot cannot confer coverage. Its already checked
         # clocks, including the secondary ones, cannot disappear at review.
@@ -149,6 +157,7 @@ def projections(ctx, records, *, events=()):
                     continue
                 bind(dispatch, native.readings(obs, item["at"]),
                      disputed=True, confirmed=key in decisions)
+    ctx._task_inputs = task_inputs
     ctx._pending_links = access.pending_links(scopes, records, notices, sources)
     return sources
 
@@ -912,14 +921,21 @@ class Goal:
         return waiting, excluded.intersection(batch), partial
 
     def verify_dispositions(self, log, records):
-        decisions = [row for row in records.values() if row["kind"] == "dispatch-reviewed"]
+        decisions = {key: row for key, row in records.items() if row["kind"] == "dispatch-reviewed"}
         if not decisions:
             return
         m = wire(self._handover)
         reserved = segment.custody_keys(self, self._handover, verify_proof)
         reserved.update(segment.record_keys(self, records, verify_proof))
+        # A pending original is not a fact, but it cannot independently
+        # certify an exit. Require it only for decisions at or after it.
+        outstanding = set(decisions)
         for entry in log.events:
             reserved.update(segment.control_keys(entry))
+            if entry["action"] == "facts":
+                outstanding.difference_update(entry["data"])
+            if outstanding and entry["action"] == "segment-input":
+                reserved.update(segment.record_keys(self, entry["data"], verify_proof, pending=True))
             if isinstance(entry["data"], dict) and "route" in entry["data"]:
                 controls, _ = segment.route_controls(self, entry["data"]["route"], verify_proof)
                 reserved.update(controls)
@@ -929,14 +945,14 @@ class Goal:
                     require(sha256(wire(source)) == key, "wrong-goal-original")
                     verify_proof(self, source)
                 reserved.update(segment.record_keys(self, inputs, verify_proof))
-        for row in decisions:
+        for row in decisions.values():
             raw = verify_proof(self, row)
             proof = digest(fields(frame(raw), "kind manifest ref at proof")["proof"])
             expected = transfer.dispatch_review(self.config, m, ref=row["ref"], at=row["at"], proof=proof)
             require(expected == raw and proof not in reserved, "wrong-goal-review")
-            require(segment.output_keys(verify_proof(self, dict(proof=proof))).isdisjoint(reserved),
-                    "reused-goal-proof")
-            reserved.add(proof)
+            identities = segment.output_keys(verify_proof(self, dict(proof=proof)))
+            require(identities.isdisjoint(reserved), "reused-goal-proof")
+            reserved.update(identities)
 
     def history_evidence(self, sources, row, closing, initial):
         claim = sources.get(row["ref"])

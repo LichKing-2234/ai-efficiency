@@ -124,27 +124,38 @@ def custody_keys(ctx, m, verify):
     return keys
 
 
-def record_keys(ctx, records, verify):
+def record_keys(ctx, records, verify, *, pending=False):
+    """Reserve the projection itself and every embedded control identity."""
     keys = control_keys(records)
     for row in records.values():
         if row["kind"] == "observed":
-            keys.update(control_keys(frame(verify(ctx, row))))
+            raw = verify(ctx, row)
         elif row["kind"] == "historical-wait":
-            keys.update(control_keys(frame(verify(ctx, dict(proof=row["wake"])))))
+            raw = verify(ctx, dict(proof=row["wake"]))
+        else:
+            continue
+        if pending:
+            # Read-ahead precedes validation. An invalid original can still
+            # be independently excluded. A missing one cannot be inspected.
+            keys.update(output_keys(raw))
+            try:
+                projection = decode(raw)
+            except (Blocked, ValueError, RecursionError):
+                continue
+        else:
+            projection = frame(raw)
+        keys.update(control_keys(projection))
     return keys
 
 
 def distinct(recovery, *items):
-    require(recovery["output"].isdisjoint(references(items)), "unproved-goal-recovery")
+    # An embedded projection (for example, either original route capture)
+    # is the same control record as its separately supplied wire bytes.
+    require(recovery["output"].isdisjoint(control_keys(*items)), "unproved-goal-recovery")
 
 
 def check_records(ctx, recovery, records, verify):
-    distinct(recovery, records)
-    for row in records.values():
-        if row["kind"] == "observed":
-            distinct(recovery, frame(verify(ctx, row)))
-        if row["kind"] == "historical-wait":
-            distinct(recovery, frame(verify(ctx, dict(proof=row["wake"]))))
+    require(recovery["output"].isdisjoint(record_keys(ctx, records, verify)), "unproved-goal-recovery")
 
 
 def originals(ctx, data, verify, events=()):
@@ -316,20 +327,36 @@ def pending_full(ctx, waiting, records, sources, verify, events):
         return {}
     witnessed, statuses, presented = {}, {}, {}
     for event in events:
-        if event["action"] == "segment-input":
+        if event["action"] == "handover":
+            presented[None] = event["at"]  # Linked historical waits.
+            presented.update(dict.fromkeys(event["data"]["records"], event["at"]))
+        elif event["action"] in ("segment-input", "facts"):
             for key in event["data"]:
                 presented.setdefault(key, event["at"])
     for ref, readings in sources.items():
         dispatch = facts.dispatch_key(records[ref])
         for item in readings:
-            if native.task_terminal(item):
-                statuses.setdefault(dispatch, []).append(item)
             if "clock" in item:
                 field = dispatch, item["state"]
                 if field not in witnessed or witnessed[field]["at"] > item["at"]:
                     witnessed[field] = item
     closing, _ = facts.closure(records)
     pending = dict(waiting)
+    projected, first, cleared = {}, {}, set()
+
+    def note(key, dispatch, obs):
+        status = native.task_terminal(obs)
+        if status:
+            at = presented[key]
+            pair = dispatch, status
+            first[pair] = min(first.get(pair, at), at)
+            if obs["state"] == "unlinked" or "linkage" in obs:
+                cleared.add(dispatch)
+
+    for key, dispatch, obs in ctx._task_inputs:
+        note(key, dispatch, obs)
+        if obs["state"] != "unlinked":
+            statuses.setdefault(dispatch, []).append(obs)
     for key, row in waiting.items():
         if facts.after_close(row, closing):
             # Keep the presentation. It cannot change any interval before
@@ -354,19 +381,34 @@ def pending_full(ctx, waiting, records, sources, verify, events):
             del pending[key]
             continue
         dispatch = facts.dispatch_key(claim)
+        projected[key] = dispatch, obs, readings
+        note(key, dispatch, obs)
+
+    # Inspect both sides before making any resolution, independent of input order.
+    for key, (dispatch, obs, readings) in projected.items():
         status = native.task_terminal(obs)
-        original = statuses.get(dispatch)
-        if status and original and native.task_terminal(original[0]) != status:
-            # Matching timestamps do not settle a disputed Task outcome.
-            # A later authenticated source read must confirm the sealed
-            # value, including the independent link if it was released.
-            cleared = obs["state"] == "unlinked" or "linkage" in obs
-            if not any(item["observed"] > presented[key] and (not cleared or "linkage" in item)
-                       and ("identity" not in obs or item["identity"] == obs["identity"])
-                       for item in original):
+        if status:
+            # A terminal Task value is a separate source, even without a
+            # Task clock. No member of a refused group fixes the outcome.
+            original = statuses.get(dispatch)
+            if not original:
                 continue
-            if obs["state"] == "unlinked":
-                if obs["task_clock"] is None or (dispatch, "task-ended") in witnessed:
+            fixed = native.task_terminal(original[0])
+            if fixed != status:
+                # Neither a first conflicting value nor its later-arriving
+                # opposite can itself be the read after the disagreement.
+                disputed = max(presented[key], first[dispatch, fixed])
+                if not any(item["observed"] > disputed and (dispatch not in cleared or "linkage" in item)
+                           and ("identity" not in obs or item["identity"] == obs["identity"])
+                           for item in original):
+                    continue
+                if obs["state"] == "unlinked":
+                    if obs["task_clock"] is None or (dispatch, "task-ended") in witnessed:
+                        del pending[key]
+                    continue
+            elif obs["state"] == "unlinked":
+                if any("linkage" in item and item["observed"] >= obs["observed"]
+                       and native.matches_index(obs, item["linkage"]) for item in original):
                     del pending[key]
                 continue
         # A different clock on a frozen source is inadmissible. Keep a
@@ -470,7 +512,7 @@ def route_controls(ctx, route, verify):
 def review_history(ctx, m, events, verify):
     """Replay in order. Do not infer source freshness from a successful check or send."""
     manifest = sha256(wire(m))
-    rulings = any(e["action"] == "segment-reconciled" for e in events)
+    rulings = sum(e["action"] == "segment-reconciled" for e in events)
     reserved = custody_keys(ctx, m, verify) if rulings else set()
     seen, retired, leases = {}, set(), set()
     for event in events:
@@ -500,13 +542,21 @@ def review_history(ctx, m, events, verify):
             retired.update(seen.keys() - {head})
             for proof in data["excluded"].values():
                 raw = verify(ctx, dict(proof=proof))
-                require(output_keys(raw).isdisjoint(reserved), "reused-goal-proof")
+                identities = output_keys(raw)
+                require(identities.isdisjoint(reserved), "reused-goal-proof")
+                reserved.update(identities)
+            rulings -= 1
+        if kind == "segment-input":
+            # No disposition can borrow from a peer, including one still
+            # unverified. Later presentations do not change an earlier ruling.
+            reserved.update(record_keys(ctx, data, verify, pending=True))
         if kind in ("facts", "handover", "dispatch-conflict"):
             records = data if kind == "facts" else data["inputs" if kind == "dispatch-conflict" else "records"]
             reserved.update(record_keys(ctx, records, verify))
             for row in records.values():
                 if row["kind"] == "dispatch-reviewed":
-                    reserved.add(digest(frame(verify(ctx, row))["proof"]))
+                    proof = digest(frame(verify(ctx, row))["proof"])
+                    reserved.update(output_keys(verify(ctx, dict(proof=proof))))
         reserved.update(control_keys(event))
     return retired
 

@@ -59,6 +59,38 @@ class Evidence(unittest.TestCase):
                     self.assertEqual(f.g.check(D+900000)["pending_dispatches"], [key])
                     self.assertFalse(f.g.sent)
 
+    def test_dispatch_review_cannot_use_another_pending_native_read(self):
+        for limited in (False, True):
+            for kind in ("source", "observation", "independent"):
+                with self.subTest(limited=limited, kind=kind), progress.example(suffix=limited, extra=True) as f:
+                    key = challenge(f)
+                    f.g.exit(9, CUT+4)
+                    raw = f.observe(f.additional, CUT+5)
+                    peer = f.evidence(raw)
+                    write = goal.append
+
+                    def interrupt(log, action, data, **options):
+                        write(log, action, data, **options)
+                        if action == "segment-input":
+                            raise InterruptedError
+
+                    with patch.object(goal, "append", side_effect=interrupt), self.assertRaises(InterruptedError):
+                        f.g.check(CUT+6, originals=[peer])
+                    obs = frame(raw)["observation"]
+                    proof = {"source": obs["source"].encode(), "observation": wire(obs),
+                             "independent": b"independent exit confirmation"}[kind]
+                    decision = progress.decision(f, key, proof=f.h.proof(proof))
+                    if kind == "independent":
+                        f.g.check(CUT+10, originals=[decision, f.terminal])
+                        current = f.g.check(CUT+11)
+                        self.assertFalse(current.get("pending_dispatches"))
+                        self.assertEqual(current.get("segment", current)["pending_inputs"], [peer[0]])
+                    else:
+                        with self.assertRaisesRegex(Blocked, "wrong-goal-review|reused-goal-proof"):
+                            f.g.check(CUT+10, originals=[decision, f.terminal])
+                        self.assertEqual(f.g.check(CUT+11)["pending_dispatches"], [key])
+                    self.assertFalse(f.g.sent)
+
     def test_confirmed_exit_must_include_each_original_field_by_its_own_clock(self):
         for limited in (False, True):
             for delta in (None, 1, -1, "precision"):

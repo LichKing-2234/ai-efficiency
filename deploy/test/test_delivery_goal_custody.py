@@ -66,6 +66,90 @@ class Custody(unittest.TestCase):
                     self.assertEqual(len(f.g.events("issue")), int(level == "origin"))
                     self.assertFalse(f.g.events("segment-reconciled") or f.g.sent)
 
+    def test_pending_observation_cannot_supply_its_own_or_another_exclusion(self):
+        for level in ("owner", "origin"):
+            for label in ("source", "raw", "observation", "digest", "companion", "peer"):
+                with self.subTest(level=level, label=label), setup() as f:
+                    at = launch(f, level)
+                    entry = hold(f, at)
+                    raw = (f.g.root / "proofs" / frame(entry[1])["proof"][7:]).read_bytes()
+                    obs = frame(raw)["observation"]
+                    old = f.watch().segment_status()
+                    reuse = {"source": obs["source"].encode(), "raw": raw, "observation": wire(obs),
+                             "digest": sha256(wire(obs)).encode(), "companion": wire(obs["also"])}
+                    if label == "peer":
+                        other = contrary(f, -1)
+                        with self.assertRaisesRegex(Blocked, "conflicting-goal-clock"):
+                            f.g.check(at, originals=[other])
+                        reuse[label] = wire(obs).rstrip()
+                        old = f.watch().segment_status()
+                        entry = other
+                    head = sha("not an independent exclusion")
+                    rule(f, at+1, head=head, keys=[entry[0]], instead={entry[0]: f.h.proof(reuse[label])})
+                    with self.assertRaisesRegex(Blocked, "reused-goal-proof"):
+                        f.watch().reconcile_segment()
+                    self.assertEqual(f.watch().segment_status(), old)
+                    f.review(at+2, level, head=head)
+                    self.assertEqual(f.g.check(at+2)["wake"], "read-original")
+                    self.assertFalse(f.g.events("segment-reconciled") or f.g.sent)
+                    independent = sha("separate original disposition")
+                    rule(f, at+3, head=independent)
+                    settled = f.watch().reconcile_segment()
+                    self.assertEqual(f.watch().segment_status(), settled)
+                    self.assertFalse(settled["pending_inputs"] or f.g.sent)
+                    f.review(at+4, level, head=independent)
+                    self.assertEqual(f.g.check(at+4)["issued"], [level])
+                    self.assertFalse(f.g.check(at+5)["issued"])
+                    self.assertEqual(len(f.g.sent), 1)
+
+    def test_each_exclusion_needs_an_independent_original_even_across_rulings(self):
+        for split in (False, True):
+            with self.subTest(split=split), setup() as f:
+                a, b = pair(f)
+                with self.assertRaisesRegex(Blocked, "goal-verifier-changed"):
+                    f.g.check(1201, originals=[a, b])
+                proof = wire(dict(reason="separate review"))
+                originals = {a[0]: f.h.proof(proof), b[0]: f.h.proof(proof.rstrip())}
+                if split:
+                    rule(f, 1202, keys=[a[0]], instead={a[0]: originals.pop(a[0])})
+                    f.watch().reconcile_segment()
+                position = f.watch().segment_status()
+                rule(f, 1203, head=sha("next"), instead=originals)
+                with self.assertRaisesRegex(Blocked, "reused-goal-proof"):
+                    f.watch().reconcile_segment()
+                self.assertEqual(f.watch().segment_status(), position)
+                rule(f, 1204, head=sha("independent"))
+                self.assertFalse(f.watch().reconcile_segment()["pending_inputs"])
+                self.assertFalse(f.g.sent)
+
+    def test_ruling_reopens_its_sources_without_consuming_a_later_missing_input(self):
+        with setup() as f:
+            at = launch(f)
+            entry = hold(f, at)
+            path = f.g.root / "proofs" / frame(entry[1])["proof"][7:]
+            raw = path.read_bytes()
+            rule(f, at+1)
+            path.unlink()
+            with self.assertRaisesRegex(Blocked, "missing-goal-proof"):
+                f.watch().reconcile_segment()
+            self.assertEqual(f.watch().segment_status()["pending_inputs"], [entry[0]])
+            sample.store(path, raw)
+            settled = f.watch().reconcile_segment()
+            path.unlink()
+            with self.assertRaisesRegex(Blocked, "missing-goal-proof"):
+                f.watch().segment_status()
+            sample.store(path, raw)
+            self.assertEqual(f.watch().segment_status(), settled)
+            later = contrary(f, -1)
+            other = f.g.root / "proofs" / frame(later[1])["proof"][7:]
+            other.unlink()
+            with self.assertRaisesRegex(Blocked, "missing-goal-proof"):
+                f.g.check(at+2, originals=[later])
+            self.assertEqual(f.watch().segment_status()["pending_inputs"], [later[0]])
+            self.assertEqual(f.g.check(at+3)["wake"], "read-original")
+            self.assertEqual(len(f.g.events("segment-reconciled")), 1)
+            self.assertFalse(f.g.sent)
+
     def test_head_seen_only_in_the_wait_cannot_rule_or_return_as_an_approval(self):
         for level in ("owner", "origin"):
             for expired in (True, False):
