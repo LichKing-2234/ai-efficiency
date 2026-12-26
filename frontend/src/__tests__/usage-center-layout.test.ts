@@ -5,6 +5,7 @@ import { createPinia } from 'pinia'
 import DashboardView from '@/views/DashboardView.vue'
 import { getTeamUsageScope } from '@/api/teamUsage'
 import { listTeamAccounts } from '@/api/teamAccountList'
+import { replaceBrowserSession } from '@/auth/browserSession'
 import { setLocale } from '@/i18n'
 
 vi.mock('@/api/ownerAccounts', () => ({
@@ -45,7 +46,26 @@ describe('UsageCenterLayout', () => {
     setLocale('en-US')
     vi.clearAllMocks()
     vi.mocked(listTeamAccounts).mockResolvedValue({ data: { data: { items: [] } } } as any)
-    vi.mocked(getTeamUsageScope).mockResolvedValue({ data: { data: { is_representative: true } } } as any)
+    vi.mocked(getTeamUsageScope).mockReset().mockResolvedValue({ data: { data: { is_representative: true } } } as any)
+  })
+
+  it('does not restore department access when a previous representative scope arrives late', async () => {
+    replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+    let finish!: (value: any) => void
+    vi.mocked(getTeamUsageScope).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ data: { data: { is_representative: false } } } as any)
+    const { router, wrapper } = await createHarness('/usage/team')
+    try {
+      replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+      await flushPromises()
+      finish({ data: { data: { is_representative: true } } })
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe('/usage/pools')
+      expect(wrapper.text()).not.toContain('Department Management')
+      expect(listTeamAccounts).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('lets members use the pool tab without waiting for department access discovery', async () => {

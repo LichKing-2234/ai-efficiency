@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { listAdminUsers } from '@/api/adminUsers'
 import { listAdminTeamAccountUserOptions, listTeamAccountUserOptions } from '@/api/teamAccounts'
+import { useAccountRead } from '@/composables/useTeamAccountReads'
 import { useI18n } from '@/i18n'
 import { teamAccountsMessages } from '@/locales/teamAccounts'
 import { createFeatureTranslator } from '@/utils/featureI18n'
@@ -16,6 +17,7 @@ const props = withDefaults(defineProps<{
   departmentId?: string
   mode?: 'admin' | 'account'
   accountId?: number | null
+  isCurrent?: () => boolean
   purpose?: 'manager' | 'transfer'
 }>(), {
   placeholder: '',
@@ -67,13 +69,25 @@ function label(user: AdminUser) {
   return user.department?.display_path || user.department?.name || ''
 }
 
+const begin = useAccountRead()
 let searchSeq = 0
+let disposed = false
+function current() {
+  return !disposed && (props.isCurrent?.() ?? true)
+}
+onScopeDispose(() => {
+  disposed = true
+  if (debounceTimer) clearTimeout(debounceTimer)
+})
 
 async function search(keyword: string) {
+  if (!current()) return
   const seq = ++searchSeq
+  const owner = () => current() && seq === searchSeq
+  const operation = props.accountId ? begin?.(props.accountId) : undefined
   loading.value = true
   const apply = (items: AdminUser[]) => {
-    if (seq !== searchSeq) return
+    if (seq !== searchSeq || !current()) return
     users.value = items
     activeIndex.value = 0
   }
@@ -81,7 +95,7 @@ async function search(keyword: string) {
     if (props.mode === 'account' && props.accountId) {
       // Account members may search people through the account-scoped endpoint;
       // the admin directory is not available to them.
-      const response = await listTeamAccountUserOptions(props.accountId, keyword.trim(), props.purpose)
+      const response = await listTeamAccountUserOptions(props.accountId, keyword.trim(), props.purpose, owner)
       apply((response.data.data?.items ?? []).map((item: { id: number; username: string; email: string }) => ({
         id: item.id,
         username: item.username,
@@ -99,10 +113,11 @@ async function search(keyword: string) {
       page_size: 50,
     })
     apply(response.data.data?.items ?? [])
-  } catch {
+  } catch (error) {
+    operation?.fail(error, 'owner')
     apply([])
   } finally {
-    if (seq === searchSeq) loading.value = false
+    if (seq === searchSeq && current()) loading.value = false
   }
 }
 
@@ -123,10 +138,11 @@ watch(
 )
 
 async function hydrateSelection() {
-  if (props.modelValue === null) return
+  if (props.modelValue === null || !current()) return
   if (props.mode === 'account' && props.accountId) {
     try {
-      const response = await listAdminTeamAccountUserOptions(props.accountId, '')
+      const response = await listAdminTeamAccountUserOptions(props.accountId, '', current)
+      if (!current()) return
       const match = (response.data.data?.items ?? []).find((item: { id: number; username: string; email: string }) => item.id === props.modelValue)
       if (match) {
         rememberUser({ ...match, role: 'user', auth_source: '', relay_auth_password: '' } as AdminUser)
@@ -139,6 +155,7 @@ async function hydrateSelection() {
   try {
     for (let page = 1; page <= 10; page += 1) {
       const response = await listAdminUsers({ page, page_size: 100 })
+      if (!current()) return
       const items = response.data.data?.items ?? []
       const match = items.find((user) => user.id === props.modelValue)
       if (match) {

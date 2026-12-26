@@ -29,7 +29,8 @@ export interface OwnerAccountOperationListParams {
   page_size?: number
 }
 
-export function getOwnerAccountScope() {
+export function getOwnerAccountScope(isRequestCurrent?: () => boolean) {
+  if (isRequestCurrent) return client.get<ApiResponse<OwnerAccountScopeResponse>>('/user/owner-accounts/scope', { isRequestCurrent })
   return client.get<ApiResponse<OwnerAccountScopeResponse>>('/user/owner-accounts/scope')
 }
 
