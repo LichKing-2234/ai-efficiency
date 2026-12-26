@@ -23,15 +23,17 @@ type statsRefreshes struct {
 }
 
 type statsJob struct {
-	done     chan struct{}
-	cancel   context.CancelFunc
-	waiters  int
-	pending  bool
-	response *StatsResponse
-	err      error
+	done         chan struct{}
+	previewReady chan struct{}
+	previous     *PreviousAverage
+	cancel       context.CancelFunc
+	waiters      int
+	pending      bool
+	response     *StatsResponse
+	err          error
 }
 
-func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, load func(context.Context) (*StatsResponse, error)) (*StatsResponse, error) {
+func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, preferPrevious bool, load func(context.Context, func(PreviousAverage)) (*StatsResponse, error)) (*StatsResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -43,10 +45,17 @@ func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, load
 		}
 		// Leave room for the cache's bounded flight to deliver a stale result.
 		background, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageStatsRefreshTimeout+RefreshTimeoutMargin)
-		job = &statsJob{done: make(chan struct{}), cancel: cancel}
+		job = &statsJob{done: make(chan struct{}), previewReady: make(chan struct{}), cancel: cancel}
 		g.jobs[key] = job
 		go func() {
-			response, err := load(background)
+			response, err := load(background, func(value PreviousAverage) {
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				if job.previous == nil && g.jobs[key] == job {
+					job.previous = &value
+					close(job.previewReady)
+				}
+			})
 			cancel()
 			g.mu.Lock()
 			defer g.mu.Unlock()
@@ -73,10 +82,17 @@ func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, load
 	job.waiters++
 	g.mu.Unlock()
 
+	// Only the initial browser request opts into an early reply. Follow-up
+	// checks still wait for completion so a preview cannot exhaust the poll budget.
+	var previewReady <-chan struct{}
+	if preferPrevious {
+		previewReady = job.previewReady
+	}
 	timer := time.NewTimer(g.wait)
 	defer timer.Stop()
 	select {
 	case <-job.done:
+	case <-previewReady:
 	case <-timer.C:
 	case <-ctx.Done():
 	}
@@ -98,6 +114,6 @@ func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, load
 		return job.response, job.err
 	default:
 		job.pending = true
-		return &StatsResponse{Pending: true}, nil
+		return &StatsResponse{Pending: true, Previous: job.previous}, nil
 	}
 }

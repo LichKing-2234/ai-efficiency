@@ -272,9 +272,27 @@ func TestReadUserUsageStatsPreservesDenial(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	})
 	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
-	stats, err := reader.ReadUserUsageStats(context.Background(), "alice@example.com", "test-password")
+	stats, err := reader.ReadUserUsageStats(context.Background(), relay.UserUsageStatsRequest{Login: "alice@example.com", Password: "test-password", RelayUserID: 7})
 	if stats != nil || !errors.Is(err, relay.ErrUsageForbidden) {
 		t.Fatalf("stats = %+v, error = %v", stats, err)
+	}
+}
+
+func TestReadUserUsageStatsConfirmsIdentityBeforePreview(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, counts)
+	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
+	for _, id := range []int64{0, 8} {
+		previewed := false
+		got, err := reader.ReadUserUsageStats(t.Context(), relay.UserUsageStatsRequest{
+			Login: "alice@example.com", Password: "test-password", RelayUserID: id,
+			OnAuthenticated: func() { previewed = true },
+		})
+		if previewed || got != nil || !errors.Is(err, relay.ErrUsageOriginIdentityMismatch) {
+			t.Fatalf("unverified user %d: preview=%v, result=%v, error=%v", id, previewed, got, err)
+		}
 	}
 }
 
@@ -286,7 +304,7 @@ func TestReadUserUsageStatsReadsOnlyStats(t *testing.T) {
 	registerCountingOriginHandlers(mux, &mu, counts, http.StatusOK, http.StatusOK)
 
 	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
-	stats, err := reader.ReadUserUsageStats(context.Background(), "alice@example.com", "test-password")
+	stats, err := reader.ReadUserUsageStats(context.Background(), relay.UserUsageStatsRequest{Login: "alice@example.com", Password: "test-password", RelayUserID: 7})
 	if err != nil {
 		t.Fatalf("ReadUserUsageStats() error = %v", err)
 	}
@@ -625,7 +643,7 @@ func TestConcurrentPersonalReadsShareOnlyInFlightLogin(t *testing.T) {
 		}()
 	}
 	readStats := func() error {
-		_, err := provider.(relay.UserUsageStatsReader).ReadUserUsageStats(t.Context(), login, password)
+		_, err := provider.(relay.UserUsageStatsReader).ReadUserUsageStats(t.Context(), relay.UserUsageStatsRequest{Login: login, Password: password, RelayUserID: 7})
 		return err
 	}
 	go func() { errs <- readStats() }()
@@ -689,7 +707,7 @@ func TestUsageLoginIsolatedByCredentialsAndWaiterCancellation(t *testing.T) {
 	reader := provider.(relay.UserUsageStatsReader)
 	done := make(chan error, 1)
 	go func() {
-		_, err := reader.ReadUserUsageStats(t.Context(), login, password)
+		_, err := reader.ReadUserUsageStats(t.Context(), relay.UserUsageStatsRequest{Login: login, Password: password, RelayUserID: 7})
 		done <- err
 	}()
 	select {
@@ -700,13 +718,13 @@ func TestUsageLoginIsolatedByCredentialsAndWaiterCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	for _, other := range [][2]string{{"bob@example.org", password}, {login, "rotated-test-password"}} {
-		if _, err := reader.ReadUserUsageStats(ctx, other[0], other[1]); !errors.Is(err, relay.ErrInvalidCredentials) {
+		if _, err := reader.ReadUserUsageStats(ctx, relay.UserUsageStatsRequest{Login: other[0], Password: other[1], RelayUserID: 7}); !errors.Is(err, relay.ErrInvalidCredentials) {
 			t.Fatalf("unrelated credentials joined the pending login: %v", err)
 		}
 	}
 	short, stop := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer stop()
-	if _, err := reader.ReadUserUsageStats(short, login, password); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := reader.ReadUserUsageStats(short, relay.UserUsageStatsRequest{Login: login, Password: password, RelayUserID: 7}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiter error = %v, want deadline exceeded", err)
 	}
 	releaseLogin()

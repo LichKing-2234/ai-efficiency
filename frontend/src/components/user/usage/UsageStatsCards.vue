@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<{
   trendUnavailable?: boolean
   statsError?: string
   statsPending?: boolean
+  previousAverage?: number
   credits?: number | null
 }>(), {
   hideCost: false,
@@ -131,7 +132,11 @@ function formatDuration(ms: number): string {
       <p class="text-xs font-medium uppercase text-gray-500">
         {{ t('usageDashboard.avgResponse') }}<span v-if="durationLabel"> · {{ durationLabel }}</span>
       </p>
-      <template v-if="stats">
+      <template v-if="statsScope === 'all' && statsPending && previousAverage != null">
+        <p class="mt-2 text-xl font-semibold text-gray-900 sm:text-2xl">{{ formatDuration(previousAverage) }}</p>
+        <p class="mt-1 text-xs text-gray-500" role="status">{{ t('usageDashboard.previousAverage') }}</p>
+      </template>
+      <template v-else-if="stats">
         <p v-if="stats.average_duration_ms != null" class="mt-2 text-xl font-semibold text-gray-900 sm:text-2xl">
           {{ formatDuration(stats.average_duration_ms) }}
         </p>

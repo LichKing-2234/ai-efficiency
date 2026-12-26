@@ -2,41 +2,21 @@ package attributionreconcile
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
 	"github.com/ai-efficiency/backend/ent/commitcheckpoint"
-	"github.com/ai-efficiency/backend/internal/activity"
 	"github.com/ai-efficiency/backend/internal/attributionclaim"
 	"github.com/ai-efficiency/backend/internal/attributionledger"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/testdb"
 	"github.com/google/uuid"
-	_ "github.com/lib/pq"
 	"go.uber.org/zap"
 )
 
-type qualificationDenominator struct{}
-
-func (qualificationDenominator) ResolveDenominator(_ context.Context, request activity.V2DenominatorRequest) (activity.V2Denominator, error) {
-	return activity.V2Denominator{
-		TotalTokens: 100,
-		AsOf:        time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC),
-		Fresh:       true,
-		Complete:    true,
-		ProviderSet: request.ProviderSet,
-	}, nil
-}
-
-func TestSyntheticRequestToActivityKeepsShadowEpochIsolated(t *testing.T) {
+func TestSyntheticRequestToPoolKeepsShadowEpochIsolated(t *testing.T) {
 	ctx := context.Background()
-	client, dsn := testdb.OpenWithDSN(t)
-	db, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	client := testdb.Open(t)
 	now := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
 	user := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").SetAuthSource("ldap").SetRelayUserID(42).SaveX(ctx)
 	installation := client.ReportingInstallation.Create().SetInstallationID(uuid.NewString()).SetUserID(user.ID).
@@ -86,15 +66,9 @@ func TestSyntheticRequestToActivityKeepsShadowEpochIsolated(t *testing.T) {
 	if pool.LedgerEpoch != attributionledger.LedgerEpochShadowV2 || pool.TotalTokens != 19 || pool.RequestCount != 1 {
 		t.Fatalf("shadow pool = %+v", pool)
 	}
-	query := activity.V2Query{Scope: activity.V2ScopePersonal, FromDate: "2026-08-11", ToDate: "2026-08-11", Timezone: "UTC"}
-	formal := activity.NewService(client, activity.ServiceOptions{V2LedgerEpoch: "formal_v2", V2DB: db, V2Denominator: qualificationDenominator{}})
-	formalOverview, err := formal.V2Overview(ctx, user.ID, query)
-	if err != nil || formalOverview.CommittedTokens != 0 || formalOverview.Readiness.State != "waiting_for_data" {
-		t.Fatalf("formal Activity consumed shadow data: overview=%+v err=%v", formalOverview, err)
-	}
-	shadow := activity.NewService(client, activity.ServiceOptions{V2LedgerEpoch: attributionledger.LedgerEpochShadowV2, V2DB: db, V2Denominator: qualificationDenominator{}})
-	shadowOverview, err := shadow.V2Overview(ctx, user.ID, query)
-	if err != nil || shadowOverview.CommittedTokens != 19 || shadowOverview.Readiness.State != "active" || shadowOverview.Ratio.Percent == nil || *shadowOverview.Ratio.Percent != 19 {
-		t.Fatalf("shadow Activity readback = %+v, %v", shadowOverview, err)
+	formal := attributionledger.NewInstallationService(client, attributionledger.ProtocolContract{LedgerEpoch: attributionledger.LedgerEpochFormalV2})
+	latest, err := formal.LatestAcceptedAt(ctx, user.ID)
+	if err != nil || latest != nil {
+		t.Fatalf("formal reporting consumed a shadow pool: latest=%v err=%v", latest, err)
 	}
 }

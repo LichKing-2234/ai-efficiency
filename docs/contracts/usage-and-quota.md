@@ -30,9 +30,6 @@ The preference belongs to browser origin/profile, not an authenticated user. It
 survives logout, does not synchronize across tabs/devices, and contains no
 identity or usage data.
 
-Activity ranges remain URL-owned with their separate presets/custom dates.
-Activity never reads or writes the AI Usage preference.
-
 Personal AI Usage, Pool Overview and Department Management also support a custom selection. The
 custom dates apply only to the current view. They never rewrite the saved
 preset or transfer to another view. The dates are inclusive. Single-day
@@ -435,9 +432,8 @@ its own request, cache and section state.
 
 - `GET /user/usage/dashboard` returns the range snapshot and never requires the
   all-time stats. A failing section is named in `section_errors` while the rest
-  of the snapshot renders. A missing trend makes range totals and the Activity
-  denominator unavailable. All-time stats are optional for both. A missing
-  model breakdown leaves a complete trend usable. The UI distinguishes
+  of the snapshot renders. A missing trend makes range totals unavailable.
+  A missing model breakdown leaves a complete trend usable. The UI distinguishes
   unavailable sections from valid empty arrays. A partial result is returned
   only to current callers and does not replace a complete cached generation.
   If both sections fail, normal snapshot error and stale fallback rules apply.
@@ -459,9 +455,18 @@ its own request, cache and section state.
   There is no implicit historical query. The selected date range has no
   effect on the rolling window.
 - Selecting all time uses `GET /user/usage/stats` for Relay's all-time average.
-  Its RPM and TPM still cover five minutes. This endpoint retains its
-  existing response shape. Successful reads are fresh for five minutes from
-  completion and eligible for stale fallback for another hour.
+  Its RPM and TPM still cover five minutes. Successful reads are fresh for
+  five minutes from completion and eligible for fallback for another hour.
+  AE always uses Relay's complete personal average. It never estimates the
+  all-time result from the rolling window or from daily averages.
+- The first all-time check sets `prefer_previous=true`. On a cache miss, once
+  Relay confirms the current identity, the server can immediately return
+  `pending: true`, `available: false`, `stats: null` and an optional `previous`
+  containing only `average_duration_ms` and the original `as_of`. Pending
+  checks can repeat that preview. The card identifies it as a previous
+  result, shows its time and omits RPM and TPM until the current read
+  completes. The final reply replaces the preview. Errors, access loss and
+  switching scopes clear it. There is no preview on a first-ever read.
 - Both reads recheck the current user and provider. Only the all-time
   endpoint waits up to six seconds per check. A longer read returns `available: false, pending: true`
   without an error. The page keeps the rest usable and rechecks only stats

@@ -193,7 +193,6 @@ function createTestRouter() {
       { path: '/work-items', name: 'WorkItems', component: { template: '<div>Work Items</div>' } },
       { path: '/login', component: { template: '<div>Login</div>' } },
       { path: '/repos', component: { template: '<div>Repos</div>' } },
-      { path: '/events', component: { template: '<div>Events</div>' } },
       { path: '/user', component: { template: '<div>User</div>' } },
       { path: '/settings', component: { template: '<div>Settings</div>' } },
     ],
@@ -283,6 +282,36 @@ describe('DashboardView', () => {
     expect(wrapper.text()).toContain('Usage service is temporarily busy')
     expect(wrapper.text()).not.toContain('1.55K')
     expect(wrapper.text()).not.toContain('example-model')
+  })
+
+  it('shows the timestamped previous all-time average while refreshing without reviving old rates', async () => {
+    const history = deferred<any>()
+    ;(getUserUsageStats as any).mockResolvedValueOnce({ data: { data: { available: true, stats: { average_duration_ms: 120, rpm: 2, tpm: 80 } } } })
+      .mockImplementationOnce((_: unknown, _signal: AbortSignal, pending: (value: unknown) => void) => {
+        pending({ average_duration_ms: 1250, as_of: '2026-07-15T10:00:00Z' })
+        return history.promise
+      })
+    const router = createTestRouter()
+    await router.push('/usage')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    const status = () => wrapper.get('[data-testid="personal-stats-status"]')
+    const card = () => wrapper.get('[data-testid="usage-stats-duration"]').text()
+    await status().findAll('input[type="radio"]')[1].setValue()
+    await flushPromises()
+    expect(card()).toContain('1.25s')
+    expect(card()).toContain('Previous result')
+    expect(card()).not.toContain('RPM')
+    expect(status().get('time').attributes('datetime')).toBe('2026-07-15T10:00:00Z')
+    expect(status().get('button').attributes('disabled')).toBeDefined()
+    history.resolve({ data: { data: { available: true, stats: usageSnapshot.stats, as_of: '2026-07-15T12:00:00Z' } } })
+    await flushPromises()
+    expect(card()).toContain('850ms')
+    expect(card()).toContain('RPM')
+    expect(card()).not.toContain('Previous result')
+    expect(status().get('time').attributes('datetime')).toBe('2026-07-15T12:00:00Z')
+    wrapper.unmount()
   })
 
   it('shows recent stats while the range is pending and ignores a late all-time result after switching back', async () => {
@@ -2255,7 +2284,6 @@ describe('DashboardView decoupled stats', () => {
       routes: [
         { path: '/', name: 'Dashboard', component: DashboardView },
         { path: '/user', name: 'User', component: { template: '<div />' } },
-        { path: '/activity', name: 'Activity', component: { template: '<div />' } },
       ],
     })
     return router.push('/').then(() => mount(DashboardView, { global: { plugins: [createPinia(), router] } }))

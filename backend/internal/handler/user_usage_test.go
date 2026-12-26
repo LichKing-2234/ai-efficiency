@@ -453,7 +453,7 @@ func (s *userUsageRelayStub) ReadUserRecentStats(ctx context.Context, login, pas
 	return &relay.UserRecentStats{Requests: 5, DurationSamples: 2, AverageDurationMs: &avg, Rpm: 1, Tpm: 220}, nil
 }
 
-func (s *userUsageRelayStub) ReadUserUsageStats(context.Context, string, string) (*relay.UserUsageDashboardStats, error) {
+func (s *userUsageRelayStub) ReadUserUsageStats(context.Context, relay.UserUsageStatsRequest) (*relay.UserUsageDashboardStats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.allReads++
