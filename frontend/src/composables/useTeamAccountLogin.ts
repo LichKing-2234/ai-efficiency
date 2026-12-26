@@ -24,17 +24,26 @@ export function useTeamAccountLogin(session = useTeamSession()) {
   const { t } = useI18n()
   const pendingAccountID = ref<number | null>(null)
 
-  watch(session.generation, () => { pendingAccountID.value = null })
+  let operation = 0
+  function cancelLogin(id: number | null) {
+    if (pendingAccountID.value === id) {
+      operation++
+      pendingAccountID.value = null
+    }
+  }
+  watch(session.generation, () => cancelLogin(pendingAccountID.value))
 
   async function loginAs(account: TeamAccountSummary, mode: AccountMode = 'user') {
     if (pendingAccountID.value !== null || !session.current()) return
     const generation = session.generation.value
+    const request = ++operation
+    const current = () => request === operation && session.current(generation)
     pendingAccountID.value = account.id
     try {
       const credentialResponse = mode === 'admin'
         ? await revealAdminTeamAccountCredentials(account.id)
         : await revealTeamAccountCredentials(account.id)
-      if (!session.current(generation)) return
+      if (!current()) return
       const credentials = credentialResponse.data.data
       if (!credentials) throw new Error('credentials unavailable')
 
@@ -43,7 +52,7 @@ export function useTeamAccountLogin(session = useTeamSession()) {
         password: credentials.password,
         source: 'sso',
       })
-      if (!session.current(generation)) return
+      if (!current()) return
       const payload = loginResponse.data.data
       const accessToken = payload?.tokens?.access_token || payload?.token
       if (!accessToken) throw new Error('login response missing token')
@@ -57,15 +66,15 @@ export function useTeamAccountLogin(session = useTeamSession()) {
       })
       window.location.assign('/usage')
     } catch (error: unknown) {
-      if (!session.current(generation)) return
+      if (!current()) return
       const message = error instanceof Error && error.message
         ? error.message
         : String(error)
       ElMessage.error(t('teamAccounts.loginAsFailed', { message }))
     } finally {
-      if (session.current(generation)) pendingAccountID.value = null
+      if (current()) pendingAccountID.value = null
     }
   }
 
-  return { loginAs, pendingAccountID }
+  return { loginAs, pendingAccountID, cancelLogin }
 }

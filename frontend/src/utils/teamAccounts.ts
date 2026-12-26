@@ -7,6 +7,14 @@ export function isTeamAccountAccessDenied(error: unknown) {
   return status === 401 || status === 403
 }
 
+// The account detail endpoint hides suspended and orphaned accounts from
+// members. A missing key or a 404 from a different endpoint is not this signal.
+export function isTeamAccountDetailUnavailable(error: unknown) {
+  const response = (error as { response?: { status?: number; data?: { message?: string } } })?.response
+  return isTeamAccountAccessDenied(error)
+    || (response?.status === 404 && response.data?.message === 'team account not found')
+}
+
 const statusLabelKeys: Record<string, MessageKey> = {
   active: 'teamAccounts.status.active',
   suspended: 'teamAccounts.status.suspended',

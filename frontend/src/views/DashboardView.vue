@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, provide, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import UserUsageDashboard from '@/components/user/usage/UserUsageDashboard.vue'
@@ -8,7 +8,7 @@ import { getTeamUsageScope } from '@/api/teamUsage'
 import { getOwnerAccountScope } from '@/api/ownerAccounts'
 import { listTeamAccounts } from '@/api/teamAccountList'
 import { useI18n } from '@/i18n'
-import { useTeamSession } from '@/composables/useTeamSession'
+import { onTeamAccountsEmpty, useTeamSession } from '@/composables/useTeamSession'
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
@@ -29,6 +29,12 @@ const activeTab = computed(() => {
 })
 
 const session = useTeamSession()
+provide(onTeamAccountsEmpty, () => {
+  if (session.current() && route.name === 'UsageTeam' && teamMode.value === 'accounts') {
+    teamMode.value = 'none'
+  }
+})
+
 let scopeRequest = 0
 async function discoverTeamAccess() {
   if (!session.current()) return

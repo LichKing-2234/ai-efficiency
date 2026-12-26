@@ -17,14 +17,15 @@ function memberKey(member: TeamOverviewMember) {
     : `directory:${member.directory_member_external_id || member.email}`
 }
 
-export function useTeamUsageOrganization(onError?: (error: unknown) => void) {
+export function useTeamUsageOrganization(onError?: (error: unknown) => void, current = () => true) {
   const browser = useOrganizationBranches<
     TeamUsageOverviewParams,
     TeamUsageOrganizationDepartment,
     TeamOverviewMember
   >({
-    onError,
+    onError: error => { if (current()) onError?.(error) },
     async load(params, request) {
+      if (!current()) throw new Error('Team session changed')
       const response = await getTeamUsageOrganization({
         ...params,
         parent_department_external_id: request.parentID ?? undefined,
@@ -33,6 +34,7 @@ export function useTeamUsageOrganization(onError?: (error: unknown) => void) {
         department_cursor: request.departmentCursor,
         member_cursor: request.memberCursor,
       })
+      if (!current()) throw new Error('Team session changed')
       const data = response.data.data
       if (data == null) throw new Error('organization response is empty')
       return {

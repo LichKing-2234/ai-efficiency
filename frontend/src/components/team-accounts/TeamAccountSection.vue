@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, inject, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import TeamAccountDetailDialog from './TeamAccountDetailDialog.vue'
 import TeamAccountTransferDialog from './TeamAccountTransferDialog.vue'
 import { createTeamAccount, getTeamAccount, listTeamAccounts } from '@/api/teamAccounts'
 import { getTeamUsageScope } from '@/api/teamUsage'
-import { useTeamSession } from '@/composables/useTeamSession'
+import { onTeamAccountsEmpty, useTeamSession } from '@/composables/useTeamSession'
 import { useTeamAccountLogin } from '@/composables/useTeamAccountLogin'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
@@ -14,6 +14,7 @@ import { createFeatureTranslator } from '@/utils/featureI18n'
 import {
   formatTeamAccountTimestamp,
   isTeamAccountAccessDenied,
+  isTeamAccountDetailUnavailable,
   teamAccountErrorMessage,
   teamAccountStatusLabelKey,
   teamAccountStatusTagType,
@@ -38,35 +39,86 @@ const transferOpen = ref(false)
 const transferAccount = ref<TeamAccountSummary | null>(null)
 const keyCounts = ref<Record<number, number>>({})
 const session = useTeamSession()
-const { loginAs, pendingAccountID } = useTeamAccountLogin(session)
+const { loginAs, pendingAccountID, cancelLogin } = useTeamAccountLogin(session)
+const notifyEmpty = inject(onTeamAccountsEmpty, undefined)
+const refreshedDetail = ref<TeamAccountDetail | null>(null)
 const isRepresentative = ref(false)
 const representativeDepartments = ref<{ external_id: string; name: string; display_path: string }[]>([])
 const scopeLoaded = ref(false)
+const knownManagerOnly = ref(false)
+const confirmedEmpty = ref(false)
+watch([knownManagerOnly, confirmedEmpty], ([manager, empty]) => {
+  if (manager && empty && session.current()) notifyEmpty?.()
+})
 
 let listRequest = 0
+const deniedDuringList = new Set<number>()
+let detailRead = 0
+const acceptedReads = new Map<number, number>()
+
+// Both key-count hydration and the open dialog read the same endpoint.
+// A later successful read or definitive denial supersedes an older response.
+// A transient failure does not prevent a still-pending success from rendering.
+function beginDetailRead(id: number) {
+  const request = ++detailRead
+  return (commit = true) => {
+    if (request <= (acceptedReads.get(id) ?? 0)) return false
+    if (commit) acceptedReads.set(id, request)
+    return true
+  }
+}
+
+function detailSelected(id: number) {
+  return detailOpen.value && selectedAccountID.value === id
+}
+
+function transferSelected(id: number) {
+  return transferOpen.value && transferAccount.value?.id === id
+}
+
+function sameAccess(a: TeamAccountSummary, b: TeamAccountSummary) {
+  return a.id === b.id && a.owner_user_id === b.owner_user_id && a.status === b.status
+}
 
 function replaceAccounts(items: TeamAccountSummary[]) {
+  const byID = new Map(items.map(item => [item.id, item]))
+  const retained = (account: TeamAccountSummary | null) => {
+    const next = account && byID.get(account.id)
+    return account && next && sameAccess(next, account)
+  }
+  for (const prior of accounts.value) {
+    if (retained(prior)) continue
+    acceptedReads.set(prior.id, ++detailRead)
+    cancelLogin(prior.id)
+    delete keyCounts.value[prior.id]
+  }
   accounts.value = items
-  if (!items.some(item => item.id === selectedAccountID.value)) {
+  if (!retained(selectedAccount.value)) {
     detailOpen.value = false
     selectedAccount.value = null
     selectedAccountID.value = null
+    refreshedDetail.value = null
   }
-  if (!items.some(item => item.id === transferAccount.value?.id)) {
+  if (!retained(transferAccount.value)) {
     transferOpen.value = false
     transferAccount.value = null
   }
 }
 
 function removeDeniedAccount(id: number) {
+  deniedDuringList.add(id)
   replaceAccounts(accounts.value.filter(account => account.id !== id))
-  delete keyCounts.value[id]
+  confirmedEmpty.value = accounts.value.length === 0
 }
 
 watch(session.generation, generation => {
   keyCounts.value = {}
   listRequest++
+  knownManagerOnly.value = false
+  confirmedEmpty.value = false
   replaceAccounts([])
+  acceptedReads.clear()
+  deniedDuringList.clear()
   loading.value = false
   creating.value = false
   createOpen.value = false
@@ -86,6 +138,7 @@ async function loadScope(generation: number) {
     const response = await getTeamUsageScope()
     if (!session.current(generation)) return
     const scope = response.data.data
+    knownManagerOnly.value = scope?.is_representative === false
     isRepresentative.value = scope?.is_representative ?? false
     representativeDepartments.value = (scope?.departments ?? []).map((department) => ({
       external_id: department.external_id,
@@ -117,6 +170,8 @@ async function loadAccounts() {
   if (!session.current()) return
   const generation = session.generation.value
   const request = ++listRequest
+  confirmedEmpty.value = false
+  deniedDuringList.clear()
   const current = () => request === listRequest && session.current(generation)
   loading.value = true
   error.value = ''
@@ -124,7 +179,9 @@ async function loadAccounts() {
     const response = await listTeamAccounts()
     if (!current()) return
     keyCounts.value = {}
-    replaceAccounts(response.data.data?.items ?? [])
+    const items = response.data.data?.items ?? []
+    replaceAccounts(items.filter(account => !deniedDuringList.has(account.id)))
+    confirmedEmpty.value = accounts.value.length === 0
     void hydrateKeyCounts(accounts.value, current)
   } catch (e: unknown) {
     if (!current()) return
@@ -140,24 +197,25 @@ async function loadAccounts() {
 }
 
 async function hydrateKeyCounts(items: TeamAccountSummary[], current: () => boolean) {
-  // The list contract has no key count, so fill it from each detail without
-  // blocking the card grid. Failures leave the count unknown until the user
-  // opens the account.
   await Promise.allSettled(items.map(async (account) => {
+    if (!current()) return
+    const accept = beginDetailRead(account.id)
     try {
       const response = await getTeamAccount(account.id)
       const data = response.data.data
-      if (!current() || !data || keyCounts.value[account.id] != null) return
-      keyCounts.value = { ...keyCounts.value, [account.id]: data.keys?.length ?? 0 }
+      if (!current() || !data || data.id !== account.id || !accept()) return
+      updateCard(data)
+      if (detailSelected(account.id)) refreshedDetail.value = data
     } catch (error) {
-      if (current() && isTeamAccountAccessDenied(error) && keyCounts.value[account.id] == null) {
+      if (current() && isTeamAccountDetailUnavailable(error) && accept()) {
         removeDeniedAccount(account.id)
       }
     }
   }))
 }
 
-async function openCreate() {
+function openCreate() {
+  if (!canCreate.value || !session.current()) return
   createForm.departmentExternalId = singleRepresentedDepartment.value?.external_id ?? ''
   createError.value = ''
   createOpen.value = true
@@ -205,21 +263,28 @@ async function submitCreate() {
 }
 
 function openDetail(account: TeamAccountSummary) {
+  if (!session.current() || !accounts.value.some(item => sameAccess(item, account))) return
+  refreshedDetail.value = null
   selectedAccount.value = account
   selectedAccountID.value = account.id
   detailOpen.value = true
 }
 
 function handleDetailUpdated(detail: TeamAccountDetail) {
-  if (!session.current() || !detailOpen.value || selectedAccountID.value !== detail.id) return
-  keyCounts.value = { ...keyCounts.value, [detail.id]: detail.keys.length }
-  const index = accounts.value.findIndex((account) => account.id === detail.id)
-  if (index >= 0) {
-    const next = [...accounts.value]
-    next[index] = { ...next[index], ...detail }
-    accounts.value = next
-    if (selectedAccount.value?.id === detail.id) selectedAccount.value = next[index]
-  }
+  if (!session.current() || !detailSelected(detail.id)) return
+  updateCard(detail)
+}
+
+function updateCard(detail: TeamAccountDetail) {
+  const index = accounts.value.findIndex(account => account.id === detail.id)
+  if (index < 0) return
+  const next = [...accounts.value]
+  const { keys, managers, available_groups, ...summary } = detail
+  next[index] = { ...next[index], ...summary }
+  if (!sameAccess(accounts.value[index]!, next[index]!)) replaceAccounts(next)
+  else accounts.value = next
+  keyCounts.value[detail.id] = keys?.length ?? 0
+  if (selectedAccountID.value === detail.id) selectedAccount.value = next[index]!
 }
 
 function keyCount(account: TeamAccountSummary) {
@@ -228,6 +293,7 @@ function keyCount(account: TeamAccountSummary) {
 }
 
 function openTransfer(account: TeamAccountSummary) {
+  if (!session.current() || !detailSelected(account.id)) return
   transferAccount.value = account
   transferOpen.value = true
 }
@@ -439,7 +505,9 @@ function handleTransferred() {
       v-model="detailOpen"
       :account-id="selectedAccountID"
       :account="selectedAccount"
-      :is-current="session.current"
+      :is-selected="detailSelected"
+      :begin-detail-read="beginDetailRead"
+      :refreshed-detail="refreshedDetail"
       @access-denied="removeDeniedAccount"
       @updated="handleDetailUpdated"
       @transfer-requested="openTransfer"
@@ -447,8 +515,10 @@ function handleTransferred() {
 
     <TeamAccountTransferDialog
       v-if="transferAccount"
+      :key="transferAccount.id"
       v-model="transferOpen"
       :account="transferAccount"
+      :is-selected="transferSelected"
       @transferred="handleTransferred"
     />
   </section>

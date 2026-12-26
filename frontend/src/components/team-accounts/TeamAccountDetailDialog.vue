@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
+import { computed, h, onScopeDispose, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 // These helpers are imported as JS, not resolved from templates, so their
 // Element Plus styles are not pulled in automatically.
@@ -25,6 +25,7 @@ import {
   syncTeamAccountRelayName,
 } from '@/api/teamAccounts'
 import TeamAccountUserPicker from './TeamAccountUserPicker.vue'
+import { useTeamSession } from '@/composables/useTeamSession'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
 import { teamAccountsMessages } from '@/locales/teamAccounts'
@@ -34,7 +35,7 @@ import {
   formatTeamAccountCost,
   formatTeamAccountNumber,
   formatTeamAccountTimestamp,
-  isTeamAccountAccessDenied,
+  isTeamAccountDetailUnavailable,
   teamAccountErrorMessage,
   teamAccountEventLabelKey,
   teamAccountKeyStatusLabelKey,
@@ -59,7 +60,9 @@ const props = withDefaults(defineProps<{
   accountId: number | null
   account?: TeamAccountSummary | null
   surface?: 'account' | 'admin'
-  isCurrent?: () => boolean
+  isSelected?: (id: number) => boolean
+  beginDetailRead?: (id: number) => (commit?: boolean) => boolean
+  refreshedDetail?: TeamAccountDetail | null
 }>(), {
   account: null,
   surface: 'account',
@@ -101,11 +104,54 @@ let credentialsRequestSeq = 0
 let detailRequestSeq = 0
 let usageRequestSeq = 0
 let eventsRequestSeq = 0
-let disposed = false
-onScopeDispose(() => { disposed = true })
+const session = useTeamSession()
+let generation = session.generation.value
+let dialogVersion = 0
+let dismiss: (() => void) | undefined
+
+function invalidateDialog() {
+  dialogVersion++
+  dismiss?.()
+  dismiss = undefined
+}
+onScopeDispose(invalidateDialog)
 
 function stillOpen() {
-  return !disposed && props.modelValue && (props.isCurrent?.() ?? true)
+  return props.modelValue && props.accountId != null && session.current(generation)
+    && (props.isSelected?.(props.accountId) ?? true)
+}
+
+function ownOperation(ownerOnly = false) {
+  const version = dialogVersion
+  return () => version === dialogVersion && stillOpen() && (!ownerOnly || isOwner.value)
+}
+
+// Message boxes mount outside the dialog. Own the host and the individual
+// close handler so invalidation never closes another feature's confirmation.
+async function confirmAction(message: string, title: string, warning = true) {
+  if (dismiss || !stillOpen()) throw new Error('dialog inactive')
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  let cancel: (() => void) | undefined
+  const remove = () => {
+    cancel?.()
+    host.remove()
+  }
+  dismiss = remove
+  try {
+    await ElMessageBox.confirm(({ close }) => {
+      cancel = close
+      return h('span', message)
+    }, title, {
+      appendTo: host,
+      type: warning ? 'warning' : undefined,
+      confirmButtonText: t('teamAccounts.confirm'),
+      cancelButtonText: t('teamAccounts.cancel'),
+    })
+  } finally {
+    host.remove()
+    if (dismiss === remove) dismiss = undefined
+  }
 }
 
 const api = computed(() => props.surface === 'admin'
@@ -162,10 +208,16 @@ const canAddManager = computed(() => (
 ))
 
 watch(
-  () => [props.modelValue, props.accountId] as const,
-  ([open, accountID]) => {
-    if (!open) {
-      credentialsRequestSeq += 1
+  () => [props.modelValue, props.accountId, props.surface, session.generation.value] as const,
+  ([open, accountID, , nextGeneration], previous) => {
+    invalidateDialog()
+    syncingName.value = false
+    managerAdding.value = false
+    keyCreating.value = false
+    const replaced = previous && nextGeneration !== previous[3]
+    if (!open || replaced) {
+      if (open) close()
+      resetTransientState()
       detailRequestSeq += 1
       usageRequestSeq += 1
       eventsRequestSeq += 1
@@ -175,7 +227,8 @@ watch(
       events.value = []
       return
     }
-    if (accountID == null) return
+    generation = nextGeneration
+    if (accountID == null || !stillOpen()) return
     if (detail.value && detail.value.id !== accountID) {
       detail.value = null
       createdKey.value = null
@@ -214,6 +267,7 @@ function resetTransientState() {
 }
 
 async function loadAll(accountID: number) {
+  if (!stillOpen()) return
   resetTransientState()
   await Promise.all([
     loadDetail(accountID),
@@ -222,7 +276,21 @@ async function loadAll(accountID: number) {
   ])
 }
 
+function showDetail(data: TeamAccountDetail) {
+  detail.value = { ...data, keys: data.keys ?? [], managers: data.managers ?? [] }
+  detailError.value = ''
+  if (!keyForm.groupId && detail.value.available_groups?.length) {
+    keyForm.groupId = detail.value.available_groups[0].id
+  }
+}
+
+watch(() => props.refreshedDetail, data => {
+  if (data && data.id === props.accountId && stillOpen()) showDetail(data)
+})
+
 async function loadDetail(accountID: number) {
+  if (!stillOpen() || props.accountId !== accountID) return
+  const accept = props.beginDetailRead?.(accountID)
   const requestSeq = ++detailRequestSeq
   detailLoading.value = true
   detailError.value = ''
@@ -230,23 +298,20 @@ async function loadDetail(accountID: number) {
     const response = await api.value.get(accountID)
     if (requestSeq !== detailRequestSeq || !stillOpen()) return
     const data = response.data.data
-    if (!data) {
+    if (!data || data.id !== accountID) {
+      if (accept && !accept(false)) return
       detail.value = null
       return
     }
-    // The backend omits empty key/manager collections.
-    detail.value = {
-      ...data,
-      keys: data.keys ?? [],
-      managers: data.managers ?? [],
-    }
-    if (!keyForm.groupId && detail.value.available_groups?.length) {
-      keyForm.groupId = detail.value.available_groups[0].id
-    }
-    emit('updated', detail.value)
+    if (accept && !accept()) return
+    showDetail(data)
+    emit('updated', detail.value!)
   } catch (error: unknown) {
     if (requestSeq !== detailRequestSeq || !stillOpen()) return
-    if (isTeamAccountAccessDenied(error)) {
+    const denied = isTeamAccountDetailUnavailable(error)
+    if (accept && !accept(denied)) return
+    if (denied) {
+      invalidateDialog()
       detail.value = null
       resetTransientState()
       emit('access-denied', accountID)
@@ -277,7 +342,7 @@ function formatDate(date: Date) {
 }
 
 async function loadUsage(accountID: number | null = props.accountId) {
-  if (accountID == null) return
+  if (accountID == null || !stillOpen() || props.accountId !== accountID) return
   const requestSeq = ++usageRequestSeq
   usageLoading.value = true
   usageError.value = ''
@@ -297,6 +362,7 @@ async function loadUsage(accountID: number | null = props.accountId) {
 }
 
 async function loadEvents(accountID: number) {
+  if (!stillOpen() || props.accountId !== accountID) return
   const requestSeq = ++eventsRequestSeq
   eventsLoading.value = true
   eventsError.value = ''
@@ -326,17 +392,20 @@ function close() {
 }
 
 async function copyValue(value: string) {
+  const current = ownOperation()
+  if (!current()) return
   try {
     if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
     await navigator.clipboard.writeText(value)
+    if (!current()) return
     ElMessage.success(t('teamAccounts.copied'))
   } catch {
-    ElMessage.error(t('teamAccounts.copyFailed'))
+    if (current()) ElMessage.error(t('teamAccounts.copyFailed'))
   }
 }
 
 async function revealCredentials() {
-  if (props.accountId == null) return
+  if (props.accountId == null || !stillOpen()) return
   if (credentials.value) {
     credentials.value = null
     return
@@ -356,7 +425,9 @@ async function revealCredentials() {
 }
 
 async function createKey() {
-  if (props.accountId == null) return
+  const current = ownOperation()
+  const accountID = props.accountId
+  if (accountID == null || !current()) return
   if (!canCreateKey.value) {
     keyError.value = t('teamAccounts.keys.fieldsRequired')
     return
@@ -364,10 +435,11 @@ async function createKey() {
   keyCreating.value = true
   keyError.value = ''
   try {
-    const response = await api.value.createKey(props.accountId, {
+    const response = await api.value.createKey(accountID, {
       relay_group_id: Number(keyForm.groupId),
       name: keyForm.name.trim(),
     })
+    if (!current()) return
     const data = response.data.data
     if (data) {
       createdKey.value = { name: data.key.name, secret: data.secret }
@@ -375,37 +447,39 @@ async function createKey() {
     keyForm.groupId = ''
     keyForm.name = ''
     ElMessage.success(t('teamAccounts.keys.created'))
-    await loadDetail(props.accountId)
-    await loadEvents(props.accountId)
+    await loadDetail(accountID)
+    if (!current()) return
+    await loadEvents(accountID)
   } catch (error: unknown) {
+    if (!current()) return
     keyError.value = teamAccountErrorMessage(error, t('teamAccounts.keys.createFailed'))
   } finally {
-    keyCreating.value = false
+    if (current()) keyCreating.value = false
   }
 }
 
 async function revokeKey(keyID: number, name: string) {
-  if (props.accountId == null) return
+  const current = ownOperation()
+  const accountID = props.accountId
+  if (accountID == null || !current()) return
   try {
-    await ElMessageBox.confirm(
+    await confirmAction(
       t('teamAccounts.keys.revokeConfirm', { name }),
       t('teamAccounts.keys.revokeTitle'),
-      {
-        type: 'warning',
-        confirmButtonText: t('teamAccounts.confirm'),
-        cancelButtonText: t('teamAccounts.cancel'),
-      },
     )
   } catch {
     return
   }
   try {
-    if (!stillOpen()) return
-    await api.value.revokeKey(props.accountId, keyID)
+    if (!current()) return
+    await api.value.revokeKey(accountID, keyID)
+    if (!current()) return
     ElMessage.success(t('teamAccounts.keys.revoked'))
-    await loadDetail(props.accountId)
-    await loadEvents(props.accountId)
+    await loadDetail(accountID)
+    if (!current()) return
+    await loadEvents(accountID)
   } catch (error: unknown) {
+    if (!current()) return
     ElMessage.error(teamAccountErrorMessage(error, t('teamAccounts.keys.revokeFailed')))
   }
 }
@@ -414,16 +488,17 @@ async function syncRelayName() {
   const account = detail.value
   if (!account || !isOwner.value || syncingName.value) return
   const surface = props.surface
-  const current = () => stillOpen() && props.accountId === account.id && props.surface === surface
+  const current = ownOperation(true)
+  if (!current()) return
   syncingName.value = true
   try {
-    await ElMessageBox.confirm(
+    await confirmAction(
       t('teamAccounts.relayName.confirm', { department: account.department_display_path, login: account.relay_username }),
       t('teamAccounts.relayName.sync'),
-      { confirmButtonText: t('teamAccounts.confirm'), cancelButtonText: t('teamAccounts.cancel') },
+      false,
     )
   } catch {
-    syncingName.value = false
+    if (current()) syncingName.value = false
     return
   }
   try {
@@ -439,12 +514,14 @@ async function syncRelayName() {
     const status = (error as { response?: { status?: number } })?.response?.status
     ElMessage.error(t(status === 409 ? 'teamAccounts.relayName.conflict' : 'teamAccounts.relayName.failed'))
   } finally {
-    syncingName.value = false
+    if (current()) syncingName.value = false
   }
 }
 
 async function addManager() {
-  if (props.accountId == null) return
+  const current = ownOperation(true)
+  const accountID = props.accountId
+  if (accountID == null || !current()) return
   if (!canAddManager.value) {
     managerError.value = t('teamAccounts.managers.userIdRequired')
     return
@@ -452,48 +529,51 @@ async function addManager() {
   managerAdding.value = true
   managerError.value = ''
   try {
-    const response = await api.value.addManager(props.accountId, managerUserID.value as number)
+    const response = await api.value.addManager(accountID, managerUserID.value as number)
+    if (!current()) return
     managerUserID.value = null
     const added = response.data.data?.added ?? true
     ElMessage.success(added ? t('teamAccounts.managers.added') : t('teamAccounts.managers.already'))
-    await loadDetail(props.accountId)
-    await loadEvents(props.accountId)
+    await loadDetail(accountID)
+    if (!current()) return
+    await loadEvents(accountID)
   } catch (error: unknown) {
+    if (!current()) return
     managerError.value = teamAccountErrorMessage(error, t('teamAccounts.managers.addFailed'))
   } finally {
-    managerAdding.value = false
+    if (current()) managerAdding.value = false
   }
 }
 
 async function removeManager(userID: number, username: string) {
-  if (props.accountId == null) return
+  const current = ownOperation(true)
+  const accountID = props.accountId
+  if (accountID == null || !current()) return
   try {
-    await ElMessageBox.confirm(
+    await confirmAction(
       t('teamAccounts.managers.removeConfirm', { username }),
       t('teamAccounts.managers.removeTitle'),
-      {
-        type: 'warning',
-        confirmButtonText: t('teamAccounts.confirm'),
-        cancelButtonText: t('teamAccounts.cancel'),
-      },
     )
   } catch {
     return
   }
   try {
-    if (!stillOpen()) return
-    await api.value.removeManager(props.accountId, userID)
+    if (!current()) return
+    await api.value.removeManager(accountID, userID)
+    if (!current()) return
     ElMessage.success(t('teamAccounts.managers.removed'))
-    await loadDetail(props.accountId)
-    await loadEvents(props.accountId)
+    await loadDetail(accountID)
+    if (!current()) return
+    await loadEvents(accountID)
   } catch (error: unknown) {
+    if (!current()) return
     ElMessage.error(teamAccountErrorMessage(error, t('teamAccounts.managers.removeFailed')))
   }
 }
 
 function requestTransfer() {
   const current = summary.value
-  if (!current) return
+  if (!current || !stillOpen() || !isOwner.value) return
   emit('transfer-requested', current)
 }
 </script>
@@ -686,6 +766,7 @@ function requestTransfer() {
                 data-testid="team-account-manager-user-id"
                 class="mt-1"
                 :disabled="managerAdding"
+                :is-current="stillOpen"
                 :mode="props.surface === 'admin' ? 'admin' : 'account'"
                 :account-id="props.accountId"
               />

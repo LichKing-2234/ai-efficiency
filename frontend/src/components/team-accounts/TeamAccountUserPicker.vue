@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { listAdminUsers } from '@/api/adminUsers'
 import { listAdminTeamAccountUserOptions, listTeamAccountUserOptions } from '@/api/teamAccounts'
 import { useI18n } from '@/i18n'
@@ -16,6 +16,7 @@ const props = withDefaults(defineProps<{
   departmentId?: string
   mode?: 'admin' | 'account'
   accountId?: number | null
+  isCurrent?: () => boolean
   purpose?: 'manager' | 'transfer'
 }>(), {
   placeholder: '',
@@ -68,12 +69,21 @@ function label(user: AdminUser) {
 }
 
 let searchSeq = 0
+let disposed = false
+function current() {
+  return !disposed && (props.isCurrent?.() ?? true)
+}
+onScopeDispose(() => {
+  disposed = true
+  if (debounceTimer) clearTimeout(debounceTimer)
+})
 
 async function search(keyword: string) {
+  if (!current()) return
   const seq = ++searchSeq
   loading.value = true
   const apply = (items: AdminUser[]) => {
-    if (seq !== searchSeq) return
+    if (seq !== searchSeq || !current()) return
     users.value = items
     activeIndex.value = 0
   }
@@ -102,7 +112,7 @@ async function search(keyword: string) {
   } catch {
     apply([])
   } finally {
-    if (seq === searchSeq) loading.value = false
+    if (seq === searchSeq && current()) loading.value = false
   }
 }
 
@@ -123,10 +133,11 @@ watch(
 )
 
 async function hydrateSelection() {
-  if (props.modelValue === null) return
+  if (props.modelValue === null || !current()) return
   if (props.mode === 'account' && props.accountId) {
     try {
       const response = await listAdminTeamAccountUserOptions(props.accountId, '')
+      if (!current()) return
       const match = (response.data.data?.items ?? []).find((item: { id: number; username: string; email: string }) => item.id === props.modelValue)
       if (match) {
         rememberUser({ ...match, role: 'user', auth_source: '', relay_auth_password: '' } as AdminUser)
@@ -139,6 +150,7 @@ async function hydrateSelection() {
   try {
     for (let page = 1; page <= 10; page += 1) {
       const response = await listAdminUsers({ page, page_size: 100 })
+      if (!current()) return
       const items = response.data.data?.items ?? []
       const match = items.find((user) => user.id === props.modelValue)
       if (match) {

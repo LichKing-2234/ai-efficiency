@@ -1,10 +1,28 @@
-import { onScopeDispose, ref } from 'vue'
+import { inject, onScopeDispose, provide, ref, type InjectionKey } from 'vue'
 import { onBrowserSessionTransition, readBrowserSession } from '@/auth/browserSession'
 import { useAuthStore } from '@/stores/auth'
 
+type TeamSession = ReturnType<typeof createTeamSession>
+const teamSession: InjectionKey<TeamSession> = Symbol('team session')
+export const onTeamAccountsEmpty: InjectionKey<() => void> = Symbol('no managed accounts')
+
+// One route owns the identity check. A child detecting a storage mismatch
+// before the browser event must invalidate the overview as well as the cards.
+export function useTeamSession(): TeamSession {
+  const parent = inject(teamSession, null)
+  if (!parent) {
+    const session = createTeamSession()
+    provide(teamSession, session)
+    return session
+  }
+  let disposed = false
+  onScopeDispose(() => { disposed = true })
+  return { ...parent, current: expected => !disposed && parent.current(expected) }
+}
+
 // Storage can change before its event is delivered. Check it again at each
 // response boundary, and accept only rotations observed by this tab.
-export function useTeamSession() {
+function createTeamSession() {
   const auth = useAuthStore()
   let session = readBrowserSession()
   const generation = ref<number | null>(session.generation)

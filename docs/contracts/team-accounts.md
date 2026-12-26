@@ -168,12 +168,24 @@ current browser session. A replacement clears the previous view and repeats
 access discovery. Logout or expiry clears it without loading a new list.
 A local token rotation keeps the same session. When another tab changes the
 stored credentials, the team route reloads through the identity guard.
-Pending reads check the stored session again before displaying results.
+The overview and its children share the identity check. A storage event,
+window focus, an action or a response can expose a mismatch. The first such
+check invalidates the team view. A closed or invalidated dialog dismisses
+only its own confirmation. An abandoned write is never replayed. Its late
+result cannot display a message or trigger further reads.
 
 A transient list refresh failure keeps the current session's cards. A denied
-list clears them. An account removed from a successful refresh or denied on
-detail read loses its card and open dialog. Late responses cannot restore a
-previous list or replace newer counts.
+list clears them. Membership denial or the account detail response
+`404 team account not found` removes that account, its count and its dialogs.
+A list requested before that denial cannot restore it. A later authorized
+refresh can. Ownership or status changes invalidate the affected dialogs
+even when the account stays visible to a manager. A confirmed non-representative
+with no remaining managed accounts loses the department tab and returns to
+Pool Overview. A representative can still use an empty account section.
+
+Card counts and the open dialog use the same account detail read order.
+A later successful read or access denial takes precedence over an earlier
+response, whether the read came from a list refresh or an open dialog.
 
 ## Boundaries
 
