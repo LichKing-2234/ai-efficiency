@@ -371,8 +371,10 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     # Reconcile the entire ancestor chain at each exact point.
     d = state["signals"]
     panel = d["panel"]
+    owned = {n for n, flag in zip(sequences["members"], panel["rows"] if panel else ()) if flag}
     text = {node: row[2] for node, row in readings.items()}
     descendants = {}
+    leaf = None
     positive, missed = {}, {}
     for i, detail in enumerate(d["details"]):
         # Only replay JS Number operations for sampling. Strict layout
@@ -402,6 +404,29 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         # null wheel on a shown positive box is a miss at the floored
         # point, including when a child or a fragment also sampled it.
         target = tree.scroller if tree else None
+        node = tree.popup if tree else next((i for i in sequences["members"] if i in owned), None)
+        if not tree and panel["port"]:
+            # The source contains the owned popup, possibly as itself.
+            # Only that first member can lack the port on its own chain.
+            bare = (owned & chains.keys()) - ports["panel"]
+            if bare:
+                require(panel["fallback"] != "popup" and bare == {node}
+                        and d["details"][node][1] == "listbox"
+                        and client_matches(d["details"][node], panel["port"]), "unbound-member-list")
+                target = node
+                descendants[node] = (owned - {node}) | ports["panel"]
+                for child in descendants[node]:
+                    earlier.setdefault(child, set()).add(node)
+        if panel["fallback"] == "popup":
+            # contains() includes the popup itself. Even without a menu
+            # a leaf's sole owned member can only be that same element.
+            leaf = node
+            if node in chains:
+                detail = d["details"][node]
+                # A title inherited from a descendant proves a child.
+                require(detail[1] == "listbox" and detail[2] == detail[3], TREE_ERROR)
+            if not panel["port"]:
+                target = node
         if panel["wheel"] is not None:
             point = tuple(panel["wheel"])
             require(len(point) == 2 and all(type(x) is int and 0 <= x < state[k]
@@ -419,7 +444,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             if target is not None:
                 # A shown scroller in the named or hint query would have a box.
                 require((centre(state, target) == point if target in chains else
-                         not named_box(tree.names.get(target)) and target not in readings), HIT_ERROR)
+                         tree and not named_box(tree.names.get(target)) and target not in readings), HIT_ERROR)
                 positive.setdefault(target, set()).add(point)
         elif (point := centre(state, target)) is not None:
             missed[target].add(point)
@@ -432,7 +457,6 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     trim = "\t\n\v\f\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" + "".join(map(chr, range(8192, 8203)))
     require(all(s == s.strip(trim) for s in (*text.values(), state["label"], state["errorText"],
                 state["pager"], *state["rows"]) if s is not None), "conflicting-directory-text")
-    owned = {n for n, flag in zip(sequences["members"], panel["rows"] if panel else ()) if flag}
     outside = set(sequences["members"]) - owned
     siblings = {n for n in (wrapper, peer) if n is not None}
     if direct & siblings:
@@ -507,7 +531,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     def possible(a, b):
         # Necessary conditions for a to contain b. No converse from
         # equal style, equal rectangles, shared captions or a missed hit.
-        if (a == b or precedes(b, a) or a in descendants.get(b, ())
+        if (a == b or a == leaf and b in chains or precedes(b, a) or a in descendants.get(b, ())
                 or tree and a in tree.rank and b in tree.rank and not tree.contains(a, b)):
             return False
         if (a in text and b in text and text[b] not in text[a]
@@ -778,10 +802,15 @@ def directory_rows(state, controls, require):
                 require(wrapper is not None and all(members[n][3] is None or members[n][3] > wrapper
                                                     for n in subtree), "wrong-directory-member-order")
         port = panel["port"]
-        require((port is None or panel["owned"] and port[6] in SCROLL_Y
+        # Only the original fallback starting at the popup can skip
+        # the selected scroller. Null alone never proves a miss.
+        require("fallback" in panel and (panel["fallback"] is None or
+                panel["owned"] and panel["fallback"] in ("child", "popup"))
+                and (port is None or panel["owned"] and port[6] in SCROLL_Y
                  and (port[0] == "panel" or port[0] == "list" and list_dimensions(port, value["list"])))
-                and (panel["wheel"] is None or port is not None
-                     or panel["owned"] and (not subtree or value["list"] is not None)),
+                and (port is not None or panel["fallback"] != "child"
+                     and (panel["wheel"] is None or panel["fallback"] == "popup"))
+                and (panel["fallback"] != "popup" or len(subtree) <= 1),
                 "wrong-directory-panel")
     for n, (name, shown, _, index) in enumerate(members):
         require(name.startswith(prefix), "wrong-directory-members")
@@ -1048,19 +1077,20 @@ class ListRead:
         if node is None:
             return
         port = d["panel"]["port"]
-        if port is None and d["panel"]["wheel"] is not None:
-            # clips(popup.firstElementChild ?? popup) cannot visit the
-            # popup itself when it has no element children.
+        leaf = d["panel"]["fallback"] == "popup"
+        if leaf:
             check(node != wrapper and self.end[node] == self.rank[node]+1)
-            return node
+            if not port:
+                # It skipped exactly the popup, not any outer scroller.
+                # tree_hits checks even a null wheel on this same box.
+                return node
         if port:
             same = port[0] == "list"
             scope = ports[port[0]]
             tail = self.tails.get(port[0])
         possible = []
         while node != wrapper:
-            if port or self.end[self.popup] > self.rank[self.popup]+1:
-                self.search.add(node)
+            self.search.add(node)
             parent, direct = self.parent[node]
             children = shared.get(node)
             outer = chains.get(node, shared.get(parent) if direct else None)
@@ -1076,7 +1106,8 @@ class ListRead:
             if port:
                 # The scroller's own box lacks its port. All and only
                 # its proper boxed descendants see the same layer.
-                if (same == (node == self.first) and (not tail or outer is None or outer == tail[1:])
+                if (not (leaf and node == self.popup) and same == (node == self.first)
+                        and (not tail or outer is None or outer == tail[1:])
                         and scope == {i for i in chains if i != node and self.contains(node, i)}
                         and (children is None or children[:1] == [port])
                         and (layer is None or layer == port)):
@@ -1350,6 +1381,10 @@ def check_tree(state, controls, assigned, ordered, sequences, readings, require,
     chains = {i: detail[9][1] for i, (_, _, detail) in enumerate(controls)}
     boxes = chains.keys()
     ports = {kind: {i for i in boxes if any(c[0] == kind for c in chains[i])} for kind in ("list", "panel")}
+    panel = d["panel"]
+    if panel and panel["port"]:
+        # Visiting any boxed descendant already cached the source.
+        require(bool(ports[panel["port"][0]]) == (panel["fallback"] is None), "wrong-directory-panel")
     messages, alerts = sequences["messages"], sequences["alerts"]
     wrapper, peer, siblings, children, earlier = picker_bounds(
         state, controls, ordered, ports["panel"], sequences, readings, require, tree)
@@ -1523,7 +1558,8 @@ def scroll_owners(value, key, raw, ports, require, *, index=None):
         # A list can contain the selector, or just its popup. Both
         # memberships are checked against the same local references.
         # Never credit department travel to a member.
-        require(listing or owners == (["panel"] if panel and panel["port"] else []), "unbound-member-list")
+        # tree_hits checks the unlisted source against the owned rows.
+        # The source itself gets no travel on its own axis.
         return [k for k in owners if k == "panel"]
     return owners
 

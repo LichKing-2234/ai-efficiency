@@ -53,7 +53,7 @@ def geometry(box, slot=None, *, clips=None, probes=None):
 def panel(expanded, count):
     return dict(id="input-panel", owned=True, expanded="true" if expanded else "false",
                 filter="", selection="", selected=[], focus="body", port=None, rows=[True]*count,
-                point=None, wheel=None, prefix=False)
+                point=None, wheel=None, fallback=None, prefix=False)
 
 
 def member_frame(s, frame, *, shown=True, hit=True, disabled=False, marker=""):
@@ -450,6 +450,43 @@ def menu_owner(frame, key, *, notice=None, owner="mid", other=()):
         parents.append((owner, "menu"))
     list_tree(frame, parents + [("list", owner), *other, (0, None), ("popup", 0),
                                 (1, "popup"), (2, "popup")], owner=owner)
+
+
+def empty_popup(frame, *, listed=False, height=100, hit=True, wheel=True, child=False,
+                scroll=True, outer="auto", boxed=True):
+    """A selector with no members. The optional plain child is outside every box query."""
+    d = frame["signals"]
+    wrapper = frame["boxes"][0][0]
+    h = 110 if listed else 32
+    d.update(list=[0, 0, 160, 160, h, h, "listbox"],
+             list_owner=[wrapper if listed else ui.PICKER+"menu", "DIV"])
+    messages = [([wrapper, True, "", 0], "DIV", False)]
+    popup = 1 if boxed else "popup"
+    above = not scroll and outer in ("auto", "scroll", "overlay")
+    clip = ["list" if listed else "panel" if above else "clip", "10", "90", 160, 110,
+            outer, outer, [0, 0, 160, 110] if listed or above else None]
+    if boxed:
+        messages.append((hint_node(frame, "caption", "", role="listbox"), "DIV", listed))
+        box = frame["boxes"][1]
+        box[2:] = [10, 90, 160, height]
+        frame["surfaces"][1][2] = hit
+        d["details"][1][5:] = [160, 160, height, height, geometry(box, clips=[deepcopy(clip)])]
+    hint_queries(frame, messages=messages)
+    if listed:
+        list_tree(frame, [("menu", None), (0, "menu"), ("list", 0), (popup, "list")], owner=0, popup=popup)
+    else:
+        list_tree(frame, [("menu", None), ("list", "menu"), (0, "menu"), (popup, 0)], popup=popup, gaps=(popup,))
+    panel = d["panel"]
+    if scroll or above:
+        if scroll or not boxed:
+            panel["fallback"] = "child" if child else "popup"
+        if above:
+            panel["port"] = clip
+        elif child:
+            panel["port"] = ["panel", "10", "90", 160, height, "auto", "auto", [0, 0, 160, height]]
+        if wheel:
+            panel["wheel"] = [90, 145 if above else 90+height//2]
+    return panel
 
 
 def anonymous_popup(frame, *, shared=False, gap=False, extra=0, inset=0):
@@ -995,6 +1032,165 @@ class Business(unit.Offline):
                 d["panel"]["wheel"] = [f["width"], 140]
                 self.assert_reading(f, conflict=True)
 
+    def test_empty_popup_wheel_is_checked_at_the_actual_fallback_origin(self):
+        # The unrounded surface and the input point can straddle a thin cover.
+        for listed, (height, hit, wheel) in product((False, True), (
+                (100, True, True), (100, False, False), (101, True, False), (101, False, True),
+                (100, True, False), (100, False, True))):
+            with self.subTest(listed=listed, height=height, hit=hit, wheel=wheel):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                p = empty_popup(f, listed=listed, height=height, hit=hit, wheel=wheel)
+                self.assertEqual((p["fallback"], p["port"]), ("popup", None))
+                conflict = height == 100 and hit != wheel
+                self.assert_reading(f, conflict=conflict)
+                s.reanchor()
+                if conflict:
+                    for check in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-hit"):
+                            check()
+                else:
+                    self.assertEqual(s.check()["states"], 4)
+                    self.assertFalse(read(s)["unproven"])
+
+    def test_first_vertical_clip_cannot_disappear_in_a_gap_or_on_the_list(self):
+        for listed, outer in product((False, True), ("auto", "scroll", "overlay", "hidden")):
+            with self.subTest(listed=listed, outer=outer):
+                _, frames = controlled_stream(48)
+                f = frames["issued"]
+                p = empty_popup(f, listed=listed, scroll=False, outer=outer)
+                self.assert_reading(f)
+                if outer != "hidden":
+                    self.assertEqual(p["port"][0], "list" if listed else "panel")
+                    p["fallback"] = "child"  # Already cached by the measured popup.
+                    self.assert_reading(f, conflict=True)
+                p.update(fallback=None, port=None, wheel=None)
+                self.assert_reading(f, conflict=outer != "hidden")
+                if not listed and outer == "auto":
+                    # The outer clip could instead be the excluded wrapper
+                    # itself when its client area fits. The gap proves no style.
+                    f["signals"]["details"][1][9][1] = [
+                        ["clip", "10", "20", 160, 32, "auto", "auto", None]]
+                    f["signals"]["details"][1][9][2] = []
+                    f["surfaces"][1][2] = False
+                    self.assert_reading(f)
+
+    def test_fallback_from_unlisted_child_must_read_the_source(self):
+        for listed, boxed in product((False, True), repeat=2):
+            with self.subTest(listed=listed, boxed=boxed):
+                _, frames = controlled_stream(48)
+                f = frames["issued"]
+                p = empty_popup(f, listed=listed, child=True, boxed=boxed, hit=False, wheel=False)
+                self.assert_reading(f)
+                self.assertEqual(p["fallback"], "child")
+                p["fallback"] = None
+                self.assert_reading(f, conflict=True)
+                p.update(fallback="child", port=None)
+                self.assert_reading(f, conflict=True)
+                p["fallback"] = "popup"
+                self.assert_reading(f)
+                if boxed:
+                    # No reference-table descendant, but the title query
+                    # proves a child. A title on the popup itself does not.
+                    wrapper, popup = f["signals"]["details"]
+                    wrapper[3] = popup[3] = ""
+                    self.assert_reading(f, conflict=True)
+                    popup[2] = ""
+                    self.assert_reading(f)
+                for invalid in (False, 0, "other"):
+                    p["fallback"] = invalid
+                    self.assert_reading(f, conflict=True)
+                del p["fallback"]
+                self.assert_reading(f, conflict=True)
+
+    def test_unboxed_leaf_may_start_a_read_of_an_outer_port(self):
+        for listed, child in product((False, True), repeat=2):
+            with self.subTest(listed=listed, child=child):
+                _, frames = controlled_stream(48)
+                f = frames["issued"]
+                p = empty_popup(f, listed=listed, child=child, boxed=False, scroll=False)
+                self.assertEqual(p["fallback"], "child" if child else "popup")
+                self.assert_reading(f)
+                p["fallback"] = None
+                self.assert_reading(f, conflict=True)
+
+    def test_leaf_can_itself_be_the_only_owned_member_without_a_department_list(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        d = f["signals"]
+        name = ui.APPROVER+"option-one"
+        row = hint_node(f, name, "", role="listbox")
+        box = f["boxes"][1]
+        box[2:] = [10, 90, 160, 100]
+        detail = d["details"][1]
+        detail[5:] = [160, 160, 100, 100, geometry(box)]
+        # The unboxed namesake is outside the popup. It cannot stand
+        # in for the boxed occurrence, or prove another child.
+        d["members"] = [row, [name, False, "", None]]
+        f.update(choices=[""], fullChoices=["", ""])
+        p = d["panel"]
+        p.update(fallback="popup", rows=[True, False], wheel=[90, 140])
+        self.assert_reading(f)
+        p["wheel"] = None
+        self.assert_reading(f, conflict=True)
+        f["surfaces"][1][2] = False
+        self.assert_reading(f)
+        detail[1] = "option"
+        self.assert_reading(f, conflict=True)
+        p["fallback"] = None  # A non-scrolling popup may contain the option.
+        self.assert_reading(f)
+
+    def test_source_named_as_a_member_does_not_clip_itself_or_lend_itself_travel(self):
+        # The first element child has a title but no box in the queries.
+        # A second, hidden member can follow the popup in the owned subtree.
+        s, frames = controlled_stream(48)
+        f = frames["issued"]
+        d = f["signals"]
+        name = ui.APPROVER+"option-a"
+        row = hint_node(f, name, "", role="listbox")
+        f["boxes"][1][2:] = [10, 90, 160, 100]
+        wrapper, popup = d["details"]
+        wrapper[3] = popup[3] = ""
+        popup[5:] = [160, 160, 100, 120, geometry(f["boxes"][1])]
+        d["members"] = [row, [name, False, "", None]]
+        f.update(choices=[""], fullChoices=["", ""])
+        p = d["panel"]
+        port = ["panel", "10", "90", 160, 100, "auto", "auto", [0, 0, 160, 120]]
+        p.update(fallback="child", port=port, rows=[True, True], wheel=[90, 140])
+        self.assert_reading(f)
+        self.assertEqual(ui.scroll_owners(d, name, popup[9][1], {}, require, index=1), [])
+        s.reanchor()
+        self.assertEqual(s.check()["states"], 4)
+        self.assertFalse(read(s)["unproven"])
+        for item, key, value in ((p, "wheel", None), (p, "fallback", None),
+                                 (port, 3, 159), (popup, 1, "option")):
+            with self.subTest(key=key):
+                saved = item[key]
+                item[key] = value
+                self.assert_reading(f, conflict=True)
+                item[key] = saved
+        d["members"].reverse()  # An owned descendant cannot precede this source.
+        self.assert_reading(f, conflict=True)
+
+    def test_leaf_floor_can_coincide_with_one_fragment_but_not_the_surface(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        p = empty_popup(f, height=101)
+        box = f["boxes"][1]
+        box[4] = 156
+        clip = ["clip", "10", "92", 104, 64, "auto", "auto", None]
+        detail = f["signals"]["details"][1]
+        detail[5:7] = [156, 156]
+        detail[9] = geometry(box, clips=[clip])
+        points = list(ui.sampled_points(f, detail))
+        self.assertEqual((points[0], points[-1]), ((88, 140.5), (88, 140)))
+        p["wheel"] = [88, 140]
+        self.assert_reading(f)
+        p["wheel"] = None
+        self.assert_reading(f, conflict=True)
+        detail[9][2][-1] = False
+        self.assert_reading(f)
+
     def test_first_diagnostic_and_scroll_target_reconcile_from_originals(self):
         wrong = ("diagnostic-late", "diagnostic-swap", "shared-missing", "split-missing",
                  "wheel-offset", "wheel-absent")
@@ -1208,7 +1404,7 @@ class Business(unit.Offline):
             del group[1:3]
         f.update(selected="", choices=[], fullChoices=[])
         d["members"] = []
-        d["panel"].update(port=None, rows=[])
+        d["panel"].update(port=None, rows=[], fallback="popup")
         hint_queries(f, messages=[([name, True, "", i], "DIV", False)
                                   for i, (name, *_) in enumerate(f["boxes"])])
         list_tree(f, [("menu", None), ("list", "menu"), (0, "menu"), (1, 0)], popup=1)
@@ -1216,6 +1412,8 @@ class Business(unit.Offline):
         d["panel"]["wheel"] = [90, 141]
         self.assert_reading(f, conflict=True)
         d["panel"]["wheel"] = None
+        self.assert_reading(f, conflict=True)
+        d["panel"]["fallback"] = None
         self.assert_reading(f)
 
     def test_popup_can_itself_be_the_list_without_lending_travel_to_members(self):

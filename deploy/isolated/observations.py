@@ -334,7 +334,7 @@ def signals(state):
     require(type(empty) is list and all(type(i) is int for i in empty), "wrong-directory-empty")
     panel = value["panel"]
     if panel is not None:
-        fields(panel, "id owned expanded filter selection selected focus port rows point wheel prefix")
+        fields(panel, "id owned expanded filter selection selected focus port fallback rows point wheel prefix")
         for position in (panel["point"], panel["wheel"]):
             require(position is None or type(position) is list and len(position) == 2
                     and all(type(i) is int and 0 <= i < state[k]

@@ -15,8 +15,9 @@ from delivery.journal import locked
 from delivery.local_acceptance import LocalProgress
 from isolated import actions, business, directory, evidence, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
-                                             controlled_reply, definition, failure_frames, geometry, inspected_frames, loading_frame,
-                                             member, member_frame, move_target, notice, shared_read, synthetic_entry)
+                                             controlled_reply, definition, empty_popup, failure_frames, geometry,
+                                             inspected_frames, loading_frame, member, member_frame, move_target, notice,
+                                             shared_read, synthetic_entry)
 
 
 def activation(issue):
@@ -610,14 +611,16 @@ class Reopen(unit.Offline):
                   "list-owner": "list", "list-tag": "list", "list-width": "list", "popup-direct": "list",
                   "diagnostic-late": "list", "diagnostic-swap": "list", "shared-missing": "list",
                   "split-missing": "list", "wheel-offset": "hit", "wheel-absent": "hit",
-                  "owner-missing": "list", "port-direct": "list", "port-shared": "list"}
+                  "owner-missing": "list", "port-direct": "list", "port-shared": "list",
+                  "leaf-deleted": "hit", "leaf-skip": "list"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
                       "paging-apart", "literal-next", "menu-option", "menu-listed", "menu-unboxed", "menu-nearer",
                       "list-named", "list-region", "list-earlier", "list-indirect", "list-only", "list-wide",
                       "popup-inner", "popup-earlier", "diagnostic-first", "diagnostic-other", "shared-live",
-                      "split-live", "wheel-covered", "scroll-inner", "owner-spare", "port-gap", "port-border")
+                      "split-live", "wheel-covered", "scroll-inner", "owner-spare", "port-gap", "port-border",
+                      "leaf-hit", "leaf-covered", "leaf-fractional", "leaf-child")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
@@ -649,7 +652,14 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue in shared or issue in compatible:
+                        if issue.startswith("leaf-"):
+                            p = empty_popup(frames["issued"], listed=issue not in ("leaf-deleted", "leaf-hit"),
+                                            height=101 if issue == "leaf-fractional" else 100,
+                                            hit=issue not in ("leaf-covered", "leaf-child"),
+                                            wheel=issue == "leaf-hit", child=issue == "leaf-child")
+                            if issue == "leaf-skip":
+                                p["fallback"] = None
+                        elif issue in shared or issue in compatible:
                             shared_read(s, anchor, issue)
                         elif issue in relations or issue in ("external", "unboxed-pair"):
                             signals = anchor["signals"]
