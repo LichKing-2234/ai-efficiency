@@ -90,8 +90,9 @@ func (h *UserUsageHandler) Stats(c *gin.Context) {
 		return
 	}
 	response, err := h.service.Stats(c.Request.Context(), personalusage.Request{
-		UserID: userContext.UserID,
-		Params: params,
+		PreferPrevious: c.Query("prefer_previous") == "true",
+		UserID:         userContext.UserID,
+		Params:         params,
 	})
 	if err != nil {
 		writeUserUsageError(c, "get usage stats", err)

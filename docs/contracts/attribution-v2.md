@@ -4,13 +4,11 @@ This contract describes the current production `formal_v2` path for associating
 Codex Token with committed code. Read it before changing reporting enrollment,
 managed Git hooks, local claim scanning, compact checkpoints, claim ingest,
 Request reconciliation, hot-detail retention, usage pools, commit lineage, or
-Activity/readiness aggregation.
+reporting readiness.
 
 Repository identity follows the [repository binding](./repository-binding.md)
 contract. Relay access and identity follow
-[relay user access](./relay-user-access.md). Activity denominator semantics
-reuse [usage and quota](./usage-and-quota.md), while its collection controls
-follow [collection navigation](./collection-navigation.md).
+[relay user access](./relay-user-access.md).
 
 ## Scope and Ownership
 
@@ -25,14 +23,14 @@ Relay identity          -> provider and upstream usage owner
 Local workspace evidence -> repository, workspace, checkpoint, commit trigger
 Commit proof             -> structured mutation replayed against Git content
 Attribution accounting   -> hot claim, reconciliation, long-lived usage pool
-Usage aggregation        -> Activity projection and Usage-backed ratio
+Reporting readiness      -> latest formal acceptance for the current user
 ```
 
 These layers exchange minimized identities and validated facts. No layer may
 infer another layer's authority from time, cwd, path similarity, model, Token
 similarity, branch name, or UI state.
 
-`formal_v2` is the only epoch consumed by current Activity and readiness.
+`formal_v2` is the only epoch consumed by reporting readiness.
 `shadow_v2` remains isolated non-formal data. The server owns one protocol
 contract containing `ledger_epoch`, `v1_write_policy`, and
 `minimum_cli_version`; contradictory combinations fail router startup and fail
@@ -106,8 +104,8 @@ Each claim group selects exactly one Token source:
   optional local calibration envelope. Relay usage is the accounting truth.
 - `codex_local` carries bounded requested-model/15-minute usage aggregates from
   trusted Responses WebSocket transport and successful sampling evidence. It
-  carries no Request ID or calibration and is suitable for committed-code
-  Activity, not billing or security audit.
+  carries no Request ID or calibration. Its use is limited to committed-code
+  attribution and excludes billing and security audits.
 
 A turn containing both sources is `mixed_token_sources` and remains local.
 Transport connection IDs, generic request IDs, upstream response IDs, raw
@@ -263,29 +261,13 @@ The conservation behavior is current, while transaction ownership remains
 distributed across implemented callers. No caller may assume every transition
 is already owned by one module.
 
-## Activity and Readiness
+## Reporting Readiness
 
-Activity aggregates long-lived `formal_v2` pools in PostgreSQL and counts each
-pool once for scope totals. Every read revalidates personal/member/team scope
-and current provider configuration. Shadow pools, provider-zero migration rows,
-inherited-only relations, and hot claims cannot become formal Activity truth.
-
-Repository ranking uses direct Token; shared participation is separate and
-non-additive. PR ranking uses involved Token and overlap state. Daily buckets
-use the authoritative usage time converted to the requested IANA timezone, not
-commit time. Product DTOs exclude Request IDs and hot-detail state.
-
-The code-Token ratio uses formal committed Token over complete fresh Usage Token
-for the exact scope, provider set, range, and timezone. Personal/member
-denominators are overflow-checked sums of selected-window Usage trend points,
-never cumulative stats. The numerator is clamped to fully elapsed 15-minute
-pools at Usage `as_of`.
-
-Missing/stale/partial/contradictory Usage, provider mismatch, negative/overflow,
-or coverage gaps make only the ratio unavailable or lower-bound. They do not
-hide committed totals, trend, Repository/PR projections, or readiness. Provider
-switching likewise preserves historical formal Activity while making a ratio
-unavailable when exact provider coverage no longer matches.
+When enabled, `GET /api/v1/attribution/status` checks the signed-in user's
+installation state. For an enabled installation the ledger finds the latest
+`created_at` of a `formal_v2` pool for this user with a positive Relay provider
+ID and at least one `direct` or `shared` commit relation. A failed lookup
+returns a retryable 503 without a fabricated state.
 
 Reporting readiness becomes `active` only after a formal direct/shared pool.
 It never activates from an installation alone, an uncommitted claim, shadow/v1
@@ -308,6 +290,11 @@ not metric labels or normal product fields.
 
 ## Retired and Compatibility Boundaries
 
+AI Coding Activity pages, the setup guide and `/api/v1/activity/*` reads have
+been removed. Old bookmarks redirect to personal usage and discard the old
+query and fragment. Reporter enrollment, authenticated status, checkpoints,
+claim ingest, reconciliation, and pool retention continue independently.
+
 The v1 usage-bucket/revision schema and routes, AE OTLP ingest/authentication,
 legacy `aeo_*` issuance/acceptance, and installation OTLP/OTel columns are
 absent. CLI compatibility code may recognize and strictly scrub an exact
@@ -318,7 +305,7 @@ Developer-visible platform sessions, session lifecycle commands, and the local
 proxy data plane are retired. Formal v2 uses compact checkpoints and does not
 consume legacy `tool_usage_events`. The older user-authenticated checkpoint and
 tool-usage path remains only for non-v2 compatibility, including current
-non-Codex collectors; it cannot feed formal Codex Activity pools.
+non-Codex collectors; it cannot feed formal Codex attribution pools.
 
 The current implementation parses local Codex evidence directly. It does not
 consume LoongSuite output, use resident listeners/timers, materialize

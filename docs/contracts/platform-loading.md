@@ -104,6 +104,18 @@ seconds to collect the result. A completed pending result can be collected
 for up to 20 seconds, including when Redis is unavailable. Successful values
 use the ordinary freshness contract. Errors are never written to Redis.
 
+A successful all-time refresh also stores only the average duration and its
+completion time for 24 hours under the same identity and version key with
+an `:average` suffix. Cache hits, previews and failed refreshes never renew
+that lifetime. During an authenticated refresh the service can reuse the
+average in an eligible full entry, including entries from before the upgrade,
+or read the compact entry. It rejects expired or future previews. Neither
+the preview nor its lifetime changes the five-minute fresh window or the
+one-hour error fallback. The first `prefer_previous=true` check can return
+as soon as a preview is ready. Later checks wait for the same job with the
+usual six-second bound. Login failures and mismatched Relay IDs cannot
+publish a preview.
+
 A cache may be fresh-only or may define a soft and hard freshness window. A
 stale value is returned only when its owning contract permits stale-if-error,
 the authoritative refresh fails with an eligible transient error, and the hard

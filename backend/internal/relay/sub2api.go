@@ -4584,16 +4584,22 @@ func (s *sub2apiRelay) usageLogin(ctx context.Context, login, password string) (
 }
 
 // ReadUserUsageStats reads only the stats projection, on its own budget.
-func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password string) (*UserUsageDashboardStats, error) {
+func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, request UserUsageStatsRequest) (*UserUsageDashboardStats, error) {
 	statsCtx, cancel := context.WithTimeout(ctx, UserUsageStatsTimeout)
 	defer cancel()
 	client := s.statsClient
 	if client == nil {
 		client = s.client
 	}
-	token, _, err := s.usageLogin(statsCtx, login, password)
+	token, user, err := s.usageLogin(statsCtx, request.Login, request.Password)
 	if err != nil {
 		return nil, fmt.Errorf("relay: login for usage stats: %w", err)
+	}
+	if user == nil || request.RelayUserID <= 0 || user.ID != request.RelayUserID {
+		return nil, ErrUsageOriginIdentityMismatch
+	}
+	if request.OnAuthenticated != nil {
+		request.OnAuthenticated()
 	}
 	return s.getUserUsageDashboardStatsWithClient(statsCtx, client, token)
 }

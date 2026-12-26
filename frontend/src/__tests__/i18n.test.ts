@@ -250,8 +250,8 @@ describe('i18n locale loading', () => {
       ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2271)
-    expect(chineseKeys).toHaveLength(2271)
+    expect(englishKeys).toHaveLength(2243)
+    expect(chineseKeys).toHaveLength(2243)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
     expect(englishKeys).toContain('usageDashboard.statsPending')
@@ -288,10 +288,9 @@ describe('i18n locale loading', () => {
     expect(chineseKeys).toContain('user.groupPausedTitle')
     expect(englishKeys).toContain('user.groupNotAvailable')
     expect(chineseKeys).toContain('user.groupNotAvailable')
-    expect(englishKeys).toContain('activity.title')
+    expect(englishKeys.some((key) => key === 'nav.activity' || key.startsWith('activity.'))).toBe(false)
     expect(englishKeys).toContain('pagination.range')
     expect(englishKeys).toContain('pagination.pageOf')
-    expect(englishKeys).toContain('activity.teamsTitle')
     expect(englishKeys).toContain('directoryOffboarding.effectNotice')
     expect(englishKeys).toContain('relayPlanning.confirmPlan')
     expect(englishKeys).toContain('relayPlanning.stalePlan')
