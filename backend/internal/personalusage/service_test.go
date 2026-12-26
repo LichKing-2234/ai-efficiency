@@ -19,6 +19,7 @@ type originProviderStub struct {
 	mu        sync.Mutex
 	requests  []relay.UserUsageOriginRequest
 	statsRead int
+	statsGate <-chan struct{}
 	read      func(relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error)
 	stats     *relay.UserUsageDashboardStats
 	statsErr  error
@@ -26,10 +27,17 @@ type originProviderStub struct {
 	poolErr   error
 }
 
-func (s *originProviderStub) ReadUserUsageStats(context.Context, string, string) (*relay.UserUsageDashboardStats, error) {
+func (s *originProviderStub) ReadUserUsageStats(ctx context.Context, _ string, _ string) (*relay.UserUsageDashboardStats, error) {
 	s.mu.Lock()
 	s.statsRead++
 	s.mu.Unlock()
+	if s.statsGate != nil {
+		select {
+		case <-s.statsGate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if s.statsErr != nil {
 		return nil, s.statsErr
 	}

@@ -148,6 +148,7 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 			}
 			return auxFlightResult[T]{}, loadErr
 		}
+		now = c.now()
 		c.record("refresh")
 		envelope := &auxValueEnvelope[T]{
 			SchemaVersion: auxCacheSchemaVersion,

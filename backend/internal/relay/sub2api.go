@@ -4556,10 +4556,10 @@ func (s *sub2apiRelay) ReplaceGroupRateMultipliers(ctx context.Context, groupID 
 	return nil
 }
 
-// UserUsageStatsTimeout bounds the standalone stats read. The Relay's stats
-// query aggregates a user's entire history and can take tens of seconds for
-// heavy accounts, so it gets a much larger budget than the dashboard read.
-const UserUsageStatsTimeout = 30 * time.Second
+// UserUsageStatsTimeout applies only to the background all-time aggregation.
+// Login and normal dashboard requests retain their shorter limits.
+const UserUsageStatsTimeout = 3 * time.Minute
+const usageLoginTimeout = 30 * time.Second
 
 // UserUsageStatsClientTimeout leaves the per-read context in charge of the deadline.
 const UserUsageStatsClientTimeout = UserUsageStatsTimeout + 10*time.Second
@@ -4576,7 +4576,7 @@ func (s *sub2apiRelay) usageLogin(ctx context.Context, login, password string) (
 	// Quote each field to keep arbitrary credentials distinct. Neither the
 	// key nor the token is retained after the login finishes.
 	key := sha256.Sum256(fmt.Appendf(nil, "%q:%q", login, password))
-	result, err := s.usageLogins.Do(ctx, string(key[:]), UserUsageStatsTimeout, func(shared context.Context) (usageLoginResult, error) {
+	result, err := s.usageLogins.Do(ctx, string(key[:]), usageLoginTimeout, func(shared context.Context) (usageLoginResult, error) {
 		token, user, err := s.loginSessionTokenWithClient(shared, s.statsClient, login, password, true)
 		return usageLoginResult{token: token, user: user}, err
 	})

@@ -264,6 +264,20 @@ func TestReadUserUsageOriginSkipsStatsWhenAsked(t *testing.T) {
 	}
 }
 
+func TestReadUserUsageStatsPreservesDenial(t *testing.T) {
+	var mu sync.Mutex
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, map[string]int{})
+	mux.HandleFunc("/api/v1/usage/dashboard/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
+	stats, err := reader.ReadUserUsageStats(context.Background(), "alice@example.com", "test-password")
+	if stats != nil || !errors.Is(err, relay.ErrUsageForbidden) {
+		t.Fatalf("stats = %+v, error = %v", stats, err)
+	}
+}
+
 func TestReadUserUsageStatsReadsOnlyStats(t *testing.T) {
 	var mu sync.Mutex
 	counts := map[string]int{}
