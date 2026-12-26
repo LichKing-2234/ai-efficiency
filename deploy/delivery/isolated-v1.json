@@ -17,7 +17,7 @@
     "formal.py": "sha256:fb50f0e8de486c105fd9ec2e9ce1200d7adda46bb96d32762c3cc7e076af6e5e",
     "frozen.py": "sha256:b6ab33278b57b21276ed99876397e8f080fbc214c585e1c80bde591396fc85a7",
     "intake.py": "sha256:95d3a93cc8099e9092eed8695bf15762965b5b96eb0a55dd3252ae066f30c266",
-    "interaction.py": "sha256:e10ca679a087a009c57d2bb3290dd8f1ba2ab5c9c888ef854bc3aab4938bb4d2",
+    "interaction.py": "sha256:3ad843f07e28f899c8e022fad05461b749ea74ce5be9d7156e711f0a5c5ebc95",
     "materials.py": "sha256:c37f6cce71b503b68791265a1b83dc81beb945597a935026e3288fdf2db434a0",
     "matrix.py": "sha256:61967c62fd392bca830a899c0409a6ecdbc7246d06875cffa65e8eb6d6df7260",
     "observations.py": "sha256:96da75611036bf4aab1004c494a5aca75c23c339a9ad3bcf9ebf6cd3e4aa7a1d",
@@ -42,7 +42,7 @@
   },
   "tests": {
     "test_delivery_isolated.py": "sha256:236155222f10b80cb89434fe6bb3b793d0801161b7befcad55ccf04bfa18800a",
-    "test_delivery_isolated_business.py": "sha256:aa480070e5b93fe658252c634e6a552a785b25f526cc9f29caf9b7a92dd67718",
+    "test_delivery_isolated_business.py": "sha256:2e605b26a5c466099aa661d45adf42d759eefbcbf622e9e396186c706513b2a8",
     "test_delivery_isolated_catalog.py": "sha256:7498351feff7a2f347ce3776b62e94b507d7a951bf05082551729faa0c1eb947",
     "test_delivery_isolated_cold.py": "sha256:418f859424fb6f277f7bec3e69c7a097bb52e51c6a458a16208a1a9e33bd5eeb",
     "test_delivery_isolated_directory.py": "sha256:8bd3498add4e6bbb81729bac9fb38e1874658abb75f2cf94d832ea4bc055c04d",
@@ -54,7 +54,7 @@
     "test_delivery_isolated_observations.py": "sha256:be60f5817e98864f1ef3362b2d33f9c4dca5f42b670b5d0c6c0863870214cfb4",
     "test_delivery_isolated_prepare.py": "sha256:6013d9f0f93f632875db211b793e4d9a900f008edd20afeaf84245d4610bf505",
     "test_delivery_isolated_seed.py": "sha256:0a3caffb963e7e5263966b1b20cca38a63301cdd6b5d27a6a0d47d5f9a1490e1",
-    "test_delivery_isolated_session.py": "sha256:6788dd4dd9b2fdf22c81c1d5e40e1f40f34b26ddf4f92b427e455c2186698bfe",
+    "test_delivery_isolated_session.py": "sha256:58aae8a72b576960a995bf2f2d275b3106f295fcd9f293b890d4bb42b6919ff5",
     "test_delivery_isolated_site.py": "sha256:42ed202468a95821c62334cd397526bf1fca72400ae929f0c348cc3a86e7107e"
   },
   "version": 1

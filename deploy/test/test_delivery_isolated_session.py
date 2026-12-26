@@ -609,14 +609,15 @@ class Reopen(unit.Offline):
                   "menu-missing": "focus", "menu-late": "focus", "menu-backward": "hit",
                   "list-owner": "list", "list-tag": "list", "list-width": "list", "popup-direct": "list",
                   "diagnostic-late": "list", "diagnostic-swap": "list", "shared-missing": "list",
-                  "split-missing": "list", "wheel-offset": "hit", "wheel-absent": "hit"}
+                  "split-missing": "list", "wheel-offset": "hit", "wheel-absent": "hit",
+                  "owner-missing": "list", "port-direct": "list", "port-shared": "list"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
                       "paging-apart", "literal-next", "menu-option", "menu-listed", "menu-unboxed", "menu-nearer",
                       "list-named", "list-region", "list-earlier", "list-indirect", "list-only", "list-wide",
                       "popup-inner", "popup-earlier", "diagnostic-first", "diagnostic-other", "shared-live",
-                      "split-live", "wheel-covered", "scroll-inner")
+                      "split-live", "wheel-covered", "scroll-inner", "owner-spare", "port-gap", "port-border")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",

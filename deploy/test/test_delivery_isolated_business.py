@@ -103,7 +103,8 @@ def hint_queries(frame, *, messages=(), alerts=(), diagnostic=None, following=No
     frame.update(diagnostics=diagnostic and diagnostic[2], errors=[r[2] for r in alerts if r[3] is not None][:25])
 
 
-def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=(), wrapper=0, popup="popup"):
+def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=(), wrapper=0, popup="popup",
+              other_lists=()):
     """Project one small synthetic tree. Integers denote boxes, strings denote unboxed elements."""
     d = frame["signals"]
     ids = {node: i for i, (node, _) in enumerate(parents, 1)}
@@ -114,7 +115,7 @@ def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=
     slots = [*range(len(frame["boxes"])), *(options.get(j, "d"+str(j)) for j in range(len(d["options"]))),
              *(r[3] if r[3] is not None else "m"+str(j) for j, r in enumerate(d["members"])),
              *(n if n is not None else (aliases or {}).get(j, "h"+str(j)) for j, n in enumerate(d["hints"]))]
-    named = {"menu", *slots[:len(slots)-len(d["hints"])]}
+    named = {"menu", owner, *slots[:len(slots)-len(d["hints"])]}
     notices = [*d["messages"], *d["alerts"], *(r for r in (d["diagnostic"], d["following"]) if r)]
     hints = slots[len(slots)-len(notices):]
     for row, node in zip(notices, hints):
@@ -122,7 +123,7 @@ def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=
             named.discard(node)
         else:
             named.add(node)
-    lists = {"list", "popup"} | {i for i, row in enumerate(d["details"]) if row[1] == "listbox"}
+    lists = {"list", "popup", *other_lists} | {i for i, row in enumerate(d["details"]) if row[1] == "listbox"}
     count = len(d["messages"])
     messages, warnings = set(hints[:count]), set(hints[count:count+len(d["alerts"])])
     inside = set()
@@ -437,10 +438,60 @@ def scroll_read(frame, case):
         frame["surfaces"][3][2] = False
 
 
+def menu_owner(frame, key, *, notice=None, owner="mid", other=()):
+    """The nearest named ancestor is a boxless role=option or a referenced notice."""
+    d = frame["signals"]
+    d.update(list=[0, 0, 160, 160, 100, 100, "listbox"], list_owner=[key, "DIV"])
+    parents = [("menu", None)]
+    if notice:
+        hint_queries(frame, messages=[([notice, False, "", None], "SPAN", False)])
+        parents.append(("h0", "menu"))
+    if owner != "h0":
+        parents.append((owner, "menu"))
+    list_tree(frame, parents + [("list", owner), *other, (0, None), ("popup", 0),
+                                (1, "popup"), (2, "popup")], owner=owner)
+
+
+def anonymous_popup(frame, *, shared=False, gap=False, extra=0, inset=0):
+    """The popup has a border box, but matches neither the box nor hint selector."""
+    d = frame["signals"]
+    owner = frame["boxes"][0][0] if shared else ui.PICKER+"menu"
+    width = 160-inset
+    d.update(list=[0, 0, width, width, 100, 100, "listbox"], list_owner=[owner, "DIV"])
+    hint_queries(frame, messages=[([frame["boxes"][0][0], True, frame["selected"], 0], "DIV", False)])
+    parents = [("menu", None)]
+    if not shared:
+        parents.append(("list", "menu"))
+    parents.append((0, "menu"))
+    # Only the path to closest() records intervening anonymous elements.
+    parent = 0
+    if gap and shared:
+        parents.append(("layer", 0))
+        parent = "layer"
+    list_tree(frame, parents + [("popup", parent), (1, "popup"), (2, "popup")],
+              first="popup" if shared else "list", owner=0 if shared else "menu",
+              gaps=("popup",) if gap and not shared else ())
+    port = ["list" if shared else "panel", str(10+inset), "90", width, 100, "hidden", "auto",
+            [0, 0, width, 100]]
+    d["panel"].update(port=port, wheel=[90, 140])
+    for i in (1, 2):
+        box, detail = frame["boxes"][i], d["details"][i]
+        box[2], box[4] = 10+inset, width
+        detail[5:7] = [width, width]
+        clips = [deepcopy(port)] + [["clip", "10", "90", 160, 100, "hidden", "hidden", None]
+                                    for _ in range(extra)]
+        detail[9] = geometry(box, clips=clips)
+
+
 def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
     details = signals["details"]
+    if case in ("owner-spare", "owner-missing"):
+        return menu_owner(frame, "outer" if case == "owner-spare" else signals["members"][0][0])
+    if case in ("port-gap", "port-direct", "port-shared", "port-border"):
+        return anonymous_popup(frame, gap=case == "port-gap", shared=case == "port-shared",
+                               inset=81 if case == "port-border" else 0, extra=int(case != "port-border"))
     if case.startswith(("diagnostic-", "shared-", "split-", "wheel-", "scroll-")):
         return scroll_read(frame, case)
     if case.startswith(("list-", "popup-")):
@@ -811,6 +862,138 @@ class Business(unit.Offline):
             refs = d["list_refs"][0]
             refs[-1] = refs[-3] if alert == "h1" else refs[-2]
             self.assert_reading(f, conflict=True)
+
+    def test_closest_name_belongs_to_the_complete_query_by_occurrence(self):
+        for source in ("members", "option", "all"):
+            with self.subTest(source=source):
+                s, frames = controlled_stream(48)
+                f = frames["release-2"]
+                d = f["signals"]
+                if source == "members":
+                    key = d["members"][0][0]
+                    other = []
+                else:
+                    key = ui.PICKER+("all" if source == "all" else "option-x")
+                    d["options"].append([key, False, ""])
+                    other = [("d0", None)]
+                menu_owner(f, "outer", other=other)
+                self.assert_reading(f)
+                # The same id exists elsewhere, but not at this reference.
+                d["list_owner"][0] = key
+                self.assert_reading(f, conflict=True)
+                s.reanchor()
+                for check in (s.check, lambda: read(s)):
+                    with self.assertRaisesRegex(Blocked, "conflicting-directory-list"):
+                        check()
+
+                # Include the actual ancestor at its original position.
+                if source == "members":
+                    d["members"].insert(0, [key, False, "", None])
+                    d["panel"]["rows"].insert(0, False)
+                    f["fullChoices"].insert(0, "")
+                    menu_owner(f, key, owner="m0")
+                else:
+                    d["options"].insert(0, [key, False, ""])
+                    menu_owner(f, key, owner="d0", other=[("d1", None)])
+                self.assert_reading(f)
+                s.reanchor()
+                self.assertEqual(s.check()["states"], 4)
+                if source == "members":
+                    self.assertIn("presentation/release-2.choices", read(s)["unproven"])
+                else:
+                    self.assertFalse(read(s)["unproven"])
+
+    def test_document_counts_share_only_the_same_reference(self):
+        for field, key in (("entry", "quota-reset-department-select"), ("section", ui.SECTION)):
+            for owner, name in (("h0", key), ("mid", "outer"), ("mid", key)):
+                with self.subTest(field=field, owner=owner, name=name):
+                    s, frames = controlled_stream(48)
+                    f = frames["release-2"]
+                    menu_owner(f, name, notice=key, owner=owner)
+                    self.assertEqual(f[field], 1)
+                    conflict = owner != "h0" and name == key
+                    self.assert_reading(f, conflict=conflict)
+                    if conflict:
+                        s.reanchor()
+                        for check in (s.check, lambda: read(s)):
+                            with self.assertRaisesRegex(Blocked, "wrong-directory-control-count"):
+                                check()
+                    # Counts can include elements outside all recorded subtrees.
+                    f[field] = 2
+                    self.assert_reading(f)
+                    s.reanchor()
+                    self.assertFalse(read(s)["unproven"])
+
+    def test_clip_paths_include_unboxed_ancestors_and_preserve_real_gaps(self):
+        for shared, gap, extra in product((False, True), (False, True), range(3)):
+            with self.subTest(shared=shared, gap=gap, extra=extra):
+                s, frames = controlled_stream(48)
+                f = frames["release-2"]
+                anonymous_popup(f, shared=shared, gap=gap, extra=extra)
+                # A single listed intermediate element can contribute at
+                # most one layer. A skipped interval has no such bound.
+                conflict = extra > 0 and (not gap or shared and extra > 1)
+                self.assert_reading(f, conflict=conflict)
+                s.reanchor()
+                if conflict:
+                    for check in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-list"):
+                            check()
+                else:
+                    self.assertEqual(s.check()["states"], 4)
+                    self.assertFalse(read(s)["unproven"])
+
+    def test_unboxed_branches_must_admit_one_common_clip_suffix(self):
+        for gap, change in product((False, True), ("none", "width", "extra", "vertical")):
+            with self.subTest(gap=gap, change=change):
+                _, frames = controlled_stream(48)
+                f = frames["release-2"]
+                anonymous_popup(f)
+                d = f["signals"]
+                d["panel"].update(port=None, wheel=None)
+                # Two later anonymous role=listbox descendants with
+                # their own ordinary (non-port) scroll layers.
+                list_tree(f, [("menu", None), ("list", "menu"), (0, "menu"), ("popup", 0),
+                              ("left", "popup"), (1, "left"), ("right", "popup"), (2, "right")],
+                          other_lists=("left", "right"), gaps=("left", "right") if gap else ())
+                for i in (1, 2):
+                    inner = ["clip", "10", "90", 150+i, 100, "hidden", "scroll", None]
+                    outer = ["clip", "10", "90", 160, 100, "hidden", "hidden", None]
+                    if change == "width" and i == 2:
+                        outer[3] -= 1
+                    if change == "vertical":
+                        outer[6] = "auto"
+                    d["details"][i][9][1] = [inner, outer] + ([deepcopy(outer)] if change == "extra" else [])
+                # With direct edges the outer layer has to be the popup,
+                # not two independent clips. With gaps either branch can
+                # supply an additional scrollable layer below the popup.
+                self.assert_reading(f, conflict=not gap and change != "none")
+
+    def test_unboxed_border_hit_does_not_authorize_a_scroll(self):
+        for shared, inset in product((False, True), (79, 80, 81)):
+            with self.subTest(shared=shared, inset=inset):
+                s, frames = controlled_stream(48)
+                f = frames["release-2"]
+                anonymous_popup(f, shared=shared, inset=inset)
+                d = f["signals"]
+                self.assert_reading(f)
+                self.assertEqual(ui.inspection_step(s.p, 2, s.cat, f, []), ("done", 0))
+                self.assertEqual(ui.wheel_inside(d["panel"]), inset <= 80)
+                s.reanchor()
+                self.assertFalse(read(s)["unproven"])
+                for clip in (d["panel"]["port"], *(r[9][1][0] for r in d["details"][1:])):
+                    clip[7][-1] = 200
+                if shared:
+                    d["list"][5] = 200
+                self.assert_reading(f)
+                if shared or inset > 80:
+                    self.assertEqual(ui.inspection_step(s.p, 2, s.cat, f, []), ("unknown", 0))
+                    s.reanchor()
+                    self.assertIn("presentation/release-2.inspection", read(s)["unproven"])
+                else:
+                    self.assertEqual(ui.inspection_step(s.p, 2, s.cat, f, []), ("advance", 100))
+                d["panel"]["wheel"] = [f["width"], 140]
+                self.assert_reading(f, conflict=True)
 
     def test_first_diagnostic_and_scroll_target_reconcile_from_originals(self):
         wrong = ("diagnostic-late", "diagnostic-swap", "shared-missing", "split-missing",
