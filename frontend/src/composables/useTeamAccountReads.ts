@@ -36,7 +36,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   const auth = useAuthStore()
   const summary = shallowReactive(new Map<number, { version: number; owner?: number }>())
   const versionOf = (id: number) => summary.get(id)?.version ?? 0
-  const retired = new Map<number, { owner: number; through: number }>()
+  const ownership = new Map<number, { current?: number; retired: Map<number, number> }>()
   const pending = shallowReactive(new Map<number, number>())
   const display = new Map<number, number>()
 
@@ -84,24 +84,31 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     return false
   }
 
-  // An accepted change can arrive on a read started before submission.
-  // Retire snapshots already in flight as soon as the change is visible.
-  // A read started afterwards can still prove a transfer back.
-  function observeDeparture(id: number, nextOwner: number) {
-    const prior = summary.get(id)
-    if (prior?.owner == null || prior.owner !== auth.user?.id || prior.owner === nextOwner
-      || obsoleteOwner(id, prior.owner, prior.version)) return
-    retired.set(id, { owner: prior.owner, through: sequence })
+  function ownershipOf(id: number) {
+    let state = ownership.get(id)
+    if (!state) {
+      state = { retired: new Map() }
+      ownership.set(id, state)
+    }
+    return state
+  }
+
+  // Ownership is visible even while membership verification is pending.
+  // Keep each former owner's cutoff: several changes can precede a slow
+  // response, and a later read can confirm a transfer back.
+  function observeOwner(id: number, owner: number) {
+    const state = ownershipOf(id)
+    if (state.current != null && state.current !== owner) state.retired.set(state.current, sequence)
+    state.current = owner
   }
 
   function record(id: number, version: number, owner?: number) {
-    if (owner != null) observeDeparture(id, owner)
+    if (owner != null) observeOwner(id, owner)
     summary.set(id, { version, owner })
   }
 
   function obsoleteOwner(id: number, owner: number, revision: number) {
-    const change = retired.get(id)
-    return change !== undefined && change.owner === owner && revision <= change.through
+    return revision <= (ownership.get(id)?.retired.get(owner) ?? 0)
   }
 
   function mutate(id: number) {
@@ -135,13 +142,15 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
       if (!session.current(generation)) return false
       const last = summary.get(id)
       if (!last || last.version <= revision) return true
-      const departure = retired.get(id)?.through ?? 0
+      const departure = ownership.get(id)?.retired.get(owner) ?? 0
       return last.owner === owner && (departure < revision || last.version <= departure)
     }
     function retireOwner(owner: number) {
       if (!canSettle(owner)) return false
       // Do not move an observed boundary past a refresh started after it.
-      if (!obsoleteOwner(id, owner, revision)) retired.set(id, { owner, through: ++sequence })
+      const state = ownershipOf(id)
+      if (!obsoleteOwner(id, owner, revision)) state.retired.set(owner, ++sequence)
+      if (state.current === owner) state.current = undefined
       const version = Math.max(revision, versionOf(id))
       record(id, version)
       display.set(id, Math.max(display.get(id) ?? 0, version))
@@ -186,7 +195,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
             // The account row proves an ownership change immediately,
             // even when manager profiles are missing and the list fails.
             if (changes.observeOwner(data)) {
-              observeDeparture(id, data.owner_user_id)
+              observeOwner(id, data.owner_user_id)
               ownerChange.set(id, revision)
             }
             await verify(revision, generation)
@@ -278,7 +287,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     verification = undefined
     pendingLists.clear()
     verified.clear()
-    retired.clear()
+    ownership.clear()
     ownerChange.clear()
     pending.clear()
     summary.clear()

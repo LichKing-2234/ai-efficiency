@@ -1034,3 +1034,108 @@ it.each(['pending', 'failed', 'late list', 'late count start', 'empty', 'receipt
     expect(lists).toBe(2)
     expect(success).not.toHaveBeenCalled()
   })
+
+it.each([
+  // Scenario, final owner, final count. Only a new read can confirm a return.
+  ['same count', 'bob', '1'],
+  ['different count', 'bob', '2'],
+  ['admin', 'bob', '2'],
+  ['representative', 'bob', '2'],
+  ['late list', 'bob', '2'],
+  ['fresh list', 'alice', '3'],
+  ['fresh detail', 'alice', '3'],
+  ['count first', 'alice', '1'],
+  ['same owner', 'alice', '1'],
+  ['updated count', 'bob', '5'],
+  ['two changes', 'dana', '4'],
+  ['two changes with recheck', 'dana', '4'],
+  ['lookup failed', 'bob', '—'],
+  ['revoked', '', ''],
+])('orders manager card snapshots across ownership changes (%s)', async (mode, finalOwner, finalCount) => {
+  const { w, click, handlers, count, has, router } = await team(mode === 'representative', mode === 'admin', { cards: [card] })
+  const next = { ...card, owner_user_id: 2, owner_username: 'bob' }
+  const third = { ...card, owner_user_id: 4, owner_username: 'dana' }
+  const snapshot = (item: typeof card, n: number, member = true) => {
+    const principal = { ...owner, user_id: item.owner_user_id, username: item.owner_username }
+    return { ...detail(n, member ? [principal, manager] : [principal]), ...item }
+  }
+  const earlier = gate(), refresh = gate(), delayed = gate(), secondChange = gate()
+  const twice = mode.startsWith('two changes')
+  const unverified = mode === 'lookup failed' || mode === 'two changes with recheck'
+  let lists = 0, reads = 0
+  handlers.set(list, async config => {
+    if (++lists === 1) {
+      await earlier.wait
+      return { items: [card] }
+    }
+    return reject(config, 503)
+  })
+  await click('reload')
+  await click('card-71')
+  expect(has('transfer')).toBe(false)
+  handlers.set(account, async config => {
+    const index = ++reads
+    if (index === 1) {
+      await refresh.wait
+      return snapshot(mode === 'same owner' ? card : next, mode === 'same count' ? 1 : 2, !unverified)
+    }
+    if (twice && index === 2) {
+      await secondChange.wait
+      return snapshot(third, 4)
+    }
+    await delayed.wait
+    if (mode === 'revoked') return reject(config, 403)
+    if (mode === 'updated count') return snapshot(next, 5)
+    return snapshot(mode === 'two changes with recheck' ? next : card, 1)
+  })
+  await click('detail-refresh')
+  if (twice) {
+    const close = w.get(by('detail-refresh')).element.nextElementSibling as HTMLButtonElement
+    close.click()
+    await flushPromises()
+    await click('card-71')
+  }
+  if (mode !== 'late list') {
+    earlier.release()
+    await flushPromises()
+    expect(reads).toBe(twice ? 3 : 2)
+  }
+  if (mode === 'count first') {
+    delayed.release()
+    await flushPromises()
+    expect(count()).toBe('1')
+  }
+  refresh.release()
+  await flushPromises()
+  const unchanged = mode === 'same owner' || mode === 'count first'
+  expect(w.get(by('card-71')).text()).toContain(unchanged ? 'alice' : 'bob')
+  expect(count()).toBe(unverified ? '—' : mode === 'same count' || mode === 'count first' ? '1' : '2')
+  if (twice) {
+    secondChange.release()
+    await flushPromises()
+    expect(w.get(by('card-71')).text()).toContain('dana')
+    expect(count()).toBe('4')
+  }
+  const returned = mode === 'fresh list' || mode === 'fresh detail'
+  if (returned) {
+    handlers.set(list, () => ({ items: [card] }))
+    handlers.set(account, () => snapshot(card, 3))
+    await click(mode === 'fresh list' ? 'reload' : 'card-71')
+    expect(count()).toBe('3')
+  }
+  earlier.release()
+  delayed.release()
+  await flushPromises()
+  await flushPromises()
+  expect(reads).toBe(mode === 'late list' ? 1 : twice ? 3 : 2)
+  expect(lists).toBe(unverified ? 2 : 1)
+  expect(has('transfer')).toBe(false)
+  if (mode === 'revoked') {
+    expect(has('card-71') || has('login-as-71')).toBe(false)
+    expect(router.currentRoute.value.name).toBe('UsagePools')
+    return
+  }
+  expect(router.currentRoute.value.name).toBe('UsageTeam')
+  expect(w.get(by('card-71')).text()).toContain(finalOwner)
+  expect(count()).toBe(finalCount)
+})
