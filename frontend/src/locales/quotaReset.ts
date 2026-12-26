@@ -1,5 +1,8 @@
 export const quotaResetMessages = {
   'en-US': {
+    'quotaReset.drafts': 'Other drafts are kept until you close this dialog.',
+    'quotaReset.backToGroup': 'Back to {name}',
+    'quotaReset.submitFor': 'Submit for {name}',
     'quotaReset.daily': 'Daily',
     'quotaReset.weekly': 'Weekly',
     'quotaReset.monthly': 'Monthly',
@@ -26,6 +29,9 @@ export const quotaResetMessages = {
     'quotaReset.adminApprovalNotice': 'This skips the remaining approvals and starts the quota reset immediately.',
   },
   'zh-CN': {
+    'quotaReset.drafts': '其他组的理由已暂存，关闭窗口后清除。',
+    'quotaReset.backToGroup': '返回 {name}',
+    'quotaReset.submitFor': '为 {name} 提交申请',
     'quotaReset.daily': '每日',
     'quotaReset.weekly': '每周',
     'quotaReset.monthly': '每月',

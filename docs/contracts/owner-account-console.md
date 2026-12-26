@@ -87,6 +87,29 @@ rate-limit health, `blocked_actions`, and `refresh_cooldown_until`. The list and
 scope responses also report `impersonation_enabled`, which is true only when
 `relay.owner_account_impersonation_enabled` is on.
 
+## Page actions and observations
+
+The console distinguishes a list reload from explicitly querying upstream
+observations. Its review and update filters operate on the current page.
+Accounts with known unresolved outcomes take priority in the review filter.
+Other rows need an update when observations are missing, a read failed,
+the credit count is unknown, or the quota or referral observation is older
+than the applicable 15- or 10-minute gate.
+
+An update captures the filtered page at the time of the click. It processes
+one account at a time using the existing usage, quota and referral reads,
+skips cooling or busy accounts, and keeps section failures visible. Stop lets
+the current reads finish. A page change or unmount cancels remaining work and
+invalidates late responses. After any queries, the console reloads the list
+once, reconciles newer observations, fetches usage for new rows and refreshes
+health. Neither an individual query nor a page update submits a reset or
+invitation. The operation history stays available while querying.
+
+A server-reported `unknown` result blocks that action until the server lifts
+the block. The open page continues to flag the prior outcome for review even
+after a new observation. The action dialog reminds the owner to check history.
+A successful read cannot establish the outcome of the earlier operation.
+
 ## Current account health
 
 Health is **group-scoped in Sub2API**: the only upstream health score is the

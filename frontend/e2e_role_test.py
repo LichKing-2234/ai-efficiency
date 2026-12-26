@@ -1132,6 +1132,20 @@ def exercise_route_control(page, exercise):
             "Member Activity exposed personal reporting guidance"
         )
     if exercise == "usage-personal":
+        reads = []
+        def record_usage_read(request):
+            path = urlparse(request.url).path
+            if "/api/v1/user/usage/" in path:
+                reads.append(path.rsplit("/", 1)[-1])
+        page.on("request", record_usage_read)
+        try:
+            for status, endpoint in (("personal-stats-status", "stats"), ("personal-trend-status", "dashboard")):
+                with page.expect_response(lambda response: urlparse(response.url).path.endswith("/usage/" + endpoint)):
+                    page.get_by_test_id(status).get_by_role("button").click()
+            if reads != ["stats", "dashboard"]:
+                return False, f"Unexpected personal refresh requests: {reads}"
+        finally:
+            page.remove_listener("request", record_usage_read)
         pool = page.locator("[data-testid='usage-pool-group-1']")
         width = page.evaluate("window.innerWidth")
         mobile = width < 768
@@ -1167,6 +1181,8 @@ def exercise_route_control(page, exercise):
         page.locator("[data-testid='team-overview-organization-view']").click()
         organization = page.locator("[data-testid='team-overview-organization-tree']")
         organization.wait_for(state="visible")
+        with page.expect_response(lambda response: urlparse(response.url).path.endswith("/team-usage/summary")):
+            page.get_by_test_id("team-refresh-all").click()
         opened = organization.is_visible()
         page.locator("[data-testid='team-overview-ranking-view']").click()
         page.locator("[data-testid='team-overview-ranking-table']").wait_for(state="visible")
@@ -1294,16 +1310,9 @@ def exercise_route_control(page, exercise):
         if not all((flow_box, summary_box, onboarding_box, header_box, copy_box, action_box, provider_box, tag_box)):
             return False, "Onboarding layout element has no visible bounding box"
 
-        flow_content_width = flow.evaluate("""element => {
-            const style = getComputedStyle(element)
-            return element.clientWidth
-                - parseFloat(style.paddingLeft)
-                - parseFloat(style.paddingRight)
-        }""")
-        horizontal_steps_expected = flow_content_width >= 700
-        step_direction_fits = steps.get_attribute("data-direction") == (
-            "horizontal" if horizontal_steps_expected else "vertical"
-        )
+        step_direction_fits = steps.evaluate("""element =>
+            getComputedStyle(element).gridTemplateColumns.split(' ').length === 3
+        """)
         step_titles_fit = (
             flow.locator("[data-testid^='onboarding-step-button-']").evaluate_all("""elements => {
                 const container = document.querySelector('[data-testid="onboarding-steps"]')
@@ -1314,8 +1323,6 @@ def exercise_route_control(page, exercise):
                     box.left >= containerBox.left - 1 && box.right <= containerBox.right + 1
                 )) && boxes.slice(1).every((box, index) => boxes[index].right <= box.left + 1)
             }""")
-            if horizontal_steps_expected
-            else True
         )
 
         stacked = (
@@ -1325,7 +1332,7 @@ def exercise_route_control(page, exercise):
             and abs(action_box["width"] - header_box["width"]) <= 1
         )
         split = (
-            summary_box["x"] < onboarding_box["x"]
+            summary_box["x"] > onboarding_box["x"]
             and abs(summary_box["y"] - onboarding_box["y"]) <= 1
             and action_box["x"] > copy_box["x"]
             and action_box["width"] < header_box["width"]
@@ -1335,7 +1342,7 @@ def exercise_route_control(page, exercise):
             and tag_box["x"] + tag_box["width"] <= provider_box["x"] + provider_box["width"] + 1
         )
         selected_group = page.locator("[data-testid='group-group-alpha'][data-selected='true']")
-        selected_indicator = page.locator("[data-testid='group-indicator-group-alpha'][data-selected='true']")
+        selected_indicator = selected_group.locator("input[type=radio]:checked")
         radio_selection = (
             selected_group.count() == 1
             and selected_indicator.count() == 1
@@ -1849,10 +1856,16 @@ def test_deepseek_group_tool_configuration(page):
                f"Class: {cc_switch_method.get_attribute('class')}")
 
         import_codex = page.locator("[data-testid='ccswitch-import-codex']")
-        href = import_codex.get_attribute("href") if import_codex.count() == 1 else None
-        report("DeepSeek group imports to Codex",
-               import_codex.count() == 1 and bool(href) and href.startswith("ccswitch://v1/import?"),
-               f"Href: {href}")
+        report("Key-bearing link is absent before review", page.locator('a[href^="ccswitch:"]').count() == 0)
+        import_codex.click()
+        review = page.locator("[data-testid='confirm-client-import']")
+        review.wait_for(state="visible")
+        href = review.get_attribute("href") or ""
+        report("DeepSeek group imports to Codex after review",
+               href.startswith("ccswitch://v1/import?") and "app=codex" in href)
+        page.locator("[data-testid='cancel-setup-action']").click()
+        review.wait_for(state="hidden")
+        report("Dismissal removes the import link", page.locator('a[href^="ccswitch:"]').count() == 0)
 
     page.locator("[data-testid='config-method-manual']").click()
     page.wait_for_timeout(250)
@@ -1862,6 +1875,27 @@ def test_deepseek_group_tool_configuration(page):
            manual_text[:400])
 
     screenshot(page, "deepseek_group_tool_configuration")
+
+    # Count writes on this page only. Never retain credentials or touch the OS clipboard.
+    page.evaluate("""() => {
+        window.copyCount = 0
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true, value: { writeText: async () => { window.copyCount++ } }
+        })
+    }""")
+    page.get_by_test_id("manual-config-copy-codex-config").click()
+    auth = page.get_by_test_id("manual-config-copy-codex-auth")
+    auth.click()
+    page.get_by_test_id("cancel-setup-action").click()
+    page.wait_for_function("document.activeElement?.dataset.testid === 'manual-config-copy-codex-auth'")
+    report("Cancel returns focus to auth.json without copying the key", page.evaluate("window.copyCount") == 1)
+    auth.click()
+    page.get_by_test_id("confirm-manual-config-copy").click()
+    page.wait_for_function("document.activeElement?.dataset.testid === 'manual-config-copy-codex-auth'")
+    report("Confirmed copy returns focus to auth.json and writes once", page.evaluate("window.copyCount") == 2)
+    page.get_by_test_id("config-method-manual").locator("input").press("ArrowRight")
+    page.get_by_test_id("ccswitch-download").wait_for(state="visible")
+    report("Arrow keys change the visible setup method", cc_switch_method.locator("input").is_checked())
     clear_auth_routes(page)
 
 

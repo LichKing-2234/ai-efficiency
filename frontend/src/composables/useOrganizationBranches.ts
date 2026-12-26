@@ -13,7 +13,7 @@ export interface OrganizationBranchPage<Department, Member> {
   nextMemberCursor?: string
 }
 
-export type OrganizationBranchLoadMode = 'replace' | 'departments' | 'members'
+export type OrganizationBranchLoadMode = 'replace' | 'departments' | 'members' | 'refresh'
 
 export interface OrganizationBranchState<Department, Member> {
   parentID: string | null
@@ -28,6 +28,8 @@ export interface OrganizationBranchState<Department, Member> {
   error: boolean
   failedMode?: OrganizationBranchLoadMode
   requestSequence: number
+  departmentPages: number
+  memberPages: number
 }
 
 export interface OrganizationBranchOptions<Context, Department, Member> {
@@ -36,6 +38,7 @@ export interface OrganizationBranchOptions<Context, Department, Member> {
   memberKey: (member: Member) => string
   sortMembers?: (left: Member, right: Member) => number
   snapshotExpired?: (error: unknown) => boolean
+  onError?: (error: unknown) => void
 }
 
 const ROOT_KEY = '__root__'
@@ -77,6 +80,8 @@ export function useOrganizationBranches<Context, Department, Member>(
       loaded: false,
       error: false,
       requestSequence: 0,
+      departmentPages: 1,
+      memberPages: 1,
     }
   }
 
@@ -95,12 +100,12 @@ export function useOrganizationBranches<Context, Department, Member>(
     return options.sortMembers ? result.sort(options.sortMembers) : result
   }
 
-  function invalidateDescendants(parentID: string | null) {
+  function invalidateDescendants(parentID: string | null, retained = new Set<string>()) {
     const parent = branches.value[keyFor(parentID)]
     if (!parent) return
     const descendants: string[] = []
     const seen = new Set(parentID == null ? [] : [parentID])
-    const pending = parent.departments.map(options.departmentKey)
+    const pending = parent.departments.map(options.departmentKey).filter(id => !retained.has(id))
     while (pending.length > 0) {
       const departmentID = pending.pop()
       if (!departmentID || seen.has(departmentID)) continue
@@ -131,7 +136,7 @@ export function useOrganizationBranches<Context, Department, Member>(
       requestSequence: sequence,
       error: false,
       failedMode: undefined,
-      loading: mode === 'replace',
+      loading: mode === 'replace' || mode === 'refresh',
       departmentLoading: mode === 'departments',
       memberLoading: mode === 'members',
     }
@@ -141,20 +146,25 @@ export function useOrganizationBranches<Context, Department, Member>(
       next.nextDepartmentCursor = undefined
       next.nextMemberCursor = undefined
       next.loaded = false
+      next.departmentPages = next.memberPages = 1
     }
     writeBranch(key, next)
 
+    const isCurrent = () => expectedGeneration === generation && branches.value[key]?.requestSequence === sequence
+    const requestedContext = context
     try {
-      const page = await options.load(context, {
+      const first = await options.load(requestedContext, {
         parentID,
         departmentCursor: mode === 'departments' ? current.nextDepartmentCursor : undefined,
         memberCursor: mode === 'members' ? current.nextMemberCursor : undefined,
       })
-      if (expectedGeneration !== generation || branches.value[key]?.requestSequence !== sequence) return
+      if (!isCurrent()) return
+      const page = { ...first }
       const latest = branches.value[key] ?? next
       if (mode === 'departments') {
         writeBranch(key, {
           ...latest,
+          departmentPages: latest.departmentPages + 1,
           departments: merge(latest.departments, page.departments, options.departmentKey),
           nextDepartmentCursor: page.nextDepartmentCursor,
           departmentLoading: false,
@@ -163,14 +173,38 @@ export function useOrganizationBranches<Context, Department, Member>(
       } else if (mode === 'members') {
         writeBranch(key, {
           ...latest,
+          memberPages: latest.memberPages + 1,
           members: mergeMembers(latest.members, page.members),
           nextMemberCursor: page.nextMemberCursor,
           memberLoading: false,
           loaded: true,
         })
       } else {
+        // A refresh starts a new cursor chain. Rebuild only the pages the
+        // user opened, then publish the whole branch in one update.
+        let departmentPages = 1
+        let memberPages = 1
+        if (mode === 'refresh') {
+          while (departmentPages < current.departmentPages && page.nextDepartmentCursor) {
+            const more = await options.load(requestedContext, { parentID, departmentCursor: page.nextDepartmentCursor })
+            if (!isCurrent()) return
+            page.departments = merge(page.departments, more.departments, options.departmentKey)
+            page.nextDepartmentCursor = more.nextDepartmentCursor
+            departmentPages++
+          }
+          while (memberPages < current.memberPages && page.nextMemberCursor) {
+            const more = await options.load(requestedContext, { parentID, memberCursor: page.nextMemberCursor })
+            if (!isCurrent()) return
+            page.members = mergeMembers(page.members, more.members)
+            page.nextMemberCursor = more.nextMemberCursor
+            memberPages++
+          }
+          invalidateDescendants(parentID, new Set(page.departments.map(options.departmentKey)))
+        }
         writeBranch(key, {
           ...latest,
+          departmentPages,
+          memberPages,
           departments: page.departments,
           members: options.sortMembers ? [...page.members].sort(options.sortMembers) : page.members,
           nextDepartmentCursor: page.nextDepartmentCursor,
@@ -195,6 +229,7 @@ export function useOrganizationBranches<Context, Department, Member>(
         error: true,
         failedMode: mode,
       })
+      options.onError?.(error)
     } finally {
       const latest = branches.value[key]
       if (expectedGeneration === generation && latest?.requestSequence === sequence) {
@@ -208,12 +243,17 @@ export function useOrganizationBranches<Context, Department, Member>(
     }
   }
 
-  function reset(nextContext: Context) {
+  function clear() {
     generation += 1
     resetVersion.value += 1
-    context = nextContext
+    context = null
     branches.value = {}
     invalidatedDepartmentIDs.value = []
+  }
+
+  function reset(nextContext: Context) {
+    clear()
+    context = nextContext
     void loadBranch(null, 'replace', true, generation)
   }
 
@@ -235,10 +275,16 @@ export function useOrganizationBranches<Context, Department, Member>(
     void loadBranch(parentID, 'members')
   }
 
+  function refreshBranch(parentID: string | null) {
+    const branch = branches.value[keyFor(parentID)]
+    if (!branch || branch.loading || branch.departmentLoading || branch.memberLoading) return
+    return loadBranch(parentID, 'refresh')
+  }
+
   function retryBranch(parentID: string | null) {
     const branch = branches.value[keyFor(parentID)]
     if (!branch?.error || !branch.failedMode || branch.loading || branch.departmentLoading || branch.memberLoading) return
-    void loadBranch(parentID, branch.failedMode)
+    return loadBranch(parentID, branch.failedMode)
   }
 
   return {
@@ -247,10 +293,12 @@ export function useOrganizationBranches<Context, Department, Member>(
     invalidatedDepartmentIDs,
     resetVersion,
     branchFor,
+    clear,
     reset,
     ensureBranch,
     loadMoreDepartments,
     loadMoreMembers,
     retryBranch,
+    refreshBranch,
   }
 }

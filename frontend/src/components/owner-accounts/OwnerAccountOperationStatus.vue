@@ -37,7 +37,8 @@ const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsM
       show-icon
       :title="t('ownerAccounts.unknownTitle')"
     >
-      <p class="text-sm">{{ unknownReset ? t('ownerAccounts.unknownReset') : t('ownerAccounts.unknownInvite') }}</p>
+      <p v-if="unknownReset" class="text-sm">{{ t('ownerAccounts.unknownReset') }}</p>
+      <p v-if="unknownInvite" class="text-sm">{{ t('ownerAccounts.unknownInvite') }}</p>
     </ElAlert>
 
     <ElAlert

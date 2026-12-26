@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useMediaQuery } from '@/composables/useMediaQuery'
 import { useI18n } from '@/i18n'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 
 const { t: baseT, locale } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsMessages)
+const desktopPagination = useMediaQuery('(min-width: 480px)')
 const pageSize = 20
 const showPagination = computed(() => props.total > pageSize)
 
@@ -118,11 +120,15 @@ function operationTime(operation: OwnerAccountOperation) {
           :current-page="page"
           :page-size="pageSize"
           :total="total"
-          small
           background
-          layout="prev, pager, next"
+          :pager-count="5"
+          :layout="desktopPagination ? 'prev, pager, next' : 'prev, slot, next'"
           @current-change="emit('page-change', $event)"
-        />
+        >
+          <span v-if="!desktopPagination" class="px-2 text-sm text-slate-600">
+            {{ baseT('pagination.pageOf', { page, pages: Math.ceil(total / pageSize) }) }}
+          </span>
+        </ElPagination>
       </div>
 
       <div class="flex justify-end border-t border-slate-200 pt-3">

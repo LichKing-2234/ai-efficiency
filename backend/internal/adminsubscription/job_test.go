@@ -136,6 +136,86 @@ func (s *slowSubscriptionOperator) ResetSubscriptionQuotaForUser(ctx context.Con
 	return nil
 }
 
+func TestPreviewJobChecksTheReviewedTargetsBeforePersisting(t *testing.T) {
+	client := testdb.Open(t)
+	defer client.Close()
+	ctx := context.Background()
+	alice := createAdminSubscriptionUser(t, ctx, client, "alice", 101)
+	bob := createAdminSubscriptionUser(t, ctx, client, "bob", 0)
+	svc := NewService(client)
+	req := StartJobRequest{
+		Scope: "selected", UserIDs: []int{bob.ID, alice.ID, alice.ID, 999},
+		Operation: "remove", ProviderID: 7, GroupID: "42",
+	}
+	preview, err := svc.PreviewJob(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.Revision == "" || len(preview.Targets) != 3 || preview.Targets[0].RelayUserID != nil ||
+		preview.Targets[1].Username != "alice" || !preview.Targets[2].Missing {
+		t.Fatalf("unexpected preview: %+v", preview)
+	}
+	req.ReviewedRevision = &preview.Revision
+	changed := req
+	changed.GroupID = "43"
+	if _, err := svc.StartJob(ctx, changed); !errors.Is(err, ErrReviewChanged) {
+		t.Fatalf("changed group error = %v", err)
+	}
+	client.User.UpdateOneID(alice.ID).SetRelayUserID(202).SaveX(ctx)
+	if _, err := svc.StartJob(ctx, req); !errors.Is(err, ErrReviewChanged) {
+		t.Fatalf("changed binding error = %v", err)
+	}
+	if client.AdminSubscriptionJob.Query().CountX(ctx) != 0 {
+		t.Fatal("a preview or stale confirmation persisted a job")
+	}
+	next, err := svc.PreviewJob(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ReviewedRevision = &next.Revision
+	job, err := svc.StartJob(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := TargetSnapshotsFromJob(job)
+	if len(targets) != len(next.Targets) || *targets[1].RelayUserID != 202 || !targets[2].Missing {
+		t.Fatalf("job snapshot differs from preview: %+v", targets)
+	}
+}
+
+func TestPreviewJobDetectsChangedFilterAndAllMappedMembership(t *testing.T) {
+	client := testdb.Open(t)
+	defer client.Close()
+	ctx := context.Background()
+	alice := createAdminSubscriptionUser(t, ctx, client, "alice", 101)
+	bob := createAdminSubscriptionUser(t, ctx, client, "bob", 0)
+	resolver := &recordingCurrentFilterResolver{users: []*ent.User{bob, alice}}
+	svc := NewService(client, resolver)
+	req := StartJobRequest{Scope: "current_filter", DepartmentID: "dept-a", Operation: "reset_quota", ProviderID: 7, GroupID: "42"}
+	preview, err := svc.PreviewJob(ctx, req)
+	if err != nil || len(preview.Targets) != 2 {
+		t.Fatalf("filter preview: %+v, %v", preview, err)
+	}
+	req.ReviewedRevision = &preview.Revision
+	resolver.users = []*ent.User{alice}
+	if _, err := svc.StartJob(ctx, req); !errors.Is(err, ErrReviewChanged) {
+		t.Fatalf("changed filter error = %v", err)
+	}
+	req.Scope = "all_mapped"
+	preview, err = svc.PreviewJob(ctx, req)
+	if err != nil || len(preview.Targets) != 1 || preview.Targets[0].UserID != alice.ID {
+		t.Fatalf("all-mapped preview: %+v, %v", preview, err)
+	}
+	req.ReviewedRevision = &preview.Revision
+	client.User.UpdateOneID(bob.ID).SetRelayUserID(202).SaveX(ctx)
+	if _, err := svc.StartJob(ctx, req); !errors.Is(err, ErrReviewChanged) {
+		t.Fatalf("changed all-mapped error = %v", err)
+	}
+	if client.AdminSubscriptionJob.Query().CountX(ctx) != 0 {
+		t.Fatal("a stale preview created a job")
+	}
+}
+
 func TestStartJobSnapshotsSelectedUsersWithoutRelayMutation(t *testing.T) {
 	client := testdb.Open(t)
 	defer client.Close()
