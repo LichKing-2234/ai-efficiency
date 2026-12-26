@@ -3,20 +3,21 @@ import os
 import ssl
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import test_delivery_controller as controller
 import test_delivery_isolated as unit
-import test_delivery_isolated_execution as execution
+from test_delivery_isolated_business import synthetic_packet
+import test_delivery_isolated_directory as directory
 import test_delivery_isolated_field as ports
 import test_delivery_isolated_prepare as prep
 import test_delivery_public as public
 from delivery import native_process, private_field, private_order
 from delivery.assurance import CRITERIA
-from delivery.common import Blocked, decode, sha256, tool_version
+from delivery.common import Blocked, decode, fingerprint, sha256, tool_version
 from delivery.flow import wire
 from delivery_support import sha
-from isolated import capacity, egress, intake, materials, matrix, policy, public_inputs
+from isolated import business, capacity, egress, intake, materials, matrix, policy, public_inputs
 
 
 def route(actor):
@@ -25,41 +26,57 @@ def route(actor):
                 origins=sorted([egress.REGISTRY, egress.AUTH, "production.cloudflare.docker.com"]))
 
 
-def sample(source, seed, *, proxy=False):
+def sample(source, seed, *, proxy=False, retain=False):
     """Exact outer call shape. Synthetic observations and metadata cannot be used to authorize a run."""
     control = public.configuration(controller.config())
     for name in intake.DERIVED:
         del control[name]
     raw, _, _, _ = prep.ReleaseCompatibility.metadata()
+    toy = prep.Public()
     plan = dict(version=1, source=source, seed=seed, control=control,
                 order=dict(id="local-example-order", node="example-node", release="v0.0.0-example",
                            authority=sha("example-issuer")),
                 clients={k: sha(k) for k in ("docker", "colima", "limactl", "compose", "buildx")},
                 limits=dict(capacity.FLOORS, images={k: dict(packed=capacity.MIB, unpacked=2*capacity.MIB)
                                                      for k in capacity.IMAGES}),
-                vm=dict(cpu=2, memory=5, root=12, data=24))
+                bounds=toy.bounds(), vm=dict(cpu=2, memory=5, root=12, data=24))
+    plan["limits"]["images"]["candidate"]["packed"] = 3*capacity.MIB
     if proxy:
         plan["egress"] = route(control["field_actors"]["preflight"])
-    candidate = execution.rows()
-    candidate[2]["probe"], candidate[3]["probe"] = "browser.source", "browser.save"
-    cases = [dict(id=r["case"], steps=[dict(id=r["step"], expect=sha(("test", r["case"])),
-                  mode="write" if r["probe"] in matrix.WRITES else "read")]) for r in candidate]
-    promoted = [dict(case="example", step=step, probe=probe) for step, probe in
-                (("positive", "api.name"), ("negative", "api.deny"), ("side_effects", "api.restore"))]
+    candidate, bundle, plan["operations"] = directory.sample()
+    inputs = dict(originals={k: v.encode() for k, v in bundle["originals"].items()},
+                  references_by_name=bundle["references"])
+    packets = [synthetic_packet(d) for d in directory.plan.read_actions(**inputs)["definitions"]]
+    inspector = sha("example-oracle-custodian")
+    if retain:
+        entry = packets[1]
+        entry["record_only"] = dict(inspector=inspector, binding=entry["binding"], basis=sha("example-basis"),
+                                    relations=["entry.expanded"])
+        del entry["checks"]["entry.expanded"]
+    red = dict(packets[1], checks={**packets[1]["checks"], "entry.clicked": "legacy"})
+    if retain:
+        red["record_only"] = dict(red["record_only"], basis=sha("red-example-basis"), relations=["entry.single"])
+        del red["checks"]["entry.single"]
+        red["checks"]["entry.expanded"] = False
+    compiled = business.compile_predicates(**inputs, candidate=packets, red=red)
+    cases = [dict(id=r["case"], steps=[dict(id=r["step"], expect=s["expect"],
+                  mode="write" if r["probe"] in matrix.WRITES else "read")])
+             for r, s in zip(candidate, compiled["steps"])]
+    promoted = directory.promoted(candidate)
     coverage = dict(expect="synthetic directory example", positive=[r["id"] for r in cases if r["id"] != "deny"],
                     negative=["deny"])
-    oracle = dict(version=1, source=source, inspector=sha("example-oracle-custodian"),
+    oracle = dict(version=1, source=source, inspector=inspector, selection=compiled["selection"],
                   description="Offline example only", cases=cases, requirements=dict(example=coverage),
-                  bindings=dict(candidate=candidate, promoted=promoted),
-                  red=dict(case="name", step="query", defect=sha("example-defect")))
+                  bindings=dict(candidate=candidate, promoted=promoted), directory=bundle,
+                  red=dict(case="name", step="query", defect=compiled["defect"]))
     previous = dict(version=1, source=source, origin=policy.RED, platform="linux/arm64",
-                    revision="example-revision", index=sha("example-index"), child=sha("example-child"))
+                    revision="example-revision", index=sha256(toy.index), child=toy.images["previous"])
     raw.update({"plan.json": wire(plan), "oracle.json": wire(oracle), "previous-source.json": wire(previous)})
     return dict(source=source, originals=raw, references={k: sha256(v) for k, v in raw.items()})
 
 
 class Intake(unit.Offline):
-    """Only Git is substituted. The historical check below exercises the actual checkouts."""
+    """Toy upstream pins and Git. The historical check below exercises the actual checkouts."""
 
     def setUp(self):
         super().setUp()
@@ -67,6 +84,9 @@ class Intake(unit.Offline):
         self.source = dict(commit="a"*40, tree="b"*40, tool=tool_version(), criteria=sha256(CRITERIA.read_bytes()))
         self.seed = "c"*40
         self.kw = sample(self.source, self.seed, proxy=True)
+        pins = patch.dict(public_inputs.IMAGE_PINS, prep.Public().pins)
+        pins.start()
+        self.addCleanup(pins.stop)
         self.git = {("--show-toplevel",): os.fsencode(self.repo) + b"\n",
                     ("--symbolic-full-name", "HEAD"): b"HEAD\n", ("HEAD",): self.seed.encode() + b"\n",
                     ("--porcelain=v1", "--ignored", "--untracked-files=all"): b"", ("-vz",): b"H file\0"}
@@ -102,12 +122,74 @@ class Intake(unit.Offline):
             self.assertEqual(field["prepare"]["freeze"]["references"], args["references"])
             self.assertEqual("egress" in field["prepare"], proxy)
             self.assertNotIn("proxy", flow["control"])
-            self.assertNotIn(sha("example-defect").encode(), files["field.json"])
+            self.assertNotIn(decode(args["originals"]["oracle.json"])["red"]["defect"].encode(), files["field.json"])
             self.assertEqual(result["matrix"], dict(steps=216, checkpoints=210, groups=180, states=702,
                 focus=list(matrix.SUPPLEMENTS), injections=0, injected_states=0))
             self.assertGreater(result["budget"]["host"], result["budget"]["remaining"])
             with self.assertRaisesRegex(Blocked, "wrong-intake-binding"):
                 intake.verify_freeze(field["prepare"], dict(flow, id="other-order"))
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_selection_is_fixed_before_measurement_and_cannot_move_on_reopen(self):
+        args = sample(self.source, self.seed, retain=True)
+        files = self.compile(args)["files"]
+        prepare = decode(files["field.json"])["prepare"]
+        flow = decode(files["flow.json"])
+        oracle = decode(args["originals"]["oracle.json"])
+        step = oracle["selection"]["steps"][1]
+        scopes = prepare["freeze"]["retention"]
+        old = oracle["selection"]["red"]
+        pair = dict(candidate=step["record_only"], red=old["record_only"])
+        self.assertEqual(scopes, [None, pair] + [None] * 214)
+        for row in (old, step):
+            for commitment in row["checks"].values():
+                self.assertNotIn(commitment.encode(), files["field.json"])
+        intake.verify_freeze(prepare, flow)
+        for side in ("candidate", "red"):
+            with patch.dict(scopes[1], {side: None}), self.assertRaisesRegex(Blocked, "wrong-intake-binding"):
+                intake.verify_freeze(prepare, flow)
+        for change in ("missing", "stale", "other", "swap", "program", "short", "empty", "foreign",
+                       "red-absent", "red-reused", "red-field", "red-basis", "red-actor", "red-scope", "red-random"):
+            obj = decode(args["originals"]["oracle.json"])
+            selected = obj["selection"]
+            first = selected["steps"][1]
+            if change == "missing":
+                del obj["selection"]
+            elif change == "stale":
+                first["record_only"] = None
+            elif change == "program":
+                selected["program"] = sha("other")
+            elif change == "short":
+                selected["steps"].pop()
+            elif change == "swap":
+                selected["steps"][1], selected["steps"][2] = selected["steps"][2], first
+            elif change.startswith("red-"):
+                baseline = selected["red"]
+                if change == "red-absent":
+                    del baseline["record_only"]
+                elif change == "red-reused":
+                    baseline["checks"]["entry.clicked"] = first["checks"]["entry.clicked"]
+                elif change == "red-field":
+                    del baseline["checks"]["entry.after"]
+                elif change == "red-random":
+                    baseline["checks"]["entry.clicked"] = sha("not-a-domain-value")
+                elif change == "red-actor":
+                    baseline["record_only"]["inspector"] = sha("another-person")
+                elif change == "red-scope":
+                    baseline["record_only"]["relations"] = ["entry.clicked"]
+                else:
+                    baseline["record_only"]["basis"] = sha("late")
+                if change != "red-basis":
+                    obj["red"]["defect"] = fingerprint(baseline)
+            else:
+                first["record_only"].update({"other": dict(inspector=sha("unapproved")),
+                                             "empty": dict(basis=sha256(b"")),
+                                             "foreign": dict(relations=["entry.clicked"])}[change])
+                obj["cases"][1]["steps"][0]["expect"] = fingerprint(first)
+            raw = wire(obj)
+            with self.subTest(change=change), patch.dict(args["originals"], {"oracle.json": raw}), \
+                    patch.dict(args["references"], {"oracle.json": sha256(raw)}), self.assertRaises(Blocked):
+                self.compile(args)
         self.assertFalse(list(self.root.iterdir()))
 
     def test_frozen_bytes_reopen_at_the_real_port_without_any_approval(self):
@@ -126,6 +208,101 @@ class Intake(unit.Offline):
         (self.root / "flow.json").write_bytes(wire(dict(flow, id="another-example-order")))
         with self.assertRaisesRegex(Blocked, "wrong-intake-binding"):
             ports.field_adapter().validate(field, site, c["field_actors"])
+
+    def test_direct_and_connect_both_require_complete_freeze_before_any_effect(self):
+        from isolated import preparation
+        for proxy in (False, True):
+            for change in ("missing", "references", "inspector", "directory"):
+                with self.subTest(proxy=proxy, change=change):
+                    files = self.compile(sample(self.source, self.seed, proxy=proxy))["files"]
+                    cfg, flow, old = (decode(files[k+".json"]) for k in ("field", "flow", "previous"))
+                    prepare, c = cfg["prepare"], flow["control"]
+                    if change == "missing":
+                        del prepare["freeze"]
+                    elif change == "references":
+                        del prepare["freeze"]["references"]["plan.json"]
+                    elif change == "directory":
+                        prepare["freeze"]["directory"]["mapping"].reverse()
+                    else:
+                        prepare["freeze"]["inspector"] = c["field_actors"]["measure"]
+                    # Keep unrelated anchors consistent. The freeze itself must cause the refusal.
+                    old["configuration"] = sha256(preparation.recovery(cfg, c["local"]))
+                    files["previous.json"], files["field.json"] = wire(old), wire(cfg)
+                    flow["intent"]["previous_release"]["evidence"] = sha256(files["previous.json"])
+                    c["field"] = sha256(files["field.json"])
+                    files["flow.json"] = wire(flow)
+                    for name, raw in files.items():
+                        path = self.root / name
+                        path.touch(mode=0o600)
+                        path.write_bytes(raw)
+                    site = {k: c[k] for k in ("local", "field", "capacity")}
+                    with self.assertRaises(Blocked):
+                        ports.field_adapter().validate(cfg, site, c["field_actors"])
+                    self.assertFalse((self.root / "field").exists())
+
+    def test_intake_refuses_equal_counts_without_matching_frozen_inputs(self):
+        for change in ("missing", "swap", "move-generation", "group", "status", "red-status"):
+            args = sample(self.source, self.seed)
+            oracle = decode(args["originals"]["oracle.json"])
+            row = oracle["bindings"]["candidate"][30]["parameters"]
+            if change == "missing":
+                del oracle["directory"]
+            elif change == "swap":
+                rows = oracle["directory"]["mapping"]
+                rows[0], rows[1] = rows[1], rows[0]
+            elif change == "move-generation":
+                row["order"].reverse()
+            elif change == "status":
+                oracle["cases"][1]["steps"][0]["expect"] = 200
+            elif change == "red-status":
+                oracle["red"]["defect"] = 200
+            else:
+                row["group"] = "foreign-example"
+            args["originals"]["oracle.json"] = wire(oracle)
+            args["references"]["oracle.json"] = sha256(wire(oracle))
+            with self.subTest(change=change), self.assertRaises(Blocked):
+                self.compile(args)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_anchored_metadata_and_itemized_caps_cannot_be_replaced_by_claimed_totals(self):
+        for change in ("red", "tiny", "candidate", "mixed", "lost-parent", "overlay", "ceiling",
+                       "missing-proof", "unknown", "guest", "wheel", "ambiguous", "absent"):
+            data = sample(self.source, self.seed)
+            plan = decode(data["originals"]["plan.json"])
+            slots = plan["limits"]["images"]
+            evidence, caps = plan["bounds"], plan["bounds"]["ceilings"]
+            if change == "red":
+                slots["red"]["packed"] -= 1
+            elif change == "tiny":
+                for slot in slots.values():
+                    slot.update(packed=1, unpacked=1)
+            elif change == "candidate":
+                slots["candidate"]["packed"] -= 1
+            elif change == "mixed":
+                evidence["manifests"]["builder"] = evidence["manifests"]["redis"]
+            elif change == "lost-parent":
+                evidence["previous_index"] += " "
+            elif change == "overlay":
+                caps["probe_overlay"]["bytes"] = slots["probe"]["packed"]
+            elif change == "ceiling":
+                plan["limits"]["evidence"] += 1
+            elif change == "missing-proof":
+                del caps["database"]["origin"]
+            elif change == "unknown":
+                caps["build"]["bytes"] = None
+            elif change == "guest":
+                caps["data_used"]["bytes"] = plan["vm"]["data"]*capacity.GIB
+            elif change == "wheel":
+                caps["packages"]["bytes"] = 1
+            elif change == "ambiguous":
+                caps["previous"]["origin"] = sha256(evidence["previous_index"].encode())
+            else:
+                del plan["bounds"]
+            data["originals"]["plan.json"] = wire(plan)
+            data["references"]["plan.json"] = sha256(wire(plan))
+            with self.subTest(change=change), self.assertRaises(Blocked):
+                self.compile(data)
+        self.assertFalse(list(self.root.iterdir()))
 
     def test_raw_anchors_cannot_move_and_seed_must_be_clean_detached(self):
         rows = self.kw["originals"]
@@ -173,8 +350,9 @@ class Intake(unit.Offline):
                 ("oracle", lambda d: d["bindings"]["candidate"].pop(), "incomplete-directory-matrix"),
                 ("oracle", lambda d: d["cases"][0]["steps"][0].update(mode="write"), "wrong-application-suite"),
                 ("oracle", lambda d: d["bindings"]["promoted"].pop(), "incomplete-site-coverage"),
-                ("oracle", lambda d: d["bindings"]["candidate"][2].update(probe="api.open"), "missing-isolated"),
-                ("oracle", lambda d: d["red"].update(defect=d["cases"][0]["steps"][0]["expect"]), "invalid-red"),
+                ("plan", lambda d: d["operations"].update(restore=0), "wrong-directory-permissions"),
+                ("oracle", lambda d: d["bindings"]["candidate"][2].update(probe="api.open"), "wrong-directory-action"),
+                ("oracle", lambda d: d["red"].update(defect=d["cases"][1]["steps"][0]["expect"]), "invalid-red"),
                 ("oracle", lambda d: d["red"].update(case="read-1", step="read"), "read-only-isolated-slot")):
             name = key + ".json"
             obj = decode(self.kw["originals"][name])
@@ -315,7 +493,8 @@ class Connect(unit.Offline):
 
     def test_preflight_binds_the_approved_reader_before_any_public_read(self):
         facts = Mock()
-        ctx = SimpleNamespace(plan=dict(egress=self.route, sources={}), refs=dict(public=True),
+        bounds = prep.Public().bounds()
+        ctx = SimpleNamespace(plan=dict(egress=self.route, sources={}, bounds=bounds), refs=dict(public=True),
                               action="preflight", scope=dict(anchor=sha("example-order")), baseline={},
                               job=SimpleNamespace(accepted=dict(actor=self.actor)))
         with patch.object(materials, "collect") as fetch, \
@@ -329,6 +508,19 @@ class Connect(unit.Offline):
                 materials.capture(ctx, Mock(), 512)
             owner.assert_called_once_with(self.route)
             fetch.assert_not_called()
+        ctx.job.accepted["actor"] = self.actor
+        timeline = Mock()
+        with patch.object(materials, "collect", return_value={"synthetic": True}) as fetch, \
+                patch.object(egress, "owner") as owner:
+            timeline.attach_mock(fetch, "fetch")
+            timeline.attach_mock(owner, "owner")
+            materials.capture(ctx, timeline, 512)
+            intent = materials.intent(ctx, 512)
+            self.assertEqual(intent["bounds"], fingerprint(bounds))
+            self.assertEqual(intent["egress"], fingerprint(self.route))
+            self.assertEqual(timeline.mock_calls, [
+                call.save("read-intent", intent), call.reserve(["public-inputs"]),
+                call.owner(self.route), call.fetch(ctx, 512, verify=False), call.save("materials", fetch.return_value)])
 
     def test_process_and_reverse_socket_belong_to_this_connection(self):
         sock = Mock()

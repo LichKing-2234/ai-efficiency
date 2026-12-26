@@ -1,6 +1,10 @@
 """Single local effects shared by the fixed field port and the isolated readback."""
+import ast
 import secrets
 import time
+import tokenize
+from functools import lru_cache
+from io import StringIO
 
 from delivery.common import Blocked, canonical, digest, fields, fingerprint, identifier, require, sha256
 
@@ -46,14 +50,86 @@ def validate_network(result):
     return result
 
 
-def fixture_sql(site):
+def fixture_sql(site, prepared=False):
     token = Catalog(site).key
     require(token, "missing-isolated-site")
-    return script("fixture.sql").replace("__KEY__", token).encode()
+    sql = script("fixture.sql")
+    if prepared:
+        sql = (sql[:sql.index("INSERT INTO directory_sources")] + script("directory.sql") + "\n"
+               + sql[sql.index("-- Synthetic database only."):].rstrip().removesuffix(";")
+               + " AND s.name = 'Primary __KEY__';\n")
+    return sql.replace("__KEY__", token).encode()
 
 
-def fixture(site):
-    return sha256(fixture_sql(site))
+def fixture(site, prepared=False):
+    return sha256(fixture_sql(site, prepared))
+
+
+@lru_cache(maxsize=3)
+def _compact_driver(source, omit=()):
+    """Fit the numbered driver into one argument without changing literals or source lines."""
+    tree = ast.parse(source)
+    if omit:
+        lines = source.splitlines(keepends=True)
+        skip = set(omit)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in omit:
+                require(not node.decorator_list and node.name in skip, "unexpected-legacy-driver")
+                skip.remove(node.name)
+                lines[node.lineno-1:node.end_lineno] = ["\n"] * (node.end_lineno-node.lineno+1)
+        require(not skip, "missing-legacy-driver")
+        source = "".join(lines)
+        tree = ast.parse(source)
+    literal = {i for n in ast.walk(tree) if isinstance(n, (ast.Constant, ast.JoinedStr))
+               for i in range(n.lineno+1, n.end_lineno+1)}
+    # Only implicit continuations can lose their entire indentation.
+    # Blank lines and line comments also emit NL outside a statement.
+    continued, trim = set(), {}
+    formatted = {n.lineno for n in ast.walk(tree) if isinstance(n, ast.JoinedStr)}
+    for t in tokenize.generate_tokens(StringIO(source).readline):
+        if t.type == tokenize.NL and t.line.strip() and not t.line.lstrip().startswith("#"):
+            continued.add(t.end[0]+1)
+        # Only token boundaries. A dot following a number may need its
+        # space. Leave literal lines and f-string debug expressions intact.
+        if t.type == tokenize.OP and t.string not in (".", "...") and t.end[0] not in formatted:
+            trim.setdefault(t.end[0], []).append((t.start[1], t.end[1]))
+    lines = source.splitlines(keepends=True)
+    for i, line in enumerate(lines, 1):
+        if i not in literal:
+            for start, end in reversed(trim.get(i, ())):
+                prefix = line[:start]
+                line = (prefix.rstrip(" ") if prefix.strip() else prefix)+line[start:end]+line[end:].lstrip(" ")
+            code = line.lstrip(" ")
+            indent = 0 if i in continued else (len(line)-len(code))//4
+            lines[i-1] = "\n" if code.startswith("#") else " "*indent+code
+    compact = "".join(lines)
+    require(ast.dump(ast.parse(compact)) == ast.dump(tree), "changed-numbered-driver")
+    return compact
+
+
+def probe_source(probe, params):
+    parts = [script("probe.py")]
+    if probe.startswith("browser."):
+        browser = script("browser.py")
+        if "number" in params:
+            # browser.* always passes its driver to execute(). Standalone
+            # setup, API, witness and readback commands still get the
+            # original probe. Keep every numbered check in this argument.
+            parts[0] = _compact_driver(parts[0], ("health", "wait_service", "login", "audit", "witness",
+                                                   "option_data", "matrix_calls", "api", "run", "original"))
+            browser = _compact_driver(browser, ("race", "focus", "exercise"))
+            parts.append(_compact_driver(script("interaction.py")))
+        parts.append(browser)
+    source = "\n".join(parts)
+    require(len(source.encode()) < 128*1024, "isolated-probe-too-large")
+    return source
+
+
+def driver_exit(facts, holder, probe, params, key, prefix=""):
+    if probe == "browser.entry":
+        value = facts.get(prefix + "driver-exit")
+        require(type(value["status"]) is int and value == dict(key=key, holder=holder, status=0,
+                code=sha256(probe_source(probe, params).encode())), "wrong-entry-driver")
 
 
 def unaffected(machine, baseline, instances, *, builder=None):
@@ -261,7 +337,7 @@ class Station:
         self.health(holder, proof)
         self.active()
         site = self.s["local"]["name"]
-        seed = fixture_sql(site)
+        seed = fixture_sql(site, "managed" in self.s)
         db = resources["postgres"]["id"]
         self.facts.save("fixture-intent", dict(site=site, script=sha256(seed), postgres=db))
         count = self.machine.docker("exec", "-i", db, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
@@ -323,7 +399,7 @@ class Station:
         holder = instance["resources"]["probe"]["id"]
         key = fingerprint([creation.key, "setup-login", holder])[7:]
         raw = creation.raw("login-events")
-        require(creation.get("fixture-intent") == dict(site=site, script=fixture(site),
+        require(creation.get("fixture-intent") == dict(site=site, script=fixture(site, "managed" in self.s),
                 postgres=instance["resources"]["postgres"]["id"])
                 and creation.get("login-intent") == dict(key=key, probe=holder, app=cid)
                 and self.capture(holder, key) == raw and creation.get("login-counts") == check_capture(
@@ -370,14 +446,14 @@ class Station:
         require(self.runtime(instance, proof) == observed, "changed-isolated-instance")
 
     def collect(self, holder, probe, params, key, prefix=""):
-        code = script("probe.py")
-        if probe.startswith("browser."):
-            code += "\n" + script("browser.py")
+        code = probe_source(probe, params)
         try:
             result = self.machine.run_probe(holder, code, probe, key, canonical(params).decode())
         except Blocked as error:
             # Read what the original process wrote. Never send the command again.
             self.facts.save(prefix + "probe-error", dict(reason=error.reason))
+            if probe == "browser.entry":
+                self.facts.save(prefix + "driver-error", dict(key=key, status=error.details.get("exit_code")))
             try:
                 partial = self.capture(holder, key)
                 if partial:
@@ -386,6 +462,9 @@ class Station:
                 reason = problem.reason if isinstance(problem, Blocked) else type(problem).__name__
                 self.facts.save(prefix + "capture-error", dict(reason=reason))
             raise
+        if probe == "browser.entry":
+            # run_probe returns only after the pinned docker exec subprocess exited with zero.
+            self.facts.save(prefix + "driver-exit", dict(key=key, holder=holder, status=0, code=sha256(code.encode())))
         self.facts.save(prefix + "response", fields(result, "vector trace", "failure"))
         raw = self.capture(holder, key)
         self.facts.save(prefix + "events", raw)

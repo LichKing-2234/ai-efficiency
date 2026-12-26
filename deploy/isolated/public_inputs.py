@@ -87,9 +87,12 @@ def release_sources(originals):
         raise Blocked("wrong-public-metadata") from None
 
 
-def _select_releases(originals):
-    index = decode(originals[PROBE_INDEX])
-    require(index["schemaVersion"] == 2 and index["mediaType"] in (
+def probe_descriptor(raw):
+    """Keep the exact parent as the source of all three child constraints, also on reopen."""
+    require(type(raw) is str and 0 < len(raw.encode()) <= 4*MIB, "wrong-probe-index")
+    index = decode(raw.encode())
+    require(type(index["schemaVersion"]) is int and index["schemaVersion"] == 2
+            and type(index["manifests"]) is list and index["mediaType"] in (
         "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"),
         "wrong-probe-index")
     choices = [m for m in index["manifests"] if m.get("platform", {}).get("os") == "linux"
@@ -98,8 +101,16 @@ def _select_releases(originals):
             and choices[0]["mediaType"] in ("application/vnd.oci.image.manifest.v1+json",
                                             "application/vnd.docker.distribution.manifest.v2+json")
             and type(choices[0]["size"]) is int and 0 < choices[0]["size"] <= 4*MIB, "wrong-probe-platform")
+    child = digest(choices[0]["digest"])
+    require(child != sha256(raw.encode()) and sum(m.get("digest") == child for m in index["manifests"]) == 1,
+            "ambiguous-probe-platform")
+    return choices[0]
+
+
+def _select_releases(originals):
+    parent = originals[PROBE_INDEX].decode("utf-8")
     images = {k: pair[0] for k, pair in IMAGE_PINS.items()}
-    images["probe"] = digest(choices[0]["digest"])
+    images["probe"] = probe_descriptor(parent)["digest"]
     wheels = {}
     for key, url in PYPI.items():
         spec = decode(originals[url])
@@ -112,14 +123,15 @@ def _select_releases(originals):
         row = matches[0]
         wheels[key] = dict(path=row["url"][len(PACKAGES):], size=row["size"],
                            digest="sha256:" + row["digests"]["sha256"])
-    return validate_sources(dict(images=images, go=dict(GO), wheels=wheels))
+    return validate_sources(dict(images=images, go=dict(GO), wheels=wheels, probe_index=parent))
 
 
 def validate_sources(sources):
-    fields(sources, "images go wheels")
+    fields(sources, "images go wheels probe_index")
     images = fields(sources["images"], "builder postgres redis probe")
     require(len({digest(v) for v in images.values()}) == 4, "duplicate-helper-source")
     require(all(images[k] == pair[0] for k, pair in IMAGE_PINS.items()), "wrong-helper-release")
+    require(probe_descriptor(sources["probe_index"])["digest"] == images["probe"], "wrong-probe-platform")
     tool = fields(sources["go"], "version digest")
     require(tool == GO, "wrong-go-release")
     wheels = fields(sources["wheels"], " ".join(WHEELS))
@@ -331,9 +343,11 @@ class Reader:
         require(all(evidence[k] == v for k, v in record.items()), "changed-public-blob")
         return evidence
 
-    def packages(self, locks, sources):
+    def packages(self, locks, sources, *, maximum=None):
         # The store has no upload path. Package names can only originate in the immutable public red tree.
         validate_sources(sources)
+        reserved = 0 if maximum is None else max(0, self.remaining - maximum)
+        self.remaining -= reserved
         packages = store.folder(self.root / "packages", create=not self.verify, exclusive=True)
         node, modules = lock_material(locks)
         files = {}
@@ -351,6 +365,8 @@ class Reader:
             if kind == "mod":
                 info = target.with_suffix(".info")
                 raw = ('{"Version":"' + version + '"}').encode()
+                require(self.remaining >= len(raw), "unbacked-package-limit")
+                self.remaining -= len(raw)
                 if self.verify:
                     require(store.read(info) == raw, "wrong-go-dependency")
                 else:
@@ -363,6 +379,7 @@ class Reader:
         for key, spec in sources["wheels"].items():
             self._read(packages / (key + ".whl"), PACKAGES + spec["path"], spec["size"],
                        spec["digest"], length=spec["size"])
+        self.remaining += reserved
         return files
 
 

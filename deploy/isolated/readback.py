@@ -1,46 +1,71 @@
 """Read-only observations on a provisioned application. No scheduling or business verdicts."""
 from delivery.common import canonical, decode, fingerprint, require, sha256
 
-from . import formal
-from .actions import Station
+from . import business, formal
+from .actions import Station, driver_exit
 from .evidence import check_capture
 from .matrix import READS, program
-from .policy import BASELINE_ACTIONS, BASELINE_READS, RED
+from .policy import BASELINE_ACTIONS, RED, baseline_read
 from .resources import script
 
 
-def read_one(station, instance, database, case, step, probe, params, *, collect=False, verify=False, purpose="site-read"):
+def read_key(request, purpose, phase, case, step):
+    return fingerprint([request, purpose, phase, case, step])[7:]
+
+
+def read_one(station, instance, database, case, step, probe, params, *, collect=False, verify=False,
+             purpose="site-read", window=None):
     """Take or reopen exactly one frozen observation. A recheck has no executable probe path."""
     require(probe in READS and params.get("abort") is None and not (collect and verify),
             "unapproved-site-read")
     facts, ctx = station.facts, station.ctx
     phase = facts.intent["action"]
     holder = instance["resources"]["probe"]["id"]
-    key = fingerprint([facts.key, purpose, phase, case, step])[7:]
+    key = read_key(facts.key, purpose, phase, case, step)
     prefix = key + "-"
     effect = [purpose, phase, case, step]
+    audited = purpose == "site-read" and "number" in params
+    require(purpose in ("site-read", "comparison") and audited == (window is not None)
+            and (not audited or phase == "inspect-promotion"), "missing-site-window")
     if collect:
         require(ctx.action == phase and station.id == facts.key, "unapproved-site-read")
         station.active()
         facts.reserve(effect)
+    if audited:
+        window.boundary(station, holder, key, "before", collect=collect)
+    elif collect:
         before = station.machine.run_probe(holder, script("probe.py"), "read-fixture")
         facts.save(prefix + "before", before)
         require(before == database, "changed-site-data")
+    if collect:
         station.collect(holder, probe, params, key, prefix)
-        facts.save(prefix + "after", station.machine.run_probe(holder, script("probe.py"), "read-fixture"))
+        if not audited:
+            facts.save(prefix + "after", station.machine.run_probe(holder, script("probe.py"), "read-fixture"))
     require(facts.owner(facts.intent["order"], effect) == facts.key, "wrong-site-read-owner")
     raw, result = facts.raw(prefix + "events"), facts.get(prefix + "response")
+    if audited:
+        window.boundary(station, holder, key, "after", collect=collect,
+                        events=[decode(line) for line in raw.splitlines()])
+    driver_exit(facts, holder, probe, params, key, prefix)
     counts = check_capture(raw, key, probe, params, result, site=ctx.site["local"]["name"])
     require("failure" not in result and counts == facts.get(prefix + "counts")
             and counts["unconfirmed"] == counts["put"] == 0
-            and facts.get(prefix + "before") == facts.get(prefix + "after") == database,
+            and (audited or facts.get(prefix + "before") == facts.get(prefix + "after") == database),
             "unconfirmed-site-read")
+    actual = (business.confirmed(ctx, facts, probe, params, key, prefix=prefix, collect=collect, purpose=purpose)
+              if "number" in params else fingerprint(result["vector"]))
     proof = dict(request=facts.key, phase=phase, instance=fingerprint(instance), case=case, step=step,
-                 probe=probe, parameters=params, actual=fingerprint(result["vector"]),
+                 probe=probe, parameters=params, actual=actual,
                  **{k: facts.index[prefix + k] for k in ("events", "response", "counts", "before", "after")})
+    if "number" in params:
+        proof["business"] = facts.index[prefix + "business"]
+    if audited:
+        proof.update(operation=facts.intent["operation"], order=facts.intent["order"], key=key)
+    if probe == "browser.entry":
+        proof["driver"] = facts.index[prefix + "driver-exit"]
     if collect:
         facts.save(prefix + "proof", proof)
-    require(facts.get(prefix + "proof") == proof, "changed-site-proof")
+    require(canonical(facts.get(prefix + "proof")) == canonical(proof), "changed-site-proof")
     if verify:
         require(station.capture(holder, key) == raw, "changed-site-events")
     return facts.index[prefix + "proof"]
@@ -110,11 +135,13 @@ def check_candidate_write(before, after, site, name, key, raw, result):
                     "wrong-deployed-payload")
         if "failure" not in result:
             require(len(dispatched) == final["attempts"] == 1, "missing-deployed-write")
-    if "failure" not in result and name.startswith("browser."):
+            if "all" in result["vector"].get("db_before", {}):
+                require(final["committed"] == 1, "missing-deployed-commit")
+    if "failure" not in result and (name.startswith("browser.") or name == "api.matrix"):
         vector = result["vector"]
         for side, sample in (("db_before", before), ("db_after", after)):
             data = vector[side]
-            expected = [[data["source"], *row] for row in data["rows"]]
+            expected = data.get("all", [[data["source"], *row] for row in data["rows"]])
             require(sorted(sample["database"]["rows"]) == sorted(expected), "changed-write-readback")
     return dict(before=initial, after=final)
 
@@ -153,7 +180,7 @@ def baseline(ctx, facts, proof=None, *, collect=False, verify=False):
             and facts.intent["order"] == ctx.scope["anchor"], "unapproved-baseline-reads")
     case, step = subject["case"], subject["step"]
     probe, params = program(ctx.bindings["candidate"])[case, step]
-    require(probe in BASELINE_READS and not params, "unsupported-baseline-read")
+    require(baseline_read(probe, params, bool(getattr(ctx, "plan", None))), "unsupported-baseline-read")
     origin = facts if start else facts.prior(["provision"])
     creation = facts.prior(["promote"]) if green else origin
     deployed = proof if green else old
@@ -181,6 +208,18 @@ def baseline(ctx, facts, proof=None, *, collect=False, verify=False):
         return witness(station, holder, point, collect=collect, verify=verify)
 
     first = observe("before")
+    if green and getattr(ctx, "plan", None):
+        # This comparison follows every promoted column on the same guest.
+        # The final marker and the first audit use the very same ingress and
+        # approval ledger. They are not two interchangeable executions.
+        final = next(reversed(program(ctx.bindings["promoted"])))
+        end_key = read_key(facts.key, "site-read", phase, *final)
+        marker = decode(facts.get(end_key + "-after")["raw"].encode().splitlines()[-1])
+        data = marker["data"]
+        require(marker["key"] == end_key and marker["point"] == "after" and marker["at_ns"] <= first["started_ns"]
+                and canonical(first["data"]) == canonical(dict(ingress=data["ingress"],
+                                                               database=data["database"]["approval"])),
+                "disjoint-site-comparison")
     if collect or verify:
         station.verify_executable(creation, deployed)
         runtime = station.runtime(instance, deployed)
@@ -197,7 +236,7 @@ def baseline(ctx, facts, proof=None, *, collect=False, verify=False):
     read_one(station, instance, database, case, step, probe, params, purpose="comparison",
              collect=collect, verify=verify)
     last = observe("after")
-    key = fingerprint([facts.key, "comparison", phase, case, step])[7:]
+    key = read_key(facts.key, "comparison", phase, case, step)
     raw = facts.raw(key + "-events").splitlines()
     began, ended = decode(raw[0])["at_ns"], decode(raw[-1])["at_ns"]
     require(type(began) is type(ended) is int and first["at_ns"] <= live["started_ns"]
@@ -222,7 +261,7 @@ def baseline(ctx, facts, proof=None, *, collect=False, verify=False):
             facts.save(name, entry)
         require(canonical(facts.get(name)) == canonical(entry), "wrong-comparison-source")
     require(first["data"] == last["data"] and after["committed"] == after["attempts"] == 0
-            and before["rows"] == fingerprint([[database["source"], *row] for row in database["rows"]]),
+            and before["rows"] == fingerprint(database.get("all", [[database["source"], *row] for row in database["rows"]])),
             "business-save-detected")
     if collect or verify:
         require(station.runtime(instance, deployed) == runtime, "changed-comparison-app")

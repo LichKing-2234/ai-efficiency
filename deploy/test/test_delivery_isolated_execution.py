@@ -356,8 +356,9 @@ def rows():
     for i in range(28):
         cases.append(dict(case="read-" + str(i), step="read", probe="api.open"))
     for i in range(180):
-        states = ["issued", "release-1", "release-0"] + (["settled"] if i >= 18 else [])
-        params = dict(surface="users", width=390, race="search", order=[1, 0], abort=None,
+        order = [1, 0] if i < 18 else [1, 0, 2]
+        states = ["issued", *("release-" + str(n) for n in order)]
+        params = dict(surface="users", width=390, race="search", order=order, abort=None,
                       group="example-" + str(i), states=states)
         cases.append(dict(case=params["group"], step="read", probe="browser.race", parameters=params))
     cases.extend(dict(case=p["supplement"], step="extra", probe="browser.focus", parameters=p) for p in examples())
@@ -1077,7 +1078,7 @@ class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
 
 
 class PublicJobs(ports.Lineage):
-    """Use the real public FieldJob and verifier. Only OS calls and observations are test-owned."""
+    """Historical daemon fixture for downstream observations. Prepared ingress is tested in prepare.Port."""
 
     def setUp(self):
         super().setUp()
@@ -1095,6 +1096,9 @@ class PublicJobs(ports.Lineage):
         return Mock(return_value=dict(inventory={k: sha(k) for k in ("containers", "volumes", "networks")}))
 
     def pins(self):
+        # This frozen historical setup cannot represent a new blank profile. Never use it as intake evidence.
+        self.legacy = policy.check_lane
+        self.replace("isolated.policy.check_lane", return_value=None)
         self.config["clients"].update({name: sha(name) for name in colima.PLUGINS})
         self.config["bindings"]["candidate"] = rows()
         self.config["bindings"]["red"] = rows()[:1]
@@ -1128,6 +1132,19 @@ class PublicJobs(ports.Lineage):
         order = decode(raw.read_bytes())
         order["lane"] = self.scope["lane"] = policy.PUBLIC
         order["intent"]["base"] = self.scope["base"] = order["main"]
+        if "prepare" in self.config:
+            from isolated import intake, preparation
+            freeze = self.config["prepare"]["freeze"]
+            freeze["binding"] = intake.binding(order, freeze["retention"])
+            self.old["configuration"] = sha256(preparation.recovery(self.config, self.local))
+            previous = order["intent"]["previous_release"]
+            previous["evidence"] = sha256(wire(self.old))
+            self.early["previous_release"] = previous
+            self.control["field"] = self.site["field"] = sha256(wire(self.config))
+            self.scope["control"] = fingerprint(self.control)
+            order["control"] = self.control
+            (self.root / "field.json").write_bytes(wire(self.config))
+            (self.root / "previous.json").write_bytes(wire(self.old))
         raw.write_bytes(wire(order))
         self.scope["anchor"] = sha256(raw.read_bytes())
         path = self.root / "grant.json"
@@ -1294,6 +1311,16 @@ class RacePort(PublicJobs, unittest.IsolatedAsyncioTestCase):
 
 
 class PublicPort(PublicJobs):
+    def test_legacy_daemon_is_not_an_intake_or_reopen_route(self):
+        job = self.job()
+        with patch.object(policy, "check_lane", self.legacy):
+            for call in (lambda: self.api.validate(self.config, self.site, self.control["field_actors"]),
+                         lambda: self.api.perform(job), lambda: self.api.original(job),
+                         lambda: self.api.verify(job), lambda: self.api.wait(job, 0)):
+                with self.assertRaisesRegex(Blocked, "dedicated-profile-required"):
+                    call()
+        self.assertFalse((self.root / "field").exists())
+
     def test_approved_preflight_and_first_comparison_use_raw_originals(self):
         self.assertTrue(self.api.validate(self.config, self.site, self.control["field_actors"]))
         self.provision()

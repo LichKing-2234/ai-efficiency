@@ -1,5 +1,6 @@
 """Order-private append-only facts. No flow, v1, native log or credential access."""
 import os
+import re
 import select
 import stat
 import time
@@ -94,6 +95,25 @@ class Facts:
         self.path = self.root / self.key[7:]
         self.index = {}
         self.seal = None
+
+    def volume(self, maximum, *, pending=False):
+        """Count retained field receipts using metadata only. Never traverse a VM, OCI store or links."""
+        used = 0
+        for item in folder(self.root).iterdir():
+            if re.fullmatch("[a-f0-9]{64}", item.name):
+                parts = folder(item).iterdir()
+            elif re.fullmatch("(?:inspection|once)-[a-f0-9]{64}", item.name):
+                parts = (item,)
+            else:
+                continue
+            for path in parts:
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+                        "wrong-field-fact")
+                used += max(info.st_size, info.st_blocks * 512)
+        require(used + (4 * MIB if pending else 0) <= maximum, "insufficient-evidence-space",
+                capacity=dict(evidence=used, maximum=maximum))
+        return used
 
     def begin(self, job, operation, at):
         folder(self.root, create=True)
