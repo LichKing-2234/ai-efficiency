@@ -184,3 +184,78 @@ func TestRecentStatsRejectsUntrustedOrPartialData(t *testing.T) {
 		})
 	}
 }
+
+// Relay hydrates associations on each usage row. The response budget must
+// account for those fields even though the aggregate has no use for them.
+func TestRecentStatsHydratedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inside int
+		age    time.Duration
+		sizes  []int
+	}{
+		{"ordinary user", 12, 2 * time.Minute, []int{100}},
+		{"busy user", 347, 2 * time.Minute, []int{100, 500}},
+		{"dense minute", 827, 30 * time.Second, []int{100, 1000}},
+		{"sudden burst", 713, 2 * time.Minute, []int{100, 500, 1000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			metadata := strings.Repeat("x", 12<<10)
+			reader := recentReader(t, func(w http.ResponseWriter, r *http.Request) {
+				idx := int(calls.Add(1)) - 1
+				size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
+				if idx >= len(tc.sizes) || size != tc.sizes[idx] || r.URL.Query().Get("page") != "1" {
+					t.Errorf("unexpected prefix %d at read %d", size, idx+1)
+				}
+				items := make([]any, 0, size)
+				for i := 0; i < size; i++ {
+					age := tc.age
+					if i >= tc.inside {
+						age = 6 * time.Minute
+					}
+					row := recentRow(45000-i, age, 125)
+					row["group"] = map[string]any{"description": metadata}
+					items = append(items, row)
+				}
+				writeOriginEnvelope(w, map[string]any{"items": items, "total": 45000, "page": 1, "page_size": size})
+			})
+			got, err := readRecent(t, reader)
+			if err != nil || got == nil || got.Requests != int64(tc.inside) || got.DurationSamples != got.Requests ||
+				got.AverageDurationMs == nil || *got.AverageDurationMs != 125 || got.Rpm != int64(tc.inside/5) || got.Tpm != int64(tc.inside*7/5) || int(calls.Load()) != len(tc.sizes) {
+				t.Fatalf("expected %d records in %d reads, got %+v in %d reads, %v", tc.inside, len(tc.sizes), got, calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRecentStatsValidatesCompleteEnvelope(t *testing.T) {
+	const data = `{"page":1,"items":[],"page_size":100,"total":0}`
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"status after data", `{"data":` + data + `,"code":0,"extra":{"ignored":[1,2]}}`, true},
+		{"boolean status", `{"success":true,"data":` + data + `}`, true},
+		{"failed status after data", `{"data":` + data + `,"code":7}`, false},
+		{"missing status", `{"data":` + data + `}`, false},
+		{"missing page", `{"code":0}`, false},
+		{"duplicate page", `{"code":0,"data":` + data + `,"data":` + data + `}`, false},
+		{"duplicate items", `{"code":0,"data":{"items":[],"page":1,"page_size":100,"total":0,"items":[]}}`, false},
+		{"invalid row", `{"code":0,"data":{"items":[false],"page":1,"page_size":100,"total":1}}`, false},
+		{"malformed array", `{"code":0,"data":{"items":[}}`, false},
+		{"truncated envelope", `{"code":0,"data":` + data, false},
+		{"trailing content", `{"code":0,"data":` + data + `}{}`, false},
+		{"over budget", `{"code":0,"data":` + data + `}` + strings.Repeat(" ", 4<<20), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := recentReader(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			})
+			got, err := readRecent(t, reader)
+			if tc.ok && (err != nil || got == nil || got.Requests != 0) || !tc.ok && (err == nil || got != nil) {
+				t.Fatalf("unexpected result: %+v, %v", got, err)
+			}
+		})
+	}
+}

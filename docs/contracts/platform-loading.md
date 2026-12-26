@@ -78,9 +78,14 @@ Recent stats (`/user/usage/recent-stats`) use a separate fresh-only
 same provider and binding dimensions as all-time stats. The cached `as_of`
 marks the end of the measured window, including on a cache hit. Concurrent
 misses share a load in process. The load has a ten-second budget including
-login, at most two ordered user usage reads, and a 4 MiB response limit per
-read. The browser issues a single request without polling or automatically
-starting an all-time aggregation. Raw usage rows are never cached.
+login and at most three ordered reads. The adapter decodes one usage row at
+a time, discarding nested associations. The 100, 500 and 1,000 row prefixes
+have decompressed body limits of 4, 8 and 16 MiB respectively. An over-limit
+response cannot populate the cache. For expanded reads and decode failures
+the adapter logs only the requested page size, bytes read, whether the byte
+limit was exceeded and decode success. The browser issues a single request
+without polling or automatically starting an all-time aggregation. Raw usage
+rows are never cached.
 
 All-time personal stats load on demand. They use the current provider ID and version, actor, Relay
 user and binding version for both the Redis entry and the in-process refresh.
