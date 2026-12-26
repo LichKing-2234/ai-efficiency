@@ -2,17 +2,22 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 const (
-	recentMinutes     = 5
-	recentPageSize    = 100
-	maxRecentPageSize = 1000 // Relay's maximum page size
+	recentMinutes        = 5
+	recentPageSize       = 100
+	mediumRecentPageSize = 500
+	maxRecentPageSize    = 1000 // Relay's maximum page size
 )
 
 var ErrRecentUsageIncomplete = errors.New("relay: incomplete recent usage window")
@@ -70,18 +75,142 @@ func (s *sub2apiRelay) ReadUserRecentStats(ctx context.Context, login, password 
 	// Use one ordered prefix. If the first page is too short, replace it with a
 	// larger one. Merging offset pages could skip or count rows twice as new
 	// requests arrive. Never turn a truncated window into a low rate.
-	for _, size := range []int{recentPageSize, maxRecentPageSize} {
+	for size := recentPageSize; ; {
 		query.Set("page_size", strconv.Itoa(size))
 		var page recentUsagePage
-		if err := s.getUserDashboardJSON(ctx, token, "/api/v1/usage", query, &page); err != nil {
+		err := s.withUserDashboardBody(ctx, s.client, token, "/api/v1/usage", query, func(body io.Reader) error {
+			return page.read(body, size, s.logger)
+		})
+		if err != nil {
 			return nil, fmt.Errorf("relay: read recent usage: %w", err)
 		}
 		stats, complete, err := page.summarize(relayUserID, size, start, end)
 		if err != nil || complete {
 			return stats, err
 		}
+		if size == maxRecentPageSize {
+			return nil, ErrRecentUsageIncomplete
+		}
+		// If 100 rows cover more than a minute, try 500 before fetching
+		// 1,000. This estimate only selects the next read, never the result.
+		if size == recentPageSize && page.Items[len(page.Items)-1].CreatedAt.Before(end.Add(-time.Minute)) {
+			size = mediumRecentPageSize
+		} else {
+			size = maxRecentPageSize
+		}
 	}
-	return nil, ErrRecentUsageIncomplete
+}
+
+// A usage log can contain hydrated user, key, group and subscription data.
+// Decode the array one row at a time so those objects never accumulate in
+// memory. The budget applies to decompressed bytes, including ignored fields.
+func (p *recentUsagePage) read(body io.Reader, size int, logger *zap.Logger) error {
+	limit := max(4<<20, (16<<20)*int64(size)/maxRecentPageSize)
+	input := &io.LimitedReader{R: body, N: limit + 1}
+	err := p.decode(input, size)
+	if input.N == 0 {
+		err = ErrRecentUsageIncomplete
+	}
+	if logger != nil && (size > recentPageSize || err != nil) {
+		logger.Info("recent usage page", zap.Int("page_size", size), zap.Int64("bytes_read", limit+1-input.N),
+			zap.Bool("over_limit", input.N == 0), zap.Bool("decoded", err == nil))
+	}
+	return err
+}
+
+func (p *recentUsagePage) decode(body io.Reader, size int) error {
+	dec := json.NewDecoder(body)
+	var status envelopeStatus
+	err := recentObject(dec, func(key string) error {
+		switch key {
+		case "success":
+			return dec.Decode(&status.Success)
+		case "code":
+			return dec.Decode(&status.Code)
+		case "data":
+			return p.readData(dec, size)
+		default:
+			return dec.Decode(new(json.RawMessage))
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("decode recent usage: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return ErrRecentUsageIncomplete
+	}
+	if !status.ok() {
+		return errors.New("recent usage request failed")
+	}
+	return nil
+}
+
+func (p *recentUsagePage) readData(dec *json.Decoder, size int) error {
+	return recentObject(dec, func(key string) error {
+		switch key {
+		case "page":
+			return dec.Decode(&p.Page)
+		case "page_size":
+			return dec.Decode(&p.PageSize)
+		case "total":
+			return dec.Decode(&p.Total)
+		case "total_is_lower_bound":
+			return dec.Decode(&p.LowerBound)
+		case "items":
+			tok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if tok != json.Delim('[') {
+				return ErrRecentUsageIncomplete
+			}
+			p.Items = make([]recentUsageRow, 0, size)
+			for dec.More() {
+				if len(p.Items) >= size {
+					return ErrRecentUsageIncomplete
+				}
+				var row recentUsageRow
+				if err := dec.Decode(&row); err != nil {
+					return err
+				}
+				p.Items = append(p.Items, row)
+			}
+			_, err = dec.Token() // matching array end checked by encoding/json
+			return err
+		default:
+			return dec.Decode(new(json.RawMessage))
+		}
+	})
+}
+
+// The envelope and page metadata can precede or follow the rows. Validate
+// both objects completely before allowing a result to be cached.
+func recentObject(dec *json.Decoder, field func(string) error) error {
+	start, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if start != json.Delim('{') {
+		return ErrRecentUsageIncomplete
+	}
+	// Only the two small metadata objects use this key set.
+	seen := make(map[string]bool)
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := token.(string)
+		if !ok || seen[key] || len(seen) >= 64 {
+			return ErrRecentUsageIncomplete
+		}
+		seen[key] = true
+		if err := field(key); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 func (p recentUsagePage) summarize(userID int64, size int, start, end time.Time) (*UserRecentStats, bool, error) {

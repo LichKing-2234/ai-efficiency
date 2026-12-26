@@ -450,11 +450,14 @@ its own request, cache and section state.
   no requests from requests with no timings. RPM is request count divided by
   five. TPM divides input plus output tokens by five, excluding cache tokens.
   Both rates truncate to whole numbers as in Relay.
-- The adapter requests a descending prefix of 100 rows. When the prefix does
-  not cover the window it replaces that prefix with up to 1,000 rows. It
-  never sums overlapping pages. Truncation or inconsistent coverage returns
-  `available: false` with `error: "incomplete"`. There is no implicit historical
-  query. The selected date range has no effect on the rolling window.
+- The adapter starts with the latest 100 rows. If those rows cover more
+  than a minute but less than the window, it tries 500 rows. If needed it
+  requests up to 1,000 rows. Each read replaces the previous prefix. The
+  timestamps only guide the choice of page size. The result requires full
+  coverage of the fixed window and never combines overlapping reads.
+  Incomplete coverage returns `available: false` with `error: "incomplete"`.
+  There is no implicit historical query. The selected date range has no
+  effect on the rolling window.
 - Selecting all time uses `GET /user/usage/stats` for Relay's all-time average.
   Its RPM and TPM still cover five minutes. This endpoint retains its
   existing response shape. Successful reads are fresh for five minutes from

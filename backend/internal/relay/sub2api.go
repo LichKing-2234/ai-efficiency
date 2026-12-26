@@ -4996,6 +4996,30 @@ func (s *sub2apiRelay) getUserDashboardJSON(ctx context.Context, token, path str
 // getUserDashboardJSONWithClient is the client-aware form used by the
 // standalone stats read, which runs on its own longer-timeout client.
 func (s *sub2apiRelay) getUserDashboardJSONWithClient(ctx context.Context, client *http.Client, token, path string, query url.Values, dst any) error {
+	return s.withUserDashboardBody(ctx, client, token, path, query, func(body io.Reader) error {
+		var result struct {
+			envelopeStatus
+			Data json.RawMessage `json:"data"`
+		}
+		if err := json.NewDecoder(body).Decode(&result); err != nil {
+			return fmt.Errorf("decode envelope: %w", err)
+		}
+		if !result.ok() {
+			return fmt.Errorf("request failed")
+		}
+		if len(result.Data) == 0 {
+			return fmt.Errorf("missing data")
+		}
+		if err := json.Unmarshal(result.Data, dst); err != nil {
+			return fmt.Errorf("decode data: %w", err)
+		}
+		return nil
+	})
+}
+
+// Share the authenticated request and status checks with the streaming usage
+// reader. The response is valid only for the duration of consume.
+func (s *sub2apiRelay) withUserDashboardBody(ctx context.Context, client *http.Client, token, path string, query url.Values, consume func(io.Reader) error) error {
 	if client == nil {
 		client = s.client
 	}
@@ -5029,27 +5053,7 @@ func (s *sub2apiRelay) getUserDashboardJSONWithClient(ctx context.Context, clien
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
-	var result struct {
-		envelopeStatus
-		Data json.RawMessage `json:"data"`
-	}
-	var body io.Reader = resp.Body
-	if path == "/api/v1/usage" {
-		body = io.LimitReader(body, 4<<20)
-	}
-	if err := json.NewDecoder(body).Decode(&result); err != nil {
-		return fmt.Errorf("decode envelope: %w", err)
-	}
-	if !result.ok() {
-		return fmt.Errorf("request failed")
-	}
-	if len(result.Data) == 0 {
-		return fmt.Errorf("missing data")
-	}
-	if err := json.Unmarshal(result.Data, dst); err != nil {
-		return fmt.Errorf("decode data: %w", err)
-	}
-	return nil
+	return consume(resp.Body)
 }
 
 func (s *sub2apiRelay) getAdminEnvelopeJSON(ctx context.Context, path string, query url.Values, dst any) error {
