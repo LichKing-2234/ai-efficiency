@@ -660,6 +660,8 @@ it.each([true, false])('shares one complete verification across ordinary member 
 it.each([
   'success', 'unconfirmed', 'failed', 'new list', 'new detail', 'new page', 'switched', 'logout',
   'failure while open', 'success while open', 'pending grant', 'pending failure',
+  'return during refresh', 'return after manager', 'return with verification',
+  'return opened', 'return list', 'return count', 'return twice', 'return dialog', 'return conflict', 'return error',
 ])(
   'settles a submitted transfer when a slower detail closes its dialog (%s)', async mode => {
     const { w, click, handlers, has, count, router } = await team(false, true, { cards: [owned] })
@@ -671,10 +673,12 @@ it.each([
     handlers.set(account, async () => {
       await slow.wait
       if (mode === 'failure while open') return { ...detail(7), ...owned }
+      if (mode === 'return after manager') return detail(2)
       return detail(2, [owner])
     })
     handlers.set(list, async config => {
       lists++
+      if (mode === 'return with verification') return { items: [owned] }
       if (mode.startsWith('pending')) await verification.wait
       return mode === 'new list' || mode === 'pending grant' ? { items: [card] } : reject(config, 503)
     })
@@ -682,7 +686,12 @@ it.each([
     handlers.set(account + '/transfer', async config => {
       sent.push([config.method, JSON.parse(config.data)])
       await receipt.wait
-      if (mode === 'failed' || mode === 'failure while open') return reject(config, 503)
+      if (mode === 'return conflict') {
+        throw Object.assign(new Error('conflict'), { config, response: {
+          status: 409, data: { message: 'account ownership changed, reload and retry' },
+        } })
+      }
+      if (mode === 'failed' || mode === 'failure while open' || mode === 'return error') return reject(config, 503)
       return { transferred: mode !== 'unconfirmed' }
     })
     await click('detail-refresh')
@@ -723,9 +732,64 @@ it.each([
     }
     slow.release()
     await flushPromises()
-    expect(lists).toBe(1)
+    expect(lists).toBe(mode === 'return after manager' ? 0 : 1)
     expect(has('transfer-submit') || has('detail-summary')).toBe(false)
-    expect(w.get(by('card-71')).text()).toContain('alice')
+    expect(w.get(by('card-71')).text()).toContain(mode === 'return with verification' ? 'charlie' : 'alice')
+    if (mode.startsWith('return ')) {
+      const withDetail = mode !== 'return list' && mode !== 'return count'
+      const restored = { ...detail(6, [{ ...manager, role: 'owner' }]), ...owned }
+      handlers.set(account, config => mode === 'return list' ? reject(config, 503) : restored)
+      if (mode === 'return during refresh') {
+        handlers.set(list, async () => { await verification.wait; return { items: [owned] } })
+        await click('reload')
+        receipt.release()
+        await flushPromises()
+        expect(has('card-71')).toBe(false)
+        verification.release()
+        await flushPromises()
+      } else if (mode !== 'return with verification') {
+        handlers.set(list, () => ({ items: [owned] }))
+        await click('reload')
+      }
+      if (mode === 'return twice') {
+        handlers.set(list, () => ({ items: [card] }))
+        handlers.set(account, () => detail(3))
+        await click('reload')
+        expect(w.get(by('card-71')).text()).toContain('alice')
+        handlers.set(list, () => ({ items: [owned] }))
+        handlers.set(account, () => restored)
+        await click('reload')
+      }
+      expect(w.get(by('card-71')).text()).toContain('charlie')
+      if (withDetail) {
+        await click('card-71')
+        expect(has('transfer')).toBe(true)
+      }
+      if (mode === 'return dialog') {
+        await click('transfer')
+        await w.get(by('transfer-confirm-input')).setValue('Al')
+      }
+      const requests = vi.fn()
+      client.defaults.adapter = requests
+      receipt.release()
+      await flushPromises()
+      await flushPromises()
+      expect(requests).not.toHaveBeenCalled()
+      expect(sent).toHaveLength(1)
+      expect(success).not.toHaveBeenCalled()
+      expect(has('transfer-error')).toBe(false)
+      expect(has('card-71') && has('login-as-71')).toBe(true)
+      expect(w.get(by('card-71')).text()).toContain('charlie')
+      if (mode !== 'return list') expect(count()).toBe('6')
+      expect(has('detail-summary')).toBe(withDetail)
+      expect(has('transfer')).toBe(withDetail)
+      expect(has('transfer-submit')).toBe(mode === 'return dialog')
+      if (mode === 'return dialog') {
+        expect((w.get(by('transfer-confirm-input')).element as HTMLInputElement).value).toBe('Al')
+      }
+      expect(router.currentRoute.value.name).toBe('UsageTeam')
+      return
+    }
     if (mode === 'new detail' || mode === 'new page' || mode === 'switched') {
       handlers.set(account, () => detail(5))
       handlers.set(list, () => ({ items: [card] }))
