@@ -17,7 +17,7 @@
     "formal.py": "sha256:fb50f0e8de486c105fd9ec2e9ce1200d7adda46bb96d32762c3cc7e076af6e5e",
     "frozen.py": "sha256:b6ab33278b57b21276ed99876397e8f080fbc214c585e1c80bde591396fc85a7",
     "intake.py": "sha256:95d3a93cc8099e9092eed8695bf15762965b5b96eb0a55dd3252ae066f30c266",
-    "interaction.py": "sha256:1f541b6442b0e6c181baf5a54a1070ede0037279b7cd792bbdc6fbd5572cb845",
+    "interaction.py": "sha256:8732692388fee9629b7a2f1b60e486375709d304ccba262ccf11affa5db16ea9",
     "materials.py": "sha256:c37f6cce71b503b68791265a1b83dc81beb945597a935026e3288fdf2db434a0",
     "matrix.py": "sha256:61967c62fd392bca830a899c0409a6ecdbc7246d06875cffa65e8eb6d6df7260",
     "observations.py": "sha256:200fd481cfdd9cd73737c2dc1c31c1565521f81b52386821b100c6177a55bc17",
@@ -38,7 +38,7 @@
   },
   "tests": {
     "test_delivery_isolated.py": "sha256:236155222f10b80cb89434fe6bb3b793d0801161b7befcad55ccf04bfa18800a",
-    "test_delivery_isolated_business.py": "sha256:d6f79d6122adac56efd1faba2f8744560d2f075da3ffd0452f81ccb25c0ca81f",
+    "test_delivery_isolated_business.py": "sha256:e83fdd57870ef16c2ed9264d65efe1dcf910ae70eb7da89f85000f339b069dc3",
     "test_delivery_isolated_catalog.py": "sha256:7498351feff7a2f347ce3776b62e94b507d7a951bf05082551729faa0c1eb947",
     "test_delivery_isolated_cold.py": "sha256:418f859424fb6f277f7bec3e69c7a097bb52e51c6a458a16208a1a9e33bd5eeb",
     "test_delivery_isolated_directory.py": "sha256:8bd3498add4e6bbb81729bac9fb38e1874658abb75f2cf94d832ea4bc055c04d",
@@ -50,7 +50,7 @@
     "test_delivery_isolated_observations.py": "sha256:6dc8bc5e383b9b28bb3f1a711845eec351691d694486c2e37650d0add0e2f285",
     "test_delivery_isolated_prepare.py": "sha256:6013d9f0f93f632875db211b793e4d9a900f008edd20afeaf84245d4610bf505",
     "test_delivery_isolated_seed.py": "sha256:0a3caffb963e7e5263966b1b20cca38a63301cdd6b5d27a6a0d47d5f9a1490e1",
-    "test_delivery_isolated_session.py": "sha256:471b7b02fead531a6034a0b36dcb1c832ba3376109304f384b28d9975744ec08"
+    "test_delivery_isolated_session.py": "sha256:154dda99835e4b2bf14dde379793a8b11902ad14a26a4cef93cc190d8b008a00"
   },
   "version": 1
 }

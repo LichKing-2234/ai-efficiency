@@ -251,6 +251,48 @@ def member_text(s, frame, whole, rows):
 def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
+    details = signals["details"]
+    if case in ("title", "empty-title", "inner-title", "own-title", "prior-title"):
+        if case == "inner-title":
+            details[1][3] = "nested"
+        else:
+            details[1][2:4] = ["" if case == "empty-title" else "label"]*2
+        if case == "own-title":
+            details[0][2:4] = ["", ""]
+        if case == "prior-title":
+            details[0][3] = "earlier title on an unmeasured node"
+        return
+    if case in ("menu", "listed", "option", "unboxed", "disjoint", "unbound-menu"):
+        member_text(s, frame, "uvwxvw" if case == "disjoint" else "uvwx",
+                    [("uvwx", []), ("vw", None if case == "unboxed" else [])])
+        outer, inner = signals["members"][-2:]
+        details[outer[3]][1] = "status"
+        if inner[3] is not None and case != "option":
+            details[inner[3]][1] = None
+        messages = [(outer, "DIV", False)]
+        if case == "listed":
+            messages.append((inner, "SPAN", False))
+        hint_queries(frame, messages=messages)
+        if case == "unbound-menu":
+            signals["panel"]["rows"][-1] = False
+        return
+    if case in ("joint", "joint-listed", "joint-title", "joint-later"):
+        # The second name must share either the first name's characters
+        # (menu query) or the last name's characters (title query).
+        member_text(s, frame, "uvwuvwvw" if case == "joint-later" else "uvwuvw",
+                    [("uvw", []), ("uvw", []), ("vw", [])])
+        first, second, last = signals["members"][-3:]
+        details[0][2:4] = ["frame"]*2
+        details[first[3]][1] = "status"
+        details[second[3]][1] = None
+        details[last[3]][2:4] = ["inner"]*2
+        if case == "joint-title":
+            details[second[3]][3] = "inner"
+        messages = [(first, "DIV", False)]
+        if case == "joint-listed":
+            messages.append((second, "SPAN", False))
+        hint_queries(frame, messages=messages)
+        return
     if case in ("centres", "fragments", "safe-option", "same-miss"):
         slot = 1 if case == "safe-option" else 2
         box = frame["boxes"][slot]
@@ -402,6 +444,166 @@ class Business(unit.Offline):
                     check()
             else:
                 check()
+
+    def test_menu_coverage_and_titles_need_one_common_text_placement(self):
+        conflicts = ("menu", "title", "empty-title", "inner-title", "joint")
+        alternatives = ("listed", "option", "unboxed", "disjoint", "own-title", "prior-title",
+                        "joint-listed", "joint-title", "joint-later")
+        for n in (48, 183):
+            for case in (*conflicts, *alternatives):
+                with self.subTest(n=n, case=case):
+                    s, frames = controlled_stream(n)
+                    f = frames["release-2"]
+                    shared_read(s, f, case)
+                    s.reanchor()
+                    self.assert_reading(f, conflict=case in conflicts)
+                    if case in conflicts:
+                        for check in (s.check, lambda: read(s)):
+                            with self.assertRaisesRegex(Blocked, "conflicting-directory-(title|text)"):
+                                check()
+                    else:
+                        self.assertEqual(s.check()["states"], 4)
+                        self.assertFalse(read(s)["unproven"])
+
+    def test_menu_and_title_queries_cover_empty_intervening_nodes(self):
+        for issue in ("omitted", "title", "listbox"):
+            with self.subTest(issue=issue):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                member_text(s, f, "abcd", [("abcd", []), ("", None), ("", []), ("bc", None)])
+                d = f["signals"]
+                a, _, b, _ = d["members"]
+                outer, inner = (d["details"][r[3]] for r in (a, b))
+                if issue == "title":
+                    d["details"][0][3] = "earlier"
+                    inner[2:4] = ["", ""]
+                else:
+                    outer[1], inner[1] = "status", None
+                    hint_queries(f, messages=[(a, "DIV", False)])
+                    if issue == "listbox":
+                        inner[1] = "listbox"
+                self.assert_reading(f, conflict=True)
+                f["selected"] += "bc"
+                self.assert_reading(f)  # Both empty nodes may be outside A.
+                f["selected"] = "abcd"
+                if issue == "title":
+                    outer[3] = ""
+                else:
+                    hint_queries(f, messages=[(a, "DIV", False), (b, "DIV", False)])
+                    if issue == "listbox":
+                        self.assert_reading(f, conflict=True)  # Missing the list itself.
+                        # The first listbox can be an earlier anonymous
+                        # element in the menu, distinct from this member.
+                        d.update(list=[0, 0, 0, 0, 0, 0, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+                self.assert_reading(f)
+
+    def test_unboxed_alerts_share_the_covered_member_interval(self):
+        for whole, alerts, notices, valid in (
+                ("uvwx", 1, 0, False), ("uvwx", 2, 0, False), ("uvwx", 1, 1, True),
+                ("uvwx", 2, 1, False), ("uvwx", 2, 2, True), ("uvwxvw", 1, 0, True),
+                ("uvwxvw", 2, 0, True)):
+            with self.subTest(whole=whole, alerts=alerts, notices=notices):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                member_text(s, f, whole, [("uvwx", []), ("vw", None), ("vw", None)])
+                a, *twins = f["signals"]["members"]
+                f["signals"]["details"][a[3]][1] = "status"
+                messages = [(a, "DIV", False)] + [(r, "SPAN", False) for r in twins[:notices]]
+                hint_queries(f, messages=messages, alerts=twins[:alerts])
+                self.assert_reading(f, conflict=not valid)
+
+    def test_menu_cannot_skip_boxes_between_all_possible_endpoints(self):
+        # The notice p could refer to either unboxed namesake. An
+        # unlisted, boxed non-option d cannot lie between it and q.
+        for layout in ("ppdq", "pdpq", "qdpp", "qpdp", "ppq", "qpp"):
+            with self.subTest(layout=layout):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                member_text(s, f, layout, [(k, None if k == "p" else []) for k in layout])
+                d = f["signals"]
+                for detail in d["details"][1:]:
+                    detail[1] = None
+                marks = "qp" if layout.startswith("q") else "pq"
+                hint_queries(f, messages=[(d["members"][layout.index(k)], "SPAN", False) for k in marks])
+                self.assert_reading(f, conflict=layout in ("ppdq", "qdpp"))
+
+    def test_next_sibling_and_alert_cannot_both_use_the_one_external_occurrence(self):
+        for whole, listed, peer, valid in (("uvwx", False, True, False), ("uvwxvw", False, True, True),
+                                           ("uvwx", True, True, True), ("uvwx", False, False, True)):
+            with self.subTest(whole=whole, listed=listed, peer=peer):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                member_text(s, f, whole, [("uvwx", []), ("vw", None), ("vw", None)])
+                d = f["signals"]
+                d["panel"]["rows"][-1] = False
+                a, child, external = d["members"]
+                d["details"][a[3]][1] = "status"
+                messages = [(a, "DIV", False)] + ([(child, "SPAN", False)] if listed else [])
+                hint_queries(f, messages=messages, alerts=[child], following=external if peer else None)
+                self.assert_reading(f, conflict=not valid)
+
+    def test_menu_query_skips_an_option_but_not_its_descendants(self):
+        s, frames = controlled_stream(48)
+        f = frames["issued"]
+        member_text(s, f, "abcdef", [("abcdef", []), ("bcde", []), ("cd", [])])
+        d = f["signals"]
+        notice, option, child = d["members"]
+        d["details"][notice[3]][1] = "status"
+        d["details"][child[3]][1] = None
+        hint_queries(f, messages=[(notice, "DIV", False)])
+        self.assert_reading(f, conflict=True)
+        hint_queries(f, messages=[(notice, "DIV", False), (child, "SPAN", False)])
+        self.assert_reading(f)
+        d["details"][option[3]][1] = "status"
+        self.assert_reading(f, conflict=True)
+
+    def test_department_alerts_and_notices_use_the_same_ordered_occurrences(self):
+        f = Stream(213).row("view")["state"]
+        twin, a, b = ([ui.PICKER+"option-"+k, False, k, None] for k in ("x", "a", "b"))
+        f["signals"]["options"] = [r[:3] for r in (twin, a, twin, b, twin)]
+        for inside, count, valid in ((False, 2, True), (False, 3, False), (True, 3, True)):
+            with self.subTest(inside=inside, count=count):
+                rows = [a, twin, b] if inside else [a, b]
+                hint_queries(f, messages=[(r, "DIV", False) for r in rows], alerts=[twin]*count)
+                self.assert_reading(f, conflict=not valid)
+
+    def test_hit_orientation_respects_titles_without_assuming_hint_append_order(self):
+        for named in (True, False):
+            with self.subTest(named=named):
+                f = Stream(213).row("view")["state"]
+                hint_node(f, ui.PICKER+"outer", "", role="option")
+                second = hint_node(f, ui.PICKER+"inner" if named else "extra", "", role="status")
+                hint_queries(f, messages=[(second, "DIV", False)])
+                f["boxes"][1][2:] = f["boxes"][0][2:]
+                a, b = f["signals"]["details"]
+                b[9] = geometry(f["boxes"][1])
+                b[2:4] = ["name"]*2
+                self.assert_reading(f, conflict=named)  # An appended hint may enclose the option.
+                a[3] = "previous"
+                self.assert_reading(f)
+
+    def test_title_crosses_an_unboxed_node_and_an_ancestor_without_text(self):
+        for whole, title, valid in (("pabcd", None, False), ("pabcdbc", None, True),
+                                    ("pabcd", "inner", True)):
+            with self.subTest(whole=whole, title=title):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                d = f["signals"]
+                outer = hint_node(f, ui.PICKER+"holder", "unread")[3]
+                member_text(s, f, whole, [("p", []), ("abcd", None), ("", []), ("bc", [])])
+                d["details"][0][2:4] = ["wrapper"]*2
+                d["details"][outer][3] = title
+                d["details"][-1][2:4] = ["inner"]*2
+                # The empty row and holder share a hit. The intervening
+                # unboxed member is necessarily inside the holder, too.
+                empty = d["members"][-2]
+                slot = empty[3]
+                empty[1] = True
+                f["surfaces"][slot][1:3] = ["visible", True]
+                f["boxes"][outer][2:] = f["boxes"][slot][2:]
+                for i in (outer, slot):
+                    d["details"][i][9] = geometry(f["boxes"][i])
+                self.assert_reading(f, conflict=not valid)
 
     def test_shared_hit_or_partial_text_overlap_rechecked_from_originals(self):
         for order in (48, 183):

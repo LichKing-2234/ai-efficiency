@@ -352,7 +352,8 @@ def text_ranges(whole, nodes, text, precedes, descendants, possible, hits):
     return True
 
 
-def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier, require):
+def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier,
+              excluded, covered, require):
     """Join positive samples by exact point, then reconcile their whole ancestor chains."""
     d = state["signals"]
     panel = d["panel"]
@@ -391,6 +392,24 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         direct |= siblings
     tags = {node: tag for node, (tag, _) in zip(sequences["messages"], d["message_nodes"])}
 
+    def subtree(nodes):
+        inside = span(nodes)
+        while True:
+            more = set(inside)
+            for node in inside:
+                more.update(descendants.get(node, ()))
+            if siblings & inside:
+                more.update(siblings)
+            if more == inside:
+                return inside
+            inside = span(more)
+
+    def titles(a, b):
+        # The first title includes the element itself. A null result
+        # rules out every title in this subtree, including title="".
+        # A present result may come from an earlier, unmeasured node.
+        return a not in chains or b not in chains or d["details"][a][3] is not None or d["details"][b][3] is None
+
     def precedes(a, b):
         # Independent selectors do not acquire an order from the sort.
         if a not in order or b not in order or order[a] >= order[b]:
@@ -408,7 +427,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                 or not missed.get(a, set()).isdisjoint(positive.get(b, ()))):
             return False
         inner = descendants.get(wrapper, ())
-        if (a in owned and b in outside or b in direct and (a in direct or a in ports["list"])
+        if (a in owned and b in outside or b in direct and a in listing or a in menu and b in excluded
+                or not titles(a, b)
                 or a in inner and b in siblings or a == wrapper and b == peer
                 or a == peer and (b in inner or b == wrapper)):
             return False
@@ -427,15 +447,57 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         # it contains the whole subtree (possibly as its root).
         if node in outside and more & owned:
             more.update(owned)
+        if node not in menu and more & menu and (node in excluded or more & excluded.keys()):
+            more.update(menu)
         if node in chains:
             for scope in ports.values():
                 if node not in scope and more & scope:
                     more.update(scope)
         return more - below
 
+    def placement(node, extra):
+        # A hit or shared characters can force ancestry. Apply the very
+        # same interval, query and title constraints to each placement,
+        # including empty intervening nodes. Do not commit a tentative
+        # placement as evidence against another occurrence.
+        below = set(descendants.get(node, ()))
+        more = extra - below
+        while more:
+            if not all(possible(node, n) for n in more):
+                return None
+            below.update(more)
+            more = extend(node, below)
+        if node in listing and not below <= listing:
+            inside = subtree(listing | below)
+            if inside & chains.keys() != ports["list"] or below & direct:
+                return None
+        if node in menu and not below <= menu:
+            inside = subtree(menu | below)
+            if inside & excluded.keys() or not covered(inside):
+                return None
+        return below
+
+    def fits(node, child):
+        # A box can have a title reading but no text reading. Conversely
+        # an intervening unboxed element can have text but no title
+        # reading. The new subtree still lies under every proven ancestor.
+        if child in descendants.get(node, ()):
+            return True
+        branch = placement(node, {child})
+        return branch is not None and all(placement(a, branch) is not None
+                for a, known in descendants.items() if node in known and not branch <= known)
+
     while True:
         span, before, _, order = document_order([], earlier, require)
         previous = {}
+        listing = subtree(ports["list"] | direct)
+        require(all(not (descendants.get(n, set()) & direct) for n in listing), "conflicting-directory-parent")
+        require(listing & chains.keys() == ports["list"] and span(ports["panel"]) & chains.keys() == ports["panel"],
+                "conflicting-directory-scrollport")
+        menu = subtree(listing | set(sequences["messages"]))
+        for node, reason in excluded.items():
+            require(node not in menu, reason)
+        require(covered(menu), "missing-directory-message")
         changed = False
         for node, below in descendants.items():
             more = extend(node, below)
@@ -447,6 +509,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             points = positive.setdefault(node, set())
             for child in below:
                 points.update(positive.get(child, ()))
+                require(titles(node, child), "conflicting-directory-title")
                 require(possible(node, child), "conflicting-directory-hit")
         by_point = {}
         for node, points in positive.items():
@@ -472,7 +535,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             for a, b in combinations(group, 2):
                 if b in descendants.get(a, ()) or a in descendants.get(b, ()):
                     continue
-                ab, ba = possible(a, b), possible(b, a)
+                ab, ba = fits(a, b), fits(b, a)
                 require(ab or ba, "conflicting-directory-hit")
                 if ab != ba:
                     parent, child = (a, b) if ab else (b, a)
@@ -482,28 +545,13 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         if not changed:
             break
 
-    @cache
-    def can_nest(node, child):
-        # Sharing characters implies ancestry for this placement only.
-        # Apply the same closure as a hit, including empty and unread
-        # nodes in every proven interval. Keep other occurrences viable.
-        if not possible(node, child):
-            return False
-        if child in descendants.get(node, ()):
-            return True
-        below = {child} | descendants.get(node, set())
-        while more := extend(node, below):
-            if not all(possible(node, n) for n in more):
-                return False
-            below.update(more)
-        return True
-
+    # The graph is now stable. Cache only for this synchronous read.
+    can_nest = cache(fits)
     for node, below in descendants.items():
         if node in text:
             parts = sorted((n for n in below if text.get(n)), key=lambda n: order.get(n, -1))
             require(text_ranges(text[node], parts, text, precedes, descendants, can_nest, positive),
                     "conflicting-directory-text")
-    return span, descendants
 
 
 def selected_members(members, surfaces, selected):
@@ -633,33 +681,69 @@ def document_order(queries, earlier, require):
 
 def query_nodes(state, controls, departments, members, groups, require):
     """Use box slots for identities and query-local tokens for unboxed occurrences."""
-    # A non-null positions.get(e) is a Map identity. Without a box we can
-    # join only a unique occurrence in a complete query, not a similar caption.
-    occurrences, sequences = {}, {}
+    # A non-null positions.get(e) is a Map identity. Without a box, use
+    # only identities forced by the ordered projection of a full query.
+    occurrences, sequences, bounds = {}, {}, {}
     readings = {}
     for source, rows in (("departments", departments), ("members", members)):
         seq = sequences[source] = []
         for j, row in enumerate(rows):
             node = row[3] if row[3] is not None else (source, j)
             seq.append(node)
-            occurrences.setdefault(tuple(row), []).append(node)
+            occurrences.setdefault(tuple(row), set()).add(node)
             readings[node] = row[:3]
     counts = {"quota-reset-department-select": state["entry"], SECTION: state["section"]}
-    slots = iter(state["signals"]["hints"])
-    unboxed = {}
+    d = state["signals"]
+    slots = iter(d["hints"])
+    unboxed, projections = {}, {}
     for group, rows in groups.items():
         seq = sequences[group] = []
         missing = unboxed[group] = Counter()
         for j, row in enumerate(rows):
             node = next(slots)
+            matches = occurrences.get((*row, node))
+            if matches:
+                source = "members" if row[0].startswith(APPROVER) else "departments"
+                projections.setdefault((group, source), []).append((j, matches))
             if node is None:
                 missing[tuple(row)] += 1
-                possible = occurrences.get((*row, None), ())
-                node = possible[0] if len(possible) == 1 else (group, j)
+                node = (group, j)
                 if counts.get(row[0]) == 1:
                     node = ("single", row[0])
             require(readings.setdefault(node, row) == row, "conflicting-directory-node")
             seq.append(node)
+
+    # A member at or after nextElementSibling must follow the popup.
+    # Resolve the non-alert sibling (last hint group) first so an alert
+    # cannot reuse its one possible occurrence. Both scans keep the same
+    # eligibility constraints and do not enumerate assignments.
+    flags = d["panel"]["rows"] if d["panel"] else ()
+    start = 1 + max((i for i, owned in enumerate(flags) if owned), default=-1)
+    tail = set(sequences["members"][start:])
+    for (group, source), subset in reversed(projections.items()):
+        seq, full = sequences[group], sequences[source]
+        after = None
+        if group == "following":
+            after = 0
+        elif group == "alerts":
+            after = d["candidate_alert"]
+            full = [n for n in full if n not in sequences["following"]]
+
+        def take(nodes, index, matches):
+            suffix = source == "members" and after is not None and index >= after
+            return next((n for n in nodes if n in matches and (not suffix or n in tail)), None)
+
+        front, back = iter(full), reversed(full)
+        left = [take(front, j, choices) for j, choices in subset]
+        require(None not in left, "conflicting-directory-tree")
+        for (j, choices), lo in zip(reversed(subset), reversed(left)):
+            hi = take(back, j, choices)
+            if lo == hi:
+                if seq[j] != lo:
+                    del readings[seq[j]]
+                seq[j] = lo
+            else:
+                bounds[seq[j]] = (lo, hi)
 
     # A non-alert sibling cannot consume an occurrence already needed
     # by the alerts query. A menu notice, on the other hand, may be either.
@@ -672,10 +756,10 @@ def query_nodes(state, controls, departments, members, groups, require):
         require(boxed + sum(n for row, n in needed.items() if row[0] == key) <= count,
                 "wrong-directory-control-count")
 
-    return sequences, readings
+    return sequences, readings, bounds
 
 
-def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, require):
+def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, bounds, require):
     """Bound the wrapper's subtree by its proven children and nextElementSibling."""
     d = state["signals"]
     panel = d["panel"]
@@ -694,16 +778,6 @@ def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, re
             wrapper = ("wrapper",)
         owned = [node for node, present in zip(sequences["members"], panel["rows"]) if present]
         children.update(owned)
-        if peer is not None:
-            # Every member from the next sibling onwards must still
-            # fit in the suffix after the popup, even without boxes.
-            start = 1 + max((i for i, flag in enumerate(panel["rows"]) if flag), default=-1)
-            tail = alerts[adjacent:] if adjacent is not None else following
-            available = iter(d["members"][start:])
-            for node in tail:
-                row = readings[node]
-                if row[0] and row[0].startswith(APPROVER+"option-"):
-                    require(row+[node if type(node) is int else None] in available, "conflicting-directory-tree")
     if following:
         require(peer not in alerts, "conflicting-directory-tree")
     if diagnostic:
@@ -730,6 +804,14 @@ def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, re
             if (row[0] == key and node != first
                     and (type(first) is int or node == peer or row != readings[first])):
                 earlier.setdefault(node, set()).add(first)
+    # An ambiguous occurrence can equal either endpoint, so add strict
+    # edges only to elements beyond the entire range, never to the ends.
+    for n, ((source, lo), (_, hi)) in bounds.items():
+        full = sequences[source]
+        if lo:
+            earlier.setdefault(n, set()).add(full[lo-1])
+        if hi+1 < len(full):
+            earlier.setdefault(full[hi+1], set()).add(n)
     span, before, after, _ = document_order([ordered, *sequences.values()], earlier, require)
     siblings = {node for node in (wrapper, peer) if node is not None}
     outside = before(wrapper) if panel else set()
@@ -758,10 +840,10 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
     ports = {kind: {i for i in boxes if any(c[0] == kind for c in chains[i])} for kind in ("list", "panel")}
     ordered = [i for i, (box, _, _) in enumerate(controls)
                if named(box[0]) or box[0] == "next" and i not in assigned]
-    sequences, readings = query_nodes(state, controls, departments, members, groups, require)
+    sequences, readings, bounds = query_nodes(state, controls, departments, members, groups, require)
     messages, alerts = sequences["messages"], sequences["alerts"]
     wrapper, peer, siblings, children, earlier = picker_bounds(
-        state, controls, ordered, ports["panel"], sequences, readings, require)
+        state, controls, ordered, ports["panel"], sequences, readings, bounds, require)
 
     # All clips of siblings are identical. Nested boxes may have extra
     # inner clips, but the suffix from their common parent must be intact.
@@ -779,43 +861,46 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
                 and all(chains[i] and chains[i][0][0] == "list" for i in siblings & boxes),
                 "conflicting-directory-parent")
 
-    span, descendants = tree_hits(state, wrapper, peer, children, direct, chains, ports,
-                                  sequences, readings, earlier, require)
-
-    def subtree(nodes):
-        inside = span(nodes)
-        while True:
-            more = set(inside)
-            for node in inside:
-                more.update(descendants.get(node, ()))
-            if siblings & inside:
-                more.update(siblings)
-            if more == inside:
-                return inside
-            inside = span(more)
-
-    listing = subtree(ports["list"] | direct)
-    require(all(not (descendants.get(n, set()) & direct) for n in listing), "conflicting-directory-parent")
-    require(listing & boxes == ports["list"] and span(ports["panel"]) & boxes == ports["panel"],
-            "conflicting-directory-scrollport")
-    # The menu query skips role=option. It cannot skip a named, status
-    # or alert descendant. The global alert query can share that node.
-    menu = subtree(listing | notices)
-    require(wrapper not in menu or not d["panel"]["owned"] or d["list"] is not None, "missing-directory-list")
-    # A proven menu alert is also a notice, in the same relative order.
-    # A direct sibling must admit the same parent even without a box.
-    candidates = iter(messages)
-    for node in alerts:
-        if node in menu:
-            require(any((n == node or n not in boxes and node not in boxes and readings[n] == readings[node])
-                        and (node not in siblings or not (notices & siblings) or (n in direct) == sibling_direct)
-                        for n in candidates), "missing-directory-message")
-    for i in menu & boxes:
+    # Negative evidence from complete queries. These nodes cannot be
+    # proper descendants of this menu, even if they are styled hidden.
+    excluded = {}
+    for i in boxes:
         role = controls[i][2][1]
         has_id = assigned[i][1][0] is not None if i in assigned else controls[i][0][0] != "next"
-        require(role != "listbox" or d["list"] is not None, "conflicting-directory-message")
-        if role != "option" and (has_id or role in ("status", "alert")):
-            require(i in notices, "missing-directory-message")
+        if i not in notices and role != "option" and (has_id or role in ("status", "alert")):
+            excluded[i] = "missing-directory-message"
+        if role == "listbox" and d["list"] is None:
+            excluded[i] = "conflicting-directory-message"
+    if d["panel"] and d["panel"]["owned"] and d["list"] is None:
+        excluded[wrapper] = "missing-directory-list"
+
+    def alias(a, b):
+        if a == b:
+            return True
+        if a in boxes or b in boxes or readings[a] != readings[b]:
+            return False
+        if a not in bounds and a[0] not in ("members", "departments"):
+            return True
+        lo, hi = bounds.get(a, (a, a))
+        first, last = bounds.get(b, (b, b))
+        return lo <= last and first <= hi
+
+    def covered(menu):
+        # Unboxed occurrences can alias. Match the entire ordered subset
+        # without assigning an unmeasured role to every unboxed member.
+        # Both possible endpoints inside a contiguous subtree force that
+        # occurrence inside, and all intervening alerts must also appear.
+        forced = [i for i, n in enumerate(alerts)
+                  if n in menu or n in bounds and all(x in menu for x in bounds[n])]
+        if not forced:
+            return True
+        candidates = iter(messages)
+        return all(any(alias(n, node)
+                       and (node not in siblings or not (notices & siblings) or (n in direct) == sibling_direct)
+                       for n in candidates) for node in alerts[forced[0]:forced[-1]+1])
+
+    tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier,
+              excluded, covered, require)
 
 
 def directory_hints(state, controls, departments, members, require):
