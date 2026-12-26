@@ -193,7 +193,7 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_CONFIG_GLOBAL: /dev/null
-          AE_TOOL: 'sha256:10f34065549a580223d5d99081e6ce8011422da284ebc230904e7145bf8badfe'
+          AE_TOOL: 'sha256:48fc07fffe836d7326f14d37ed17cf93e2bae725c17ae2eda2b6437627fa7cab'
           AE_CRITERIA: 'sha256:d1ef135729a5ca11c87299f9ddd5e182fa1737c3e8ecdde6f3cc9100943d8605'
         run: |
           tree="$(git -c core.fsmonitor=false rev-parse --verify 'HEAD^{tree}')"

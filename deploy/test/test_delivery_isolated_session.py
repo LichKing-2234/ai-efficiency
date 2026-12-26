@@ -15,9 +15,9 @@ from delivery.journal import locked
 from delivery.local_acceptance import LocalProgress
 from isolated import actions, business, directory, evidence, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
-                                             controlled_reply, definition, empty_popup, failure_frames, geometry,
+                                             controlled_reply, counted_focus, definition, empty_popup, failure_frames, geometry,
                                              inspected_frames, loading_frame, member, member_alerts, member_frame,
-                                             member_source, move_target, notice, outer_source, shared_read,
+                                             member_source, move_target, notice, outer_source, popup_focus, shared_read,
                                              synthetic_entry, wheel_notice)
 
 
@@ -604,6 +604,20 @@ class Reopen(unit.Offline):
             self.assertEqual(len(self.calls), 1)
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
+        focus = {
+            "chooser-wrapper": dict(chooser=True, wrapper=True),
+            "chooser-leaf": dict(chooser=True),
+            "chooser-child": dict(chooser=True, child=True),
+            "chooser-twin": dict(chooser=True, twin="before"),
+            "first-wrapper": dict(menu="first", wrapper=True),
+            "first-leaf": dict(menu="first"),
+            "first-self": dict(menu="first", active=True),
+            "first-twin": dict(menu="first", twin="after"),
+            "first-external": dict(menu="first", twin="outside"),
+            "later-tag": dict(menu="later", tag="SPAN"),
+            "later-self": dict(menu="later", tag="INPUT", popup_tag="INPUT"),
+            "later-chooser": dict(menu="later", chooser=True, popup_tag="INPUT"),
+        }
         warnings = {
             "warning-child": ("a", 0, "a", False),
             "warning-leaf": ("a", 0, "a", True),
@@ -632,7 +646,9 @@ class Reopen(unit.Offline):
                   "owner-missing": "list", "port-direct": "list", "port-shared": "list",
                   "leaf-deleted": "hit", "leaf-skip": "list", "source-offset": "hit",
                   "source-height": "list", "source-cached": "hit", "member-tail": "parent",
-                  "notice-member": "hit", "notice-fragment": "hit", "warning-leaf": "tree", "warning-double": "tree"}
+                  "notice-member": "hit", "notice-fragment": "hit", "warning-leaf": "tree", "warning-double": "tree",
+                  "chooser-leaf": "focus", "first-leaf": "focus", "first-external": "focus",
+                  "later-tag": "focus", "later-chooser": "focus", "count-inside": "focus"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
@@ -643,7 +659,8 @@ class Reopen(unit.Offline):
                       "leaf-hit", "leaf-covered", "leaf-fractional", "leaf-child",
                       "source-box", "source-gap", "source-leaf", "member-box",
                       "notice-covered", "notice-inner", "notice-away", "notice-contains",
-                      "warning-child", "warning-external", "warning-around")
+                      "warning-child", "warning-external", "warning-around", "chooser-wrapper", "chooser-child",
+                      "chooser-twin", "first-wrapper", "first-self", "first-twin", "later-self", "count-spare")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
@@ -675,7 +692,13 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue in warnings:
+                        if issue in focus:
+                            popup_focus(frames["issued"], **focus[issue])
+                        elif issue in ("count-inside", "count-spare"):
+                            counted_focus(frames["issued"], ui.ENTRY)
+                            if issue == "count-spare":
+                                frames["issued"]["entry"] = 2
+                        elif issue in warnings:
                             order, owner, alerts, leaf = warnings[issue]
                             member_alerts(frames["issued"], order, owner, alerts, leaf=leaf)
                         elif issue in notices:

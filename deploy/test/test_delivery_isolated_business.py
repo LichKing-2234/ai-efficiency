@@ -574,6 +574,62 @@ def member_alerts(frame, order, owner, warnings, *, leaf=True, following=None):
     hint_queries(frame, alerts=[row(key) for key in warnings], following=row(following) if following else None)
 
 
+def popup_focus(frame, *, menu=None, twin=None, child=False, chooser=False, tag="DIV",
+                popup_tag="DIV", wrapper=False, active=False):
+    """A named listbox in the selector. Optionally place a namesake beside its subtree."""
+    owner = int(twin == "before")
+    member_alerts(frame, "aa" if twin else "a", owner, "", leaf=not child)
+    d = frame["signals"]
+    row = d["members"][owner]
+    if twin:
+        d["members"][1-owner][2] = frame["fullChoices"][1-owner] = ""
+    frame.update(focused=frame["boxes"][0][0] if wrapper else row[0],
+                 focused_tag="INPUT" if chooser else tag, focused_next=False)
+    d["panel"]["focus"] = "input" if chooser else "inside"
+    d["list_focus"] = active
+    if not menu:
+        return
+    popup = "m"+str(owner)
+    nodes = [(0, None)]
+    if twin == "before":
+        nodes.append(("m0", 0))
+    nodes.append(("menu", 0))
+    if menu == "later":
+        nodes.append(("list", "menu"))
+    nodes.append((popup, "menu"))
+    if twin in ("after", "outside"):
+        nodes.append(("m1", 0 if twin == "after" else None))
+    first = menu == "first"
+    d.update(list=[0, 0, 0, 0, 0, 0, "listbox"],
+             list_owner=[row[0], popup_tag] if first else [ui.PICKER+"menu", "DIV"])
+    hint_queries(frame, messages=[(row, popup_tag, False)])
+    list_tree(frame, nodes, first=popup if first else "list", owner=popup if first else "menu",
+              popup=popup, gaps=("menu",), aliases={0: popup}, other_lists=(popup,))
+
+
+def counted_focus(frame, key, *, menu=True):
+    """The outside focus needs its own occurrence of this name."""
+    member_alerts(frame, "", None, "")
+    frame.update(selected="B", focused=key, focused_tag="DIV", focused_next=False)
+    d = frame["signals"]
+    panel = d["panel"]
+    panel["focus"] = "other"
+    row = [key, False, "B", None]
+    if menu:
+        d.update(list=[0, 0, 0, 0, 0, 0, "listbox"], list_owner=[key, "DIV"])
+        hint_queries(frame, messages=[(row, "DIV", False)])
+        list_tree(frame, [(0, None), ("menu", 0), ("popup", "menu")], first="popup", owner="popup",
+                  gaps=("menu",), aliases={0: "popup"})
+    else:
+        # The two alert boxes prove that the intervening unboxed
+        # alert also lies inside, even without a list reference.
+        panel.update(fallback=None, wheel=[80, 110])
+        panel["port"][1:3] = ["0", "60"]
+        left, right = [hint_node(frame, name, "", role="alert", clips=[panel["port"]])
+                       for name in ("left", "right")]
+        hint_queries(frame, alerts=[left, row, right])
+
+
 def anonymous_popup(frame, *, shared=False, gap=False, extra=0, inset=0):
     """The popup has a border box, but matches neither the box nor hint selector."""
     d = frame["signals"]
@@ -1045,6 +1101,26 @@ class Business(unit.Offline):
                     self.assert_reading(f)
                     s.reanchor()
                     self.assertFalse(read(s)["unproven"])
+
+    def test_outside_focus_needs_a_position_left_by_the_complete_count(self):
+        for menu, (field, key) in product((True, False), (("entry", ui.ENTRY), ("section", ui.SECTION),
+                                                         (None, "other-name"))):
+            with self.subTest(field=field, menu=menu):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                counted_focus(f, key, menu=menu)
+                s.reanchor()
+                self.assert_reading(f, conflict=field is not None)
+                if field:
+                    self.assertEqual(f[field], 1)
+                    for check in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                            check()
+                    f[field] = 2
+                    s.reanchor()
+                self.assert_reading(f)
+                self.assertEqual(s.check()["states"], 4)
+                self.assertFalse(read(s)["unproven"])
 
     def test_clip_paths_include_unboxed_ancestors_and_preserve_real_gaps(self):
         for shared, gap, extra in product((False, True), (False, True), range(3)):
@@ -1822,6 +1898,46 @@ class Business(unit.Offline):
                     for check in (s.check, lambda: read(s)):
                         with self.assertRaisesRegex(Blocked, "conflicting-directory-tree"):
                             check()
+
+    def test_leaf_focus_needs_one_compatible_occurrence_not_just_an_inside_name(self):
+        # Enumerate the possible active elements. The leaf itself has role
+        # listbox. A different occurrence can wrap an anonymous active
+        # element. Without list_refs its exact location remains unobserved.
+        _, frames = controlled_stream(48)
+        for menu, twin, popup_tag in product((None, "first", "later"),
+                                              (None, "before", "after", "outside"), ("DIV", "INPUT")):
+            namesake = twin and (not menu or twin != "outside")
+            for chooser, tag, active in ((True, "INPUT", False), (False, "DIV", False),
+                                         (False, "INPUT", False), (False, "SPAN", False),
+                                         (False, popup_tag, True)):
+                if active and not menu:
+                    continue
+                self_focus = not chooser and (not menu or tag == popup_tag) and active == (menu == "first")
+                with self.subTest(menu=menu, twin=twin, popup=popup_tag, chooser=chooser, tag=tag, active=active):
+                    f = deepcopy(frames["issued"])
+                    popup_focus(f, menu=menu, twin=twin, chooser=chooser, tag=tag, popup_tag=popup_tag,
+                                active=active)
+                    self.assert_reading(f, conflict=not (self_focus or namesake and not active))
+
+    def test_popup_identity_follows_the_recorded_fallback_and_not_the_member_count(self):
+        for menu in (None, "first", "later"):
+            s, frames = controlled_stream(48)
+            f = frames["issued"]
+            popup_focus(f, menu=menu, chooser=True, child=True)
+            panel = f["signals"]["panel"]
+            for origin in ("child", "popup", None):
+                panel["fallback"] = origin
+                if origin is None:
+                    panel.update(port=None, wheel=None)
+                s.reanchor()
+                self.assert_reading(f, conflict=origin == "popup")
+                if origin == "popup":
+                    for check in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                            check()
+                else:
+                    self.assertEqual(s.check()["states"], 4)
+                    self.assertFalse(read(s)["unproven"])
 
     def test_alert_cannot_use_an_ineligible_position_inside_its_search_interval(self):
         # The menu brackets the first a. If omitted, it cannot be an
