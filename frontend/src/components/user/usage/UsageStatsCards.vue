@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { UserUsageDashboardStats, UserUsageTrendPoint } from '@/types'
 import { useI18n } from '@/i18n'
-import { formatTokenCount, formatUsagePair } from '@/utils/formatters'
+import { formatCredits, formatTokenCount } from '@/utils/formatters'
 import UsagePairInfo from '@/components/usage/UsagePairInfo.vue'
 
 const props = withDefaults(defineProps<{
@@ -60,16 +60,17 @@ function formatDuration(ms: number): string {
 </script>
 
 <template>
-  <div class="grid grid-cols-2 gap-4" :class="props.hideCost ? 'xl:grid-cols-3' : 'xl:grid-cols-4'">
+  <div class="grid grid-cols-2 gap-4 [overflow-wrap:anywhere] [&>section]:min-w-0" :class="props.hideCost ? 'xl:grid-cols-3' : 'xl:grid-cols-4'">
     <template v-if="props.loading">
       <section
         v-for="index in (props.hideCost ? 3 : 4)"
         :key="index"
         class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm"
+        :class="{ 'col-span-2 xl:col-span-1': props.hideCost && index === 3 }"
         data-testid="usage-stats-loading"
       >
         <div class="h-3 w-20 animate-pulse rounded bg-gray-200"></div>
-        <div class="mt-3 h-9 w-28 animate-pulse rounded bg-gray-200"></div>
+        <div class="mt-3 h-9 w-28 max-w-full animate-pulse rounded bg-gray-200"></div>
         <div class="mt-2 h-3 w-24 animate-pulse rounded bg-gray-200"></div>
       </section>
     </template>
@@ -77,7 +78,7 @@ function formatDuration(ms: number): string {
     <template v-else>
     <section v-if="!props.hideCost" class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
       <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.rangeCost', { range: rangeLabel }) }}</p>
-      <p class="mt-2 text-2xl font-semibold text-gray-900">
+      <p class="mt-2 text-xl font-semibold sm:text-2xl text-gray-900">
         ${{ formatCost(rangeTotals.actualCost) }}
       </p>
       <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.standard') }}: ${{ formatCost(rangeTotals.cost) }}</p>
@@ -85,18 +86,21 @@ function formatDuration(ms: number): string {
 
     <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
       <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.rangeRequests', { range: rangeLabel }) }}</p>
-      <p class="mt-2 text-2xl font-semibold text-gray-900">
+      <p class="mt-2 text-xl font-semibold sm:text-2xl text-gray-900">
         {{ formatNumber(rangeTotals.requests) }}
       </p>
       <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.selectedRange') }}</p>
     </section>
 
-    <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
+    <section
+      class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm"
+      :class="{ 'order-last col-span-2 xl:order-none xl:col-span-1': props.hideCost }"
+    >
       <p class="text-xs font-medium uppercase text-gray-500">
         {{ t('usageDashboard.rangeTokenCredits', { range: rangeLabel }) }}<UsagePairInfo />
       </p>
-      <p class="mt-2 text-2xl font-semibold text-gray-900">
-        {{ formatUsagePair(rangeTotals.totalTokens, props.credits) }}
+      <p data-testid="usage-token-credits" class="mt-2 text-xl font-semibold sm:text-2xl text-gray-900">
+        {{ formatTokenCount(rangeTotals.totalTokens) }}/<wbr>{{ formatCredits(props.credits) }}
       </p>
       <p class="mt-1 text-xs text-gray-500">
         {{ t('usageDashboard.inputShort') }} {{ formatTokenCount(rangeTotals.inputTokens) }} · {{ t('usageDashboard.outputShort') }} {{ formatTokenCount(rangeTotals.outputTokens) }} ·
@@ -107,7 +111,7 @@ function formatDuration(ms: number): string {
     <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm" data-testid="usage-stats-duration">
       <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.avgResponse') }}</p>
       <template v-if="stats">
-        <p class="mt-2 text-2xl font-semibold text-gray-900">
+        <p class="mt-2 text-xl font-semibold sm:text-2xl text-gray-900">
           {{ formatDuration(stats.average_duration_ms ?? 0) }}
         </p>
         <p class="mt-1 text-xs text-gray-500">
@@ -115,7 +119,7 @@ function formatDuration(ms: number): string {
         </p>
       </template>
       <template v-else>
-        <p class="mt-2 text-2xl font-semibold text-gray-400">--</p>
+        <p class="mt-2 text-xl font-semibold sm:text-2xl text-gray-400">--</p>
         <p class="mt-1 text-xs text-gray-500">{{ props.statsError ? t('usageDashboard.statsUnavailable') : t('usageDashboard.loading') }}</p>
       </template>
     </section>

@@ -663,15 +663,25 @@ func TestStatsReadsSeparatelyAndCaches(t *testing.T) {
 
 func TestStatsFailureIsSectionLevel(t *testing.T) {
 	service, origin, userID, _ := createPersonalUsageFixture(t, true)
-	origin.statsErr = errors.New("synthetic stats timeout")
-
-	response, err := service.Stats(context.Background(), Request{UserID: userID, Params: relay.UserUsageDashboardParams{
+	request := Request{UserID: userID, Params: relay.UserUsageDashboardParams{
 		StartDate: "2026-07-01", EndDate: "2026-07-15", Granularity: "day", Timezone: "Asia/Shanghai",
-	}})
-	if err != nil {
-		t.Fatalf("Stats() error = %v, want a section-level state", err)
-	}
-	if response.Available || response.Error == "" {
-		t.Fatalf("response = %+v, want an unavailable section", response)
+	}}
+	for _, withCache := range []bool{true, false} {
+		if !withCache {
+			service.statsCache = nil
+		}
+		for _, tc := range []struct {
+			err    error
+			reason string
+		}{
+			{context.DeadlineExceeded, "timeout"},
+			{errors.New("synthetic upstream failure"), "unavailable"},
+		} {
+			origin.statsErr = tc.err
+			response, err := service.Stats(context.Background(), request)
+			if err != nil || response == nil || response.Available || response.Error != tc.reason || response.Stats != nil {
+				t.Fatalf("cached=%t: got %+v, %v, want only section error %q", withCache, response, err, tc.reason)
+			}
+		}
 	}
 }

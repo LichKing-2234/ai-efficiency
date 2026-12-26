@@ -132,6 +132,11 @@ func ServeEmbeddedFrontend() gin.HandlerFunc {
 		}
 
 		file, _, err := server.resolve(cleanPath)
+		if err != nil && strings.HasPrefix(cleanPath, "assets/") {
+			c.Header("Cache-Control", "no-store")
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
 		if err == nil {
 			server.serve(c, file)
 			c.Abort()
@@ -180,6 +185,10 @@ func (s *frontendServer) resolve(name string) (*frontendFile, bool, error) {
 	file, err := s.file(name)
 	if err == nil {
 		return file, false, nil
+	}
+	// A stale chunk URL is never a client-side route.
+	if strings.HasPrefix(name, "assets/") {
+		return nil, false, err
 	}
 	file, err = s.file("index.html")
 	return file, true, err
