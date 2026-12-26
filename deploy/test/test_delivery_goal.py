@@ -609,7 +609,7 @@ class Continuity(unittest.TestCase):
 
     def test_invalid_route_releases_wait_no_busy_loop(self):
         def broken(delay):
-            raise Blocked("unavailable")
+            raise Blocked("goal-listener-unavailable")  # A verified loss, not an inconclusive read.
         self.listen = broken
         block = self.record("blocked", stage="check", reason="dependency", resolver=actor(11),
                             condition="obtain-source")
@@ -692,7 +692,7 @@ class Continuity(unittest.TestCase):
             sent = self.sent[0]
             message = dict(id="msg_found", type="question", from_handle=actor(1), to_handle=actor(2),
                            subject=sent[sent.index("--subject")+1], body=sent[sent.index("--body")+1],
-                           run_id="run_sample", read=1)
+                           run_id="run_sample", read=1, created_at=iso(START + 900000))
             self.received.append(dict(message, to_handle=actor(5)))
             self.assertEqual(self.check(902000)["unresolved"], first["unresolved"])
             self.received.append(message)
@@ -737,7 +737,8 @@ class Continuity(unittest.TestCase):
                     call, = f.sent
                     row = dict(id="msg_found", type="question", from_handle=actor(1), to_handle=actor(2),
                                subject=call[call.index("--subject")+1], body=call[call.index("--body")+1],
-                               run_id="run_sample", payload=dict(messageId="unrelated", requestId="quoted"))
+                               run_id="run_sample", created_at=iso(START + 900000),
+                               payload=dict(messageId="unrelated", requestId="quoted"))
                     invalid = (dict(request_id="req_else"), dict(requestId="req_else"),
                                dict(requestId="req_first", request_id="req_else"), dict(request_id=None),
                                dict(messageId="msg_other"), dict(message_id=False), dict(status="rejected"),

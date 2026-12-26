@@ -108,17 +108,39 @@ def external(ctx, name):
         raise Blocked("missing-goal-route-proof") from None
 
 
+def revocation(ctx, row, clock):
+    """Identify a declaration from this registry. Its proof is a separate original."""
+    fields(row, "anchor revoked_at proof")
+    require(row["anchor"] == ctx.anchor and type(row["revoked_at"]) is int
+            and ctx.config["origin_route"]["at"] <= row["revoked_at"] <= clock() and digest(row["proof"]),
+            "wrong-goal-route")
+
+
+def withdrawals(events):
+    """A pre-upgrade terminal label stopped the route on a digest alone."""
+    pending, legacy = [], []
+    for event in events:
+        action, claim = event["action"], event["data"]
+        if action == "route-revocation-pending":
+            pending.append(claim)
+        elif action == "route-revoked":
+            require(claim not in pending, "revoked-goal-route")
+            legacy.append(claim)
+            pending.append(claim)
+        elif action == "route-revocation-verified":
+            raise Blocked("revoked-goal-route")
+    return pending, legacy
+
+
 def witness(ctx, clock, verify):
     """A genuine newer verification remains evidence even if its window has already ended."""
     c = ctx.config
     raw = external(ctx, "goal-route-" + c["goal"][7:])
     row = frame(raw)
     if "revoked_at" in row:
-        fields(row, "anchor revoked_at proof")
-        require(row["anchor"] == ctx.anchor and type(row["revoked_at"]) is int
-                and c["origin_route"]["at"] <= row["revoked_at"] <= clock() and digest(row["proof"]),
-                "wrong-goal-route")
-        raise Blocked("revoked-goal-route", revocation=row)
+        revocation(ctx, row, clock)
+        # The holder must first pin this statement under the journal lock.
+        raise Blocked("unconfirmed-goal-revocation", revocation=row)
     fields(row, "anchor owner origin at until permission")
     _, expected = lease(c, wire(row["owner"]), wire(row["origin"]), at=row["at"],
                         until=row["until"], permission=row["permission"])
@@ -151,14 +173,6 @@ def transition(events, row):
     return "route-seen"
 
 
-def interval(clock):
-    # The command boundary is in milliseconds. Do not round a demonstrably
-    # earlier sub-millisecond creation up into its permitted interval.
-    seconds, nanos = native.raw_time(clock)
-    start = seconds * 1_000_000_000 + nanos
-    return start, start if "." in clock else start + 999_999_999
-
-
 def retain(ctx, raw):
     """Store only a validated send or the one matching original, never a mailbox."""
     folder = ctx.root / "proofs"
@@ -181,15 +195,8 @@ def message(c, attempt, row, request, start, at):
     require(native.matches_notice(c, attempt, facts)
             and facts.get("delivery_contract", "current_delivery") == "current_delivery",
             "wrong-goal-message")
-    first, last = interval(row["created_at"])
-    lower, upper = start * 1_000_000, (at + 1) * 1_000_000
-    require(attempt["issued_at"] <= start <= at and first < upper and lower <= last,
-            "wrong-goal-message-time")
-    delivered = row["delivered_at"]
-    if delivered is not None:
-        earliest, latest = interval(delivered)
-        require(earliest < upper and max(first, lower) <= latest,
-                "wrong-goal-message-time")
+    require(attempt["issued_at"] <= start, "wrong-goal-message-time")
+    native.check_mail_time(row["created_at"], start, at, row["delivered_at"])
     return proof
 
 
@@ -239,13 +246,22 @@ def return_source(ctx, attempt, record, submitted, clock, verify, known):
         size = old.get("prefix_bytes", len(raw))
         require(type(size) is int and 0 < size <= len(raw)
                 and (old.get("empty") or old.get("source") in (None, sha256(raw[:size])))
-                and old.get("observed", record["at"]) == record["at"]
                 and old.get("returncode", 0) == record["returncode"], "conflicting-goal-receipt")
     return raw
 
 
+def same_observation(known, at=None):
+    """The original command and all its custody copies have one acquisition clock."""
+    clocks = [r["observed"] for r in known if "observed" in r]
+    if at is not None:
+        clocks.append(at)
+    return all(type(t) is int and t == clocks[0] for t in clocks)
+
+
 def compare_return(ctx, attempt, record, submitted, raw, verify, known):
     """Each comparable attachment belongs to this one send, including its observation time."""
+    # A changed clock on matching bytes is evidence, not a failure to find the source.
+    require(same_observation(known, record["at"]), "conflicting-goal-receipt", delivery_conflict=True)
     copies, custody = [], sha256(wire(record))
     for old in known:
         if "custody" not in old:
@@ -258,7 +274,6 @@ def compare_return(ctx, attempt, record, submitted, raw, verify, known):
         require(sha256(wire(previous)) == old["custody"], "wrong-goal-send-proof")
         if old["custody"] == custody:
             continue
-        require(old["observed"] == record["at"], "conflicting-goal-receipt", delivery_conflict=True)
         _, commands, messages, _ = native.send_layers(verify(ctx, previous))
         require(any(native.matches_notice(ctx.config, attempt, row, complete=True) for row in messages),
                 "wrong-goal-send-proof")
@@ -294,6 +309,7 @@ def verify_sent(ctx, row, source, verify):
 def rechecked_receipt(ctx, row, verify):
     """Project an old receipt without rewriting it or losing a known queue observation."""
     _, queued = _checked_send(ctx, row, row["source"], verify)
+    native.check_mail_time(row["clock"], row["submitted"], row["observed"], row["delivered_at"])
     return dict(row, queued=queued or row.get("queued", False))
 
 
@@ -312,8 +328,9 @@ def read_mail(ctx, role, attempt, receipt, clock):
     c = ctx.config
     require(attempt["to"] == ("run:" + c["run"] if role == "owner" else c["origin"]), "wrong-goal-recipient")
     _, original = native.local_read(ctx, "check", "--all", "--types", "question")
+    observed = clock()
     row, raw = native.unique_mail(orca.raw_messages(original), receipt["message"])
-    proof = message(c, attempt, row, receipt["request"], receipt["submitted"], clock())
+    proof = message(c, attempt, row, receipt["request"], receipt["submitted"], observed)
     require(proof == receipt["mail"] and row["created_at"] == receipt["clock"]
             and row["delivered_at"] is not None
             and receipt["delivered_at"] in (None, row["delivered_at"]), "wrong-goal-delivery")

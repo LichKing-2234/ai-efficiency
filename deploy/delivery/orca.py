@@ -105,6 +105,27 @@ def read_result(body, reason="native-read-unavailable"):
     parts = command_parts(body)
     require(parts and body.get("ok") is True and type(body.get("result")) is dict
             and all(no_failure(row) for row in parts), reason)
+    # Check explicit command signals together. A read has no required send
+    # status, and individual messages in an inbox have their own timelines.
+    flags = {}
+
+    def record(name, value):
+        require(type(value) is bool and flags.setdefault(name, value) is value, reason)
+
+    for part in parts:
+        status = status_code(part.get("status"))
+        for name in ("queued", "delivered"):
+            if name in part:
+                record(name, part[name])
+            if status == name:
+                record(name, True)
+        for name in ("delivered_at", "deliveredAt"):
+            if name in part:
+                clock = part[name]
+                require((clock is None or type(clock) is str and clock)
+                        and flags.setdefault("delivered_at", clock) == clock, reason)
+                record("delivered", clock is not None)
+    require(not (flags.get("queued") and flags.get("delivered")), reason)
     return body["result"]
 
 

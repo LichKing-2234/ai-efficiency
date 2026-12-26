@@ -533,6 +533,8 @@ class Handover(unittest.TestCase):
                                 if shape == "duplicate" and not conflict:
                                     self.assertEqual(unknown["echoes"]["request"], "req_%d" % n)
                                 self.assertEqual(unknown["reason"] == "conflicting-identifiers", conflict)
+                            if mode == "ordinary":
+                                row["created_at"] = iso(START + t)
                             g.received[:] = [row]
                             if mode == "ordinary" and partial:
                                 for updates in (dict(id="msg_else"), dict(requestId="req_wrong")):

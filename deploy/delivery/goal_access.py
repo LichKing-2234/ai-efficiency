@@ -238,7 +238,7 @@ def issued_for(c, attempt, role):
     return attempt["key"] == fingerprint([c["goal"], level, scope])
 
 
-def receiver_mail(ctx, role, message, attempts, at, known=()):
+def receiver_mail(ctx, role, message, attempts, now, sources):
     c = ctx.config
     require("origin_route" not in c, "missing-goal-route-proof")
     seats = c["supervision"]["seats"]
@@ -253,19 +253,19 @@ def receiver_mail(ctx, role, message, attempts, at, known=()):
         args = ("--dispatch", own["dispatchId"])
         destination = own["dispatchId"]
     inbox, _ = native.local_read(ctx, "check", *args, "--all", "--types", "question")
+    at = now()
     row, _ = native.unique_mail(((m, None) for m in orca.message_rows(inbox)), message)
     required = ("id", "run_id", "type", "from_handle", "to_handle", "created_at", "subject", "body")
     require(all(type(row.get(k)) is str for k in required)
             and row["run_id"] == c["run"] and row["type"] == "question"
             and row["from_handle"] in native.senders(c) and row["to_handle"] == address, "wrong-goal-message")
     clock = row["created_at"]
-    created, latest = native.bounds(clock)
-    # SQLite mail clocks may be second-precision; preserve the actual clock
-    # and require overlap with the issue interval, never synthesize precision.
-    matches = [a for a in attempts if issued_for(c, a, role) and a["issued_at"] <= latest
+    matches = [a for a in attempts if issued_for(c, a, role)
                and a["to"] == address and all(a.get(k) == v for k, v in extra.items())
-               and created <= at and native.notice(a) == (row["subject"], row["body"])]
+               and native.notice(a) == (row["subject"], row["body"])]
     require(len(matches) == 1, "wrong-goal-message")
-    native.check_mail(row, (r for r in known if r["key"] == matches[0]["key"]), received=True)
+    previous = sources.get(matches[0]["key"], ())
+    facts = native.check_mail(row, previous, received=True)
+    native.check_mail_time(clock, matches[0]["issued_at"], at, facts.get("delivered_at"), previous)
     return dict(key=matches[0]["key"], message=message, level=matches[0]["level"], goal=c["goal"], clock=clock,
                 recipient=destination, source=fingerprint({k: row[k] for k in required}))

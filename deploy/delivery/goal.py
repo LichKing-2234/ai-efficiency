@@ -437,23 +437,36 @@ def record_native(log, seen, prev, snapshot, readings, observed, recheck):
     seen.extend(readings)
 
 
-def refresh(ctx, log, records, unavailable):
+def check_listener(row, failure):
+    if failure:
+        reason, at = failure
+        if row["at"] <= at < row["until"]:
+            raise Blocked(reason, listener_at=at)
+
+
+def failed_reading(ref, error, observed):
+    reason = error.reason if isinstance(error, Blocked) else "native-read-unavailable"
+    # The native wait ran outside the lock. The journal write may be later.
+    at = error.details.get("listener_at", observed) if isinstance(error, Blocked) else observed
+    return dict(ref=ref, state="lost" if reason in facts.LOSSES else "unknown", reason=reason, at=at)
+
+
+def refresh(ctx, log, records, listener_error):
     """Use native originals even after the corresponding mail was read."""
     seen = retained(ctx, log)
     last = {o["ref"]: o for o in seen}
     released = {r["ref"] for r in records.values() if r["kind"] == "released"}
     for ref, row in records.items():
         if (row["kind"] == "holder-wait" and ref not in released and row["blocker"] not in released
-                and row["until"] > now_ms() and not (ref in last and facts.lost(last[ref]))):
+                and row["until"] > (listener_error[1] if listener_error else now_ms())
+                and not (ref in last and facts.lost(last[ref]))):
             try:
+                check_listener(row, listener_error)
                 verify_proof(ctx, row)
-                require(not unavailable, "goal-listener-unavailable")
                 native.probe(ctx)
                 reading = dict(ref=ref, state="active", at=row["at"])
             except READ_ERRORS as error:
-                reason = error.reason if isinstance(error, Blocked) else "native-read-unavailable"
-                reading = dict(ref=ref, state="lost" if reason in facts.LOSSES else "unknown",
-                               reason=reason, at=now_ms())
+                reading = failed_reading(ref, error, now_ms())
             if last.get(ref, {}).get("state") != reading["state"]:
                 append(log, "observation", reading)
                 seen.append(reading)
@@ -503,7 +516,8 @@ def refresh(ctx, log, records, unavailable):
         if prior.get("started", row["at"]) > row["at"]:
             continue
         try:
-            require(not (unavailable and row["kind"] == "wait"), "goal-listener-unavailable")
+            if row["kind"] == "wait":
+                check_listener(row, listener_error)
             if delegated:
                 readings = handed_over(ctx, records, ref)
             else:
@@ -542,10 +556,8 @@ def refresh(ctx, log, records, unavailable):
                             "changed-goal-dispatch")
                 require(row["at"] <= obs["at"] <= now_ms(), "invalid-goal-exit")
         except READ_ERRORS as error:
-            reason = error.reason if isinstance(error, Blocked) else "native-read-unavailable"
-            state = "lost" if reason in facts.LOSSES else "unknown"
             observed = now_ms()
-            current = dict(state=state, at=observed, reason=reason, ref=ref)
+            current = failed_reading(ref, error, observed)
             readings = [current]
         if not delegated:
             record_native(log, seen, prev, current, readings, observed, dispatch in recheck)
@@ -653,6 +665,22 @@ def pin_return(log, key, result, *, custody=None):
         return len(seen) == 1 and all(row.get(k) == v for k, v in seen[0].items())
     append(log, "return-seen", row)
     return True
+
+
+def return_history(log, key):
+    # Only local attempts can acquire sender observations or custody copies.
+    return [e["data"] for e in log.events if e["action"] in ("unknown", "return-seen")
+            and e["data"]["key"] == key]
+
+
+def mail_sources(log):
+    """The sender's local evidence can narrow, never extend, a mailbox time window."""
+    by_key = {}
+    for event in log.events:
+        action, row = event["action"], event["data"]
+        if action == "unknown" or (action == "receipt" and row["via"] == "send"):
+            by_key.setdefault(row["key"], []).append(dict(row, observed_at=event["at"]))
+    return by_key
 
 
 def accounting(log, state, attempts, unresolved, closed_at=None, *, rechecked=None):
@@ -1209,14 +1237,30 @@ class Goal:
         if os.path.lexists(self.cancel) or (grant and now_ms() >= grant["until"]):
             raise Blocked("goal-send-suppressed")
 
+    def confirm_revocation(self, log, claim, *, legacy=False):
+        routing.revocation(self, claim, now_ms)
+        try:
+            verify_proof(self, claim)
+        except (Blocked, OSError):
+            return  # A second, independently provable withdrawal can still close the route.
+        # Old ledgers already have the terminal label, but not a proof
+        # check. Preserve that label verbatim and record verification once.
+        append(log, "route-revocation-verified" if legacy else "route-revoked", claim)
+        raise Blocked("revoked-goal-route")
+
     def route_snapshot(self, log):
         """Persist independent evidence before any fallible operation can discard it."""
-        require(not history(log, "route-revoked"), "revoked-goal-route")
+        pending, legacy = routing.withdrawals(log.events)
+        for claim in pending:
+            self.confirm_revocation(log, claim, legacy=claim in legacy)
         try:
             row = routing.witness(self, now_ms, verify_proof)
         except Blocked as error:
-            if error.reason == "revoked-goal-route":
-                append(log, "route-revoked", error.details["revocation"])
+            if error.reason == "unconfirmed-goal-revocation":
+                claim = error.details["revocation"]
+                if claim not in pending:
+                    append(log, "route-revocation-pending", claim)
+                    self.confirm_revocation(log, claim)
             raise
         try:
             change = routing.transition(log.events, row)
@@ -1231,6 +1275,7 @@ class Goal:
         if change:
             append(log, change, dict(route=row))
             require(change == "route-seen", "conflicting-goal-route")
+        require(not pending, "unconfirmed-goal-revocation")
         require(row["at"] <= now_ms() < row["until"], "expired-goal-route")
         if "segment" in self._handover:
             self._review = segment.authorized(self, self._handover, row, verify_proof)
@@ -1297,7 +1342,8 @@ class Goal:
             identifiers = dict(request=request)
             if "message" in row:
                 identifiers["id"] = row["message"]
-            require(native.agrees_with(identifiers, known) and not self.reused(log, key, row),
+            require(routing.same_observation(known) and native.agrees_with(identifiers, known)
+                    and not self.reused(log, key, row),
                     "conflicting-goal-receipt")
         self.check_request_access(log, attempt)
         try:
@@ -1307,8 +1353,19 @@ class Goal:
         self.check_request_access(log, attempt)
         return status
 
+    def check_local_mail(self, row, at, attempt, known):
+        """Recheck old coordinator and recipient records without rewriting a receipt."""
+        if row.get("via") == "inbox" and "clock" not in row:
+            # Old inbox receipts retained only the fingerprint. A different
+            # or newly created row cannot justify that earlier observation.
+            current, _ = native.reconcile(self, attempt, now_ms, known, original_at=at)
+            require(all(row[k] == current[k] for k in ("source", "message")), "conflicting-goal-receipt")
+            return
+        native.check_mail_time(row["clock"], attempt["issued_at"], at, known=known)
+
     def resolve(self, log, attempts, checked, *, rechecked=None):
         receipts = accounted(log)
+        sources = mail_sources(log) if "origin_route" not in self.config else {}
         # Only the original command can supply a queryable request id.
         unknown = {r["key"]: r for r in history(log, "unknown") if "custody" not in r}
         prior = {r["key"]: r for r in history(log, "request-status")}
@@ -1327,12 +1384,14 @@ class Goal:
                     continue  # A changed caller cannot consult the original inbox either.
                 if status and status != prior.get(key):
                     append(log, "request-status", status)
+            if "supervision" in self.config:
+                continue  # Only the original coordinator reads its Run inbox.
             try:
-                result = native.reconcile(self, a, (unknown[key],) if key in unknown else ())
+                result, observed = native.reconcile(self, a, now_ms, sources.get(key, ()))
             except READ_ERRORS:
                 continue
             if not self.reused(log, key, result):
-                append(log, "receipt", dict(result, key=key))
+                append(log, "receipt", dict(result, key=key), at=observed)
                 receipts.add(key)
         pending = {a["key"] for a in attempts} - receipts
         # Reopening an older mapped journal must not release the next level
@@ -1346,6 +1405,16 @@ class Goal:
                             rechecked[row["key"]] = current
                     except READ_ERRORS:
                         pending.add(row["key"])
+        else:
+            local = {a["key"]: a for a in attempts if not a.get("historical")}
+            for event in log.events:
+                action, row = event["action"], event["data"]
+                if action == "received" or (action == "receipt" and row["via"] == "inbox"):
+                    key = row["key"]
+                    try:
+                        self.check_local_mail(row, row.get("at", event["at"]), local[key], sources.get(key, ()))
+                    except READ_ERRORS:
+                        pending.add(key)
         return sorted(pending)
 
     def issue(self, log, state, action, checked):
@@ -1444,7 +1513,7 @@ class Goal:
             state.update(indeterminate=True, covered=False, gap_since=None, gaps=[])
             return None
 
-    def tick(self, event, originals, checked, unavailable):
+    def tick(self, event, originals, checked, listener_error):
         with self.journal() as log:
             if os.path.lexists(self.cancel):
                 raw = raw_file(self.cancel)
@@ -1472,7 +1541,7 @@ class Goal:
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
                             **deferred, **accounting(log, final, attempts, unresolved, row["at"],
                                                    rechecked=rechecked)), None
-            observations = refresh(self, log, records, unavailable)
+            observations = refresh(self, log, records, listener_error)
             at = now_ms()
             state = checked_timeline(timeline, records, observations, at, self._disputes, self._pending_links,
                                      self._pending_inputs)
@@ -1521,8 +1590,7 @@ class Goal:
         attempts = [a for a in history(log, "issue") if a["key"] == key and "route" in a]
         starts = [r["at"] for r in history(log, "submitted") if r["key"] == key]
         require(len(attempts) == len(starts) == 1, "wrong-goal-attempt")
-        known = [r for name in ("unknown", "return-seen") for r in history(log, name) if r["key"] == key]
-        return attempts[0], starts[0], known
+        return attempts[0], starts[0], return_history(log, key)
 
     def keep_comparison(self, log, attempt, known, record, raw, error=None):
         """Preserve a bound comparison, even if another source or the final check is unavailable."""
@@ -1535,15 +1603,19 @@ class Goal:
             if not current.get("identified"):
                 return
             details = dict(current, **{k: True for k in ("conflict", "delivery_conflict") if details.get(k)})
+        if not routing.same_observation(known, record["at"]):
+            details = dict(details, delivery_conflict=True)
         row = notice_record(attempt["key"], details, "send-unconfirmed")
         row.update(observed=record["at"], returncode=record["returncode"], custody=custody)
         append(log, "unknown", row)
 
     def checked_receipt(self, log, receipt, *, observer=False):
         """Re-open the sender's complete evidence before relying on a recovered result."""
-        if receipt["via"] != "original":
-            return routing.rechecked_receipt(self, receipt, verify_proof)
         key = receipt["key"]
+        if receipt["via"] != "original":
+            require(routing.same_observation(return_history(log, key), receipt.get("observed")),
+                    "conflicting-goal-receipt")
+            return routing.rechecked_receipt(self, receipt, verify_proof)
         attempt, submitted, known = self.send_history(log, key)
         external = routing.external(self, "goal-return-" + key[7:])
         record = frame(external)
@@ -1553,7 +1625,8 @@ class Goal:
             if observer:
                 self.route_snapshot(log)
                 raw = routing.return_source(self, attempt, record, submitted, now_ms, verify_proof, known)
-                self.keep_comparison(log, attempt, known, record, raw)
+                # A receipt can predate return-seen. Its clock still binds later comparisons.
+                self.keep_comparison(log, attempt, [*known, receipt], record, raw)
             raise Blocked("wrong-goal-send-proof")
         current = routing.original(self, attempt, record, submitted, now_ms, verify_proof, known=known)
         require(all(current[k] == receipt[k] for k in (
@@ -1562,10 +1635,15 @@ class Goal:
         return dict(receipt, queued=current["queued"] or receipt.get("queued", False))
 
     def checked_arrival(self, log, row):
+        if "origin_route" not in self.config:
+            attempts = [a for a in history(log, "issue") if a["key"] == row["key"] and not a.get("historical")]
+            require(len(attempts) == 1, "wrong-goal-attempt")
+            return self.check_local_mail(row, row["at"], attempts[0], mail_sources(log).get(row["key"], ()))
         receipts = [r for r in history(log, "receipt") if r["key"] == row["key"]]
         require(len(receipts) == 1 and receipts[0]["source"] == row["sent"], "wrong-goal-send-proof")
         self.checked_receipt(log, receipts[0])
         routing.verify_received(self, row, verify_proof)
+        native.check_mail_time(row["clock"], receipts[0]["submitted"], row["at"], row["delivered_at"])
 
     def recover(self, key):
         """The original observer can reconcile only an independently retained native result."""
@@ -1623,14 +1701,14 @@ class Goal:
             if prior:
                 require(len(prior) == 1 and access.destination_role(prior[0]["level"]) == role,
                         "wrong-goal-recipient")
-                if "sent" in prior[0] and not any(r["key"] == prior[0]["key"] for r in history(log, "handled")):
+                if not any(r["key"] == prior[0]["key"] for r in history(log, "handled")):
                     self.checked_arrival(log, prior[0])
                 return dict(prior[0], duplicate=True)
             if "origin_route" in self.config:
                 row = self.routed_mail(log, role, message)
             else:
-                row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms(),
-                                           history(log, "receipt") + history(log, "unknown"))
+                row = access.receiver_mail(self, role, message, history(log, "issue"), now_ms, mail_sources(log))
+                access.bind(self, role, now_ms)
             key = row["key"]
             require(not earlier_message(log, key, message)
                     and not any(r["key"] == key for r in history(log, "received") + history(log, "rejected"))
@@ -1660,7 +1738,7 @@ class Goal:
                 self.route_snapshot(log)
                 access.bind(self, role, now_ms)
                 route = self.route_snapshot(log)
-                self.checked_arrival(log, row)
+            self.checked_arrival(log, row)
             result = dict(message=message, key=row["key"], level=role, at=now_ms(), original=fingerprint(row),
                           event="closed-no-action" if closed else "receipt-checked")
             if route:
@@ -1714,11 +1792,11 @@ class Goal:
         require(event in EVENTS and type(wait_ms) is int and 0 <= wait_ms <= 1_800_000, "invalid-goal-event")
         stop = time.monotonic_ns() + wait_ms * 1_000_000
         issued, checked = [], set()
-        wake = None
+        wake = listener_error = None
         while True:
             originals = tuple(originals)
             try:
-                state, level = self.tick(event, originals, checked, wake == "listener-unavailable")
+                state, level = self.tick(event, originals, checked, listener_error)
             except Blocked as error:
                 if error.reason == "goal-busy" and originals:
                     self.retain_cancel(originals)
@@ -1756,9 +1834,14 @@ class Goal:
                     # A stale unread batch would wake every peek. Return it to
                     # its owner after one authoritative refresh, never consume.
                     wake, event = "unread", "native"
-                elif now_ms() < start + delay:
+                elif (returned := now_ms()) < start + delay:
                     wake = "listener-unavailable"
-                elif now_ms() < state["next_at"]:
+                    listener_error = ("goal-listener-unavailable", returned)
+                elif returned < state["next_at"]:
                     wake = "budget-ended"
-            except READ_ERRORS:
+            except READ_ERRORS as error:
+                # A failed read cannot establish that the underlying route
+                # ended. A confirmed early return above does establish loss.
+                reason = error.reason if isinstance(error, Blocked) else "native-read-unavailable"
+                listener_error = (reason, now_ms())
                 wake, event = "listener-unavailable", "native"

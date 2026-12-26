@@ -95,7 +95,8 @@ def reopen(ctx, events, verify):
     start = 1
     if "origin_route" in ctx.config:
         while start < len(events) and events[start]["action"] in (
-                "route-seen", "route-conflict", "route-revoked", "route-stale"):
+                "route-seen", "route-conflict", "route-revocation-pending",
+                "route-revoked", "route-revocation-verified", "route-stale"):
             start += 1
     if start == len(events):
         return None

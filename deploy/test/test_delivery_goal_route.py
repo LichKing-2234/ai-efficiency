@@ -996,7 +996,7 @@ class Routed(unittest.TestCase):
 
     def revoke(self):
         sample.store(self.control, wire(dict(anchor=self.g.anchor, revoked_at=self.g.now,
-                                             proof=sha("independent withdrawal"))), replace=True)
+                                             proof=self.h.proof(b"independent withdrawal"))), replace=True)
 
     def test_withdrawal_at_command_boundary_suppresses_without_retargeting(self):
         self.h.accept()

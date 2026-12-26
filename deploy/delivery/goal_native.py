@@ -66,6 +66,35 @@ def bounds(clock):
     return first, first if "." in clock else first + 999
 
 
+def mail_interval(clock):
+    # An exact instant just before issue must not round up into the window.
+    seconds, nanos = raw_time(clock)
+    first = seconds * 1_000_000_000 + nanos
+    return first, first if "." in clock else first + 999_999_999
+
+
+def check_mail_time(created, start, at, delivered=None, known=()):
+    """Intersect the original clocks with the command's millisecond bounds."""
+    first, last = mail_interval(created)
+    lower = max(first, start * 1_000_000)
+
+    def check(observed, delivery):
+        upper = (observed + 1) * 1_000_000
+        require(lower <= last and lower < upper, "wrong-goal-message-time")
+        if delivery is not None:
+            earliest, latest = mail_interval(delivery)
+            require(earliest < upper and lower <= latest, "wrong-goal-message-time")
+
+    check(at, delivered)
+    # A later lookup cannot postpone the first sighting of a creation or
+    # delivery clock. An identifier alone says nothing about either time.
+    for entry in known:
+        echoes = entry.get("echoes", {})
+        if "created_at" in echoes or "delivered_at" in echoes:
+            require(echoes.get("created_at", created) == created, "conflicting-goal-receipt")
+            check(entry["observed_at"], echoes.get("delivered_at"))
+
+
 def observed_end(clock, observed):
     first, last = bounds(clock)
     require(first <= observed, "invalid-goal-exit")
@@ -810,12 +839,15 @@ def request_status(ctx, request, *, message=None):
     return dict(request=request, status=state, source=fingerprint(result))
 
 
-def reconcile(ctx, attempt, known=()):
+def reconcile(ctx, attempt, clock, known=(), *, original_at=None):
     """A lost result can only be matched inside the original Run. Absence proves nothing."""
     c = ctx.config
     # Workers cannot consult the Run's mail or another Dispatch's inbox.
     require("supervision" not in c, "goal-notice-unknown")
+    orca.binding(ctx, strict=True)
     data, _ = local_read(ctx, "inbox", "--run", c["run"], "--limit", "100", timeout=30)
+    observed = clock()
+    orca.binding(ctx, strict=True)
     subject, body = notice(attempt)
     inbox = orca.message_rows(data)
     rows = [m for m in inbox if m.get("run_id") == c["run"] and m.get("type") == "question"
@@ -823,5 +855,7 @@ def reconcile(ctx, attempt, known=()):
             and m.get("subject") == subject and m.get("body") == body]
     require(len(rows) == 1, "goal-notice-unknown")
     row, _ = unique_mail(((m, None) for m in inbox), rows[0].get("id"))
-    check_mail(row, known)
-    return dict(message=row["id"], source=fingerprint(row), via="inbox")
+    facts = check_mail(row, known)
+    limit = observed if original_at is None else min(original_at, observed)
+    check_mail_time(row.get("created_at"), attempt["issued_at"], limit, facts.get("delivered_at"), known)
+    return dict(message=row["id"], source=fingerprint(row), via="inbox", clock=row["created_at"]), observed

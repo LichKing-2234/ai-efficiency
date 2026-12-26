@@ -774,7 +774,7 @@ class DeliverySignals(unittest.TestCase):
                         if args[1] != "send" or g.sent:
                             return g.invoke(ctx, name, args, **kw)
                         g.sent.append(args)
-                        row = dict(id="msg_sample1", run_id=p.c["run"], type="question",
+                        row = dict(id="msg_sample1", run_id=p.c["run"], type="question", created_at=routes.second(g.now),
                                    from_handle=p.c["coordinator"], to_handle=args[args.index("--to") + 1],
                                    subject=args[args.index("--subject") + 1], body=args[args.index("--body") + 1])
                         if mode != "ordinary":
