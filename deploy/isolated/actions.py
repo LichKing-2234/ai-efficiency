@@ -66,27 +66,39 @@ def fixture(site, prepared=False):
 
 
 @lru_cache(maxsize=3)
-def _compact_driver(source):
+def _compact_driver(source, omit=()):
     """Fit the numbered driver into one argument without changing literals or source lines."""
     tree = ast.parse(source)
+    if omit:
+        lines = source.splitlines(keepends=True)
+        skip = set(omit)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in omit:
+                require(not node.decorator_list and node.name in skip, "unexpected-legacy-driver")
+                skip.remove(node.name)
+                lines[node.lineno-1:node.end_lineno] = ["\n"] * (node.end_lineno-node.lineno+1)
+        require(not skip, "missing-legacy-driver")
+        source = "".join(lines)
+        tree = ast.parse(source)
     literal = {i for n in ast.walk(tree) if isinstance(n, (ast.Constant, ast.JoinedStr))
                for i in range(n.lineno+1, n.end_lineno+1)}
     # Only implicit continuations can lose their entire indentation.
     # Blank lines and line comments also emit NL outside a statement.
-    continued, commas = set(), {}
+    continued, trim = set(), {}
     formatted = {n.lineno for n in ast.walk(tree) if isinstance(n, ast.JoinedStr)}
     for t in tokenize.generate_tokens(StringIO(source).readline):
         if t.type == tokenize.NL and t.line.strip() and not t.line.lstrip().startswith("#"):
             continued.add(t.end[0]+1)
-        # Only Python separators, never a comma in a literal or an
-        # f-string debug expression. Apply offsets from right to left.
-        if t.type == tokenize.OP and t.string == "," and t.end[0] not in formatted:
-            commas.setdefault(t.end[0], []).append(t.end[1])
+        # Only unambiguous Python separators and operators, never
+        # literals or f-string debug expressions. Keep indentation.
+        if t.type == tokenize.OP and t.string in (",", "=", "==", "!=") and t.end[0] not in formatted:
+            trim.setdefault(t.end[0], []).append((t.start[1], t.end[1]))
     lines = source.splitlines(keepends=True)
     for i, line in enumerate(lines, 1):
         if i not in literal:
-            for end in reversed(commas.get(i, ())):
-                line = line[:end]+line[end:].lstrip(" ")
+            for start, end in reversed(trim.get(i, ())):
+                prefix = line[:start]
+                line = (prefix.rstrip(" ") if prefix.strip() else prefix)+line[start:end]+line[end:].lstrip(" ")
             code = line.lstrip(" ")
             indent = 0 if i in continued else (len(line)-len(code))//4
             lines[i-1] = "\n" if code.startswith("#") else " "*indent+code
@@ -100,19 +112,12 @@ def probe_source(probe, params):
     if probe.startswith("browser."):
         browser = script("browser.py")
         if "number" in params:
-            # Only Session drives numbered steps. Keep the shared snapshot
-            # verifier in that same -c argument, without shipping the other
-            # driver's three top-level functions or rewriting any literals.
-            legacy = {"race", "focus", "exercise"}
-            lines = browser.splitlines(keepends=True)
-            for node in ast.parse(browser).body:
-                if isinstance(node, ast.AsyncFunctionDef) and node.name in legacy:
-                    require(not node.decorator_list, "unexpected-legacy-driver")
-                    legacy.remove(node.name)
-                    lines[node.lineno-1:node.end_lineno] = ["\n"] * (node.end_lineno-node.lineno+1)
-            require(not legacy, "missing-legacy-driver")
-            parts[0] = _compact_driver(parts[0])
-            browser = _compact_driver("".join(lines))
+            # browser.* always passes its driver to execute(). Standalone
+            # setup, API, witness and readback commands still get the
+            # original probe. Keep every numbered check in this argument.
+            parts[0] = _compact_driver(parts[0], ("health", "wait_service", "login", "audit", "witness",
+                                                   "option_data", "matrix_calls", "api", "run", "original"))
+            browser = _compact_driver(browser, ("race", "focus", "exercise"))
             parts.append(_compact_driver(script("interaction.py")))
         parts.append(browser)
     source = "\n".join(parts)

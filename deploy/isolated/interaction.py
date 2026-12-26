@@ -363,7 +363,7 @@ def trial(valid, reason):
 
 
 def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier,
-              excluded, covered, buttons, require, *, nearest=None):
+              excluded, covered, buttons, require, tree, *, nearest=None):
     """Join positive samples by exact point, then reconcile their whole ancestor chains."""
     d = state["signals"]
     panel = d["panel"]
@@ -392,6 +392,10 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         for key in ("point", "wheel"):
             if panel[key] is not None:
                 positive.setdefault(wrapper, set()).add(tuple(panel[key]))
+    if tree:
+        for node, (parent, _) in tree.branches.items():
+            if parent is not None:
+                descendants.setdefault(parent, set()).add(node)
     # ECMAScript trim() removes exactly these characters from the ends.
     # No separator, folding, normalization or truncation inside a string.
     trim = "\t\n\v\f\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" + "".join(map(chr, range(8192, 8203)))
@@ -410,6 +414,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     focused = state["focused"]
     input_focus = panel and panel["focus"] == "input"
     named = (chains.keys() - readings.keys() - buttons) | {n for n, row in readings.items() if row[0] is not None}
+    if tree:
+        named.update(n for n in tree.branches if tree.flags[n] & 1)
     wrong_focus = set()
     if input_focus:
         if not state["focused_next"]:
@@ -419,7 +425,9 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             # label for an unnamed hint. Only a recorded direct parent
             # can supply a known closest id when the input has none.
             name = readings[node][0]
-            if name is None and node in direct and d["list_owner"]:
+            if tree:
+                name = tree.closest(node)
+            elif name is None and node in direct and d["list_owner"]:
                 name = d["list_owner"][0]
             if name is not None and name != focused:
                 wrong_focus.add(node)
@@ -468,7 +476,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     def possible(a, b):
         # Necessary conditions for a to contain b. No converse from
         # equal style, equal rectangles, shared captions or a missed hit.
-        if a == b or precedes(b, a) or a in descendants.get(b, ()):
+        if (a == b or precedes(b, a) or a in descendants.get(b, ())
+                or tree and a in tree.rank and b in tree.rank and not tree.contains(a, b)):
             return False
         if (a in text and b in text and text[b] not in text[a]
                 or not missed.get(a, set()).isdisjoint(positive.get(b, ()))):
@@ -555,12 +564,12 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     while True:
         span, before, _, order = document_order([], earlier, require)
         previous = {}
-        listing = subtree(ports["list"] | direct)
+        listing = subtree(ports["list"] | direct | (tree.listing if tree else set()))
         require(all(not (descendants.get(n, set()) & direct) for n in listing), "conflicting-directory-parent")
         require(listing & chains.keys() == ports["list"] and span(ports["panel"]) & chains.keys() == ports["panel"],
                 "conflicting-directory-scrollport")
         popup = subtree(owned)
-        menu = menu_scope(listing | set(sequences["messages"]))
+        menu = menu_scope(listing | set(sequences["messages"]) | (tree.menu if tree else set()))
         require(menu is not None, "missing-directory-list")
         for node, reason in excluded.items():
             require(node not in menu, reason)
@@ -653,7 +662,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         if can_nest(wrapper, node) and all(can_nest(node, i) for i in inputs):
             try:
                 tree_hits(state, wrapper, peer, within, direct, chains, ports, sequences, readings,
-                          {k: v.copy() for k, v in earlier.items()}, excluded, covered, buttons, trial, nearest=node)
+                          {k: v.copy() for k, v in earlier.items()}, excluded, covered, buttons, trial, tree, nearest=node)
             except IncompatibleRead:
                 continue
             return
@@ -785,19 +794,167 @@ def document_order(queries, earlier, require):
     return span, lambda node: reach({node}, earlier), lambda node: reach({node}, later), order
 
 
-def query_nodes(state, controls, departments, members, groups, require):
-    """Use box slots for identities and query-local tokens for unboxed occurrences."""
-    # A non-null positions.get(e) is a Map identity. Without a box, use
-    # only identities forced by the ordered projection of a full query.
+class ListRead:
+    """The projected preorder of the elements participating in a list read."""
+
+    def __init__(self, state, controls, require):
+        d = state["signals"]
+        panel = d["panel"]
+
+        def check(ok):
+            require(ok, "conflicting-directory-list")
+
+        raw = d["list_refs"]
+        check(type(raw) is list and len(raw) == 3 and all(type(a) is list for a in raw))
+        refs, rows, matches = raw
+        count = len(controls)
+        check(len(refs) == 5 + count + len(d["options"]) + len(d["members"]) + len(d["hints"])
+              and all(type(r) is int and 0 <= r <= len(rows) for r in refs)
+              and [i for i, r in enumerate(refs) if not r] ==
+              ([] if panel and panel["owned"] else [4] if panel else [3, 4]))
+        boxes = {r: i for i, r in enumerate(refs[5:5+count])}
+        check(len(boxes) == count and type(d["list_owner"]) is list and len(d["list_owner"]) == 2)
+        # A positive parent means an immediate edge, a negative one
+        # skips unobserved elements. Zero starts a new projected root.
+        stack = [None]
+        nodes = [None]
+        self.parent, self.rank, self.end, self.flags = {}, {}, {}, {}
+        for i, row in enumerate(rows, 1):
+            check(type(row) is list and len(row) == 2 and all(type(v) is int for v in row)
+                  and abs(row[0]) < i and 0 <= row[1] <= 15)
+            parent = nodes[abs(row[0])]
+            while stack and stack[-1] != parent:
+                self.end[stack.pop()] = i
+            check(stack)
+            node = boxes.get(i, ("ref", i))
+            self.rank[node], self.flags[node] = i, row[1]
+            self.parent[node] = (parent, row[0] > 0)
+            nodes.append(node)
+            stack.append(node)
+        for node in stack[1:]:
+            self.end[node] = len(nodes)
+        menu, first, owner, wrapper, popup = (nodes[r] for r in refs[:5])
+        self.wrapper, self.popup, self.root = wrapper, popup, menu
+        self.refs = iter(nodes[r] for r in refs[5+count:])
+        self.menu = set(nodes[self.rank[menu]+1:self.end[menu]])
+        self.listing = set(nodes[self.rank[first]+1:self.end[first]])
+        check(matches and all(type(i) is int for i in matches) and matches[0] == self.rank[first]
+              and matches == [self.rank[n] for n in nodes[1:] if n in self.menu and self.flags[n] & 2])
+        # Keep only occurrences with other readings in the constraint
+        # graph. An otherwise anonymous later list can't justify a
+        # name, but every named list is necessarily a menu notice.
+        seen = set(refs)
+        check(all(i in seen or not (rows[i-1][1] & 1) for i in matches))
+        self.branches = {}
+        for n, edge in self.parent.items():
+            p, direct = edge
+            if p is not None and self.rank[p] not in seen:
+                edge = (self.branches[p][0], False)
+            self.branches[n] = edge
+        self.branches = {n: edge for n, edge in self.branches.items() if self.rank[n] in seen}
+        self.menu.intersection_update(self.branches)
+        self.listing.intersection_update(self.branches)
+        seen.update(matches)
+        # closest() includes the list. Unlike arbitrary gaps, this
+        # particular path is complete, up to and including the owner.
+        node = first
+        while not self.flags[node] & 1:
+            seen.add(self.rank[node])
+            node, direct = self.parent[node]
+            check(direct)
+        check(node == owner and len(seen - {0}) == len(rows))
+        self.names = {menu: PICKER+"menu"}
+        if wrapper is not None:
+            check(wrapper != menu and (type(wrapper) is int or not d["approver"][0]))
+            self.names[wrapper] = APPROVER+"select"
+        name, tag = d["list_owner"]
+        check(self.names.setdefault(owner, name) == name)
+        self.first, self.tag = first, tag
+        hints = set(d["hints"])
+        for i, (box, _, detail) in enumerate(controls):
+            check((detail[1] == "listbox") == bool(self.flags[i] & 2))
+            # An anonymous notice uses a generated label. Its
+            # dataset value comes from read(), checked below.
+            if box[0] != "next" and i not in hints:
+                check(self.names.setdefault(i, box[0]) == box[0])
+            if i == first:
+                check(detail[5:9] == d["list"][2:6])
+        if popup is not None:
+            check(self.flags[popup] & 2 and self.contains(wrapper, popup))
+        if panel and d["list_focus"]:
+            check(self.contains(wrapper, first) == (panel["focus"] == "inside"))
+
+    def contains(self, parent, child):
+        return self.rank[parent] <= self.rank[child] < self.end[parent]
+
+    def closest(self, node):
+        while not self.flags[node] & 1:
+            node, direct = self.parent[node]
+            if not direct:
+                return None
+        return self.names.get(node)
+
+    def reconcile(self, state, sequences, readings, peer, chains, ports, require):
+        d = state["signals"]
+
+        def check(ok):
+            require(ok, "conflicting-directory-list")
+
+        for node, row in readings.items():
+            check(self.names.setdefault(node, row[0]) == row[0])
+        first = {PICKER+"menu": self.root, APPROVER+"select": self.wrapper}
+        for node, name in self.names.items():
+            check(bool(self.flags[node] & 1) == (name is not None))
+            if name in first:
+                check(first[name] is not None and self.rank[node] >= self.rank[first[name]])
+        messages = sequences["messages"]
+        for n, (tag, direct) in zip(messages, d["message_nodes"]):
+            check(n in self.menu and (n != self.first or tag == self.tag)
+                  and direct == (self.parent[n] == (self.first, True)))
+        # Keep the actual query membership, even for indistinguishable
+        # unboxed namesakes. Both complete rosters follow document order.
+        for bit, group in ((4, messages), (8, sequences["alerts"])):
+            check([n for n, mask in self.flags.items() if mask & bit] == group)
+        check({n for n in self.menu if self.flags[n] & 3 == 3} <= set(messages))
+        check(not any(self.flags[n] & 2 for n in sequences["alerts"]))
+        check(self.listing & chains.keys() == ports["list"])
+        # Direct children see identical clips. Compared to their
+        # measured parent the only possible addition is that parent.
+        shared = {}
+        for node, chain in chains.items():
+            parent, direct = self.parent[node]
+            if not direct:
+                continue
+            check(shared.setdefault(parent, chain) == chain)
+            if parent == self.first:
+                check(chain and chain[0][0] == "list")
+            if parent in chains and chain != chains[parent]:
+                size = d["details"][parent][5:9]
+                check(chain and chain[1:] == chains[parent] and chain[0][3:5] == size[::2]
+                      and (chain[0][7] is None or chain[0][7][2:] == size[1::2]))
+        if self.first in chains:
+            for n in ports["list"]:
+                chain = chains[n]
+                at = next(i for i, c in enumerate(chain) if c[0] == "list")
+                check(chain[at+1:] == chains[self.first])
+        if self.popup is not None:
+            check([self.contains(self.popup, n) for n in sequences["members"]] == d["panel"]["rows"])
+        if peer is not None:
+            check(self.parent[peer] == self.parent[self.wrapper] and self.rank[peer] == self.end[self.wrapper])
+
+
+def query_nodes(state, controls, departments, members, groups, require, tree):
+    """Bind slots and local references; only infer aliases where no list was read."""
     occurrences, sequences, bounds = {}, {}, {}
     readings = {}
     for source, rows in (("departments", departments), ("members", members)):
         seq = sequences[source] = []
         for j, row in enumerate(rows):
-            node = row[3] if row[3] is not None else (source, j)
+            node = next(tree.refs) if tree else row[3] if row[3] is not None else (source, j)
+            require(not tree or (node if type(node) is int else None) == row[3], "conflicting-directory-node")
             seq.append(node)
             occurrences.setdefault(tuple(row), set()).add(node)
-            readings[node] = row[:3]
+            require(readings.setdefault(node, row[:3]) == row[:3], "conflicting-directory-node")
     counts = {"quota-reset-department-select": state["entry"], SECTION: state["section"]}
     d = state["signals"]
     slots = iter(d["hints"])
@@ -808,7 +965,12 @@ def query_nodes(state, controls, departments, members, groups, require):
         for j, row in enumerate(rows):
             node = next(slots)
             matches = occurrences.get((*row, node))
-            if matches:
+            if tree:
+                ref = next(tree.refs)
+                require((ref if type(ref) is int else None) == node and (not matches or ref in matches),
+                        "conflicting-directory-node")
+                node = ref
+            elif matches:
                 source = "members" if row[0].startswith(APPROVER) else "departments"
                 projections.setdefault((group, source), []).append((j, matches))
             if node is None:
@@ -859,7 +1021,9 @@ def query_nodes(state, controls, departments, members, groups, require):
             require(count <= len(occurrences[(*row, None)]), "conflicting-directory-tree")
     for key, count in counts.items():
         boxed = sum(b[0] == key for b, _, _ in controls)
-        require(boxed + sum(n for row, n in needed.items() if row[0] == key) <= count,
+        hidden = (sum(type(n) is tuple and row[0] == key for n, row in readings.items()) if tree else
+                  sum(n for row, n in needed.items() if row[0] == key))
+        require(boxed + hidden <= count,
                 "wrong-directory-control-count")
 
     return sequences, readings, bounds
@@ -909,7 +1073,7 @@ def bind_queries(sequences, readings, bounds, compatible):
         chosen.popitem()
 
 
-def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, require):
+def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, require, tree):
     """Bound the wrapper's subtree by its proven children and nextElementSibling."""
     d = state["signals"]
     panel = d["panel"]
@@ -922,7 +1086,9 @@ def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, re
     if panel:
         # id() returns the first selector. A displayed one has a unique
         # box here. A hidden one can precede another, boxed namesake.
-        if d["approver"][0]:
+        if tree:
+            wrapper = tree.wrapper
+        elif d["approver"][0]:
             wrapper = next((i for i in ordered if controls[i][0][0] == APPROVER+"select"), None)
         if wrapper is None:
             wrapper = ("wrapper",)
@@ -954,7 +1120,8 @@ def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, re
             if (row[0] == key and node != first
                     and (type(first) is int or node == peer or row != readings[first])):
                 earlier.setdefault(node, set()).add(first)
-    span, before, after, _ = document_order([ordered, *sequences.values()], earlier, require)
+    span, before, after, _ = document_order([ordered, *sequences.values(), list(tree.branches) if tree else []],
+                                            earlier, require)
     siblings = {node for node in (wrapper, peer) if node is not None}
     if peer is not None:
         children.update((after(wrapper) & before(peer)) - siblings)
@@ -975,9 +1142,12 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
     # prove .btn-next. An appended hint can have that literal test id.
     if ordered:
         ordered = list(range(ordered[-1]+1))
-    sequences, readings, bounds = query_nodes(state, controls, departments, members, groups, require)
+    d = state["signals"]
+    require("list_refs" in d and (d["list"] is None) == (d["list_refs"] is None), "missing-directory-list-refs")
+    tree = ListRead(state, controls, require) if d["list"] is not None else None
+    sequences, readings, bounds = query_nodes(state, controls, departments, members, groups, require, tree)
     if not bounds:
-        return check_tree(state, controls, assigned, ordered, sequences, readings, require)
+        return check_tree(state, controls, assigned, ordered, sequences, readings, require, tree)
     fixed = {n: row for n, row in readings.items() if n not in bounds}
 
     def compatible(chosen):
@@ -1003,7 +1173,7 @@ def directory_tree(state, controls, departments, members, groups, assigned, name
     require(bind_queries(sequences, readings, bounds, compatible), "conflicting-directory-tree")
 
 
-def check_tree(state, controls, assigned, ordered, sequences, readings, require):
+def check_tree(state, controls, assigned, ordered, sequences, readings, require, tree=None):
     """Use the same occurrence map for ownership, ordering, coverage and focus."""
     d = state["signals"]
     buttons = {i for i in ordered if controls[i][0][0] == "next"}
@@ -1012,7 +1182,9 @@ def check_tree(state, controls, assigned, ordered, sequences, readings, require)
     ports = {kind: {i for i in boxes if any(c[0] == kind for c in chains[i])} for kind in ("list", "panel")}
     messages, alerts = sequences["messages"], sequences["alerts"]
     wrapper, peer, siblings, children, earlier = picker_bounds(
-        state, controls, ordered, ports["panel"], sequences, readings, require)
+        state, controls, ordered, ports["panel"], sequences, readings, require, tree)
+    if tree:
+        tree.reconcile(state, sequences, readings, peer, chains, ports, require)
 
     # All clips of siblings are identical. Nested boxes may have extra
     # inner clips, but the suffix from their common parent must be intact.
@@ -1035,7 +1207,8 @@ def check_tree(state, controls, assigned, ordered, sequences, readings, require)
     excluded = {}
     for i in boxes:
         role = controls[i][2][1]
-        has_id = assigned[i][1][0] is not None if i in assigned else controls[i][0][0] != "next"
+        has_id = (bool(tree.flags[i] & 1) if tree else
+                  assigned[i][1][0] is not None if i in assigned else controls[i][0][0] != "next")
         if i not in notices and role != "option" and (has_id or role in ("status", "alert")):
             excluded[i] = "missing-directory-message"
         if role == "listbox" and d["list"] is None:
@@ -1046,7 +1219,7 @@ def check_tree(state, controls, assigned, ordered, sequences, readings, require)
     def alias(a, b):
         if a == b:
             return True
-        if a in boxes or b in boxes or readings[a] != readings[b]:
+        if tree or a in boxes or b in boxes or readings[a] != readings[b]:
             return False
         return a[0] not in ("members", "departments")
 
@@ -1063,7 +1236,7 @@ def check_tree(state, controls, assigned, ordered, sequences, readings, require)
                        for n in candidates) for node in alerts[forced[0]:forced[-1]+1])
 
     tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, readings, earlier,
-              excluded, covered, buttons, require)
+              excluded, covered, buttons, require, tree)
 
 
 def directory_hints(state, controls, departments, members, require):
@@ -1167,7 +1340,9 @@ def scroll_owners(value, key, raw, ports, require, *, index=None):
             continue
         require(ports.setdefault(clip[0], raw[i:]) == raw[i:], "conflicting-directory-scrollport")
         if clip[0] == "list":
-            require(listing and value["list_owner"][0] == PICKER+"menu"
+            # ListRead binds the exact first list and its clips under
+            # the menu. Its own or a nearer test id can shadow the menu.
+            require(listing and value["list_refs"] is not None
                     and clip[3:5] == listing[2:5:2] and clip[7] == listing[:2]+listing[3:6:2],
                     "wrong-directory-scrollport")
         else:
@@ -1175,14 +1350,12 @@ def scroll_owners(value, key, raw, ports, require, *, index=None):
     if key.startswith(PICKER+"option-") or key == PICKER+"all":
         require(owners == (["list"] if listing is not None else []), "unbound-directory-list")
     if key.startswith(APPROVER+"option-"):
-        # A nested selector can itself be clipped by the department
-        # list. Without its own port, this is fixed clipping for a
-        # proven popup row. Never credit department travel to a member.
+        # A list can contain the selector, or just its popup. Both
+        # memberships are checked against the same local references.
+        # Never credit department travel to a member.
         if (index is not None and owners == ["list"] and panel and panel["owned"] and panel["port"] is None
                 and value["approver"] and value["approver"][0]
-                and any(m[3] == index and inside for m, inside in zip(value["members"], panel["rows"]))
-                and any(d[0] == APPROVER+"select" and any(c[0] == "list" for c in d[9][1])
-                        for d in value["details"])):
+                and any(m[3] == index and inside for m, inside in zip(value["members"], panel["rows"]))):
             return []
         require(owners == (["panel"] if panel and panel["port"] else []), "unbound-member-list")
     return owners

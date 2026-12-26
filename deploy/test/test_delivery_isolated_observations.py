@@ -1,5 +1,6 @@
 """Offline event examples, not live receipts. Every identity and payload is synthetic."""
 import ast
+import hashlib
 from urllib.parse import urlsplit, parse_qs
 
 import test_delivery_isolated as unit
@@ -57,7 +58,7 @@ def fixture_reply(path, cat, data, *, denied=False):
 
 
 def state(params, **more):
-    signals = dict(details=[], watch=None, page_ms=1000, x=0, y=0, list=None, list_owner=None, list_focus=False,
+    signals = dict(details=[], watch=None, page_ms=1000, x=0, y=0, list=None, list_owner=None, list_refs=None, list_focus=False,
                    active=None, options=[], members=[], messages=[], message_nodes=[], loading=[],
                    alerts=[], candidate_alert=None, diagnostic=None, approver=None, panel=None, empty=[], hints=[], following=None)
     return dict(focused=None, focused_tag="BODY", focused_next=False, label="sample", pager=None, query=None,
@@ -653,12 +654,15 @@ class Observed(unit.Offline):
         numbered = actions.probe_source(*scenarios.recipe(48, fingerprint("ordered")))
         # Preserve the syntax tree, all source lines and every embedded
         # script for all three numbered modules. No test-site code.
-        original = ast.parse(browser)
-        functions = {node.name: node for node in original.body if isinstance(node, ast.AsyncFunctionDef)}
-        omitted = {i for key in ("race", "focus", "exercise")
-                   for i in range(functions[key].lineno, functions[key].end_lineno+1)}
-        expected = "".join("\n" if i in omitted else line
-                           for i, line in enumerate(browser.splitlines(True), 1))
+        def numbered_part(source, names):
+            functions = {node.name: node for node in ast.parse(source).body
+                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            omitted = {i for key in names for i in range(functions[key].lineno, functions[key].end_lineno+1)}
+            return "".join("\n" if i in omitted else line for i, line in enumerate(source.splitlines(True), 1))
+
+        expected = numbered_part(browser, ("race", "focus", "exercise"))
+        base = numbered_part(base, ("health", "wait_service", "login", "audit", "witness", "option_data",
+                                    "matrix_calls", "api", "run", "original"))
         driver = actions.script("interaction.py")
         code = numbered.splitlines(True)
         first = len(base.splitlines())
@@ -673,11 +677,18 @@ class Observed(unit.Offline):
         self.assertIn("def check_readings(", numbered)
         self.assertLess(len(numbered.encode()), 128*1024)
         compile(numbered, "<isolated-directory>", "exec")
+        entry = scenarios.recipe(2)
+        self.assertEqual(actions.probe_source(*entry), numbered)
+        fact = dict(holder="isolated", key=KEY, status=0, code="sha256:"+hashlib.sha256(numbered.encode()).hexdigest())
+        actions.driver_exit({"driver-exit": fact}, "isolated", *entry, KEY)
+        fact["code"] = "sha256:"+hashlib.sha256(numbered.encode()+b"\n").hexdigest()
+        with self.assertRaisesRegex(Blocked, "wrong-entry-driver"):
+            actions.driver_exit({"driver-exit": fact}, "isolated", *entry, KEY)
 
     def test_driver_compaction_preserves_literal_commas_and_debug_expressions(self):
-        source = 'x, y = "a, b", """c, d\ne, f"""\nvalue = f"{(x, y)=}"\n'
+        source = 'x, y = "a, b", """c, d\ne, f"""\nvalue = f"{(x, y)=}"\nvalid = x != "x == y" and y == "a = b"\n'
         self.assertEqual(actions._compact_driver(source),
-                         'x,y = "a, b","""c, d\ne, f"""\nvalue = f"{(x, y)=}"\n')
+                         'x,y="a, b","""c, d\ne, f"""\nvalue = f"{(x, y)=}"\nvalid=x!="x == y" and y=="a = b"\n')
 
     def test_plain_api_and_real_page_roles(self):
         for n in (1, 2, 11, 12, 24, 210):

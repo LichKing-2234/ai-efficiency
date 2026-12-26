@@ -300,7 +300,7 @@ def _layout(state):
 
 
 def signals(state):
-    value = fields(state["signals"], "details page_ms x y list list_owner list_focus active options messages "
+    value = fields(state["signals"], "details page_ms x y list list_owner list_refs list_focus active options messages "
                    "alerts candidate_alert diagnostic approver following members loading message_nodes panel empty watch hints")
     details = value["details"]
     require(type(value["page_ms"]) is int and value["page_ms"] > 0 and optional_text(value["active"])

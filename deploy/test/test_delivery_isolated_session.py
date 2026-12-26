@@ -606,11 +606,14 @@ class Reopen(unit.Offline):
                   "menu": "text", "title": "title", "joint": "text", "inner-expanded": "hit",
                   "focus-outer": "focus", "farther": "focus", "too-late": "focus",
                   "paging-parent": "hit", "paging-hint": "hit",
-                  "menu-missing": "focus", "menu-late": "focus", "menu-backward": "hit"}
+                  "menu-missing": "focus", "menu-late": "focus", "menu-backward": "hit",
+                  "list-owner": "list", "list-tag": "list", "list-width": "list", "popup-direct": "list"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
-                      "paging-apart", "literal-next", "menu-option", "menu-listed", "menu-unboxed", "menu-nearer")
+                      "paging-apart", "literal-next", "menu-option", "menu-listed", "menu-unboxed", "menu-nearer",
+                      "list-named", "list-region", "list-earlier", "list-indirect", "list-only", "list-wide",
+                      "popup-inner", "popup-earlier")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",

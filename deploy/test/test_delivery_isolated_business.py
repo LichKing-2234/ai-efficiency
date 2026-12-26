@@ -103,6 +103,50 @@ def hint_queries(frame, *, messages=(), alerts=(), diagnostic=None, following=No
     frame.update(diagnostics=diagnostic and diagnostic[2], errors=[r[2] for r in alerts if r[3] is not None][:25])
 
 
+def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=(), wrapper=0, popup="popup"):
+    """Project one small synthetic tree. Integers denote boxes, strings denote unboxed elements."""
+    d = frame["signals"]
+    ids = {node: i for i, (node, _) in enumerate(parents, 1)}
+    assert len(ids) == len(parents)
+    options = {detail[9][0]: i for i, detail in enumerate(d["details"])}
+    roots = ["menu", first, owner, wrapper if d["panel"] else None,
+             popup if d["panel"] and d["panel"]["owned"] else None]
+    slots = [*range(len(frame["boxes"])), *(options.get(j, "d"+str(j)) for j in range(len(d["options"]))),
+             *(r[3] if r[3] is not None else "m"+str(j) for j, r in enumerate(d["members"])),
+             *(n if n is not None else (aliases or {}).get(j, "h"+str(j)) for j, n in enumerate(d["hints"]))]
+    named = {"menu", *slots[:len(slots)-len(d["hints"])]}
+    notices = [*d["messages"], *d["alerts"], *(r for r in (d["diagnostic"], d["following"]) if r)]
+    hints = slots[len(slots)-len(notices):]
+    for row, node in zip(notices, hints):
+        if row[0] is None:
+            named.discard(node)
+        else:
+            named.add(node)
+    lists = {"list", "popup"} | {i for i, row in enumerate(d["details"]) if row[1] == "listbox"}
+    count = len(d["messages"])
+    messages, warnings = set(hints[:count]), set(hints[count:count+len(d["alerts"])])
+    inside = set()
+    for n, p in parents:
+        if p == "menu" or p in inside:
+            inside.add(n)
+    d["list_refs"] = [[ids[n] if n is not None else 0 for n in roots+slots],
+                      [[ids.get(p, 0)*(-1 if n in gaps else 1),
+                        (n in named)+2*(n in lists)+4*(n in messages)+8*(n in warnings)] for n, p in parents],
+                      [ids[n] for n, _ in parents if n in inside and n in lists]]
+
+
+def list_page(frame, *, gaps=()):
+    """A menu with list rows and a possible direct loading message."""
+    d = frame["signals"]
+    rows = {detail[9][0]: i for i, detail in enumerate(d["details"])}
+    ordered = [rows.get(j, "d"+str(j)) for j in range(len(d["options"]))]
+    if d["loading"]:
+        ordered.append("h0" if d["hints"][0] is None else d["hints"][0])
+    others = [i for i in range(len(frame["boxes"])) if i not in ordered]
+    list_tree(frame, [(n, None) for n in others] + [("menu", None), ("list", "menu")]
+              + [(n, "list") for n in ordered], gaps=gaps)
+
+
 def loading_frame(frame, visible=True):
     for d in frame["signals"]["details"]:
         if d[9][0] is not None:
@@ -113,6 +157,7 @@ def loading_frame(frame, visible=True):
         notice(frame, clips=[["list", "0", "0", 320, 100, "auto", "auto", [0, 0, 320, 160]]])
     else:
         frame["signals"]["hints"].append(None)
+    list_page(frame)
 
 
 def controlled_packet(d, *, compare_hits=True):
@@ -171,6 +216,8 @@ def departments(s, f, ranks):
                   listing[:2]+listing[3:6:2]]] if listing else []
         f["signals"]["details"].append([key, "option", None, None, None, 200, 200, 32, 32,
                                           geometry(f["boxes"][-1], len(f["signals"]["options"])-1, clips=clips)])
+    if f["signals"]["list"]:
+        list_page(f)
 
 
 def member(s, f, generation, person, *, hidden=False):
@@ -278,10 +325,75 @@ def focus_chain(frame, names, *, own=None, apart=False, alias=None):
     frame.update(focused=key, focused_tag="INPUT", focused_next=False)
 
 
+def list_read(frame, case):
+    """Two selectors sharing a tree. Project its identity first, then vary exactly one reading."""
+    d = frame["signals"]
+    d.update(list=[0, 0, 60, 60, 15, 15, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+    menu = [("menu", None)]
+    if case.startswith("popup-"):
+        item = [ui.APPROVER+"option-extra", False, "", None]
+        d["members"].insert(1, item)
+        frame["fullChoices"].insert(1, "")
+        d["panel"]["rows"].insert(1, True)
+        wrapper = ([ui.APPROVER+"select", True, frame["selected"], 0], "DIV", False)
+        direct = case == "popup-inner"
+        messages = ([] if direct else [wrapper]) + [(item, "SPAN", direct)]
+        hint_queries(frame, messages=messages)
+        if direct:
+            tree = [(0, None), ("popup", 0), (1, "popup"), ("menu", "popup"), ("list", "menu"),
+                    ("m1", "list"), (2, "popup")]
+        else:
+            tree = menu + [("list", "menu"), (0, "menu"), ("popup", 0),
+                           (1, "popup"), ("m1", "popup"), (2, "popup")]
+        list_tree(frame, tree, aliases={len(messages)-1: "m1"})
+        if case == "popup-direct":
+            d["message_nodes"][-1][1] = True
+        return
+
+    wide = case in ("list-wide", "list-tag", "list-width")
+    separate = case in ("list-region", "list-earlier", "list-indirect", "list-only")
+    row = hint_node(frame, "caption", "", role="region" if case == "list-region" else "listbox")
+    slot = row[3]
+    box, detail = frame["boxes"][slot], d["details"][slot]
+    box[3] = 220
+    if wide:
+        box[4:] = [160, 32]
+        detail[5:9] = d["list"][2:6] = [160, 160, 32, 32]
+    detail[9] = geometry(box)
+    messages = [(row, "DIV", False)]
+    if case != "list-only":
+        messages.append((["subnote", False, "", None], "SPAN", case != "list-indirect"))
+    if case == "list-earlier":
+        messages.reverse()
+    hint_queries(frame, messages=messages)
+    other = [(0, None), ("popup", 0), (1, "popup"), (2, "popup")]
+    if separate:
+        nested = [("list", "menu")]
+        if case == "list-earlier":
+            nested.append(("h0", "list"))
+        nested.append((slot, "menu"))
+        if case == "list-region":
+            nested = [(slot, "menu"), ("list", "menu"), ("h1", "list")]
+        if case == "list-indirect":
+            nested.append(("h1", "menu"))
+        list_tree(frame, other + menu + nested)
+    else:
+        d["list_owner"][0] = row[0]
+        list_tree(frame, other + menu + [(slot, "menu"), ("h1", slot)], first=slot, owner=slot)
+        if case == "list-owner":
+            d["list_owner"][0] = ui.PICKER+"menu"
+        if case == "list-tag":
+            d["message_nodes"][0][0] = "SECTION"
+        if case == "list-width":
+            d["list"][2] -= 1
+
+
 def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
     details = signals["details"]
+    if case.startswith(("list-", "popup-")):
+        return list_read(frame, case)
     if case in ("menu-missing", "menu-listed", "menu-option", "menu-unboxed",
                 "menu-late", "menu-nearer", "menu-backward"):
         focus_chain(frame, (), alias={"menu-unboxed": 1, "menu-late": 2}.get(case))
@@ -534,6 +646,173 @@ class Business(unit.Offline):
             else:
                 check()
 
+    def test_first_listbox_is_one_occurrence_in_the_ordered_read(self):
+        for case in ("list-region", "list-named", "list-earlier", "list-indirect", "list-only", "list-wide",
+                     "list-owner", "list-tag", "list-width", "popup-earlier", "popup-inner", "popup-direct"):
+            with self.subTest(case=case):
+                s, frames = controlled_stream(48)
+                f = frames["release-2"]
+                list_read(f, case)
+                s.reanchor()
+                conflict = case in ("list-owner", "list-tag", "list-width", "popup-direct")
+                self.assert_reading(f, conflict=conflict)
+                if conflict:
+                    for check in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-list"):
+                            check()
+                else:
+                    self.assertEqual(s.check()["states"], 4)
+                    self.assertFalse(read(s)["unproven"])
+                if case == "list-region":
+                    d = f["signals"]
+                    d["details"][3][1] = "listbox"
+                    self.assert_reading(f, conflict=True)
+                    # Even a consistent role bit cannot put a later
+                    # list first while keeping the same direct child.
+                    refs, rows, matches = d["list_refs"]
+                    rows[refs[5+3]-1][1] |= 2
+                    self.assert_reading(f, conflict=True)
+                    matches.insert(0, refs[5+3])
+                    self.assert_reading(f, conflict=True)
+
+    def test_list_namesakes_share_neither_an_identity_nor_dimensions(self):
+        f = Stream(213).row("view")["state"]
+        d = f["signals"]
+        d.update(list=[0, 0, 60, 60, 15, 15, "listbox"], list_owner=["caption", "DIV"])
+        clip = ["list", "3", "57", 60, 15, "visible", "visible", [0, 0, 60, 15]]
+        a = hint_node(f, "caption", "first", role="listbox")
+        b = hint_node(f, "caption", "first", clips=[clip])
+        c = hint_node(f, "caption", "first", role="listbox")
+        d["details"][2][5] -= 1
+        hidden = ["caption", False, "first", None]
+        hint_queries(f, messages=[(a, "DIV", False), (b, "SPAN", True), (c, "SECTION", False),
+                                  (hidden, "SPAN", False)])
+        list_tree(f, [("menu", None), (0, "menu"), (1, 0), (2, "menu"), ("h3", "menu")], first=0, owner=0)
+        self.assert_reading(f)
+        for change in ("first", "owner", "blind", "alias", "gap", "type", "self", "order", "orphan", "clip",
+                       "skip", "duplicate", "reverse"):
+            with self.subTest(change=change):
+                other = deepcopy(f)
+                signals = other["signals"]
+                refs, rows, matches = signals["list_refs"]
+                if change == "first":
+                    refs[1:3] = [refs[7]]*2
+                if change == "owner":
+                    refs[2] = refs[7]
+                if change == "blind":
+                    signals["list_refs"] = None
+                if change == "alias":
+                    refs[-1] = refs[7]
+                if change == "gap":
+                    rows[refs[6]-1][0] *= -1
+                if change == "type":
+                    refs[0] = True
+                if change == "self":
+                    rows[-1][0] = len(rows)
+                if change == "order":
+                    refs[5], refs[7] = refs[7], refs[5]
+                if change == "orphan":
+                    rows.append([1, 0])
+                if change == "clip":
+                    signals["details"][1][9][1].clear()
+                if change == "skip":
+                    matches.pop(0)
+                if change == "duplicate":
+                    matches.append(matches[-1])
+                if change == "reverse":
+                    matches.reverse()
+                self.assert_reading(other, conflict=True)
+
+    def test_first_list_owner_path_includes_anonymous_ancestors_and_stops_at_the_first_name(self):
+        f = Stream(213).row("view")["state"]
+        d = f["signals"]
+        d.update(list=[0, 0, 60, 60, 15, 15, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        note = [None, False, "", None]
+        hint_queries(f, messages=[(note, "SPAN", False)])
+        list_tree(f, [("menu", None), ("gap", "menu"), ("list", "gap"), ("h0", "list")], gaps=("h0",))
+        self.assert_reading(f)
+        for change in ("closer", "missing", "cycle", "earlier", "direct"):
+            with self.subTest(change=change):
+                other = deepcopy(f)
+                _, rows, _ = other["signals"]["list_refs"]
+                if change == "closer":
+                    rows[1][1] = 1
+                if change == "missing":
+                    rows[2][0] = -2
+                if change == "earlier":
+                    rows[1][1] = 2
+                if change == "cycle":
+                    rows[1][0] = 3
+                if change == "direct":
+                    rows[3][0] = 3
+                self.assert_reading(other, conflict=True)
+
+    def test_equal_unboxed_notices_can_each_be_the_alert_but_cannot_swap_just_one_reference(self):
+        f = Stream(213).row("view")["state"]
+        d = f["signals"]
+        d.update(list=[0, 0, 0, 0, 0, 0, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        note = ["note", False, "", None]
+        hint_queries(f, messages=[(note, "SPAN", True)]*2, alerts=[note])
+        for alert in ("h0", "h1"):
+            list_tree(f, [("menu", None), ("list", "menu"), ("h0", "list"), ("h1", "list")],
+                      aliases={2: alert})
+            self.assert_reading(f)
+            refs = d["list_refs"][0]
+            refs[-1] = refs[-3] if alert == "h1" else refs[-2]
+            self.assert_reading(f, conflict=True)
+
+    def test_popup_can_itself_be_the_list_without_lending_travel_to_members(self):
+        _, frames = controlled_stream(48)
+        f = frames["release-2"]
+        d = f["signals"]
+        d.update(list=[0, 0, 60, 60, 15, 15, "listbox"], list_owner=["caption", "DIV"])
+        wrapper = [ui.APPROVER+"select", True, f["selected"], 0]
+        popup = hint_node(f, "caption", f["selected"], role="listbox")
+        hint_queries(f, messages=[(wrapper, "DIV", False), (popup, "DIV", False)])
+        list_tree(f, [("menu", None), (0, "menu"), (3, 0), (1, 3), (2, 3)], first=3, owner=3, popup=3)
+        clip = ["list", "3", "117", 60, 15, "visible", "visible", [0, 0, 60, 15]]
+        self.assert_reading(f, conflict=True)
+        for i in (1, 2):
+            d["details"][i][9][1] = [clip]
+        self.assert_reading(f)
+        self.assertEqual(ui.scroll_owners(d, f["boxes"][1][0], [clip], {}, require, index=1), [])
+        d["panel"]["rows"][1] = False
+        self.assert_reading(f, conflict=True)
+
+    def test_list_path_reconciles_direct_clips_titles_and_hits_with_the_same_parent(self):
+        f = Stream(213).row("view")["state"]
+        d = f["signals"]
+        d.update(list=[0, 0, 60, 60, 15, 15, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        clip = ["list", "3", "57", 60, 15, "visible", "visible", [0, 0, 60, 15]]
+        extra = ["clip", "3", "57", 60, 15, "hidden", "visible", None]
+        a = hint_node(f, "same", "text", clips=[clip])
+        b = hint_node(f, "same", "text", clips=[extra, clip])
+        f["boxes"][1][2:] = f["boxes"][0][2:]
+        d["details"][1][9] = geometry(f["boxes"][1], clips=[extra, clip])
+        hint_queries(f, messages=[(a, "DIV", True), (b, "SPAN", False)])
+        parents = [("menu", None), ("list", "menu"), (0, "list"), (1, 0)]
+        list_tree(f, parents)
+        self.assert_reading(f)
+        f["surfaces"][0][2] = False
+        self.assert_reading(f, conflict=True)
+        f["surfaces"][0][2] = True
+        d["details"][1][2:4] = ["", ""]
+        self.assert_reading(f, conflict=True)
+        d["details"][0][3] = ""
+        self.assert_reading(f)
+        extra[3] -= 1
+        self.assert_reading(f, conflict=True)
+        # A skipped element, unlike a direct parent, can supply a different clip.
+        list_tree(f, parents, gaps=(1,))
+        self.assert_reading(f)
+        d["message_nodes"][1][1] = True
+        d["details"][1][9][1] = [clip]
+        list_tree(f, parents[:-1]+[(1, "list")])
+        self.assert_reading(f, conflict=True)  # siblings cannot both own one sampled point
+        f["surfaces"][1][2] = False
+        d["details"][1][9][2] = [False]*4
+        self.assert_reading(f)
+
     def test_menu_coverage_and_titles_need_one_common_text_placement(self):
         conflicts = ("menu", "title", "empty-title", "inner-title", "joint")
         alternatives = ("listed", "option", "unboxed", "disjoint", "own-title", "prior-title",
@@ -584,6 +863,8 @@ class Business(unit.Offline):
                         # The first listbox can be an earlier anonymous
                         # element in the menu, distinct from this member.
                         d.update(list=[0, 0, 0, 0, 0, 0, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+                        list_tree(f, [(0, None), ("popup", 0), ("menu", "popup"), ("list", "menu"),
+                                      (1, "menu"), ("m1", 1), (2, 1), ("m3", 1)])
                 self.assert_reading(f)
 
     def test_unboxed_alerts_share_the_covered_member_interval(self):
@@ -1129,18 +1410,23 @@ class Business(unit.Offline):
         alert = hint_node(f, ui.PICKER+"extra", "text", role="alert", clips=[scroll])
         messages = [(wrapper, "DIV", True), (alert, "P", True)]
         hint_queries(f, messages=messages, alerts=[alert], adjacent=0)
+        tree = [("menu", None), ("list", "menu"), (0, "list"), ("popup", 0), (1, "list")]
+        list_tree(f, tree)
         self.assert_reading(f)
         d["message_nodes"][1][1] = False
         self.assert_reading(f, conflict=True)
         d["message_nodes"][0][1] = False
+        list_tree(f, tree, gaps=(0, 1))
         self.assert_reading(f)
         d["details"][1][9][1].insert(0, clip)
         self.assert_reading(f, conflict=True)
         d["details"][1][9][1].pop(0)
         for keep in (messages[:1], messages[1:]):
             hint_queries(f, messages=keep, alerts=[alert], adjacent=0)
+            list_tree(f, tree)
             self.assert_reading(f, conflict=True)
         hint_queries(f, messages=messages, alerts=[alert], adjacent=0)
+        list_tree(f, tree)
         d["messages"][0][2] = "unknown"
         self.assert_reading(f, conflict=True)
 
@@ -1170,6 +1456,7 @@ class Business(unit.Offline):
                 hint_queries(f, messages=[(wrapper, "DIV", True), (following, "P", True)], following=following)
                 d.update(loading=[], empty=[])
                 d[kind] = [1]
+                list_tree(f, [("menu", None), ("list", "menu"), (0, "list"), (1, "list")])
                 self.assert_reading(f)
                 d["message_nodes"][0][1] = False
                 self.assert_reading(f, conflict=True)
@@ -1186,10 +1473,13 @@ class Business(unit.Offline):
         row = d["members"][0]
         d["details"][1][1] = "status"
         hint_queries(f, messages=[(wrapper, "DIV", True), (row, "DIV", False)])
+        tree = [("menu", None), ("list", "menu"), (0, "list"), ("popup", 0), (1, "popup"), (2, "popup")]
+        list_tree(f, tree)
         self.assert_reading(f)
         d["message_nodes"][1][1] = True
         self.assert_reading(f, conflict=True)
         hint_queries(f, messages=[(wrapper, "DIV", True)])
+        list_tree(f, tree)
         self.assert_reading(f, conflict=True)
         d["details"][1][1] = "option"  # Excluded by the menu selector.
         self.assert_reading(f)
@@ -1230,6 +1520,7 @@ class Business(unit.Offline):
         scroll = ["list", "0", "0", 320, 255, "hidden", "auto", [0, 0, 320, 600]]
         rows = [hint_node(f, ui.PICKER+k, k, clips=[scroll, outer]) for k in ("first", "middle", "last")]
         hint_queries(f, messages=[(r, "DIV", i != 1) for i, r in enumerate(rows)])
+        list_tree(f, [("menu", None), ("list", "menu"), (0, "list"), (1, "list"), (2, "list")], gaps=(1,))
         chain = f["signals"]["details"][1][9][1]
         chain.insert(0, inner)
         self.assert_reading(f)  # A nested display between two direct children.
@@ -1433,6 +1724,7 @@ class Business(unit.Offline):
         f["signals"]["messages"][0][1] = False
         f["signals"]["hints"][0] = None
         f["boxes"], f["surfaces"], f["signals"]["details"] = [], [], []
+        list_page(f)
         self.assert_reading(f)
         f["signals"]["list"] = f["signals"]["list_owner"] = None
         self.assert_reading(f, conflict=True)
@@ -1637,6 +1929,7 @@ class Business(unit.Offline):
         s, frames = controlled_stream(13)
         f = frames["view:open"]
         f["signals"].update(list=[0, 0, 320, 320, 80, 800, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        list_page(f)
         for i, box in enumerate(f["boxes"]):
             box[3] = 40*i
             clip = ["list", "0", "0", 320, 80, "hidden", "auto", [0, 0, 320, 800]]
@@ -1651,8 +1944,11 @@ class Business(unit.Offline):
         # A non-scrollable inner clip travels with the row and remains clipped.
         chain = f["signals"]["details"][3][9][1]
         chain.insert(0, ["clip", "0", "0", 320, 80, "visible", "hidden", None])
+        self.assert_reading(f, conflict=True)  # a direct child has no intervening clip
+        list_page(f, gaps=(3,))
         self.assertFalse(business.rules.offered(project(), range(1, 21)))
         chain.pop(0)
+        list_page(f)
         chain[0][-1][1] = 1
         with self.assertRaises(Blocked):
             project()
@@ -1894,6 +2190,12 @@ class Business(unit.Offline):
                     slot = d["hints"][0]
                     f["boxes"][slot][3] = 210
                     d["details"][slot][9] = geometry(f["boxes"][slot])
+                if listing:
+                    tree = ([(0, None), ("popup", 0), (1, "popup"), (2, "popup"), ("menu", None),
+                             ("list", "menu"), (3, "menu")] if separate else
+                            [(0, None), ("menu", 0), ("list", "menu"), ("popup", "menu"),
+                             (1, "popup"), (3, 1), (2, "popup")])
+                    list_tree(f, tree + [("m2", "menu")], aliases={1: "m2"})
                 self.assert_reading(f, conflict=not separate and (not listing or omitted))
 
     def test_unboxed_notice_needs_a_shared_position_with_the_input(self):
@@ -2166,12 +2468,15 @@ class Business(unit.Offline):
         d.update(list=[0, 0, 320, 320, 100, 100, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
         wrapper = [f["boxes"][0][0], True, f["selected"], 0]
         hint_queries(f, messages=[(wrapper, "DIV", False), (first, "INPUT", False), (other, "INPUT", False)])
+        head = [("menu", None), ("list", "menu"), (0, "menu")]
+        list_tree(f, head + [(1, 0), ("popup", 0), (2, "popup"), (3, "popup"), (4, "menu")])
         self.assert_reading(f)  # The second input can be outside.
         for seq in (f["boxes"], f["surfaces"], d["details"]):
             seq.insert(2, seq.pop())
         for row in d["members"]:
             row[3] += 1
         d["hints"][2] = 2
+        list_tree(f, head + [(1, 0), (2, 0), ("popup", 0), (3, "popup"), (4, "popup")])
         self.assert_reading(f, conflict=True)  # Two inputs inside despite the non-null filter.
         d["details"][1][1] = "searchbox"
         self.assert_reading(f)
@@ -2182,6 +2487,7 @@ class Business(unit.Offline):
         for row in d["members"]:
             row[3] -= 1
         d["hints"][2] = 1
+        list_tree(f, head + [("h1", 0), (1, 0), ("popup", 0), (2, "popup"), (3, "popup")])
         self.assert_reading(f)  # The unboxed tag has no independent role reading.
         f["focused"] = ui.APPROVER+"select"
         self.assert_reading(f, conflict=True)
@@ -2265,6 +2571,7 @@ class Business(unit.Offline):
                 with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
                     read(s)
         signals["options"].append([ui.PICKER+"all", False, "All"])
+        list_page(frame)
         frame.update(focused=ui.PICKER+"all", focused_tag="BUTTON")
         s.reanchor()
         read(s)
@@ -2532,6 +2839,7 @@ class Business(unit.Offline):
                                              geometry(box, clips=[clip])])
         frame["boxes"].append(box)
         frame["surfaces"].append([key, "visible", True, None])
+        list_tree(frame, [("menu", None), ("list", "menu"), ("h0", "list"), (0, "list")])
         s.reanchor()
         checks = read(s)["checks"]
         self.assertTrue(checks["state/issued.empty-hint"])
@@ -2695,6 +3003,8 @@ class Business(unit.Offline):
                     for lines in (f["boxes"], f["surfaces"], f["signals"]["details"]):
                         lines.append(lines.pop(slot))
                     f["signals"]["hints"][0] = len(f["boxes"])-1
+                if f["signals"]["list"]:
+                    list_page(f)
                 verdict = compare(s)
                 self.assertFalse(verdict["matched"])
                 self.assertTrue(any(k.startswith("window/") for k in verdict["differences"]))
@@ -3522,6 +3832,7 @@ class Business(unit.Offline):
                 details = [ui.TRIGGER, "combobox", None, s.cat.path(3), "true", 120, 205, 28, 28, geometry(view["boxes"][0])]
                 view["signals"].update(details=[details], list=[0, 23, 340, 340, 128, 530, "listbox"],
                                        list_owner=[ui.PICKER+"menu", "DIV"])
+                list_page(view)
                 s.reanchor()
                 original = business.observations_for(definition=definition(n), raw=raw(s.rows), key=s.key,
                                                       result=s.result, site=s.site)

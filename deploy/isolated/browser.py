@@ -475,7 +475,9 @@ SNAPSHOT = """() => {
             !!e.querySelector('input:disabled, [role=combobox][aria-disabled=true]')
         const read = e => [e.dataset.testid ?? null, shown(e), e.textContent.trim()]
         const menu = id('admin-department-picker-menu')
-        const list = menu?.querySelector('[role=listbox]')
+        const lists = [...(menu?.querySelectorAll('[role=listbox]') ?? [])]
+        const list = lists[0]
+        const owner = list?.closest('[data-testid]')
         const notices = [...(menu?.querySelectorAll('[data-testid], [role=status], [role=alert], [aria-busy], [role=listbox] > p') ?? [])]
             .filter(e => !e.matches('[role=option]'))
         const combo = menu?.querySelector('input[role=combobox]')
@@ -586,6 +588,24 @@ SNAPSHOT = """() => {
                 ? [a,b] : null
         }
         const focus = document.activeElement
+        // Only the elements of this read, in document order. Preserve
+        // the entire (possibly anonymous) path to the nearest name.
+        const listRefs = () => {
+            const refs = [menu,list,owner,approver,owned ? popup : null,
+                          ...positions.keys(),...options,...members,...hints]
+            const nodes = new Set([...refs.filter(Boolean),...lists])
+            const messages = new Set(notices), warnings = new Set(alerts)
+            for (let e=list; e && e!==owner; e=e.parentElement) nodes.add(e)
+            const order = [...nodes].sort((a,b) => a===b ? 0 : a.compareDocumentPosition(b)&4 ? -1 : 1)
+            const index = new Map(order.map((e,i) => [e,i+1]))
+            return [refs.map(e => index.get(e) || 0), order.map(e => {
+                let p=e.parentElement
+                while (p && !index.has(p)) p=p.parentElement
+                return [(index.get(p)||0) * (p===e.parentElement ? 1 : -1),
+                        +e.hasAttribute('data-testid') + 2*e.matches('[role=listbox]') +
+                        4*messages.has(e) + 8*warnings.has(e)]
+            }), lists.map(e => index.get(e))]
+        }
         const panel = !approver ? null : {
             point:centre(approver), wheel:centre(scroller), prefix:!!approver.querySelector('.el-select__prefix'),
             id: panelId || null, owned, expanded:chooser?.getAttribute('aria-expanded') ?? null,
@@ -600,7 +620,8 @@ SNAPSHOT = """() => {
                 watch:null, details, page_ms:Date.now(), x:scrollX, y:scrollY,
                 list:list ? [list.scrollLeft, list.scrollTop, list.clientWidth, list.scrollWidth,
                     list.clientHeight, list.scrollHeight, list.getAttribute('role')] : null,
-                list_owner:list ? [list.closest('[data-testid]')?.dataset.testid ?? null, list.tagName] : null,
+                list_owner:list ? [owner?.dataset.testid ?? null, list.tagName] : null,
+                list_refs:list ? listRefs() : null,
                 list_focus:!!list && focus === list,
                 active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
                 options:options.map(read),
