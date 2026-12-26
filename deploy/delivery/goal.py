@@ -70,7 +70,7 @@ def bind_terminal(statuses, key, status):
         require(statuses.setdefault(key, status) == status, "conflicting-goal-task-status")
 
 
-def projections(ctx, records, *, closing=None, added=(), events=()):
+def projections(ctx, records, *, events=()):
     """Use the same authorized originals for live observation and historical accounting."""
     sources, identities, clocks, bounds, notices, statuses = {}, {}, {}, {}, [], {}
     scopes = {ref: access.scope(ctx.config, claim, records.get(claim.get("authority")))
@@ -95,7 +95,7 @@ def projections(ctx, records, *, closing=None, added=(), events=()):
                     if not disputed:
                         bounds[source] = min(bounds.get(source, reading["at"]), reading["at"])
 
-    for key, entry in records.items():
+    for entry in records.values():
         if entry["kind"] != "observed":
             continue
         ref = entry["ref"]
@@ -112,8 +112,6 @@ def projections(ctx, records, *, closing=None, added=(), events=()):
             continue
         readings = native.readings(obs, entry["at"])
         require(all(o.get("at", entry["at"]) >= records[ref]["at"] for o in readings), "invalid-goal-observation")
-        if closing is not None and key in added:
-            require(any(o.get("at", entry["at"]) <= closing for o in readings), "post-close-goal-event")
         bind(coverage.binding(scopes[ref], records[ref]), readings)
         sources.setdefault(ref, []).extend(readings)
     if "coverage" in ctx.config:
@@ -159,7 +157,7 @@ def projected_history(ctx, ref, claim, sources, closed_at=None):
     """Keep loss cutoffs and irreversible exits distinct, regardless of batch order."""
     observations = []
     for source in sources:
-        if closed_at is not None and source.get("at", source["observed"]) > closed_at:
+        if closed_at is not None and facts.reading_at(source) > closed_at:
             continue
         observations.append(dict(source, ref=ref, at=source.get("at", claim["at"])))
     if any(obs["state"] == "active" for obs in observations):
@@ -168,8 +166,9 @@ def projected_history(ctx, ref, claim, sources, closed_at=None):
 
 
 def check_attempts(ctx, manifest, records, sources, attempts):
+    closing, _ = facts.closure(records)
     readings = [o for ref, values in sources.items()
-                for o in projected_history(ctx, ref, records[ref], values)]
+                for o in projected_history(ctx, ref, records[ref], values, closing)]
     timeline = transfer.timeline(ctx.config, manifest, records)
     transfer.verify_attempts(timeline, records, readings, attempts)
     return readings
@@ -294,8 +293,9 @@ def handed_over(ctx, records, ref):
     return projected_history(ctx, ref, records[ref], sources)
 
 
-def retained(ctx, log):
-    seen = history(log, "observation")
+def retained(ctx, log, closed_at=None):
+    seen = [row["data"] for row in events(log) if row["action"] == "observation"
+            and (closed_at is None or facts.reading_at(row["data"], row["at"]) <= closed_at)]
     if "handover" not in ctx.config:
         return seen
     # Older refreshes could copy a different progress claim's exit. It is
@@ -306,7 +306,7 @@ def retained(ctx, log):
 
 def closing_observations(ctx, log, records, closed_at):
     """Fold the sealed projections, never probe present-day liveness to reconstruct the past."""
-    seen = retained(ctx, log)
+    seen = retained(ctx, log, closed_at)
     if ctx.config.get("supervision", {}).get("mode") != "original":
         return seen
     originals = ctx._sources if "handover" in ctx.config else projections(ctx, records)
@@ -770,7 +770,7 @@ class Goal:
             if self._entry is None:
                 require(m["at"] <= now_ms() < m["until"], "expired-goal-handover")
                 records = self.ingest(log, transfer.entries(self.root, originals, observations), initial=True)
-                sources = projections(self, records, added=records)
+                sources = projections(self, records)
                 require(not self._pending_links, "goal-link-unresolved")
                 require(not facts.progress_conflicts(records, sources)[0], "closed-goal-dispatch")
                 rows = [transfer.prior(self.config, r, m["at"]) for r in attempts]
@@ -894,31 +894,36 @@ class Goal:
                     "reused-goal-proof")
             reserved.add(proof)
 
-    def ingest(self, log, originals, *, initial=False):
-        records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
-        closed_at = min((r["at"] for r in records.values() if r["kind"] in facts.CLOSED), default=None)
-        imported = not initial and "handover" in self.config
-        limited = imported and "segment" in self._handover
-        observed = now_ms() if imported else None
-        waiting = self.stage_inputs(log, records, originals, closed_at, observed) if imported and originals else {}
-        added = {}
+    def history_evidence(self, sources, row, closing, initial):
+        claim = sources.get(row["ref"])
+        allowed = facts.WORK if row["kind"] == "observed" else facts.HOLDS
+        require(claim and claim["kind"] in allowed and claim["at"] <= closing
+                and (initial or claim["kind"] != "historical-wait"), "wrong-goal-history")
+        scope = facts.check_reference(self.config, sources, row)
+        if row["kind"] == "released":
+            require(not facts.after_close(row, closing), "post-close-goal-event")
+            proof = verify_proof(self, row)
+            if claim["kind"] == "direct":
+                direct.check_exit(verify_proof(self, claim), row, proof)
+        else:
+            obs = access.projected(scope, row, claim, verify_proof(self, row))
+            require(not facts.after_close(row, closing, native.readings(obs, row["at"])), "post-close-goal-event")
+
+    def additions(self, records, originals, closed_at, observed, initial):
+        # Resolve the authorized subjects and the cut before their evidence,
+        # even when the corresponding originals arrive in reverse order.
+        added, evidence = {}, {}
         for anchor, raw in originals:
             require(sha256(raw) == digest(anchor), "wrong-goal-original")
             if anchor in records:
                 continue
             row = frame(raw)
+            if row["kind"] in ("observed", "released"):
+                evidence[anchor] = row
+                continue
             if closed_at is not None and row["kind"] not in ("notice-result", "dispatch-reviewed"):
-                # The close and the set of work items are final. Only accept
-                # historical evidence for a previously authorized operation.
-                if row["kind"] not in ("observed", "released"):
-                    continue
-                claim = records.get(row["ref"])
-                # Closed historical waits already have their one release at import.
-                allowed = facts.WORK if row["kind"] == "observed" else facts.HOLDS - {"historical-wait"}
-                require(claim and claim["kind"] in allowed and claim["at"] <= closed_at, "wrong-goal-history")
-                if row["kind"] == "released":
-                    require(row["at"] <= closed_at, "post-close-goal-event")
-            facts.validate(self.config, row, observed if imported else now_ms())
+                continue
+            facts.validate(self.config, row, observed)
             proof = verify_proof(self, row)
             if row["kind"] == "dispatch-reviewed":
                 require(not initial, "wrong-goal-review")
@@ -929,6 +934,52 @@ class Goal:
             if self.config.get("supervision", {}).get("mode") == "receipt-test":
                 require(row["kind"] == "cancelled", "invalid-receipt-probe")
             added[anchor] = row
+        closing = closed_at if closed_at is not None else facts.closure(added)[0]
+        if closing is not None:
+            for key, row in list(added.items()):
+                if facts.after_close(row, closing):
+                    require(not initial, "post-close-goal-event")
+                    del added[key]
+        if not evidence:
+            return added, None
+        sources = records | added if closing is not None else None
+        rejected = None
+        for key, row in evidence.items():
+            try:
+                facts.validate(self.config, row, observed)
+                require(self.config.get("supervision", {}).get("mode") != "receipt-test", "invalid-receipt-probe")
+                if closing is None:
+                    verify_proof(self, row)
+                else:
+                    self.history_evidence(sources, row, closing, initial)
+            except READ_ERRORS as error:
+                if initial or closing is None:
+                    raise  # A committed first inventory is indivisible.
+                # A malformed supporting projection can fail while decoding
+                # its nested fields. No write has been attempted in this loop.
+                rejected = rejected or (error if isinstance(error, Blocked) else Blocked("goal-read-unavailable"))
+                continue
+            added[key] = row
+        if closing is not None and not initial:
+            # Check every eligible supplement against the frozen subjects
+            # and its peers. Never choose between two uses by arrival order.
+            uses = facts.proof_uses(self.config, (records | added).values())
+            for key in evidence.keys() & added.keys():
+                if uses[added[key]["proof"]] != 1:
+                    del added[key]
+                    rejected = rejected or Blocked("reused-goal-proof")
+        return added, rejected
+
+    def ingest(self, log, originals, *, initial=False):
+        records = {k: v for batch in history(log, "facts") for k, v in batch.items()}
+        closed_at, stop = facts.closure(records)
+        if stop and originals:
+            verify_proof(self, records[stop])
+        imported = not initial and "handover" in self.config
+        limited = imported and "segment" in self._handover
+        observed = now_ms()
+        waiting = self.stage_inputs(log, records, originals, closed_at, observed) if imported and originals else {}
+        added, rejected_evidence = self.additions(records, originals, closed_at, observed, initial)
         if added and limited:
             segment.check_records(self, self._recovery, added, verify_proof)
             segment.check_peers(waiting, added)
@@ -963,8 +1014,7 @@ class Goal:
             # without adding an observed row. Recheck imports on reopen, too.
             first = self._entry["data"] if "handover" in self.config else None
             if first or any(row["kind"] == "observed" for row in added.values()):
-                sources = projections(self, records, closing=closed_at, added=added,
-                                      events=log.events if first else ())
+                sources = projections(self, records, events=log.events if first else ())
                 self._sources = sources
                 if first:
                     new, rejected, self._disputes = transfer.adjudicate(log.events, records, sources, added)
@@ -983,6 +1033,10 @@ class Goal:
             if first and not limited:
                 waiting = segment.checkpoints(self._handover, log.events)[0]
                 self._pending_inputs = segment.pending_full(self, waiting, records, sources, verify_proof, log.events)
+        # Never roll back a verified stop because of an inadmissible
+        # supplement. Only the jointly validated originals became facts.
+        if rejected_evidence:
+            raise rejected_evidence
         return records
 
     def retain_cancel(self, originals):
@@ -1228,9 +1282,9 @@ class Goal:
             if "handover" in self.config:
                 timeline = transfer.timeline(self.config, self._handover, records)
             unresolved = self.resolve(log, history(log, "issue"), checked)
-            terminal = [(k, v) for k, v in records.items() if v["kind"] in facts.CLOSED]
-            if terminal:
-                ref, row = min(terminal, key=lambda pair: (pair[1]["at"], pair[0]))
+            _, ref = facts.closure(records)
+            if ref:
+                row = records[ref]
                 verify_proof(self, row)
                 observations = closing_observations(self, log, records, row["at"])
                 final = checked_timeline(timeline, records, observations, row["at"], self._disputes, self._pending_links,

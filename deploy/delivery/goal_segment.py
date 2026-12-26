@@ -328,8 +328,14 @@ def pending_full(ctx, waiting, records, sources, verify, events):
                 field = dispatch, item["state"]
                 if field not in witnessed or witnessed[field]["at"] > item["at"]:
                     witnessed[field] = item
+    closing, _ = facts.closure(records)
     pending = dict(waiting)
     for key, row in waiting.items():
+        if facts.after_close(row, closing):
+            # Keep the presentation. It cannot change any interval before
+            # the accepted close. Limited custody still needs its own ruling.
+            del pending[key]
+            continue
         if row["kind"] != "observed" or row["ref"] not in records:
             continue
         claim = records[row["ref"]]
@@ -344,6 +350,9 @@ def pending_full(ctx, waiting, records, sources, verify, events):
             readings = native.readings(obs, row["at"])
         except (Blocked, OSError, ValueError, KeyError, TypeError, RecursionError):
             continue  # Absence or an unclassified projection proves nothing.
+        if facts.after_close(row, closing, readings):
+            del pending[key]
+            continue
         dispatch = facts.dispatch_key(claim)
         status = native.task_terminal(obs)
         original = statuses.get(dispatch)

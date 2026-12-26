@@ -1,5 +1,6 @@
 """Goal evidence projections and event-time replay. No commands or wall clock here."""
 import re
+from collections import Counter
 
 from . import goal_access, goal_coverage, goal_direct, goal_route
 from .common import digest, fields, identifier, require
@@ -183,11 +184,55 @@ def dispatch_key(row):
     return row.get("dispatchId")
 
 
+def closure(records):
+    """The same effective time and original break ties on admission and replay."""
+    return min(((r["at"], key) for key, r in records.items() if r["kind"] in CLOSED), default=(None, None))
+
+
+def reading_at(obs, journal_at=None):
+    # For active reads, "at" is the start of the claim. Projected reads
+    # carry their own witness time. Local probes use the journal event.
+    if obs["state"] == "active":
+        return obs.get("observed", journal_at)
+    return obs["at"]
+
+
+def after_close(row, closing, readings=()):
+    """Only a known effective time can rule a submission out of the history."""
+    if closing is None or row["at"] <= closing or row["kind"] in ("notice-result", "dispatch-reviewed"):
+        return False
+    if row["kind"] != "observed":
+        return True
+    # A later read may include an earlier revocation or an unresolved link.
+    return bool(readings) and all(o["state"] != "unlinked" and reading_at(o) > closing for o in readings)
+
+
+def check_reference(c, facts, row):
+    source = facts.get(row["ref"])
+    if row["kind"] == "observed":
+        require(source and source["kind"] in WORK and source["at"] <= row["at"], "wrong-goal-projection")
+        scope = goal_access.scope(c, source, facts.get(source.get("authority")))
+        require(row["by"] == scope["coordinator"], "wrong-goal-original")
+        return scope
+    if source:
+        require(source["kind"] in HOLDS and row["at"] >= source["at"], "wrong-goal-release")
+        if source["kind"] == "blocked":
+            require(row["reason"] == "resolved" and row["by"] == source["resolver"], "unresolved-goal-blocker")
+        else:
+            require(row["by"] == c["owner"], "wrong-goal-release")
+
+
+def proof_uses(c, rows):
+    uses = Counter(row["proof"] for row in rows)
+    uses.update(grant["proof"] for grant in c.get("coverage", {}).get("work", {}).values())
+    return uses
+
+
 def cross_check(c, facts):
     """A withdrawal can precede its source in delivery order, never in event time."""
     orders, tasks = set(), {}
     scopes = c.get("coverage", {}).get("work", {})
-    proofs = {grant["proof"] for grant in scopes.values()}
+    proofs = proof_uses(c, facts.values())
     verifiers = [(r["session"], r["at"]) for r in facts.values() if r["kind"] == "verifier-bound"]
     if "verifier" in c:
         verifiers.append((c["verifier"], c["received_at"]))
@@ -202,16 +247,12 @@ def cross_check(c, facts):
                 "wrong-goal-authority")
     require(sum(row["kind"] == "direct" for row in facts.values()) <= 1, "duplicate-direct-operation")
     for row in facts.values():
-        require(row["proof"] not in proofs, "reused-goal-proof")
-        proofs.add(row["proof"])
+        require(proofs[row["proof"]] == 1, "reused-goal-proof")
         kind = row["kind"]
         if kind == "admitted":
             orders.add(row["order"])
-        if kind == "observed":
-            source = facts.get(row["ref"])
-            require(source and source["kind"] in WORK and source["at"] <= row["at"], "wrong-goal-projection")
-            scope = goal_access.scope(c, source, facts.get(source.get("authority")))
-            require(row["by"] == scope["coordinator"], "wrong-goal-original")
+        if kind in ("observed", "released"):
+            check_reference(c, facts, row)
         if kind == "entity-accepted":
             require(verifiers and row["by"] == verifiers[0][0] and row["at"] >= verifiers[0][1],
                     "wrong-goal-original")
@@ -224,15 +265,6 @@ def cross_check(c, facts):
                         "wrong-goal-coverage")
             identity = [row.get(k) for k in ("taskId", "session", "stage", "spec", "kind", "authority")]
             require(tasks.setdefault(dispatch_key(row), identity) == identity, "conflicting-goal-assignment")
-        if kind == "released":
-            source = facts.get(row["ref"])
-            if source:
-                require(source["kind"] in HOLDS and row["at"] >= source["at"], "wrong-goal-release")
-                if source["kind"] == "blocked":
-                    require(row["reason"] == "resolved" and row["by"] == source["resolver"],
-                            "unresolved-goal-blocker")
-                else:
-                    require(row["by"] == c["owner"], "wrong-goal-release")
         if kind in ("wait", "decision", "holder-wait"):
             block = facts.get(row["blocker"])
             if kind == "holder-wait":
@@ -306,6 +338,7 @@ def progress_conflicts(records, sources):
 def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
     ends, verified, losses = {}, set(), {}
+    closing, _ = closure(facts)
     # A verified start may arrive after the first read. A claim predating
     # that start cannot cover time or withdraw a later, valid assignment.
     starts = {dispatch_key(facts[o["ref"]]): o["started"] for o in observations
@@ -315,7 +348,9 @@ def windows(facts, observations):
             verified.add(ref)
         if row["kind"] == "historical-wait":
             ends[ref] = min(ends.get(ref, row["woke_at"]), row["woke_at"])
-        if row["kind"] == "released":
+        if row["kind"] == "released" and not after_close(row, closing):
+            # A late close can follow an already journaled release. Keep the
+            # original bytes, but never grant earlier credit from a later exit.
             old = row["ref"]
             ends[old] = min(ends.get(old, row["at"]), row["at"])
             claim = facts.get(old, {})
@@ -342,6 +377,13 @@ def windows(facts, observations):
             verified.add(ref)
         if lost(obs):
             ends[ref] = min(ends.get(ref, obs["at"]), obs["at"])
+    if closing is not None:
+        # A registration without a reading inside the interval or a
+        # captured start alone proves neither a gap nor continuing work.
+        seen = {o["ref"] for o in observations}
+        uncertain.update(ref for ref, row in facts.items() if
+                         (row["kind"] in WORK and ref not in seen) or
+                         (row["kind"] == "direct" and ref not in verified))
     for ref, row in facts.items():
         if "until" in row:
             limit = min(ends.get(ref, row["until"]), row["until"])

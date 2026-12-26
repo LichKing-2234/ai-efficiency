@@ -240,6 +240,12 @@ state = watch.check("resume")
 
 结案重算 `missed` 时合并已核观察和原协调方的 `observed` 原件，不查询当前进程状态来猜测过去。以真实退出或失联时刻起算，到点与取消、验收或恢复同刻时不欠发。同批、逆序、重复或分批交入相同事实应得到相同明细。结案后仍在原授权内时，只接收已登记职责的 `observed` 和已登记执行、等待、本人待办或阻断的 `released` 历史补证。解除必须在结案时或之前生效。原阻断仍由登记的解除者凭原件报 `resolved`，本人待办的解除仍由原负责人提交。旧等待的解除随首批核定。补证的观察时刻可以较晚，退出、撤权或解除的有效时刻必须可核。只追加原件并重算历史，不改结案原件和时刻、不建立新工作、不补发。已经尝试的级别沿用原结果，拒绝和无回执分别保留。
 
+`check` 先核既有和同批登记的职责与结案原件，再按同一结案时点核补证。越过该时点的解除不进 `facts`，返回 `post-close-goal-event`。补证不得借用已绑定的依据。多份补证共用一份原件时，不能按顺序择一采信。同批独立核实的取消或验收与合法历史仍会落账，调用方遇到拒绝或结案写入结果不明时先沿原账核对。
+
+固定首批不能删件导入。导入后的 `segment-input` 保留呈交关系，不能单凭这一记录认定解除。完整模式下已确定越界的输入不阻断此前的核算，有限后段仍须沿原独立核销流程处置待核件。
+
+结案迟到或重开旧账时保留原日志前缀和实际尝试。历史重算排除结案后生效的解除和观察，逐一核对同份投影中各个退出和撤权原钟。在执按原观察时刻核对，本地探测按其日志时刻核对，不能用登记起点代替见证。只有登记或进程启动原件、缺少区间内有效见证时，相关时段仍待核，不能凭此判定欠发。
+
 ## 跨域原收端
 
 [原址接口](delivery/goal_route.py)只用于新首批。原负责人兼协调者在本机域 A，原委托会话在另一固定本机域 B。两端必须是已独立核明的非本人 Bot。B 不能兼作 `execution-bound`。下列步骤不创建 Run、不核发权限、不修改旧锚。
@@ -298,6 +304,8 @@ state = watch.check("resume")
 ## 定向离线回归
 
 在仓根串行运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -v`。只用匿名合成原件、受控毫秒时钟、隔离临时目录和本地替身，覆盖两级边界、最后退出、其他真实职责、重开、崩溃、乱序、阻断、授权边界与最小命令协议。真实收发、原目标验收和守候可用性须另行独立核实。
+
+只核结案前后与同刻的补证、合批与分批、旧账重开和失去写入回执，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_closing.py' -v`。
 
 只核信箱唯一性、监听、结案补证、混合回包、补读边界、派发终态及待核交回，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -k inbox_binds -k worker_done_same_id -k holder_probe -k holder_listener -k closed_release -k send_status_across -k mixed_mutation_error -k partial_stream -k dispatch_completion_requires -k dispatch_conflict_cannot_turn -k terminal_dispatch_is_independent -k terminal_conflict_cannot_bury -v`。
 
