@@ -436,6 +436,10 @@ def mock_matrix_api(route, role):
         "/api/v1/telemetry/web-vitals": {},
         "/api/v1/user/owner-accounts/scope": {"account_count": 0, "mutations_enabled": False},
         "/api/v1/user/team-accounts": {"items": []},
+        "/api/v1/user/usage/recent-stats": {
+            "available": True,
+            "stats": {"requests": 10, "duration_samples": 9, "average_duration_ms": 125, "rpm": 2, "tpm": 312},
+        },
         "/api/v1/user/usage/stats": {"available": True, "stats": usage_snapshot["stats"]},
         "/api/v1/user/usage/kiro": {
             **no_credits_source, "available": True, "configured": True, "status": "ok",
@@ -1184,10 +1188,16 @@ def exercise_route_control(page, exercise):
                 reads.append(path.rsplit("/", 1)[-1])
         page.on("request", record_usage_read)
         try:
-            for status, endpoint in (("personal-stats-status", "stats"), ("personal-trend-status", "dashboard")):
+            for status, endpoint in (("personal-stats-status", "recent-stats"), ("personal-trend-status", "dashboard")):
                 with page.expect_response(lambda response: urlparse(response.url).path.endswith("/usage/" + endpoint)):
                     page.get_by_test_id(status).get_by_role("button").click()
-            if reads != ["stats", "dashboard"]:
+            card = page.get_by_test_id("usage-stats-duration")
+            scope = page.get_by_test_id("personal-stats-scope")
+            for label, endpoint, expected in (("All time", "stats", "850ms"), ("Last 5 min", "recent-stats", "125ms")):
+                with page.expect_response(lambda response: urlparse(response.url).path.endswith("/usage/" + endpoint)):
+                    scope.get_by_text(label, exact=True).click()
+                card.get_by_text(expected, exact=True).wait_for(state="visible")
+            if reads != ["recent-stats", "dashboard", "stats", "recent-stats"]:
                 return False, f"Unexpected personal refresh requests: {reads}"
         finally:
             page.remove_listener("request", record_usage_read)

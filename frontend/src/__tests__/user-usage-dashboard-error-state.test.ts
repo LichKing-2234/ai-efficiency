@@ -79,6 +79,7 @@ async function mountDashboard() {
   await router.push('/usage')
   await router.isReady()
   const wrapper = mount(UserUsageDashboard, { global: { plugins: [router] } })
+  await vi.dynamicImportSettled()
   await flushPromises()
   return wrapper
 }

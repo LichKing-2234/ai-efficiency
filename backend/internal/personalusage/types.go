@@ -47,13 +47,16 @@ type Snapshot struct {
 
 // StatsResponse carries the standalone stats projection. A failing stats read
 // stays a section-level state instead of failing the usage page.
-type StatsResponse struct {
-	Stats       *relay.UserUsageDashboardStats `json:"stats"`
-	Available   bool                           `json:"available"`
-	Pending     bool                           `json:"pending,omitempty"`
-	Error       string                         `json:"error,omitempty"`
-	AsOf        *time.Time                     `json:"as_of,omitempty"`
-	CacheStatus string                         `json:"cache_status,omitempty"`
+type StatsResponse = statsResponse[relay.UserUsageDashboardStats]
+type RecentStatsResponse = statsResponse[relay.UserRecentStats]
+
+type statsResponse[T any] struct {
+	Stats       *T         `json:"stats"`
+	Available   bool       `json:"available"`
+	Pending     bool       `json:"pending,omitempty"`
+	Error       string     `json:"error,omitempty"`
+	AsOf        *time.Time `json:"as_of,omitempty"`
+	CacheStatus string     `json:"cache_status,omitempty"`
 }
 
 type GroupQuotaResponse struct {
@@ -115,9 +118,10 @@ type CacheOptions struct {
 	Metrics        readcache.Metrics
 	// QuotaMetrics and PoolMetrics record the two auxiliary read models
 	// (group quotas, OAuth pool usage) under their own cache names.
-	QuotaMetrics readcache.Metrics
-	PoolMetrics  readcache.Metrics
-	StatsMetrics readcache.Metrics
+	QuotaMetrics       readcache.Metrics
+	PoolMetrics        readcache.Metrics
+	StatsMetrics       readcache.Metrics
+	RecentStatsMetrics readcache.Metrics
 }
 
 type ProviderResolver interface {

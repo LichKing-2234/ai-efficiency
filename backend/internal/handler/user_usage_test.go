@@ -42,6 +42,9 @@ type userUsageRelayStub struct {
 	topErr        error
 	usageErr      error
 	quotaErr      error
+	recentReads   int
+	recentErr     error
+	allReads      int
 }
 
 func (s *userUsageRelayStub) ReadUserUsageOrigin(_ context.Context, request relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error) {
@@ -172,6 +175,8 @@ func newUserUsageHTTPFixture(t *testing.T, configured bool) *userUsageHTTPFixtur
 	router := gin.New()
 	userGroup := router.Group("/api/v1/user", authpkg.RequireAuth(env.authSvc))
 	userGroup.GET("/usage/dashboard", handler.Dashboard)
+	userGroup.GET("/usage/recent-stats", handler.RecentStats)
+	userGroup.GET("/usage/stats", handler.Stats)
 	userGroup.GET("/usage/group-quotas", handler.GroupQuotas)
 	userGroup.GET("/usage/group-pool-usage", handler.GroupPoolUsage)
 	fixture.router = router
@@ -419,7 +424,7 @@ func TestUserUsageRoutesAreRegisteredAndAuthProtected(t *testing.T) {
 	for _, route := range env.router.Routes() {
 		routes[route.Method+" "+route.Path] = true
 	}
-	for _, target := range []string{"/api/v1/user/usage/dashboard", "/api/v1/user/usage/group-quotas", "/api/v1/user/usage/group-pool-usage"} {
+	for _, target := range []string{"/api/v1/user/usage/stats", "/api/v1/user/usage/recent-stats", "/api/v1/user/usage/dashboard", "/api/v1/user/usage/group-quotas", "/api/v1/user/usage/group-pool-usage"} {
 		if !routes[http.MethodGet+" "+target] {
 			t.Fatalf("route %s is not registered", target)
 		}
@@ -428,5 +433,95 @@ func TestUserUsageRoutesAreRegisteredAndAuthProtected(t *testing.T) {
 		if recorder.Code != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated %s status = %d, want 401", target, recorder.Code)
 		}
+	}
+}
+
+func (s *userUsageRelayStub) ReadUserRecentStats(ctx context.Context, login, password string, relayUserID int64, asOf time.Time) (*relay.UserRecentStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recentReads++
+	if relayUserID != 7 || login == "" || password == "" || asOf.IsZero() {
+		return nil, relay.ErrUsageOriginIdentityMismatch
+	}
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+		return nil, errors.New("recent read lacks a short deadline")
+	}
+	if s.recentErr != nil {
+		return nil, s.recentErr
+	}
+	avg := 123.5
+	return &relay.UserRecentStats{Requests: 5, DurationSamples: 2, AverageDurationMs: &avg, Rpm: 1, Tpm: 220}, nil
+}
+
+func (s *userUsageRelayStub) ReadUserUsageStats(context.Context, string, string) (*relay.UserUsageDashboardStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allReads++
+	return &relay.UserUsageDashboardStats{TotalRequests: 90, AverageDurationMs: 800}, nil
+}
+
+func TestUserUsageRecentStatsIndependentCache(t *testing.T) {
+	f := newUserUsageHTTPFixture(t, true)
+	const path = "/api/v1/user/usage/recent-stats"
+	first := decodeUserUsageData[personalusage.RecentStatsResponse](t, f.get(path+"?user_id=9"))
+	if !first.Available || first.Pending || first.Stats == nil || first.Stats.AverageDurationMs == nil ||
+		*first.Stats.AverageDurationMs != 123.5 || first.Stats.Requests != 5 || first.AsOf == nil || !first.AsOf.Equal(f.now) || f.stub.allReads != 0 {
+		t.Fatalf("unexpected initial window %+v", first)
+	}
+	f.now = f.now.Add(29 * time.Second)
+	cached := decodeUserUsageData[personalusage.RecentStatsResponse](t, f.get(path+"?start_date=2026-01-01"))
+	if cached.CacheStatus != "fresh" || cached.AsOf == nil || !cached.AsOf.Equal(*first.AsOf) || f.stub.recentReads != 1 || f.stub.allReads != 0 {
+		t.Fatalf("unexpected cached recent stats %+v", cached)
+	}
+	history := decodeUserUsageData[personalusage.StatsResponse](t, f.get("/api/v1/user/usage/stats"))
+	if !history.Available || history.Stats == nil || history.Stats.TotalRequests != 90 || f.stub.allReads != 1 || f.stub.recentReads != 1 {
+		t.Fatalf("historical cache contaminated %+v", history)
+	}
+	f.now = f.now.Add(time.Second)
+	for _, tc := range []struct {
+		err   error
+		code  int
+		label string
+	}{
+		{context.DeadlineExceeded, 200, "timeout"},
+		{relay.ErrRecentUsageIncomplete, 200, "incomplete"},
+		{errors.New("transport failure"), 200, "unavailable"},
+		{relay.ErrUsageOriginIdentityMismatch, 403, ""},
+		{relay.ErrInvalidCredentials, 409, ""},
+		{relay.ErrUsageForbidden, 403, ""},
+		{relay.ErrExtraVerificationRequired, 403, ""},
+		{relay.ErrUsageLoginRateLimited, 429, ""},
+	} {
+		f.stub.recentErr = tc.err
+		rec := f.get(path)
+		if rec.Code != tc.code {
+			t.Fatalf("error %v status = %d", tc.err, rec.Code)
+		}
+		if tc.code == 200 {
+			got := decodeUserUsageData[personalusage.RecentStatsResponse](t, rec)
+			if got.Available || got.Pending || got.Stats != nil || got.Error != tc.label || got.AsOf != nil {
+				t.Fatalf("window error leaked stale or partial data %+v", got)
+			}
+		}
+	}
+	f.stub.recentErr = nil
+	next := decodeUserUsageData[personalusage.RecentStatsResponse](t, f.get(path))
+	if !next.Available || next.AsOf == nil || !next.AsOf.Equal(f.now) || f.stub.allReads != 1 {
+		t.Fatalf("failed read cached or fell back to history %+v", next)
+	}
+	// A fresh generation no longer applies after the user's binding changes.
+	if err := f.env.client.User.UpdateOneID(f.env.userID).SetRelayUserID(99).Exec(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rec := f.get(path); rec.Code != http.StatusForbidden {
+		t.Fatalf("binding change returned %d", rec.Code)
+	}
+}
+
+func TestUserUsageRecentStatsUnconfigured(t *testing.T) {
+	f := newUserUsageHTTPFixture(t, false)
+	got := decodeUserUsageData[personalusage.RecentStatsResponse](t, f.get("/api/v1/user/usage/recent-stats"))
+	if got.Available || got.Error != "not_configured" || f.stub.recentReads != 0 || f.stub.allReads != 0 {
+		t.Fatalf("unconfigured recent read %+v", got)
 	}
 }

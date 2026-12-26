@@ -416,11 +416,12 @@ func main() {
 			// The refresh flight must outlive the bounded Relay origin read, so
 			// an origin failure can serve an eligible stale generation instead of
 			// being preempted by the flight deadline.
-			RefreshTimeout: personalusage.DefaultRefreshTimeout,
-			Metrics:        cacheMetrics.personalUsage,
-			QuotaMetrics:   cacheMetrics.groupQuotas,
-			PoolMetrics:    cacheMetrics.groupPoolUsage,
-			StatsMetrics:   cacheMetrics.usageStats,
+			RefreshTimeout:     personalusage.DefaultRefreshTimeout,
+			Metrics:            cacheMetrics.personalUsage,
+			QuotaMetrics:       cacheMetrics.groupQuotas,
+			PoolMetrics:        cacheMetrics.groupPoolUsage,
+			StatsMetrics:       cacheMetrics.usageStats,
+			RecentStatsMetrics: cacheMetrics.recentStats,
 		},
 	)
 	if err != nil {

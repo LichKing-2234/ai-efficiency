@@ -7,6 +7,8 @@ import type {
   UserUsageGroupQuotaResponse,
   UserUsageKiroSnapshot,
   UserUsageStatsResponse,
+  UsageStatsScope,
+  UserRecentStats,
 } from '@/types'
 
 export function getUserUsageDashboard(params: UserUsageDashboardParams, signal?: AbortSignal) {
@@ -34,7 +36,12 @@ export async function getUserUsageStats(
   params: UserUsageDashboardParams,
   signal?: AbortSignal,
   onPending?: () => void,
+  scope: UsageStatsScope = 'all',
 ) {
+  if (scope === 'recent') {
+    signal?.throwIfAborted()
+    return client.get<ApiResponse<UserUsageStatsResponse<UserRecentStats>>>('/user/usage/recent-stats', { signal })
+  }
   const { start_date, end_date, granularity, timezone } = params
   const deadline = Date.now() + 200_000
   for (let attempt = 0; attempt < 25 && Date.now() < deadline; attempt++) {
