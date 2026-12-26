@@ -4,8 +4,8 @@ from collections import Counter
 
 from . import goal_access, goal_coverage, goal_direct, goal_native as native, goal_route
 from .common import digest, fields, identifier, require
-from .goal_coverage import ENDED, LOSSES, WORK, dispatch_key, lost
-from .peers import check_dispatch, session, worker_time
+from .goal_coverage import ENDED, LOSSES, WORK, dispatch_ends, dispatch_key, exit_key, lost
+from .peers import check_dispatch, session
 
 HOLDS = WORK | {"blocked", "decision", "direct", "holder-wait", "historical-wait"}
 CLOSED = {"entity-accepted", "cancelled"}
@@ -272,26 +272,6 @@ def cross_check(c, facts):
     require(len(orders) <= 1, "goal-order-changed")
 
 
-def exit_key(obs):
-    # Compare original ticks before rounding either source up. Whole-second
-    # originals keep the conservative bound established by their witness.
-    tick, clock = obs["at"], obs.get("clock", "")
-    if "." in clock:
-        seconds, nanos = worker_time(clock, completion="T" in clock)
-        tick = seconds * 1000 + nanos // 1_000_000
-    return tick, int(obs["state"] != "exited"), obs["at"]
-
-
-def dispatch_ends(facts, observations):
-    ended = {}
-    for obs in observations:
-        if obs["state"] in ENDED:
-            dispatch = dispatch_key(facts[obs["ref"]])
-            if dispatch not in ended or exit_key(obs) < exit_key(ended[dispatch]):
-                ended[dispatch] = obs
-    return ended
-
-
 def progress_conflicts(records, sources):
     """Test the entire duty, not just registrations from the most recent delivery."""
     first, witnesses = {}, {}
@@ -334,7 +314,7 @@ def windows(facts, observations):
             # Only a release effective by closure carries the verified
             # process observation and its matching native wait result.
             verified.add(ref)
-    exited, uncertain = dispatch_ends(facts, observations), set()
+    uncertain = set()
     for obs in observations:
         ref = obs["ref"]
         if ref in premature:
@@ -348,11 +328,11 @@ def windows(facts, observations):
                 verified.add(ref)
             if lost(obs):
                 ends[ref] = min(ends.get(ref, obs["at"]), obs["at"])
-        elif goal_coverage.witnessed(obs, ends):
+        elif goal_coverage.witnessed(obs, facts[ref], ends):
             verified.add(ref)
         elif obs["state"] == "active":
             late.add(ref)
-    # A sighting after disconnection cannot prove past work. Retain the
+    # A sighting after the effective cutoff cannot prove past work. Retain the
     # possible interval for conservative timing, never as an active duty.
     uncertain.update(late - verified)
     if closing is not None:
@@ -364,9 +344,7 @@ def windows(facts, observations):
                          (row["kind"] == "direct" and ref not in verified))
     for ref, row in facts.items():
         if "until" in row:
-            limit = min(ends.get(ref, row["until"]), row["until"])
-            dispatch = dispatch_key(row)
-            ends[ref] = min(limit, exited[dispatch]["at"]) if dispatch in exited else limit
+            ends[ref] = min(ends.get(ref, row["until"]), row["until"])
     return ends, verified, uncertain
 
 

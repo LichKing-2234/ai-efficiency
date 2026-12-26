@@ -29,6 +29,7 @@ def example(delta=1, *, suffix=False, wait=True, task_first=True, extra=False, c
         f.new = f.claim(frame(f.scopes[0]), D+delta)
         with patch.dict(f.task, status="dispatched", completed_at=None), \
                 patch.dict(f.d, status="dispatched", completedAt=None):
+            f.timely_raw = f.observe(f.new, D+delta, until=2300000)
             f.progress_raw = f.observe(f.new, 220000, until=2300000)
         if task_first:
             f.d.update(status="failed", completedAt=iso(START+D))
@@ -38,6 +39,7 @@ def example(delta=1, *, suffix=False, wait=True, task_first=True, extra=False, c
             change(f)
         f.end = f.observe(f.duty, 420000)
         f.terminal, f.progress = f.evidence(f.end), f.evidence(f.progress_raw)
+        f.timely = f.evidence(f.timely_raw)
         yield f
 
 
@@ -45,22 +47,23 @@ def begin(f, *, batch=False, reverse=False, attempts=(), at=CUT):
     rows, obs = list(f.originals), list(f.sources)
     if batch:
         rows.append(f.new)
-        obs.extend((f.end, f.progress_raw))
+        obs.extend((f.end, f.progress_raw, f.timely_raw))
     if reverse:
         obs.reverse()
     return wakes.start(f, at=at, extra=rows, observations=obs, reverse=reverse, attempts=attempts)
 
 
-def order(f, mode):
+def order(f, mode, *, corroborate=False):
+    progress = [f.progress, f.timely] if corroborate else [f.progress]
     if mode == "end":
-        return [[f.terminal], [f.new, f.progress]]
+        return [[f.terminal], [f.new, *progress]]
     if mode == "progress":
-        return [[f.new, f.progress], [f.terminal]]
+        return [[f.new, *progress], [f.terminal]]
     if mode == "separate":
-        return [[f.new], [f.progress], [f.terminal]]
+        return [[f.new], progress, [f.terminal]]
     if mode == "reverse":
-        return [[f.terminal, f.progress, f.new]]
-    return [[f.new, f.progress, f.terminal]]
+        return [[f.terminal, *progress, f.new]]
+    return [[f.new, *progress, f.terminal]]
 
 
 def decision(f, key, at=CUT+10, *, proof=None, other=None):
@@ -82,7 +85,8 @@ class PermanentExit(unittest.TestCase):
                                 example(delta, suffix=suffix, wait=wait) as f:
                             begin(f)
                             self.assertEqual(f.g.check(CUT)["gap_since"], START+INDEX)
-                            groups = order(f, mode)
+                            # A later live display alone cannot substantiate this earlier interval.
+                            groups = order(f, mode, corroborate=delta < 0)
                             for i, entries in enumerate(groups[:-1]):
                                 f.g.check(CUT+i+1, originals=entries)
                             if delta < 0:
@@ -250,6 +254,7 @@ class PermanentExit(unittest.TestCase):
                     claim = f.claim(frame(f.scopes[0]), D+delta)
                     with patch.dict(f.task, status="dispatched", completed_at=None):
                         active = f.evidence(f.observe(claim, 220000))
+                        timely = f.evidence(f.observe(claim, D+delta))
                     f.d.update(status="failed", completedAt=iso(START+D)[:-1]+"001Z")
                     end = f.evidence(f.observe(f.duty, 420000))
                     wakes.start(f, at=CUT)
@@ -259,7 +264,7 @@ class PermanentExit(unittest.TestCase):
                             f.g.check(CUT+1, originals=[claim, end, active])
                         self.assertEqual(f.g.check(CUT+2)["wake"], "read-original")
                     else:
-                        f.g.check(CUT+1, originals=[claim, end, active])
+                        f.g.check(CUT+1, originals=[claim, end, active, timely])
                         if suffix:
                             f.segment.review(CUT+2)
                         self.assertEqual(f.g.check(CUT+2)["gap_since"], START+D+1)
@@ -282,7 +287,7 @@ class PermanentExit(unittest.TestCase):
         for delta in (-1, 0, 1):
             with self.subTest(delta=delta), example(delta, change=coarse) as f:
                 begin(f)
-                f.g.check(CUT+1, originals=[f.new, f.progress, f.terminal])
+                f.g.check(CUT+1, originals=[f.new, f.progress, f.terminal, f.timely])
                 self.assertEqual(f.g.check(CUT+2)["gap_since"], (START+D)//1000*1000+999)
                 with patch.dict(f.task, status="dispatched", completed_at=None):
                     narrow = f.evidence(f.observe(f.duty, D))
@@ -341,8 +346,11 @@ class PermanentExit(unittest.TestCase):
                     state = f.g.check(ms, originals=[f.new])
                     self.assertIn(f.new[0], state.get("pending_coverage", []))
                     self.assertFalse(f.g.events("dispatch-conflict"))
-                f.g.check(CUT+3, originals=[f.progress, f.terminal])
+                late = f.g.check(CUT+3, originals=[f.progress, f.terminal])
+                self.assertIn(f.new[0], late["pending_coverage"])
+                self.assertIn(f.new[0], f.g.check(CUT+4)["pending_coverage"])
+                f.g.check(CUT+5, originals=[f.timely])
                 if suffix:
-                    f.segment.review(CUT+4)
-                self.assertEqual(f.g.check(CUT+4)["gap_since"], START+D)
+                    f.segment.review(CUT+6)
+                self.assertEqual(f.g.check(CUT+6)["gap_since"], START+D)
                 self.assertFalse(f.g.sent)

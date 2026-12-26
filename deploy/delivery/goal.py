@@ -263,7 +263,7 @@ def checked_timeline(c, records, observations, at, disputes=(), pending_links=()
     if "supervision" not in c:
         review_timeline(c, records, observations, at, state)
     limited = "audit_from" in c
-    missing = coverage.pending(records, observations, at, all_assignments=limited) if "handover" in c else []
+    missing = coverage.pending(records, observations, at) if "handover" in c else []
     if missing:
         # Unobserved registrations still need their own work evidence unless
         # a confirmed permanent exit proves their entire interval empty.
@@ -308,17 +308,13 @@ def checked_timeline(c, records, observations, at, disputes=(), pending_links=()
     return state
 
 
-def handed_over(ctx, records, ref):
+def handed_over(ctx, records, ref, originals):
     # A worker's own inbox does not receive another worker's worker_done.
     require(records[ref]["kind"] == "assigned", "goal-listener-unavailable")
-    sources = ctx._sources.get(ref) if "handover" in ctx.config else projections(ctx, records).get(ref)
+    sources = originals.get(ref)
     require(sources, "goal-observation-unavailable")
-    # Both handover modes need every original witness. A newer projection
-    # can limit freshness but cannot replace an earlier pre-loss reading.
-    if "handover" not in ctx.config and all(o["state"] == "active" for o in sources):
-        latest = max(sources, key=coverage.recency)
-        require(latest["fresh_until"] > now_ms(), "goal-observation-unavailable")
-        sources = [latest]
+    # Replay checks current freshness separately. A newer live display
+    # cannot replace this registration's earlier, in-window witness.
     return projected_history(ctx, ref, records[ref], sources)
 
 
@@ -330,23 +326,28 @@ def witnessed_at(obs, at):
     return obs
 
 
-def retained(ctx, log, closed_at=None):
+def retained(ctx, log, closed_at=None, *, originals=None):
     seen = [witnessed_at(row["data"], row["at"]) for row in events(log) if row["action"] == "observation"
             and (closed_at is None or facts.reading_at(row["data"], row["at"]) <= closed_at)]
-    if "handover" not in ctx.config:
+    if "supervision" not in ctx.config:
         return seen
     # Older refreshes could copy a different progress claim's exit. It is
     # still a Dispatch-wide cutoff, never this claim's affirmative evidence.
+    if originals is None:
+        # The originals cannot currently distinguish copies. As with a
+        # linked wake, keep the clock without a positive observation window.
+        return [{k: v for k, v in o.items() if k != "fresh_until"} if o["state"] in facts.ENDED else o
+                for o in seen]
     return [o for o in seen if o["state"] not in facts.ENDED or
-            any(o == dict(original, ref=o["ref"]) for original in ctx._sources.get(o["ref"], ()))]
+            any(o == dict(original, ref=o["ref"]) for original in originals.get(o["ref"], ()))]
 
 
 def closing_observations(ctx, log, records, closed_at):
     """Fold the sealed projections, never probe present-day liveness to reconstruct the past."""
-    seen = retained(ctx, log, closed_at)
     if ctx.config.get("supervision", {}).get("mode") != "original":
-        return seen
+        return retained(ctx, log, closed_at)
     originals = ctx._sources if "handover" in ctx.config else projections(ctx, records)
+    seen = retained(ctx, log, closed_at, originals=originals)
     for ref, sources in originals.items():
         claim = records[ref]
         if claim["kind"] != "assigned":
@@ -496,7 +497,14 @@ def failed_reading(ref, error, observed):
 
 def refresh(ctx, log, records, listener_error):
     """Use native originals even after the corresponding mail was read."""
-    seen = retained(ctx, log)
+    delegated = "supervision" in ctx.config
+    originals = projection_error = None
+    if delegated:
+        try:
+            originals = ctx._sources if "handover" in ctx.config else projections(ctx, records)
+        except READ_ERRORS as error:
+            projection_error = error
+    seen = retained(ctx, log, originals=originals)
     last = {o["ref"]: o for o in seen}
     released = {r["ref"] for r in records.values() if r["kind"] == "released"}
     for ref, row in records.items():
@@ -538,7 +546,6 @@ def refresh(ctx, log, records, listener_error):
     claims = {ref: row for ref, row in records.items() if row["kind"] in facts.WORK}
     if not claims:
         return seen
-    delegated = "supervision" in ctx.config
     bindings = {facts.dispatch_key(records[o["ref"]]): o for o in seen if "identity" in o and "handle" in o}
     done = None
     if not delegated:
@@ -562,7 +569,9 @@ def refresh(ctx, log, records, listener_error):
             if row["kind"] == "wait":
                 check_listener(row, listener_error)
             if delegated:
-                readings = handed_over(ctx, records, ref)
+                if projection_error is not None:
+                    raise projection_error
+                readings = handed_over(ctx, records, ref, originals)
             else:
                 task = indexes[dispatch]
                 if isinstance(task, Blocked):
@@ -626,14 +635,8 @@ def refresh(ctx, log, records, listener_error):
                     seen.append(obs)
             continue
         current, = readings
-        # Recheck the original Dispatch even after exit. Only a verified
-        # earlier end can move it. Late attestations inherit the same bound.
-        end = finished.get(dispatch) if "handover" not in ctx.config else None
-        if end and not ((facts.lost(current) and current["at"] < end["at"])
-                        or (current["state"] in facts.ENDED and facts.exit_key(current) < facts.exit_key(end))):
-            if prev and prev["state"] in facts.ENDED:
-                continue
-            current = end
+        # Dispatch-wide ends constrain replay. Never journal a sibling's
+        # terminal projection as if it had been observed for this claim.
         if prev:
             if facts.lost(prev) and current["state"] not in facts.ENDED and (
                     not facts.lost(current) or current["at"] >= prev["at"]):
@@ -653,7 +656,7 @@ def attributed_attempts(log, timeline, records, readings, state):
     for event in events(log):
         row = event["data"]
         if event["action"] == "observation":
-            known.append(row)
+            known.append(witnessed_at(row, event["at"]))
         if event["action"] != "issue":
             continue
         segment = None
@@ -929,7 +932,7 @@ class Goal:
                 require("route" not in data or cutoff < data["route"]["until"], "expired-goal-route")
                 require(m["at"] <= cutoff < m["until"], "expired-goal-handover")
                 transfer.coverage(records, sources, m["at"], cutoff)
-                require(not coverage.pending(records, readings, cutoff, all_assignments=limited)
+                require(not coverage.pending(records, readings, cutoff)
                         and not facts.pending_terminals(records, readings, cutoff), "incomplete-goal-coverage")
                 append(log, "handover", data, at=cutoff)
                 self._entry = log.events[-1]

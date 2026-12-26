@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from . import goal_native as native
 from .common import decode, digest, fields, fingerprint, identifier, require, sha256
 from .flow import frame, wire
-from .peers import UUID, check_dispatch, session, worker_message
+from .peers import UUID, check_dispatch, session, worker_message, worker_time
 
 IDENTITY = ("stage", "next", "session", "taskId", "dispatchId", "spec")
 DOMAIN = ("run", "generation", "coordinator")
@@ -231,18 +231,38 @@ def lost(obs):
     return obs["state"] == "lost" and obs.get("reason") in LOSSES
 
 
+def exit_key(obs):
+    # Compare original ticks before rounding either source up. Whole-second
+    # originals keep the conservative bound established by their witness.
+    tick, clock = obs["at"], obs.get("clock", "")
+    if "." in clock:
+        seconds, nanos = worker_time(clock, completion="T" in clock)
+        tick = seconds * 1000 + nanos // 1_000_000
+    return tick, int(obs["state"] != "exited"), obs["at"]
+
+
+def dispatch_ends(facts, observations):
+    ended = {}
+    for obs in observations:
+        if obs["state"] in ENDED:
+            dispatch = dispatch_key(facts[obs["ref"]])
+            if dispatch not in ended or exit_key(obs) < exit_key(ended[dispatch]):
+                ended[dispatch] = obs
+    return ended
+
+
 def cutoffs(records, observations, through=None):
-    """Bind progress to its Dispatch before reducing explicit and native losses."""
+    """Bind each registration before applying releases, losses and permanent exits."""
     starts = {dispatch_key(records[o["ref"]]): o["started"] for o in observations
               if "identity" in o and "started" in o and records[o["ref"]]["kind"] in WORK}
     premature = {ref for ref, row in records.items() if row["kind"] in WORK
                  and row["at"] < starts.get(dispatch_key(row), 0)}
-    released, losses = {}, {}
+    ends, losses = {}, {}
 
     def stop(ref, at, dispatch_loss):
         if ref in premature or (through is not None and at > through):
             return
-        released[ref] = min(released.get(ref, at), at)
+        ends[ref] = min(ends.get(ref, at), at)
         claim = records.get(ref)
         if dispatch_loss and claim and claim["kind"] in WORK:
             key = dispatch_key(claim)
@@ -255,27 +275,29 @@ def cutoffs(records, observations, through=None):
     for obs in observations:
         if lost(obs) and records[obs["ref"]]["kind"] in WORK:
             stop(obs["ref"], obs["at"], True)
-    if not losses:
-        return released, premature
+    exited = dispatch_ends(records, observations)
     for times in losses.values():
         times.sort()
     for ref, claim in records.items():
         if claim["kind"] not in WORK or ref in premature:
             continue
-        times = losses.get(dispatch_key(claim))
+        key = dispatch_key(claim)
+        if key in exited:
+            stop(ref, exited[key]["at"], False)
+        times = losses.get(key)
         if times:
             # Later recovery starts a new lease. An equal start has no duration.
             i = bisect_left(times, claim["at"])
             if i < len(times):
-                released[ref] = min(released.get(ref, times[i]), times[i])
-    return released, premature
+                stop(ref, times[i], False)
+    return ends, premature
 
 
-def witnessed(obs, releases):
+def witnessed(obs, claim, ends):
     """The cutoff can be shared. The evidence of work must belong to this registration."""
     if obs["state"] == "active":
-        limit = releases.get(obs["ref"])
-        return limit is None or ("observed" in obs and obs["observed"] <= limit)
+        limit = min(claim["until"], ends.get(obs["ref"], claim["until"]))
+        return "observed" in obs and claim["at"] <= obs["observed"] <= limit
     # Only a projection of the assignment itself carries its observation
     # window. A linked historical wake supplies clocks, never work.
     return obs["state"] in ENDED and ("observed" not in obs or "fresh_until" in obs)
@@ -338,25 +360,23 @@ def active_readings(observations):
     return latest
 
 
-def pending(records, observations, at, *, all_assignments=False):
+def pending(records, observations, at):
     """An expired grant or a failed read cannot certify the end of unresolved work."""
-    releases, _ = cutoffs(records, observations, at)
-    claims = {ref: row for ref, row in records.items() if row["kind"] == "assigned"
-              and ("coverage" in row or all_assignments or ref in releases) and row["at"] <= at}
+    ends, _ = cutoffs(records, observations, at)
+    # A handover fixes every registration, including subsequent work
+    # projected by the original coordinator without a foreign grant.
+    claims = {ref: row for ref, row in records.items() if row["kind"] == "assigned" and row["at"] <= at}
     if not claims:
         return []
-    confirmed, fresh, ended = set(), {}, set()
+    confirmed, fresh = set(), {}
     for obs in observations:
         ref = obs["ref"]
         if ref not in claims:
             continue
-        if obs["state"] in ENDED:
-            ended.add(dispatch_key(claims[ref]))
-        if not witnessed(obs, releases) or (obs["state"] == "active" and obs["observed"] > at):
+        if not witnessed(obs, claims[ref], ends) or (obs["state"] == "active" and obs["observed"] > at):
             continue
         confirmed.add(ref)
         if obs["state"] == "active":
             fresh[ref] = max(fresh.get(ref, obs), obs, key=recency)
     return sorted(ref for ref, row in claims.items() if ref not in confirmed or (
-        ref not in releases and dispatch_key(row) not in ended
-        and at >= min(row["until"], fresh[ref]["fresh_until"])))
+        ref not in ends and at >= min(row["until"], fresh[ref]["fresh_until"])))
