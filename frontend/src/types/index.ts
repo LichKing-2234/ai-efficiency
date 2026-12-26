@@ -990,9 +990,19 @@ export interface UserQuotaFreshness {
   source_status: 'ok' | 'error' | string
 }
 
-export interface UserUsageStatsResponse {
+export type UsageStatsScope = 'recent' | 'all'
+
+export interface UserRecentStats {
+  requests: number
+  duration_samples: number
+  average_duration_ms: number | null
+  rpm: number
+  tpm: number
+}
+
+export interface UserUsageStatsResponse<T = UserUsageDashboardStats> {
   pending?: boolean
-  stats: UserUsageDashboardStats | null
+  stats: T | null
   available: boolean
   error?: string
   as_of?: string | null

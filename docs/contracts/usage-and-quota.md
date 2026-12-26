@@ -54,8 +54,8 @@ user-origin capability.
 Usage, group quota, and OAuth pool are independent sections:
 
 - Usage returns range trends, models, and explicit freshness. The browser
-  computes selected-window totals from trend points. All-time statistics load
-  separately.
+  computes selected-window totals from trend points. The response card defaults to the last five minutes. Users can select
+  the all-time average separately.
 - Group quota has its own request, freshness and `ok`, `empty`, or `unavailable`
   state. A pending or transiently failing usage read leaves quota cards usable.
   An access denial or invalid credentials clear previously displayed data.
@@ -86,7 +86,7 @@ stale-if-error classifies. Quota and subscription facts are never copied from a
 stale usage generation. Standalone quota, pool and stats reads use their own
 freshness windows in the [platform loading contract](./platform-loading.md).
 
-Overlapping personal trend/model, subscription progress and all-time stats
+Overlapping personal trend/model, subscription progress and response stats
 reads on the same provider instance with identical credentials share only
 their in-flight Relay login and identity lookup. Each caller retains its own
 deadline and identity checks. The adapter discards the result after the
@@ -429,9 +429,9 @@ accepted). Keys owned by other clients are never attributed.
 
 ## Personal usage dashboard sections
 
-The personal usage page reads four independent projections: the snapshot
-(dashboard range, trend, models), the all-time stats cards, group quotas, and
-OAuth pool usage. Each has its own request, cache, and section-level state:
+The personal usage page initially requests the range snapshot, recent
+response stats, group quotas and OAuth pool usage independently. Each has
+its own request, cache and section state.
 
 - `GET /user/usage/dashboard` returns the range snapshot and never requires the
   all-time stats. A failing section is named in `section_errors` while the rest
@@ -441,14 +441,30 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
   unavailable sections from valid empty arrays. A partial result is returned
   only to current callers and does not replace a complete cached generation.
   If both sections fail, normal snapshot error and stale fallback rules apply.
-- `GET /user/usage/stats` serves the all-time response statistics and Relay
-  rates independently. Successful reads are fresh for five minutes from
+- `GET /user/usage/recent-stats` is the personal default. It reads the bound
+  user's `/api/v1/usage` using the user's authenticated session. The adapter
+  filters the UTC dates to the exact five minutes ending at `as_of`, inclusive.
+  Only the aggregate reaches AE's cache and browser. `requests` counts all
+  matching rows. `average_duration_ms` averages non-null durations, including
+  real zeros. With no duration samples the value is null. The UI distinguishes
+  no requests from requests with no timings. RPM is request count divided by
+  five. TPM divides input plus output tokens by five, excluding cache tokens.
+  Both rates truncate to whole numbers as in Relay.
+- The adapter requests a descending prefix of 100 rows. When the prefix does
+  not cover the window it replaces that prefix with up to 1,000 rows. It
+  never sums overlapping pages. Truncation or inconsistent coverage returns
+  `available: false` with `error: "incomplete"`. There is no implicit historical
+  query. The selected date range has no effect on the rolling window.
+- Selecting all time uses `GET /user/usage/stats` for Relay's all-time average.
+  Its RPM and TPM still cover five minutes. This endpoint retains its
+  existing response shape. Successful reads are fresh for five minutes from
   completion and eligible for stale fallback for another hour.
-- Each call rechecks the current user and provider. It waits up to six seconds
-  for statistics. A longer read returns `available: false, pending: true`
+- Both reads recheck the current user and provider. Only the all-time
+  endpoint waits up to six seconds per check. A longer read returns `available: false, pending: true`
   without an error. The page keeps the rest usable and rechecks only stats
-  after two seconds, for up to 25 requests within 200 seconds. Unmount and
-  access loss cancel that loop. A date change can share the pending read.
+  after two seconds, for up to 25 requests within 200 seconds. Switching
+  scopes, unmount and access loss cancel that loop. Changing chart dates
+  keeps the current stats read and does not start another one.
 - A failed read without an eligible previous result returns `available: false`
   with `timeout` or `unavailable`. It requires an explicit retry. Invalid Relay
   credentials and permission denials clear personal data, including when the
@@ -457,7 +473,9 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
   Credits pair may wrap at its separator on narrow cards.
 
 The personal view shows separate data times and refresh actions for the
-selected range (trend and models) and all-time response statistics. Each uses
+selected range (trend and models) and the chosen response statistics. The
+response card can render before trend and model results. Changing the stats
+scope clears the previous value and timestamp and ignores late replies. Each uses
 the server's `as_of` when present. A local refresh of either does not request
 the other, group quotas, pool or Credits. A refresh within the same window
 retains earlier measurements and identifies a stale or failed read. Changing
