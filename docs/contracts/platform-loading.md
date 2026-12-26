@@ -47,7 +47,8 @@ Refresh behavior preserves these invariants:
 
 - Identical work in one process shares one bounded flight. One caller leaving
   does not cancel work needed by remaining waiters; the load is canceled when
-  no waiter remains or its shared timeout expires.
+  no waiter remains or its shared timeout expires. A pending personal stats
+  job remains a waiter until completion or its own deadline.
 - Cross-replica refresh ownership uses a random-token Redis lease. Publication
   and release verify the token, so a late owner cannot overwrite or release a
   newer owner's work.
@@ -72,6 +73,17 @@ configuration version, actor, relay user, binding version, and (for quotas) the
 requested window. Entries are fresh for 60 seconds and servable as stale for 15
 minutes, refresh single-flight with stale-if-error, and never cache an origin
 failure as a value. Pool usage is current state, so its key omits the window.
+
+All-time personal stats use the current provider ID and version, actor, Relay
+user and binding version for both the Redis entry and the in-process refresh.
+The last caller leaving before a pending reply cancels that refresh. After a
+pending reply, the service owns one bounded refresh across requests. At most
+eight origin reads run per process. The dedicated stats client allows three
+minutes for the all-time read, including a login limited to 30 seconds.
+The cache flight has a three-second margin and the job has a further three
+seconds to collect the result. A completed pending result can be collected
+for up to 20 seconds, including when Redis is unavailable. Successful values
+use the ordinary freshness contract. Errors are never written to Redis.
 
 A cache may be fresh-only or may define a soft and hard freshness window. A
 stale value is returned only when its owning contract permits stale-if-error,
@@ -108,10 +120,9 @@ idle timeout; downstream transports set bounded connect, TLS handshake,
 response-header, overall, and idle-connection limits.
 
 Request cancellation propagates through handlers, domain services, database
-queries, Redis waits, and downstream HTTP calls. Background cache work uses an
-explicit bounded shared context only while callers still need it. Per-operation
-deadlines may be shorter, but an inner operation cannot outlive its enclosing
-request budget.
+queries, Redis waits, and downstream HTTP calls. Request-owned work cannot
+outlive its enclosing request budget. The personal stats refresh described
+above can continue under its own deadline after a pending response.
 
 Production router construction is explicit and error-returning. Required
 caches, revision stores, Directory services, HTTP clients, telemetry,

@@ -50,6 +50,7 @@ type Snapshot struct {
 type StatsResponse struct {
 	Stats       *relay.UserUsageDashboardStats `json:"stats"`
 	Available   bool                           `json:"available"`
+	Pending     bool                           `json:"pending,omitempty"`
 	Error       string                         `json:"error,omitempty"`
 	AsOf        *time.Time                     `json:"as_of,omitempty"`
 	CacheStatus string                         `json:"cache_status,omitempty"`

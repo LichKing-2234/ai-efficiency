@@ -1,0 +1,103 @@
+package personalusage
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	statsRequestWait = 6 * time.Second
+	statsHandoffTTL  = 20 * time.Second
+	maxStatsOrigins  = 8
+)
+
+// A slow all-time read can span several HTTP requests. The job, not the
+// browser, owns the bounded cache refresh once a pending response is sent.
+// Polls resolve the current binding again before looking up this key.
+type statsRefreshes struct {
+	mu    sync.Mutex
+	jobs  map[poolCacheDimensions]*statsJob
+	wait  time.Duration
+	slots chan struct{}
+}
+
+type statsJob struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	pending  bool
+	response *StatsResponse
+	err      error
+}
+
+func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, load func(context.Context) (*StatsResponse, error)) (*StatsResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	job := g.jobs[key]
+	if job == nil {
+		if g.jobs == nil {
+			g.jobs = make(map[poolCacheDimensions]*statsJob)
+		}
+		// Leave room for the cache's bounded flight to deliver a stale result.
+		background, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageStatsRefreshTimeout+RefreshTimeoutMargin)
+		job = &statsJob{done: make(chan struct{}), cancel: cancel}
+		g.jobs[key] = job
+		go func() {
+			response, err := load(background)
+			cancel()
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			job.response, job.err = response, err
+			close(job.done)
+			if g.jobs[key] != job {
+				return
+			}
+			if !job.pending {
+				delete(g.jobs, key)
+				return
+			}
+			// Hand failures and cache-write misses to the next poll too.
+			// Never persist them as successful cache entries.
+			time.AfterFunc(statsHandoffTTL, func() {
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				if g.jobs[key] == job {
+					delete(g.jobs, key)
+				}
+			})
+		}()
+	}
+	job.waiters++
+	g.mu.Unlock()
+
+	timer := time.NewTimer(g.wait)
+	defer timer.Stop()
+	select {
+	case <-job.done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	job.waiters--
+	if err := ctx.Err(); err != nil {
+		if job.waiters == 0 && !job.pending && g.jobs[key] == job {
+			delete(g.jobs, key)
+			job.cancel()
+		}
+		return nil, err
+	}
+	select {
+	case <-job.done:
+		if g.jobs[key] == job {
+			delete(g.jobs, key)
+		}
+		return job.response, job.err
+	default:
+		job.pending = true
+		return &StatsResponse{Pending: true}, nil
+	}
+}

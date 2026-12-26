@@ -4375,10 +4375,10 @@ func (s *sub2apiRelay) ReplaceGroupRateMultipliers(ctx context.Context, groupID 
 	return nil
 }
 
-// UserUsageStatsTimeout bounds the standalone stats read. The Relay's stats
-// query aggregates a user's entire history and can take tens of seconds for
-// heavy accounts, so it gets a much larger budget than the dashboard read.
-const UserUsageStatsTimeout = 30 * time.Second
+// UserUsageStatsTimeout applies only to the background all-time aggregation.
+// Login and normal dashboard requests retain their shorter limits.
+const UserUsageStatsTimeout = 3 * time.Minute
+const usageLoginTimeout = 30 * time.Second
 
 // UserUsageStatsClientTimeout leaves the per-read context in charge of the deadline.
 const UserUsageStatsClientTimeout = UserUsageStatsTimeout + 10*time.Second
@@ -4391,7 +4391,9 @@ func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, login, password s
 	if client == nil {
 		client = s.client
 	}
-	token, _, err := s.loginSessionTokenWithClient(statsCtx, client, login, password)
+	loginCtx, cancelLogin := context.WithTimeout(statsCtx, usageLoginTimeout)
+	token, _, err := s.loginSessionTokenWithClient(loginCtx, client, login, password)
+	cancelLogin()
 	if err != nil {
 		return nil, fmt.Errorf("relay: login for usage stats: %w", err)
 	}
@@ -4805,6 +4807,9 @@ func (s *sub2apiRelay) getUserDashboardJSONWithClient(ctx context.Context, clien
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return ErrInvalidCredentials
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrUsageForbidden
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)
