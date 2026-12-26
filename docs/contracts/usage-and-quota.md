@@ -287,6 +287,14 @@ HTTP response is also retryable. The authorized organization account panel
 and independently available Credits remain usable. An authorization denial
 clears usage and invalidates pending responses.
 
+The team usage refresh and the organization account list refresh are separate
+controls. Team refresh keeps the current absolute dates and the current ranking
+cursor. Summary, trend and members each show the server's own data time and can
+be refreshed separately. A same-window transient failure leaves the last
+successful section visible with a warning. Credits and organization failures
+also have independent retries. The mobile shortcut returns to these statuses
+or refreshes the same window. A scope denial still clears all team usage.
+
 When a range cost cannot be established, the member or department carries
 `range_cost_unavailable: true`. The numeric field remains compatible with
 older clients, while the UI shows a placeholder in place of a false zero.
@@ -438,6 +446,14 @@ OAuth pool usage. Each has its own request, cache, and section-level state:
   over a million requests); it runs on a 30s budget with a derived HTTP client
   whose response-header timeout matches, while the shared client keeps its
   stricter limits.
+
+The personal view shows separate data times and refresh actions for the
+selected range (trend and models) and all-time response statistics. Each uses
+the server's `as_of` when present. A local refresh of either does not request
+the other, group quotas, pool or Credits. A refresh within the same window
+retains earlier measurements and identifies a stale or failed read. Changing
+dates or timezone discards range measurements. A rejected authorization or
+invalid credential invalidates pending reads and clears personal data.
 
 ### Pool tooltip group metrics
 

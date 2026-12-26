@@ -1,5 +1,5 @@
 <template>
-  <section class="space-y-4" data-testid="owner-accounts-view">
+  <section ref="accountContainer" class="space-y-4" data-testid="owner-accounts-view">
     <section
       v-if="auth.isAdmin && impersonationEnabled"
       data-testid="owner-impersonation"
@@ -18,7 +18,7 @@
         <ElButton
           type="warning"
           data-testid="owner-impersonation-submit"
-          :loading="impersonationSubmitting"
+          :loading="impersonationSubmitting" :disabled="updating"
           @click="submitImpersonation"
         >
           {{ impersonationSubmitting ? t('ownerAccounts.impersonationSubmitting') : t('ownerAccounts.impersonationSubmit') }}
@@ -39,7 +39,7 @@
       show-icon
       :title="t('ownerAccounts.loadFailed')"
     >
-      <ElButton class="mt-3" size="small" @click="loadPage">{{ t('ownerAccounts.retry') }}</ElButton>
+      <ElButton class="mt-3" size="small" @click="loadPage()">{{ t('ownerAccounts.retry') }}</ElButton>
     </ElAlert>
 
     <div
@@ -72,9 +72,74 @@
         {{ t('ownerAccounts.loading') }}
       </div>
 
-      <div v-if="!wide" data-testid="owner-accounts-cards" class="grid gap-4">
+      <section class="space-y-3 rounded-lg border border-slate-200 bg-white p-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap gap-2">
+            <ElButton v-for="option in filters" :key="option.id" :data-testid="`owner-filter-${option.id}`"
+              class="!m-0 !px-2" :type="filter === option.id ? 'primary' : 'default'" :plain="filter === option.id"
+              :aria-pressed="filter === option.id" :disabled="updating" @click="filter = option.id">
+              {{ option.label }} · {{ option.count }}
+            </ElButton>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <ElButton data-testid="owner-reload-list" :loading="loading" :disabled="loading || updating" @click="loadPage()">
+              {{ t('ownerAccounts.list') }}
+            </ElButton>
+            <ElButton type="primary" class="!ml-0" data-testid="owner-update-page"
+              :disabled="loading || updating || !eligibleCount" :loading="updating" @click="startUpdate(shownAccounts)">
+              {{ t(filter === 'all' ? 'ownerAccounts.pageUpdate' : 'ownerAccounts.matchUpdate', { count: eligibleCount }) }}
+            </ElButton>
+          </div>
+        </div>
+        <p class="text-xs leading-5 text-slate-500">
+          <span v-if="listReadAt">{{ t('ownerAccounts.listAt', { time: ownerAccountDateTime(listReadAt, locale) }) }} · </span>
+          {{ t('ownerAccounts.listNote') }}
+        </p>
+        <div v-if="updateTotal" data-testid="owner-update-progress" class="space-y-2 border-t border-slate-100 pt-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div aria-live="polite" class="min-w-0 break-words text-sm font-medium text-slate-800">
+              {{ results.length }} / {{ updateTotal }} ·
+              <template v-if="updating">{{ stopping ? t('ownerAccounts.stopping') : currentName ? t('ownerAccounts.progress', { name: currentName }) : t('ownerAccounts.readback') }}</template>
+              <template v-else>{{ stopped ? t('ownerAccounts.stopped') : t('ownerAccounts.complete') }}</template>
+            </div>
+            <ElButton v-if="updating && results.length + 1 < updateTotal" :disabled="stopping"
+              data-testid="owner-stop" text @click="stopping = true">{{ t('ownerAccounts.stop') }}</ElButton>
+            <ElButton v-if="results.length" data-testid="owner-toggle-results" link type="primary"
+              :aria-expanded="resultsOpen" @click="resultsOpen = !resultsOpen">
+              {{ resultsOpen ? t('ownerAccounts.hideResults') : t('ownerAccounts.batchDetails') }}
+            </ElButton>
+          </div>
+          <ElProgress v-if="updating" :percentage="Math.floor(100 * results.length / updateTotal)" :show-text="false" />
+          <div v-if="results.length" class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+            <span v-for="item in counts" :key="item.outcome">{{ t(`ownerAccounts.${item.outcome}`) }} {{ item.count }}</span>
+            <ElButton v-if="updatedHidden" link type="primary" @click="locateAccount(updatedHidden.id)">
+              {{ t('ownerAccounts.showUpdated', { name: updatedHidden.name }) }}
+            </ElButton>
+          </div>
+          <ul v-if="resultsOpen" class="max-h-72 divide-y divide-slate-100 overflow-y-auto">
+            <li v-for="item in results" :key="item.id" :data-testid="`owner-update-result-${item.id}`"
+              class="flex flex-wrap items-center gap-2 py-1 text-sm">
+              <span class="min-w-0 flex-1 break-all">{{ item.name }}</span>
+              <span :class="item.outcome === 'updated' ? 'text-slate-600' : 'text-amber-800'">
+                {{ t(`ownerAccounts.${item.outcome}`) }}
+              </span>
+              <ElButton link type="primary" :disabled="!states.has(item.id)" @click="locateAccount(item.id)">{{ t('ownerAccounts.jump') }}</ElButton>
+              <p v-if="item.outcome === 'review'" class="w-full text-xs text-amber-800">
+                {{ t('ownerAccounts.reviewedUpdate') }}
+              </p>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <div v-if="!shownAccounts.length" class="flex flex-wrap items-center gap-3 rounded-md border bg-white p-4 text-sm text-slate-600">
+        {{ t('ownerAccounts.noMatch') }}
+        <ElButton link type="primary" @click="filter = 'all'">{{ t('ownerAccounts.showAll') }}</ElButton>
+      </div>
+      <div v-else-if="!wide" data-testid="owner-accounts-cards" class="grid gap-4">
         <article
-          v-for="account in accounts"
+          v-for="account in shownAccounts"
+          :data-account-id="account.id" tabindex="-1"
           :key="account.id"
           :data-testid="`owner-account-${account.id}`"
           class="space-y-4 rounded-lg border border-slate-200 bg-white p-4"
@@ -89,6 +154,32 @@
               {{ t('ownerAccounts.groups') }}: {{ account.group_names.join(', ') }}
             </p>
           </header>
+
+          <OwnerAccountActions
+            :account="account"
+            :quota="quotaFor(account)"
+            :referral="referralFor(account)"
+            :mutations-enabled="mutationsEnabled"
+            :querying="sectionLoading[account.id]?.query === true"
+            :locked="updating || loading" :status="statusFor(account)"
+            :usage-observed="usageFor(account.id)?.observed_at"
+            :unknown-reset="unknownFor(account, 'reset_credit')"
+            :unknown-invite="unknownFor(account, 'send_invitation')"
+            @query="startUpdate([account])"
+            @reset="openResetDialog(account)"
+            @invite="openInviteDialog(account)"
+            @history="openHistory(account)"
+          />
+
+          <OwnerAccountOperationStatus
+            :account-id="account.id"
+            :operation="operations[account.id] ?? null"
+            :interrupted="!!interruptedOperations[account.id]"
+            :unknown-reset="unknownFor(account, 'reset_credit')"
+            :unknown-invite="unknownFor(account, 'send_invitation')"
+            @retry-poll="retryOperationPolling(account.id)"
+            @history="historyForAccount(account.id)"
+          />
 
           <OwnerAccountCurrentHealth
             :health="healthFor(account.id)"
@@ -203,37 +294,12 @@
             </ElButton>
             <OwnerAccountHealthFacts v-if="healthOpen[account.id]" :account="account" />
           </section>
-
-          <OwnerAccountActions
-            :account="account"
-            :quota="quotaFor(account)"
-            :referral="referralFor(account)"
-            :mutations-enabled="mutationsEnabled"
-            :querying="sectionLoading[account.id]?.query === true"
-            :cooldown-active="cooldownActive(account.id)"
-            :unknown-reset="unknownFor(account, 'reset_credit')"
-            :unknown-invite="unknownFor(account, 'send_invitation')"
-            @query="queryAccount(account)"
-            @reset="openResetDialog(account)"
-            @invite="openInviteDialog(account)"
-            @history="openHistory(account)"
-          />
-
-          <OwnerAccountOperationStatus
-            :account-id="account.id"
-            :operation="operations[account.id] ?? null"
-            :interrupted="!!interruptedOperations[account.id]"
-            :unknown-reset="unknownFor(account, 'reset_credit')"
-            :unknown-invite="unknownFor(account, 'send_invitation')"
-            @retry-poll="retryOperationPolling(account.id)"
-            @history="historyForAccount(account.id)"
-          />
         </article>
       </div>
 
       <ElTable
         v-else
-        :data="accounts"
+        :data="shownAccounts"
         row-key="id"
         data-testid="owner-accounts-table"
         class="w-full"
@@ -245,16 +311,16 @@
             </div>
           </template>
         </ElTableColumn>
-        <ElTableColumn :label="t('ownerAccounts.account')" min-width="180">
+        <ElTableColumn :label="t('ownerAccounts.account')" min-width="158">
           <template #default="{ row }">
-            <div class="min-w-0">
+            <div :data-account-id="accountRow(row).id" tabindex="-1" class="min-w-0">
               <p class="font-medium text-slate-900">{{ accountRow(row).name }}</p>
               <p class="break-words text-xs text-slate-500">{{ accountRow(row).email }}</p>
               <p v-if="accountRow(row).group_names.length" class="text-xs text-slate-500">{{ accountRow(row).group_names.join(', ') }}</p>
             </div>
           </template>
         </ElTableColumn>
-        <ElTableColumn :label="t('ownerAccounts.currentHealth')" min-width="190">
+        <ElTableColumn :label="t('ownerAccounts.currentHealth')" min-width="173">
           <template #default="{ row }">
             <OwnerAccountCurrentHealth
               :health="healthFor(accountRow(row).id)"
@@ -263,23 +329,18 @@
             />
           </template>
         </ElTableColumn>
-        <ElTableColumn :label="t('ownerAccounts.window5h')" min-width="96">
+        <ElTableColumn :label="t('ownerAccounts.usage')" min-width="127">
           <template #default="{ row }">
-            <div class="text-sm">
-              <p class="font-medium text-slate-900">{{ usageWindowLabel(accountRow(row).id, 'five_hour') }}</p>
-              <p class="text-xs text-slate-500">{{ usageWindowCountdown(accountRow(row).id, 'five_hour') }}</p>
+            <div class="space-y-2 text-xs text-slate-500">
+              <div v-for="period in (['five_hour', 'seven_day'] as const)" :key="period">
+                <p>{{ t(period === 'five_hour' ? 'ownerAccounts.window5h' : 'ownerAccounts.window7d') }}</p>
+                <p class="font-medium text-slate-900">{{ usageWindowLabel(accountRow(row).id, period) }}</p>
+                <p>{{ usageWindowCountdown(accountRow(row).id, period) }}</p>
+              </div>
             </div>
           </template>
         </ElTableColumn>
-        <ElTableColumn :label="t('ownerAccounts.window7d')" min-width="96">
-          <template #default="{ row }">
-            <div class="text-sm">
-              <p class="font-medium text-slate-900">{{ usageWindowLabel(accountRow(row).id, 'seven_day') }}</p>
-              <p class="text-xs text-slate-500">{{ usageWindowCountdown(accountRow(row).id, 'seven_day') }}</p>
-            </div>
-          </template>
-        </ElTableColumn>
-        <ElTableColumn :label="t('ownerAccounts.resetCredits')" min-width="104">
+        <ElTableColumn :label="[t('ownerAccounts.resetCredits'), t('ownerAccounts.referral')].join(' / ')" min-width="163">
           <template #default="{ row }">
             <div class="text-sm">
               <p class="font-medium text-slate-900">{{ quotaFor(accountRow(row))?.reset_credits_unknown ? '—' : quotaFor(accountRow(row))?.reset_credits_remaining ?? '—' }}</p>
@@ -292,17 +353,14 @@
                 {{ t('ownerAccounts.creditExpiry', { time: ownerAccountDateTime(expiry, locale) }) }}
               </p>
             </div>
-          </template>
-        </ElTableColumn>
-        <ElTableColumn :label="t('ownerAccounts.referral')" min-width="112">
-          <template #default="{ row }">
-            <div class="text-sm">
+            <div v-if="referralFor(accountRow(row))" class="mt-2 text-sm">
               <p class="font-medium text-slate-900">{{ referralFor(accountRow(row))?.eligible ? t('ownerAccounts.referralEligible') : t('ownerAccounts.referralIneligible') }}</p>
               <p class="text-xs text-slate-500">{{ t('ownerAccounts.invitesRemaining', { count: referralFor(accountRow(row))?.remaining_invites ?? 0 }) }}</p>
             </div>
+            <p v-else class="mt-2 text-xs text-slate-500">{{ t('ownerAccounts.referral') }} · —</p>
           </template>
         </ElTableColumn>
-        <ElTableColumn :label="t('ownerAccounts.actions')" min-width="232">
+        <ElTableColumn :label="t('ownerAccounts.actions')" min-width="276">
           <template #default="{ row }">
             <OwnerAccountActions
               :account="accountRow(row)"
@@ -310,10 +368,11 @@
               :referral="referralFor(accountRow(row))"
               :mutations-enabled="mutationsEnabled"
               :querying="sectionLoading[accountRow(row).id]?.query === true"
-              :cooldown-active="cooldownActive(accountRow(row).id)"
+              :locked="updating || loading" :status="statusFor(accountRow(row))"
+              :usage-observed="usageFor(accountRow(row).id)?.observed_at"
               :unknown-reset="unknownFor(accountRow(row), 'reset_credit')"
               :unknown-invite="unknownFor(accountRow(row), 'send_invitation')"
-              @query="queryAccount(accountRow(row))"
+              @query="startUpdate([accountRow(row)])"
               @reset="openResetDialog(accountRow(row))"
               @invite="openInviteDialog(accountRow(row))"
               @history="openHistory(accountRow(row))"
@@ -332,7 +391,7 @@
         </ElTableColumn>
       </ElTable>
 
-      <footer class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <footer class="flex flex-col flex-wrap items-center justify-between gap-3 lg:flex-row">
         <p class="text-sm text-slate-500" data-testid="owner-accounts-range">
           {{ t('ownerAccounts.pageRange', { start: rangeStart, end: rangeEnd, total }) }}
         </p>
@@ -343,12 +402,17 @@
           :page-size="pageSize"
           :page-sizes="FULL_PAGE_SIZES"
           :total="total"
-          :disabled="loading"
+          :disabled="loading || updating"
           background
-          layout="sizes, prev, pager, next"
+          :pager-count="5"
+          :layout="desktopPagination ? 'sizes, prev, pager, next' : 'prev, slot, next'"
           @current-change="changePage"
           @size-change="changePageSize"
-        />
+        >
+          <span v-if="!desktopPagination" class="px-2 text-sm text-slate-600">
+            {{ baseT('pagination.pageOf', { page, pages: Math.ceil(total / pageSize) }) }}
+          </span>
+        </ElPagination>
       </footer>
     </template>
 
@@ -368,7 +432,7 @@
     <OwnerAccountInviteDialog
       v-if="inviteTarget"
       :open="inviteDialogOpen"
-      :account="inviteTarget"
+      :account="inviteTarget" :review-previous="knownUnknown[inviteTarget.id]?.invite"
       :referral="referralFor(inviteTarget)"
       :submitting="inviteSubmitting"
       :error="inviteDialogError"
@@ -379,7 +443,7 @@
     <OwnerAccountResetDialog
       v-if="resetTarget"
       :open="resetDialogOpen"
-      :account="resetTarget"
+      :account="resetTarget" :review-previous="knownUnknown[resetTarget.id]?.reset"
       :usage="usageFor(resetTarget.id)"
       :quota="quotaFor(resetTarget)"
       :submitting="resetSubmitting"
@@ -395,7 +459,8 @@
 
 <script setup lang="ts">
 import { liveCredits } from '@/composables/useQuotaReadings'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useOwnerAccountUpdates, type AccountUpdateOutcome } from '@/composables/useOwnerAccountUpdates'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import {
@@ -416,9 +481,10 @@ import { ownerAccountsMessages } from '@/locales/ownerAccounts'
 import { useAuthStore } from '@/stores/auth'
 import { replaceBrowserSession } from '@/auth/browserSession'
 import { stashImpersonationReturn } from '@/auth/impersonation'
-import { useWideContentLayout } from '@/composables/useMediaQuery'
+import { useMediaQuery, useWideContentLayout } from '@/composables/useMediaQuery'
 import { FULL_PAGE_SIZES, fullPageSize, positivePage } from '@/utils/pagination'
 import {
+  ownerObservationStale,
   ownerAccountCountdown,
   ownerAccountDateTime,
   ownerAccountUtilization,
@@ -445,6 +511,7 @@ const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsM
 const route = useRoute()
 const router = useRouter()
 const wide = useWideContentLayout()
+const desktopPagination = useMediaQuery('(min-width: 1024px)')
 const auth = useAuthStore()
 
 const accounts = ref<OwnerAccount[]>([])
@@ -514,6 +581,7 @@ const showPagination = computed(() => total.value > pageSize.value)
 const rangeStart = computed(() => (accounts.value.length === 0 ? 0 : (page.value - 1) * pageSize.value + 1))
 const rangeEnd = computed(() => (accounts.value.length === 0 ? 0 : rangeStart.value + accounts.value.length - 1))
 let requestGeneration = 0
+let disposed = false
 let clock: ReturnType<typeof setInterval> | undefined
 
 
@@ -526,8 +594,15 @@ function healthFor(accountID: number) {
 }
 
 
+function latestObservation<T extends { observed_at?: string | null }>(listed: T | null | undefined, queried: T | undefined) {
+  if (!queried) return listed
+  if (!listed?.observed_at) return queried
+  const local = Date.parse(queried.observed_at ?? '')
+  return Number.isFinite(local) && !(Date.parse(listed.observed_at) > local) ? queried : listed
+}
+
 function quotaFor(account: OwnerAccount) {
-  const quota = localQuota[account.id] ?? account.quota
+  const quota = latestObservation(account.quota, localQuota[account.id])
   if (!quota) return null
   const live = liveCredits(quota.reset_credits_remaining, quota.reset_credit_expiries, now.value)
   return {
@@ -539,7 +614,7 @@ function quotaFor(account: OwnerAccount) {
 }
 
 function referralFor(account: OwnerAccount) {
-  return localReferral[account.id] ?? account.referral
+  return latestObservation(account.referral, localReferral[account.id]) ?? null
 }
 
 function serverUnknownFor(account: OwnerAccount, action: 'reset_credit' | 'send_invitation') {
@@ -626,7 +701,7 @@ async function loadHealth(accountIDs: number[], generation: number) {
   }
 }
 
-async function loadPage() {
+async function loadPage(afterUpdate = false) {
   const generation = ++requestGeneration
   loading.value = true
   loadError.value = false
@@ -634,19 +709,30 @@ async function loadPage() {
     const response = await listOwnerAccounts({ page: page.value, page_size: pageSize.value })
     if (generation !== requestGeneration) return
     const data = response.data.data
-    clearAccountState()
+    const previousIDs = new Set(afterUpdate ? accounts.value.map(account => account.id) : [])
+    if (!afterUpdate) clearAccountState()
     accounts.value = data?.items ?? []
     total.value = data?.total ?? 0
     mutationsEnabled.value = data?.mutations_enabled === true
     impersonationEnabled.value = data?.impersonation_enabled === true
+    listReadAt.value = new Date().toISOString()
     for (const account of accounts.value) {
+      // History is independent of the current server block. Receiving a
+      // newer observation never proves that an earlier operation succeeded.
+      const history = knownUnknown[account.id] ?? {}
+      if (serverUnknownFor(account, 'reset_credit')) history.reset = true
+      if (serverUnknownFor(account, 'send_invitation')) history.invite = true
+      if (history.reset || history.invite) knownUnknown[account.id] = history
       const serverCooldown = account.refresh_cooldown_until ?? ''
-      if (!cooldownActive(account.id)) cooldowns[account.id] = serverCooldown
+      if (!cooldownActive(account.id) || Date.parse(serverCooldown) > Date.parse(cooldowns[account.id])) {
+        cooldowns[account.id] = serverCooldown
+      }
       if (!serverUnknownFor(account, 'reset_credit')) unknownBlocks[account.id] = { ...unknownBlocks[account.id], reset: false }
       if (!serverUnknownFor(account, 'send_invitation')) unknownBlocks[account.id] = { ...unknownBlocks[account.id], invite: false }
     }
     const accountIDs = accounts.value.map((account) => account.id)
-    await loadUsage(accountIDs, generation)
+    await loadUsage(accountIDs.filter(id => !previousIDs.has(id)), generation)
+    if (generation !== requestGeneration) return
     void loadHealth(accountIDs, generation)
   } catch {
     if (generation !== requestGeneration) return
@@ -675,7 +761,7 @@ function impersonationErrorText(code: string) {
 
 async function submitImpersonation() {
   const email = impersonationEmail.value.trim()
-  if (!email || impersonationSubmitting.value) return
+  if (!email || impersonationSubmitting.value || updating.value) return
   impersonationSubmitting.value = true
   impersonationError.value = ''
   try {
@@ -726,48 +812,132 @@ function cooldownFromError(error: unknown): string {
   return new Date(Date.now() + seconds * 1000).toISOString()
 }
 
-async function queryAccount(account: OwnerAccount) {
-  if (sectionLoading[account.id]?.query || cooldownActive(account.id)) return
-  sectionLoading[account.id] = { usage: true, query: true }
-  delete usageErrors[account.id]
-  delete quotaErrors[account.id]
-  delete referralErrors[account.id]
-  const [usageResult, quotaResult, referralResult] = await Promise.allSettled([
-    refreshOwnerAccountUsage(account.id),
-    refreshOwnerAccountQuota(account.id),
-    refreshOwnerAccountReferral(account.id),
-  ])
+const listReadAt = ref('')
+const filter = ref<'all' | 'review' | 'update'>('all')
+const knownUnknown = reactive<Record<number, { reset?: boolean; invite?: boolean }>>({})
+const accountContainer = ref<HTMLElement | null>(null)
 
-  let refreshed = false
-  if (usageResult.status === 'fulfilled') {
-    usageByAccount.value[account.id] = usageResult.value.data.data!.usage
-    refreshed = true
-  } else if (errorCode(usageResult.reason) === 'refresh-cooldown') {
-    cooldowns[account.id] = cooldownFromError(usageResult.reason)
+function rowState(account: OwnerAccount) {
+  const id = account.id
+  const quota = quotaFor(account)
+  const referral = referralFor(account)
+  const oldQuota = ownerObservationStale('quota', quota?.observed_at, now.value)
+  const oldReferral = ownerObservationStale('referral', referral?.observed_at, now.value)
+  const reviewReset = !!knownUnknown[id]?.reset || unknownFor(account, 'reset_credit')
+  const reviewInvite = !!knownUnknown[id]?.invite || unknownFor(account, 'send_invitation')
+  const review = reviewReset || reviewInvite
+  const failed = Boolean(usageErrors[id] || quotaErrors[id] || referralErrors[id])
+  const missing = !quota?.observed_at || !referral?.observed_at || !!quota.reset_credits_unknown
+    || (!usageLoading.value && !usageFor(id)?.observed_at)
+  const needsUpdate = !review && (missing || oldQuota || oldReferral || failed)
+  const wait = cooldownActive(id) ? Math.ceil((Date.parse(cooldowns[id]) - now.value) / 1000) : 0
+  const interrupted = !!interruptedOperations[id]
+  const running = operations[id]?.status === 'running' && !interrupted
+  return { review, reviewReset, reviewInvite, needsUpdate, oldQuota, oldReferral, failed, wait, running, interrupted }
+}
+
+const states = computed(() => new Map(accounts.value.map(account => [account.id, rowState(account)])))
+function statusFor(account: OwnerAccount) {
+  return states.value.get(account.id) ?? rowState(account)
+}
+const filters = computed(() => [
+  { id: 'all', label: t('ownerAccounts.allHere'), count: accounts.value.length },
+  { id: 'review', label: t('ownerAccounts.review'), count: accounts.value.filter(account => statusFor(account).review).length },
+  { id: 'update', label: t('ownerAccounts.outdated'), count: accounts.value.filter(account => statusFor(account).needsUpdate).length },
+] as const)
+const shownAccounts = computed(() => accounts.value.filter(account => {
+  if (filter.value === 'all') return true
+  return filter.value === 'review' ? statusFor(account).review : statusFor(account).needsUpdate
+}))
+
+function skipUpdate(account: OwnerAccount) {
+  if (cooldownActive(account.id)) return 'skippedCooldown' as const
+  const state = statusFor(account)
+  if (state.running || state.interrupted || sectionLoading[account.id]?.query
+    || (resetRefreshing.value && resetTarget.value?.id === account.id)) return 'skippedBusy' as const
+}
+const eligibleCount = computed(() => shownAccounts.value.filter(account => !skipUpdate(account)).length)
+const {
+  active: updating, currentName, counts, results, total: updateTotal, expanded: resultsOpen,
+  stopping, stopped, run: updateAccounts, clear: clearUpdates,
+} = useOwnerAccountUpdates({
+  skip: skipUpdate,
+  query: queryAccount,
+  readBack: () => loadPage(true),
+})
+
+const updatedHidden = computed(() => {
+  const result = results.value[0]
+  return result && results.value.length === 1 && states.value.has(result.id)
+    && !shownAccounts.value.some(account => account.id === result.id) ? result : null
+})
+
+function startUpdate(rows: OwnerAccount[]) {
+  if (updating.value || loading.value || resetSubmitting.value || inviteSubmitting.value || !rows.some(row => !skipUpdate(row))) return
+  void updateAccounts(rows)
+}
+
+async function locateAccount(id: number) {
+  filter.value = 'all'
+  await nextTick()
+  const element = accountContainer.value?.querySelector<HTMLElement>(`[data-account-id="${id}"]`)
+  element?.focus({ preventScroll: true })
+  element?.scrollIntoView?.({ block: 'center' })
+}
+
+function applyQueryFailure(id: number, error: unknown, errors: Record<number, string>) {
+  const code = errorCode(error)
+  if (code === 'refresh-cooldown') {
+    cooldowns[id] = cooldownFromError(error)
   } else {
-    usageErrors[account.id] = errorCode(usageResult.reason) || 'usage-unavailable'
+    errors[id] = code || 'section-unavailable'
   }
+}
 
-  if (quotaResult.status === 'fulfilled') {
-    localQuota[account.id] = quotaResult.value.data.data!.quota
-    refreshed = true
-  } else if (errorCode(quotaResult.reason) === 'refresh-cooldown') {
-    cooldowns[account.id] = cooldownFromError(quotaResult.reason)
-  } else {
-    quotaErrors[account.id] = errorCode(quotaResult.reason) || 'section-unavailable'
+async function queryAccount(account: OwnerAccount, current: () => boolean): Promise<AccountUpdateOutcome> {
+  const id = account.id
+  sectionLoading[id] = { usage: true, query: true }
+  delete usageErrors[id]
+  delete quotaErrors[id]
+  delete referralErrors[id]
+  try {
+    const [usage, quota, referral] = await Promise.allSettled([
+      refreshOwnerAccountUsage(id), refreshOwnerAccountQuota(id), refreshOwnerAccountReferral(id),
+    ])
+    if (!current()) return 'notUpdated'
+    let completed = 0
+    const usageData = usage.status === 'fulfilled' ? usage.value.data.data : null
+    if (usageData?.account_id === id && usageData.usage) {
+      usageByAccount.value[id] = usageData.usage
+      completed++
+    } else {
+      applyQueryFailure(id, usage.status === 'rejected' ? usage.reason : null, usageErrors)
+    }
+    const quotaData = quota.status === 'fulfilled' ? quota.value.data.data : null
+    if (quotaData?.account_id === id && quotaData.quota) {
+      localQuota[id] = quotaData.quota
+      completed++
+    } else {
+      applyQueryFailure(id, quota.status === 'rejected' ? quota.reason : null, quotaErrors)
+    }
+    const referralData = referral.status === 'fulfilled' ? referral.value.data.data : null
+    if (referralData?.account_id === id && referralData.referral) {
+      localReferral[id] = referralData.referral
+      completed++
+    } else {
+      applyQueryFailure(id, referral.status === 'rejected' ? referral.reason : null, referralErrors)
+    }
+    if ([usage, quota, referral].some(result => result.status === 'rejected'
+      && [401, 403].includes(result.reason?.response?.status))) stopping.value = true
+    if (completed === 3) {
+      const state = rowState(account)
+      if (state.review) return 'review'
+      return state.needsUpdate ? 'partial' : 'updated'
+    }
+    return completed ? 'partial' : 'notUpdated'
+  } finally {
+    if (current()) delete sectionLoading[id]
   }
-
-  if (referralResult.status === 'fulfilled') {
-    localReferral[account.id] = referralResult.value.data.data!.referral
-    refreshed = true
-  } else if (errorCode(referralResult.reason) === 'refresh-cooldown') {
-    cooldowns[account.id] = cooldownFromError(referralResult.reason)
-  } else {
-    referralErrors[account.id] = errorCode(referralResult.reason) || 'section-unavailable'
-  }
-
-  sectionLoading[account.id] = { usage: false, query: false }
-  if (refreshed) await loadPage()
 }
 
 function updateQuery(next: { page?: number; page_size?: number }) {
@@ -895,6 +1065,7 @@ async function loadHistoryPage(nextPage: number) {
 
 function markUnknown(accountID: number, action: 'reset_credit' | 'send_invitation', operationID: number) {
   operations[accountID] = { id: operationID, action, status: 'unknown' }
+  knownUnknown[accountID] = { ...knownUnknown[accountID], [action === 'reset_credit' ? 'reset' : 'invite']: true }
   unknownBlocks[accountID] = {
     ...unknownBlocks[accountID],
     ...(action === 'reset_credit' ? { reset: true } : { invite: true }),
@@ -924,7 +1095,7 @@ function applyOperationResult(
     sent: operation.result?.sent,
     errorCode: operation.error_code ?? undefined,
   }
-  if (operation.status === 'succeeded' || operation.status === 'failed') {
+  if (!updating.value && (operation.status === 'succeeded' || operation.status === 'failed')) {
     void loadPage()
   }
 }
@@ -946,6 +1117,7 @@ function startOperationPolling(
   operationID: number,
   action: 'reset_credit' | 'send_invitation',
 ) {
+  if (disposed) return
   const token = (pollTokens[accountID] ?? 0) + 1
   pollTokens[accountID] = token
   delete interruptedOperations[accountID]
@@ -1034,8 +1206,13 @@ function operationErrorMessage(error: unknown) {
 }
 
 watch(
-  () => [route.query.page, route.query.page_size],
-  () => { void loadPage() },
+  [page, pageSize],
+  () => {
+    clearUpdates()
+    filter.value = 'all'
+    for (const id of Object.keys(sectionLoading)) delete sectionLoading[Number(id)]
+    void loadPage()
+  },
 )
 
 onMounted(() => {
@@ -1044,6 +1221,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  historyGeneration++
+  for (const id of Object.keys(pollTokens)) delete pollTokens[Number(id)]
   if (clock) clearInterval(clock)
   for (const timer of Object.values(pollTimers)) clearTimeout(timer)
   requestGeneration++

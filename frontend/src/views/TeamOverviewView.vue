@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 // Loaded on demand: the organization-account console is only relevant to
 // representatives and managers, and keeping it out of the route chunk protects
@@ -11,6 +11,9 @@ import { useTeamUsageOrganization } from '@/composables/useTeamUsageOrganization
 import { useI18n } from '@/i18n'
 import { formatUsagePair } from '@/utils/formatters'
 import UsagePairInfo from '@/components/usage/UsagePairInfo.vue'
+import UsageReadStatus from '@/components/usage/UsageReadStatus.vue'
+import { usageReadMessages } from '@/locales/usageRead'
+import { createFeatureTranslator } from '@/utils/featureI18n'
 import UsageRangePicker from '@/components/usage/UsageRangePicker.vue'
 import { presetSelection, rangeGranularity } from '@/utils/usageRange'
 import type { UsageRangeSelection } from '@/utils/usageRange'
@@ -25,7 +28,8 @@ const TeamOverviewMemberTrendChart = defineAsyncComponent(
   () => import('@/components/team-usage/TeamOverviewMemberTrendChart.vue'),
 )
 
-const { t } = useI18n()
+const { locale, t: baseT } = useI18n()
+const t = createFeatureTranslator(locale, baseT, 'usageRead.', usageReadMessages)
 const router = useRouter()
 const summary = ref<TeamUsageSummaryResponse | null>(null)
 const teamCredits = ref<TeamCredits | null>(null)
@@ -61,6 +65,7 @@ const {
   loadMoreDepartments: loadMoreOrganizationDepartments,
   loadMoreMembers: loadMoreOrganizationMembers,
   retryBranch: retryOrganizationBranch,
+  refreshBranch: refreshOrganizationBranch,
 } = useTeamUsageOrganization(checkAccessDenied)
 
 // Credits is an optional add-on that fans out to kiro2cc: keep it out of the
@@ -169,7 +174,6 @@ async function loadSummary(params: TeamUsageOverviewParams) {
   } catch (error) {
     if (requestSeq !== summaryRequestSeq) return
     if (checkAccessDenied(error)) return
-    summary.value = null
     summaryError.value = true
   } finally {
     if (requestSeq === summaryRequestSeq) {
@@ -193,7 +197,6 @@ async function loadCredits(params: TeamUsageOverviewParams) {
     teamCredits.value = response.data.data ?? null
   } catch (error) {
     if (requestSeq !== creditsRequestSeq || checkAccessDenied(error)) return
-    teamCredits.value = null
     creditsError.value = true
   } finally {
     if (requestSeq === creditsRequestSeq) creditsLoading.value = false
@@ -212,7 +215,6 @@ async function loadTrend(params: TeamUsageOverviewParams) {
   } catch (error) {
     if (requestSeq !== trendRequestSeq) return
     if (checkAccessDenied(error)) return
-    trend.value = null
     trendError.value = true
   } finally {
     if (requestSeq === trendRequestSeq) {
@@ -250,7 +252,6 @@ async function loadMembers(
       return loadMembers(params, null, 0, false)
     }
     if (checkAccessDenied(error)) return
-    if (cursor == null && memberPageIndex.value === 0) membersPage.value = null
     membersError.value = { cursor, page: targetPageIndex }
   } finally {
     if (requestSeq === membersRequestSeq) {
@@ -259,21 +260,82 @@ async function loadMembers(
   }
 }
 
-function retryFailedReads() {
-  // Keep the original absolute window and the requested member page even if
-  // a retry happens after midnight. Healthy and pending reads stay untouched.
-  if (memberPageParams == null || scopeDenied.value) return
-  if (!summaryLoading.value && (summaryError.value || summaryPartiallyUnavailable.value)) void loadSummary(memberPageParams)
-  if (!trendLoading.value && (trendError.value || trendPartiallyUnavailable.value)) void loadTrend(memberPageParams)
-  if (creditsError.value) void loadCredits(memberPageParams)
-  if (membersError.value) {
-    void loadMembers(memberPageParams, membersError.value.cursor, membersError.value.page)
-  } else if (membersPartiallyUnavailable.value && !membersLoading.value) {
-    const page = memberPageIndex.value
-    void loadMembers(memberPageParams, memberPageCursors.value[page] ?? null, page)
+const statusPanel = ref<HTMLElement | null>(null)
+const pinRefresh = ref(false)
+let panelObserver: IntersectionObserver | undefined
+const failedBranches = computed(() => Object.values(organizationBranches.value).filter(branch =>
+  branch.error || branch.departments.some(row => row.range_cost_unavailable) || branch.members.some(missingMappedCost),
+))
+const organizationBusy = computed(() => Object.values(organizationBranches.value).some(
+  branch => branch.loading || branch.departmentLoading || branch.memberLoading,
+))
+const anyPending = computed(() => loading.value || trendLoading.value || creditsLoading.value || organizationBusy.value)
+const failedCount = computed(() => [
+  summaryError.value || summaryPartiallyUnavailable.value,
+  trendError.value || trendPartiallyUnavailable.value,
+  membersError.value || membersPartiallyUnavailable.value,
+  creditsError.value,
+  failedBranches.value.length > 0,
+].filter(Boolean).length)
+
+function refreshSummary() {
+  if (memberPageParams && !summaryLoading.value) void loadSummary(memberPageParams)
+}
+
+function refreshTrend() {
+  if (memberPageParams && !trendLoading.value) void loadTrend(memberPageParams)
+}
+
+function refreshCredits() {
+  if (memberPageParams && !creditsLoading.value) void loadCredits(memberPageParams)
+}
+
+function refreshMembers() {
+  if (!memberPageParams || membersLoading.value) return
+  const page = membersError.value?.page ?? memberPageIndex.value
+  const cursor = membersError.value ? membersError.value.cursor : memberPageCursors.value[page] ?? null
+  void loadMembers(memberPageParams, cursor, page)
+}
+
+// Re-read loaded branches in order. A missing child after a parent refresh
+// and a change of dates or access both invalidate older branch requests.
+async function refreshOrganization(failedOnly: boolean) {
+  const params = memberPageParams
+  if (!params) return
+  const branches = failedOnly ? failedBranches.value : Object.values(organizationBranches.value)
+  for (const branch of branches) {
+    if (memberPageParams !== params) return
+    const current = branch.parentID === null ? organizationRoot.value : organizationBranchFor(branch.parentID)
+    if (current?.requestSequence !== branch.requestSequence) continue
+    if (failedOnly && branch.error) await retryOrganizationBranch(branch.parentID)
+    else await refreshOrganizationBranch(branch.parentID)
   }
-  if (organizationRoot.value?.error && !organizationRoot.value.loaded) retryOrganizationBranch(null)
-  else if (organizationPartiallyUnavailable.value) resetOrganization(memberPageParams)
+}
+
+function retryFailedReads() {
+  if (summaryError.value || summaryPartiallyUnavailable.value) refreshSummary()
+  if (trendError.value || trendPartiallyUnavailable.value) refreshTrend()
+  if (creditsError.value) refreshCredits()
+  if (membersError.value || membersPartiallyUnavailable.value) refreshMembers()
+  void refreshOrganization(true)
+}
+
+function refreshAll() {
+  if (!memberPageParams || anyPending.value || scopeDenied.value) return
+  if (memberPageParams.timezone !== Intl.DateTimeFormat().resolvedOptions().timeZone) {
+    loadOverview()
+    return
+  }
+  refreshSummary()
+  refreshTrend()
+  refreshCredits()
+  refreshMembers()
+  void refreshOrganization(false)
+}
+
+function showStatus() {
+  statusPanel.value?.focus({ preventScroll: true })
+  statusPanel.value?.scrollIntoView({ block: 'start' })
 }
 
 function clearOverview() {
@@ -288,13 +350,12 @@ function loadOverview() {
   const params = buildOverviewParams(rangeSelection.value)
   // Independent responses can arrive in either order. Only keep the previous
   // values on a refresh of the same window, never across a window change.
-  if (memberPageParams && (
-    memberPageParams.start_date !== params.start_date ||
-    memberPageParams.end_date !== params.end_date ||
-    memberPageParams.timezone !== params.timezone
-  )) {
-    clearOverview()
+  if (memberPageParams && memberPageParams.start_date === params.start_date
+    && memberPageParams.end_date === params.end_date && memberPageParams.timezone === params.timezone) {
+    refreshAll()
+    return
   }
+  clearOverview()
   resetMemberPagination()
   memberPageParams = { ...params }
   void loadSummary(params)
@@ -346,13 +407,6 @@ function isSnapshotExpired(error: unknown) {
   return response?.status === 409 && response.data?.message === 'snapshot_expired'
 }
 
-function formatDate(date: Date): string {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
-
 function buildOverviewParams(selection: UsageRangeSelection): TeamUsageOverviewParams {
   return {
     start_date: selection.startDate,
@@ -377,6 +431,22 @@ function openMember(userID: number) {
   void router.push({ name: 'UsageMember', params: { user_id: String(userID) } })
 }
 
+watch(statusPanel, panel => {
+  panelObserver?.disconnect()
+  pinRefresh.value = false
+  if (!panel || typeof IntersectionObserver === 'undefined') return
+  panelObserver = new IntersectionObserver(([entry]) => {
+    if (entry?.target === statusPanel.value) pinRefresh.value = entry.boundingClientRect.bottom <= 56
+  }, { rootMargin: '-56px 0px 0px 0px' })
+  panelObserver.observe(panel)
+}, { flush: 'post' })
+
+onBeforeUnmount(() => {
+  panelObserver?.disconnect()
+  memberPageParams = null
+  clearOrganization()
+})
+
 onMounted(() => {
   if (props.mode === 'representative') loadOverview()
 })
@@ -386,13 +456,29 @@ onMounted(() => {
   <div class="space-y-4">
       <TeamAccountSection />
 
-      <div v-if="props.mode !== 'accounts'" class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-        <UsageRangePicker
-          :model-value="rangeSelection"
-          :disabled="loading"
-          @update:model-value="handleRangeSelection"
-        />
+      <div v-if="props.mode !== 'accounts'" class="flex flex-wrap items-center justify-between gap-3">
+        <UsageRangePicker :model-value="rangeSelection" @update:model-value="handleRangeSelection" />
+        <ElButton v-if="!scopeDenied" type="primary" data-testid="team-refresh-all"
+          class="!ml-0 w-full sm:w-auto" :disabled="anyPending" :loading="anyPending" @click="refreshAll">
+          {{ t('usageRead.teamRefresh') }}
+        </ElButton>
       </div>
+
+      <Teleport v-if="pinRefresh && !scopeDenied" to="body">
+        <section data-testid="team-quick-actions" class="fixed inset-x-0 top-14 z-20 flex items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm md:hidden">
+          <ElButton text class="min-w-0 !px-0" @click="showStatus">
+            <span class="flex flex-col items-start gap-1 text-xs">
+              <span :class="failedCount ? 'text-amber-700' : 'text-blue-700'">
+                {{ anyPending ? t('usageRead.progress') : failedCount ? t('usageRead.failedCount', { count: failedCount }) : t('usageRead.teamUpdated') }}
+              </span>
+              <span class="text-slate-500">{{ rangeSelection.startDate.slice(5) }} – {{ rangeSelection.endDate.slice(5) }}</span>
+            </span>
+          </ElButton>
+          <ElButton type="primary" class="!ml-0" :disabled="anyPending" data-testid="team-quick-refresh" @click="refreshAll">
+            {{ t('usageRead.teamRefresh') }}
+          </ElButton>
+        </section>
+      </Teleport>
 
       <ElAlert
         v-if="props.mode === 'representative' && scopeDenied"
@@ -406,16 +492,39 @@ onMounted(() => {
         v-else-if="props.mode === 'representative'"
         data-testid="team-overview-content"
         :aria-busy="loading ? 'true' : 'false'"
-        :class="['space-y-4 transition-opacity', loading ? 'opacity-60' : 'opacity-100']"
+        class="space-y-4 opacity-100"
       >
-        <ElAlert
-          v-if="loading && (summary || trend || membersPage)"
-          data-testid="team-overview-refreshing"
-          type="info"
-          :closable="false"
-          show-icon
-          :title="t('teamUsage.updating')"
-        />
+        <section ref="statusPanel" tabindex="-1" data-testid="team-read-status"
+          class="scroll-mt-32 divide-y divide-slate-100 rounded-lg border border-gray-200 bg-white px-3 py-1 outline-none sm:px-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 py-2 text-xs text-slate-500">
+            <span>{{ t('usageRead.window', { start: rangeSelection.startDate, end: rangeSelection.endDate }) }}</span>
+            <span v-if="loading && (summary || trend || membersPage)" data-testid="team-overview-refreshing">
+              {{ t('teamUsage.updating') }}
+            </span>
+            <span v-else-if="anyPending">{{ t('usageRead.progress') }}</span>
+          </div>
+          <UsageReadStatus data-testid="team-summary-status" :label="t('usageRead.summary')"
+            :pending="summaryLoading" :failed="summaryError" :retained="!!summary" :partial="summaryPartiallyUnavailable"
+            :stale="summary?.cache_status === 'stale'" :as-of="summary?.as_of"
+            :action="summaryError || summaryPartiallyUnavailable ? t('usageRead.retrySummary') : t('usageRead.refreshSummary')"
+            @refresh="refreshSummary" />
+          <UsageReadStatus data-testid="team-trend-status" :label="t('usageRead.trend')"
+            :pending="trendLoading" :failed="trendError" :retained="!!trend" :partial="trendPartiallyUnavailable"
+            :stale="trend?.cache_status === 'stale'" :as-of="trend?.as_of"
+            :action="trendError || trendPartiallyUnavailable ? t('usageRead.retryTrend') : t('usageRead.refreshTrend')"
+            @refresh="refreshTrend" />
+          <UsageReadStatus data-testid="team-members-status" :label="t('usageRead.members')"
+            :pending="membersLoading" :failed="!!membersError" :retained="!!membersPage" :partial="membersPartiallyUnavailable"
+            :stale="membersPage?.cache_status === 'stale'" :as-of="membersPage?.as_of"
+            :action="membersError || membersPartiallyUnavailable ? t('usageRead.retryMembers') : t('usageRead.refreshMembers')"
+            @refresh="refreshMembers" />
+          <div v-if="creditsError || failedBranches.length" class="flex flex-wrap gap-x-3 py-1">
+            <ElButton v-if="creditsError" data-testid="team-retry-credits" text type="primary"
+              :disabled="creditsLoading" @click="refreshCredits">{{ t('usageRead.retryCredits') }}</ElButton>
+            <ElButton v-if="failedBranches.length" data-testid="team-retry-organization" text type="primary"
+              class="!ml-0" :disabled="organizationBusy" @click="refreshOrganization(true)">{{ t('usageRead.retryOrg') }}</ElButton>
+          </div>
+        </section>
 
         <ElAlert v-if="showReadError" type="warning" :closable="false" show-icon
           data-testid="team-overview-error"
@@ -427,7 +536,7 @@ onMounted(() => {
             <span v-if="creditsError">{{ t('usageDashboard.kiroCreditsColumn') }}</span>
             <span v-if="organizationPartiallyUnavailable || (organizationRoot?.error && !organizationRoot.loaded)">{{ t('teamUsage.organizationView') }}</span>
             <ElButton data-testid="team-overview-retry" type="primary" @click="retryFailedReads">
-              {{ t('pagination.retry') }}
+              {{ t('usageRead.retryFailed') }}
             </ElButton>
           </div>
         </ElAlert>
@@ -449,28 +558,28 @@ onMounted(() => {
             :title="t('usageDashboard.staleSnapshot')"
           />
 
-          <section data-testid="team-overview-metrics" class="grid grid-cols-2 gap-3 md:grid-cols-4">
-            <div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+          <section data-testid="team-overview-metrics" class="grid grid-cols-2 gap-3 xl:grid-cols-4">
+            <div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm sm:p-4">
               <div class="text-xs font-medium text-slate-500">{{ t('teamUsage.scopedMembers') }}</div>
-              <div class="mt-1 text-xl font-semibold tabular-nums text-slate-950">
+              <div class="mt-1 text-base font-semibold tabular-nums text-slate-950 [overflow-wrap:anywhere] sm:text-xl">
                 {{ summary.summary.member_count.toLocaleString() }}
               </div>
             </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm sm:p-4">
               <div class="text-xs font-medium text-slate-500">{{ t('teamUsage.relayMembers') }}</div>
-              <div class="mt-1 text-xl font-semibold tabular-nums text-slate-950">
+              <div class="mt-1 text-base font-semibold tabular-nums text-slate-950 [overflow-wrap:anywhere] sm:text-xl">
                 {{ summary.summary.relay_member_count.toLocaleString() }}
               </div>
             </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm sm:p-4">
               <div class="text-xs font-medium text-slate-500">{{ t('teamUsage.rangeActualCost') }}</div>
-              <div class="mt-1 text-xl font-semibold tabular-nums text-slate-950">
+              <div class="mt-1 text-base font-semibold tabular-nums text-slate-950 [overflow-wrap:anywhere] sm:text-xl">
                 {{ formatSummaryCost(summary.summary.range_actual_cost, summary.summary.unit_label) }}
               </div>
             </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm sm:p-4">
               <div class="text-xs font-medium text-slate-500">{{ t('teamUsage.rangeTokenCredits') }}<UsagePairInfo /></div>
-              <div class="mt-1 text-xl font-semibold tabular-nums text-slate-950">
+              <div class="mt-1 text-base font-semibold tabular-nums text-slate-950 [overflow-wrap:anywhere] sm:text-xl">
                 {{ formatUsagePair(summary.summary.range_total_tokens, rangeCredits) }}
               </div>
             </div>
@@ -538,6 +647,12 @@ onMounted(() => {
           />
         </div>
 
+        <div v-if="membersError || failedBranches.length" class="flex flex-wrap gap-2">
+          <ElButton v-if="membersError" data-testid="team-local-retry-members" :disabled="membersLoading"
+            @click="refreshMembers">{{ t('usageRead.retryMembers') }}</ElButton>
+          <ElButton v-if="failedBranches.length" data-testid="team-local-retry-organization"
+            :disabled="organizationBusy" @click="refreshOrganization(true)">{{ t('usageRead.retryOrg') }}</ElButton>
+        </div>
         <ElAlert
           v-if="membersPage?.cache_status === 'stale'"
           data-testid="team-members-stale-marker"

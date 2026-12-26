@@ -525,11 +525,11 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
       </div>
 
       <div class="max-w-5xl border-b border-slate-200">
-        <div class="flex gap-1">
+        <div class="grid grid-cols-3 gap-1 sm:flex">
           <button
             type="button"
             data-testid="offboarding-tab-candidates"
-            class="-mb-px flex items-center gap-2 rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium"
+            class="-mb-px flex min-w-0 flex-col items-center justify-center gap-1 rounded-t-md border border-b-0 px-1 py-2 text-sm font-medium [overflow-wrap:anywhere] sm:flex-row sm:gap-2 sm:px-4"
             :class="activeTab === 'candidates'
               ? 'border-slate-200 bg-white text-gray-900'
               : 'border-transparent text-gray-500 hover:text-gray-700'"
@@ -541,7 +541,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           <button
             type="button"
             data-testid="offboarding-tab-whitelist"
-            class="-mb-px flex items-center gap-2 rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium"
+            class="-mb-px flex min-w-0 flex-col items-center justify-center gap-1 rounded-t-md border border-b-0 px-1 py-2 text-sm font-medium [overflow-wrap:anywhere] sm:flex-row sm:gap-2 sm:px-4"
             :class="activeTab === 'whitelist'
               ? 'border-slate-200 bg-white text-gray-900'
               : 'border-transparent text-gray-500 hover:text-gray-700'"
@@ -553,7 +553,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           <button
             type="button"
             data-testid="offboarding-tab-disabled"
-            class="-mb-px flex items-center gap-2 rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium"
+            class="-mb-px flex min-w-0 flex-col items-center justify-center gap-1 rounded-t-md border border-b-0 px-1 py-2 text-sm font-medium [overflow-wrap:anywhere] sm:flex-row sm:gap-2 sm:px-4"
             :class="activeTab === 'disabled'
               ? 'border-slate-200 bg-white text-gray-900'
               : 'border-transparent text-gray-500 hover:text-gray-700'"
