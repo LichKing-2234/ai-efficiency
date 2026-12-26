@@ -80,7 +80,7 @@ function changeDate(which: 'start' | 'end', event: Event) {
         :value="modelValue.startDate"
         :max="today"
         :disabled="props.disabled"
-        :aria-label="t('activity.from')"
+        :aria-label="t('usageDashboard.from')"
         class="rounded border border-gray-300 px-2 py-1 text-sm"
         @change="changeDate('start', $event)"
       >
@@ -90,7 +90,7 @@ function changeDate(which: 'start' | 'end', event: Event) {
         :value="modelValue.endDate"
         :max="today"
         :disabled="props.disabled"
-        :aria-label="t('activity.to')"
+        :aria-label="t('usageDashboard.to')"
         class="rounded border border-gray-300 px-2 py-1 text-sm"
         @change="changeDate('end', $event)"
       >

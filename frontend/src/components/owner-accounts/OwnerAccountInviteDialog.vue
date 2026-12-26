@@ -3,12 +3,13 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
-import { ownerAccountDateTime } from '@/utils/ownerAccounts'
+import { ownerObservationStale, ownerAccountDateTime } from '@/utils/ownerAccounts'
 import type { OwnerAccount, OwnerAccountReferral } from '@/types'
 
 const props = defineProps<{
   open: boolean
   account: OwnerAccount
+  reviewPrevious?: boolean
   referral: OwnerAccountReferral | null
   submitting: boolean
   error?: string
@@ -21,7 +22,6 @@ const emit = defineEmits<{
 
 const { t: baseT, locale } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsMessages)
-const REFERRAL_OBSERVATION_MAX_AGE_MS = 10 * 60 * 1000
 const email = ref('')
 const consent = ref(false)
 const emailError = ref('')
@@ -52,12 +52,7 @@ onBeforeUnmount(() => {
 
 // The server gate is authoritative; this precondition only stops an obviously
 // stale observation from reaching it.
-const observationStale = computed(() => {
-  const observed = props.referral?.observed_at
-  if (!observed) return false
-  const time = new Date(observed).getTime()
-  return Number.isNaN(time) || now.value - time > REFERRAL_OBSERVATION_MAX_AGE_MS
-})
+const observationStale = computed(() => ownerObservationStale('referral', props.referral?.observed_at, now.value))
 const consentRequired = computed(() => props.referral?.consent_required !== false)
 const ready = computed(() => {
   const referral = props.referral
@@ -90,6 +85,7 @@ function submit() {
     <div data-testid="owner-account-invite-dialog" class="space-y-4">
       <p class="text-sm text-slate-600">{{ t('ownerAccounts.inviteDialogIntro') }}</p>
 
+      <ElAlert v-if="reviewPrevious" type="warning" :closable="false" :title="t('ownerAccounts.oldInvite')" />
       <ElAlert
         v-if="!ready"
         data-testid="owner-account-invite-precondition"

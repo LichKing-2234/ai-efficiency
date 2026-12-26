@@ -154,7 +154,6 @@ func TestEmbeddedFrontendClassifiesTheResolvedFile(t *testing.T) {
 		{path: "/assets/app-ABCDEFGH.js", contentType: "javascript", cache: "public, max-age=31536000, immutable", body: files["assets/app-ABCDEFGH.js"], varyGzip: true},
 		{path: "/assets/plain.js", contentType: "javascript", cache: "no-cache", body: files["assets/plain.js"], varyGzip: true},
 		{path: "/nested/route", contentType: "text/html", cache: "no-cache", body: indexBody, varyGzip: true},
-		{path: "/assets/missing-ABCDEFGH.js", contentType: "text/html", cache: "no-cache", body: indexBody, varyGzip: true},
 		{path: "/assets", contentType: "text/html", cache: "no-cache", body: indexBody, varyGzip: true},
 		{path: "/assets/image-12345678.png", contentType: "image/png", cache: "public, max-age=31536000, immutable", body: files["assets/image-12345678.png"], varyGzip: false},
 	}
@@ -198,6 +197,19 @@ func TestEmbeddedFrontendClassifiesTheResolvedFile(t *testing.T) {
 	}
 	if testHeaderHasToken(api.Header().Values("Vary"), "Accept-Encoding") {
 		t.Fatalf("API Vary = %q, must not include Accept-Encoding", api.Header().Values("Vary"))
+	}
+}
+
+func TestMissingBuildAssetsNeverServeTheSPA(t *testing.T) {
+	router := frontendPolicyTestRouter(t, map[string][]byte{"index.html": []byte("<html>app</html>")})
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, target := range []string{"/assets/missing-ABCDEFGH.js", "/assets/missing-ABCDEFGH.css?v=1"} {
+			response := performFrontendRequest(router, method, target, "gzip")
+			if response.Code != http.StatusNotFound || response.Header().Get("Cache-Control") != "no-store" ||
+				response.Body.Len() != 0 || response.Header().Get("Content-Encoding") != "" {
+				t.Errorf("%s %s got %d, cache %q, body %d bytes", method, target, response.Code, response.Header().Get("Cache-Control"), response.Body.Len())
+			}
+		}
 	}
 }
 

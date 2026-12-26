@@ -37,6 +37,7 @@ def parse():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("version", "fingerprint this trusted tool"),
+        ("goal", "check the original mandate in its supervised foreground session"),
         ("flow", "advance one anchored delivery through the v1 gates and approved handoffs"),
         ("assure", "check this tool offline, optionally binding independent review originals"),
         ("start", "freeze the pre-build starting commit and current release"),
@@ -56,6 +57,11 @@ def parse():
             sub.add_argument("--private-colima", action="store_true",
                              help="isolated local evidence only, never a server admission or deployment gate")
         if name == "version":
+            continue
+        if name == "goal":
+            for option in ("--root", "--anchor", "--event"):
+                sub.add_argument(option, required=True)
+            sub.add_argument("--wait-ms", type=int, default=0)
             continue
         if name == "flow":
             for option in ("--order", "--anchor", "--state", "--repo"):
@@ -289,6 +295,12 @@ def run(args):
     command = args.command
     if command == "version":
         return version_result(tool_version())
+    if command == "goal":
+        from delivery.goal import Goal, summary
+        view = summary(Goal(args.root, args.anchor).check(args.event, args.wait_ms))
+        if not view["can_return"]:
+            raise Blocked("goal-uncovered", **view)
+        return view
     if command == "flow":
         if args.controller:
             from delivery.controller import control

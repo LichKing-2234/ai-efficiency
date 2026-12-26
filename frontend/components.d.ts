@@ -11,9 +11,6 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
-    ActivityAnalytics: typeof import('./src/components/activity/ActivityAnalytics.vue')['default']
-    ActivityDateRange: typeof import('./src/components/activity/ActivityDateRange.vue')['default']
-    ActivityTeamTreeNode: typeof import('./src/components/activity/ActivityTeamTreeNode.vue')['default']
     AdminDepartmentPicker: typeof import('./src/components/admin/AdminDepartmentPicker.vue')['default']
     AdvancedCredentialSettings: typeof import('./src/components/settings/AdvancedCredentialSettings.vue')['default']
     AIServiceSettings: typeof import('./src/components/settings/AIServiceSettings.vue')['default']
@@ -47,7 +44,6 @@ declare module 'vue' {
     QuotaResetRequestList: typeof import('./src/components/quota-reset/QuotaResetRequestList.vue')['default']
     QuotaResetRequestModal: typeof import('./src/components/quota-reset/QuotaResetRequestModal.vue')['default']
     QuotaResetWorkflowTimeline: typeof import('./src/components/quota-reset/QuotaResetWorkflowTimeline.vue')['default']
-    ReportingReadinessGuide: typeof import('./src/components/activity/ReportingReadinessGuide.vue')['default']
     RepositoryOperationsSection: typeof import('./src/components/repos/RepositoryOperationsSection.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

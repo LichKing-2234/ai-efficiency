@@ -6,6 +6,9 @@ import type { AccountQuotaMessageKey } from './accountQuota'
 import type { TeamAccountsMessageKey } from './teamAccounts'
 import type { QuotaResetMessageKey } from './quotaReset'
 import type { QuotaResetSettingsMessageKey } from './quotaResetSettings'
+import type { OnboardingMessageKey } from './onboarding'
+import type { UsageReadMessageKey } from './usageRead'
+import type { AdminReviewMessageKey } from './adminReview'
 
 const enUS = {
   'app.title': 'AI Efficiency',
@@ -17,40 +20,9 @@ const enUS = {
   'nav.myUsage': 'AI Usage Center',
   'nav.workItems': 'Work Items',
   'nav.mySetup': 'AI Setup & Configuration',
-  'nav.activity': 'AI Coding Activity',
-  'activity.eyebrow': 'AI Coding Activity',
-  'activity.title': 'My coding activity',
-  'activity.range7': '7 days',
-  'activity.range30': '30 days',
-  'activity.range90': '90 days',
-  'activity.custom': 'Custom',
-  'activity.refresh': 'Refresh',
-  'activity.from': 'From',
-  'activity.to': 'To',
-  'activity.apply': 'Apply',
-  'activity.pullRequests': 'Pull requests',
-  'activity.noPullRequests': 'No pull requests in this period.',
-  'activity.previousPage': 'Previous page',
-  'activity.nextPage': 'Next page',
   'pagination.range': 'Showing {start}-{end} of {total}',
   'pagination.pageOf': 'Page {page} of {pages}',
   'pagination.retry': 'Retry',
-  'activity.operationsTab': 'Operations & configuration',
-  'activity.teamsTitle': 'Teams',
-  'activity.teamsSubtitle': 'Browse coding activity for teams in your current authorized scope.',
-  'activity.loadingTeams': 'Loading teams...',
-  'activity.teamsLoadFailed': 'Teams are temporarily unavailable.',
-  'activity.noTeams': 'No teams are available in your current scope.',
-  'activity.memberCount': '{count} members',
-  'activity.expandTeam': 'Expand {name}',
-  'activity.collapseTeam': 'Collapse {name}',
-  'activity.teamTitle': 'Team activity',
-  'activity.loadingTeam': 'Loading team activity...',
-  'activity.teamLoadFailed': 'Team activity is temporarily unavailable.',
-  'activity.members': 'Members',
-  'activity.noMembers': 'No current members.',
-  'activity.noActivityData': 'No activity data',
-  'activity.retry': 'Retry',
   'nav.codeRepositories': 'Code Repositories',
   'nav.userManagement': 'Users & Access',
   'nav.directoryOffboarding': 'Offboarding Review',
@@ -219,10 +191,17 @@ const enUS = {
   'settings.ldapSaveFailed': 'Failed to save',
   'settings.ldapTestSuccessful': 'LDAP connection successful',
   'settings.ldapTestFailed': 'Connection test failed',
+  'usageDashboard.from': 'From',
+  'usageDashboard.to': 'To',
   'usageDashboard.title': 'AI Usage Center',
   'usageDashboard.embeddedTitle': 'My Usage',
   'usageDashboard.memberTitle': 'Member Usage',
   'usageDashboard.memberSubtitle': 'Usage and quota controls for this scoped member.',
+  'usageDashboard.rateLimited': 'Too many requests',
+  'usageDashboard.rateLimitedHelp': 'Wait a moment before trying again.',
+  'usageDashboard.forbidden': 'Usage access denied',
+  'usageDashboard.forbiddenHelp': 'Check the permissions for this account.',
+  'teamUsage.trendUnavailable': 'Usage trends are temporarily unavailable.',
   'usageDashboard.backToTeamOverview': 'Back to Team Overview',
   'usageDashboard.subtitle': 'View personal and team usage, and manage quota reset requests.',
   'usageDashboard.personalTab': 'My Usage',
@@ -344,7 +323,9 @@ const enUS = {
   'usageDashboard.unavailable': 'Usage dashboard is temporarily unavailable',
   'usageDashboard.staleSnapshot': 'Showing a recent snapshot while live usage is temporarily unavailable.',
   'usageDashboard.retryHelp': 'Try refreshing after checking your setup.',
-  'usageDashboard.statsUnavailable': 'Stats are unavailable right now (the rest of the data loaded)',
+  'usageDashboard.previousAverage': 'Previous result · Updating',
+  'usageDashboard.statsPending': 'Calculating historical usage. Stats will appear automatically.',
+  'usageDashboard.statsUnavailable': 'Stats are unavailable right now.',
   'usageDashboard.transientErrorTitle': 'Usage service is temporarily busy',
   'usageDashboard.transientErrorHelp': 'The upstream usage service timed out. Please try again later.',
   'usageDashboard.unexpectedErrorHelp': 'Please try again later. If the problem persists, contact an administrator.',
@@ -356,6 +337,12 @@ const enUS = {
   'teamUsage.rangeTokenCredits': 'Token/Credits',
   'usageDashboard.rangeTokens': '{range} Tokens',
   'usageDashboard.selectedRange': 'Selected range',
+  'usageDashboard.recentStats': 'Last 5 min',
+  'usageDashboard.allStats': 'All time',
+  'usageDashboard.noRequests': 'No requests',
+  'usageDashboard.noTimings': 'No timing data',
+  'usageDashboard.incompleteStats': 'Incomplete 5-minute window. Try again.',
+  'usageDashboard.statsScope': 'Response statistics window',
   'usageDashboard.avgResponse': 'Avg Response',
   'usageDashboard.standard': 'Standard usage',
   'usageDashboard.inputShort': 'In',
@@ -523,7 +510,6 @@ const enUS = {
   'user.setupFlowTitle': 'Finish setup in 3 steps',
   'user.primaryFlowHelp': 'Start with the selected access group. Create an API key, verify the connection, then choose a configuration method.',
   'user.accessGroupHelp': 'Access groups decide which API key you can create and which AI tools can use it.',
-  'user.apiKeyStepTitle': '2. Create API key',
   'user.apiKeyStageHelp': 'Create or regenerate the API key for this group. Keep it hidden unless you need to copy or test it.',
   'user.runConnectionTest': 'Run connection test',
   'user.retryConnectionTest': 'Retry connection test',
@@ -548,7 +534,7 @@ const enUS = {
   'user.manualConfigPlatform': 'Platform',
   'user.manualConfigGroup': 'Group',
   'user.manualConfigApiKey': 'API key',
-  'user.manualConfigApiKeyHelp': 'Use the access group card below to reveal or copy the key only when you are configuring this machine.',
+  'user.manualConfigApiKeyHelp': 'Copy a file after confirming, or return to the connection test to manage your key.',
   'user.manualConfigMissingKeyPlaceholder': '<API key: create one first>',
   'user.manualConfigHiddenKeyPlaceholder': '<API key hidden; confirm copy to include it>',
   'user.manualConfigCodexConfig': 'Codex config',
@@ -612,7 +598,6 @@ const enUS = {
   'user.automaticConfigMethodHelp': 'Use ae-cli to configure supported local tools for the selected provider.',
   'user.automaticConfigMethodAudience': 'Best for engineering teams that want deterministic local tool configuration.',
   'user.automaticConfigProviderHelp': 'Automatic configuration uses the selected provider. The same provider may configure other installed tools with matching platform credentials.',
-  'user.automaticConfigOverview': 'This access flow configures provider credentials. AI Coding Activity reporting has its own guide below.',
   'user.automaticConfigMachineTitle': 'One-time machine setup',
   'user.automaticConfigMachineHelp': 'Use these commands once per development machine.',
   'user.automaticConfigAlternateInstallHelp': 'Use this if you need the installer for another operating system.',
@@ -674,6 +659,7 @@ const enUS = {
   'user.createKeyBeforeTesting': 'Create an API key for this group before testing.',
   'user.modelRequired': 'Model is required',
   'user.requestFailed': 'Request failed',
+  'repos.operationsTab': 'Operations & configuration',
   'repos.title': 'Code Repositories',
   'repos.subtitle': 'Repository setup, binding state, and PR usage entry points.',
   'repos.allBindings': 'All Bindings',
@@ -1161,6 +1147,9 @@ export type MessageKey =
   | TeamAccountsMessageKey
   | QuotaResetMessageKey
   | QuotaResetSettingsMessageKey
+  | OnboardingMessageKey
+  | UsageReadMessageKey
+  | AdminReviewMessageKey
 export type Messages = { readonly [Key in keyof typeof enUS]: string }
 
 export default enUS

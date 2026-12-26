@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-efficiency/backend/internal/config"
 	"github.com/ai-efficiency/backend/internal/httpclient"
+	"github.com/ai-efficiency/backend/internal/relay"
+	"github.com/ai-efficiency/backend/internal/telemetry"
+	"go.uber.org/zap"
 )
 
 func TestNewRuntimeHTTPClientsUsesBoundedIsolatedPoolsAndStrictTimeouts(t *testing.T) {
@@ -214,8 +220,15 @@ func TestNewRuntimeHTTPClientsWrapsOnlyRelayPool(t *testing.T) {
 	if _, ok := clients.runtimeRelay.Transport.(*runtimeRelayTestTransport); !ok {
 		t.Fatalf("runtime Relay transport = %T, want telemetry wrapper", clients.runtimeRelay.Transport)
 	}
+	if got := clients.providerRelay.Transport.(*runtimeRelayTestTransport).next.(*http.Transport).ResponseHeaderTimeout; got != 15*time.Second {
+		t.Fatalf("ordinary Relay header timeout changed to %v", got)
+	}
+	if _, ok := clients.usageStats.Transport.(*runtimeRelayTestTransport); !ok {
+		t.Fatal("stats client lost telemetry")
+	}
+	t.Cleanup(clients.usageStats.CloseIdleConnections)
 	if clients.providerRelay != clients.runtimeRelay || clients.settings != clients.runtimeRelay {
-		t.Fatal("all Relay consumers must share the wrapped Relay client")
+		t.Fatal("ordinary Relay consumers must share the wrapped Relay client")
 	}
 	for name, client := range map[string]*http.Client{
 		"directory": clients.directory,
@@ -235,6 +248,55 @@ func TestNewRuntimeHTTPClientsWrapsOnlyRelayPool(t *testing.T) {
 	t.Cleanup(clients.directory.CloseIdleConnections)
 	t.Cleanup(clients.version.CloseIdleConnections)
 	t.Cleanup(clients.webhook.CloseIdleConnections)
+}
+
+// Record the actual transport selected by a provider without opening a socket.
+type usageTransportProbe struct {
+	headerTimeout time.Duration
+	observed      chan<- time.Duration
+}
+
+func (p usageTransportProbe) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body string
+	switch r.URL.Path {
+	case "/api/v1/auth/login":
+		body = `{"code":0,"data":{"access_token":"test-placeholder"}}`
+	case "/api/v1/auth/me":
+		body = `{"code":0,"data":{"id":1,"username":"alice"}}`
+	case "/api/v1/usage/dashboard/stats":
+		p.observed <- p.headerTimeout
+		body = `{"code":0,"data":{"average_duration_ms":1250}}`
+	default:
+		return nil, http.ErrNotSupported
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+}
+
+func TestRuntimeUsageStatsKeepsBudgetInsideRelayTelemetry(t *testing.T) {
+	observed := make(chan time.Duration, 1)
+	cfg := config.HTTPClientConfig{ResponseHeaderTimeoutSeconds: 15, OverallTimeoutSeconds: 30}
+	clients := newRuntimeHTTPClients(cfg,
+		telemetry.WrapDependency(zap.NewNop(), "test", "relay", "http_request"),
+		func(rt http.RoundTripper) http.RoundTripper {
+			return usageTransportProbe{rt.(*http.Transport).ResponseHeaderTimeout, observed}
+		},
+	)
+	reader := clients.newRelayProvider("https://relay.example.com", "", "", zap.NewNop()).(relay.UserUsageStatsReader)
+	stats, err := reader.ReadUserUsageStats(context.Background(), relay.UserUsageStatsRequest{Login: "alice@example.com", Password: "test-password", RelayUserID: 1})
+	if err != nil || stats == nil || stats.AverageDurationMs != 1250 {
+		t.Fatalf("stats = %+v, err = %v", stats, err)
+	}
+	select {
+	case actual := <-observed:
+		if actual != relay.UserUsageStatsTimeout {
+			t.Fatalf("stats header timeout = %v, want %v", actual, relay.UserUsageStatsTimeout)
+		}
+	default:
+		t.Fatal("stats bypassed the wrapped transport")
+	}
+	if relay.UserUsageStatsTimeout <= 35*time.Second || clients.usageStats.Timeout <= relay.UserUsageStatsTimeout {
+		t.Fatal("stats client can expire before the stats context")
+	}
 }
 
 type runtimeRelayTestTransport struct {

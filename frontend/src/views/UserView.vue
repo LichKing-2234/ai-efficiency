@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Check } from '@element-plus/icons-vue'
+import { useClientSetupProgress } from '@/composables/useClientSetupProgress'
+import { createFeatureTranslator } from '@/utils/featureI18n'
+import { onboardingMessages } from '@/locales/onboarding'
 import AppLayout from '@/components/AppLayout.vue'
-import ReportingReadinessGuide from '@/components/activity/ReportingReadinessGuide.vue'
 import { createGroupCredential, getUserProviderModels, getUserProviders, regenerateGroupCredential, testUserProvider } from '@/api/user'
 import {
   isGroupAvailable,
   useUserOnboardingWorkflow,
+  type UserOnboardingStep,
   type UserOnboardingMessageKey,
 } from '@/composables/useUserOnboardingWorkflow'
 import { useAuthStore } from '@/stores/auth'
@@ -18,13 +22,11 @@ import type {
 } from '@/types'
 import {
   buildCCSwitchProviderImportLink,
-  buildDiscoverCommand,
   buildLinkSegments,
   buildManualConfigSnippets,
   buildDshEndpoint,
   resolveCCSwitchAppsForGroup,
   isAgentAccessGroup,
-  resolveDiscoverToolForPlatform,
   getAvailableClients,
   getClientDefinition,
   clientForSnippetKey,
@@ -32,13 +34,13 @@ import {
 import type { ClientId, ManualConfigSnippet } from '@/utils/userSetupReview'
 
 const auth = useAuthStore()
-const { t } = useI18n()
+const { locale, t: baseT } = useI18n()
+const t = createFeatureTranslator(locale, baseT, 'onboarding.', onboardingMessages)
 const onboardingFlowElement = ref<HTMLElement | null>(null)
-const horizontalSteps = ref(false)
-const HORIZONTAL_STEPS_MIN_WIDTH = 700
-let onboardingFlowObserver: ResizeObserver | null = null
-
-const copiedCommandKey = ref('')
+const taskHeader = ref<HTMLElement | null>(null)
+const guide = ref<HTMLElement | null>(null)
+const skipped = ref(false)
+const importKey = ref('')
 const manualConfigConfirmKey = ref('')
 type SecretAction = 'reveal' | 'copy' | 'regenerate'
 const secretConfirmAction = ref<SecretAction | null>(null)
@@ -111,14 +113,11 @@ const {
   setProtocol: setProviderTestProtocol,
   setConfigMethod,
   setKeyRevealed,
-  createCredential: createWorkflowCredential,
   regenerateCredential: regenerateWorkflowCredential,
   testConnection: testWorkflowConnection,
   dispose: disposeOnboardingWorkflow,
 } = onboardingWorkflow
 
-const currentOrigin = computed(() => window.location.origin)
-const reportingCapabilities = computed(() => auth.user?.reporting_capabilities)
 const selectedIsAgentGroup = computed(() => isAgentAccessGroup(selectedGroup.value?.group_name))
 const ccSwitchMethodTitle = computed(() => selectedIsAgentGroup.value ? t('user.appImportMethodTitle') : t('user.ccSwitchConfigMethodTitle'))
 const ccSwitchMethodHelp = computed(() => selectedIsAgentGroup.value ? t('user.appImportMethodHelp') : t('user.ccSwitchConfigMethodHelp'))
@@ -131,16 +130,9 @@ const ccSwitchGuide = computed(() => {
   const guide = guideLinks.value?.ccswitch
   return guide?.url ? { label: guide.label || t('user.ccSwitchTutorialTitle'), href: guide.url } : null
 })
-const discoverCommand = computed(() => selectedProvider.value ? buildDiscoverCommand(currentOrigin.value, selectedProvider.value.name) : '')
-const discoverTool = computed(() => resolveDiscoverToolForPlatform(selectedGroup.value?.platform ?? ''))
-const discoverFallbackCommand = computed(() =>
-  selectedProvider.value && discoverTool.value
-    ? buildDiscoverCommand(currentOrigin.value, selectedProvider.value.name, discoverTool.value)
-    : ''
-)
 const readyAccessGroupCount = computed(() =>
   providers.value.reduce(
-    (count, provider) => count + provider.groups.filter((group) => group.credential.state === 'existing_hidden').length,
+    (count, provider) => count + provider.groups.filter((group) => isGroupAvailable(group) && group.credential.key).length,
     0
   )
 )
@@ -150,6 +142,7 @@ const totalAccessGroupCount = computed(() =>
 const hasAnyAccessGroups = computed(() => providers.value.some((provider) => provider.groups.length > 0))
 const selectedProviderHasGroups = computed(() => !!selectedProvider.value?.groups.length)
 const primaryOnboardingActionLabel = computed(() => {
+  if (!selectedGroupUsable.value) return t('user.groupPausedBadge')
   if (onboardingState.value === 'group_selected_without_key') return t('user.createKeyAndContinue')
   if (selectedKeyValue.value) {
     return t('user.nextConnectionTest')
@@ -162,10 +155,6 @@ const connectionTestActionLabel = computed(() =>
     : t('user.runConnectionTest')
 )
 const showConfigurationMethods = computed(() => !!selectedKeyValue.value)
-
-function handlePrimaryOnboardingAction() {
-  void continueOnboardingFromAccess()
-}
 
 const ccSwitchImports = computed(() => {
   const provider = selectedProvider.value
@@ -255,7 +244,7 @@ const displayedSecret = computed(() => {
 })
 const manualConfigDisplayApiKey = computed(() => {
   if (!selectedKeyValue.value) return t('user.manualConfigMissingKeyPlaceholder')
-  return isSecretRevealed.value ? selectedKeyValue.value : t('user.manualConfigHiddenKeyPlaceholder')
+  return t('user.manualConfigHiddenKeyPlaceholder')
 })
 const manualConfigDisplaySnippets = computed(() => buildSelectedManualConfigSnippets(manualConfigDisplayApiKey.value))
 const manualConfigCopySnippets = computed(() =>
@@ -287,21 +276,28 @@ function providerProtocolLabel(protocol: UserProviderProtocol) {
 }
 
 function clearPendingViewActions() {
+  importKey.value = ''
   secretConfirmAction.value = null
   manualConfigConfirmKey.value = ''
 }
 
 function selectProvider(providerID: number) {
+  if (navigationLocked.value || providerID === selectedProviderId.value) return
   clearPendingViewActions()
   selectWorkflowProvider(providerID)
 }
 
 function selectGroup(groupID: string) {
+  if (navigationLocked.value || groupID === selectedGroupId.value) return
   clearPendingViewActions()
   selectWorkflowGroup(groupID)
+  if ((taskHeader.value?.getBoundingClientRect().top ?? 60) < 60) focusTask()
 }
 
 async function loadProviders() {
+  if (busy.value) return
+  resetProgress()
+  skipped.value = false
   clearPendingViewActions()
   await loadOnboardingWorkflow()
 }
@@ -400,149 +396,224 @@ function manualConfigSnippetTitle(snippet: ManualConfigSnippet) {
   }
 }
 
-async function handleCreateKey() {
-  await createWorkflowCredential()
+const manual = computed(() => selectedConfigMethod.value === 'manual')
+const {
+  files, copied, copying, remaining, expanded, visibleFile, importRequested,
+  prepared, confirmed, copy: writeFile, reset: resetProgress,
+} = useClientSetupProgress(clientSnippets, manual)
+const currentClient = computed(() => showClientSelector.value ? clientLabel(selectedClient.value) : ccSwitchMethodTitle.value)
+const importTarget = computed(() => clientCcSwitchImports.value.find(item => item.key === importKey.value))
+const navigationLocked = computed(() => loading.value || credentialMutationLoading.value || copying.value)
+const busy = computed(() => navigationLocked.value || providerTestLoading.value)
+const ready = computed(() => Boolean(selectedGroup.value && selectedGroupUsable.value && selectedKeyValue.value))
+const keyStatus = computed(() => {
+  if (!selectedGroup.value) return '—'
+  if (!selectedGroupUsable.value) return t('user.groupPausedBadge')
+  return ready.value ? t('onboarding.ready') : t('onboarding.missing')
+})
+const testStatus = computed(() => {
+  if (providerTestLoading.value) return t('user.testing')
+  if (providerTestResult.value) return providerTestResult.value.success ? t('onboarding.passed') : t('onboarding.failed')
+  return skipped.value ? t('onboarding.skipped') : t('onboarding.untested')
+})
+const localStatus = computed(() => {
+  if (confirmed.value) return t('onboarding.confirmed')
+  return prepared.value ? t('onboarding.verify') : t('onboarding.pending')
+})
+const steps = computed(() => [
+  { step: 0, title: t('onboarding.access'), status: keyStatus.value, done: ready.value },
+  { step: 1, title: t('onboarding.test'), status: testStatus.value, done: Boolean(providerTestResult.value?.success) },
+  { step: 2, title: t('onboarding.configure'), status: localStatus.value, done: confirmed.value },
+] as const)
+const task = computed(() => {
+  const group = selectedGroup.value?.group_name
+  if (onboardingVisibleStep.value === 0) {
+    if (loading.value) return { title: t('user.loading'), help: '' }
+    if (!group || !selectedGroupUsable.value) return { title: t('onboarding.select'), help: t('user.accessGroupHelp') }
+    return ready.value
+      ? { title: t('onboarding.keyReady', { group }), help: t('onboarding.readyHint') }
+      : { title: t('onboarding.create', { group }), help: t('onboarding.createHint') }
+  }
+  if (onboardingVisibleStep.value === 1) {
+    if (!providerTestProtocol.value) return { title: t('onboarding.test'), help: t('onboarding.noProtocol') }
+    const model = [group, providerTestModel.value || providerModelsMessage.value].filter(Boolean).join(' · ')
+    if (providerTestResult.value?.success) return { title: t('onboarding.passedTitle'), help: model }
+    if (providerTestResult.value) return { title: t('onboarding.failedTitle'), help: t('onboarding.retryHint') }
+    return { title: providerTestLoading.value ? t('user.testing') : t('onboarding.test'), help: model || t('onboarding.testHint') }
+  }
+  if (confirmed.value) return { title: t('onboarding.confirmed'), help: t('onboarding.confirmedHint') }
+  const title = showClientSelector.value ? t('onboarding.setupClient', { client: currentClient.value }) : t('onboarding.configure')
+  if (prepared.value) return { title, help: manual.value ? t('onboarding.preparedHint') : t('onboarding.handoffHint') }
+  return { title, help: manual.value
+    ? (remaining.value?.path || t('onboarding.manualHint'))
+    : t('onboarding.importHint') }
+})
+
+const reviewTitle = computed(() => {
+  if (importTarget.value) return t('onboarding.review')
+  if (pendingManualConfigSnippet.value) return t('user.confirmCopyConfigSnippet')
+  if (secretConfirmAction.value === 'reveal') return t('user.confirmRevealKey')
+  if (secretConfirmAction.value === 'regenerate') return t('user.confirmRegenerateKey')
+  if (secretConfirmAction.value === 'copy') return t('user.confirmCopyKey')
+  return ''
+})
+
+watch([selectedProviderId, selectedGroupId, selectedKeyValue, providerTestProtocol, providerTestModel,
+  selectedClient, selectedConfigMethod], () => {
+  clearPendingViewActions()
+  resetProgress()
+})
+watch([selectedProviderId, selectedGroupId, selectedKeyValue], () => { skipped.value = false })
+
+// A successful copy can disable the trigger or replace the next-file button
+// before the dialog releases focus. Restore it once the write also settles.
+let reviewTrigger: HTMLElement | null = null
+let awaitingFocus = false
+watch(reviewTitle, (title, previous) => {
+  if (!title || previous) return
+  reviewTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  awaitingFocus = false
+})
+function restoreReviewFocus() {
+  if (reviewTitle.value) return
+  awaitingFocus = busy.value
+  if (awaitingFocus) return
+  const trigger = reviewTrigger
+  reviewTrigger = null
+  if (document.activeElement !== document.body && document.activeElement !== trigger) return
+  if (trigger && trigger !== document.body && trigger.isConnected && !trigger.matches(':disabled')) {
+    trigger.focus({ preventScroll: true })
+    if (trigger.getBoundingClientRect().top < 56 || trigger.getBoundingClientRect().bottom > window.innerHeight) {
+      trigger.scrollIntoView?.({ block: 'center' })
+    }
+  } else {
+    focusTask()
+  }
+}
+watch(busy, value => {
+  if (!value && awaitingFocus) restoreReviewFocus()
+}, { flush: 'post' })
+
+function focusTask() {
+  void nextTick(() => {
+    const header = taskHeader.value
+    if (!header || reviewTitle.value) return
+    const target = header.querySelector<HTMLElement>('button.el-button--primary:not(:disabled)') ?? header
+    target.focus({ preventScroll: true })
+    const box = header.getBoundingClientRect()
+    if (box.top < 60 || box.bottom > window.innerHeight - 64) {
+      onboardingFlowElement.value?.scrollIntoView?.({ block: 'start' })
+    }
+  })
+}
+
+function goToStep(step: UserOnboardingStep) {
+  if (navigationLocked.value || step > onboardingReachableStep.value || (step > 0 && !ready.value)) return
+  clearPendingViewActions()
+  if (step === 2) skipped.value = !providerTestResult.value
+  if (step === 1) skipped.value = false
+  selectOnboardingStep(step)
+  focusTask()
+}
+
+async function handlePrimaryOnboardingAction() {
+  if (busy.value || !selectedGroupUsable.value) return
+  skipped.value = false
+  await continueOnboardingFromAccess()
+  if (onboardingVisibleStep.value === 1) focusTask()
+}
+
+async function handleTestProvider() {
+  if (busy.value || !canTestProvider.value) return
+  await testWorkflowConnection()
+  if (onboardingVisibleStep.value !== 1 || !providerTestResult.value) return
+  if (!providerTestResult.value.success) confirmed.value = false
+  focusTask()
 }
 
 function requestSecretAction(action: SecretAction) {
-  manualConfigConfirmKey.value = ''
-  secretConfirmAction.value = action
-}
-
-function secretConfirmTitle(action: SecretAction) {
-  if (action === 'reveal') return t('user.confirmRevealKey')
-  if (action === 'copy') return t('user.confirmCopyKey')
-  return t('user.confirmRegenerateKey')
+  if (!busy.value && ready.value) secretConfirmAction.value = action
 }
 
 async function confirmSecretAction() {
   const action = secretConfirmAction.value
-  if (!action) return
+  if (!action || busy.value || !ready.value) return
   secretConfirmAction.value = null
   if (action === 'reveal') {
-    revealSelectedKey()
-  } else if (action === 'copy') {
-    await copySelectedKey()
+    setKeyRevealed(true)
+  } else if (action === 'regenerate') {
+    await regenerateWorkflowCredential()
   } else {
-    await handleRegenerateKey()
+    try {
+      await navigator.clipboard.writeText(selectedKeyValue.value)
+      ElMessage.success(t('user.copied'))
+    } catch {
+      ElMessage.error(t('user.copyFailed'))
+    }
   }
 }
 
-async function handleRegenerateKey() {
-  await regenerateWorkflowCredential()
-}
-
-function revealSelectedKey() {
-  setKeyRevealed(true)
-}
-
-function hideSelectedKey() {
-  setKeyRevealed(false)
-}
-
-async function copySelectedKey() {
-  if (!selectedKeyValue.value) return
-  try {
-    await navigator.clipboard.writeText(selectedKeyValue.value)
-    ElMessage.success(t('user.copied'))
-  } catch {
-    ElMessage.error(t('user.copyFailed'))
-  }
-}
-
-async function copyCommand(key: string, command: string) {
-  if (!command || command === t('user.selectProviderCommand')) return
-  try {
-    await navigator.clipboard.writeText(command)
-    ElMessage.success(t('user.copied'))
-    copiedCommandKey.value = key
-    window.setTimeout(() => {
-      if (copiedCommandKey.value === key) copiedCommandKey.value = ''
-    }, 1800)
-  } catch {
-    ElMessage.error(t('user.copyFailed'))
-  }
-}
-
-function copyCommandLabel(key: string) {
-  return copiedCommandKey.value === key ? t('user.copied') : t('user.copyCommand')
-}
-
-function manualConfigCopyLabel(snippet: ManualConfigSnippet) {
-  return copiedCommandKey.value === `manual-config-${snippet.key}` ? t('user.copied') : t('user.copyConfigSnippet')
-}
-
-async function copyManualConfigSnippet(snippet: ManualConfigSnippet) {
-  const copySnippet = manualConfigCopySnippets.value.find((item) => item.key === snippet.key)
-  if (!copySnippet) return
-  if (copySnippet.containsSecret && !!selectedKeyValue.value) {
-    secretConfirmAction.value = null
-    manualConfigConfirmKey.value = copySnippet.key
+async function copyManualConfigSnippet(snippet: ManualConfigSnippet, reviewed = false) {
+  const file = manualConfigCopySnippets.value.find(item => item.key === snippet.key)
+  if (!file || busy.value || !ready.value || !manual.value) return
+  expanded.value = file.key
+  if (file.containsSecret && !reviewed) {
+    manualConfigConfirmKey.value = file.key
     return
   }
-  await copyCommand(`manual-config-${copySnippet.key}`, copySnippet.body)
-}
-
-async function confirmManualConfigCopy() {
-  const snippet = pendingManualConfigSnippet.value
-  if (!snippet) return
   manualConfigConfirmKey.value = ''
-  await copyCommand(`manual-config-${snippet.key}`, snippet.body)
+  const result = await writeFile(file)
+  if (result === 'copied') ElMessage.success(t('user.copied'))
+  if (result === 'failed') ElMessage.error(t('user.copyFailed'))
 }
 
-async function handleTestProvider() {
-  await testWorkflowConnection()
+function confirmImport() {
+  if (!importTarget.value) return
+  importRequested.value = true
+  confirmed.value = false
+  importKey.value = ''
 }
 
-function syncOnboardingStepDirection(width?: number) {
-  if (width === undefined) {
-    const element = onboardingFlowElement.value
-    if (!element) return
-    const style = getComputedStyle(element)
-    width = element.getBoundingClientRect().width
-      - parseFloat(style.paddingLeft)
-      - parseFloat(style.paddingRight)
-      - parseFloat(style.borderLeftWidth)
-      - parseFloat(style.borderRightWidth)
-  }
-  horizontalSteps.value = width >= HORIZONTAL_STEPS_MIN_WIDTH
+function openGuide() {
+  guide.value?.focus()
+  guide.value?.scrollIntoView?.({ block: 'start' })
 }
 
-onMounted(() => {
-  void loadProviders()
-  syncOnboardingStepDirection()
-
-  if (typeof ResizeObserver === 'undefined' || !onboardingFlowElement.value) return
-  onboardingFlowObserver = new ResizeObserver(([entry]) => {
-    if (entry) syncOnboardingStepDirection(entry.contentRect.width)
-  })
-  onboardingFlowObserver.observe(onboardingFlowElement.value)
-})
-
-onBeforeUnmount(() => {
-  onboardingFlowObserver?.disconnect()
-  disposeOnboardingWorkflow()
-})
+onMounted(loadProviders)
+onBeforeUnmount(disposeOnboardingWorkflow)
 </script>
 
 <template>
   <AppLayout>
     <div class="space-y-6">
-      <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div class="flex items-start justify-between gap-3">
         <div>
           <h1 class="text-3xl font-semibold tracking-tight text-gray-900">{{ t('user.title') }}</h1>
-          <p class="mt-2 max-w-3xl text-sm text-gray-500">{{ t('user.subtitle') }}</p>
+          <p class="mt-2 hidden max-w-3xl text-sm text-gray-500 sm:block">{{ t('user.subtitle') }}</p>
         </div>
         <ElButton
-          :loading="loading"
+          class="shrink-0" :loading="loading" :disabled="busy"
           @click="loadProviders"
         >
           {{ t('user.refresh') }}
         </ElButton>
       </div>
 
-      <div data-testid="user-page-grid" class="grid min-w-0 gap-6 xl:grid-cols-[320px_minmax(0,1fr)]">
-        <div data-testid="user-summary-column" class="order-2 min-w-0 space-y-6 xl:order-1">
+      <div data-testid="user-page-grid" class="grid min-w-0 gap-6 xl:grid-cols-[minmax(0,1fr)_300px]">
+        <div data-testid="user-summary-column" class="order-2 min-w-0 space-y-6">
+          <section data-testid="setup-summary" class="setup-summary rounded-lg border border-gray-200 bg-white p-5">
+            <h2 class="text-sm font-semibold text-gray-900">{{ t('onboarding.current') }}</h2>
+            <dl class="mt-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-3 text-sm text-slate-500">
+              <dt>{{ t('onboarding.source') }}</dt><dd>{{ selectedProvider?.display_name || '—' }}</dd>
+              <dt>{{ t('user.group') }}</dt><dd>{{ selectedGroup?.group_name || '—' }}</dd>
+              <dt>{{ t('user.apiKeyTitle') }}</dt><dd>{{ keyStatus }}</dd>
+              <dt>{{ t('user.testTitle') }}</dt>
+              <dd :class="providerTestResult && (providerTestResult.success ? 'text-emerald-700' : 'text-red-700')">{{ testStatus }}</dd>
+              <dt>{{ t('onboarding.local') }}</dt><dd>{{ localStatus }}</dd>
+            </dl>
+            <p class="mt-4 border-t border-slate-100 pt-3 text-xs leading-5 text-slate-500">{{ t('onboarding.localNote') }}</p>
+          </section>
+
           <section class="rounded-lg border border-gray-200 bg-white p-5">
             <h2 class="text-sm font-semibold uppercase tracking-wide text-gray-900">{{ t('user.accountTitle') }}</h2>
             <dl class="mt-4 space-y-3 text-sm">
@@ -552,171 +623,188 @@ onBeforeUnmount(() => {
               <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4"><dt class="text-gray-500">{{ t('user.authSource') }}</dt><dd class="break-all font-medium text-gray-900">{{ authSourceLabel(auth.user?.auth_source, t) }}</dd></div>
             </dl>
           </section>
+        </div>
 
-          <section class="rounded-lg border border-gray-200 bg-white p-5">
-            <div class="flex items-center justify-between">
-              <h2 class="text-sm font-semibold uppercase tracking-wide text-gray-900">{{ t('user.aiAccessTitle') }}</h2>
-              <span v-if="loading" class="text-xs text-gray-400">{{ t('user.loading') }}</span>
+        <div data-testid="user-onboarding-column" class="order-1 min-w-0 space-y-6">
+          <section ref="onboardingFlowElement" data-testid="primary-onboarding-flow" class="setup-flow scroll-mt-16 rounded-lg border border-gray-200 bg-white px-3 pb-4 shadow-sm sm:px-5">
+            <h2 class="sr-only">{{ t('user.setupFlowTitle') }}</h2>
+            <nav data-testid="onboarding-steps" :aria-label="t('user.setupFlowTitle')" class="grid grid-cols-3 border-b border-slate-200">
+              <ElButton
+                v-for="item in steps" :key="item.step"
+                :data-testid="`onboarding-step-button-${item.step}`"
+                :data-complete="item.done"
+                :aria-current="onboardingVisibleStep === item.step ? 'step' : undefined"
+                :disabled="navigationLocked || (item.step > 0 && !ready)"
+                :class="onboardingVisibleStep === item.step ? '!border-b-blue-500 !bg-blue-50 !text-blue-700' : '!border-transparent'"
+                class="!m-0 !h-auto min-h-16 min-w-0 !whitespace-normal !rounded-none !border-b-2 !px-1 !py-3"
+                text
+                @click="goToStep(item.step)"
+              >
+                <span class="flex min-w-0 flex-col items-center gap-1 sm:flex-row sm:gap-2">
+                  <span
+                    class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs"
+                    :class="onboardingVisibleStep === item.step ? 'border-blue-600 bg-blue-600 text-white' : item.done ? 'border-emerald-100 bg-emerald-50 text-emerald-700' : 'border-slate-300'"
+                  >
+                    <ElIcon v-if="item.done"><Check /></ElIcon><template v-else>{{ item.step + 1 }}</template>
+                  </span>
+                  <span class="min-w-0 break-words text-xs leading-5 sm:text-left sm:text-sm">
+                    <span class="block font-semibold">{{ item.title }}</span>
+                    <span class="block text-xs font-normal leading-4 text-slate-500">{{ item.status }}</span>
+                  </span>
+                </span>
+              </ElButton>
+            </nav>
+            <div ref="taskHeader" tabindex="-1" data-testid="onboarding-step-header"
+              class="flex flex-col gap-3 border-b border-slate-100 py-4 outline-none xl:flex-row xl:items-center xl:justify-between">
+              <div data-testid="onboarding-step-copy" aria-live="polite" class="min-w-0 [overflow-wrap:anywhere]">
+                <div class="text-xs text-slate-500">{{ t('onboarding.accessStatus', { index: onboardingVisibleStep + 1 }) }}</div>
+                <h3 class="mt-1 text-lg font-semibold" :class="onboardingVisibleStep === 1 && providerTestResult ? providerTestResult.success ? 'text-emerald-700' : 'text-red-700' : 'text-slate-900'">
+                  {{ task.title }}
+                </h3>
+                <p class="mt-1 text-sm text-slate-600">{{ task.help }}</p>
+                <ElAlert
+                  v-if="onboardingVisibleStep === 1 && providerTestResult"
+                  class="mt-2 min-w-0 max-w-full" :type="providerTestResult.success ? 'success' : 'error'" :closable="false"
+                >
+                  <template #title>
+                    <div data-testid="user-provider-test-message" class="max-h-64 overflow-y-auto break-all whitespace-pre-wrap">
+                      {{ providerTestResult.message }}
+                    </div>
+                  </template>
+                </ElAlert>
+              </div>
+              <div v-if="selectedGroup" class="setup-actions flex w-full min-w-0 flex-col items-center xl:w-auto xl:max-w-[52%] xl:shrink-0">
+                <ElButton
+                  v-if="onboardingVisibleStep === 0" data-testid="primary-onboarding-action"
+                  class="w-full xl:w-auto" type="primary"
+                  :loading="credentialMutationLoading" :disabled="busy || !selectedGroupUsable"
+                  @click="handlePrimaryOnboardingAction"
+                >
+                  {{ credentialMutationLoading ? t('user.creatingKey') : primaryOnboardingActionLabel }}
+                </ElButton>
+                <template v-else-if="onboardingVisibleStep === 1">
+                  <ElButton v-if="providerTestResult?.success" class="w-full xl:w-auto" type="primary"
+                    data-testid="onboarding-next-configuration" :disabled="busy" @click="goToStep(2)">
+                    {{ t('user.nextConfigureTools') }}
+                  </ElButton>
+                  <ElButton
+                    data-testid="user-provider-test-run" class="!ml-0 w-full xl:w-auto"
+                    :type="providerTestResult?.success ? 'default' : 'primary'" :text="!!providerTestResult?.success"
+                    :loading="providerTestLoading" :disabled="busy || !canTestProvider || providerModelsLoading"
+                    @click="handleTestProvider"
+                  >
+                    {{ providerTestLoading ? t('user.testing') : connectionTestActionLabel }}
+                  </ElButton>
+                </template>
+                <template v-else>
+                  <ElButton v-if="confirmed" type="primary" :disabled="busy" @click="goToStep(0)">
+                    {{ t('onboarding.again') }}
+                  </ElButton>
+                  <ElButton v-else-if="prepared" type="primary" data-testid="confirm-local-setup" :disabled="busy"
+                    @click="confirmed = true">
+                    {{ t('onboarding.ack') }}
+                  </ElButton>
+                  <ElButton v-else-if="manual && remaining" type="primary" data-testid="copy-next-snippet"
+                    :disabled="busy" :loading="copying" @click="copyManualConfigSnippet(remaining)">
+                    {{ t('onboarding.copyNext', { index: files.indexOf(remaining) + 1, count: files.length }) }}
+                  </ElButton>
+                  <ElButton v-else-if="!manual && clientCcSwitchImports.length === 1" type="primary"
+                    data-testid="start-client-import" :disabled="busy || providerModelsLoading"
+                    @click="importKey = clientCcSwitchImports[0]!.key">
+                    {{ clientCcSwitchImports[0]!.label }}
+                  </ElButton>
+                  <ElButton v-else-if="clientSnippets.length || clientCcSwitchImports.length" type="primary"
+                    :disabled="busy" @click="openGuide">{{ t('onboarding.guide') }}</ElButton>
+                  <ElButton text class="!ml-0" :disabled="busy" @click="goToStep(1)">{{ t('onboarding.back') }}</ElButton>
+                </template>
+                <ElButton v-if="ready && onboardingVisibleStep < 2 && !providerTestResult?.success"
+                  text class="!ml-0" data-testid="skip-connection-test" :disabled="busy" @click="goToStep(2)">
+                  {{ t('onboarding.skip') }}
+                </ElButton>
+              </div>
             </div>
-            <div class="mt-3 rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-600">
-              <span class="font-medium text-slate-900">{{ readyAccessGroupCount }}</span>
-              /
-              <span>{{ totalAccessGroupCount }}</span>
-              {{ t('user.readyToUse') }}
+            <div v-if="onboardingVisibleStep === 1 && providerTestResult && (providerTestResult.response || providerTestResult.relay_client_request_id)" class="mt-3 space-y-2">
+              <div v-if="providerTestResult.response" class="break-all rounded-md bg-gray-50 p-3 text-sm text-gray-700">
+                {{ providerTestResult.response }}
+              </div>
+              <p v-if="providerTestResult.relay_client_request_id" data-testid="user-provider-test-relay-id" class="break-all text-xs text-gray-600">
+                {{ t('user.relayCorrelationId') }} <code>{{ providerTestResult.relay_client_request_id }}</code>
+              </p>
             </div>
             <ElAlert v-if="selectedMessage" class="mt-3" type="info" :closable="false" :title="selectedMessage" />
             <ElAlert v-if="error" class="mt-3" type="error" :closable="false" :title="error" />
-            <ElRadioGroup
-              :model-value="selectedProviderId ?? undefined"
-              class="mt-4 flex w-full flex-col gap-3"
-            >
-              <ElRadio
-                v-for="provider in providers"
-                :key="provider.id"
-                :data-testid="`provider-${provider.id}`"
-                border
-                class="!mx-0 !h-auto w-full !items-start !p-4"
-                :value="provider.id"
-                @click="selectProvider(provider.id)"
-              >
-                <div class="flex min-w-0 items-start gap-3 whitespace-normal">
-                  <div class="min-w-0 flex-1">
-                    <div class="break-words font-medium">{{ provider.display_name }}</div>
-                    <div class="break-words text-xs text-gray-500">{{ provider.name }}</div>
-                  </div>
-                  <ElTag
-                    v-if="provider.is_primary"
-                    :data-testid="`provider-primary-tag-${provider.id}`"
-                    class="shrink-0"
-                    type="info"
-                    size="small"
-                  >
-                    {{ t('user.primary') }}
-                  </ElTag>
-                </div>
-              </ElRadio>
-            </ElRadioGroup>
-          </section>
-        </div>
-
-        <div data-testid="user-onboarding-column" class="order-1 min-w-0 space-y-6 xl:order-2">
-          <section ref="onboardingFlowElement" data-testid="primary-onboarding-flow" class="rounded-lg border border-gray-200 bg-white p-5 shadow-sm">
-            <div class="border-b border-gray-100 pb-4">
-              <h2 class="text-lg font-semibold text-gray-900">{{ t('user.setupFlowTitle') }}</h2>
-              <p class="mt-2 text-sm text-gray-600">{{ t('user.primaryFlowHelp') }}</p>
+            <div v-if="onboardingVisibleStep > 0" class="mt-3 flex flex-wrap items-center gap-x-3 text-sm text-slate-600">
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ selectedProvider?.display_name }} · {{ selectedGroup?.group_name }} · {{ selectedGroup?.platform }}</span>
+              <ElButton data-testid="change-access-group" type="primary" link :disabled="navigationLocked" @click="goToStep(0)">
+                {{ t('onboarding.change') }}
+              </ElButton>
             </div>
 
             <div class="mt-4">
-              <ElSteps
-                data-testid="onboarding-steps"
-                :data-direction="horizontalSteps ? 'horizontal' : 'vertical'"
-                :active="onboardingVisibleStep"
-                :simple="horizontalSteps"
-                :direction="horizontalSteps ? 'horizontal' : 'vertical'"
-                :class="horizontalSteps ? 'w-full' : 'h-44'"
-              >
-                <ElStep data-testid="onboarding-step-trigger-0" class="cursor-pointer" @click="selectOnboardingStep(0)">
-                  <template #title>
-                    <ElButton
-                      data-testid="onboarding-step-button-0"
-                      class="!h-auto min-h-11 !whitespace-normal !p-0 text-left"
-                      link
-                    >
-                      {{ t('user.accessTitle') }}
-                    </ElButton>
-                  </template>
-                </ElStep>
-                <ElStep
-                  data-testid="onboarding-step-trigger-1"
-                  :class="onboardingReachableStep >= 1 ? 'cursor-pointer' : 'cursor-not-allowed'"
-                  @click="selectOnboardingStep(1)"
+              <section v-if="onboardingVisibleStep === 0" data-testid="onboarding-step-0">
+                <h3 class="text-sm font-medium text-gray-900">{{ t('onboarding.source') }}</h3>
+                <ElRadioGroup
+                  :model-value="selectedProviderId ?? undefined"
+                  :aria-label="t('onboarding.source')" :disabled="navigationLocked"
+                  class="mt-2 !grid w-full gap-2 sm:grid-cols-2"
+                  @update:model-value="value => selectProvider(Number(value))"
                 >
-                  <template #title>
-                    <ElButton
-                      data-testid="onboarding-step-button-1"
-                      class="!h-auto min-h-11 !whitespace-normal !p-0 text-left"
-                      link
-                      :disabled="onboardingReachableStep < 1"
-                    >
-                      {{ t('user.apiKeyStepTitle') }}
-                    </ElButton>
-                  </template>
-                </ElStep>
-                <ElStep
-                  data-testid="onboarding-step-trigger-2"
-                  :class="onboardingReachableStep >= 2 ? 'cursor-pointer' : 'cursor-not-allowed'"
-                  @click="selectOnboardingStep(2)"
-                >
-                  <template #title>
-                    <ElButton
-                      data-testid="onboarding-step-button-2"
-                      class="!h-auto min-h-11 !whitespace-normal !p-0 text-left"
-                      link
-                      :disabled="onboardingReachableStep < 2"
-                    >
-                      {{ t('user.configurationMethodsTitle') }}
-                    </ElButton>
-                  </template>
-                </ElStep>
-              </ElSteps>
-            </div>
-
-            <div class="mt-5">
-              <section v-if="onboardingVisibleStep === 0" data-testid="onboarding-step-0" class="py-1">
-                <div data-testid="onboarding-step-header" class="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
-                  <div data-testid="onboarding-step-copy" class="min-w-0">
-                    <h3 class="text-base font-semibold text-gray-900">{{ t('user.accessTitle') }}</h3>
-                    <p class="mt-1 text-sm text-gray-600">{{ t('user.accessGroupHelp') }}</p>
-                    <p v-if="selectedProvider" class="mt-2 text-sm text-gray-500">{{ selectedProvider.base_url }}</p>
-                  </div>
-                  <ElButton
-                    v-if="selectedGroup"
-                    data-testid="primary-onboarding-action"
-                    class="w-full xl:w-auto xl:shrink-0"
-                    type="primary"
-                    :loading="credentialMutationLoading"
-                    :disabled="credentialMutationLoading || !selectedGroupUsable"
-                    @click="handlePrimaryOnboardingAction"
+                  <ElRadio
+                    v-for="provider in providers"
+                    :key="provider.id"
+                    :data-testid="`provider-${provider.id}`"
+                    border
+                    class="!m-0 !h-auto min-w-0 !p-3"
+                    :value="provider.id"
+                    @click="selectProvider(provider.id)"
                   >
-                    {{ credentialMutationLoading ? t('user.creatingKey') : primaryOnboardingActionLabel }}
-                  </ElButton>
-                </div>
+                    <div class="flex min-w-0 flex-wrap items-center gap-2 whitespace-normal [overflow-wrap:anywhere]">
+                      <div class="min-w-0">
+                        <div class="break-words font-medium">{{ provider.display_name }}</div>
+                        <div class="break-words text-xs text-gray-500">{{ provider.name }}</div>
+                      </div>
+                      <ElTag
+                        v-if="provider.is_primary"
+                        :data-testid="`provider-primary-tag-${provider.id}`"
+                        class="shrink-0"
+                        type="info"
+                        size="small"
+                      >
+                        {{ t('user.primary') }}
+                      </ElTag>
+                    </div>
+                  </ElRadio>
+                </ElRadioGroup>
+                <p v-if="selectedProvider" class="mt-2 break-all text-xs text-slate-500">{{ selectedProvider.base_url }}</p>
 
                 <div v-if="selectedProvider" class="mt-4 space-y-4">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-sm font-medium text-gray-900">{{ t('user.aiAccessTitle') }}</h3>
+                    <span class="text-xs text-slate-500">{{ readyAccessGroupCount }} / {{ totalAccessGroupCount }} {{ t('user.readyToUse') }}</span>
+                  </div>
                   <ElRadioGroup
-                    :model-value="selectedGroupId ?? undefined"
-                    class="flex max-w-full flex-wrap gap-2"
-                    fill="var(--el-color-primary-light-9)"
-                    text-color="var(--el-color-primary)"
+                    :model-value="selectedGroupId ?? undefined" :aria-label="t('user.group')" :disabled="navigationLocked"
+                    class="!grid w-full gap-2 sm:grid-cols-2"
+                    @update:model-value="value => selectGroup(String(value))"
                   >
-                    <ElRadioButton
-                      v-for="group in selectedProvider.groups"
-                      :key="group.group_id"
+                    <ElRadio
+                      v-for="group in selectedProvider.groups" :key="group.group_id"
                       :data-testid="`group-${group.group_id}`"
                       :data-selected="selectedGroupId === group.group_id"
                       :data-availability="groupAvailability(group)"
-                      :value="group.group_id"
+                      :value="group.group_id" border
+                      class="!m-0 !h-auto min-w-0 !p-3" :class="selectedGroupId === group.group_id && 'bg-blue-50'"
                       @click="selectGroup(group.group_id)"
                     >
-                      <span class="inline-flex items-center gap-2">
-                        <span
-                          :data-testid="`group-indicator-${group.group_id}`"
-                          :data-selected="selectedGroupId === group.group_id"
-                          class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border"
-                          aria-hidden="true"
-                        >
-                          <span v-if="selectedGroupId === group.group_id" class="h-2.5 w-2.5 rounded-full bg-gray-900" />
-                        </span>
-                        <span :class="groupAvailability(group) === 'inactive' ? 'text-gray-400' : ''">{{ group.group_name }}</span>
-                        <span
-                          v-if="groupAvailability(group) === 'inactive'"
-                          :data-testid="`group-paused-badge-${group.group_id}`"
-                          class="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs text-amber-800"
-                        >
+                      <span class="block whitespace-normal font-medium leading-5 [overflow-wrap:anywhere]">{{ group.group_name }}</span>
+                      <span class="mt-1 flex flex-wrap gap-x-2 whitespace-normal text-xs leading-5 text-slate-500">
+                        <span>{{ group.platform }}</span>
+                        <span v-if="!isGroupAvailable(group)" :data-testid="`group-paused-badge-${group.group_id}`" class="text-amber-700">
                           {{ t('user.groupPausedBadge') }}
                         </span>
+                        <span v-else :class="group.credential.key && 'text-emerald-700'">{{ credentialStatusLabel(group.credential.state) }}</span>
                       </span>
-                    </ElRadioButton>
+                    </ElRadio>
                   </ElRadioGroup>
 
                   <div
@@ -743,110 +831,14 @@ onBeforeUnmount(() => {
               </section>
 
               <section v-else-if="onboardingVisibleStep === 1" data-testid="onboarding-step-1" class="py-1">
-                <div class="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
-                  <div class="min-w-0">
-                    <h3 class="text-base font-semibold text-gray-900">{{ t('user.apiKeyStepTitle') }}</h3>
-                    <p class="mt-1 text-sm text-gray-600">{{ t('user.apiKeyStageHelp') }}</p>
-                  </div>
-                  <div v-if="selectedKeyValue" class="flex w-full flex-col gap-2 xl:w-auto xl:shrink-0 xl:flex-row">
-                    <ElButton
-                      data-testid="user-provider-test-run"
-                      class="!ml-0 w-full xl:w-auto"
-                      :type="providerTestResult?.success ? undefined : 'primary'"
-                      :loading="providerTestLoading"
-                      :disabled="providerTestLoading || !canTestProvider"
-                      @click="handleTestProvider"
-                    >
-                      {{ providerTestLoading ? t('user.testing') : connectionTestActionLabel }}
-                    </ElButton>
-                    <ElButton
-                      v-if="providerTestResult?.success"
-                      data-testid="onboarding-next-configuration"
-                      class="!ml-0 w-full xl:w-auto"
-                      type="primary"
-                      @click="selectOnboardingStep(2)"
-                    >
-                      {{ t('user.nextConfigureTools') }}
-                    </ElButton>
-                  </div>
-                </div>
-
                 <div v-if="selectedGroup" class="mt-4 space-y-4">
-                  <div class="rounded-md border border-dashed border-gray-300 p-4">
-                    <div class="text-xs uppercase tracking-wide text-gray-400">{{ t('user.apiKeyTitle') }}</div>
-                    <div class="mt-2 break-all rounded-md bg-gray-950 px-3 py-2 font-mono text-sm text-green-300">
-                      {{ displayedSecret || '••••••••••••••••' }}
-                    </div>
-                    <div class="mt-3 flex flex-wrap gap-2">
-                      <ElButton
-                        v-if="selectedGroup.credential.state === 'missing'"
-                        data-testid="create-key"
-                        type="primary"
-                        :loading="credentialMutationLoading"
-                        :disabled="credentialMutationLoading"
-                        @click="handleCreateKey"
-                      >
-                        {{ credentialMutationLoading ? t('user.creatingKey') : t('user.createKey') }}
-                      </ElButton>
-                      <ElButton
-                        v-if="selectedGroup.credential.state === 'existing_hidden'"
-                        data-testid="regenerate-key"
-                        type="warning"
-                        plain
-                        :loading="credentialMutationLoading"
-                        :disabled="credentialMutationLoading"
-                        @click="requestSecretAction('regenerate')"
-                      >
-                        {{ credentialMutationLoading ? t('user.regenerating') : t('user.regenerate') }}
-                      </ElButton>
-                      <ElButton
-                        v-if="canReveal"
-                        data-testid="reveal-key"
-                        @click="isSecretRevealed ? hideSelectedKey() : requestSecretAction('reveal')"
-                      >
-                        {{ isSecretRevealed ? t('user.hide') : t('user.reveal') }}
-                      </ElButton>
-                      <ElButton
-                        v-if="canReveal"
-                        data-testid="copy-key"
-                        @click="requestSecretAction('copy')"
-                      >
-                        {{ t('user.copy') }}
-                      </ElButton>
-                    </div>
-                    <div v-if="secretConfirmAction" class="mt-3">
-                      <ElAlert
-                        type="warning"
-                        :closable="false"
-                        show-icon
-                        :title="secretConfirmTitle(secretConfirmAction)"
-                        :description="t('user.secretRiskText')"
-                      />
-                      <div class="mt-3 flex flex-wrap gap-2">
-                        <ElButton
-                          data-testid="confirm-secret-action"
-                          type="warning"
-                          :disabled="credentialMutationLoading"
-                          @click="confirmSecretAction"
-                        >
-                          {{ t('user.confirmAction') }}
-                        </ElButton>
-                        <ElButton
-                          @click="secretConfirmAction = null"
-                        >
-                          {{ t('user.cancel') }}
-                        </ElButton>
-                      </div>
-                    </div>
-                  </div>
-
                   <div class="rounded-md border border-gray-200 p-4">
                     <div class="font-medium text-gray-900">{{ t('user.testTitle') }}</div>
                     <p class="mt-1 text-xs text-gray-500">
                       {{ t('user.testHelp') }}
                     </p>
-                    <div class="mt-3 grid gap-3 sm:grid-cols-3">
-                      <div>
+                    <div class="mt-3 grid min-w-0 gap-3 sm:grid-cols-3">
+                      <div class="hidden sm:block">
                         <label class="block text-xs font-medium uppercase tracking-wide text-gray-500">{{ t('user.platform') }}</label>
                         <ElInput
                           :value="selectedGroup.platform"
@@ -903,29 +895,39 @@ onBeforeUnmount(() => {
                         <p v-else-if="providerModelsMessage" class="mt-1 text-xs text-gray-500">{{ providerModelsMessage }}</p>
                       </div>
                     </div>
-                    <div class="mt-3 flex flex-wrap items-center gap-3">
-                      <ElAlert
-                        v-if="providerTestResult"
-                        class="min-w-0 max-w-full"
-                        :type="providerTestResult.success ? 'success' : 'error'"
-                        :closable="false"
+                  </div>
+                  <div class="rounded-md border border-dashed border-gray-300 p-4">
+                    <div class="text-xs uppercase tracking-wide text-gray-400">{{ t('user.apiKeyTitle') }}</div>
+                    <div class="mt-2 break-all rounded-md bg-gray-950 px-3 py-2 font-mono text-sm text-green-300">
+                      {{ displayedSecret || '••••••••••••••••' }}
+                    </div>
+                    <div class="mt-3 flex flex-wrap gap-2">
+                      <ElButton
+                        v-if="selectedGroup.credential.state === 'existing_hidden'"
+                        data-testid="regenerate-key"
+                        type="warning"
+                        plain
+                        :loading="credentialMutationLoading"
+                        :disabled="busy"
+                        @click="requestSecretAction('regenerate')"
                       >
-                        <template #title>
-                          <div
-                            data-testid="user-provider-test-message"
-                            :class="providerTestResult.success ? '' : 'max-h-64 overflow-y-auto break-all whitespace-pre-wrap'"
-                          >
-                            {{ providerTestResult.message }}
-                          </div>
-                        </template>
-                      </ElAlert>
+                        {{ credentialMutationLoading ? t('user.regenerating') : t('user.regenerate') }}
+                      </ElButton>
+                      <ElButton
+                        v-if="canReveal"
+                        data-testid="reveal-key" :disabled="busy && !isSecretRevealed"
+                        @click="isSecretRevealed ? setKeyRevealed(false) : requestSecretAction('reveal')"
+                      >
+                        {{ isSecretRevealed ? t('user.hide') : t('user.reveal') }}
+                      </ElButton>
+                      <ElButton
+                        v-if="canReveal"
+                        data-testid="copy-key" :disabled="busy"
+                        @click="requestSecretAction('copy')"
+                      >
+                        {{ t('user.copy') }}
+                      </ElButton>
                     </div>
-                    <div v-if="providerTestResult?.response" class="mt-3 rounded-md bg-gray-50 p-3 text-sm text-gray-700">
-                      {{ providerTestResult.response }}
-                    </div>
-                    <p v-if="providerTestResult?.relay_client_request_id" data-testid="user-provider-test-relay-id" class="mt-2 break-all text-xs text-gray-600">
-                      {{ t('user.relayCorrelationId') }} <code>{{ providerTestResult.relay_client_request_id }}</code>
-                    </p>
                   </div>
                 </div>
                 <div v-else class="mt-4 rounded-md border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
@@ -935,15 +937,12 @@ onBeforeUnmount(() => {
 
               <section
                 v-else-if="onboardingVisibleStep === 2 && showConfigurationMethods"
-                data-testid="configuration-methods"
-                class="py-1"
+                ref="guide" tabindex="-1" data-testid="configuration-methods"
+                class="scroll-mt-16 py-1 outline-none"
               >
-                <h3 class="text-base font-semibold text-gray-900">{{ t('user.configurationMethodsTitle') }}</h3>
-                <p class="mt-1 text-sm text-gray-600">{{ t('user.configurationMethodsHelp') }}</p>
-
-                <div v-if="showClientSelector" class="mt-4">
+                <div v-if="showClientSelector">
                   <div class="text-sm font-medium text-gray-900">{{ t('user.selectClientTitle') }}</div>
-                  <ElRadioGroup v-model="selectedClient" class="mt-2">
+                  <ElRadioGroup v-model="selectedClient" class="mt-2" :aria-label="t('user.selectClientTitle')" :disabled="busy">
                     <ElRadioButton
                       v-for="client in availableClients"
                       :key="client"
@@ -957,14 +956,17 @@ onBeforeUnmount(() => {
 
                 <ElRadioGroup
                   :model-value="selectedConfigMethod ?? undefined"
+                  :aria-label="t('user.configurationMethodsTitle')"
+                  :disabled="busy"
                   class="mt-4 !grid w-full !items-stretch gap-3 lg:grid-cols-3"
+                  @update:model-value="value => { if (value === 'manual' || value === 'ccswitch') setConfigMethod(value) }"
                 >
                   <ElRadio
                     data-testid="config-method-manual"
                     border
                     class="!mx-0 !h-full w-full !items-start !p-4"
                     value="manual"
-                    @click="setConfigMethod('manual')"
+                    @click="!busy && setConfigMethod('manual')"
                   >
                     <div class="whitespace-normal">
                       <div class="font-medium text-gray-900">{{ t('user.manualConfigMethodTitle') }}</div>
@@ -978,7 +980,7 @@ onBeforeUnmount(() => {
                     border
                     class="!mx-0 !h-full w-full !items-start !p-4"
                     value="ccswitch"
-                    @click="setConfigMethod('ccswitch')"
+                    @click="!busy && setConfigMethod('ccswitch')"
                   >
                     <div class="whitespace-normal">
                       <div class="flex flex-wrap items-center gap-2">
@@ -1030,18 +1032,28 @@ onBeforeUnmount(() => {
                     >
                       <div class="flex flex-wrap items-start justify-between gap-3">
                         <div class="min-w-0">
-                          <div class="font-medium text-slate-900">{{ manualConfigSnippetTitle(snippet) }}</div>
+                          <div class="font-medium text-slate-900">
+                            {{ manualConfigSnippetTitle(snippet) }}
+                            <span v-if="copied.has(snippet.key)" class="ml-2 text-xs text-emerald-700">{{ t('onboarding.afterCopy') }}</span>
+                          </div>
                           <div v-if="snippet.path" class="mt-1 break-all font-mono text-xs text-slate-500">{{ snippet.path }}</div>
                         </div>
                         <ElButton
                           v-if="snippet.render !== 'steps' && snippet.render !== 'link'"
-                          class="shrink-0"
+                          :data-testid="`preview-${snippet.key}`" class="ml-auto shrink-0" text :aria-expanded="visibleFile === snippet.key"
+                          @click="expanded = visibleFile === snippet.key ? '' : snippet.key"
+                        >
+                          {{ visibleFile === snippet.key ? t('onboarding.collapse') : t('onboarding.expand') }}
+                        </ElButton>
+                        <ElButton
+                          v-if="snippet.render !== 'steps' && snippet.render !== 'link'" :disabled="busy"
+                          class="!ml-0 shrink-0"
                           link
                           type="primary"
                           :data-testid="`manual-config-copy-${snippet.key}`"
                           @click="copyManualConfigSnippet(snippet)"
                         >
-                          {{ manualConfigCopyLabel(snippet) }}
+                          {{ t('user.copyConfigSnippet') }}
                         </ElButton>
                       </div>
                       <p v-if="snippet.render === 'link'" class="mt-2 break-all text-sm">
@@ -1088,30 +1100,7 @@ onBeforeUnmount(() => {
                           </div>
                         </li>
                       </ol>
-                      <pre v-else class="mt-3 overflow-x-auto rounded-md bg-gray-950 px-3 py-2 text-xs text-green-300">{{ snippet.body }}</pre>
-                    </div>
-                    <div v-if="pendingManualConfigSnippet">
-                      <ElAlert
-                        type="warning"
-                        :closable="false"
-                        show-icon
-                        :title="t('user.confirmCopyConfigSnippet')"
-                        :description="t('user.secretRiskText')"
-                      />
-                      <div class="mt-3 flex flex-wrap gap-2">
-                        <ElButton
-                          data-testid="confirm-manual-config-copy"
-                          type="warning"
-                          @click="confirmManualConfigCopy"
-                        >
-                          {{ t('user.confirmAction') }}
-                        </ElButton>
-                        <ElButton
-                          @click="manualConfigConfirmKey = ''"
-                        >
-                          {{ t('user.cancel') }}
-                        </ElButton>
-                      </div>
+                      <pre v-else-if="visibleFile === snippet.key" class="mt-3 overflow-x-auto rounded-md bg-gray-950 px-3 py-2 text-xs text-green-300">{{ snippet.body }}</pre>
                     </div>
                     <div
                       v-if="manualConfigNoticeLines.length > 0"
@@ -1148,9 +1137,8 @@ onBeforeUnmount(() => {
                       v-for="item in clientCcSwitchImports"
                       :key="item.key"
                       :data-testid="`ccswitch-import-${item.key}`"
-                      tag="a"
-                      :href="item.href"
-                      type="primary"
+                      :disabled="busy || providerModelsLoading"
+                      @click="importKey = item.key"
                     >
                       {{ item.label }}
                     </ElButton>
@@ -1171,21 +1159,22 @@ onBeforeUnmount(() => {
                   <p class="mt-3 text-xs text-gray-500" data-testid="ccswitch-fallback">
                     {{ t('user.ccSwitchFallback') }}
                   </p>
-                  <ol
-                    v-if="!selectedIsAgentGroup"
-                    class="mt-3 list-decimal space-y-1 pl-5 text-sm text-gray-600"
-                    data-testid="ccswitch-steps"
-                  >
-                    <li>{{ t('user.ccSwitchStep1') }}</li>
-                    <li>{{ t('user.ccSwitchStep2') }}</li>
-                  </ol>
-                  <p
-                    v-if="!selectedIsAgentGroup"
-                    class="mt-2 pl-5 text-xs text-gray-500"
-                    data-testid="ccswitch-codex-warning-hint"
-                  >
-                    {{ t('user.ccSwitchCodexWarningHint') }}
-                  </p>
+                  <details v-if="!selectedIsAgentGroup" class="mt-3">
+                    <summary class="cursor-pointer text-sm text-blue-700">{{ t('onboarding.howTo') }}</summary>
+                    <ol
+                      class="mt-3 list-decimal space-y-1 pl-5 text-sm text-gray-600"
+                      data-testid="ccswitch-steps"
+                    >
+                      <li>{{ t('user.ccSwitchStep1') }}</li>
+                      <li>{{ t('user.ccSwitchStep2') }}</li>
+                    </ol>
+                    <p
+                      class="mt-2 pl-5 text-xs text-gray-500"
+                      data-testid="ccswitch-codex-warning-hint"
+                    >
+                      {{ t('user.ccSwitchCodexWarningHint') }}
+                    </p>
+                  </details>
                   <p
                     v-if="!selectedIsAgentGroup && ccSwitchGuide"
                     class="mt-3 text-sm"
@@ -1215,11 +1204,51 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <ReportingReadinessGuide
-        v-if="reportingCapabilities?.setup_available"
-        variant="full"
-        :readiness-available="reportingCapabilities.readiness_available"
-      />
+      <ElDialog :model-value="!!reviewTitle" :title="reviewTitle" append-to-body align-center destroy-on-close
+        width="min(29rem, calc(100vw - 2rem))" :close-on-click-modal="false" @close="clearPendingViewActions" @closed="restoreReviewFocus">
+        <div v-if="reviewTitle" data-testid="setup-action-review" class="space-y-3 text-sm [overflow-wrap:anywhere]">
+          <strong class="text-slate-900">{{ selectedProvider?.display_name }} · {{ selectedGroup?.group_name }}</strong>
+          <p v-if="pendingManualConfigSnippet">{{ manualConfigSnippetTitle(pendingManualConfigSnippet) }} · {{ pendingManualConfigSnippet.path }}</p>
+          <template v-if="importTarget">
+            <p>{{ importTarget.label }} · CC Switch</p>
+            <p>{{ t('onboarding.testModel') }} · {{ providerTestModel || '—' }} · {{ testStatus }}</p>
+          </template>
+          <ElAlert type="warning" :closable="false" show-icon
+            :title="importTarget ? t('onboarding.reviewWarning') : secretConfirmAction === 'regenerate' ? t('onboarding.revoke') : t('user.secretRiskText')" />
+        </div>
+        <template #footer>
+          <div v-if="reviewTitle" class="flex flex-wrap justify-end gap-2">
+            <ElButton data-testid="cancel-setup-action" @click="clearPendingViewActions">{{ t('user.cancel') }}</ElButton>
+            <ElButton v-if="importTarget" tag="a" :href="importTarget.href" data-testid="confirm-client-import"
+              type="primary" @click="confirmImport">{{ t('onboarding.open') }}</ElButton>
+            <ElButton v-else-if="pendingManualConfigSnippet" type="primary" data-testid="confirm-manual-config-copy"
+              :disabled="busy" @click="copyManualConfigSnippet(pendingManualConfigSnippet, true)">{{ t('user.copyConfigSnippet') }}</ElButton>
+            <ElButton v-else data-testid="confirm-secret-action" :type="secretConfirmAction === 'regenerate' ? 'danger' : 'primary'"
+              :disabled="busy" @click="confirmSecretAction">
+              {{ secretConfirmAction === 'regenerate' ? t('user.regenerate') : secretConfirmAction === 'copy' ? t('user.copy') : t('user.reveal') }}
+            </ElButton>
+          </div>
+        </template>
+      </ElDialog>
     </div>
   </AppLayout>
 </template>
+
+<style scoped>
+.setup-summary dd {
+  text-align: right;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.setup-flow .el-button {
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+  line-height: 1.4;
+}
+@media (max-width: 767px) {
+  .setup-flow .el-button { min-height: 44px; }
+  .setup-actions .el-button--primary { width: 100%; }
+}
+</style>

@@ -2,6 +2,7 @@ package adminsubscription
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,17 +50,25 @@ func (e *TooManyTargetsError) Error() string {
 	return fmt.Sprintf("subscription batch targets too many; maximum is %d users", e.Max)
 }
 
+var ErrReviewChanged = errors.New("subscription targets or settings changed; review them again")
+
+type JobPreview struct {
+	Targets  []TargetSnapshot `json:"targets"`
+	Revision string           `json:"revision"`
+}
+
 type StartJobRequest struct {
-	Scope        string
-	UserIDs      []int
-	FilterQuery  string
-	DepartmentID string
-	AccessStatus string
-	Operation    string
-	ProviderID   int
-	GroupID      string
-	ValidityDays int
-	Days         int
+	ReviewedRevision *string `json:"-"`
+	Scope            string
+	UserIDs          []int
+	FilterQuery      string
+	DepartmentID     string
+	AccessStatus     string
+	Operation        string
+	ProviderID       int
+	GroupID          string
+	ValidityDays     int
+	Days             int
 }
 
 type ResultRow struct {
@@ -126,7 +135,17 @@ func NewService(client *ent.Client, resolvers ...CurrentFilterTargetResolver) *S
 	}
 }
 
-func (s *Service) StartJob(ctx context.Context, req StartJobRequest) (*ent.AdminSubscriptionJob, error) {
+type jobPlan struct {
+	request                 StartJobRequest
+	scope                   adminsubscriptionjob.Scope
+	operation               adminsubscriptionjob.Operation
+	targetIDs, requestedIDs []int
+	preview                 JobPreview
+}
+
+// Preview and creation resolve exactly the same scope. The revision only detects
+// changes between these reads. Permissions and group checks still run on both.
+func (s *Service) prepareJob(ctx context.Context, req StartJobRequest) (*jobPlan, error) {
 	if s == nil || s.client == nil {
 		return nil, fmt.Errorf("admin subscription service is not configured")
 	}
@@ -155,7 +174,39 @@ func (s *Service) StartJob(ctx context.Context, req StartJobRequest) (*ent.Admin
 	if err != nil {
 		return nil, err
 	}
-	targetSnapshotMaps, err := targetSnapshotsToMaps(targetSnapshots)
+	req.UserIDs = requestedIDs
+	data, err := json.Marshal(struct {
+		Request StartJobRequest
+		Targets []TargetSnapshot
+	}{req, targetSnapshots})
+	if err != nil {
+		return nil, fmt.Errorf("encode subscription preview: %w", err)
+	}
+	return &jobPlan{
+		request: req, scope: scope, operation: operation,
+		targetIDs: targetIDs, requestedIDs: requestedIDs,
+		preview: JobPreview{Targets: targetSnapshots, Revision: fmt.Sprintf("%x", sha256.Sum256(data))},
+	}, nil
+}
+
+func (s *Service) PreviewJob(ctx context.Context, req StartJobRequest) (*JobPreview, error) {
+	plan, err := s.prepareJob(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &plan.preview, nil
+}
+
+func (s *Service) StartJob(ctx context.Context, req StartJobRequest) (*ent.AdminSubscriptionJob, error) {
+	plan, err := s.prepareJob(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if req.ReviewedRevision != nil && *req.ReviewedRevision != plan.preview.Revision {
+		return nil, ErrReviewChanged
+	}
+	req = plan.request
+	targetSnapshotMaps, err := targetSnapshotsToMaps(plan.preview.Targets)
 	if err != nil {
 		return nil, err
 	}
@@ -163,17 +214,17 @@ func (s *Service) StartJob(ctx context.Context, req StartJobRequest) (*ent.Admin
 	return s.client.AdminSubscriptionJob.Create().
 		SetStatus(adminsubscriptionjob.StatusQueued).
 		SetPhase(adminsubscriptionjob.PhaseQueued).
-		SetScope(scope).
-		SetOperation(operation).
+		SetScope(plan.scope).
+		SetOperation(plan.operation).
 		SetProviderID(req.ProviderID).
 		SetGroupID(req.GroupID).
 		SetValidityDays(req.ValidityDays).
 		SetDays(req.Days).
 		SetFilterQuery(req.FilterQuery).
-		SetTargetUserIds(targetIDs).
+		SetTargetUserIds(plan.targetIDs).
 		SetTargetSnapshots(targetSnapshotMaps).
-		SetRequestedUserIds(requestedIDs).
-		SetTotalCount(len(targetIDs)).
+		SetRequestedUserIds(plan.requestedIDs).
+		SetTotalCount(len(plan.targetIDs)).
 		SetProcessedCount(0).
 		SetSuccessCount(0).
 		SetSkippedCount(0).

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
-	"github.com/ai-efficiency/backend/internal/activity"
 	"github.com/ai-efficiency/backend/internal/attributionclaim"
 	"github.com/ai-efficiency/backend/internal/attributionledger"
 	"github.com/ai-efficiency/backend/internal/auth"
@@ -64,7 +63,6 @@ type RouterOptions struct {
 	// Guide links are maintained outside the binary (Helm values → env vars) so
 	// documentation can be edited without a release.
 	GuidesConfig       config.GuidesConfig
-	ActivityCache      *activity.Cache
 	OpsMonitoringCache *opsmonitoring.Cache
 	// OwnerAccounts is the owner-account console service. It is required in
 	// production and may be nil in tests that do not exercise those routes.
@@ -312,20 +310,7 @@ func setupRouter(
 	if providerHandler != nil {
 		personalUsageService = personalusage.NewService(entClient, providerHandler, encryptionKey, options.PersonalUsageCache)
 	}
-	activityLedgerEpoch := ""
-	if protocol.LedgerEpoch == attributionledger.LedgerEpochFormalV2 {
-		activityLedgerEpoch = protocol.LedgerEpoch
-	}
-	activityService := activity.NewService(entClient, activity.ServiceOptions{
-		ScopeResolver: representativescope.NewWithCache(entClient, options.RepresentativeScopeCache),
-		CursorSecret:  options.TeamUsageCursorSecret,
-		V2LedgerEpoch: activityLedgerEpoch,
-		V2CutoverAt:   options.AttributionCutoverAt,
-		V2Denominator: &activityDenominatorResolver{personal: personalUsageService, team: teamUsageService, client: entClient, cache: options.ActivityCache},
-		V2DB:          sqlDB,
-	})
-	activityHandler := NewActivityHandler(activityService)
-	attributionHandler := NewAttributionHandler(installationService, attributionclaim.NewService(entClient, protocol), activityService)
+	attributionHandler := NewAttributionHandler(installationService, attributionclaim.NewService(entClient, protocol))
 	userSetupService := usersetup.NewService(entClient, providerHandler, encryptionKey)
 	userSetupHandler := NewUserSetupHandler(userSetupService)
 	adminUsersHandler := NewAdminUsersHandler(entClient, encryptionKey)
@@ -519,8 +504,6 @@ func setupRouter(
 		}
 	}
 
-	RegisterActivityRoutes(protected.Group("/activity"), activityHandler)
-
 	RegisterWorkItemsRoutes(protected, workItemsHandler)
 	RegisterWebVitalsRoutes(protected, options.WebVitalsHandler)
 
@@ -592,6 +575,7 @@ func setupRouter(
 			userUsageHandler := NewUserUsageHandler(personalUsageService)
 			userGroup.GET("/usage/dashboard", userUsageHandler.Dashboard)
 			userGroup.GET("/usage/stats", userUsageHandler.Stats)
+			userGroup.GET("/usage/recent-stats", userUsageHandler.RecentStats)
 			userGroup.GET("/usage/group-quotas", userUsageHandler.GroupQuotas)
 			userGroup.GET("/usage/group-pool-usage", userUsageHandler.GroupPoolUsage)
 			kiroUsageHandler := NewKiroUsageHandler(kiroCreditsService)
@@ -631,6 +615,7 @@ func setupRouter(
 		adminUsersGroup.GET("/department-children", adminUsersHandler.ListDepartmentChildren)
 		adminUsersGroup.GET("/departments", adminUsersHandler.ListDepartments)
 		adminUsersGroup.GET("/subscription-options", adminUsersHandler.ListSubscriptionOptions)
+		adminUsersGroup.POST("/subscription-jobs/preview", adminUsersHandler.PreviewSubscriptionJob)
 		adminUsersGroup.POST("/subscription-jobs", adminUsersHandler.StartSubscriptionJob)
 		adminUsersGroup.GET("/subscription-jobs/latest", adminUsersHandler.GetLatestSubscriptionJob)
 		adminUsersGroup.GET("/subscription-jobs/:id", adminUsersHandler.GetSubscriptionJob)

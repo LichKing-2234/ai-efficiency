@@ -85,9 +85,8 @@ func newAuxCache[T any](
 	if fresh <= 0 {
 		fresh = auxCacheFreshTTL
 	}
-	if stale <= 0 {
-		stale = auxCacheStaleTTL
-	}
+	// A zero stale window is fresh-only, as required for rolling rates.
+	stale = max(stale, 0)
 	refresh := auxCacheRefreshTimeout
 	if fresh >= usageStatsFreshTTL {
 		refresh = usageStatsRefreshTimeout
@@ -113,20 +112,26 @@ func (c *auxCache[T]) record(outcome string) {
 	}
 }
 
-// GetOrLoad returns the cached value, refreshing it at most once per key across
-// replicas and serving a stale generation when the refresh fails.
+func (c *auxCache[T]) cacheKey(dimensions any) (string, error) {
+	encoded, err := json.Marshal(dimensions)
+	if err != nil {
+		return "", fmt.Errorf("encode aux cache dimensions: %w", err)
+	}
+	digest := sha256.Sum256(encoded)
+	return fmt.Sprintf("%s:%x", c.prefix, digest), nil
+}
+
+// GetOrLoad shares a refresh per key within the process. Only an eligible
+// refresh failure may return an older value.
 func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(context.Context) (T, error)) (auxCacheResult[T], error) {
 	var zero auxCacheResult[T]
 	if c == nil || c.store == nil {
 		return zero, errors.New("aux cache is not configured")
 	}
-	encoded, err := json.Marshal(dimensions)
+	key, err := c.cacheKey(dimensions)
 	if err != nil {
-		return zero, fmt.Errorf("encode aux cache dimensions: %w", err)
+		return zero, err
 	}
-	digest := sha256.Sum256(encoded)
-	key := fmt.Sprintf("%s:%x", c.prefix, digest)
-
 	now := c.now()
 	if current, ok := c.read(ctx, key); ok && c.isFresh(current, now) {
 		c.record("fresh")
@@ -140,9 +145,12 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 			return auxFlightResult[T]{envelope: stale}, nil
 		}
 		value, loadErr := load(flightCtx)
+		// A slow refresh may cross the hard stale deadline.
+		now = c.now()
 		if loadErr != nil {
 			c.record("error")
-			if hasStale && c.usable(stale, now) {
+			if hasStale && c.usable(stale, now) && !errors.Is(loadErr, context.Canceled) &&
+				!errors.Is(loadErr, ErrConfiguration) && usageAccessError(loadErr) == nil {
 				c.record("stale")
 				return auxFlightResult[T]{envelope: stale, stale: true}, nil
 			}

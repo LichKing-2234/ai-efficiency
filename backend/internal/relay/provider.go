@@ -17,6 +17,8 @@ var (
 	// for a user-usage origin read is not the requested bound Relay user. It is
 	// a binding/integrity failure, not a transient origin failure.
 	ErrUsageOriginIdentityMismatch = errors.New("relay: usage origin identity mismatch")
+	// ErrUsageForbidden is a permission denial, never eligible for stale usage.
+	ErrUsageForbidden = errors.New("relay: usage access forbidden")
 
 	// ErrCapabilityUnsupported reports that the upstream does not implement an
 	// optional capability this adapter knows how to call. It is decided by the
@@ -250,10 +252,19 @@ type UserUsageOriginReader interface {
 	ReadUserUsageOrigin(ctx context.Context, request UserUsageOriginRequest) (*UserUsageOriginResult, error)
 }
 
+type UserUsageStatsRequest struct {
+	Login       string
+	Password    string
+	RelayUserID int64
+	// OnAuthenticated runs once after the session matches the expected
+	// identity, before the long-running history aggregate starts.
+	OnAuthenticated func()
+}
+
 // UserUsageStatsReader reads the expensive all-time stats projection on its
 // own, so a slow stats query never blocks the rest of the usage dashboard.
 type UserUsageStatsReader interface {
-	ReadUserUsageStats(ctx context.Context, login, password string) (*UserUsageDashboardStats, error)
+	ReadUserUsageStats(ctx context.Context, request UserUsageStatsRequest) (*UserUsageDashboardStats, error)
 }
 
 // GroupOAuthPoolUsageReader exposes privacy-safe OAuth account-pool snapshots

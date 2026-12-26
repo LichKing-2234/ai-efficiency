@@ -98,6 +98,10 @@ func TestAttributionHTTPFormalProtocolRemovesEveryV1WriteAndAcceptsV2(t *testing
 	}
 	for _, path := range []string{
 		"/api/v1/attribution/report",
+		"/api/v1/activity/v2/overview",
+		"/api/v1/activity/v2/repositories",
+		"/api/v1/activity/v2/pull-requests",
+		"/api/v1/activity/v2/teams/team-alpha/member-availability",
 		"/api/v1/activity/scope",
 		"/api/v1/activity/summary",
 		"/api/v1/activity/members",

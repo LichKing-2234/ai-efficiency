@@ -837,11 +837,19 @@ export interface AdminManageSubscriptionsRequest {
   days?: number
 }
 
-export interface AdminManageSubscriptionsResultRow {
+export interface AdminSubscriptionTarget {
   user_id: number
   username?: string
   email?: string
   relay_user_id?: number | null
+}
+
+export interface AdminSubscriptionJobPreview {
+  targets: (AdminSubscriptionTarget & { missing?: boolean })[]
+  revision: string
+}
+
+export interface AdminManageSubscriptionsResultRow extends AdminSubscriptionTarget {
   status: 'success' | 'skipped' | 'failed'
   message?: string
 }
@@ -982,8 +990,25 @@ export interface UserQuotaFreshness {
   source_status: 'ok' | 'error' | string
 }
 
-export interface UserUsageStatsResponse {
-  stats: UserUsageDashboardStats | null
+export type UsageStatsScope = 'recent' | 'all'
+
+export interface UserRecentStats {
+  requests: number
+  duration_samples: number
+  average_duration_ms: number | null
+  rpm: number
+  tpm: number
+}
+
+export interface PreviousUsageAverage {
+  average_duration_ms: number
+  as_of: string
+}
+
+export interface UserUsageStatsResponse<T = UserUsageDashboardStats> {
+  previous?: PreviousUsageAverage
+  pending?: boolean
+  stats: T | null
   available: boolean
   error?: string
   as_of?: string | null
@@ -1040,6 +1065,7 @@ export interface UserUsageGroupPoolUsageResponse {
 }
 
 export interface UserUsageDashboardSnapshot {
+  section_errors?: Partial<Record<'trend' | 'models' | 'stats', string>>
   configured: boolean
   range: UserUsageDashboardRange
   stats: UserUsageDashboardStats | null
@@ -1147,6 +1173,7 @@ export interface TeamUsageSummaryResponse extends TeamUsageSnapshotFreshness {
 }
 
 export interface TeamOverviewMember {
+  range_cost_unavailable?: boolean
   rank?: number
   subject_type?: string
   user_id: number
@@ -1227,6 +1254,7 @@ export interface TeamUsageMembersResponse extends TeamUsageSnapshotFreshness {
 }
 
 export interface TeamUsageOrganizationDepartment {
+  range_cost_unavailable?: boolean
   department_external_id: string
   parent_external_id?: string | null
   name: string
@@ -1522,6 +1550,7 @@ export interface OwnerAccountUsage {
 }
 
 export interface OwnerAccountQuota {
+  reset_credits_unknown?: boolean
   reset_credits_remaining: number
   reset_credit_expiries: string[]
   codex_credits_unlimited: boolean

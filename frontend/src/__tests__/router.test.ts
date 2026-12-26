@@ -124,24 +124,16 @@ describe('Router Guards', () => {
   })
 
 
-  it('redirects legacy event and attribution routes to canonical Activity while preserving query state', () => {
-    const eventsRoute = router.getRoutes().find((route) => route.name === 'Events')
-    const attributionRoute = router.getRoutes().find((route) => route.name === 'Attribution')
-    expect(eventsRoute?.redirect).toBeTypeOf('function')
-    expect(attributionRoute?.redirect).toBeTypeOf('function')
-    expect((eventsRoute?.redirect as Function)({ query: { from: '2026-08-01' }, hash: '' })).toEqual({ path: '/activity', query: { from: '2026-08-01' } })
-    expect((attributionRoute?.redirect as Function)({ query: { to: '2026-08-31', days: '7', unsafe: 'discard-me' }, hash: '' })).toEqual({
-      path: '/activity',
-      query: { to: '2026-08-31', days: '7' },
-    })
-  })
-
-  it('includes personal, team, and member Activity routes', () => {
-    expect(router.getRoutes().find((route) => route.name === 'Activity')?.path).toBe('/activity')
-    expect(router.getRoutes().find((route) => route.name === 'ActivityTeams')?.path).toBe('/activity/teams')
-    expect(router.getRoutes().find((route) => route.name === 'ActivityTeam')?.path).toBe('/activity/teams/:team_id')
-    expect(router.getRoutes().find((route) => route.name === 'ActivityMember')?.path).toBe('/activity/members/:user_id')
-  })
+  it.each(['/activity', '/activity/teams', '/activity/teams/team-alpha', '/activity/members/7', '/events', '/attribution'])(
+    'redirects retired %s links to personal usage without forwarding filters or identifiers',
+    async (path) => {
+      const history = createMemoryHistory()
+      const legacyRouter = createRouter({ history, routes: router.options.routes })
+      await legacyRouter.push(`${path}?user_id=7&range=30#details`)
+      expect(legacyRouter.currentRoute.value.fullPath).toBe('/usage')
+      expect(legacyRouter.currentRoute.value.name).toBe('Usage')
+    },
+  )
 
   it('includes user route in the router', () => {
     const userRoute = router.getRoutes().find((route) => route.name === 'User')

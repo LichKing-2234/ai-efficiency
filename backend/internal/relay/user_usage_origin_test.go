@@ -264,6 +264,38 @@ func TestReadUserUsageOriginSkipsStatsWhenAsked(t *testing.T) {
 	}
 }
 
+func TestReadUserUsageStatsPreservesDenial(t *testing.T) {
+	var mu sync.Mutex
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, map[string]int{})
+	mux.HandleFunc("/api/v1/usage/dashboard/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
+	stats, err := reader.ReadUserUsageStats(context.Background(), relay.UserUsageStatsRequest{Login: "alice@example.com", Password: "test-password", RelayUserID: 7})
+	if stats != nil || !errors.Is(err, relay.ErrUsageForbidden) {
+		t.Fatalf("stats = %+v, error = %v", stats, err)
+	}
+}
+
+func TestReadUserUsageStatsConfirmsIdentityBeforePreview(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	mux := http.NewServeMux()
+	registerUsageOriginLoginHandlers(mux, &mu, counts)
+	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
+	for _, id := range []int64{0, 8} {
+		previewed := false
+		got, err := reader.ReadUserUsageStats(t.Context(), relay.UserUsageStatsRequest{
+			Login: "alice@example.com", Password: "test-password", RelayUserID: id,
+			OnAuthenticated: func() { previewed = true },
+		})
+		if previewed || got != nil || !errors.Is(err, relay.ErrUsageOriginIdentityMismatch) {
+			t.Fatalf("unverified user %d: preview=%v, result=%v, error=%v", id, previewed, got, err)
+		}
+	}
+}
+
 func TestReadUserUsageStatsReadsOnlyStats(t *testing.T) {
 	var mu sync.Mutex
 	counts := map[string]int{}
@@ -272,7 +304,7 @@ func TestReadUserUsageStatsReadsOnlyStats(t *testing.T) {
 	registerCountingOriginHandlers(mux, &mu, counts, http.StatusOK, http.StatusOK)
 
 	reader := newTestProvider(t, mux).(relay.UserUsageStatsReader)
-	stats, err := reader.ReadUserUsageStats(context.Background(), "alice@example.com", "test-password")
+	stats, err := reader.ReadUserUsageStats(context.Background(), relay.UserUsageStatsRequest{Login: "alice@example.com", Password: "test-password", RelayUserID: 7})
 	if err != nil {
 		t.Fatalf("ReadUserUsageStats() error = %v", err)
 	}

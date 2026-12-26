@@ -15,7 +15,6 @@ import (
 	"github.com/ai-efficiency/backend/ent"
 	_ "github.com/ai-efficiency/backend/ent/runtime"
 	"github.com/ai-efficiency/backend/internal/accountquota"
-	"github.com/ai-efficiency/backend/internal/activity"
 	"github.com/ai-efficiency/backend/internal/attribution"
 	"github.com/ai-efficiency/backend/internal/attributionledger"
 	"github.com/ai-efficiency/backend/internal/attributionreconcile"
@@ -77,6 +76,7 @@ func newHTTPServer(addr string, handler http.Handler, cfg config.ServerConfig) *
 type runtimeHTTPClients struct {
 	runtimeRelay  *http.Client
 	providerRelay *http.Client
+	usageStats    *http.Client
 	// AutoWonder inference streams may outlive the shared browser deadline.
 	// Eligibility and catalog checks continue to use providerRelay.
 	autoWonderInference *http.Client
@@ -90,6 +90,10 @@ type runtimeHTTPClients struct {
 	version           *http.Client
 	webhook           *http.Client
 	oidc              *http.Client
+}
+
+func (c runtimeHTTPClients) newRelayProvider(baseURL, apiKey, model string, logger *zap.Logger) relay.Provider {
+	return relay.NewSub2apiProviderWithStatsClient(c.providerRelay, c.usageStats, baseURL, apiKey, model, logger)
 }
 
 func httpClientOptions(cfg config.HTTPClientConfig) httpclient.Options {
@@ -109,6 +113,13 @@ func newRuntimeHTTPClients(cfg config.HTTPClientConfig, relayWrappers ...httpcli
 	downstreamOptions := httpClientOptions(cfg)
 	relayClient := httpclient.New(downstreamOptions, relayWrappers...)
 	generalClient := httpclient.New(downstreamOptions)
+
+	// Configure the transport before wrapping it. A telemetry RoundTripper
+	// hides the underlying *http.Transport from provider-level cloning.
+	statsOptions := downstreamOptions
+	statsOptions.ResponseHeaderTimeout = relay.UserUsageStatsTimeout
+	statsOptions.OverallTimeout = relay.UserUsageStatsClientTimeout
+	usageStats := httpclient.New(statsOptions, relayWrappers...)
 
 	versionOptions := downstreamOptions
 	versionOptions.OverallTimeout = config.VersionCheckTimeoutSeconds * time.Second
@@ -130,6 +141,7 @@ func newRuntimeHTTPClients(cfg config.HTTPClientConfig, relayWrappers ...httpcli
 	return runtimeHTTPClients{
 		runtimeRelay:        relayClient,
 		providerRelay:       relayClient,
+		usageStats:          usageStats,
 		autoWonderInference: autoWonderInference,
 		accountOperations:   accountOperations,
 		directory:           generalClient,
@@ -224,6 +236,7 @@ func main() {
 		telemetry.WrapDependency(logger, versionInfo.Version, "relay", "http_request", metrics.DependencyObserver()),
 	)
 	defer httpClients.runtimeRelay.CloseIdleConnections()
+	defer httpClients.usageStats.CloseIdleConnections()
 	defer httpClients.accountOperations.CloseIdleConnections()
 	defer httpClients.directory.CloseIdleConnections()
 	defer httpClients.version.CloseIdleConnections()
@@ -309,8 +322,7 @@ func main() {
 	// Init relay provider
 	var relayProvider relay.Provider
 	if cfg.Relay.URL != "" {
-		relayProvider = relay.NewSub2apiProvider(
-			httpClients.runtimeRelay,
+		relayProvider = httpClients.newRelayProvider(
 			cfg.Relay.URL,
 			cfg.Relay.AdminAPIKey,
 			cfg.Relay.Model,
@@ -344,8 +356,7 @@ func main() {
 		Bus:             providerInvalidationBus,
 		MetadataMetrics: cacheMetrics.providerMetadata,
 		Factory: func(row *ent.RelayProvider, adminAPIKey string) (relay.Provider, error) {
-			return relay.NewSub2apiProvider(
-				httpClients.providerRelay,
+			return httpClients.newRelayProvider(
 				row.BaseURL,
 				adminAPIKey,
 				row.DefaultModel,
@@ -404,11 +415,12 @@ func main() {
 			// The refresh flight must outlive the bounded Relay origin read, so
 			// an origin failure can serve an eligible stale generation instead of
 			// being preempted by the flight deadline.
-			RefreshTimeout: personalusage.DefaultRefreshTimeout,
-			Metrics:        cacheMetrics.personalUsage,
-			QuotaMetrics:   cacheMetrics.groupQuotas,
-			PoolMetrics:    cacheMetrics.groupPoolUsage,
-			StatsMetrics:   cacheMetrics.usageStats,
+			RefreshTimeout:     personalusage.DefaultRefreshTimeout,
+			Metrics:            cacheMetrics.personalUsage,
+			QuotaMetrics:       cacheMetrics.groupQuotas,
+			PoolMetrics:        cacheMetrics.groupPoolUsage,
+			StatsMetrics:       cacheMetrics.usageStats,
+			RecentStatsMetrics: cacheMetrics.recentStats,
 		},
 	)
 	if err != nil {
@@ -433,10 +445,6 @@ func main() {
 	)
 	if err != nil {
 		logger.Fatal("initialize representative scope cache", zap.Error(err))
-	}
-	activityCache, err := activity.NewCache(redisStore, activity.CacheOptions{Namespace: cfg.Redis.Namespace})
-	if err != nil {
-		logger.Fatal("initialize Activity cache", zap.Error(err))
 	}
 	opsMonitoringCache, err := opsmonitoring.NewCache(redisStore, opsmonitoring.CacheOptions{Namespace: cfg.Redis.Namespace})
 	if err != nil {
@@ -719,7 +727,6 @@ func main() {
 			AttributionSetupAvailable:        cfg.Attribution.SetupAvailable,
 			AttributionReadinessAvailable:    cfg.Attribution.ReadinessAvailable,
 			GuidesConfig:                     cfg.Guides,
-			ActivityCache:                    activityCache,
 			OpsMonitoringCache:               opsMonitoringCache,
 			OwnerAccounts:                    ownerAccountService,
 			OwnerAccountImpersonationEnabled: cfg.Relay.OwnerAccountImpersonationEnabled,

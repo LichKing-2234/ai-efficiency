@@ -47,7 +47,8 @@ Refresh behavior preserves these invariants:
 
 - Identical work in one process shares one bounded flight. One caller leaving
   does not cancel work needed by remaining waiters; the load is canceled when
-  no waiter remains or its shared timeout expires.
+  no waiter remains or its shared timeout expires. A pending personal stats
+  job remains a waiter until completion or its own deadline.
 - Cross-replica refresh ownership uses a random-token Redis lease. Publication
   and release verify the token, so a late owner cannot overwrite or release a
   newer owner's work.
@@ -61,17 +62,53 @@ Refresh behavior preserves these invariants:
 
 ### Personal usage side reads
 
-The personal usage page makes four Relay-backed reads (snapshot, all-time
-stats, group quotas, OAuth pool usage), each with its own read model and section
-state; a slow or failing projection shows a section placeholder instead of
-failing the page. The dashboard snapshot
-has its own read model; group quotas (`/user/usage/group-quotas`) and OAuth pool
+The personal usage page requests the range snapshot, recent stats, group
+quotas and OAuth pool usage separately. Each has its own read model and
+section state. The response card does not wait for the range snapshot.
+Group quotas (`/user/usage/group-quotas`) and OAuth pool
 usage (`/user/usage/group-pool-usage`) have a shared auxiliary read model
 (`personal_group_quotas`, `personal_group_pool_usage`) keyed by provider and
 configuration version, actor, relay user, binding version, and (for quotas) the
 requested window. Entries are fresh for 60 seconds and servable as stale for 15
 minutes, refresh single-flight with stale-if-error, and never cache an origin
 failure as a value. Pool usage is current state, so its key omits the window.
+
+Recent stats (`/user/usage/recent-stats`) use a separate fresh-only
+`personal_recent_stats` cache for 30 seconds from completion, keyed by the
+same provider and binding dimensions as all-time stats. The cached `as_of`
+marks the end of the measured window, including on a cache hit. Concurrent
+misses share a load in process. The load has a ten-second budget including
+login and at most three ordered reads. The adapter decodes one usage row at
+a time, discarding nested associations. The 100, 500 and 1,000 row prefixes
+have decompressed body limits of 4, 8 and 16 MiB respectively. An over-limit
+response cannot populate the cache. For expanded reads and decode failures
+the adapter logs only the requested page size, bytes read, whether the byte
+limit was exceeded and decode success. The browser issues a single request
+without polling or automatically starting an all-time aggregation. Raw usage
+rows are never cached.
+
+All-time personal stats load on demand. They use the current provider ID and version, actor, Relay
+user and binding version for both the Redis entry and the in-process refresh.
+The last caller leaving before a pending reply cancels that refresh. After a
+pending reply, the service owns one bounded refresh across requests. At most
+eight origin reads run per process. The dedicated stats client allows three
+minutes for the all-time read, including a login limited to 30 seconds.
+The cache flight has a three-second margin and the job has a further three
+seconds to collect the result. A completed pending result can be collected
+for up to 20 seconds, including when Redis is unavailable. Successful values
+use the ordinary freshness contract. Errors are never written to Redis.
+
+A successful all-time refresh also stores only the average duration and its
+completion time for 24 hours under the same identity and version key with
+an `:average` suffix. Cache hits, previews and failed refreshes never renew
+that lifetime. During an authenticated refresh the service can reuse the
+average in an eligible full entry, including entries from before the upgrade,
+or read the compact entry. It rejects expired or future previews. Neither
+the preview nor its lifetime changes the five-minute fresh window or the
+one-hour error fallback. The first `prefer_previous=true` check can return
+as soon as a preview is ready. Later checks wait for the same job with the
+usual six-second bound. Login failures and mismatched Relay IDs cannot
+publish a preview.
 
 A cache may be fresh-only or may define a soft and hard freshness window. A
 stale value is returned only when its owning contract permits stale-if-error,
@@ -108,10 +145,9 @@ idle timeout; downstream transports set bounded connect, TLS handshake,
 response-header, overall, and idle-connection limits.
 
 Request cancellation propagates through handlers, domain services, database
-queries, Redis waits, and downstream HTTP calls. Background cache work uses an
-explicit bounded shared context only while callers still need it. Per-operation
-deadlines may be shorter, but an inner operation cannot outlive its enclosing
-request budget.
+queries, Redis waits, and downstream HTTP calls. Request-owned work cannot
+outlive its enclosing request budget. The personal stats refresh described
+above can continue under its own deadline after a pending response.
 
 Production router construction is explicit and error-returning. Required
 caches, revision stores, Directory services, HTTP clients, telemetry,
@@ -168,6 +204,8 @@ JSON, and SVG.
 
 - Gzip negotiation preserves existing `Vary` values and adds
   `Accept-Encoding`.
+- Missing files under `assets/` return HTTP 404 with `Cache-Control: no-store`
+  and an empty body for GET and HEAD. Browser routes retain the SPA fallback.
 - Hashed files under `assets/` use
   `public, max-age=31536000, immutable`.
 - HTML, SPA fallbacks, OAuth SPA entry responses, and non-hashed files use

@@ -17,12 +17,13 @@ function memberKey(member: TeamOverviewMember) {
     : `directory:${member.directory_member_external_id || member.email}`
 }
 
-export function useTeamUsageOrganization() {
+export function useTeamUsageOrganization(onError?: (error: unknown) => void) {
   const browser = useOrganizationBranches<
     TeamUsageOverviewParams,
     TeamUsageOrganizationDepartment,
     TeamOverviewMember
   >({
+    onError,
     async load(params, request) {
       const response = await getTeamUsageOrganization({
         ...params,
@@ -52,10 +53,12 @@ export function useTeamUsageOrganization() {
     invalidatedDepartmentIds: browser.invalidatedDepartmentIDs,
     resetVersion: browser.resetVersion,
     branchFor: browser.branchFor,
+    clear: browser.clear,
     reset: browser.reset,
     ensureBranch: browser.ensureBranch,
     loadMoreDepartments: browser.loadMoreDepartments,
     loadMoreMembers: browser.loadMoreMembers,
     retryBranch: browser.retryBranch,
+    refreshBranch: browser.refreshBranch,
   }
 }

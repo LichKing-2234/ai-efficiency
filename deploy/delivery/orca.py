@@ -17,7 +17,7 @@ from .private_order import REVIEWERS, WORKERS, folder, put, suite_for
 from . import public_order
 
 
-def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=True):
+def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=True, strict=False):
     cmd = [group, verb, "--environment", "local", *args, "--json"]
     if full:
         cmd.append("--full")
@@ -27,17 +27,26 @@ def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=Tr
     body = decode(result.stdout)
     if verb == "worker-start":
         return result.returncode, body
+    if strict:
+        require(type(result.returncode) is int and type(body) is dict and body.get("ok") is True,
+                "native-read-unavailable")
+        return read_result(body, "conflicting-native-read")
     require(body["ok"] is True, "native-read-unavailable")
     return body["result"]
 
 
-def binding(ctx):
+def binding(ctx, *, strict=False):
     c = ctx.config
     require(session(os.environ.get("ORCA_AGENT_SESSION_ID")) == session(c["coordinator"]),
             "wrong-orca-coordinator")
     # Only the calling coordinator's own binding is authoritative. A worker
     # with a dispatch on someone else's run normally sees {"run": null}.
-    bound = call(ctx, "run-current", "--from", c["coordinator"])["run"]
+    options = {"strict": True} if strict else {}
+    result = call(ctx, "run-current", "--from", c["coordinator"], **options)
+    if strict:
+        require(type(result.get("run")) is dict and result["run"].get("error") is None
+                and {"id", "consumer_generation"} <= result["run"].keys(), "wrong-orca-run")
+    bound = result["run"]
     require(type(bound) is dict and bound["id"] == c["run"]
             and type(bound["consumer_generation"]) is int and bound["consumer_generation"] == c["generation"],
             "wrong-orca-run")
@@ -62,22 +71,107 @@ def placement(ctx, role):
     return root, route["worktree"]
 
 
+def command_parts(body):
+    """Only the command envelopes can report a mutation, never arbitrary metadata or payload."""
+    if type(body) is not dict:
+        return ()
+    result = body.get("result")
+    if result is None:  # A rejected command may have no result.
+        result = {}
+    if type(result) is not dict:
+        return ()
+    parts = (body, result, *(row["mutation"] for row in (body, result) if "mutation" in row))
+    return parts if all(type(row) is dict for row in parts) else ()
+
+
+REFUSALS = ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
+            "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
+            "invalid_argument")
+
+
+def status_code(value):
+    return value.lower().replace("-", "_").replace(" ", "_") if type(value) is str else None
+
+
+def no_failure(row):
+    return (row.get("ok", True) is True and row.get("error") is None and row.get("replayed", False) is False
+            and row.get("accepted", True) is True and row.get("refused", False) is False
+            and row.get("rejected", False) is False and status_code(row.get("status")) not in (*REFUSALS, "failed"))
+
+
+def read_result(body, reason="native-read-unavailable"):
+    # A successful command can describe a failed Task or a settled worker.
+    # Only the command layers, including both mutations, report read failure.
+    parts = command_parts(body)
+    require(parts and body.get("ok") is True and type(body.get("result")) is dict
+            and all(no_failure(row) for row in parts), reason)
+    # Check explicit command signals together. A read has no required send
+    # status, and individual messages in an inbox have their own timelines.
+    flags = {}
+
+    def record(name, value):
+        require(type(value) is bool and flags.setdefault(name, value) is value, reason)
+
+    for part in parts:
+        status = status_code(part.get("status"))
+        for name in ("queued", "delivered"):
+            if name in part:
+                record(name, part[name])
+            if status == name:
+                record(name, True)
+        for name in ("delivered_at", "deliveredAt"):
+            if name in part:
+                clock = part[name]
+                require((clock is None or type(clock) is str and clock)
+                        and flags.setdefault("delivered_at", clock) == clock, reason)
+                record("delivered", clock is not None)
+    require(not (flags.get("queued") and flags.get("delivered")), reason)
+    return body["result"]
+
+
+def message_rows(result):
+    rows = result.get("messages")
+    require(type(rows) is list and all(type(row) is dict for row in rows), "invalid-worker-mail")
+    return rows
+
+
 def raw_messages(raw):
-    """Slice result.messages[] out of the original UTF-8 response, preserving its bytes."""
-    response = decode(raw)
-    require(response["ok"] is True, "native-read-unavailable")
-    rows = response["result"]["messages"]
-    text = raw.decode("utf-8")
-    match = re.search(r'"messages"\s*:\s*\[', text)
-    require(match and type(rows) is list, "invalid-worker-mail")
-    pos, decoder = match.end(), json.JSONDecoder()
+    """Slice only direct result.messages elements from the original, validated UTF-8."""
+    try:
+        rows = message_rows(read_result(decode(raw)))
+    except (ValueError, RecursionError, AttributeError):
+        raise Blocked("invalid-worker-mail") from None
+    text, decoder = raw.decode("utf-8"), json.JSONDecoder()
+    whitespace = re.compile(r"[ \n\r\t]*").match
+
+    def skip(pos):
+        return whitespace(text, pos).end()
+
+    def member(pos, name):
+        # decode() has checked delimiters, required members and key uniqueness.
+        # Decode escaped keys and step over entire sibling values, including objects.
+        pos = skip(pos + 1)
+        while text[pos] != "}":
+            key, end = decoder.raw_decode(text, pos)
+            pos = skip(skip(end) + 1)  # colon
+            if key == name:
+                return pos
+            _, end = decoder.raw_decode(text, pos)
+            pos = skip(end)
+            if text[pos] == ",":
+                pos = skip(pos + 1)
+        raise Blocked("invalid-worker-mail")
+
+    pos = member(member(skip(0), "result"), "messages")
     for row in rows:
-        while text[pos] in " \n\t\r,":
-            pos += 1
+        pos = skip(pos + 1)  # opening bracket or comma
         value, end = decoder.raw_decode(text, pos)
-        require(canonical(value) == canonical(row), "invalid-worker-mail")
-        yield row, text[pos:end].encode()
-        pos = end
+        try:
+            require(canonical(value) == canonical(row), "invalid-worker-mail")
+        except (ValueError, RecursionError):
+            raise Blocked("invalid-worker-mail") from None
+        yield row, text[pos:end].encode("utf-8")
+        pos = skip(end)
 
 
 def completed(ctx, task, dispatch):
@@ -512,6 +606,10 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
         show, actor, opened = self.identify(task, settings)
         dispatch = show["dispatch"]
         states = {task["status"], dispatch["status"]}
+        if not verify and states & {"completed", "failed"}:
+            # Wake the owning foreground even if corroborating evidence
+            # lags. This is not a receipt, an authorization or a result.
+            self.op.worker_exited = True
         require(states <= {"completed", "dispatched"}, "worker-rejected")
         if "completion.json" in self.op.items:
             first = decode(self.op.read("completion.json"))
@@ -547,12 +645,18 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
             if type(payload) is not dict or payload.get("dispatchId") != dispatch["dispatch"]:
                 continue
             if row["type"] == "worker_done":
-                return  # fetch and check the whole original independently
+                # A non-consuming peek may report the same exit before
+                # either native index catches up. Wake once per Dispatch.
+                if not getattr(self.op, "exit_wake", False):
+                    self.op.exit_wake = True
+                    return  # fetch and check the whole original independently
+                continue
             if (row["type"] == "escalation" and payload.get("taskId") == dispatch["task"]
                     and row.get("from_handle") == dispatch["sender"] and row.get("run_id") == self.config["run"]
                     and row.get("to_handle") == "run:" + self.config["run"]
                     and dispatch["opened"] <= worker_time(row["created_at"], completion=True)[0] <= int(time.time())):
                 self.op.proof("escalation", row)
                 raise Blocked("worker-escalated")
-        if time.monotonic() - started < 1:
-            time.sleep(min(seconds, 10))  # a prior unread message stayed in the inbox
+        elapsed = time.monotonic() - started
+        if elapsed < min(seconds, 1):
+            time.sleep(min(seconds, 10) - elapsed)  # never add a fresh wait to the peek

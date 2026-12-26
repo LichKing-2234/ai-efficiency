@@ -78,6 +78,12 @@ normalize offset or 0-based representations before rendering.
 Indexed collections use `ElPagination` directly. Shared constants and tested
 recipes own common layouts; a forwarding pagination wrapper adds no contract.
 
+On Admin Users, the subscription review lists ten targets per page. The
+result panel lists six rows per page, ordered with failures first. Each list
+searches its entire local snapshot. Status filters apply only to results.
+Opening user details preserves the underlying filters and page. A different
+job or review starts with a fresh list.
+
 ### Administrator Department Picker
 
 Admin Users, Relay Planning and [quota reset approval settings](./quota-reset.md#approver-configuration)
@@ -133,6 +139,12 @@ already loaded nodes remain visible. Exhausting a cursor removes that branch's
 control. Failure preserves the branch contents and shows an in-place retry.
 Snapshot expiry reloads only that branch from its first batch.
 
+A same-window Department Management refresh rebuilds only branches and pages
+the viewer has already opened. It follows the new continuation cursors and
+replaces each branch only after its requested pages have loaded. Failed
+refreshes leave the previous rows and cursors available for retry. A removed
+parent invalidates its descendants.
+
 A page-level paginator cannot control multiple branches. Branches load through
 explicit action rather than nested automatic infinite scroll.
 
@@ -158,9 +170,8 @@ explicit action rather than nested automatic infinite scroll.
 | Admin Department Picker, Directory run history | Embedded indexed | Local; fixed 20 |
 | Relay target-user and Account searches | Embedded indexed | Per target; fixed 20 |
 | Relay managed mappings | Embedded indexed | Page-local; fixed 10 |
-| Activity repositories, PRs, and team members | Cursor | Query/team-local cursor stack |
 | Team Usage member ranking | Snapshot cursor | True rank range and total |
-| Team Usage and Activity organization trees | Branch incremental | Per parent |
+| Team Usage organization tree | Branch incremental | Per parent |
 | Admin Users child departments | Branch incremental | Per parent; fixed 25 |
 
 The Quota Reset workbench still fetches all pages of each opened request

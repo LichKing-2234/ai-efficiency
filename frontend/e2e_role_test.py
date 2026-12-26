@@ -66,14 +66,6 @@ USER_ROUTE_CASES = (
         "exercise": "quota-user",
     },
     {"path": "/work-items", "selector": "main h1:has-text('Work Items')"},
-    {"path": "/activity", "selector": "[data-testid='activity-v2-analytics']", "exercise": "activity-v2"},
-    {"path": "/activity/teams", "selector": "[data-testid='activity-team-team-alpha']"},
-    {"path": "/activity/teams/team-alpha", "selector": "[data-testid='activity-v2-analytics']"},
-    {
-        "path": "/activity/members/7",
-        "selector": "[data-testid='activity-range-refresh']",
-        "exercise": "activity-member",
-    },
     {
         "path": "/user",
         "selector": "[data-testid='primary-onboarding-flow']",
@@ -423,9 +415,14 @@ def mock_matrix_api(route, role):
         "/api/v1/telemetry/web-vitals": {},
         "/api/v1/user/owner-accounts/scope": {"account_count": 0, "mutations_enabled": False},
         "/api/v1/user/team-accounts": {"items": []},
+        "/api/v1/user/usage/recent-stats": {
+            "available": True,
+            "stats": {"requests": 10, "duration_samples": 9, "average_duration_ms": 125, "rpm": 2, "tpm": 312},
+        },
         "/api/v1/user/usage/stats": {"available": True, "stats": usage_snapshot["stats"]},
         "/api/v1/user/usage/kiro": {
-            **no_credits_source, "key_found": False, "lifetime_credits": 0, "lifetime_requests": 0,
+            **no_credits_source, "available": True, "configured": True, "status": "ok",
+            "key_found": True, "credits": 1_234_567.89, "lifetime_credits": 1_234_567.89, "lifetime_requests": 2,
         },
         "/api/v1/user/team-usage/credits": team_credits,
         "/api/v1/user/team-usage/subjects/7/usage/credits": team_credits,
@@ -511,7 +508,10 @@ def mock_matrix_api(route, role):
             }],
             "members": [],
         },
-        "/api/v1/user/usage/dashboard": usage_snapshot,
+        "/api/v1/user/usage/dashboard": {
+            **usage_snapshot,
+            "trend": [{**usage_snapshot["trend"][0], "input_tokens": 1_234_567_835, "total_tokens": 1_234_567_890}],
+        },
         "/api/v1/user/usage/group-quotas": {
             "group_quotas": usage_snapshot["group_quotas"],
             "quota_freshness": {
@@ -641,61 +641,6 @@ def mock_matrix_api(route, role):
             },
         },
         "/api/v1/repos/9/pr-sync-job/latest": None,
-        "/api/v1/activity/v2/teams/team-alpha/member-availability": {
-            "contract_version": "activity-v2",
-            "scope_version": "scope-e2e",
-            "team": team_identity,
-            "available_user_ids": [7],
-        },
-        "/api/v1/activity/v2/overview": {
-            "contract_version": "activity-v2",
-            "scope_version": "scope-e2e",
-            "from": "2026-07-10",
-            "to": "2026-08-08",
-            "timezone": "Asia/Shanghai",
-            "committed_tokens": 4200,
-            "claim_coverage": {"complete": True, "lower_bound": False},
-            "scm_coverage": {"complete": True, "affected_repositories": 0},
-            "ratio": {
-                "state": "exact",
-                "committed_tokens": 4200,
-                "total_tokens": 10000,
-                "percent": 42,
-                "percentage_point_change": 2.5,
-            },
-            "trend": [{"date": "2026-08-08", "direct_tokens": 4200, "shared_tokens": 600, "involved_tokens": 4200}],
-            "readiness": {"state": "active"},
-        },
-        "/api/v1/activity/v2/repositories": {
-            "items": [{
-                "repo_config_id": 9,
-                "name": "example-org/a-very-long-repository-name-for-responsive-layout",
-                "direct_tokens": 4200,
-                "direct_share": 100,
-                "shared_tokens": 600,
-                "token_change": 300,
-            }],
-        },
-        "/api/v1/activity/v2/pull-requests": {
-            "items": [{
-                "pr_record_id": 21,
-                "repo_config_id": 9,
-                "repository_name": "example-org/a-very-long-repository-name-for-responsive-layout",
-                "scm_pr_id": 88,
-                "title": "Improve Activity presentation with a deliberately long responsive title",
-                "url": "https://example.com/pull/88",
-                "status": "merged",
-                "involved_tokens": 4200,
-                "overlap_state": "shared",
-                "token_change": 300,
-                "commits": [{"repo_config_id": 9, "commit_sha": "abcdef1234567890"}],
-            }],
-        },
-        "/api/v1/attribution/status": {
-            "state": "active",
-            "retryable": False,
-            "latest_accepted_at": "2026-08-08T08:00:00Z",
-        },
         "/api/v1/admin/users": {"items": [admin_user()], "total": 41, "page": 1, "page_size": 20},
         "/api/v1/admin/users/department-options": {
             "items": [], "selected": None, "total": 0, "page": 1, "page_size": 20,
@@ -1104,34 +1049,46 @@ def protected_shell_state(page, width):
     return sidebar.is_visible() and not menu.is_visible()
 
 
+def open_quota_after_asset_rotation(page):
+    # A tab that already loaded the action can lose access to the old build.
+    def unavailable(route):
+        route.fulfill(status=404, body="")
+
+    page.route("**/assets/*.js*", unavailable)
+    try:
+        page.get_by_test_id("open-quota-reset-request").click()
+        page.get_by_test_id("quota-reset-group-select").wait_for(state="visible")
+    finally:
+        page.unroute("**/assets/*.js*", unavailable)
+
+
 def exercise_route_control(page, exercise):
-    if exercise == "activity-v2":
-        width = page.evaluate("window.innerWidth")
-        cards = page.locator("[data-testid='activity-repository-cards']")
-        table = page.locator("[data-testid='activity-repository-table']")
-        analytics = page.locator("[data-testid='activity-v2-analytics']")
-        approved_copy = all(text in analytics.inner_text() for text in (
-            "Used for committed code", "Other Token", "Repository Top 5", "PR Top 5"
-        ))
-        one_layout = (
-            table.count() == 1 and table.is_visible() and cards.count() == 0
-            if width >= 1280
-            else cards.count() == 1 and cards.is_visible() and table.count() == 0
-        )
-        no_operational_detail = all(text not in analytics.inner_text().lower() for text in (
-            "request id", "pending request", "coverage gap"
-        ))
-        compact_guide = page.locator("[data-testid='reporting-compact-guide']")
-        reporting_is_active = compact_guide.locator("[data-testid='reporting-active-state']").is_visible()
-        no_commands = "ae-cli" not in compact_guide.inner_text()
-        return approved_copy and one_layout and no_operational_detail and reporting_is_active and no_commands, (
-            f"Unexpected Activity v2 layout/copy at {width}px"
-        )
-    if exercise == "activity-member":
-        return page.locator("[data-testid^='reporting-']").count() == 0, (
-            "Member Activity exposed personal reporting guidance"
-        )
     if exercise == "usage-personal":
+        pair = page.get_by_test_id("usage-token-credits")
+        pair.wait_for(state="visible")
+        expected = page.evaluate("'1.23B/' + (1234567.89).toLocaleString(undefined, { minimumFractionDigits: 2 })")
+        if expected not in pair.text_content() or pair.evaluate("el => el.scrollWidth > el.clientWidth"):
+            return False, "Personal Token/Credits are missing or overflow their card"
+        reads = []
+        def record_usage_read(request):
+            path = urlparse(request.url).path
+            if "/api/v1/user/usage/" in path:
+                reads.append(path.rsplit("/", 1)[-1])
+        page.on("request", record_usage_read)
+        try:
+            for status, endpoint in (("personal-stats-status", "recent-stats"), ("personal-trend-status", "dashboard")):
+                with page.expect_response(lambda response: urlparse(response.url).path.endswith("/usage/" + endpoint)):
+                    page.get_by_test_id(status).get_by_role("button").click()
+            card = page.get_by_test_id("usage-stats-duration")
+            scope = page.get_by_test_id("personal-stats-scope")
+            for label, endpoint, expected in (("All time", "stats", "850ms"), ("Last 5 min", "recent-stats", "125ms")):
+                with page.expect_response(lambda response: urlparse(response.url).path.endswith("/usage/" + endpoint)):
+                    scope.get_by_text(label, exact=True).click()
+                card.get_by_text(expected, exact=True).wait_for(state="visible")
+            if reads != ["recent-stats", "dashboard", "stats", "recent-stats"]:
+                return False, f"Unexpected personal refresh requests: {reads}"
+        finally:
+            page.remove_listener("request", record_usage_read)
         pool = page.locator("[data-testid='usage-pool-group-1']")
         width = page.evaluate("window.innerWidth")
         mobile = width < 768
@@ -1144,7 +1101,7 @@ def exercise_route_control(page, exercise):
         if not mobile:
             page.mouse.move(0, 0)
             details.wait_for(state="hidden")
-        page.locator("[data-testid='open-quota-reset-request']").click()
+        open_quota_after_asset_rotation(page)
         if mobile:
             details.wait_for(state="hidden")
         group_select = page.locator("[data-testid='quota-reset-group-select']")
@@ -1167,13 +1124,15 @@ def exercise_route_control(page, exercise):
         page.locator("[data-testid='team-overview-organization-view']").click()
         organization = page.locator("[data-testid='team-overview-organization-tree']")
         organization.wait_for(state="visible")
+        with page.expect_response(lambda response: urlparse(response.url).path.endswith("/team-usage/summary")):
+            page.get_by_test_id("team-refresh-all").click()
         opened = organization.is_visible()
         page.locator("[data-testid='team-overview-ranking-view']").click()
         page.locator("[data-testid='team-overview-ranking-table']").wait_for(state="visible")
         return opened, "Team organization view did not open"
     if exercise == "quota-user":
         page.locator("[data-testid='quota-reset-row-1']").wait_for(state="visible")
-        page.get_by_test_id("open-quota-reset-request").click()
+        open_quota_after_asset_rotation(page)
         select = page.get_by_test_id("quota-reset-group-select")
         select.click()
         limited = page.get_by_test_id("quota-reset-group-option-group-alpha")
@@ -1294,16 +1253,9 @@ def exercise_route_control(page, exercise):
         if not all((flow_box, summary_box, onboarding_box, header_box, copy_box, action_box, provider_box, tag_box)):
             return False, "Onboarding layout element has no visible bounding box"
 
-        flow_content_width = flow.evaluate("""element => {
-            const style = getComputedStyle(element)
-            return element.clientWidth
-                - parseFloat(style.paddingLeft)
-                - parseFloat(style.paddingRight)
-        }""")
-        horizontal_steps_expected = flow_content_width >= 700
-        step_direction_fits = steps.get_attribute("data-direction") == (
-            "horizontal" if horizontal_steps_expected else "vertical"
-        )
+        step_direction_fits = steps.evaluate("""element =>
+            getComputedStyle(element).gridTemplateColumns.split(' ').length === 3
+        """)
         step_titles_fit = (
             flow.locator("[data-testid^='onboarding-step-button-']").evaluate_all("""elements => {
                 const container = document.querySelector('[data-testid="onboarding-steps"]')
@@ -1314,8 +1266,6 @@ def exercise_route_control(page, exercise):
                     box.left >= containerBox.left - 1 && box.right <= containerBox.right + 1
                 )) && boxes.slice(1).every((box, index) => boxes[index].right <= box.left + 1)
             }""")
-            if horizontal_steps_expected
-            else True
         )
 
         stacked = (
@@ -1325,7 +1275,7 @@ def exercise_route_control(page, exercise):
             and abs(action_box["width"] - header_box["width"]) <= 1
         )
         split = (
-            summary_box["x"] < onboarding_box["x"]
+            summary_box["x"] > onboarding_box["x"]
             and abs(summary_box["y"] - onboarding_box["y"]) <= 1
             and action_box["x"] > copy_box["x"]
             and action_box["width"] < header_box["width"]
@@ -1335,7 +1285,7 @@ def exercise_route_control(page, exercise):
             and tag_box["x"] + tag_box["width"] <= provider_box["x"] + provider_box["width"] + 1
         )
         selected_group = page.locator("[data-testid='group-group-alpha'][data-selected='true']")
-        selected_indicator = page.locator("[data-testid='group-indicator-group-alpha'][data-selected='true']")
+        selected_indicator = selected_group.locator("input[type=radio]:checked")
         radio_selection = (
             selected_group.count() == 1
             and selected_indicator.count() == 1
@@ -1374,33 +1324,7 @@ def exercise_route_control(page, exercise):
             and recommended_box["x"] >= cc_switch_box["x"]
             and recommended_box["x"] + recommended_box["width"] <= cc_switch_box["x"] + cc_switch_box["width"] + 1
         )
-        reporting = page.locator("[data-testid='reporting-full-guide']")
-        normal_commands = reporting.locator("[data-testid='reporting-normal-commands']")
-        advanced = reporting.locator("[data-testid='reporting-advanced']")
-        advanced_header = advanced.locator(".el-collapse-item__header")
-        advanced_content = reporting.locator("[data-testid='reporting-advanced-content']")
-        commands_are_current = (
-            reporting.is_visible()
-            and "ae-cli login" in normal_commands.inner_text()
-            and "ae-cli discover" in normal_commands.inner_text()
-            and "ae-cli attribution enable" not in reporting.inner_text()
-            and not advanced_content.is_visible()
-        )
-        advanced_header.focus()
-        advanced_header.press("Enter")
-        advanced_content.wait_for(state="visible")
-        advanced_box = advanced.bounding_box()
-        title_box = reporting.locator("[data-testid='reporting-advanced-title']").bounding_box()
-        content_box = advanced_content.bounding_box()
-        advanced_is_usable = (
-            advanced_header.evaluate("element => document.activeElement === element")
-            and advanced_box is not None
-            and title_box is not None
-            and content_box is not None
-            and title_box["x"] >= advanced_box["x"]
-            and content_box["x"] >= advanced_box["x"]
-            and advanced.evaluate("element => parseFloat(getComputedStyle(element).borderLeftWidth) > 0")
-        )
+        reporting_absent = page.locator("[data-testid='reporting-full-guide']").count() == 0
         usable = (
             (stacked if width < 1280 else split)
             and step_direction_fits
@@ -1409,8 +1333,7 @@ def exercise_route_control(page, exercise):
             and radio_selection
             and method_sizes_match
             and cc_switch_recommended
-            and commands_are_current
-            and advanced_is_usable
+            and reporting_absent
         )
         return usable, f"Unexpected onboarding layout at {width}px"
     return True, ""
@@ -1697,90 +1620,43 @@ def test_user_role_repositories_blocked(page):
     do_logout(page)
 
 
-def test_activity_route_layout_and_responsive_style(page):
-    """Protected Activity returns after login and renders inside the shared shell."""
-    print("\n🧪 Activity — Route, Layout, and Responsive Style")
-
+def test_retired_activity_links(page):
+    """Old bookmarks land on the signed-in user's personal usage without old filters."""
     mock_auth_endpoints(page, role="admin")
     page.goto(f"{BASE}/login")
     page.evaluate("localStorage.clear()")
+    retired_requests = []
 
-    page_errors = []
-    on_page_error = lambda error: page_errors.append(str(error))
-    page.on("pageerror", on_page_error)
+    def observe(request):
+        path = urlparse(request.url).path
+        if path.startswith("/api/v1/activity/") or path == "/api/v1/attribution/status":
+            retired_requests.append(path)
 
-    page.goto(f"{BASE}/activity")
-    page.wait_for_load_state("networkidle")
-    report("Protected Activity preserves the requested redirect",
-           page.url == f"{BASE}/login?redirect=/activity",
-           f"URL: {page.url}")
-
-    page.locator("button:has-text('Dev Login')").click()
-    page.wait_for_timeout(600)
-    report("Dev login returns to /activity",
-           urlparse(page.url).path == "/activity",
-           f"URL: {page.url}")
-
-    if urlparse(page.url).path != "/activity":
-        page.goto(f"{BASE}/activity")
-    page.wait_for_timeout(800)
-
-    sidebar = page.locator("aside")
-    activity_link = page.locator("aside a[href='/activity']")
-    report("Activity uses the shared desktop app shell",
-           sidebar.count() == 1 and sidebar.is_visible(),
-           f"aside count: {sidebar.count()}")
-    report("Activity navigation is active",
-           activity_link.count() == 1 and "bg-gray-800" in (activity_link.get_attribute("class") or ""),
-           f"class: {activity_link.get_attribute('class') if activity_link.count() else None}")
-    analytics = page.locator("[data-testid='activity-v2-analytics']")
-    report("Activity renders the approved v2 analytics",
-           analytics.count() == 1
-           and "Used for committed code" in analytics.inner_text()
-           and "Other Token" in analytics.inner_text()
-           and "Repository Top 5" in analytics.inner_text()
-           and "PR Top 5" in analytics.inner_text())
-    report("Activity omits Request and operational details",
-           "Request ID" not in analytics.inner_text()
-           and "pending" not in analytics.inner_text().lower()
-           and "coverage gap" not in analytics.inner_text().lower())
-    report("Activity data does not crash the page",
-           not page_errors,
-           repr(page_errors))
-    report("Activity page has no desktop horizontal overflow",
-           page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
-    screenshot(page, "05_activity_desktop")
-
-    page.goto(
-        f"{BASE}/attribution"
-        "?from=2026-08-01"
-        "&to=2026-08-08"
-        "&unsafe=discard-me"
-    )
-    page.wait_for_url("**/activity?*")
-    legacy_url = urlparse(page.url)
-    legacy_query = parse_qs(legacy_url.query)
-    report("Legacy attribution route redirects to Activity with safe range state",
-           legacy_url.path == "/activity"
-           and legacy_query == {
-               "from": ["2026-08-01"],
-               "to": ["2026-08-08"],
-           },
-           f"URL: {page.url}")
-
-    page.set_viewport_size({"width": 390, "height": 844})
-    page.reload()
-    page.wait_for_timeout(800)
-    report("Activity uses the shared mobile header",
-           page.locator("header button:has-text('Menu')").is_visible())
-    report("Activity page has no mobile horizontal overflow",
-           page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
-    screenshot(page, "06_activity_mobile")
-
-    page.remove_listener("pageerror", on_page_error)
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.evaluate("localStorage.clear()")
-    clear_auth_routes(page)
+    page.on("request", observe)
+    try:
+        page.goto(f"{BASE}/activity/members/7?range=30#details")
+        page.wait_for_url("**/login?redirect=/usage")
+        report("Retired bookmarks preserve login protection", urlparse(page.url).path == "/login")
+        page.locator("button:has-text('Dev Login')").click()
+        page.wait_for_url(f"{BASE}/usage")
+        for path in ["/activity", "/activity/teams", "/activity/teams/team-alpha", "/activity/members/7",
+                     "/attribution", "/events"]:
+            if path == "/activity/members/7":
+                page.set_viewport_size({"width": 390, "height": 844})
+            page.goto(f"{BASE}{path}?user_id=7&range=30#details")
+            page.wait_for_url(f"{BASE}/usage")
+            page.get_by_test_id("usage-token-credits").wait_for(state="visible")
+            report(f"{path} opens personal usage and clears old filters",
+                   page.url == f"{BASE}/usage" and page.locator("a[href^='/activity']").count() == 0)
+        page.goto(f"{BASE}/user")
+        page.get_by_test_id("primary-onboarding-flow").wait_for(state="visible")
+        report("Setup and usage no longer request Activity or show its guide",
+               not retired_requests and page.get_by_test_id("reporting-full-guide").count() == 0)
+    finally:
+        page.remove_listener("request", observe)
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.evaluate("localStorage.clear()")
+        clear_auth_routes(page)
 
 
 def test_deepseek_group_tool_configuration(page):
@@ -1849,10 +1725,16 @@ def test_deepseek_group_tool_configuration(page):
                f"Class: {cc_switch_method.get_attribute('class')}")
 
         import_codex = page.locator("[data-testid='ccswitch-import-codex']")
-        href = import_codex.get_attribute("href") if import_codex.count() == 1 else None
-        report("DeepSeek group imports to Codex",
-               import_codex.count() == 1 and bool(href) and href.startswith("ccswitch://v1/import?"),
-               f"Href: {href}")
+        report("Key-bearing link is absent before review", page.locator('a[href^="ccswitch:"]').count() == 0)
+        import_codex.click()
+        review = page.locator("[data-testid='confirm-client-import']")
+        review.wait_for(state="visible")
+        href = review.get_attribute("href") or ""
+        report("DeepSeek group imports to Codex after review",
+               href.startswith("ccswitch://v1/import?") and "app=codex" in href)
+        page.locator("[data-testid='cancel-setup-action']").click()
+        review.wait_for(state="hidden")
+        report("Dismissal removes the import link", page.locator('a[href^="ccswitch:"]').count() == 0)
 
     page.locator("[data-testid='config-method-manual']").click()
     page.wait_for_timeout(250)
@@ -1862,6 +1744,27 @@ def test_deepseek_group_tool_configuration(page):
            manual_text[:400])
 
     screenshot(page, "deepseek_group_tool_configuration")
+
+    # Count writes on this page only. Never retain credentials or touch the OS clipboard.
+    page.evaluate("""() => {
+        window.copyCount = 0
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true, value: { writeText: async () => { window.copyCount++ } }
+        })
+    }""")
+    page.get_by_test_id("manual-config-copy-codex-config").click()
+    auth = page.get_by_test_id("manual-config-copy-codex-auth")
+    auth.click()
+    page.get_by_test_id("cancel-setup-action").click()
+    page.wait_for_function("document.activeElement?.dataset.testid === 'manual-config-copy-codex-auth'")
+    report("Cancel returns focus to auth.json without copying the key", page.evaluate("window.copyCount") == 1)
+    auth.click()
+    page.get_by_test_id("confirm-manual-config-copy").click()
+    page.wait_for_function("document.activeElement?.dataset.testid === 'manual-config-copy-codex-auth'")
+    report("Confirmed copy returns focus to auth.json and writes once", page.evaluate("window.copyCount") == 2)
+    page.get_by_test_id("config-method-manual").locator("input").press("ArrowRight")
+    page.get_by_test_id("ccswitch-download").wait_for(state="visible")
+    report("Arrow keys change the visible setup method", cc_switch_method.locator("input").is_checked())
     clear_auth_routes(page)
 
 
@@ -1954,7 +1857,7 @@ def run_all():
             ("User Role Settings Blocked", lambda: test_user_role_settings_blocked(page)),
             ("User Role /admin/users Blocked", lambda: test_user_role_admin_users_blocked(page)),
             ("User Role Repositories Blocked", lambda: test_user_role_repositories_blocked(page)),
-            ("Activity Route and Layout", lambda: test_activity_route_layout_and_responsive_style(page)),
+            ("Retired activity links", lambda: test_retired_activity_links(page)),
             ("DeepSeek Group Tool Configuration", lambda: test_deepseek_group_tool_configuration(page)),
             ("Mobile Navigation Drawer", lambda: test_mobile_navigation_drawer(page)),
         ]

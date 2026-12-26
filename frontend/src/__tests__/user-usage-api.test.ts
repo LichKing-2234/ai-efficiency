@@ -7,7 +7,7 @@ vi.mock('@/api/client', () => ({
 }))
 
 import client from '@/api/client'
-import { getUserUsageDashboard, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
+import { getUserUsageStats, getUserUsageDashboard, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
 
 const mockClient = client as unknown as {
   get: ReturnType<typeof vi.fn>
@@ -18,6 +18,79 @@ beforeEach(() => {
 })
 
 describe('user usage API', () => {
+  const params = { start_date: '2026-06-01', end_date: '2026-06-06', granularity: 'day', timezone: 'UTC' } as const
+  const pending = { data: { data: { available: false, pending: true, stats: null } } }
+
+  it('reads recent stats once without requesting the all-time aggregation or a date range', async () => {
+    const controller = new AbortController()
+    const ready = { data: { data: { available: true, stats: { requests: 2, average_duration_ms: 100 } } } }
+    mockClient.get.mockResolvedValueOnce(ready)
+    expect(await getUserUsageStats(params, controller.signal, undefined, 'recent')).toBe(ready)
+    expect(mockClient.get).toHaveBeenCalledTimes(1)
+    expect(mockClient.get).toHaveBeenCalledWith('/user/usage/recent-stats', { signal: controller.signal })
+  })
+
+  it('continues only pending stats and stops on a final result', async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const ready = { data: { data: { available: true, stats: { rpm: 2 } } } }
+      const onPending = vi.fn()
+      const previous = { average_duration_ms: 321, as_of: '2026-07-01T00:00:00Z' }
+      mockClient.get.mockResolvedValueOnce({ data: { data: { ...pending.data.data, previous } } })
+        .mockResolvedValueOnce(pending).mockResolvedValueOnce(ready)
+      const result = getUserUsageStats(params, controller.signal, onPending)
+      await vi.advanceTimersByTimeAsync(1999)
+      expect(mockClient.get).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(2001)
+      expect(await result).toBe(ready)
+      expect(onPending).toHaveBeenCalledTimes(2)
+      expect(onPending).toHaveBeenNthCalledWith(1, previous)
+      expect(onPending).toHaveBeenNthCalledWith(2, undefined)
+      expect(mockClient.get).toHaveBeenCalledTimes(3)
+      expect(mockClient.get.mock.calls[0]).toEqual([
+        '/user/usage/stats', { params: { ...params, prefer_previous: true }, signal: controller.signal },
+      ])
+      for (const call of mockClient.get.mock.calls.slice(1)) {
+        expect(call).toEqual(['/user/usage/stats', { params, signal: controller.signal }])
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels a scheduled recheck and never retries a failed or denied stats read', async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const failed = { data: { data: { available: false, error: 'timeout' } } }
+      mockClient.get.mockResolvedValueOnce(pending).mockResolvedValueOnce(failed).mockRejectedValueOnce(new Error('denied'))
+      const result = getUserUsageStats(params, controller.signal)
+      await vi.advanceTimersByTimeAsync(100)
+      controller.abort()
+      await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+      expect(vi.getTimerCount()).toBe(0)
+      await expect(getUserUsageStats(params)).resolves.toBe(failed)
+      await expect(getUserUsageStats(params)).rejects.toThrow('denied')
+      expect(mockClient.get).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('bounds repeated pending replies even if they come back immediately', async () => {
+    vi.useFakeTimers()
+    try {
+      mockClient.get.mockResolvedValue(pending)
+      const result = expect(getUserUsageStats(params)).rejects.toThrow('timed out')
+      await vi.runAllTimersAsync()
+      await result
+      expect(mockClient.get).toHaveBeenCalledTimes(25)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('calls the usage-only dashboard endpoint with params and an AbortSignal', async () => {
 		mockClient.get.mockResolvedValue({ data: { data: { configured: false, trend: [], models: [] } } })
 		const controller = new AbortController()

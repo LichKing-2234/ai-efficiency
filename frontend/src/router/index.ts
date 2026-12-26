@@ -1,15 +1,6 @@
-import { createRouter, createWebHistory, type LocationQueryRaw, type RouteLocationGeneric } from 'vue-router'
+import { createRouter, createWebHistory } from 'vue-router'
 import { installAuthNavigationGuards } from '@/router/authGuard'
 import { reloadOnceForChunkError } from '@/utils/chunkReload'
-
-function activityRedirect(to: RouteLocationGeneric) {
-  const query: LocationQueryRaw = {}
-  for (const key of ['from', 'to', 'range', 'days']) {
-    const value = to.query?.[key]
-    if (typeof value === 'string') query[key] = value
-  }
-  return { path: '/activity', query }
-}
 
 const router = createRouter({
   history: createWebHistory(),
@@ -68,34 +59,10 @@ const router = createRouter({
       meta: { requireAdmin: true },
     },
     {
-      path: '/activity',
-      name: 'Activity',
-      component: () => import('@/views/activity/ActivityView.vue'),
-    },
-    {
-      path: '/activity/teams',
-      name: 'ActivityTeams',
-      component: () => import('@/views/activity/ActivityTeamsView.vue'),
-    },
-    {
-      path: '/activity/teams/:team_id',
-      name: 'ActivityTeam',
-      component: () => import('@/views/activity/ActivityTeamView.vue'),
-    },
-    {
-      path: '/activity/members/:user_id',
-      name: 'ActivityMember',
-      component: () => import('@/views/activity/ActivityView.vue'),
-    },
-    {
-      path: '/attribution',
-      name: 'Attribution',
-      redirect: activityRedirect,
-    },
-    {
-      path: '/events',
-      name: 'Events',
-      redirect: activityRedirect,
+      // Retired bookmarks may carry member IDs and filters. Always open personal usage.
+      path: '/activity/:pathMatch(.*)*',
+      alias: ['/attribution', '/events'],
+      redirect: { path: '/usage', query: {}, hash: '' },
     },
     {
       path: '/user',

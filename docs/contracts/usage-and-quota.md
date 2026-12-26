@@ -30,9 +30,6 @@ The preference belongs to browser origin/profile, not an authenticated user. It
 survives logout, does not synchronize across tabs/devices, and contains no
 identity or usage data.
 
-Activity ranges remain URL-owned with their separate presets/custom dates.
-Activity never reads or writes the AI Usage preference.
-
 Personal AI Usage adds one personal-only selection that is never persisted: a
 custom `start_date`/`end_date` pair picked from the date range control on the
 dashboard toolbar. It is not a preference value, so restoring a browser profile
@@ -114,10 +111,13 @@ derivation instead of relying on a pin parameter.
 The quota card separates two facts rather than conflating them:
 
 - **Selected range usage** is the group-filtered actual cost for the selected
-  start/end dates. It is read from the Relay admin usage stats with the same
-  range and timezone as the usage trend, so the card and the trend chart agree.
-  The read is best-effort: when it fails, the card marks the range value
-  unavailable and still renders the quota window facts.
+  start/end dates. One `/api/v1/admin/dashboard/groups` read uses the current
+  Relay user ID, inclusive dates and timezone of the usage trend. The adapter
+  keeps only active key groups and reads `actual_cost`. A complete array omits
+  groups with no traffic, so those groups have zero usage. A row missing its
+  actual cost stays unknown. If the array is absent, ambiguous or unavailable,
+  the card marks range usage unavailable and still shows quota window facts.
+  This read shares the origin deadline.
 - **Quota window used** is the subscription's current daily/weekly/monthly
   accumulation, together with the window start. The window start is always
   shown for subscription rows, including unlimited quotas, so the accumulation
@@ -220,6 +220,14 @@ only when the target is manageable.
 
 Administrator role alone does not widen normal Team Usage routes. Admin-wide
 audit remains a separate administrator surface.
+
+The team usage refresh and the organization account list refresh are separate
+controls. Team refresh keeps the current absolute dates and the current ranking
+cursor. Summary, trend and members each show the server's own data time and can
+be refreshed separately. A same-window transient failure leaves the last
+successful section visible with a warning. Credits and organization failures
+also have independent retries. The mobile shortcut returns to these statuses
+or refreshes the same window. A scope denial still clears all team usage.
 
 ## Delegated Rate Multiplier
 
@@ -336,21 +344,65 @@ accepted). Keys owned by other clients are never attributed.
 
 ## Personal usage dashboard sections
 
-The personal usage page reads four independent projections: the snapshot
-(dashboard range, trend, models), the all-time stats cards, group quotas, and
-OAuth pool usage. Each has its own request, cache, and section-level state:
+The personal usage page initially requests the range snapshot, recent
+response stats, group quotas and OAuth pool usage independently. Each has
+its own request, cache and section state.
 
 - `GET /user/usage/dashboard` returns the range snapshot and never requires the
   all-time stats. A failing section is named in `section_errors` while the rest
   of the snapshot renders.
-- `GET /user/usage/stats` serves the all-time stats projection from its own read
-  model (fresh 5 minutes, stale 1 hour) and answers `available: false` plus an
-  error reason when the Relay stats query cannot complete, so the cards show an
-  unavailable state instead of blanking the page.
-- The all-time stats query is the slow one (tens of seconds for accounts with
-  over a million requests); it runs on a 30s budget with a derived HTTP client
-  whose response-header timeout matches, while the shared client keeps its
-  stricter limits.
+- `GET /user/usage/recent-stats` is the personal default. It reads the bound
+  user's `/api/v1/usage` using the user's authenticated session. The adapter
+  filters the UTC dates to the exact five minutes ending at `as_of`, inclusive.
+  Only the aggregate reaches AE's cache and browser. `requests` counts all
+  matching rows. `average_duration_ms` averages non-null durations, including
+  real zeros. With no duration samples the value is null. The UI distinguishes
+  no requests from requests with no timings. RPM is request count divided by
+  five. TPM divides input plus output tokens by five, excluding cache tokens.
+  Both rates truncate to whole numbers as in Relay.
+- The adapter starts with the latest 100 rows. If those rows cover more
+  than a minute but less than the window, it tries 500 rows. If needed it
+  requests up to 1,000 rows. Each read replaces the previous prefix. The
+  timestamps only guide the choice of page size. The result requires full
+  coverage of the fixed window and never combines overlapping reads.
+  Incomplete coverage returns `available: false` with `error: "incomplete"`.
+  There is no implicit historical query. The selected date range has no
+  effect on the rolling window.
+- Selecting all time uses `GET /user/usage/stats` for Relay's all-time average.
+  Its RPM and TPM still cover five minutes. Successful reads are fresh for
+  five minutes from completion and eligible for fallback for another hour.
+  AE always uses Relay's complete personal average. It never estimates the
+  all-time result from the rolling window or from daily averages.
+- The first all-time check sets `prefer_previous=true`. On a cache miss, once
+  Relay confirms the current identity, the server can immediately return
+  `pending: true`, `available: false`, `stats: null` and an optional `previous`
+  containing only `average_duration_ms` and the original `as_of`. Pending
+  checks can repeat that preview. The card identifies it as a previous
+  result, shows its time and omits RPM and TPM until the current read
+  completes. The final reply replaces the preview. Errors, access loss and
+  switching scopes clear it. There is no preview on a first-ever read.
+- Both reads recheck the current user and provider. Only the all-time
+  endpoint waits up to six seconds per check. A longer read returns `available: false, pending: true`
+  without an error. The page keeps the rest usable and rechecks only stats
+  after two seconds, for up to 25 requests within 200 seconds. Switching
+  scopes, unmount and access loss cancel that loop. Changing chart dates
+  keeps the current stats read and does not start another one.
+- A failed read without an eligible previous result returns `available: false`
+  with `timeout` or `unavailable`. It requires an explicit retry. Invalid Relay
+  credentials and permission denials clear personal data, including when the
+  denial arrives after a pending reply.
+  An unavailable message describes only response statistics. The Token and
+  Credits pair may wrap at its separator on narrow cards.
+
+The personal view shows separate data times and refresh actions for the
+selected range (trend and models) and the chosen response statistics. The
+response card can render before trend and model results. Changing the stats
+scope clears the previous value and timestamp and ignores late replies. Each uses
+the server's `as_of` when present. A local refresh of either does not request
+the other, group quotas, pool or Credits. A refresh within the same window
+retains earlier measurements and identifies a stale or failed read. Changing
+dates or timezone discards range measurements. A rejected authorization or
+invalid credential invalidates pending reads and clears personal data.
 
 ### Pool tooltip group health
 
