@@ -388,10 +388,61 @@ def list_read(frame, case):
             d["list"][2] -= 1
 
 
+def scroll_read(frame, case):
+    """Project the menu, selector and any common scroll ancestor in one read."""
+    d = frame["signals"]
+    d.update(list=[0, 0, 160, 160, 100, 100, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+    if case.startswith("diagnostic-"):
+        note = ["quota-reset-unmatched-representatives", False, "", None]
+        first = ["other", False, "", None] if case == "diagnostic-other" else note
+        nested = case in ("diagnostic-alert", "diagnostic-swap")
+        hint_queries(frame, messages=[(first, "SPAN", False), (note, "SPAN", False)],
+                     alerts=[first] if nested else [], diagnostic=note)
+        aliases = {2: "h0"}
+        aliases[2+int(nested)] = "h1" if case in ("diagnostic-late", "diagnostic-swap", "diagnostic-other") else "h0"
+        list_tree(frame, [("menu", None), ("h0", "menu"), ("h1", "menu"), ("list", "menu"),
+                          (0, None), ("popup", 0), (1, "popup"), (2, "popup")],
+                  aliases=aliases, gaps=("h1",) if nested else ())
+        return
+
+    shared = case.startswith("shared-")
+    wrapper = [ui.APPROVER+"select", True, frame["selected"], 0]
+    popup = hint_node(frame, "caption", frame["selected"], role="listbox")
+    h = 102 if case == "wheel-taller" else 100
+    box, detail = frame["boxes"][3], d["details"][3]
+    box[2:] = [10, 90, 160, h]
+    detail[5:] = [160, 160, h, h, geometry(box)]
+    hint_queries(frame, messages=[(wrapper, "DIV", False), (popup, "DIV", False)])
+    tree = [("menu", None)]
+    if shared:
+        d["list_owner"] = ["caption", "DIV"]
+    else:
+        tree.append(("list", "menu"))
+    tree.extend([(0, "menu"), (3, 0), (1, 3), (2, 3)])
+    list_tree(frame, tree, first=3 if shared else "list", owner=3 if shared else "menu",
+              popup=3, gaps=(1, 2) if case == "scroll-inner" else ())
+    mode = "hidden" if case.endswith("-hidden") else "auto"
+    parent = mode == "auto" and not case.endswith("-missing") and case != "scroll-inner"
+    kind = "list" if shared else "panel" if parent else "clip"
+    clip = [kind, "10", "90", 160, h, "hidden", mode, None if kind == "clip" else [0, 0, 160, h]]
+    for index in (1, 2):
+        d["details"][index][9][1] = [deepcopy(clip)]
+    if parent:
+        d["panel"].update(port=clip, wheel=[90, 90+h//2])
+    if case == "wheel-offset":
+        d["panel"]["wheel"][1] += 1
+    if case in ("wheel-absent", "wheel-covered"):
+        d["panel"]["wheel"] = None
+    if case == "wheel-covered":
+        frame["surfaces"][3][2] = False
+
+
 def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
     details = signals["details"]
+    if case.startswith(("diagnostic-", "shared-", "split-", "wheel-", "scroll-")):
+        return scroll_read(frame, case)
     if case.startswith(("list-", "popup-")):
         return list_read(frame, case)
     if case in ("menu-missing", "menu-listed", "menu-option", "menu-unboxed",
@@ -760,6 +811,229 @@ class Business(unit.Offline):
             refs = d["list_refs"][0]
             refs[-1] = refs[-3] if alert == "h1" else refs[-2]
             self.assert_reading(f, conflict=True)
+
+    def test_first_diagnostic_and_scroll_target_reconcile_from_originals(self):
+        wrong = ("diagnostic-late", "diagnostic-swap", "shared-missing", "split-missing",
+                 "wheel-offset", "wheel-absent")
+        for case in (*wrong, "diagnostic-first", "diagnostic-other", "diagnostic-alert",
+                     "shared-live", "split-live", "shared-hidden", "split-hidden",
+                     "wheel-taller", "wheel-covered", "scroll-inner"):
+            with self.subTest(case=case):
+                s, frames = controlled_stream(48)
+                f = frames["release-2"]
+                scroll_read(f, case)
+                s.reanchor()
+                self.assert_reading(f, conflict=case in wrong)
+                if case in wrong:
+                    for check in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-(list|hit)"):
+                            check()
+                else:
+                    self.assertEqual(s.check()["states"], 4)
+                    self.assertFalse(read(s)["unproven"])
+
+    def test_scroller_wheel_uses_the_same_element_and_only_the_same_hit_parameters(self):
+        for kind, mode in product(("shared", "split"), ("auto", "overlay", "scroll")):
+            with self.subTest(kind=kind, mode=mode):
+                _, frames = controlled_stream(48)
+                f = frames["release-2"]
+                scroll_read(f, kind+"-live")
+                d = f["signals"]
+                details, panel = d["details"], d["panel"]
+                for layer in (panel["port"], details[1][9][1][0], details[2][9][1][0]):
+                    layer[6] = mode
+                self.assert_reading(f)
+                f["surfaces"][3][2] = False
+                self.assert_reading(f, conflict=True)
+                # A fractional centre and its floor can straddle a thin
+                # occluder. Both hit/miss orientations are realizable.
+                details[3][9][3][1] = "90.25"
+                for layer in (panel["port"], details[1][9][1][0], details[2][9][1][0]):
+                    layer[2] = "90.25"
+                self.assert_reading(f)
+                panel["wheel"] = None
+                f["surfaces"][3][2] = True
+                self.assert_reading(f)
+                panel["wheel"] = [90, 141]
+                self.assert_reading(f, conflict=True)
+                panel["wheel"] = [90, 140]
+                f["surfaces"][3][1] = "hidden"
+                d["messages"][1][1] = False
+                self.assert_reading(f, conflict=True)
+                panel["wheel"] = None
+                self.assert_reading(f)
+
+    def test_shared_list_and_nested_ports_do_not_lend_scroll_distance(self):
+        _, frames = controlled_stream(48)
+        f = frames["release-2"]
+        scroll_read(f, "shared-live")
+        d = f["signals"]
+        self.assertEqual(ui.scroll_owners(d, f["boxes"][1][0], d["details"][1][9][1], {}, require, index=1), [])
+        for change in ("offset", "size", "kind", "outside"):
+            other = deepcopy(f)
+            value = other["signals"]
+            if change == "offset":
+                value["panel"]["port"][1] = "11"
+            elif change == "size":
+                value["list"][3] += 1
+            elif change == "kind":
+                value["panel"]["port"][0] = "panel"
+            else:
+                value["panel"]["port"][6] = "hidden"
+            self.assert_reading(other, conflict=True)
+
+        # The menu's scrollable list encloses a different panel. Both
+        # clips apply but only the panel can supply travel for a member.
+        _, frames = controlled_stream(48)
+        f = frames["release-2"]
+        scroll_read(f, "split-live")
+        d = f["signals"]
+        outer = ["list", "0", "0", 320, 85, "hidden", "auto", [0, 0, 320, 600]]
+        d["list"][2:6] = [320, 320, 85, 600]
+        d["message_nodes"][0][1] = True
+        d["panel"]["wheel"] = None
+        for i, detail in enumerate(d["details"]):
+            detail[9][1].append(deepcopy(outer))
+            if i:
+                f["surfaces"][i][2] = False
+                detail[9][2] = []
+        list_tree(f, [("menu", None), ("list", "menu"), (0, "list"), (3, 0), (1, 3), (2, 3)], popup=3)
+        self.assert_reading(f)
+        self.assertEqual(observations.layout(f)[1][1:], (False, False, False))
+        d["panel"]["port"] = outer
+        self.assert_reading(f, conflict=True)
+
+    def test_list_focus_and_scroll_permission_follow_the_actual_shared_node(self):
+        for case, name, scope in (("shared-live", "caption", "inside"),
+                                  ("split-live", ui.PICKER+"menu", "other")):
+            with self.subTest(case=case):
+                s, frames = controlled_stream(48)
+                f = frames["release-2"]
+                scroll_read(f, case)
+                d = f["signals"]
+                f.update(focused=name, focused_tag="DIV")
+                d.update(list_focus=True)
+                for focus in ("input", "body", "inside", "other"):
+                    d["panel"]["focus"] = focus
+                    self.assert_reading(f, conflict=focus != scope)
+                d["panel"]["focus"] = scope
+                s.reanchor()
+                self.assertFalse(read(s)["unproven"])
+
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        scroll_read(f, "shared-live")
+        d = f["signals"]
+        d["list"][5] = d["details"][3][8] = d["panel"]["port"][7][3] = 200
+        for detail in d["details"][1:3]:
+            detail[9][1][0][7][3] = 200
+        self.assert_reading(f)
+        self.assertEqual(ui.inspection_step(s.p, 2, s.cat, f, []), ("unknown", 0))
+        s.reanchor()
+        self.assertIn("presentation/release-2.inspection", read(s)["unproven"])
+
+    def test_wheel_at_a_confirmed_border_centre_does_not_authorize_client_travel(self):
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        scroll_read(f, "split-live")
+        d = f["signals"]
+        # A thick left border. Both rows are inside the client area,
+        # while elementFromPoint at the border centre hits the parent.
+        d["details"][3][5:7] = [60, 60]
+        port = d["panel"]["port"]
+        port[1], port[3], port[7][2] = "110", 60, 60
+        for i in (1, 2):
+            box = f["boxes"][i]
+            box[2], box[4] = 110, 60
+            d["details"][i][5:7] = [60, 60]
+            d["details"][i][9] = geometry(box, clips=[deepcopy(port)])
+        self.assert_reading(f)
+        self.assertEqual(ui.inspection_step(s.p, 2, s.cat, f, []), ("done", 0))
+        d["details"][3][8] = port[7][3] = 200
+        for detail in d["details"][1:3]:
+            detail[9][1][0][7][3] = 200
+        self.assert_reading(f)
+        self.assertEqual(ui.inspection_step(s.p, 2, s.cat, f, []), ("unknown", 0))
+        d["panel"]["wheel"] = [140, 140]  # In the client area, but never sampled.
+        self.assert_reading(f, conflict=True)
+
+    def test_scroll_lookup_stops_before_wrapper_and_at_first_vertical_layer(self):
+        _, frames = controlled_stream(48)
+        f = frames["release-2"]
+        scroll_read(f, "split-hidden")
+        d = f["signals"]
+        rows = [detail[9] for detail in d["details"][1:]]
+        refs, parents, _ = d["list_refs"]
+        parents[refs[4]-1][0] *= -1  # Unmeasured elements between the popup and wrapper.
+        upper = ["panel", "10", "90", 160, 100, "hidden", "auto", [0, 0, 160, 100]]
+        for row in rows:
+            row[1].append(deepcopy(upper))
+        d["panel"].update(port=upper, wheel=[90, 141])
+        self.assert_reading(f)  # The unmeasured ancestor need not have the popup's centre.
+        for row in rows:
+            row[1].insert(-1, ["clip", "10", "90", 160, 100, "hidden", "hidden", None])
+        self.assert_reading(f)
+        for row in rows:
+            row[1][-2][6] = "auto"
+        self.assert_reading(f, conflict=True)  # The chosen port would skip a nearer scroller.
+        d["panel"].update(port=None, wheel=None)
+        for row in rows:
+            row[1].pop()
+        self.assert_reading(f, conflict=True)  # This clip cannot be the 160 x 32 wrapper.
+        for index, row in enumerate(rows, 1):
+            row[1][-1] = ["clip", "10", "20", 160, 32, "hidden", "auto", None]
+            row[2] = []
+            f["surfaces"][index][2] = False
+        self.assert_reading(f)
+
+    def test_skipped_scroll_ancestor_cannot_cross_a_direct_sibling_even_without_a_box(self):
+        _, frames = controlled_stream(48)
+        f = frames["release-2"]
+        scroll_read(f, "split-hidden")
+        d = f["signals"]
+        port = ["panel", "10", "90", 160, 100, "hidden", "auto", [0, 0, 160, 100]]
+        for detail in d["details"][1:]:
+            detail[9][1].append(deepcopy(port))
+        d["panel"].update(port=port, wheel=[90, 141])
+        extra = hint_node(f, "caption", "", role="region")
+        box = f["boxes"][-1]
+        box[2:] = [15, 92, 10, 4]
+        d["details"][-1][5:] = [10, 10, 4, 4, geometry(box, clips=[deepcopy(port)])]
+        notices = [([f["boxes"][i][0], True, f["selected"], i], "DIV", False) for i in (0, 3)]
+        hint_queries(f, messages=notices + [(["subnote", False, "", None], "SPAN", False),
+                                             (extra, "DIV", False)])
+        for gaps in ((3, "h2", 4), (3, 4), (3, "h2")):
+            with self.subTest(gaps=gaps):
+                list_tree(f, [("menu", None), ("list", "menu"), (0, "menu"), (3, 0),
+                              (1, 3), (2, 3), ("h2", 0), (4, 0)], popup=3, gaps=gaps)
+                self.assert_reading(f, conflict=len(gaps) != 3)
+
+    def test_scroller_client_insets_and_leaf_popup_without_a_port(self):
+        _, frames = controlled_stream(48)
+        f = frames["release-2"]
+        scroll_read(f, "split-live")
+        d = f["signals"]
+        for x, conflict in (("11", False), ("9", True), ("10.25", True)):
+            for clip in (d["panel"]["port"], *(detail[9][1][0] for detail in d["details"][1:3])):
+                clip[1], clip[3] = x, 158
+            d["details"][3][5] = 158
+            self.assert_reading(f, conflict=conflict)
+
+        # With no children the collector's fallback starts above the
+        # popup. The wheel still comes from that popup's own bounds.
+        for group in (f["boxes"], f["surfaces"], d["details"]):
+            del group[1:3]
+        f.update(selected="", choices=[], fullChoices=[])
+        d["members"] = []
+        d["panel"].update(port=None, rows=[])
+        hint_queries(f, messages=[([name, True, "", i], "DIV", False)
+                                  for i, (name, *_) in enumerate(f["boxes"])])
+        list_tree(f, [("menu", None), ("list", "menu"), (0, "menu"), (1, 0)], popup=1)
+        self.assert_reading(f)
+        d["panel"]["wheel"] = [90, 141]
+        self.assert_reading(f, conflict=True)
+        d["panel"]["wheel"] = None
+        self.assert_reading(f)
 
     def test_popup_can_itself_be_the_list_without_lending_travel_to_members(self):
         _, frames = controlled_stream(48)

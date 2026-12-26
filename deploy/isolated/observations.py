@@ -231,7 +231,7 @@ def _span(rect, edge, chain, axis, travel):
         overflow = port[5+axis]
         if overflow == "visible":
             continue
-        if travel and port[0] in ("list", "panel") and overflow in ("auto", "scroll", "overlay"):
+        if port[0] in travel and overflow in ui.SCROLL_Y:
             offset = port[7][axis]
             distance = port[7][axis+2]-port[3+axis]
             low, high = low+offset-distance, high+offset
@@ -279,9 +279,9 @@ def _layout(state):
                     _span(rect, state["height"], chain, 1, travel))
 
         styled, hit = surface[1] == "visible", surface[2]
-        overlap = intersects(False)
+        overlap = intersects(())
         visible = styled and overlap
-        scroll = styled and not overlap and bool(owners) and intersects(True)
+        scroll = styled and not overlap and bool(owners) and intersects(owners)
         option = name.startswith(ui.PICKER+"option-") or name == ui.PICKER+"all"
         require((type(slot) is int and slot >= 0) if option else slot is None, "wrong-directory-option-index")
         if hit:
@@ -346,7 +346,7 @@ def signals(state):
                 and type(panel["selected"]) is list and all(type(t) is str for t in panel["selected"])
                 and panel["focus"] in ("input", "inside", "body", "other")
                 and type(panel["rows"]) is list and all(type(b) is bool for b in panel["rows"])
-                and (panel["port"] is None or scrollport(panel["port"])[0] == "panel"),
+                and (panel["port"] is None or scrollport(panel["port"])[0] in ("panel", "list")),
                 "wrong-directory-panel")
     members = value["members"]
     require(type(members) is list and all(type(row) is list and len(row) == 4 and line(row[:3])
@@ -355,10 +355,6 @@ def signals(state):
     require(type(value["hints"]) is list, "missing-directory-hint")
     layout(state)
     ui.check_readings(state, require)
-    if panel and panel["wheel"] is not None:
-        port = scrollport(panel["port"])
-        require(all(port[1+i] <= v < port[1+i]+port[3+i] for i, v in enumerate(panel["wheel"])),
-                "wrong-panel-wheel")
 
 
 def shape(state, params):

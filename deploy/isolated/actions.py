@@ -89,9 +89,9 @@ def _compact_driver(source, omit=()):
     for t in tokenize.generate_tokens(StringIO(source).readline):
         if t.type == tokenize.NL and t.line.strip() and not t.line.lstrip().startswith("#"):
             continued.add(t.end[0]+1)
-        # Only unambiguous Python separators and operators, never
-        # literals or f-string debug expressions. Keep indentation.
-        if t.type == tokenize.OP and t.string in (",", "=", "==", "!=") and t.end[0] not in formatted:
+        # Only token boundaries. A dot following a number may need its
+        # space. Leave literal lines and f-string debug expressions intact.
+        if t.type == tokenize.OP and t.string not in (".", "...") and t.end[0] not in formatted:
             trim.setdefault(t.end[0], []).append((t.start[1], t.end[1]))
     lines = source.splitlines(keepends=True)
     for i, line in enumerate(lines, 1):

@@ -689,6 +689,11 @@ class Observed(unit.Offline):
         source = 'x, y = "a, b", """c, d\ne, f"""\nvalue = f"{(x, y)=}"\nvalid = x != "x == y" and y == "a = b"\n'
         self.assertEqual(actions._compact_driver(source),
                          'x,y="a, b","""c, d\ne, f"""\nvalue = f"{(x, y)=}"\nvalid=x!="x == y" and y=="a = b"\n')
+        operators = ('x = 1 .real\nif (x + 2) >= 0 and x in [1, 2]:\n'
+                     '    y = {"a + b": x - -1, "compare": f"{(x + 1) >= 0 = }"}\n')
+        compact = actions._compact_driver(operators)
+        self.assertIn('if(x+2)>=0 and x in[1,2]:', compact)
+        self.assertEqual(ast.dump(ast.parse(compact)), ast.dump(ast.parse(operators)))
 
     def test_plain_api_and_real_page_roles(self):
         for n in (1, 2, 11, 12, 24, 210):
