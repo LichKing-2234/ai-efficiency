@@ -17,7 +17,7 @@ from isolated import actions, business, directory, evidence, field, policy, prep
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, definition, empty_popup, failure_frames, geometry,
                                              inspected_frames, loading_frame, member, member_frame, move_target, notice,
-                                             shared_read, synthetic_entry)
+                                             member_source, outer_source, shared_read, synthetic_entry)
 
 
 def activation(issue):
@@ -612,7 +612,8 @@ class Reopen(unit.Offline):
                   "diagnostic-late": "list", "diagnostic-swap": "list", "shared-missing": "list",
                   "split-missing": "list", "wheel-offset": "hit", "wheel-absent": "hit",
                   "owner-missing": "list", "port-direct": "list", "port-shared": "list",
-                  "leaf-deleted": "hit", "leaf-skip": "list"}
+                  "leaf-deleted": "hit", "leaf-skip": "list", "source-offset": "hit",
+                  "source-height": "list", "source-cached": "hit", "member-tail": "parent"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
@@ -620,7 +621,8 @@ class Reopen(unit.Offline):
                       "list-named", "list-region", "list-earlier", "list-indirect", "list-only", "list-wide",
                       "popup-inner", "popup-earlier", "diagnostic-first", "diagnostic-other", "shared-live",
                       "split-live", "wheel-covered", "scroll-inner", "owner-spare", "port-gap", "port-border",
-                      "leaf-hit", "leaf-covered", "leaf-fractional", "leaf-child")
+                      "leaf-hit", "leaf-covered", "leaf-fractional", "leaf-child",
+                      "source-box", "source-gap", "source-leaf", "member-box")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
@@ -652,7 +654,18 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue.startswith("leaf-"):
+                        if issue.startswith("source-"):
+                            p = outer_source(frames["issued"], leaf=issue == "source-leaf",
+                                             gap=issue == "source-gap", cached=issue == "source-cached")
+                            if issue in ("source-offset", "source-cached"):
+                                p["wheel"][1] += 1
+                            elif issue == "source-height":
+                                p["port"][4] -= 1
+                        elif issue in ("member-box", "member-tail"):
+                            path = member_source(frames["issued"])
+                            if issue == "member-tail":
+                                path.append(["clip", "10", "90", 160, 110, "hidden", "hidden", None])
+                        elif issue.startswith("leaf-"):
                             p = empty_popup(frames["issued"], listed=issue not in ("leaf-deleted", "leaf-hit"),
                                             height=101 if issue == "leaf-fractional" else 100,
                                             hit=issue not in ("leaf-covered", "leaf-child"),

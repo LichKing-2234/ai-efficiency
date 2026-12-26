@@ -489,6 +489,58 @@ def empty_popup(frame, *, listed=False, height=100, hit=True, wheel=True, child=
     return panel
 
 
+def outer_source(frame, *, height=110, leaf=False, gap=False, cached=False, anonymous=False):
+    """An outer box, a possible skipped layer, then a popup with or without a hint."""
+    d = frame["signals"]
+    d.update(list=[0, 0, 160, 160, 32, 32, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+    messages = [[frame["boxes"][0][0], True, "", 0], hint_node(frame, "middle", "")]
+    box = frame["boxes"][1]
+    box[2:] = [10, 90, 160, height]
+    d["details"][1][5:] = [160, 160, height, height, geometry(box)]
+    parents = [("menu", None), ("list", "menu"), (0, "menu"), (1, 0)]
+    if leaf:
+        # Two unboxed namesakes are two occurrences, neither can be shown.
+        messages.append(["caption", False, "", None])
+        parents.append(("h2", 1))
+    parents.append(("popup", parents[-1][0]))
+    aliases = {}
+    if not anonymous:
+        aliases[len(messages)] = "popup"
+        messages.append(["caption", False, "", None])
+    h = 108 if gap or anonymous else height
+    port = ["panel", "10", "90", 160, h, "auto", "auto", [0, 0, 160, h]]
+    if cached:
+        assert not leaf
+        messages.append(hint_node(frame, "item", ""))
+        parents.append((2, "popup"))
+        frame["boxes"][2][2:] = [100, 95, 30, 12]
+        d["details"][2][5:] = [30, 30, 12, 12, geometry(frame["boxes"][2], clips=[deepcopy(port)])]
+    hint_queries(frame, messages=[(r, "DIV", False) for r in messages])
+    list_tree(frame, parents, aliases=aliases, gaps=("popup",) if gap else ())
+    d["panel"].update(port=port, fallback=None if cached else "popup" if leaf else "child",
+                      wheel=[90, 90+h//2])
+    return d["panel"]
+
+
+def member_source(frame, *, inner=(), outer=(), visible=False):
+    """The popup itself is a member. Only its proper descendants see the port."""
+    d = frame["signals"]
+    port = ["panel", "10", "90", 160, 100, "auto", "auto", [0, 0, 160, 100]]
+    for key, role, h, clips in (("a", "listbox", 100, outer), ("b", "option", 32, [*inner, port, *outer])):
+        row = hint_node(frame, ui.APPROVER+"option-"+key, "", role=role)
+        row[1] = visible
+        d["members"].append(row)
+        index = row[3]
+        box = frame["boxes"][index]
+        box[2:] = [10, 90, 160, h]
+        frame["surfaces"][index][1:3] = ["visible" if visible else "hidden", visible]
+        geom = geometry(box, clips=deepcopy(list(clips)), probes=[visible]*4)
+        d["details"][index][5:] = [160, 160, h, h, geom]
+    frame.update(choices=["", ""], fullChoices=["", ""])
+    d["panel"].update(port=port, rows=[True, True], wheel=[90, 140] if visible else None)
+    return d["details"][2][9][1]
+
+
 def anonymous_popup(frame, *, shared=False, gap=False, extra=0, inset=0):
     """The popup has a border box, but matches neither the box nor hint selector."""
     d = frame["signals"]
@@ -1171,6 +1223,93 @@ class Business(unit.Offline):
                 item[key] = saved
         d["members"].reverse()  # An owned descendant cannot precede this source.
         self.assert_reading(f, conflict=True)
+
+    def test_shown_source_has_one_client_and_one_wheel_across_the_whole_path(self):
+        for leaf, cached in ((False, False), (False, True), (True, False)):
+            for height in (110, 112):
+                with self.subTest(leaf=leaf, cached=cached, height=height):
+                    s, frames = controlled_stream(48)
+                    f = frames["issued"]
+                    panel = outer_source(f, height=height, leaf=leaf, cached=cached)
+                    self.assert_reading(f)
+                    s.reanchor()
+                    self.assertEqual(s.check()["states"], 4)
+                    self.assertFalse(read(s)["unproven"])
+                    # When the child was boxed, change the cached copy
+                    # too. The port must still agree with its source.
+                    copies = [panel["port"]]
+                    if cached:
+                        copies.append(f["signals"]["details"][2][9][1][0])
+                    for copy in copies:
+                        copy[4] -= 1
+                    self.assert_reading(f, conflict=True)
+                    for copy in copies:
+                        copy[4] += 1
+                    panel["wheel"][1] += 1
+                    self.assert_reading(f, conflict=True)
+                    s.reanchor()
+                    for replay in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-hit"):
+                            replay()
+
+    def test_unqueried_source_is_distinct_from_a_query_without_a_box(self):
+        for cached, (gap, anonymous) in product((False, True), ((True, False), (False, True))):
+            with self.subTest(cached=cached, gap=gap, anonymous=anonymous):
+                _, frames = controlled_stream(48)
+                f = frames["issued"]
+                panel = outer_source(f, cached=cached, gap=gap, anonymous=anonymous)
+                self.assertEqual(panel["wheel"], [90, 144])
+                self.assert_reading(f)  # The measured ancestor's own centre is at 145.
+                if gap:
+                    # A direct edge removes the only feasible unmeasured
+                    # source. Do not lend a wheel to the boxless hint.
+                    refs, parents, _ = f["signals"]["list_refs"]
+                    parents[refs[4]-1][0] *= -1
+                    self.assert_reading(f, conflict=True)
+
+    def test_member_source_requires_the_exact_outer_chain_even_without_a_list(self):
+        clip = ["clip", "10", "90", 160, 110, "hidden", "hidden", None]
+        automatic = [*clip[:5], "auto", "auto", None]
+        for visible, (inner, outer) in product((False, True), (
+                ([], []), ([clip], []), ([], [automatic]), ([automatic, clip], [automatic, automatic]))):
+            with self.subTest(visible=visible, inner=len(inner), outer=len(outer)):
+                _, frames = controlled_stream(48)
+                f = frames["issued"]
+                path = member_source(f, inner=inner, outer=outer, visible=visible)
+                self.assert_reading(f)
+                path.append(deepcopy(clip))
+                self.assert_reading(f, conflict=True)
+                path.pop()
+                if outer:
+                    path.pop()
+                    self.assert_reading(f, conflict=True)
+                else:
+                    path.insert(0, deepcopy(clip))
+                    self.assert_reading(f)
+
+    def test_wheel_hit_outside_the_cached_scope_must_contain_the_popup(self):
+        # The scroller is a real but unmeasured element. Its sibling
+        # covers the floored point. Neither box query saw a descendant
+        # of the scroller, so the single port came from the child read.
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        panel = outer_source(f, anonymous=True)
+        d = f["signals"]
+        sibling = hint_node(f, "note", "")
+        clip = ["clip", "10", "90", 160, 110, "auto", "auto", None]
+        hint_queries(f, messages=[(node, "DIV", False) for node in
+                                  [*(row+[i] for i, row in enumerate(d["messages"])), sibling]])
+        list_tree(f, [("menu", None), ("list", "menu"), (0, "menu"), (1, 0), ("popup", 1), (2, 1)])
+        box = f["boxes"][2]
+        box[2:] = [80, 140, 20, 8]
+        d["details"][2][5:] = [20, 20, 8, 8, geometry(box, clips=[clip])]
+        self.assert_reading(f, conflict=True)
+        panel["wheel"] = None
+        self.assert_reading(f)
+        box[2] = 110
+        d["details"][2][9] = geometry(box, clips=[clip])
+        panel["wheel"] = [90, 144]
+        self.assert_reading(f)
 
     def test_leaf_floor_can_coincide_with_one_fragment_but_not_the_surface(self):
         _, frames = controlled_stream(48)

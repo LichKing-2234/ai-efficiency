@@ -385,6 +385,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         for point, hit in zip(samples, [state["surfaces"][i][2], *detail[9][2]]):
             (positive if hit else missed)[i].add(point)
     if panel:
+        port = panel["port"]
+        scope = ports[port[0]] if port else set()
         text[wrapper] = state["selected"]
         descendants[wrapper] = children.copy()
         if nearest is not None:
@@ -405,16 +407,15 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         # point, including when a child or a fragment also sampled it.
         target = tree.scroller if tree else None
         node = tree.popup if tree else next((i for i in sequences["members"] if i in owned), None)
-        if not tree and panel["port"]:
+        if not tree and port:
             # The source contains the owned popup, possibly as itself.
             # Only that first member can lack the port on its own chain.
-            bare = (owned & chains.keys()) - ports["panel"]
+            bare = (owned & chains.keys()) - scope
             if bare:
                 require(panel["fallback"] != "popup" and bare == {node}
-                        and d["details"][node][1] == "listbox"
-                        and client_matches(d["details"][node], panel["port"]), "unbound-member-list")
+                        and d["details"][node][1] == "listbox", "unbound-member-list")
                 target = node
-                descendants[node] = (owned - {node}) | ports["panel"]
+                descendants[node] = (owned - {node}) | scope
                 for child in descendants[node]:
                     earlier.setdefault(child, set()).add(node)
         if panel["fallback"] == "popup":
@@ -425,8 +426,15 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                 detail = d["details"][node]
                 # A title inherited from a descendant proves a child.
                 require(detail[1] == "listbox" and detail[2] == detail[3], TREE_ERROR)
-            if not panel["port"]:
+            if not tree and not port:
                 target = node
+        if target in chains and port:
+            # clips starts at the parent. Once the source itself has a
+            # box, the suffix outside its port is exactly that box's
+            # entire chain, including an empty one. Inner clips are free.
+            require(client_matches(d["details"][target], port)
+                    and all(chains[i][chains[i].index(port)+1:] == chains[target] for i in scope),
+                    "conflicting-directory-list" if tree else "conflicting-directory-parent")
         if panel["wheel"] is not None:
             point = tuple(panel["wheel"])
             require(len(point) == 2 and all(type(x) is int and 0 <= x < state[k]
@@ -435,16 +443,14 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             # centre() samples the border box. Without that box the
             # client rectangle cannot disprove a border hit. Only
             # inspection_step may authorize travel inside the client.
-            if tree and panel["port"]:
+            if tree:
                 # Every measured ancestor of the popup without this
                 # layer is the scroller or above it, even across gaps.
-                for i in chains.keys() - ports[panel["port"][0]]:
+                for i in chains.keys() - scope:
                     if tree.contains(i, tree.popup):
                         positive[i].add(point)
             if target is not None:
-                # A shown scroller in the named or hint query would have a box.
-                require((centre(state, target) == point if target in chains else
-                         tree and not named_box(tree.names.get(target)) and target not in readings), HIT_ERROR)
+                require(centre(state, target) == point, HIT_ERROR)
                 positive.setdefault(target, set()).add(point)
         elif (point := centre(state, target)) is not None:
             missed[target].add(point)
@@ -531,7 +537,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     def possible(a, b):
         # Necessary conditions for a to contain b. No converse from
         # equal style, equal rectangles, shared captions or a missed hit.
-        if (a == b or a == leaf and b in chains or precedes(b, a) or a in descendants.get(b, ())
+        if (a == b or a == leaf and b in chains or panel and a == target and b in chains and b not in scope
+                or precedes(b, a) or a in descendants.get(b, ())
                 or tree and a in tree.rank and b in tree.rank and not tree.contains(a, b)):
             return False
         if (a in text and b in text and text[b] not in text[a]
@@ -655,12 +662,13 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             for node in by_point[tuple(panel["point"])]:
                 require(tags.get(node) != "BUTTON" and (node not in chains or d["details"][node][1] != "option"),
                         HIT_ERROR)
-        if panel and panel["wheel"] and ports["panel"]:
-            for node in (by_point[tuple(panel["wheel"])] & chains.keys()) - ports["panel"]:
+        if panel and panel["wheel"]:
+            for node in (by_point[tuple(panel["wheel"])] & chains.keys()) - scope:
                 # The wheel hit belongs to the measured scroller. Any
                 # other containing box without that port is at or above it.
+                require(not tree or tree.contains(node, tree.popup), HIT_ERROR)
                 below = descendants.setdefault(node, set())
-                for child in ports["panel"] - below:
+                for child in scope - below:
                     below.add(child)
                     earlier.setdefault(child, set()).add(node)
                     changed = True
@@ -709,7 +717,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
         return
     inputs = within & combos if input_focus else set()
     if refs & (inputs or within):
-        return  # The input itself, or an inside reference without a known active node.
+        # The input itself, or an inside reference without a known active node.
+        return
 
     # A failed placement must not stop the probe or constrain a later
     # namesake. Reuse the same closure, once per eligible occurrence.
@@ -967,7 +976,7 @@ class ListRead:
                 return None
         return self.names.get(node)
 
-    def reconcile(self, state, sequences, peer, chains, ports, require):
+    def reconcile(self, state, sequences, readings, peer, chains, ports, require):
         d = state["signals"]
 
         def check(ok):
@@ -1008,12 +1017,30 @@ class ListRead:
             check(shared.setdefault(self.first, path) == path)
         if self.popup is not None:
             check([self.contains(self.popup, n) for n in sequences["members"]] == d["panel"]["rows"])
-        self.scroller = self.scroll_target(d, chains, ports, shared, check)
-        self.clip_paths(d, chains, check)
+        sources = self.scroll_targets(d, chains, ports, shared, check)
+        # A nonempty wheel requires shown(). A named or queried
+        # occurrence without a box cannot supply it. Do not confuse
+        # these with elements outside the box queries.
+        for source in sources:
+            if (source is not None and d["panel"]["wheel"] and source not in chains
+                    and (source in readings or named_box(self.names.get(source)))):
+                continue
+            try:
+                self.clip_paths(d, chains, source, lambda ok: trial(ok, "path"))
+            except IncompatibleRead:
+                continue
+            # Sources are inner first. They have identical proper
+            # boxed descendants. A boxed possibility is necessarily
+            # last: any source above it would have to cover it too.
+            # Only bind its centre when no unmeasured path survived.
+            self.scroller = source if source in chains else None
+            break
+        else:
+            check(False)
         if peer is not None:
             check(self.parent[peer] == self.parent[self.wrapper] and self.rank[peer] == self.end[self.wrapper])
 
-    def clip_paths(self, d, chains, check):
+    def clip_paths(self, d, chains, source, check):
         # Work from leaves to roots. For each parent, all children must
         # admit the same outward path starting at that parent. Store one
         # observed chain and the interval of possible suffix lengths.
@@ -1034,7 +1061,7 @@ class ListRead:
             box = chains.get(node)
             if node in pending:
                 path, lo, hi = pending.pop(node)
-                if node == self.first or node == self.scroller:
+                if node == self.first or node == source:
                     # This exact layer is mandatory, even across gaps.
                     layer = self.tails.get("list" if node == self.first else "panel")
                     check(layer and lo <= len(layer) <= hi and path[-len(layer):] == layer)
@@ -1058,6 +1085,12 @@ class ListRead:
                 # Unlisted elements can supply more than one layer.
                 while lo and removable(node, path, lo):
                     lo -= 1
+                if tail and isinstance(source, frozenset) and node in source:
+                    # The skipped source is inside this edge. Its
+                    # layer must survive to the gap and be consumed
+                    # before we reach the common projected parent.
+                    check(hi >= len(tail) and path[-len(tail):] == tail)
+                    hi = len(tail)-1
             if parent in pending:
                 other, a, b = pending[parent]
                 lo, hi = max(lo, a), min(hi, b)
@@ -1068,14 +1101,14 @@ class ListRead:
                 check(lo <= hi)
             pending[parent] = path, lo, hi
 
-    def scroll_target(self, d, chains, ports, shared, check):
+    def scroll_targets(self, d, chains, ports, shared, check):
         # Start at the owned popup. The wrapper itself is outside the
         # search. A direct child's clips include its parent's layer, if
         # any. Unlisted intervening elements can contribute other clips.
         node, wrapper = self.popup, self.wrapper
         self.search = set()
         if node is None:
-            return
+            return [None]
         port = d["panel"]["port"]
         leaf = d["panel"]["fallback"] == "popup"
         if leaf:
@@ -1083,7 +1116,7 @@ class ListRead:
             if not port:
                 # It skipped exactly the popup, not any outer scroller.
                 # tree_hits checks even a null wheel on this same box.
-                return node
+                return [node]
         if port:
             same = port[0] == "list"
             scope = ports[port[0]]
@@ -1124,15 +1157,9 @@ class ListRead:
                        if p == parent and self.rank[n] <= hi and self.end[n] > lo]
                 if (not any(self.parent[n][1] for n in run)
                         and scope == {i for i in chains if self.rank[run[0]] <= self.rank[i] < self.end[run[-1]]}):
-                    possible.append(None)
+                    possible.append(frozenset(run))
             node = parent
-        if port:
-            check(possible)
-            if len(possible) == 1:
-                target = possible[0]
-                if target in chains:
-                    check(client_matches(d["details"][target], port))
-                return target
+        return possible if port else [None]
 
 
 def query_nodes(state, controls, departments, members, groups, require, tree):
@@ -1389,7 +1416,7 @@ def check_tree(state, controls, assigned, ordered, sequences, readings, require,
     wrapper, peer, siblings, children, earlier = picker_bounds(
         state, controls, ordered, ports["panel"], sequences, readings, require, tree)
     if tree:
-        tree.reconcile(state, sequences, peer, chains, ports, require)
+        tree.reconcile(state, sequences, readings, peer, chains, ports, require)
 
     # All clips of siblings are identical. Nested boxes may have extra
     # inner clips, but the suffix from their common parent must be intact.
