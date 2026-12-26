@@ -262,7 +262,10 @@ The browser owns one generation-aware session:
 - Normal login, Dev Login and OIDC completion accept results only for the
   latest pending sign-in that still owns the initiating session. Logout
   and another tab's login invalidate pending results. The browser verifies
-  the installed session again before completing sign-in.
+  the installed session again before completing sign-in. An automatic OIDC
+  completion belongs to the session and login navigation that began loading
+  the sign-in options. Leaving that navigation or changing sessions while
+  waiting for options prevents the old handoff and its redirect.
 - A protected route may render only after the still-current identity/role
   result permits it. Administrator routes fail closed until the role is known.
 

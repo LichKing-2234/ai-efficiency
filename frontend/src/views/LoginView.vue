@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onScopeDispose, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { useAuthStore } from '@/stores/auth'
 import { getAuthOptions } from '@/api/auth'
 import AuthShell from '@/components/AuthShell.vue'
@@ -30,7 +31,15 @@ const authOptions = ref({
 const oidcNotice = ref('')
 const oidcSignedOut = ref(localStorage.getItem('oidc_logout_requested') === '1')
 
+let disposed = false
+onScopeDispose(() => { disposed = true })
+
 onMounted(async () => {
+  // An automatic handoff belongs to the original callback navigation, not
+  // whichever identity or redirect happens to exist when options arrive.
+  const entry = router.currentRoute.value
+  const active = () => !disposed && router.currentRoute.value === entry
+  const owner = captureSessionOwner()
   try {
     const res = await getAuthOptions()
     authOptions.value = {
@@ -49,12 +58,11 @@ onMounted(async () => {
       } else if (oidcStatus === 'failed') {
         oidcNotice.value = t('auth.oidcLoginRetry')
       }
-      if (router.currentRoute.value.query.oidc === 'complete') {
+      if (oidcStatus === 'complete' && active() && owner()) {
         loading.value = true
-        const user = await auth.completeOIDC()
-        if (user) {
-          localStorage.removeItem('oidc_logout_requested')
-          await router.replace(resolveSafeRedirect(router.currentRoute.value.query.redirect))
+        const user = await auth.completeOIDC(active)
+        if (user && active()) {
+          await router.replace(resolveSafeRedirect(entry.query.redirect))
         }
       }
     }

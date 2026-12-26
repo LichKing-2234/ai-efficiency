@@ -19,7 +19,7 @@ export function useAccountRead() {
 type AccountChanges = {
   withdraw: (id: number) => void
   demote: (id: number) => void
-  update: (detail: TeamAccountDetail) => void
+  update: (detail: TeamAccountDetail, present: boolean) => void
 }
 
 // Reads keep their start order even when they revoke access. Only a confirmed
@@ -39,6 +39,17 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   function mutate(id: number) {
     record(id, ++sequence)
     display.set(id, sequence)
+  }
+
+  // A list can already see a committed account while its create response
+  // is in flight. Do not overwrite a subsequent grant or revive a denial.
+  function startCreate() {
+    const revision = ++sequence
+    return (id: number) => {
+      if ((membership.get(id) ?? 0) > revision) return false
+      mutate(id)
+      return true
+    }
   }
 
   function start(id: number): AccountRead {
@@ -70,11 +81,14 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
           return false
         }
         confirm()
-        if (!newerThan(summary) || !newerThan(display)) return false
+        if (!newerThan(summary)) return false
         record(id, revision)
-        display.set(id, revision)
-        changes.update(data)
-        return true
+        // A newer transient error belongs to the dialog. It says nothing
+        // about the last confirmed ownership and count on the card.
+        const present = newerThan(display)
+        if (present) display.set(id, revision)
+        changes.update(data, present)
+        return present
       },
       fail(error, source) {
         const detail = source === 'dialog' || source === 'count'
@@ -126,5 +140,5 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
   }
 
   provide(beginRead, start)
-  return { start, startList, mutate, reset }
+  return { start, startList, startCreate, mutate, reset }
 }

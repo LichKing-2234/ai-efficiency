@@ -4,7 +4,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { replaceBrowserSession } from '@/auth/browserSession'
+import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
+import client from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import TeamAccountSection from '@/components/team-accounts/TeamAccountSection.vue'
 import TeamAccountUserPicker from '@/components/team-accounts/TeamAccountUserPicker.vue'
@@ -12,6 +13,7 @@ import DashboardView from '@/views/DashboardView.vue'
 import TeamOverviewView from '@/views/TeamOverviewView.vue'
 import { cleanupTeleportedContent, withTeleportedContent } from './helpers/teleport'
 
+const originalAdapter = client.defaults.adapter
 const api = vi.hoisted(() => ({
   listTeamAccounts: vi.fn(), createTeamAccount: vi.fn(), getTeamAccount: vi.fn(), getTeamAccountUsage: vi.fn(),
   listTeamAccountEvents: vi.fn(), revealTeamAccountCredentials: vi.fn(), removeTeamAccountManager: vi.fn(), addTeamAccountManager: vi.fn(),
@@ -95,6 +97,7 @@ beforeEach(() => {
 })
 afterEach(async () => {
   document.querySelectorAll<HTMLElement>('.el-message-box__btns button:first-child').forEach(btn => btn.click())
+  client.defaults.adapter = originalAdapter
   cleanupTeleportedContent()
   await flushPromises()
   vi.restoreAllMocks()
@@ -784,6 +787,8 @@ it('uses one created card even when a concurrent read already saw the committed 
   mutation.resolve(result(newAccount))
   await flushPromises()
   expect(w.findAll(by('card-89'))).toHaveLength(1)
+  expect(ElMessage.success).toHaveBeenCalledTimes(1)
+  expect(w.find(by('transfer')).exists()).toBe(true)
   expect(api.createTeamAccount).toHaveBeenCalledTimes(1)
 })
 
@@ -805,4 +810,153 @@ it('removes an inactive detail from background counts on the member surface', as
   await click('reload')
   expect(w.find(by('card-71')).exists()).toBe(false)
   expect(w.find(by('create-open')).exists()).toBe(true)
+})
+
+describe('crossing account responses', () => {
+  const created = { ...card, id: 99, name: 'Gamma', department_external_id: 'dept-new' }
+  const denied = { response: { status: 403, data: { message: 'not_representative' } } }
+
+  it.each(['first', 'another', 'created first', 'failure', 'switched', 'logged out'])(
+    'settles a submitted create after scope loss (%s)', async mode => {
+      const empty = mode !== 'another'
+      if (empty) api.listTeamAccounts.mockResolvedValueOnce(list())
+      const { w, click, router } = await setup(true, true, 1, false, empty)
+      const refresh = deferred(), create = deferred()
+      summary.mockReturnValueOnce(refresh.promise)
+      const real = await vi.importActual<typeof import('@/api/teamAccounts')>('@/api/teamAccounts')
+      api.createTeamAccount.mockImplementation(real.createTeamAccount)
+      const submissions: unknown[] = []
+      client.defaults.adapter = async config => {
+        submissions.push([config.method, config.url, JSON.parse(config.data)])
+        const reply = await create.promise as ReturnType<typeof result>
+        return { config, status: 200, statusText: 'OK', headers: {}, data: reply.data }
+      }
+      api.getTeamAccount.mockResolvedValue(details(2, created))
+      await w.get('[data-testid="team-refresh-all"]').trigger('click')
+      await click('create-open')
+      await click('create-submit')
+      expect(api.createTeamAccount).toHaveBeenCalledTimes(1)
+      expect(submissions).toEqual([['post', '/user/team-accounts', { department_external_id: 'dept-new' }]])
+      if (mode === 'created first') {
+        create.resolve(result(created))
+        await flushPromises()
+      }
+      refresh.reject(denied)
+      await flushPromises()
+      expect(w.find(by('create-open')).exists()).toBe(false)
+      expect(w.find(by('create-submit')).exists()).toBe(false)
+      expect(w.find('[data-testid="team-refresh-all"]').exists()).toBe(false)
+      const stayed = router.currentRoute.value.name
+      if (mode === 'switched') {
+        api.getTeamAccount.mockResolvedValue(details(7))
+        switchUser()
+      }
+      if (mode === 'logged out') clearBrowserSession()
+      if (mode === 'failure') create.reject(unavailable)
+      else if (mode !== 'created first') create.resolve(result(created))
+      await flushPromises()
+      expect(api.createTeamAccount).toHaveBeenCalledTimes(1)
+      expect(submissions).toHaveLength(1)
+      expect(w.find(by('card-99')).exists()).toBe(['first', 'another', 'created first'].includes(mode))
+      if (mode === 'failure') expect(router.currentRoute.value.name).toBe('UsagePools')
+      if (mode === 'switched' || mode === 'logged out') {
+        expect(ElMessage.success).not.toHaveBeenCalled()
+        expect(api.getTeamAccount.mock.calls.some(([id]) => id === 99)).toBe(false)
+      }
+      if (mode === 'first' || mode === 'another') {
+        expect(stayed).toBe('UsageTeam')
+        expect(router.currentRoute.value.name).toBe('UsageTeam')
+        expect(w.find(by('create-open')).exists()).toBe(false)
+        expect(w.find(by('card-71')).exists()).toBe(!empty)
+        await click('card-99')
+        expect(w.find(by('transfer')).exists()).toBe(true)
+      }
+    })
+
+  it.each(['reopen', 'same owner', 'count', 'closed', 'newer success', 'denied', 'replacement'])(
+    'keeps the card facts separate from a reopened dialog (%s)', async mode => {
+      const { w, click, closeDetail, count } = await setup(false, false, 3)
+      const old = deferred()
+      api.getTeamAccount.mockReturnValueOnce(old.promise)
+      if (mode === 'count') await click('reload')
+      else {
+        await click('card-71')
+        await closeDetail()
+      }
+      if (mode !== 'closed') {
+        if (mode === 'newer success') api.getTeamAccount.mockResolvedValueOnce(details(6))
+        else api.getTeamAccount.mockRejectedValueOnce(mode === 'denied' ? revoked : unavailable)
+        await click('card-71')
+      }
+      if (mode === 'replacement') {
+        switchUser()
+        await flushPromises()
+      }
+      if (mode === 'count' || mode === 'reopen') expect(w.text()).toContain('detail unavailable')
+      old.resolve(details(3, mode === 'same owner' ? card : { ...card, owner_user_id: 2, owner_username: 'bob' }))
+      await flushPromises()
+      if (mode === 'denied') {
+        expect(w.find(by('card-71')).exists()).toBe(false)
+        return
+      }
+      if (mode === 'newer success' || mode === 'replacement') {
+        expect(w.get(by('card-71')).text()).toContain('alice')
+        expect(count()).toBe(mode === 'replacement' ? '7' : '6')
+        return
+      }
+      expect(w.get(by('card-71')).text()).toContain(mode === 'same owner' ? 'alice' : 'bob')
+      expect(count()).toBe('3')
+      expect(w.find(by('transfer')).exists()).toBe(false)
+      if (mode !== 'closed') {
+        expect(w.text()).toContain('detail unavailable')
+        expect(w.find(by('detail-summary')).exists()).toBe(false)
+        api.getTeamAccount.mockResolvedValueOnce(details(6, mode === 'same owner' ? card : { ...card, owner_user_id: 2, owner_username: 'bob' }))
+        await click('detail-refresh')
+        expect(w.text()).not.toContain('detail unavailable')
+        expect(count()).toBe('6')
+      }
+    })
+})
+
+it('blocks a create at dispatch if the pending scope response revokes the representative', async () => {
+  const { w, click, router } = await setup(true)
+  const refresh = deferred()
+  summary.mockReturnValueOnce(refresh.promise)
+  await w.get('[data-testid="team-refresh-all"]').trigger('click')
+  await click('create-open')
+  const real = await vi.importActual<typeof import('@/api/teamAccounts')>('@/api/teamAccounts')
+  api.createTeamAccount.mockImplementation(real.createTeamAccount)
+  const adapter = vi.fn()
+  client.defaults.adapter = adapter
+  const submit = w.get(by('create-submit')).element as HTMLButtonElement
+  refresh.reject({ response: { status: 403, data: { message: 'not_representative' } } })
+  submit.click()
+  await flushPromises()
+  expect(adapter).not.toHaveBeenCalled()
+  expect(w.find(by('create-open')).exists()).toBe(false)
+  expect(router.currentRoute.value.name).toBe('UsageTeam')
+  expect(w.find(by('card-71')).exists()).toBe(true)
+})
+
+it('does not revive a denied membership with an earlier successful create response', async () => {
+  const { w, click } = await setup()
+  const old = deferred(), pending = deferred()
+  const created = { ...card, id: 99, name: 'Gamma', department_external_id: 'dept-new' }
+  api.listTeamAccounts.mockReturnValueOnce(old.promise)
+  await click('reload')
+  api.createTeamAccount.mockReturnValueOnce(pending.promise)
+  await click('create-open')
+  await click('create-submit')
+  api.getTeamAccount.mockImplementation(async id => { if (id === 99) throw revoked; return details(7) })
+  old.resolve(list(card, created))
+  await flushPromises()
+  expect(w.find(by('card-99')).exists()).toBe(false)
+  const calls = readCounts()
+  api.getTeamAccount.mockResolvedValueOnce(details(2, created))
+  pending.resolve(result(created))
+  await flushPromises()
+  expect(w.find(by('card-99')).exists()).toBe(false)
+  expect(readCounts()).toEqual(calls)
+  expect(w.find(by('card-71')).exists()).toBe(true)
+  expect(api.createTeamAccount).toHaveBeenCalledTimes(1)
 })

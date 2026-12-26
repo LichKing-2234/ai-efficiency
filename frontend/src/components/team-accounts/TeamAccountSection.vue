@@ -51,16 +51,16 @@ const scope = computed(() => access ? access.scope() : standaloneScope.value)
 const representativeDepartments = computed(() => scope.value?.departments ?? [])
 const canCreate = computed(() => scope.value?.is_representative === true)
 const membershipKnown = ref(false)
-// Withdraw a denied card immediately. A newer list can still establish a
-// fresh grant, so do not destroy its route while that request is pending.
-const confirmedEmpty = computed(() => membershipKnown.value && !loading.value && accounts.value.length === 0)
+// A pending list or an already submitted creation can still grant access.
+const confirmedEmpty = computed(() => (
+  membershipKnown.value && !loading.value && !creating.value && accounts.value.length === 0
+))
 watch([scope, confirmedEmpty], ([value, empty]) => {
   if (!session.current()) return
   if (!value?.is_representative) {
     createOpen.value = false
     createForm.departmentExternalId = ''
     createError.value = ''
-    creating.value = false
     if (value?.is_representative === false && empty) access?.empty()
   }
 })
@@ -211,7 +211,9 @@ function closeCreate() {
 async function submitCreate() {
   if (creating.value || !createOpen.value || !canCreate.value || !session.current()) return
   const generation = session.generation.value
-  const current = () => canCreate.value && session.current(generation)
+  const current = () => session.current(generation)
+  const maySubmit = () => current() && canCreate.value && createOpen.value
+  const acceptCreated = reads.startCreate()
   creating.value = true
   createError.value = ''
   try {
@@ -219,21 +221,31 @@ async function submitCreate() {
     // derives the name and grants the Agent group.
     const response = await createTeamAccount({
       department_external_id: createForm.departmentExternalId.trim() || undefined,
-    }, current)
+    }, maySubmit)
+    // Dispatch requires representative scope. A committed result grants
+    // membership to this session independently of that scope.
     if (!current()) return
     const created = response.data.data
-    ElMessage.success(t('teamAccounts.createSuccess'))
+    const present = maySubmit()
     createOpen.value = false
-    if (created) {
-      reads.mutate(created.id)
+    if (!created) {
+      await loadAccounts()
+      return
+    }
+    if (acceptCreated(created.id)) {
       replaceAccounts([...accounts.value.filter(item => item.id !== created.id), created])
       membershipKnown.value = true
-      openDetail(created)
-    } else {
-      await loadAccounts()
+      if (!present) void hydrateKeyCounts([created], generation)
+    }
+    // A concurrent list may already have loaded a fresher copy. Complete
+    // the normal interaction only if it still confirms the same access.
+    const retained = accounts.value.find(item => sameAccess(item, created))
+    if (present && retained) {
+      ElMessage.success(t('teamAccounts.createSuccess'))
+      openDetail(retained)
     }
   } catch (e: unknown) {
-    if (!current()) return
+    if (!maySubmit()) return
     if (isRepresentativeDenied(e, 'create')) {
       if (access) access.revokeRepresentative()
       else standaloneScope.value = { is_representative: false, departments: [] }
@@ -260,14 +272,24 @@ function openDetail(account: TeamAccountSummary) {
   detailOpen.value = true
 }
 
-function updateCard(detail: TeamAccountDetail) {
+function updateCard(detail: TeamAccountDetail, present: boolean) {
   const index = accounts.value.findIndex(account => account.id === detail.id)
   if (index < 0) return
   const next = [...accounts.value]
   const { keys, managers, available_groups, ...summary } = detail
-  next[index] = { ...next[index], ...summary }
-  if (!sameAccess(accounts.value[index]!, next[index]!)) replaceAccounts(next)
-  else accounts.value = next
+  const prior = accounts.value[index]!
+  const { owner_user_id, owner_username, owner_email, owner_disabled } = detail
+  // A card-only result must not replace the label or error in a later
+  // dialog. Losing owner privileges still invalidates privileged controls.
+  next[index] = present ? { ...prior, ...summary } : {
+    ...prior, owner_user_id, owner_username, owner_email, owner_disabled,
+  }
+  if (!sameAccess(prior, next[index]!)) {
+    if (!present && detailSelected(detail.id) && prior.owner_user_id !== auth.user?.id) {
+      selectedAccount.value = next[index]!
+    }
+    replaceAccounts(next)
+  } else accounts.value = next
   keyCounts.value[detail.id] = keys?.length ?? 0
   if (selectedAccountID.value === detail.id) selectedAccount.value = next[index]!
 }

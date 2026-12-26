@@ -204,11 +204,15 @@ Lists, background counts and open details share per-account request order.
 A denial withdraws the card immediately at the denying request's position
 in that order. A later successful list may restore membership, even when
 already in flight. A failed list cannot restore it. Navigation waits for
-an outstanding list before concluding that the last account is gone.
-A successful creation immediately establishes ownership at completion.
+an outstanding list or submitted creation before concluding that the last
+account is gone. Creation requires representative access at dispatch.
+A successful creation establishes ownership for the initiating session
+even if representative access has since ended. It cannot reopen dismissed
+controls or override newer membership evidence for the same account.
 An earlier list cannot remove the new card, replace newer ownership or
 reinstate lost access. Closing a detail dialog only stops dialog updates.
-Its current response can still update the card owner and key count.
+Its current response can still update the card owner and key count,
+including when a reopened dialog has already reported a transient error.
 A change of owner or status invalidates affected dialogs. A later explicit
 detail failure remains visible until a newer successful read. Background
 count failures cannot mask usable details. Transient failures do not count as

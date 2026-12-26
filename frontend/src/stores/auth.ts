@@ -66,14 +66,17 @@ export const useAuthStore = defineStore('auth', () => {
     return user
   }
 
-  async function signIn(load: () => Promise<AuthTokenPayload | null | undefined>, oidc = false) {
+  async function signIn(
+    load: () => Promise<AuthTokenPayload | null | undefined>,
+    oidcCurrent?: () => boolean,
+  ) {
     // A new explicit attempt supersedes an unfinished one. A suppressed
     // OIDC handoff is not a new sign-in attempt.
-    if (oidc && localStorage.getItem('oidc_logout_requested') === '1') return null
+    const allowed = () => !oidcCurrent || (oidcCurrent() && localStorage.getItem('oidc_logout_requested') !== '1')
+    if (!allowed()) return null
     const attempt = ++loginAttempt
     const owner = captureSessionOwner()
-    const current = () => attempt === loginAttempt && owner()
-      && (!oidc || localStorage.getItem('oidc_logout_requested') !== '1')
+    const current = () => attempt === loginAttempt && owner() && allowed()
     try {
       const payload = await load()
       if (!current() || !payload) return null
@@ -92,8 +95,8 @@ export const useAuthStore = defineStore('auth', () => {
     return signIn(async () => (await apiDevLogin()).data.data)
   }
 
-  function completeOIDC() {
-    return signIn(async () => (await apiCompleteOIDC()).data.data, true)
+  function completeOIDC(active = () => true) {
+    return signIn(async () => (await apiCompleteOIDC()).data.data, active)
   }
 
   // Never reuse a cached user or an in-flight /me from a previous tab identity.

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { flushPromises } from '@vue/test-utils'
-import { createRouter, createMemoryHistory } from 'vue-router'
+import { flushPromises, mount } from '@vue/test-utils'
+import { RouterView, createRouter, createMemoryHistory } from 'vue-router'
 import axios, { type InternalAxiosRequestConfig } from 'axios'
 import client from '@/api/client'
+import LoginView from '@/views/LoginView.vue'
 import { useAuthStore } from '@/stores/auth'
 import { installAuthNavigationGuards } from '@/router/authGuard'
 import { clearBrowserSession, onAuthExpiry, readBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
@@ -170,3 +171,57 @@ it('starts a new identity read after storage replacement and ignores the older f
   expect(auth.user).toEqual(bob)
   expect(attempts).toBe(2)
 })
+
+it.each(['current', 'same tab', 'storage', 'logout', 'left page', 'pending completion', 'left during completion', 'replaced route'])(
+  'owns the automatic callback before waiting for options (%s)', async mode => {
+    const options = gate(), handoff = gate()
+    let optionReads = 0, identityReads = 0
+    const completion = vi.spyOn(axios, 'get').mockImplementation(async () => {
+      await handoff.wait
+      return { data: { data: { tokens: { access_token: 'fixture-a', refresh_token: 'refresh-a' } } } }
+    })
+    client.defaults.adapter = async config => {
+      if (config.url === '/auth/options') {
+        optionReads++
+        await options.wait
+        return ok(config, { oidc_enabled: true })
+      }
+      if (config.url !== '/auth/me') throw new Error('unexpected request')
+      identityReads++
+      return ok(config, alice)
+    }
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/login', name: 'Login', meta: { public: true }, component: LoginView },
+      { path: '/usage/team', name: 'UsageTeam', component: { template: '<div>Team</div>' } },
+      { path: '/other', name: 'Other', meta: { public: true }, component: { template: '<div>Other</div>' } },
+    ] })
+    const dispose = installAuthNavigationGuards(router)
+    await router.push('/login?oidc=complete&redirect=/usage/team')
+    const wrapper = mount(RouterView, { global: { plugins: [pinia, router] } })
+    try {
+      await flushPromises()
+      expect(optionReads).toBe(1)
+      expect(completion).not.toHaveBeenCalled()
+      if (mode === 'same tab') replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: 'refresh-b' })
+      if (mode === 'storage') externalLogin()
+      if (mode === 'logout') useAuthStore().logout()
+      if (mode === 'left page') await router.push('/other')
+      if (mode === 'replaced route') await router.replace('/login?oidc=complete&redirect=/other')
+      options.release()
+      await flushPromises()
+      if (mode === 'pending completion') externalLogin()
+      if (mode === 'left during completion') await router.push('/other')
+      const before = readBrowserSession()
+      handoff.release()
+      await flushPromises()
+      await flushPromises()
+      expect(completion).toHaveBeenCalledTimes(['current', 'pending completion', 'left during completion'].includes(mode) ? 1 : 0)
+      expect(identityReads).toBe(mode === 'current' ? 1 : 0)
+      if (mode !== 'current') expect(readBrowserSession()).toEqual(before)
+      else expect(useAuthStore().user).toEqual(alice)
+      expect(router.currentRoute.value.name).toBe(mode === 'current' ? 'UsageTeam' : mode.startsWith('left') ? 'Other' : 'Login')
+    } finally {
+      wrapper.unmount()
+      dispose()
+    }
+  })
