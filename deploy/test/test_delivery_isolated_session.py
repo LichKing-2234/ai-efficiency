@@ -16,8 +16,9 @@ from delivery.local_acceptance import LocalProgress
 from isolated import actions, business, directory, evidence, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, definition, empty_popup, failure_frames, geometry,
-                                             inspected_frames, loading_frame, member, member_frame, move_target, notice,
-                                             member_source, outer_source, shared_read, synthetic_entry, wheel_notice)
+                                             inspected_frames, loading_frame, member, member_alerts, member_frame,
+                                             member_source, move_target, notice, outer_source, shared_read,
+                                             synthetic_entry, wheel_notice)
 
 
 def activation(issue):
@@ -603,6 +604,13 @@ class Reopen(unit.Offline):
             self.assertEqual(len(self.calls), 1)
 
     def test_same_read_conflicts_never_become_an_observation_or_a_settlement(self):
+        warnings = {
+            "warning-child": ("a", 0, "a", False),
+            "warning-leaf": ("a", 0, "a", True),
+            "warning-external": ("aa", 0, "a", True),
+            "warning-double": ("aa", 0, "aa", True),
+            "warning-around": ("aaa", 1, "aa", True),
+        }
         notices = {
             "notice-menu": ("menu", {}),
             "notice-covered": ("menu", dict(wheel=None)),
@@ -624,7 +632,7 @@ class Reopen(unit.Offline):
                   "owner-missing": "list", "port-direct": "list", "port-shared": "list",
                   "leaf-deleted": "hit", "leaf-skip": "list", "source-offset": "hit",
                   "source-height": "list", "source-cached": "hit", "member-tail": "parent",
-                  "notice-member": "hit", "notice-fragment": "hit"}
+                  "notice-member": "hit", "notice-fragment": "hit", "warning-leaf": "tree", "warning-double": "tree"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
@@ -634,7 +642,8 @@ class Reopen(unit.Offline):
                       "split-live", "wheel-covered", "scroll-inner", "owner-spare", "port-gap", "port-border",
                       "leaf-hit", "leaf-covered", "leaf-fractional", "leaf-child",
                       "source-box", "source-gap", "source-leaf", "member-box",
-                      "notice-covered", "notice-inner", "notice-away", "notice-contains")
+                      "notice-covered", "notice-inner", "notice-away", "notice-contains",
+                      "warning-child", "warning-external", "warning-around")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
@@ -666,7 +675,10 @@ class Reopen(unit.Offline):
                         panel = anchor["signals"]["panel"]
                         self.assertEqual((panel["filter"], panel["owned"], panel["expanded"]), ("", True, "true"))
                         self.assertTrue(panel["id"])
-                        if issue in notices:
+                        if issue in warnings:
+                            order, owner, alerts, leaf = warnings[issue]
+                            member_alerts(frames["issued"], order, owner, alerts, leaf=leaf)
+                        elif issue in notices:
                             query, options = notices[issue]
                             wheel_notice(frames["issued"], query, **options)
                         elif issue.startswith("source-"):

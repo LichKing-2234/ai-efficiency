@@ -560,6 +560,20 @@ def wheel_notice(frame, query, *, wheel=(90, 140), text="", words=(), inner=Fals
     return row
 
 
+def member_alerts(frame, order, owner, warnings, *, leaf=True, following=None):
+    """Project unboxed rows in document order, with an independent global alert query."""
+    def row(key):
+        return [ui.APPROVER+"option-"+key, False, "B", None]
+
+    d = frame["signals"]
+    d["members"] = [row(key) for key in order]
+    frame.update(fullChoices=["B"]*len(order), selected="" if owner is None else "B")
+    port = ["panel", "10", "90", 160, 100, "auto", "auto", [0, 0, 160, 100]]
+    d["panel"].update(port=port, wheel=[90, 140], fallback="popup" if leaf else "child",
+                      rows=[i == owner for i in range(len(order))])
+    hint_queries(frame, alerts=[row(key) for key in warnings], following=row(following) if following else None)
+
+
 def anonymous_popup(frame, *, shared=False, gap=False, extra=0, inset=0):
     """The popup has a border box, but matches neither the box nor hint selector."""
     d = frame["signals"]
@@ -1770,6 +1784,96 @@ class Business(unit.Offline):
                 messages = [(a, "DIV", False)] + [(r, "SPAN", False) for r in twins[:notices]]
                 hint_queries(f, messages=messages, alerts=twins[:alerts])
                 self.assert_reading(f, conflict=not valid)
+
+    def test_global_warnings_have_distinct_eligible_member_positions(self):
+        # Build legal words from actual role assignments. A child can be
+        # an alert, the owned leaf itself is a listbox. Nothing observes
+        # which of the otherwise identical external occurrences was used.
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        for order in ("a", "aa", "aba", "aab", "abba"):
+            words = list(product((False, True), repeat=len(order)))
+            for owner in (None, *range(len(order))):
+                for leaf in (False, True):
+                    legal = {"".join(k for k, alert in zip(order, roles) if alert)
+                             for roles in words if not leaf or owner is None or not roles[owner]}
+                    for size in range(len(order)+1):
+                        for letters in product("ab", repeat=size):
+                            warnings = "".join(letters)
+                            with self.subTest(order=order, owner=owner, leaf=leaf, warnings=warnings):
+                                member_alerts(f, order, owner, warnings, leaf=leaf)
+                                self.assert_reading(f, conflict=warnings not in legal)
+
+    def test_leaf_role_is_shared_by_the_stream_and_the_alert_projection(self):
+        for order, owner, warnings, peer, valid in (
+                ("a", 0, "a", None, False), ("aa", 0, "a", None, True), ("aa", 0, "aa", None, False),
+                ("aaa", 1, "aa", None, True), ("aaa", 1, "a", "a", True), ("aaa", 1, "aa", "a", False),
+                ("aab", 1, "ab", None, True), ("aab", 1, "aa", None, False)):
+            with self.subTest(order=order, owner=owner, warnings=warnings, peer=peer):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                member_alerts(f, order, owner, warnings, following=peer)
+                s.reanchor()
+                self.assert_reading(f, conflict=not valid)
+                if valid:
+                    self.assertEqual(s.check()["states"], 4)
+                    self.assertFalse(read(s)["unproven"])
+                else:
+                    for check in (s.check, lambda: read(s)):
+                        with self.assertRaisesRegex(Blocked, "conflicting-directory-tree"):
+                            check()
+
+    def test_alert_cannot_use_an_ineligible_position_inside_its_search_interval(self):
+        # The menu brackets the first a. If omitted, it cannot be an
+        # alert. The non-alert sibling needs one of the last two a's.
+        # The middle a can fill the shortfall only as a child.
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        for listed, count, peer, leaf, valid in (
+                (False, 2, True, True, False), (True, 2, True, True, True),
+                (False, 2, True, False, True), (False, 1, True, True, True), (False, 2, False, True, True)):
+            with self.subTest(listed=listed, count=count, peer=peer, leaf=leaf):
+                member_alerts(f, "xayaaa", 3, "", leaf=leaf)
+                x, a, y, _, sibling, _ = f["signals"]["members"]
+                menu = [x, a, y] if listed else [x, y]
+                hint_queries(f, messages=[(r, "DIV", False) for r in menu], alerts=[a]*count,
+                             following=sibling if peer else None)
+                self.assert_reading(f, conflict=not valid)
+
+    def test_alert_slot_and_text_bind_even_for_hidden_namesakes(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        member_alerts(f, "aaa", 0, "")
+        d = f["signals"]
+        popup, _, other = d["members"]
+        hidden = hint_node(f, popup[0], "B", role="alert")
+        hidden[1] = False
+        d["members"][1] = hidden
+        f["choices"] = ["B"]
+        f["surfaces"][1][1:3] = ["hidden", False]
+        d["details"][1][9][2] = [False]*4
+        for alerts, valid in (([hidden], True), ([hidden, other], True), ([popup, hidden], False),
+                              ([hidden, hidden], False), ([other], False)):
+            with self.subTest(alerts=alerts):
+                hint_queries(f, alerts=alerts)
+                self.assert_reading(f, conflict=not valid)
+        other[2] = f["fullChoices"][2] = "C"
+        hint_queries(f, alerts=[hidden, popup])
+        self.assert_reading(f, conflict=True)
+        hint_queries(f, alerts=[hidden, other])
+        self.assert_reading(f)
+
+    def test_only_resolved_leaf_occurrence_is_excluded_with_or_without_local_ids(self):
+        _, frames = controlled_stream(48)
+        f = frames["issued"]
+        member_alerts(f, "aa", 0, "a")
+        self.assert_reading(f)
+        d = f["signals"]
+        d.update(list=[0, 0, 160, 160, 32, 32, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        for alias in ("m0", "m1"):
+            list_tree(f, [(0, None), ("m0", 0), ("m1", None), ("menu", None), ("list", "menu")],
+                      popup="m0", other_lists=("m0",), gaps=("m0",), aliases={0: alias})
+            self.assert_reading(f, conflict=alias == "m0")
 
     def test_menu_cannot_skip_boxes_between_all_possible_endpoints(self):
         # The notice p could refer to either unboxed namesake. An

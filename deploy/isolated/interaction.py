@@ -1179,15 +1179,14 @@ class ListRead:
 
 def query_nodes(state, controls, departments, members, groups, require, tree):
     # Only infer aliases in frames without local references.
-    occurrences, sequences, bounds = {}, {}, {}
-    readings = {}
+    eligible, sequences, bounds, readings = {}, {}, {}, {}
     for source, rows in (("departments", departments), ("members", members)):
         seq = sequences[source] = []
         for j, row in enumerate(rows):
             node = next(tree.refs) if tree else row[3] if row[3] is not None else (source, j)
             require(not tree or (node if type(node) is int else None) == row[3], NODE_ERROR)
             seq.append(node)
-            occurrences.setdefault(tuple(row), set()).add(node)
+            eligible.setdefault(tuple(row), set()).add(node)
             require(readings.setdefault(node, row[:3]) == row[:3], NODE_ERROR)
     counts = {ENTRY: state["entry"], SECTION: state["section"]}
     d = state["signals"]
@@ -1198,7 +1197,7 @@ def query_nodes(state, controls, departments, members, groups, require, tree):
         missing = unboxed[group] = Counter()
         for j, row in enumerate(rows):
             node = next(slots)
-            matches = occurrences.get((*row, node))
+            matches = eligible.get((*row, node))
             if tree:
                 ref = next(tree.refs)
                 require((ref if type(ref) is int else None) == node and (not matches or ref in matches),
@@ -1222,12 +1221,20 @@ def query_nodes(state, controls, departments, members, groups, require, tree):
         require(all(known[k] <= total for k, total in counts.items()), "wrong-directory-control-count")
         return sequences, readings, bounds
 
+    # All projections share the eligible sets, including interior
+    # alternatives. A leaf's only owned member is the listbox itself.
+    # It cannot be an alert, a sibling or (without a list) a menu
+    # descendant. Keep that occurrence in the full document sequence.
+    panel = d["panel"]
+    flags = panel["rows"] if panel else ()
+    start = max((i for i, owned in enumerate(flags, 1) if owned), default=0)
+    if start and panel["fallback"] == "popup":
+        eligible[tuple(members[start-1])].remove(sequences["members"][start-1])
+
     # A member at or after nextElementSibling must follow the popup.
     # Resolve the non-alert sibling (last hint group) first so an alert
     # cannot reuse its one possible occurrence. Both scans keep the same
     # eligibility constraints. Only unresolved occurrences need trials.
-    flags = d["panel"]["rows"] if d["panel"] else ()
-    start = 1 + max((i for i, owned in enumerate(flags) if owned), default=-1)
     tail = set(sequences["members"][start:])
     for (group, source), subset in reversed(projections.items()):
         seq, full = sequences[group], sequences[source]
@@ -1252,14 +1259,14 @@ def query_nodes(state, controls, departments, members, groups, require, tree):
                     del readings[seq[j]]
                 seq[j] = lo
             else:
-                bounds[seq[j]] = (lo, hi)
+                bounds[seq[j]] = (lo, hi, choices)
 
     # A non-alert sibling cannot consume an occurrence already needed
     # by the alerts query. A menu notice, on the other hand, may be either.
     needed = unboxed["messages"] | (unboxed["alerts"] + unboxed["following"])
     for row, count in needed.items():
-        if (*row, None) in occurrences:
-            require(count <= len(occurrences[(*row, None)]), TREE_ERROR)
+        if (*row, None) in eligible:
+            require(count <= len(eligible[(*row, None)]), TREE_ERROR)
     for key, count in counts.items():
         boxed = sum(b[0] == key for b, _, _ in controls)
         hidden = sum(n for row, n in needed.items() if row[0] == key)
@@ -1269,7 +1276,7 @@ def query_nodes(state, controls, departments, members, groups, require, tree):
     return sequences, readings, bounds
 
 
-def bind_queries(sequences, readings, bounds, compatible):
+def bind_queries(sequences, bounds, compatible):
     # Join the ordered projections to actual occurrences, not just matching endpoints.
     # Only unboxed members and department options can have alternatives.
     # The scans bounded each choice by its fixed neighbours. Within one
@@ -1277,18 +1284,19 @@ def bind_queries(sequences, readings, bounds, compatible):
     # share a node, but then all its readings and relations must agree.
     jobs, previous = [], {}
     for token in sorted(bounds, key=lambda n: (n[0] != "messages", n)):
-        (source, lo), (_, hi) = bounds[token]
-        key = (token[0], source)
-        jobs.append((token, source, lo, hi, previous.get(key)))
+        first, _, _ = bounds[token]
+        key = (token[0], first[0])
+        jobs.append((token, previous.get(key)))
         previous[key] = token
     chosen = {}
 
-    def choices(token, source, lo, hi, prior):
+    def choices(token, prior):
+        (source, lo), (_, hi), matches = bounds[token]
         if prior is not None:
             lo = max(lo, chosen[prior][1]+1)
         for j in range(lo, hi+1):
             node = sequences[source][j]
-            if type(node) is tuple and readings[node] == readings[token]:
+            if node in matches:
                 yield node
 
     # Keep just the current path. Prune a contradictory prefix before
@@ -1413,7 +1421,7 @@ def directory_tree(state, controls, departments, members, groups, assigned, requ
             return False
         return True
 
-    require(bind_queries(sequences, readings, bounds, compatible), TREE_ERROR)
+    require(bind_queries(sequences, bounds, compatible), TREE_ERROR)
 
 
 def check_tree(state, controls, assigned, ordered, sequences, readings, require, tree=None):
