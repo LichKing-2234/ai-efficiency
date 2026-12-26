@@ -17,7 +17,8 @@ from isolated import actions, business, directory, evidence, field, policy, prep
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
                                              controlled_reply, counted_focus, definition, empty_popup, failure_frames, geometry,
                                              inspected_frames, loading_frame, member, member_alerts, member_frame,
-                                             member_source, move_target, notice, outer_source, popup_focus, shared_read,
+                                             member_source, menu_focus, move_target, notice, outer_source, popup_focus,
+                                             shared_read, sibling_focus,
                                              synthetic_entry, wheel_notice)
 
 
@@ -648,7 +649,8 @@ class Reopen(unit.Offline):
                   "source-height": "list", "source-cached": "hit", "member-tail": "parent",
                   "notice-member": "hit", "notice-fragment": "hit", "warning-leaf": "tree", "warning-double": "tree",
                   "chooser-leaf": "focus", "first-leaf": "focus", "first-external": "focus",
-                  "later-tag": "focus", "later-chooser": "focus", "count-inside": "focus"}
+                  "later-tag": "focus", "later-chooser": "focus", "count-inside": "focus",
+                  "peer-first": "focus", "branch-outside": "focus"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
@@ -660,7 +662,8 @@ class Reopen(unit.Offline):
                       "source-box", "source-gap", "source-leaf", "member-box",
                       "notice-covered", "notice-inner", "notice-away", "notice-contains",
                       "warning-child", "warning-external", "warning-around", "chooser-wrapper", "chooser-child",
-                      "chooser-twin", "first-wrapper", "first-self", "first-twin", "later-self", "count-spare")
+                      "chooser-twin", "first-wrapper", "first-self", "first-twin", "later-self", "count-spare",
+                      "peer-copy", "menu-focus", "branch-entry", "branch-copy")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
@@ -694,6 +697,14 @@ class Reopen(unit.Offline):
                         self.assertTrue(panel["id"])
                         if issue in focus:
                             popup_focus(frames["issued"], **focus[issue])
+                        elif issue in ("peer-copy", "peer-first"):
+                            sibling_focus(frames["issued"])
+                            if issue == "peer-first":
+                                frames["issued"]["signals"]["panel"]["copies"][0][1] = False
+                        elif issue in ("menu-focus", "branch-entry", "branch-copy", "branch-outside"):
+                            menu_focus(frames["issued"], {"menu-focus": None, "branch-copy": ui.WRAPPER}.get(issue, ui.ENTRY))
+                            if issue == "branch-outside":
+                                frames["issued"]["signals"]["panel"]["focus"] = "other"
                         elif issue in ("count-inside", "count-spare"):
                             counted_focus(frames["issued"], ui.ENTRY)
                             if issue == "count-spare":

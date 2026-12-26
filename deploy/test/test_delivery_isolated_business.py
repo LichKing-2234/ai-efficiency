@@ -53,7 +53,7 @@ def geometry(box, slot=None, *, clips=None, probes=None):
 def panel(expanded, count):
     return dict(id="input-panel", owned=True, expanded="true" if expanded else "false",
                 filter="", selection="", selected=[], focus="body", port=None, rows=[True]*count,
-                point=None, wheel=None, fallback=None, prefix=False)
+                point=None, wheel=None, fallback=None, prefix=False, copies=[])
 
 
 def member_frame(s, frame, *, shown=True, hit=True, disabled=False, marker=""):
@@ -103,7 +103,7 @@ def hint_queries(frame, *, messages=(), alerts=(), diagnostic=None, following=No
     frame.update(diagnostics=diagnostic and diagnostic[2], errors=[r[2] for r in alerts if r[3] is not None][:25])
 
 
-def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=(), wrapper=0, popup="popup",
+def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=(), wrapper=0, copies=(), popup="popup",
               other_lists=()):
     """Project one small synthetic tree. Integers denote boxes, strings denote unboxed elements."""
     d = frame["signals"]
@@ -112,7 +112,7 @@ def list_tree(frame, parents, *, first="list", owner="menu", aliases=None, gaps=
     options = {detail[9][0]: i for i, detail in enumerate(d["details"])}
     roots = ["menu", first, owner, wrapper if d["panel"] else None,
              popup if d["panel"] and d["panel"]["owned"] else None]
-    slots = [*range(len(frame["boxes"])), *(options.get(j, "d"+str(j)) for j in range(len(d["options"]))),
+    slots = [*range(len(frame["boxes"])), *copies, *(options.get(j, "d"+str(j)) for j in range(len(d["options"]))),
              *(r[3] if r[3] is not None else "m"+str(j) for j, r in enumerate(d["members"])),
              *(n if n is not None else (aliases or {}).get(j, "h"+str(j)) for j, n in enumerate(d["hints"]))]
     named = {"menu", owner, *slots[:len(slots)-len(d["hints"])]}
@@ -628,6 +628,39 @@ def counted_focus(frame, key, *, menu=True):
         left, right = [hint_node(frame, name, "", role="alert", clips=[panel["port"]])
                        for name in ("left", "right")]
         hint_queries(frame, alerts=[left, row, right])
+
+
+def sibling_focus(frame, *, key=ui.WRAPPER, inside=False):
+    """Only the first selector has a box. The sibling contains a focusable DIV."""
+    d = frame["signals"]
+    frame.update(focused=ui.WRAPPER if inside else key, focused_tag="DIV")
+    d["panel"].update(id=None, owned=False, expanded=None, filter=None, selection=None,
+                      focus="inside" if inside else "other",
+                      copies=[[False, not inside, None, 0]] if key == ui.WRAPPER else [])
+    hint_queries(frame, following=[key, False, "", None])
+
+
+def menu_focus(frame, key=None, *, chooser=False):
+    """The leaf and the active branch are siblings inside a menu under the first selector."""
+    popup_focus(frame, menu="first", chooser=chooser)
+    d = frame["signals"]
+    frame["focused"] = key or ui.PICKER+"menu"
+    if key is None:
+        return
+    popup = d["members"][0]
+    row = [key, False, "", None]
+    hint_queries(frame, messages=[(popup, "DIV", False), (row, "DIV", False)])
+    if key == popup[0]:
+        frame["fullChoices"].append("")
+        d["members"].append(row)
+        d["panel"]["rows"].append(False)
+    copies = key == ui.WRAPPER
+    if copies:
+        d["panel"]["copies"] = [[True, True, None, 1]]
+    branch = "m1" if key == popup[0] else "branch"
+    list_tree(frame, [(0, None), ("menu", 0), ("m0", "menu"), (branch, "menu")],
+              first="m0", owner="m0", popup="m0", gaps=("menu",), aliases={0: "m0", 1: branch},
+              copies=["branch"] if copies else [], other_lists=("m0",))
 
 
 def anonymous_popup(frame, *, shared=False, gap=False, extra=0, inset=0):
@@ -3202,6 +3235,105 @@ class Business(unit.Offline):
                     if issue == "row-covered":
                         self.assertEqual(result["differences"], ["presentation/release-2.available"])
 
+    def test_selector_occurrences_bind_the_first_box_and_every_unboxed_hint(self):
+        for inside, name in product((True, False), (ui.WRAPPER, "extra-peer")):
+            with self.subTest(inside=inside, name=name):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                sibling_focus(f, key=name, inside=inside)
+                s.reanchor()
+                self.assert_reading(f)
+                self.assertEqual(s.check()["checkpoints"], 1)
+                self.assertFalse(read(s)["unproven"])
+                if name != ui.WRAPPER:
+                    continue
+                p = f["signals"]["panel"]
+                for copies in (None, [], [[True, not inside, None, 0]], [[False, inside, None, 0]],
+                               [[False, not inside, None]], [[False, not inside, None, 0, 0]],
+                               [[False, not inside, None, False]], [[0, not inside, None, 0]],
+                               [[False, not inside, 0, 0]], [[False, True, None, 0], [False, True, None]]):
+                    p["copies"] = copies
+                    self.assert_reading(f, conflict=True)
+                del p["copies"]
+                self.assert_reading(f, conflict=True)
+
+    def test_first_selector_may_be_unboxed_when_a_namesake_has_the_only_box(self):
+        s, frames = controlled_stream(48)
+        f = frames["issued"]
+        sibling_focus(f)
+        d = f["signals"]
+        d["approver"] = [False, False]
+        d["panel"]["copies"] = [[False, True, 0, 0]]
+        f["boxes"][0][1] = False
+        hint_queries(f, following=[ui.WRAPPER, True, "", 0])
+        self.assert_reading(f)
+        s.reanchor()
+        view = self.comparison(48)(s)["values"]["state/issued"]
+        self.assertEqual(view["approver"], [False, False])
+        self.assertTrue(view["controls"][0][1])
+        self.assertFalse(business.rules.enabled(view, ui.WRAPPER))
+        d["panel"]["point"] = [90, 36]
+        self.assert_reading(f, conflict=True)
+        d["panel"]["point"] = None
+        d["approver"] = [True, True]
+        self.assert_reading(f, conflict=True)
+
+    def test_nearest_name_can_come_from_a_branch_inside_the_selector(self):
+        keys = (None, "extra-parent", ui.ENTRY, ui.SECTION, ui.WRAPPER, ui.MEMBER+"a")
+        for chooser, key in product((False, True), keys):
+            with self.subTest(chooser=chooser, key=key):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                menu_focus(f, key, chooser=chooser)
+                s.reanchor()
+                self.assert_reading(f)
+                self.assertEqual(s.check()["checkpoints"], 1)
+                self.assertFalse(read(s)["unproven"])
+                d = f["signals"]
+                if key == ui.WRAPPER:
+                    # Same name, different reference. The extra occurrence
+                    # is the second notice, not the first selector.
+                    d["list_refs"][0][6] = d["list_refs"][0][3]
+                    self.assert_reading(f, conflict=True)
+                elif key in ui.COUNTED:
+                    d["panel"]["focus"] = "other"
+                    self.assert_reading(f, conflict=True)
+                    f[ui.COUNTED[key]] += 1
+                    self.assert_reading(f)
+
+    def test_counted_ancestors_need_an_eligible_position_on_the_correct_side(self):
+        for key, phase in product(ui.COUNTED, ("inside", "input")):
+            for make in (counted_focus, sibling_focus):
+                with self.subTest(key=key, phase=phase, make=make.__name__):
+                    _, frames = controlled_stream(48)
+                    f = frames["issued"]
+                    make(f, key=key)
+                    p = f["signals"]["panel"]
+                    p["focus"] = phase
+                    if phase == "input":
+                        f["focused_tag"] = "INPUT"
+                        p["filter"] = ""
+                    # The only known node is the first, unfocused leaf
+                    # listbox or a sibling of the first selector.
+                    self.assert_reading(f, conflict=True)
+                    f[ui.COUNTED[key]] += 1
+                    self.assert_reading(f)
+
+    def test_unboxed_menu_notice_cannot_reuse_a_count_spent_on_external_alerts(self):
+        for key, field in ui.COUNTED.items():
+            _, frames = controlled_stream(48)
+            f = frames["issued"]
+            row = [key, False, "", None]
+            hint_queries(f, messages=[(row, "DIV", False)], alerts=[row, row], adjacent=0)
+            f.update(focused=key, focused_tag="DIV")
+            f["signals"]["panel"]["focus"] = "inside"
+            # The first alert is the selector's next sibling. The second
+            # follows it in document order. Neither can be inside.
+            f[field] = 2
+            self.assert_reading(f, conflict=True)
+            f[field] = 3
+            self.assert_reading(f)
+
     def test_active_element_and_nearest_control_are_one_ancestry_not_one_tag(self):
         selector, pagination = ui.APPROVER+"select", ui.PICKER+"pagination"
         for focus, name, tag, next_button, valid in (
@@ -3550,7 +3682,13 @@ class Business(unit.Offline):
         # inside the selector despite the independent hint append order.
         f["boxes"][slot][2:] = f["boxes"][0][2:]
         d["details"][slot][9] = geometry(f["boxes"][slot])
+        # The menu is named and cannot contain the first selector
+        # with its listbox here. A nearer, unboxed namesake can be
+        # an option around the input, excluded from the notices.
+        self.assert_reading(f, conflict=True)
+        d["panel"]["copies"] = [[True, True, None]]
         self.assert_reading(f)
+        d["panel"]["copies"] = []
         f["focused"] = "another-level"  # No direct parent in this read.
         self.assert_reading(f)
         f["focused"] = None  # A named wrapper necessarily exists.

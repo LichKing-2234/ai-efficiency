@@ -335,9 +335,11 @@ class Symbols:
                       else self.value(t) for t in details[2:4]]
             controls.append([self.control(name), not disabled, visible, inside_x and inside_y, hit, selected,
                              details[1], *titles, details[4], inside_x, inside_y])
-        # A centre hit on a row says nothing about an overlay on the picker.
-        # Use its own unique, name-bound box/surface from this evaluation.
-        picker = rules.one([i for i, c in enumerate(controls) if c[0] == rules.CHOICE])
+        # Only the first selector supplied the panel. A later namesake
+        # can have the sole layout box when the first has none.
+        panel = signals["panel"]
+        copies = {row[2] for row in panel["copies"]} if panel else set()
+        picker = rules.one([i for i, c in enumerate(controls) if c[0] == rules.CHOICE and i not in copies])
         actionable = picker is not None and geometry[picker][3] and signals["approver"] == [True, True]
         members = []
         for name, _, text, index in signals["members"]:
@@ -394,7 +396,6 @@ class Symbols:
                 changes.append([change["ordinal"], change["at"], change["cause"],
                                 [self.control(k) for k in change["removed"]], self.view(change["state"], []),
                                 cut is not None and change["ordinal"] <= cut[1]])
-        panel = signals["panel"]
         selection = panel["selection"] if panel and panel["selection"] is not None else data["selected"]
         unread = any(row[2] is not None and exposure[row[2]] == "unproven" for row in members)
         return dict(section=data["section"], legacy=data["entry"], label=self.value(data["label"]),

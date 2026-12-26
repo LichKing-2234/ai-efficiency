@@ -39,6 +39,9 @@ def control(frame, name):
 
 
 def enabled(frame, name):
+    if name == CHOICE:
+        # Visibility and enablement must come from the selected object.
+        return frame["approver"] == [True, True]
     row = control(frame, name)
     return bool(row and row[1] and row[2])
 
