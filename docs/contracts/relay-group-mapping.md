@@ -724,3 +724,83 @@ configuration, and raw upstream payloads.
 Current callers retain their implemented Provider capability grouping and
 fallback ownership. `relay.Provider` remains capability-level rather than a
 workflow-level facade.
+
+## Representative account drafts
+
+The authenticated `/relay-accounts` page uses `/api/v1/user/relay-accounts`.
+Its options contain only active Mapping targets on enabled Sub2API providers
+for departments named in the caller's current direct representative grants.
+Membership, subtree access, template and migration-source groups, and historical
+source departments confer no access. A group claimed by multiple Mappings is
+unavailable. Reads confirm the group's platform against Relay and check the
+caller's grants again after loading the provider facts.
+
+The account picker shows accounts currently attached to an authorized group
+on the same provider and platform. It shows whether each account is attached
+to the selected group and included in that group's draft. Shared accounts can
+appear, with only the selected group's membership and draft flags. The
+response contains neither other group bindings nor provider credentials. An
+account detail reads the existing allow-listed configuration and cached reset
+credit count while the account remains attached to the selected group. An
+out-of-scope group or account receives a uniform access error. Provider
+diagnostics stay out of responses.
+
+Representatives can save the same desired Account pool that administrators
+review in Relay Planning. Each save replaces one group's desired Account list
+and verifies the full selection before persisting. On first use it initializes
+other targets of the same Mapping from their currently observed pools, at the
+existing reviewed priority of 1. Later edits preserve all other saved pools.
+An active Relationship Operation, a stale draft revision, an unavailable mapped
+target or an inaccessible account in the saved selection prevents an edit.
+Successful saves log the actor, provider, group and selected account IDs and
+reload through the scoped read. Relay Planning administrator Confirm still
+owns the actual Relay write.
+
+
+### Direct creation with a restricted Relay key
+
+A representative can create an API-key account on OpenAI, Anthropic or Gemini
+in the selected concrete group when the server has a configured scoped Relay
+creation key for that group. The request sends a name and upstream API key.
+AE derives the platform and sole destination group from the active mapping
+and verifies current direct grants and the actual Relay group. The outbound
+command supplies one explicit group, concurrency 1, and priority 50. The
+restricted Relay creation path authorizes the fields, disables default-group
+assignment, and commits the new account and its binding in one transaction.
+
+Operators provision a dedicated **restricted** Relay admin key, with no global
+permissions, full access, or ungrouped access. The key's single rule grants
+`accounts.create`, `accounts.credentials` and `accounts.schedule` for the
+listed concrete platform and group IDs, with account type `apikey`.
+Relay treats the initial concurrency and priority as schedule fields.
+Use a key per group if the groups have different representative grants.
+Changing a key policy requires a new enrollment and revocation of the old key.
+
+Mount a server-only JSON array whose entries contain `provider_id`, `origin`,
+`platform`, `group_ids`, and `create_key`, then point
+`AE_RELAY_REPRESENTATIVE_ACCOUNT_WRITERS_FILE` at the mounted file. The
+HTTPS origin must match the AE Provider's configured origin. A provider/group
+pair can appear only once. AE enables creation only for a representative with
+current grants to all groups of the configured key. The existing general admin
+key remains the credential for pre-existing read surfaces and administrator
+operations. The creation route sends only the dedicated key, stops on
+redirects, and uses the regular scoped account pool to verify the result.
+An uncertain outcome calls for a pool refresh before another attempt.
+
+Batch creation uses `POST /api/v1/user/relay-accounts/groups/:group_id/accounts/batch`
+with up to ten API-key accounts for the same selected group. AE validates the
+entire request before dispatch, rechecks direct grants, the Provider and the
+actual Group before each Relay create, and sends each row through the same
+scoped transaction as single creation. A rejection, unverified response, or
+change of the write scope stops dispatching subsequent rows. The result follows
+input order and reports created, rejected, unverified, or not submitted for each
+account. Only accounts verified through a fresh scoped pool read return IDs.
+Prior successful transactions remain committed. Review unverified rows against
+the refreshed pool before attempting another create.
+
+Representative creation relies on the upstream restricted transaction and
+standard group-based scheduling. The deployed Relay profile is verified during
+enrollment. Use an independently provisioned group in a standard-mode Relay
+instance. The key file and provisioning checks are server-side deployment
+inputs. The browser receives only the availability flag and a verified new
+account ID.

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { listRepresentativeRelayGroups } from '@/api/representativeRelayAccounts'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkItemsStore } from '@/stores/workItems'
 import { useRouter } from 'vue-router'
@@ -47,6 +48,21 @@ const activityLinkClass = computed(() => [
   'flex min-h-11 items-center rounded-md px-3 py-2 text-sm font-medium hover:bg-gray-800',
   router.currentRoute.value.path.startsWith('/activity') ? activeNavigationClass.value : '',
 ])
+
+const hasRelayGroups = ref(false)
+
+watch(() => auth.user, async (user, _previous, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  hasRelayGroups.value = false
+  if (!user || user.role === 'admin') return
+  try {
+    const groups = await listRepresentativeRelayGroups()
+    if (current) hasRelayGroups.value = groups.length > 0
+  } catch {
+    // The link is only shown when the current scope can be confirmed.
+  }
+}, { immediate: true })
 
 onMounted(() => {
   void workItems.loadCounts()
@@ -131,6 +147,17 @@ function handleNavigate() {
       >
         <el-icon class="mr-3"><DataLine /></el-icon>
         {{ t('nav.activity') }}
+      </RouterLink>
+
+      <RouterLink
+        v-if="hasRelayGroups"
+        to="/relay-accounts"
+        class="flex min-h-11 items-center rounded-md px-3 py-2 text-sm font-medium hover:bg-gray-800"
+        :active-class="activeNavigationClass"
+        @click="handleNavigate"
+      >
+        <el-icon class="mr-3"><CopyDocument /></el-icon>
+        {{ t('nav.relayAccounts') }}
       </RouterLink>
 
       <div

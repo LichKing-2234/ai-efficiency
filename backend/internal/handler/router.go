@@ -21,6 +21,7 @@ import (
 	"github.com/ai-efficiency/backend/internal/owneraccount"
 	"github.com/ai-efficiency/backend/internal/personalusage"
 	"github.com/ai-efficiency/backend/internal/quotareset"
+	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
 	"github.com/ai-efficiency/backend/internal/repo"
 	"github.com/ai-efficiency/backend/internal/representativescope"
@@ -49,6 +50,7 @@ type RouterOptions struct {
 	WorkItemsCache                *workitems.CountsCache
 	WorkItemsRevisionStore        *workitems.RevisionStore
 	RepresentativeScopeCache      *representativescope.Cache
+	RepresentativeAccountWriters  *relay.ScopedAccountWriters
 	TeamUsageSnapshotCache        *teamusage.SnapshotCache
 	TeamUsageOriginCache          *teamusage.OriginCache
 	TeamUsagePrewarmReader        *teamusage.PrewarmReader
@@ -355,7 +357,9 @@ func setupRouter(
 	if providerHandler != nil {
 		adminUsersHandler = NewAdminUsersHandler(entClient, encryptionKey, providerHandler)
 		adminUsersHandler.logger = providerHandler.logger
-		relayPlanningHandler = NewRelayPlanningHandler(relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader))
+		service := relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader).
+			WithRepresentativeAccountWriters(options.RepresentativeAccountWriters)
+		relayPlanningHandler = NewRelayPlanningHandler(service)
 		opsMonitoringHandler = NewOpsMonitoringHandler(opsmonitoring.NewService(providerHandler, options.OpsMonitoringCache))
 		quotaResetService := quotareset.NewService(
 			entClient,
@@ -532,6 +536,9 @@ func setupRouter(
 
 	userGroup := protected.Group("/user")
 	{
+		if relayPlanningHandler != nil {
+			registerRepresentativeAccountRoutes(userGroup.Group("/relay-accounts"), relayPlanningHandler.service, providerHandler.logger)
+		}
 		if options.TeamAccounts != nil {
 			teamAccountHandler := NewTeamAccountHandler(options.TeamAccounts)
 			teamAccountGroup := userGroup.Group("/team-accounts")
