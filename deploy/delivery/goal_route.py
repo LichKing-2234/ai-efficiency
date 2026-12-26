@@ -217,7 +217,9 @@ def result(c, attempt, reply, submitted, at, *, known=None):
         return dict(accepted, mail=proof, clock=row["created_at"], delivered_at=row["delivered_at"],
                     submitted=submitted, observed=at)
     except (Blocked, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        details = {k: accepted[k] for k in ("request", "message", "source", "echoes", "identified") if k in accepted}
+        # A missing primary field invalidates the proof, not the independent
+        # facts visible on this attempt. Keep the same comparison as on timeout.
+        _, _, _, details = native.send_evidence(reply.stdout, (c, attempt), known)
         raise Blocked("goal-notice-unknown", **details) from None
 
 
@@ -244,7 +246,7 @@ def original(ctx, attempt, record, submitted, clock, verify, *, known=()):
     return result(ctx.config, attempt, reply, submitted, record["at"], known=known)
 
 
-def verify_sent(ctx, row, source, verify):
+def _checked_send(ctx, row, source, verify):
     # A receipt from an older journal already records the successful exit.
     # Recheck its retained bytes before a new act, without changing history.
     saved = verify(ctx, dict(proof=source))
@@ -255,14 +257,25 @@ def verify_sent(ctx, row, source, verify):
             and sent["created_at"] == row["clock"] and sent["delivered_at"] in (None, row["delivered_at"])
             and row.get("mail", proof) == proof and source == row.get("sent", row["source"]),
             "wrong-goal-send-proof")
-    return proof
+    return proof, accepted["queued"]
+
+
+def verify_sent(ctx, row, source, verify):
+    return _checked_send(ctx, row, source, verify)[0]
+
+
+def rechecked_receipt(ctx, row, verify):
+    """Project an old receipt without rewriting it or losing a known queue observation."""
+    _, queued = _checked_send(ctx, row, row["source"], verify)
+    return dict(row, queued=queued or row.get("queued", False))
 
 
 def verify_received(ctx, row, verify):
     proof = verify_sent(ctx, row, row["sent"], verify)
     received = decode(verify(ctx, dict(proof=row["source"])))
-    facts = native.check_mail(received, (row,))
-    require(mail_digest(received) == proof and received["delivered_at"] == row["delivered_at"]
+    facts = native.check_mail(received, (row,), received=True)
+    require(mail_digest(received) == proof and received["delivered_at"] is not None
+            and received["delivered_at"] == row["delivered_at"]
             and facts.get("delivery_contract", "current_delivery") == "current_delivery",
             "conflicting-goal-receipt")
 

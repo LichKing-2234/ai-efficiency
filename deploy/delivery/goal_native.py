@@ -544,9 +544,9 @@ def send_layers(raw):
 COMMAND_IDS = dict(messageId="id", message_id="id", requestId="request", request_id="request",
                    run_id="run_id", runId="run_id",
                    from_handle="from_handle", fromHandle="from_handle", to_handle="to_handle", toHandle="to_handle")
-MAIL_FIELDS = {**COMMAND_IDS, "id": "id", "from": "from_handle", "to": "to_handle",
+COMMAND_FIELDS = dict(COMMAND_IDS, delivered_at="delivered_at", deliveredAt="delivered_at")
+MAIL_FIELDS = {**COMMAND_FIELDS, "id": "id", "from": "from_handle", "to": "to_handle",
                "created_at": "created_at", "createdAt": "created_at",
-               "delivered_at": "delivered_at", "deliveredAt": "delivered_at",
                "delivery_contract": "delivery_contract", "deliveryContract": "delivery_contract",
                "type": "type", "subject": "subject", "body": "body"}
 
@@ -554,7 +554,7 @@ MAIL_FIELDS = {**COMMAND_IDS, "id": "id", "from": "from_handle", "to": "to_handl
 def mail_facts(messages, parts=()):
     """An invalid or disputed field cannot erase or decide a different fact."""
     facts, conflicts = {}, set()
-    for rows, names in ((parts, COMMAND_IDS), (messages, MAIL_FIELDS)):
+    for rows, names in ((parts, COMMAND_FIELDS), (messages, MAIL_FIELDS)):
         for row in rows:
             for alias, value in _members(row):
                 if alias not in names:
@@ -589,23 +589,102 @@ def no_failure(row):
             and row.get("rejected", False) is False and status_code(row.get("status")) not in (*REFUSALS, "failed"))
 
 
-def agrees_with(facts, known):
+SEND_STATUSES = ("accepted", "queued", "sent", "delivered")
+
+
+def delivery_signals(rows, facts, known=()):
+    """Compare one observation. A later recipient read is a separate observation."""
+    values, disputed = {}, set()
+    error = False
+
+    def observe(name, value):
+        prior = values.setdefault(name, value)
+        if type(prior) is not type(value) or prior != value:
+            disputed.add(name)
+
+    for row in rows:
+        for name, value in _members(row):
+            if name == "error":
+                error |= value is not None
+            elif name in ("status", "ok", "accepted", "queued", "delivered", "refused", "rejected", "replayed"):
+                observe("refused" if name == "rejected" else name, value)
+
+    invalid = any(type(v) is not bool for k, v in values.items() if k != "status")
+    status = values.get("status")
+    refusal = status_code(status) in (*REFUSALS, "failed")
+    if "status" in values and status not in SEND_STATUSES and not refusal:
+        invalid = True  # In particular, explicit null is not omission or proof of refusal.
+    if "status" not in disputed and status in ("queued", "delivered"):
+        observe(status, True)
+    if "delivered_at" in facts:
+        clock = facts["delivered_at"]
+        if clock is None:
+            observe("delivered", False)
+        else:
+            try:
+                raw_time(clock)
+            except Blocked:
+                invalid = True
+            else:
+                observe("delivered", True)
+
+    # Further custody lookups refer to the very same send. Compare observed
+    # signals without using a previous copy to supply required fields.
+    for prior in known:
+        for key, value in prior.get("delivery", {}).items():
+            observe(key, value)
+    denied = (error or refusal or values.get("accepted") is False
+              or values.get("refused") is True or values.get("replayed") is True)
+    positive = (values.get("status") in SEND_STATUSES
+                or any(values.get(k) is True for k in ("accepted", "queued", "delivered")))
+    # An id on a failed command can identify a later independent read.
+    # It does not by itself assert acceptance, queueing or delivery.
+    conflict = (bool(disputed) or ((positive or values.get("ok") is True) and denied)
+                or (positive and values.get("ok") is False)
+                or (refusal and values.get("refused") is False)
+                or (values.get("queued") is True and values.get("delivered") is True))
+    # Only retain comparable, typed facts from an unconfirmed send. Other
+    # command diagnostics and arbitrary status text stay outside the ledger.
+    signals = {k: v for k, v in values.items() if k not in disputed
+               and ((k in ("accepted", "queued", "delivered") and type(v) is bool)
+                    or (k == "status" and v in SEND_STATUSES))}
+    return signals, invalid, conflict
+
+
+def disagreements(facts, known, *, later=None):
     """Missing optional fields say nothing. Explicit disagreements survive a weaker read."""
+    conflicts = set()
     for prior in known:
         if (prior.get("reason") in ("conflicting-identifiers", "reused-message")
                 or ("id" in facts and prior.get("message") not in (None, facts["id"]))
-                or ("request" in facts and prior.get("request") not in (None, facts["request"]))
-                or any(facts.get(k, v) != v for k, v in prior.get("echoes", {}).items())):
-            return False
-    return True
+                or ("request" in facts and prior.get("request") not in (None, facts["request"]))):
+            conflicts.add("identity")
+        conflicts.update(k for k, v in prior.get("echoes", {}).items() if facts.get(k, v) != v)
+        if prior.get("reason") == "conflicting-delivery" or prior.get("delivery_conflict"):
+            conflicts.add("delivery")
+        if later is not None:
+            # A recipient can observe a subsequent delivery. An explicit
+            # regression cannot confirm this send, nor repair a mixed result.
+            delivered = (prior.get("delivery", {}).get("delivered") is True
+                         or prior.get("echoes", {}).get("delivered_at") is not None)
+            if delivered and (later.get("delivered") is False or later.get("queued")):
+                conflicts.add("delivery")
+    return conflicts
 
 
-def check_mail(row, known):
+def agrees_with(facts, known, *, later=None):
+    return not disagreements(facts, known, later=later)
+
+
+def check_mail(row, known, *, received=False):
     """Compare a unique original row with the attempt, even after a lost reply."""
     require(type(row) is dict and "id" in row and no_failure(row), "wrong-goal-message")
     facts, conflicts = mail_facts((row,))
-    require(not conflicts, "wrong-goal-message")
-    require(agrees_with(facts, known), "conflicting-goal-receipt")
+    signals, invalid, mixed = delivery_signals((row,), facts)
+    require(not (conflicts or invalid or mixed), "wrong-goal-message")
+    if received:
+        require(signals.get("delivered") is not False and not signals.get("queued"), "wrong-goal-delivery")
+    require(agrees_with(facts, known, later=signals), "conflicting-goal-receipt")
     return facts
 
 
@@ -630,6 +709,8 @@ def refusal(parts, status):
     """Only a single, unambiguous native refusal can close an attempt as rejected."""
     codes = []
     for part in parts:
+        if part.get("refused") is False or part.get("rejected") is False:
+            return None
         error = part.get("error")
         if error is not None:
             code = error.get("code") if type(error) is dict else error
@@ -645,8 +726,10 @@ def refusal(parts, status):
 
 def send_evidence(raw, binding, known=None):
     """Preserve each independent fact before deciding whether the command succeeded."""
+    prior = tuple(known or ())
     parts, commands, messages, supported = send_layers(raw)
     facts, conflicts = mail_facts(messages, commands)
+    signals, invalid, mixed = delivery_signals((*commands, *messages), facts, prior)
     # Only documented request fields can authorize a lookup. An inconsistent
     # echo anywhere on this command invalidates that lookup as well.
     echo = facts.get("request")
@@ -660,7 +743,14 @@ def send_evidence(raw, binding, known=None):
         echoes["request"] = echo
     if echoes:
         details["echoes"] = echoes
-    if conflicts or (binding and not matches_notice(*binding, facts)) or not agrees_with(facts, known or ()):
+    if signals:
+        details["delivery"] = signals
+    if invalid:
+        details["invalid_delivery"] = True
+    conflicts.update(disagreements(facts, prior))
+    if mixed or conflicts & {"delivery", "delivered_at"}:
+        details["delivery_conflict"] = True
+    if conflicts - {"delivery", "delivered_at"} or (binding and not matches_notice(*binding, facts)):
         details["conflict"] = True
     if known is not None and binding:
         # A recovery lookup can return the wrong attachment. Only an actual
@@ -679,7 +769,8 @@ def send_result(reply, *, mapped=False, binding=None, known=None):
 def send_bytes(raw, *, mapped, failed=False, binding=None, known=None):
     """Check the command bytes, including those retained under an earlier successful exit."""
     parts, messages, supported, details = send_evidence(raw, binding, known)
-    require(parts and not details.get("conflict") and type(failed) is bool, "goal-notice-unknown", **details)
+    require(parts and not details.get("conflict") and not details.get("invalid_delivery")
+            and not details.get("delivery_conflict") and type(failed) is bool, "goal-notice-unknown", **details)
     body, result = parts[:2]
     envelope = (*parts, *messages)
     require(all("message" not in r or type(r["message"]) is dict for r in parts),
@@ -689,28 +780,19 @@ def send_bytes(raw, *, mapped, failed=False, binding=None, known=None):
     require("message" not in result or "id" in full, "goal-notice-unknown", **details)
     require((not mapped or any("replayed" in r for r in supported) or body.get("ok") is False)
             and all(r.get("replayed", False) is False for r in envelope)
-            and all(r.get("ok", body.get("ok")) is body.get("ok") for r in envelope)
-            and all(type(r[k]) is bool for r in envelope
-                    for k in ("accepted", "queued", "delivered", "refused", "rejected") if k in r),
+            and all(r.get("ok", body.get("ok")) is body.get("ok") for r in envelope),
             "goal-notice-unknown", **details)
-    statuses = [r["status"] for r in envelope if "status" in r]
-    status = statuses[0] if statuses else None
-    require((status is None or type(status) is str) and all(s == status for s in statuses),
-            "goal-notice-unknown", **details)
+    status = next((r["status"] for r in envelope if "status" in r), None)
     if (failed and body.get("ok") is False and not messages and "message" not in details
             and (code := refusal(parts, status))
             and not any(r.get(k) for r in parts for k in ("accepted", "queued", "delivered"))):
         raise Blocked("goal-notice-rejected", reason_code=code, **details)
-    for key in ("queued", "delivered"):
-        signals = {r[key] for r in envelope if key in r}
-        if status == key:
-            signals.add(True)
-        require(len(signals) <= 1, "goal-notice-unknown", **details)
     require(not failed and body.get("ok") is True and all(no_failure(r) for r in envelope)
-            and status in (None, "accepted", "queued", "sent", "delivered")
+            and (status is None or status in SEND_STATUSES)
             and message is not None,
             "goal-notice-unknown", **details)
-    return dict(details, via="send", queued=result.get("queued") is True or status == "queued")
+    queued = details.pop("delivery", {}).get("queued", False)
+    return dict(details, via="send", queued=queued)
 
 
 def request_status(ctx, request, *, message=None):
@@ -725,7 +807,9 @@ def request_status(ctx, request, *, message=None):
     copies = [r["message"] for r in parts if "message" in r]
     require(all(type(r) is dict and no_failure(r) for r in copies), "goal-notice-unknown")
     facts, conflicts = mail_facts(copies, parts)
-    require(not conflicts and facts.get("request") == request
+    # The query's own status describes the lookup, not message delivery.
+    _, invalid, mixed = delivery_signals(copies, facts)
+    require(not (conflicts or invalid or mixed) and facts.get("request") == request
             and (message is None or facts.get("id", message) == message), "goal-notice-unknown")
     return dict(request=request, status=state, source=fingerprint(result))
 

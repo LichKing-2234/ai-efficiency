@@ -603,12 +603,15 @@ def earlier_message(log, key, message):
 
 def notice_record(key, details, reason):
     """Keep observations for comparison independently of the command verdict."""
+    if details.get("delivery_conflict"):
+        reason = "conflicting-delivery"
+    if details.get("conflict"):
+        reason = "conflicting-identifiers"
     return dict(key=key, source=details.get("source"), request=details.get("request"),
-                reason="conflicting-identifiers" if details.get("conflict") else reason,
-                **{k: details[k] for k in ("message", "echoes") if k in details})
+                reason=reason, **{k: details[k] for k in ("message", "echoes", "delivery") if k in details})
 
 
-def accounting(log, state, attempts, unresolved, closed_at=None):
+def accounting(log, state, attempts, unresolved, closed_at=None, *, rechecked=None):
     """Return private, replayable per-level facts, including missed deadlines at closure."""
     notices = {a["key"]: dict(level=a["level"], issued_at=a["issued_at"], gap_since=a["gap_since"],
                               status="unknown", due_at=(a["gap_since"] + dict(native.LEVELS)[a["level"]]
@@ -620,6 +623,8 @@ def accounting(log, state, attempts, unresolved, closed_at=None):
         name, row = e["action"], e["data"]
         if name not in ("foreground", "unknown", "rejected", "receipt", "received", "handled", "suppressed"):
             continue
+        if name == "receipt" and rechecked:
+            row = rechecked.get(row["key"], row)
         n = notices[row["key"]]
         n[name] = dict(row, observed_at=e["at"])
         n["status"] = name
@@ -1215,11 +1220,11 @@ class Goal:
             routing.retain(self, reply.stdout)
             result["route"] = self.route_snapshot(log)
         except READ_ERRORS:
-            raise Blocked("goal-notice-unknown", message=result["message"], request=result["request"],
-                          source=result["source"], observed=observed, returncode=reply.returncode) from None
+            _, _, _, details = native.send_evidence(reply.stdout, (self.config, attempt))
+            raise Blocked("goal-notice-unknown", observed=observed, returncode=reply.returncode, **details) from None
         return result
 
-    def resolve(self, log, attempts, checked):
+    def resolve(self, log, attempts, checked, *, rechecked=None):
         receipts = accounted(log)
         # An unsuccessful recovery lookup cannot authorize a new request query.
         unknown = {r["key"]: r for r in history(log, "unknown") if "custody" not in r}
@@ -1258,7 +1263,9 @@ class Goal:
             for row in history(log, "receipt"):
                 if "mail" in row:
                     try:
-                        routing.verify_sent(self, row, row["source"], verify_proof)
+                        current = routing.rechecked_receipt(self, row, verify_proof)
+                        if rechecked is not None:
+                            rechecked[row["key"]] = current
                     except READ_ERRORS:
                         pending.add(row["key"])
         return sorted(pending)
@@ -1354,7 +1361,8 @@ class Goal:
             timeline = self.config
             if "handover" in self.config:
                 timeline = transfer.timeline(self.config, self._handover, records)
-            unresolved = self.resolve(log, history(log, "issue"), checked)
+            rechecked = {}
+            unresolved = self.resolve(log, history(log, "issue"), checked, rechecked=rechecked)
             _, ref = facts.closure(records)
             if ref:
                 row = records[ref]
@@ -1369,7 +1377,8 @@ class Goal:
                                                   "indeterminate", "segment")
                             if final.get(k)}
                 return dict(closed=row["kind"], at=row["at"], original=ref, next_at=None, head=log.head,
-                            **deferred, **accounting(log, final, attempts, unresolved, row["at"])), None
+                            **deferred, **accounting(log, final, attempts, unresolved, row["at"],
+                                                   rechecked=rechecked)), None
             observations = refresh(self, log, records, unavailable)
             at = now_ms()
             state = checked_timeline(timeline, records, observations, at, self._disputes, self._pending_links,
@@ -1409,7 +1418,7 @@ class Goal:
             append(log, "check", dict(event=event, state=state))
             sent = self.issue(log, state, action, checked) if action else None
             if not sent:  # After issue, check reopens the journal before returning any state.
-                state.update(accounting(log, state, attempts, unresolved))
+                state.update(accounting(log, state, attempts, unresolved, rechecked=rechecked))
                 if "provisional_since" in state:
                     state["gap_since"] = state["provisional_since"]
             return dict(state, closed=None, head=log.head), sent
@@ -1423,8 +1432,7 @@ class Goal:
             attempt = attempts[0]
             prior = [r for r in history(log, "receipt") if r["key"] == key]
             if prior:
-                routing.verify_sent(self, prior[0], prior[0]["source"], verify_proof)
-                return dict(prior[0], duplicate=True)
+                return dict(routing.rechecked_receipt(self, prior[0], verify_proof), duplicate=True)
             starts = [r["at"] for r in history(log, "submitted") if r["key"] == key]
             require(len(starts) == 1 and key not in accounted(log), "wrong-goal-attempt")
             known = [r for r in history(log, "unknown") if r["key"] == key]
