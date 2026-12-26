@@ -158,7 +158,7 @@ def _browser_event(row, request, prior, controlled_path, params):
                 and not reply and (kind == "source-read" or "source-read" in prior), "wrong-source-exchange")
     elif kind == "body":
         origin = delivered or prior.get("write-upstream") or prior.get("source-upstream")
-        require(reply and (not origin or row["sha"] == origin["sha"]), "changed-browser-body")
+        require(reply and "failure" not in prior and (not origin or row["sha"] == origin["sha"]), "changed-browser-body")
     elif kind in ("write-upstream", "put-response"):
         require(request["method"] == "PUT" and (kind == "write-upstream" and not reply
                 or kind == "put-response" and reply and "write-upstream" in prior
@@ -182,7 +182,8 @@ def _browser_event(row, request, prior, controlled_path, params):
             # A failed prefix can contain a failed receipt even when the upstream never arrived.
             require(type(row.get("failed")) is bool and (not source or source["index"] == row["index"])
                     and ("network" in prior and prior["network"]["seq"] + 1 == row["seq"] if row["failed"]
-                         else source and "body" in prior), "wrong-client-delivery")
+                         else source and "body" in prior and "failure" not in prior
+                         and prior["body"]["seq"] + 1 == row["seq"]), "wrong-client-delivery")
 
 
 def _network_error(row, events, requests, linked, aborted, complete):
@@ -326,9 +327,18 @@ def _failure_tail(events, end, result, params):
     inner = [r for r in events[1:-2] if r["event"] == "error" and "request" not in r
              and "failure" in r and r["failure"] != "page-error"]
     vector = result.get("vector")
+    if "number" in params:
+        require(result.keys() == {"failure", "trace", "vector"}, "wrong-probe-failure")
+        if inner:
+            require(any(r["event"] == "context" for r in events[:inner[0]["seq"]-1]), "wrong-probe-failure")
+        else:
+            # The outer handler discards the page result. Between entering
+            # Session.run and completing the final wait, browser catches first.
+            entered = any(r["event"] in ("clock", "navigate") for r in events)
+            finished = any(r["event"] == "resume" and r.get("point") == "complete" for r in events)
+            require((not entered or finished) and result["trace"] == [] and vector == {}, "wrong-probe-failure")
     if end is None:
         if not inner:
-            require("number" not in params or type(vector) is dict and "blocked" not in vector, "wrong-probe-failure")
             return  # No interrupted call or browser handler is established.
         end = inner[0]["seq"] - 1
     else:
@@ -385,6 +395,48 @@ def _close(events, probe, complete):
     require([e["event"] for e in tail] == (expected if complete else expected[:len(tail)]), "wrong-browser-close")
 
 
+def _held_call(request, params):
+    # The diagnostic is synchronous inside a route callback. Its caller is
+    # separate from Session.run, which can still enter (and time out in) wait.
+    return ("variants" in params and request["channel"] == "api"
+            and request["path"].split("?")[0] == CANDIDATES)
+
+
+def _body_callback(events, row, request, reply):
+    """save_body emits the original before its byte consumer, with no await between them."""
+    try:
+        browser_reply(request["path"], request["method"], reply["status"], row["body"].encode())
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError) as exc:
+        following = events[row["seq"]]
+        require(following["event"] == "error" and following.get("request") == request["seq"]
+                and following.get("failure") == type(exc).__name__, "wrong-browser-callback")
+        return False
+    return True
+
+
+def _route_error(row, requests, linked):
+    """Only aborts before service registration can own a later requestfailed by their own seq."""
+    reason = row["reason"]
+    if "request" not in row:
+        require(row.keys() == {"seq", "us", "event", "reason"} and reason in (
+            "blocked-non-local", "blocked-non-application", "blocked-write", "unexpected-query",
+            "unexpected-navigation", "extra-candidate", "observation-request", "unattributed-source",
+            "unknown-failure-source", "invalid-failure-source", "changed-failure-source",
+            "unattributed-write", "changed-save-source"), "wrong-probe-failure")
+        return True
+    rid = row["request"]
+    require(row.keys() == {"seq", "us", "event", "reason", "request"}
+            and (type(rid) is int and requests.get(rid, {}).get("channel") == "browser"
+                 or rid is None and reason == "unattributed-response")
+            and reason in ("write-redirect", "unattributed-upstream", "unattributed-response"),
+            "wrong-probe-failure")
+    if reason == "write-redirect":
+        prior = linked[rid].get("write-upstream")
+        require(prior and prior["seq"]+1 == row["seq"] and 300 <= prior["status"] < 400,
+                "wrong-write-response")
+    return False
+
+
 def _requests(events, params, result):
     requests, responses, linked = {}, {}, {}
     probe = events[0]["probe"]
@@ -397,9 +449,20 @@ def _requests(events, params, result):
     controlled_path = _controlled_path(probe, params)
     aborted = set()
     navigated = False
+    context = False
     stopped = None
+    closed = False
     for row in events:
         event = row["event"]
+        if closed:
+            require(event in ("end", "redacted", "database-request", "database-response")
+                    or event == "service" and row.get("channel") == "api"
+                    or event == "response" and row.get("channel") is None
+                    or event == "error" and (row is events[-2] or "status" in row), "wrong-browser-close")
+        if event == "closed":
+            closed = True
+        if event == "context":
+            context = True
         if event == "navigate":
             navigated = True
         if event == "filtered":
@@ -412,14 +475,25 @@ def _requests(events, params, result):
             elif row.get("failure") == "page-error":
                 require(navigated and row.keys() == {"seq", "us", "event", "failure"}, "wrong-page-error")
             else:
-                require(not complete and (navigated or row is events[-2]), "wrong-probe-failure")
+                # A clock install can fail inside Session.run before navigate.
+                require(not complete and (navigated or row is events[-2] or context
+                        and row.keys() == {"seq", "us", "event", "failure"}), "wrong-probe-failure")
                 if "request" in row and "failure" in row:
                     rid = row["request"]
                     require(type(rid) is int and rid in responses and requests[rid]["channel"] == "browser"
+                            and requests[rid]["path"] in (OPTIONS, LEGACY, CONFIGS, CANDIDATES)
                             and row.keys() == {"seq", "us", "event", "failure", "request"}
-                            and "failure" not in linked[rid], "wrong-probe-failure")
+                            and "failure" not in linked[rid]
+                            and ("number" not in params or "body" not in linked[rid]
+                                 or linked[rid].get("parse-error") is True), "wrong-probe-failure")
                     linked[rid]["failure"] = row
-                if row.keys() == {"seq", "us", "event", "reason"}:
+                elif "number" in params:
+                    if "reason" in row:
+                        if _route_error(row, requests, linked):
+                            aborted.add(row["seq"])
+                    else:
+                        require(row.keys() == {"seq", "us", "event", "failure"}, "wrong-probe-failure")
+                elif row.keys() == {"seq", "us", "event", "reason"}:
                     # Traffic.block aborts before dispatch. Only a failed trace can contain it.
                     aborted.add(row["seq"])
             continue
@@ -431,7 +505,8 @@ def _requests(events, params, result):
                     or following.get("request") != row["seq"]):
                 require(not complete or row is events[-3], "wrong-direct-response")
                 require(not complete, "unconfirmed-service-request")
-                stopped = row["seq"]
+                if not _held_call(row, params):
+                    stopped = row["seq"]
             requests[row["seq"]] = row
             linked[row["seq"]] = {}
             continue
@@ -455,9 +530,19 @@ def _requests(events, params, result):
             require("body" not in row, "unexpected-probe-body")
         if request["channel"] == "browser":
             _browser_event(row, request, prior, controlled_path, params)
+            if "number" in params and event == "body" and not _body_callback(events, row, request, prior["response"]):
+                prior["parse-error"] = True
+            if "number" in params and event == "write-upstream" and 300 <= row["status"] < 400:
+                redirect = events[row["seq"]]
+                require(redirect["event"] == "error" and redirect.get("reason") == "write-redirect"
+                        and redirect.get("request") == rid, "wrong-write-response")
+            if event == "response" and "write-upstream" in prior:
+                require(prior["write-upstream"]["status"] == row["status"]
+                        and not 300 <= row["status"] < 400, "missing-write-upstream")
         elif not _direct_reply(row, request, raw, events, returned is None or rid in returned, "number" in params):
             require(not complete, "unconfirmed-service-request")
-            stopped = row["seq"] + (row["status"] >= 400)
+            if not _held_call(request, params):
+                stopped = row["seq"] + (row["status"] >= 400)
         prior[event] = row
         if event == "response":
             responses[rid] = row
@@ -476,15 +561,18 @@ def _requests(events, params, result):
         for err, reply in zip(errors, failed)), "wrong-http-error")
     if not complete:
         _failure_tail(events, stopped, result, params)
-    else:
+    if complete or closed:
         for rid, request in requests.items():
             if request["channel"] != "browser":
                 continue
+            if closed:
+                require(rid in responses or "injection" in linked[rid] and "delivery" in linked[rid],
+                        "unconfirmed-browser-request")
             if deployed_asset(request["path"]):
                 require("asset" in linked[rid], "missing-deployed-asset")
             elif request["path"] in (OPTIONS, LEGACY, CANDIDATES, CONFIGS):
                 if rid in responses:
-                    require("body" in linked[rid], "missing-browser-body")
+                    require("body" in linked[rid] and "failure" not in linked[rid], "missing-browser-body")
                 else:
                     require("injection" in linked[rid], "unconfirmed-browser-request")
     return requests, responses
@@ -970,8 +1058,8 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
     if "number" in params and "failure" in result:
         from .observations import direct_prefix
         try:
-            direct_prefix(events, params, catalog, responses, result)
-        except (KeyError, ValueError, AttributeError, TypeError, StopIteration, RecursionError):
+            direct_prefix(events, params, catalog, requests, responses, result)
+        except (IndexError, KeyError, ValueError, AttributeError, TypeError, StopIteration, RuntimeError):
             raise Blocked("wrong-directory-api") from None
     direct = [e for e in requests.values() if e["channel"] == "api"]
     browser = [e for e in requests.values() if e["channel"] == "browser"]

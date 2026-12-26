@@ -363,6 +363,21 @@ class Stream:
     def check(self):
         return evidence.check_capture(raw(self.rows), self.key, self.probe, self.p, self.result, site=self.site)
 
+    def interrupt(self, failure="RuntimeError", *, inner=True, blocked=(), reserved=None):
+        """Finish just the retained prefix with the handler's own partial result."""
+        trace, vector = [], {}
+        if inner:
+            calls = [r for r in self.rows if r["event"] == "service" and r["channel"] == "browser"
+                     and r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY)]
+            put = next((decode(r["body"].encode()) for r in calls if r["method"] == "PUT"), reserved)
+            trace, vector = self.trace[:len(calls)], dict(blocked=list(blocked), put=put)
+            self.emit("error", failure=failure)
+        self.result = dict(failure=failure, trace=trace, vector=vector)
+        self.emit("error", failure=failure)
+        first = self.row("error")["seq"]
+        self.emit("end", first_error=first, result=fingerprint(self.result), at_ns=10**12)
+        return first
+
     def row(self, event):
         return next(e for e in self.rows if e["event"] == event)
 
@@ -631,9 +646,7 @@ class Observed(unit.Offline):
     def test_lost_original_or_capture_failure_has_no_observation(self):
         stream = Stream(23)
         stream.rows = stream.rows[:stream.row("upstream")["seq"]]
-        stream.result = dict(failure="TimeoutError", trace=stream.trace, vector={})
-        first = stream.emit("error", failure="TimeoutError")
-        stream.emit("end", result=fingerprint(stream.result), first_error=first, at_ns=10**12)
+        stream.interrupt("TimeoutError")
         stats = stream.check()
         self.assertEqual((stats["checkpoints"], stats["groups"], stats["states"]), (0, 0, 0))
         self.assertEqual(field.measurement_record(stream.result), "measurement-incomplete")

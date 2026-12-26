@@ -629,6 +629,266 @@ class ResponseUse(unit.Offline):
     def call(s, path, index=0):
         return [r["seq"] for r in s.rows if r.get("channel") == "api" and urlsplit(r["path"]).path == path][index]
 
+    @staticmethod
+    def relink(s):
+        # Keep the actual request identities, even when removing a complete pair.
+        remap = {r["seq"]: i for i, r in enumerate(s.rows, 1)}
+        for i, r in enumerate(s.rows, 1):
+            r.update(seq=i, us=i)
+            if type(r.get("request")) is int:
+                r["request"] = remap[r["request"]]
+            if type(r.get("diagnostic")) is int:
+                r["diagnostic"] = remap[r["diagnostic"]]
+        if s.rows[-1]["event"] == "end":
+            s.rows[-1].update(first_error=next((r["seq"] for r in s.rows if r["event"] == "error"), None),
+                              result=fingerprint(s.result))
+
+    def prefix(self, s, *, conflict=False):
+        if conflict:
+            with self.assertRaises(Blocked) as first:
+                s.check()
+            with self.assertRaisesRegex(Blocked, first.exception.reason):
+                read(s)
+        else:
+            capture = s.check()
+            self.assertEqual(capture["checkpoints"], 0)
+            self.assertEqual(capture["first_error"], s.row("error")["seq"])
+            with self.assertRaisesRegex(Blocked, "unobserved-business-step"):
+                read(s)
+
+    def test_prefix_must_have_reached_each_logged_stage(self):
+        for n, path, occurrence, stage, inner in (
+                (1, probe.ME, 0, "database-request", False),
+                (2, probe.READY, 0, "context", False),
+                (24, probe.ME, 0, "navigate", True),
+                (24, probe.NOTIFY, 0, "view", True),
+                (24, probe.NOTIFY, 0, "location", True),
+                (24, probe.NOTIFY, 0, "closed", False),
+                (210, probe.NOTIFY, 0, "context", False),
+                (210, probe.NOTIFY, 1, "location", True)):
+            for omit in (False, True):
+                with self.subTest(n=n, path=path, stage=stage, omit=omit):
+                    s = Stream(n)
+                    rid = self.call(s, path, occurrence)
+                    last = s.row(stage)
+                    s.rows = s.rows[:last["seq"]]
+                    if omit:
+                        count = 2 + (s.rows[rid+1]["event"] in ("error", "principal", "notification"))
+                        del s.rows[rid-1:rid-1+count]
+                        self.relink(s)
+                    s.interrupt(inner=inner)
+                    self.prefix(s, conflict=omit)
+        for step in ("action", "view", "location", "closed"):
+            s = Stream(24)
+            s.rows = s.rows[:s.row(step)["seq"]]
+            s.interrupt(inner=step == "closed")
+            self.prefix(s, conflict=True)
+
+    def test_each_permission_receipt_can_be_the_end_of_a_real_attempt(self):
+        for i in range(5):
+            for position in ("before", "pending", "parse", "returned"):
+                with self.subTest(index=i, position=position):
+                    s = Stream(24)
+                    rid = [r["seq"] for r in s.rows if r.get("channel") == "api"][i+1]
+                    if position == "parse":
+                        s.rows[rid].update(probe.body_fact(urlsplit(s.rows[rid-1]["path"]).path, b""))
+                    s.rows = s.rows[:rid+{"before": -1, "pending": 0, "parse": 2, "returned": 2}[position]]
+                    s.interrupt("JSONDecodeError" if position == "parse" else "RuntimeError")
+                    self.prefix(s)
+                    s.result["vector"]["put"] = {"items": []}
+                    s.rows[-1]["result"] = fingerprint(s.result)
+                    self.prefix(s, conflict=True)
+        for key, value in (("trace", [dict(method="GET", path=probe.CONFIGS, query={}, elapsed_ms=None)]),
+                           ("vector", dict(put=None)), ("unused", [])):
+            s = Stream(24)
+            s.rows = s.rows[:self.call(s, probe.ME)+1]
+            s.interrupt(inner=False)
+            self.prefix(s)
+            s.result[key] = value
+            s.rows[-1]["result"] = fingerprint(s.result)
+            self.prefix(s, conflict=True)
+
+    def test_partial_put_is_reserved_before_dispatch_and_bound_afterwards(self):
+        for end in ("intent", "click", "wait", "service", "state"):
+            s = Stream(210)
+            put = next(r for r in s.rows if r.get("method") == "PUT")
+            payload = decode(put["body"].encode())
+            targets = {"intent": s.row("intent"), "click": s.row("interaction"),
+                       "wait": next(r for r in s.rows if r.get("point") == "save-source"),
+                       "service": put, "state": next(r for r in s.rows if r.get("point") == "after-save")}
+            s.rows = s.rows[:targets[end]["seq"]]
+            s.interrupt(reserved=payload)
+            self.prefix(s)
+            for replacement in (None, {"items": []}):
+                s.result["vector"]["put"] = replacement
+                s.rows[-1]["result"] = fingerprint(s.result)
+                self.prefix(s, conflict=end not in ("intent", "click") or replacement is not None)
+        for change in ("early-body", "late-body", "inside", "late-receipt", "missing-db"):
+            with self.subTest(change=change):
+                s = Stream(210)
+                s.rows = s.rows[:next(r["seq"] for r in s.rows if r.get("point") == "after-save")]
+                response = s.row("put-response")
+                body = next(r for r in s.rows if r["event"] == "body" and r["request"] == response["request"])
+                if change in ("late-receipt", "late-body"):
+                    move = response if change == "late-receipt" else body
+                    s.rows.remove(move)
+                    s.rows.insert(-1, move)
+                elif change == "inside":
+                    s.rows.remove(body)
+                    s.rows.insert(s.rows.index(response)+1, body)
+                elif change == "missing-db":
+                    del s.rows[-3:-1]
+                self.relink(s)
+                s.interrupt()
+                self.prefix(s, conflict=change not in ("early-body", "late-body"))
+
+    def test_save_source_wakeup_is_not_an_authorization_or_a_write(self):
+        for mode in ("reserved", "absent", "pending", "callback-error", "redirect", "missing-reason"):
+            with self.subTest(mode=mode):
+                s = Stream(210)
+                put = next(r for r in s.rows if r.get("method") == "PUT")
+                payload = decode(put["body"].encode())
+                if mode in ("reserved", "absent"):
+                    s.rows = s.rows[:s.row("intent")["seq"]]
+                    s.emit("error", reason="unattributed-write")
+                    s.interrupt(blocked=["unattributed-write"], reserved=payload if mode == "reserved" else None)
+                elif mode in ("pending", "callback-error"):
+                    s.rows = s.rows[:put["seq"]-1]
+                    rid = s.row("interaction")["seq"] + 1
+                    body = next(r for r in s.rows if r["event"] == "body" and r["request"] == rid)
+                    if mode == "pending":
+                        s.rows.remove(body)
+                    else:
+                        body.clear()
+                        body.update(event="error", seq=-1, request=rid, failure="ValueError")
+                    self.relink(s)
+                    s.emit("error", reason="changed-save-source")
+                    s.interrupt(blocked=["changed-save-source"], reserved=payload)
+                else:
+                    upstream = s.row("write-upstream")
+                    s.rows = s.rows[:upstream["seq"]]
+                    upstream["status"] = 307
+                    if mode == "redirect":
+                        s.emit("error", request=put["seq"], reason="write-redirect")
+                    s.interrupt()
+                self.prefix(s, conflict=mode in ("absent", "pending", "missing-reason"))
+
+    def test_ready_requires_this_diagnostic_without_ordering_wait_against_dispatch(self):
+        for change in ("before", "after", "pending", "missing", "status", "invalid", "early", "wrong-id"):
+            for resumed in (False, True):
+                with self.subTest(change=change, resumed=resumed):
+                    s = Stream(34)
+                    rid = self.call(s, probe.CANDIDATES)
+                    request, reply = s.rows[rid-1:rid+1]
+                    wait, resume = [r for r in s.rows if r.get("point") == "ready" and r["index"] == 0]
+                    if change == "wrong-id":
+                        if not resumed:
+                            continue
+                        alter = s.row("alter")
+                        s.rows = s.rows[:alter["seq"]]
+                        alter["diagnostic"] = self.call(s, probe.CANDIDATES, 1)
+                    else:
+                        s.rows = s.rows[:(resume if resumed else wait)["seq"]]
+                        if change == "status":
+                            reply["status"] = 202
+                        if change == "invalid":
+                            reply.update(probe.body_fact(probe.CANDIDATES, b"0"))
+                        if change == "before":
+                            s.rows.remove(wait)
+                            s.rows.insert(s.rows.index(request), wait)
+                        if change == "early":
+                            s.rows.remove(wait)
+                            s.rows.insert(s.rows.index(reply), wait)
+                        if change in ("pending", "missing"):
+                            s.rows.remove(reply)
+                        if change == "missing":
+                            s.rows.remove(request)
+                    self.relink(s)
+                    s.interrupt()
+                    self.prefix(s, conflict=change == "early" or resumed and change not in ("before", "after"))
+
+    def test_callback_failure_order_and_block_labels_survive_drain(self):
+        for n, path in ((11, probe.OPTIONS), (24, probe.LEGACY)):
+            for change in ("before", "after", "reverse", "missing"):
+                with self.subTest(n=n, change=change):
+                    s = Stream(n)
+                    s.rows, s.trace = s.rows[:s.row("wait")["seq"]], []
+                    rid = s.exchange(path)
+                    s.rows.pop()
+                    if change in ("before", "reverse"):
+                        s.emit("error", request=rid, failure="ValueError")
+                    if change != "before":
+                        s.emit("body", request=rid, **probe.body_fact(path, b"{"))
+                    if change == "after":
+                        s.emit("error", request=rid, failure="JSONDecodeError")
+                    s.interrupt()
+                    self.prefix(s, conflict=change in ("reverse", "missing"))
+        for labels in (["non-local"], [], ["blocked-non-local"]):
+            s = Stream(24)
+            s.rows = s.rows[:s.row("wait")["seq"]]
+            aborted = s.emit("error", reason="blocked-non-local")
+            s.emit("error", request=aborted, failure="network")
+            s.interrupt(blocked=labels)
+            self.prefix(s, conflict=labels != ["non-local"])
+        for change in ("before", "after", "missing"):
+            s = Stream(24)
+            s.rows = s.rows[:s.row("closed")["seq"]]
+            js = next(r for r in s.rows if r["event"] == "asset" and r["path"].endswith(".js"))
+            s.rows.remove(js)
+            if change != "missing":
+                s.rows.insert(len(s.rows) - (change == "before"), js)
+            self.relink(s)
+            s.interrupt(inner=False)
+            self.prefix(s, conflict=change != "before")
+
+    def test_delivery_or_attach_already_passed_its_own_callback(self):
+        for n, missing, stage in ((2, "body", "attached"), (34, "delivery", "done"), (23, "delivery", "done")):
+            for cut in ("waiting", "complete", "skipped"):
+                with self.subTest(n=n, cut=cut):
+                    s = Stream(n)
+                    passed = (s.row("attached") if stage == "attached" else
+                              next(r for r in s.rows if r["event"] == "resume" and r["point"] == "done"))
+                    ending = s.row(missing) if cut == "waiting" else passed
+                    s.rows = s.rows[:ending["seq"]]
+                    if cut == "skipped":
+                        s.rows.remove(s.row(missing))
+                    self.relink(s)
+                    s.interrupt()
+                    self.prefix(s, conflict=cut == "skipped")
+
+    def test_returned_status_and_success_body_have_different_consumers(self):
+        for n, path in ((24, probe.LEGACY), (24, probe.OPTIONS), (24, probe.CANDIDATES),
+                        (24, probe.CONFIGS), (24, probe.NOTIFY), (1, probe.OPTIONS), (12, probe.OPTIONS)):
+            for status in (200, 202, 302, 403, 500):
+                with self.subTest(number=n, path=path, status=status):
+                    s = Stream(n)
+                    rid = self.call(s, path)
+                    reply = s.rows[rid]
+                    payload = 0 if status == 200 else {"code": status}
+                    reply.update(status=status, **probe.body_fact(path, canonical(payload)))
+                    if n == 24:
+                        if status < 400:
+                            del s.rows[rid+1]
+                        else:
+                            s.rows[rid+1]["status"] = status
+                    elif status >= 400:
+                        s.rows.insert(rid+1, dict(seq=-1, event="error", request=rid, status=status))
+                    if n == 1:
+                        s.result["vector"]["direct"][0][1:] = [status, payload]
+                    self.relink(s)
+                    if status == 200 and (n != 24 or path in (probe.CONFIGS, probe.NOTIFY)):
+                        with self.assertRaises(Blocked):
+                            read(s)
+                        continue
+                    if n != 1:
+                        s.reanchor()
+                    proof = read(s)
+                    key = "deny/"+business.ENDPOINTS[path] if n == 24 else (
+                        "page/1.ordered-paths" if n == 1 else "view/9:lookup.switched-echo")
+                    self.assertEqual(key in proof["incompatible"], status != 403 or n != 24)
+                    if n != 24:
+                        self.assertEqual(proof["values"]["api"][2][2], status)
+
     def test_interrupted_call_uses_its_own_handlers_and_drains_prior_callbacks(self):
         def cut(n, path, index, inner, *, change=None):
             s = Stream(n)
@@ -710,21 +970,23 @@ class ResponseUse(unit.Offline):
                 super().perform(step)
                 rid = self.exchange(probe.LEGACY+"?source_id=10")
                 self.rows.pop()
-                self.rows[-1].update(status=500)
-                self.emit("error", request=rid, status=500)
+                self.rows[-1].update(status=status)
+                if status >= 400:
+                    self.emit("error", request=rid, status=status)
                 if body is not None:
                     self.emit("body", request=rid, **probe.body_fact(probe.LEGACY, body))
 
-        for body in (b'{"code":500}', b'', b'{', None):
-            with self.subTest(body=body):
+        for status, body in ((500, b'{"code":500}'), (500, b''), (500, b'{'), (500, None),
+                             (202, b''), (302, b'{'), (302, None)):
+            with self.subTest(status=status, body=body):
                 s = Page(24)
                 if body is None:
                     with self.assertRaisesRegex(Blocked, "missing-browser-body"):
                         read(s)
                 else:
                     proof = read(s)
-                    self.assertTrue(proof["checks"]["deny.no-browser-data"])
-                    self.assertEqual(proof["values"]["browser"][-1][5], 500)
+                    self.assertEqual(proof["checks"]["deny.no-browser-data"], status >= 400)
+                    self.assertEqual(proof["values"]["browser"][-1][5], status)
 
     def test_byte_consumers_and_project_capture_string_consumers(self):
         for n, path in ((2, probe.VERSION), (2, probe.READY), (1, probe.OPTIONS), (1, probe.CONFIGS),

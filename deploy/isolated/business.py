@@ -438,12 +438,13 @@ class Symbols:
         return [[self.value(d), self.value(path), self.user(user), enabled]
                 for d, path, user, enabled in items]
 
-    def reply(self, path, raw, status):
+    def reply(self, path, raw, status, *, status_only=False):
         if raw is None:
             return None
         reply = response_json(raw)
-        if status != 200:
-            # An error can carry a code, but never projects a successful data shape.
+        if status_only or status != 200:
+            # Permission calls measure HTTP status, even on an unexpected 200.
+            # project_capture already consumed the applicable strings and settings.
             return reply.get("code") if type(reply) is dict and type(reply.get("code")) is int else None
         if path == probe.READY:
             return reply["status"]
@@ -560,7 +561,8 @@ def project(events, params, cat):
             reply = responses[rid]
             if r["channel"] == "api":
                 values["api"].append([ENDPOINTS[path.path], names.query(path.query), reply["status"],
-                                      names.reply(path.path, reply.get("body"), reply["status"])])
+                                      names.reply(path.path, reply.get("body"), reply["status"],
+                                                  status_only=params["number"] == 24 and path.path != probe.CONFIGS)])
             elif r["channel"] == "browser" and path.path in (
                     probe.OPTIONS, probe.CONFIGS, probe.CANDIDATES, probe.LEGACY, probe.NOTIFY):
                 # A page notification response has a status but no captured
@@ -582,10 +584,10 @@ def project(events, params, cat):
 
 def verified_events(definition, raw, key, result, site):
     fields_for(definition=definition)
-    require("failure" not in result, "unobserved-business-step")
     # Neutral projection consumes either complete wire. The station and
     # readback bind the required clock format to their actual slot.
     check_capture(raw, key, definition["probe"], definition["parameters"], result, site=site, promoted=None)
+    require("failure" not in result, "unobserved-business-step")
     return [decode(line) for line in raw.splitlines()]
 
 

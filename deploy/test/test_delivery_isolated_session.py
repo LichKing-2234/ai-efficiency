@@ -918,9 +918,7 @@ class Reopen(unit.Offline):
                         s.rows = s.rows[:cutoff]
                         first = s.emit("error", reason="extra-candidate")
                         s.emit("error", failure="network", request=first)
-                        s.emit("error", failure="RuntimeError")
-                        s.result = dict(failure="RuntimeError", trace=s.trace, vector={})
-                        s.emit("end", first_error=first, result=fingerprint(s.result), at_ns=10**12)
+                        s.interrupt(blocked=["extra-candidate"])
                         return
                     if n == 14:
                         f = controlled_frames(s, waiting=False)

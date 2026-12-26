@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from delivery.common import Blocked, canonical, decode, fields, require
 from . import interaction as ui, probe as a
-from .browser import current_config, input_node, tracked_query
+from .browser import current_config, input_node, permit_put, race_path, tracked_query
 from .evidence import response_json
 
 
@@ -79,36 +79,151 @@ def entry_identity(events, runtime=None):
             == {"database", "redis", "relay"}, "wrong-directory-runtime")
 
 
-def _direct_order(p, cat, source):
-    """Caller and target of each API read, including both sides of browser()."""
+def _program(p, cat, source):
+    """Ordered main-thread milestones shared by completed and interrupted reads.
+
+    HTTP replies are already paired by _requests. Route diagnostics belong to
+    the window, not to this sequence. A prefix may stop before any milestone.
+    """
     n = p["number"]
-    yield "before", a.ME
-    if n == 24:
-        yield from (("permissions", path) for path in a.denied_calls(cat, source))
-        return
-    yield "before", a.CONFIGS
+    order = []
+
+    def db(op="read"):
+        order.extend([("database-request", op), ("database-response", op)])
+
+    def call(path):
+        order.append(("api", path))
+        if path == a.ME:
+            order.append("principal")
+
+    def pause(point, index=None):
+        order.extend([("wait", point, index), ("resume", point, index)])
+
+    def state(point):
+        order.append(("state", point))
+
     if n == 1:
-        yield from (("before", path) for path in a.matrix_calls(cat))
-    elif n == 2:
-        yield "before", a.VERSION
-        yield "before", a.READY
-    elif n == 12:
-        yield from [("lookup", a.lookup(cat.label(3), selected=cat.target))] * 2
-    elif n == 210:
-        yield "before", a.NOTIFY
-        yield "save", a.ME
-        yield "save", a.CONFIGS
-        yield "notifications", a.NOTIFY
-    for i, variant in enumerate(p.get("variants", ())):
-        if variant == "diagnostic":
-            yield "issue-"+str(i), a.candidates(source, cat.other)
-    yield ("before" if n == 1 else "closed"), a.CONFIGS
+        call(a.ME)
+        db()
+        call(a.CONFIGS)
+        for path in a.matrix_calls(cat):
+            call(path)
+        call(a.CONFIGS)
+        db()
+        return order
+
+    order.extend([("relay", "/health"), "network-check"])
+    call(a.ME)
+    if n != 24:
+        call(a.CONFIGS)
+    db()
+    if n == 2:
+        call(a.VERSION)
+        call(a.READY)
+    if n == 210:
+        call(a.NOTIFY)
+    order.append("context")
+    if n in (3, 4):
+        order.append("clock")
+    order.append("navigate")
+    pause("navigate")
+    if n not in (11, 24):
+        order.append("attached")
+    for i, name in enumerate(ui.steps(p)):
+        order.append(("action", i, name))
+        if name == "permissions":
+            for path in a.denied_calls(cat, source):
+                call(path)
+        elif name == "cold":
+            state("cold-entry")
+            pause("cold-readback")
+            state("cold-resolved")
+        elif name == "hold":
+            state("open")
+        elif name.startswith("issue-"):
+            pause("ready", int(name[6:]))
+            state("pending-"+name[6:])
+        elif name == "deliver":
+            state("issued")
+            for index in p["order"]:
+                pause("done", index)
+                pause("render")
+                state("release-"+str(index))
+            pause("settle")
+            state("settled")
+        elif name in ("switch", "restore", "restored"):
+            db("read" if name == "restored" else name)
+        elif name == "lookup":
+            call(a.lookup(cat.label(3), selected=cat.target))
+        elif name == "save":
+            order.extend(["intent", "interaction"])
+            pause("save-source")
+            order.extend(["PUT", "put-response"])
+            call(a.ME)
+            call(a.CONFIGS)
+            db()
+            state("after-save")
+        elif name in ("reload", "enter"):
+            if name == "reload":
+                order.append("refresh")
+            pause("revisit")
+            order.append("attached")
+            if name == "reload":
+                state("after-refresh")
+        elif name == "notifications":
+            call(a.NOTIFY)
+        order.append(("view", i, name))
+    order.append("location")
+    pause("complete")
+    order.append("closed")
+    if n != 24:
+        call(a.CONFIGS)
+    db()
+    if n == 2:
+        order.append("redacted")
+    return order
+
+
+def _milestone(row, p):
+    kind = row["event"]
+    if kind == "service":
+        if row["channel"] == "browser":
+            return "PUT" if row["method"] == "PUT" else None
+        if "variants" not in p or urlsplit(row["path"]).path != a.CANDIDATES:
+            return row["channel"], row["path"]
+    if kind in ("action", "view"):
+        require(type(row["index"]) is int, "wrong-directory-action")
+        return kind, row["index"], row["name"]
+    if kind in ("database-request", "database-response"):
+        return kind, row["operation"]
+    if kind == "state":
+        require(row.keys() == {"seq", "us", "event", "point", "state"}, "wrong-directory-stage")
+        return kind, row["point"]
+    if kind in ("wait", "resume"):
+        require(row.keys() <= {"seq", "us", "event", "point", "index"}
+                and ("index" not in row or type(row["index"]) is int), "wrong-directory-stage")
+        return kind, row["point"], row.get("index")
+    if kind in ("principal", "network-check", "context", "clock", "navigate", "attached", "intent",
+                "interaction", "put-response", "refresh", "location", "closed", "redacted"):
+        return kind
+    return None
 
 
 def _check_trace(browser, n, trace):
     tracked = [dict(method=r["method"], path=r["path"], query=parse_qs(r["query"], keep_blank_values=n == 11),
                     elapsed_ms=None) for r in browser if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY)]
     require(canonical(tracked) == canonical(trace), "wrong-directory-trace")
+
+
+def _check_browser_calls(browser, n):
+    for r in browser:
+        require(r["method"] == "GET" or n == 210 and r["method"] == "PUT", "unexpected-directory-write")
+        if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY) or "document" in r:
+            query = r.get("document", r["query"])
+            require(r["query_keys"] == sorted(parse_qs(query, keep_blank_values=True))
+                    and tracked_query(r["query"]), "wrong-directory-query")
+        else:
+            require(not r["query"] and type(r["query_keys"]) is list, "unexpected-directory-query")
 
 
 def _permission_batch(batch, responses):
@@ -118,46 +233,182 @@ def _permission_batch(batch, responses):
         require(reply["seq"] + 1 + (reply["status"] >= 400) == following["seq"], "unobserved-permissions")
 
 
-def direct_prefix(events, p, cat, responses, result):
-    """A failed read may omit a suffix, but cannot move an attempt to a different handler."""
-    phase, calls, batch = "before", [], []
+def _sequence(events, p, cat, source, *, interrupted):
+    expected = _program(p, cat, source)
+    seen = []
     for r in events:
-        kind = r["event"]
-        if kind in ("context", "navigate", "view"):
-            phase = None
-        elif kind == "action":
-            phase = r.get("name")
-            require(phase in ui.steps(p), "wrong-directory-api")
-        elif kind == "closed":
-            phase = kind
-        elif kind == "service" and r["channel"] == "api":
-            calls.append((phase, r["path"]))
-            if phase == "permissions":
-                batch.append(r)
-    source = None
-    if batch or any(phase and phase.startswith("issue-") for phase, _ in calls):
-        first = next(r for r in events if r["event"] == "database-response")
-        source = decode(first["raw"].encode())["source"]
-    require(calls == list(_direct_order(p, cat, source))[:len(calls)], "wrong-directory-api")
-    _permission_batch(batch, responses)
-    if "blocked" in result["vector"]:
-        browser = [r for r in rows(events, "service") if r["channel"] == "browser"]
-        _check_trace(browser, p["number"], result["trace"])
+        key = _milestone(r, p)
+        if key is not None:
+            seen.append(key)
+        if r["event"] == "database-response":
+            require(events[r["seq"]-2]["event"] == "database-request", "wrong-directory-db")
+        if r["event"] in ("principal", "notification"):
+            reply = events[r["seq"]-2]
+            path = a.ME if r["event"] == "principal" else a.NOTIFY
+            require(reply["event"] == "response" and events[reply["request"]-1]["channel"] == "api"
+                    and events[reply["request"]-1]["path"] == path, "wrong-directory-api")
+    if interrupted and p["number"] == 12:
+        # Session.run can restore in finally rather than by the planned action.
+        # It cannot resume the program after such a restore.
+        for size in (2, 1):
+            if seen[-size:] == [("database-request", "restore"), ("database-response", "restore")][:size]:
+                seen = seen[:-size]
+                require(("database-response", "switch") in seen and ("database-request", "restore") not in seen,
+                        "wrong-directory-adjustment")
+                break
+    require(seen == (expected[:len(seen)] if interrupted else expected), "wrong-directory-stage")
+
+
+def _blocked(events, p, cat, source, actual):
+    # Traffic.block records the reason at abort time. A response with no
+    # matching route does the same. fetch_once and the PUT redirect log only.
+    labels = {"blocked-non-local": "non-local", "blocked-non-application": "non-application",
+              "blocked-write": "unexpected-write"}
+    blocked = []
+    for r in rows(events, "error"):
+        if "reason" not in r:
+            continue
+        reason = r["reason"]
+        if reason in ("unattributed-write", "changed-save-source", "write-redirect"):
+            require(p["number"] == 210, "unattributed-isolated-write")
+        if "request" in r and reason in ("write-redirect", "unattributed-upstream"):
+            continue
+        blocked.append(labels.get(reason, reason))
+    # This exception appends a label without a separate reason event. It
+    # can only arise while forwarding the one permitted application recheck.
+    if "incomplete-failure-source" in actual:
+        index = actual.index("incomplete-failure-source")
+        anchor = next(r["seq"] for r in rows(events, "state") if r["point"] == "issued")
+        read = next(r for r in events[anchor:] if r["event"] == "service")
+        require(read["channel"] == "browser" and read["path"] == a.CONFIGS and not read["query"]
+                and ui.recheck_origin(events[:read["seq"]-1], p, cat, source), "wrong-probe-failure")
+        actual = actual[:index] + actual[index+1:]
+    require(actual == blocked, "wrong-probe-failure")
+
+
+def _save_progress(events, responses, cat, db, vector):
+    intents = rows(events, "intent")
+    puts = [r for r in rows(events, "service") if r["method"] == "PUT"]
+    payload = vector.get("put")
+    # The reservation precedes the first await. A failed route can hold
+    # a payload without a service event. An intent alone proves neither.
+    waits = [r for r in rows(events, "wait") if r["point"] == "save-source"]
+    if intents:
+        choice = intents[0]["choice"]
+        require(intents[0]["target"] == ui.SAVE and canonical(choice) == canonical(cat.row(999, db["people"][0])),
+                "unattributed-isolated-write")
+    rejected = [r for r in rows(events, "error") if r.get("reason") in ("unattributed-write", "changed-save-source")]
+    if rejected:
+        require(len(rejected) == 1 and intents and intents[0]["seq"] < rejected[0]["seq"] and not puts
+                and bool(waits) == (rejected[0]["reason"] == "changed-save-source"), "unattributed-isolated-write")
+    if "put" in vector:
+        require((payload is None and not waits and not puts and not rejected) or
+                intents and permit_put(payload, db["rows"], choice, cat), "unattributed-isolated-write")
+    if not rows(events, "interaction"):
+        return
+    click = one(events, "interaction")
+    require(click["target"] == ui.SAVE and click["action"] == "click" and click["trusted"] is True,
+            "missing-save-source")
+    if not waits:
+        return
+    rid = click["seq"] + 1
+    read = events[rid-1]
+    require(read["event"] == "service" and read["channel"] == "browser" and read["method"] == "GET"
+            and read["path"] == a.CONFIGS and not read["query"] and rid < waits[0]["seq"], "missing-save-source")
+    resumed = next((r for r in rows(events, "resume") if r["point"] == "save-source"), None)
+    if rejected:
+        require(resumed and resumed["seq"] + 1 == rejected[0]["seq"], "changed-save-source")
+    if not resumed:
+        return
+    # source_ready is signalled in finally, also when save_body failed.
+    receipts = [r for r in events[:resumed["seq"]-1] if r.get("request") == rid and
+                (r["event"] == "body" or r["event"] == "error" and "failure" in r and r["failure"] != "network")]
+    require(receipts, "missing-save-source")
+    accepted = (receipts[-1]["event"] == "body" and responses[rid]["status"] == 200
+                and responses[rid]["channel"] == "browser"
+                and a.config_data(response_json(receipts[-1]["body"])) == {k: db[k] for k in ("source", "rows")})
+    require(not rejected or not accepted, "changed-save-source")
+    if not puts:
+        return
+    put, = puts
+    sent = decode(put["body"].encode())
+    require(accepted and resumed["seq"]+1 == put["seq"]
+            and permit_put(sent, db["rows"], choice, cat) and not put["query"]
+            and ("put" not in vector or canonical(sent) == canonical(payload)), "changed-save-source")
+    for item in rows(events, "state"):
+        if item["point"] == "after-save":
+            require(any(r["request"] == put["seq"] and r["seq"] < item["seq"] for r in rows(events, "body"))
+                    and not any(r.get("request") == put["seq"] and "failure" in r for r in rows(events, "error")),
+                    "missing-write-readback")
+
+
+def direct_prefix(events, p, cat, requests, responses, result):
+    """Check the actual synchronous frontier, not just the count of calls left in the file."""
+    n = p["number"]
+    direct = [r for r in requests.values() if r["channel"] == "api"]
+    browser = [r for r in requests.values() if r["channel"] == "browser"]
+    # A database response is logged before parsing. Only a continuing
+    # caller establishes its value and the browser's fixture checks.
+    db = {}
+    last = max((r["seq"] for r in events if _milestone(r, p) is not None), default=0)
+    for r in rows(events, "database-response"):
+        if r["seq"] == last:
+            break
+        data = response_json(r["raw"])
+        data.pop("clock")
+        data.pop("stamp")
+        if not db:
+            db = data
+            if n != 1:
+                require(data == cat.expected(data["sources"], data["people"]), "changed-directory-snapshot")
+                if n != 24:
+                    before = a.config_data(response_json(responses[direct[1]["seq"]]["body"]))
+                    require(before == {k: db[k] for k in ("source", "rows")}, "changed-directory-config")
+    source = db.get("source")
+    _sequence(events, p, cat, source, interrupted=True)
+    if db:
+        require(all(actor["user"] == db["people"][0 if n == 24 else 4] for actor in rows(events, "principal")),
+                "wrong-directory-actor")
+    for r in rows(events, "network-check"):
+        socket = r["network"]["socket"]
+        require(type(socket) is bool and r["network"] ==
+                dict(interfaces=["lo"], socket=socket, outbound="no-route", relay=200), "wrong-directory-network")
+    for r in rows(events, "navigate"):
+        require(r["path"] == ui.navigation(cat, n), "wrong-directory-document")
+    _check_browser_calls(browser, n)
+    if n == 24:
+        _permission_batch(direct[1:], responses)
+    if n == 210 and rows(events, "put-response"):
+        # No callback can run between the write receipt and these reads.
+        seq = one(events, "put-response")["seq"]
+        for r in direct[3:5]:
+            require(r["seq"] == seq+1, "wrong-directory-save")
+            seq += 3 if r["path"] == a.ME else 2
+        reads = rows(events, "database-request")
+        require(len(reads) < 2 or reads[1]["seq"] == seq+1, "wrong-directory-save")
+    vector = result["vector"]
+    if "blocked" in vector:
+        _check_trace(browser, n, result["trace"])
+        _blocked(events, p, cat, source, vector["blocked"])
+        require(n == 210 or vector["put"] is None, "wrong-probe-failure")
+    if rows(events, "closed"):
+        _blocked(events, p, cat, source, [])
+    if n == 210:
+        _save_progress(events, responses, cat, db, vector)
+    response_window(events, p, cat, requests, responses, source)
 
 
 def inline(events, p, cat, direct, responses, snapshots):
     n = p["number"]
     identity = rows(events, "principal")
-    expected = [path for _, path in _direct_order(p, cat, snapshots[0]["source"])]
-    require([r["path"] for r in direct] == expected and len(identity) == expected.count(a.ME), "wrong-directory-api")
+    require(len(identity) == sum(r["path"] == a.ME for r in direct), "wrong-directory-api")
     notices = rows(events, "notification")
     notice_facts = []
     for row in direct:
         rid, path = row["seq"], row["path"]
         reply = responses[rid]
         measured = (n == 24 and path != a.ME or path.startswith(a.OPTIONS + "?"))
-        require(row["method"] == "GET" and (reply["status"] == 200 or measured
-                and 400 <= reply["status"] < 600), "unconfirmed-directory-api")
+        require(row["method"] == "GET" and (reply["status"] == 200 or measured), "unconfirmed-directory-api")
         if path == a.ME:
             actor = identity.pop(0)
             require(actor["seq"] == reply["seq"]+1 and actor["role"] == ("user" if n == 24 else "admin")
@@ -190,17 +441,36 @@ def matrix(events, cat, direct, responses, db, data, result):
     require(canonical(result) == canonical(dict(trace=[], vector=vector)), "changed-directory-api")
 
 
-def response_window(events, p, cat, requests, responses, source, actions):
+def response_window(events, p, cat, requests, responses, source, actions=None):
+    """A ready receipt proves the callback's transform, even before any release."""
     if "variants" not in p:
         require(not any(e["event"] in ("upstream", "alter", "release", "delivery", "injection") for e in events),
                 "unexpected-directory-hold")
         return
+    complete = actions is not None
     held = rows(events, "upstream")
-    altered = rows(events, "alter")
-    require(len(held) == len(p["variants"]) and len(altered) == sum(k != "real" for k in p["variants"]),
-            "incomplete-directory-hold")
-    for i, (prior, kind) in enumerate(zip(held, p["variants"])):
-        fragment, = actions["issue-"+str(i)]
+    variants = p["variants"]
+    opened = {r["name"]: r["seq"] for r in rows(events, "action")}
+    ready = {r["index"]: r["seq"] for r in rows(events, "resume") if r["point"] == "ready"}
+    waiting = {r["index"]: r["seq"] for r in rows(events, "wait") if r["point"] == "done"}
+    done = {r["index"]: r["seq"] for r in rows(events, "resume") if r["point"] == "done"}
+    opened_at = next((r["seq"] for r in rows(events, "state") if r["point"] == "open"), len(events))
+    target = race_path(p["race"])
+    # Window reserves by request order, before waiting for the upstream.
+    # A failed request can acquire an index without an upstream receipt.
+    reserved = [rid for rid, r in requests.items() if rid > opened_at and r["channel"] == "browser"
+                and r["path"] == target and r["method"] == "GET"][:len(variants)]
+    for receipt in rows(events, "delivery"):
+        i = receipt["index"]
+        require(0 <= i < len(reserved) and receipt["request"] == reserved[i], "wrong-client-delivery")
+    for rid in reserved:
+        require(rid not in responses or responses[rid]["channel"] == "controlled", "wrong-race-window")
+    diagnostics = {rid: r for rid, r in requests.items() if r["channel"] == "api"
+                   and urlsplit(r["path"]).path == a.CANDIDATES}
+    require(len(ready) <= len(held) <= len(variants)
+            and (not complete or len(held) == len(variants)), "incomplete-directory-hold")
+    for i, prior in enumerate(held):
+        kind = variants[i]
         rid = prior["request"]
         request = requests[rid]
         mode, value = ui.issue(p, i, cat)
@@ -211,31 +481,55 @@ def response_window(events, p, cat, requests, responses, source, actions):
         else:
             path = a.lookup(page=value)
         expected = urlsplit(path)
-        require(prior["index"] == i and prior["status"] == 200 and request in fragment and prior in fragment
-                and request["path"] == expected.path and parse_qs(request["query"], keep_blank_values=True) ==
-                parse_qs(expected.query) and response_json(prior["body"])["code"] == 200,
-                "wrong-directory-generation")
-        raw = prior["body"].encode()
+        stop = ready.get(i, len(events))
+        require(prior["index"] == i and rid == reserved[i] and rid < prior["seq"] < stop
+                and request["path"] == expected.path, "wrong-directory-generation")
+        # The candidate route reserves a particular query. Page/search
+        # windows hold by path alone until a complete run checks the action.
+        if complete or p["race"] == "candidate":
+            require(opened["issue-"+str(i)] < rid and parse_qs(request["query"], keep_blank_values=True) ==
+                    parse_qs(expected.query), "wrong-directory-generation")
         diag = None
         if kind == "diagnostic":
-            diag = prior["seq"]+1
-            extra = requests[diag]
-            require(extra in fragment and extra["channel"] == "api" and extra["path"] == a.candidates(source, cat.other)
-                    and responses[diag]["seq"] < next(e["seq"] for e in fragment if e.get("point") == "ready"
-                                                      and e["event"] == "resume"), "wrong-diagnostic-generation")
-            raw = responses[diag]["body"].encode()
+            # The await on the held body allows the main wait either side
+            # of the API call. Only this generation's resume proves return.
+            found = [k for k in diagnostics if prior["seq"] < k < stop]
+            if found:
+                diag, = found
+                extra = diagnostics.pop(diag)
+                require(prior["status"] == 200 and extra["path"] == a.candidates(source, cat.other),
+                        "wrong-diagnostic-generation")
+        change = [r for r in rows(events, "alter") if r["request"] == rid]
+        release = [r for r in rows(events, "release") if r["request"] == rid]
+        if i not in ready:
+            require(not change and not release, "wrong-directory-generation")
+            continue
+        require(prior["status"] == 200 and (not complete or response_json(prior["body"])["code"] == 200),
+                "wrong-directory-generation")
+        raw = prior["body"].encode()
+        if kind == "diagnostic":
+            require(diag in responses and responses[diag]["status"] == 200 and responses[diag]["seq"] < stop,
+                    "wrong-diagnostic-generation")
+            raw = a.encode(response_json(responses[diag]["body"]))
         status, released = a.transform(cat, p["number"], i, kind, raw)
-        release, = [r for r in rows(events, "release") if r["request"] == rid]
-        require(release in actions["deliver"][0] and release["sha"] == a.checksum(released)
-                and responses[rid]["status"] == status, "changed-directory-release")
-        if kind != "real":
-            change, = [r for r in altered if r["request"] == rid]
-            require(change["seq"]+1 == release["seq"] and change["diagnostic"] == diag
-                    and change["body"].encode() == released and change["status"] == status
-                    and any(r["event"] == "wait" and r["point"] == "done" and r["index"] == i
-                            and r["seq"] < change["seq"] for r in actions["deliver"][0]),
-                    "wrong-directory-alteration")
-    require(all(r in actions["deliver"][0] for r in rows(events, "delivery")), "late-directory-delivery")
+        if change:
+            (item,) = change
+            require(item["diagnostic"] == diag and item["body"].encode() == released and item["status"] == status
+                    and waiting[i] < item["seq"], "wrong-directory-alteration")
+        if release:
+            (sent,) = release
+            require(sent["seq"] > waiting[i] and sent["sha"] == a.checksum(released)
+                    and (kind == "real" or change and change[0]["seq"]+1 == sent["seq"]), "changed-directory-release")
+        if i in done:
+            receipt, = [r for r in rows(events, "delivery") if r["request"] == rid]
+            require(release and not receipt["failed"] and release[0]["seq"] < receipt["seq"] < done[i],
+                    "wrong-client-delivery")
+        if complete:
+            require(release and release[0] in actions["deliver"][0] and responses[rid]["status"] == status,
+                    "changed-directory-release")
+    require(not diagnostics, "wrong-diagnostic-generation")
+    if complete:
+        require(all(r in actions["deliver"][0] for r in rows(events, "delivery")), "late-directory-delivery")
 
 
 def optional_text(value):
@@ -432,6 +726,7 @@ def input_documents(events, responses, params, *, incomplete=False):
     """Match the collector's document lifetime, including late and cross-action focus events."""
     nodes = pending = request = None
     opened = 0
+    bodies = set()
     for row in events:
         kind = row["event"]
         point = row.get("point")
@@ -455,6 +750,15 @@ def input_documents(events, responses, params, *, incomplete=False):
                     "missing-input-document")
             opened += 1
             nodes, pending = {}, None
+        elif incomplete and kind == "body":
+            bodies.add(row["request"])
+        elif incomplete and kind == "error" and "failure" in row:
+            bodies.discard(row.get("request"))
+        elif incomplete and kind == "attached":
+            rid = row.get("request")
+            require(type(rid) is int and rid in bodies and request is not None and request < rid
+                    and events[rid-1]["method"] == "GET" and responses[rid]["path"] == a.CONFIGS
+                    and responses[rid]["status"] == 200, "wrong-directory-section")
         elif kind == "closed" or kind == "view" and row.get("name") == "leave":
             nodes = None
         elif kind == "dom":
@@ -709,46 +1013,9 @@ def inspections(events, params, cat, sample, db):
             "unbound-panel-event")
 
 
-def stages(events, actions, p):
-    """Match each wait and intermediate state to the action that owns it."""
-    expected = {}
-    for name, fragments in actions.items():
-        for sample in fragments:
-            required = []
-            def pause(point, index=None):
-                required.extend([(kind, point, index) for kind in ("wait", "resume")])
-            def snapshot(point):
-                required.append(("state", point, None))
-            if name == "cold":
-                snapshot("cold-entry")
-                pause("cold-readback")
-                snapshot("cold-resolved")
-            elif name == "hold":
-                snapshot("open")
-            elif name.startswith("issue-"):
-                pause("ready", int(name[6:]))
-                snapshot("pending-" + name[6:])
-            elif name == "deliver":
-                snapshot("issued")
-                for index in p["order"]:
-                    pause("done", index)
-                    pause("render")
-                    snapshot("release-" + str(index))
-                pause("settle")
-                snapshot("settled")
-            elif name == "save":
-                pause("save-source")
-                snapshot("after-save")
-            elif name in ("reload", "enter"):
-                pause("revisit")
-                if name == "reload":
-                    snapshot("after-refresh")
-            actual = [r for r in sample if r["event"] in ("wait", "resume", "state")]
-            require([(r["event"], r["point"], r.get("index")) for r in actual] == required,
-                    "wrong-directory-stage")
-            expected.update({r["seq"]: r for r in sample})
-    require(all(e["seq"] in expected for e in events if e["event"] in ("pointer", "state")
-                or e["event"] in ("wait", "resume") and e["point"] not in ("navigate", "complete")
+def stages(events, actions):
+    covered = {r["seq"] for fragments in actions.values() for sample in fragments for r in sample}
+    require(all(e["seq"] in covered for e in events if e["event"] == "pointer"
                 or e["event"] == "dom" and e["input_type"] not in ("focusin", "focusout")),
             "orphan-directory-stage")
 
@@ -791,17 +1058,10 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
                 and responses[request]["status"] == 200 and same_config(bodies[request]["body"], data[i],
                                                                        readback=n == 210 and i == 1),
                 "wrong-directory-section")
-    for r in browser:
-        require(r["method"] == "GET" or n == 210 and r["method"] == "PUT", "unexpected-directory-write")
-        if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY) or "document" in r:
-            query = r.get("document", r["query"])
-            require(r["query_keys"] == sorted(parse_qs(query, keep_blank_values=True))
-                    and tracked_query(r["query"]), "wrong-directory-query")
-        else:
-            require(not r["query"] and type(r["query_keys"]) is list, "unexpected-directory-query")
+    _check_browser_calls(browser, n)
     _check_trace(browser, n, result["trace"])
     actions = walk(events, p, cat, data, frames[0]["seq"] if frames else pauses[1]["seq"], location["seq"])
-    stages(events, actions, p)
+    stages(events, actions)
     if n == 2:
         entry_identity(events)
         redacted = one(events, "redacted")
@@ -823,6 +1083,7 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
         _permission_batch(batch, responses)
     if n == 210:
         refresh = one(events, "refresh")
+        _save_progress(events, responses, cat, data[0], result["vector"])
         reload = actions["reload"][0]
         revisits = [e for e in reload if e.get("point") == "revisit"]
         refreshed = next(e for e in reload if e.get("point") == "after-refresh")
@@ -907,8 +1168,10 @@ def observation(events, probe, params, cat, requests, responses, result):
     inline(events, params, cat, direct, responses, data)
     if probe == "api.matrix":
         matrix(events, cat, direct, responses, db, data, result)
+        _sequence(events, params, cat, data[0]["source"], interrupted=False)
         return
     actions = session(events, params, cat, direct, browser, responses, result, db, data)
+    _sequence(events, params, cat, data[0]["source"], interrupted=False)
     response_window(events, params, cat, requests, responses, data[0]["source"], actions)
     for view in rows(events, "state"):
         shape(view["state"], params)

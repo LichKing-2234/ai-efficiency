@@ -3853,9 +3853,7 @@ class Business(unit.Offline):
             shared_read(s, frames["release-2"], case)
             last = next(r for r in s.rows if r.get("point") == "release-2")
             s.rows = s.rows[:last["seq"]]
-            s.result = dict(failure="TimeoutError", trace=s.trace, vector={})
-            error = s.emit("error", failure="TimeoutError")
-            s.emit("end", result=fingerprint(s.result), first_error=error, at_ns=10**12)
+            error = s.interrupt("TimeoutError")
             if case == "focus-outer":
                 with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
                     s.check()
@@ -4020,9 +4018,7 @@ class Business(unit.Offline):
                     last["state"]["signals"]["active"] = ui.APPROVER+"option-absent"
                 if issue == "panel":
                     frames["release-2"]["signals"]["panel"]["filter"] = None
-                s.result = dict(failure="TimeoutError", trace=s.trace, vector={})
-                error = s.emit("error", failure="TimeoutError")
-                s.emit("end", result=fingerprint(s.result), first_error=error, at_ns=10**12)
+                error = s.interrupt("TimeoutError")
                 if issue == "timeout":
                     counts = s.check()
                     self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states")], [0, 0, 0])
