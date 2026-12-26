@@ -597,6 +597,11 @@ SNAPSHOT = """() => {
   for (const e of named) if (e !== approver && e.dataset.testid === select)
     copies.set(e, [approver.contains(e), e === closest, positions.get(e) ?? null])
   hints.forEach((e,i) => copies.get(e)?.push(i))
+  const entry='quota-reset-department-select', section='quota-reset-approval-settings'
+  const count = key => document.querySelectorAll('[data-testid='+key+']').length
+  const unboxed = e => e && !positions.has(e) && e.dataset.testid
+  const shared = key => notices.some(e=>unboxed(e)===key) &&
+    (unboxed(following)===key || alerts.some(e=>unboxed(e)===key))
   const listRefs = () => {
     const refs = [menu,list,owner,approver,owned ? popup : null,
            ...positions.keys(),...copies.keys(),...options,...members,...hints]
@@ -631,7 +636,7 @@ SNAPSHOT = """() => {
       list:list ? [list.scrollLeft, list.scrollTop, list.clientWidth, list.scrollWidth,
         list.clientHeight, list.scrollHeight, list.getAttribute('role')] : null,
       list_owner:list ? [owner?.dataset.testid ?? null, list.tagName] : null,
-      list_refs:list ? listRefs() : null,
+      list_refs:list || shared(entry) || shared(section) ? listRefs() : null,
       list_focus:!!list && focus === list,
       active:document.getElementById(combo?.getAttribute('aria-activedescendant') ?? '')?.dataset.testid ?? null,
       options:options.map(read),
@@ -661,11 +666,11 @@ SNAPSHOT = """() => {
     rows: fields(all('[data-approver-config-row]')),
     errors: fields(alerts),
     width: innerWidth, scroll: document.documentElement.scrollWidth,
-    boxes, surfaces, height: innerHeight, section: document.querySelectorAll('[data-testid=quota-reset-approval-settings]').length,
+    boxes, surfaces, height: innerHeight, section:count(section),
     errorText: text(id(picker+'error')),
     selected: text(approver),
     fullChoices: members.map(text),
-    entry: document.querySelectorAll('[data-testid=quota-reset-department-select]').length,
+    entry:count(entry),
     address: location.pathname,
   }
 }"""

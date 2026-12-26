@@ -640,6 +640,40 @@ def sibling_focus(frame, *, key=ui.WRAPPER, inside=False):
     hint_queries(frame, following=[key, False, "", None])
 
 
+def counted_notices(frame, key, *, listed=False, partial=False, words=("X", "Y")):
+    """Two menu positions. Either both warn or just the last, followed by an outside alert."""
+    sibling_focus(frame, key=key, inside=True)
+    frame[ui.COUNTED[key]] = 3 if partial else 2
+    rows = [[key, False, word, None] for word in words]
+    hint_queries(frame, messages=[(row, "DIV", False) for row in rows], alerts=rows[::-1] if partial else rows)
+    parents = [(0, None), ("menu", None)]
+    if listed:
+        frame["signals"].update(list=[0, 0, 0, 0, 0, 0, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        parents.append(("list", "menu"))
+    parents.extend([("h0", "menu"), ("h1", "menu")])
+    if partial:
+        parents.append(("h3", None))
+    list_tree(frame, parents, first="list" if listed else None, owner="menu" if listed else None,
+              aliases={2: "h1"} if partial else {2: "h0", 3: "h1"})
+
+
+def counted_peer(frame, key, *, alert=False, inner=2, peer=None):
+    """Selector copies bracket a menu interval. Its next sibling lies outside that interval."""
+    sibling_focus(frame, key=key, inside=True)
+    peer = peer or key
+    frame[ui.COUNTED[key]] = inner + int(peer == key)
+    last = inner + 1
+    frame["signals"]["panel"]["copies"] = [[True, False, None, i] for i in (0, last)]
+    messages = [([k, False, "", None], "DIV", False) for k in [ui.WRAPPER, *([key]*inner), ui.WRAPPER]]
+    row = [peer, False, "", None]
+    hint_queries(frame, messages=messages, alerts=[row] if alert else (),
+                 adjacent=0 if alert else None, following=None if alert else row)
+    if peer == key:
+        names = ["h"+str(i) for i in range(last+1)]
+        parents = [(0, None), ("menu", 0), *((n, "menu") for n in names), ("h"+str(last+1), None)]
+        list_tree(frame, parents, first=None, owner=None, copies=(names[0], names[-1]))
+
+
 def menu_focus(frame, key=None, *, chooser=False):
     """The leaf and the active branch are siblings inside a menu under the first selector."""
     popup_focus(frame, menu="first", chooser=chooser)
@@ -3325,6 +3359,8 @@ class Business(unit.Offline):
             f = frames["issued"]
             row = [key, False, "", None]
             hint_queries(f, messages=[(row, "DIV", False)], alerts=[row, row], adjacent=0)
+            list_tree(f, [(0, None), ("popup", 0), ("h1", None), ("menu", None), ("h0", "menu")],
+                      first=None, owner=None, aliases={2: "h0"})
             f.update(focused=key, focused_tag="DIV")
             f["signals"]["panel"]["focus"] = "inside"
             # The first alert is the selector's next sibling. The second
@@ -3333,6 +3369,78 @@ class Business(unit.Offline):
             self.assert_reading(f, conflict=True)
             f[field] = 3
             self.assert_reading(f)
+
+    def test_counted_notices_and_alerts_share_the_same_preorder(self):
+        for key, listed, partial, words in product(ui.COUNTED, (True, False), (True, False), (("X", "Y"), ("X", "X"))):
+            with self.subTest(key=key, listed=listed, partial=partial, words=words):
+                _, frames = controlled_stream(48)
+                f = frames["issued"]
+                counted_notices(f, key, listed=listed, partial=partial, words=words)
+                self.assert_reading(f)
+                alerts = f["signals"]["alerts"]
+                alerts.reverse()
+                self.assert_reading(f, conflict=words[0] != words[1])
+                alerts.reverse()
+                # Even identical strings cannot justify swapping the two references.
+                refs = f["signals"]["list_refs"][0]
+                refs[-2:] = refs[-2:][::-1]
+                self.assert_reading(f, conflict=True)
+                f["signals"]["list_refs"] = None
+                self.assert_reading(f, conflict=True)
+
+    def test_counted_peer_cannot_reuse_an_occurrence_within_the_selector(self):
+        for key, alert, inner, peer in product(ui.COUNTED, (False, True), (1, 2), (None, "extra-peer")):
+            with self.subTest(key=key, alert=alert, inner=inner, peer=peer):
+                s, frames = controlled_stream(48)
+                f = frames["issued"]
+                counted_peer(f, key, alert=alert, inner=inner, peer=peer)
+                self.assert_reading(f)
+                s.reanchor()
+                self.assertFalse(read(s)["unproven"])
+                f[ui.COUNTED[key]] -= 1
+                self.assert_reading(f, conflict=True)
+
+    def test_unlisted_overlap_needs_exact_scope_and_query_membership(self):
+        for issue in ("list", "owner", "match", "role", "membership", "parent", "reuse", "outside"):
+            with self.subTest(issue=issue):
+                _, frames = controlled_stream(48)
+                f = frames["issued"]
+                counted_notices(f, ui.ENTRY, partial=True, words=("", ""))
+                refs, rows, matches = f["signals"]["list_refs"]
+                if issue in ("list", "owner"):
+                    refs[1 if issue == "list" else 2] = refs[0]
+                elif issue == "match":
+                    matches.append(refs[-3])
+                elif issue == "role":
+                    rows[refs[-4]-1][1] |= 2
+                elif issue == "membership":
+                    rows[refs[-3]-1][1] ^= 8
+                elif issue == "parent":
+                    rows[refs[-1]-1][0] = refs[0]  # an unlisted alert under the menu
+                elif issue == "reuse":
+                    refs[-1] = refs[-2]
+                else:
+                    rows[refs[-3]-1][0] = 0
+                self.assert_reading(f, conflict=True)
+
+    def test_two_counted_queries_share_one_order_even_without_a_selector(self):
+        f = Stream(213).row("view")["state"]
+        rows = [[key, False, "", None] for key in ui.COUNTED]
+        f.update(entry=1, section=1)
+        hint_queries(f, messages=[(row, "DIV", False) for row in rows], alerts=rows)
+        list_tree(f, [("menu", None), ("h0", "menu"), ("h1", "menu")],
+                  first=None, owner=None, aliases={2: "h0", 3: "h1"})
+        self.assert_reading(f)
+        d = f["signals"]
+        d["alerts"].reverse()
+        # Both names have the same frequency, even after exchanging the references.
+        refs = d["list_refs"][0]
+        refs[-2:] = refs[-2:][::-1]
+        self.assert_reading(f, conflict=True)
+        hint_queries(f, messages=[(rows[0], "DIV", False)], alerts=rows[1:])
+        self.assert_reading(f, conflict=True)
+        d["list_refs"] = None
+        self.assert_reading(f)
 
     def test_active_element_and_nearest_control_are_one_ancestry_not_one_tag(self):
         selector, pagination = ui.APPROVER+"select", ui.PICKER+"pagination"

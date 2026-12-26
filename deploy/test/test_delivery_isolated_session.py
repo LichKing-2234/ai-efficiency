@@ -15,7 +15,8 @@ from delivery.journal import locked
 from delivery.local_acceptance import LocalProgress
 from isolated import actions, business, directory, evidence, field, policy, preparation, settlement, store
 from test_delivery_isolated_business import (InspectedStream, browse_packet, controlled_frames, controlled_packet,
-                                             controlled_reply, counted_focus, definition, empty_popup, failure_frames, geometry,
+                                             controlled_reply, counted_focus, counted_notices, counted_peer, definition,
+                                             empty_popup, failure_frames, geometry,
                                              inspected_frames, loading_frame, member, member_alerts, member_frame,
                                              member_source, menu_focus, move_target, notice, outer_source, popup_focus,
                                              shared_read, sibling_focus,
@@ -650,7 +651,8 @@ class Reopen(unit.Offline):
                   "notice-member": "hit", "notice-fragment": "hit", "warning-leaf": "tree", "warning-double": "tree",
                   "chooser-leaf": "focus", "first-leaf": "focus", "first-external": "focus",
                   "later-tag": "focus", "later-chooser": "focus", "count-inside": "focus",
-                  "peer-first": "focus", "branch-outside": "focus"}
+                  "peer-first": "focus", "branch-outside": "focus", "count-reversed": "node",
+                  "count-short": "count"}
         compatible = ("nested", "later", "suffix", "repeat", "boxless", "outside-gap",
                       "listed", "own-title", "joint-later", "unbound-menu", "combobox", "outer-expanded",
                       "other-element", "focus-self", "nearer", "apart", "intervening",
@@ -663,7 +665,7 @@ class Reopen(unit.Offline):
                       "notice-covered", "notice-inner", "notice-away", "notice-contains",
                       "warning-child", "warning-external", "warning-around", "chooser-wrapper", "chooser-child",
                       "chooser-twin", "first-wrapper", "first-self", "first-twin", "later-self", "count-spare",
-                      "peer-copy", "menu-focus", "branch-entry", "branch-copy")
+                      "peer-copy", "menu-focus", "branch-entry", "branch-copy", "count-partial", "count-peer")
         relations = {"owned-next": "tree", "owned-alert": "tree", "self": "order", "hidden-next": "tree",
                      "peer-ancestor": "parent", "peer-hit": "hit", **shared}
         plain = ("unowned", "empty-value", "null-value", "single", "double", "twins", "same-name",
@@ -709,6 +711,14 @@ class Reopen(unit.Offline):
                             counted_focus(frames["issued"], ui.ENTRY)
                             if issue == "count-spare":
                                 frames["issued"]["entry"] = 2
+                        elif issue in ("count-reversed", "count-partial"):
+                            counted_notices(frames["issued"], ui.ENTRY, partial=issue == "count-partial")
+                            if issue == "count-reversed":
+                                frames["issued"]["signals"]["alerts"].reverse()
+                        elif issue in ("count-short", "count-peer"):
+                            counted_peer(frames["issued"], ui.SECTION, alert=True)
+                            if issue == "count-short":
+                                frames["issued"]["section"] -= 1
                         elif issue in warnings:
                             order, owner, alerts, leaf = warnings[issue]
                             member_alerts(frames["issued"], order, owner, alerts, leaf=leaf)
@@ -833,6 +843,8 @@ class Reopen(unit.Offline):
                                                                   "hit" if issue == "centre" else "focus")
                 if issue in ("notice-menu", "notice-leaf"):
                     reason = "missing-directory-list"
+                if issue == "count-short":
+                    reason = "wrong-directory-control-count"
                 self.assertEqual((reply["outcome"], reply["data"]["reason"]), ("unknown", reason))
                 self.assertFalse({"counts", "measurement-proof", "business"} & facts.index.keys())
                 with self.assertRaisesRegex(Blocked, reason):
