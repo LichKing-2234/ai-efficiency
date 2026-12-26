@@ -469,6 +469,7 @@ type Mapping struct {
 	Status                       string                        `json:"status"`
 	WeeklyCostTarget             float64                       `json:"weekly_cost_target"`
 	MemberAssignments            map[string]int64              `json:"member_assignments,omitempty"`
+	SharedMemberIDs              []int                         `json:"shared_member_ids,omitempty"`
 	MemberLabels                 map[string]MemberProfile      `json:"member_labels,omitempty"`
 	MemberSources                map[string]int64              `json:"member_sources,omitempty"`
 	AccountManagementInitialized bool                          `json:"account_management_initialized"`
@@ -3039,7 +3040,7 @@ func (s *Service) ListMappingSummaries(ctx context.Context, providerID int) ([]M
 		mapping.AccountPools = nil
 		out = append(out, mapping)
 	}
-	s.attachMappingMemberLabels(ctx, out)
+	s.attachMappingMembers(ctx, out)
 	return out, nil
 }
 
@@ -3144,36 +3145,6 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 		}
 		out = append(out, mapping)
 	}
-	conflictedUserIDs := make(map[string]struct{})
-	for index := range out {
-		for otherIndex := index + 1; otherIndex < len(out); otherIndex++ {
-			if out[index].ProviderID != out[otherIndex].ProviderID || out[index].Platform != out[otherIndex].Platform {
-				continue
-			}
-			for userID := range out[index].MemberAssignments {
-				if _, exists := out[otherIndex].MemberAssignments[userID]; exists {
-					conflictedUserIDs[userID] = struct{}{}
-				}
-			}
-		}
-	}
-	memberLabels := s.mappingMemberLabels(ctx, conflictedUserIDs)
-	for index := range out {
-		for otherIndex := index + 1; otherIndex < len(out); otherIndex++ {
-			if out[index].ProviderID != out[otherIndex].ProviderID || out[index].Platform != out[otherIndex].Platform {
-				continue
-			}
-			for userID := range out[index].MemberAssignments {
-				if _, exists := out[otherIndex].MemberAssignments[userID]; !exists {
-					continue
-				}
-				localID, _ := strconv.Atoi(userID)
-				warning := fmt.Sprintf("user %s is assigned in multiple mappings", memberWarningRef(userID, memberLabels))
-				out[index].addAlignmentIssue("mapping", localID, warning)
-				out[otherIndex].addAlignmentIssue("mapping", localID, warning)
-			}
-		}
-	}
 	if err := s.decorateMappingOperationState(ctx, out); err != nil {
 		return nil, err
 	}
@@ -3186,29 +3157,8 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 			out[i].Warnings = append(out[i].Warnings, "无法读取 Relay 成员订阅，请刷新后再核对。")
 		}
 	}
-	s.attachMappingMemberLabels(ctx, out)
+	s.attachMappingMembers(ctx, out)
 	return out, nil
-}
-
-// mappingMemberLabels resolves display labels for local users referenced by
-// mapping member assignments. Labels are advisory display snapshots, so a
-// failed read degrades the warnings to bare IDs instead of failing the list.
-func (s *Service) mappingMemberLabels(ctx context.Context, rawUserIDs map[string]struct{}) map[int]string {
-	userIDs := make([]int, 0, len(rawUserIDs))
-	for rawUserID := range rawUserIDs {
-		if userID, err := strconv.Atoi(rawUserID); err == nil && userID > 0 {
-			userIDs = append(userIDs, userID)
-		}
-	}
-	if len(userIDs) == 0 {
-		return nil
-	}
-	sort.Ints(userIDs)
-	localUsers, err := s.client.User.Query().Where(user.IDIn(userIDs...)).All(ctx)
-	if err != nil {
-		return nil
-	}
-	return localUserWarningLabels(localUsers)
 }
 
 func (s *Service) loadMappingDirectoryFacts(ctx context.Context, rows []*ent.RelayGroupMapping) (*mappingDirectoryFacts, error) {
@@ -6949,34 +6899,57 @@ func desiredAccountsForGroupIDs(assignments []Assignment, groupIDs []int64) map[
 	return desired
 }
 
-func (s *Service) attachMappingMemberLabels(ctx context.Context, mappings []Mapping) {
-	ids := make(map[string]struct{})
-	for _, mapping := range mappings {
-		for userID := range mapping.MemberAssignments {
-			ids[userID] = struct{}{}
-		}
+// Sharing an AE member across mappings is a local assignment fact. It
+// says nothing about whether each mapping's own Relay subscriptions match.
+func (s *Service) attachMappingMembers(ctx context.Context, mappings []Mapping) {
+	type assignment struct {
+		providerID int
+		platform   string
+		userID     int
 	}
-	if len(ids) == 0 {
-		return
-	}
-	userIDs := make([]int, 0, len(ids))
-	for raw := range ids {
-		if id, err := strconv.Atoi(raw); err == nil && id > 0 {
-			userIDs = append(userIDs, id)
+	owners := make(map[assignment][]int)
+	seen := make(map[int]bool)
+	var userIDs []int
+	for i, mapping := range mappings {
+		platform := strings.ToLower(strings.TrimSpace(mapping.Platform))
+		for raw := range mapping.MemberAssignments {
+			id, err := strconv.Atoi(raw)
+			if err != nil || id <= 0 || strconv.Itoa(id) != raw {
+				continue
+			}
+			key := assignment{mapping.ProviderID, platform, id}
+			owners[key] = append(owners[key], i)
+			if !seen[id] {
+				seen[id] = true
+				userIDs = append(userIDs, id)
+			}
 		}
 	}
 	if len(userIDs) == 0 {
 		return
 	}
-	users, err := s.client.User.Query().Where(user.IDIn(userIDs...)).All(ctx)
-	if err != nil {
-		return
-	}
+	users, err := s.client.User.Query().Where(user.IDIn(userIDs...)).
+		Select(user.FieldID, user.FieldUsername, user.FieldEmail).All(ctx)
 	labels := make(map[string]MemberProfile, len(users))
-	for _, user := range users {
-		labels[strconv.Itoa(user.ID)] = MemberProfile{Username: user.Username, Email: user.Email}
+	for _, u := range users {
+		labels[strconv.Itoa(u.ID)] = MemberProfile{Username: u.Username, Email: u.Email}
 	}
 	assignMappingMemberLabels(mappings, labels)
+	for key, indexes := range owners {
+		if len(indexes) < 2 {
+			continue
+		}
+		// A failed label lookup must not silently lift cross-mapping guards.
+		if _, known := labels[strconv.Itoa(key.userID)]; err == nil && !known {
+			continue
+		}
+		for _, i := range indexes {
+			mappings[i].SharedMemberIDs = append(mappings[i].SharedMemberIDs, key.userID)
+		}
+	}
+	for i := range mappings {
+		sort.Ints(mappings[i].SharedMemberIDs)
+	}
 }
 
 // assignMappingMemberLabels scopes the resolved member profiles to each

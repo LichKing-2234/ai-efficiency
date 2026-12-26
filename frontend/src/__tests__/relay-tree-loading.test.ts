@@ -60,7 +60,7 @@ afterEach(() => {
   expect(requests.filter(r => r.method !== 'get' && !r.url?.endsWith('/replan'))).toEqual([])
 })
 
-async function openTree(mappings: ReturnType<typeof fixture>[], override: (req: InternalAxiosRequestConfig) => unknown = () => undefined) {
+async function openTree(mappings: ReturnType<typeof fixture>[], override: (req: InternalAxiosRequestConfig) => unknown = () => undefined, stubTeleport = true) {
   client.defaults.adapter = async config => {
     requests.push(config)
     const url = config.url!
@@ -78,7 +78,7 @@ async function openTree(mappings: ReturnType<typeof fixture>[], override: (req: 
     return { config, status: 200, statusText: 'OK', headers: {}, data: { data } }
   }
   const wrapper = mount(RelayPlanningView, {
-    global: { stubs: { teleport: true, ElSelect: true, ElOption: true, ElInputNumber: true, AppLayout: { template: '<div><slot /></div>' } } },
+    global: { stubs: { teleport: stubTeleport, ElSelect: true, ElOption: true, ElInputNumber: true, AppLayout: { template: '<div><slot /></div>' } } },
   })
   close = () => wrapper.unmount()
   await flushPromises()
@@ -602,7 +602,10 @@ it('places a double subscription on the extra row only and does not select a pla
     {kind: 'extra', user_id: 1, group_ids: [101], message: 'unexpected subscription'},
   ] }
   const { wrapper } = await openTree([m])
-  expect(wrapper.get('[data-testid="tree-group-head-1-1"]').text()).toContain('修复 1')
+  const row = wrapper.get('[data-testid="tree-group-head-1-1"]')
+  expect(row.get('.tree-drift-label').text()).toBe('关系漂移')
+  expect(row.get('[data-testid="tree-repair-1-101"]').text()).toBe('修复')
+  expect(row.get('button[data-testid="tree-repair-1-101"]').attributes('aria-label')).toContain('1 项')
   expect(wrapper.get('[data-testid="tree-group-head-1-0"]').text()).not.toContain('修复')
   expect(wrapper.get('[data-testid="relay-tree-inspector"]').text()).not.toContain('关系漂移')
 })
@@ -664,4 +667,47 @@ it('can return directly from an interrupted mapping to an already open group', a
   await select(1)
   expect(card.text()).toContain('Unit 1')
   expect(byPath('/1/replan')).toHaveLength(1)
+})
+
+it('shows shared members separately and locates both saved assignments without opening a repair', async () => {
+  const plans = [1, 2].map(id => ({
+    ...fixture(id), shared_member_ids: [1], alignment: 'aligned',
+    member_labels: { '1': { username: 'Alice', email: 'alice@example.org' } },
+  }))
+  // The teleport stub recreates the search component each time a row expands.
+  const { wrapper, select } = await openTree(plans, undefined, false)
+  expect(wrapper.find('.tree-drift-label').exists()).toBe(false)
+  expect(wrapper.find('[data-testid^="tree-department-issue-"]').exists()).toBe(false)
+  const shared = wrapper.get('[data-testid="tree-shared-members-2"]')
+  expect(shared.text()).toContain('多方案成员')
+  await shared.trigger('click')
+  const details = wrapper.get('[data-testid="tree-shared-details-2"]')
+  expect(details.text()).toContain('alice@example.org')
+  expect(details.text()).toContain('Unit 1')
+  expect(details.text()).toContain('Unit 2')
+  await details.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.findAll('[data-search-hit="true"]')).toHaveLength(2)
+  expect(wrapper.findAll('[data-testid^="tree-search-location-"]')).toHaveLength(2)
+  expect(wrapper.get('[data-testid="tree-search-location-2:0"]').classes()).toContain('bg-blue-50')
+  expect(wrapper.get('[data-testid="relay-tree-inspector"]').text()).toContain('未选择方案')
+  expect(wrapper.find('[data-testid="tree-issue-dialog"]').exists()).toBe(false)
+  expect(byPath('/repair/preview')).toHaveLength(0)
+  await select(1)
+  expect(wrapper.get('[data-testid="tree-renew"]').attributes('disabled')).toBeUndefined()
+  const rebind = wrapper.findAll('button').find(el => el.text() === '修改方案归属')
+  expect(rebind?.attributes('disabled')).toBeDefined()
+})
+
+it('does not hide a genuine row or department discrepancy when an assignment is shared', async () => {
+  const m = { ...fixture(1), shared_member_ids: [1], alignment: 'drifted', alignment_issues: [
+    {kind: 'missing', user_id: 1, group_ids: [100], message: 'missing subscription'},
+    {kind: 'mapping', group_ids: [], message: 'department unknown'},
+  ] }
+  const other = { ...fixture(2), shared_member_ids: [1] }
+  const { wrapper } = await openTree([m, other])
+  expect(wrapper.findAll('.tree-drift-label').map(el => el.text())).toEqual(['关系漂移', '关系漂移'])
+  expect(wrapper.get('[data-testid="tree-department-issue-1"]').text()).toBe('修复')
+  expect(wrapper.get('[data-testid="tree-repair-1-100"]').text()).toBe('修复')
+  expect(wrapper.get('[data-testid="tree-shared-members-1"]').text()).toContain('多方案成员')
 })

@@ -83,6 +83,14 @@ function select(member: TreeSearchMember, location = member.locations[0]) {
   emit('locate', member, location.key)
 }
 
+// Selecting from the shared roster must update both the search box and
+// the highlighted tree locations, just like selecting a search result.
+function locateInMapping(id: number, mappingID: number) {
+  const member = props.members.get(id)
+  if (member) select(member, member.locations.find(location => location.key.startsWith(mappingID + ':')))
+}
+defineExpose({ locateInMapping })
+
 function edit() {
   if (pickedID.value !== undefined) emit('locate', null)
   pickedID.value = undefined

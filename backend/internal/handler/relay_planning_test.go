@@ -1408,7 +1408,7 @@ func TestRelayPlanningListMappingsPreservesFactDifferences(t *testing.T) {
 		{name: "no Targets", groupIDs: []int64{}, department: "dept-alpha", want: []string{"mapping has no target groups"}},
 		{name: "missing department", groupIDs: []int64{101}, department: "dept-missing", want: []string{"department dept-missing (Department Alpha) is unavailable"}},
 		{name: "missing member", groupIDs: []int64{101}, department: "dept-alpha", members: map[string]int64{"7": 101}, want: []string{"mapping member 7 is missing from target group 101 (Group Beta)"}},
-		{name: "member in multiple mappings", groupIDs: []int64{101}, department: "dept-alpha", members: map[string]int64{"7": 101}, duplicateMember: true, want: []string{"mapping member 7 is missing from target group 101 (Group Beta)", "user 7 is assigned in multiple mappings"}},
+		{name: "missing member in multiple mappings", groupIDs: []int64{101}, department: "dept-alpha", members: map[string]int64{"7": 101}, duplicateMember: true, want: []string{"mapping member 7 is missing from target group 101 (Group Beta)"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()

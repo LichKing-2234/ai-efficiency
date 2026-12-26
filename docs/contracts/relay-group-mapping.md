@@ -934,6 +934,22 @@ subscription marks only the additional group. A missing subscription marks
 its expected group. A misplaced subscription marks both involved groups as
 one difference. Mapping-wide problems stay at department level. The original
 `alignment_differences` strings remain available for list clients.
+
+Full and summary mapping lists include optional `shared_member_ids` in
+ascending order. These are local users assigned to multiple mappings on
+the same provider and platform. Each mapping still compares subscriptions
+with its own target groups. Sharing by itself does not contribute an
+alignment issue. The tree shows the saved locations under 多方案成员.
+Locating a member expands their rows without changing the selected plan.
+A real difference shows 关系漂移 and a separate 修复 button. A blocked-only
+repair review explains the blockers and has no submission action.
+
+Shared assignments retain the existing transfer, account adoption and
+department rebinding restrictions. Renewal and repair still check ownership
+independently before writing. The renewal preview lists subscriptions
+outside the expected target as other subscriptions, since some can belong
+to a different plan or platform.
+
 Fact interpretation assigns advisory versus difference before rendering the
 message; changing explanatory wording does not change Alignment. Existing
 emitted unavailable-read differences remain safe, and active Operation ownership

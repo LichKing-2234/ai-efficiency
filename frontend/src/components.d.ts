@@ -94,6 +94,7 @@ declare module 'vue' {
     RelayMappingRepairDialog: typeof import('./components/admin/relay-planning/RelayMappingRepairDialog.vue')['default']
     RelayMappingRepairItems: typeof import('./components/admin/relay-planning/RelayMappingRepairItems.vue')['default']
     RelayPlanDiffDialog: typeof import('./components/admin/relay-planning/RelayPlanDiffDialog.vue')['default']
+    RelayTreeDriftAction: typeof import('./components/admin/relay-planning/RelayTreeDriftAction.vue')['default']
     RelayTreeGroupMetrics: typeof import('./components/admin/relay-planning/RelayTreeGroupMetrics.vue')['default']
     RelayTreeMemberSearch: typeof import('./components/admin/relay-planning/RelayTreeMemberSearch.vue')['default']
     RelayTreeWorkbench: typeof import('./components/admin/relay-planning/RelayTreeWorkbench.vue')['default']

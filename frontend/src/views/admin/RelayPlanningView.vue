@@ -373,7 +373,9 @@ function containmentTitle(mapping: RelayPlanningMapping) {
 }
 
 function mappingLocked(mapping: RelayPlanningMapping) {
-	return containmentMode(mapping) !== 'none' || mapping.alignment === 'operating' || mapping.alignment === 'drifted' || mapping.alignment === 'unknown'
+	// Separate shared ownership from subscription drift without unlocking
+	// transfers, account takeover or department changes for shared plans.
+	return !!mapping.shared_member_ids?.length || containmentMode(mapping) !== 'none' || mapping.alignment === 'operating' || mapping.alignment === 'drifted' || mapping.alignment === 'unknown'
 }
 
 function alignmentText(mapping: RelayPlanningMapping) {
@@ -731,7 +733,7 @@ const repairAdvisories = computed(() => {
 		const reason = translateWarning(raw)
 		if (raw.startsWith('department ')) return [reason + '。请先核对组织架构中的部门归属和目录同步状态。订阅修复不会更改方案归属。']
 		if (raw.includes('group') || raw.startsWith('relay groups unavailable')) return [reason + '。请在 Relay 核对分组是否存在且可用，再刷新分组映射。']
-		if (raw.includes('multiple mappings')) return [reason + '。请在分组树中搜索该成员，核对各方案的归属。']
+		if (raw.includes('multiple mappings')) return [reason + '。多方案分配本身无需修复。']
 		return [reason]
 	})
 })
@@ -2153,7 +2155,7 @@ async function recoverExistingMapping(err: any) {
 
 function renewalLocked(mapping: RelayPlanningMapping) {
 	if (mapping.status !== 'active' || mapping.active_operation || containmentMode(mapping) !== 'none') return true
-	if (mapping.alignment !== 'drifted') return mappingLocked(mapping)
+	if (mapping.alignment !== 'drifted') return mapping.alignment === 'operating' || mapping.alignment === 'unknown'
 	// The server excludes affected members and groups individually. Keep
 	// the lock when an issue affects the whole mapping or has no known scope.
 	const issues = mapping.alignment_issues
@@ -3124,7 +3126,7 @@ onBeforeUnmount(() => {
 							<span v-if="canRenewMember(member) && !renewalUnconfirmed && (!renewalExecution || failedRenewalMembers.some(item => item.user_id === member.user_id))" class="min-w-0"><span class="block text-xs text-slate-500">{{ t('relayPlanning.resultingExpiry') }}</span><span :data-testid="`renewal-resulting-expiry-${member.user_id}`" class="block break-words text-slate-800">{{ formatRenewalDate(member.resulting_expiry) }}</span></span>
 						</span>
 						<span v-if="member.blocked_reason" class="mt-2 block text-sm font-medium text-amber-800">{{ member.blocked_reason }}</span>
-						<span v-if="member.drift?.length" class="mt-2 block text-xs text-amber-700"><span class="font-semibold">{{ t('relayPlanning.unexpectedSubscriptions') }}:</span> {{ member.drift.map((item) => `${item.group_name || t('relayPlanning.groupNumber', { id: item.group_id })} (#${item.group_id}) · ${item.status}`).join('; ') }}</span>
+						<span v-if="member.drift?.length" class="mt-2 block text-xs text-slate-500"><span class="font-semibold">{{ t('relayPlanning.otherSubscriptions') }}:</span> {{ member.drift.map((item) => `${item.group_name || t('relayPlanning.groupNumber', { id: item.group_id })} (#${item.group_id}) · ${item.status}`).join('; ') }}</span>
 					</span>
 				</div>
 			</div>

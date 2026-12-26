@@ -38,6 +38,7 @@ const items = computed(() => {
   return all.filter(item => item.source_group_id === id || (!item.target_active && item.target_group_id === id)
     || (item.action === 'blocked' && !item.source_group_id && affected.has(item.user_id)))
 })
+const hasSelectable = computed(() => items.value.some(item => canSelectRelayRepair(item)))
 const chosen = computed(() => items.value.filter(item => canSelectRelayRepair(item) && selected.value.includes(item.id)))
 const visible = computed(() => reviewing.value ? chosen.value : items.value)
 const canReview = computed(() => !props.draftPending && !checking.value && !submitting.value && chosen.value.length > 0)
@@ -119,7 +120,7 @@ onBeforeUnmount(() => controller.abort())
     <div class="space-y-3 text-sm text-slate-600">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="break-words font-medium text-slate-800">{{ group?.name || mapping.department_name }} · {{ mapping.platform.toLowerCase() === 'openai' ? 'OpenAI' : mapping.platform }}</span>
-        <span v-if="preview && items.length" class="text-xs">已选 {{ chosen.length }} 项</span>
+        <span v-if="preview && hasSelectable" class="text-xs">已选 {{ chosen.length }} 项</span>
       </div>
       <p v-if="draftPending" role="alert" class="rounded-md bg-amber-50 px-3 py-2 text-amber-800">当前有未应用的改动。请先应用或撤销草稿，再修复订阅。</p>
       <ul v-if="!reviewing && advisories.length" class="max-h-32 space-y-1 overflow-auto rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
@@ -132,8 +133,9 @@ onBeforeUnmount(() => controller.abort())
       <p v-else-if="error" role="alert" class="text-red-700">读取修复清单失败，未执行修复。{{ error }}</p>
       <template v-else-if="preview">
         <p v-if="reviewing">确认后将立即修改 Relay，仅处理下列订阅和 API Key。未选项目保持不变。</p>
-        <p v-else-if="items.length">按方案中保存的分组修复。请勾选需要处理的项目，最后确认时才会写入 Relay。</p>
-        <p v-else role="status">未发现可自动修复的订阅差异。</p>
+        <p v-else-if="hasSelectable">按方案中保存的分组修复。请勾选需要处理的项目，最后确认时才会写入 Relay。</p>
+        <p v-else-if="items.length" role="status">以下成员需要先核对，当前无法直接修复。</p>
+        <p v-else-if="!advisories.length && !preview.warnings?.length" role="status">重新核对后，当前没有需要修复的订阅差异。</p>
         <div class="max-h-[48vh] space-y-2 overflow-auto">
           <ul v-if="!reviewing && preview.warnings?.length" class="space-y-1 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
             <li v-if="group" class="font-medium">所属方案的其他提示</li>
@@ -147,12 +149,12 @@ onBeforeUnmount(() => controller.abort())
       </template>
     </div>
     <template #footer>
-      <el-button :disabled="submitting" @click="reviewing ? reviewing = false : emit('close')">{{ reviewing ? '返回选择' : '取消' }}</el-button>
+      <el-button :disabled="submitting" @click="reviewing ? reviewing = false : emit('close')">{{ reviewing ? '返回选择' : preview && !hasSelectable ? '关闭' : '取消' }}</el-button>
       <el-button v-if="error" type="primary" @click="check">重新检查</el-button>
       <el-button v-else-if="reviewing" type="primary" :disabled="!canReview" :loading="submitting" @click="$event.detail < 2 && confirm()">
         <span aria-live="polite">{{ submitting ? '正在修复，等待结果…' : '确认修复' }}</span>
       </el-button>
-      <el-button v-else-if="items.length" type="primary" :disabled="!canReview" @click="reviewing = true">开始修复</el-button>
+      <el-button v-else-if="hasSelectable" type="primary" :disabled="!canReview" @click="reviewing = true">开始修复</el-button>
     </template>
   </el-dialog>
 </template>

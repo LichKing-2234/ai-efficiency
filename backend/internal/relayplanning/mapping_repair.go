@@ -250,7 +250,17 @@ func (s *Service) repairSnapshot(ctx context.Context, id int) (*repairSnapshot, 
 			continue
 		}
 		if conflicts[strconv.Itoa(uid)] {
-			r.block(item, "成员同时分配在其他方案，请先核对分配关系。")
+			// Explain only this mapping's freshly observed differences. Membership
+			// in another plan never implies that its subscription is unexpected.
+			var differences []string
+			if !item.TargetActive {
+				differences = append(differences, fmt.Sprintf("分组 #%d 缺少有效订阅", target))
+			}
+			slices.Sort(extra)
+			for _, gid := range extra {
+				differences = append(differences, fmt.Sprintf("分组 #%d 多出有效订阅", gid))
+			}
+			r.block(item, strings.Join(differences, "，")+"。该成员也在其他方案中，请先核对归属。")
 			continue
 		}
 		if adminuseraccess.Disabled(local, offboard[uid].Succeeded) || !strings.EqualFold(remote.User.Status, "active") {

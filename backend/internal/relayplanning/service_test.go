@@ -2162,7 +2162,7 @@ func TestGetMappingAlignsSavedAccountsToRelayAndKeepsLabeledAdvisories(t *testin
 	}
 }
 
-func TestListMappingsLabelsCrossMappingConflictAndDepartment(t *testing.T) {
+func TestListMappingsSeparatesSharedMembersFromDepartmentDrift(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
 	providerRow := client.RelayProvider.Create().
@@ -2202,20 +2202,18 @@ func TestListMappingsLabelsCrossMappingConflictAndDepartment(t *testing.T) {
 	if len(mappings) != 2 {
 		t.Fatalf("mapping count = %d, want 2", len(mappings))
 	}
-	aliceConflict := fmt.Sprintf("user %d (alice@example.com) is assigned in multiple mappings", alice.ID)
-	carolConflict := fmt.Sprintf("user %d (carol@example.org) is assigned in multiple mappings", carol.ID)
-	for _, want := range []string{aliceConflict, carolConflict, "department dept-alpha (Department Alpha) is unavailable"} {
-		if !containsWarning(mappings[0].AlignmentDifferences, want) {
-			t.Fatalf("mapping 0 differences = %#v, want %q", mappings[0].AlignmentDifferences, want)
+	for _, mapping := range mappings {
+		if !reflect.DeepEqual(mapping.SharedMemberIDs, []int{alice.ID, carol.ID}) {
+			t.Fatalf("shared_member_ids = %v, want only Alice and Carol", mapping.SharedMemberIDs)
 		}
 	}
-	for _, want := range []string{aliceConflict, carolConflict, "department dept-beta (Department Beta) is unavailable", "target group 102 is unavailable"} {
+	if !containsWarning(mappings[0].AlignmentDifferences, "department dept-alpha (Department Alpha) is unavailable") {
+		t.Fatalf("mapping 0 lost department drift: %v", mappings[0].AlignmentDifferences)
+	}
+	for _, want := range []string{"department dept-beta (Department Beta) is unavailable", "target group 102 is unavailable"} {
 		if !containsWarning(mappings[1].AlignmentDifferences, want) {
 			t.Fatalf("mapping 1 differences = %#v, want %q", mappings[1].AlignmentDifferences, want)
 		}
-	}
-	if containsWarning(mappings[1].AlignmentDifferences, fmt.Sprintf("user %d (bob@example.org) is assigned in multiple mappings", bob.ID)) {
-		t.Fatalf("mapping 1 differences = %#v, bob is only assigned once and must not conflict", mappings[1].AlignmentDifferences)
 	}
 	wantFirstLabels := map[string]MemberProfile{
 		aliceKey: {Username: "alice", Email: "alice@example.com"},
@@ -2235,6 +2233,39 @@ func TestListMappingsLabelsCrossMappingConflictAndDepartment(t *testing.T) {
 	for _, mapping := range mappings {
 		if mapping.Alignment != "drifted" || len(mapping.Warnings) != 0 {
 			t.Fatalf("mapping = %+v, want drifted differences without Account advisories", mapping)
+		}
+	}
+}
+
+func TestMappingSummariesScopeSharedMembersToProviderAndPlatform(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	first := client.RelayProvider.Create().SetName("first").SetDisplayName("First").SetBaseURL("https://one.example.com").SetAdminAPIKey("test").SaveX(ctx)
+	second := client.RelayProvider.Create().SetName("second").SetDisplayName("Second").SetBaseURL("https://two.example.com").SetAdminAPIKey("test").SaveX(ctx)
+	alice := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").SetAuthSource(entuser.AuthSourceLdap).SaveX(ctx)
+	for i, scope := range []struct {
+		provider int
+		platform string
+	}{
+		{first.ID, "openai"}, {first.ID, "OpenAI"}, {first.ID, "openai"},
+		{first.ID, "anthropic"}, {second.ID, "openai"},
+	} {
+		group := int64(101 + i)
+		client.RelayGroupMapping.Create().SetProviderID(scope.provider).SetPlatform(scope.platform).
+			SetDepartmentExternalID(fmt.Sprintf("dept-%d", i)).SetTemplateGroupID(10).SetGroupIds([]int64{group}).
+			SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): group, "0": group, "-1": group, "x": group, "9999999": group}).SaveX(ctx)
+	}
+	mappings, err := NewService(client, nil, nil).ListMappingSummaries(ctx, 0)
+	if err != nil || len(mappings) != 5 {
+		t.Fatalf("list summaries: %v, count=%d", err, len(mappings))
+	}
+	for i, mapping := range mappings {
+		var want []int
+		if i < 3 {
+			want = []int{alice.ID}
+		}
+		if !reflect.DeepEqual(mapping.SharedMemberIDs, want) || mapping.Alignment != "unknown" {
+			t.Fatalf("mapping %d: shared=%v want=%v, alignment=%s want unknown", i, mapping.SharedMemberIDs, want, mapping.Alignment)
 		}
 	}
 }

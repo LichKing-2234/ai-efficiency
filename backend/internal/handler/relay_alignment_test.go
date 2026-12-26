@@ -19,6 +19,77 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestRelayPlanningSharedMemberWithBothSubscriptionsIsAligned(t *testing.T) {
+	f := newRelayPlanningRenewalExecutionFixture(t)
+	source, run := createRelayPlanningHandlerDirectory(t, f.ctx, f.client, "dept-renewal")
+	f.client.DirectoryDepartment.Create().SetSourceID(source.ID).SetExternalID("dept-other").SetName("Other").
+		SetPath("synthetic/dept-other").SetLastSeenRunID(run.ID).SaveX(f.ctx)
+	// Alice already subscribes to 101 and 999. Each belongs to a different mapping.
+	alice := fmt.Sprint(f.alice.ID)
+	f.mapping.Update().SetGroupIds([]int64{101}).SetMemberAssignments(map[string]int64{alice: 101}).SaveX(f.ctx)
+	f.client.RelayGroupMapping.Create().SetProviderID(f.mapping.ProviderID).SetDepartmentExternalID("dept-other").
+		SetDepartmentName("Other").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{999}).
+		SetMemberAssignments(map[string]int64{alice: 999}).SaveX(f.ctx)
+	f.provider.groups = append(f.provider.groups, relay.Group{ID: 10, Platform: "openai"})
+	service := relayplanning.NewService(f.client, relayPlanningResolverFunc(func(context.Context, int) (relay.Provider, error) { return f.provider, nil }), nil)
+	const path = "/admin/relay-planning/mappings"
+	f.router.GET(path, NewRelayPlanningHandler(service).ListMappings)
+	response := httptest.NewRecorder()
+	f.router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+	var body struct {
+		Data struct {
+			Items []struct {
+				Alignment   string                                `json:"alignment"`
+				Differences []string                              `json:"alignment_differences"`
+				Issues      []relayplanning.MappingAlignmentIssue `json:"alignment_issues"`
+				Shared      []int                                 `json:"shared_member_ids"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Data.Items) != 2 {
+		t.Fatalf("list shared mappings: %v, %s", err, response.Body.String())
+	}
+	for _, mapping := range body.Data.Items {
+		if mapping.Alignment != "aligned" || len(mapping.Differences) != 0 || len(mapping.Issues) != 0 || !reflect.DeepEqual(mapping.Shared, []int{f.alice.ID}) {
+			t.Fatalf("matching subscriptions should be aligned with a separate shared member: %+v", mapping)
+		}
+	}
+	renewal := f.preview(t)
+	if len(renewal.Members) != 1 || renewal.Members[0].PlannedAction != "skip" || renewal.Members[0].BlockedReason == "" {
+		t.Fatalf("shared member must still be protected from renewal: %+v", renewal.Members)
+	}
+	// A real mismatch on just one side must remain visible and blocked from repair.
+	correct := f.provider.subscriptions[41][0]
+	f.provider.subscriptions[41] = f.provider.subscriptions[41][1:]
+	service.RefreshProviderFacts(f.ctx, f.mapping.ProviderID)
+	mappings, err := service.ListMappings(f.ctx, f.mapping.ProviderID)
+	if err != nil || len(mappings) != 2 {
+		t.Fatalf("list after missing subscription: %v, count=%d", err, len(mappings))
+	}
+	if mappings[0].Alignment != "drifted" || len(mappings[0].AlignmentIssues) != 1 || mappings[0].AlignmentIssues[0].Kind != "missing" ||
+		!reflect.DeepEqual(mappings[0].SharedMemberIDs, []int{f.alice.ID}) || mappings[1].Alignment != "aligned" {
+		t.Fatalf("expected missing subscription only in the first mapping: %+v", mappings)
+	}
+	repair, err := service.PreviewMappingRepair(f.ctx, f.mapping.ID)
+	if err != nil || len(repair.Items) != 1 || repair.Items[0].Action != "blocked" || !strings.Contains(repair.Items[0].Reason, "其他方案") {
+		t.Fatalf("shared member repair should be blocked, got %v, %+v", err, repair)
+	}
+	if !strings.Contains(repair.Items[0].Reason, "#101 缺少有效订阅") {
+		t.Errorf("missing target was not identified: %s", repair.Items[0].Reason)
+	}
+	f.mapping.Update().SetGroupIds([]int64{101, 102}).SaveX(f.ctx)
+	extra := correct
+	extra.ID, extra.GroupID = 502, 102
+	f.provider.subscriptions[41] = append(f.provider.subscriptions[41], correct, extra)
+	service.RefreshProviderFacts(f.ctx, f.mapping.ProviderID)
+	repair, err = service.PreviewMappingRepair(f.ctx, f.mapping.ID)
+	if err != nil || len(repair.Items) != 1 || repair.Items[0].Action != "blocked" ||
+		!strings.Contains(repair.Items[0].Reason, "#102 多出有效订阅") || strings.Contains(repair.Items[0].Reason, "#999") ||
+		strings.Contains(repair.Items[0].Reason, "缺少") {
+		t.Fatalf("only the unexpected in-plan subscription should be listed: %v, %+v", err, repair)
+	}
+}
+
 // The tree needs a single, stable issue for either end of a misplaced
 // subscription, and must not mark the correct target of a dual subscription.
 func TestRelayPlanningListScopesAlignmentToAffectedGroups(t *testing.T) {

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { relayPlanningContainment } from '@/api/relayPlanning'
 import { treeAccountPools } from './treeAccountPools'
 import RelayTreeGroupMetrics from './RelayTreeGroupMetrics.vue'
+import RelayTreeDriftAction from './RelayTreeDriftAction.vue'
 import RelayTreeMemberSearch, { type TreeSearchMember } from './RelayTreeMemberSearch.vue'
 import type { TreeAccountMetric } from '@/composables/useRelayTreeMetrics'
 import type {
@@ -580,6 +581,33 @@ function issueCount(platform: TreePlatform, group: TreeGroup) {
   return issues.value.rows.get(platform.key + ':' + group.targetGroupID)
 }
 
+// Multiple saved assignments can be intentional. Keep their labels separate
+// from draft rosters and the live subscription differences used by Repair.
+const memberSearch = ref<InstanceType<typeof RelayTreeMemberSearch>>()
+const sharedOpen = ref<number>()
+const sharedRoster = computed(() => {
+  const mapping = props.mappings.find(item => item.id === sharedOpen.value)
+  if (!mapping?.shared_member_ids?.length || props.hideIssues) return []
+  const peers = props.mappings.filter(item => item.provider_id === mapping.provider_id
+    && item.platform.trim().toLowerCase() === mapping.platform.trim().toLowerCase())
+  return mapping.shared_member_ids.map(id => ({
+    id, name: memberEmail(id) || memberName(id),
+    locations: peers.flatMap(item => {
+      const groupID = item.member_assignments?.[String(id)]
+      if (!groupID) return []
+      const dept = item.department_name || item.department_id
+      const group = groupDisplayName(item.provider_id, groupID)
+      return [{ id: item.id, text: group.startsWith(dept) ? group : dept + ' · ' + group }]
+    }),
+  }))
+})
+
+function locateSharedMember(id: number) {
+  if (sharedOpen.value == null) return
+  memberSearch.value?.locateInMapping(id, sharedOpen.value)
+  sharedOpen.value = undefined
+}
+
 // Share the exact post-drag rows with the inspector, including pending
 // cross-plan copies, without maintaining a second transfer algorithm.
 function countsFor(mappingID: number | null) {
@@ -658,7 +686,8 @@ const sourceGroups = computed(() => {
 
 function mappingPlanLocked(mapping: RelayPlanningMapping | null | undefined): boolean {
   if (!mapping) return false
-  return relayPlanningContainment(mapping).mode !== 'none'
+  return !!mapping.shared_member_ids?.length
+    || relayPlanningContainment(mapping).mode !== 'none'
     || mapping.alignment === 'operating'
     || mapping.alignment === 'drifted'
 }
@@ -1697,7 +1726,7 @@ function reviewLockedMessage() {
   <section ref="treeRoot" tabindex="-1" class="min-w-0 outline-none" data-testid="relay-tree-workbench" @keydown="handleTreeKeydown">
     <Teleport :to="toolsHost ?? 'body'" :disabled="!toolsHost">
       <div class="rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-        <RelayTreeMemberSearch :members="searchMembers" @locate="locateMember" @profile="resolveProfile" />
+        <RelayTreeMemberSearch ref="memberSearch" :members="searchMembers" @locate="locateMember" @profile="resolveProfile" />
       </div>
     </Teleport>
     <div class="sticky top-0 z-20 mb-2 flex flex-wrap items-center gap-2 bg-slate-50 py-1.5 md:-top-6 lg:-top-8" data-testid="tree-drag-toolbar">
@@ -1728,22 +1757,45 @@ function reviewLockedMessage() {
 
     <div v-else class="space-y-3">
       <div v-for="department in departments" :key="department.key" class="space-y-1">
-        <div class="flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-semibold text-slate-900">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-2 py-1.5 text-[13px] font-semibold text-slate-900">
           <span class="flex h-5 w-5 items-center justify-center rounded bg-blue-100 text-[9px] font-bold text-blue-700">部</span>
-          <span class="min-w-0 truncate" :title="department.name">{{ department.name }}</span>
+          <span class="min-w-0 flex-1 basis-24 truncate" :title="department.name">{{ department.name }}</span>
           <span class="ml-auto shrink-0 whitespace-nowrap text-[11px] font-normal text-slate-500">{{ department.platforms.reduce((sum, platform) => sum + platform.groups.length, 0) }} 组 · {{ department.platforms.reduce((sum, platform) => sum + platform.groups.reduce((total, group) => total + group.members.length, 0), 0) }} 人</span>
           <template v-for="platform in department.platforms" :key="platform.key">
+            <button v-if="!hideIssues && platform.mapping?.shared_member_ids?.length" type="button"
+              :data-testid="'tree-shared-members-' + platform.key" :aria-expanded="sharedOpen === platform.mapping.id"
+              class="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-blue-700"
+              @click="sharedOpen = sharedOpen === platform.mapping.id ? undefined : platform.mapping.id">
+              多方案成员 {{ platform.mapping.shared_member_ids.length }}
+              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"
+                :class="{ 'rotate-180': sharedOpen === platform.mapping.id }"><path d="m4 6 4 4 4-4" /></svg>
+            </button>
             <button v-if="platform.mapping?.active_operation?.lifecycle === 'interrupted' && !hideIssues"
               type="button" class="tree-repair" :disabled="repairBusy" :data-testid="'tree-recovery-' + platform.key"
               @click.stop="emit('repair', platform.mapping)">查看未完成操作</button>
             <span v-else-if="platform.mapping?.active_operation?.lifecycle === 'blocked_external'" class="shrink-0 text-xs text-amber-800">需人工核对</span>
-            <button v-else-if="platform.mapping && issues.departments.has(platform.mapping.id)" type="button"
-              class="tree-repair" :disabled="repairBusy" :data-testid="'tree-department-issue-' + platform.key"
-              @click.stop="emit('repair', platform.mapping)">查看并修复</button>
+            <RelayTreeDriftAction v-else-if="platform.mapping && issues.departments.has(platform.mapping.id)"
+              :test-id="'tree-department-issue-' + platform.key" :label="'修复' + department.name + '的方案关系漂移'"
+              :disabled="repairBusy" @repair="emit('repair', platform.mapping)" />
           </template>
         </div>
 
         <div v-for="platform in department.platforms" :key="platform.key" class="space-y-1">
+          <section v-if="platform.mapping && sharedOpen === platform.mapping.id && sharedRoster.length"
+            :data-testid="'tree-shared-details-' + platform.key" class="ml-1 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs">
+            <p class="mb-1 text-slate-500">这些成员在多个方案中有分组。多方案分配本身无需修复，续期时会跳过这些成员。</p>
+            <ul class="max-h-60 divide-y divide-slate-100 overflow-auto">
+              <li v-for="member in sharedRoster" :key="member.id" class="flex items-center justify-between gap-3 py-2">
+                <div class="min-w-0 space-y-1 break-words">
+                  <div class="font-medium text-slate-800">{{ member.name }}</div>
+                  <div v-for="location in member.locations" :key="location.id" class="text-slate-600">{{ location.text }}</div>
+                </div>
+                <button type="button" class="shrink-0 rounded px-2 py-1 text-blue-700 hover:bg-blue-50 disabled:text-slate-400"
+                  :aria-label="'在分组树中定位 ' + member.name" :disabled="!searchMembers.has(member.id)"
+                  @click="locateSharedMember(member.id)">定位成员</button>
+              </li>
+            </ul>
+          </section>
           <div class="tree-targets space-y-1 pl-1" :data-active="platform.active ? 'true' : undefined">
             <div
               v-for="group in platform.groups"
@@ -1797,15 +1849,10 @@ function reviewLockedMessage() {
                   </span>
                   <span v-if="groupWeekCost(group) !== undefined" class="whitespace-nowrap rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200" title="所列成员在该服务商所有平台近 7 个 UTC 日的实付费用合计">近7天 ${{ groupWeekCost(group) }}</span>
                 </div>
-                <button v-if="platform.mapping && group.targetGroupID && issueCount(platform, group)"
-                  type="button" class="tree-repair ml-auto" :disabled="repairBusy"
-                  :data-testid="'tree-repair-' + platform.key + '-' + group.targetGroupID"
-                  :aria-label="group.name + '，查看并修复 ' + issueCount(platform, group) + ' 项关系差异'"
-                  title="查看这个分组的关系差异，确认后才会写入 Relay"
-                  @click.stop="emit('repair', platform.mapping, { id: group.targetGroupID, name: group.name })">
-                  <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="8" /><path d="M10 5v6m0 2v2"/></svg>
-                  修复 {{ issueCount(platform, group) }}
-                </button>
+                <RelayTreeDriftAction v-if="platform.mapping && group.targetGroupID && issueCount(platform, group)"
+                  class="ml-auto" :disabled="repairBusy" :test-id="'tree-repair-' + platform.key + '-' + group.targetGroupID"
+                  :label="'修复' + group.name + '的 ' + issueCount(platform, group) + ' 项关系漂移'"
+                  @repair="emit('repair', platform.mapping, { id: group.targetGroupID, name: group.name })" />
               </div>
               <RelayTreeGroupMetrics
                 v-if="platform.active"
