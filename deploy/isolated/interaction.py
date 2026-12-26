@@ -182,7 +182,7 @@ def document_reference(state, name):
 
 
 def focus_matches(state):
-    """All projections of this activeElement must describe one possible ancestry."""
+    """Check the local focus fields. check_readings also reconciles the whole DOM read."""
     name, tag, next_button = state["focused"], state["focused_tag"], state["focused_next"]
     signals = state["signals"]
     listing, panel = signals["list_focus"], signals["panel"]
@@ -211,15 +211,16 @@ def focus_matches(state):
     if focus == "body":
         return False
 
-    # closest(testid) can be a wrapper. A named ancestor alone never
-    # identifies the input, the listbox or the pagination button.
+    # closest(testid) starts at the active element. The input can
+    # have its own id or a nearer named ancestor than the wrapper.
+    # tree_hits checks the identities established by this read.
     if panel is None:
         return True
     selector = APPROVER+"select"
     if focus in ("inside", "input"):
         if name is None or department_control(name) or name in siblings or next_button or listing:
             return False
-        return focus == "inside" or tag == "INPUT" and name == selector and panel["filter"] is not None
+        return focus == "inside" or tag == "INPUT" and panel["filter"] is not None
     # A row in the selector's own popup is inside it. An unowned node
     # with the same name is not evidence of that containment.
     rows = [owned for member, owned in zip(signals["members"], panel["rows"]) if member[0] == name]
@@ -395,6 +396,19 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
     # non-null value proves a unique input under the wrapper. Apply the
     # same constraint to forced and hypothetical subtree placements.
     combos = {i for i, tag in tags.items() if tag == "INPUT" and i in chains and d["details"][i][1] == "combobox"}
+    focused = state["focused"]
+    input_focus = panel and panel["focus"] == "input"
+    wrong_focus = set()
+    if input_focus:
+        for node in combos:
+            # read() contains dataset.testid, unlike the generated box
+            # label for an unnamed hint. Only a recorded direct parent
+            # can supply a known closest id when the input has none.
+            name = readings[node][0]
+            if name is None and node in direct and d["list_owner"]:
+                name = d["list_owner"][0]
+            if name is not None and name != focused:
+                wrong_focus.add(node)
 
     def subtree(nodes):
         inside = span(nodes)
@@ -432,7 +446,7 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
             return False
         inner = descendants.get(wrapper, set())
         if a == wrapper and b in combos and panel["filter"] is not None and (
-                d["details"][b][4] != panel["expanded"] or (inner & combos) - {b}):
+                b in wrong_focus or d["details"][b][4] != panel["expanded"] or (inner & combos) - {b}):
             return False
         if (a in owned and b in outside or b in direct and a in listing or a in menu and b in excluded
                 or not titles(a, b)
@@ -515,6 +529,8 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
                     earlier.setdefault(child, set()).add(node)
                 below.update(more)
                 changed = True
+            if node == wrapper:
+                require(below.isdisjoint(wrong_focus), "conflicting-directory-focus")
             points = positive.setdefault(node, set())
             for child in below:
                 points.update(positive.get(child, ()))
@@ -556,11 +572,28 @@ def tree_hits(state, wrapper, peer, children, direct, chains, ports, sequences, 
 
     # The graph is now stable. Cache only for this synchronous read.
     can_nest = cache(fits)
+
+    def fits_text(node, below):
+        parts = sorted((n for n in below if text.get(n)), key=lambda n: order.get(n, -1))
+        return text_ranges(text[node], parts, text, precedes, descendants, can_nest, positive)
+
     for node, below in descendants.items():
         if node in text:
-            parts = sorted((n for n in below if text.get(n)), key=lambda n: order.get(n, -1))
-            require(text_ranges(text[node], parts, text, precedes, descendants, can_nest, positive),
-                    "conflicting-directory-text")
+            require(fits_text(node, below), "conflicting-directory-text")
+
+    # Only complete queries can rule out another namesake. A focused
+    # row or ancestor must fit in the same subtree as the active node,
+    # including containment forced by a shared hit or an ordered span.
+    refs = {n for n in (*sequences["members"], *sequences["departments"]) if readings[n][0] == focused}
+    if panel and refs:
+        within = descendants[wrapper]
+        if panel["focus"] in ("inside", "input"):
+            inputs = within & combos if input_focus else ()
+            valid = any(can_nest(wrapper, n) and all(n == i or can_nest(n, i) for i in inputs)
+                        and (n in within or fits_text(wrapper, placement(wrapper, {n}))) for n in refs)
+        else:
+            valid = not refs <= within
+        require(valid, "conflicting-directory-focus")
 
 
 def selected_members(members, surfaces, selected):
@@ -823,17 +856,10 @@ def picker_bounds(state, controls, ordered, panel_nodes, sequences, readings, bo
             earlier.setdefault(full[hi+1], set()).add(n)
     span, before, after, _ = document_order([ordered, *sequences.values()], earlier, require)
     siblings = {node for node in (wrapper, peer) if node is not None}
-    outside = before(wrapper) if panel else set()
     if peer is not None:
         children.update((after(wrapper) & before(peer)) - siblings)
-        outside.update(after(peer))
     if panel:
         children.update(span(children | {wrapper}) - {wrapper})
-        focused = [node for node in (*sequences["members"], *sequences["departments"])
-                   if readings[node][0] == state["focused"]]
-        if focused:
-            exclude = outside if panel["focus"] in ("inside", "input") else children
-            require(not all(node in exclude for node in focused), "conflicting-directory-focus")
         if wrapper in readings:
             require(readings[wrapper][2] == state["selected"], "conflicting-directory-tree")
         for child in children:

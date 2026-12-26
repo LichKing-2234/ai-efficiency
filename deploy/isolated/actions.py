@@ -2,7 +2,9 @@
 import ast
 import secrets
 import time
+import tokenize
 from functools import lru_cache
+from io import StringIO
 
 from delivery.common import Blocked, canonical, digest, fields, fingerprint, identifier, require, sha256
 
@@ -69,11 +71,15 @@ def _compact_driver(source):
     tree = ast.parse(source)
     literal = {i for n in ast.walk(tree) if isinstance(n, (ast.Constant, ast.JoinedStr))
                for i in range(n.lineno+1, n.end_lineno+1)}
+    # Only implicit continuations can lose their entire indentation.
+    # Blank lines and line comments also emit NL outside a statement.
+    continued = {t.end[0]+1 for t in tokenize.generate_tokens(StringIO(source).readline)
+                 if t.type == tokenize.NL and t.line.strip() and not t.line.lstrip().startswith("#")}
     lines = source.splitlines(keepends=True)
     for i, line in enumerate(lines, 1):
         if i not in literal:
             code = line.lstrip(" ")
-            indent = (len(line)-len(code))//4
+            indent = 0 if i in continued else (len(line)-len(code))//4
             lines[i-1] = "\n" if code.startswith("#") else " "*indent+code
     compact = "".join(lines)
     require(ast.dump(ast.parse(compact)) == ast.dump(tree), "changed-numbered-driver")

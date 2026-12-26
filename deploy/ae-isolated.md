@@ -339,7 +339,9 @@ step_digest = expectation(definition=d, predicates=packet)
 
 [采集器](isolated/browser.py) 在每份快照中只读取一次 `document.activeElement`。`focused_tag` 是该节点的标签，`focused` 是最近的具名祖先或节点本身的标识，`focused_next` 来自同一节点到 `.btn-next` 的查找。部门列表的 `signals.list_focus` 和审批选择框的 `signals.panel.focus` 也使用该节点。焦点在文档主体时不能同时落在内部控件。审批选择框的输入或内部节点不能同时属于部门列表、翻页按钮或保存控件。列表有活动选项不代表列表获得焦点，同一具名祖先也不能证明焦点一定在它的输入框上。
 
-`focused` 以及搜索框经 `aria-activedescendant` 和 `getElementById` 实际解析到的 `signals.active` 分别核对。凡指向审批候选，其完整标识须在本帧 `signals.members` 内。部门选项和“全部”须在 `signals.options` 内。两份清单按当前文档采集，包括无布局盒的节点，不能用可见子集、前 25 条文本、另一控件的同尾号或上一帧的行代替。存在本身不证明可见、可点、已选或属于当前弹层。若所有同名候选都在已核归属的弹层内，落在其中一行或其后代的焦点不能同时在选择框外。同名行归属不明时仍按原有观察步骤核定，缺少必需的展示归属保留未证。
+`panel.focus=input` 表示焦点就是外框内唯一的 `input[role=combobox]`，此时 `panel.filter` 有读数，允许空串。按同一提示的 `message_nodes` 标签、`hints` 盒号、`details` 角色以及本帧可证的后代关系识别该输入。`closest('[data-testid]')` 从自身查起，输入有该属性时 `focused` 必须取它的原值，包括空串。没有该属性时才向上查找，已知为列表直接子节点时可核列表的最近标识。盒的合成标签不充当属性值。外框已具名，因此输入的最近标识不能缺失，但中间仍可有更近的具名节点。仅知标签、角色、相同名字或外部另有同类输入，都不足以断定对象相同。`inside` 可以是另一个输入或子孙。
+
+`focused` 以及搜索框经 `aria-activedescendant` 和 `getElementById` 实际解析到的 `signals.active` 分别核对。凡指向审批候选，其完整标识须在本帧 `signals.members` 内。部门选项和“全部”须在 `signals.options` 内。两份清单按当前文档采集，包括无布局盒的节点，不能用可见子集、前 25 条文本、另一控件的同尾号或上一帧的行代替。存在本身不证明可见、可点、已选或属于当前弹层。焦点引用完整查询中的行时，至少要有一个同名节点能放在该焦点所在的位置。判断时合并命中、子树顺序和完整文本范围。若所有同名候选都必在框内，指向其中一行或其后代的焦点不能同时在框外。同名行归属不明时仍按原有观察步骤核定，缺少必需的展示归属保留未证。
 
 [部门控件](../frontend/src/components/admin/AdminDepartmentPicker.vue) 展开后可由搜索输入框持有焦点，同时高亮另一行。列表即使未获焦点也在菜单内，不能归到触发器、分页或[审批选择框](../frontend/src/components/settings/QuotaResetApprovalSettings.vue)。命中分页容器名时须有同帧分页文本读数，另有下一页祖先时须有下一页按钮的禁用状态读数。空文本、禁用、未命中中心与节点缺失分开处理。控件缺少某个属性也不能据此推断控件不存在。
 
@@ -377,7 +379,7 @@ step_digest = expectation(definition=d, predicates=packet)
 
 原流矛盾保留原件并阻断，不产生成功证明。原流自洽而必核归属未证时仍按原停点处理。独立结算保留能确定的差异及未证项。可见、可用及各代次的业务判定继续使用事前冻结的关系。
 
-[探针装配](isolated/actions.py) 保持单个 `python3 -c` 参数的字节上限。编号浏览器只走 `Session`，装配时从同版浏览器源码中省去非编号路径专用的 `race`、`focus`、`exercise` 三个顶层函数。对 `interaction.py` 和其余 `browser.py` 的传入副本缩短前导缩进、留空整行注释，保留行号、多行字面量和原始 DOM 查询。装配时分别核对前后语法树，仍按实际传入字节计算摘要。非编号路径仍使用原浏览器模块。
+[探针装配](isolated/actions.py) 保持单个 `python3 -c` 参数的字节上限。编号浏览器只走 `Session`，装配时从同版浏览器源码中省去非编号路径专用的 `race`、`focus`、`exercise` 三个顶层函数。对 `interaction.py` 和其余 `browser.py` 的传入副本缩短前导缩进、去掉隐式续行的多余缩进、留空整行注释，保留行号、多行字面量和原始 DOM 查询。装配时分别核对前后语法树，仍按实际传入字节计算摘要。非编号路径仍使用原浏览器模块。
 
 #### 显示、滚动与实际命中
 

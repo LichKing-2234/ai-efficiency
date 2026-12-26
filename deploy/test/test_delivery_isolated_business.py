@@ -252,7 +252,7 @@ def shared_read(s, frame, case):
     """Vary only the synchronous DOM evidence, before projecting the stream."""
     signals = frame["signals"]
     details = signals["details"]
-    if case in ("combobox", "outer-expanded", "other-element", "inner-expanded"):
+    if case in ("combobox", "outer-expanded", "other-element", "inner-expanded", "focus-self", "focus-outer"):
         child = hint_node(frame, ui.APPROVER+"field", "", role="combobox")
         for seq in (frame["boxes"], frame["surfaces"], details):
             seq.insert(1, seq.pop())
@@ -262,6 +262,10 @@ def shared_read(s, frame, case):
         hint_queries(frame, messages=[(child, "DIV" if case == "other-element" else "INPUT", False)])
         details[1][4] = "false" if case in ("inner-expanded", "other-element") else "true"
         details[0][4] = "false" if case == "outer-expanded" else "true"
+        if case in ("focus-self", "focus-outer"):
+            signals["panel"]["focus"] = "input"
+            frame.update(focused=child[0] if case == "focus-self" else frame["boxes"][0][0],
+                         focused_tag="INPUT", focused_next=False)
         return
     if case in ("title", "empty-title", "inner-title", "own-title", "prior-title"):
         if case == "inner-title":
@@ -1722,6 +1726,188 @@ class Business(unit.Offline):
                 else:
                     with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
                         read(s)
+
+    def test_focus_on_the_unique_chooser_starts_at_the_input_itself(self):
+        for n in (48, 183):
+            compare = self.comparison(n)
+            s, frames = controlled_stream(n)
+            f = frames["release-2"]
+            shared_read(s, f, "focus-self")
+            signals = f["signals"]
+            field = signals["messages"][0][0]
+            outer = f["boxes"][0][0]
+            for name in (field, outer, None, ui.APPROVER+"unrelated"):
+                with self.subTest(n=n, name=name):
+                    f["focused"] = name
+                    s.reanchor()
+                    self.assert_reading(f, conflict=name != field)
+                    if name == field:
+                        self.assertEqual(s.check()["groups"], 1)
+                        result = compare(s)
+                        self.assertTrue(result["matched"])
+                        self.assertEqual(result["values"]["state/release-2"]["focus"][0], field)
+                    else:
+                        for operation in (s.check, lambda: read(s), lambda: compare(s)):
+                            with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                                operation()
+
+    def test_focus_uses_tag_role_and_containment_not_a_name_or_earlier_read(self):
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        shared_read(s, f, "focus-self")
+        d = f["signals"]
+        key = ui.APPROVER+"nested"
+        for seq in (f["boxes"], f["surfaces"], d["details"]):
+            seq[1][0] = key
+        d["messages"][0][0] = key
+        f["focused"] = key
+        self.assert_reading(f)
+        # A named DIV can contain the unnamed input or be a sibling.
+        d["message_nodes"][0][0] = "DIV"
+        self.assert_reading(f)
+        f["focused"] = f["boxes"][0][0]
+        self.assert_reading(f)
+        d["message_nodes"][0][0] = "INPUT"
+        d["details"][1][1] = "searchbox"
+        self.assert_reading(f)
+        d["details"][1][1] = "combobox"
+        self.assert_reading(f, conflict=True)
+        # Another input or a deeper node is not the chooser. Equal ids
+        # need not denote the same node, even with an identical tag.
+        d["panel"]["focus"] = "inside"
+        for tag in ("INPUT", "SPAN"):
+            f.update(focused=key, focused_tag=tag)
+            self.assert_reading(f)
+        d["panel"]["focus"] = "other"
+        f.update(focused=None, focused_tag="INPUT")
+        self.assert_reading(f)
+        # A box after the last owned row is not necessarily a descendant.
+        later = frames["settled"]
+        node = hint_node(later, key, "", role="combobox")
+        hint_queries(later, messages=[(node, "INPUT", False)])
+        later["signals"]["panel"]["focus"] = "input"
+        later.update(focused=later["boxes"][0][0], focused_tag="INPUT")
+        self.assert_reading(later)
+        s.reanchor()
+        self.assertEqual(s.check()["checkpoints"], 1)
+
+    def test_focus_uses_all_possible_occurrences_after_tree_reconciliation(self):
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        caption = f["selected"]
+        member(s, f, 1, 3, hidden=True)
+        d = f["signals"]
+        d["panel"]["rows"][-1] = False
+        f.update(focused=d["members"][-1][0], focused_tag="SPAN", selected=caption)
+        d["panel"]["focus"] = "other"
+        self.assert_reading(f)
+        d["panel"]["focus"] = "inside"
+        self.assert_reading(f, conflict=True)  # This row cannot be in the wrapper's text.
+        f["selected"] += " "+d["members"][-1][2]
+        self.assert_reading(f)
+        # The only occurrence is before an intervening, different row.
+        # The last row needs a possible position in the complete order.
+        d["members"][-1][2] = f["fullChoices"][-1] = d["members"][0][2]
+        f["selected"] = caption
+        self.assert_reading(f, conflict=True)
+        f["selected"] += " "+d["members"][-1][2]
+        self.assert_reading(f)
+
+        f = frames["issued"]
+        member(s, f, 1, 3)
+        d = f["signals"]
+        row = d["members"][0]
+        row[1] = d["panel"]["rows"][0] = False
+        f["surfaces"][1][1] = "hidden"
+        f.update(focused=row[0], focused_tag="SPAN")
+        f["boxes"][1][2:] = f["boxes"][0][2:]
+        d["details"][1][9] = geometry(f["boxes"][1])
+        d["panel"]["focus"] = "inside"
+        self.assert_reading(f)
+        d["panel"]["focus"] = "other"
+        self.assert_reading(f, conflict=True)  # A shared hit forced containment.
+        member(s, f, 1, 3, hidden=True)
+        d["panel"]["rows"][-1] = False
+        self.assert_reading(f)  # A distinct unboxed namesake need not be inside.
+
+    def test_chooser_focus_distinguishes_an_unnamed_hint_from_an_empty_attribute(self):
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        d = f["signals"]
+        f.update(focused=ui.APPROVER+"select", focused_tag="INPUT")
+        d["panel"]["focus"] = "input"
+        node = hint_node(f, "notice-0", "", role="combobox")
+        node[0] = None
+        slot = node[3]
+        d["details"][slot][4] = "true"
+        hint_queries(f, messages=[(node, "INPUT", False)])
+        # A shared hit and the two textContent readings place the input
+        # inside the selector despite the independent hint append order.
+        f["boxes"][slot][2:] = f["boxes"][0][2:]
+        d["details"][slot][9] = geometry(f["boxes"][slot])
+        self.assert_reading(f)
+        f["focused"] = "another-level"  # No direct parent in this read.
+        self.assert_reading(f)
+        f["focused"] = None  # A named wrapper necessarily exists.
+        self.assert_reading(f, conflict=True)
+        for seq in (f["boxes"], f["surfaces"], d["details"]):
+            seq[slot][0] = ""
+        d["messages"][0][0] = ""
+        f["focused"] = ui.APPROVER+"select"
+        self.assert_reading(f, conflict=True)
+        f["focused"] = ""
+        self.assert_reading(f)
+
+    def test_chooser_identity_needs_a_unique_matching_descendant_in_this_read(self):
+        s, frames = controlled_stream(48)
+        f = frames["release-2"]
+        shared_read(s, f, "focus-self")
+        d = f["signals"]
+        name = f["focused"]
+        other = hint_node(f, name, "", role="combobox")
+        d["details"][-1][4] = "true"
+        first = d["messages"][0]+[1]
+        # The same menu must also report the named wrapper when it
+        # covers both a descendant and an input after that subtree.
+        d.update(list=[0, 0, 320, 320, 100, 100, "listbox"], list_owner=[ui.PICKER+"menu", "DIV"])
+        wrapper = [f["boxes"][0][0], True, f["selected"], 0]
+        hint_queries(f, messages=[(wrapper, "DIV", False), (first, "INPUT", False), (other, "INPUT", False)])
+        self.assert_reading(f)  # The second input can be outside.
+        for seq in (f["boxes"], f["surfaces"], d["details"]):
+            seq.insert(2, seq.pop())
+        for row in d["members"]:
+            row[3] += 1
+        d["hints"][2] = 2
+        self.assert_reading(f, conflict=True)  # Two inputs inside despite the non-null filter.
+        d["details"][1][1] = "searchbox"
+        self.assert_reading(f)
+        d["hints"][1] = None
+        d["messages"][1][1] = False
+        for seq in (f["boxes"], f["surfaces"], d["details"]):
+            del seq[1]
+        for row in d["members"]:
+            row[3] -= 1
+        d["hints"][2] = 1
+        self.assert_reading(f)  # The unboxed tag has no independent role reading.
+        f["focused"] = ui.APPROVER+"select"
+        self.assert_reading(f, conflict=True)
+
+    def test_chooser_conflict_in_an_interrupted_read_cannot_be_skipped(self):
+        for case in ("focus-self", "focus-outer"):
+            s, frames = controlled_stream(48)
+            shared_read(s, frames["release-2"], case)
+            last = next(r for r in s.rows if r.get("point") == "release-2")
+            s.rows = s.rows[:last["seq"]]
+            s.result = dict(failure="TimeoutError", trace=s.trace, vector={})
+            error = s.emit("error", failure="TimeoutError")
+            s.emit("end", result=fingerprint(s.result), first_error=error, at_ns=10**12)
+            if case == "focus-outer":
+                with self.assertRaisesRegex(Blocked, "conflicting-directory-focus"):
+                    s.check()
+            else:
+                counts = s.check()
+                self.assertEqual([counts[k] for k in ("checkpoints", "groups", "states")], [0, 0, 0])
+                self.assertEqual(counts["first_error"], error)
 
     def test_focus_references_the_document_not_the_visible_or_owned_subset(self):
         compare = self.comparison(48)
