@@ -1,4 +1,5 @@
 import { inject, provide, shallowReactive, type InjectionKey } from 'vue'
+import { hasObservedSessionRotation } from '@/api/client'
 import { listTeamAccounts } from '@/api/teamAccounts'
 import { useAuthStore } from '@/stores/auth'
 import type { TeamAccountDetail, TeamAccountSummary } from '@/types'
@@ -108,11 +109,14 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
     const generation = session.generation.value
     const revision = ++sequence
     const admin = auth.isAdmin
+    // A renewal can change the server role without replacing the cached
+    // profile. In that case a global read alone cannot prove membership.
+    const needsMemberEvidence = () => admin || auth.user?.role !== 'user' || hasObservedSessionRotation()
     if (kind === 'detail') pending.set(revision, id)
     const newerThan = (versions: Map<number, number>) =>
       session.current(generation) && revision > (versions.get(id) ?? 0)
     function confirm() {
-      if (auth.user?.role !== 'user' || admin || !newerThan(membership)) return false
+      if (needsMemberEvidence() || !newerThan(membership)) return false
       membership.set(id, revision)
       return true
     }
@@ -141,7 +145,7 @@ export function useTeamAccountReads(session: Session, changes: AccountChanges) {
         if ((ownerChange.get(id) ?? 0) > revision) return false
         if (newerThan(summary)) {
           const viewer = auth.user
-          const unproven = !viewer || ((admin || viewer.role !== 'user') && data.owner_user_id !== viewer.id
+          const unproven = !viewer || (needsMemberEvidence() && data.owner_user_id !== viewer.id
             && !data.managers?.some(manager => manager.user_id === viewer.id))
           if (unproven) {
             // The account row proves an ownership change immediately,

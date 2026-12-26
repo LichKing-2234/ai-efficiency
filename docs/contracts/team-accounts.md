@@ -201,6 +201,9 @@ member page, including when the viewer is an administrator. Administrator
 console access to inactive details is unchanged. A global administrator
 detail alone does not prove membership. When neither the owner nor a
 listed manager identifies the viewer, the member list resolves access.
+The same rule applies after a local session renewal, since the cached
+profile may still show the earlier role. A matching owner or manager
+still proves membership without another list read.
 A missing manager profile alone does not revoke it. While the identity
 lookup is pending or unavailable, a background count can fill the exact
 row authorized by the list without granting access or filling a dialog.

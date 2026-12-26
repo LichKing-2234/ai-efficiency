@@ -496,3 +496,70 @@ it.each(['create', 'detail', 'replacement', 'older list'])('preserves newer fact
   expect(has('card-99')).toBe(mode === 'create')
   expect(has('transfer')).toBe(mode === 'create')
 })
+
+it.each([
+  'removed', 'already admin', 'renewed earlier', 'reentry', 'retained', 'confirmed', 'owner',
+  'ordinary', 'pending profile', 'late profile', 'offline', 'offline removed',
+])(
+  'checks membership after same-user renewal (%s)', async mode => {
+    const profile = gate()
+    const { click, handlers, has, router, count, expired } = await team(false, mode === 'already admin', {
+      cards: mode === 'owner' ? [owned] : [card],
+      identity: async () => { if (mode.endsWith('profile')) await profile.wait },
+    })
+    const renewed = { id: 3, username: 'charlie', role: mode === 'ordinary' ? 'user' : 'admin' }
+    const refresh = vi.spyOn(axios, 'post').mockResolvedValue({ data: { data: {
+      tokens: { access_token: 'fixture-a2', refresh_token: 'refresh-a2' }, user: renewed,
+    } } })
+    let lists = 0, details = 0
+    const earlier = mode === 'renewed earlier' || mode === 'reentry'
+    const offline = mode.startsWith('offline')
+    const positive = ['confirmed', 'ordinary', 'owner'].includes(mode)
+    handlers.set(list, config => {
+      if (earlier && config.headers.Authorization === 'Bearer fixture-a') return reject(config, 401)
+      lists++
+      if (offline && lists === 1) throw new Error('offline')
+      const visible = mode === 'retained' || mode === 'offline' || (earlier && lists === 1)
+        || (mode === 'reentry' && lists === 2)
+      return { items: visible ? [card] : [] }
+    })
+    if (earlier) await click('reload')
+    if (mode === 'reentry') {
+      await router.push('/usage/pools')
+      await router.push('/usage/team')
+      await vi.dynamicImportSettled()
+      await flushPromises()
+    }
+    const before = lists
+    handlers.set(account, async config => {
+      details++
+      if (config.headers.Authorization === 'Bearer fixture-a') return reject(config, 401)
+      if (mode === 'late profile') {
+        profile.release()
+        await flushPromises()
+      }
+      if (mode === 'owner') return { ...detail(4, [{ ...manager, role: 'owner' }]), ...owned }
+      return detail(4, positive ? [owner, manager] : [owner])
+    })
+    await click('card-71')
+    profile.release()
+    await flushPromises()
+    if (offline) {
+      expect(has('card-71')).toBe(true)
+      expect(has('detail-error')).toBe(true)
+      expect(has('reveal-credentials')).toBe(false)
+      await click('detail-refresh')
+    }
+    const retained = positive || mode === 'retained' || mode === 'offline'
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(expired).not.toHaveBeenCalled()
+    expect(readBrowserSession().accessToken).toBe('fixture-a2')
+    expect(details).toBe(earlier ? 1 : offline ? 3 : 2)
+    expect(lists - before).toBe(positive ? 0 : offline ? 2 : 1)
+    expect(router.currentRoute.value.name).toBe(retained ? 'UsageTeam' : 'UsagePools')
+    expect(has('card-71')).toBe(retained)
+    expect(has('reveal-credentials')).toBe(retained)
+    expect(has('login-as-71')).toBe(retained)
+    expect(has('transfer')).toBe(mode === 'owner')
+    if (retained) expect(count()).toBe('4')
+  })

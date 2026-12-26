@@ -48,6 +48,12 @@ onBrowserSessionTransition(({ kind, previous, current }) => {
   latestRotation = kind === 'rotate' ? { from: previous.accessToken, to: current.accessToken } : null
 })
 
+// The existing transition record is reset on session replacement or exit.
+// Consumers only need to know if a cached profile may predate a renewal.
+export function hasObservedSessionRotation() {
+  return latestRotation !== null
+}
+
 function isCredentialAuthEndpoint(url?: string) {
   if (!url) {
     return false
