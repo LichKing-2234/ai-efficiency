@@ -352,6 +352,7 @@ const enUS = {
   'usageDashboard.unavailable': 'Usage dashboard is temporarily unavailable',
   'usageDashboard.staleSnapshot': 'Showing a recent snapshot while live usage is temporarily unavailable.',
   'usageDashboard.retryHelp': 'Try refreshing after checking your setup.',
+  'usageDashboard.statsPending': 'Calculating historical usage. Stats will appear automatically.',
   'usageDashboard.statsUnavailable': 'Stats are unavailable right now.',
   'usageDashboard.transientErrorTitle': 'Usage service is temporarily busy',
   'usageDashboard.transientErrorHelp': 'The upstream usage service timed out. Please try again later.',

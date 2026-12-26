@@ -17,6 +17,8 @@ var (
 	// for a user-usage origin read is not the requested bound Relay user. It is
 	// a binding/integrity failure, not a transient origin failure.
 	ErrUsageOriginIdentityMismatch = errors.New("relay: usage origin identity mismatch")
+	// ErrUsageForbidden is a permission denial, never eligible for stale usage.
+	ErrUsageForbidden = errors.New("relay: usage access forbidden")
 
 	// ErrCapabilityUnsupported reports that the upstream does not implement an
 	// optional capability this adapter knows how to call. It is decided by the

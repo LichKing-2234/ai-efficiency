@@ -113,8 +113,8 @@ func (c *auxCache[T]) record(outcome string) {
 	}
 }
 
-// GetOrLoad returns the cached value, refreshing it at most once per key across
-// replicas and serving a stale generation when the refresh fails.
+// GetOrLoad returns the cached value, sharing one refresh per key within
+// a process and serving a stale generation when the refresh fails.
 func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(context.Context) (T, error)) (auxCacheResult[T], error) {
 	var zero auxCacheResult[T]
 	if c == nil || c.store == nil {
@@ -140,9 +140,12 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 			return auxFlightResult[T]{envelope: stale}, nil
 		}
 		value, loadErr := load(flightCtx)
+		// A slow refresh may cross the hard stale deadline.
+		now = c.now()
 		if loadErr != nil {
 			c.record("error")
-			if hasStale && c.usable(stale, now) {
+			if hasStale && c.usable(stale, now) && !errors.Is(loadErr, context.Canceled) &&
+				!errors.Is(loadErr, ErrConfiguration) && usageAccessError(loadErr) == nil {
 				c.record("stale")
 				return auxFlightResult[T]{envelope: stale, stale: true}, nil
 			}

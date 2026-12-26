@@ -23,6 +23,7 @@ type Service struct {
 	quotaCache    *auxCache[relay.UserUsageGroupQuotaState]
 	poolCache     *auxCache[relay.UserUsageGroupPoolUsageState]
 	statsCache    *auxCache[relay.UserUsageDashboardStats]
+	statsRefresh  statsRefreshes
 }
 
 type resolvedSubject struct {
@@ -40,6 +41,7 @@ type resolvedSubject struct {
 
 func NewService(client *ent.Client, resolver ProviderResolver, encryptionKey string, cache *Cache) *Service {
 	service := &Service{client: client, resolver: resolver, encryptionKey: encryptionKey, cache: cache, poolContext: &poolContextCache{}}
+	service.statsRefresh = statsRefreshes{wait: statsRequestWait, slots: make(chan struct{}, maxStatsOrigins)}
 	if cache != nil {
 		// Group quotas and pool usage are their own Redis read model: the
 		// dashboard snapshot is requested without quotas, so caching them only
@@ -151,26 +153,57 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 		return &StatsResponse{Available: false, Error: "unsupported"}, nil
 	}
 	load := func(loadCtx context.Context) (relay.UserUsageDashboardStats, error) {
+		// Limit only expensive origin reads. Fresh cards are still served at capacity.
+		select {
+		case s.statsRefresh.slots <- struct{}{}:
+			defer func() { <-s.statsRefresh.slots }()
+		default:
+			return relay.UserUsageDashboardStats{}, errors.New("usage stats refresh capacity reached")
+		}
 		stats, err := reader.ReadUserUsageStats(loadCtx, subject.login, subject.password)
 		if err != nil {
 			return relay.UserUsageDashboardStats{}, err
 		}
+		if stats == nil {
+			return relay.UserUsageDashboardStats{}, errors.New("empty usage stats")
+		}
 		return *stats, nil
 	}
-	if s.statsCache == nil {
-		stats, loadErr := load(ctx)
+	key := statsDimensions(subject)
+	response, err := s.statsRefresh.read(ctx, key, func(refreshCtx context.Context) (*StatsResponse, error) {
+		var result auxCacheResult[relay.UserUsageDashboardStats]
+		var loadErr error
+		if s.statsCache != nil {
+			result, loadErr = s.statsCache.GetOrLoad(refreshCtx, key, load)
+		} else {
+			result.Value, loadErr = load(refreshCtx)
+			result.AsOf = time.Now().UTC()
+		}
 		if loadErr != nil {
+			if denied := usageAccessError(loadErr); denied != nil {
+				return nil, denied
+			}
 			return unavailableStats(loadErr), nil
 		}
-		asOf := s.cache.now()
-		return &StatsResponse{Stats: &stats, Available: true, AsOf: &asOf}, nil
+		return &StatsResponse{Stats: &result.Value, Available: true, AsOf: &result.AsOf, CacheStatus: result.CacheStatus}, nil
+	})
+	// Stale eligibility can expire between finishing and collecting a job.
+	if response != nil && response.CacheStatus == "stale" && response.AsOf != nil &&
+		!s.statsCache.now().Before(response.AsOf.Add(usageStatsFreshTTL+usageStatsStaleTTL)) {
+		return unavailableStats(context.DeadlineExceeded), nil
 	}
-	result, cacheErr := s.statsCache.GetOrLoad(ctx, statsDimensions(subject), load)
-	if cacheErr != nil {
-		return unavailableStats(cacheErr), nil
+	return response, err
+}
+
+// Preserve access denials through an asynchronous read without retaining raw
+// upstream errors in the job or serving an older measurement.
+func usageAccessError(err error) error {
+	for _, denied := range []error{relay.ErrInvalidCredentials, relay.ErrUsageForbidden, relay.ErrExtraVerificationRequired, relay.ErrUsageOriginIdentityMismatch} {
+		if errors.Is(err, denied) {
+			return denied
+		}
 	}
-	asOf := result.AsOf
-	return &StatsResponse{Stats: &result.Value, Available: true, AsOf: &asOf, CacheStatus: result.CacheStatus}, nil
+	return nil
 }
 
 func unavailableStats(err error) *StatsResponse {

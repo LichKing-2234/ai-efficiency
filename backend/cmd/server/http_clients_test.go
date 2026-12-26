@@ -294,7 +294,7 @@ func TestRuntimeUsageStatsKeepsBudgetInsideRelayTelemetry(t *testing.T) {
 	default:
 		t.Fatal("stats bypassed the wrapped transport")
 	}
-	if clients.usageStats.Timeout <= relay.UserUsageStatsTimeout {
+	if relay.UserUsageStatsTimeout <= 35*time.Second || clients.usageStats.Timeout <= relay.UserUsageStatsTimeout {
 		t.Fatal("stats client can expire before the stats context")
 	}
 }
