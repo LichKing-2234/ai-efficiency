@@ -253,9 +253,7 @@ def receiver_mail(ctx, role, message, attempts, at, known=()):
         args = ("--dispatch", own["dispatchId"])
         destination = own["dispatchId"]
     inbox, _ = native.local_read(ctx, "check", *args, "--all", "--types", "question")
-    rows = [m for m in orca.message_rows(inbox) if m.get("id") == message]
-    require(len(rows) == 1, "missing-or-conflicting-goal-message")
-    row = rows[0]
+    row, _ = native.unique_mail(((m, None) for m in orca.message_rows(inbox)), message)
     required = ("id", "run_id", "type", "from_handle", "to_handle", "created_at", "subject", "body")
     require(all(type(row.get(k)) is str for k in required)
             and row["run_id"] == c["run"] and row["type"] == "question"

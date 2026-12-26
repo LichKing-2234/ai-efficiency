@@ -402,6 +402,27 @@ class Continuity(unittest.TestCase):
         self.assertNotIn("status", calls[0][calls[0].index("--types") + 1].split(","))
         self.assertEqual(self.check(900009, "task-exit")["issued"], ["owner"])
 
+    def test_listener_and_exit_inbox_do_not_accept_mixed_read_results(self):
+        def denied(ctx, name, args, **kwargs):
+            if args[1] == verb:
+                result = dict(messages=[dict(type="worker_done")], mutation=dict(error="denied"))
+                return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
+            return self.invoke(ctx, name, args, **kwargs)
+
+        work = self.worker(1)
+        with patch.object(orca, "invoke", side_effect=denied):
+            verb = "check"
+            state = self.check(0, originals=[work], wait_ms=1000)
+            self.assertEqual(state["wake"], "listener-unavailable")
+            self.assertEqual(state["active"], [work[0]])
+            verb = "inbox"
+            state = self.check(2)
+            self.assertTrue(state["indeterminate"])
+            self.assertFalse(state["can_return"])
+            self.exit(1, 3)
+            self.assertEqual(self.check(5)["gap_since"], START + 3)
+        self.assertFalse(self.sent)
+
     def test_runtime_deadlines_only_no_unbounded_poll(self):
         def listen(delay):
             self.now += delay
@@ -442,6 +463,45 @@ class Continuity(unittest.TestCase):
         self.assertTrue(self.check(0, originals=[block, pending])["covered"])
         answered = self.record("released", 100, ref=pending[0], reason="answered")
         self.assertEqual(self.check(101, originals=[answered])["gap_since"], START + 100)
+
+    def test_closed_release_of_decision_or_block_only_recomputes_history(self):
+        for reason, close in (("answered", "cancelled"), ("resolved", "entity-accepted")):
+            for elapsed, count in ((0, 0), (900000, 0), (900001, 1), (1800000, 1), (1800001, 2)):
+                for split in (False, True):
+                    with self.subTest(reason=reason, elapsed=elapsed, split=split):
+                        g = Continuity()
+                        g.setUp()
+                        self.addCleanup(g.doCleanups)
+                        block = g.record("blocked", stage="check", reason="user-decision",
+                                         resolver=actor(3), condition="scope-choice")
+                        decision = g.record("decision", blocker=block[0], stage="check", basis="scope",
+                                            choices=["narrow", "cancel"], until=START + 2400000)
+                        self.assertTrue(g.check(0, originals=[block, decision])["can_return"])
+                        ref, by = (decision[0], actor(2)) if reason == "answered" else (block[0], actor(3))
+                        end = 100 + elapsed
+                        terminal = g.record(close, end, target=g.config["target"])
+                        release = g.record("released", 100, reason=reason, ref=ref, by=by)
+                        if split:
+                            self.assertFalse(g.check(end, originals=[terminal])["missed"])
+                        g.check(end + 1, originals=[release] if split else [terminal, release])
+                        state = g.check(end + 2, originals=[release, terminal])
+                        self.assertEqual((state["original"], state["at"]), (terminal[0], START + end))
+                        self.assertEqual([(m["level"], m["gap_since"]) for m in state["missed"]],
+                                         [(level, START + 100) for level in ("owner", "origin")[:count]])
+                        self.assertFalse(state["issued"] or g.sent)
+
+    def test_closed_release_still_requires_original_actor_subject_and_effective_time(self):
+        block = self.record("blocked", 1, stage="check", reason="dependency", resolver=actor(5), condition="verify")
+        terminal = self.record("cancelled", 10, target=self.config["target"])
+        self.check(10, originals=[block, terminal])
+        for changes in (dict(by=actor(2)), dict(ref=sha("unregistered")), dict(reason="lost"),
+                        dict(at=START), dict(at=START + 11)):
+            record = dict(by=actor(5), ref=block[0], reason="resolved", at=START + 3)
+            with self.subTest(changes=changes), self.assertRaises(Blocked):
+                self.check(20, originals=[self.record("released", **{**record, **changes})])
+        self.assertEqual(len(self.events("facts")), 1)
+        self.assertEqual(self.check(21, originals=[self.worker(1)])["original"], terminal[0])
+        self.assertFalse(self.sent)
 
     def test_past_decision_and_late_release_cannot_spend_the_new_segment(self):
         first = self.check(900000)
@@ -522,6 +582,24 @@ class Continuity(unittest.TestCase):
         self.assertTrue(self.events("observation")[-1]["mail"])
         self.assertTrue(all("--terminal" in a and "run:run_sample" in a
                             for verb, a, _ in self.calls if verb == "inbox"))
+
+    def test_worker_done_same_id_cannot_certify_a_dispatch_or_hide_an_independent_end(self):
+        first, second = self.worker(1), self.worker(2)
+        self.check(0, originals=[first, second])
+        row = dict(type="worker_done", id="msg_same", run_id="run_sample", to_handle="run:run_sample",
+                   from_handle=self.workers["ctx_1"][0]["assignee_handle"],
+                   payload=dict(taskId="task_1", dispatchId="ctx_1", outcome="failed"))
+        self.received[:] = [dict(row, to_handle="run:run_other"), row]
+        self.assertEqual(self.check(50)["active"], [second[0]])
+        self.exit(1, 100)
+        self.received.reverse()
+        self.assertEqual(self.check(100)["active"], [second[0]])
+        exited, = [e for e in self.events("observation") if e["state"] == "exited"]
+        self.assertIsNone(exited["mail"])
+        self.assertEqual(exited["at"], START+100)
+        self.exit(2, 110)
+        self.assertEqual(self.check(111)["gap_since"], START+110)
+        self.assertFalse(self.sent)
 
     def test_live_appearance_cannot_extend_a_stale_lease(self):
         work = self.worker(1, until=25)
@@ -618,8 +696,11 @@ class Continuity(unittest.TestCase):
             self.received.append(dict(message, to_handle=actor(5)))
             self.assertEqual(self.check(902000)["unresolved"], first["unresolved"])
             self.received.append(message)
-            mixed = True
             self.assertEqual(self.check(902001)["unresolved"], first["unresolved"])
+            self.assertFalse(self.events("receipt"))
+            self.received[:] = [message]  # Only a new, unambiguous read can settle this attempt.
+            mixed = True
+            self.assertEqual(self.check(902002)["unresolved"], first["unresolved"])
             self.assertFalse(self.events("receipt"))
             mixed = False
             self.assertFalse(self.check(903000)["unresolved"])
@@ -659,7 +740,7 @@ class Continuity(unittest.TestCase):
                                run_id="run_sample", payload=dict(messageId="unrelated", requestId="quoted"))
                     invalid = (dict(request_id="req_else"), dict(requestId="req_else"),
                                dict(requestId="req_first", request_id="req_else"), dict(request_id=None),
-                               dict(messageId="msg_other"), dict(message_id=False),
+                               dict(messageId="msg_other"), dict(message_id=False), dict(status="rejected"),
                                {"from": actor(5)}, dict(toHandle=actor(6)), dict(runId="run_else"))
                     for change in ((dict(id="msg_other"),) if extra else invalid):
                         with self.subTest(change=change):
@@ -670,6 +751,15 @@ class Continuity(unittest.TestCase):
                     f.received[:] = [row, dict(row, requestId="req_other")]
                     self.assertEqual(f.check(900001)["unresolved"], [key])
                     self.assertEqual(bool(f.events("request-status")), not extra)
+                    for change in (dict(to_handle=actor(5)), dict(from_handle=actor(5)), dict(run_id="run_else"),
+                                   dict(type="handoff"), dict(subject="other"), dict(body="other"),
+                                   dict(id="msg_alias", message_id=row["id"], to_handle=actor(5))):
+                        for reverse in (False, True):
+                            with self.subTest(change=change, reverse=reverse):
+                                pair = [dict(row, **change), row]
+                                f.received[:] = pair[::-1] if reverse else pair
+                                self.assertEqual(f.check(900001)["unresolved"], [key])
+                                self.assertFalse(f.events("receipt"))
                     f.received[:] = [dict(row, **extra)]
                     self.assertFalse(f.check(900002)["unresolved"])
                     self.assertEqual(f.events("request-status")[-1]["status"], "completed")

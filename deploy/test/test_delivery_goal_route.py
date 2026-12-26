@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from datetime import datetime, timezone
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -288,7 +289,11 @@ class Routed(unittest.TestCase):
         for reply in (dict(ok=True, metadata=data, result={}), dict(ok=True, result=dict(messages=None)),
                       dict(ok=True, result=dict(messages=[None, row])),
                       dict(ok=True, result=dict(messages=[row, row])),
+                      dict(ok=True, result=dict(messages=[dict(row, to_handle="run:run_other"), row])),
+                      dict(ok=True, result=dict(messages=[row, dict(row, id="msg_other", message_id=row["id"])])),
                       dict(ok=True, result=dict(data, mutation=dict(error="denied"))),
+                      dict(ok=True, result=dict(data, mutation=dict(status="rejected"))),
+                      dict(ok=True, result=dict(messages=[dict(row, status="rejected")])),
                       dict(ok=True, mutation=dict(error="denied"), result=data)):
             def check(ctx, name, args, **kw):
                 if args[1] == "check":
@@ -747,8 +752,9 @@ class Routed(unittest.TestCase):
                     other.doCleanups()
 
     def test_mixed_mutation_error_stays_unknown_on_both_routes_and_on_recovery(self):
-        for i, role in enumerate(("owner", "origin"), 1):
-            with self.subTest(role=role):
+        variants = (dict(error=dict(code="permission_denied")), dict(status="rejected"), dict(accepted=False))
+        for (i, role), signal in product(enumerate(("owner", "origin"), 1), variants):
+            with self.subTest(role=role, signal=signal):
                 f = Routed()
                 f.setUp()
                 self.addCleanup(f.doCleanups)
@@ -757,7 +763,7 @@ class Routed(unittest.TestCase):
                     f.g.check(900200)
 
                 def mixed(recipient, data):
-                    data["mutation"]["error"] = dict(code="permission_denied")
+                    data["mutation"].update(signal)
                     f.results[recipient] = response(data).stdout
                     return response(data)
 
@@ -791,6 +797,10 @@ class Routed(unittest.TestCase):
             route.verify_sent(self.watch(), receipt, receipt["source"], goal.verify_proof)
             old = frame(raw)
             old["result"]["mutation"]["error"] = dict(code="permission_denied")
+            with self.subTest(role=role), self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                route.verify_sent(self.watch(), receipt, self.h.proof(wire(old)), goal.verify_proof)
+            old = frame(raw)
+            old["result"]["mutation"]["status"] = "rejected"
             with self.subTest(role=role), self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
                 route.verify_sent(self.watch(), receipt, self.h.proof(wire(old)), goal.verify_proof)
             old = frame(raw)

@@ -76,6 +76,56 @@ class CoordinatorReread(unittest.TestCase):
         self.assertNotIn(g.duty[0], state["active"])
         self.assertIsNone(state["gap_since"])
 
+    def test_dispatch_completion_requires_a_terminal_status_before_starting_either_clock(self):
+        for status in ("dispatched", None, "unknown", "ready", "succeeded", [], "absent"):
+            with self.subTest(status=status), coordinator(indexed=False) as g:
+                g.task.update(g.linked)
+                d = g.show["dispatch"]
+                d.update(status=status, capabilityRevokedAt=None)
+                if status == "absent":
+                    del d["status"]
+                g.show["worker"].update(state="ready", stage="input_accepted")
+                initial = g.step(1001)
+                late = g.check(901000, "before-return")
+                self.assertEqual(late["issued"], [])
+                self.pending(g, initial)
+                self.pending(g, late)
+                with self.assertRaisesRegex(Blocked, "conflicting-goal-exit"):
+                    access.project(g.config, g.duty[1], g.task, g.show, START+901000, START+901010)
+                d["status"] = "failed"
+                self.assertEqual(g.check(901001)["issued"], ["owner"])
+                self.assertEqual(g.check(1801000)["issued"], ["origin"])
+                self.assertFalse(g.check(1801001)["issued"])
+                self.assertEqual(len(g.sent), 2)
+
+    def test_dispatch_conflict_cannot_turn_into_an_outage_fallback(self):
+        with coordinator(indexed=False) as g:
+            g.task.update(g.linked, status="completed", completed_at=iso(START+1001))
+            with patch.dict(g.show["dispatch"], status="dispatched"):
+                self.pending(g, g.step(1100))
+            g.fault = "worker"
+            self.pending(g, g.check(901001))
+            g.fault = None
+            self.assertEqual(g.check(901002)["issued"], ["owner"])
+            self.assertFalse(g.check(901003)["issued"])
+
+    def test_terminal_dispatch_is_independent_of_index_and_live_host(self):
+        for status in ("completed", "failed"):
+            with self.subTest(status=status), coordinator(indexed=False) as g:
+                g.show["worker"].update(state="succeeded", stage="settled")
+                g.show["dispatch"]["status"] = g.dispatch["status"] = status
+                with patch.dict(g.task, g.linked):
+                    self.assertEqual(g.step(1000)["gap_since"], START+1000)
+                g.task.update(status="completed", completed_at=iso(START+1001))
+                projected = access.project(g.config, g.duty[1], g.task, g.show, START+1100,
+                                           START+1200, dispatch=g.dispatch)
+                obs = frame(projected)["observation"]
+                self.assertEqual((obs["state"], obs["at"]), ("exited", START+1000))
+                self.assertEqual(obs["also"], {"lost": iso(START+1000), "task-ended": iso(START+1001)})
+                self.assertEqual(g.check(1100)["gap_since"], START+1000)
+                self.assertEqual(g.show["observation"]["status"], "live")
+                g.assert_deadlines(1000)
+
     def test_index_alone_cannot_override_a_missing_or_foreign_dispatch(self):
         for fault in ("missing", "wrong", "worker"):
             with self.subTest(fault=fault), coordinator() as g:

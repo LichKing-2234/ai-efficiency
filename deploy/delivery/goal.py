@@ -15,9 +15,9 @@ from .private_order import put
 
 EVENTS = ("entrusted", "before-return", "task-exit", "admitted", "blocked", "native", "resume", "timeout")
 READ_ERRORS = (Blocked, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError)
-WORKER_CONFLICTS = {"wrong-goal-dispatch", "changed-goal-dispatch", "conflicting-native-read"}
+WORKER_CONFLICTS = {"wrong-goal-dispatch", "changed-goal-dispatch", "conflicting-native-read", "conflicting-goal-exit"}
 SOURCE_CONFLICTS = WORKER_CONFLICTS | {"wrong-goal-task", "goal-link-unresolved", "conflicting-goal-task-status",
-                                      "goal-task-unresolved", "conflicting-goal-exit", "goal-exit-clock-unavailable",
+                                      "goal-task-unresolved", "goal-exit-clock-unavailable",
                                       "invalid-goal-exit", "invalid-worker-time"}
 
 
@@ -491,7 +491,7 @@ def refresh(ctx, log, records, unavailable):
                     raise current_tasks[dispatch]
                 current = dict(current_tasks[dispatch], ref=ref)
                 # A Task-only fallback can date an ordinary read outage.
-                # It cannot settle a contradictory worker identity.
+                # It cannot settle a contradictory worker identity or Dispatch status.
                 if "identity" not in current and dispatch in recheck:
                     require(recheck[dispatch]["reason"] not in WORKER_CONFLICTS,
                             "goal-observation-unavailable")
@@ -913,8 +913,9 @@ class Goal:
                 if row["kind"] not in ("observed", "released"):
                     continue
                 claim = records.get(row["ref"])
-                require(claim and claim["kind"] in ("assigned", "direct", "wait", "holder-wait")
-                        and claim["at"] <= closed_at, "wrong-goal-history")
+                # Closed historical waits already have their one release at import.
+                allowed = facts.WORK if row["kind"] == "observed" else facts.HOLDS - {"historical-wait"}
+                require(claim and claim["kind"] in allowed and claim["at"] <= closed_at, "wrong-goal-history")
                 if row["kind"] == "released":
                     require(row["at"] <= closed_at, "post-close-goal-event")
             facts.validate(self.config, row, observed if imported else now_ms())
@@ -1460,12 +1461,12 @@ class Goal:
                 continue
             foreground = [l for l in issued if "supervision" not in self.config
                           and self.config["origin" if l == "origin" else "owner"] == self.config["coordinator"]]
-            unresolved = "handover" in self.config and bool(state["unresolved"])
-            if (state.get("indeterminate") or unresolved) and not wake:
+            # Independent work remains visible, but cannot settle a pending review.
+            needs_review = bool(state.get("indeterminate") or ("handover" in self.config and state["unresolved"]))
+            if needs_review and not wake:
                 wake = "read-original"
             result = dict(state, issued=issued, foreground=foreground, wake=wake,
-                          can_return=state["closed"] is not None or (
-                              state["covered"] and not unresolved and not state.get("pending_coverage")))
+                          can_return=state["closed"] is not None or (state["covered"] and not needs_review))
             if state["next_at"] is not None and state["next_at"] <= now_ms():
                 event = "timeout"
                 continue

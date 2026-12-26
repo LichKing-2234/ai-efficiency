@@ -195,12 +195,23 @@ class PermanentExit(unittest.TestCase):
                 with patch.object(goal, "append", side_effect=crash), self.assertRaises(InterruptedError):
                     f.g.check(CUT+2, originals=[f.terminal])
                 for ms in (CUT+2, 1300001):
-                    held = f.g.check(ms)
+                    held = f.g.check(ms, "before-return")
                     self.assertEqual(held["active"], [f.additional[0]])
                     self.assertEqual(held["wake"], "read-original")
+                    self.assertTrue(held["indeterminate"])
+                    self.assertFalse(held["can_return"])
                     self.assertIsNone(held["gap_since"])
                     self.assertFalse(held["issued"] or f.g.sent)
                 self.assertEqual(len(f.g.events("dispatch-conflict")), 1)
+                key, = held["pending_dispatches"]
+                approved = decision(f, key, at=1300002)
+                f.g.check(1300002, originals=[approved, f.terminal])
+                if suffix:
+                    f.segment.review(1300003, head=wakes.history.sha("current"))
+                current = f.g.check(1300003, "before-return")
+                self.assertEqual(current["active"], [f.additional[0]])
+                self.assertTrue(current["can_return"])
+                self.assertFalse(current["indeterminate"] or f.g.sent)
 
     def test_close_retains_effects_and_conflicting_correction_cannot_replay_a_notification(self):
         for close in (True, False):
@@ -217,6 +228,7 @@ class PermanentExit(unittest.TestCase):
                 pending = f.g.check(2300000)
                 self.assertEqual(pending["wake"], "read-original")
                 self.assertEqual(pending["closed"], "cancelled" if close else None)
+                self.assertEqual(pending["can_return"], close)
                 self.assertFalse(pending["missed"])
                 key, = pending["pending_dispatches"]
                 approved = decision(f, key, at=2300001)

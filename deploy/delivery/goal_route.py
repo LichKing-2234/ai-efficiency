@@ -272,9 +272,7 @@ def read_mail(ctx, role, attempt, receipt, clock):
     c = ctx.config
     require(attempt["to"] == ("run:" + c["run"] if role == "owner" else c["origin"]), "wrong-goal-recipient")
     _, original = native.local_read(ctx, "check", "--all", "--types", "question")
-    rows = [(m, raw) for m, raw in orca.raw_messages(original) if m.get("id") == receipt["message"]]
-    require(len(rows) == 1, "missing-or-conflicting-goal-message")
-    row, raw = rows[0]
+    row, raw = native.unique_mail(orca.raw_messages(original), receipt["message"])
     proof = message(c, attempt, row, receipt["request"], receipt["submitted"], clock())
     require(proof == receipt["mail"] and row["created_at"] == receipt["clock"]
             and row["delivered_at"] is not None

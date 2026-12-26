@@ -284,6 +284,12 @@ class Ports(unittest.TestCase):
             self.assertEqual((row["from_handle"], row["to_handle"]),
                              (sender["handle"], "dispatch:" + own["dispatchId"]))
             with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=own["session"]):
+                for other_row in (dict(row, to_handle=other["session"]),
+                                  dict(row, id="msg_other", messageId=row["id"])):
+                    self.g.received[:] = [row, other_row]
+                    with self.assertRaisesRegex(Blocked, "missing-or-conflicting-goal-message"):
+                        self.goal().receive(row["id"])
+                    self.assertEqual(len(self.g.events("received")), n - 1)
                 for source, target in (
                     (sender["session"], row["to_handle"]),
                     ("dispatch:" + sender["dispatchId"], row["to_handle"]),
@@ -353,6 +359,7 @@ class Ports(unittest.TestCase):
         actual = self.mail(1)
         with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=actor(12)):
             for change in (dict(id="msg_drift"), dict(run_id="run_other"), dict(from_handle=actor(1)),
+                           dict(status="rejected"),
                            dict(to_handle="dispatch:ctx_3"), dict(body=actual["body"].replace("owner", "origin")),
                            dict(created_at=iso(self.g.now - 1)), dict(created_at=iso(self.g.now + 1)),
                            dict(body=actual["body"][:-2]), dict(type="status"), dict(subject="different")):
@@ -975,8 +982,25 @@ class Ports(unittest.TestCase):
             if not conflict:
                 self.assertEqual(d["echoes"]["request"], "req_one")
 
+    def test_partial_stream_stops_at_the_same_number_boundary_as_the_wire_reader(self):
+        prefix = b'{"ok":true,"requestId":"req_one","result":{"messageId":"msg_one",'
+        tail = b',"message":{"id":"msg_else","requestId":"req_else"}}}'
+        for value in (b'?', b'NaN', b'Infinity', b'-Infinity', b'1.5', b'1e999', b'-1E-5', b'[0,1.0]'):
+            for field in (b'"extra":' + value, b'"mutation":{"extra":' + value + b'}'):
+                with self.subTest(field=field), self.assertRaisesRegex(Blocked, "goal-notice-unknown") as caught:
+                    goal.native.send_bytes(prefix + field + tail, mapped=False)
+                details = caught.exception.details
+                self.assertEqual((details.get("message"), details.get("request"), details.get("echoes")),
+                                 ("msg_one", None, {"request": "req_one"}))
+                self.assertFalse(details.get("conflict"))
+        for field, conflict in ((b'"mutation":{"extra":0,}', False), (b'"extra":-123', True),
+                                (b'"extra":"NaN"', True), (b'"mutation":{}', True)):
+            with self.subTest(field=field), self.assertRaises(Blocked) as caught:
+                goal.native.send_bytes(prefix + field + tail, mapped=False)
+            self.assertEqual(bool(caught.exception.details.get("conflict")), conflict)
+
     def test_partial_timeout_stdout_constrains_but_never_decides_a_send(self):
-        for case in ("conflict", "complete", "denied"):
+        for case in ("conflict", "complete", "denied", "bad-number"):
             with self.subTest(case=case):
                 p = Ports()
                 p.setUp()
@@ -989,6 +1013,8 @@ class Ports(unittest.TestCase):
                 if case == "denied":
                     data = dict(ok=False, error=dict(code="busy"))
                 raw = wire(data)
+                if case == "bad-number":
+                    raw = b'{"result":{"messageId":"msg_sample1","other":1.5,"message":{"id":"msg_other"}}}'
 
                 def timeout(ctx, name, args, **kw):
                     if args[1] != "send":
@@ -1010,9 +1036,10 @@ class Ports(unittest.TestCase):
                         if case == "conflict":
                             with self.assertRaises(Blocked):
                                 p.goal().receive("msg_sample1")
-                        elif case == "complete":
+                        elif case in ("complete", "bad-number"):
                             self.assertFalse(p.goal().receive("msg_sample1")["duplicate"])
-                    self.assertEqual(p.g.check(900001)["unresolved"], [] if case == "complete" else [key])
+                    self.assertEqual(p.g.check(900001)["unresolved"],
+                                     [] if case in ("complete", "bad-number") else [key])
                     self.assertEqual(len(p.g.sent), 1)
 
     def test_partial_first_id_cannot_confirm_another_attempt(self):
@@ -1058,6 +1085,7 @@ class Ports(unittest.TestCase):
                 (0, True, dict(message=full, mutation=dict(requestId="req_one", error=dict(code="busy"))), "req_one"),
                 (0, True, dict(message=full, mutation=dict(error={}))),
                 (0, True, dict(message=full, mutation=dict(ok=False))),
+                (0, True, dict(message=full, mutation=dict(status="rejected"))),
                 (0, True, dict(message=full, mutation=dict(replayed=1))),
                 (0, True, dict(message=full, mutation=dict(requestId="req_one", request_id="req_two"))),
                 (0, True, dict(message=full, mutation=dict(messageId="msg_else"))),
@@ -1074,6 +1102,7 @@ class Ports(unittest.TestCase):
                 (1, False, dict(message=full, error="recipient_busy")),
                 (1, False, dict(error="recipient_busy", mutation=dict(error="unknown"))),
                 (1, False, dict(error="recipient_busy", mutation=dict(accepted=True))),
+                (1, False, dict(error="recipient_busy", mutation=dict(status="accepted"))),
                 (1, False, dict(error="recipient_busy", mutation=dict(messageId="msg_one"))),
                 (1, True, dict(message=full))):
             with self.subTest(rc=rc, ok=ok, result=result):
@@ -1111,8 +1140,32 @@ class Ports(unittest.TestCase):
                 finally:
                     port.doCleanups()
 
+    def test_send_status_across_direct_fields_does_not_hide_a_mixed_result(self):
+        for location in ("top", "result", "mutation", "result.mutation"):
+            data = dict(ok=True, result=dict(messageId="msg_one", mutation=dict(requestId="req_one")),
+                        mutation={}, metadata=dict(status="rejected"))
+            part = {"top": data, "result": data["result"], "mutation": data["mutation"],
+                    "result.mutation": data["result"]["mutation"]}[location]
+            part["message"] = dict(id="msg_one", payload=dict(status="rejected"))
+            for obj in (part, part["message"]):
+                for status in ("rejected", "failed", "recipient_busy", False, {}, ["queued"]):
+                    with self.subTest(location=location, status=status), patch.dict(obj, status=status):
+                        with self.assertRaisesRegex(Blocked, "goal-notice-unknown") as caught:
+                            goal.native.send_bytes(wire(data), mapped=False)
+                        self.assertEqual((caught.exception.details["request"], caught.exception.details["message"]),
+                                         ("req_one", "msg_one"))
+                with patch.dict(obj, status="queued"):
+                    self.assertTrue(goal.native.send_bytes(wire(data), mapped=False)["queued"])
+                    with patch.dict(data, queued=False), self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                        goal.native.send_bytes(wire(data), mapped=False)
+                    with patch.dict(data["result"]["mutation"], delivered=False), patch.dict(obj, status="delivered"):
+                        with self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                            goal.native.send_bytes(wire(data), mapped=False)
+                self.assertFalse(goal.native.send_bytes(wire(data), mapped=False)["queued"])
+
     def test_unambiguous_refusal_needs_a_failed_exit_and_no_message(self):
-        for data in (dict(status="Recipient-Busy"), dict(mutation=dict(error=dict(code="recipient_busy")))):
+        for data in (dict(status="Recipient-Busy"), dict(mutation=dict(error=dict(code="recipient_busy"))),
+                     dict(mutation=dict(status="recipient_busy"))):
             raw = wire(dict(ok=False, result=data))
             with self.subTest(data=data), self.assertRaisesRegex(Blocked, "goal-notice-rejected") as caught:
                 goal.native.send_result(SimpleNamespace(returncode=1, stdout=raw))

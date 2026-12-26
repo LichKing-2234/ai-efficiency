@@ -418,3 +418,33 @@ class Limited(unittest.TestCase):
         result = self.g.check(900200)
         self.assertEqual((result["wake"], result["gap_since"], result["missed"]), ("read-original", None, []))
         self.assertFalse(self.g.sent)
+
+    def test_closed_release_in_full_and_limited_history_keeps_the_same_cut(self):
+        for limited in (False, True):
+            for reason in ("answered", "resolved"):
+                with self.subTest(limited=limited, reason=reason):
+                    f = Limited()
+                    f.setUp()
+                    self.addCleanup(f.doCleanups)
+                    block = f.g.record("blocked", 200, stage="check", reason="user-decision",
+                                       resolver=f.c["origin"], condition="scope-choice")
+                    decision = f.g.record("decision", 200, blocker=block[0], stage="check", basis="scope",
+                                          choices=["narrow", "cancel"], until=START + 2300000)
+                    if limited:
+                        f.build(extra=[block, decision])
+                        f.accept()
+                    else:
+                        f.h.seal([block, decision])
+                        f.r.publish(100, f.r.until)
+                        f.h.accept()
+                    terminal = f.g.record("cancelled", 1801201, target=f.c["target"])
+                    self.assertFalse(f.g.check(1801201, originals=[terminal])["missed"])
+                    ref, by = (decision[0], f.c["owner"]) if reason == "answered" else (block[0], f.c["origin"])
+                    late = f.g.record("released", 1200, ref=ref, by=by, reason=reason)
+                    f.g.check(1801202, originals=[late])
+                    if limited:
+                        f.review(1801203)
+                    state = f.g.check(1801204, originals=[terminal, late])
+                    self.assertEqual([m["due_at"] - START for m in state["missed"]], [901200, 1801200])
+                    self.assertEqual(state["original"], terminal[0])
+                    self.assertFalse(f.g.sent)

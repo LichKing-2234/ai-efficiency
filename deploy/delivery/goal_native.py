@@ -4,7 +4,7 @@ import os
 import re
 
 from . import orca
-from .common import Blocked, decode, fingerprint, require, sha256
+from .common import Blocked, decode, fingerprint, invalid_number, require, sha256
 from .peers import UUID, session, worker_message, worker_time
 
 WAKE = "worker_done,escalation,handoff,question,decision_gate"
@@ -18,17 +18,26 @@ def valid_request(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
 
 
-def local_read(ctx, verb, *args):
+def local_read(ctx, verb, *args, timeout=45):
     """Require an unambiguous read result, preserving the exact envelope for its caller."""
-    require(verb in ("run-current", "check", "worker-show", "dispatch-show", "request-show"),
-            "native-read-unavailable")
-    reply = orca.invoke(ctx, "orca", ["orchestration", verb, "--environment", "local", *args, "--json", "--full"])
-    require(reply.returncode == 0 and reply.stdout, "native-read-unavailable")
+    if verb == "inbox":
+        run = ctx.config["run"]
+        require("supervision" not in ctx.config and args[:2] in (("--run", run), ("--terminal", "run:" + run))
+                and args[2:] == ("--limit", "100"), "native-read-unavailable")
+    else:
+        require(verb in ("run-current", "check", "worker-show", "dispatch-show", "request-show"),
+                "native-read-unavailable")
+    command = ["orchestration", verb, "--environment", "local", *args, "--json", "--full"]
+    reply = orca.invoke(ctx, "orca", command, timeout=timeout)
+    require(type(reply.returncode) is int and reply.returncode == 0 and reply.stdout, "native-read-unavailable")
     try:
         body = decode(reply.stdout)
     except (ValueError, RecursionError, AttributeError):
         raise Blocked("native-read-unavailable") from None
-    return orca.read_result(body), reply.stdout
+    result = orca.read_result(body)
+    if verb in ("check", "inbox"):
+        require(all(no_failure(part) for part in orca.command_parts(body)), "native-read-unavailable")
+    return result, reply.stdout
 
 
 def current_run(ctx, actor=None):
@@ -99,10 +108,12 @@ def tasks(ctx):
 def exits(ctx, claims):
     """Recent read and unread originals. The task and Dispatch clocks remain authoritative."""
     run = ctx.config["run"]
-    inbox = orca.call(ctx, "inbox", "--terminal", "run:" + run, "--limit", "100")
+    inbox, _ = local_read(ctx, "inbox", "--terminal", "run:" + run, "--limit", "100", timeout=30)
     pinned = {(c["taskId"], c["dispatchId"]) for c in claims}
     done = {}
-    for row in inbox["messages"]:
+    rows = orca.message_rows(inbox)
+    indexed = mail_index((row, None) for row in rows)
+    for row in rows:
         if row.get("type") != "worker_done" or row.get("run_id") != run or row.get("to_handle") != "run:" + run:
             continue
         payload = row.get("payload")
@@ -116,9 +127,13 @@ def exits(ctx, claims):
             continue
         try:
             sender, payload = worker_message(row)
-            done[(payload["taskId"], payload["dispatchId"], sender)] = fingerprint(row)
+            key = (payload["taskId"], payload["dispatchId"], sender)
         except (Blocked, KeyError, TypeError, ValueError):
             continue  # unbound mail has no authority over any live Dispatch
+        # A disputed row can prompt a recheck, but cannot be attached to
+        # an independently verified terminal clock as the original.
+        unique = type(row.get("id")) is str and indexed.get(row["id"]) is not None
+        done[key] = fingerprint(row) if unique and key not in done else None
     return done
 
 
@@ -307,6 +322,10 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
     d = show["dispatch"]
     completed = d.get("completedAt")
     revoked = d.get("capabilityRevokedAt")
+    # A worker or host state is not a Dispatch status. The Task may lag
+    # the Dispatch, or supply its own terminal clock while this one is absent.
+    require(d.get("status") in ("completed", "failed") or
+            (d.get("status") == "dispatched" and completed is None), "conflicting-goal-exit")
     # The index and Dispatch have independent clocks. Neither completion
     # nor a revocation can predate the Dispatch that it claims to end.
     check_end(d["dispatchedAt"], completed, revoked, task_clock if ended else None)
@@ -329,9 +348,8 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
     if original is None:
         # Local journal only. A delegated projection never authorizes a direct fallback read.
         proof["dispatch_clock"] = d["dispatchedAt"]
-    done_ref = (done or {}).get((task["id"], d["id"], d["assigneeHandle"]))
+    done_key = (task["id"], d["id"], d["assigneeHandle"])
     if completed or ended:
-        require(not completed or d["status"] != "dispatched", "conflicting-goal-exit")
         clock = completed or task_clock
         other = {}
         if revoked:
@@ -343,10 +361,10 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
         if other:
             proof["also"] = other
         return dict(proof, state="exited" if completed else "task-ended", at=milliseconds(clock),
-                    clock=clock, mail=done_ref)
+                    clock=clock, mail=(done or {}).get(done_key))
     if revoked:
         return dict(proof, state="lost", at=milliseconds(revoked), clock=revoked, reason="goal-capability-revoked")
-    require(done_ref is None and not task_clock and task["status"] == d["status"] == "dispatched",
+    require(done_key not in (done or {}) and not task_clock and task["status"] == d["status"] == "dispatched",
             "goal-exit-clock-unavailable")
     require(done is not None, "native-read-unavailable")
     # A different endpoint's loss cannot terminate the bound worker.
@@ -359,16 +377,15 @@ def listen(ctx, delay):
     # Never consume another reader's mail. Mail content cannot add evidence.
     grant = ctx.config.get("supervision")
     target = ("--dispatch", grant["seats"]["observer"]["dispatchId"]) if grant else ("--run", ctx.config["run"])
-    result = orca.call(ctx, "check", *target, "--peek", "--wait",
-                       "--types", WAKE, "--timeout-ms", str(delay), timeout=delay / 1000 + 10)
-    require(type(result.get("messages")) is list, "goal-listener-unavailable")
-    return bool(result["messages"])
+    result, _ = local_read(ctx, "check", *target, "--peek", "--wait", "--types", WAKE,
+                           "--timeout-ms", str(delay), timeout=delay / 1000 + 10)
+    return bool(orca.message_rows(result))
 
 
 def probe(ctx):
     dispatch = ctx.config["supervision"]["seats"]["observer"]["dispatchId"]
-    result = orca.call(ctx, "check", "--dispatch", dispatch, "--peek", "--types", "handoff")
-    require(type(result.get("messages")) is list, "goal-listener-unavailable")
+    result, _ = local_read(ctx, "check", "--dispatch", dispatch, "--peek", "--types", "handoff", timeout=30)
+    orca.message_rows(result)
 
 
 def notice(attempt):
@@ -461,7 +478,7 @@ def incomplete_layers(raw):
     except UnicodeDecodeError as exc:
         text = raw[:exc.start].decode("utf-8")
     commands, messages = [], []
-    decoder = json.JSONDecoder(parse_int=lambda _: 0)
+    decoder = json.JSONDecoder(parse_float=invalid_number, parse_constant=invalid_number)
     spaces = re.compile(r"[ \n\r\t]*").match
     children = {"root": ("result", "mutation", "message"), "result": ("mutation", "message"),
                 "mutation": ("message",), "message": ()}
@@ -473,7 +490,9 @@ def incomplete_layers(raw):
         row = []
         rows.append(row)
         pos = spaces(text, pos + 1).end()
-        while text[pos] != "}":
+        if text[pos] == "}":
+            return pos + 1
+        while True:
             key, pos = decoder.raw_decode(text, pos)
             pos = spaces(text, pos).end()
             if type(key) is not str or text[pos] != ":":
@@ -496,7 +515,7 @@ def incomplete_layers(raw):
         start = spaces(text).end()
         if text[start] == "{":
             visit(start, "root")
-    except (IndexError, ValueError, RecursionError):
+    except (Blocked, IndexError, ValueError, RecursionError):
         pass  # No parsing after the break and no permission to query or accept.
     return commands, messages
 
@@ -555,10 +574,19 @@ def mail_facts(messages, parts=()):
     return facts, conflicts
 
 
+REFUSALS = ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
+            "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
+            "invalid_argument")
+
+
+def status_code(value):
+    return value.lower().replace("-", "_").replace(" ", "_") if type(value) is str else None
+
+
 def no_failure(row):
     return (row.get("ok", True) is True and row.get("error") is None and row.get("replayed", False) is False
             and row.get("accepted", True) is True and row.get("refused", False) is False
-            and row.get("rejected", False) is False)
+            and row.get("rejected", False) is False and status_code(row.get("status")) not in (*REFUSALS, "failed"))
 
 
 def agrees_with(facts, known):
@@ -581,7 +609,24 @@ def check_mail(row, known):
     return facts
 
 
-def refusal(parts):
+def mail_index(entries):
+    """Index the whole read before any routing filters. An alias can conflict but never supply the id."""
+    index = {}
+    for row, raw in entries:
+        ids = [row[k] for k in ("id", "messageId", "message_id") if k in row]
+        for message in {v for v in ids if type(v) is str}:
+            unique = message not in index and row.get("id") == message and all(v == message for v in ids)
+            index[message] = (row, raw) if unique else None
+    return index
+
+
+def unique_mail(entries, message):
+    entry = mail_index(entries).get(message) if type(message) is str else None
+    require(entry is not None, "missing-or-conflicting-goal-message")
+    return entry
+
+
+def refusal(parts, status):
     """Only a single, unambiguous native refusal can close an attempt as rejected."""
     codes = []
     for part in parts:
@@ -590,14 +635,10 @@ def refusal(parts):
             code = error.get("code") if type(error) is dict else error
             if type(code) is not str:
                 return None
-            codes.append(code.lower().replace("-", "_").replace(" ", "_"))
-    status = parts[1].get("status")
-    if type(status) is str:
-        status = status.lower().replace("-", "_").replace(" ", "_")
+            codes.append(status_code(code))
+    status = status_code(status)
     code = codes[0] if codes else status
-    if (code in ("busy", "held", "settled", "recipient_busy", "recipient_held", "recipient_settled",
-                 "worker_busy", "worker_held", "worker_settled", "refused", "rejected", "permission_denied",
-                 "invalid_argument") and all(c == code for c in codes)
+    if (code in REFUSALS and all(c == code for c in codes)
             and status in (None, "rejected", "refused", code)):
         return code
 
@@ -652,8 +693,12 @@ def send_bytes(raw, *, mapped, failed=False, binding=None, known=None):
             and all(type(r[k]) is bool for r in envelope
                     for k in ("accepted", "queued", "delivered", "refused", "rejected") if k in r),
             "goal-notice-unknown", **details)
-    status = result.get("status")
-    if (failed and body.get("ok") is False and not messages and "message" not in details and (code := refusal(parts))
+    statuses = [r["status"] for r in envelope if "status" in r]
+    status = statuses[0] if statuses else None
+    require((status is None or type(status) is str) and all(s == status for s in statuses),
+            "goal-notice-unknown", **details)
+    if (failed and body.get("ok") is False and not messages and "message" not in details
+            and (code := refusal(parts, status))
             and not any(r.get(k) for r in parts for k in ("accepted", "queued", "delivered"))):
         raise Blocked("goal-notice-rejected", reason_code=code, **details)
     for key in ("queued", "delivered"):
@@ -690,11 +735,13 @@ def reconcile(ctx, attempt, known=()):
     c = ctx.config
     # Workers cannot consult the Run's mail or another Dispatch's inbox.
     require("supervision" not in c, "goal-notice-unknown")
-    data = orca.call(ctx, "inbox", "--run", c["run"], "--limit", "100", strict=True)
+    data, _ = local_read(ctx, "inbox", "--run", c["run"], "--limit", "100", timeout=30)
     subject, body = notice(attempt)
-    rows = [m for m in orca.message_rows(data) if m.get("run_id") == c["run"] and m.get("type") == "question"
+    inbox = orca.message_rows(data)
+    rows = [m for m in inbox if m.get("run_id") == c["run"] and m.get("type") == "question"
             and m.get("from_handle") == c["coordinator"] and m.get("to_handle") == attempt["to"]
             and m.get("subject") == subject and m.get("body") == body]
     require(len(rows) == 1, "goal-notice-unknown")
-    check_mail(rows[0], known)
-    return dict(message=rows[0]["id"], source=fingerprint(rows[0]), via="inbox")
+    row, _ = unique_mail(((m, None) for m in inbox), rows[0].get("id"))
+    check_mail(row, known)
+    return dict(message=row["id"], source=fingerprint(row), via="inbox")

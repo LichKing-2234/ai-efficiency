@@ -925,6 +925,61 @@ class Handover(unittest.TestCase):
             self.assertEqual(self.g.check(902000)["issued"], ["owner"])
         self.assertEqual(len(self.g.sent), 1)
 
+    def test_holder_probe_needs_a_clean_read_and_recovers_without_renewal(self):
+        block, wait = self.wait()
+        self.seal([wait, block])
+        self.accept()
+        empty = dict(messages=[])
+        valid = dict(ok=True, result=dict(empty, mutation=dict(error=None)),
+                     metadata=dict(error="quoted", status="rejected"))
+        bad = [dict(ok=True, error="denied", result=empty), dict(valid, mutation=dict(error="denied")),
+               dict(ok=True, result=dict(empty, error="denied")),
+               dict(ok=True, result=dict(empty, mutation=dict(error="denied"))),
+               dict(ok=True, result=dict(empty, mutation=dict(ok=False))),
+               dict(ok=True, result=dict(empty, mutation=dict(status="rejected"))),
+               dict(ok=True, refused=True, result=empty), dict(valid, mutation=dict(accepted=False)),
+               *(dict(ok=True, result=r) for r in (dict(messages=[None]), dict(messages=[{}, "invalid"]),
+                                                    {}, dict(messages=None)))]
+
+        def probe(ctx, name, args, **kwargs):
+            if args[1] == "check":
+                self.assertNotIn("--wait", args)
+                return SimpleNamespace(returncode=0, stdout=wire(reply))
+            return self.g.invoke(ctx, name, args, **kwargs)
+
+        with patch.object(orca, "invoke", side_effect=probe):
+            for n, reply in enumerate(bad):
+                with self.subTest(reply=reply):
+                    state = self.g.check(1001 + 2*n, "before-return")
+                    self.assertEqual((state["can_return"], state["indeterminate"], state["wake"]),
+                                     (False, True, "read-original"))
+                    self.assertFalse(state["waiting"] or state["issued"] or state["gap_since"])
+                reply = valid
+                restored = self.g.check(1002 + 2*n, "resume")
+                self.assertEqual((restored["can_return"], restored["waiting"], restored["next_at"]),
+                                 (True, {block[0]: wait[0]}, START + 2000))
+            self.assertEqual(self.g.check(2000)["gap_since"], START + 2000)
+        self.assertFalse(self.g.sent)
+
+    def test_holder_listener_rejects_a_mixed_wake_without_busy_wait(self):
+        self.seal(self.wait())
+        self.accept()
+        peeks = []
+
+        def peek(ctx, name, args, **kwargs):
+            if args[1] == "check":
+                peeks.append("--wait" in args)
+                result = dict(messages=[])
+                if peeks[-1]:
+                    result.update(messages=[dict(type="handoff")], mutation=dict(error="denied"))
+                return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
+            return self.g.invoke(ctx, name, args, **kwargs)
+
+        with patch.object(orca, "invoke", side_effect=peek):
+            state = self.g.check(1001, "before-return", wait_ms=500)
+        self.assertEqual((peeks, state["wake"], state["can_return"]), ([False, True], "listener-unavailable", False))
+        self.assertFalse(state["waiting"] or self.g.sent)
+
     def test_only_owner_can_match_lost_advice_by_actual_trigger_scope(self):
         self.c["stages"]["audit"] = dict(needs=[], next="verify")
         self.seal(*self.ended())
