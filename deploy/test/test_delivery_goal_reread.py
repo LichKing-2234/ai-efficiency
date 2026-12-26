@@ -76,6 +76,239 @@ class CoordinatorReread(unittest.TestCase):
         self.assertNotIn(g.duty[0], state["active"])
         self.assertIsNone(state["gap_since"])
 
+    def incomplete(self, g, status="completed"):
+        g.task.update(g.linked, status=status, completed_at=None)
+        g.show["dispatch"].update(status="dispatched", completedAt=None, capabilityRevokedAt=None)
+        g.show["worker"].update(state="ready", stage="input_accepted")
+
+    def test_first_bound_terminal_without_a_clock_precedes_worker_reads_and_survives_restart(self):
+        for first, changed in (("completed", "failed"), ("failed", "completed")):
+            for fault in (None, "interrupt", "worker", "absent-clock"):
+                with self.subTest(status=first, fault=fault), coordinator(indexed=False) as g:
+                    self.incomplete(g, first)
+                    if fault == "absent-clock":
+                        del g.task["completed_at"]
+                    if fault == "interrupt":
+                        with patch.object(goal.native, "exits", side_effect=KeyboardInterrupt), \
+                                self.assertRaises(KeyboardInterrupt):
+                            g.step(1002)
+                    else:
+                        g.fault = fault
+                        self.pending(g, g.check(1002))
+                    held = [r for r in g.events("observation") if r.get("task_status") == first]
+                    self.assertEqual(len(held), 1)
+                    self.assertEqual((held[0]["state"], held[0]["at"]), ("unknown", START+1002))
+                    self.assertNotIn("clock", held[0])
+                    g.fault = None
+                    g.exit(8, 1003, changed)
+                    for ms in (901003, 1801003):
+                        state = g.check(ms)
+                        self.assertTrue(state["indeterminate"])
+                        self.assertEqual(state["wake"], "read-original")
+                        self.assertFalse(state["active"] or state["issued"] or state["missed"] or g.sent)
+                    rows = g.events("observation")
+                    self.assertNotIn(changed, [r.get("task_status") for r in rows])
+                    self.assertTrue(any("disputed_task" in r for r in rows))
+                    self.assertIn(("exited", iso(START+1003)),
+                                  [(r["state"], r["clock"]) for r in rows if r.get("index_disputed")])
+                    # Only the Task changes back. The independent Dispatch cutoff remains in force.
+                    g.task.update(status=first, completed_at=iso(START+1001))
+                    resolved = g.check(1801004)
+                    self.assertEqual((resolved["gap_since"], resolved["issued"]), (START+1001, ["owner", "origin"]))
+                    self.assertFalse(g.check(1801005)["issued"])
+                    self.assertEqual(len(g.sent), 2)
+
+    def test_clockless_terminal_on_first_identity_read_and_late_matching_clock(self):
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback), coordinator(indexed=False) as g:
+                self.incomplete(g)
+                other = g.worker(7)
+                task, show = g.workers["ctx_7"]
+                task.update(status="failed", completed_at=None)
+                self.pending(g, g.step(1002, other))
+                first = next(r for r in g.events("observation") if r["ref"] == other[0])
+                self.assertEqual((first["state"], first["task_status"]), ("unknown", "failed"))
+                self.assertIn("identity", first)
+                self.assertNotIn("clock", first)
+                task.update(status="completed", completed_at=iso(START+1000))
+                self.pending(g, g.check(1003))
+                self.assertFalse(any(r.get("task_status") == "completed" and r["ref"] == other[0]
+                                     for r in g.events("observation")))
+                task["status"] = "failed"
+                g.task["completed_at"] = iso(START+1001)
+                if fallback:
+                    g.fault = "worker"
+                for ms, issued in ((901000, []), (901001, ["owner"]), (1801000, []), (1801001, ["origin"])):
+                    state = g.check(ms)
+                    self.assertEqual((state["gap_since"], state["issued"]), (START+1001, issued))
+                self.assertEqual(len(g.sent), 2)
+
+    def test_missing_task_time_cannot_be_replaced_by_live_display_or_a_different_index(self):
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared), coordinator(indexed=False) as g:
+                self.incomplete(g)
+                if cleared:
+                    g.task.update(dispatch_id=None, assignee_handle=None)
+                    g.fault = "missing"
+                self.pending(g, g.check(1002))
+                g.fault = None
+                g.task.update(g.linked)
+                self.pending(g, g.check(1003))
+                g.task.update(status="failed", completed_at=None)
+                self.pending(g, g.check(1004))
+                g.task.update(dispatch_id=None, assignee_handle=None, completed_at=iso(START+1001))
+                g.show["dispatch"].update(status="completed", completedAt=iso(START+1000),
+                                          capabilityRevokedAt=iso(START+1000))
+                self.pending(g, g.check(901000))
+                self.assertFalse(g.sent)
+                g.task["status"] = "completed"
+                self.assertEqual(g.check(901001)["issued"], ["owner"])
+                self.assertFalse(g.check(901002)["issued"])
+
+    def test_clockless_task_dispute_does_not_erase_a_peer_or_a_real_revocation(self):
+        with coordinator(indexed=False, other=True) as g:
+            self.incomplete(g)
+            self.assertEqual(g.check(1002)["active"], [g.peer[0][0]])
+            g.task.update(status="failed", completed_at=iso(START+1003))
+            g.show["dispatch"].update(capabilityRevokedAt=iso(START+1000))
+            state = g.check(1005)
+            self.assertEqual(state["active"], [g.peer[0][0]])
+            self.assertTrue(state["covered"] and state["can_return"])
+            self.assertTrue(any(o.get("index_disputed") and o["state"] == "lost"
+                                and o["clock"] == iso(START+1000) for o in g.events("observation")))
+            g.exit(9, 2000)
+            self.assertEqual(g.check(901999)["gap_since"], START+2000)
+            self.assertEqual(g.check(902000)["issued"], ["owner"])
+            self.assertEqual(g.check(1802000)["issued"], ["origin"])
+            self.assertEqual(len(g.sent), 2)
+
+    def test_disputed_task_cannot_be_settled_by_a_stale_active_row_but_dispatch_clocks_survive(self):
+        for field in ("completedAt", "capabilityRevokedAt"):
+            with self.subTest(field=field), coordinator(indexed=False) as g:
+                self.incomplete(g)
+                self.pending(g, g.check(1002))
+                g.task.update(g.linked)
+                if field == "completedAt":
+                    g.show["dispatch"]["status"] = "completed"
+                g.show["dispatch"][field] = iso(START+1000)
+                state = g.check(901000)
+                self.assertTrue(state["indeterminate"])
+                self.assertFalse(state["issued"] or state["active"] or state["missed"])
+                last = g.events("observation")[-1]
+                self.assertTrue(last["index_disputed"])
+                self.assertEqual(last["clock"], iso(START+1000))
+                self.assertNotIn("task_status", last)
+                g.task.update(status="completed", completed_at=iso(START+1001))
+                self.assertEqual(g.check(901001)["issued"], ["owner"])
+
+    def test_later_progress_cannot_revive_an_explicit_terminal_after_revocation(self):
+        for terminal in (None, "failed"):
+            with self.subTest(terminal=terminal), coordinator(indexed=False) as g:
+                self.incomplete(g, terminal or "dispatched")
+                g.show["dispatch"]["capabilityRevokedAt"] = iso(START+1000)
+                self.assertEqual(g.check(1002)["gap_since"], START+1000)
+                g.task.update(g.linked)
+                g.show["dispatch"]["capabilityRevokedAt"] = None
+                claim = frame(g.duty[1])
+                progress = g.record("assigned", 1004, until=START+2000000,
+                                    **{k: claim[k] for k in ("stage", "next", "session", "taskId", "dispatchId", "spec")})
+                state = g.check(1005, originals=[progress])
+                if terminal:
+                    self.pending(g, state)
+                    self.assertFalse(g.check(901000)["issued"])
+                else:
+                    self.assertEqual(state["active"], [progress[0]])
+                    self.assertTrue(state["can_return"])
+
+    def test_valid_bound_index_precedes_interrupt_or_wrong_worker_even_with_a_task_clock(self):
+        for fault in ("interrupt", "wrong-worker"):
+            with self.subTest(fault=fault), coordinator(indexed=False) as g:
+                self.incomplete(g)
+                g.task["completed_at"] = iso(START+1000)
+                if fault == "interrupt":
+                    with patch.object(goal.native, "exits", side_effect=KeyboardInterrupt), \
+                            self.assertRaises(KeyboardInterrupt):
+                        g.check(1002)
+                else:
+                    with patch.dict(g.show["dispatch"], taskId="task_other"):
+                        self.pending(g, g.check(1002))
+                first, = [o for o in g.events("observation") if "task_clock" in o]
+                self.assertEqual((first["task_status"], first["task_clock"]), ("completed", iso(START+1000)))
+                g.exit(8, 1003, "failed")
+                conflict = g.check(901003)
+                self.assertTrue(conflict["indeterminate"])
+                self.assertFalse(conflict["issued"] or conflict["missed"] or g.sent)
+                g.task.update(status="completed", completed_at=iso(START+1000))
+                self.assertEqual(g.check(901004)["issued"], ["owner"])
+
+    def test_impossible_task_clock_cannot_replace_an_earlier_terminal_or_forbid_correction(self):
+        for cleared in (False, True):
+            for tick in (-1, 1003):
+                for pinned in (False, True):
+                    with self.subTest(cleared=cleared, tick=tick, pinned=pinned), coordinator(indexed=False) as g:
+                        self.incomplete(g)
+                        if cleared:
+                            g.task.update(dispatch_id=None, assignee_handle=None)
+                        if pinned:
+                            self.pending(g, g.check(1001))
+                        g.task["completed_at"] = iso(START+tick)
+                        self.pending(g, g.check(1002))
+                        bad = g.events("observation")[-1]
+                        self.assertEqual(bad["reason"], "invalid-goal-exit")
+                        self.assertNotIn("task_status", bad)
+                        self.assertNotIn("clock", bad)
+                        g.task.update(status="failed", completed_at=iso(START+1001))
+                        g.show["dispatch"].update(status="completed", completedAt=iso(START+1000),
+                                                  capabilityRevokedAt=iso(START+1000))
+                        state = g.check(901000)
+                        if pinned:
+                            self.assertTrue(state["indeterminate"])
+                            self.assertFalse(g.sent or state["missed"] or state["active"])
+                            g.task["status"] = "completed"
+                            state = g.check(901001)
+                        self.assertEqual((state["issued"], state["gap_since"]), (["owner"], START+1000))
+                        self.assertEqual(len(g.sent), 1)
+
+    def test_task_clock_uses_the_task_list_witness_before_later_reads(self):
+        for case in ("whole-second", "companion", "same-second", "cleared", "precise", "future"):
+            with self.subTest(case=case), coordinator(indexed=False) as g:
+                self.incomplete(g)
+                self.pending(g, g.check(1002))
+                g.task["completed_at"] = iso(START+1001).split(".")[0] + "Z"
+                if case == "companion":
+                    g.show["dispatch"].update(status="completed", completedAt=iso(START+1600))
+                elif case == "same-second":
+                    g.show["dispatch"].update(status="completed", completedAt=g.task["completed_at"])
+                elif case == "cleared":
+                    g.task.update(dispatch_id=None, assignee_handle=None)
+                    g.show["dispatch"].update(status="completed", completedAt=iso(START+1000),
+                                              capabilityRevokedAt=iso(START+1000))
+                elif case == "precise":
+                    g.task["completed_at"] = iso(START+1001)[:-1] + "511Z"
+                elif case == "future":
+                    g.task["completed_at"] = iso(START+1201)
+                read = goal.native.exits
+
+                def later(*args):
+                    result = read(*args)
+                    g.now += 500
+                    return result
+
+                with patch.object(goal.native, "exits", side_effect=later):
+                    state = g.check(1200)
+                if case == "future":
+                    self.pending(g, state)
+                    self.assertEqual(g.check(2000)["gap_since"], START+1201)
+                    continue
+                expected = START + (1002 if case == "precise" else 1200)
+                end, = [o for o in g.events("observation") if o["state"] == "task-ended"]
+                self.assertEqual((end["at"], end["clock"]), (expected, g.task["completed_at"]))
+                cutoff = START+1000 if case == "cleared" else expected
+                self.assertEqual(state["gap_since"], cutoff)
+                self.assertEqual(g.check(2000)["gap_since"], cutoff)
+                self.assertFalse(g.check(cutoff-START+899999)["issued"])
+                self.assertEqual(g.check(cutoff-START+900000)["issued"], ["owner"])
+
     def test_dispatch_completion_requires_a_terminal_status_before_starting_either_clock(self):
         for status in ("dispatched", None, "unknown", "ready", "succeeded", [], "absent"):
             with self.subTest(status=status), coordinator(indexed=False) as g:
@@ -508,7 +741,72 @@ def task_read(f, status, at, kind="linked"):
             return f.observe(f.duty, at)
 
 
+def renewed_claim(f):
+    progress = f.claim(frame(f.scopes[0]), 700)
+    with patch.dict(f.task, status="dispatched", dispatch_id=f.d["id"], assignee_handle=f.handle), \
+            patch.dict(f.show["dispatch"], capabilityRevokedAt=None):
+        return progress, f.observe(progress, 750, until=2200000)
+
+
 class PendingTerminals(unittest.TestCase):
+    def test_pending_renewal_keeps_independent_work_and_releases_on_a_matching_end(self):
+        for limited in (False, True):
+            for initial in (False, True):
+                with self.subTest(limited=limited, initial=initial), \
+                        linkage.example(suffix=limited, other=True, completed=None, task_end=None, revoked=500) as f:
+                    loss = task_read(f, "completed", 850)
+                    progress, live = renewed_claim(f)
+                    if initial:
+                        f.extra.append(progress)
+                        f.others.append(live)
+                        with self.assertRaisesRegex(Blocked, "incomplete-goal-coverage"):
+                            linkage.start(f, loss, at=1000)
+                        continue
+                    linkage.start(f, at=400)
+                    f.g.check(1000, originals=[progress, f.evidence(live), f.evidence(loss)])
+                    if limited:
+                        f.segment.review(1100)
+                    state = f.g.check(1100)
+                    self.assertEqual(state["pending_coverage"], [progress[0]])
+                    self.assertEqual(state["active"], [f.extra[0][0]])
+                    self.assertTrue(state["indeterminate"])
+                    self.assertFalse(state["can_return"])
+                    f.task.update(completed_at=iso(START+800))
+                    f.g.check(1250, originals=[f.evidence(task_read(f, "completed", 1200))])
+                    if limited:
+                        f.segment.review(1300)
+                    recovered = f.g.check(1300)
+                    self.assertEqual(recovered["active"], [f.extra[0][0]])
+                    self.assertTrue(recovered["can_return"])
+                    self.assertFalse(recovered["indeterminate"] or f.g.sent)
+                    f.own_reads_only()
+
+    def test_revoked_task_outcome_blocks_only_stale_renewal_in_either_arrival_order(self):
+        for limited in (False, True):
+            for status in ("dispatched", "completed"):
+                for order in ("AB", "BA", "A B", "B A"):
+                    with self.subTest(limited=limited, status=status, order=order), \
+                            linkage.example(suffix=limited, completed=None, task_end=None, revoked=500) as f:
+                        loss = task_read(f, status, 600)
+                        progress, live = renewed_claim(f)
+                        groups = {"A": [f.evidence(loss)], "B": [progress, f.evidence(live)]}
+                        linkage.start(f, at=400)
+                        for i, batch in enumerate(order.split()):
+                            f.g.check(1000+i, originals=[row for letter in batch for row in groups[letter]])
+                        if limited:
+                            f.segment.review(1100)
+                        state = f.g.check(1100)
+                        if status == "dispatched":
+                            self.assertEqual(state["active"], [progress[0]])
+                            self.assertTrue(state["can_return"])
+                        else:
+                            self.assertEqual(state["pending_coverage"], [progress[0]])
+                            self.assertTrue(state["indeterminate"])
+                            self.assertFalse(state["active"] or state["can_return"] or state["missed"])
+                            self.assertFalse(f.g.check(901100)["issued"])
+                        self.assertFalse(f.g.sent)
+                        f.own_reads_only()
+
     def test_task_outcomes_are_not_deduplicated_as_dispatch_clocks(self):
         for limited in (False, True):
             for batches in ("AB", "BA", "A B", "B A", "A A", "B B"):

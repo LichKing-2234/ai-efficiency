@@ -113,7 +113,9 @@ def readings(observation, observed):
     results = []
     for state, clock in other.items():
         require(type(clock) is str, "invalid-goal-observation")
-        end = observed_end(clock, observed)
+        witness = primary.get("task_observed", observed) if state == "task-ended" else observed
+        require(type(witness) is int and witness <= observed, "invalid-goal-observation")
+        end = observed_end(clock, witness)
         require(end >= primary["started"], "invalid-goal-exit")
         row = dict(primary, state=state, clock=clock, at=end)
         if state == "lost":
@@ -233,13 +235,18 @@ def task_binding(c, a, task):
     return cleared
 
 
+def task_source(c, a, status, clock, *, dispatch=None, handle=None):
+    """Bind only the Task row. Its status can be known before either end clock."""
+    return fingerprint([c["run"], c["generation"], a["taskId"], a["spec"], dispatch, handle, status, clock])
+
+
 def index_source(c, a, status, clock):
     """Only the Task row, including both explicit nulls. No inferred Dispatch."""
     require(status in ("dispatched", "completed", "failed") and
             (clock is None or status != "dispatched"), "goal-link-unresolved")
     if clock is not None:
         raw_time(clock)
-    return fingerprint([c["run"], c["generation"], a["taskId"], a["spec"], None, None, status, clock])
+    return task_source(c, a, status, clock)
 
 
 def index_notice(c, a, task, observed):
@@ -258,7 +265,7 @@ def matches_index(notice, link):
 def task_terminal(obs):
     """Only compare explicit terminal Task values. Dispatch and process states are independent."""
     status = obs.get("task_status")
-    index = obs if obs["state"] == "unlinked" else obs.get("linkage")
+    index = obs if obs["state"] == "unlinked" else obs.get("linkage", obs.get("unlinked"))
     if "task_status" in obs:
         require(obs["state"] != "active" and status in ("completed", "failed")
                 and (index is None or status == index["status"]), "wrong-goal-projection")
@@ -301,14 +308,14 @@ def corroborate(c, a, task, show, dispatch):
 
 
 def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None, known_identity=None,
-            known_status=None, original=None, dispatch=None):
+            known_status=None, task_observed=None, original=None, dispatch=None):
     """Only an independently scoped, exact business Dispatch can occupy an interval."""
     c, a = ctx.config, assignment
     task, cleared = lookup(c, rows, a, known_handle=known_handle)
     task_clock = task.get("completed_at")
     terminal = task["status"] in ("completed", "failed")
-    disputed = terminal and known_status is not None and task["status"] != known_status
-    ended = bool(task_clock) and terminal and not disputed
+    disputed = known_status is not None and task["status"] != known_status
+    ended = task_clock is not None and terminal and not disputed
     if cleared:
         try:
             if original is None:
@@ -383,7 +390,8 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
             other["lost"] = revoked
         # A projection must distinguish an absent Task clock from one
         # which independently agrees with the Dispatch at this instant.
-        if completed and ended and (original is not None or task_clock != completed):
+        if completed and ended and (original is not None or task_clock != completed
+                                   or (task_observed is not None and task_observed < bounds(task_clock)[1])):
             other["task-ended"] = task_clock
         if other:
             proof["also"] = other
@@ -391,6 +399,10 @@ def inspect(ctx, rows, done, assignment, *, known_handle=None, known_start=None,
                     clock=clock, mail=(done or {}).get(done_key))
     if revoked:
         return dict(proof, state="lost", at=milliseconds(revoked), clock=revoked, reason="goal-capability-revoked")
+    if original is None and terminal and task_clock is None:
+        # A first observation can bind the worker while neither end clock
+        # is available. This is not a positive observation of work.
+        return dict(proof, state="unknown", reason="goal-exit-clock-unavailable")
     require(done_key not in (done or {}) and not task_clock and task["status"] == d["status"] == "dispatched",
             "goal-exit-clock-unavailable")
     require(done is not None, "native-read-unavailable")

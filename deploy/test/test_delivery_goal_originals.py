@@ -51,6 +51,166 @@ def unconfirmed(f, review, role="owner"):
 
 
 class OriginalReturn(unittest.TestCase):
+    def test_delegated_work_does_not_revive_a_terminal_task_on_a_later_live_display(self):
+        for mode in ("original", "receipt-test"):
+            with self.subTest(mode=mode), fixture(ports.Ports) as p:
+                p.delegate(mode)
+                g = p.g
+                initial = g.worker(8)
+                task, show = g.workers["ctx_8"]
+
+                def project(claim, ms):
+                    raw = goal.access.project(p.c, claim[1], task, show, START+ms, START+2500000)
+                    return p.evidence(raw, kind="observed", by=p.c["coordinator"], at=START+ms, ref=claim[0])
+
+                inputs = [initial, project(initial, 100)]
+                if mode == "receipt-test":
+                    with self.assertRaisesRegex(Blocked, "invalid-receipt-probe"):
+                        g.check(100, originals=inputs)
+                    self.assertFalse(g.events("facts") or g.sent)
+                    continue
+                self.assertTrue(g.check(100, originals=inputs)["covered"])
+                task["status"] = "completed"
+                # A linked Task without any cutoff cannot yield a positive projection.
+                with self.assertRaisesRegex(Blocked, "goal-exit-clock-unavailable"):
+                    project(initial, 101)
+                show["dispatch"]["capabilityRevokedAt"] = sample.iso(START+102)
+                self.assertEqual(g.check(103, originals=[project(initial, 103)])["gap_since"], START+102)
+                row = frame(initial[1])
+                claim = g.record("assigned", 105, **{k: row[k] for k in (
+                    "stage", "next", "session", "taskId", "dispatchId", "spec", "until")})
+                task["status"] = "dispatched"
+                show["dispatch"]["capabilityRevokedAt"] = None
+                g.check(106, originals=[claim, project(claim, 106)])
+                state = g.check(901000)
+                self.assertTrue(state["indeterminate"])
+                self.assertFalse(state["active"] or state["can_return"] or g.sent)
+                peer = g.worker(9, 901001)
+                task, show = g.workers["ctx_9"]
+                state = g.check(901002, originals=[peer, project(peer, 901002)])
+                self.assertEqual(state["active"], [peer[0]])
+                self.assertTrue(state["can_return"])
+
+    def test_explicit_custody_cannot_change_a_direct_clock_or_rewrite_either_level(self):
+        for cls in (routes.Routed, segment.Limited):
+            for stage in ("sent", "received", "handled", "closed", "both", "origin"):
+                with self.subTest(mode=cls, stage=stage), routed(cls) as (f, review):
+                    g = f.g
+                    review(900200, "owner")
+                    self.assertEqual(g.check(900200)["issued"], ["owner"])
+                    if stage != "sent":
+                        with f.as_role("owner"):
+                            f.read("owner")
+                            if stage != "received":
+                                f.watch().handle(f.rows["owner"]["id"])
+                    if stage in ("both", "origin"):
+                        review(1800200, "origin")
+                        self.assertEqual(g.check(1800200)["issued"], ["origin"])
+                    if stage == "closed":
+                        close = g.record("cancelled", 900201, target=f.c["target"])
+                        self.assertTrue(g.check(900201, originals=(close,))["closed"])
+                    events = {name: g.events(name) for name in ("issue", "receipt", "received", "handled")}
+                    pos = int(stage == "origin")
+                    attempt, receipt = events["issue"][pos], events["receipt"][pos]
+                    key, role = attempt["key"], attempt["level"]
+                    at, raw = receipt["observed"], f.results[role]
+                    self.assertEqual(receipt["via"], "send")
+                    cursor = f.watch().segment_status()["cursor"] if cls is segment.Limited else None
+                    g.now += 1
+                    path = f.record(attempt, raw, at=at+1)
+                    for _ in range(2):
+                        with self.assertRaisesRegex(Blocked, "conflicting-goal-receipt"):
+                            f.watch().recover(key)
+                    dispute, = g.events("unknown")
+                    self.assertEqual((dispute["key"], dispute["source"], dispute["observed"], dispute["custody"]),
+                                     (key, sha256(raw), at+1, sha256(path.read_bytes())))
+                    self.assertEqual(dispute["reason"], "conflicting-delivery")
+                    if cursor:
+                        self.assertNotEqual(cursor, f.watch().segment_status()["cursor"])
+                    f.record(attempt, raw, at=at)
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                    with f.as_role(role):
+                        if stage in ("handled", "closed", "both"):
+                            self.assertTrue(f.read(role)["duplicate"])
+                            self.assertTrue(f.watch().handle(receipt["message"])["duplicate"])
+                        else:
+                            with self.assertRaises(Blocked):
+                                f.read(role)
+                            with self.assertRaises(Blocked):
+                                f.watch().handle(receipt["message"])
+                    if stage != "closed":
+                        review(1800202, "origin" if len(g.sent) == 1 else None)
+                    state = g.check(1800202)
+                    self.assertEqual((state["unresolved"], state["notices"][key]["status"]), ([key], "unknown"))
+                    self.assertFalse(state["issued"])
+                    for other in events["receipt"]:
+                        if other["key"] != key:
+                            self.assertNotEqual(state["notices"][other["key"]]["status"], "unknown")
+                    self.assertEqual(g.events("unknown"), [dispute])
+                    self.assertEqual(len(g.sent), len(events["issue"]))
+                    self.assertNotIn("request-show", f.calls)
+                    self.assertEqual({name: g.events(name) for name in events}, events)
+
+    def test_direct_success_has_no_required_attachment_and_does_not_search_for_one(self):
+        for cls in (routes.Routed, segment.Limited):
+            with self.subTest(mode=cls), routed(cls) as (f, review):
+                g = f.g
+                review(900200, "owner")
+                g.check(900200)
+                attempt, = g.events("issue")
+                key, raw, at = attempt["key"], f.results["owner"], g.now
+                g.now += 2
+                self.assertTrue(f.watch().recover(key)["duplicate"])
+                for changes in (dict(anchor=sample.sha("else")), dict(attempt=sample.sha("else")),
+                                dict(proof=sample.sha("absent")), dict(returncode=1), dict(at=g.now+1)):
+                    f.record(attempt, raw, **dict({"at": at+1}, **changes))
+                    with self.assertRaises(Blocked):
+                        f.watch().recover(key)
+                f.record(attempt, b" " + raw, at=at+1)
+                with self.assertRaises(Blocked):
+                    f.watch().recover(key)
+                f.record(attempt, raw, at=at)
+                self.assertTrue(f.watch().recover(key)["duplicate"])
+                # No implicit search by the recipient, ordinary check or next send.
+                f.record(attempt, raw, at=at+1)
+                with patch.object(route, "external", wraps=route.external) as read:
+                    with f.as_role("owner"):
+                        f.read("owner")
+                        f.watch().handle(f.rows["owner"]["id"])
+                    review(1800200, "origin")
+                    state = g.check(1800200)
+                    self.assertEqual((state["unresolved"], state["issued"]), ([], ["origin"]))
+                    self.assertFalse(any(call.args[1].startswith("goal-return-") for call in read.call_args_list))
+                self.assertFalse(g.events("unknown"))
+                self.assertEqual(len(g.sent), 2)
+
+    def test_legacy_direct_receipt_pins_bytes_and_clock_and_still_needs_current_authority(self):
+        with routed(routes.Routed) as (f, review):
+            g = f.g
+            f.after = lambda: setattr(g, "now", g.now + 2)
+            with patch.object(goal, "pin_return", return_value=True):
+                g.check(900200)
+            self.assertFalse(g.events("return-seen"))
+            attempt, = g.events("issue")
+            receipt, = g.events("receipt")
+            key = attempt["key"]
+            f.record(attempt, f.results["owner"], at=receipt["observed"]-1)
+            f.publish(900203, START+900204)
+            g.now = START+900204
+            with patch.object(route, "external", wraps=route.external) as read:
+                with self.assertRaises(Blocked):
+                    f.watch().recover(key)
+                self.assertFalse(any(call.args[1].startswith("goal-return-") for call in read.call_args_list))
+            self.assertFalse(g.events("unknown"))
+            g.now += 1
+            f.publish(900205, f.until)
+            with self.assertRaisesRegex(Blocked, "conflicting-goal-receipt"):
+                f.watch().recover(key)
+            self.assertEqual(g.events("unknown")[-1]["observed"], receipt["observed"]-1)
+            self.assertEqual(g.check(1800200)["unresolved"], [key])
+            self.assertEqual(len(g.sent), 1)
+
     def test_same_stdout_different_original_millisecond_survives_reopen_on_both_levels(self):
         for cls in (routes.Routed, segment.Limited):
             for role in ("owner", "origin"):

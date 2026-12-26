@@ -2,7 +2,7 @@
 import re
 from collections import Counter
 
-from . import goal_access, goal_coverage, goal_direct, goal_route
+from . import goal_access, goal_coverage, goal_direct, goal_native as native, goal_route
 from .common import digest, fields, identifier, require
 from .peers import check_dispatch, session, worker_time
 
@@ -425,11 +425,28 @@ def snapshot(c, facts, ends, verified, at):
     return dict(active=active, waiting=waiting, covered=covered, plan=plan)
 
 
+def pending_terminals(facts, observations, at, ends=None):
+    """A withdrawal can carry a Task outcome without a permanent end clock."""
+    terminal = {dispatch_key(facts[o["ref"]]) for o in observations
+                if lost(o) and o["at"] <= at and native.task_terminal(o)}
+    if not terminal:
+        return []
+    if ends is None:
+        ends, _, _ = windows(facts, observations)
+    # Earlier claims retain their actual cutoffs. A still open claim on
+    # this same Dispatch cannot establish new work from a stale live row.
+    return [ref for ref, row in facts.items() if row["kind"] == "assigned"
+            and dispatch_key(row) in terminal and row["at"] <= at < ends[ref]]
+
+
 def replay(c, facts, observations, now):
     ends, verified, uncertain = windows(facts, observations)
     # The foreground check can cross a deadline after its last read.
     # Losing freshness withdraws current credit, not evidence of past work.
+    pending = []
     if "supervision" in c:
+        pending = pending_terminals(facts, observations, now, ends)
+        uncertain.update(pending)
         uncertain.update(ref for ref, obs in goal_coverage.active_readings(observations).items()
                          if obs["fresh_until"] <= now < ends[ref])
     # Group simultaneous transitions before deciding whether a gap exists.
@@ -453,6 +470,8 @@ def replay(c, facts, observations, now):
             gap = at
     possible = state["covered"]
     state = snapshot(c, facts, ends, verified - uncertain, now)
+    if pending and "handover" in c:
+        state["pending_coverage"] = sorted(pending)
     state["unverified"] = sorted(ref for ref in uncertain if now < ends[ref])
     state["indeterminate"] = possible and not state["covered"]
     state["gap_since"] = gap

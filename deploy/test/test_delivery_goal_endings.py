@@ -422,6 +422,11 @@ class Endings(unittest.TestCase):
         self.assertFalse(g.sent)
 
     def test_one_native_read_survives_interruption_after_first_observation_write(self):
+        for phase in ("index", "worker"):
+            with self.subTest(phase=phase):
+                self.interrupt_read(phase)
+
+    def interrupt_read(self, phase):
         g = sample.Continuity()
         g.setUp()
         self.addCleanup(g.doCleanups)
@@ -431,15 +436,27 @@ class Endings(unittest.TestCase):
 
         def interrupt(log, action, data, **kwargs):
             append(log, action, data, **kwargs)
-            if action == "observation":
+            # Interrupt after the first write of each native read, even
+            # if the worker were to lose one of its companion clocks.
+            if action == "observation" and (phase == "index" or "task_clock" not in data):
                 raise InterruptedError
 
         with patch.object(goal, "append", side_effect=interrupt), self.assertRaises(InterruptedError):
             g.check(601)
+        if phase == "index":
+            pin = g.events("observation")[-1]
+            self.assertEqual((pin["state"], pin["task_status"], pin["task_clock"], pin["at"]),
+                             ("unknown", "failed", iso(START + 600), START + 601))
+            with patch.object(goal.native, "tasks", side_effect=OSError):
+                pending = g.check(602)
+            self.assertTrue(pending["indeterminate"])
+            self.assertIsNone(pending["gap_since"])
+            self.assertEqual(g.check(603)["gap_since"], START + EARLY)
+            return
         with patch.object(goal.native, "tasks", side_effect=OSError):
             self.assertEqual(g.check(602)["gap_since"], START + EARLY)
         self.assertEqual({(o["state"], o["at"] - START) for o in g.events("observation")},
-                         {("active", 0), ("lost", EARLY), ("exited", 500), ("task-ended", 600)})
+                         {("active", 0), ("unknown", 601), ("lost", EARLY), ("exited", 500), ("task-ended", 600)})
         with self.assertRaisesRegex(Blocked, "closed-goal-dispatch"):
             g.check(603, originals=[g.worker(8, 603)])
         g.assert_deadlines(EARLY)

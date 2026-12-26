@@ -270,8 +270,8 @@ def checked_timeline(c, records, observations, at, disputes=(), pending_links=()
         ends = facts.dispatch_ends(records, observations)
         missing = [k for k in missing if not (end := ends.get(facts.dispatch_key(records[k])))
                    or records[k]["at"] < end["at"]]
-    if pending_links:
-        missing = sorted(set(missing).union(pending_links))
+    if pending_links or ("handover" in c and "pending_coverage" in state):
+        missing = sorted(set(missing).union(pending_links, state.get("pending_coverage", ())))
     if missing:
         # Never invent an end from an expired read. Keep the independently
         # known prefix and defer accounting from the first unresolved duty.
@@ -351,17 +351,46 @@ def closing_observations(ctx, log, records, closed_at):
     return sorted(seen, key=lambda o: (o["at"], o["state"] != "active"))
 
 
+def linked_task_guard(c, claim, task, binding, known, disputed, observed):
+    """Pin a Task on a proven binding before reading the inbox or worker."""
+    status, clock = task["status"], task.get("completed_at")
+    if status == "dispatched":
+        return
+    source = native.task_source(c, claim, status, clock, dispatch=task["dispatch_id"],
+                                handle=task["assignee_handle"])
+    if known and known != status:
+        require(binding, "conflicting-goal-task-status")
+        if source != disputed:
+            return dict(reason="conflicting-goal-task-status", disputed_task=source)
+        return
+    if clock is not None:
+        native.observed_end(clock, observed)
+        if binding and "dispatch_clock" in binding:
+            native.check_end(binding["dispatch_clock"], clock)
+    if known or not binding:
+        return
+    if clock is None:
+        return dict(reason="goal-exit-clock-unavailable", task_status=status, source=source)
+    if "dispatch_clock" in binding:
+        # This index alone does not corroborate a contradictory worker.
+        return dict(reason="goal-task-unresolved", task_status=status, task_clock=clock, source=source)
+
+
 def coordinator_indexes(ctx, log, claims, seen, bindings, finished):
-    """Pin cleared indexes before the next fallible native call. No caller-supplied witnesses."""
+    """Retain independently bound Task facts before the next fallible native call."""
     observed = [o for o in seen if o["ref"] in claims]
     pending = source_reviews(claims, observed)
-    statuses = {}
+    statuses, disputed = {}, {}
     for obs in observed:
-        bind_terminal(statuses, facts.dispatch_key(claims[obs["ref"]]), native.task_terminal(obs))
+        key = facts.dispatch_key(claims[obs["ref"]])
+        bind_terminal(statuses, key, native.task_terminal(obs))
+        if "disputed_task" in obs or "disputed_index" in obs:
+            disputed[key] = obs.get("disputed_task") or obs["disputed_index"]
     try:
         rows = native.tasks(ctx)
     except READ_ERRORS as error:
         rows = error if isinstance(error, Blocked) else Blocked("goal-task-list-unavailable")
+    indexed_at = now_ms()
     indexes = {}
     for ref, claim in claims.items():
         key = facts.dispatch_key(claim)
@@ -378,26 +407,33 @@ def coordinator_indexes(ctx, log, claims, seen, bindings, finished):
                 raise rows
             task, cleared = native.lookup(ctx.config, rows, claim, known_handle=bindings.get(key, {}).get("handle"))
             require(cleared or not (prior or "disputed_index" in pending.get(key, {})), "goal-link-unresolved")
-            if key in statuses and task["status"] != statuses[key]:
-                if cleared:
-                    # Retain the fact of reclamation, never the conflicting
-                    # Task value as an established status or exit clock.
-                    index = native.index_notice(ctx.config, claim, task, now_ms())["source"]
-                    if not prior and index != pending.get(key, {}).get("disputed_index"):
-                        guard = dict(reason="conflicting-goal-task-status", disputed_index=index)
-                    raise Blocked("conflicting-goal-task-status")
-                if task["status"] == "dispatched":
-                    require(key not in pending, "conflicting-goal-task-status")
-                else:
-                    require(key in bindings, "conflicting-goal-task-status")
-                    if key not in pending:
-                        guard = dict(reason="conflicting-goal-task-status")
+            previous = disputed.get(key) if key in pending else None
             if cleared:
-                notice = native.index_notice(ctx.config, claim, task, now_ms())
+                try:
+                    notice = native.index_notice(ctx.config, claim, task, indexed_at)
+                    start = bindings.get(key, {}).get("dispatch_clock")
+                    if start and notice["task_clock"] is not None:
+                        native.check_end(start, notice["task_clock"])
+                except Blocked as error:
+                    # The two cleared links still require a fresh corroborated
+                    # index. A bad clock cannot pin a fictitious time forever.
+                    source = native.task_source(ctx.config, claim, task["status"], task["completed_at"])
+                    if source != previous:
+                        guard = dict(reason=error.reason, disputed_index=source)
+                    raise
+                if key in statuses and notice["status"] != statuses[key]:
+                    # Keep the conflicting source separate from both a pending
+                    # cleared row and the Task value the ledger has accepted.
+                    if notice["source"] != previous:
+                        guard = dict(reason="conflicting-goal-task-status", disputed_index=notice["source"])
+                    raise Blocked("conflicting-goal-task-status")
                 require(not prior or native.matches_index(
                     prior, dict(index=notice["source"], status=notice["status"])), "goal-link-unresolved")
                 if notice != prior:
                     guard = dict(reason="goal-link-unresolved", unlinked=notice)
+            else:
+                guard = linked_task_guard(ctx.config, claim, task, bindings.get(key),
+                                          statuses.get(key), previous, indexed_at)
             indexes[key] = task
         except READ_ERRORS as error:
             reason = error.reason if isinstance(error, Blocked) else "wrong-goal-task"
@@ -405,17 +441,18 @@ def coordinator_indexes(ctx, log, claims, seen, bindings, finished):
             if not guard and reason in SOURCE_CONFLICTS and key not in pending:
                 guard = dict(reason=reason)
         if guard:
-            guard.update(ref=ref, state="unknown", at=now_ms())
+            guard.update(ref=ref, state="unknown", at=indexed_at)
             append(log, "observation", guard)
             seen.append(guard)
-    return indexes, pending, statuses
+    return indexes, pending, statuses, indexed_at
 
 
 def record_native(log, seen, prev, snapshot, readings, observed, recheck):
     """Keep the actual read. A previously known end is a cutoff, not a new witness."""
     current = readings[-1]
     if current["state"] == "unknown":
-        if prev and prev["state"] == "unknown" and prev["reason"] == current["reason"]:
+        if (prev and prev["state"] == "unknown" and prev["reason"] == current["reason"]
+                and ("task_status" not in current or prev.get("task_status") == current["task_status"])):
             return
         if prev and (prev["state"] in facts.ENDED or facts.lost(prev)) and current["reason"] not in SOURCE_CONFLICTS:
             return  # Mere transport failure cannot contradict an established end.
@@ -499,7 +536,7 @@ def refresh(ctx, log, records, listener_error):
     bindings = {facts.dispatch_key(records[o["ref"]]): o for o in seen if "identity" in o and "handle" in o}
     done = None
     if not delegated:
-        indexes, recheck, statuses = coordinator_indexes(ctx, log, claims, seen, bindings, finished)
+        indexes, recheck, statuses, indexed_at = coordinator_indexes(ctx, log, claims, seen, bindings, finished)
         last = {o["ref"]: o for o in seen}
         try:
             done = native.exits(ctx, claims.values())
@@ -526,9 +563,13 @@ def refresh(ctx, log, records, listener_error):
                     raise task
                 if dispatch not in current_tasks:
                     try:
+                        # A live-looking Task cannot settle a pending terminal value.
+                        # Its Dispatch may still independently supply a cutoff.
+                        compare = task["status"] != "dispatched" or dispatch in recheck
                         current_tasks[dispatch] = native.inspect(
                             ctx, [task], done, row, known_handle=prior.get("handle"),
-                            known_start=prior.get("dispatch_clock"), known_status=statuses.get(dispatch),
+                            known_start=prior.get("dispatch_clock"), task_observed=indexed_at,
+                            known_status=statuses.get(dispatch) if compare else None,
                             known_identity=None if dispatch in finished else prior.get("identity"))
                     except READ_ERRORS as error:
                         current_tasks[dispatch] = error
@@ -544,10 +585,19 @@ def refresh(ctx, log, records, listener_error):
                 if current["state"] == "active":
                     if dispatch in finished:
                         continue  # A stale live display cannot contradict a permanent exit.
+                    require(dispatch not in statuses, "conflicting-goal-task-status")
                     verify_proof(ctx, row)
                     current["at"] = row["at"]
+                elif current["state"] == "unknown":
+                    current["at"] = observed
                 else:
-                    current["at"] = native.observed_end(current["clock"], observed)
+                    witness = indexed_at if current["state"] == "task-ended" else observed
+                    current["at"] = native.observed_end(current["clock"], witness)
+                    # A later worker read cannot widen the Task's whole-second
+                    # witness. Preserve that bound when replaying a combined row.
+                    companion = current.get("also", {}).get("task-ended")
+                    if companion and native.observed_end(companion, indexed_at) < native.observed_end(companion, observed):
+                        current["task_observed"] = indexed_at
                 readings = native.readings(current, observed)
             for obs in readings:
                 if "identity" in obs:
@@ -873,8 +923,8 @@ class Goal:
                 require("route" not in data or cutoff < data["route"]["until"], "expired-goal-route")
                 require(m["at"] <= cutoff < m["until"], "expired-goal-handover")
                 transfer.coverage(records, sources, m["at"], cutoff)
-                require(not coverage.pending(records, readings, cutoff, all_assignments=limited),
-                        "incomplete-goal-coverage")
+                require(not coverage.pending(records, readings, cutoff, all_assignments=limited)
+                        and not facts.pending_terminals(records, readings, cutoff), "incomplete-goal-coverage")
                 append(log, "handover", data, at=cutoff)
                 self._entry = log.events[-1]
             else:
@@ -1652,7 +1702,25 @@ class Goal:
             attempt, submitted, known = self.send_history(log, key)
             prior = [r for r in history(log, "receipt") if r["key"] == key]
             if prior:
-                return dict(self.checked_receipt(log, prior[0], observer=True), duplicate=True)
+                require(len(prior) == 1, "conflicting-goal-receipt")
+                receipt = prior[0]
+                self.check_request_access(log, attempt)
+                if receipt["via"] == "send":
+                    # Only an explicit recovery presents another sender record.
+                    # Ordinary replay and recipients need no such attachment.
+                    external = routing.external(self, "goal-return-" + key[7:], optional=True)
+                    if external is not None:
+                        record = frame(external)
+                        # The direct receipt itself pins the full bytes and clock
+                        # even on a ledger which predates return-seen.
+                        bound = [*known, receipt]
+                        raw = routing.return_source(self, attempt, record, submitted, now_ms, verify_proof, bound)
+                        if record["at"] != receipt["observed"]:
+                            self.keep_comparison(log, attempt, bound, record, raw)
+                            raise Blocked("conflicting-goal-receipt")
+                current = self.checked_receipt(log, receipt, observer=True)
+                self.check_request_access(log, attempt)
+                return dict(current, duplicate=True)
             require(key not in accounted(log), "wrong-goal-attempt")
             require(not any(r.get("reason") in ("conflicting-identifiers", "reused-message") for r in known),
                     "conflicting-goal-receipt")

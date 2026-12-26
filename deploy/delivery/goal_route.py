@@ -100,11 +100,13 @@ def lease(c, owner, origin, *, at, until, permission):
         anchor=sha256(wire(c)), at=at, until=until, permission=permission, **pair))
 
 
-def external(ctx, name):
+def external(ctx, name, *, optional=False):
     require(directory(ctx.root.parent) == ctx.config["handover"]["registry"], "wrong-goal-holder")
     try:
         return raw_file(ctx.root.parent / name)
-    except OSError:
+    except OSError as error:
+        if optional and isinstance(error, FileNotFoundError):
+            return None
         raise Blocked("missing-goal-route-proof") from None
 
 
