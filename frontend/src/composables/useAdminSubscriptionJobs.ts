@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
-import { getAdminUserSubscriptionJob, getLatestAdminUserSubscriptionJob } from '@/api/adminUsers'
-import type { AdminSubscriptionJob } from '@/types'
+import { getAdminUserSubscriptionJob, getLatestAdminUserSubscriptionJob, startAdminUserSubscriptionJob } from '@/api/adminUsers'
+import type { AdminManageSubscriptionsRequest, AdminSubscriptionJob } from '@/types'
 import { useSubscriptionLabels } from './useSubscriptionLabels'
 
 function active(job: AdminSubscriptionJob | null) {
@@ -13,12 +13,13 @@ export function useAdminSubscriptionJobs() {
   const job = shallowRef<AdminSubscriptionJob | null>(null)
   const expanded = ref(false)
   const checking = ref(false)
+  const submitting = ref(false)
   const readError = ref('')
   const uncertain = ref(false)
   const latestChecked = ref(false)
   const notify = ref(false)
   const running = computed(() => active(job.value))
-  const locked = computed(() => running.value || checking.value || uncertain.value)
+  const locked = computed(() => submitting.value || running.value || checking.value || uncertain.value)
   const problem = computed(() => {
     if (!uncertain.value) return readError.value
     const noTask = latestChecked.value && !job.value
@@ -58,8 +59,28 @@ export function useAdminSubscriptionJobs() {
     job.value = null
   }
 
+  // A change to the list URL can unmount the review before the POST returns.
+  // Keep the lock and the receipt with the page that owns the job.
+  async function submitReviewed(request: AdminManageSubscriptionsRequest, revision: string) {
+    if (locked.value || disposed) return
+    submitting.value = true
+    try {
+      const { data } = await startAdminUserSubscriptionJob({ ...request, reviewed_revision: revision })
+      if (disposed) return
+      if (data.data?.id) acceptJob(data.data)
+      else lostResponse()
+    } catch (err: any) {
+      if (disposed) return
+      const status = err.response?.status
+      if (status && status !== 408 && status < 500) throw err
+      lostResponse()
+    } finally {
+      submitting.value = false
+    }
+  }
+
   async function checkProgress(initial = false) {
-    if (checking.value || disposed) return
+    if (checking.value || submitting.value || disposed) return
     checking.value = true
     const id = uncertain.value && !running.value ? undefined : job.value?.id
     if (uncertain.value) latestChecked.value = false
@@ -91,6 +112,6 @@ export function useAdminSubscriptionJobs() {
   })
   return {
     job, expanded, checking, problem, notify, running, locked, uncertain, canResume,
-    acceptJob, lostResponse, checkProgress, resumeEditing,
+    submitting, submitReviewed, checkProgress, resumeEditing,
   }
 }
