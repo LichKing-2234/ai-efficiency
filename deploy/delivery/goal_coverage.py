@@ -1,5 +1,6 @@
 """Read-only foreign work and closed historical waits under original custody."""
 import re
+from bisect import bisect_left
 from types import SimpleNamespace
 
 from . import goal_native as native
@@ -214,6 +215,38 @@ def binding(scope, row):
     return scope["run"], scope["generation"], row["dispatchId"]
 
 
+def dispatch_key(row):
+    # A pinned foreign scope uniquely binds Run, generation and Dispatch.
+    if "coverage" in row:
+        return row["coverage"], row["dispatchId"]
+    return row.get("dispatchId")
+
+
+def release_times(records, through=None):
+    """Resolve original releases after scope and assignment checks, independent of delivery order."""
+    released, losses = {}, {}
+    for row in records.values():
+        if row["kind"] != "released" or (through is not None and row["at"] > through):
+            continue
+        ref, at = row["ref"], row["at"]
+        released[ref] = min(released.get(ref, at), at)
+        claim = records.get(ref)
+        if row["reason"] == "lost" and claim and claim["kind"] in ("assigned", "wait"):
+            losses.setdefault(dispatch_key(claim), []).append(at)
+    if not losses:
+        return released
+    for times in losses.values():
+        times.sort()
+    for ref, claim in records.items():
+        times = losses.get(dispatch_key(claim))
+        if times:
+            # Later recovery starts a new lease. An equal start has no duration.
+            i = bisect_left(times, claim["at"])
+            if i < len(times):
+                released[ref] = min(released.get(ref, times[i]), times[i])
+    return released
+
+
 def linked_ends(records, scopes, sources, workers, bind):
     """Correlate only the same native Dispatch, never a stage or an open issue."""
     duties, owners, starts, links = {}, {}, {}, []
@@ -278,15 +311,12 @@ def pending(records, observations, at, *, all_assignments=False):
     if not claims:
         return []
     confirmed, fresh, ended, losses = set(), {}, set(), {}
-    releases = {}
-    for row in records.values():
-        if row["kind"] == "released" and row["at"] <= at:
-            releases[row["ref"]] = min(row["at"], releases.get(row["ref"], at))
+    releases = release_times(records, at)
     for obs in observations:
         ref = obs["ref"]
         if ref not in claims:
             continue
-        key = claims[ref].get("coverage", claims[ref]["dispatchId"])
+        key = dispatch_key(claims[ref])
         if obs["state"] in ("exited", "task-ended"):
             confirmed.add(ref)
             ended.add(key)
@@ -296,6 +326,6 @@ def pending(records, observations, at, *, all_assignments=False):
         elif obs["state"] == "lost" and obs.get("reason") == "goal-capability-revoked":
             losses[key] = max(losses.get(key, 0), obs["at"])
     return sorted(ref for ref, row in claims.items() if ref not in confirmed or (
-        ref not in releases and row.get("coverage", row["dispatchId"]) not in ended
-        and row["at"] > losses.get(row.get("coverage", row["dispatchId"]), 0)
+        ref not in releases and dispatch_key(row) not in ended
+        and row["at"] > losses.get(dispatch_key(row), 0)
         and at >= min(row["until"], fresh[ref]["fresh_until"])))

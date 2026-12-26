@@ -4,6 +4,7 @@ from collections import Counter
 
 from . import goal_access, goal_coverage, goal_direct, goal_native as native, goal_route
 from .common import digest, fields, identifier, require
+from .goal_coverage import dispatch_key
 from .peers import check_dispatch, session, worker_time
 
 WORK = {"assigned", "wait"}
@@ -177,13 +178,6 @@ def validate(c, row, now):
         require(row["target"] == c["target"], "wrong-goal-result")
 
 
-def dispatch_key(row):
-    # A pinned foreign scope uniquely binds Run, generation and Dispatch.
-    if "coverage" in row:
-        return row["coverage"], row["dispatchId"]
-    return row.get("dispatchId")
-
-
 def closure(records):
     """The same effective time and original break ties on admission and replay."""
     return min(((r["at"], key) for key, r in records.items() if r["kind"] in CLOSED), default=(None, None))
@@ -337,8 +331,9 @@ def progress_conflicts(records, sources):
 
 def windows(facts, observations):
     """Half-open intervals. Loss closes a lease. Only fresh scoped evidence can renew one."""
-    ends, verified, losses = {}, set(), {}
     closing, _ = closure(facts)
+    ends = goal_coverage.release_times(facts, closing)
+    verified, losses = set(), {}
     # A verified start may arrive after the first read. A claim predating
     # that start cannot cover time or withdraw a later, valid assignment.
     starts = {dispatch_key(facts[o["ref"]]): o["started"] for o in observations
@@ -348,18 +343,10 @@ def windows(facts, observations):
             verified.add(ref)
         if row["kind"] == "historical-wait":
             ends[ref] = min(ends.get(ref, row["woke_at"]), row["woke_at"])
-        if row["kind"] == "released" and not after_close(row, closing):
-            # A late close can follow an already journaled release. Keep the
-            # original bytes, but never grant earlier credit from a later exit.
-            old = row["ref"]
-            ends[old] = min(ends.get(old, row["at"]), row["at"])
-            claim = facts.get(old, {})
-            if claim.get("kind") in WORK and row["reason"] == "lost":
-                losses.setdefault(dispatch_key(claim), []).append(row["at"])
-            if claim.get("kind") == "direct":
-                # Ingestion verifies both the independently scoped process
-                # observation and its matching native wait result.
-                verified.add(old)
+        if row["kind"] == "direct" and ref in ends:
+            # Only a release effective by closure carries the verified
+            # process observation and its matching native wait result.
+            verified.add(ref)
     exited, uncertain = dispatch_ends(facts, observations), set()
     for obs in observations:
         ref = obs["ref"]

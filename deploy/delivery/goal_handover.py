@@ -195,7 +195,12 @@ def entries(root, originals, observations):
 def coverage(records, sources, at, cutoff):
     """Every live claim needs its own fresh, affirmative observation."""
     require(all(row["at"] <= at for row in records.values()), "post-batch-goal-event")
-    released = {r["ref"] for r in records.values() if r["kind"] == "released"}
+    # A sibling can already have established a Dispatch-wide cutoff.
+    # Its evidence never replaces this registration's own observation.
+    closing, _ = facts.closure(records)
+    history = [dict(o, ref=ref) for ref, values in sources.items() for o in values
+               if closing is None or facts.reading_at(o) <= closing]
+    ends, _, _ = facts.windows(records, history)
     for ref, row in records.items():
         if row["kind"] in ("released", "wait", "decision", "holder-wait"):
             require(row.get("ref", row.get("blocker")) in records, "incomplete-goal-batch")
@@ -203,7 +208,7 @@ def coverage(records, sources, at, cutoff):
             continue
         readings = sources.get(ref, [])
         require(readings, "incomplete-goal-batch")
-        if ref not in released and row["until"] > cutoff and all(o["state"] == "active" for o in readings):
+        if ends[ref] > cutoff and all(o["state"] == "active" for o in readings):
             require(max(readings, key=recency)["fresh_until"] > cutoff, "stale-goal-batch")
 
 
