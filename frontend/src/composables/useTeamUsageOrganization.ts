@@ -59,5 +59,6 @@ export function useTeamUsageOrganization(onError?: (error: unknown) => void) {
     loadMoreDepartments: browser.loadMoreDepartments,
     loadMoreMembers: browser.loadMoreMembers,
     retryBranch: browser.retryBranch,
+    refreshBranch: browser.refreshBranch,
   }
 }

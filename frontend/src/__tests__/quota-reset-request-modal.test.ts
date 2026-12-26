@@ -72,7 +72,7 @@ describe('QuotaResetRequestModal', () => {
     expect(wrapper.emitted('submit')).toBeUndefined()
   })
 
-  it('keeps a reason typed before choosing and comparing limited groups', async () => {
+  it('assigns a prefilled reason to the first limited group and keeps later drafts separate', async () => {
     const wrapper = await mountModal()
     const draft = '  More quota for an integration build  '
     await wrapper.get('textarea').setValue(draft)
@@ -83,9 +83,16 @@ describe('QuotaResetRequestModal', () => {
     expect(wrapper.text()).not.toContain('Access group is required')
     expect(wrapper.get('textarea').element.value).toBe(draft)
     await selectGroup(wrapper, '43')
+    expect(wrapper.get('textarea').element.value).toBe('')
+    await wrapper.get('textarea').setValue('  Beta only  ')
+    await wrapper.get('[data-testid="quota-reset-return-42"]').trigger('click')
     expect(wrapper.get('textarea').element.value).toBe(draft)
+    expect(wrapper.get('[data-testid="quota-reset-submit"]').text()).toContain('Group Alpha')
+    await selectGroup(wrapper, '43')
+    expect(wrapper.get('textarea').element.value).toBe('  Beta only  ')
+    expect(wrapper.get('[data-testid="quota-reset-submit"]').text()).toContain('Group Beta')
     await wrapper.get('[data-testid="quota-reset-submit"]').trigger('click')
-    expect(wrapper.emitted('submit')).toEqual([[{ group_id: '43', reason: draft.trim() }]])
+    expect(wrapper.emitted('submit')).toEqual([[{ group_id: '43', reason: 'Beta only' }]])
   })
 
   it('discards a prefilled draft when the first choice is an unlimited group', async () => {
@@ -209,6 +216,10 @@ describe('QuotaResetRequestModal', () => {
     expect(wrapper.get('[data-testid="quota-reset-submit"]').attributes('disabled')).toBeDefined()
     await wrapper.get('[data-testid="quota-reset-submit"]').trigger('click')
     expect(wrapper.emitted('submit')).toBeUndefined()
+    await selectGroup(wrapper, '42')
+    expect(wrapper.get('textarea').element.value).toBe('Only for the first group')
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true })
     await selectGroup(wrapper, '42')
     expect(wrapper.get('textarea').element.value).toBe('')
   })

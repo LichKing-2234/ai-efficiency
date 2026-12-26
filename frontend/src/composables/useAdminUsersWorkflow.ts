@@ -33,7 +33,6 @@ export interface AdminUsersWorkflowOptions {
   loadDepartmentChildren: (params: AdminDepartmentChildrenParams) => Promise<AdminDepartmentChildrenResponse>
   userLoadError: (error: unknown) => string
   departmentLoadError: (error: unknown) => string
-  onTargetContextChange?: () => void
 }
 
 export interface LoadedAdminDepartmentPage {
@@ -297,6 +296,9 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     page: positivePage(options.route.query.page),
     page_size: fullPageSize(options.route.query.page_size),
   })
+  const loadedFilter = ref('')
+  const filterKey = computed(() => JSON.stringify(buildBulkTarget('current_filter').filters))
+  const filteredCount = computed(() => !loading.value && !error.value && loadedFilter.value === filterKey.value ? total.value : null)
   const selectedUserIdList = computed(() => Array.from(selectedUserIds.value))
   const selectedCount = computed(() => selectedUserIdList.value.length)
   const allVisibleSelected = computed(() => rows.value.length > 0 && rows.value.every((row) => selectedUserIds.value.has(row.id)))
@@ -347,6 +349,7 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
       if (generation !== userRequestGeneration) return undefined
       rows.value = data.items ?? []
       total.value = data.total ?? 0
+      loadedFilter.value = filterKey.value
       filters.page = data.page ?? filters.page
       filters.page_size = data.page_size ?? filters.page_size
       syncQuery(pushHistory)
@@ -380,7 +383,6 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     filters.department_id = value
     filters.page = 1
     userRequestGeneration += 1
-    options.onTargetContextChange?.()
   }
 
   function setAccessStatusFilter(value: string) {
@@ -388,7 +390,6 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     filters.access_status = value
     filters.page = 1
     userRequestGeneration += 1
-    options.onTargetContextChange?.()
   }
 
   async function applySearch() {
@@ -590,7 +591,6 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     filters.department_id = department.external_id
     filters.page = 1
     userRequestGeneration += 1
-    options.onTargetContextChange?.()
     await loadUsers(false, true)
   }
 
@@ -617,7 +617,6 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     if (checked) next.add(userID)
     else next.delete(userID)
     selectedUserIds.value = next
-    options.onTargetContextChange?.()
   }
 
   function setAllVisibleSelected(checked: boolean) {
@@ -627,7 +626,6 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
       else next.delete(row.id)
     }
     selectedUserIds.value = next
-    options.onTargetContextChange?.()
   }
 
   function buildBulkTarget(scope: 'selected' | 'current_filter' | 'all_mapped') {
@@ -667,7 +665,6 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     ) return
     Object.assign(filters, next)
     userRequestGeneration += 1
-    options.onTargetContextChange?.()
     clearSearchTimer()
     if (next.view === 'departments') {
       resetHierarchy()
@@ -702,6 +699,7 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     loading,
     error,
     filters,
+    filteredCount,
     rootDepartments,
     departmentsLoading,
     departmentsError,

@@ -837,11 +837,19 @@ export interface AdminManageSubscriptionsRequest {
   days?: number
 }
 
-export interface AdminManageSubscriptionsResultRow {
+export interface AdminSubscriptionTarget {
   user_id: number
   username?: string
   email?: string
   relay_user_id?: number | null
+}
+
+export interface AdminSubscriptionJobPreview {
+  targets: (AdminSubscriptionTarget & { missing?: boolean })[]
+  revision: string
+}
+
+export interface AdminManageSubscriptionsResultRow extends AdminSubscriptionTarget {
   status: 'success' | 'skipped' | 'failed'
   message?: string
 }

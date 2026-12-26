@@ -3,12 +3,13 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
-import { ownerAccountCountdown, ownerAccountDateTime, ownerAccountUtilization } from '@/utils/ownerAccounts'
+import { ownerObservationStale, ownerAccountCountdown, ownerAccountDateTime, ownerAccountUtilization } from '@/utils/ownerAccounts'
 import type { OwnerAccount, OwnerAccountQuota, OwnerAccountUsage } from '@/types'
 
 const props = defineProps<{
   open: boolean
   account: OwnerAccount
+  reviewPrevious?: boolean
   usage: OwnerAccountUsage | null
   quota: OwnerAccountQuota | null
   submitting: boolean
@@ -25,7 +26,6 @@ const emit = defineEmits<{
 
 const { t: baseT, locale } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'ownerAccounts', ownerAccountsMessages)
-const QUOTA_OBSERVATION_MAX_AGE_MS = 15 * 60 * 1000
 const acknowledged = ref(false)
 const now = ref(Date.now())
 let freshnessTimer: ReturnType<typeof setInterval> | undefined
@@ -35,12 +35,7 @@ let autoRefreshRequested = false
 
 // The server gate is authoritative; this precondition only stops an obviously
 // stale observation from reaching it.
-const observationStale = computed(() => {
-  const observed = props.quota?.observed_at
-  if (!observed) return false
-  const time = new Date(observed).getTime()
-  return Number.isNaN(time) || now.value - time > QUOTA_OBSERVATION_MAX_AGE_MS
-})
+const observationStale = computed(() => ownerObservationStale('quota', props.quota?.observed_at, now.value))
 const hasFreshQuota = computed(() => !!props.quota?.observed_at && !observationStale.value)
 const hasCredits = computed(() => (props.quota?.reset_credits_remaining ?? 0) > 0)
 const canSubmit = computed(() => hasFreshQuota.value && hasCredits.value)
@@ -108,6 +103,7 @@ onBeforeUnmount(() => {
     <div data-testid="owner-account-reset-dialog" class="space-y-4">
       <p class="text-sm text-slate-600">{{ t('ownerAccounts.resetDialogIntro') }}</p>
 
+      <ElAlert v-if="reviewPrevious" type="warning" :closable="false" :title="t('ownerAccounts.oldReset')" />
       <ElAlert
         v-if="!canSubmit"
         data-testid="owner-account-reset-precondition"
