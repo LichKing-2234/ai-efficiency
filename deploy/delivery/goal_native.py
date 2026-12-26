@@ -426,8 +426,13 @@ def senders(c):
     return seat["session"], seat["handle"], "dispatch:" + seat["dispatchId"]
 
 
-def matches_notice(c, attempt, facts):
-    """Compare supplied fields with the original addressing and text, even on failure."""
+def _members(row):
+    """Strictly decoded objects are dicts. Rejected objects retain every member in order."""
+    return row.items() if type(row) is dict else row
+
+
+def matches_notice(c, attempt, facts, *, complete=False):
+    """Compare supplied fields, optionally requiring one complete literal question."""
     run, to = c["run"], attempt["to"]
     if "origin_route" in c:
         role = "origin" if attempt["level"] == "origin" else "owner"
@@ -438,9 +443,15 @@ def matches_notice(c, attempt, facts):
     else:
         allowed = senders(c)
     subject, body = notice(attempt)
-    expected = dict(run_id=run, to_handle=to, type="question", subject=subject, body=body)
-    return (all(facts.get(k, v) == v for k, v in expected.items())
-            and ("from_handle" not in facts or facts["from_handle"] in allowed))
+    expected = dict(run_id=(run,), from_handle=allowed, to_handle=(to,), type=("question",),
+                    subject=(subject,), body=(body,))
+    seen = {}
+    for key, value in _members(facts):
+        if key not in expected:
+            continue
+        if value not in expected[key] or seen.setdefault(key, value) != value:
+            return False
+    return not complete or seen.keys() == expected.keys()
 
 
 def incomplete_layers(raw):
@@ -456,10 +467,10 @@ def incomplete_layers(raw):
                 "mutation": ("message",), "message": ()}
 
     def visit(pos, layer):
-        # Keep copies separate even if a key repeats. Only descend into
-        # protocol objects. The JSON decoder skips entire unrelated values.
+        # Preserve object boundaries as well as repeated keys. Equal members
+        # can still identify this copy, but cannot make a rejected send valid.
         rows = messages if layer == "message" else commands
-        row, repeated = {}, set()
+        row = []
         rows.append(row)
         pos = spaces(text, pos + 1).end()
         while text[pos] != "}":
@@ -472,13 +483,7 @@ def incomplete_layers(raw):
                 pos = visit(pos, key)
             else:
                 value, pos = decoder.raw_decode(text, pos)
-                if key in row:
-                    rows.append({key: row.pop(key)})
-                    repeated.add(key)
-                if key in repeated:
-                    rows.append({key: value})
-                else:
-                    row[key] = value
+                row.append((key, value))
             pos = spaces(text, pos).end()
             if text[pos] == "}":
                 break
@@ -532,8 +537,10 @@ def mail_facts(messages, parts=()):
     facts, conflicts = {}, set()
     for rows, names in ((parts, COMMAND_IDS), (messages, MAIL_FIELDS)):
         for row in rows:
-            for alias in row.keys() & names.keys():
-                field, value = names[alias], row[alias]
+            for alias, value in _members(row):
+                if alias not in names:
+                    continue
+                field = names[alias]
                 if field == "request":
                     valid = valid_request(value)
                 elif field == "id":
@@ -617,8 +624,7 @@ def send_evidence(raw, binding, known=None):
     if known is not None and binding:
         # A recovery lookup can return the wrong attachment. Only an actual
         # copy of this question can bind a newly discovered fact.
-        identity = {"run_id", "from_handle", "to_handle", "type", "subject", "body"}
-        if any(identity <= row.keys() and matches_notice(*binding, row) for row in messages):
+        if any(matches_notice(*binding, row, complete=True) for row in messages):
             details["identified"] = True
     return parts, messages, supported, details
 

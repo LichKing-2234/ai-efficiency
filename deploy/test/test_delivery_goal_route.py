@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import test_delivery_goal as sample
 import test_delivery_goal_handover as fixtures
+from test_delivery_goal_ports import repeat_member
 from delivery import goal, goal_facts, goal_route as route, orca
 from delivery.common import Blocked, fingerprint, sha256
 from delivery.flow import directory, frame, wire
@@ -575,6 +576,109 @@ class Routed(unittest.TestCase):
                 self.assertEqual(state["unresolved"], [] if case == "same" else [key])
                 self.assertFalse(f.g.events("received") or f.g.events("handled"))
                 self.assertEqual(len(f.g.sent), 1)
+
+    def test_repeated_members_compare_each_question_without_splicing_copies(self):
+        self.h.accept()
+        self.g.check(900200)
+        attempt, = self.g.events("issue")
+        row = dict(frame(self.results["owner"])["result"]["message"], requestId="req_other")
+        identity = ("run_id", "from_handle", "to_handle", "type", "subject", "body")
+
+        def compare(raw, bound):
+            with self.assertRaisesRegex(Blocked, "goal-notice-unknown") as caught:
+                goal.native.send_bytes(raw, mapped=True, binding=(self.c, attempt), known=())
+            details = caught.exception.details
+            self.assertEqual(details["source"], sha256(raw))
+            self.assertTrue(details["conflict"])
+            self.assertIsNone(details["request"])
+            self.assertEqual(bool(details.get("identified")), bound)
+
+        for location in ("top", "mutation", "result", "result.mutation"):
+            data = dict(ok=True, mutation={}, result=dict(mutation=dict(requestId="req_owner", replayed=False)))
+            part = {"top": data, "mutation": data["mutation"], "result": data["result"],
+                    "result.mutation": data["result"]["mutation"]}[location]
+            part["message"] = row
+            for name in (*identity, "id", "requestId"):
+                v = row[name]
+                for copies in ((v, v), (v, "other"), ("other", v), (v, "other", v)):
+                    with self.subTest(location=location, name=name, matches=tuple(x == v for x in copies)):
+                        raw = repeat_member(data, row, name, *copies)
+                        compare(raw, name not in identity or all(value == v for value in copies))
+            # Duplicate literal message keys still describe separate objects.
+            for name in identity:
+                partial = {k: v for k, v in row.items() if k != name}
+                with self.subTest(location=location, missing=name):
+                    compare(repeat_member(data, part, "message", partial, {name: row[name]}), False)
+                    compare(repeat_member(data, part, "message", partial, row), True)
+                    compare(repeat_member(data, part, "message", row, partial), True)
+
+    def test_repeated_identity_at_recovery_survives_reopen_and_closure(self):
+        for n, role in enumerate(("owner", "origin"), 1):
+            for case in ("conflict", "consistent", "late-change", "ambiguous"):
+                with self.subTest(role=role, case=case):
+                    f = Routed()
+                    f.setUp()
+                    self.addCleanup(f.doCleanups)
+                    f.h.accept()
+                    if n == 2:
+                        f.g.check(900200)
+                    tick = n * 900000 + 200
+                    with patch.object(f, "reply", side_effect=subprocess.TimeoutExpired(["fixture"], 30)):
+                        key, = f.g.check(tick)["unresolved"]
+                    attempt = f.g.events("issue")[-1]
+                    self.assertEqual(f.g.events("submitted")[-1]["key"], key)
+                    self.assertIsNone(f.g.events("unknown")[-1]["source"])
+                    saved = f.results[role]
+                    data = frame(saved)
+                    row = data["result"]["message"]
+                    if case == "late-change":
+                        data["result"]["mutation"]["requestId"] = "req_earlier"
+                    row["requestId"] = ("req_other" if case in ("ambiguous", "conflict")
+                                        else data["result"]["mutation"]["requestId"])
+                    raw = repeat_member(data, row, "subject", row["subject"],
+                                        "another question" if case == "ambiguous" else row["subject"])
+                    f.record(attempt, raw)
+                    for _ in range(2):
+                        with self.assertRaises(Blocked):
+                            f.watch().recover(key)
+                    self.assertEqual(f.g.check(tick + 1)["unresolved"], [key])
+                    self.assertNotIn("request-show", f.calls)
+                    unknown = f.g.events("unknown")
+                    self.assertEqual(len(unknown), 1 if case == "ambiguous" else 2)
+                    if case != "ambiguous":
+                        self.assertEqual(unknown[-1]["source"], sha256(raw))
+                        self.assertEqual(unknown[-1]["reason"] == "conflicting-identifiers", case == "conflict")
+                    f.record(attempt, saved)
+                    mid = row["id"]
+                    self.assertFalse({"requestId", "request_id"} & f.rows[role].keys())
+                    blocked = case in ("conflict", "late-change")
+                    if blocked:
+                        if case == "late-change":
+                            with self.assertRaisesRegex(Blocked, "goal-notice-unknown"):
+                                f.watch().recover(key)
+                            self.assertEqual(f.g.events("unknown")[-1]["reason"], "conflicting-identifiers")
+                        with self.assertRaisesRegex(Blocked, "conflicting-goal-receipt"):
+                            f.watch().recover(key)
+                        with f.as_role(role):
+                            with self.assertRaises(Blocked):
+                                f.read(role)
+                            with self.assertRaises(Blocked):
+                                f.watch().handle(mid)
+                    else:
+                        self.assertFalse(f.watch().recover(key)["duplicate"])
+                        self.assertTrue(f.watch().recover(key)["duplicate"])
+                        with f.as_role(role):
+                            self.assertFalse(f.read(role)["duplicate"])
+                            self.assertFalse(f.watch().handle(mid)["duplicate"])
+                    kind = "cancelled" if n == 1 else "entity-accepted"
+                    close = f.g.record(kind, tick + 2, target=f.c["target"])
+                    for state in (f.g.check(tick + 2, originals=[close]), f.g.check(1800300)):
+                        self.assertEqual(state["closed"], kind)
+                        self.assertEqual(state["notices"][key]["status"], "unknown" if blocked else "handled")
+                    count = int(not blocked)
+                    self.assertEqual([len(f.g.events(k)) for k in ("receipt", "received", "handled")],
+                                     [n - 1 + count, count, count])
+                    self.assertEqual((len(f.g.sent), len(f.g.events("issue"))), (n, n))
 
     def test_partial_timeout_needs_the_exact_prefix_and_an_independent_success(self):
         self.h.accept()

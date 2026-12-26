@@ -8,10 +8,19 @@ from unittest.mock import Mock, patch
 
 import test_delivery_goal as sample
 from delivery import goal, goal_access as access, goal_direct as direct, native_process, orca
-from delivery.common import Blocked, sha256
+from delivery.common import Blocked, canonical, sha256
 from delivery.flow import frame, wire
 
 START, actor, iso = sample.START, sample.actor, sample.iso
+
+
+def repeat_member(packet, obj, key, *values):
+    """Repeat a member only in the selected object, never in a pending question or payload."""
+    raw, original = wire(packet), canonical(obj)
+    assert key in obj and raw.count(original) == 1
+    members = (canonical(k) + b":" + canonical(value) for k in sorted(obj)
+               for value in (values if k == key else (obj[k],)))
+    return raw.replace(original, b"{" + b",".join(members) + b"}")
 
 
 class Ports(unittest.TestCase):

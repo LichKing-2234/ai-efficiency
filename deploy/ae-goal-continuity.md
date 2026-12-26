@@ -267,6 +267,8 @@ state = watch.check("resume")
 
 映射原址仍要求独立核实原发送结果。进程超时只留未知，有输出时另记 `prefix_bytes`，恢复须比对同长度的原字节摘要和独立保管的完整成功原件。进程已正常返回的非空输出须整份匹配。保管件已核对原锚和尝试，且同一消息副本的域、双方地址、类型及题文均指向原提示时，即使尚不能确认为成功，也保留其中可比对的事实和 `custody` 摘要。它们不授予查询权限。后续补齐仍须前后一致，不得换件覆盖冲突。
 
+独立补核时，单个直接 `message` 副本须有 `run_id`、`from_handle`、`to_handle`、`type`、`subject`、`body` 六个原字段，各次解码值都须与原提示一致。等值重复仍能确定归属，只供比对。字段缺失或取值互斥的副本不能依靠别名、其他副本或引用拼齐。已归属回包中的标识冲突随原尝试保留，重开、结案或后来的原行省略请求号都不能清除。仅有格式错误且已见事实自洽时，仍可补核一致的完整成功原件。
+
 重开映射原址账时，原观察席复核保留的发件字节。缺件或冲突保留原事件和占位，当前结果列为 `unknown`，不推进下一级。收方在未处理的核收重读和处理前复核发收两份原文，已处理的重复调用仅返回原记录。旧账只存摘要的位置无法还原当时未留存的字段。
 
 核收只选 `result.messages` 中同号唯一的原行。映射模式保存该对象从左花括号到右花括号的原始 UTF-8 字节，保留对象内部缩进和转义，排除数组分隔符和对象外空白。其他层的同名数组不能提供原件。各模式缺少规定的收发地址、创建时间等必需字段时，沿原账停查，不记收件、不重发。
@@ -295,7 +297,7 @@ state = watch.check("resume")
 
 只核各模式消息号、请求号与来源冲突，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -k inbox_binds -k unmapped_send -k native_send_echoes -k echoed_message -k retained_send -k first_send_proof -k query_metadata -v`。
 
-只核残缺回包、重复字段、超时、原件补齐及重开，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -k Ports.test_partial_ -k Routed.test_partial_ -k rejected_json -k unmapped_send -v`。这些组合用于离线检验，不证明某一原生版本会返回指定异常。
+只核残缺回包、重复字段、超时、原件补齐及重开，运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal*.py' -k Ports.test_partial_ -k Routed.test_partial_ -k Routed.test_repeated_ -k rejected_json -k unmapped_send -v`。这些组合用于离线检验，不证明某一原生版本会返回指定异常。
 
 只核跨域职责、历史等待、空档重算和缺证停查可运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery_goal_coverage.py' -v`。
 

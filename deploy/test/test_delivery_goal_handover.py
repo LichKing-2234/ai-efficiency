@@ -467,8 +467,9 @@ class Handover(unittest.TestCase):
 
     def test_unmapped_send_and_reconciliation_share_one_identity(self):
         for mode in ("ordinary", "receipt-test", "original"):
-            for disputed, partial in product((0, 1, 2), (False, True)):
-                with self.subTest(mode=mode, disputed=disputed, partial=partial):
+            for disputed, shape in product((0, 1, 2), ("echo", "null", "duplicate")):
+                partial = shape != "echo"
+                with self.subTest(mode=mode, disputed=disputed, shape=shape):
                     if mode == "original":
                         h = Handover()
                         h.setUp()
@@ -486,6 +487,7 @@ class Handover(unittest.TestCase):
 
                     def send(ctx, name, args, **kw):
                         if args[1] == "request-show":
+                            self.assertNotEqual(shape, "duplicate")
                             self.assertFalse(partial and args[5] in ("req_other", "req_%d" % disputed))
                             return SimpleNamespace(returncode=0, stdout=wire(dict(
                                 ok=True, result=dict(requestId=args[5], state="completed"))))
@@ -503,8 +505,13 @@ class Handover(unittest.TestCase):
                         if partial:
                             request = "req_%d" % n
                             msg = dict(row, requestId="req_other" if disputed == n else request)
-                            return SimpleNamespace(returncode=0, stdout=wire(dict(
-                                ok=True, requestId=request, result=dict(message=msg, mutation=None))))
+                            data = dict(ok=True, requestId=request, result=dict(message=msg))
+                            if shape == "duplicate":
+                                raw = ports.repeat_member(data, msg, "subject", msg["subject"], msg["subject"])
+                            else:
+                                data["result"]["mutation"] = None
+                                raw = wire(data)
+                            return SimpleNamespace(returncode=0, stdout=raw)
                         result = dict(message=row, mutation=dict(requestId="req_%d" % n))
                         echo = dict(row, id="msg_other" if disputed == n else row["id"])
                         return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, message=echo, result=result)))
@@ -521,7 +528,10 @@ class Handover(unittest.TestCase):
                             if partial:
                                 unknown = notice["unknown"]
                                 self.assertEqual(unknown["message"], row["id"])
-                                self.assertEqual(unknown["request"], None if conflict else "req_%d" % n)
+                                expected_request = "req_%d" % n if not conflict and shape == "null" else None
+                                self.assertEqual(unknown["request"], expected_request)
+                                if shape == "duplicate" and not conflict:
+                                    self.assertEqual(unknown["echoes"]["request"], "req_%d" % n)
                                 self.assertEqual(unknown["reason"] == "conflicting-identifiers", conflict)
                             g.received[:] = [row]
                             if mode == "ordinary" and partial:
