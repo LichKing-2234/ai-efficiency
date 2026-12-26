@@ -3,6 +3,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import TeamAccountSection from '@/components/team-accounts/TeamAccountSection.vue'
+import { clearBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
+import { login } from '@/api/auth'
 import { setLocale } from '@/i18n'
 import { cleanupTeleportedContent, withTeleportedContent } from './helpers/teleport'
 import type {
@@ -11,6 +13,8 @@ import type {
   TeamAccountSummary,
   TeamAccountUsage,
 } from '@/types'
+
+vi.mock('@/api/auth', () => ({ login: vi.fn() }))
 
 vi.mock('@/api/teamUsage', () => ({
   getTeamUsageScope: vi.fn(),
@@ -139,7 +143,7 @@ async function mockApi(representative = true, items: TeamAccountSummary[] = [acc
     },
   } as any)
   const api = await import('@/api/teamAccounts')
-  vi.mocked(api.listTeamAccounts).mockResolvedValue(response({ items }) as any)
+  vi.mocked(api.listTeamAccounts).mockReset().mockResolvedValue(response({ items }) as any)
   vi.mocked(api.getTeamAccount).mockResolvedValue(response(detail()) as any)
   vi.mocked(api.revealTeamAccountCredentials).mockResolvedValue(response({
     username: 'dept-data-platform',
@@ -180,6 +184,141 @@ describe('TeamAccountSection', () => {
     void setLocale('en-US')
   })
 
+  it.each(['same tab', 'storage only'])('drops the previous list after replacement in %s', async (source) => {
+    replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+    const api = await mockApi(true, [{ ...account, id: 8, name: 'New team' }])
+    let finish!: (value: any) => void
+    vi.mocked(api.listTeamAccounts).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = withTeleportedContent(mount(TeamAccountSection, { global: { plugins: [createPinia()] } }))
+    await flushPromises()
+    if (source === 'same tab') replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+    else localStorage.setItem('token', 'fixture-b')
+    finish(response({ items: [account] }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-card-7"]').exists()).toBe(false)
+    expect(vi.mocked(api.getTeamAccount).mock.calls.map(([id]) => id)).not.toContain(7)
+    if (source === 'same tab') expect(wrapper.text()).toContain('New team')
+  })
+
+  it.each(['logout', 'storage'])('clears displayed cards and open credentials on %s', async source => {
+    replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+    const { wrapper } = await mountSection()
+    await openFirstCard(wrapper)
+    await wrapper.get('[data-testid="team-account-reveal-credentials"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-password"]').exists()).toBe(true)
+    if (source === 'logout') clearBrowserSession()
+    else {
+      localStorage.setItem('token', 'fixture-b')
+      window.dispatchEvent(new StorageEvent('storage', { key: 'token' }))
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-card-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="team-account-password"]').exists()).toBe(false)
+  })
+
+  it('keeps a rotation, then ignores an older list error while the replacement is loading', async () => {
+    const first = replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+    const { wrapper, api } = await mountSection()
+    rotateBrowserSession(first.generation, { accessToken: 'fixture-rotated', refreshToken: null })
+    await flushPromises()
+    expect(api.listTeamAccounts).toHaveBeenCalledTimes(1)
+    let fail!: (error: Error) => void
+    let finish!: (value: any) => void
+    vi.mocked(api.listTeamAccounts)
+      .mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('[data-testid="team-account-reload"]').trigger('click')
+    replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+    await flushPromises()
+    fail(new Error('old error'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-load-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="team-account-reload"]').classes()).toContain('is-loading')
+    finish(response({ items: [{ ...account, id: 8, name: 'New team' }] }))
+    await flushPromises()
+    expect(wrapper.text()).toContain('New team')
+  })
+
+  it('ignores older key counts after refresh even when the same id remains visible', async () => {
+    const api = await mockApi()
+    let finish!: (value: any) => void
+    vi.mocked(api.getTeamAccount).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = withTeleportedContent(mount(TeamAccountSection, { global: { plugins: [createPinia()] } }))
+    await flushPromises()
+    await wrapper.get('[data-testid="team-account-reload"]').trigger('click')
+    await flushPromises()
+    finish(response(detail({ keys: [] })))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="team-account-card-7"] dd').text()).toBe('1')
+  })
+
+  it.each(['removed', 'denied'])('drops the card and open detail on access loss (%s)', async mode => {
+    const { wrapper, api } = await mountSection()
+    await openFirstCard(wrapper)
+    if (mode === 'removed') vi.mocked(api.listTeamAccounts).mockResolvedValueOnce(response({ items: [] }) as any)
+    else vi.mocked(api.listTeamAccounts).mockRejectedValueOnce({ response: { status: 403 } })
+    await wrapper.get('[data-testid="team-account-reload"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-card-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="team-account-reveal-credentials"]').exists()).toBe(false)
+  })
+
+  it('does not apply a delayed reveal to a replacement managing the same account', async () => {
+    replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+    const { wrapper, api } = await mountSection()
+    await openFirstCard(wrapper)
+    let finish!: (value: any) => void
+    vi.mocked(api.revealTeamAccountCredentials).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('[data-testid="team-account-reveal-credentials"]').trigger('click')
+    replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+    await flushPromises()
+    await openFirstCard(wrapper)
+    finish(response({ password: 'test-password' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-password"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="team-account-reveal-credentials"]').exists()).toBe(true)
+  })
+
+  it('drops a late representative scope after a switch to a manager', async () => {
+    replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+    await mockApi(false)
+    const usageApi = await import('@/api/teamUsage')
+    let finish!: (value: any) => void
+    vi.mocked(usageApi.getTeamUsageScope).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = withTeleportedContent(mount(TeamAccountSection, { global: { plugins: [createPinia()] } }))
+    await flushPromises()
+    replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+    await flushPromises()
+    finish(response({ is_representative: true, departments: [] }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-create-open"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="team-account-card-7"]').exists()).toBe(true)
+  })
+
+  it('withdraws a denied detail without waiting for a list refresh', async () => {
+    const { wrapper, api } = await mountSection()
+    await openFirstCard(wrapper)
+    vi.mocked(api.getTeamAccount).mockRejectedValueOnce({ response: { status: 403 } })
+    await wrapper.get('[data-testid="team-account-detail-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="team-account-card-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="team-account-reveal-credentials"]').exists()).toBe(false)
+  })
+
+  it('does not continue an old sign-in when another tab changes storage before reveal completes', async () => {
+    replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+    const { wrapper, api } = await mountSection()
+    let finish!: (value: any) => void
+    vi.mocked(api.revealTeamAccountCredentials).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('[data-testid="team-account-login-as-7"]').trigger('click')
+    localStorage.setItem('token', 'fixture-b')
+    finish(response({ username: 'alice', password: 'test-password' }))
+    await flushPromises()
+    expect(login).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="team-account-card-7"]').exists()).toBe(false)
+  })
+
   it('renders account cards from the API', async () => {
     const { wrapper, api } = await mountSection()
 
@@ -199,13 +338,13 @@ describe('TeamAccountSection', () => {
 
     await openFirstCard(wrapper)
 
-    expect(api.getTeamAccount).toHaveBeenCalledWith(7)
+    expect(api.getTeamAccount).toHaveBeenCalledWith(7, expect.any(Function))
     expect(api.revealTeamAccountCredentials).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="team-account-reveal-credentials"]').trigger('click')
     await flushPromises()
 
-    expect(api.revealTeamAccountCredentials).toHaveBeenCalledWith(7)
+    expect(api.revealTeamAccountCredentials).toHaveBeenCalledWith(7, expect.any(Function))
     expect(wrapper.get('[data-testid="team-account-password"]').text()).toBe('test-password')
   })
 
@@ -230,7 +369,7 @@ describe('TeamAccountSection', () => {
     // the generated name and the Agent group.
     expect(api.createTeamAccount).toHaveBeenCalledWith({
       department_external_id: 'dept-data',
-    })
+    }, expect.any(Function))
   })
 
   it('hides the create action for users who are not representatives', async () => {

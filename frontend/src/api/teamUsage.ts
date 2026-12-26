@@ -19,7 +19,8 @@ import type {
   UserUsageDashboardParams,
 } from '@/types'
 
-export function getTeamUsageScope() {
+export function getTeamUsageScope(isRequestCurrent?: () => boolean) {
+  if (isRequestCurrent) return client.get<ApiResponse<TeamUsageScopeResponse>>('/user/team-usage/scope', { isRequestCurrent })
   return client.get<ApiResponse<TeamUsageScopeResponse>>('/user/team-usage/scope')
 }
 
@@ -31,9 +32,9 @@ export function getTeamUsageSubjectDashboard(userID: number, params: UserUsageDa
   return client.get<ApiResponse<SelectedSubjectUsageSnapshot>>(`/user/team-usage/subjects/${userID}/usage/dashboard`, { params })
 }
 
-export function getTeamUsageCredits(params?: TeamUsageOverviewParams) {
+export function getTeamUsageCredits(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean) {
   return client.get<ApiResponse<TeamCredits>>('/user/team-usage/credits', {
-    params,
+    params, isRequestCurrent,
     timeout: 45000,
   })
 }
@@ -45,27 +46,27 @@ export function getTeamUsageSubjectCredits(userID: number, params: UserUsageDash
   })
 }
 
-export function getTeamUsageSummary(params?: TeamUsageOverviewParams) {
-  return client.get<ApiResponse<TeamUsageSummaryResponse>>('/user/team-usage/summary', { params })
+export function getTeamUsageSummary(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean) {
+  return client.get<ApiResponse<TeamUsageSummaryResponse>>('/user/team-usage/summary', { params, isRequestCurrent })
 }
 
-export function getTeamUsageTrend(params?: TeamUsageOverviewParams) {
+export function getTeamUsageTrend(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean) {
   return client.get<ApiResponse<TeamUsageTrendResponse>>('/user/team-usage/trend', {
-    params,
+    params, isRequestCurrent,
     timeout: 45000,
   })
 }
 
-export function getTeamUsageMembers(params?: TeamUsageMembersParams) {
+export function getTeamUsageMembers(params?: TeamUsageMembersParams, isRequestCurrent?: () => boolean) {
   return client.get<ApiResponse<TeamUsageMembersResponse>>('/user/team-usage/members', {
-    params,
+    params, isRequestCurrent,
     timeout: 45000,
   })
 }
 
-export function getTeamUsageOrganization(params?: TeamUsageOrganizationParams) {
+export function getTeamUsageOrganization(params?: TeamUsageOrganizationParams, isRequestCurrent?: () => boolean) {
   return client.get<ApiResponse<TeamUsageOrganizationResponse>>('/user/team-usage/organization', {
-    params,
+    params, isRequestCurrent,
     timeout: 45000,
   })
 }

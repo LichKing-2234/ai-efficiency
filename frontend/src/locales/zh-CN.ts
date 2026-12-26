@@ -853,6 +853,7 @@ const zhCN = {
   'auth.signingIn': '登录中...',
   'auth.devMode': '开发模式',
   'auth.devLogin': '开发登录 Dev Login（管理员）',
+  'auth.profileLoadFailed': '已登录，但暂时无法加载个人资料。请刷新页面重试。',
   'auth.loginFailed': '登录失败，请重试。',
   'auth.devLoginFailed': '开发登录失败。',
   'auth.redirectHelp': '登录后将回到刚才请求的流程。',

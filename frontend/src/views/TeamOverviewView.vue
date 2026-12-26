@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 // Loaded on demand: the organization-account console is only relevant to
 // representatives and managers, and keeping it out of the route chunk protects
@@ -7,6 +7,8 @@ import { useRouter } from 'vue-router'
 const TeamAccountSection = defineAsyncComponent(() => import('@/components/team-accounts/TeamAccountSection.vue'))
 import TeamOverviewMemberTable from '@/components/team-usage/TeamOverviewMemberTable.vue'
 import { getTeamUsageCredits, getTeamUsageMembers, getTeamUsageSummary, getTeamUsageTrend } from '@/api/teamUsage'
+import { teamAccess, useTeamSession } from '@/composables/useTeamSession'
+import { isRepresentativeDenied } from '@/utils/teamAccounts'
 import { useTeamUsageOrganization } from '@/composables/useTeamUsageOrganization'
 import { useI18n } from '@/i18n'
 import { formatUsagePair } from '@/utils/formatters'
@@ -31,6 +33,10 @@ const TeamOverviewMemberTrendChart = defineAsyncComponent(
 const { locale, t: baseT } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'usageRead.', usageReadMessages)
 const router = useRouter()
+const access = inject(teamAccess, null)
+const session = useTeamSession()
+const generation = session.generation.value
+const currentSession = () => session.current(generation)
 const summary = ref<TeamUsageSummaryResponse | null>(null)
 const teamCredits = ref<TeamCredits | null>(null)
 const creditsLoading = ref(false)
@@ -66,7 +72,7 @@ const {
   loadMoreMembers: loadMoreOrganizationMembers,
   retryBranch: retryOrganizationBranch,
   refreshBranch: refreshOrganizationBranch,
-} = useTeamUsageOrganization(checkAccessDenied)
+} = useTeamUsageOrganization(checkAccessDenied, currentSession)
 
 // Credits is an optional add-on that fans out to kiro2cc: keep it out of the
 // page-level loading state so a slow credit read cannot dim or block the
@@ -163,16 +169,17 @@ const onlyTrendUnavailable = computed(() =>
 )
 
 async function loadSummary(params: TeamUsageOverviewParams) {
+  if (!currentSession()) return
   const requestSeq = ++summaryRequestSeq
   summaryLoading.value = true
   summaryError.value = false
   try {
-    const response = await getTeamUsageSummary(params)
-    if (requestSeq !== summaryRequestSeq) return
+    const response = await getTeamUsageSummary(params, () => currentSession() && requestSeq === summaryRequestSeq)
+    if (!currentSession() || requestSeq !== summaryRequestSeq) return
     if (!response.data.data) throw new Error('Missing team summary')
     summary.value = response.data.data
   } catch (error) {
-    if (requestSeq !== summaryRequestSeq) return
+    if (!currentSession() || requestSeq !== summaryRequestSeq) return
     if (checkAccessDenied(error)) return
     summaryError.value = true
   } finally {
@@ -183,6 +190,7 @@ async function loadSummary(params: TeamUsageOverviewParams) {
 }
 
 async function loadCredits(params: TeamUsageOverviewParams) {
+  if (!currentSession()) return
   const requestSeq = ++creditsRequestSeq
   creditsLoading.value = true
   creditsError.value = false
@@ -192,11 +200,11 @@ async function loadCredits(params: TeamUsageOverviewParams) {
       end_date: params.end_date,
       granularity: params.granularity,
       timezone: params.timezone,
-    } as TeamUsageOverviewParams)
-    if (requestSeq !== creditsRequestSeq) return
+    } as TeamUsageOverviewParams, () => currentSession() && requestSeq === creditsRequestSeq)
+    if (!currentSession() || requestSeq !== creditsRequestSeq) return
     teamCredits.value = response.data.data ?? null
   } catch (error) {
-    if (requestSeq !== creditsRequestSeq || checkAccessDenied(error)) return
+    if (!currentSession() || requestSeq !== creditsRequestSeq || checkAccessDenied(error, 'credits')) return
     creditsError.value = true
   } finally {
     if (requestSeq === creditsRequestSeq) creditsLoading.value = false
@@ -204,16 +212,17 @@ async function loadCredits(params: TeamUsageOverviewParams) {
 }
 
 async function loadTrend(params: TeamUsageOverviewParams) {
+  if (!currentSession()) return
   const requestSeq = ++trendRequestSeq
   trendLoading.value = true
   trendError.value = false
   try {
-    const response = await getTeamUsageTrend(params)
-    if (requestSeq !== trendRequestSeq) return
+    const response = await getTeamUsageTrend(params, () => currentSession() && requestSeq === trendRequestSeq)
+    if (!currentSession() || requestSeq !== trendRequestSeq) return
     if (!response.data.data) throw new Error('Missing team trend')
     trend.value = response.data.data
   } catch (error) {
-    if (requestSeq !== trendRequestSeq) return
+    if (!currentSession() || requestSeq !== trendRequestSeq) return
     if (checkAccessDenied(error)) return
     trendError.value = true
   } finally {
@@ -229,6 +238,7 @@ async function loadMembers(
   targetPageIndex: number,
   recoverSnapshot = true,
 ): Promise<void> {
+  if (!currentSession()) return
   const requestSeq = ++membersRequestSeq
   membersLoading.value = true
   membersError.value = null
@@ -237,8 +247,8 @@ async function loadMembers(
       ...params,
       cursor: cursor ?? undefined,
       limit: 50,
-    })
-    if (requestSeq !== membersRequestSeq) return
+    }, () => currentSession() && requestSeq === membersRequestSeq)
+    if (!currentSession() || requestSeq !== membersRequestSeq) return
     if (!response.data.data) throw new Error('Missing team members')
     membersPage.value = response.data.data
     memberPageIndex.value = targetPageIndex
@@ -246,7 +256,7 @@ async function loadMembers(
     cursors[targetPageIndex] = cursor
     memberPageCursors.value = cursors
   } catch (error) {
-    if (requestSeq !== membersRequestSeq) return
+    if (!currentSession() || requestSeq !== membersRequestSeq) return
     if (recoverSnapshot && cursor != null && isSnapshotExpired(error)) {
       resetMemberPagination()
       return loadMembers(params, null, 0, false)
@@ -304,7 +314,7 @@ async function refreshOrganization(failedOnly: boolean) {
   if (!params) return
   const branches = failedOnly ? failedBranches.value : Object.values(organizationBranches.value)
   for (const branch of branches) {
-    if (memberPageParams !== params) return
+    if (!currentSession() || memberPageParams !== params) return
     const current = branch.parentID === null ? organizationRoot.value : organizationBranchFor(branch.parentID)
     if (current?.requestSequence !== branch.requestSequence) continue
     if (failedOnly && branch.error) await retryOrganizationBranch(branch.parentID)
@@ -346,6 +356,7 @@ function clearOverview() {
 }
 
 function loadOverview() {
+  if (!currentSession()) return
   scopeDenied.value = false
   const params = buildOverviewParams(rangeSelection.value)
   // Independent responses can arrive in either order. Only keep the previous
@@ -383,9 +394,12 @@ function loadPreviousMemberPage() {
   void loadMembers(memberPageParams, cursor, targetPageIndex)
 }
 
-function checkAccessDenied(error: unknown) {
+function checkAccessDenied(error: unknown, source: 'overview' | 'credits' = 'overview') {
   const status = (error as { response?: { status?: number } })?.response?.status
   if (status !== 401 && status !== 403) return false
+  if (isRepresentativeDenied(error, source)) {
+    access?.revokeRepresentative()
+  }
   // Revocation takes precedence over any earlier successful or pending read.
   scopeDenied.value = true
   summaryRequestSeq++
@@ -428,6 +442,7 @@ function formatSummaryCost(value: number | null | undefined, unitLabel: string) 
 }
 
 function openMember(userID: number) {
+  if (!currentSession()) return
   void router.push({ name: 'UsageMember', params: { user_id: String(userID) } })
 }
 
