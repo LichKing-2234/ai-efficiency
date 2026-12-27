@@ -105,7 +105,7 @@ const concurrencyIndexLoading = ref(false)
 const concurrencyIndexError = ref('')
 let concurrencyIndexRequestID = 0
 let capacityObservationID = 0
-const indexCapacityObservations = new Map<number, number>()
+const indexCapacityObservations = new Map<number, { id: number; capacity: number }>()
 let autoRefreshTimer: ReturnType<typeof setInterval> | null = null
 let groupsRequest: AbortController | undefined
 let disposed = false
@@ -368,6 +368,7 @@ async function loadConcurrencyIndex() {
   if (!providerID.value) return
   const requestProviderID = providerID.value
   const requestID = ++concurrencyIndexRequestID
+  const observationID = ++capacityObservationID
   concurrencyIndexLoading.value = true
   concurrencyIndexError.value = ''
   try {
@@ -377,7 +378,12 @@ async function loadConcurrencyIndex() {
     concurrencyIndex.value = {
       providerID: requestProviderID,
       asOf: payload?.as_of ?? '',
-      accounts: payload?.accounts ?? [],
+      accounts: (payload?.accounts ?? []).map(account => {
+        const newer = indexCapacityObservations.get(account.account_id)
+        return newer && newer.id > observationID
+          ? { ...account, concurrency: newer.capacity }
+          : account
+      }),
     }
     indexCapacityObservations.clear()
   } catch (err: any) {
@@ -420,9 +426,9 @@ function clearConcurrencyFilter() {
 }
 
 function patchConcurrencyIndexEntry(groupID: number, accountID: number, concurrency: number) {
+  indexCapacityObservations.set(accountID, { id: ++capacityObservationID, capacity: concurrency })
   const index = concurrencyIndex.value
   if (!index || index.providerID !== providerID.value) return
-  indexCapacityObservations.set(accountID, ++capacityObservationID)
   const entry = index.accounts.find((account) => account.account_id === accountID)
   if (entry) {
     entry.concurrency = concurrency
@@ -442,9 +448,9 @@ function reconcileIndexCapacity(index: OpsConcurrencyIndexState, accounts: OpsMo
   // refresh a known capacity without guessing any missing group bindings.
   for (const entry of index.accounts) {
     const capacity = capacityByID.get(entry.account_id)
-    if (capacity === undefined || (indexCapacityObservations.get(entry.account_id) ?? 0) > observationID) continue
+    if (capacity === undefined || (indexCapacityObservations.get(entry.account_id)?.id ?? 0) > observationID) continue
     entry.concurrency = capacity
-    indexCapacityObservations.set(entry.account_id, observationID)
+    indexCapacityObservations.set(entry.account_id, { id: observationID, capacity })
   }
 }
 
@@ -490,7 +496,7 @@ async function ensureAccounts(groupID: number) {
   // starting a detail read that could race with it on a quick reopen.
   if (state.loading || state.accounts.some(account => concurrencyStates[account.account_id]?.saving)) return
   const provider = providerID.value
-  const index = concurrencyIndexLoading.value ? null : concurrencyIndex.value
+  const index = concurrencyIndex.value
   const indexRequestID = concurrencyIndexRequestID
   const observationID = ++capacityObservationID
   const ownsSession = captureSessionOwner()

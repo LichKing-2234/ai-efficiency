@@ -424,6 +424,54 @@ describe('OpsMonitoringView', () => {
     expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps verified capacity when an earlier index refresh completes after the save', async () => {
+    const { wrapper, ops } = await mountView()
+    await applyConcurrencyFilter(wrapper, 5)
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    let completeIndex!: (response: unknown) => void
+    ops.getOpsMonitoringAccountConcurrency.mockReturnValueOnce(new Promise((resolve) => { completeIndex = resolve }))
+    await wrapper.get('[data-testid="ops-refresh"]').trigger('click')
+    await flushPromises()
+
+    ops.setOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: { account_id: 21, concurrency: 17, current_concurrency: 4 } } })
+    await saveGroupCapacity(wrapper, 17)
+    expect(groupNames(wrapper)).toEqual([])
+
+    completeIndex({ data: { data: structuredClone(concurrencyIndexPayload) } })
+    await flushPromises()
+
+    expect(groupNames(wrapper)).toEqual([])
+    await applyConcurrencyFilter(wrapper, 17)
+    expect(groupNames(wrapper)).toEqual(['Group Alpha'])
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(2)
+    expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledExactlyOnceWith(11, 21, 17, { provider_id: 7 })
+  })
+
+  it('keeps a later group read when the earlier index refresh finishes afterwards', async () => {
+    const { wrapper, ops } = await mountView()
+    await applyConcurrencyFilter(wrapper, 5)
+    let completeIndex!: (response: unknown) => void
+    ops.getOpsMonitoringAccountConcurrency.mockReturnValueOnce(new Promise((resolve) => { completeIndex = resolve }))
+    await wrapper.get('[data-testid="ops-refresh"]').trigger('click')
+    await flushPromises()
+
+    ops.getOpsMonitoringGroupAccounts.mockResolvedValueOnce({ data: { data: {
+      ...accountsPayload,
+      accounts: [{ ...accountsPayload.accounts[0], concurrency: 17 }],
+    } } })
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    completeIndex({ data: { data: structuredClone(concurrencyIndexPayload) } })
+    await flushPromises()
+
+    expect(groupNames(wrapper)).toEqual([])
+    await applyConcurrencyFilter(wrapper, 17)
+    expect(groupNames(wrapper)).toEqual(['Group Alpha'])
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(2)
+    expect(ops.setOpsMonitoringAccountConcurrency).not.toHaveBeenCalled()
+  })
+
   it('retains the group when another account still matches and clears the filter locally', async () => {
     const { wrapper, ops } = await mountView()
     ops.getOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: {

@@ -240,7 +240,9 @@ whose group is absent from the snapshot is ignored for filtering.
 - A fresh account list from an expanded group also updates known capacities in
   the loaded index. It keeps the index's group memberships and performs
   no new index request. An older account read cannot overwrite a replacement
-  index, a later read or a verified save.
+  index, a later read or a verified save. If a full index read started before a
+  newer capacity observation, it still updates memberships and keeps the newer
+  value for each account present in that index.
 - The filter displays no number of its own: no matched-account count, maximum,
   minimum, average, sum, or ratio of account concurrency appears in a row, in
   the filter control, or in the empty state.
