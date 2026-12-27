@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Monitor, Refresh } from '@element-plus/icons-vue'
 import AppLayout from '@/components/AppLayout.vue'
 import OpsMonitoringGroupDetail from '@/components/admin/OpsMonitoringGroupDetail.vue'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { useI18n } from '@/i18n'
 import { opsMonitoringMessages } from '@/locales/opsMonitoring'
 import { createFeatureTranslator } from '@/utils/featureI18n'
@@ -293,6 +294,21 @@ async function loadProviders() {
   providerID.value = preferred?.id ?? 0
 }
 
+async function discoverGroups(force = false) {
+  loading.value = true
+  error.value = ''
+  try {
+    await loadProviders()
+  } catch (err: any) {
+    error.value = err.response?.data?.message || err.message || t('opsMonitoring.loadFailed')
+    loading.value = false
+    return
+  }
+  if (disposed) return
+  if (providerID.value) await loadGroups(force)
+  else loading.value = false
+}
+
 async function loadGroups(force = false) {
   const provider = providerID.value
   const requestedWindow = window.value
@@ -407,6 +423,10 @@ function patchConcurrencyIndexEntry(groupID: number, accountID: number, concurre
 }
 
 async function refreshManually() {
+  if (!providerID.value) {
+    await discoverGroups(true)
+    return
+  }
   const tasks: Promise<unknown>[] = [loadGroups(true)]
   // Only the explicit manual refresh re-reads the filter index; the automatic
   // tick keeps the existing index and only refreshes the cached group snapshot.
@@ -514,13 +534,21 @@ async function setAccountConcurrency(groupID: number, accountID: number, concurr
   // on its first assignment, which would bypass reactivity for every update.
   const state = concurrencyStates[accountID]
   if (state.saving) return
+  const provider = providerID.value
+  const requestedWindow = window.value
+  const accounts = accountStates[groupID]
+  const ownsSession = captureSessionOwner()
+  const isCurrentSave = () => !disposed && ownsSession()
+    && providerID.value === provider && window.value === requestedWindow
+    && accountStates[groupID] === accounts && concurrencyStates[accountID] === state
   state.saving = true
   state.error = ''
   state.saved = false
   try {
-    const response = await setOpsMonitoringAccountConcurrency(groupID, accountID, concurrency, { provider_id: providerID.value })
+    const response = await setOpsMonitoringAccountConcurrency(groupID, accountID, concurrency, { provider_id: provider })
+    if (!isCurrentSave()) return
     const capacity = response.data.data
-    const account = accountStates[groupID]?.accounts.find((item) => item.account_id === accountID)
+    const account = accounts?.accounts.find((item) => item.account_id === accountID)
     if (account) {
       account.concurrency = capacity?.concurrency ?? concurrency
       account.current_concurrency = capacity?.current_concurrency ?? null
@@ -531,9 +559,9 @@ async function setAccountConcurrency(groupID: number, accountID: number, concurr
     state.saved = true
   } catch (err: any) {
     // No automatic retry: keep the previous capacity and report the failure.
-    state.error = err.response?.data?.message || err.message || t('opsMonitoring.concurrencyUpdateFailed')
+    if (isCurrentSave()) state.error = err.response?.data?.message || err.message || t('opsMonitoring.concurrencyUpdateFailed')
   } finally {
-    state.saving = false
+    if (isCurrentSave()) state.saving = false
   }
 }
 
@@ -550,16 +578,7 @@ watch(autoRefresh, (enabled) => {
   if (enabled) autoRefreshTimer = setInterval(() => void loadGroups(false), AUTO_REFRESH_MS)
 })
 
-onMounted(async () => {
-  try {
-    await loadProviders()
-  } catch (err: any) {
-    error.value = err.response?.data?.message || err.message || t('opsMonitoring.loadFailed')
-  }
-  if (disposed) return
-  if (providerID.value) await loadGroups()
-  else loading.value = false
-})
+onMounted(() => { void discoverGroups() })
 
 onBeforeUnmount(() => {
   disposed = true

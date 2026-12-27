@@ -150,7 +150,7 @@ const concurrencyIndexPayload = {
   ],
 }
 
-async function mountView(options: { wide?: boolean; providerList?: typeof providers; groupsData?: unknown; groupsError?: unknown } = {}) {
+async function mountView(options: { wide?: boolean; providerList?: typeof providers; providerError?: unknown; groupsData?: unknown; groupsError?: unknown } = {}) {
   const mediaQuery = {
     matches: options.wide ?? true,
     media: '(min-width: 1280px)',
@@ -164,6 +164,7 @@ async function mountView(options: { wide?: boolean; providerList?: typeof provid
   const relayProvider = await import('@/api/relayProvider') as any
   const ops = await import('@/api/opsMonitoring') as any
   relayProvider.listRelayProviders.mockResolvedValue({ data: { data: options.providerList ?? [providers[0]] } })
+  if (options.providerError) relayProvider.listRelayProviders.mockRejectedValueOnce(options.providerError)
   ops.getOpsMonitoringGroups.mockResolvedValue({ data: { data: structuredClone(options.groupsData ?? groupsPayload) } })
   // A one-shot failure for the first read, so the page starts with no snapshot.
   if (options.groupsError) ops.getOpsMonitoringGroups.mockRejectedValueOnce(options.groupsError)
@@ -197,6 +198,13 @@ async function applyConcurrencyFilter(container: ReturnType<typeof mount>, value
   const input = concurrencyFilterInput(container)
   await input.setValue(String(value))
   await input.trigger('change')
+  await flushPromises()
+}
+
+async function saveGroupCapacity(container: ReturnType<typeof mount>, value: number) {
+  await container.get('[data-testid="ops-account-concurrency-edit-11-21"]').trigger('click')
+  await container.get('[data-testid="ops-account-concurrency-input-11-21"]').find('input').setValue(String(value))
+  await container.get('[data-testid="ops-account-concurrency-save-11-21"]').trigger('click')
   await flushPromises()
 }
 
@@ -400,6 +408,71 @@ describe('OpsMonitoringView', () => {
     expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['success', 'failure'])('keeps another provider\'s same-ID account and filter when an earlier save returns %s', async (outcome) => {
+    const { wrapper, ops } = await mountView({ providerList: providers })
+    let settleSave!: () => void
+    ops.setOpsMonitoringAccountConcurrency.mockReturnValueOnce(new Promise((resolve, reject) => {
+      settleSave = () => {
+        if (outcome === 'success') resolve({ data: { data: { account_id: 21, concurrency: 9, current_concurrency: 4 } } })
+        else reject(new Error('previous provider unavailable'))
+      }
+    }))
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    await saveGroupCapacity(wrapper, 9)
+
+    ops.getOpsMonitoringGroups.mockResolvedValueOnce({ data: { data: { ...groupsPayload, provider_id: 3 } } })
+    ops.getOpsMonitoringGroupAccounts.mockResolvedValueOnce({ data: { data: {
+      ...accountsPayload,
+      accounts: [{ ...accountsPayload.accounts[0], concurrency: 13, current_concurrency: 2 }],
+    } } })
+    ops.getOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: {
+      ...concurrencyIndexPayload,
+      provider_id: 3,
+      accounts: [{ account_id: 21, concurrency: 13, group_ids: [11] }],
+    } } })
+    wrapper.findAllComponents({ name: 'ElSelect' })[0].vm.$emit('change', 3)
+    await flushPromises()
+    await applyConcurrencyFilter(wrapper, 13)
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+
+    settleSave()
+    await flushPromises()
+
+    expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledExactlyOnceWith(11, 21, 9, { provider_id: 7 })
+    expect(groupNames(wrapper)).toEqual(['Group Alpha'])
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toBe('Concurrency 13 · Current concurrency 2')
+    expect(wrapper.find('[data-testid="ops-account-concurrency-status-11-21"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ops-account-concurrency-error-11-21"]').exists()).toBe(false)
+  })
+
+  it('keeps the newer read-back after a save in the previous window finishes later', async () => {
+    const { wrapper, ops } = await mountView()
+    let resolveEarlier!: (result: unknown) => void
+    ops.setOpsMonitoringAccountConcurrency
+      .mockReturnValueOnce(new Promise((resolve) => { resolveEarlier = resolve }))
+      .mockResolvedValueOnce({ data: { data: { account_id: 21, concurrency: 17, current_concurrency: 6 } } })
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    await saveGroupCapacity(wrapper, 9)
+
+    ops.getOpsMonitoringGroups.mockResolvedValueOnce({ data: { data: { ...groupsPayload, window: '6h' } } })
+    await wrapper.get('input[value="6h"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    await saveGroupCapacity(wrapper, 17)
+
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toBe('Concurrency 17 · Current concurrency 6')
+    resolveEarlier({ data: { data: { account_id: 21, concurrency: 9, current_concurrency: 4 } } })
+    await flushPromises()
+
+    expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenNthCalledWith(1, 11, 21, 9, { provider_id: 7 })
+    expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenNthCalledWith(2, 11, 21, 17, { provider_id: 7 })
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toBe('Concurrency 17 · Current concurrency 6')
+  })
+
   it('renders the egress IP returned by the proxy test button', async () => {
     const { wrapper, ops } = await mountView()
 
@@ -494,6 +567,21 @@ describe('OpsMonitoringView', () => {
 
     expect(wrapper.find('[data-testid="ops-provider-select"]').exists()).toBe(true)
     expect(ops.getOpsMonitoringGroups.mock.calls[0][0]).toMatchObject({ provider_id: 7 })
+  })
+
+  it('retries provider discovery when the initial provider read fails', async () => {
+    const { wrapper, ops, relayProvider } = await mountView({ providerError: new Error('provider discovery unavailable') })
+
+    expect(wrapper.get('[data-testid="ops-error-state"]').text()).toContain('provider discovery unavailable')
+    expect(ops.getOpsMonitoringGroups).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="ops-refresh"]').trigger('click')
+    await flushPromises()
+
+    expect(relayProvider.listRelayProviders).toHaveBeenCalledTimes(2)
+    expect(ops.getOpsMonitoringGroups.mock.calls[0][0]).toMatchObject({ provider_id: 7, window: '1h', force: true })
+    expect(groupNames(wrapper)).toContain('Group Alpha')
+    expect(wrapper.find('[data-testid="ops-error-state"]').exists()).toBe(false)
   })
 
   it('keeps the loaded rows and shows an inline notice when a refresh fails', async () => {
