@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/teamaccount"
 )
@@ -313,6 +314,9 @@ func (h *TeamAccountHandler) Usage(c *gin.Context) {
 	}
 	usage, err := h.service.AggregateUsage(c.Request.Context(), userID, isAdmin, id, from, to)
 	if err != nil {
+		if middleware.AbortCanceledRead(c, err) {
+			return
+		}
 		h.respondError(c, err)
 		return
 	}
