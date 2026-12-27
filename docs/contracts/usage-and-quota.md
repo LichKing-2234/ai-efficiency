@@ -249,7 +249,16 @@ peer endpoints has been removed.
   for an individual, that person's Relay user ID. Unfiltered per-user
   trends and provider-wide prewarming cannot provide pool totals.
 - Trends show Token counts and actual charges by hour or day. Users can
-  compare up to five members and toggle the pool total.
+  compare up to five members and toggle the pool total. The chart requests
+  the total when selected, when the ranking fails without a scope rejection,
+  or when no members are selected after ranking. The ranking can still
+  require a pool total to complete a full breakdown page.
+- After a measurement timeout, AE can read two disjoint parts of the same
+  window. The split must preserve the exact interval under the final-day
+  rule above. A single day or an unsafe boundary keeps the original window.
+  Each part applies the 200-row completion and identity checks separately.
+  Matching database-day labels across the boundary add their Token and USD
+  amounts. A failed part invalidates the result for the entire window.
 - The ranking shows each member's Token and cost shares for the selected
   range. Both denominators include all pool usage, including former members.
   Search, pagination and chart selection leave these totals unchanged.

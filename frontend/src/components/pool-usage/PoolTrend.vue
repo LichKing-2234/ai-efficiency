@@ -6,7 +6,7 @@ import { usePoolText } from '@/locales/poolUsage'
 import { colors, count, money } from './metrics'
 
 const LineChartCanvas = defineAsyncComponent(() => import('@/components/charts/LineChartCanvas.vue'))
-const props = defineProps<{ params: WindowParams; members: PoolMember[] }>()
+const props = defineProps<{ params: WindowParams; members: PoolMember[]; awaitingRanking: boolean }>()
 const compare = defineModel<number[]>({ required: true })
 const emit = defineEmits<{ denied: [status: number] }>()
 const text = usePoolText()
@@ -49,25 +49,27 @@ async function read(id: number) {
 watch(() => props.params, () => {
   cancel()
   showTotal.value = false
-  void read(poolID)
-}, { immediate: true })
-watch(compare, ids => {
-  for (const [id, controller] of pending) {
-    if (id && !ids.includes(id)) { controller.abort(); pending.delete(id) }
-  }
-  for (const id of failed) if (id && !ids.includes(id)) failed.delete(id)
-  for (const id of ids) if (!failed.has(id)) void read(id)
-}, { immediate: true })
+})
 onBeforeUnmount(cancel)
 
 const lines = computed(() => {
   const ids = compare.value.filter(id => byID.value.has(id))
   const legend = ids.map((id, i) => ({id, name:byID.value.get(id)!.display_name, color:colors[i]}))
-  if (showTotal.value || !legend.length) legend.push({ id: poolID, name: text.value.total, color: '#64748b' })
+  if (showTotal.value || (!props.awaitingRanking && !legend.length)) {
+    legend.push({ id: poolID, name: text.value.total, color: '#64748b' })
+  }
   return legend
 })
+watch([() => props.params, lines], ([, visible]) => {
+  const ids = new Set(visible.map(line => line.id))
+  for (const [id, controller] of pending) {
+    if (!ids.has(id)) { controller.abort(); pending.delete(id) }
+  }
+  for (const id of failed) if (!ids.has(id)) failed.delete(id)
+  for (const id of ids) if (!failed.has(id)) void read(id)
+}, { immediate: true })
 const dates = computed(() => {
-  const labels = new Set(series.get(poolID)?.keys())
+  const labels = new Set<string>()
   for (const {id} of lines.value) series.get(id)?.forEach((_,date) => labels.add(date))
   return [...labels].sort()
 })
@@ -132,7 +134,7 @@ function retry() {
         <span v-else-if="pending.has(line.id)">…</span>
         <span aria-hidden="true" class="text-slate-400">×</span>
       </button>
-      <label v-if="compare.length" class="inline-flex min-h-11 md:min-h-0 cursor-pointer items-center gap-1.5">
+      <label v-if="compare.length || awaitingRanking" class="inline-flex min-h-11 md:min-h-0 cursor-pointer items-center gap-1.5">
         <input v-model="showTotal" type="checkbox" class="accent-slate-500" />{{ text.total }}
       </label>
     </div>
@@ -145,7 +147,7 @@ function retry() {
         <LineChartCanvas :data="data" :options="options" />
       </div>
       <p v-else role="status" class="pt-20 text-center text-slate-500">
-        {{ pending.size ? text.loading : failed.size ? text.noTrend : text.empty }}
+        {{ pending.size || !lines.length ? text.loading : failed.size ? text.noTrend : text.empty }}
       </p>
     </div>
     <p class="text-xs leading-relaxed text-slate-500">{{ text.compareHint }}</p>

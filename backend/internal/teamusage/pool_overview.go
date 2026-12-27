@@ -22,7 +22,7 @@ type poolAccess interface {
 // and the projection from Relay identities to local names run per caller.
 type PoolOverview struct {
 	access    poolAccess
-	breakdown poolReads[relay.PoolUsageRow]
+	breakdown poolReads[poolPart[relay.PoolUsageRow]]
 	series    poolReads[relay.PoolTrendPoint]
 	slots     chan struct{}
 }
@@ -40,16 +40,18 @@ type poolReads[T any] struct {
 	flight readcache.FlightGroup[[]T]
 }
 type poolEntry[T any] struct {
-	values []T
-	until  time.Time
+	values    []T
+	until     time.Time
+	splitNext bool
 }
 
-func (c *poolReads[T]) read(ctx context.Context, key string, slots chan struct{}, load func(context.Context) ([]T, error)) ([]T, error) {
+func (c *poolReads[T]) read(ctx context.Context, key string, slots chan struct{}, load func(ctx context.Context, splitFirst bool) ([]T, error)) ([]T, error) {
 	return c.flight.Do(ctx, key, 20*time.Second, func(ctx context.Context) ([]T, error) {
 		c.mu.Lock()
 		hit := c.values[key]
 		c.mu.Unlock()
-		if time.Now().Before(hit.until) {
+		fresh := time.Now().Before(hit.until)
+		if fresh && !hit.splitNext {
 			return hit.values, nil
 		}
 		select {
@@ -58,11 +60,18 @@ func (c *poolReads[T]) read(ctx context.Context, key string, slots chan struct{}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		values, err := load(ctx)
-		if err != nil {
+		values, err := load(ctx, fresh && hit.splitNext)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil && (ctx.Err() == context.Canceled || !poolReadTimeout(err)) {
 			return nil, err
 		}
-		if values == nil {
+		// A timeout stores only a query strategy for the next attempt.
+		// Never serve an error or a partial measurement as a cache hit.
+		if err != nil {
+			values = nil
+		} else if values == nil {
 			values = []T{}
 		}
 		c.mu.Lock()
@@ -77,10 +86,10 @@ func (c *poolReads[T]) read(ctx context.Context, key string, slots chan struct{}
 				}
 			}
 		}
-		if len(c.values) < 512 {
-			c.values[key] = poolEntry[T]{values, time.Now().Add(time.Minute)}
+		if _, exists := c.values[key]; exists || len(c.values) < 512 {
+			c.values[key] = poolEntry[T]{values: values, until: time.Now().Add(time.Minute), splitNext: err != nil}
 		}
-		return values, nil
+		return values, err
 	})
 }
 
@@ -100,7 +109,11 @@ type poolRequest struct {
 	scope  *PoolScope
 	reader relay.PoolUsageReader
 	params relay.TeamMemberTrendParams
-	key    string
+}
+
+func (r *poolRequest) key() string {
+	w := r.params
+	return fmt.Sprintf("%d/%d/%d/%s/%s/%s/%s", r.scope.ProviderID, r.scope.ProviderVersion, r.scope.Pool.GroupID, w.StartDate, w.EndDate, w.Granularity, w.Timezone)
 }
 
 func (s *PoolOverview) request(ctx context.Context, actor int, groupID int64, params OverviewParams) (*poolRequest, error) {
@@ -123,8 +136,7 @@ func (s *PoolOverview) request(ctx context.Context, actor int, groupID int64, pa
 	if !ok {
 		return nil, ErrProviderUnsupported
 	}
-	key := fmt.Sprintf("%d/%d/%d/%s/%s/%s/%s", scope.ProviderID, scope.ProviderVersion, groupID, w.StartDate, w.EndDate, w.Granularity, w.Timezone)
-	return &poolRequest{scope, reader, relay.TeamMemberTrendParams(w), key}, nil
+	return &poolRequest{scope, reader, relay.TeamMemberTrendParams(w)}, nil
 }
 
 func (s *PoolOverview) Ranking(ctx context.Context, actor int, groupID int64, params OverviewParams) (*PoolRanking, error) {
@@ -134,12 +146,45 @@ func (s *PoolOverview) Ranking(ctx context.Context, actor int, groupID int64, pa
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.breakdown.read(ctx, req.key, s.slots, func(ctx context.Context) ([]relay.PoolUsageRow, error) {
-		return req.reader.PoolBreakdown(ctx, groupID, req.params)
+	parts, err := s.breakdown.read(ctx, req.key(), s.slots, func(ctx context.Context, splitFirst bool) ([]poolPart[relay.PoolUsageRow], error) {
+		return readPoolParts(ctx, req.params, splitFirst, func(w relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
+			return req.reader.PoolBreakdown(ctx, groupID, w)
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
+	// Complete each top page in its own window before adding results.
+	// Membership and row order are fixed by this caller's scope.
+	var result *PoolRanking
+	for _, part := range parts {
+		sub := *req
+		sub.params = part.window
+		rank, err := s.rankPart(ctx, actor, &sub, part.rows)
+		if err != nil {
+			return nil, err
+		}
+		if result == nil {
+			result = rank
+			continue
+		}
+		if err := addPoolUsage(&result.TotalTokens, &result.ActualCost, rank.TotalTokens, rank.ActualCost); err != nil {
+			return nil, err
+		}
+		for i, row := range rank.Items {
+			item := &result.Items[i]
+			if err := addPoolUsage(&item.TotalTokens, &item.ActualCost, row.TotalTokens, row.ActualCost); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := s.access.VerifyPoolScope(ctx, actor, req.scope); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *PoolOverview) rankPart(ctx context.Context, actor int, req *poolRequest, rows []relay.PoolUsageRow) (*PoolRanking, error) {
 	if len(rows) > relay.PoolBreakdownLimit {
 		return nil, errors.New("oversized pool breakdown")
 	}
@@ -149,8 +194,9 @@ func (s *PoolOverview) Ranking(ctx context.Context, actor int, groupID int64, pa
 	// people whose names the caller is no longer allowed to see.
 	for _, row := range rows {
 		byID[row.UserID] = row
-		result.TotalTokens += row.TotalTokens
-		result.ActualCost += row.ActualCost
+		if err := addPoolUsage(&result.TotalTokens, &result.ActualCost, row.TotalTokens, row.ActualCost); err != nil {
+			return nil, err
+		}
 	}
 	var missing []int
 	for i, m := range req.scope.Members {
@@ -171,9 +217,6 @@ func (s *PoolOverview) Ranking(ctx context.Context, actor int, groupID int64, pa
 			return nil, err
 		}
 	}
-	if err := s.access.VerifyPoolScope(ctx, actor, req.scope); err != nil {
-		return nil, err
-	}
 	return result, nil
 }
 
@@ -189,7 +232,10 @@ func (s *PoolOverview) completePoolRanking(ctx context.Context, req *poolRequest
 	if len(totals) == 0 {
 		return errors.New("pool total missing for a full breakdown")
 	}
-	tokens, cost := poolSeriesTotal(totals)
+	tokens, cost, err := poolSeriesTotal(totals)
+	if err != nil {
+		return err
+	}
 	knownTokens, knownCost := result.TotalTokens, result.ActualCost
 	inconsistent := func() bool {
 		// Sum order can differ between the two SQL aggregations.
@@ -217,7 +263,11 @@ func (s *PoolOverview) completePoolRanking(ctx context.Context, req *poolRequest
 					cancel(err)
 					return
 				}
-				result.Items[i].TotalTokens, result.Items[i].ActualCost = poolSeriesTotal(points)
+				result.Items[i].TotalTokens, result.Items[i].ActualCost, err = poolSeriesTotal(points)
+				if err != nil {
+					cancel(err)
+					return
+				}
 			}
 		}()
 	}
@@ -226,8 +276,9 @@ func (s *PoolOverview) completePoolRanking(ctx context.Context, req *poolRequest
 		return err
 	}
 	for _, i := range missing {
-		knownTokens += result.Items[i].TotalTokens
-		knownCost += result.Items[i].ActualCost
+		if err := addPoolUsage(&knownTokens, &knownCost, result.Items[i].TotalTokens, result.Items[i].ActualCost); err != nil {
+			return err
+		}
 	}
 	if inconsistent() {
 		return errors.New("pool total below completed breakdown")
@@ -236,12 +287,13 @@ func (s *PoolOverview) completePoolRanking(ctx context.Context, req *poolRequest
 	return nil
 }
 
-func poolSeriesTotal(points []relay.PoolTrendPoint) (tokens int64, cost float64) {
+func poolSeriesTotal(points []relay.PoolTrendPoint) (tokens int64, cost float64, err error) {
 	for _, p := range points {
-		tokens += p.TotalTokens
-		cost += p.ActualCost
+		if err := addPoolUsage(&tokens, &cost, p.TotalTokens, p.ActualCost); err != nil {
+			return 0, 0, err
+		}
 	}
-	return tokens, cost
+	return tokens, cost, nil
 }
 
 // Trend returns just one series. A zero local ID is reserved for the full
@@ -276,12 +328,18 @@ func (s *PoolOverview) Trend(ctx context.Context, actor int, groupID int64, loca
 }
 
 func (s *PoolOverview) points(ctx context.Context, req *poolRequest, relayID int64) ([]relay.PoolTrendPoint, error) {
-	key := fmt.Sprintf("%s/%d", req.key, relayID)
-	return s.series.read(ctx, key, s.slots, func(ctx context.Context) ([]relay.PoolTrendPoint, error) {
+	key := fmt.Sprintf("%s/%d", req.key(), relayID)
+	return s.series.read(ctx, key, s.slots, func(ctx context.Context, splitFirst bool) ([]relay.PoolTrendPoint, error) {
 		var userID *int64
 		if relayID != 0 {
 			userID = &relayID
 		}
-		return req.reader.PoolTrend(ctx, req.scope.Pool.GroupID, userID, req.params)
+		parts, err := readPoolParts(ctx, req.params, splitFirst, func(w relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error) {
+			return req.reader.PoolTrend(ctx, req.scope.Pool.GroupID, userID, w)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return poolTrendPoints(parts)
 	})
 }

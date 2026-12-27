@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,7 +12,10 @@ import (
 	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/teamusage"
+	"github.com/ai-efficiency/backend/internal/telemetry"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestUsageScopeDiscoveryDoesNotExposeDirectoryErrors(t *testing.T) {
@@ -71,5 +75,60 @@ func TestPoolHTTPValidatesScopeAndHidesInternalErrors(t *testing.T) {
 	}
 	if fake.calls != 5 {
 		t.Errorf("called with malformed IDs: %d", fake.calls)
+	}
+}
+
+func TestPoolHTTPSeparatesAbandonedTrendsFromOriginFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		aborted bool
+		err     error
+		status  int
+	}{
+		{"hidden by caller", true, fmt.Errorf("read: %w", context.Canceled), 499},
+		{"dependency canceled", false, context.Canceled, 503},
+		{"dependency timeout", true, context.DeadlineExceeded, 503},
+		{"mixed failure", true, errors.Join(context.Canceled, errors.New("other failure")), 503},
+		{"scope changed", true, teamusage.ErrPoolScopeDenied, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.aborted {
+				cancel()
+			}
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/pool-usage/trend?group_id=12&user_id=7&timezone=Asia%2FShanghai&start_date=2026-01-01&end_date=2026-01-01", nil)
+			c.Set(auth.ContextKeyUser, &auth.UserContext{UserID: 41})
+			handler := &poolUsageHandler{service: &poolRouteFake{err: tc.err}}
+			handler.trend(c)
+			if w.Code != tc.status || (w.Body.Len() == 0) != (tc.status == 499) {
+				t.Fatalf("status %d, bytes %d", w.Code, w.Body.Len())
+			}
+		})
+	}
+}
+
+func TestPoolHTTPFailureLogsOnlyTheReadShape(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	fake := &poolRouteFake{}
+	handler := &poolUsageHandler{service: fake, logger: zap.New(core)}
+	for _, failure := range []error{nil, errors.New("private upstream details")} {
+		fake.err = failure
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx := telemetry.WithRequestID(context.Background(), "test-request")
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/pool-usage/trend?group_id=12&user_id=7&timezone=Asia%2FShanghai&start_date=2026-01-01&end_date=2026-01-30", nil)
+		c.Set(auth.ContextKeyUser, &auth.UserContext{UserID: 41})
+		handler.trend(c)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("expected one failure record, got %d", logs.Len())
+	}
+	entry := logs.All()[0]
+	fields := entry.ContextMap()
+	if entry.Message != "pool_usage_read" || len(fields) != 4 || fields["event"] != "pool_usage_read" ||
+		fields["request_id"] != "test-request" || fields["read_kind"] != "member_trend" || fields["window_days"] != int64(30) {
+		t.Fatal("unexpected read diagnostics")
 	}
 }

@@ -3,13 +3,18 @@ package handler
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/teamusage"
+	"github.com/ai-efficiency/backend/internal/telemetry"
 	"github.com/gin-gonic/gin"
-	"net/http"
-	"strconv"
+	"go.uber.org/zap"
 )
 
 type poolUsageService interface {
@@ -17,7 +22,10 @@ type poolUsageService interface {
 	Ranking(context.Context, int, int64, teamusage.OverviewParams) (*teamusage.PoolRanking, error)
 	Trend(context.Context, int, int64, int, teamusage.OverviewParams) ([]relay.PoolTrendPoint, error)
 }
-type poolUsageHandler struct{ service poolUsageService }
+type poolUsageHandler struct {
+	service poolUsageService
+	logger  *zap.Logger
+}
 
 func poolActor(c *gin.Context) int {
 	c.Header("Cache-Control", "private, no-store")
@@ -32,6 +40,8 @@ func poolResult(c *gin.Context, value any, err error) {
 	switch {
 	case err == nil:
 		pkg.Success(c, value)
+	case middleware.AbortCanceledRead(c, err):
+		return
 	case errors.Is(err, teamusage.ErrPoolScopeDenied):
 		pkg.Error(c, http.StatusForbidden, "pool_scope_denied")
 	case errors.Is(err, teamusage.ErrPoolScopeTooLarge):
@@ -79,6 +89,9 @@ func (h *poolUsageHandler) usage(c *gin.Context, trend bool) {
 			return
 		}
 	}
+	if h.logger != nil {
+		defer h.logPoolRead(c, time.Now(), window, trend, id)
+	}
 	if trend {
 		points, err := h.service.Trend(c.Request.Context(), actor, groupID, id, window)
 		poolResult(c, gin.H{"items": points}, err)
@@ -86,4 +99,29 @@ func (h *poolUsageHandler) usage(c *gin.Context, trend bool) {
 	}
 	result, err := h.service.Ranking(c.Request.Context(), actor, groupID, window)
 	poolResult(c, result, err)
+}
+
+// Correlate with http_request for timing and status. Never log query strings,
+// dates, user or group identifiers, or the upstream error.
+func (h *poolUsageHandler) logPoolRead(c *gin.Context, started time.Time, w teamusage.OverviewParams, trend bool, member int) {
+	status := c.Writer.Status()
+	if status != http.StatusServiceUnavailable && (status != http.StatusOK || time.Since(started) < 5*time.Second) {
+		return
+	}
+	start, startErr := time.Parse(time.DateOnly, w.StartDate)
+	end, endErr := time.Parse(time.DateOnly, w.EndDate)
+	days := int(end.Sub(start)/(24*time.Hour)) + 1
+	if startErr != nil || endErr != nil || days < 1 || days > 30 {
+		return
+	}
+	kind := "ranking"
+	if trend && member > 0 {
+		kind = "member_trend"
+	} else if trend {
+		kind = "pool_trend"
+	}
+	h.logger.Info("pool_usage_read",
+		zap.String("event", "pool_usage_read"),
+		zap.String("request_id", telemetry.RequestID(c.Request.Context())),
+		zap.String("read_kind", kind), zap.Int("window_days", days))
 }

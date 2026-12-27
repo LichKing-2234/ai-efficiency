@@ -78,10 +78,10 @@ async function loadRanking() {
   if (!params.value) return
   const controller = request = new AbortController()
   loadingRank.value = true
-  rankFailed.value = false
   try {
     const result = await api.ranking(params.value, controller.signal)
     if (controller.signal.aborted) return
+    rankFailed.value = false
     results.value = result
     const leaders = [...result.items].sort((a,b)=> b.total_tokens-a.total_tokens || b.actual_cost-a.actual_cost)
     compare.value = [...new Set([...(me.value ? [me.value.user_id] : []), ...leaders.slice(0,3).map(m=>m.user_id)])].slice(0,3)
@@ -136,11 +136,12 @@ onBeforeUnmount(() => { discovery?.abort(); request?.abort() })
           <span v-if="me">{{ text.my }} {{ metric === 'total_tokens' ? count.format(me[metric]) : money(me[metric]) }} · {{ percent(ratio(me[metric],results[metric])) }}</span>
         </div>
       </div>
-      <div v-if="rankFailed" role="alert" class="rounded bg-amber-50 p-3 text-amber-800">
+      <div v-if="rankFailed && !loadingRank" role="alert" class="rounded bg-amber-50 p-3 text-amber-800">
         {{ text.noRanking }} <ElButton link type="primary" @click="loadRanking">{{ text.retry }}</ElButton>
       </div>
       <div v-else-if="loadingRank" role="status" class="py-4">{{ text.loading }}</div>
-      <PoolTrend v-model="compare" :params="params" :members="results?.items ?? []" @denied="fail" />
+      <PoolTrend v-model="compare" :params="params" :members="results?.items ?? []"
+        :awaiting-ranking="loadingRank && !rankFailed" @denied="fail" />
       <PoolRanking v-if="results" v-model="compare" :results="results" />
       <p class="text-xs leading-relaxed text-slate-500">{{ text.info }}</p>
     </template>

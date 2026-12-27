@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,13 +41,17 @@ func (d *poolTestDirectory) VerifyPoolScope(_ context.Context, id int, scope *Po
 
 type poolTestRelay struct {
 	relay.Provider
-	rows  []relay.PoolUsageRow
-	reads int
-	trend func(int64, *int64, relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error)
+	rows      []relay.PoolUsageRow
+	reads     int
+	breakdown func(context.Context, int64, relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error)
+	trend     func(int64, *int64, relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error)
 }
 
 func (p *poolTestRelay) PoolBreakdown(ctx context.Context, g int64, params relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
 	p.reads++
+	if p.breakdown != nil {
+		return p.breakdown(ctx, g, params)
+	}
 	if g != 12 || params.StartDate != "2026-12-01" || params.EndDate != "2026-12-07" || params.Timezone != "Asia/Shanghai" {
 		return nil, errors.New("wrong upstream group or time window")
 	}
@@ -135,10 +142,258 @@ func TestPoolTrendTranslatesOnlyVisibleLocalMembers(t *testing.T) {
 	}
 }
 
+func TestPoolTrendRecoversTimedOutWindowAndPreservesBucketLabels(t *testing.T) {
+	svc, dir, p := newPoolTest()
+	var reads []relay.TeamMemberTrendParams
+	whole := relay.TeamMemberTrendParams(weekInPool)
+	left, right := whole, whole
+	left.EndDate, right.StartDate = "2026-12-04", "2026-12-05"
+	p.trend = func(group int64, id *int64, w relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error) {
+		if group != 12 || id == nil || *id != 412 {
+			return nil, errors.New("wrong scope")
+		}
+		reads = append(reads, w)
+		switch w {
+		case whole:
+			return nil, fmt.Errorf("read: %w", context.DeadlineExceeded)
+		case left:
+			return []relay.PoolTrendPoint{{Date: "2026-12-01", TotalTokens: 10, ActualCost: 1}, {Date: "2026-12-04", TotalTokens: 3, ActualCost: .75}}, nil
+		case right:
+			// The database labels buckets in its own time zone.
+			return []relay.PoolTrendPoint{{Date: "2026-12-04", TotalTokens: 5, ActualCost: .5}, {Date: "2026-12-07", TotalTokens: 2, ActualCost: .25}}, nil
+		}
+		return nil, errors.New("unexpected dates")
+	}
+	want := []relay.PoolTrendPoint{
+		{Date: "2026-12-01", TotalTokens: 10, ActualCost: 1},
+		{Date: "2026-12-04", TotalTokens: 8, ActualCost: 1.25},
+		{Date: "2026-12-07", TotalTokens: 2, ActualCost: .25},
+	}
+	for range 2 {
+		got, err := svc.Trend(context.Background(), 7, 12, 8, weekInPool)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("trend = %v, error = %v", got, err)
+		}
+	}
+	dir.verifyErr = ErrMemberSnapshotExpired
+	if got, err := svc.Trend(context.Background(), 7, 12, 8, weekInPool); got != nil || !errors.Is(err, ErrMemberSnapshotExpired) {
+		t.Fatal("recovered trend bypassed scope checks")
+	}
+	if dir.checks != 3 || !slices.Equal(reads, []relay.TeamMemberTrendParams{whole, left, right}) {
+		t.Fatalf("scope checks = %d, reads = %v", dir.checks, reads)
+	}
+}
+
+func TestPoolTrendRetryAfterTwoTimeoutsSkipsTheSlowWindowOnly(t *testing.T) {
+	svc, dir, p := newPoolTest()
+	fullCalls, partCalls := 0, 0
+	p.trend = func(_ int64, id *int64, w relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error) {
+		if id != nil {
+			if *id != 412 || w != relay.TeamMemberTrendParams(weekInPool) {
+				return nil, errors.New("unexpected member read")
+			}
+			return []relay.PoolTrendPoint{}, nil
+		}
+		if w == relay.TeamMemberTrendParams(weekInPool) {
+			fullCalls++
+			return nil, context.DeadlineExceeded
+		}
+		partCalls++
+		if partCalls == 2 {
+			return nil, context.DeadlineExceeded
+		}
+		return []relay.PoolTrendPoint{{Date: w.StartDate, TotalTokens: int64(partCalls)}}, nil
+	}
+	ctx := context.Background()
+	if got, err := svc.Trend(ctx, 7, 12, 0, weekInPool); got != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("partial result %v, error %v", got, err)
+	}
+	if got, err := svc.Trend(ctx, 7, 12, 8, weekInPool); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("member affected by pool timeout: %v, %v", got, err)
+	}
+	for range 2 {
+		got, err := svc.Trend(ctx, 7, 12, 0, weekInPool)
+		if err != nil || len(got) != 2 || got[0].TotalTokens != 3 || got[1].TotalTokens != 4 {
+			t.Fatalf("did not refresh both parts: %v, %v", got, err)
+		}
+	}
+	if fullCalls != 1 || partCalls != 4 || dir.checks != 3 {
+		t.Fatalf("whole = %d, parts = %d, scope checks = %d", fullCalls, partCalls, dir.checks)
+	}
+}
+
+func TestPoolTimeoutDoesNotChangeUnsafeWindows(t *testing.T) {
+	for _, window := range []OverviewParams{
+		{StartDate: "2026-12-01", EndDate: "2026-12-01", Granularity: "hour", Timezone: "Asia/Shanghai"},
+		{StartDate: "2026-03-08", EndDate: "2026-03-09", Granularity: "day", Timezone: "America/New_York"},
+		{StartDate: "2026-11-01", EndDate: "2026-11-02", Granularity: "day", Timezone: "America/New_York"},
+	} {
+		t.Run(window.StartDate, func(t *testing.T) {
+			svc, _, p := newPoolTest()
+			p.breakdown = func(_ context.Context, _ int64, w relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
+				if w != relay.TeamMemberTrendParams(window) {
+					return nil, errors.New("changed the requested interval")
+				}
+				if p.reads == 1 {
+					return nil, context.DeadlineExceeded
+				}
+				return p.rows, nil
+			}
+			got, err := svc.Ranking(context.Background(), 7, 12, window)
+			if err != nil || got.TotalTokens != 500 || p.reads != 2 {
+				t.Fatalf("ranking = %v, reads = %d, error = %v", got, p.reads, err)
+			}
+		})
+	}
+}
+
+func TestPoolNoRecoveryOnNonTimeoutOrMixedError(t *testing.T) {
+	for _, failure := range []error{
+		ErrPoolScopeDenied, context.Canceled, errors.New("bad data"),
+		errors.Join(context.DeadlineExceeded, ErrMemberSnapshotExpired),
+	} {
+		svc, _, p := newPoolTest()
+		p.breakdown = func(_ context.Context, _ int64, w relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
+			if w != relay.TeamMemberTrendParams(weekInPool) {
+				return nil, errors.New("unexpected split")
+			}
+			return nil, failure
+		}
+		for range 2 {
+			if got, err := svc.Ranking(context.Background(), 7, 12, weekInPool); got != nil || !errors.Is(err, failure) {
+				t.Fatalf("ranking = %v, error = %v, expected %v", got, err, failure)
+			}
+		}
+		if p.reads != 2 {
+			t.Fatalf("unexpected retries for %v: %d", failure, p.reads)
+		}
+	}
+}
+
+func TestPoolRankingAbandonmentStopsRecovery(t *testing.T) {
+	svc, _, p := newPoolTest()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	p.breakdown = func(ctx context.Context, _ int64, w relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
+		if w == relay.TeamMemberTrendParams(weekInPool) {
+			return nil, context.DeadlineExceeded
+		}
+		if w.StartDate != weekInPool.StartDate {
+			t.Error("read a second part after the last waiter left")
+			return nil, context.Canceled
+		}
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return p.rows, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.Ranking(ctx, 7, 12, weekInPool)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovery did not start")
+	}
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovery outlived its waiter")
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read returned %v", err)
+	}
+}
+
+func TestPoolRankingRejectsOverflowInCompletedSeries(t *testing.T) {
+	svc, _, p := newPoolTest()
+	fullPoolPage(p)
+	p.trend = func(_ int64, id *int64, _ relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error) {
+		if id != nil {
+			return []relay.PoolTrendPoint{}, nil
+		}
+		return []relay.PoolTrendPoint{
+			{Date: "2026-12-01", TotalTokens: 1500, ActualCost: math.MaxFloat64},
+			{Date: "2026-12-02", TotalTokens: 1000, ActualCost: math.MaxFloat64},
+		}, nil
+	}
+	if got, err := svc.Ranking(context.Background(), 7, 12, weekInPool); got != nil || err == nil {
+		t.Fatalf("completion accepted overflow: %+v", got)
+	}
+}
+
 func fullPoolPage(p *poolTestRelay) {
 	// 197 additional users had traffic in the pool. None are visible today.
 	for i := int64(1); i <= 197; i++ {
 		p.rows = append(p.rows, relay.PoolUsageRow{UserID: 1000 + i, TotalTokens: 1, ActualCost: 1})
+	}
+}
+
+func TestPoolRankingRecoversWithFullPageInOnePart(t *testing.T) {
+	svc, dir, p := newPoolTest()
+	fullPoolPage(p)
+	whole := relay.TeamMemberTrendParams(weekInPool)
+	left, right := whole, whole
+	left.EndDate, right.StartDate = "2026-12-04", "2026-12-05"
+	p.breakdown = func(_ context.Context, group int64, w relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
+		if group != 12 {
+			return nil, errors.New("wrong group")
+		}
+		switch w {
+		case whole:
+			return nil, fmt.Errorf("read: %w", context.DeadlineExceeded)
+		case left:
+			return p.rows, nil
+		case right:
+			return []relay.PoolUsageRow{
+				p.rows[0], p.rows[2], // include a former member only in the denominator
+				{UserID: 502, Email: dir.scope.Members[2].Email, TotalTokens: 7, ActualCost: 2},
+			}, nil
+		default:
+			return nil, errors.New("wrong dates")
+		}
+	}
+	p.trend = func(group int64, id *int64, w relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error) {
+		if group != 12 {
+			return nil, errors.New("wrong group")
+		}
+		if w == whole && id == nil {
+			return []relay.PoolTrendPoint{{TotalTokens: 1407, ActualCost: 228.5}}, nil
+		}
+		if w == left && id == nil {
+			return []relay.PoolTrendPoint{{TotalTokens: 1000, ActualCost: 220}}, nil
+		}
+		if w == left && id != nil && *id == 502 {
+			return []relay.PoolTrendPoint{{TotalTokens: 31, ActualCost: .75}}, nil
+		}
+		return nil, errors.New("completion escaped its part")
+	}
+	ctx := context.Background()
+	// A cached full-window total must not be used to complete a subwindow.
+	if _, err := svc.Trend(ctx, 7, 12, 0, weekInPool); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got, err := svc.Ranking(ctx, 7, 12, weekInPool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.TotalTokens != 1407 || got.ActualCost != 228.5 || len(got.Items) != 3 ||
+			got.Items[0].TotalTokens != 600 || !got.Items[0].IsSelf || got.Items[1].TotalTokens != 100 ||
+			got.Items[2].TotalTokens != 38 || got.Items[2].ActualCost != 2.75 {
+			t.Fatalf("wrong merged ranking: %+v", got)
+		}
+	}
+	dir.verifyErr = ErrMemberSnapshotExpired
+	if got, err := svc.Ranking(ctx, 7, 12, weekInPool); got != nil || !errors.Is(err, ErrMemberSnapshotExpired) {
+		t.Fatal("recovered ranking bypassed scope checks")
+	}
+	if p.reads != 3 || dir.checks != 4 {
+		t.Fatalf("breakdown reads = %d, scope checks = %d", p.reads, dir.checks)
 	}
 }
 
