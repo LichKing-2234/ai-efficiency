@@ -80,6 +80,18 @@ describe('TeamAccountDetailDialog permissions', () => {
     void setLocale('zh-CN')
   })
 
+  it.each(['user', 'admin'] as const)('opens and refreshes the %s dialog without fetching hidden usage', async (mode) => {
+    const { api, body, wrapper } = await mountAs(mode === 'user' ? 447 : 1, mode)
+    const readDetail = mode === 'user' ? api.getTeamAccount : api.getAdminTeamAccount
+    expect(readDetail).toHaveBeenCalledTimes(1)
+    await body.get('[data-testid="team-account-detail-refresh"]').trigger('click')
+    await flushPromises()
+    expect(readDetail).toHaveBeenCalledTimes(2)
+    expect(api.getTeamAccountUsage).not.toHaveBeenCalled()
+    expect(api.getAdminTeamAccountUsage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('shows managers the account without keys, usage or audit in user mode', async () => {
     const { body } = await mountAs(448)
     expect(body.find('[data-testid="team-account-keys"]').exists()).toBe(false)

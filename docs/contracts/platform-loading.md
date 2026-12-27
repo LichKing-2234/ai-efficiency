@@ -270,8 +270,9 @@ decompression tests.
 
 ## Observability and Privacy
 
-Personal usage and Work Items counts GET handlers recognize an abandoned
-read only when the incoming request is canceled and the read fails with
+Personal usage, team account usage (both user and admin routes), and Work
+Items counts GET handlers recognize an abandoned read only when the
+incoming request is canceled and the read fails with
 `context.Canceled`, possibly wrapped as a single cause. They record HTTP 499
 with an empty body, `status_class=4xx` and `error_class=canceled` on the
 `http_request` event. The check runs before request timeout cleanup.
