@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import test_delivery_isolated as unit
 import test_delivery_isolated_directory as sample
-from test_delivery_isolated_observations import RecheckingStream, Stream, SITE, VERSION, raw, ui
+from test_delivery_isolated_observations import MouseStream, RecheckingStream, Stream, SITE, VERSION, raw, ui
 from test_delivery_isolated_catalog import model
 from delivery.acceptance import Progress
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
@@ -20,7 +20,7 @@ from test_delivery_isolated_business import (InspectedStream, browse_packet, con
                                              inspected_frames, loading_frame, member, member_alerts, member_frame,
                                              member_source, menu_focus, move_target, notice, outer_source, popup_focus,
                                              shared_read, sibling_focus,
-                                             synthetic_entry, wheel_notice)
+                                             synthetic_entry, synthetic_packet, wheel_notice)
 
 
 def activation(issue):
@@ -911,10 +911,15 @@ class Reopen(unit.Offline):
 
                 def amend(s):
                     if issue == "extra":
-                        cutoff = next(e["seq"] for e in s.rows if e.get("point") == "issued")
-                        s.rows = s.rows[:cutoff]
+                        # The blocked route can run during the snapshot.
+                        # On return, the synchronous check sees the block
+                        # before it can signal a send or enter wait done.
+                        issued = next(e for e in s.rows if e.get("point") == "issued")
+                        s.rows = s.rows[:issued["seq"]-1]
+                        s.time = s.rows[-1]["us"]
                         first = s.emit("error", reason="extra-candidate")
                         s.emit("error", failure="network", request=first)
+                        s.emit("state", point="issued", state=issued["state"])
                         s.interrupt(blocked=["extra-candidate"])
                         return
                     if n == 14:
@@ -1086,6 +1091,87 @@ class Reopen(unit.Offline):
         self.assertEqual(reply["outcome"], "unknown")
         self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
         self.assertFalse({"business", "measurement-proof"} & facts.index.keys())
+
+    def test_incomplete_pointer_is_sealed_only_with_its_original_box(self):
+        def cut(stream):
+            point = stream.row("pointer")
+            point.update(x=2.0, y=2.0)
+            stream.rows = stream.rows[:point["seq"]]
+            stream.time = point["us"]
+            stream.interrupt("TimeoutError")
+
+        self.amend_frame = cut
+        job = self.job(4)
+        d = definition(4)
+        spec = synthetic_packet(d)
+        alternate = deepcopy(spec)
+        alternate["checks"]["view/0:open.empty-hint"] = not spec["checks"]["view/0:open.empty-hint"]
+        expected = business.expectation(definition=d, predicates=spec)
+        frozen = self.local_claim(job, expected)
+        with patch.object(field, "directory_step", return_value=dict(number=4)):
+            reply = field.perform(job)
+            facts = store.Facts(self.root, job.accepted["request"]).load()
+            field.wait(job, 1)
+            self.assertEqual(field.original(job), reply)
+            self.assertEqual(field.verify(job), reply)
+            self.assertIsNone(reply["data"]["actual"])
+            self.assertIn("measurement-incomplete", facts.index)
+            self.assertEqual(facts.get("counts")["checkpoints"], 0)
+            self.assertIn(b'"x":2.0', facts.raw("events"))
+            self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+            self.independent_read(job, frozen, reply["data"], spec, alternate, expected, "unknown", [], [])
+            self.assertEqual(self.calls, [4])
+
+    def test_blocked_route_cannot_run_between_issued_and_the_synchronous_check(self):
+        def cut(stream):
+            issued = next(r for r in stream.rows if r.get("point") == "issued")
+            stream.rows = stream.rows[:issued["seq"]]
+            stream.time = issued["us"]
+            first = stream.emit("error", reason="extra-candidate")
+            stream.emit("error", failure="network", request=first)
+            stream.interrupt(blocked=["extra-candidate"])
+
+        self.amend_frame = cut
+        job = self.job(32)
+        with patch.object(field, "directory_step", return_value=dict(number=32)), \
+                patch("test_delivery_isolated_observations.fixture_reply", controlled_reply):
+            reply = field.perform(job)
+            facts = store.Facts(self.root, job.accepted["request"]).load()
+            field.wait(job, 1)
+            self.assertEqual(field.original(job), reply)
+            self.assertEqual(field.verify(job), reply)
+            self.assertEqual(reply["data"]["reason"], "interrupted-browser-step")
+            self.assertFalse({"measurement-proof", "measurement-incomplete", "counts"} & facts.index.keys())
+            self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+            self.assertEqual(self.calls, [32])
+
+    def test_conflicting_prefix_cannot_be_used_as_an_incomplete_measurement(self):
+        def cut(stream):
+            point = next(r for r in stream.rows if r.get("point") == "cold-entry")
+            stream.rows = stream.rows[:point["seq"]]
+            stream.time = point["us"]
+            stream.emit("error", failure="page-error")
+            stream.interrupt("TimeoutError")
+
+        self.amend_frame = cut
+        job = self.job(11)
+        with patch.object(field, "directory_step", return_value=dict(number=11)):
+            reply = field.perform(job)
+            facts = store.Facts(self.root, job.accepted["request"]).load()
+            field.wait(job, 1)
+            self.assertEqual(field.original(job), reply)
+            self.assertEqual(field.verify(job), reply)
+            self.assertEqual(reply["data"]["reason"], "interrupted-browser-step")
+            self.assertFalse({"measurement-proof", "measurement-incomplete", "counts"} & facts.index.keys())
+            self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+            self.assertEqual(self.calls, [11])
+
+    def test_save_audit_rereads_original_pointer_coordinates(self):
+        with patch(__name__+".Stream", MouseStream):
+            out, facts = self.save(False)
+        self.assertEqual(out["data"]["outcome"], "observed")
+        self.assertIn(b'"x":2.75', facts.raw("events"))
+        self.assertIn("measurement-proof", facts.index)
 
     def test_first_failure_seals_raw_no_success_no_following_write(self):
         self.damage = True

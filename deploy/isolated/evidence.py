@@ -1,5 +1,6 @@
 """Evidence completeness only. Whether the observed behavior is correct belongs to the oracle."""
 import json
+from math import isfinite
 from urllib.parse import parse_qs, urlencode
 
 from delivery.common import (Blocked, canonical, decode, digest, fingerprint, invalid_number, require, sha256,
@@ -22,6 +23,64 @@ _BROWSER_PAYLOAD = {
     "source-upstream": _BODY | {"status"},
     "injection": {"index", "fault"}, "delivery": {"index", "failed"}, "release": {"index", "sha"},
 }
+
+
+def coordinate_number(value):
+    try:
+        return type(value) in (int, float) and isfinite(value)
+    except OverflowError:
+        return False
+
+
+def event_row(line):
+    """Decode a Capture line, never an order, response frame or HTTP body.
+
+    Playwright returns numbers for the bounding box. The driver divides by
+    two even for an integral center. Count numeric tokens, not distinct values:
+    a float elsewhere cannot borrow an equal coordinate in this same row.
+    """
+    count = 0
+
+    def coordinate(token):
+        nonlocal count
+        value = float(token)
+        require(isfinite(value), "invalid-json-number")
+        count += 1
+        return value
+
+    row = json.loads(line.decode("utf-8"), object_pairs_hook=unique_object,
+                     parse_float=coordinate, parse_constant=invalid_number)
+    if count:
+        require(type(row) is dict and (row.get("event") == "pointer" or
+                row.get("event") == "dom" and row.get("input_type") in ("pointerdown", "wheel")),
+                "invalid-json-number")
+        allowed = [row.get("x"), row.get("y")]
+        if row["event"] == "pointer" and type(row.get("box")) is dict:
+            allowed.extend(row["box"].get(k) for k in ("x", "y", "width", "height"))
+        require(count == sum(type(x) is float for x in allowed), "invalid-json-number")
+    return row
+
+
+def control_fields(row, *, detailed):
+    """The same listener writes both projections, including during cleanup."""
+    kind = row.get("input_type")
+    keys = {"event", "seq", "us", "input_type", "key", "target", "trusted", "at_us", "next", "pointer"}
+    if detailed:
+        keys.update(("node", "detail", "tag", "role", "related", "related_tag", "page_ms", "value"))
+    if kind in ("pointerdown", "wheel"):
+        keys.update(("x", "y"))
+        require(all(coordinate_number(row.get(k)) for k in ("x", "y")), "wrong-directory-input")
+    if kind == "wheel":
+        keys.update(("delta", "mode"))
+        require(detailed and type(row.get("delta")) is type(row.get("mode")) is int, "wrong-directory-input")
+    require(row.keys() == keys and kind in ("focusin", "focusout", "pointerdown", "touchstart", "keydown",
+                                            "click", "input", "wheel")
+            and type(row["trusted"]) is type(row["next"]) is bool
+            and type(row["at_us"]) is int and row["at_us"] >= 0
+            and (row["pointer"] is None or type(row["pointer"]) is str)
+            and (row["target"] is None or type(row["target"]) is str and row["target"].startswith((
+                "admin-department-picker", "quota-reset-department", "quota-reset-approver", "quota-reset-save"))),
+            "wrong-directory-input")
 
 
 def _page_events(probe, params):
@@ -227,38 +286,142 @@ def control_batch(interval):
     return batch
 
 
+def _exercise_writes(events, probe, handler):
+    """Synchronous runs in exercise(), which has no numbered action plan."""
+    def database(op):
+        return [("database-request", op), ("database-response", op)]
+
+    # Each API call is one inline request/reply pair. A failed call can
+    # stop this turn, with any HTTP error logged before the handler.
+    identity = [("api", ME), ("api", CONFIGS)]
+    if probe == "browser.source":
+        plans = {"draft": database("switch") + identity, "source-change": database("restore")}
+    else:
+        plans = {"put-response": identity + database("read")}
+    for row in events:
+        if row["seq"] == handler:
+            break
+        # The same Traffic.route also handles the supplemental save. Its
+        # check and dispatch are synchronous on either side of the wait.
+        click = row["event"] == "interaction"
+        resumed = row["event"] == "resume" and row.get("point") == "save-source"
+        if (click or resumed) and row["seq"] + 1 != handler:
+            following = events[row["seq"]]
+            require(following["event"] == "service" and following["channel"] == "browser"
+                    and following["path"] == CONFIGS and not following.get("query")
+                    and following["method"] == ("GET" if click else "PUT")
+                    or resumed and following["event"] == "error" and following.get("reason") == "changed-save-source",
+                    "missing-save-source" if click else "changed-save-source")
+        point = row.get("point") if row["event"] == "state" else row["event"]
+        if point not in plans:
+            continue
+        pos = row["seq"]
+        for kind, target in plans[point]:
+            if pos+1 == handler:
+                break
+            require(pos < len(events), "interrupted-browser-step")
+            item = events[pos]
+            if kind == "api":
+                require(item["event"] == "service" and item["channel"] == kind and item["path"] == target,
+                        "interrupted-browser-step")
+                if pos+2 == handler:
+                    break
+                # _direct_reply already checked the immediate response.
+                reply = events[pos+1]
+                require(reply["event"] == "response" and reply["request"] == item["seq"],
+                        "wrong-direct-response")
+                pos += 2 + (reply["status"] >= 400)
+                if reply["status"] != 200:
+                    require(pos+1 == handler, "wrong-direct-response")
+                    break
+            else:
+                require(item["event"] == kind and item.get("operation") == target, "wrong-database-read")
+                pos += 1
+
+
 def _step_boundaries(events, probe, params):
-    """Reaching a wait records its entry before the first suspension."""
+    """Immediate main-task edges. Entering a wait is itself synchronous.
+
+    Each edge constrains both ends: seeing the right end proves its
+    predecessor, and a cut after the left end cannot have yielded to a
+    callback before the inner handler. Cleanup starts a different turn.
+    """
     numbered = "number" in params
-    for left, right in zip(events, events[1:]):
-        kind = right["event"]
-        previous = left["event"]
-        if kind == "location":
-            require(previous == "view", "interrupted-browser-step")
-        elif kind == "navigate" and params.get("number") in (3, 4):
-            require(previous == "clock", "interrupted-browser-step")
-        elif kind == "wait":
-            point = right.get("point")
-            if point == "navigate" and (not numbered or params["number"] in (11, 24)):
-                require(previous == "navigate", "interrupted-browser-step")
-            elif point == "cold-readback":
-                require(previous == "state" and left.get("point") == "cold-entry", "interrupted-browser-step")
-            elif point == "complete" and numbered:
-                require(previous == "location", "interrupted-browser-step")
-            elif not numbered:
-                # The supplemental driver uses snapshots directly, without
-                # Session's action loop or its optional history evaluation.
-                state = left.get("point") if previous == "state" else None
-                if point == "ready" and params.get("race") == "cold" and right.get("index") == 0:
-                    require(state == "open", "interrupted-browser-step")
-                elif point == "focus-settle":
-                    require(state == "immediate", "interrupted-browser-step")
-                elif point == "page" and right.get("index") in (3, 4, 5, 6):
-                    require(state == "page-" + str(right["index"]-1), "interrupted-browser-step")
-                elif point == "complete" and probe in (
-                        "browser.cold", "browser.deny", "browser.race", "browser.focus", "browser.restore",
-                        "browser.source", "browser.save", "browser.search"):
-                    require(previous == "state", "interrupted-browser-step")
+    handler = browser_failure(events)
+    outgoing, incoming = {}, {}
+
+    def edge(left, right, *, reverse=True):
+        outgoing[left] = right
+        if reverse:
+            incoming.setdefault(right, set()).add(left)
+
+    if not numbered or params["number"] in (11, 24):
+        edge("navigate", ("wait", "navigate"))
+    edge(("state", "cold-entry"), ("wait", "cold-readback"))
+    if numbered:
+        if params["number"] in (3, 4):
+            edge("clock", "navigate")
+        edge("location", ("wait", "complete"))
+    else:
+        # The supplemental driver has no Session action loop. The modern
+        # open/page paths can await again after their last snapshot.
+        edge(("state", "immediate"), ("wait", "focus-settle"))
+        for page in range(2, 6):
+            edge(("state", "page-" + str(page)), ("wait", "page", page+1))
+        final = {
+            "browser.cold": ("cold-resolved",), "browser.deny": ("permission",),
+            "browser.race": ("settled",), "browser.focus": ("settled",),
+            "browser.restore": ("restored",), "browser.source": ("source-restored",),
+            "browser.save": ("after-refresh",), "browser.search": ("external-id", "legacy-by_id"),
+            "browser.open": ("legacy-open",), "browser.page": ("legacy-beyond_first_page",),
+        }
+        for point in final.get(probe, ()):
+            edge(("state", point), ("wait", "complete"), reverse=probe not in ("browser.open", "browser.page"))
+    if probe == "browser.race" or "variants" in params:
+        order = params["order"]
+        if not numbered and params["race"] == "cold":
+            edge(("state", "open"), ("wait", "ready", 0))
+        # Session can suspend on history.evaluate before a send. Candidate
+        # release frames may instead lead to real operations in inspect().
+        watch = numbered and params["race"] in ("page", "search") and len(order) > 1
+        edge(("resume", "done"), ("wait", "render"))
+        if not watch:
+            edge(("state", "issued"), ("wait", "done", order[0]))
+        if not numbered or params["race"] != "candidate":
+            for i, index in enumerate(order):
+                if i+1 == len(order):
+                    edge(("state", "release-"+str(index)), ("wait", "settle"))
+                elif not watch:
+                    edge(("state", "release-"+str(index)), ("wait", "done", order[i+1]))
+
+    def marker(row):
+        kind = row["event"]
+        if kind not in ("wait", "resume", "state"):
+            return kind
+        point = row.get("point")
+        require(type(point) is str, "interrupted-browser-step")
+        if kind == "wait" and point in ("ready", "done", "page"):
+            require(type(row.get("index")) is int, "interrupted-browser-step")
+            return kind, point, row["index"]
+        return kind, point
+
+    # The bare transport examples have no measured page or required
+    # navigation/completion waits. Every observed wait still binds its source.
+    measured = numbered or events[0].get("dataset") or handler
+    prior = None
+    for row in events:
+        if row["seq"] == handler:
+            break
+        current = marker(row)
+        if current in incoming:
+            require(prior in incoming[current], "interrupted-browser-step")
+        if measured and prior in outgoing:
+            require(current == outgoing[prior], "interrupted-browser-step")
+        if current == "location":
+            require(prior == "view", "interrupted-browser-step")
+        prior = current
+    if measured and not numbered and probe in WRITES:
+        _exercise_writes(events, probe, handler)
 
 
 def _exercise_reads(events, probe):
@@ -285,6 +448,7 @@ def _exercise_reads(events, probe):
             if events[row["seq"]-2]["event"] != "dom":
                 require(slot not in seen, "split-control-read")
                 seen.add(slot)
+            control_fields(row, detailed=False)
 
 
 def returned_calls(events):
@@ -446,7 +610,9 @@ def _failure_tail(events, end, result, params):
         else:
             # A route already suspended on its parent or release event can
             # finish linking during cleanup. No new service can start here.
-            require(kind != "dom" or r["seq"] > inner[0]["seq"], "wrong-direct-response")
+            # A broken inline call has not yielded to callbacks. The
+            # handler can, however, drain the outstanding tasks afterwards.
+            require(r["seq"] >= inner[0]["seq"], "wrong-direct-response")
             require(kind in ("error", "asset", "dom", "filtered", "response", "body", "delivery", "upstream",
                              "write-upstream", "source-read", "source-upstream", "alter", "release", "injection")
                     or kind in ("wait", "resume") and r.get("point") == "before-delivery",
@@ -888,10 +1054,9 @@ def _race_timeline(events, params, slots, *, complete):
             prior = events[row["seq"]-2]
             require(prior["event"] == "resume" and prior.get("point") == "done", "wrong-race-timeline")
         if kind == "wait" and point in ("done", "settle"):
-            # Session marks the page/search history asynchronously before
-            # each send. The supplemental driver never installs that watch.
-            watch = "number" in params and params["race"] in ("page", "search") and len(params["order"]) > 1
-            if point == "settle" or not watch:
+            # Candidate inspection may add panels after a release. Its
+            # last synchronous return still has to touch this wait.
+            if params.get("race") == "candidate" and "number" in params:
                 require(events[row["seq"]-2]["event"] in ("state", "panel"), "interrupted-browser-step")
         if kind == "injection":
             require(row["fault"] == "abort-after-read", "wrong-client-delivery")
@@ -1238,7 +1403,8 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
     parameters(probe, params)
     lines = raw.splitlines(keepends=True)
     try:
-        events = [decode(line) for line in lines]
+        reader = event_row if probe.startswith("browser.") else decode
+        events = [reader(line) for line in lines]
         require(len(events) >= 2 and all(type(e) is dict and type(e.get("event")) is str
                 and canonical(e) + b"\n" == line and type(e.get("seq")) is int
                 and e["seq"] == i and type(e.get("us")) is int and e["us"] >= 0
@@ -1259,6 +1425,11 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
         # A neutral business reader has no slot. Both collection and readback
         # know the slot and require its exact format. Keep the original bytes
         # intact for the independent ingress join and the proof digest.
+        require(site and type(first.get("at_ns")) is type(last.get("at_ns")) is int
+                and 0 < first["at_ns"] <= last["at_ns"], "missing-directory-site")
+        require(first.keys() == {"seq", "us", "event", "probe", "key", "dataset", "at_ns"}
+                and last.keys() == {"seq", "us", "event", "result", "first_error", "at_ns"},
+                "wrong-isolated-events")
         timed = any("at_ns" in row for row in events[1:-1])
         if promoted is not None and any(row["event"] in HTTP_CLOCK for row in events):
             require(timed is promoted, "wrong-site-clock")
@@ -1331,8 +1502,6 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
         return counts
     if "number" in params:
         from .observations import observation
-        require(site and type(first.get("at_ns")) is type(last.get("at_ns")) is int
-                and 0 < first["at_ns"] <= last["at_ns"], "missing-directory-site")
         try:
             observation(events, probe, params, catalog, requests, responses, result)
         except (IndexError, KeyError, TypeError, ValueError, RuntimeError, AttributeError, StopIteration):

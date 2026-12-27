@@ -402,6 +402,15 @@ class Stream:
         return row
 
 
+class MouseStream(Stream):
+    """A trusted press recorded before each scripted click, including fractional client coordinates."""
+
+    def dom(self, target, kind="click", key=None, **options):
+        if kind == "click":
+            super().dom(target, "pointerdown", **options).update(x=2.75, y=3.0)
+        return super().dom(target, kind, key, **options)
+
+
 class RecheckingStream(Stream):
     """An app rechecking its own source. Nothing is dispatched outside this in-memory stream."""
     repetitions = 1
@@ -605,6 +614,113 @@ class CallbackOrder(unit.Offline):
                             self.finish(s, cut)
                     else:
                         self.finish(s, cut)
+
+    def test_an_interrupted_turn_ends_at_the_handler_even_without_the_next_wait(self):
+        for n, point in ((34, "render"), (11, "cold-readback"), (34, "done"),
+                         (23, "settle"), (13, "done"), (2, "complete")):
+            for where in ("before", "gap", "waiting", "cleanup"):
+                with self.subTest(n=n, point=point, where=where):
+                    s = Stream(n)
+                    wait = next(r for r in s.rows if r["event"] == "wait" and r["point"] == point)
+                    left = s.rows[wait["seq"]-2]
+                    batch = self.script(s)
+                    # The final view, location and wait complete are one run.
+                    start = s.rows[left["seq"]-2] if point == "complete" else left
+                    if where == "before":
+                        self.move(s, batch, start, before=True)
+                    else:
+                        self.move(s, batch, wait if where == "waiting" else left)
+                    if where == "gap" and n != 13:  # history.evaluate precedes this send on 13
+                        with self.assertRaisesRegex(Blocked, "interrupted-browser-step"):
+                            self.finish(s, batch[-1])
+                        continue
+                    self.finish(s, left if where in ("before", "cleanup") else batch[-1])
+                    if where == "cleanup":
+                        # The read can fail without logging the wait. Cleanup
+                        # can then drain the script before the outer error.
+                        s.rows[-2:-2] = batch
+                        for i, r in enumerate(s.rows, 1):
+                            r.update(seq=i, us=i)
+                    self.assertEqual(s.check()["checkpoints"], 0)
+
+    def test_direct_turn_cannot_be_split_just_before_an_interruption(self):
+        for n, kind, label, inline in (
+                (24, "action", "permissions", False), (24, "error", None, True),
+                (12, "action", "switch", True), (12, "database-request", "switch", True),
+                (12, "database-response", "switch", False), (210, "put-response", None, True),
+                (210, "action", "reload", True), (210, "refresh", None, False)):
+            for crossed in (False, True):
+                with self.subTest(n=n, kind=kind, label=label, crossed=crossed):
+                    s = Stream(n)
+                    left = next(r for r in s.rows if r["event"] == kind
+                                and r.get("name", r.get("operation")) == label)
+                    batch = self.script(s)
+                    self.move(s, batch, left)
+                    if crossed and inline:
+                        with self.assertRaisesRegex(Blocked, "interrupted-browser-step|wrong-directory-save|"
+                                                           "unobserved-permissions"):
+                            self.finish(s, batch[-1])
+                    else:
+                        self.finish(s, batch[-1] if crossed else left)
+
+    def test_click_geometry_is_already_bound_before_mouse_input(self):
+        for n in (4, 216):
+            for change in ("before", "original", "half", "subpixel", "missing", "zero", "bool", "other", "rounded"):
+                with self.subTest(n=n, change=change):
+                    s = Stream(n)
+                    row = s.row("pointer")
+                    row.update(x=2.0, y=2.0)
+                    if change == "before":
+                        self.finish(s, s.rows[row["seq"]-2])
+                        continue
+                    if change in ("half", "rounded"):
+                        row["box"]["width"] = 3
+                        if change == "half":
+                            row["x"] = 2.5
+                    elif change == "subpixel":
+                        row["box"].update(x=0.75, height=2.5)
+                        row.update(x=1.75, y=2.25)
+                    elif change == "missing":
+                        del row["box"]
+                    elif change == "zero":
+                        row["box"]["width"] = 0
+                        row["x"] = 1
+                    elif change == "bool":
+                        row["box"]["x"] = True
+                    elif change == "other":
+                        row["x"] = 12
+                    if change in ("original", "half", "subpixel"):
+                        self.assertEqual(self.finish(s, row)["checkpoints"], 0)
+                    else:
+                        with self.assertRaisesRegex(Blocked, "wrong-directory-pointer"):
+                            self.finish(s, row)
+
+    def test_event_numbers_are_local_to_real_coordinate_slots(self):
+        s = Stream(4)
+        point = s.row("pointer")
+        point["x"] = 2.0
+        down = next(r for r in s.rows if r.get("input_type") == "pointerdown")
+        down.update(x=2.875, y=1.5)
+        receipt = raw(s.rows)
+        self.assertEqual(s.check()["checkpoints"], 1)
+        self.assertEqual(raw(map(evidence.event_row, receipt.splitlines())), receipt)
+        with self.assertRaisesRegex(Blocked, "invalid-json-number"):
+            decode(canonical(point))
+        for path in (dict(us=2.0), dict(extra=2.0), dict(box=dict(point["box"], z=2.0))):
+            with self.assertRaisesRegex(Blocked, "invalid-json-number"):
+                evidence.event_row(canonical(dict(point, **path)))
+        for token in (b"NaN", b"Infinity", b"-Infinity", b"1e999", b'2.0,"x":2.0'):
+            with self.assertRaises(Blocked):
+                evidence.event_row(canonical(point).replace(b'"x":2.0', b'"x":'+token))
+        for field in ("at_us", "page_ms", "node"):
+            with self.assertRaisesRegex(Blocked, "invalid-json-number"):
+                evidence.event_row(canonical(dict(down, **{field: 2.0})))
+        down["x"] = 3.0
+        with self.assertRaisesRegex(Blocked, "missing-directory-pointer"):
+            s.check()
+        down["x"] = True
+        with self.assertRaisesRegex(Blocked, "wrong-directory-input"):
+            s.check()
 
     def test_a_cut_does_not_add_a_yield_after_the_last_view(self):
         for position in ("previous", "last", "location"):

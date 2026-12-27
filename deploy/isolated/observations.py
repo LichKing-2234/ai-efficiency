@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 from delivery.common import Blocked, canonical, decode, fields, require
 from . import interaction as ui, probe as a
 from .browser import current_config, input_node, permit_put, tracked_query
-from .evidence import browser_failure, callback_kind, control_batch, response_json, window_requests
+from .evidence import (browser_failure, callback_kind, control_batch, control_fields, coordinate_number,
+                       response_json, window_requests)
 
 
 def rows(events, kind):
@@ -188,6 +189,25 @@ def _program(p, cat, source):
     return order
 
 
+def _pointer(row):
+    # The driver logs the original box and the exact unrounded click point
+    # before yielding to mouse.click. No callback or next view is needed.
+    box = row.get("box")
+    require(row.keys() == {"event", "seq", "us", "box", "x", "y"}
+            and type(box) is dict and box.keys() == {"x", "y", "width", "height"}
+            and all(coordinate_number(x) for x in box.values())
+            and all(coordinate_number(row[axis]) and box[size] > 0
+                    and row[axis] == box[axis] + box[size]/2
+                    for axis, size in (("x", "width"), ("y", "height"))), "wrong-directory-pointer")
+
+
+def _pointer_input(sample):
+    event = one(sample, "pointer")
+    require(any(e["input_type"] == "pointerdown" and e["trusted"] is True and e["pointer"] == "mouse"
+                and abs(e["x"]-event["x"]) < 1 and abs(e["y"]-event["y"]) < 1
+                for e in rows(sample, "dom")), "missing-directory-pointer")
+
+
 def _milestone(row, p):
     kind = row["event"]
     if kind == "service":
@@ -222,12 +242,20 @@ def _check_trace(browser, n, trace):
 def _check_browser_calls(browser, n):
     for r in browser:
         require(r["method"] == "GET" or n == 210 and r["method"] == "PUT", "unexpected-directory-write")
-        if r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY) or "document" in r:
-            query = r.get("document", r["query"])
-            require(r["query_keys"] == sorted(parse_qs(query, keep_blank_values=True))
-                    and tracked_query(r["query"]), "wrong-directory-query")
+        keys, query = r["query_keys"], r["query"]
+        require(type(keys) is list and all(type(k) is str for k in keys)
+                and keys == sorted(set(keys)) and type(query) is str, "wrong-directory-query")
+        # Traffic.route stores the original query on tracked calls and
+        # separately on documents. Other paths retain only distinct names.
+        if "document" in r:
+            require(query == "" and type(r["document"]) is str
+                    and set(keys) <= {"section", "department_id", "view"}
+                    and keys == sorted(parse_qs(r["document"], keep_blank_values=True)), "wrong-directory-query")
+        elif r["path"] in (a.OPTIONS, a.CONFIGS, a.CANDIDATES, a.LEGACY):
+            require(keys == sorted(parse_qs(query, keep_blank_values=True)) and tracked_query(query),
+                    "wrong-directory-query")
         else:
-            require(not r["query"] and type(r["query_keys"]) is list, "unexpected-directory-query")
+            require(query == "", "unexpected-directory-query")
 
 
 def _permission_batch(batch, responses):
@@ -235,6 +263,97 @@ def _permission_batch(batch, responses):
     for earlier, following in zip(batch, batch[1:]):
         reply = responses[earlier["seq"]]
         require(reply["seq"] + 1 + (reply["status"] >= 400) == following["seq"], "unobserved-permissions")
+
+
+_RECORDED = {
+    "context": "viewport touch", "navigate": "path", "clock": "start", "attached": "request path",
+    "action": "index name page_ms", "view": "index name state tick", "location": "path", "closed": "",
+    "network-check": "network", "principal": "role user", "notification": "request settings",
+    "database-request": "operation", "database-response": "operation raw",
+    "intent": "target choice", "interaction": "action target trusted", "refresh": "path",
+    "redacted": "status data",
+}
+
+
+def _recorded(events, p):
+    """Check what the producer already emitted, even if the next await failed."""
+    tick = start = None
+    for row in events:
+        kind = row["event"]
+        if kind in _RECORDED:
+            require(row.keys() == {"seq", "us", "event", *_RECORDED[kind].split()}, "wrong-directory-stage")
+        if kind == "context":
+            require(type(row["touch"]) is bool and canonical(row["viewport"]) ==
+                    canonical(dict(width=p["width"], height=p["height"])), "wrong-directory-context")
+        elif kind == "database-response":
+            require(type(row["raw"]) is str, "wrong-directory-db")
+        elif kind in ("location", "attached"):
+            require(type(row["path"]) is str and "?" not in row["path"] and "#" not in row["path"],
+                    "wrong-directory-location")
+        elif kind == "refresh":
+            require(row["path"] == ui.SETTINGS, "wrong-directory-refresh")
+        elif kind == "clock":
+            tick = row["start"]
+            require(type(tick) is int and tick > 0, "wrong-directory-clock")
+        elif kind == "action":
+            start = row["seq"]
+            require(type(row["page_ms"]) is int and row["page_ms"] > 0 and
+                    (tick is None or row["page_ms"] == tick), "wrong-directory-page-clock")
+        elif kind == "pointer":
+            _pointer(row)
+        elif kind == "view":
+            step = row["name"]
+            if step.startswith("advance-"):
+                tick += int(step[8:])
+            require(type(row["tick"]) is type(tick) and row["tick"] == tick
+                    and (tick is None or row["state"]["signals"]["page_ms"] == tick), "wrong-directory-clock")
+            if step == "pointer":
+                _pointer_input(events[start-1:row["seq"]])
+        elif kind == "redacted":
+            # The subprocess input is constructed even on a nonzero exit.
+            # Rebuild it from the same browser calls, attached body and path.
+            data = a.entry_data(events)
+            canonical(data)
+            require(type(row["status"]) is int, "wrong-entry-redaction")
+            if row["status"]:
+                require(row["data"] is None, "wrong-entry-redaction")
+            else:
+                # REDACT converts this value to int. Paths are already
+                # query-free and _check_browser_calls checks sorted keys.
+                data["source"] = int(data["source"])
+                require(canonical(row["data"]) == canonical(data), "wrong-entry-redaction")
+
+
+def _inline_calls(events, p, expected, positions, count):
+    """Check the last synchronous edge too, up to the actual catch or finally.
+
+    On the guest's Python, wait_for with a positive timeout enters perform
+    in the current task. Page calls and record_controls may then suspend.
+    The driver makes synchronous API and database calls without yielding.
+    """
+    handler = browser_failure(events)
+    for i in range(count):
+        pos = positions[i]
+        stop = positions[i+1] if i+1 < len(positions) else handler
+        if stop is None:
+            continue
+        row = events[pos-1]
+        kind = row["event"]
+        inline = kind in ("put-response", "principal", "database-request") or (
+            kind == "action" and row["name"] in ("switch", "restore", "restored", "lookup", "notifications", "reload"))
+        if kind == "service" and row["channel"] == "api":
+            reply = events[pos]
+            # _requests pairs the synchronous reply and any HTTP error.
+            if reply["event"] == "response" and reply["request"] == pos:
+                pos = reply["seq"] + (reply["status"] >= 400)
+                target = expected[i+1]
+                inline = target == "principal" or (
+                    isinstance(target, tuple) and target[0] in ("api", "database-request"))
+                if row["path"] == a.NOTIFY and reply["status"] == 200:
+                    inline = events[pos]["event"] != "notification"
+        if inline:
+            require(pos + 1 == stop, "unobserved-permissions" if p["number"] == 24 else
+                    "wrong-directory-save" if p["number"] == 210 else "interrupted-browser-step")
 
 
 def _sequence(events, p, cat, source, *, interrupted):
@@ -257,15 +376,18 @@ def _sequence(events, p, cat, source, *, interrupted):
         # It cannot resume the program after such a restore.
         for size in (2, 1):
             if seen[-size:] == [("database-request", "restore"), ("database-response", "restore")][:size]:
-                seen = seen[:-size]
-                if expected[len(seen):len(seen)+1] != [("database-request", "restore")]:
-                    # No await from the unplanned finally restore to the
-                    # handler. A planned restore instead runs in wait_for.
+                start = len(seen) - size
+                if expected[start:start+1] != [("database-request", "restore")]:
+                    # A restore from finally runs straight into the handler.
+                    # The planned restore can still proceed to an async read.
+                    seen = seen[:-size]
                     require(positions[-1] + 1 == browser_failure(events), "interrupted-browser-step")
-                require(("database-response", "switch") in seen and ("database-request", "restore") not in seen,
-                        "wrong-directory-adjustment")
+                    require(("database-response", "switch") in seen and ("database-request", "restore") not in seen,
+                            "wrong-directory-adjustment")
                 break
     require(seen == (expected[:len(seen)] if interrupted else expected), "wrong-directory-stage")
+    _recorded(events, p)
+    _inline_calls(events, p, expected, positions, len(seen))
     if interrupted and (seen[-1:] == ["location"] or expected[len(seen):len(seen)+1] == ["location"]):
         # After the final view there is no next action's page.evaluate.
         # A cut may lack location or wait complete, but cannot already
@@ -529,6 +651,7 @@ def direct_prefix(events, p, cat, requests, responses, result):
                     require(before == {k: db[k] for k in ("source", "rows")}, "changed-directory-config")
     source = db.get("source")
     _sequence(events, p, cat, source, interrupted=True)
+    history(events, p, incomplete=True)
     if db:
         require(all(actor["user"] == db["people"][0 if n == 24 else 4] for actor in rows(events, "principal")),
                 "wrong-directory-actor")
@@ -885,6 +1008,20 @@ def shape(state, params):
     signals(state)
 
 
+def _input_row(e, p):
+    """Required listener fields also apply to the last (possibly cleanup) read."""
+    kind = e.get("input_type")
+    control_fields(e, detailed=True)
+    require(type(e["page_ms"]) is int and e["page_ms"] > 0
+            and all(optional_text(e[k]) for k in ("tag", "role", "related", "related_tag", "value"))
+            and (e["related"] is None or re.match(r"^(admin-department-picker|quota-reset-(department|approver|save))",
+                                                  e["related"]))
+            and (type(e["detail"]) is int and e["detail"] >= 0 if kind == "click" else e["detail"] is None)
+            and (e["value"] is None or e["target"] == ui.PICKER+"search" and kind == "input")
+            and (kind != "touchstart" or p["device"] == "touch" and e["pointer"] in (None, "touch")),
+            "wrong-directory-input")
+
+
 def input_documents(events, responses, params, *, incomplete=False):
     """Match the collector's document lifetime, including late and cross-action focus events."""
     nodes = pending = request = None
@@ -926,25 +1063,14 @@ def input_documents(events, responses, params, *, incomplete=False):
             nodes = None
         elif kind == "dom":
             require(nodes is not None and input_node(nodes, row), "wrong-document-input-node")
+            _input_row(row, params)
 
 
 def interaction(step, sample, p, cat, db, previous):
     dom = rows(sample, "dom")
     calls = [r for r in rows(sample, "service") if r["channel"] == "browser"]
-    require(all(e["input_type"] in ("focusin", "focusout", "pointerdown", "touchstart", "keydown",
-                "click", "input", "wheel") and (e["input_type"] != "wheel" or step == "deliver"
-                and p.get("race") == "candidate") and type(e["trusted"]) is type(e["next"]) is bool
-                and type(e.get("node")) is int and e["node"] > 0
-                and type(e["at_us"]) is int and e["at_us"] >= 0
-                and type(e["page_ms"]) is int and e["page_ms"] > 0
-                and all(e[k] is None or re.match(r"^(admin-department-picker|quota-reset-(department|approver|save))",
-                                                 e[k]) for k in ("target", "related"))
-                and all(optional_text(e[k]) for k in ("tag", "role", "related", "related_tag", "value"))
-                and (type(e["detail"]) is int and e["detail"] >= 0 if e["input_type"] == "click"
-                     else e["detail"] is None)
-                and (e["value"] is None or e["target"] == ui.PICKER+"search" and e["input_type"] == "input")
-                and (e["input_type"] != "touchstart" or p["device"] == "touch"
-                     and e["pointer"] in (None, "touch")) for e in dom), "wrong-directory-input")
+    require(all(e["input_type"] != "wheel" or step == "deliver" and p.get("race") == "candidate"
+                for e in dom), "wrong-directory-input")
 
     def trigger(e):
         return e["target"] in (ui.TRIGGER, ui.TRIGGER+"-label", ui.TRIGGER+"-content")
@@ -1038,14 +1164,6 @@ def interaction(step, sample, p, cat, db, previous):
         require(keys and all(e["key"] == "Tab" and e["trusted"] for e in keys)
                 and any(e["input_type"] == "focusin" and trigger(e) and e["trusted"]
                         and e["seq"] > keys[-1]["seq"] for e in dom), "missing-native-tab-focus")
-    elif step == "pointer":
-        event = one(sample, "pointer")
-        box = event["box"]
-        require(box["width"] > 0 and box["height"] > 0 and event["x"] == box["x"]+box["width"]/2
-                and event["y"] == box["y"]+box["height"]/2, "wrong-directory-pointer")
-        require(any(e["input_type"] == "pointerdown" and e["trusted"] is True and e["pointer"] == "mouse"
-                    and abs(e["x"]-event["x"]) < 1 and abs(e["y"]-event["y"]) < 1 for e in dom),
-                "missing-directory-pointer")
     elif step in ("prefix", "term"):
         clicked(ui.PICKER+"search", "input")
     elif step.startswith("wait-"):
@@ -1060,12 +1178,6 @@ def walk(events, p, cat, data, start, finish):
     recipe = ui.steps(p)
     require(len(pairs) == 2*len(recipe) and start < pairs[0]["seq"] and pairs[-1]["seq"] < finish,
             "incomplete-directory-action")
-    clocked = n in (3, 4)
-    require(len(rows(events, "clock")) == int(clocked), "wrong-directory-clock")
-    tick = one(events, "clock")["start"] if clocked else None
-    if clocked:
-        require(type(tick) is int and tick > 0 and one(events, "context")["seq"] <
-                one(events, "clock")["seq"] < one(events, "navigate")["seq"], "wrong-directory-clock")
     db = data[0]
     prior = None
     for i, (step, enter, leave) in enumerate(zip(recipe, pairs[::2], pairs[1::2])):
@@ -1076,14 +1188,8 @@ def walk(events, p, cat, data, start, finish):
         sample = events[enter["seq"]-1:leave["seq"]]
         actions.setdefault(step, []).append(sample)
         shape(leave["state"], p)
-        require(type(enter["page_ms"]) is int and enter["page_ms"] > 0 and
-                (not clocked or enter["page_ms"] == tick), "wrong-directory-page-clock")
         if n != 24 and step not in ("leave", "switch", "restore"):
             require(leave["state"]["address"] == urlsplit(ui.navigation(cat, n)).path, "wrong-directory-location")
-        if step.startswith("advance-"):
-            tick += int(step[8:])
-        require(type(leave["tick"]) is type(tick) and leave["tick"] == tick
-                and (not clocked or leave["state"]["signals"]["page_ms"] == tick), "wrong-directory-clock")
         if step in ("switch", "restore", "restored", "save"):
             observed = one(sample, "database-response")
             require(observed["operation"] == (step if step in ("switch", "restore") else "read"),
@@ -1101,7 +1207,7 @@ def walk(events, p, cat, data, start, finish):
         prior = leave["state"]
     if "term" in actions:
         received = actions["received"][0]
-        require(not clocked or received[-1]["us"]-received[0]["us"] <= 2500000, "long-directory-wait")
+        require(n not in (3, 4) or received[-1]["us"]-received[0]["us"] <= 2500000, "long-directory-wait")
         start = actions["term"][0][0]["seq"]
         require(any(r["seq"] > start and r["seq"] < received[-1]["seq"] and r["path"] == a.OPTIONS
                     and parse_qs(r["query"]).get("q") == [cat.deb[1]]
@@ -1184,7 +1290,11 @@ def inspections(events, params, cat, sample, db):
             end += 1
         advanced = end < stop-1
         panels = rows(events[pos:end], "panel")
-        tail = control_batch(events[panels[-1]["seq"] if panels else pos:end])
+        last = panels[-1]["seq"] if panels else pos
+        tail = control_batch(events[last:end])
+        # The last panel was emitted inside finally. Any later callback
+        # before the handler needs another operation that could suspend.
+        progressed = advanced or last < end
         for segment in panels:
             op, amount = ui.inspection_step(params, index, cat, anchor["state"], segments)
             require(op != "stop", "changed-panel-premise")
@@ -1197,7 +1307,7 @@ def inspections(events, params, cat, sample, db):
             inputs = events[pos:segment["seq"]-1]
             control_batch(inputs)
             # Progress beyond finally proves the full native segment passed.
-            if advanced or segment is not panels[-1] or tail:
+            if progressed or segment is not panels[-1]:
                 require(ui.panel_input(inputs, op, amount, before), "wrong-panel-input")
             shape(segment["state"], params)
             require(segment["state"]["signals"]["page_ms"] >= before["signals"]["page_ms"],
@@ -1205,7 +1315,7 @@ def inspections(events, params, cat, sample, db):
             segments.append(segment)
             accounted.update(range(pos+1, segment["seq"]+1))
             pos = segment["seq"]
-        if advanced or tail:
+        if progressed:
             op, _ = ui.inspection_step(params, index, cat, anchor["state"], segments)
             require(op != "stop", "changed-panel-premise")
             finished = op in ("inactive", "unknown", "done")
@@ -1228,7 +1338,6 @@ def session(events, p, cat, direct, browser, responses, result, db, data):
     navigation, location, close = [one(events, kind) for kind in ("navigate", "location", "closed")]
     context = one(events, "context")
     require(db[1]["seq"] < context["seq"] < navigation["seq"]
-            and canonical(context["viewport"]) == canonical(dict(width=p["width"], height=p["height"]))
             and context["touch"] is (p["device"] == "touch"), "wrong-directory-context")
     path = ui.navigation(cat, n)
     docs = [r for r in browser if r["path"] in ("/admin/users", "/settings")]
@@ -1316,7 +1425,7 @@ def requests_refresh_get(browser, frame):
                and r["path"] == a.CONFIGS and not r["query"] for r in browser)
 
 
-def history(events, params):
+def history(events, params, *, incomplete=False):
     """No extra scheduled samples. Require every interval and every passive batch in order."""
     monitored = params.get("race") in ("page", "search") and len(params["order"]) == 2
     names = (["pending-1", "issue-1", "issued", *("release-"+str(i) for i in params["order"]),
@@ -1360,7 +1469,7 @@ def history(events, params):
                     "foreign-directory-change")
         require(item["cursor"] == cursor and item["at"] >= stamp, "incomplete-directory-watch")
         slot, stamp = slot+1, item["at"]
-    require(slot == len(names), "missing-directory-watch")
+    require(incomplete or slot == len(names), "missing-directory-watch")
 
 
 def observation(events, probe, params, cat, requests, responses, result):

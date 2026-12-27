@@ -4080,6 +4080,46 @@ class Business(unit.Offline):
                 with self.assertRaises(Blocked):
                     compare(s)
 
+    def test_panel_points_keep_their_own_exact_rule_across_a_cut(self):
+        for change in ("equal", "offset", "delta", "last", "continued", "between", "done", "cleanup"):
+            with self.subTest(change=change):
+                s, _ = inspection_stream(48)
+                opened, advance, _, close = [r for r in s.rows if r["event"] == "panel"][:4]
+                down = next(r for r in s.rows if r.get("input_type") == "pointerdown")
+                wheel = s.rows[advance["seq"]-2]
+                down.update(x=90.0, y=36.0)
+                wheel.update(x=100.0, y=120.0)
+                if change == "equal":
+                    s.check()
+                    read(s)
+                    continue
+                if change == "delta":
+                    wheel["delta"] = float(wheel["delta"])
+                if change == "offset":
+                    wheel["x"] += 0.125
+                if change in ("last", "continued"):
+                    down["x"] += 0.125
+                if change in ("last", "continued", "between", "done", "cleanup"):
+                    stop = close if change in ("done", "cleanup") else opened
+                    s.rows = s.rows[:stop["seq"]]
+                    s.time = stop["us"]
+                    if change not in ("last", "cleanup"):
+                        s.emit("error", failure="page-error")
+                    s.interrupt("TimeoutError")
+                    if change == "cleanup":
+                        s.rows.insert(-2, dict(s.rows[-3], failure="page-error"))
+                        for i, row in enumerate(s.rows, 1):
+                            row["seq"] = i
+                if change in ("last", "between", "cleanup"):
+                    self.assertEqual(s.check()["checkpoints"], 0)
+                    with self.assertRaisesRegex(Blocked, "unobserved-business-step"):
+                        read(s)
+                else:
+                    with self.assertRaises(Blocked) as failure:
+                        s.check()
+                    with self.assertRaisesRegex(Blocked, failure.exception.reason):
+                        read(s)
+
     def test_interrupted_panel_read_cannot_be_split_or_prove_another_operation(self):
         for change in ("original", "before", "between", "after", "origin", "continued"):
             with self.subTest(change=change):

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import test_delivery_isolated as unit
 import test_delivery_isolated_intake as supplied
 from test_delivery_isolated_business import definition, read, synthetic_entry, synthetic_packet
-from test_delivery_isolated_observations import Stream, VERSION, fixture_reply, raw, settings
+from test_delivery_isolated_observations import MouseStream, Stream, VERSION, fixture_reply, raw, settings
 from test_delivery_isolated_prepare import temporary
 from delivery import assurance, peers, workflow
 from delivery.common import Blocked, canonical, decode, fingerprint, sha256
@@ -434,6 +434,21 @@ class Site(unit.Offline):
         self.assertFalse(sealed["record"]["replay"])
         return sealed["record"]["requirements"]["example"]["columns"]
 
+    def test_promotion_uses_the_original_event_numbers_and_keeps_the_ingress_clock(self):
+        class MouseRead(Read, MouseStream):
+            pass
+
+        self.prepare()
+        with patch(__name__+".Read", MouseRead):
+            cols = self.inspect(notice=403, source="A")
+        self.assertTrue(all(col["verdict"] == "passed" for col in cols.values()))
+        positioned = [original for original in self.guest.originals.values() if b'"x":2.75' in original]
+        self.assertTrue(positioned)
+        for original in positioned:
+            rows = [evidence.event_row(line) for line in original.splitlines()]
+            self.assertEqual(raw(rows), original)
+            self.assertTrue(all("at_ns" in row for row in rows if row["event"] in probe.HTTP_CLOCK))
+
     def test_three_fresh_reads_dual_projection_and_read_only_reopen(self):
         self.prepare()
         cols = self.inspect(notice=403, source="A")
@@ -656,6 +671,58 @@ class ResponseUse(unit.Offline):
             self.assertEqual(capture["first_error"], s.row("error")["seq"])
             with self.assertRaisesRegex(Blocked, "unobserved-business-step"):
                 read(s)
+
+    def test_already_collected_rows_are_not_optional_on_a_cut(self):
+        for n, event, key in ((4, "dom", "at_us"), (4, "action", "page_ms"), (4, "view", "tick"),
+                              (11, "context", "touch"), (2, "attached", "path"),
+                              (24, "principal", "role")):
+            for remove in (False, True):
+                with self.subTest(n=n, event=event, key=key, remove=remove):
+                    s = Stream(n)
+                    row = s.row(event)
+                    if remove:
+                        del row[key]
+                    s.rows = s.rows[:row["seq"]]
+                    s.interrupt("TimeoutError", inner=event not in ("principal", "context"))
+                    self.prefix(s, conflict=remove)
+
+    def test_document_registration_checks_both_the_query_and_its_permitted_names(self):
+        for change in ("original", "allowed", "unknown", "unlisted", "duplicate"):
+            with self.subTest(change=change):
+                s = Stream(11)
+                doc = next(r for r in s.rows if "document" in r)
+                s.rows = s.rows[:doc["seq"]]
+                if change != "original":
+                    key = "other" if change == "unknown" else "view"
+                    doc["document"] += "&"+key+"=x"
+                    if change != "unlisted":
+                        doc["query_keys"].append(key)
+                        if change == "duplicate":
+                            doc["query_keys"].append(key)
+                        doc["query_keys"].sort()
+                s.interrupt()
+                self.prefix(s, conflict=change not in ("original", "allowed"))
+
+    def test_redactor_input_and_exit_are_bound_even_if_execution_never_returns_a_vector(self):
+        for change in ("original", "failed", "stale", "source", "path", "request", "boolean"):
+            with self.subTest(change=change):
+                s = Stream(2)
+                row = s.row("redacted")
+                if change in ("failed", "stale"):
+                    row["status"] = 1
+                    if change == "failed":
+                        row["data"] = None
+                elif change == "source":
+                    row["data"]["source"] += 1
+                elif change == "path":
+                    row["data"]["location"] = "/elsewhere"
+                elif change == "request":
+                    row["data"]["requests"].pop()
+                elif change == "boolean":
+                    row["status"] = False
+                s.rows = s.rows[:row["seq"]]
+                s.interrupt(inner=False)
+                self.prefix(s, conflict=change not in ("original", "failed"))
 
     def test_prefix_must_have_reached_each_logged_stage(self):
         for n, path, occurrence, stage, inner in (

@@ -1,8 +1,9 @@
 """Fixed, action-specific relations over the same promoted read, never another operation."""
-from delivery.common import canonical, decode, require
+from delivery.common import canonical, require
 from delivery.flow import frame
 
 from . import interaction, predicates, probe
+from .evidence import event_row
 
 
 def effects_for(*, definition):
@@ -98,7 +99,7 @@ def traffic(events, n, values):
 def compare(*, definition, expected, facts, prefix, raw, values):
     """Called only after field.reduce has checked the full journal and business.judge the original stream."""
     validate(definition, expected)
-    events = [decode(line) for line in raw.splitlines()]
+    events = [event_row(line) for line in raw.splitlines()]
     p = definition["parameters"]
     n = p["number"]
     start, end = [facts.get(prefix+key)["raw"].encode().splitlines(keepends=True) for key in ("before", "after")]

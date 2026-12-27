@@ -3,7 +3,7 @@ from delivery.common import canonical, decode, fingerprint, require, sha256
 
 from . import business, formal
 from .actions import Station, driver_exit
-from .evidence import check_capture
+from .evidence import check_capture, event_row
 from .matrix import READS, program
 from .policy import BASELINE_ACTIONS, RED, baseline_read
 from .resources import script
@@ -45,7 +45,7 @@ def read_one(station, instance, database, case, step, probe, params, *, collect=
     raw, result = facts.raw(prefix + "events"), facts.get(prefix + "response")
     if audited:
         window.boundary(station, holder, key, "after", collect=collect,
-                        events=[decode(line) for line in raw.splitlines()])
+                        events=[event_row(line) for line in raw.splitlines()])
     driver_exit(facts, holder, probe, params, key, prefix)
     counts = check_capture(raw, key, probe, params, result, site=ctx.site["local"]["name"],
                            promoted=phase == "inspect-promotion")
@@ -126,7 +126,7 @@ def check_candidate_write(before, after, site, name, key, raw, result):
     else:
         require(initial["attempts"] == initial["committed"] == 0, "duplicate-business-save")
         dispatched = [e for e in after["ingress"] if e["event"] == "dispatch"]
-        requests = [row for row in map(decode, raw.splitlines())
+        requests = [row for row in map(event_row, raw.splitlines())
                     if row["event"] == "service" and row["method"] == "PUT"]
         require(final["committed"] <= len(dispatched) <= len(requests) <= 1, "unattributed-ingress")
         if dispatched:

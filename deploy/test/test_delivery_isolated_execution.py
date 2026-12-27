@@ -716,6 +716,97 @@ class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(c.args[0], c.kwargs["request"]) for c in event.call_args_list],
                          [("response", 1), ("response", 2), ("asset", 1), ("asset", 2)])
 
+    async def test_pointer_reads_the_exact_box_before_yielding_to_the_mouse(self):
+        from isolated import interaction
+        from test_delivery_isolated_observations import Stream
+
+        for n in (4, 216):
+            for width in (2, 3, 2.25):
+                with self.subTest(n=n, width=width):
+                    s = Stream(n)
+                    box = dict(x=1, y=1, width=width, height=2)
+                    driver = interaction.Session.__new__(interaction.Session)
+                    driver.api, driver.cat = probe, s.cat
+                    driver.next = Mock(bounding_box=AsyncMock(return_value=box))
+                    driver.page = Mock(mouse=Mock(click=AsyncMock(side_effect=TimeoutError)))
+                    with tempfile.TemporaryFile() as file, patch.object(probe, "ACTIVE", probe.Capture(file, s.probe)):
+                        with self.assertRaises(TimeoutError):
+                            await asyncio.wait_for(driver.perform("pointer"), 6)
+                        file.seek(0)
+                        line = file.read()
+                    value = evidence.event_row(line)
+                    self.assertEqual(wire(value), line)
+                    driver.page.mouse.click.assert_awaited_once_with(value["x"], value["y"])
+                    self.assertIs(type(value["x"]), float)
+                    logged = s.row("pointer")
+                    logged.update({k: value[k] for k in ("box", "x", "y")})
+                    s.check()
+                    s.rows = s.rows[:logged["seq"]]
+                    s.interrupt("TimeoutError")
+                    self.assertEqual(s.check()["checkpoints"], 0)
+
+    async def test_supplemental_wait_can_be_cut_but_not_split_before_the_handler(self):
+        site, key = self.s["local"]["name"], "b"*64
+        for order in ([1, 0], [2, 0, 1]):
+            cold = len(order) == 3
+            params = race_parameters(order, cold=cold)
+            raw, original = await race_sample(probe.Catalog(site), key, params)
+            points = ["navigate", "done", "render", "settle", "complete"] + (["ready"] if cold else [])
+            for point in points:
+                for when in ("inside", "waiting", "cleanup"):
+                    with self.subTest(order=order, point=point, when=when):
+                        rows = list(map(decode, raw.splitlines()))
+                        wait = next(e for e in rows if e["event"] == "wait" and e["point"] == point)
+                        prefix = rows[:wait["seq"] - int(when != "waiting")]
+                        count = sum(r["event"] == "service" and r["channel"] == "browser"
+                                    and r["path"] == probe.OPTIONS for r in prefix)
+                        partial = dict(failure="TimeoutError", trace=original["trace"][:count],
+                                       vector=dict(blocked=[], put=None))
+                        handler = dict(seq=-1, event="error", failure="TimeoutError")
+                        callback = dict(seq=-2, event="error", failure="page-error")
+                        tail = [handler, callback] if when == "cleanup" else [callback, handler]
+                        data = resequence([*prefix, *tail, dict(handler, seq=-3),
+                                           dict(rows[-1], result=fingerprint(partial))])
+                        if when == "inside":
+                            with self.assertRaisesRegex(Blocked, "interrupted-browser-step"):
+                                evidence.check_capture(data, key, "browser.race", params, partial, site=site)
+                        else:
+                            counts = evidence.check_capture(data, key, "browser.race", params, partial, site=site)
+                            self.assertEqual((counts["first_error"], counts["checkpoints"]), (len(prefix)+1, 0))
+
+    async def test_supplemental_source_cannot_yield_between_switch_and_inline_readback(self):
+        site, key = self.s["local"]["name"], "b"*64
+        raw, _ = await race_sample(probe.Catalog(site), key, race_parameters([1, 0]))
+        rows = list(map(decode, raw.splitlines()))
+        opened = next(r for r in rows if r["event"] == "resume" and r["point"] == "navigate")
+        before = rows[1:opened["seq"]]
+        sample = unit.Receipts()
+        sample.key = key
+        sample.result = dict(failure="TimeoutError", trace=[], vector=dict(blocked=[], put=None))
+        handler = dict(event="error", failure="TimeoutError")
+        callback = dict(event="error", failure="page-error")
+        first = len(before)+5
+        pair = [dict(event="state", point="draft", state={}),
+                dict(event="database-request", operation="switch"),
+                dict(event="database-response", operation="switch", raw='{"source":2}'),
+                dict(event="service", method="GET", path=probe.ME, channel="api"),
+                dict(event="response", request=first, status=200),
+                dict(event="service", method="GET", path=probe.CONFIGS, channel="api"),
+                dict(event="response", request=first+2, status=200, **probe.body_fact(probe.CONFIGS,
+                     b'{"data":{"current_directory_source_id":2,"items":[]}}'))]
+        for cut in (1, 2, 3, 5, len(pair)):
+            for cleanup in (False, True):
+                with self.subTest(cut=cut, cleanup=cleanup):
+                    tail = [handler, callback] if cleanup else [callback, handler]
+                    value = sample.packet("browser.source", [*before, *pair[:cut], *tail, handler],
+                                          dataset=probe.Catalog(site).key)
+                    if cleanup or cut == len(pair):
+                        evidence.check_capture(value, key, "browser.source", {}, sample.result, site=site)
+                    else:
+                        reason = "wrong-database-read" if cut in (1, 2) else "interrupted-browser-step"
+                        with self.assertRaisesRegex(Blocked, reason):
+                            evidence.check_capture(value, key, "browser.source", {}, sample.result, site=site)
+
     async def test_prefix_cannot_split_receipt_or_resume_before_it(self):
         site, key = self.s["local"]["name"], "b"*64
         params = race_parameters([1, 0])

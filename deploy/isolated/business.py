@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 from delivery.common import Blocked, canonical, decode, digest, fields, fingerprint, identifier, require, sha256
 
 from . import frozen, interaction, predicates as rules, probe, scenarios
-from .evidence import check_capture, response_json
+from .evidence import check_capture, event_row, response_json
 from .observations import edge_offsets, entry_identity, layout, rows
 
 
@@ -588,7 +588,7 @@ def verified_events(definition, raw, key, result, site):
     # readback bind the required clock format to their actual slot.
     check_capture(raw, key, definition["probe"], definition["parameters"], result, site=site, promoted=None)
     require("failure" not in result, "unobserved-business-step")
-    return [decode(line) for line in raw.splitlines()]
+    return [event_row(line) for line in raw.splitlines()]
 
 
 def observations_for(*, definition, raw, key, result, site, facts=None):
@@ -700,7 +700,7 @@ def confirmed(ctx, facts, name, params, key, *, prefix="", collect=False, purpos
         else:
             require(not prefix and purpose is None, "wrong-directory-runtime")
             runtime = facts.get("before")
-        entry_identity([decode(line) for line in raw.splitlines()], runtime)
+        entry_identity([event_row(line) for line in raw.splitlines()], runtime)
     if collect:
         facts.save(prefix+"business", proof)
     require(canonical(facts.get(prefix+"business")) == canonical(proof), "changed-business-observation")
