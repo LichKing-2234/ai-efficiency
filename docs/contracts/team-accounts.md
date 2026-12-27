@@ -162,7 +162,8 @@ the team-account console. The representative opens accounts inside the AI usage 
 separate organization-account navigation); account details include ownership, credentials, manager controls and the Relay name action. API keys,
 access groups, usage, and the audit record are not rendered in the card (for
 either role); keys are created by signing in as the account, and usage is read
-from the AI usage center member details. The administrator console keeps
+from the AI usage center member details. Opening or refreshing the account
+dialog on either surface skips the per-key usage query. The administrator console keeps
 suspension, transfer, and manager management. The admin console page follows the
 directory offboarding interaction: search, card list, typed confirmation for
 transfer and suspend, and an audit drawer.
