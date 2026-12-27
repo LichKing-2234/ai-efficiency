@@ -281,21 +281,41 @@ class ColdEvents(unit.Offline):
             with self.subTest(row=row), self.assertRaisesRegex(Blocked, "wrong-isolated-frame"):
                 append(row)
 
+    def read_input(self, row, cleanup):
+        if not cleanup:
+            return self.observe(lambda events, _: drain(events, row))
+        sample = unit.Receipts()
+        sample.key = "d"*64
+        raw, result = cold_sample(self.catalog, sample.key)
+        prefix = list(map(decode, raw.splitlines()))[1:-5]
+        sample.result = dict(failure="TimeoutError", trace=result["trace"], vector=dict(blocked=[], put=None))
+        stop = dict(event="error", failure=sample.result["failure"])
+        data = sample.packet("browser.cold", [*prefix, stop, row, stop], dataset=self.catalog.key)
+        return evidence.check_capture(data, sample.key, "browser.cold", {}, sample.result, site=self.site)
+
+    def test_ordinary_listener_filters_before_writing_an_entry(self):
+        base = dict(event="dom", target=None, key=None, next=True, pointer=None, at_us=0, trusted=False)
+        for cleanup in (False, True):
+            for kind in ("keydown", "input", "click", "focusin", "focusout", "touchstart"):
+                row = dict(base, input_type=kind)
+                for change in (dict(key="Tab"), dict(target="quota-reset-approver-field", pointer="pen")):
+                    with self.subTest(cleanup=cleanup, kind=kind, change=change):
+                        self.assertEqual(self.read_input(dict(row, **change), cleanup)["dom"], 1)
+                for change in ({}, dict(target="admin-department-picker-search", pointer="")):
+                    with self.subTest(cleanup=cleanup, kind=kind, change=change), self.assertRaisesRegex(
+                            Blocked, "wrong-directory-input"):
+                        self.read_input(dict(row, **change), cleanup)
+
+            wheel = dict(base, key="Tab", input_type="wheel", x=1, y=1, delta=2, mode=0)
+            with self.assertRaisesRegex(Blocked, "wrong-directory-input"):
+                self.read_input(wheel, cleanup)
+
     def test_listener_fields_apply_to_results_and_interrupted_cleanup(self):
         press = dict(event="dom", target=None, input_type="pointerdown", key=None, at_us=42, next=False,
                      pointer="mouse", trusted=True, x=1.25, y=2.0)
         for cleanup in (False, True):
             def check(row):
-                if not cleanup:
-                    return self.observe(lambda events, _: drain(events, row))
-                sample = unit.Receipts()
-                sample.key = "d"*64
-                raw, result = cold_sample(self.catalog, sample.key)
-                prefix = list(map(decode, raw.splitlines()))[1:-5]
-                sample.result = dict(failure="TimeoutError", trace=result["trace"], vector=dict(blocked=[], put=None))
-                stop = dict(event="error", failure=sample.result["failure"])
-                data = sample.packet("browser.cold", [*prefix, stop, row, stop], dataset=self.catalog.key)
-                return evidence.check_capture(data, sample.key, "browser.cold", {}, sample.result, site=self.site)
+                return self.read_input(row, cleanup)
 
             counts = check(press)
             self.assertEqual((counts["dom"], counts["checkpoints"]), (1, int(not cleanup)))

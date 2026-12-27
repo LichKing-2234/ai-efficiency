@@ -1166,6 +1166,27 @@ class Reopen(unit.Offline):
             self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
             self.assertEqual(self.calls, [11])
 
+    def test_filtered_input_cannot_be_sealed_as_a_measurement(self):
+        def cut(stream):
+            click = stream.replace("dom", pointer="")
+            stream.rows = stream.rows[:click["seq"]]
+            stream.time = click["us"]
+            stream.interrupt("TimeoutError")
+
+        self.amend_frame = cut
+        job = self.job(4)
+        with patch.object(field, "directory_step", return_value=dict(number=4)):
+            reply = field.perform(job)
+            field.wait(job, 1)
+            self.assertEqual(field.original(job), reply)
+            self.assertEqual(field.verify(job), reply)
+            self.assertEqual(reply["outcome"], "unknown")
+            self.assertEqual(reply["data"]["reason"], "wrong-directory-input")
+            facts = store.Facts(self.root, job.accepted["request"]).load()
+            self.assertFalse({"measurement-proof", "measurement-incomplete", "counts"} & facts.index.keys())
+            self.assertEqual(facts.raw("events"), self.originals[facts.key[7:]])
+            self.assertEqual(self.calls, [4])
+
     def test_save_audit_rereads_original_pointer_coordinates(self):
         with patch(__name__+".Stream", MouseStream):
             out, facts = self.save(False)

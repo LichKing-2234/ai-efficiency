@@ -61,6 +61,12 @@ def event_row(line):
     return row
 
 
+def control_reference(value):
+    """interactions.ref retains the nearest test id only for these prefixes."""
+    return value is None or type(value) is str and value.startswith((
+        "admin-department-picker", "quota-reset-department", "quota-reset-approver", "quota-reset-save"))
+
+
 def control_fields(row, *, detailed):
     """The same listener writes both projections, including during cleanup."""
     kind = row.get("input_type")
@@ -77,10 +83,12 @@ def control_fields(row, *, detailed):
                                             "click", "input", "wheel")
             and type(row["trusted"]) is type(row["next"]) is bool
             and type(row["at_us"]) is int and row["at_us"] >= 0
-            and (row["pointer"] is None or type(row["pointer"]) is str)
-            and (row["target"] is None or type(row["target"]) is str and row["target"].startswith((
-                "admin-department-picker", "quota-reset-department", "quota-reset-approver", "quota-reset-save"))),
-            "wrong-directory-input")
+            and (row["pointer"] is None or type(row["pointer"]) is str and row["pointer"] != "")
+            and control_reference(row["target"]), "wrong-directory-input")
+    # The listener filters before enqueueing. A related element, next button
+    # or trusted event cannot stand in for either of the two retained fields.
+    require(row["target"] is not None or row["key"] is not None or kind == "pointerdown"
+            or detailed and kind in ("focusin", "focusout", "touchstart", "click"), "wrong-directory-input")
 
 
 def _page_events(probe, params):

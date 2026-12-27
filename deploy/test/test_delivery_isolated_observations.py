@@ -695,6 +695,53 @@ class CallbackOrder(unit.Offline):
                         with self.assertRaisesRegex(Blocked, "wrong-directory-pointer"):
                             self.finish(s, row)
 
+    def test_detailed_listener_filters_each_row_before_the_next_view(self):
+        for cut in (False, True):
+            for target, key, valid in ((None, None, False), (None, "Tab", True), (ui.PICKER+"search", None, True)):
+                with self.subTest(cut=cut, target=target, key=key):
+                    s = Stream(4)
+                    search = next(r for r in s.rows if r.get("input_type") == "input")
+                    press = dict(search, seq=len(s.rows)+1, input_type="keydown", target=target, key=key,
+                                 value=None, trusted=False, related=ui.TRIGGER, related_tag="BUTTON")
+                    for row in s.rows[search["seq"]-1:]:
+                        if row["event"] == "dom" and row["node"] >= press["node"]:
+                            row["node"] += 1
+                    s.rows.insert(search["seq"]-1, press)
+                    if valid:
+                        self.finish(s, press if cut else None)
+                    else:
+                        with self.assertRaisesRegex(Blocked, "wrong-directory-input"):
+                            self.finish(s, press if cut else None)
+            for pointer in (None, "", " ", "pen"):
+                with self.subTest(cut=cut, pointer=pointer):
+                    s = Stream(4)
+                    click = s.replace("dom", pointer=pointer)
+                    if pointer == "":
+                        with self.assertRaisesRegex(Blocked, "wrong-directory-input"):
+                            self.finish(s, click if cut else None)
+                    else:
+                        self.finish(s, click if cut else None)
+
+    def test_unnamed_detailed_input_depends_on_kind_even_in_cleanup(self):
+        for kind in ("focusin", "focusout", "touchstart", "click", "pointerdown", "wheel", "input", "keydown"):
+            with self.subTest(kind=kind):
+                s = Stream(211 if kind == "touchstart" else 4)
+                row = s.row("dom")
+                self.finish(s, s.rows[row["seq"]-2])
+                row.update(input_type=kind, target=None, trusted=False, role="", detail=0 if kind == "click" else None)
+                if kind in ("pointerdown", "wheel"):
+                    row.update(x=1.25, y=2.0)
+                if kind == "wheel":
+                    row.update(delta=40, mode=0)
+                s.rows.insert(-2, row)
+                for i, entry in enumerate(s.rows, 1):
+                    entry.update(seq=i, us=i)
+                if kind in ("input", "keydown", "wheel"):
+                    with self.assertRaisesRegex(Blocked, "wrong-directory-input"):
+                        s.check()
+                else:
+                    self.assertEqual(s.check()["checkpoints"], 0)
+
     def test_event_numbers_are_local_to_real_coordinate_slots(self):
         s = Stream(4)
         point = s.row("pointer")

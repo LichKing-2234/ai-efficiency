@@ -9,8 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 from delivery.common import Blocked, canonical, decode, fields, require
 from . import interaction as ui, probe as a
 from .browser import current_config, input_node, permit_put, tracked_query
-from .evidence import (browser_failure, callback_kind, control_batch, control_fields, coordinate_number,
-                       response_json, window_requests)
+from .evidence import (browser_failure, callback_kind, control_batch, control_fields, control_reference,
+                       coordinate_number, response_json, window_requests)
 
 
 def rows(events, kind):
@@ -1013,9 +1013,8 @@ def _input_row(e, p):
     kind = e.get("input_type")
     control_fields(e, detailed=True)
     require(type(e["page_ms"]) is int and e["page_ms"] > 0
-            and all(optional_text(e[k]) for k in ("tag", "role", "related", "related_tag", "value"))
-            and (e["related"] is None or re.match(r"^(admin-department-picker|quota-reset-(department|approver|save))",
-                                                  e["related"]))
+            and all(optional_text(e[k]) for k in ("tag", "role", "related_tag", "value"))
+            and control_reference(e["related"])
             and (type(e["detail"]) is int and e["detail"] >= 0 if kind == "click" else e["detail"] is None)
             and (e["value"] is None or e["target"] == ui.PICKER+"search" and kind == "input")
             and (kind != "touchstart" or p["device"] == "touch" and e["pointer"] in (None, "touch")),

@@ -605,6 +605,8 @@ checked = settlement.reopen(**inputs, anchor=held_anchor)  # 重开只读
 
 已写出的行按各自来源复核。普通和详细监听在正常批及清理批都须保留输入种类、目标、按键、可信标记、指针种类、翻页标记、原时钟和适用的坐标。编号流另核节点、页面时钟等详细字段。登记文档请求时，`document` 的查询名须在导航允许范围内并与去重排序的 `query_keys` 相符，其他请求只核实际保留的信息。入口脱敏依据同一批请求、位置和挂接配置的原正文重算，退出码为零时核实输出，非零时 `data` 必为空值。
 
+[监听器](isolated/browser.py)从目标和关联元素各自最近的 `data-testid` 取值，仅保留以 `admin-department-picker`、`quota-reset-department`、`quota-reset-approver` 或 `quota-reset-save` 开头的原串。按键只保留 Enter、Tab、Escape、ArrowDown、ArrowUp、Home 和 End。过滤后目标和按键都为 `null` 时，普通监听只记录 `pointerdown`，详细监听还记录 `focusin`、`focusout`、`touchstart` 和 `click`。`wheel` 只由详细监听记录，仍须有目标或按键。两种监听都将空指针类型写为 `null`，非空原串按原样保留。首次和重开均核对已写行，包括异常清理读到的输入。
+
 浏览器事件原行只在 `pointer` 的 `box.x/y/width/height` 和 `x/y`、以及 `dom` 的 `pointerdown` 或 `wheel` 的 `x/y` 接受有限浮点数。各次读取都复核原字节和原摘要，不改写整数或小数。编号 4、216 在等待鼠标前已记录盒与未取整中心，须逐轴精确等于起点加尺寸的一半。读到该步的 `view` 才另核可信鼠标按下与该点的两轴差均小于 1。弹层点击和滚轮仍对齐原取整点，滚动量仍为规定整数。快照、正文、业务帧及通用解码规则不变。
 
 `requestfailed` 产生的 `network` 错误必须归属唯一请求。同一请求不能同时有失败和成功交付。完整注入须先有 `injection`，再有一次该请求的网络失败，紧随同一请求和索引的 `delivery(failed=true)`。页面脚本错误单列为 `page-error`。性能上报或其他请求在转发前被拦截时，失败回调引用本次 `filtered` 或拦截错误的序号，不能借用业务请求。只有性能上报允许按过滤处理。
