@@ -221,6 +221,15 @@ decompression tests.
 
 ## Observability and Privacy
 
+Personal usage and Work Items counts GET handlers recognize an abandoned
+read only when the incoming request is canceled and the read fails with
+`context.Canceled`, possibly wrapped as a single cause. They record HTTP 499
+with an empty body, `status_class=4xx` and `error_class=canceled` on the
+`http_request` event. The check runs before request timeout cleanup.
+A canceled dependency with an active caller, a deadline, and mixed failures
+keep their existing error responses. A remaining waiter can still finish a
+shared read.
+
 Each request accepts a bounded valid `X-Request-ID` or generates one, returns it
 to the caller, and propagates it to instrumented dependency requests. Request
 telemetry records normalized route, method, status class, duration, response
