@@ -5149,7 +5149,7 @@ class Business(unit.Offline):
                       display_name=marker+" Person "+s.cat.key+tag)
                  for i, tag in enumerate(("a", "peer"), 1)]
         def reply():
-            return names.reply(a.CANDIDATES, canonical(dict(code=200, data=dict(items=items))).decode())
+            return names.reply(a.CANDIDATES, canonical(dict(code=200, data=dict(items=items))).decode(), status=200)
 
         self.assertTrue(business.rules.membership(reply(), 3, generation="G1"))
         self.assertFalse(business.rules.membership(reply(), 3, generation="G2"))

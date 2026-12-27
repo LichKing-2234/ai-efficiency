@@ -42,7 +42,7 @@
   },
   "tests": {
     "test_delivery_isolated.py": "sha256:236155222f10b80cb89434fe6bb3b793d0801161b7befcad55ccf04bfa18800a",
-    "test_delivery_isolated_business.py": "sha256:926a28b0a76f141d4c213bd353e78251e813c032b53aa712892cea644a3b0ff2",
+    "test_delivery_isolated_business.py": "sha256:b98fe8ddf54110698af0e4828f9085b86cc7101174e6430958417448deeeba33",
     "test_delivery_isolated_catalog.py": "sha256:7498351feff7a2f347ce3776b62e94b507d7a951bf05082551729faa0c1eb947",
     "test_delivery_isolated_cold.py": "sha256:e94fad97fdfe799142354299b76f24448040dcf50339a6ff78989a8899f92fe9",
     "test_delivery_isolated_directory.py": "sha256:8bd3498add4e6bbb81729bac9fb38e1874658abb75f2cf94d832ea4bc055c04d",
