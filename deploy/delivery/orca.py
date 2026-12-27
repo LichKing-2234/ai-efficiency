@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .assurance import frozen_suite, git
@@ -14,14 +15,16 @@ from .operations import pending_original, validate_permit
 from .peers import (ReviewEvidence, admitted, check_dispatch, check_initial, check_report, check_source_record,
                     review_content, review_text, session, worker_message, worker_time)
 from .private_order import REVIEWERS, WORKERS, folder, put, suite_for
-from . import public_order
+from . import public_order, site_control, site_validation
 
 
 def call(ctx, verb, *args, group="orchestration", data=None, timeout=30, full=True, strict=False):
     cmd = [group, verb, "--environment", "local", *args, "--json"]
     if full:
         cmd.append("--full")
-    result = invoke(ctx, "orca", cmd, data=data, timeout=timeout)
+    # A launch reply is a hint about a fenced write. Native queries are fresh reads.
+    with nullcontext() if verb == "worker-start" else site_control.bound_reading(ctx):
+        result = invoke(ctx, "orca", cmd, data=data, timeout=timeout)
     if not result.stdout or (result.returncode and verb != "worker-start"):
         raise Blocked("native-read-unavailable")
     body = decode(result.stdout)
@@ -61,11 +64,14 @@ def placement(ctx, role):
     require(row["id"] == spec["worktree"] and row["instanceId"] == spec["instance"]
             and row["environment"]["id"] == row["hostId"] == "local"
             and row["isArchived"] is row["isMainWorktree"] is False, "wrong-orca-placement")
-    root = Path(row["path"]).resolve(strict=True)
-    require(root != ctx.root and (root == ctx.repo) == (role == "implementation")
-            and git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-            == git(ctx.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"),
-            "wrong-orca-placement")
+    with site_control.bound_reading(ctx):
+        root = Path(row["path"]).resolve(strict=True)
+    require(root != ctx.root and (root == ctx.repo) == (role == "implementation"), "wrong-orca-placement")
+    with site_control.bound_reading(ctx):
+        common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    with site_control.bound_reading(ctx):
+        local = git(ctx.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    require(common == local, "wrong-orca-placement")
     route = row["address"]
     require(route["environment"] == "local" and route["worktree"] in (
             "id:" + spec["worktree"], "identity:wt2:local:" + spec["instance"]),
@@ -179,8 +185,9 @@ def raw_messages(raw):
 def completed(ctx, task, dispatch):
     # Non-consuming read, including mail already delivered to the coordinator.
     run = ctx.config["run"]
-    raw = invoke(ctx, "orca", ["orchestration", "inbox", "--environment", "local",
-                               "--terminal", "run:" + run, "--limit", "100", "--full", "--json"])
+    with site_control.bound_reading(ctx):
+        raw = invoke(ctx, "orca", ["orchestration", "inbox", "--environment", "local",
+                                   "--terminal", "run:" + run, "--limit", "100", "--full", "--json"])
     require(raw.returncode == 0, "native-read-unavailable")
     found = []
     for row, original in raw_messages(raw.stdout):
@@ -343,6 +350,8 @@ class Orca:
 
     def task_input(self):
         op, role, scope = self.op, self.role, self.scope
+        if site_validation.linked(op):
+            return site_validation.spec(op)
         data = dict(order=self.ctx.anchor, request=op.key, operation=op.operation,
                     reportPath=str(op.path / (role + ".report.json")),
                     description=self.ctx.requirement["description"], start=scope["start"],
@@ -439,6 +448,11 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
 
     def identify(self, task, settings):
         show = call(self.ctx, "worker-show", "--dispatch", task["dispatch_id"])
+        proof = self.dispatch_proof(task, show, settings, self.op.seal_floor(), retain=True)
+        return show, proof["session"], proof["opened"]
+
+    def dispatch_proof(self, task, show, settings, floor, *, retain=False):
+        """The independent process verifies this same mapping without editing the order."""
         dispatch, worker, resource = show["dispatch"], show["worker"], show["terminalResource"]
         runtime = worker["startOptions"].get("runtime")
         require(type(runtime) is dict and runtime.get("source") == "admitted", "unadmitted-runtime")
@@ -461,17 +475,22 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
         dispatched = worker_time(dispatch["dispatchedAt"], completion=False)
         opened = dispatched[0]
         created = worker_time(task["created_at"], completion="T" in task["created_at"])
-        floor = self.op.seal_floor()
-        # Keep the first observed native clock even for a late launch.
         # Orca may report dispatch at second precision and creation as ISO
         # milliseconds. Never infer an earlier subsecond from a missing one.
-        self.op.proof("dispatch", dict(session=actor, task=task["id"], dispatch=dispatch["id"], opened=opened,
-                                       dispatched_at=dispatch["dispatchedAt"], created_at=task["created_at"],
-                                       previous_seal=floor,
-                                       sender=dispatch["assigneeHandle"], runtime=runtime,
-                                       instance=settings["instance"], worktree=settings["worktree"]))
-        require(floor < self.op.issued["dispatch"] <= created[0] <= opened <= int(time.time())
-                and ("." not in dispatch["dispatchedAt"] or created <= dispatched), "worker-out-of-order")
+        proof = dict(session=actor, task=task["id"], dispatch=dispatch["id"], opened=opened,
+                     dispatched_at=dispatch["dispatchedAt"], created_at=task["created_at"],
+                     previous_seal=floor,
+                     sender=dispatch["assigneeHandle"], runtime=runtime,
+                     instance=settings["instance"], worktree=settings["worktree"])
+        if retain:
+            # Preserve the first observed native clock even for a late launch.
+            self.op.proof("dispatch", proof)
+        require(floor < self.op.issued["dispatch"] <= created[0] <= opened <= int(time.time()),
+                "worker-out-of-order")
+        if site_validation.linked(self.op):
+            site_validation.start_bound(proof)
+        else:
+            require("." not in dispatch["dispatchedAt"] or created <= dispatched, "worker-out-of-order")
         validate_permit(self.ctx, self.op.request, self.op.approval, opened)
         for old in self.op.queue.jobs.values():
             if old is not self.op and "source.json" in old.items:
@@ -488,7 +507,7 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
                     prior = decode(old.read("dispatch.json"))["runtime"]
                     require(prior["source"] == "admitted" and prior["model"] != runtime["model"],
                             "same-review-model")
-        return show, actor, opened
+        return proof
 
     def originals(self, task, show, actor, opened):
         op, role = self.op, self.role
@@ -498,25 +517,35 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
                                       spec=sha256(task["spec"].encode()), created_at=task["created_at"],
                                       completed_at=task["completed_at"], status=task["status"]))
         mapped = op.proof(role + ".mapping", mapping(show))
+        if site_validation.linked(op):
+            site_validation.native_prefix(op)
         row, raw = completed(self.ctx, task["id"], show["dispatch"])
         _, payload = worker_message(row)
         done = op.retain(role + ".done.json", raw)
         require(payload["outcome"] == "succeeded", "worker-rejected")
         name = role + ".report.json"
-        report_path = op.path / name
-        require(payload["reportPath"] == str(report_path), "wrong-review-source")
-        try:
-            body = raw_file(report_path)
-        except FileNotFoundError:
-            require(name not in op.items, "native-original-conflict")
-            pending_original(worker_time(show["dispatch"]["completedAt"], completion=True)[0])
+        if site_validation.linked(op):
+            # Never follow a path in worker_done or let the independent reader write the order.
+            value = site_validation.lookup(op, retain=True)
+            report_path, body = value["reportPath"], wire(value["report"])
+            require(payload["reportPath"] == report_path, "wrong-review-source")
+        else:
+            report_path = op.path / name
+            require(payload["reportPath"] == str(report_path), "wrong-review-source")
+            try:
+                body = raw_file(report_path)
+            except FileNotFoundError:
+                require(name not in op.items, "native-original-conflict")
+                pending_original(worker_time(show["dispatch"]["completedAt"], completion=True)[0])
         report = decode(body)
         received = op.retained_at[role + ".done.json"]
         src = dict(taskId=task["id"], dispatchId=task["dispatch_id"], session=actor, opened_at=opened,
                    received_at=received, receipt=done, report=op.retain(name, body), reportPath=str(report_path),
                    mapping=mapped)
         check_source_record(src, intake=True)
-        admitted(row, src, directory=op.path, role=role, at=report["at"], intake=True)
+        # Structured provenance reopens the mapping, even when its digest is pinned.
+        with site_control.bound_reading(self.ctx):
+            admitted(row, src, directory=op.path, role=role, at=report["at"], intake=True)
         when = worker_time(row["created_at"], completion="T" in row["created_at"])[0]
         end = worker_time(show["dispatch"]["completedAt"], completion=True)[0]
         finished = worker_time(task["completed_at"], completion="T" in task["completed_at"])[0]
@@ -568,6 +597,8 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
                 checks[key] = dict(positive=item["positive"], negative=item["negative"], evidence=proof)
             data = dict(acceptance=report["acceptance"], measurements=report["measurements"], checks=checks,
                         model=decode(op.read("dispatch.json"))["runtime"]["model"])
+            if site_validation.linked(op):
+                site_validation.projection(op, report, data)
             if op.action == "independent-check":
                 for kind in ("done", "mapping", "report"):
                     name = "validator." + kind + ".json"
@@ -623,6 +654,8 @@ Reject a saved change, a missing original, an unrelated instance or a reused obs
             else:
                 source, clock = "dispatch", dispatch["completedAt"]
             self.op.proof("completion", dict(source=source, clock=clock))
+            if site_validation.linked(self.op):
+                site_validation.native_prefix(self.op)
             pending_original(worker_time(clock, completion="T" in clock)[0])
         if dispatch["status"] == "dispatched":
             require("task.json" not in self.op.items, "wrong-worker-dispatch")

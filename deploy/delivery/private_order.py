@@ -294,11 +294,21 @@ class PrivateOrder:
         return raw
 
     def guard(self):
-        program(self, "git")
-        require(directory(self.root) == self.location and
-                self.checkout == checkout_identity(self.repo, checkout_gitdir(self.repo)), "flow-moved")
+        from .site_control import bound_reading
+        with bound_reading(self):
+            program(self, "git")
+        with bound_reading(self):
+            location = directory(self.root)
+        require(location == self.location, "flow-moved")
+        with bound_reading(self):
+            gitdir = checkout_gitdir(self.repo)
+        with bound_reading(self):
+            checkout = checkout_identity(self.repo, gitdir)
+        require(self.checkout == checkout, "flow-moved")
         for name, anchor in self.inputs.items():
-            require(sha256(raw_file(self.root / name)) == anchor, "unanchored-original")
+            with bound_reading(self):
+                raw = raw_file(self.root / name)
+            require(sha256(raw) == anchor, "unanchored-original")
 
     def active(self, now):
         require(self.policy["issued_at"] <= now < self.policy["expires_at"], "expired-private-grant")

@@ -7,6 +7,7 @@ import subprocess
 from http import HTTPStatus
 from pathlib import Path
 
+from . import site_window
 from .common import Blocked, decode, require, sha256
 
 
@@ -15,10 +16,16 @@ def program(ctx, name):
     candidate = (os.environ.get("ORCA_CLI_COMMAND") if name == "orca" else None) or shutil.which(name)
     require(candidate and os.path.isabs(candidate) and Path(candidate).name == name,
             "native-program-unavailable")
-    path = Path(candidate).resolve(strict=True)
+    with site_window.part():
+        path = Path(candidate).resolve(strict=True)
     h = hashlib.sha256()
+    site_window.check()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1048576), b""):
+        while True:
+            with site_window.part():
+                chunk = stream.read(1048576)
+            if not chunk:
+                break
             h.update(chunk)
     require("sha256:" + h.hexdigest() == ctx.config["binaries"][name], "native-program-drift")
     return str(path)
@@ -277,6 +284,9 @@ def invoke(ctx, name, args, *, data=None, timeout=45, cwd=None, transport=None, 
         raise Blocked(unavailable) from None
     # Only the caller's fixed write path can supply this hook. An interrupted
     # journal write must not be classified as a program or transport error.
+    # Resolving and verifying the pinned executable can consume the read window.
+    if name == "orca":
+        site_window.check()
     if issue is not None:
         issue()
     try:

@@ -3,7 +3,7 @@ import re
 
 from .common import canonical, decode, digest, fields, identifier, observation, require, sha256
 from .flow import raw_file
-from . import public_order
+from . import public_order, site_window
 
 RUN = 50019814678
 JOB = 154194865117
@@ -51,8 +51,10 @@ def build_index(raw):
 
 def verify_manifest(path, baseline):
     """Check the actual index and target manifest bytes independently of a tag or success flag."""
-    index = raw_file(path / "previous-index.oci")
-    child = raw_file(path / "previous-manifest.oci")
+    with site_window.part():
+        index = raw_file(path / "previous-index.oci")
+    with site_window.part():
+        child = raw_file(path / "previous-manifest.oci")
     verify_manifest_bytes(index, child, baseline)
 
 
@@ -90,7 +92,8 @@ def verify_field(job, result, path):
                   environment=site["environment"], fixture=site["fixture"])
 
     def read(name, source, keys):
-        raw = raw_file(path / (name + ".json"))
+        with site_window.part():
+            raw = raw_file(path / (name + ".json"))
         require(sha256(raw) == digest(comparison[name]), "wrong-comparison-source")
         record = fields(decode(raw), "request operation environment fixture source at instance " + keys)
         require(record["source"] == source and all(record[k] == v for k, v in common.items())

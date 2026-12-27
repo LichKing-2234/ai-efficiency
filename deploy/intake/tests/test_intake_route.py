@@ -135,6 +135,20 @@ class Route(unittest.TestCase):
         with locked(self.actions.parent) as log:
             self.assertNotIn("handover", [row["action"] for row in log.events])
 
+    def test_expanded_original_does_not_change_the_import_scope(self):
+        before = self.x.read()
+        self.t.fragments["handoff-window"] = wire(self.t.mail.expanded_mail(self.t.now))
+        self.assertEqual(self.x.read(), before)
+        self.limited()
+        limited = self.x.read()
+        self.assertIsNotNone(limited.boundary)
+        self.assertEqual(limited.received, before.received)
+        self.assertEqual(limited.deliveries, before.deliveries)
+        self.t.fragments.pop("handoff-window")
+        with self.assertRaisesRegex(Blocked, "truncated-native-handoff"):
+            self.x.read()
+        self.assertFalse(self.actions.exists())
+
     def test_full_import_rechecks_freshness_after_preparation(self):
         self.check_actual_import_cutoff()
 

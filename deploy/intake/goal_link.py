@@ -188,9 +188,10 @@ def _received_at(config, delivered):
 
 
 class Watch:
-    def __init__(self, trust, subject, *, expected, route=None, paths=()):
+    def __init__(self, trust, subject, *, expected, route=None, paths=(), until=None):
         self.trust, self.link = trust, digest(expected)
         self.view = None
+        self.read_until = until
         source = self.source()
         request = fields(source["request"], "handoff run generation sender")
         handoff.selectors(request)
@@ -210,14 +211,18 @@ class Watch:
                     and all(route["request"].get(k) == v for k, v in request.items()), WRONG)
         # Available at delivery, before there is a made event, question, answer, policy or order.
         here = dict(request=request, session=c["coordinator"])
-        instance = origin.identify(self.watch, here["session"], chat=True)
-        run = handoff.bound(self.watch, invoke, here)
-        timeline = []
-        delivery = handoff.inbox(self.watch, invoke, request, timeline=timeline)
-        require(digest(source["envelope"]) == delivery["envelope"]
-                and timeline and c["received_at"] == _received_at(c, timeline[0]["delivered"])
-                and handoff.bound(self.watch, invoke, here) == run
-                and origin.identify(self.watch, here["session"], chat=True) == instance, WRONG)
+        with commands(until):
+            instance = origin.identify(self.watch, here["session"], chat=True)
+            run = handoff.bound(self.watch, invoke, here)
+            self.origin_binding = run, instance
+            timeline = []
+            with handoff.Reading(trust, here["session"], run) as reading:
+                delivery = handoff.inbox(self.watch, invoke, request, timeline=timeline, reading=reading)
+                require(digest(source["envelope"]) == delivery["envelope"]
+                        and timeline and c["received_at"] == _received_at(c, timeline[0]["delivered"])
+                        and handoff.bound(self.watch, invoke, here) == run
+                        and origin.identify(self.watch, here["session"], chat=True) == instance, WRONG)
+            handoff.checkpoint()
 
     def source(self):
         source = fields(sources.fact(self.trust, "goal", WRONG), "root anchor request envelope subject stage target",
@@ -305,10 +310,10 @@ class Watch:
         return min(budget, max(0, (due - goal.now_ms()) / 1000))
 
 
-def respond(peer, route, query, caller):
+def respond(peer, route, query, caller, *, trust):
     comm = getattr(peer.ports, "commission", None)
-    trust = comm.root if comm else peer.facts
-    source = origin.resolve(route, seed.CONTROL)
+    until = min(peer.identity["through"], caller["through"]) * 1000
+    source = origin.resolve(route, seed.CONTROL, trust=trust, until=until)
     require("handoff" in route["request"] and source["key"] == query["key"]
             and fingerprint(route) == peer.ports.scope, WRONG)
     if caller["role"] == sources.POLICY:
@@ -319,7 +324,7 @@ def respond(peer, route, query, caller):
         require(comm.proof == source and comm.policy.get("goal") == query["link"], WRONG)
         watch = comm.watch
     else:
-        watch = Watch(trust, peer.identity["subject"], expected=query["link"], route=route)
+        watch = Watch(trust, peer.identity["subject"], expected=query["link"], route=route, until=until)
     return watch.answer(peer.ports, query)
 
 
@@ -327,7 +332,7 @@ def early(args):
     """No route from a worker or an executor, no dependency on the later item or execution Run."""
     ports = sources.Sources(args.trust, probe_source=True)
     identity = ports.identity(os.getpid(), "origin")
-    watch = Watch(args.trust, identity["subject"], expected=ports.scope)
+    watch = Watch(args.trust, identity["subject"], expected=ports.scope, until=identity["through"] * 1000)
     state = watch.observe(args.event, wait_ms=args.wait_ms)
     require(ports.identity(os.getpid(), "origin") == identity, WRONG)
     current(state)

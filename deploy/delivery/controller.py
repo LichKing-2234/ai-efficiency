@@ -6,7 +6,7 @@ import signal
 import socket
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from .common import (MAX_AGE, UNAVAILABLE, Blocked, canonical, digest, fields, fingerprint,
                      record_digests, require, sha256)
@@ -15,6 +15,7 @@ from .flow import LIMIT, advance, clock_refusal, directory, frame, initial_scope
 from .journal import Journal, locked
 from .operations import Queue, header, ledger, seal_record, validate_permit
 from .private_order import PrivateOrder, folder, put
+from . import site_control, site_validation, site_window
 
 INVALID_ORIGINAL = (ValueError, KeyError, TypeError, RecursionError)
 ERRORS = (OSError, *INVALID_ORIGINAL, subprocess.SubprocessError)
@@ -23,16 +24,25 @@ TRANSIENT = {"native-read-unavailable", "native-event-unavailable", "unconfirmed
 RECOVERABLE = TRANSIENT | RECONNECT | {"native-evidence-pending"}
 
 
+def driver_reading(ctx):
+    """These calls occur after admission. A missing linked member is never a bootstrap."""
+    return site_control.reading(ctx) if getattr(ctx, "site_required", False) else nullcontext()
+
+
 def flow_tail(ctx):
     """The owning flow is stopped at a synchronous RPC, holding the writer lock."""
     path = ctx.root / "state" / "flow"
-    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        log = Journal(fd, directory(path))
-        log.load()
-        return log.events[-1]
-    finally:
-        os.close(fd)
+    with driver_reading(ctx):
+        fd = None
+        try:
+            with site_window.part():
+                fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+            log = Journal(fd, directory(path))
+            log.load()
+            return log.events[-1]
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 def approved(log, key, permit):
@@ -110,6 +120,7 @@ def deciding(log, key, permit, job=None):
 
 def authorize(ctx, log, request):
     check_authority(log)
+    site_control.guard(ctx, "authority")
     key = ctx.check(request)
     latest = flow_tail(ctx)
     require(latest["action"] == "request" and latest["previous"] == request["previous"]
@@ -120,6 +131,7 @@ def authorize(ctx, log, request):
     with deciding(log, key, permit):
         ctx.guard()
         ctx.runner()
+        site_validation.before(ctx, request, auth=log)
         if request["action"] in FIELD_ACTIONS:
             field_adapter()
         now = int(time.time())
@@ -136,6 +148,7 @@ def authorize(ctx, log, request):
                         issued_at=now, expires_at=min(ctx.policy["expires_at"], now + MAX_AGE),
                         evidence=sha256(wire(proof)))
         validate_permit(ctx, request, approval, now)
+    site_control.guard(ctx, "authority")
     log.append("approved", dict(request=key, proof=proof, approval=approval), now)
     return approval
 
@@ -169,15 +182,18 @@ def sealed_window(ctx, action, terminal):
         require(job and job.action == action and canonical(job.terminal) == canonical(terminal)
                 and seal["action"] == "sealed" and job.finished <= seal["at"]
                 and seal["data"] == seal_record(terminal, seal["at"]), "missing-independent-seal")
+        if site_validation.linked(job):
+            site_validation.verify(job, auth, final=True)
         return seal["at"], receipt_deadline(job)
 
 
 def seal_original(job):
     """Decide whether a missing original can still be awaited before answering."""
     try:
-        original = job.obtain(verify=True)
-        require(original is not None, "native-evidence-pending")
-        return original
+        with driver_reading(job.ctx):
+            original = job.obtain(verify=True)
+            require(original is not None, "native-evidence-pending")
+            return original
     except Blocked as error:
         if error.reason == "native-evidence-pending":
             if job.action == "read-main":
@@ -191,8 +207,16 @@ def seal_original(job):
         raise
 
 
+@contextmanager
+def acting(ctx, role):
+    """The local peers use this driver's member plus their own execution grant."""
+    with driver_reading(ctx):
+        site_control.guard(ctx, role)
+        yield
+
+
 def authority(ctx, message):
-    with ledger(ctx, "authority") as log:
+    with acting(ctx, "authority"), ledger(ctx, "authority") as log:
         if message["op"] == "authorize":
             with ledger(ctx, "executor") as exe:
                 if exe.events[-1]["action"] == "blocked":
@@ -212,6 +236,8 @@ def authority(ctx, message):
             job.check_failure()
             require(job.terminal, "missing-native-original")
             if existing:
+                if site_validation.linked(job):
+                    site_validation.verify(job, log, final=True)
                 event = existing[0]
                 require(len(existing) == 1 and event is log.events[-1] and job.finished <= event["at"]
                         and canonical(event["data"]) == canonical(seal_record(job.terminal, event["at"])),
@@ -222,7 +248,10 @@ def authority(ctx, message):
                     # receipt window. A slow read is checked again below.
                     now = int(time.time())
                     ctx.active(now)
-                    require(now <= receipt_deadline(job), "stale-flow-receipt")
+                    deadline = receipt_deadline(job)
+                    require(now <= deadline, "stale-flow-receipt")
+                    # Receipt seconds are inclusive. Member milliseconds are exclusive.
+                    site_window.shorten(ctx, (deadline + 1) * 1000, "stale-flow-receipt")
                     original = seal_original(job)
                     require(canonical(original) == canonical(job.terminal), "unanchored-original")
                     # Sample the authority clock only after its own complete provider read.
@@ -230,12 +259,13 @@ def authority(ctx, message):
                     ctx.active(at)
                     require(job.finished <= at <= receipt_deadline(job), "stale-flow-receipt")
                     record = seal_record(original, at)
+                site_control.guard(ctx, "authority")
                 log.append("sealed", record, at)
         return dict(request=key, anchor=sha256(wire(job.terminal)))
 
 
 def adapter(ctx, message):
-    with ledger(ctx, "executor") as log:
+    with acting(ctx, "executor"), ledger(ctx, "executor") as log:
         queue = Queue(ctx, log)
         if message["op"] == "perform":
             request, approval = message["request"], message["approval"]
@@ -245,6 +275,8 @@ def adapter(ctx, message):
                         "wrong-flow-approval")
             latest = flow_tail(ctx)
             require(latest["action"] == "sent" and latest["data"] == approval, "unissued-native-effect")
+            site_validation.before(ctx, request, queue=queue)
+            site_control.guard(ctx, "executor")
             return queue.enqueue(request, approval)
         require(message["op"] == "original", "invalid-native-protocol")
         return queue.lookup(message["request"], message["approval"])
@@ -258,12 +290,13 @@ def serve(ctx, sock, handler):
                 return
             try:
                 require(len(line) <= LIMIT, "flow-input-too-large")
-                answer = handler(ctx, frame(line))
+                with driver_reading(ctx):
+                    reply = wire(handler(ctx, frame(line)))
             except Blocked as error:
-                answer = dict(refused=error.reason)
+                reply = wire(dict(refused=error.reason))
             except ERRORS:
-                answer = dict(refused=UNAVAILABLE)
-            sock.sendall(wire(answer))
+                reply = wire(dict(refused=UNAVAILABLE))
+            sock.sendall(reply)
 
 
 @contextmanager
@@ -319,22 +352,35 @@ def retain_internal(ctx, log):
             ctx.internal.add(fingerprint(event["data"]["proof"]))
 
 
-def checkpoint(ctx, earlier):
+def checkpoint(ctx, earlier, *, entering=False, status=False):
     """Accept only an extension of the last durable checkpoint after a crash."""
     tips = {}
+    linked = getattr(ctx, "site_required", False)
+    if linked:
+        ctx.site_prefix = None
+        latest_second = latest_worker = 0
     refusal = failure = None
     for name in ("authority", "executor", "flow", "stops", "v1"):
+        if linked and entering:
+            site_control.read_clock(ctx)
         if name in ("authority", "executor"):
             source = ledger(ctx, name)
         else:
             path = ctx.root / "state" / name
-            if not os.path.lexists(path):
+            with site_control.bound_reading(ctx):
+                exists = os.path.lexists(path)
+            if not exists:
                 require(name not in earlier, "missing-native-history")
                 continue
             source = locked(path)
-        with source as log:
+        with site_control.bound_reading(ctx), source as log:
+            if entering and linked:
+                # Opening the journal can spend the remaining read window.
+                # Rebuilding the executor then opens its retained originals.
+                site_control.read_clock(ctx)
             if name == "authority":
                 refusal = authority_refusal(log)
+                decisions = log
             elif name == "executor":
                 queue = Queue(ctx, log, read_only=True)
                 job = queue.last
@@ -348,11 +394,19 @@ def checkpoint(ctx, earlier):
                     else:
                         require(refusal["request"] not in queue.jobs, "native-history-conflict")
                 for op in queue.jobs.values():
+                    if linked:
+                        if entering:
+                            site_control.read_clock(ctx)
+                        bound, _ = site_validation.native_prefix(op)
+                        latest_worker = max(latest_worker, bound)
                     if op.issued:
                         ctx.internal.update(record_digests(op.fence()[:-1]))
                     for key in ("spec", "dispatch.json", "launch.json", "field-receipt.json"):
                         if key in op.items:
                             ctx.internal.add(op.items[key])
+                if entering and linked:
+                    site_control.read_clock(ctx)
+                    site_validation.replay(ctx, queue, decisions, status=status)
             elif name == "stops":
                 # Flow may have synced its rejection after both peers succeeded
                 # but before the driver could record its own stop.
@@ -360,8 +414,16 @@ def checkpoint(ctx, earlier):
             if name in ("authority", "executor"):
                 retain_internal(ctx, log)
             tips[name] = log.head
+            if linked:
+                # Only the ordered originals under these same locks can bound
+                # the interruption. A later second need not be the same event.
+                latest_second = max(latest_second, max(e["at"] for e in log.events))
             require(name not in earlier or log.head == earlier[name]
                     or any(e["previous"] == earlier[name] for e in log.events), "native-history-conflict")
+    if linked:
+        if entering:
+            site_control.read_clock(ctx)
+        ctx.site_prefix = (dict(tips), latest_second, latest_worker)
     return tips, refusal["reason"] if refusal else failure
 
 
@@ -434,7 +496,10 @@ def executing(ctx, key):
         try:
             yield job
         except Blocked as error:
-            if error.reason not in RECOVERABLE:
+            # An append can finish just as the action expires. The terminal
+            # remains the original result. Do not append a second outcome.
+            recorded = getattr(ctx, "site_required", False) and job.terminal is not None
+            if not recorded and error.reason not in RECOVERABLE:
                 job.write("blocked", error.reason)
             raise
         finally:
@@ -447,16 +512,20 @@ def settle(ctx, key):
         retries = 0
         slept = 0
         while not job.terminal:
-            ctx.active(int(time.time()))
             try:
-                # Only an already issued operation can outlive the permit
-                # while waiting for its original. Never resume a fresh effect.
-                if not job.issued:
-                    validate_permit(ctx, job.request, job.approval, int(time.time()))
-                with reading_original():
-                    result = job.obtain()
+                with acting(ctx, "driver"):
+                    ctx.active(int(time.time()))
+                    # Only an already issued operation can outlive the permit
+                    # while waiting for its original. Never resume a fresh effect.
+                    if not job.issued:
+                        validate_permit(ctx, job.request, job.approval, int(time.time()))
+                    with reading_original():
+                        result = job.obtain()
+                    if result is not None:
+                        # Applying a terminal reopens the source and dispatch mapping.
+                        site_control.guard(ctx)
+                        job.write("terminal", result)
                 if result is not None:
-                    job.write("terminal", result)
                     worker_boundary(ctx, job, result)
                     return
                 goal = getattr(ctx, "goal", None)
@@ -508,8 +577,22 @@ def drive(ctx, args, log):
     ctx.internal = set()
     retain_internal(ctx, log)
     previous = log.events[-1]
-    prior = {} if previous["action"] == "open" else previous["data"]["tips"]
-    tips, refused = checkpoint(ctx, prior)
+    linked = getattr(ctx, "site_required", False)
+    first = linked and previous["action"] == "site-received"
+    prior = {} if first or previous["action"] == "open" else previous["data"]["tips"]
+    tips, refused = (checkpoint(ctx, prior, entering=True, status=args.status) if linked else checkpoint(ctx, prior))
+    if first:
+        with site_control.reading(ctx):
+            raw = raw_file(ctx.root / "ready.json")
+        ready = frame(raw)
+        require(len(log.events) == 4 and not refused and current.head in (None, tips["flow"])
+                and tips == {k: ready[k] for k in ("authority", "executor", "flow", "stops")},
+                "native-history-conflict")
+        if args.status:
+            output = summary(dict(result="site-association-received", pending="site-validation",
+                                  lane=ctx.order["lane"], issuer_authenticated=False), ctx, log)
+            site_control.recheck_read(ctx, log)
+            return output
     if previous["action"] == "stop":
         require(prior == tips, "native-history-conflict")
         if "last_accepted" in previous["data"]:
@@ -527,9 +610,21 @@ def drive(ctx, args, log):
         current.status = True
         require(current.head is not None, "missing-flow-state")
         try:
-            return summary(advance(current), ctx, log)
+            with site_control.reading(ctx) if linked else nullcontext():
+                output = summary(advance(current), ctx, log)
+            site_control.recheck_read(ctx, log)
+            return output
         except Blocked as error:
+            if linked:
+                site_control.read_clock(ctx)
             raise Blocked(error.reason, **summary(error.details, ctx, log)) from None
+    if linked:
+        # Receiving the association granted no execution authority. On both
+        # launch and reattachment check this observer and the actual Run again.
+        with acting(ctx, "driver"):
+            require(ctx.goal.last["request"] == fingerprint(dict(event="admitted", order=ctx.anchor)),
+                    "stale-goal-checkpoint")
+            ctx.runner()
     reconnects, seal_waits = 0, {}
     while True:
         now = int(time.time())
@@ -541,11 +636,21 @@ def drive(ctx, args, log):
                 log.append("stop", stop, now)
                 raise Blocked(stop["reason"], **summary(dict(head=current.head), ctx, log))
         ctx.active(now)
-        log.append("advance", dict(tips=tips), now)
+        data = dict(tips=tips)
+        if linked:
+            at = site_control.guard(ctx)
+            member = ctx.site_member
+            require(at >= site_control.last_writer(log)[2], site_control.CHANGED)
+            data["writer"] = dict(pid=member["pid"], endpoint=member["endpoint"], member=fingerprint(member), at=at)
+            now = at // 1000
+        log.append("advance", data, now)
         retain_internal(ctx, log)
         try:
+            site_control.guard(ctx)
             with connected(ctx) as (current.authority_fd, current.adapter_fd):
-                output = advance(current)
+                # Enter after the fork. Each peer installs its own checked limits.
+                with driver_reading(ctx):
+                    output = advance(current)
         except Blocked as error:
             output = dict(error.details, reason=error.reason)
         tips, refused = checkpoint(ctx, tips)
@@ -590,6 +695,8 @@ def drive(ctx, args, log):
             if reason:
                 status.pop("reason", None)
                 raise Blocked(reason, **status)
+            if linked:
+                site_control.read_clock(ctx)
             return status
         require(current.head != tips["flow"] or reason == "operation-accepted", "native-no-progress")
         current.head = tips["flow"]
@@ -611,6 +718,15 @@ def bootstrap(ctx, args):
     else:
         require(os.path.lexists(start) and raw_file(start) == binding, "missing-native-history")
     active = os.path.lexists(ready)
+    if active and (args.status or args.resume):
+        # The opening hash in ready.json and all three native headers must
+        # agree. Dropping the original watch cannot select an ordinary resume.
+        with locked(home / "authority") as log:
+            linked = log.events[0]["data"].get("site") is True
+        require(args.status or linked == getattr(ctx, "site_required", False), "native-history-conflict")
+        ctx.site_required = linked
+    if args.resume and getattr(ctx, "site_required", False):
+        require(active, "unconfirmed-site-association")
     if not active:
         require(not args.status and args.head is None, "missing-flow-state")
         ctx.active(int(time.time()))
@@ -634,7 +750,7 @@ def bootstrap(ctx, args):
         folder(home / "jobs")
         put(root / "opened", ctx.anchor.encode())
         folder(state)
-    elif not args.status:
+    elif not args.status and not getattr(ctx, "site_required", False):
         ctx.runner()
     require(raw_file(root / "opened") == ctx.anchor.encode(), "unanchored-order")
     at = int(start.lstat().st_mtime)
@@ -683,22 +799,54 @@ def control(args, *, goal=None):
         from intake.relay import Observer
         os.set_inheritable(watch_fd, False)
     ctx = PrivateOrder(args)
+    ctx.site_required = watch_fd is not None
     if goal is not None and not args.status:
         goal.attach(ctx)
     fd = os.open(ctx.root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         bootstrap(ctx, args)
+        reopening = None
+        if ctx.site_required and (args.resume or args.status):
+            # Opening on the other side inspects the driver chain. Never hold
+            # the driver journal lock across attach or ask for a second frame.
+            with ledger(ctx, "driver") as log:
+                site_control.restore(ctx, log, status=args.status)
+                prior = log.events[-1]
+                if args.status or (prior["action"] == "stop" and prior["data"]["reason"] is None):
+                    return drive(ctx, args, log)
+                ctx.internal = set()
+                tips, refusal = checkpoint(ctx, {} if len(log.events) == 4 else prior["data"]["tips"], entering=True)
+                if refusal or "last_accepted" in prior["data"]:
+                    return drive(ctx, args, log)
+                require(args.head in (None, tips["flow"]), "wrong-flow-head")
+                site_control.guard(ctx, before_attach=True)
+                site_control.interrupted(ctx, tips, log)
+                reopening = (log.head, tips)
         if watch_fd is not None:
             # The original Run checks the custodian's opening before the driver can write.
             observer = Observer(watch_fd, ctx.anchor)
             try:
+                if reopening:
+                    site_control.attachment_clock(ctx, reopening[0])
                 observer.attach(ctx)
             except BaseException:
                 observer.close()
                 raise
             goal = observer
-        with ledger(ctx, "driver") as log:
+        with ExitStack() as stack:
+            # The prior attachment limit still applies to the post-attach
+            # prefix comparison. Keep only the journal lock across drive().
+            with site_control.reattaching(ctx, reopening[0]) if reopening else nullcontext():
+                log = stack.enter_context(ledger(ctx, "driver"))
+                if reopening:
+                    site_control.attachment_clock(ctx, log.head)
+                    require((log.head, checkpoint(ctx, reopening[1], entering=True)[0]) == reopening,
+                            "native-history-conflict")
+                    site_control.guard(ctx)
+                    site_control.interrupted(ctx, reopening[1], log)
+            if ctx.site_required and not (args.status or args.resume):
+                site_control.receive(ctx, log)
             return drive(ctx, args, log)
     except BlockingIOError:
         raise Blocked("flow-busy") from None

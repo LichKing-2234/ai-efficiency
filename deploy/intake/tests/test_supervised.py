@@ -177,6 +177,26 @@ class Delegated(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "closed-goal-dispatch"):
             self.read()
 
+    def test_expanded_handoff_is_rechecked_by_the_owner_not_the_observer(self):
+        t = self.t
+        self.stage()
+        self.accept()
+        head = self.tick("resume")["head"]
+        path = t.home / "continuity/events"
+        before = path.read_bytes()
+        original = supervised.observe_bound(t.trust, self.ref)
+        index = t.mail.expanded_mail(t.now)
+        t.fragments["handoff-window"] = wire(index)
+        t.mail.calls.clear()
+        self.assertEqual(supervised.observe_bound(t.trust, self.ref), original)
+        self.assertEqual(t.mail.limits(), ["500", "1000", "2000"] * 2)
+        self.assertEqual(self.gate("resume")["head"], head)
+        watch = t.watch()
+        t.fragments["handoff-window"] = wire(dict(index, changes=1))
+        with self.assertRaisesRegex(Blocked, "truncated-native-handoff"):
+            supervised.checkpoint(watch, "resume")
+        self.assertEqual(path.read_bytes(), before)
+
     def test_live_read_cannot_replace_missing_projected_evidence_on_reopen(self):
         self.stage()
         self.accept()

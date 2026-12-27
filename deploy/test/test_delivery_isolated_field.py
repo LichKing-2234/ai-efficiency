@@ -74,6 +74,7 @@ class JobCase(unit.Offline):
         self.path = Path(temp.name).resolve()
         self.root = store.folder(self.path / "order", create=True)
         self.repo = store.folder(self.path / "app", create=True)
+        self.order_ctx = SimpleNamespace(root=self.root, repo=self.repo, home=self.root / "native")
         self.now = self.replace("time.time", return_value=500)
         self.rows = inventory()
         self.source = self.replace("delivery.private_field.git", side_effect=lambda repo, command, *args:
@@ -157,10 +158,10 @@ class JobCase(unit.Offline):
         r.update(changes)
         a, ack = packet(r, self.control["field_actors"][action], 500)
         # Only a unit-owned TemporaryDirectory can receive these test bytes.
-        jobs = store.folder(store.folder(self.root / "native", create=True) / "jobs", create=True)
+        jobs = store.folder(store.folder(self.order_ctx.home, create=True) / "jobs", create=True)
         path = store.folder(jobs / ack["request"][7:], create=True)
-        obj = SimpleNamespace(path=path, key=ack["request"], operation=ack["operation"],
-                              permit=ack["approval"], action=action)
+        obj = SimpleNamespace(ctx=self.order_ctx, path=path, key=ack["request"],
+                              operation=ack["operation"], permit=ack["approval"], action=action)
         if not (path / "issued.json").exists():
             store.put(path / "issued.json", operations.Operation.fence(obj))
         return FieldJob(self.root, self.repo, r, a, ack, copy.deepcopy(self.config))

@@ -37,6 +37,8 @@ def parse():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("version", "fingerprint this trusted tool"),
+        ("site-judge", "evaluate the one assigned promoted site in its independently held domain"),
+        ("site-original", "read back a promoted-site decision within its original domain"),
         ("goal", "check the original mandate in its supervised foreground session"),
         ("flow", "advance one anchored delivery through the v1 gates and approved handoffs"),
         ("assure", "check this tool offline, optionally binding independent review originals"),
@@ -56,7 +58,7 @@ def parse():
         if name in ("plan", "admission", "status", "claim", "finish", "resume", "assure"):
             sub.add_argument("--private-colima", action="store_true",
                              help="isolated local evidence only, never a server admission or deployment gate")
-        if name == "version":
+        if name in ("version", "site-judge", "site-original"):
             continue
         if name == "goal":
             for option in ("--root", "--anchor", "--event"):
@@ -296,6 +298,18 @@ def run(args):
     command = args.command
     if command == "version":
         return version_result(tool_version())
+    if command in ("site-judge", "site-original"):
+        from delivery.flow import LIMIT, frame
+        from delivery.site_judge import entry
+        try:
+            if command == "site-judge":
+                return entry()
+            payload = sys.stdin.buffer.read(LIMIT + 1)
+            require(0 < len(payload) <= LIMIT, "invalid-flow-frame")
+            return entry(frame(payload))
+        except (Blocked, *INPUT_ERRORS, AttributeError, IndexError):
+            # Never send individual predicate names or a custody exception to the caller.
+            raise Blocked("unconfirmed-site-decision") from None
     if command == "goal":
         from delivery.goal import Goal, summary
         view = summary(Goal(args.root, args.anchor).check(args.event, args.wait_ms))

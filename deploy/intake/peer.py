@@ -136,9 +136,10 @@ class Peer:
 
     def handle(self, action, query, caller, *, next_at=None):
         if self.role == "origin":
+            trust = self.facts if self.facts is not None else self.ports.root
             if action == "goal-check":
                 from .goal_link import respond
-                return respond(self, route(self.facts, self.identity), query, caller)
+                return respond(self, route(self.facts, self.identity), query, caller, trust=trust)
             if action == "current" and "until" in query:
                 # Only the original custodian's two existing rechecks carry
                 # the shorter association deadline. Keep the original query intact.
@@ -150,12 +151,13 @@ class Peer:
                 with goal_link.association_reads(until):
                     source = route(self.facts, self.identity)
                     goal_link.check_read()
-                    record = origin.resolve(source, seed.CONTROL)
+                    record = origin.resolve(source, seed.CONTROL, trust=trust)
                     require(query["key"] == record["key"] and query["cursor"] == record["cursor"],
                             "revoked-or-changed-delegation")
                     return record
             fields(query, "" if action == "resolve" else "key cursor")
-            record = origin.resolve(route(self.facts, self.identity), seed.CONTROL)
+            record = origin.resolve(route(self.facts, self.identity), seed.CONTROL, trust=trust,
+                                    until=launch_limit(None, caller, self.identity))
             if action == "current":
                 require(query == dict(key=record["key"], cursor=record["cursor"]),
                         "revoked-or-changed-delegation")
@@ -371,7 +373,8 @@ def run(args):
         if args.native:
             outside(seed.CONTROL, args.trust)
             identity = Sources(args.trust, probe_source=True).identity(os.getpid(), "origin")
-        proof = origin.resolve(route(args.facts, identity), seed.CONTROL)
+        proof = origin.resolve(route(args.facts, identity), seed.CONTROL, trust=args.trust or args.facts,
+                               until=identity["through"] * 1000 if identity else None)
         result = dict(result="verified-native-context", admitted=False, mandate=issuer.mandate(proof))
         if args.native:
             result.update(key=proof["key"], scope=identity["scope"])

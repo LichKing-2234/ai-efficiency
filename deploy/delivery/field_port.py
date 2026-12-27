@@ -3,6 +3,7 @@ import inspect
 from pathlib import Path
 from typing import NamedTuple
 
+from . import site_window
 from .common import ROOT, Blocked, digest, fields, fingerprint, require, sha256
 
 
@@ -61,10 +62,13 @@ def field_result(job, result):
             and job.accepted["at"] <= result["started_at"] <= result["at"]
             and result["started_at"] < job.approval["expires_at"], "wrong-field-receipt")
     root = job.root / "field"
-    directory(root)
+    with site_window.part():
+        directory(root)
     source = root / result["request"][7:]
-    directory(source)
-    raw = raw_file(source / "original")
+    with site_window.part():
+        directory(source)
+    with site_window.part():
+        raw = raw_file(source / "original")
     require(raw and sha256(raw) == digest(result["evidence"]), "wrong-field-original")
     if job.request.get("scope", {}).get("lane") == "public-rehearsal":
         from .public_baseline import verify_field

@@ -151,8 +151,9 @@ def native_rows(source, cwd, *, snapshot=None):
         args = ["bot", "item", "show", str(source["item"]), "--environment", "local", "--json"]
         if cursor is not None:
             args += ["--after", event_id(cursor)]
+        handoff.checkpoint()
         result = invoke(ctx, "orca", args)
-        batch_clock.checkpoint()
+        handoff.checkpoint()
         require(result.returncode == 0, "native-item-unavailable")
         response = decode(result.stdout)
         require(response["ok"] is True, "native-item-unavailable")
@@ -274,8 +275,9 @@ def compact(proof):
 def _agent(ctx, here, verb, *args):
     require(verb in ("show", "read") and session(os.environ.get("ORCA_AGENT_SESSION_ID")) == session(here),
             "origin-context-required")
+    handoff.checkpoint()
     call = invoke(ctx, "orca", ["agent", verb, here, *args, "--environment", "local", "--json"])
-    batch_clock.checkpoint()
+    handoff.checkpoint()
     require(not call.returncode, "origin-context-required")
     body = decode(call.stdout)
     require(body["ok"] is True, "origin-context-required")
@@ -366,7 +368,7 @@ def original_message(ctx, route, rows):
     return original, fingerprint(["chat", ref]), sorted(relevant)
 
 
-def resolve(route, cwd):
+def resolve(route, cwd, *, trust=None, until=None):
     """Direct acquisition in the authenticated origin. Only compact hashes cross the local port.
 
     This proves provenance and change detection, not the meaning of an affirmative decision.
@@ -378,10 +380,23 @@ def resolve(route, cwd):
     ctx = SimpleNamespace(config=dict(binaries=dict(orca=digest(route["orca"]))), root=cwd)
     request = route["request"]
     delegated = "handoff" in request
-    instance = identify(ctx, route["session"], chat=delegated)
-    if delegated:
+    if not delegated:
+        return _decision(route, cwd, ask, ctx, identify(ctx, route["session"]), None, None)
+
+    from . import goal_link
+    with goal_link.commands(until):
+        instance = identify(ctx, route["session"], chat=True)
         run = handoff.bound(ctx, invoke, route)
-        envelope = handoff.inbox(ctx, invoke, request)
+        with handoff.Reading(trust, route["session"], run) as reading:
+            envelope = handoff.inbox(ctx, invoke, request, reading=reading)
+            proof = _decision(route, cwd, ask, ctx, instance, run, envelope)
+            handoff.checkpoint()
+            return proof
+
+
+def _decision(route, cwd, ask, ctx, instance, run, envelope):
+    request = route["request"]
+    delegated = "handoff" in request
     snapshot = {}
     rows = native_rows(route, cwd, snapshot=snapshot)
     require(not any(row["kind"] in ("closed", "cancelled", "revoked", "withdrawn") for row in rows),

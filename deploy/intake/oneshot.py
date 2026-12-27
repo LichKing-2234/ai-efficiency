@@ -462,6 +462,11 @@ def child(args):
     return dict(admitted=False, result="foreground-peer-closed")
 
 
+def _owner(comm, route, until=None):
+    return origin.resolve(route, seed.CONTROL, trust=comm.root,
+                          until=goal_link.earliest(comm.policy["through"] * 1000, until))
+
+
 def supervise(comm, link, route):
     pid = peer_pid(link)
     comm.authenticate(pid)
@@ -477,13 +482,13 @@ def supervise(comm, link, route):
                    for role, (p, _) in peers.items()}
         members["origin"] = member(comm, "origin", os.getpid(), session=fingerprint(route["session"]))
         comm.attach(members)
-        require(origin.resolve(route, seed.CONTROL) == comm.proof, "revoked-or-changed-delegation")
+        require(_owner(comm, route) == comm.proof, "revoked-or-changed-delegation")
         hello = dict(members=members, proof=comm.proof, action=selection["action"])
         offer = dict(hello, challenge=selection["challenge"])
         send(link, offer)
         require(receive(link) == confirm(comm, offer) and peer_pid(link) == pid, INVALID)
         comm.authenticate(pid)
-        require(origin.resolve(route, seed.CONTROL) == comm.proof, "revoked-or-changed-delegation")
+        require(_owner(comm, route) == comm.proof, "revoked-or-changed-delegation")
         comm.recheck()
         # No enrollment message or peer descriptor reaches a child until both native
         # contexts have rechecked their own live Run and the same pre-authorized window.
@@ -518,7 +523,7 @@ def supervise(comm, link, route):
             control = peers[role][1]
             send(control, ticket)
             require(receive(control) == dict(ready=role, anchor=ports.keys[POLICY]), INVALID)
-        require(origin.resolve(route, seed.CONTROL) == comm.proof, "revoked-or-changed-delegation")
+        require(_owner(comm, route, until) == comm.proof, "revoked-or-changed-delegation")
         send(link, ticket, next_at=until)
         ports.serve()
 
@@ -534,17 +539,17 @@ def sponsor(args):
             and route["session"] != comm.policy["coordinator"] and route["request"]["run"] != comm.binding["id"]
             and route["orca"] == comm.policy["binaries"]["orca"], "origin-context-required")
     if args.role == "probe-once":
-        comm.enroll(origin.resolve(route, seed.CONTROL))
+        comm.enroll(_owner(comm, route))
         comm.recheck()
         return dict(result="verified-commission", admitted=False)
     if "goal" in comm.policy and comm.action != "status":
         from .goal_link import Watch, returning
         comm.watch = Watch(comm.root, comm.subjects["origin"], expected=comm.policy["goal"],
-                           route=route, paths=comm.paths.values())
+                           route=route, paths=comm.paths.values(), until=comm.policy["through"] * 1000)
         try:
             with returning(comm.watch.observe):
-                comm.watch.gate("resume" if comm.action == "resume" else "entrusted")
-                comm.enroll(origin.resolve(route, seed.CONTROL))
+                until = comm.watch.gate("resume" if comm.action == "resume" else "entrusted")
+                comm.enroll(_owner(comm, route, until))
                 require(comm.key == comm.watch.key, "wrong-intake-goal")
                 result = serve_origin(comm, route)
         except Blocked as error:
@@ -552,7 +557,7 @@ def sponsor(args):
                 error.intake_goal = dict(comm.watch.view, can_return=False)
             raise
         return dict(result, goal=comm.watch.view)
-    comm.enroll(origin.resolve(route, seed.CONTROL))
+    comm.enroll(_owner(comm, route))
     return serve_origin(comm, route)
 
 
