@@ -11,9 +11,7 @@ import {
   createAdminTeamAccountKey,
   createTeamAccountKey,
   getAdminTeamAccount,
-  getAdminTeamAccountUsage,
   getTeamAccount,
-  getTeamAccountUsage,
   listAdminTeamAccountEvents,
   listTeamAccountEvents,
   removeAdminTeamAccountManager,
@@ -31,10 +29,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
 import { teamAccountsMessages } from '@/locales/teamAccounts'
 import { createFeatureTranslator } from '@/utils/featureI18n'
-import { formatTokenCount } from '@/utils/formatters'
 import {
-  formatTeamAccountCost,
-  formatTeamAccountNumber,
   formatTeamAccountTimestamp,
   isTeamAccountDetailUnavailable,
   teamAccountErrorMessage,
@@ -51,10 +46,7 @@ import type {
   TeamAccountDetail,
   TeamAccountEvent,
   TeamAccountSummary,
-  TeamAccountUsage,
 } from '@/types'
-
-type UsageRange = 'today' | '7d' | '30d'
 
 const props = withDefaults(defineProps<{
   modelValue: boolean
@@ -91,16 +83,11 @@ const syncedName = ref('')
 const managerUserID = ref<number | null>(null)
 const managerAdding = ref(false)
 const managerError = ref('')
-const usageRange = ref<UsageRange>('7d')
-const usage = ref<TeamAccountUsage | null>(null)
-const usageLoading = ref(false)
-const usageError = ref('')
 const events = ref<TeamAccountEvent[]>([])
 const eventsLoading = ref(false)
 const eventsError = ref('')
 let credentialsRequestSeq = 0
 let detailRequestSeq = 0
-let usageRequestSeq = 0
 let eventsRequestSeq = 0
 const session = useTeamSession()
 const begin = useAccountRead()
@@ -161,7 +148,6 @@ const api = computed(() => props.surface === 'admin'
       revokeKey: revokeAdminTeamAccountKey,
       addManager: addAdminTeamAccountManager,
       removeManager: removeAdminTeamAccountManager,
-      usage: getAdminTeamAccountUsage,
       events: listAdminTeamAccountEvents,
     }
   : {
@@ -171,7 +157,6 @@ const api = computed(() => props.surface === 'admin'
       revokeKey: revokeTeamAccountKey,
       addManager: addTeamAccountManager,
       removeManager: removeTeamAccountManager,
-      usage: getTeamAccountUsage,
       events: listTeamAccountEvents,
     })
 const summary = computed<TeamAccountSummary | null>(() => detail.value ?? props.account)
@@ -218,11 +203,9 @@ watch(
       if (open) close()
       resetTransientState()
       detailRequestSeq += 1
-      usageRequestSeq += 1
       eventsRequestSeq += 1
       detail.value = null
       createdKey.value = null
-      usage.value = null
       events.value = []
       return
     }
@@ -231,7 +214,6 @@ watch(
     if (detail.value && detail.value.id !== accountID) {
       detail.value = null
       createdKey.value = null
-      usage.value = null
       events.value = []
     }
     void loadAll(accountID)
@@ -260,8 +242,6 @@ function resetTransientState() {
   syncedName.value = ''
   managerUserID.value = null
   managerError.value = ''
-  usageRange.value = '7d'
-  usageError.value = ''
   eventsError.value = ''
 }
 
@@ -270,7 +250,6 @@ async function loadAll(accountID: number) {
   resetTransientState()
   await Promise.all([
     loadDetail(accountID),
-    loadUsage(accountID),
     loadEvents(accountID),
   ])
 }
@@ -327,43 +306,6 @@ async function loadDetail(accountID: number) {
   }
 }
 
-function usageParams(range: UsageRange) {
-  const to = new Date()
-  const from = new Date(to)
-  if (range === '7d') from.setDate(to.getDate() - 6)
-  if (range === '30d') from.setDate(to.getDate() - 29)
-  return { from: formatDate(from), to: formatDate(to) }
-}
-
-function formatDate(date: Date) {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
-
-async function loadUsage(accountID: number | null = props.accountId) {
-  if (accountID == null || !stillOpen() || props.accountId !== accountID) return
-  const requestSeq = ++usageRequestSeq
-  usageLoading.value = true
-  usageError.value = ''
-  const operation = begin?.(accountID)
-  try {
-    const response = await api.value.usage(accountID, usageParams(usageRange.value), () => stillOpen() && requestSeq === usageRequestSeq)
-    if (requestSeq !== usageRequestSeq || !stillOpen()) return
-    usage.value = response.data.data ?? null
-  } catch (error: unknown) {
-    if (operation && !operation.fail(error)) return
-    if (requestSeq !== usageRequestSeq || !stillOpen()) return
-    usage.value = null
-    usageError.value = teamAccountErrorMessage(error, t('teamAccounts.usage.loadFailed'))
-  } finally {
-    if (requestSeq === usageRequestSeq && stillOpen()) {
-      usageLoading.value = false
-    }
-  }
-}
-
 async function loadEvents(accountID: number) {
   if (!stillOpen() || props.accountId !== accountID) return
   const requestSeq = ++eventsRequestSeq
@@ -384,12 +326,6 @@ async function loadEvents(accountID: number) {
       eventsLoading.value = false
     }
   }
-}
-
-function handleUsageRangeChange(value: string | number | boolean | undefined) {
-  if (value !== 'today' && value !== '7d' && value !== '30d') return
-  usageRange.value = value
-  void loadUsage()
 }
 
 function close() {

@@ -122,6 +122,12 @@ Usage is read from Relay and aggregated for the account itself, by day and by
 key. It is attributed to the team account's Relay user, so it never appears in
 any person's personal usage.
 
+Both `GET /api/v1/user/team-accounts/:id/usage` and the corresponding admin
+route follow the [abandoned read rules](platform-loading.md#observability-and-privacy).
+If the caller disconnects and the read fails solely because of that
+cancellation, the handler records an empty 499. A Relay failure, timeout,
+or independent upstream cancellation still returns 502.
+
 Inside the AI usage center the organization account appears in the department
 member details as a `team_account` subject: it carries the account name, the
 department path, and the Relay usage, participates in the usage trend totals,
@@ -156,7 +162,8 @@ the team-account console. The representative opens accounts inside the AI usage 
 separate organization-account navigation); account details include ownership, credentials, manager controls and the Relay name action. API keys,
 access groups, usage, and the audit record are not rendered in the card (for
 either role); keys are created by signing in as the account, and usage is read
-from the AI usage center member details. The administrator console keeps
+from the AI usage center member details. Opening or refreshing the account
+dialog on either surface skips the per-key usage query. The administrator console keeps
 suspension, transfer, and manager management. The admin console page follows the
 directory offboarding interaction: search, card list, typed confirmation for
 transfer and suspend, and an audit drawer.
