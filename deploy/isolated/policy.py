@@ -32,7 +32,7 @@ BASELINE_ACTIONS = ("provision", "inspect-promotion", "inspect-restore")
 WITH_BASELINE = (*BASELINE_ACTIONS, "preflight", "restore")
 BASELINE_READS = READS & {"api.open", "api.name", "api.external", "api.path", "api.page", "api.restore",
                           "api.candidates", "api.unmatched", "api.deny", "browser.open", "browser.search",
-                          "browser.page", "browser.cold", "browser.deny"}
+                          "browser.page", "browser.cold", "browser.deny", "browser.entry"}
 
 
 def software():
@@ -227,6 +227,12 @@ def executor(adapter, slot, bindings):
     return fingerprint(dict(adapter=adapter, slot=slot, bindings=bindings))
 
 
+def baseline_read(name, args, prepared):
+    if prepared:
+        return name == "browser.entry" and args.get("number") == 2
+    return name in BASELINE_READS and name != "browser.entry" and not args
+
+
 def baseline_plan(config, actors, old, platform):
     """Only the single frozen candidate step can also run in each comparison phase."""
     inputs = config["inputs"]
@@ -241,7 +247,7 @@ def baseline_plan(config, actors, old, platform):
     bindings = config["bindings"]["red"]
     frozen = executor(config["adapter"], "candidate", config["bindings"]["candidate"])
     require(len(bindings) == 1 and bindings[0] in config["bindings"]["candidate"]
-            and all(name in BASELINE_READS and not args for name, args in program(bindings).values()),
+            and all(baseline_read(name, args, "prepare" in config) for name, args in program(bindings).values()),
             "unsupported-baseline-read")
     return dict(plan, **{a: dict(actor=digest(actors[a]), executor=frozen) for a in BASELINE_ACTIONS})
 
@@ -251,6 +257,14 @@ def validated(config, site, actors, root):
     base = validate_inputs(config, site, actors, root)
     require(canonical(frozen(root / "field.json", site["field"])) == canonical(config), "wrong-isolated-field")
     return base
+
+
+def promoted_reads(bindings):
+    """Only the existing non-mutating directory programs without controlled faults."""
+    probes = program(bindings)
+    require(all(name in READS and args.get("number") in (1, 2, 5, 6, 7, 8, 9, 10, 11, 21, 22, 24, 25, 26, 27, 28, 29)
+                and args.get("abort") is None for name, args in probes.values()), "unsupported-promoted-read")
+    return probes
 
 
 def validate_inputs(config, site, actors, root):
@@ -277,6 +291,7 @@ def validate_inputs(config, site, actors, root):
     fields(config["inputs"], "previous", "red")
     if "prepare" in config:
         from .preparation import validate_plan
+        promoted_reads(bindings["promoted"])
         validate_plan(config, site["capacity"])
         if "egress" in config["prepare"]:
             from .egress import validate
@@ -284,6 +299,8 @@ def validate_inputs(config, site, actors, root):
         directory_contract(bindings["candidate"])
         return dict(workspace=sha256(os.fsencode(root)), local=site["local"], clients=config["clients"],
                     limits=config["limits"], adapter=config["adapter"], executors=executors)
+    require(all("number" not in args for plans in bindings.values() for _, args in program(plans).values()),
+            "dedicated-profile-required")
     if "reproduce" in config["inputs"]["previous"]:
         require(set(config["clients"]) == {"docker", "colima", "compose", "buildx"}, "missing-docker-plugins")
         directory_contract(bindings["candidate"])
@@ -291,6 +308,11 @@ def validate_inputs(config, site, actors, root):
     return dict(workspace=sha256(os.fsencode(root)), local=site["local"], engine=config["engine"],
                 clients=config["clients"], backing=backing["identity"], helpers=config["helpers"],
                 limits=config["limits"], adapter=config["adapter"], executors=executors)
+
+
+def check_lane(flow, config):
+    # Older orders stay on their original tool. A new public call cannot select a pre-existing daemon.
+    require((flow["lane"] == PUBLIC) == ("prepare" in config), "dedicated-profile-required")
 
 
 def originals(root, flow, config, platform):
@@ -309,9 +331,8 @@ def originals(root, flow, config, platform):
     require(bool(plan) == (flow["lane"] == PUBLIC), "wrong-baseline-lane")
     if "prepare" in config:
         from .preparation import recovery
-        if "freeze" in config["prepare"]:
-            from .intake import verify_freeze
-            verify_freeze(config["prepare"], flow)
+        from .intake import verify_freeze
+        verify_freeze(config["prepare"], flow)
         image = inputs["previous"]
         require(plan and plan["storage"] == "local-oci" and image["child"] == previous["image"]
                 and sha256(recovery(config, flow["control"]["local"])) == old["configuration"],
@@ -387,6 +408,7 @@ class Scope:
         c, intent = flow["control"], validate_order(flow["intent"], starting=True)
         self.site = {key: c[key] for key in ("local", "field", "capacity")}
         self.config = config = job.config
+        check_lane(flow, config)
         base = validated(config, self.site, c["field_actors"], root)
         name, t = c["local"]["name"], intent["target"]
         require(t == dict(context=name, namespace=name, workload="ae", container="app",
@@ -395,6 +417,7 @@ class Scope:
         self.bindings = config["bindings"]
         self.plan = config.get("prepare")
         if self.plan:
+            require(self.action != "resume-read", "non-replayable")
             from .preparation import recovery
             self.intake = root / "field" / ("public-" + scope["anchor"][7:])
             self.recovery = recovery(config, c["local"])

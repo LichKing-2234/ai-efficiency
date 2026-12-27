@@ -10,8 +10,8 @@ from pathlib import Path
 from delivery.common import Blocked, MAX_AGE, decode, digest, fields, fingerprint, require, sha256
 from delivery.flow import directory, frame, raw_file
 
-from . import formal, policy, preparation, refs, store
-from .actions import Station, select_probe, unaffected
+from . import business, formal, policy, preparation, refs, store
+from .actions import Station, driver_exit, select_probe, unaffected
 from .capacity import backing_identity
 from .evidence import check_capture
 from .matrix import READS, program
@@ -28,6 +28,7 @@ def validate(config, site, actors):
     base = policy.validated(config, site, actors, root)
     raw = raw_file(root / "flow.json")
     flow = decode(raw)
+    policy.check_lane(flow, config)
     control, target = flow["control"], flow["intent"]["target"]
     require(flow["lane"] in ("private", policy.PUBLIC) and flow["before"] is None and flow["workspace"] == base["workspace"]
             and all(site[k] == control[k] for k in site) and control["field_actors"] == actors
@@ -137,7 +138,7 @@ def read_original(ctx, facts, station, instance):
             and before.intent["actor"] != facts.intent["actor"] and recorded["instance"] == fingerprint(instance)
             and task["instance"] == instance["id"], "non-replayable")
     probe, params = select_probe(station.s, task, ctx.bindings["candidate"])
-    require(probe.startswith("api.") and recorded["probe"] == probe, "non-replayable")
+    require("number" not in params and probe.startswith("api.") and recorded["probe"] == probe, "non-replayable")
     raw, result = before.raw("events"), before.get("response")
     counts = check_capture(raw, before.key[7:], probe, params, result, site=ctx.site["local"]["name"])
     require(counts == before.get("counts") and counts["put"] == counts["unconfirmed"] == 0
@@ -155,6 +156,9 @@ def measurement(ctx, facts, station, verify):
     expected = dict(request=facts.key, claim=task, instance=fingerprint(instance), probe=probe, parameters=params,
                     classification="fault" if params.get("abort") is not None else "live")
     require(facts.get("measurement") == expected, "wrong-isolated-measurement")
+    if getattr(ctx, "plan", None):
+        require(facts.get("directory-step") == directory_step(ctx, facts, instance), "wrong-directory-step")
+        driver_exit(facts, instance["resources"]["probe"]["id"], probe, params, facts.key[7:])
     if task["mode"] == "write":
         require(facts.owner(ctx.scope["anchor"], ["write", probe]) == facts.key, "wrong-write-reservation")
     if task["mode"] == "write" or ctx.baseline is not None:
@@ -167,26 +171,84 @@ def measurement(ctx, facts, station, verify):
         require(station.runtime(instance, proof) == facts.get("before")
                 and station.capture(instance["resources"]["probe"]["id"]) == raw,
                 "changed-isolated-measurement")
-    record = measurement_record(result)
+    actual = None
+    if "failure" not in result:
+        require(type(result["vector"]) is dict and result["vector"], "missing-isolated-facts")
+        actual = (business.confirmed(ctx, facts, probe, params, facts.key[7:]) if "number" in params
+                  else fingerprint(result["vector"]))
+    record = measurement_record(result, facts)
     require({"measurement-proof", "measurement-incomplete"} & facts.index.keys() == {record}
             and facts.get(record) == measurement_proof(facts), "wrong-measurement-proof")
     data = {k: task[k] for k in ("case", "step", "instance", "token")}
     data.update(evidence=facts.index[record], actual=None, outcome="unknown")
-    if "failure" not in result:
-        require(type(result["vector"]) is dict and result["vector"], "missing-isolated-facts")
-        data.update(outcome="observed", actual=fingerprint(result["vector"]))
+    if record == "measurement-proof":
+        data.update(outcome="observed", actual=actual)
     return data
 
 
-def measurement_record(result):
-    return "measurement-incomplete" if "failure" in result else "measurement-proof"
+def measurement_record(result, facts=None):
+    if "failure" in result:
+        return "measurement-incomplete"
+    if facts is not None and "business" in facts.index:
+        proof = facts.get("business")
+        # A partial vector is not an observed v1 result. Keep independent
+        # failures in the sealed proof even when the step cannot be finished
+        # as a whole. In particular, never enable a failed-read handoff here.
+        if proof["unproven"]:
+            return "measurement-incomplete"
+    return "measurement-proof"
 
 
 def measurement_proof(facts):
     names = ["before", "measurement", "response", "events", "counts"]
+    names.extend(k for k in ("directory-step", "driver-exit", "business") if k in facts.index)
     if "write-audit" in facts.index:
         names.extend(("witness-before", "witness-after", "write-audit"))
     return {key: facts.index[key] for key in names}
+
+
+def directory_step(ctx, facts, instance):
+    """A measured predecessor is mandatory. Before the one save, recheck the entire local prefix."""
+    freeze = ctx.plan["freeze"]
+    mapping = freeze["directory"]["mapping"]
+    probes = program(ctx.bindings["candidate"])
+    sequence = list(probes)
+    location = sequence.index((ctx.args["case"], ctx.args["step"]))
+
+    def step(i):
+        case, name = sequence[i]
+        operation, args = probes[case, name]
+        row = mapping[i]
+        require((row["case"], row["step"]) == (case, name), "wrong-directory-mapping")
+        arrivals = [None, *[k+1 for k in args["order"]]] if operation == "browser.race" else []
+        return dict(program=freeze["directory"]["program"], case=case, step=name, stable_id=row["stable_id"],
+                    number=args["number"], generations=arrivals)
+
+    current = step(location)
+    latest = facts
+    first = 0 if current["number"] == 210 else max(0, location-1)
+    for i in reversed(range(first, location)):
+        case, name = sequence[i]
+        prior = latest.prior(["measure", case, name])
+        record = prior.get("measurement")
+        op, params = probes[case, name]
+        claim = record["claim"]
+        require(prior.intent["actor"] == ctx.flow["control"]["field_actors"]["measure"]
+                and prior.intent["action"] == "measure" and prior.intent["arguments"] == fingerprint(claim)
+                and (claim["case"], claim["step"], claim["instance"]) == (case, name, instance["id"])
+                and record == dict(request=prior.key, claim=claim, instance=fingerprint(instance), probe=op,
+                                   parameters=params, classification="live")
+                and prior.get("directory-step") == step(i) and "measurement-incomplete" not in prior.index
+                and "write-audit" in prior.index and prior.get("measurement-proof") == measurement_proof(prior),
+                "missing-directory-predecessor")
+        driver_exit(prior, instance["resources"]["probe"]["id"], op, params, prior.key[7:])
+        observed = prior.get("response")
+        require("failure" not in observed and check_capture(prior.raw("events"), prior.key[7:], op, params,
+                observed, site=ctx.site["local"]["name"]) == prior.get("counts"), "unobserved-directory-step")
+        business.confirmed(ctx, prior, op, params, prior.key[7:])
+        require(measurement_record(observed, prior) == "measurement-proof", "unobserved-directory-step")
+        latest = prior
+    return current
 
 
 def sample(facts, **values):
@@ -298,9 +360,15 @@ def execute(ctx, facts):
                                       **{k: stop[k] for k in ("case", "step", "instance", "token")}))
     else:
         require(action == "measure", "unsupported-field-action")
-        station.measure(assigned(ctx, facts), inspection(ctx, facts), ctx.args)
+        instance = assigned(ctx, facts)
+        if fresh:
+            facts.save("directory-step", directory_step(ctx, facts, instance))
+        station.measure(instance, inspection(ctx, facts), ctx.args)
         facts.save("after-inventory", unaffected(station.machine, baseline, groups, builder=builder))
-        facts.save(measurement_record(facts.get("response")), measurement_proof(facts))
+        if fresh and "failure" not in facts.get("response"):
+            record = facts.get("measurement")
+            business.confirmed(ctx, facts, record["probe"], record["parameters"], facts.key[7:], collect=True)
+        facts.save(measurement_record(facts.get("response"), facts), measurement_proof(facts))
 
 
 def intent_matches(ctx, facts):
@@ -322,6 +390,7 @@ def reduce(ctx, facts, *, verify):
         failure = fields(facts.get("failure"), "reason")
         return facts.result(failure, "failed" if action in ("preflight", "observe", "resume-read") else "unknown")
     if getattr(ctx, "plan", None):
+        facts.volume(4 * ctx.base["limits"]["evidence"])
         preparation.resume(ctx, facts, verify=verify)
     if action == "preflight":
         data = formal.preflight(ctx, facts)
@@ -400,8 +469,13 @@ def perform(job):
     facts.begin(job, operation(ctx), now)
     inspection_data = None
     try:
+        if getattr(ctx, "plan", None):
+            facts.volume(4 * ctx.base["limits"]["evidence"], pending=True)
         inspection_data = execute(ctx, facts)
+        if getattr(ctx, "plan", None):
+            facts.volume(4 * ctx.base["limits"]["evidence"], pending=True)
     except ERRORS as error:
+        inspection_data = None
         # Never echo argv, input bytes, stderr, credentials, host paths or response bodies.
         if isinstance(error, Blocked) and "capacity" in error.details:
             facts.save("shortfall", error.details["capacity"])

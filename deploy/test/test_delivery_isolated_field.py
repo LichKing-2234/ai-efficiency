@@ -13,7 +13,7 @@ from delivery import common, private_field
 from delivery.common import Blocked, fingerprint, sha256, tool_version
 from delivery.flow import directory, wire
 from delivery_support import sha
-from isolated import actions, artifact, capacity, colima, field, policy, probe, resources, store
+from isolated import actions, artifact, capacity, colima, field, policy, probe, resources, settlement, store
 
 from delivery.field_port import FIELD_ACTIONS, FieldJob, field_adapter, field_result
 from delivery import local_acceptance, operations, private_order, promotion
@@ -739,6 +739,32 @@ class V2Lineage(Lineage):
         progress.finish(data)
         self.assertEqual(progress.stop["outcome"], "failed")
         return progress, item, instance
+
+    def test_independent_reader_reopens_the_original_inspection_and_suite(self):
+        progress, _, instance = self.first_read()
+        job = self.jobs["measure"]
+        ctx, facts = field.Scope(job), store.Facts(self.root, job.accepted["request"]).load()
+        review = self.root / ("reviews-" + self.scope["round"][7:]) / "suite.json"
+        with patch.object(settlement.assurance, "check_source") as checkout, \
+                patch.object(settlement.assurance, "CRITERIA") as criteria:
+            criteria.read_bytes.return_value = b"criteria"
+            self.assertEqual(settlement._frozen(ctx, facts), (progress.order, instance))
+            checkout.assert_called_once_with(self.scope["source"])
+            with patch.object(settlement.assurance, "tool_version", return_value=sha("another tool")), \
+                    self.assertRaisesRegex(Blocked, "wrong-assurance-tool"):
+                settlement._frozen(ctx, facts)
+            criteria.read_bytes.return_value = b"mixed"
+            with self.assertRaisesRegex(Blocked, "wrong-assurance-criteria"):
+                settlement._frozen(ctx, facts)
+            criteria.read_bytes.return_value = b"criteria"
+            other = copy.deepcopy(self.suite)
+            other["cases"][0]["steps"][0]["expect"] = sha("another choice")
+            review.write_bytes(wire(other))
+            with self.assertRaisesRegex(Blocked, "wrong-application-suite"):
+                settlement._frozen(ctx, facts)
+            # Measurement still has no access to the independent party's choice.
+            self.assertEqual(field_result(job, self.api.original(job)), self.results["measure"])
+            self.assertEqual(len(self.originals), 1)
 
     def test_failed_direct_read_requires_independent_review_and_distinct_claim(self):
         progress, item, instance = self.first_read()

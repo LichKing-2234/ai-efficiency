@@ -45,7 +45,7 @@ class Public:
         self.images = {k: self.image(k) for k in (*materials.HELPERS, "previous")}
         url = "https://go.dev/dl/go1.24.3.linux-arm64.tar.gz"
         self.files[url] = b"example tool"
-        self.sources = dict(images={k: self.images[k] for k in materials.HELPERS},
+        self.sources = dict(images={k: self.images[k] for k in materials.HELPERS}, probe_index=self.probe_index,
                             go=dict(version="1.24.3", digest=sha256(self.files[url])), wheels={})
         for name, version in public_inputs.WHEELS.items():
             tag = "cp312-cp312-manylinux_2_17_aarch64" if name in ("greenlet", "psycopg_binary") else "py3-none-any"
@@ -73,6 +73,17 @@ class Public:
                       "backend/go.sum": sums.encode(), "frontend/package.json": b"{}",
                       "frontend/package-lock.json": canonical(dict(packages={"": {}, "node_modules/sample": spec}))}
 
+    def bounds(self):
+        """Independent toy manifests and ceilings. No original points to any deployed engine."""
+        from isolated import bounds
+        sizes = dict(capacity.FLOORS, **{k: capacity.MIB for k in bounds.BASES}, root_used=capacity.GIB,
+                     data_used=capacity.GIB, candidate=2*capacity.MIB, packages=capacity.MIB//4,
+                     probe_overlay=capacity.MIB//2, builder_overlay=capacity.MIB//2)
+        manifests = {k: next(raw.decode() for url, raw in self.files.items()
+                             if url.endswith("/manifests/" + self.images[k])) for k in bounds.BASES}
+        return dict(version=1, previous_index=self.index.decode(), manifests=manifests,
+                    ceilings={k: dict(origin=sha(["example-ceiling", k]), bytes=n) for k, n in sizes.items()})
+
     def image(self, role):
         host, name = public_inputs.REGISTRY[role]
         base = "https://" + host + "/v2/" + name + "/"
@@ -89,6 +100,8 @@ class Public:
         self.files[base + "blobs/" + sha256(layer)] = layer
         self.files[base + "blobs/" + sha256(config)] = config
         self.files[base + "manifests/" + sha256(manifest)] = manifest
+        if role == "probe":
+            self.probe_index = artifact.import_index(artifact.MANIFEST, manifest)[1].decode()
         if role in public_inputs.IMAGE_PINS:
             self.pins[role] = (sha256(manifest), sha256(config))
         if role == "previous":
@@ -119,17 +132,26 @@ def temporary(test):
 class Base(unit.Offline):
     def setUp(self):
         super().setUp()
+        import test_delivery_isolated_directory as demo
+        from isolated import directory, intake
         self.root = temporary(self)
         self.public = Public()
         clients = {k: sha(k) for k in ("docker", "colima", "limactl", "compose", "buildx")}
         sizes = {k: dict(packed=capacity.MIB, unpacked=2*capacity.MIB) for k in capacity.IMAGES}
+        sizes["candidate"]["packed"] = 3*capacity.MIB
         self.limits = dict(capacity.FLOORS, images=sizes)
         old = dict(index=sha256(self.public.index), child=self.public.images["previous"],
                    reproduce=dict(storage="local-oci", origin=policy.RED))
-        self.plan = dict(version=1, authority=preparation.AUTHORITY, sources=self.public.sources,
-                         vm=dict(cpu=2, memory=5, root=12, data=24))
+        candidate, bundle, operations = demo.sample()
+        freeze = dict(references={k: sha(k) for k in intake.INPUTS}, inspector=sha("example-inspector"),
+                      retention=[None, dict(red=None, candidate=None)] + [None] * (len(candidate)-2),
+                      binding=sha("synthetic-control"), directory=directory.bind(bundle, candidate), operations=operations)
+        freeze["references"][public_inputs.PROBE_INDEX] = sha256(self.public.probe_index.encode())
+        freeze["bounds"] = fingerprint(self.public.bounds())
+        self.plan = dict(version=1, authority=preparation.AUTHORITY, sources=self.public.sources, freeze=freeze,
+                         bounds=self.public.bounds(), vm=dict(cpu=2, memory=5, root=12, data=24))
         self.config = dict(prepare=self.plan, clients=clients, limits=self.limits, inputs=dict(previous=old),
-                           adapter=self.s["adapter"])
+                           adapter=self.s["adapter"], bindings=dict(candidate=candidate))
         self.required = dict(cpu_millis=1000, memory_bytes=capacity.GIB, disk_bytes=capacity.GIB)
         self.base = {k: self.s[k] for k in ("anchor", "local", "executors", "platform", "adapter")}
         self.base.update(limits=self.limits, clients=clients, workspace=sha256(os.fsencode(self.root)))
@@ -179,6 +201,78 @@ class Base(unit.Offline):
 
 
 class Intake(Base):
+    def test_peak_boundary_same_free_bytes_and_retained_originals(self):
+        with self.offline():
+            report = preparation.host(self.ctx)
+            plan = preparation.validate_plan(self.config, self.required)
+            self.assertEqual(plan, report["budget"])
+            for prepared, name in ((False, "host"), (True, "remaining")):
+                report["disk"]["free"] = plan[name]
+                preparation.available(self.ctx, report, prepared=prepared)
+                report["disk"]["free"] -= 1
+                with self.assertRaisesRegex(Blocked, "insufficient-preparation-capacity"):
+                    preparation.available(self.ctx, report, prepared=prepared)
+            for name in ("root", "data"):
+                row = self.plan["bounds"]["ceilings"][name + "_used"]
+                limit = self.plan["vm"][name] * capacity.GIB - plan["guest"][name]
+                with patch.dict(row, bytes=limit):
+                    preparation.planned(self.ctx)
+                    row["bytes"] += 1
+                    with self.assertRaisesRegex(Blocked, "insufficient-planned-disk"):
+                        preparation.planned(self.ctx)
+            self.assertFalse(self.public.seen)
+            first = self.facts.volume(capacity.MIB)
+            self.assertEqual(self.facts.volume(first), first)
+            self.facts.save("example", b"retained")
+            with self.assertRaisesRegex(Blocked, "insufficient-evidence-space"):
+                self.facts.volume(first)
+            self.assertEqual(self.facts.raw("example"), b"retained")
+
+    def test_individual_caps_are_enforced_on_real_toy_bytes(self):
+        with self.offline():
+            row = self.plan["bounds"]["ceilings"]["previous"]
+            row["bytes"] = 64
+            with self.assertRaises(Blocked):
+                self.intake()
+            self.assertNotIn("materials", self.facts.index)
+            self.assertFalse(self.vm.root.exists())
+            self.assertFalse((self.ctx.intake / "packages").exists())
+            with self.assertRaisesRegex(Blocked, "isolated-original-required"):
+                self.begin("preflight")
+
+    def test_probe_parent_identity_and_descriptor_hold_through_reopen(self):
+        sources = self.plan["sources"]
+        index = decode(sources["probe_index"].encode())
+        entry = index["manifests"][0]
+        with self.offline():
+            facts = self.intake()
+            count = len(self.public.seen)
+            for change, error in ((dict(size=entry["size"]+1), "wrong-public-blob"),
+                                  (dict(mediaType=materials.DOCKER), "wrong-probe-media")):
+                altered = wire(dict(index, manifests=[dict(entry, **change)])).decode()
+                with self.subTest(change=change), patch.dict(sources, probe_index=altered):
+                    with self.assertRaisesRegex(Blocked, "wrong-probe-index"):
+                        preparation.validate_plan(self.config, self.required)
+                    with self.assertRaisesRegex(Blocked, "wrong-input-owner"):
+                        materials.reopen(self.ctx, facts, verify=True)
+                    with self.assertRaisesRegex(Blocked, error):
+                        materials.collect(self.ctx, facts.get("host-before")["budget"]["transfer"], verify=True)
+            with patch.dict(sources["images"], probe=sha("other-child")), \
+                    self.assertRaisesRegex(Blocked, "wrong-probe-platform"):
+                preparation.validate_plan(self.config, self.required)
+            self.assertEqual(count, len(self.public.seen))
+
+    def test_probe_index_size_is_enforced_on_first_read(self):
+        index = decode(self.public.probe_index.encode())
+        index["manifests"][0]["size"] += 1
+        self.plan["sources"]["probe_index"] = wire(index).decode()
+        self.plan["freeze"]["references"][public_inputs.PROBE_INDEX] = sha256(wire(index))
+        with self.offline(), self.assertRaisesRegex(Blocked, "wrong-volume-descriptor"):
+            self.intake()
+        self.assertFalse(self.public.seen)
+        self.assertNotIn("materials", self.facts.index)
+        self.assertFalse(self.vm.root.exists())
+
     def test_blank_preflight_records_real_bytes_and_offline_rederivation(self):
         with self.offline():
             peak = preparation.validate_plan(self.config, self.required)
@@ -569,13 +663,16 @@ class Port(ProcessBoundary, Base):
         self.addCleanup(caller.doCleanups)
 
         def pins():
-            caller.config = dict(self.config, version=2, bindings=dict(candidate=example.rows(),
-                red=example.rows()[:1], promoted=caller.config["bindings"]["promoted"]))
+            import test_delivery_isolated_directory as demo
+            candidate = self.config["bindings"]["candidate"]
+            caller.config = dict(self.config, version=2, bindings=dict(candidate=candidate,
+                red=candidate[1:2], promoted=demo.promoted(candidate)))
             previous = self.config["inputs"]["previous"]
             caller.old.update(commit=policy.RED["commit"], image=previous["child"], tag=policy.RED["version"],
                               configuration=sha256(preparation.recovery(caller.config, caller.local)))
             prefix = "ae-rehearsal/example-public-branch"
             caller.control.update(version=2, default=dict(ref="main", commit="8"*40), protection="public-exclusive",
+                run="run_example", generation=1, workers=dict(implementation=dict(agent="codex")),
                 branch=prefix+"/candidate", integration=prefix+"/integration",
                 red=dict(case="name", step="query", index=previous["index"], defect=sha("independent-example")),
                 budget=dict(workflow=sha("workflow"), workflow_id=12, runner="ubuntu-latest", additional_microusd=0))
@@ -708,10 +805,9 @@ class ReleaseCompatibility(unit.Offline):
     def metadata():
         raw = {}
         inputs = Public().sources
-        manifest = dict(digest=inputs["images"]["probe"], mediaType=artifact.MANIFEST, size=1024,
-                        platform=dict(os="linux", architecture="arm64", variant="v8"))
-        index = dict(schemaVersion=2, mediaType=artifact.INDEX, manifests=[manifest])
-        raw[public_inputs.PROBE_INDEX] = wire(index)
+        raw[public_inputs.PROBE_INDEX] = inputs["probe_index"].encode()
+        index = decode(raw[public_inputs.PROBE_INDEX])
+        manifest = index["manifests"][0]
         for key, url in public_inputs.PYPI.items():
             item = inputs["wheels"][key]
             wheel = dict(packagetype="bdist_wheel", yanked=False, filename=item["path"].split("/")[-1],
@@ -727,6 +823,10 @@ class ReleaseCompatibility(unit.Offline):
         self.assertEqual(result["wheels"], inputs["wheels"])
         self.assertEqual(result["images"]["probe"], manifest["digest"])
         self.assertEqual(result["go"]["version"], "1.24.3")
+        duplicate = dict(manifest, platform=dict(os="linux", architecture="amd64"))
+        with patch.dict(raw, {public_inputs.PROBE_INDEX: wire(dict(index, manifests=[manifest, duplicate]))}), \
+             self.assertRaisesRegex(Blocked, "ambiguous-probe-platform"):
+            public_inputs.release_sources(raw)
         for bad in ([], [manifest, manifest], [dict(manifest, platform={"os": "linux", "architecture": "amd64"})]):
             with patch.dict(raw, {public_inputs.PROBE_INDEX: wire(dict(index, manifests=bad))}), \
                  self.assertRaisesRegex(Blocked, "wrong-probe-platform"):

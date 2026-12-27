@@ -271,13 +271,62 @@ class ColdEvents(unit.Offline):
             return self.observe(lambda events, _: drain(events, row))
 
         for key in ("Tab", "Enter", None):
-            self.assertEqual(append(dict(event="dom", key=key, input_type="keydown"))["dom"], 1)
+            press = dict(event="dom", key=key, input_type="keydown", target="admin-department-picker-search",
+                         next=False, pointer=None, trusted=True, at_us=5)
+            self.assertEqual(append(press)["dom"], 1)
         for row in (dict(event="wait", key="e"*64), dict(event="resume", dataset="another"),
                     dict(event="wait", probe="api.name"), dict(event="dom", key="d"*64),
                     dict(event="identity", role="admin"), dict(event="intent"), dict(event="supplement"),
                     dict(event="delivery"), dict(event="other")):
             with self.subTest(row=row), self.assertRaisesRegex(Blocked, "wrong-isolated-frame"):
                 append(row)
+
+    def read_input(self, row, cleanup):
+        if not cleanup:
+            return self.observe(lambda events, _: drain(events, row))
+        sample = unit.Receipts()
+        sample.key = "d"*64
+        raw, result = cold_sample(self.catalog, sample.key)
+        prefix = list(map(decode, raw.splitlines()))[1:-5]
+        sample.result = dict(failure="TimeoutError", trace=result["trace"], vector=dict(blocked=[], put=None))
+        stop = dict(event="error", failure=sample.result["failure"])
+        data = sample.packet("browser.cold", [*prefix, stop, row, stop], dataset=self.catalog.key)
+        return evidence.check_capture(data, sample.key, "browser.cold", {}, sample.result, site=self.site)
+
+    def test_ordinary_listener_filters_before_writing_an_entry(self):
+        base = dict(event="dom", target=None, key=None, next=True, pointer=None, at_us=0, trusted=False)
+        for cleanup in (False, True):
+            for kind in ("keydown", "input", "click", "focusin", "focusout", "touchstart"):
+                row = dict(base, input_type=kind)
+                for change in (dict(key="Tab"), dict(target="quota-reset-approver-field", pointer="pen")):
+                    with self.subTest(cleanup=cleanup, kind=kind, change=change):
+                        self.assertEqual(self.read_input(dict(row, **change), cleanup)["dom"], 1)
+                for change in ({}, dict(target="admin-department-picker-search", pointer="")):
+                    with self.subTest(cleanup=cleanup, kind=kind, change=change), self.assertRaisesRegex(
+                            Blocked, "wrong-directory-input"):
+                        self.read_input(dict(row, **change), cleanup)
+
+            wheel = dict(base, key="Tab", input_type="wheel", x=1, y=1, delta=2, mode=0)
+            with self.assertRaisesRegex(Blocked, "wrong-directory-input"):
+                self.read_input(wheel, cleanup)
+
+    def test_listener_fields_apply_to_results_and_interrupted_cleanup(self):
+        press = dict(event="dom", target=None, input_type="pointerdown", key=None, at_us=42, next=False,
+                     pointer="mouse", trusted=True, x=1.25, y=2.0)
+        for cleanup in (False, True):
+            def check(row):
+                return self.read_input(row, cleanup)
+
+            counts = check(press)
+            self.assertEqual((counts["dom"], counts["checkpoints"]), (1, int(not cleanup)))
+            for field in sorted(press.keys() - {"event"}):
+                # Losing the event kind first makes the decimal slots unidentifiable.
+                reason = "invalid-json-number" if field == "input_type" else "wrong-directory-input"
+                with self.subTest(cleanup=cleanup, field=field), self.assertRaisesRegex(Blocked, reason):
+                    check({k: v for k, v in press.items() if k != field})
+            for change in (dict(node=1), dict(x=True), dict(at_us=False), dict(delta=100)):
+                with self.subTest(cleanup=cleanup, change=change), self.assertRaisesRegex(Blocked, "wrong-directory-input"):
+                    check(dict(press, **change))
 
     def test_document_script_and_business_replies_require_their_own_route_and_channel(self):
         key = "d"*64

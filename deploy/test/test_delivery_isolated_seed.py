@@ -6,11 +6,14 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from delivery_support import DEPLOY
 from delivery import assurance, common, private_field, public_order
 from delivery.common import Blocked, decode, require, sha256
 from test_delivery_isolated_intake import sample
+from test_delivery_isolated_prepare import Public
+from isolated import public_inputs
 
 
 IMPORTS = r"""
@@ -112,7 +115,16 @@ def audit(source):
         seed = successor(tree)
         git("checkout", "-q", "--detach", seed)
         args = sample(source, seed, proxy=True)
-        result = private_field.read_intake(root=custody, repo=app, **args)
+        # With real immutable pins the toy raw child manifests must never be accepted.
+        try:
+            private_field.read_intake(root=custody, repo=app, **args)
+        except Blocked as exc:
+            require(exc.reason == "wrong-volume-origin", "unexpected-toy-rejection")
+        else:
+            raise AssertionError("toy manifests admitted as real")
+        print("production pins rejected toy manifests")
+        with patch.dict(public_inputs.IMAGE_PINS, Public().pins):
+            result = private_field.read_intake(root=custody, repo=app, **args)
         flow = decode(result["files"]["flow.json"])
         require(flow["main"] == flow["intent"]["base"] == git("rev-parse", "HEAD").decode() == seed
                 and not result["deployment_authorized"] and not list(custody.iterdir()), "unexpected-seed-effect")

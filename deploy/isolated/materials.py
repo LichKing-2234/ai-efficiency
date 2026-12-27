@@ -14,7 +14,7 @@ from delivery.flow import wire
 
 from . import artifact, egress, store
 from .capacity import GIB, MIB
-from .public_inputs import IMAGE_PINS, WHEELS, Reader, create, git_locks, identity, private_file
+from .public_inputs import IMAGE_PINS, WHEELS, Reader, create, git_locks, identity, private_file, probe_descriptor
 
 DOCKER = "application/vnd.docker.distribution.manifest.v2+json"
 CONFIGS = (artifact.CONFIG, "application/vnd.docker.container.image.v1+json")
@@ -26,12 +26,17 @@ def media(root):
     return store.folder(store.folder(root / "blobs") / "sha256")
 
 
-def image(reader, role, folder, child, limits):
+def image(reader, role, folder, child, limits, *, descriptor=None):
     """Verify every descriptor and unpacked layer, including base images used only for tools."""
     target = folder / (role + ".manifest")
-    reader.oci(role, target, child)
+    require((role == "probe") == (descriptor is not None)
+            and (descriptor is None or descriptor["digest"] == child), "wrong-probe-platform")
+    reader.oci(role, target, child, length=descriptor["size"] if descriptor else None,
+               maximum=min(limits["packed"], 4*MIB))
     manifest = decode(store.read(target, 4*MIB))
-    require(manifest["schemaVersion"] == 2 and manifest["mediaType"] in (DOCKER, artifact.MANIFEST)
+    require(descriptor is None or descriptor["mediaType"] == manifest["mediaType"], "wrong-probe-media")
+    require(type(manifest["schemaVersion"]) is int and manifest["schemaVersion"] == 2
+            and manifest["mediaType"] in (DOCKER, artifact.MANIFEST)
             and manifest["config"]["mediaType"] in CONFIGS and manifest["layers"], "wrong-public-manifest")
     blobs = store.folder(store.folder(folder / "blobs", create=not reader.verify) / "sha256",
                          create=not reader.verify)
@@ -162,17 +167,19 @@ def overlay(path, role, maximum, packages, files, *, verify):
     return identity(path, maximum)
 
 
-def helper(reader, role, pin, limits, files):
+def helper(reader, role, sources, limits, files, caps):
     """The database and cache stay byte-for-byte upstream. Add only offline tools to Node/Playwright."""
     folder = store.folder(reader.root / role, create=not reader.verify, exclusive=True)
-    manifest, config, base = image(reader, role, folder, pin, limits)
+    descriptor = probe_descriptor(sources["probe_index"]) if role == "probe" else None
+    manifest, config, base = image(reader, role, folder, sources["images"][role],
+                                   dict(limits, unpacked=caps[role]), descriptor=descriptor)
     components = {}
     for ref in [manifest["config"], *manifest["layers"]]:
         components[artifact.blob_name(ref)] = media(folder) / ref["digest"][7:]
     child = store.read(folder / (role + ".manifest"), 4*MIB)
     if role in ("probe", "builder"):
         raw = folder / "offline.layer"
-        extra = overlay(raw, role, limits["unpacked"] - base["unpacked"], reader.root / "packages", files,
+        extra = overlay(raw, role, caps[role + "_overlay"], reader.root / "packages", files,
                         verify=reader.verify)
         layer = dict(extra, mediaType=artifact.LAYER)
         components[artifact.blob_name(layer)] = raw
@@ -218,7 +225,8 @@ def previous(reader, ctx):
                and m["platform"].get("architecture") == "arm64"]
     require(len(matches) == 1 and matches[0]["digest"] == child, "wrong-original-platform")
     limits = ctx.base["limits"]["images"]["previous"]
-    _, _, base = image(reader, "previous", folder, child, limits)
+    cap = ctx.plan["bounds"]["ceilings"]["previous"]["bytes"]
+    _, _, base = image(reader, "previous", folder, child, dict(limits, unpacked=cap))
     require(len({digest(base["program"]), base["config"], child, previous["index"],
                  proof["origin"]["preview"]["record"]}) == 5, "ambiguous-original")
     record = dict(identity=dict(commit=previous["commit"], version=proof["version"], platform="linux/arm64",
@@ -245,10 +253,11 @@ def collect(ctx, budget, *, verify):
     require(boot["virtual"] <= ctx.plan["vm"]["root"] * GIB, "insufficient-planned-disk")
     locks = git_locks(ctx.job.repo, RED["commit"])
     sources = ctx.plan["sources"]
-    files = reader.packages(locks, sources)
+    caps = {k: row["bytes"] for k, row in ctx.plan["bounds"]["ceilings"].items()}
+    files = reader.packages(locks, sources, maximum=caps["packages"])
     helpers = {}
     for role in HELPERS:
-        helpers[role] = helper(reader, role, sources["images"][role], ctx.base["limits"]["images"][role], files)
+        helpers[role] = helper(reader, role, sources, ctx.base["limits"]["images"][role], files, caps)
     return dict(boot=boot, previous=proof, helpers=helpers, records=reader.records,
                 locks={name: sha256(raw) for name, raw in locks.items()})
 
@@ -256,6 +265,7 @@ def collect(ctx, budget, *, verify):
 def intent(ctx, budget):
     from .policy import RED
     record = dict(order=ctx.scope["anchor"], source=fingerprint(ctx.plan["sources"]),
+                  bounds=fingerprint(ctx.plan["bounds"]),
                   previous=ctx.baseline, locks=RED["tree"], maximum=budget)
     if "egress" in ctx.plan:
         record["egress"] = fingerprint(ctx.plan["egress"])
