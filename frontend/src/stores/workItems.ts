@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { getWorkItemCounts } from '@/api/workItems'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { registerSessionResourceReset } from '@/stores/sessionResources'
 import type { WorkItemCounts } from '@/types'
 
@@ -34,6 +35,7 @@ export const useWorkItemsStore = defineStore('workItems', () => {
   const loaded = ref(false)
   const error = ref('')
   let freshUntil = 0
+  let ownsSession = captureSessionOwner()
   let sessionGeneration = 0
   let freshnessGeneration = 0
   let nextRequestId = 0
@@ -62,6 +64,7 @@ export const useWorkItemsStore = defineStore('workItems', () => {
 
   function isCurrentRequest(request: ActiveRequest) {
     return activeRequest === request
+      && ownsSession()
       && request.sessionGeneration === sessionGeneration
       && request.freshnessGeneration === freshnessGeneration
   }
@@ -74,6 +77,10 @@ export const useWorkItemsStore = defineStore('workItems', () => {
 
   function finishRequest(request: ActiveRequest) {
     if (activeRequest === request) {
+      if (!ownsSession()) {
+        resetCounts()
+        return
+      }
       activeRequest = null
       loading.value = false
     }
@@ -148,6 +155,9 @@ export const useWorkItemsStore = defineStore('workItems', () => {
   }
 
   function loadCounts(options: { force?: boolean } = {}): Promise<void> {
+    // A different tab can replace the credentials before the shared profile
+    // check resets this store. Do not reuse that tab's old flight or snapshot.
+    if (!ownsSession()) resetCounts()
     if (!options.force && loaded.value && Date.now() < freshUntil) {
       return Promise.resolve()
     }
@@ -166,6 +176,7 @@ export const useWorkItemsStore = defineStore('workItems', () => {
   }
 
   function resetCounts() {
+    ownsSession = captureSessionOwner()
     sessionGeneration += 1
     freshnessGeneration += 1
     freshUntil = 0

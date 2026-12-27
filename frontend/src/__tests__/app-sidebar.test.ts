@@ -5,6 +5,7 @@ import { createRouter, createMemoryHistory } from 'vue-router'
 import AppSidebar from '@/components/AppSidebar.vue'
 import { setLocale } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
+import { useWorkItemsStore } from '@/stores/workItems'
 
 vi.mock('@/api/auth', () => ({
   login: vi.fn(),
@@ -86,9 +87,11 @@ describe('AppSidebar', () => {
     const router = createTestRouter()
     await router.push('/')
     await router.isReady()
+    const pinia = createPinia()
+    useAuthStore(pinia).user = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
 
     const wrapper = mount(AppSidebar, {
-      global: { plugins: [createPinia(), router] },
+      global: { plugins: [pinia, router] },
     })
     await flushPromises()
 
@@ -96,6 +99,40 @@ describe('AppSidebar', () => {
     expect(wrapper.get('.h-14 button').classes()).toContain('el-button')
     const badge = wrapper.getComponent({ name: 'ElBadge' })
     expect(badge.props('badgeStyle')).toEqual({ position: 'static', transform: 'none' })
+  })
+
+  it.each([false, true])('keeps Work Items navigation without showing an unconfirmed identity count (mobile: %s)', async (mobile) => {
+    const api = await import('@/api/workItems') as any
+    api.getWorkItemCounts.mockResolvedValueOnce({ data: { data: { quota_reset_admin_count: 3, total_count: 3 } } })
+    const router = createTestRouter()
+    await router.push('/work-items')
+    await router.isReady()
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+    auth.token = 'sidebar-test-admin'
+    const wrapper = mount(AppSidebar, { props: { mobile }, global: { plugins: [pinia, router] } })
+    const badge = '[data-testid="sidebar-work-items-badge"]'
+    await flushPromises()
+
+    expect(wrapper.get('nav a[href="/work-items"]').text()).toContain('Work Items')
+    expect(wrapper.find(badge).exists()).toBe(false)
+
+    auth.user = { id: 1, username: 'admin', email: 'admin@example.com', role: 'admin', auth_source: 'ldap' }
+    await flushPromises()
+    expect(wrapper.get(badge).text()).toBe('3')
+
+    auth.token = 'sidebar-test-member'
+    await flushPromises()
+    expect(wrapper.find(badge).exists()).toBe(false)
+    expect(wrapper.find('nav a[href="/admin/users"]').exists()).toBe(false)
+
+    api.getWorkItemCounts.mockResolvedValueOnce({ data: { data: { quota_reset_approval_count: 1, total_count: 1 } } })
+    auth.user = { id: 2, username: 'member', email: 'member@example.com', role: 'user', auth_source: 'ldap' }
+    await useWorkItemsStore(pinia).loadCounts()
+    await flushPromises()
+    expect(wrapper.get(badge).text()).toBe('1')
+    auth.logout()
+    wrapper.unmount()
   })
 
   it('places the language toggle in the sidebar header, away from the account footer', async () => {

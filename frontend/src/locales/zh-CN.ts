@@ -298,6 +298,7 @@ const zhCN = {
   'workItems.offboardingHelp': '处理当前组织快照中已缺失的本地用户。',
   'workItems.empty': '暂无待处理事项。',
   'workItems.loadFailed': '加载待处理数量失败。',
+  'workItems.profileLoadFailed': '加载身份资料失败，暂时无法确认你可查看的待办。',
   'usageDashboard.today': '今天',
   'usageDashboard.sevenDays': '7 天',
   'usageDashboard.thirtyDays': '30 天',

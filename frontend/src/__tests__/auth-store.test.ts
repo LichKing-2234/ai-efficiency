@@ -189,12 +189,14 @@ describe('Auth Store', () => {
 
     const ensured = store.ensureUser()
     const fetched = store.fetchMe()
+    const profile = store.waitForProfile()
 
     expect(mockGetMe).toHaveBeenCalledTimes(1)
     pending.resolve(userResponse(alice))
 
     await expect(ensured).resolves.toEqual(alice)
     await expect(fetched).resolves.toEqual(alice)
+    await expect(profile).resolves.toEqual(alice)
     expect(store.user).toEqual(alice)
   })
 
@@ -227,6 +229,8 @@ describe('Auth Store', () => {
     const store = useAuthStore()
 
     await expect(store.ensureUser()).resolves.toBeNull()
+    await expect(store.waitForProfile()).resolves.toBeNull()
+    expect(mockGetMe).toHaveBeenCalledTimes(1)
     await expect(store.ensureUser()).resolves.toEqual(alice)
 
     expect(mockGetMe).toHaveBeenCalledTimes(2)
@@ -274,6 +278,7 @@ describe('Auth Store', () => {
 
     pendingA.resolve(userResponse(alice))
     await expect(requestA).resolves.toBeNull()
+    await expect(store.waitForProfile()).resolves.toEqual(bob)
     expect(store.user).toEqual(bob)
     expect(readBrowserSession().accessToken).toBe('token-b')
   })
