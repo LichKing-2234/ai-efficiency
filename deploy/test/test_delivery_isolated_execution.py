@@ -1035,6 +1035,37 @@ class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
                             Blocked, "wrong-race-timeline"):
                         check(resequence(records))
 
+    async def test_supplemental_wait_and_results_share_the_original_callback_order(self):
+        site, key = self.s["local"]["name"], "a"*64
+        params = race_parameters([2, 0, 1], cold=True)
+        raw, result = await race_sample(probe.Catalog(site), key, params, early=True)
+        for point, expected in (("open", False), ("ready", True), ("issued", False), ("done", True),
+                                ("settled", False), ("complete", True), ("inputs", False), ("split", False)):
+            with self.subTest(point=point):
+                rows = list(map(decode, raw.splitlines()))
+                asset = next(e for e in rows if e["event"] == "asset" and e["path"].endswith(".js"))
+                response = next(e for e in rows if e["event"] == "response" and e["request"] == asset["request"])
+                rows.remove(response)
+                rows.remove(asset)
+                if point in ("complete", "inputs", "split"):
+                    kind = "wait" if point == "inputs" else "resume"
+                    pos = next(i for i, e in enumerate(rows, 1) if e.get("point") == "complete" and e["event"] == kind)
+                    press = dict(event="dom", input_type="keydown", key="Tab", trusted=True, pointer=None, next=False,
+                                 target="admin-department-picker-search", at_us=5)
+                    first, second = (dict(press, seq=len(rows)+i) for i in (3, 4))
+                    rows[pos:pos] = ([first, response, asset, second] if point == "split"
+                                     else [response, asset, first, second])
+                else:
+                    pos = next(i for i, e in enumerate(rows, 1) if e.get("point") == point)
+                    rows[pos:pos] = [response, asset]
+                args = resequence(rows), key, "browser.race", params, result
+                if expected:
+                    evidence.check_capture(*args, site=site)
+                else:
+                    reason = {"inputs": "unexpected-control-read", "split": "split-control-read"}
+                    with self.assertRaisesRegex(Blocked, reason.get(point, "interrupted-browser-step")):
+                        evidence.check_capture(*args, site=site)
+
     async def test_window_binds_the_expected_endpoint_even_for_three_requests(self):
         site, key = self.s["local"]["name"], "a"*64
         for kind in ("page", "candidate", "source"):

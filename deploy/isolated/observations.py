@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from delivery.common import Blocked, canonical, decode, fields, require
 from . import interaction as ui, probe as a
 from .browser import current_config, input_node, permit_put, tracked_query
-from .evidence import callback_kind, response_json, window_requests
+from .evidence import browser_failure, callback_kind, control_batch, response_json, window_requests
 
 
 def rows(events, kind):
@@ -136,6 +136,8 @@ def _program(p, cat, source):
         if name == "permissions":
             for path in a.denied_calls(cat, source):
                 call(path)
+        elif name == "pointer":
+            order.append("pointer")
         elif name == "cold":
             state("cold-entry")
             pause("cold-readback")
@@ -206,7 +208,7 @@ def _milestone(row, p):
                 and ("index" not in row or type(row["index"]) is int), "wrong-directory-stage")
         return kind, row["point"], row.get("index")
     if kind in ("principal", "network-check", "context", "clock", "navigate", "attached", "intent",
-                "interaction", "put-response", "refresh", "location", "closed", "redacted"):
+                "interaction", "put-response", "refresh", "location", "closed", "redacted", "pointer"):
         return kind
     return None
 
@@ -237,11 +239,12 @@ def _permission_batch(batch, responses):
 
 def _sequence(events, p, cat, source, *, interrupted):
     expected = _program(p, cat, source)
-    seen = []
+    seen, positions = [], []
     for r in events:
         key = _milestone(r, p)
         if key is not None:
             seen.append(key)
+            positions.append(r["seq"])
         if r["event"] == "database-response":
             require(events[r["seq"]-2]["event"] == "database-request", "wrong-directory-db")
         if r["event"] in ("principal", "notification"):
@@ -255,15 +258,69 @@ def _sequence(events, p, cat, source, *, interrupted):
         for size in (2, 1):
             if seen[-size:] == [("database-request", "restore"), ("database-response", "restore")][:size]:
                 seen = seen[:-size]
+                if expected[len(seen):len(seen)+1] != [("database-request", "restore")]:
+                    # No await from the unplanned finally restore to the
+                    # handler. A planned restore instead runs in wait_for.
+                    require(positions[-1] + 1 == browser_failure(events), "interrupted-browser-step")
                 require(("database-response", "switch") in seen and ("database-request", "restore") not in seen,
                         "wrong-directory-adjustment")
                 break
     require(seen == (expected[:len(seen)] if interrupted else expected), "wrong-directory-stage")
+    if interrupted and (seen[-1:] == ["location"] or expected[len(seen):len(seen)+1] == ["location"]):
+        # After the final view there is no next action's page.evaluate.
+        # A cut may lack location or wait complete, but cannot already
+        # contain a callback before the browser handler takes over.
+        require(positions[-1] + 1 == browser_failure(events), "interrupted-browser-step")
     if p["number"] != 1:
-        _body_drains(events, p, cat)
+        reads = _read_points(events, p, expected, positions[:len(seen)])
+        _body_drains(events, p, cat, reads)
 
 
-def _body_drains(events, p, cat):
+def _read_points(events, p, expected, positions):
+    """Assign emitted listener batches to actual calls to record_controls.
+
+    The listener has no batch ID. An empty read is invisible. Only adjacent
+    main-thread milestones can bound a read, never a page timestamp or a GET.
+    """
+    handler = browser_failure(events)
+    stop = handler or len(events)
+    reads = {}
+    cleared = 0
+    candidate = p.get("race") == "candidate"
+    for i, (left, right) in enumerate(zip([0, *positions], [*positions, stop])):
+        prior = expected[i-1] if i else None
+        target = expected[i] if i < len(expected) else None
+        gap = events[left:right-1]
+        if (candidate and prior and prior[0] == "state" and prior[1].startswith("release-")
+                and target and target[0] == "wait" and target[1] in ("done", "settle")):
+            # Each real panel operation has its own finally read. Validate
+            # their number and origins against inspection_step below.
+            continue
+        batch = control_batch(gap)
+        if not batch:
+            continue
+        if target and target[0] == "view":
+            reads[batch[0]["seq"]] = batch
+            if target[2] == "leave":
+                cleared = batch[-1]["seq"]
+        elif prior == "refresh" and target == ("wait", "revisit", None):
+            # The old handle is dropped immediately after this read.
+            require(batch[-1] is gap[-1], "interrupted-browser-step")
+            cleared = batch[-1]["seq"]
+        else:
+            require(target == "closed" or candidate and prior == ("resume", "render", None),
+                    "unexpected-control-read")
+    if handler:
+        # The handler gathers one more read alongside outstanding callbacks.
+        # A new document can install a new handle after a leave or refresh.
+        cleanup = control_batch(events[handler:-2])
+        if cleanup and cleared:
+            require(any(r["event"] == "resume" and r.get("point") == "revisit"
+                        for r in events[cleared:handler]), "unexpected-control-read")
+    return reads
+
+
+def _body_drains(events, p, cat, reads):
     """Reconstruct the guaranteed batches of Session's successful finish_bodies calls.
 
     Registration follows response order. The swap itself has no event, so only
@@ -289,7 +346,6 @@ def _body_drains(events, p, cat):
     first = {}
     step = term = matched = config = None
     database = resumed = start = 0
-    clicked = False
     for row in events:
         kind, seq = row["event"], row["seq"]
         if kind == "response" and row.get("channel") in ("browser", "controlled"):
@@ -324,12 +380,8 @@ def _body_drains(events, p, cat):
         elif kind == "action":
             step, start = row["name"], seq
             first.clear()
-            clicked = False
             if step == "term":
                 term, matched = seq, None
-        elif (kind == "dom" and row.get("input_type") == "click" and row.get("trusted") is True
-              and row.get("target") == ui.PICKER+"option-"+cat.target):
-            clicked = True
         elif step and step.startswith("issue-") and p["race"] == "candidate" and (
                 kind == "service" and row["channel"] == "browser" and row["path"] == a.CANDIDATES
                 or kind == "wait" and row["point"] == "ready"):
@@ -337,7 +389,15 @@ def _body_drains(events, p, cat):
             # appear first. The held click itself never waits for its reply.
             browse(seq)
             step = None
-        elif kind == "view" and step:
+        elif step and (seq in reads or kind == "view"):
+            # The first emitted entry already proves perform returned. Leave
+            # instead reads the old document *inside* perform, before draining.
+            batch = reads.get(seq, ())
+            if step == "leave" and batch:
+                start = batch[-1]["seq"]
+                continue
+            clicked = any(r.get("input_type") == "click" and r.get("trusted") is True
+                          and r.get("target") == ui.PICKER+"option-"+cat.target for r in batch)
             if step in ("open", "tap", "tap-again", "tap-next", "retry") or step.startswith(("next-", "find-")):
                 browse(seq)
             elif step.startswith("choose-") or step == "tap-option" or step == "offered" and clicked:
@@ -406,14 +466,19 @@ def _save_progress(events, responses, cat, db, vector):
     click = one(events, "interaction")
     require(click["target"] == ui.SAVE and click["action"] == "click" and click["trusted"] is True,
             "missing-save-source")
-    if not waits:
-        return
     rid = click["seq"] + 1
+    # A terminal prefix may end on the click or the wakeup. Once
+    # another callback has run, the synchronous route must have logged
+    # its GET, and after wakeup either its PUT or a source rejection.
+    handler = browser_failure(events)
+    if rid == handler:
+        return
     read = events[rid-1]
     require(read["event"] == "service" and read["channel"] == "browser" and read["method"] == "GET"
-            and read["path"] == a.CONFIGS and not read["query"] and rid < waits[0]["seq"], "missing-save-source")
+            and read["path"] == a.CONFIGS and not read["query"] and (not waits or rid < waits[0]["seq"]),
+            "missing-save-source")
     resumed = next((r for r in rows(events, "resume") if r["point"] == "save-source"), None)
-    if rejected:
+    if rejected and waits:
         require(resumed and resumed["seq"] + 1 == rejected[0]["seq"], "changed-save-source")
     if not resumed:
         return
@@ -426,6 +491,7 @@ def _save_progress(events, responses, cat, db, vector):
                 and a.config_data(response_json(receipts[-1]["body"])) == {k: db[k] for k in ("source", "rows")})
     require(not rejected or not accepted, "changed-save-source")
     if not puts:
+        require(rejected or resumed["seq"] + 1 == handler, "changed-save-source")
         return
     put, = puts
     sent = decode(put["body"].encode())
@@ -494,7 +560,7 @@ def direct_prefix(events, p, cat, requests, responses, result):
         _save_progress(events, responses, cat, db, vector)
     response_window(events, p, cat, requests, responses, source)
     if p.get("race") == "candidate":
-        source_recheck(events, p, cat, None, db)
+        inspections(events, p, cat, None, db)
 
 
 def inline(events, p, cat, direct, responses, snapshots):
@@ -1104,37 +1170,50 @@ def source_recheck(events, params, cat, sample, db):
 def inspections(events, params, cat, sample, db):
     source_recheck(events, params, cat, sample, db)
     accounted = set()
-    for anchor in rows(sample, "state"):
+    stop = browser_failure(events) or len(events)
+    for anchor in rows(events, "state"):
         if not anchor["point"].startswith("release-"):
             continue
         index = int(anchor["point"][8:])
-        segments = []
+        # Until the next send or settle, only inspect() can read controls.
+        # Each attempted operation reads once in finally, even if it failed.
         pos = anchor["seq"]
-        while True:
+        segments = []
+        end = pos
+        while end < stop-1 and events[end]["event"] != "wait":
+            end += 1
+        advanced = end < stop-1
+        panels = rows(events[pos:end], "panel")
+        tail = control_batch(events[panels[-1]["seq"] if panels else pos:end])
+        for segment in panels:
             op, amount = ui.inspection_step(params, index, cat, anchor["state"], segments)
-            if op in ("inactive", "unknown", "done"):
-                break
             require(op != "stop", "changed-panel-premise")
-            after = pos
-            while events[after]["event"] == "dom":
-                after += 1
-            segment = events[after]
-            require(segment["event"] == "panel" and segment["seq"] < sample[-1]["seq"]
+            require(op not in ("inactive", "unknown", "done")
                     and set(segment) == {"event", "seq", "us", "index", "operation", "origin", "amount", "state"}
                     and type(segment["index"]) is type(segment["origin"]) is type(segment["amount"]) is int
                     and (segment["index"], segment["origin"], segment["operation"], segment["amount"]) ==
                     (index, anchor["seq"], op, amount), "wrong-panel-operation")
             before = (segments or [anchor])[-1]["state"]
-            require(ui.panel_input(events[pos:after], op, amount, before), "wrong-panel-input")
+            inputs = events[pos:segment["seq"]-1]
+            control_batch(inputs)
+            # Progress beyond finally proves the full native segment passed.
+            if advanced or segment is not panels[-1] or tail:
+                require(ui.panel_input(inputs, op, amount, before), "wrong-panel-input")
             shape(segment["state"], params)
             require(segment["state"]["signals"]["page_ms"] >= before["signals"]["page_ms"],
                     "reversed-panel-observation")
             segments.append(segment)
-            accounted.update(range(pos+1, after+2))
+            accounted.update(range(pos+1, segment["seq"]+1))
             pos = segment["seq"]
+        if advanced or tail:
+            op, _ = ui.inspection_step(params, index, cat, anchor["state"], segments)
+            require(op != "stop", "changed-panel-premise")
+            finished = op in ("inactive", "unknown", "done")
+            require((advanced and finished and not tail) or (not advanced and not finished),
+                    "wrong-panel-operation")
     require(all(r["seq"] in accounted for r in rows(events, "panel"))
-            and all(r["seq"] in accounted or r["input_type"] in ("focusin", "focusout") for r in rows(sample, "dom")),
-            "unbound-panel-event")
+            and (sample is None or all(r["seq"] in accounted or r["input_type"] in ("focusin", "focusout")
+                                       for r in rows(sample, "dom"))), "unbound-panel-event")
 
 
 def stages(events, actions):

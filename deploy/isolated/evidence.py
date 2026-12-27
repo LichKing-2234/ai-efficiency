@@ -209,6 +209,84 @@ def _network_error(row, events, requests, linked, aborted, complete):
     prior["network"] = row
 
 
+def _browser_errors(events):
+    """Inner handler entries, excluding HTTP, callback and execute() errors."""
+    return (r for r in events[1:-2] if r["event"] == "error" and "request" not in r
+            and "failure" in r and r["failure"] != "page-error")
+
+
+def browser_failure(events):
+    return next((r["seq"] for r in _browser_errors(events)), None)
+
+
+def control_batch(interval):
+    # One evaluate may suspend. Once it returns there is no await between
+    # the entries spliced from the listener, including focus events.
+    batch = [r for r in interval if r["event"] == "dom"]
+    require(not batch or batch[0]["seq"] + len(batch) - 1 == batch[-1]["seq"], "split-control-read")
+    return batch
+
+
+def _step_boundaries(events, probe, params):
+    """Reaching a wait records its entry before the first suspension."""
+    numbered = "number" in params
+    for left, right in zip(events, events[1:]):
+        kind = right["event"]
+        previous = left["event"]
+        if kind == "location":
+            require(previous == "view", "interrupted-browser-step")
+        elif kind == "navigate" and params.get("number") in (3, 4):
+            require(previous == "clock", "interrupted-browser-step")
+        elif kind == "wait":
+            point = right.get("point")
+            if point == "navigate" and (not numbered or params["number"] in (11, 24)):
+                require(previous == "navigate", "interrupted-browser-step")
+            elif point == "cold-readback":
+                require(previous == "state" and left.get("point") == "cold-entry", "interrupted-browser-step")
+            elif point == "complete" and numbered:
+                require(previous == "location", "interrupted-browser-step")
+            elif not numbered:
+                # The supplemental driver uses snapshots directly, without
+                # Session's action loop or its optional history evaluation.
+                state = left.get("point") if previous == "state" else None
+                if point == "ready" and params.get("race") == "cold" and right.get("index") == 0:
+                    require(state == "open", "interrupted-browser-step")
+                elif point == "focus-settle":
+                    require(state == "immediate", "interrupted-browser-step")
+                elif point == "page" and right.get("index") in (3, 4, 5, 6):
+                    require(state == "page-" + str(right["index"]-1), "interrupted-browser-step")
+                elif point == "complete" and probe in (
+                        "browser.cold", "browser.deny", "browser.race", "browser.focus", "browser.restore",
+                        "browser.source", "browser.save", "browser.search"):
+                    require(previous == "state", "interrupted-browser-step")
+
+
+def _exercise_reads(events, probe):
+    """The unnumbered exercise only reads at results() and exception cleanup."""
+    slot = None
+    installed = False
+    seen = set()
+    handler = browser_failure(events)
+    for row in events:
+        kind, point = row["event"], row.get("point")
+        if row["seq"] == handler:
+            slot = "cleanup"
+        elif kind == "resume" and point == "navigate":
+            installed = True
+        elif kind == "resume" and point == "complete":
+            slot = "results"
+        elif (probe == "browser.source" and kind == "database-response" and row.get("operation") == "restore"
+              or probe == "browser.save" and kind == "state" and point == "after-save"):
+            slot = "before-refresh"
+        elif kind == "refresh":
+            slot = None
+        elif kind == "dom":
+            require(slot and installed, "unexpected-control-read")
+            if events[row["seq"]-2]["event"] != "dom":
+                require(slot not in seen, "split-control-read")
+                seen.add(slot)
+
+
 def returned_calls(events):
     """Synchronous reads known to have passed json.loads, even on an interrupted trace."""
     if "failure" not in events[-2] or events[-2]["event"] != "error":
@@ -216,12 +294,14 @@ def returned_calls(events):
     # browser() may log a second error and drain callbacks. Session.run()
     # can restore a source in finally. Neither proves the failed call returned.
     progress, returned = False, set()
+    handler = browser_failure(events) or len(events)
     probe = events[0].get("probe", "")
     for row in reversed(events):
         kind = row["event"]
-        if kind in ("network-check", "identity", "principal", "notification", "context", "navigate",
-                    "action", "view", "location", "closed", "refresh", "login-intent") or (
-                kind == "database-request" and row.get("operation") != "restore"):
+        if (kind in ("network-check", "identity", "principal", "notification", "context", "navigate",
+                     "action", "view", "location", "closed", "refresh", "login-intent")
+                or kind == "database-request" and row.get("operation") != "restore"
+                or kind == "dom" and row["seq"] < handler):
             progress = True
         elif kind == "alter" and type(row.get("diagnostic")) is int:
             returned.add(row["diagnostic"])
@@ -324,8 +404,7 @@ def _direct_reply(row, request, raw, events, parsed, numbered):
 
 def _failure_tail(events, end, result, params):
     """Separate execute()'s terminal error from browser() and request-scoped callbacks."""
-    inner = [r for r in events[1:-2] if r["event"] == "error" and "request" not in r
-             and "failure" in r and r["failure"] != "page-error"]
+    inner = list(_browser_errors(events))
     vector = result.get("vector")
     if "number" in params:
         require(result.keys() == {"failure", "trace", "vector"}, "wrong-probe-failure")
@@ -367,6 +446,7 @@ def _failure_tail(events, end, result, params):
         else:
             # A route already suspended on its parent or release event can
             # finish linking during cleanup. No new service can start here.
+            require(kind != "dom" or r["seq"] > inner[0]["seq"], "wrong-direct-response")
             require(kind in ("error", "asset", "dom", "filtered", "response", "body", "delivery", "upstream",
                              "write-upstream", "source-read", "source-upstream", "alter", "release", "injection")
                     or kind in ("wait", "resume") and r.get("point") == "before-delivery",
@@ -589,8 +669,8 @@ def _requests(events, params, result):
                 redirect = events[row["seq"]]
                 require(redirect["event"] == "error" and redirect.get("reason") == "write-redirect"
                         and redirect.get("request") == rid, "wrong-write-response")
-            if event == "response" and "write-upstream" in prior:
-                require(prior["write-upstream"]["status"] == row["status"]
+            if event == "response" and request["method"] == "PUT":
+                require("write-upstream" in prior and prior["write-upstream"]["status"] == row["status"]
                         and not 300 <= row["status"] < 400, "missing-write-upstream")
         elif not _direct_reply(row, request, raw, events, returned is None or rid in returned, "number" in params):
             require(not complete, "unconfirmed-service-request")
@@ -604,6 +684,8 @@ def _requests(events, params, result):
         require(requests.get(2, {}).get("channel") == "relay"
                 and (2 in responses or not complete and len(events) == 4), "missing-relay-check")
         _close(events, probe, complete, params, linked)
+        if "number" not in params:
+            _exercise_reads(events, probe)
     # Both call() and Traffic.response() log HTTP errors synchronously, on the original request.
     errors = [e for e in events if e["event"] == "error" and "status" in e]
     failed = [e for e in responses.values() if e["status"] >= 400]
@@ -805,6 +887,12 @@ def _race_timeline(events, params, slots, *, complete):
             # need not wake done immediately, and a prefix can stop earlier.
             prior = events[row["seq"]-2]
             require(prior["event"] == "resume" and prior.get("point") == "done", "wrong-race-timeline")
+        if kind == "wait" and point in ("done", "settle"):
+            # Session marks the page/search history asynchronously before
+            # each send. The supplemental driver never installs that watch.
+            watch = "number" in params and params["race"] in ("page", "search") and len(params["order"]) > 1
+            if point == "settle" or not watch:
+                require(events[row["seq"]-2]["event"] in ("state", "panel"), "interrupted-browser-step")
         if kind == "injection":
             require(row["fault"] == "abort-after-read", "wrong-client-delivery")
         if kind == "delivery":
@@ -825,11 +913,12 @@ def _save(events, put, responses, vector, catalog):
     if catalog.key:
         checks = [e for e in events if e["event"] == "service" and e["method"] == "GET"
                   and e["channel"] == "browser" and e["path"] == CONFIGS and clicks[0]["seq"] < e["seq"] < put["seq"]]
-        require(len(checks) == 1 and not checks[0]["query"], "missing-save-source")
+        require(len(checks) == 1 and not checks[0]["query"] and checks[0]["seq"] == clicks[0]["seq"]+1,
+                "missing-save-source")
         rid = checks[0]["seq"]
         observed = [e for e in events if e["event"] == "body" and e["request"] == rid]
         start, ready = _pause(events, "save-source")
-        require(len(observed) == 1 and rid < start < ready < put["seq"] and observed[0]["seq"] < ready
+        require(len(observed) == 1 and rid < start < ready == put["seq"]-1 and observed[0]["seq"] < ready
                 and responses[rid]["status"] == 200
                 and responses[rid]["channel"] == "browser"
                 and config_data(response_json(observed[0]["body"])) == vector["before"], "changed-save-source")
@@ -1224,6 +1313,8 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
                       extra_candidate_attempts=sum(e.get("reason") == "extra-candidate"
                                                    for e in events if e["event"] == "error"))
     if "failure" in result:
+        if probe.startswith("browser."):
+            _step_boundaries(events, probe, params)
         return counts
     require(not counts["unconfirmed"], "unconfirmed-service-request")
     require(type(result["vector"]) is dict and type(result["trace"]) is list, "invalid-probe-result")
@@ -1259,6 +1350,7 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
             counts["checkpoints"] = 1
             if probe == "browser.race":
                 counts.update(groups=1, states=len(params["states"]))
+        _step_boundaries(events, probe, params)
         counts.update(alterations=sum(e["event"] == "alter" for e in events))
         return counts
     require(direct and direct[0]["path"] == ME and all(e["seq"] in responses for e in direct)
@@ -1320,6 +1412,8 @@ def check_capture(raw, key, probe, params, result, *, site=None, promoted=False)
         _delayed(events, requests, responses, probe, catalog)
     else:
         require(not counts["upstream"] and not counts["release"] and not counts["injection"], "unexpected-injection")
+    if probe.startswith("browser."):
+        _step_boundaries(events, probe, params)
     if probe == "browser.focus":
         counts["supplement"] = params.get("supplement", params["control"])
     elif probe == "browser.race" and counts["injection"]:

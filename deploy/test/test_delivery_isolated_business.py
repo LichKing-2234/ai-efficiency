@@ -906,15 +906,14 @@ class InspectedStream(Stream):
         picker = ui.APPROVER+"select"
         for action, amount in (("open", 0), ("advance", 40), ("back", -40), ("close", 0)):
             if action == "open":
-                self.dom(picker, "pointerdown", tag="DIV")
-                self.rows[-1].update(x=90, y=36)
+                self.dom(picker, "pointerdown", tag="DIV").update(x=90, y=36)
                 self.dom(picker, "focusin", tag="INPUT")
                 self.dom(picker, tag="DIV")
             elif action == "close":
                 self.dom(picker, "keydown", "Escape", tag="INPUT")
             else:
-                self.dom(picker, "wheel", tag="DIV")
-                self.rows[-1].update(x=100, y=120, delta=amount, mode=0)
+                self.dom(picker, "wheel", tag="DIV").update(x=100, y=120, delta=amount, mode=0)
+            self.read_inputs()
             self.emit("panel", origin=anchor, index=i, operation=action, amount=amount, state=self.snapshot())
 
 
@@ -4080,6 +4079,44 @@ class Business(unit.Offline):
                 watch["cut"] = broken
                 with self.assertRaises(Blocked):
                     compare(s)
+
+    def test_interrupted_panel_read_cannot_be_split_or_prove_another_operation(self):
+        for change in ("original", "before", "between", "after", "origin", "continued"):
+            with self.subTest(change=change):
+                s, _ = inspection_stream(48)
+                opened, scroll = [r for r in s.rows if r["event"] == "panel"][:2]
+                anchor = s.rows[opened["origin"]-1]
+                inputs = s.rows[opened["origin"]:opened["seq"]-1]
+                asset = next(r for r in s.rows if r.get("path") == "/assets/example.js" and r["event"] == "asset")
+                if change == "origin":
+                    opened["origin"] -= 1
+                if change in ("before", "between", "after", "continued"):
+                    # Save a real outstanding callback for the last finally read.
+                    reply = next(r for r in s.rows if r["event"] == "response" and r["request"] == asset["request"])
+                    stop = inputs[1] if change == "between" else inputs[0] if change == "before" else opened
+                    for row in (reply, asset):
+                        s.rows.remove(row)
+                        s.rows.insert(s.rows.index(stop), row)
+                cut = scroll if change == "continued" else opened
+                s.rows = s.rows[:s.rows.index(cut)+1]
+                order = {r["seq"]: i for i, r in enumerate(s.rows, 1)}
+                for i, row in enumerate(s.rows, 1):
+                    for key in ("request", "origin", "diagnostic"):
+                        if type(row.get(key)) is int:
+                            row[key] = order[row[key]]
+                    row.update(seq=i, us=i)
+                self.assertEqual(anchor["seq"], opened["origin"] + int(change == "origin"))
+                s.time = len(s.rows)
+                s.interrupt("TimeoutError")
+                if change in ("between", "origin", "continued"):
+                    with self.assertRaises(Blocked) as first:
+                        s.check()
+                    with self.assertRaisesRegex(Blocked, first.exception.reason):
+                        read(s)
+                else:
+                    self.assertEqual(s.check()["checkpoints"], 0)
+                    with self.assertRaisesRegex(Blocked, "unobserved-business-step"):
+                        read(s)
 
     def test_panel_children_cannot_borrow_an_input_or_change_the_release(self):
         compare = self.comparison(48)

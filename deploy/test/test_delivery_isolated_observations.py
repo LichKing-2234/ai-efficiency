@@ -80,6 +80,7 @@ class Stream:
         self.key = key
         self.time, self.tick, self.holds = 0, 1000, []
         self.query = None
+        self.inputs = []
         self.emit("begin", key=key, probe=self.probe, dataset=self.cat.key, at_ns=1)
         if n == 1:
             self.matrix()
@@ -210,6 +211,7 @@ class Stream:
         for i, step in enumerate(ui.steps(self.p)):
             self.emit("action", index=i, name=step, page_ms=self.tick)
             self.perform(step)
+            self.read_inputs()
             self.emit("view", index=i, name=step, state=self.snapshot(),
                       tick=self.tick if self.n in (3, 4) else None)
         self.emit("location", path=urlsplit(destination).path)
@@ -225,13 +227,21 @@ class Stream:
     def dom(self, target, kind="click", key=None, touch=False, next_button=False, tag=None):
         tag = tag or ("INPUT" if target == ui.PICKER+"search" else "BUTTON")
         node = self.input_nodes.setdefault((target, tag), len(self.input_nodes)+1)
-        self.emit("dom", input_type=kind, key=key, target=target, trusted=True, at_us=self.time, next=next_button,
-                  node=node,
-                  detail=1 if kind == "click" else None,
-                  tag=tag, role=None, related=None, related_tag=None,
-                  page_ms=self.tick, value=self.query if kind == "input" else None,
-                  pointer="mouse" if kind == "pointerdown" else None,
-                  **(dict(x=2, y=2) if kind == "pointerdown" else {}))
+        # Capture the page clocks at dispatch. Only read_inputs writes the
+        # buffered listener entries to the Python stream.
+        row = dict(input_type=kind, key=key, target=target, trusted=True, at_us=self.time+len(self.inputs),
+                   next=next_button, node=node, detail=1 if kind == "click" else None,
+                   tag=tag, role=None, related=None, related_tag=None,
+                   page_ms=self.tick, value=self.query if kind == "input" else None,
+                   pointer="mouse" if kind == "pointerdown" else None,
+                   **(dict(x=2, y=2) if kind == "pointerdown" else {}))
+        self.inputs.append(row)
+        return row
+
+    def read_inputs(self):
+        for row in self.inputs:
+            self.emit("dom", **row)
+        self.inputs.clear()
 
     def control(self, step):
         if step == "hold":
@@ -279,8 +289,9 @@ class Stream:
             self.control(step)
         elif step == "cold":
             self.state("cold-entry")
+            self.emit("wait", point="cold-readback")
             self.exchange(a.lookup(selected=self.cat.target))
-            self.pause("cold-readback")
+            self.emit("resume", point="cold-readback")
             self.state("cold-resolved")
         elif step in ("switch", "restore"):
             self.db = self.data(switch=step == "switch")
@@ -525,12 +536,184 @@ class CallbackOrder(unit.Offline):
                                                    and r["index"] == stop["index"]), before=True)
                     elif n == 210:
                         self.move(s, [reply], s.row("put-response"), before=True)
+                    if before and n in (6, 28):
+                        start = next(r for r in s.rows if r["event"] == "action" and r["index"] == stop["index"])
+                        stop = next(r for r in s.rows[start["seq"]:stop["seq"]] if r["event"] == "dom")
                     self.move(s, [asset], stop, before=before)
                     if before:
                         self.finish(s)
                     else:
                         with self.assertRaisesRegex(Blocked, "incomplete-browser-drain"):
                             self.finish(s)
+
+    def test_response_batch_is_drained_before_the_input_read_even_on_cutoff(self):
+        for n, step in ((6, "open"), (6, "find-name"), (6, "offered"), (2, "trigger")):
+            for earlier in (True, False):
+                for stopped in (True, False):
+                    with self.subTest(step=step, earlier=earlier, stopped=stopped):
+                        s = Stream(n)
+                        action = next(r for r in s.rows if r.get("name") == step)
+                        view = next(r for r in s.rows if r.get("name") == step and r["event"] == "view")
+                        batch = s.rows[action["seq"]:view["seq"]-1]
+                        body, = [r for r in batch if r["event"] == "body"]
+                        event, = [r for r in batch if r["event"] == "dom"]
+                        if earlier:
+                            self.move(s, [event], body, before=True)
+                        cut = (body if earlier else event) if stopped else None
+                        if earlier and step != "trigger":
+                            with self.assertRaisesRegex(Blocked, "incomplete-browser-drain"):
+                                self.finish(s, cut)
+                        else:
+                            self.finish(s, cut)
+
+    @staticmethod
+    def script(s):
+        asset = next(r for r in s.rows if r["event"] == "asset" and r["path"].endswith(".js"))
+        return [next(r for r in s.rows if r["event"] == "response" and r["request"] == asset["request"]), asset]
+
+    def test_one_listener_read_is_contiguous(self):
+        for n, step in ((34, "issue-0"), (34, "issue-1"), (28, "focus"), (28, "find-twin")):
+            for offset in (0, 1, 2):
+                with self.subTest(step=step, offset=offset):
+                    s = Stream(n)
+                    view = next(r for r in s.rows if r["event"] == "view" and r["name"] == step)
+                    pair = s.rows[view["seq"]-3:view["seq"]-1]
+                    self.assertEqual([r["event"] for r in pair], ["dom", "dom"])
+                    self.move(s, self.script(s), (pair+[view])[offset], before=True)
+                    if offset == 1:
+                        with self.assertRaisesRegex(Blocked, "split-control-read"):
+                            self.finish(s)
+                    else:
+                        self.finish(s)
+
+    def test_callbacks_can_cross_a_wait_but_not_its_synchronous_entry(self):
+        for n, point in ((2, "complete"), (11, "cold-readback"), (34, "done"), (13, "done"), (23, "settle")):
+            for where in ("before", "during", "timeout"):
+                with self.subTest(n=n, point=point, where=where):
+                    s = Stream(n)
+                    wait = next(e for e in s.rows if e["event"] == "wait" and e["point"] == point)
+                    self.move(s, self.script(s), wait, before=where != "during")
+                    if n == 2:
+                        # Preserve the wait budget when moving earlier callbacks across it.
+                        view = s.rows.index(s.row("view"))
+                        for i, row in enumerate(s.rows):
+                            row["us"] = i+1 + 700000*(i >= view)
+                    cut = wait if where == "timeout" else None
+                    # Only the history driver awaits mark(index) here.
+                    if where != "during" and n != 13:
+                        with self.assertRaisesRegex(Blocked, "interrupted-browser-step"):
+                            self.finish(s, cut)
+                    else:
+                        self.finish(s, cut)
+
+    def test_a_cut_does_not_add_a_yield_after_the_last_view(self):
+        for position in ("previous", "last", "location"):
+            for completed in (False, True):
+                with self.subTest(position=position, completed=completed):
+                    s = Stream(6)
+                    stop = s.row("location") if position == "location" else (
+                        [r for r in s.rows if r["event"] == "view"][0 if position == "previous" else -1])
+                    reply, asset = self.script(s)
+                    self.move(s, [reply, asset], stop)
+                    if completed and position != "previous":
+                        with self.assertRaisesRegex(Blocked, "interrupted-browser-step"):
+                            self.finish(s, asset)
+                    else:
+                        self.finish(s, asset if completed else stop)
+
+    def test_an_attempted_write_still_needs_its_own_upstream_before_delivery(self):
+        for missing in (True, False):
+            s = Stream(210)
+            upstream = s.row("write-upstream")
+            response = next(r for r in s.rows if r.get("request") == upstream["request"] and r["event"] == "response")
+            if missing:
+                s.rows.remove(upstream)
+                with self.assertRaisesRegex(Blocked, "missing-write-upstream"):
+                    self.finish(s, response)
+            else:
+                self.finish(s, response)
+
+    @staticmethod
+    def focus(s, before):
+        row = dict(s.row("dom"), seq=len(s.rows)+1, us=before["us"], input_type="focusin",
+                   at_us=before["us"], detail=None)
+        s.rows.insert(s.rows.index(before), row)
+        return row
+
+    def test_only_reachable_reads_can_flush_a_focus_change(self):
+        for n, kind, point, index, valid in (
+                (6, "attached", None, 0, False), (6, "view", "open", 0, True),
+                (6, "resume", "complete", 0, False), (6, "closed", None, 0, True),
+                (12, "resume", "revisit", 0, False), (12, "attached", None, 1, False),
+                (12, "view", "enter", 0, True), (34, "state", "pending-0", 0, False),
+                (34, "state", "release-0", 0, True), (13, "state", "release-0", 0, False),
+                (34, "state", "settled", 0, False), (34, "view", "deliver", 0, True),
+                (210, "wait", "revisit", 0, True), (210, "state", "after-refresh", 0, False),
+                (210, "view", "reload", 0, True)):
+            with self.subTest(n=n, kind=kind, point=point, index=index):
+                s = Stream(n)
+                boundary = [r for r in s.rows if r["event"] == kind
+                            and r.get("point", r.get("name")) == point][index]
+                self.focus(s, boundary)
+                if valid:
+                    self.finish(s)
+                else:
+                    with self.assertRaisesRegex(Blocked, "unexpected-control-read|wrong-document-input-node"):
+                        self.finish(s)
+
+    def test_cleanup_has_one_read_independent_of_the_interrupted_action(self):
+        for placement in ("before", "within", "after"):
+            with self.subTest(placement=placement):
+                s = Stream(6)
+                reply, asset = self.script(s)
+                self.move(s, [reply, asset], s.row("dom"))
+                # The action completed its normal input read. Snapshot then
+                # failed with a script still in flight and two focus changes.
+                self.finish(s, reply)
+                outer = s.rows[-2]
+                batch = [self.focus(s, outer) for _ in range(2)]
+                s.rows.insert(s.rows.index(dict(before=batch[0], within=batch[1], after=outer)[placement]), asset)
+                for i, row in enumerate(s.rows, 1):
+                    row.update(seq=i, us=i)
+                if placement == "within":
+                    with self.assertRaisesRegex(Blocked, "split-control-read"):
+                        s.check()
+                else:
+                    self.assertEqual(s.check()["checkpoints"], 0)
+
+    def test_leave_and_reload_read_the_old_document_at_different_boundaries(self):
+        for n, name in ((12, "leave"), (210, "reload")):
+            for late in (False, True):
+                with self.subTest(n=n, late=late):
+                    s = Stream(n)
+                    action = next(r for r in s.rows if r.get("name") == name)
+                    stop = next(r for r in s.rows if r.get("point") == "revisit") if n == 210 else (
+                        next(r for r in s.rows if r["event"] == "view" and r["name"] == name))
+                    focus = self.focus(s, stop)
+                    reply, asset = self.script(s)
+                    self.move(s, [reply], s.row("refresh") if n == 210 else action)
+                    self.move(s, [asset], focus, before=not late)
+                    if late and n == 210:
+                        with self.assertRaisesRegex(Blocked, "interrupted-browser-step"):
+                            self.finish(s)
+                    else:
+                        self.finish(s)
+
+    def test_unplanned_restore_cannot_yield_before_the_handler(self):
+        for place in ("before", "script", "input"):
+            with self.subTest(place=place):
+                s = Stream(12)
+                view = [r for r in s.rows if r.get("name") == "open" and r["event"] == "view"][1]
+                click = s.rows[view["seq"]-2]
+                restore = [r for r in s.rows if r.get("operation") == "restore"]
+                self.move(s, restore, click, before=place == "input")
+                self.move(s, self.script(s), view if place == "script" else restore[0], before=True)
+                last = s.rows[s.rows.index(view)-1]
+                if place == "before":
+                    self.finish(s, last)
+                else:
+                    with self.assertRaisesRegex(Blocked, "interrupted-browser-step"):
+                        self.finish(s, last)
 
     def test_final_window_callback_in_a_failed_prefix(self):
         for n in (23, 34):

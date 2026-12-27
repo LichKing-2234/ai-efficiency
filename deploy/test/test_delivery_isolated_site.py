@@ -40,6 +40,7 @@ class Read(Stream):
     def perform(self, step):
         if step == "cold":
             self.state("cold-entry")
+            self.emit("wait", point="cold-readback")
             self.exchange(probe.lookup(selected=self.cat.target))
             data = decode(self.rows[-1]["body"].encode())
             data["data"]["selected"] = dict(external_id=self.cat.target, name=self.cat.name,
@@ -47,7 +48,7 @@ class Read(Stream):
             self.rows[-1].update(probe.body_fact(probe.OPTIONS, canonical(data)))
             if self.change.get("members"):
                 self.exchange(probe.candidates(self.db["source"], self.cat.target))
-            self.pause("cold-readback")
+            self.emit("resume", point="cold-readback")
             self.state("cold-resolved")
             return
         super().perform(step)
@@ -741,6 +742,48 @@ class ResponseUse(unit.Offline):
                 self.relink(s)
                 s.interrupt()
                 self.prefix(s, conflict=change not in ("early-body", "late-body"))
+
+    def test_save_click_binds_the_source_get_even_before_waiting_for_it(self):
+        for middle in (False, True):
+            for waiting in (False, True):
+                with self.subTest(middle=middle, waiting=waiting):
+                    s = Stream(210)
+                    click = s.row("interaction")
+                    source = s.rows[click["seq"]]
+                    asset = next(r for r in s.rows if r["event"] == "asset" and r["path"].endswith(".js"))
+                    reply = next(r for r in s.rows if r["event"] == "response" and r["request"] == asset["request"])
+                    put = next(r for r in s.rows if r.get("method") == "PUT")
+                    wait = next(r for r in s.rows if r.get("point") == "save-source")
+                    s.rows = s.rows[:(wait if waiting else source)["seq"]]
+                    for row in (reply, asset):
+                        s.rows.remove(row)
+                        s.rows.insert(s.rows.index(source if middle else click), row)
+                    self.relink(s)
+                    s.interrupt(reserved=decode(put["body"].encode()) if waiting else None)
+                    self.prefix(s, conflict=middle)
+
+    def test_save_route_distinguishes_initial_rejection_from_resumed_dispatch(self):
+        for point in ("rejected", "during", "after", "sent"):
+            with self.subTest(point=point):
+                s = Stream(210)
+                source = s.rows[s.row("interaction")["seq"]]
+                resumed = next(r for r in s.rows if r.get("point") == "save-source" and r["event"] == "resume")
+                put = next(r for r in s.rows if r.get("method") == "PUT")
+                payload = decode(put["body"].encode())
+                if point == "rejected":
+                    s.rows = s.rows[:source["seq"]]
+                    s.emit("error", reason="unattributed-write")
+                    s.interrupt(blocked=["unattributed-write"], reserved=payload)
+                else:
+                    asset = next(r for r in s.rows if r["event"] == "asset" and r["path"].endswith(".js"))
+                    reply = next(r for r in s.rows if r["event"] == "response" and r["request"] == asset["request"])
+                    s.rows = s.rows[:(put if point == "sent" else resumed)["seq"]]
+                    for row in (reply, asset):
+                        s.rows.remove(row)
+                        s.rows.insert(s.rows.index(resumed) if point == "during" else len(s.rows), row)
+                    self.relink(s)
+                    s.interrupt(reserved=payload)
+                self.prefix(s, conflict=point == "after")
 
     def test_save_source_wakeup_is_not_an_authorization_or_a_write(self):
         for mode in ("reserved", "absent", "pending", "callback-error", "redirect", "missing-reason"):

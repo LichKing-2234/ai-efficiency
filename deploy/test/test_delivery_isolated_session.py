@@ -26,20 +26,18 @@ from test_delivery_isolated_business import (InspectedStream, browse_packet, con
 def activation(issue):
     class EnterStream(Stream):
         def dom(self, target, kind="click", key=None, **options):
-            super().dom(target, kind, key, **options)
+            press = super().dom(target, kind, key, **options)
             if key != "Enter" or getattr(self, "added", False):
                 return
             if issue == "pager" and not getattr(self, "opening", False):
                 self.opening = True
                 return
             self.added = True
-            press = self.rows[-1]
             if issue in ("both", "unnamed", "press"):
                 press["target"] = None
             if issue == "repeat-key":
                 super().dom(target, "keydown", "Enter")
-            super().dom(target)
-            click = self.rows[-1]
+            click = super().dom(target)
             click["detail"] = 0
             if issue in ("both", "unnamed", "click"):
                 click["target"] = None
@@ -63,8 +61,7 @@ def activation(issue):
             elif issue == "missing":
                 del press["node"]
             elif issue == "repeat-click":
-                super().dom(target)
-                self.rows[-1]["detail"] = 0
+                super().dom(target)["detail"] = 0
             elif issue == "role":
                 click["role"] = "link"
             elif issue == "earlier":
