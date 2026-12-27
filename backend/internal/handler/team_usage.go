@@ -13,6 +13,7 @@ import (
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/kirocredits"
+	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/representativescope"
@@ -225,6 +226,9 @@ func (h *TeamUsageHandler) Scope(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	resp, err := h.service.Scope(c.Request.Context(), uc.UserID)
 	if err != nil {
+		if middleware.AbortCanceledRead(c, err) {
+			return
+		}
 		pkg.Error(c, http.StatusServiceUnavailable, "team_scope_unavailable")
 		return
 	}
@@ -519,7 +523,7 @@ func parseOptionalIntQueryParam(c *gin.Context, name string) (*int, bool) {
 }
 
 func writeTeamUsageError(c *gin.Context, err error) {
-	if err == nil {
+	if err == nil || middleware.AbortCanceledRead(c, err) {
 		return
 	}
 
