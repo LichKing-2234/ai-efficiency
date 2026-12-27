@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import NamedTuple
 
+from . import site_window
 from .assurance import assurance_files, checkout_gitdir, git
 from .common import (MAX_AGE, ROOT, UNAVAILABLE, Blocked, canonical, decode, digest, fields,
                      fingerprint, proof_rows, record_digests, require, response_bytes, sha256)
@@ -27,18 +28,24 @@ STALE_GATE = {"expired-challenge", "stale-or-future-evidence"}
 
 
 def raw_file(path):
+    site_window.check()
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        site_window.check()
         require(private(f.fileno(), stat.S_ISREG).st_size <= LIMIT, "flow-input-too-large")
-        raw = f.read(LIMIT + 1)
+        with site_window.part():
+            raw = f.read(LIMIT + 1)
         require(len(raw) <= LIMIT, "flow-input-too-large")
         return raw
 
 
 def directory(path):
-    info = path.lstat()
+    with site_window.part():
+        info = path.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
             and not info.st_mode & 0o077, "unsafe-flow-directory")
-    return fingerprint([str(path.resolve()), info.st_dev, info.st_ino])
+    with site_window.part():
+        location = path.resolve()
+    return fingerprint([str(location), info.st_dev, info.st_ino])
 
 
 def inventory():

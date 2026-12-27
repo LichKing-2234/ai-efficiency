@@ -221,7 +221,10 @@ class CommandTests(unittest.TestCase):
     def stop(self, ctx, args, log):
         self.assertFalse(args.status or args.resume or (ctx.root / "state/v1").exists())
         self.assertTrue((ctx.root / "ready.json").is_file())
-        self.assertEqual([e["action"] for e in log.events], ["open"])
+        expected = ["open"]
+        if ctx.site_required:
+            expected += ["site-intent", "site-observed", "site-received"]
+        self.assertEqual([e["action"] for e in log.events], expected)
         self.assertEqual(ctx.root, self.hst.order)
         self.assertEqual(ctx.anchor, sha256(raw_file(ctx.root / "flow.json")))
         raise Blocked("synthetic-stop-before-first-step")

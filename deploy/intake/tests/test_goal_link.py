@@ -14,12 +14,12 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (0, 2)]
 import test_cli
 import test_handoff
 import test_once_cli
-from delivery import controller, goal, orca, public_order
+from delivery import controller, goal, orca, public_order, site_control
 from delivery.common import Blocked, fingerprint as h, sha256
 from delivery.flow import directory, frame, raw_file, wire
 from delivery.private_order import folder, put
 from intake import continuity, goal_link, handoff, keeper, oneshot, origin, relay, seed, site_link, sources
-from intake import native as preparation
+from intake import native as preparation, sighting
 
 
 def registration(ctx, name, args, *, timeout, issue):
@@ -293,7 +293,48 @@ observer.close()
 
 
 class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
+    def protect(self, ctx):
+        """The fictional host projects the actual retained enrollment and binding."""
+        host = self.hst
+        saved = keeper.registry(self.paths["monitor"], host.key, contents=True)
+        rows = saved["rows"]
+        slot = self.paths["monitor"] / host.key[7:]
+        bound = frame(raw_file(slot / "site-binding"))
+        record = self.test.case.custodian.record
+        comm = host.clients["coordinator"].commission
+        registered = rows["open"]["registration"]
+        self.assertEqual(h(record), registered["site"])
+        self.assertEqual(saved["site_intent"]["head"], bound["head"])
+        self.assertEqual(rows["receipt-site"], dict(record=sha256(wire(bound)), binding=bound["binding"]))
+        self.assertEqual(bound["intent"], h(rows["intent-site"]))
+        intent = dict(at=bound["at"], head=bound["head"], intent=bound["intent"],
+                      start=saved["site_intent"]["at"], received=saved["site_intent"]["received"],
+                      until=rows["intent-site"]["inputs"]["next_at"], record=rows["receipt-site"]["record"])
+        mandate = {name: record[name] for name in ("key", "scope", "custodian", "archive")}
+        mandate.update(commission=record["projection"]["commission"], at=record["at"],
+                       through=comm.policy["through"] * 1000, driver=h("driver"), judge=h("judge"))
+        signed = dict(key=host.key, registration=h(registered), head=bound["head"], receipt=rows["receipt-site"],
+                      grant=ctx.grant, signature=ctx.inputs["grant.sig"],
+                      issuer=ctx.policy["issuer"], at=ctx.policy["issued_at"])
+        archive = dict(registered=registered, held=record, mandate=mandate, signed=signed, bound=intent,
+                       custody=directory(slot), original=h("synthetic custody"), order=ctx.anchor,
+                       grant=ctx.grant, signature=signed["signature"], issuer=signed["issuer"],
+                       repo=ctx.checkout, location=ctx.location)
+        opening = raw_file(ctx.home / "driver" / "head").decode()
+        member = dict(pid=os.getpid(), parent=os.getppid(), role="driver", mode="accept",
+                      pin=h(archive), domain=mandate["driver"], access=h("synthetic access"),
+                      at=ctx.policy["issued_at"] * 1000, previous=opening, interruption=None,
+                      run=ctx.config["run"], generation=ctx.config["generation"],
+                      endpoint=comm.members["coordinator"]["launch"],
+                      through=min(comm.members[r]["through"] for r in ("monitor", "coordinator")) * 1000)
+        self.facts["order-" + ctx.anchor[7:]] = archive
+        self.facts["member-" + str(os.getpid())] = member
+
     def setup_chain(self, *, receipt, read=None):
+        make_socket = socket.socket
+        send, receive = oneshot.send, oneshot.receive
+        attach, association = relay.Observer.attach, relay.association
+        self.facts = {}
         t = self.target = Target(self)
         test, mail, self.device, self.paths, self.field, _ = self.chain(goal=t.link)
         self.test, self.hst = test, test.hst
@@ -328,64 +369,91 @@ class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
         self.drives = 0
         self.receipt = receipt
 
+        def attached(observer, ctx):
+            attach(observer, ctx)
+            self.assertIs(ctx.goal.first, ctx)
+            self.assertTrue(ctx.site_required and public_order.public(ctx))
+            self.protect(ctx)
+
+        def first(ctx):
+            port = hst.clients["coordinator"]
+            commission = port.commission
+            self.assertEqual((commission.action, commission.key, commission.policy["goal"]),
+                             ("accept", hst.key, t.link))
+            self.assertIs(ctx.goal.first, ctx)
+            self.assertEqual(self.drives, 0)
+            site_link.challenge(commission, port.registration)
+            return read(ctx, association) if read is not None else association(ctx)
+
         def stop(ctx, args, log):
             self.drives += 1
             self.assertEqual(self.events, ["admitted"])
             self.assertTrue((t.home / "continuity/head").exists())
             self.assertIsInstance(ctx.goal, relay.Observer)
             self.assertEqual(ctx.anchor, frame(t.fragments["goal-admitted"])["order"])
-            if read is not None:
-                # Stand in for the original driver's bounded first read, not for
-                # the reply. Keep the admitted order, enrollment and live observer.
-                port = hst.clients["coordinator"]
-                comm = port.commission
-                self.assertFalse(args.status or args.resume)
-                self.assertTrue(public_order.public(ctx))
-                self.assertEqual((comm.action, comm.key, comm.policy["goal"]), ("accept", hst.key, t.link))
-                self.assertIs(ctx.goal.first, ctx)
-                site_link.challenge(comm, port.registration)
-                through = min(comm.policy["through"], comm.members["coordinator"]["through"],
-                              comm.members["monitor"]["through"])
-                until = goal_link.earliest(ctx.goal.last["next_at"], ctx.policy["expires_at"] * 1000, through * 1000)
-                with patch.object(ctx, "site_required", True, create=True), goal_link.commands(until):
-                    read(ctx)
+            self.assertFalse(args.status or args.resume)
+            self.assertIsNone(ctx.goal.first)
+            self.assertEqual([e["action"] for e in log.events],
+                             ["open", "site-intent", "site-observed", "site-received"])
+            self.assertEqual(log.events[2]["data"]["seen"].encode(), ctx.goal.association_seen)
+            self.assertEqual(ctx.site_receipt, log.head)
+            self.assertEqual(log.events[3]["data"]["association"]["order"], ctx.anchor)
             ctx.goal.boundary("task-exit")
-            if args.resume:
-                self.assertEqual([e["action"] for e in log.events], ["open"])
-                raise Blocked("synthetic-stop-before-first-step")
             return test.stop(ctx, args, log)
 
         def launch(ctx, argv, options, order):
-            # In-process CLI transport. The real anonymous FD exchange is tested separately below.
+            # One synchronous pump on an anonymous pair instead of a second process.
+            # Preserve the driver's own framing, expiry checks and passive observations.
             replies, failures = [], []
+            with patch.object(socket, "socket", make_socket):
+                driver, parent = socket.socketpair()
+            parent.settimeout(3)
 
-            def send(_, request, *, next_at=None):
-                if "read" in request:
-                    self.assertEqual(self.events, ["admitted"])
-                    self.assertEqual((request["read"], request["order"], request["until"]),
-                                     ("association", order, next_at))
-                    self.assertEqual(next_at, goal_link.earliest(replies[0]["next_at"], ctx.grant_expires * 1000))
-                    self.assertEqual(next_at, goal_link.command_limit())
-                    replies.append(relay._read(ctx.ports, ctx.supervised, order, request, next_at))
-                    return
-                self.events.append(request["event"])
-                if request["event"] == "admitted" and self.receipt:
-                    t.now = time.time_ns() // 1_000_000
-                    t.approved(hst.key, order, sha256(raw_file(hst.order / "ready.json")))
-                if failures:
-                    raise Blocked(relay.FAIL)
-                try:
-                    replies.append(relay.forward(ctx.ports, ctx.supervised, order, request, bool(replies)))
-                except Blocked as error:
-                    failures.append(error.reason)
-                    raise
+            def pump(sock):
+                self.assertIs(sock, driver)
+                with sighting.observe(None):
+                    request = receive(parent)
+                    if "read" in request:
+                        self.assertEqual(self.events, ["admitted"])
+                        until = goal_link.earliest(replies[0]["next_at"], ctx.grant_expires * 1000,
+                                                  ctx.supervised["through"] * 1000)
+                        self.assertEqual((request["read"], request["order"], request["until"]),
+                                         ("association", order, goal_link.command_limit()))
+                        self.assertLessEqual(request["until"], until)
+                        self.facts["request-" + h(request)[7:]] = request
+                        try:
+                            reply = relay._read(ctx.ports, ctx.supervised, order, request, until)
+                        except Blocked as error:
+                            # relay.run keeps the coordinator's refusal separately.
+                            failures.append(error.reason)
+                            parent.close()
+                            raise
+                        send(parent, reply, next_at=request["until"])
+                    else:
+                        self.events.append(request["event"])
+                        if request["event"] == "admitted" and self.receipt:
+                            t.now = time.time_ns() // 1_000_000
+                            t.approved(hst.key, order, sha256(raw_file(hst.order / "ready.json")))
+                        if failures:
+                            raise Blocked(relay.FAIL)
+                        try:
+                            reply = relay.forward(ctx.ports, ctx.supervised, order, request, bool(replies))
+                        except Blocked as error:
+                            failures.append(error.reason)
+                            raise
+                        replies.append(reply)
+                        send(parent, reply)
+                return receive(sock)
 
-            with patch.object(oneshot, "send", side_effect=send), patch.object(oneshot, "receive",
-                    side_effect=lambda _: replies[-1]), patch.object(sources, "peer_pid", return_value=os.getppid()), \
-                    patch.object(relay.socket, "socket", return_value=Mock()), open(os.devnull, "rb") as fake:
-                result = test.run_child([*argv, "--intake-watch-fd", str(fake.fileno())], **options)
+            with driver, parent, patch.object(oneshot, "receive", side_effect=pump), \
+                    patch.object(sources, "peer_pid", return_value=os.getppid()), \
+                    patch.object(relay.socket, "socket", return_value=driver):
+                result = test.run_child([*argv, "--intake-watch-fd", str(driver.fileno())], **options)
                 return result, failures[0] if failures else None
 
+        case.activate(patch.object(site_control, "fact", side_effect=lambda name: frame(wire(self.facts[name]))))
+        case.activate(patch.object(relay.Observer, "attach", attached))
+        case.activate(patch.object(relay, "association", side_effect=first))
         case.activate(patch.object(relay, "run", side_effect=launch))
         case.activate(patch.object(controller, "drive", side_effect=stop))
 
@@ -421,7 +489,7 @@ class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
             sock.settimeout(3)
         send, receive = oneshot.send, oneshot.receive
 
-        def read(ctx):
+        def read(ctx, association):
             host = self.hst
             client, peer = host.clients["coordinator"], host.peers["monitor"]
 
@@ -445,7 +513,7 @@ class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
             pos = len(host.calls)
             with patch.object(client, "exchange", exchange), \
                     patch.object(client, "channels", {"monitor": sender}, create=True):
-                value = relay.association(ctx)
+                value = association(ctx)
             received.append(value)
             seen = frame(ctx.goal.association_seen)
             self.assertEqual((seen["stage"], seen["order"], seen["until"]),
@@ -461,12 +529,13 @@ class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
             self.assertEqual(sha256(wire(bound)), value["binding"])
             after = len(host.calls)
             with self.assertRaisesRegex(Blocked, relay.FAIL):
-                relay.association(ctx)
+                association(ctx)
             self.assertEqual(len(host.calls), after)
             with self.assertRaisesRegex(Blocked, site_link.PENDING):
                 client.ask("lookup", dict(key=host.key, kind="association", until=seen["until"]))
             self.assertEqual(host.calls[after:], [("coordinator", "monitor", "lookup")])
             self.assertEqual(keeper.registry(self.paths["monitor"], host.key, contents=True), saved)
+            return value
 
         self.setup_chain(receipt=True, read=read)
         self.assertEqual(self.front("accept"), "controller-stopped")
@@ -477,8 +546,75 @@ class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
         for verb in ("site-bind", "issue", "goal-order"):
             self.assertEqual([a for _, _, a in self.hst.calls].count(verb), 1)
 
+    def test_first_receipt_does_not_grant_execution_or_undo_a_recorded_stop(self):
+        # Reach the actual driver's first checkpoint on the synthetic order.
+        drive = controller.drive
+        self.setup_chain(receipt=True)
+        root = self.hst.order / "native/driver"
+        checked = []
+
+        def original(name):
+            if name.startswith("execution-"):
+                checked.append(raw_file(root / "head"))
+                raise Blocked(site_control.PAUSED)
+            return frame(wire(self.facts[name]))
+
+        with patch.object(controller, "drive", drive), patch.object(site_control, "fact", side_effect=original), \
+                patch.object(controller, "connected", side_effect=AssertionError), \
+                patch.object(controller, "advance", side_effect=AssertionError):
+            self.assertEqual(self.front("accept"), "controller-stopped")
+            self.assertEqual(self.hst.exits[0]["reason"], site_control.PAUSED)
+            head, raw = raw_file(root / "head"), raw_file(root / "events")
+            self.assertEqual(checked, [head])
+            self.assertEqual([frame(row + b"\n")["action"] for row in raw.splitlines()],
+                             ["open", "site-intent", "site-observed", "site-received"])
+            self.assertEqual(self.events, ["admitted", "before-return"])
+            self.assertEqual(len([k for k in self.facts if k.startswith("request-")]), 1)
+            rows = keeper.registry(self.paths["monitor"], self.hst.key, contents=True)["rows"]
+            self.assertEqual(rows["stopped"]["reason"], "controller-stopped")
+            self.assertEqual(self.front("status"), "controller-stopped")
+            self.assertEqual((len(self.hst.argv), checked), (1, [head]))
+            self.assertEqual((raw_file(root / "head"), raw_file(root / "events")), (head, raw))
+
+    def test_unconfirmed_driver_exit_reopens_original_receipt_without_another_association(self):
+        drive = controller.drive
+        self.setup_chain(receipt=True)
+        launch = relay.run.side_effect
+
+        def interrupted(*args):
+            # Only the child saw its own stop. The parent received no result.
+            launch(*args)
+            return SimpleNamespace(returncode=-1, stdout=b""), None
+
+        with patch.object(relay, "run", side_effect=interrupted):
+            self.assertEqual(self.front("accept"), "controller-interrupted")
+        host = self.hst
+        root = host.order / "native/driver"
+        head, raw = raw_file(root / "head"), raw_file(root / "events")
+        rows = keeper.registry(self.paths["monitor"], host.key, contents=True)["rows"]
+        self.assertNotIn("stopped", rows)
+        key = "member-" + str(os.getpid())
+        self.facts[key] = dict(self.facts[key], mode="status", previous=head.decode(),
+                               access=h("independent reader"), at=time.time_ns() // 1_000_000)
+        with patch.object(controller, "drive", drive), patch.object(controller, "connected", side_effect=AssertionError), \
+                patch.object(controller, "advance", side_effect=AssertionError), \
+                patch.object(relay, "association", side_effect=AssertionError):
+            code, response = test_cli.invoke([str(seed.ENTRY), "foreground", "--mode", "status", "--require-goal",
+                                              "--trust", str(self.test.case.trust)])
+            self.assertEqual(code, 0, response)
+            self.assertEqual(self.hst.argv[-1][-1], "--status")
+            self.assertEqual(self.hst.exits[-1]["result"], "site-association-received")
+            self.assertEqual(self.hst.exits[-1]["pending"], "site-validation")
+            self.assertFalse(frame(response)["deployment_authorized"])
+            self.assertEqual((raw_file(root / "head"), raw_file(root / "events")), (head, raw))
+            self.assertEqual(self.events, ["admitted", "task-exit", "before-return"])
+            self.assertEqual(len(host.argv), 2)
+            self.assertEqual(keeper.registry(self.paths["monitor"], host.key, contents=True)["rows"], rows)
+            for verb in ("issue", "site-bind", "goal-order"):
+                self.assertEqual([a for _, _, a in self.hst.calls].count(verb), 1)
+
     def test_lost_monitor_history_cannot_be_replaced_by_new_admission_or_status(self):
-        def read(ctx):
+        def read(ctx, association):
             host = self.hst
             monitor = host.peers["monitor"].monitor
             pos = len(host.calls)
@@ -486,25 +622,31 @@ class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
             self.assertTrue(monitor.history_evidence)
             with patch.object(monitor, "history_evidence", None), \
                     patch.object(monitor, "check_window", wraps=monitor.check_window) as check, \
-                    self.assertRaisesRegex(Blocked, relay.FAIL):
-                relay.association(ctx)
+                    self.assertRaisesRegex(Blocked, relay.FAIL) as refused:
+                association(ctx)
             check.assert_called_once_with(host.peers["monitor"].permit)
             reply = frame(host.clients["coordinator"].proofs[-1])
             self.assertEqual(reply["result"], dict(refused=continuity.UNKNOWN))
             self.assertTrue(monitor.read_attempted)
             self.assertIsNone(monitor.first_opening)
             with self.assertRaisesRegex(Blocked, relay.FAIL):
-                relay.association(ctx)
+                association(ctx)
             self.assertEqual(host.calls[pos:], [("coordinator", "monitor", "lookup")])
-            raise Blocked("synthetic-stop-before-first-step")
+            raise refused.exception
 
         self.setup_chain(receipt=True, read=read)
-        self.assertEqual(self.front("accept"), "controller-stopped")
-        self.assertEqual(self.hst.exits[0]["reason"], "synthetic-stop-before-first-step")
+        self.assertEqual(self.front("accept"), continuity.UNKNOWN)
+        self.assertEqual(self.hst.exits[0]["reason"], relay.FAIL)
+        journal = raw_file(self.hst.order / "native/driver/events")
+        self.assertEqual([frame(row + b"\n")["action"] for row in journal.splitlines()],
+                         ["open", "site-intent", "site-observed"])
         head = keeper.registry(self.paths["monitor"], self.hst.key)
         self.assertEqual(self.front("status"), "controller-stopped")
         self.assertEqual(keeper.registry(self.paths["monitor"], self.hst.key), head)
-        self.assertEqual((self.drives, len(self.hst.argv)), (1, 1))
+        self.assertEqual(raw_file(self.hst.order / "native/driver/events"), journal)
+        self.assertEqual((self.drives, len(self.hst.argv)), (0, 2))
+        self.assertEqual(self.hst.argv[1][-1], "--status")
+        self.assertEqual(self.hst.exits[1]["reason"], site_control.PENDING)
         for verb in ("issue", "site-bind", "goal-order"):
             self.assertEqual([a for _, _, a in self.hst.calls].count(verb), 1)
 
@@ -526,7 +668,8 @@ class LinkedIntake(test_once_cli.SyntheticChain, unittest.TestCase):
         self.receipt = True
         self.events.clear()
         self.assertEqual(self.front("resume"), "controller-stopped")
-        self.assertEqual(self.drives, 1)
+        self.assertEqual(self.drives, 0)
+        self.assertEqual(self.hst.exits[1]["reason"], site_control.PENDING)
         self.assertEqual(len(self.hst.argv), 2)
         self.assertIn("--resume", self.hst.argv[1])
         self.assertIsNone(self.hst.peers["monitor"].monitor.first_opening)

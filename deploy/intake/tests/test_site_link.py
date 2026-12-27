@@ -232,8 +232,16 @@ class SiteLink(unittest.TestCase):
         stages = ["open", "field-freeze", "order", "intent-site", "receipt-site", "intent-inspect-0",
                   "prepared", "intent-grant", "inputs", "launch"]
         self.assertEqual([k for k in rows if k in stages], stages)
+        # This managed fixture has no supervised driver descriptor. Its
+        # separately admitted readers do not supply a driver receipt.
+        self.assertNotIn("--intake-watch-fd", host.argv[0])
+        journal = host.order / "native/driver/events"
+        opened = raw_file(journal)
+        self.assertEqual(frame(opened)["action"], "open")
+        self.assertNotIn("site", frame(opened)["data"])
         links = self.read_link(readers, self.saved())
         result = self.current_binding(links, rows["receipt-grant"]["grant"]["expires_at"])
+        self.assertEqual(raw_file(journal), opened)
         expected = dict(self.site.expected, order=links["order"], **{
             k: rows["inputs"][k + ".json"] for k in ("field", "requirement", "previous")})
         self.assertEqual(result, dict(expected, binding=sha256(wire(expected))))

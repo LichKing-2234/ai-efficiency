@@ -4,16 +4,14 @@ import re
 import stat
 import subprocess
 
+from . import public_workflows
 from .assurance import assurance_files, git
 from .billing import RUNNER, WORKFLOW, workflow_limits
-from .common import ROOT, canonical, commit, decode, digest, fields, fingerprint, require, sha256, tool_version
+from .common import ROOT, Blocked, canonical, commit, decode, digest, fields, fingerprint, require, sha256, tool_version
 from .flow import raw_file
+from .public_workflows import RED, RED_TREE, REPOSITORY, REPOSITORY_ID
 from .workflow import revision
 
-REPOSITORY = "LichKing-2234/ai-efficiency"
-REPOSITORY_ID = 1205014340
-RED = "76a0d060a25c8e0ea2570de3b27f08a4ca49e94f"
-RED_TREE = "a192c037f813ae88d33923ce8c8d044b99742c6f"
 LANE = "public-rehearsal"
 TITLE = "Rehearse the reviewed change"
 BASE_MESSAGE = "chore(deploy): pin reviewed rehearsal controls"
@@ -242,38 +240,47 @@ def check_disclosure(ctx, content):
             and all(os.fsencode(p) not in content for p in identifiers), "private-publication-content")
 
 
+def _scope_files(repo, oid):
+    raw = git(repo, "ls-tree", "-rz", commit(oid), "--", *public_workflows.SCOPES, *public_workflows.INPUTS)
+    try:
+        return public_workflows.listing(raw)
+    except ValueError:
+        raise Blocked("unexpected-public-control") from None
+
+
+def _controls(rows):
+    # The full snapshot is also needed for all of deploy/test, including non-overlay files.
+    return {name: entry for name, entry in rows.items()
+            if name in CONTROLS or name.startswith(("deploy/delivery/", "deploy/isolated/"))
+            or re.fullmatch(r"deploy/test/(?:delivery_support|test_delivery[a-z0-9_]*)\.py", name)}
+
+
 def validate_baseline(ctx):
     order, repo = ctx.order, ctx.repo
     intent, seed = order["intent"], commit(order["main"])
-    require(intent["previous_release"]["commit"] == RED and intent["base"] == seed
-            and order["source"]["commit"] == ctx.config["default"]["commit"]
-            and seed != ctx.config["default"]["commit"] and revision(repo, RED)[0] == RED_TREE,
-            "wrong-public-start")
+    source = order["source"]
+    previous = intent["previous_release"]["commit"]
+    require(public(ctx) and ctx.config["default"]["ref"] == "main", "wrong-public-target")
+    require(previous == RED and intent["base"] == seed
+            and source["commit"] == ctx.config["default"]["commit"] and seed != source["commit"]
+            and revision(ROOT.parent.parent, source["commit"])[0] == source["tree"], "wrong-public-start")
+    previous_tree = revision(repo, previous)[0]
+    require(previous_tree == RED_TREE, "wrong-public-start")
     disclosed = "\n".join([ctx.config["branch"], ctx.config["integration"], *ctx.config["paths"]])
     check_disclosure(ctx, disclosed.encode())
     check_commit(repo, seed, RED, BASE_MESSAGE)
-    source = order["source"]
-    # ls-tree does not implement glob pathspecs. Filter the test directory explicitly.
-    def controls(root, oid):
-        rows = git(root, "ls-tree", "-rz", oid, "--", *CONTROLS, "deploy/test")
-        result = {}
-        for row in rows.split(b"\0"):
-            if not row:
-                continue
-            meta, name = row.decode().split("\t", 1)
-            if name.startswith("deploy/test/") and not re.fullmatch(
-                    r"deploy/test/(?:delivery_support|test_delivery[a-z0-9_]*)\.py", name):
-                continue
-            require(meta.startswith(("100644 blob ", "100755 blob ")), "unexpected-public-control")
-            result[name] = meta
-        return result
-    approved = controls(ROOT.parent.parent, source["commit"])
+    approved = _scope_files(ROOT.parent.parent, source["commit"])
+    target = _scope_files(repo, seed)
+    overlay = _controls(approved)
     listed = {str(path.relative_to(ROOT.parent.parent)) for path in assurance_files(ROOT)}
-    require(set(approved) == listed | {WORKFLOW} and tool_version(ROOT) == source["tool"]
-            and approved == controls(repo, seed) and changed(repo, RED, seed) == sorted(approved),
+    require(set(overlay) == listed | {WORKFLOW} and tool_version(ROOT) == source["tool"]
+            and overlay == _controls(target) and changed(repo, RED, seed) == sorted(overlay),
             "unapproved-public-overlay")
     raw = git(repo, "show", seed + ":" + WORKFLOW)
     verify_workflow(raw, source, ctx.config["budget"]["workflow"])
+    require(public_workflows.matches(approved, _scope_files(repo, previous), target,
+                                     repository=order["scm"], repository_id=ctx.config["repository_id"],
+                                     red_commit=previous, red_tree=previous_tree) is True, "wrong-ci-workflow")
 
 
 def verify_workflow(raw, source, expected):

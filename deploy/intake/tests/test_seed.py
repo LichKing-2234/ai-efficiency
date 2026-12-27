@@ -1,4 +1,4 @@
-"""Only tiny, test-owned, entirely offline Git repositories."""
+"""Pure workflow input checks and tiny, test-owned, entirely offline Git repositories."""
 import os
 import sys
 import tempfile
@@ -11,6 +11,49 @@ from delivery.common import Blocked, ROOT, fingerprint, sha256
 from delivery.flow import wire
 from delivery.private_order import folder
 from intake import seed
+
+
+class WorkflowInputsTest(unittest.TestCase):
+    """Check the intake call boundary only. The shared policy needs its own real inputs."""
+
+    def setUp(self):
+        self.red = {seed.WORKFLOW: ("100644", "1" * 40), "src/app": ("100644", "2" * 40)}
+        self.diff = {seed.WORKFLOW: ("100644", "3" * 40), "deploy/ae-delivery": ("100755", "4" * 40),
+                     "deploy/test/delivery_support.py": ("100644", "5" * 40)}
+        self.approved = {**self.diff, "src/app": ("100644", "6" * 40),
+                         "deploy/source.sh": ("100644", "7" * 40)}
+
+    def assert_inputs(self, match, target):
+        public = seed.public
+        match.assert_called_once_with(self.approved, self.red, target, repository=public.REPOSITORY,
+                                      repository_id=public.REPOSITORY_ID, red_commit=public.RED,
+                                      red_tree=public.RED_TREE)
+        self.assertIs(match.call_args.args[0], self.approved)
+        self.assertIs(match.call_args.args[1], self.red)
+
+    def test_plan_passes_full_trees_without_extending_the_diff(self):
+        with patch.object(seed.public_workflows, "matches", autospec=True, return_value=True) as match:
+            self.assertEqual(seed.overlay(self.red, self.approved), self.diff)
+        self.assert_inputs(match, {**self.red, **self.diff})
+
+    def test_no_local_fallback_or_substituted_readback(self):
+        with patch.object(seed.public_workflows, "matches", autospec=True, return_value=False) as match:
+            with self.assertRaisesRegex(Blocked, "control-outside-public-overlay"):
+                seed.overlay(self.red, self.approved)
+            self.assert_inputs(match, {**self.red, **self.diff})
+            for actual in ({**self.red, **self.diff, ".github/workflows/extra.yml": ("100644", "8" * 40)}, {}):
+                match.reset_mock()
+                with self.assertRaisesRegex(Blocked, "control-outside-public-overlay"):
+                    seed._check_workflows(self.approved, self.red, actual)
+                self.assert_inputs(match, actual)
+                self.assertIs(match.call_args.args[2], actual)
+
+    def test_closed_diff_is_required_before_comparison(self):
+        with patch.object(seed.public_workflows, "matches", autospec=True) as match:
+            for edit in ({seed.WORKFLOW: self.red[seed.WORKFLOW]}, {"deploy/ae-delivery": ("100644", "4" * 40)}):
+                with self.assertRaisesRegex(Blocked, "unexpected-overlay"):
+                    seed.overlay(self.red, {**self.approved, **edit})
+            match.assert_not_called()
 
 
 class ControlScopes(unittest.TestCase):
@@ -113,6 +156,8 @@ class SeedTest(unittest.TestCase):
         self.pin = dict(source=dict(commit=self.head),
                         overlay=fingerprint(seed.controls(seed.files(self.root, self.head))))
         for obj, name, value in ((seed.public, "RED", self.red), (seed.public, "RED_TREE", tree),
+                                 (seed.public_workflows, "RED", self.red),
+                                 (seed.public_workflows, "RED_TREE", tree),
                                  (seed, "CONTROL", self.root)):
             mock = patch.object(obj, name, value)
             mock.start()
@@ -144,6 +189,22 @@ class SeedTest(unittest.TestCase):
         (store / "deploy/ae-delivery").chmod(0o600)
         with self.assertRaisesRegex(Blocked, "checkout-content-drift"):
             seed.prepare(self.out, self.pin, self.at)
+
+    def test_both_the_forecast_and_the_persisted_seed_are_compared(self):
+        approved = seed.files(self.root, self.head)
+        red = seed.files(self.root, self.red)
+        expected = {**red, **seed.controls(approved)}
+        with patch.object(seed.public_workflows, "matches", wraps=seed.public_workflows.matches) as match:
+            oid = seed.prepare(self.out, self.pin, self.at)
+            store = self.out / "store"
+            rows = seed.files(store, oid)
+            self.assertEqual(rows, expected)
+            self.assertEqual([call.args for call in match.call_args_list],
+                             [(approved, red, expected), (approved, red, rows)])
+            self.assertIsNot(match.call_args_list[0].args[2], match.call_args_list[1].args[2])
+            match.reset_mock()
+            self.assertEqual(oid, seed.prepare(self.out, self.pin, self.at))
+            self.assertEqual([call.args for call in match.call_args_list], [(approved, red, rows)])
 
     def test_unapproved_overlay(self):
         red = seed.files(self.root, self.red)

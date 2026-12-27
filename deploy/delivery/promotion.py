@@ -106,6 +106,11 @@ def finish_private(run, order, suite, independent):
     require(data["model"] == policy["workers"]["validator"]["model"]
             and data["measurements"] == fingerprint(measurements), "wrong-acceptance-receipt")
     checks(run, suite, data["checks"])
+    if getattr(run.native, "site_required", False):
+        from . import site_validation
+        queue, auth = site_validation.history(run.native)
+        worker = site_validation.only(queue, site_validation.ACTION)
+        require(site_validation.verify(worker, auth, final=True) == proof.anchor, site_validation.CHANGED)
     receipts["independent-site-check"] = proof.anchor
     restored = observed("restore", dict(validation=proof.anchor, previous_release=previous), dict(active=prior))
     verified = observed("inspect-restore", dict(restoration=restored.anchor),
@@ -114,6 +119,8 @@ def finish_private(run, order, suite, independent):
     observed("inspect-close", dict(closure=closed.anchor),
              dict(environment_absent=True, volume_absent=True, network_absent=True, others_unchanged=True),
              distinct={closed.actor})
+    if getattr(run.native, "site_required", False):
+        site_validation.closed(run.native, receipts)
     run.stage = "private-closed"
     result = ("public-rehearsal-restored-and-closed" if run.order["lane"] == "public-rehearsal"
               else "private-restored-and-closed")

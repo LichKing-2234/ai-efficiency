@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import site_window
 from .common import canonical, decode, fingerprint, require
 
 
@@ -31,13 +32,19 @@ def locked(path, create=False):
             os.fsync(parent)
         finally:
             os.close(parent)
+    site_window.check()
     fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        site_window.check()
         info = private(fd, stat.S_ISDIR)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         expected = set() if create else {"events", "head"}
-        require(set(os.listdir(fd)) == expected, "incomplete-state")
-        location = fingerprint([str(root.resolve()), info.st_dev, info.st_ino])
+        with site_window.part():
+            names = os.listdir(fd)
+        require(set(names) == expected, "incomplete-state")
+        with site_window.part():
+            resolved = root.resolve()
+        location = fingerprint([str(resolved), info.st_dev, info.st_ino])
         journal = Journal(fd, location)
         if not create:
             journal.load()
@@ -65,16 +72,24 @@ class Journal:
         return stream
 
     def load(self):
+        site_window.check()
         with self.file("events", "rb") as stream:
+            site_window.check()
             for line in stream:
+                site_window.check()
                 event = decode(line)
                 require(type(event) is dict and set(event) == {"previous", "action", "at", "data"}
                         and event["previous"] == self.head and type(event["at"]) is int
                         and canonical(event) + b"\n" == line, "broken-event-chain")
                 self.events.append(event)
                 self.head = fingerprint(event)
+                site_window.check()
+        site_window.check()
         with self.file("head", "rb") as stream:
-            require(self.events and stream.read() == self.head.encode(), "missing-or-changed-tail")
+            require(self.events, "missing-or-changed-tail")
+            with site_window.part():
+                head = stream.read()
+            require(head == self.head.encode(), "missing-or-changed-tail")
 
     def append(self, action, data, at=None, validate=None):
         event = {"previous": self.head, "at": int(time.time()) if at is None else at,

@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from threading import Timer
 
-from delivery import common, public_order as public
+from delivery import common, public_order as public, public_workflows
 from delivery.assurance import CRITERIA, assurance_files, check_source, git
 from delivery.billing import WORKFLOW
 from delivery.common import ROOT, Blocked, commit, fingerprint, require, sha256, tool_version
@@ -20,7 +20,6 @@ from delivery.workflow import revision
 
 CONTROL = ROOT.parent.parent
 ENTRY = ROOT.parent / "ae-intake"
-SCOPES = (".github/workflows", "deploy/ae-delivery", "deploy/delivery", "deploy/isolated", "deploy/test")
 LOCAL_REF = "refs/heads/ae-local-seed"
 TEST = re.compile(r"deploy/test/(?:delivery_support|test_delivery[a-z0-9_]*)\.py")
 
@@ -64,17 +63,25 @@ def inventory(root, approved):
     require(controls(approved).keys() == listed | {WORKFLOW}, "unapproved-public-overlay")
 
 
-def overlay(red, approved):
-    # Reproduce BOTH public_order.validate_baseline and Github.preflight.
+def _closed_diff(red, approved):
     diff = controls(approved)
     require({WORKFLOW, "deploy/ae-delivery", "deploy/test/delivery_support.py"} <= diff.keys()
             and diff["deploy/ae-delivery"][0] == "100755"
             and all(red.get(k) != v for k, v in diff.items()), "unexpected-overlay")
-    merged = {**red, **diff}
-    for path in SCOPES:
-        def scope(rows):
-            return {k: v for k, v in rows.items() if k == path or k.startswith(path + "/")}
-        require(scope(merged) == scope(approved), "control-outside-public-overlay")
+    return diff
+
+
+def _check_workflows(approved, red, target):
+    require(public_workflows.matches(
+        approved, red, target, repository=public.REPOSITORY, repository_id=public.REPOSITORY_ID,
+        red_commit=public.RED, red_tree=public.RED_TREE,
+    ) is True, "control-outside-public-overlay")
+
+
+def overlay(red, approved):
+    """Before materialization the only target is RED plus the closed control diff."""
+    diff = _closed_diff(red, approved)
+    _check_workflows(approved, red, {**red, **diff})
     return diff
 
 
@@ -351,6 +358,7 @@ def check_store(repo, hooks):
 def build(repo, hooks, pin, at, *, red_source=None, next_at=None):
     """Create once. No clone, local hardlinks, fetch, branch push or checkout from C."""
     red = red_repository(red_source)
+    require(revision(red, public.RED)[0] == public.RED_TREE, "wrong-public-start")
     approved = files(CONTROL, pin["source"]["commit"])
     inventory(CONTROL, approved)
     diff = overlay(files(red, public.RED), approved)
@@ -397,13 +405,16 @@ def verify_seed(repo, hooks, pin, at):
             and git(repo, "show", "-s", "--format=%at", seed).strip() == str(at).encode(),
             "wrong-seed")
     public.check_commit(repo, seed, public.RED, public.BASE_MESSAGE)
-    expected = overlay(files(repo, public.RED), files(CONTROL, pin["source"]["commit"]))
+    require(revision(repo, public.RED)[0] == public.RED_TREE, "unapproved-public-overlay")
+    red = files(repo, public.RED)
+    approved = files(CONTROL, pin["source"]["commit"])
+    expected = _closed_diff(red, approved)
     rows = files(repo, seed)
+    _check_workflows(approved, red, rows)
     inventory(repo, rows)
     if "deploy/delivery/intake-v1.json" in expected:
         common.verify_intake(repo / "deploy/delivery", application=True)
-    require(revision(repo, public.RED)[0] == public.RED_TREE and fingerprint(expected) == pin["overlay"]
-            and rows == {**files(repo, public.RED), **expected}
+    require(fingerprint(expected) == pin["overlay"] and rows == {**red, **expected}
             and public.changed(repo, public.RED, seed) == sorted(expected), "unapproved-public-overlay")
     closure = history(repo, seed)
     # An unrelated pack or loose object would let a worker inspect business fixes absent from RED.

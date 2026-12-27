@@ -1,4 +1,5 @@
 """Offline public-lane checks. No actual GitHub ref, worker, site or account is used."""
+import hashlib
 import os
 import re
 import shutil
@@ -7,14 +8,15 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, quote
 
 from delivery_support import sha
-from delivery import github, private_order, public_baseline as baseline, public_order as public
+from delivery import github, operations, private_order, public_baseline as baseline, public_order as public
+from delivery import public_workflows
 from delivery.common import Blocked, decode, fingerprint, sha256, tool_version
 from delivery.flow import wire
 from delivery.private_order import JOBS, WORKFLOW, put
@@ -273,16 +275,23 @@ def observations(accepted, site, approved, at, actual):
                            before=sha("unchanged state"), after=sha("unchanged state")))
 
 
+@contextmanager
+def synthetic_red(red, tree):
+    # One synthetic anchor throughout the legacy equality path.
+    with ExitStack() as stack:
+        for module in (github, public, public_workflows):
+            stack.enter_context(patch.object(module, "RED", red))
+            stack.enter_context(patch.object(module, "RED_TREE", tree))
+        yield
+
+
 def exercise(root, repo, anchor, approval, signers):
     # The synthetic red commit has no relation to a live repository. Only
     # this isolated test changes the pinned IDs and external providers.
     repo = Path(repo)
     red = decode((Path(root) / "flow.json").read_bytes())["intent"]["previous_release"]["commit"]
     tree = github.revision(repo, red)[0]
-    with ExitStack() as stack:
-        for module in (github, public):
-            stack.enter_context(patch.object(module, "RED", red))
-            stack.enter_context(patch.object(module, "RED_TREE", tree))
+    with synthetic_red(red, tree):
         fixtures.exercise(root, repo, anchor, approval, providers=Providers, signers=signers)
 
 
@@ -383,8 +392,7 @@ class SeedImports(unittest.TestCase):
         prepare(sample, order)
         red = sample.old["commit"]
         ctx = SimpleNamespace(root=sample.root, repo=app.repo, order=order, config=order["control"])
-        with patch.object(public, "ROOT", deploy / "delivery"), patch.object(public, "RED", red), \
-                patch.object(public, "RED_TREE", app.git("rev-parse", red+"^{tree}")):
+        with patch.object(public, "ROOT", deploy / "delivery"), synthetic_red(red, app.git("rev-parse", red+"^{tree}")):
             public.validate_baseline(ctx)
             self.assertEqual(app.git("status", "--porcelain", "--untracked-files=all"), "")
             self.assertEqual(app.git("diff", "--name-only", red, "HEAD", "--", "frontend", "backend"), "")
@@ -486,6 +494,195 @@ if (root / "deploy/isolated").is_dir():
                 with self.subTest(name=name), self.assertRaises(Blocked):
                     manifest.write_bytes(wire(dict(index, runtime={name: sha256(path.read_bytes())})))
                     tool_version(root)
+
+
+class WorkflowScopes(unittest.TestCase):
+    """The entries are anonymous except for the reviewed public Git objects."""
+
+    def setUp(self):
+        self.origin = dict(repository=public.REPOSITORY, repository_id=public.REPOSITORY_ID,
+                           red_commit=public.RED, red_tree=public.RED_TREE)
+        self.platform = ".github/workflows/release.yml"
+        self.root_test = "test/release-workflow-contract-test.sh"
+        self.red = {
+            WORKFLOW: ("100644", "3d6babd90b0f43570f7505007eb7ebe3c4ba7c66"),
+            self.platform: ("100644", "38b9911b990989cc223b7b98b85e09b40d06dd3f"),
+            ".github/workflows/ae-cli-release.yml": ("100644", "5d0c6253d10d10b1d6a5eae26a3c703d0e888cdb"),
+            ".github/workflows/ae-cli-bridge-release.yml": ("100644", "5eda61da00c08f1a8c050631b93f3aaa80b465b7"),
+            self.root_test: ("100644", "c3fa140b34661d34ee5bb02bb098c96f16d3166d"),
+            "ae-cli/install.ps1": ("100644", "34229edd3ba100925f01e6094f254abed91f998f"),
+            "ae-cli/test/install-ps1-test.ps1": ("100644", "d1b832340850ed892a99f6d29c681e38b2c2fc02"),
+            "deploy/test/extra.sh": ("100755", "1" * 40),
+        }
+        self.target = {
+            **self.red, WORKFLOW: ("100644", "2" * 40),
+            "deploy/ae-delivery": ("100755", "3" * 40),
+            "deploy/delivery/example.py": ("100644", "4" * 40),
+            "deploy/test/delivery_support.py": ("100644", "5" * 40),
+        }
+        self.tool = {
+            **self.target, self.platform: ("100644", "d41966b598e4248a8b9c8f6dab3227e9d54e6d4d"),
+            self.root_test: ("100644", "2330b725e2c5bca238ed1766b0a7f86e12c36909"),
+            "test/platform-release-source-test.sh": ("100644", "e6460158f175282ab29f04ee22ddb6bc19674ca2"),
+            "deploy/platform-release-source.sh": ("100644", "6c141ee5c1b0f0ed560f305d9cf5d528a75149e6"),
+        }
+
+    def matches(self, **changes):
+        return public_workflows.matches(self.tool, self.red, self.target, **dict(self.origin, **changes))
+
+    def test_exact_or_directional_with_the_original_root_only(self):
+        self.assertTrue(self.matches())
+        with patch.dict(self.tool, self.target, clear=True):
+            self.assertTrue(self.matches())
+        with patch.dict(self.target, {self.platform: self.tool[self.platform]}):
+            self.assertFalse(self.matches())
+        before, after = self.red[self.platform], self.tool[self.platform]
+        with patch.dict(self.tool, {self.platform: before}), patch.dict(self.red, {self.platform: after}), \
+                patch.dict(self.target, {self.platform: after}):
+            self.assertFalse(self.matches())
+        for change in (dict(repository="example/other"), dict(repository_id=77),
+                       dict(red_commit="a" * 40), dict(red_tree="b" * 40)):
+            with self.subTest(change=change):
+                self.assertFalse(self.matches(**change))
+
+    def test_require_entire_workflow_directory_and_support_on_each_side(self):
+        for source, entries in (("tool", self.tool), ("red", self.red), ("target", self.target)):
+            for path in list(entries):
+                if path.startswith(("deploy/test/", "deploy/delivery/")) or path == "deploy/ae-delivery":
+                    continue
+                mode, oid = entries[path]
+                with self.subTest(source=source, path=path), patch.dict(entries):
+                    del entries[path]
+                    self.assertFalse(self.matches())
+                    entries[path + ".renamed"] = (mode, oid)
+                    self.assertFalse(self.matches())
+                    del entries[path + ".renamed"]
+                    entries[path] = (mode, "e" * 40)
+                    self.assertFalse(self.matches())
+                    entries[path] = ("100755", oid)
+                    self.assertFalse(self.matches())
+            with patch.dict(entries, {".github/workflows/nested/extra.yml": ("100644", "6" * 40)}):
+                self.assertFalse(self.matches())
+        for path in (".github/workflows/extra.yml", ".github/workflows/ae-cli-release.yml",
+                     ".github/workflows/ae-cli-bridge-release.yml"):
+            extra = {path: ("100644", "7" * 40)}
+            with patch.dict(self.tool, extra), patch.dict(self.red, extra), patch.dict(self.target, extra):
+                self.assertFalse(self.matches())
+
+    def test_non_overlay_tests_and_optional_isolated_tree_still_compare_in_full(self):
+        for path in ("deploy/test/extra.sh", "deploy/delivery/example.py", "deploy/ae-delivery",
+                     "deploy/isolated/extra.sql", "deploy/test/nested/test.sh"):
+            with self.subTest(path=path), patch.dict(self.target, {path: ("100644", "8" * 40)}):
+                self.assertFalse(self.matches())
+        with patch.dict(self.tool, {"deploy/isolated/extra.sql": ("100644", "8" * 40)}):
+            self.assertFalse(self.matches())
+            with patch.dict(self.target, {"deploy/isolated/extra.sql": ("100644", "8" * 40)}):
+                self.assertTrue(self.matches())
+        for scope in ("deploy/test/", "deploy/delivery/", "deploy/ae-delivery"):
+            with patch.dict(self.target), patch.dict(self.tool):
+                for rows in (self.target, self.tool):
+                    for name in list(rows):
+                        if name.startswith(scope):
+                            del rows[name]
+                self.assertFalse(self.matches())
+
+    def test_listing_preserves_modes_and_refuses_ambiguous_or_non_blob_entries(self):
+        line = b"100755 blob " + b"a" * 40 + b"\tdeploy/test/extra.sh\0"
+        self.assertEqual(public_workflows.listing(line), {"deploy/test/extra.sh": ("100755", "a" * 40)})
+        for raw in (line[:-1], line + line, line.replace(b"blob", b"tree"),
+                    line.replace(b"deploy/", b"../"), line.replace(b"deploy/", b"/"),
+                    line.replace(b"100755", b"120000"), line.replace(b"a" * 40, b"a" * 39)):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                public_workflows.listing(raw)
+
+    def test_public_preflight_checks_real_comparator_and_private_keeps_strict_equality(self):
+        # Local observations only. The real baseline and preflight perform the comparisons.
+        raw = (Path(__file__).resolve().parents[2] / WORKFLOW).read_bytes()
+        oid = hashlib.sha1(b"blob %d\0" % len(raw) + raw, usedforsecurity=False).hexdigest()
+        self.tool[WORKFLOW] = self.target[WORKFLOW] = ("100644", oid)
+        source = {key: re.search(name + r": '(sha256:[a-f0-9]{64})'", raw.decode())[1]
+                  for name, key in (("AE_TOOL", "tool"), ("AE_CRITERIA", "criteria"))}
+        config = configuration(fixtures.config())
+        config["budget"]["workflow"] = sha256(raw)
+        source.update(commit=config["default"]["commit"], tree="c" * 40)
+        seed = "a" * 40
+        ctx = SimpleNamespace(repo=Path("sample-app"), config=config, order=dict(
+            lane=public.LANE, scm=public.REPOSITORY, source=source, main=seed,
+            intent=dict(base=seed, previous_release=dict(commit=public.RED))))
+        tool = public.ROOT.parent.parent
+        objects = {(tool, source["commit"]): self.tool, (ctx.repo, public.RED): self.red,
+                   (ctx.repo, seed): self.target}
+        trees = {public.RED: public.RED_TREE, source["commit"]: source["tree"]}
+        controls = ["deploy/ae-delivery", "deploy/delivery/example.py", "deploy/test/delivery_support.py"]
+
+        def read(repo, command, *args):
+            if command == "show":
+                self.assertEqual((repo, args), (ctx.repo, (seed + ":" + WORKFLOW,)))
+                return raw
+            self.assertEqual((command, args[0], args[2]), ("ls-tree", "-rz", "--"))
+            entries = objects[repo, args[1]]
+            return b"".join(f"{mode} blob {oid}\t{path}\0".encode()
+                            for path, (mode, oid) in sorted(entries.items())
+                            if any(path == p or path.startswith(p + "/") for p in args[3:]))
+
+        def lookup(_, path):
+            oid = path.removeprefix("/git/commits/")
+            return dict(sha=oid, tree=dict(sha=trees[oid]))
+
+        with ExitStack() as stack:
+            for method in ("identity", "public_inventory", "verify_red_build", "vacant", "transfer"):
+                stack.enter_context(patch.object(github, method))
+            stack.enter_context(patch.object(github, "repo_api", side_effect=lookup))
+            stack.enter_context(patch.object(github, "git", side_effect=read))
+            stack.enter_context(patch.object(public, "git", side_effect=read))
+            stack.enter_context(patch.object(public, "revision", side_effect=lambda _, k: (trees[k], [])))
+            stack.enter_context(patch.object(public, "check_disclosure"))
+            stack.enter_context(patch.object(public, "check_commit"))
+            stack.enter_context(patch.object(public, "tool_version", return_value=source["tool"]))
+            stack.enter_context(patch.object(public, "assurance_files", return_value=[tool / p for p in controls]))
+            stack.enter_context(patch.object(public, "changed", return_value=sorted([*controls, WORKFLOW])))
+            github.Github.preflight(ctx)
+            # A successful preflight cannot be reused as clearance for a later
+            # write. Only the dependency changes under the same claimed pins.
+            self.check_write_fences(ctx)
+            for obj, key, drift in ((ctx.order, "scm", "example/other"),
+                                    (config, "repository_id", 123), (config["default"], "ref", "other"),
+                                    (config["default"], "commit", "d" * 40), (source, "tree", "b" * 40),
+                                    (trees, public.RED, "d" * 40), (config["budget"], "workflow", sha("other"))):
+                with self.subTest(key=key), patch.dict(obj, {key: drift}), self.assertRaises(Blocked):
+                    github.Github.preflight(ctx)
+            for path in ("deploy/test/extra.sh", self.root_test):
+                with patch.dict(self.target, {path: ("100644", "f" * 40)}), \
+                        self.assertRaisesRegex(Blocked, "wrong-ci-workflow"):
+                    github.Github.preflight(ctx)
+            with patch.dict(ctx.order, lane="private"):
+                with self.assertRaisesRegex(Blocked, "wrong-ci-workflow"):
+                    github.Github.preflight(ctx)
+                with patch.dict(self.tool, self.target, clear=True):
+                    github.Github.preflight(ctx)
+
+
+    def check_write_fences(self, ctx):
+        op = object.__new__(operations.Operation)
+        op.ctx, op.failure, op.issued = ctx, None, {}
+        op.queue = SimpleNamespace(read_only=False)
+        op.scope = dict(candidate="9" * 40)
+        with ExitStack() as stack:
+            for name in ("check_app", "guard", "runner"):
+                stack.enter_context(patch.object(ctx, name, create=True))
+            stack.enter_context(patch.object(operations, "check_source"))
+            signature = stack.enter_context(patch.object(public, "verify_signature"))
+            fence = stack.enter_context(patch.object(operations, "put", side_effect=AssertionError))
+            stack.enter_context(patch.dict(self.tool, {"deploy/platform-release-source.sh": ("100644", "0"*39+"1")}))
+            for action in ("seed-integration", "push-branch", "open-pr", "integrate"):
+                with self.subTest(action=action):
+                    op.action = action
+                    signature.reset_mock()
+                    with self.assertRaisesRegex(Blocked, "wrong-ci-workflow"):
+                        op.issue(operations.EFFECTS[action])
+                    signature.assert_called_once_with(ctx)
+                    fence.assert_not_called()
+                    self.assertFalse(op.issued)
 
 
 class PublicControls(unittest.TestCase):
@@ -773,7 +970,7 @@ class PublicControls(unittest.TestCase):
             ctx = SimpleNamespace(root=sample.root, repo=app.repo, order=order, config=order["control"])
             red = sample.old["commit"]
             with patch.object(public, "ROOT", sample.tools.repo / "deploy/delivery"), \
-                    patch.object(public, "RED", red), patch.object(public, "RED_TREE", app.git("rev-parse", red+"^{tree}")):
+                    synthetic_red(red, app.git("rev-parse", red+"^{tree}")):
                 public.validate_baseline(ctx)
                 with patch.dict(order, id="isolated-sample-01"), self.assertRaisesRegex(
                         Blocked, "private-publication-content"):

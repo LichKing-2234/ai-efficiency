@@ -7,6 +7,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 
+from . import site_window
 from .common import (REVIEW_ROLES as ROLES, ROOT, Blocked, canonical, decode, digest, fields,
                      fingerprint, identifier, require, sha256)
 from .experiments import ResponseIndex
@@ -18,9 +19,12 @@ UUID = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 
 def original(directory, name, anchor):
     # Only fixed local names. Never follow a reportPath from a message.
+    site_window.check()
     with os.fdopen(os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        site_window.check()
         private(f.fileno(), stat.S_ISREG)
-        raw = f.read()
+        with site_window.part():
+            raw = f.read()
     require(sha256(raw) == digest(anchor), "unanchored-original")
     return decode(raw)
 

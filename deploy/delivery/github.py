@@ -427,7 +427,8 @@ class Github:
     @staticmethod
     def preflight(ctx):
         identity(ctx)
-        if public(ctx):
+        exposed = public(ctx)
+        if exposed:
             public_inventory(ctx)
             validate_baseline(ctx)
             verify_red_build(ctx)
@@ -441,7 +442,10 @@ class Github:
         transfer(ctx, ctx.config["default"]["commit"], inspect=True)
         require(sha256(git(ctx.repo, "show", ctx.order["main"] + ":" + WORKFLOW))
                 == ctx.config["budget"]["workflow"], "wrong-ci-workflow")
-        # Do not depend on the default branch having any AE workflows.
+        if exposed:
+            # validate_baseline already compared all five public scopes, including release inputs.
+            return
+        # The private lane still requires byte-for-byte equality of every listing.
         for path in (".github/workflows", "deploy/ae-delivery", "deploy/delivery", "deploy/isolated", "deploy/test"):
             pinned = git(ROOT.parent.parent, "ls-tree", "-rz", ctx.order["source"]["commit"], "--", path)
             require((pinned or path == "deploy/isolated")

@@ -1,7 +1,8 @@
 """One append-only executor queue. Every outbound effect has its own durable fence."""
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 
+from . import site_control, site_window
 from .assurance import check_source
 from .common import MAX_AGE, Blocked, canonical, decode, digest, fields, fingerprint, require, sha256
 from .field_port import FIELD_ACTIONS, POST_ACTIONS, FieldJob, field_adapter, field_result
@@ -18,18 +19,26 @@ EFFECTS = {**dict.fromkeys(FIELD_ACTIONS, "field"), **dict.fromkeys(WORKERS, "di
 
 
 def header(ctx):
-    return dict(order=ctx.anchor, grant=ctx.grant, repo=ctx.checkout,
+    data = dict(order=ctx.anchor, grant=ctx.grant, repo=ctx.checkout,
                 home=directory(ctx.home), location=ctx.location)
+    if getattr(ctx, "site_required", False):
+        data["site"] = True
+    return data
 
 
 @contextmanager
 def ledger(ctx, name, *, create=False):
-    with locked(ctx.home / name, create=create) as log:
+    with ExitStack() as stack:
+        # The lock may outlive this check. Do not carry a read scope across
+        # yield into an effect, a fork or another member's lookup.
+        with site_control.bound_reading(ctx):
+            log = stack.enter_context(locked(ctx.home / name, create=create))
         if create:
             log.append("open", header(ctx))
-        require(log.events[0]["action"] == "open" and log.events[0]["data"] == header(ctx)
-                and all(a["at"] <= b["at"] for a, b in zip(log.events, log.events[1:])),
-                "native-history-conflict")
+        with site_control.bound_reading(ctx):
+            require(log.events[0]["action"] == "open" and log.events[0]["data"] == header(ctx)
+                    and all(a["at"] <= b["at"] for a, b in zip(log.events, log.events[1:])),
+                    "native-history-conflict")
         yield log
 
 
@@ -99,10 +108,11 @@ class Operation:
                 and type(self.ack["at"]) is int, "wrong-native-acceptance")
         validate_permit(self.ctx, self.request, self.approval, self.ack["at"])
         self.path = self.ctx.home / "jobs" / self.key[7:]
-        directory(self.path)
+        with site_control.bound_reading(self.ctx):
+            directory(self.path)
         self.issued, self.items, self.events, self.retained_at = {}, {}, {}, {}
         self.terminal = self.finished = self.failure = None
-        self.activity_until = None
+        self.activity_until = self.site_seen = None
 
     def check_failure(self):
         if self.failure:
@@ -119,8 +129,15 @@ class Operation:
         require(self.activity_until is None or at <= self.activity_until, "stale-flow-receipt")
 
     def fence(self):
+        with site_control.bound_reading(self.ctx):
+            location = directory(self.path)
         return wire(dict(request=self.key, operation=self.operation, approval=self.permit,
-                         effect=EFFECTS[self.action], location=directory(self.path)))
+                         effect=EFFECTS[self.action], location=location))
+
+    def _original(self, name):
+        # Rebuilding and comparing a retained digest both reopen the actual bytes.
+        with site_control.bound_reading(self.ctx):
+            return raw_file(self.path / name)
 
     def apply(self, name, value, at):
         require(self.terminal is None and self.failure is None and at >= self.ack["at"],
@@ -128,13 +145,20 @@ class Operation:
         if name == "issued":
             validate_permit(self.ctx, self.request, self.approval, at)
             require(value == EFFECTS[self.action] and not self.issued, "duplicate-native-effect")
-            require(raw_file(self.path / "issued.json") == self.fence(), "native-history-conflict")
+            require(self._original("issued.json") == self.fence(), "native-history-conflict")
             self.issued[value] = at
         elif name == "retained":
-            fields(value, "name anchor")
             key, anchor = value["name"], digest(value["anchor"])
+            if (key == "validator.done.json" and self.action == "independent-site-check"
+                    and getattr(self.ctx, "site_required", False)):
+                fields(value, "name anchor seen")
+                require(type(value["seen"]) is int and "dispatch" in self.issued
+                        and self.issued["dispatch"] <= value["seen"] // 1000 <= at, "native-original-conflict")
+                self.site_seen = value["seen"]
+            else:
+                fields(value, "name anchor")
             require(key not in self.items and "/" not in key and key not in (".", "..")
-                    and sha256(raw_file(self.path / key)) == anchor, "native-original-conflict")
+                    and sha256(self._original(key)) == anchor, "native-original-conflict")
             self.items[key] = anchor
             self.retained_at[key] = at
         elif name == "activity-wait":
@@ -164,14 +188,27 @@ class Operation:
                 require(wire(value["data"]["source"]) == self.read("source.json")
                         and value["data"]["source"]["received_at"] ==
                         self.retained_at[WORKERS[self.action] + ".done.json"] <= at, "native-original-conflict")
+                if self.action == "independent-site-check" and getattr(self.ctx, "site_required", False):
+                    from .peers import worker_time
+                    source = value["data"]["source"]
+                    dispatch = decode(self.read("validator.mapping.json"))["dispatch"]
+                    require(dispatch["taskId"] == source["taskId"] and dispatch["id"] == source["dispatchId"]
+                            and source["mapping"] == self.items["validator.mapping.json"]
+                            and dispatch["status"] == "completed" and self.site_seen is not None
+                            and worker_time(dispatch["completedAt"], completion=True)[0] == value["at"],
+                            "native-original-conflict")
             if self.scope.get("lane") == "public-rehearsal" and self.action in FIELD_ACTIONS:
                 from .public_baseline import ACTIONS
-                if self.action in ACTIONS:
+                if self.action in ACTIONS or (getattr(self.ctx, "site_required", False)
+                                              and self.action in {"close", "inspect-close"}):
                     job = FieldJob(self.ctx.root, self.ctx.repo, self.request, self.approval, self.ack, self.ctx.field)
-                    observed = field_result(job, decode(self.read("field-receipt.json")))
+                    receipt = decode(self.read("field-receipt.json"))
+                    with site_control.bound_reading(self.ctx):
+                        observed = field_result(job, receipt)
                     require(observed and canonical(observed) == canonical(
                         {k: value[k] for k in ("outcome", "started_at", "at", "evidence", "data")}),
                         "wrong-field-original")
+            site_window.check()
             self.finished = at
             self.terminal = value
         elif name == "blocked":
@@ -216,8 +253,15 @@ class Operation:
         validate_permit(self.ctx, self.request, self.approval, int(time.time()))
         if effect in ("dispatch", "share"):
             require(self.seal_floor() < int(time.time()), "worker-out-of-order")
+        if getattr(self.ctx, "site_required", False):
+            from .site_control import guard
+            from .site_validation import before
+            before(self.ctx, self.request, queue=self.queue)
+            guard(self.ctx)
         put(self.path / "issued.json", self.fence(), exclusive=True)
         self.write("issued", effect)
+        if getattr(self.ctx, "site_required", False):
+            guard(self.ctx)
         validate_permit(self.ctx, self.request, self.approval, int(time.time()))
         return True
 
@@ -260,16 +304,20 @@ class Operation:
         require(name and "/" not in name and name not in (".", ".."), "unsafe-flow-input")
         anchor = sha256(raw)
         if name in self.items:
-            require(self.items[name] == anchor and raw_file(self.path / name) == raw,
+            require(self.items[name] == anchor and self._original(name) == raw,
                     "native-original-conflict")
         else:
             require(not self.queue.read_only, "native-read-only")
+            value = dict(name=name, anchor=anchor)
+            if (name == "validator.done.json" and self.action == "independent-site-check"
+                    and getattr(self.ctx, "site_required", False)):
+                value["seen"] = time.time_ns() // 1_000_000
             put(self.path / name, raw)
-            self.write("retained", dict(name=name, anchor=anchor))
+            self.write("retained", value)
         return anchor
 
     def read(self, name):
-        raw = raw_file(self.path / name)
+        raw = self._original(name)
         require(sha256(raw) == self.items[name], "native-original-conflict")
         return raw
 
@@ -325,7 +373,8 @@ class Operation:
                 result = field.original(job)
             if result is not None:
                 self.proof("field-receipt", result)
-            result = field_result(job, result)
+            with site_control.bound_reading(self.ctx):
+                result = field_result(job, result)
         elif self.action in SCM:
             from .github import Github
             result = Github(self).observe(verify=verify)
@@ -387,8 +436,11 @@ class Queue:
         ack = dict(request=key, approval=sha256(wire(approval)), actor=approval["actor"],
                    operation=nonce(), at=now)
         row = dict(request=request, approval=approval, accepted=ack)
+        site_window.check()
         folder(self.ctx.home / "jobs" / key[7:])
-        self.last = self.jobs[key] = Operation(self, row)
+        job = Operation(self, row)
+        site_window.check()
+        self.last = self.jobs[key] = job
         self.log.append("accepted", row, now)
         return ack
 
