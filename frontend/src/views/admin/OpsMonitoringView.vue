@@ -500,7 +500,7 @@ async function setAccountConcurrency(groupID: number, accountID: number, concurr
     const account = accountStates[groupID]?.accounts.find((item) => item.account_id === accountID)
     if (account) {
       account.concurrency = capacity?.concurrency ?? concurrency
-      account.current_concurrency = capacity?.current_concurrency ?? account.current_concurrency
+      account.current_concurrency = capacity?.current_concurrency ?? null
     }
     // Keep an active filter honest: the verified read-back immediately moves
     // the account in or out of the filtered set without refetching the index.

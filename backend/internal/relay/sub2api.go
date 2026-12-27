@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-efficiency/backend/internal/readcache"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
@@ -53,6 +55,7 @@ type sub2apiRelay struct {
 	model       string
 	logger      *zap.Logger
 
+	usageLogins                 readcache.FlightGroup[usageLoginResult]
 	providerWideTrendPointLimit int
 }
 
@@ -423,26 +426,32 @@ func (s *sub2apiRelay) getUserFromAdminList(ctx context.Context, userID int64) (
 	}
 }
 
-func decodeUserListItems(data json.RawMessage) ([]json.RawMessage, int, error) {
+type userListPage struct {
+	PageSize *int              `json:"page_size"`
+	Items    []json.RawMessage `json:"items"`
+	Pages    int               `json:"pages"`
+	Page     *int              `json:"page"`
+	Total    *int              `json:"total"`
+}
+
+func decodeUserListPage(data json.RawMessage) (userListPage, error) {
 	data = bytes.TrimSpace(data)
+	var page userListPage
 	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
-		return nil, 0, nil
+		return page, nil
 	}
 	if data[0] == '[' {
-		var items []json.RawMessage
-		if err := json.Unmarshal(data, &items); err != nil {
-			return nil, 0, err
-		}
-		return items, 1, nil
+		page.Pages = 1
+		err := json.Unmarshal(data, &page.Items)
+		return page, err
 	}
-	var page struct {
-		Items []json.RawMessage `json:"items"`
-		Pages int               `json:"pages"`
-	}
-	if err := json.Unmarshal(data, &page); err != nil {
-		return nil, 0, err
-	}
-	return page.Items, page.Pages, nil
+	err := json.Unmarshal(data, &page)
+	return page, err
+}
+
+func decodeUserListItems(data json.RawMessage) ([]json.RawMessage, int, error) {
+	page, err := decodeUserListPage(data)
+	return page.Items, page.Pages, err
 }
 
 func (s *sub2apiRelay) ListAllowedGroupsForUser(ctx context.Context, userID int64) ([]Group, error) {
@@ -931,66 +940,143 @@ func (s *sub2apiRelay) listUsersFromAdminList(ctx context.Context) ([]User, map[
 	return users, activeGroups, nil
 }
 
+type relationshipBatch struct {
+	pageSize *int
+	rows     []UserRelationship
+	pages    int
+	total    *int
+}
+
+// Read the first page to learn the actual count. Fetch up to two more
+// pages at once, validating and appending them in order. Callers may use
+// the directory for writes, so never expose a partial result.
 func (s *sub2apiRelay) ListUserRelationships(ctx context.Context) ([]UserRelationship, error) {
-	var relationships []UserRelationship
-	for page := 1; ; page++ {
-		query := url.Values{}
-		query.Set("page", strconv.Itoa(page))
-		query.Set("page_size", "200")
-		query.Set("include_subscriptions", "true")
-		resp, err := s.doAdminRequest(ctx, http.MethodGet, "/api/v1/admin/users?"+query.Encode(), nil)
-		if err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: request: %w", page, err)
+	start, err := s.relationshipPage(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]struct{}, len(start.rows))
+	rows := make([]UserRelationship, 0, len(start.rows))
+	sameCount := func(a, b *int) bool {
+		if a == nil || b == nil {
+			return a == b
 		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: read body: %w", page, err)
+		return *a == *b
+	}
+	appendPage := func(batch relationshipBatch) error {
+		if batch.pages != start.pages || !sameCount(start.total, batch.total) || !sameCount(start.pageSize, batch.pageSize) {
+			return fmt.Errorf("relay relationship directory changed during pagination")
 		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
-		}
-
-		var result struct {
-			envelopeStatus
-			Data json.RawMessage `json:"data"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: decode envelope: %w", page, err)
-		}
-		if !result.ok() {
-			return nil, fmt.Errorf("request failed")
-		}
-
-		items, pages, err := decodeUserListItems(result.Data)
-		if err != nil {
-			return nil, fmt.Errorf("list user relationships page %d: decode items: %w", page, err)
-		}
-		for _, item := range items {
-			user, err := decodeUserWithFacts(item)
-			if err != nil {
-				return nil, fmt.Errorf("list user relationships page %d: decode user: %w", page, err)
+		for _, r := range batch.rows {
+			if _, ok := seen[r.User.ID]; ok || r.User.ID <= 0 {
+				return fmt.Errorf("relay relationship directory has an invalid or duplicate user")
 			}
-			var facts struct {
-				Subscriptions []sub2apiUserSubscription `json:"subscriptions"`
-			}
-			if err := json.Unmarshal(item, &facts); err != nil {
-				return nil, fmt.Errorf("list user relationships page %d: decode subscriptions: %w", page, err)
-			}
-			subscriptions := make([]UserSubscription, 0, len(facts.Subscriptions))
-			for _, item := range facts.Subscriptions {
-				subscription := userSubscriptionFromSub2API(item)
-				if subscription.GroupID <= 0 && subscription.Group != nil {
-					subscription.GroupID = subscription.Group.ID
+			seen[r.User.ID] = struct{}{}
+		}
+		rows = append(rows, batch.rows...)
+		return nil
+	}
+	if err := appendPage(start); err != nil {
+		return nil, err
+	}
+	for first := 2; first <= start.pages; first += 2 {
+		count := min(2, start.pages-first+1)
+		var batch [2]relationshipBatch
+		batchCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		var fail sync.Once
+		var failure error
+		for i := 0; i < count; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				part, err := s.relationshipPage(batchCtx, first+i)
+				if err != nil {
+					fail.Do(func() { failure = err; cancel() })
+					return
 				}
-				subscriptions = append(subscriptions, subscription)
-			}
-			relationships = append(relationships, UserRelationship{User: user, Subscriptions: subscriptions})
+				batch[i] = part
+			}(i)
 		}
-		if pages <= 1 || page >= pages {
-			return relationships, nil
+		wg.Wait()
+		cancel()
+		if failure != nil {
+			return nil, failure
+		}
+		for _, part := range batch[:count] {
+			if err := appendPage(part); err != nil {
+				return nil, err
+			}
 		}
 	}
+	if total := start.total; total != nil && *total != len(rows) {
+		return nil, fmt.Errorf("incomplete relay relationship directory: expected %d users, received %d", *total, len(rows))
+	}
+	return rows, nil
+}
+
+func (s *sub2apiRelay) relationshipPage(ctx context.Context, page int) (relationshipBatch, error) {
+	var empty relationshipBatch
+	query := url.Values{}
+	query.Set("page", strconv.Itoa(page))
+	query.Set("page_size", "200")
+	query.Set("include_subscriptions", "true")
+	resp, err := s.doAdminRequest(ctx, http.MethodGet, "/api/v1/admin/users?"+query.Encode(), nil)
+	if err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: request: %w", page, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: read body: %w", page, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return empty, fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+
+	var result struct {
+		envelopeStatus
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: decode envelope: %w", page, err)
+	}
+	if !result.ok() {
+		return empty, fmt.Errorf("request failed")
+	}
+
+	data, err := decodeUserListPage(result.Data)
+	if err != nil {
+		return empty, fmt.Errorf("list user relationships page %d: decode items: %w", page, err)
+	}
+	if data.Items == nil || data.Pages < 0 || (data.Page != nil && *data.Page != page) ||
+		(data.PageSize != nil && *data.PageSize < len(data.Items)) ||
+		(data.Pages > 1 && len(data.Items) == 0) {
+		return empty, fmt.Errorf("list user relationships page %d: invalid or incomplete page", page)
+	}
+	relationships := make([]UserRelationship, 0, len(data.Items))
+	for _, item := range data.Items {
+		user, err := decodeUserWithFacts(item)
+		if err != nil {
+			return empty, fmt.Errorf("list user relationships page %d: decode user: %w", page, err)
+		}
+		var facts struct {
+			Subscriptions []sub2apiUserSubscription `json:"subscriptions"`
+		}
+		if err := json.Unmarshal(item, &facts); err != nil {
+			return empty, fmt.Errorf("list user relationships page %d: decode subscriptions: %w", page, err)
+		}
+		subscriptions := make([]UserSubscription, 0, len(facts.Subscriptions))
+		for _, item := range facts.Subscriptions {
+			subscription := userSubscriptionFromSub2API(item)
+			if subscription.GroupID <= 0 && subscription.Group != nil {
+				subscription.GroupID = subscription.Group.ID
+			}
+			subscriptions = append(subscriptions, subscription)
+		}
+		relationships = append(relationships, UserRelationship{User: user, Subscriptions: subscriptions})
+	}
+	return relationshipBatch{rows: relationships, pages: data.Pages, total: data.Total, pageSize: data.PageSize}, nil
 }
 
 func (s *sub2apiRelay) findUserInAdminList(ctx context.Context, match func(User) bool) (*User, error) {
@@ -2066,6 +2152,7 @@ func (s *sub2apiRelay) ListPlatformGroups(ctx context.Context) ([]Group, error) 
 				ID:                    item.ID,
 				Name:                  strings.TrimSpace(item.Name),
 				Platform:              strings.TrimSpace(item.Platform),
+				Status:                strings.ToLower(strings.TrimSpace(item.Status)),
 				IsExclusive:           item.IsExclusive,
 				SubscriptionType:      strings.TrimSpace(item.SubscriptionType),
 				AllowMessagesDispatch: item.AllowMessagesDispatch,
@@ -2152,8 +2239,8 @@ func (s *sub2apiRelay) ListGroupAccounts(ctx context.Context, groupID int64) ([]
 		Type               string     `json:"type"`
 		Status             string     `json:"status"`
 		Schedulable        bool       `json:"schedulable"`
-		Concurrency        int        `json:"concurrency"`
-		CurrentConcurrency int        `json:"current_concurrency"`
+		Concurrency        *int       `json:"concurrency"`
+		CurrentConcurrency *int       `json:"current_concurrency"`
 		ProxyID            *int64     `json:"proxy_id"`
 		Proxy              *proxyItem `json:"proxy"`
 	}
@@ -2383,8 +2470,8 @@ func (s *sub2apiRelay) UpdateAccountConcurrency(ctx context.Context, accountID i
 // decodes only the two concurrency fields, never credentials.
 func (s *sub2apiRelay) getAccountCapacity(ctx context.Context, accountID int64) (*AccountCapacity, error) {
 	var data struct {
-		Concurrency        int `json:"concurrency"`
-		CurrentConcurrency int `json:"current_concurrency"`
+		Concurrency        int  `json:"concurrency"`
+		CurrentConcurrency *int `json:"current_concurrency"`
 	}
 	if err := s.getAdminEnvelopeJSON(ctx, fmt.Sprintf("/api/v1/admin/accounts/%d", accountID), nil, &data); err != nil {
 		return nil, err
@@ -2582,6 +2669,7 @@ type defaultSubscriptionSetting struct {
 }
 
 type subscriptionAssignment struct {
+	RequireNew   bool
 	GroupID      int64
 	ValidityDays int
 	Notes        string
@@ -2593,6 +2681,7 @@ type sub2apiUserSubscription struct {
 	UserID             int64      `json:"user_id"`
 	GroupID            int64      `json:"group_id"`
 	Status             string     `json:"status"`
+	StartsAt           time.Time  `json:"starts_at"`
 	ExpiresAt          time.Time  `json:"expires_at"`
 	DailyUsageUSD      *float64   `json:"daily_usage_usd"`
 	WeeklyUsageUSD     *float64   `json:"weekly_usage_usd"`
@@ -2619,7 +2708,7 @@ type sub2apiSubscriptionProgress struct {
 	} `json:"progress"`
 }
 
-type sub2apiAccountSummary struct {
+type sub2apiAccountMetadata struct {
 	ID            int64   `json:"id"`
 	Name          string  `json:"name"`
 	Platform      string  `json:"platform"`
@@ -2631,6 +2720,10 @@ type sub2apiAccountSummary struct {
 		GroupID  int64 `json:"group_id"`
 		Priority int   `json:"priority"`
 	} `json:"account_groups"`
+}
+
+type sub2apiAccountSummary struct {
+	sub2apiAccountMetadata
 	// Only plan_type is read out of the credential blob. Keep it that way; the
 	// rest of the blob is credential material.
 	Credentials struct {
@@ -2687,6 +2780,7 @@ func userSubscriptionFromSub2API(item sub2apiUserSubscription) UserSubscription 
 		UserID:             item.UserID,
 		GroupID:            item.GroupID,
 		Status:             item.Status,
+		StartsAt:           item.StartsAt,
 		ExpiresAt:          item.ExpiresAt,
 		DailyResetAt:       item.DailyResetAt,
 		WeeklyResetAt:      item.WeeklyResetAt,
@@ -2710,7 +2804,7 @@ func subscriptionUsageUSD(value *float64) (amount float64, missing bool) {
 }
 
 func (s *sub2apiRelay) listUserSubscriptionsWithProgress(ctx context.Context, login, password string, userID int64) ([]UserSubscription, error) {
-	token, authenticatedUser, err := s.loginSessionToken(ctx, login, password)
+	token, authenticatedUser, err := s.usageLogin(ctx, login, password)
 	if err != nil {
 		return nil, err
 	}
@@ -2822,27 +2916,54 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 		return UserUsageGroupPoolUsageState{Status: "empty", Groups: []UserUsageGroupPoolUsageGroupItem{}}, nil
 	}
 
-	accountIDsByGroup := make(map[int64]map[int64]struct{}, len(uniqueGroupIDs))
-	allAccountIDs := make(map[int64]struct{})
 	orderedGroupIDs := make([]int64, 0, len(uniqueGroupIDs))
 	for groupID := range uniqueGroupIDs {
 		orderedGroupIDs = append(orderedGroupIDs, groupID)
 	}
 	sort.Slice(orderedGroupIDs, func(i, j int) bool { return orderedGroupIDs[i] < orderedGroupIDs[j] })
-	for _, groupID := range orderedGroupIDs {
-		accounts, err := s.listActiveOAuthAccountsByGroup(ctx, groupID)
-		if err != nil {
-			return UserUsageGroupPoolUsageState{}, err
-		}
-		ids := make(map[int64]struct{}, len(accounts))
-		for _, account := range accounts {
-			if account.ID <= 0 || !strings.EqualFold(strings.TrimSpace(account.Type), "oauth") || !strings.EqualFold(strings.TrimSpace(account.Status), "active") {
-				continue
+	// Each worker owns one result slot at a time. All groups are required
+	// before batching usage, so the first failure cancels outstanding reads.
+	listCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	accountIDsByGroup := make([]map[int64]struct{}, len(orderedGroupIDs))
+	jobs := make(chan int, len(orderedGroupIDs))
+	for i := range orderedGroupIDs {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(poolGroupOpsConcurrency, len(orderedGroupIDs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if listCtx.Err() != nil {
+					return
+				}
+				accounts, err := s.listActiveOAuthAccountsByGroup(listCtx, orderedGroupIDs[i])
+				if err != nil {
+					cancel(err)
+					return
+				}
+				ids := make(map[int64]struct{}, len(accounts))
+				for _, account := range accounts {
+					if account.ID > 0 && strings.EqualFold(strings.TrimSpace(account.Type), "oauth") && strings.EqualFold(strings.TrimSpace(account.Status), "active") {
+						ids[account.ID] = struct{}{}
+					}
+				}
+				accountIDsByGroup[i] = ids
 			}
-			ids[account.ID] = struct{}{}
-			allAccountIDs[account.ID] = struct{}{}
+		}()
+	}
+	wg.Wait()
+	if err := context.Cause(listCtx); err != nil {
+		return UserUsageGroupPoolUsageState{}, err
+	}
+	allAccountIDs := make(map[int64]struct{})
+	for _, ids := range accountIDsByGroup {
+		for id := range ids {
+			allAccountIDs[id] = struct{}{}
 		}
-		accountIDsByGroup[groupID] = ids
 	}
 	if len(allAccountIDs) == 0 {
 		return UserUsageGroupPoolUsageState{Status: "empty", Groups: []UserUsageGroupPoolUsageGroupItem{}}, nil
@@ -2861,8 +2982,8 @@ func (s *sub2apiRelay) ReadGroupOAuthPoolUsage(ctx context.Context, groupIDs []i
 
 	now := time.Now().UTC()
 	result := UserUsageGroupPoolUsageState{Status: "ok", Groups: make([]UserUsageGroupPoolUsageGroupItem, 0, len(orderedGroupIDs))}
-	for _, groupID := range orderedGroupIDs {
-		accountIDs := accountIDsByGroup[groupID]
+	for i, groupID := range orderedGroupIDs {
+		accountIDs := accountIDsByGroup[i]
 		if len(accountIDs) == 0 {
 			continue
 		}
@@ -3162,7 +3283,11 @@ func (s *sub2apiRelay) getAccountRelationshipSnapshot(ctx context.Context, accou
 }
 
 func safeAccountFromSub2API(item sub2apiAccountSummary) Account {
-	account := Account{ID: item.ID, Name: item.Name, Platform: item.Platform, Type: item.Type, Status: item.Status, Schedulable: item.Schedulable, PlanType: item.Credentials.PlanType, GroupRelationships: make([]AccountGroupRelationship, 0, len(item.AccountGroups))}
+	return item.safeAccount(item.Credentials.PlanType)
+}
+
+func (item sub2apiAccountMetadata) safeAccount(planType string) Account {
+	account := Account{ID: item.ID, Name: item.Name, Platform: item.Platform, Type: item.Type, Status: item.Status, Schedulable: item.Schedulable, PlanType: planType, GroupRelationships: make([]AccountGroupRelationship, 0, len(item.AccountGroups))}
 	for _, relationship := range item.AccountGroups {
 		account.GroupRelationships = append(account.GroupRelationships, AccountGroupRelationship{GroupID: relationship.GroupID, Priority: relationship.Priority})
 	}
@@ -3309,6 +3434,15 @@ func (s *sub2apiRelay) AssignSubscriptionForUserWithOperationKey(ctx context.Con
 	return s.assignSubscriptionForUser(ctx, userID, groupID, validityDays, operationKey)
 }
 
+// CreateRepairSubscription must not adopt another writer's concurrent
+// subscription as permission to migrate Keys and cancel the source.
+func (s *sub2apiRelay) CreateRepairSubscription(ctx context.Context, userID, groupID int64, days int, key string) error {
+	if userID <= 0 || groupID <= 0 || days <= 0 || strings.TrimSpace(key) == "" {
+		return fmt.Errorf("invalid repair subscription")
+	}
+	return s.assignSubscription(ctx, userID, subscriptionAssignment{GroupID: groupID, ValidityDays: days, OperationKey: key, Notes: "assigned by ai-efficiency admin", RequireNew: true})
+}
+
 func (s *sub2apiRelay) assignSubscriptionForUser(ctx context.Context, userID, groupID int64, validityDays int, operationKey string) error {
 	if userID <= 0 {
 		return fmt.Errorf("assign subscription: user id is required")
@@ -3427,7 +3561,31 @@ func (s *sub2apiRelay) RemoveSubscriptionForUser(ctx context.Context, userID, gr
 		return fmt.Errorf("remove subscription: %w", err)
 	}
 
-	resp, err := s.doAdminRequest(ctx, http.MethodDelete, fmt.Sprintf("/api/v1/admin/subscriptions/%d", subscription.ID), nil)
+	return s.deleteSubscription(ctx, subscription.ID)
+}
+
+// RemoveReviewedSubscription deletes only the reviewed subscription. A lookup
+// by group alone could pick a new subscription created after confirmation.
+func (s *sub2apiRelay) RemoveReviewedSubscription(ctx context.Context, userID int64, source, target ReviewedSubscription) error {
+	if userID <= 0 || source.ID <= 0 || target.ID <= 0 || source.ID == target.ID || source.GroupID <= 0 || target.GroupID <= 0 || source.GroupID == target.GroupID {
+		return fmt.Errorf("missing reviewed subscription identity")
+	}
+	subs, err := s.ListUserSubscriptions(ctx, userID)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	for _, expected := range []ReviewedSubscription{source, target} {
+		current, ok := ReviewSubscription(subs, userID, expected.GroupID, now)
+		if !ok || current != expected {
+			return fmt.Errorf("reviewed subscription changed")
+		}
+	}
+	return s.deleteSubscription(ctx, source.ID)
+}
+
+func (s *sub2apiRelay) deleteSubscription(ctx context.Context, subscriptionID int64) error {
+	resp, err := s.doAdminRequest(ctx, http.MethodDelete, fmt.Sprintf("/api/v1/admin/subscriptions/%d", subscriptionID), nil)
 	if err != nil {
 		return fmt.Errorf("remove subscription: %w", err)
 	}
@@ -3607,7 +3765,7 @@ func (s *sub2apiRelay) assignSubscription(ctx context.Context, userID int64, ite
 		if readErr != nil {
 			return fmt.Errorf("assign subscription: unexpected status %d", resp.StatusCode)
 		}
-		if isExistingSubscriptionAlreadyAssigned(resp.StatusCode, body) {
+		if !item.RequireNew && isExistingSubscriptionAlreadyAssigned(resp.StatusCode, body) {
 			return nil
 		}
 		return fmt.Errorf("assign subscription: unexpected status %d%s", resp.StatusCode, relayErrorMessageSuffixFromData(body))
@@ -3734,11 +3892,22 @@ func (s *sub2apiRelay) resolveDefaultGroupID(ctx context.Context, platform strin
 }
 
 func (s *sub2apiRelay) loginSessionToken(ctx context.Context, username, password string) (string, *User, error) {
-	return s.loginSessionTokenWithClient(ctx, s.client, username, password)
+	return s.loginSessionTokenWithClient(ctx, s.client, username, password, false)
 }
 
 // loginSessionTokenWithClient logs in over the given client.
-func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *http.Client, username, password string) (string, *User, error) {
+func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *http.Client, username, password string, usageRead bool) (string, *User, error) {
+	statusError := func(status int) error {
+		switch {
+		case status == http.StatusUnauthorized:
+			return ErrInvalidCredentials
+		case usageRead && status == http.StatusForbidden:
+			return ErrUsageForbidden
+		case usageRead && status == http.StatusTooManyRequests:
+			return ErrUsageLoginRateLimited
+		}
+		return nil
+	}
 	if client == nil {
 		client = s.client
 	}
@@ -3758,8 +3927,8 @@ func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *
 	}
 	defer loginResp.Body.Close()
 
-	if loginResp.StatusCode == http.StatusUnauthorized {
-		return "", nil, ErrInvalidCredentials
+	if err := statusError(loginResp.StatusCode); err != nil {
+		return "", nil, err
 	}
 
 	rawBody, err := io.ReadAll(loginResp.Body)
@@ -3797,8 +3966,8 @@ func (s *sub2apiRelay) loginSessionTokenWithClient(ctx context.Context, client *
 	}
 	defer meResp.Body.Close()
 
-	if meResp.StatusCode == http.StatusUnauthorized {
-		return "", nil, ErrInvalidCredentials
+	if err := statusError(meResp.StatusCode); err != nil {
+		return "", nil, err
 	}
 
 	var meResult struct {
@@ -4158,13 +4327,15 @@ func (s *sub2apiRelay) GetBatchUserUsageStats(ctx context.Context, userIDs []int
 
 	out := make(map[int64]TeamUserUsageStats, len(result.Data.Stats))
 	for rawUserID, item := range result.Data.Stats {
-		if item.UserID == 0 {
-			parsedUserID, err := strconv.ParseInt(strings.TrimSpace(rawUserID), 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("relay: batch user usage stats: parse user id %q: %w", rawUserID, err)
-			}
-			item.UserID = parsedUserID
+		id, err := strconv.ParseInt(strings.TrimSpace(rawUserID), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("relay: batch user usage stats: parse user id %q: %w", rawUserID, err)
 		}
+		// Never attribute one account's spend to a different member.
+		if id <= 0 || (item.UserID != 0 && item.UserID != id) {
+			continue
+		}
+		item.UserID = id
 		out[item.UserID] = item
 	}
 	return out, nil
@@ -4176,17 +4347,27 @@ func (s *sub2apiRelay) GetBatchUserUsageStats(ctx context.Context, userIDs []int
 // never sent.
 func (s *sub2apiRelay) GetUserGroupUsage(ctx context.Context, relayUserID int64, params TeamUsageSummaryParams) ([]GroupUsageStat, error) {
 	var payload struct {
-		Groups []GroupUsageStat `json:"groups"`
+		Groups []struct {
+			GroupUsageStat
+			ReportedCost *float64 `json:"actual_cost"`
+		} `json:"groups"`
 	}
 	if err := s.readUserGroupUsage(ctx, relayUserID, UserUsageDashboardParams{
 		StartDate: params.StartDate, EndDate: params.EndDate, Timezone: params.Timezone,
 	}, &payload); err != nil {
 		return nil, err
 	}
-	if payload.Groups == nil {
-		return []GroupUsageStat{}, nil
+	rows := make([]GroupUsageStat, 0, len(payload.Groups))
+	for _, row := range payload.Groups {
+		stat := row.GroupUsageStat
+		if row.ReportedCost == nil {
+			stat.ActualCostMissing = true
+		} else {
+			stat.ActualCost = *row.ReportedCost
+		}
+		rows = append(rows, stat)
 	}
-	return payload.Groups, nil
+	return rows, nil
 }
 
 // readUserGroupUsage centralizes the user scope and window for both the
@@ -4383,6 +4564,25 @@ const usageLoginTimeout = 30 * time.Second
 // UserUsageStatsClientTimeout leaves the per-read context in charge of the deadline.
 const UserUsageStatsClientTimeout = UserUsageStatsTimeout + 10*time.Second
 
+type usageLoginResult struct {
+	token string
+	user  *User
+}
+
+// The snapshot, stats and subscription progress reads may start together.
+// Share only their in-flight login on this provider. Each caller retains its
+// own deadline and identity checks. The last waiter leaving cancels the login.
+func (s *sub2apiRelay) usageLogin(ctx context.Context, login, password string) (string, *User, error) {
+	// Quote each field to keep arbitrary credentials distinct. Neither the
+	// key nor the token is retained after the login finishes.
+	key := sha256.Sum256(fmt.Appendf(nil, "%q:%q", login, password))
+	result, err := s.usageLogins.Do(ctx, string(key[:]), usageLoginTimeout, func(shared context.Context) (usageLoginResult, error) {
+		token, user, err := s.loginSessionTokenWithClient(shared, s.statsClient, login, password, true)
+		return usageLoginResult{token: token, user: user}, err
+	})
+	return result.token, result.user, err
+}
+
 // ReadUserUsageStats reads only the stats projection, on its own budget.
 func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, request UserUsageStatsRequest) (*UserUsageDashboardStats, error) {
 	statsCtx, cancel := context.WithTimeout(ctx, UserUsageStatsTimeout)
@@ -4391,9 +4591,7 @@ func (s *sub2apiRelay) ReadUserUsageStats(ctx context.Context, request UserUsage
 	if client == nil {
 		client = s.client
 	}
-	loginCtx, cancelLogin := context.WithTimeout(statsCtx, usageLoginTimeout)
-	token, user, err := s.loginSessionTokenWithClient(loginCtx, client, request.Login, request.Password)
-	cancelLogin()
+	token, user, err := s.usageLogin(statsCtx, request.Login, request.Password)
 	if err != nil {
 		return nil, fmt.Errorf("relay: login for usage stats: %w", err)
 	}
@@ -4443,7 +4641,7 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 	if request.Branches.Usage {
 		var authenticatedUser *User
 		var err error
-		token, authenticatedUser, err = s.loginSessionToken(originCtx, request.Login, request.Password)
+		token, authenticatedUser, err = s.usageLogin(originCtx, request.Login, request.Password)
 		if err != nil {
 			return nil, fmt.Errorf("relay: login for usage origin: %w", err)
 		}
@@ -4554,34 +4752,50 @@ func (s *sub2apiRelay) ReadUserUsageOrigin(ctx context.Context, request UserUsag
 		if !request.SkipStats && statsErr != nil {
 			sectionErrs["stats"] = statsErr
 		}
+		// An explicit [] is a successful empty range. A missing array is not.
+		if trendErr == nil && (trend == nil || trend.Trend == nil) {
+			trendErr = errors.New("relay: missing usage trend")
+		}
+		if modelsErr == nil && (models == nil || models.Models == nil) {
+			modelsErr = errors.New("relay: missing usage models")
+		}
 		if trendErr != nil {
 			sectionErrs["trend"] = trendErr
+			trend = &userUsageTrendEnvelope{Trend: []UserUsageTrendPoint{}}
 		}
 		if modelsErr != nil {
 			sectionErrs["models"] = modelsErr
+			models = &userUsageModelsEnvelope{Models: []UserUsageModelStat{}}
 		}
 		if len(sectionErrs) > 0 {
 			result.SectionErrors = sectionErrs
 		}
-		if trendErr != nil && modelsErr != nil {
-			result.UsageErr = firstError(trendErr, modelsErr)
+		// Never mask denied access or cancellation behind a partial response
+		// or an unrelated transient error from another branch.
+		for _, err := range []error{trendErr, modelsErr, statsErr} {
+			if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUsageForbidden) || errors.Is(err, context.Canceled) {
+				result.UsageErr = err
+				break
+			}
+		}
+		if result.UsageErr == nil && ctx.Err() != nil {
+			result.UsageErr = ctx.Err()
+		}
+		if result.UsageErr == nil && trendErr != nil && modelsErr != nil {
+			result.UsageErr = trendErr
 		}
 		if result.UsageErr == nil {
-			if trend == nil || models == nil {
-				result.UsageErr = fmt.Errorf("relay: usage origin returned an incomplete generation")
-			} else {
-				result.Usage = &UserUsageDashboardResponse{
-					Configured: true,
-					Range: UserUsageDashboardRange{
-						StartDate:   firstNonEmpty(trend.StartDate, request.Params.StartDate),
-						EndDate:     firstNonEmpty(trend.EndDate, request.Params.EndDate),
-						Granularity: firstNonEmpty(trend.Granularity, request.Params.Granularity, "day"),
-						Timezone:    strings.TrimSpace(request.Params.Timezone),
-					},
-					Stats:  stats,
-					Trend:  trend.Trend,
-					Models: models.Models,
-				}
+			result.Usage = &UserUsageDashboardResponse{
+				Configured: true,
+				Range: UserUsageDashboardRange{
+					StartDate:   firstNonEmpty(trend.StartDate, request.Params.StartDate),
+					EndDate:     firstNonEmpty(trend.EndDate, request.Params.EndDate),
+					Granularity: firstNonEmpty(trend.Granularity, request.Params.Granularity, "day"),
+					Timezone:    strings.TrimSpace(request.Params.Timezone),
+				},
+				Stats:  stats,
+				Trend:  trend.Trend,
+				Models: models.Models,
 			}
 		}
 	}

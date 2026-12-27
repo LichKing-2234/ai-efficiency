@@ -13,6 +13,7 @@ const props = withDefaults(defineProps<{
   data: UserUsageModelStat[]
   kiroData?: UserUsageKiroModel[]
   loading: boolean
+  unavailable?: boolean
   kiroLoading?: boolean
   kiroAvailable?: boolean
   hideCost?: boolean
@@ -55,6 +56,9 @@ const chartOptions = { responsive: true, maintainAspectRatio: false, plugins: { 
     </div>
     <div v-if="activeLoading" class="flex h-72 items-center justify-center text-sm text-gray-500">
       {{ t('usageDashboard.loadingModels') }}
+    </div>
+    <div v-else-if="!creditsMode && props.unavailable" class="flex h-72 items-center justify-center text-sm text-gray-500">
+      {{ t('usageDashboard.modelUnavailable') }}
     </div>
     <div v-else-if="noData" class="flex h-72 items-center justify-center text-sm text-gray-500">
       {{ creditsMode && !props.kiroAvailable ? t('usageDashboard.kiroCreditsNoKey') : t('usageDashboard.noModelData') }}

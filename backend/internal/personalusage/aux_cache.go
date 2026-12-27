@@ -145,17 +145,15 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 			return auxFlightResult[T]{envelope: stale}, nil
 		}
 		value, loadErr := load(flightCtx)
-		// A slow refresh may cross the hard stale deadline.
-		now = c.now()
 		if loadErr != nil {
 			c.record("error")
-			if hasStale && c.usable(stale, now) && !errors.Is(loadErr, context.Canceled) &&
-				!errors.Is(loadErr, ErrConfiguration) && usageAccessError(loadErr) == nil {
+			if hasStale && c.usable(stale, c.now()) && canServeStale(flightCtx, loadErr) {
 				c.record("stale")
 				return auxFlightResult[T]{envelope: stale, stale: true}, nil
 			}
 			return auxFlightResult[T]{}, loadErr
 		}
+		now = c.now()
 		c.record("refresh")
 		envelope := &auxValueEnvelope[T]{
 			SchemaVersion: auxCacheSchemaVersion,

@@ -161,6 +161,104 @@ suspension, transfer, and manager management. The admin console page follows the
 directory offboarding interaction: search, card list, typed confirmation for
 transfer and suspend, and an audit drawer.
 
+### Session changes in the usage center
+
+Department access, account cards, key counts and open dialogs belong to the
+current browser session. A replacement clears the previous view and repeats
+access discovery. Logout or expiry clears it without loading a new list.
+A local token rotation keeps the same session. When another tab changes the
+stored credentials, the team route reloads through the identity guard.
+The overview and its children share the identity check. A storage event,
+window focus, an action or a response can expose a mismatch. The first such
+check invalidates the team view. A closed or invalidated dialog dismisses
+only its own confirmation. An abandoned write is never replayed. Its late
+result cannot display a message or trigger further reads.
+
+The usage center owns the current representative scope. Direct entry
+as a manager reuses its initial authorized list once. Returning to the team
+route from a sibling page rechecks the current scope before mounting the
+account section. A pending or failed lookup does not redirect the user.
+Both the team and owner-account visibility reads belong to the active
+usage-center session. An explicit representative rejection on the overview,
+credits or representative creation endpoint removes overview and creation controls,
+including an open creation dialog. It does not revoke account membership.
+An unknown scope or transient error cannot prove that access is absent.
+A confirmed non-representative without any remaining accounts returns to
+Pool Overview. Direct re-entry checks for a fresh grant.
+
+Membership belongs to the account even when its dialog has closed or a newer
+list is pending. A denied detail read, explicit membership rejection
+(`403 you do not manage this team account`), or unavailable account
+(`404 team account not found`) removes that card and its actions unless
+superseded by newer authorization. An action-specific rejection or missing
+key does not withdraw the account. A successful transfer by the current owner
+to someone else removes the former owner's card before the list refresh.
+The mounted section accepts that receipt for the submitting session even
+if an ownership change closed the dialog and membership verification failed.
+A later read confirming the former owner as a manager under a different
+owner can restore membership. Ownership order is independent of the
+viewer. Each change invalidates in-flight lists and details showing the
+previous owner, including background counts. They cannot restore that
+owner or count after further changes or a failed membership check.
+A member list or detail requested after that observation can confirm
+a transfer back. The earlier receipt cannot revoke that new ownership.
+Without an intervening change, an original-owner snapshot taken before
+the transfer result cannot override success, even if a delayed list
+started its count read after submission. A closed dialog cannot show a
+success message or trigger a follow-up refresh.
+
+The transfer endpoint's explicit 409 `account ownership changed, reload and retry`
+retires the old owner actions and triggers a fresh membership check. It
+does not prove a successful transfer or loss of all membership. Other
+conflicts and transient failures leave the current dialog available for retry.
+Self-transfer and transfers on another owner's behalf require a fresh list.
+A transient refresh failure keeps only still-authorized cards. An explicit
+owner-only rejection closes the old ownership controls and refreshes the
+card without removing manager access. This rejection invalidates pending
+reads of the former owner immediately, including when it comes from a
+user search and the next owner is still unknown.
+Only active accounts belong on the member page, including when the viewer
+is an administrator. Administrator
+console access to inactive details is unchanged. An active detail proves
+membership when the viewer matches the owner or a listed manager. Otherwise
+the member page checks the complete member list, regardless of the cached
+profile role or session renewal. Success on a separate action does not
+establish membership.
+A missing manager profile alone does not revoke it. While the identity
+lookup is pending or unavailable, a background count can fill the exact
+row authorized by the list without granting access or filling a dialog.
+Opening details without a known identity requires member verification.
+An explicit change of owner immediately retires the former owner's
+controls and confirmations, even if the membership check then fails.
+
+A successful member check covers the complete active account list. It
+reconciles all cards, including omissions, against newer per-account facts.
+Concurrent details may share a check started after them. Verification does
+not recursively trigger count reads. A temporary failure is not an empty
+list.
+
+Lists, background counts and open details share per-account request order.
+A denial withdraws the card immediately at the denying request's position
+in that order. A later successful list may restore membership, even when
+already in flight. A failed list cannot restore it. A newer active detail
+that proves membership can also restore a withdrawn card and its count
+without reopening the old dialog. Navigation waits for these still-relevant
+reads or a submitted creation before concluding that the last account is
+gone. Creation requires representative access at dispatch.
+A successful creation establishes ownership for the initiating session
+even if representative access has since ended. The initial owner returned
+by creation enters the same ordering as owners from lists and details.
+Creation cannot reopen dismissed controls or override newer membership
+evidence for the same account.
+An earlier list cannot remove the new card, replace newer ownership or
+reinstate lost access. Closing a detail dialog only stops dialog updates.
+Its current response can still update the card owner and key count,
+including when a reopened dialog has already reported a transient error.
+A change of owner or status invalidates affected dialogs. A later explicit
+detail failure remains visible until a newer successful read. Background
+count failures cannot mask usable details. Transient failures do not count as
+authorization evidence.
+
 ## Boundaries
 
 - One team account per department.

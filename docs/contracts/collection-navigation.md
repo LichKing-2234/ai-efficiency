@@ -170,7 +170,8 @@ explicit action rather than nested automatic infinite scroll.
 | Admin Department Picker, Directory run history | Embedded indexed | Local; fixed 20 |
 | Relay target-user and Account searches | Embedded indexed | Per target; fixed 20 |
 | Relay managed mappings | Embedded indexed | Page-local; fixed 10 |
-| Team Usage member ranking | Snapshot cursor | True rank range and total |
+| Representative Team Usage member ranking | Snapshot cursor | True rank range and total |
+| Pool usage ranking | Indexed, client-side | 20 rows per page, exact filtered total, full-pool rank retained while searching |
 | Team Usage organization tree | Branch incremental | Per parent |
 | Admin Users child departments | Branch incremental | Per parent; fixed 25 |
 

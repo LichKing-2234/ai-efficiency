@@ -179,6 +179,7 @@ ai-efficiency/
 - `start` 可提前对照独立的旧发布原件 `previous_release`。正式订单必须提供该原件的目标、旧提交、平台子镜像和原件摘要，并固定注解、调度和安全投影，用 `admission` 核验已有授权的服务端预演回执。跨平台时须核同一构建和 OCI 索引下的目标与验收子摘要，分别用于目标探针和验收实例。预演不能证明实拉和就绪，异平台验收不能证明目标平台业务已验证。
 - 续领停下的只读步骤须有独立核准，核对冻结订单、停点、接替实例及逐步证明。未知结果和写入不重放。离线回归运行 `python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v`。使用仓库外的私有目录存放脱敏输入和收据，不对真实集群运行测试。
 - 交付工具自身的[软件质量检查 v1](deploy/ae-assurance-v1.md)使用 `deploy/ae-delivery assure`。保留独立审定的工具和判据摘要。CI 只运行确定性合成场景和反例，真实双审另核原件。工具检查不覆盖新业务。`assure --application` 另核本单候选、冻结业务套件、合并前 v1 记录和独立双审，不签发订单回执。
+- AE 平台统一从最新 `origin/main` 发布。先合 PR 并确认该次 main 推送的四项 CI 通过，按原目标核对线上提交已包含在待发提交历史中。若历史分叉，先用保留线上原提交的 PR 合回并处理冲突。禁止从功能、修复或旧发布分支打平台标签、运行旧发版流程或晋级其镜像。手动发布选择 `main`，标签与构建均固定到该提交。若 main 前进，重新核验新提交并使用新标签，禁止移动已有标签。
 - Platform releases use `v*` tags and cover backend, frontend, deploy assets, GHCR image publishing, and Helm rollout inputs.
 - CLI releases use `ae-cli/v*` tags and publish only `ae-cli` artifacts.
 - Do not create a platform `v*` tag for CLI-only changes.

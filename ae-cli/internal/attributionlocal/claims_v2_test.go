@@ -612,7 +612,7 @@ func TestScanCodexV2ClaimsUsesHTTPClientRequestIdentityAndTurn(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)`); err != nil {
 		t.Fatal(err)
 	}
-	observed := time.Date(2026, 8, 11, 12, 0, 2, 0, time.UTC)
+	observed := v2TestArtifactTime.Add(2 * time.Second)
 	body := `session_loop{thread_id=thread-real}:turn{thread.id=thread-real turn.id=turn-real}:model_client.stream_responses_api{api.path="responses"}: Request completed method=POST url=https://relay.example.com/responses status=200 OK headers={"x-client-request-id":"request-real","x-request-id":"wrong-request","x-kong-request-id":"wrong-kong"}`
 	if _, err := db.Exec(`INSERT INTO logs(id, ts, ts_nanos, thread_id, target, feedback_log_body) VALUES(1, ?, ?, ?, ?, ?)`, observed.Unix(), observed.Nanosecond(), nil, codexResponsesHTTPClientTarget, body); err != nil {
 		t.Fatal(err)
@@ -1485,7 +1485,8 @@ func writeV2JSONL(t *testing.T, path string, rows ...map[string]any) {
 	}
 }
 
-var v2TestArtifactTime = time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+// Home scans apply a rolling retention window to both SQLite and JSONL evidence.
+var v2TestArtifactTime = time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour)
 
 type v2JSONLTurn struct {
 	file     string

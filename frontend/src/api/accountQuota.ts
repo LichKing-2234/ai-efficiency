@@ -121,8 +121,8 @@ export interface StartAccountQuotaSweepInput {
   include_auto_reset?: boolean
 }
 
-export function listAccountQuotas(params: AccountQuotaListParams) {
-  return client.get<ApiResponse<AccountQuotaPage>>('/admin/account-quotas', { params })
+export function listAccountQuotas(params: AccountQuotaListParams, signal?: AbortSignal) {
+  return client.get<ApiResponse<AccountQuotaPage>>('/admin/account-quotas', { params, ...(signal && { signal }) })
 }
 
 export function startAccountQuotaSweep(data: StartAccountQuotaSweepInput) {

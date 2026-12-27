@@ -143,8 +143,8 @@ type GroupAccount struct {
 	Type               string      `json:"type"`
 	Status             string      `json:"status"`
 	Schedulable        bool        `json:"schedulable"`
-	Concurrency        int         `json:"concurrency"`
-	CurrentConcurrency int         `json:"current_concurrency"`
+	Concurrency        *int        `json:"concurrency"`
+	CurrentConcurrency *int        `json:"current_concurrency"`
 	ProxyID            *int64      `json:"proxy_id"`
 	Proxy              *GroupProxy `json:"proxy"`
 }
@@ -165,7 +165,7 @@ type AccountConcurrencyMembership struct {
 type AccountCapacity struct {
 	AccountID          int64 `json:"account_id"`
 	Concurrency        int   `json:"concurrency"`
-	CurrentConcurrency int   `json:"current_concurrency"`
+	CurrentConcurrency *int  `json:"current_concurrency"`
 }
 
 const (
@@ -255,6 +255,7 @@ type UserSubscription struct {
 	UserID          int64     `json:"user_id"`
 	GroupID         int64     `json:"group_id"`
 	Status          string    `json:"status"`
+	StartsAt        time.Time `json:"-"`
 	ExpiresAt       time.Time `json:"expires_at"`
 	DailyUsageUSD   float64   `json:"daily_usage_usd"`
 	WeeklyUsageUSD  float64   `json:"weekly_usage_usd"`
@@ -271,6 +272,32 @@ type UserSubscription struct {
 	WeeklyWindowStart   *time.Time `json:"weekly_window_start,omitempty"`
 	MonthlyWindowStart  *time.Time `json:"monthly_window_start,omitempty"`
 	Group               *Group     `json:"group,omitempty"`
+}
+
+// Include exact subscription IDs and expiry, never volatile usage counters or
+// API key secrets. A renewal or a replacement at the same group invalidates review.
+type ReviewedSubscription struct {
+	ID, GroupID int64
+	Expiry      string
+}
+
+// ReviewSubscription distinguishes missing subscriptions (zero ID) from unsafe data.
+func ReviewSubscription(subs []UserSubscription, uid, gid int64, now time.Time) (ReviewedSubscription, bool) {
+	var fact ReviewedSubscription
+	for _, sub := range subs {
+		group := sub.GroupID
+		if group == 0 && sub.Group != nil {
+			group = sub.Group.ID
+		}
+		if group != gid {
+			continue
+		}
+		if fact.ID != 0 || sub.ID <= 0 || sub.UserID != uid || !strings.EqualFold(sub.Status, "active") || (!sub.ExpiresAt.IsZero() && !sub.ExpiresAt.After(now)) {
+			return ReviewedSubscription{}, false
+		}
+		fact = ReviewedSubscription{sub.ID, gid, sub.ExpiresAt.UTC().Format(time.RFC3339Nano)}
+	}
+	return fact, true
 }
 
 // UserRelationship is one provider-directory identity with the complete
@@ -634,6 +661,8 @@ type GroupUsageStat struct {
 	TotalTokens int64   `json:"total_tokens"`
 	Cost        float64 `json:"cost"`
 	ActualCost  float64 `json:"actual_cost"`
+	// Missing actual_cost cannot establish a zero in a scoped sum.
+	ActualCostMissing bool `json:"-"`
 }
 
 type TeamUsageSummaryParams struct {

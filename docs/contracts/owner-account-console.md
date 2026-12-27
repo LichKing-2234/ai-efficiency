@@ -140,8 +140,8 @@ the score is group-scoped, the page labels it as the group health score and says
 it includes the whole group's TTFT and infrastructure.
 
 The same subset is attached to each managed pool row in
-`/user/usage/group-pool-usage` as `group_ops`, so the OAuth pool tooltip shows the
-identical number.
+`/user/usage/group-pool-usage` as `group_ops`. The OAuth pool tooltip displays
+the group's upstream error rate and TTFT p99 and omits the health score.
 
 ## Staging owner impersonation
 
@@ -160,6 +160,12 @@ existing impersonation side slot before replacing the session; the shared banner
 restores it. This is a testing session, not a preview mode: the impersonated
 session has the target user's ordinary permissions. Do not enable the flag in
 production.
+
+The quota display includes `reset_credits_unknown` for missing or
+incomplete expiry details. The console counts proven live expiries, displays
+an unknown value when none can be verified from incomplete facts, and retires
+expired entries while the page stays open. This flag carries no authorization
+and does not enter the stored mutation evidence.
 
 ## Mutation gates
 

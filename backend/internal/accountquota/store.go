@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/ai-efficiency/backend/ent"
@@ -226,19 +227,12 @@ func observationFromRow(row *ent.AccountQuotaObservation) Observation {
 	observation := Observation{
 		SweepID:      row.SweepID,
 		ObservedAt:   row.ObservedAt.UTC(),
-		Windows:      make([]QuotaWindow, 0, len(row.Windows)),
+		Windows:      quotaWindowsFromMaps(row.Windows),
 		Credits:      creditsFromMap(row.Credits),
 		ResetCredits: resetCreditsFromMap(row.ResetCreditSnapshot),
 	}
 	if row.PlanType != nil {
 		observation.PlanType = *row.PlanType
-	}
-	for _, window := range row.Windows {
-		observation.Windows = append(observation.Windows, QuotaWindow{
-			UsedPercent:   floatFromMap(window["used_percent"]),
-			WindowSeconds: int64FromMap(window["window_seconds"]),
-			ResetsAt:      stringFromMap(window["resets_at"]),
-		})
 	}
 	return observation
 }
@@ -299,22 +293,32 @@ func observationFromMap(raw map[string]any) *Observation {
 	if err != nil {
 		return nil
 	}
-	observation := &Observation{
+	return &Observation{
 		SweepID:      int(int64FromMap(raw["sweep_id"])),
 		ObservedAt:   observedAt.UTC(),
 		PlanType:     stringFromAny(raw["plan_type"]),
-		Windows:      make([]QuotaWindow, 0),
+		Windows:      quotaWindowsFromMaps(listOfMaps(raw["windows"])),
 		Credits:      creditsFromMap(mapFromAny(raw["credits"])),
 		ResetCredits: resetCreditsFromMap(mapFromAny(raw["reset_credits"])),
 	}
-	for _, window := range listOfMaps(raw["windows"]) {
-		observation.Windows = append(observation.Windows, QuotaWindow{
-			UsedPercent:   floatFromMap(window["used_percent"]),
-			WindowSeconds: int64FromMap(window["window_seconds"]),
-			ResetsAt:      stringFromMap(window["resets_at"]),
+}
+
+// Stored rows and sweep history can both contain partial upstream readings.
+// Only explicit zero usage supports displaying the entire window as available.
+func quotaWindowsFromMaps(rows []map[string]any) []QuotaWindow {
+	windows := make([]QuotaWindow, 0, len(rows))
+	for _, row := range rows {
+		used, ok := quotaNumber(row["used_percent"])
+		if !ok {
+			continue
+		}
+		windows = append(windows, QuotaWindow{
+			UsedPercent:   used,
+			WindowSeconds: int64FromMap(row["window_seconds"]),
+			ResetsAt:      stringFromMap(row["resets_at"]),
 		})
 	}
-	return observation
+	return windows
 }
 
 func creditsToMap(credits *Credits) map[string]any {
@@ -353,10 +357,11 @@ func resetCreditsToMap(credits *ResetCredits) map[string]any {
 }
 
 func resetCreditsFromMap(entry map[string]any) *ResetCredits {
-	if entry == nil {
+	available, ok := quotaNumber(entry["available"])
+	if !ok || available >= math.MaxInt || math.Trunc(available) != available {
 		return nil
 	}
-	credits := &ResetCredits{Available: int(int64FromMap(entry["available"])), ExpiresAt: make([]string, 0)}
+	credits := &ResetCredits{Available: int(available), ExpiresAt: make([]string, 0)}
 	for _, value := range listOfStrings(entry["expires_at"]) {
 		credits.ExpiresAt = append(credits.ExpiresAt, value)
 	}
@@ -418,21 +423,27 @@ func boolFromMap(value any) bool {
 	return flag
 }
 
-func floatFromMap(value any) float64 {
+func quotaNumber(value any) (float64, bool) {
+	var n float64
 	switch number := value.(type) {
 	case float64:
-		return number
+		n = number
 	case float32:
-		return float64(number)
+		n = float64(number)
 	case int:
-		return float64(number)
+		n = float64(number)
 	case int64:
-		return float64(number)
+		n = float64(number)
 	case json.Number:
-		parsed, _ := number.Float64()
-		return parsed
+		parsed, err := number.Float64()
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	default:
+		return 0, false
 	}
-	return 0
+	return n, n >= 0 && !math.IsInf(n, 0)
 }
 
 func int64FromMap(value any) int64 {

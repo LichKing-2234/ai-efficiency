@@ -183,6 +183,7 @@ type OrganizationDepartment struct {
 	AggregateMemberCount int     `json:"aggregate_member_count"`
 	ConnectedMemberCount int     `json:"connected_member_count"`
 	RangeActualCost      float64 `json:"range_actual_cost"`
+	RangeCostUnavailable bool    `json:"range_cost_unavailable,omitempty"`
 	RangeTotalTokens     *int64  `json:"range_total_tokens,omitempty"`
 }
 
@@ -322,6 +323,7 @@ type OverviewMember struct {
 	DepartmentDisplayPath     string   `json:"department_display_path"`
 	RelayUserID               *int     `json:"relay_user_id,omitempty"`
 	RangeActualCost           float64  `json:"range_actual_cost"`
+	RangeCostUnavailable      bool     `json:"range_cost_unavailable,omitempty"`
 	TodayActualCost           float64  `json:"today_actual_cost"`
 	TotalActualCost           float64  `json:"total_actual_cost"`
 	TotalTokens               *int64   `json:"total_tokens,omitempty"`

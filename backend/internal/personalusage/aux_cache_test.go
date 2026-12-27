@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/ai-efficiency/backend/internal/relay"
 )
 
 type auxTestValue struct {
@@ -70,6 +72,26 @@ func TestAuxCacheServesStaleValueWhenRefreshFails(t *testing.T) {
 	}
 	if stale.CacheStatus != "stale" || stale.Value.Label != "complete" {
 		t.Fatalf("stale = %+v, want the complete stale generation", stale)
+	}
+}
+
+func TestAuxCacheRejectsStaleOnAuthoritativeErrors(t *testing.T) {
+	now := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	cache := newTestAuxCache(t, newFakeUsageStore(clock), clock)
+	ctx := context.Background()
+	if _, err := cache.GetOrLoad(ctx, "key", func(context.Context) (auxTestValue, error) {
+		return auxTestValue{Label: "complete"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	for _, failure := range []error{relay.ErrInvalidCredentials, relay.ErrUsageForbidden, relay.ErrExtraVerificationRequired, relay.ErrUsageOriginIdentityMismatch, ErrConfiguration, context.Canceled} {
+		if _, err := cache.GetOrLoad(ctx, "key", func(context.Context) (auxTestValue, error) {
+			return auxTestValue{}, failure
+		}); !errors.Is(err, failure) {
+			t.Errorf("want %v, got %v", failure, err)
+		}
 	}
 }
 

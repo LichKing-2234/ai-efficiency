@@ -158,7 +158,21 @@ describe('AccountQuotaPanel', () => {
     vi.restoreAllMocks()
   })
 
+  it('uses newer Relay credit facts and retires expired quota windows', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-01-08T01:00:00Z'))
+    resolvePage(makePage([makeItem({ account: { id: 11 }, observation: fullObservation(),
+      snapshot: { ...cachedSnapshot(), usage_updated_at: '2026-01-08T00:59:00Z' } })]))
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect.soft(wrapper.get('[data-testid="quota-window-7d-11"]').text()).toContain('—')
+    expect.soft(wrapper.get('[data-testid="quota-reset-credits-11"]').text()).toBe('0')
+    wrapper.unmount()
+  })
+
   it('renders observation windows, credits and reset credits, and falls back to the snapshot', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-01-02T03:05:00Z'))
     resolvePage(makePage([
       makeItem({ account: { id: 11, name: 'Account Alpha' }, observation: fullObservation() }),
       makeItem({

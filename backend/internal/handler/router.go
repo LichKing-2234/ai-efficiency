@@ -64,6 +64,10 @@ type RouterOptions struct {
 	// documentation can be edited without a release.
 	GuidesConfig       config.GuidesConfig
 	OpsMonitoringCache *opsmonitoring.Cache
+	// RelayPlanningCache caches reconstructible Relay provider facts for the
+	// planning tree workbench. It is optional in tests that exercise other
+	// routes; production always supplies it.
+	RelayPlanningCache *relayplanning.Cache
 	// OwnerAccounts is the owner-account console service. It is required in
 	// production and may be nil in tests that do not exercise those routes.
 	OwnerAccounts *owneraccount.Service
@@ -340,7 +344,11 @@ func setupRouter(
 	if providerHandler != nil {
 		adminUsersHandler = NewAdminUsersHandler(entClient, encryptionKey, providerHandler)
 		adminUsersHandler.logger = providerHandler.logger
-		relayPlanningHandler = NewRelayPlanningHandler(relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader))
+		relayPlanningService := relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader)
+		if options.RelayPlanningCache != nil {
+			relayPlanningService = relayPlanningService.WithCache(options.RelayPlanningCache)
+		}
+		relayPlanningHandler = NewRelayPlanningHandler(relayPlanningService)
 		opsMonitoringHandler = NewOpsMonitoringHandler(opsmonitoring.NewService(providerHandler, options.OpsMonitoringCache))
 		quotaResetService := quotareset.NewService(
 			entClient,
@@ -556,6 +564,10 @@ func setupRouter(
 			userGroup.GET("/owner-accounts/operations/:operation_id", ownerAccountsHandler.Operation)
 			userGroup.GET("/owner-accounts/:id/operations", ownerAccountsHandler.ListOperations)
 		}
+		pools := &poolUsageHandler{service: teamusage.NewPoolOverview(teamUsageService)}
+		userGroup.GET("/pool-usage/pools", pools.options)
+		userGroup.GET("/pool-usage/ranking", pools.ranking)
+		userGroup.GET("/pool-usage/trend", pools.trend)
 		userGroup.GET("/team-usage/scope", teamUsageHandler.Scope)
 		userGroup.GET("/team-usage/subjects", teamUsageHandler.Subjects)
 		userGroup.GET("/team-usage/subjects/:user_id/usage/dashboard", teamUsageHandler.SubjectDashboard)
@@ -659,11 +671,14 @@ func setupRouter(
 			relayPlanningGroup.POST("/preview", relayPlanningHandler.Preview)
 			relayPlanningGroup.POST("/execute", relayPlanningHandler.Execute)
 			relayPlanningGroup.GET("/mappings", relayPlanningHandler.ListMappings)
+			relayPlanningGroup.GET("/week-usage", relayPlanningHandler.WeekUsage)
 			relayPlanningGroup.GET("/legacy-migration/audit", relayPlanningHandler.AuditLegacyMigration)
 			relayPlanningGroup.POST("/legacy-migration/apply", relayPlanningHandler.ApplyLegacyMigration)
 			relayPlanningGroup.GET("/operations/:operation_id", relayPlanningHandler.GetOperation)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/preview", relayPlanningHandler.PreviewRecovery)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/confirm", relayPlanningHandler.ConfirmRecovery)
+			relayPlanningGroup.POST("/mappings/:id/repair/preview", relayPlanningHandler.PreviewMappingRepair)
+			relayPlanningGroup.POST("/mappings/:id/repair/execute", relayPlanningHandler.ExecuteMappingRepair)
 			relayPlanningGroup.POST("/mappings/:id/renewal/preview", relayPlanningHandler.PreviewMappingRenewal)
 			relayPlanningGroup.POST("/mappings/:id/renewal/execute", relayPlanningHandler.ExecuteMappingRenewal)
 			relayPlanningGroup.PUT("/mappings/:id/rebind", relayPlanningHandler.Rebind)

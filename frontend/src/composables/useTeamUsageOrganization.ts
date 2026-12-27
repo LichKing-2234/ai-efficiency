@@ -17,22 +17,26 @@ function memberKey(member: TeamOverviewMember) {
     : `directory:${member.directory_member_external_id || member.email}`
 }
 
-export function useTeamUsageOrganization(onError?: (error: unknown) => void) {
+export function useTeamUsageOrganization(onError?: (error: unknown) => void, owner?: () => boolean) {
+  const current = owner ?? (() => true)
   const browser = useOrganizationBranches<
     TeamUsageOverviewParams,
     TeamUsageOrganizationDepartment,
     TeamOverviewMember
   >({
-    onError,
+    onError: error => { if (current()) onError?.(error) },
     async load(params, request) {
-      const response = await getTeamUsageOrganization({
+      if (!current()) throw new Error('Team session changed')
+      const query = {
         ...params,
         parent_department_external_id: request.parentID ?? undefined,
         department_limit: 25,
         member_limit: 50,
         department_cursor: request.departmentCursor,
         member_cursor: request.memberCursor,
-      })
+      }
+      const response = owner ? await getTeamUsageOrganization(query, owner) : await getTeamUsageOrganization(query)
+      if (!current()) throw new Error('Team session changed')
       const data = response.data.data
       if (data == null) throw new Error('organization response is empty')
       return {

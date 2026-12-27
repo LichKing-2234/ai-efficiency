@@ -23,9 +23,12 @@ a broader custom theme until a product requirement justifies one.
 
 ## Component Rules
 
-- Components and their CSS are imported automatically on demand through the
-  Vite resolvers. Never register the complete Element Plus library or import its
-  complete stylesheet.
+- Vite resolvers import template components and their CSS on demand. When
+  importing `ElMessage` or `ElMessageBox` explicitly in JavaScript, include
+  the corresponding component styles in the same lazy feature. A direct
+  visit must render prompts and messages correctly even before any other
+  page has loaded. Never register the complete Element Plus library or
+  import its complete stylesheet.
 - Supply Element Plus locale configuration through the shared
   `ElementPlusLocaleProvider` at the public and authenticated route-shell
   boundaries. Keeping the provider route-local preserves the initial-shell

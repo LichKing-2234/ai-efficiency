@@ -666,7 +666,7 @@ func (s *Service) Batch(ctx context.Context, users []UserRef, params Params) Tea
 		defer cancel()
 	}
 
-	cacheKey := teamCacheKey(row, refs, window)
+	cacheKey := teamCacheKey(row, refs, window, params.Granularity)
 	if cached, ok := s.loadTeam(cacheKey, now); ok {
 		return cached
 	}
@@ -848,14 +848,17 @@ func normalizeRefs(users []UserRef) []UserRef {
 	return refs
 }
 
-func teamCacheKey(row *ent.RelayProvider, refs []UserRef, window window) string {
+func teamCacheKey(row *ent.RelayProvider, refs []UserRef, window window, granularity string) string {
 	ids := make([]string, 0, len(refs))
 	for _, ref := range refs {
-		ids = append(ids, strconv.FormatInt(ref.RelayUserID, 10))
+		ids = append(ids, strconv.Itoa(ref.UserID)+"/"+strconv.FormatInt(ref.RelayUserID, 10))
 	}
-	return fmt.Sprintf("%d:%d:team:%s:%s:%s:%s",
+	// Peer totals use daily data. A representative viewing the same
+	// roster and dates may require hourly buckets or different local IDs.
+	return fmt.Sprintf("%d:%d:team:%s:%s:%s:%s:%s",
 		row.ID,
 		row.ConfigurationVersion,
+		granularity,
 		strings.Join(ids, ","),
 		window.start.Format(time.RFC3339),
 		window.endExclusive.Format(time.RFC3339),
