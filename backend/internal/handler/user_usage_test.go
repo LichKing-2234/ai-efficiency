@@ -31,6 +31,7 @@ func (f userUsageResolverFunc) Resolve(ctx context.Context, providerID int) (rel
 type userUsageRelayStub struct {
 	relay.Provider
 
+	beforeOrigin  func(context.Context)
 	mu            sync.Mutex
 	requests      []relay.UserUsageOriginRequest
 	response      *relay.UserUsageDashboardResponse
@@ -47,7 +48,10 @@ type userUsageRelayStub struct {
 	allReads      int
 }
 
-func (s *userUsageRelayStub) ReadUserUsageOrigin(_ context.Context, request relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error) {
+func (s *userUsageRelayStub) ReadUserUsageOrigin(ctx context.Context, request relay.UserUsageOriginRequest) (*relay.UserUsageOriginResult, error) {
+	if s.beforeOrigin != nil {
+		s.beforeOrigin(ctx)
+	}
 	s.mu.Lock()
 	s.requests = append(s.requests, request)
 	topErr := s.topErr
@@ -406,6 +410,40 @@ func TestUserUsageDashboardRelayRejections(t *testing.T) {
 				t.Fatalf("status = %d, want %d", recorder.Code, tc.status)
 			}
 		})
+	}
+}
+
+func TestUserUsageDashboardCallerCanceledDuringRefresh(t *testing.T) {
+	fixture := newUserUsageHTTPFixture(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopped := make(chan struct{})
+	fixture.stub.beforeOrigin = func(shared context.Context) {
+		cancel()
+		<-shared.Done()
+		close(stopped)
+	}
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/user/usage/dashboard?include_group_quotas=false", nil)
+	req.Header.Set("Authorization", "Bearer "+fixture.env.token)
+	rec := httptest.NewRecorder()
+	fixture.router.ServeHTTP(rec, req)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("last caller left but shared refresh did not stop")
+	}
+	if rec.Code != 499 || rec.Body.Len() != 0 {
+		t.Fatalf("abandoned dashboard read returned %d with %d bytes, want empty 499", rec.Code, rec.Body.Len())
+	}
+}
+
+func TestUserUsageDashboardUpstreamCanceledWithActiveCaller(t *testing.T) {
+	fixture := newUserUsageHTTPFixture(t, true)
+	fixture.stub.setErrors(context.Canceled, nil, nil)
+	rec := fixture.get("/api/v1/user/usage/dashboard?include_group_quotas=false")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("upstream-only cancellation returned %d, want 502", rec.Code)
 	}
 }
 

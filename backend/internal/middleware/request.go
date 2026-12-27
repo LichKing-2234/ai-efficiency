@@ -1,6 +1,9 @@
 package middleware
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"time"
 
 	"github.com/ai-efficiency/backend/internal/telemetry"
@@ -8,6 +11,25 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
+
+// 499 records an abandoned request even though the caller may already be gone.
+const statusClientClosedRequest = 499
+
+// AbortCanceledRead must run before RequestTimeout's deferred cleanup cancels
+// every request context. A dependency can also cancel while the caller is live.
+func AbortCanceledRead(c *gin.Context, err error) bool {
+	if c.Request.Method != http.MethodGet || c.Request.Context().Err() != context.Canceled {
+		return false
+	}
+	// Only follow single-cause wrappers. A joined error can contain a real failure.
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if cause == context.Canceled {
+			c.AbortWithStatus(statusClientClosedRequest)
+			return true
+		}
+	}
+	return false
+}
 
 func RequestTelemetry(logger *zap.Logger, release string, observers ...telemetry.RequestObserver) gin.HandlerFunc {
 	if logger == nil {
@@ -43,8 +65,7 @@ func RequestTelemetry(logger *zap.Logger, release string, observers ...telemetry
 				observer.Finish(route, method, statusClass, duration, responseBytes)
 			}
 		}
-		logger.Info(
-			"http_request",
+		fields := []zap.Field{
 			zap.String("event", "http_request"),
 			zap.String("route", route),
 			zap.String("method", method),
@@ -53,7 +74,11 @@ func RequestTelemetry(logger *zap.Logger, release string, observers ...telemetry
 			zap.Int("response_bytes", responseBytes),
 			zap.String("release", release),
 			zap.String("request_id", requestID),
-		)
+		}
+		if c.Writer.Status() == statusClientClosedRequest {
+			fields = append(fields, zap.String("error_class", "canceled"))
+		}
+		logger.Info("http_request", fields...)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/workitems"
 	"github.com/gin-gonic/gin"
@@ -38,6 +39,9 @@ func (h *WorkItemsHandler) Counts(c *gin.Context) {
 	}
 	resp, err := h.counter.Counts(c.Request.Context(), uc.UserID, uc.Role == "admin")
 	if err != nil {
+		if middleware.AbortCanceledRead(c, err) {
+			return
+		}
 		pkg.Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
