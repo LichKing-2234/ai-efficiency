@@ -27,7 +27,6 @@ import type { RelayProvider } from '@/types'
 
 interface OpsAccountsState {
   loading: boolean
-  loaded: boolean
   error: string
   asOf: string
   accounts: OpsMonitoringAccount[]
@@ -253,7 +252,7 @@ function handleSortChange(payload: { prop: string | null; order: string | null }
 }
 
 function accountState(groupID: number): OpsAccountsState {
-  return accountStates[groupID] ?? { loading: false, loaded: false, error: '', asOf: '', accounts: [] }
+  return accountStates[groupID] ?? { loading: false, error: '', asOf: '', accounts: [] }
 }
 
 function asGroup(row: unknown): OpsMonitoringGroup {
@@ -278,7 +277,7 @@ function applyGroups(next: OpsMonitoringGroupsData | null) {
     if (!activeKeys.has(key)) delete accountStates[Number(key)]
   }
   for (const group of next?.groups ?? []) {
-    accountStates[group.group_id] ??= { loading: false, loaded: false, error: '', asOf: '', accounts: [] }
+    accountStates[group.group_id] ??= { loading: false, error: '', asOf: '', accounts: [] }
   }
   if (platform.value && !(next?.groups ?? []).some((group) => group.platform === platform.value)) {
     platform.value = ''
@@ -458,23 +457,29 @@ function selectWindow(value: unknown) {
 }
 
 async function ensureAccounts(groupID: number) {
-  const state = accountStates[groupID] ??= { loading: false, loaded: false, error: '', asOf: '', accounts: [] }
-  if (state.loading || state.loaded) return
+  accountStates[groupID] ??= { loading: false, error: '', asOf: '', accounts: [] }
+  const state = accountStates[groupID]
+  // The in-flight save will publish its own verified read-back. Avoid
+  // starting a detail read that could race with it on a quick reopen.
+  if (state.loading || state.accounts.some(account => concurrencyStates[account.account_id]?.saving)) return
+  const provider = providerID.value
+  const ownsSession = captureSessionOwner()
+  const isCurrent = () => !disposed && ownsSession() && providerID.value === provider && accountStates[groupID] === state
   state.loading = true
   state.error = ''
   try {
-    const response = await getOpsMonitoringGroupAccounts(groupID, { provider_id: providerID.value })
+    const response = await getOpsMonitoringGroupAccounts(groupID, { provider_id: provider })
+    if (!isCurrent()) return
     const payload = response.data.data
     state.accounts = payload?.accounts ?? []
     state.asOf = formatBeijingDateTime(payload?.as_of)
-    state.loaded = true
     for (const account of state.accounts) {
       if (account.proxy) proxyTests[String(account.proxy.proxy_id)] ??= { loading: false, error: '', result: null }
     }
   } catch (err: any) {
-    state.error = err.response?.data?.message || err.message || t('opsMonitoring.accountsFailed')
+    if (isCurrent()) state.error = err.response?.data?.message || err.message || t('opsMonitoring.accountsFailed')
   } finally {
-    state.loading = false
+    if (isCurrent()) state.loading = false
   }
 }
 

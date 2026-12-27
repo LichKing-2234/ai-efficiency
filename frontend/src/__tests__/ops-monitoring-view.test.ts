@@ -353,6 +353,32 @@ describe('OpsMonitoringView', () => {
     expect(wrapper.get('[data-testid="ops-metric-output_tps"]').text()).toBe('avg 5 · p50 4 · p10 3 · p5 2 · samples 7')
   })
 
+  it('reads upstream account changes on reopening a group without adding account reads to the header refresh', async () => {
+    const { wrapper, ops } = await mountView()
+    const group = wrapper.get('[data-testid="ops-group-toggle-11"]')
+    await group.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toContain('Concurrency 5')
+
+    ops.getOpsMonitoringGroupAccounts.mockResolvedValueOnce({ data: { data: {
+      ...accountsPayload,
+      accounts: [{ ...accountsPayload.accounts[0], concurrency: 13, current_concurrency: 4 }],
+    } } })
+    const refresh = wrapper.get('[data-testid="ops-refresh"]')
+    expect(refresh.text()).toBe('Refresh groups')
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(1)
+
+    await group.trigger('click')
+    await flushPromises()
+    await group.trigger('click')
+    await flushPromises()
+
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toBe('Concurrency 13 · Current concurrency 4')
+  })
+
   it('shows each account configured and current concurrency verbatim', async () => {
     const { wrapper } = await mountView()
 
@@ -383,6 +409,45 @@ describe('OpsMonitoringView', () => {
     expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toBe('Concurrency 9 · Current concurrency 4')
     expect(wrapper.get('[data-testid="ops-account-concurrency-status-11-21"]').text()).toBe('Concurrency updated')
     expect(wrapper.find('[data-testid="ops-account-concurrency-input-11-21"]').exists()).toBe(false)
+  })
+
+  it('does not start an account read over a save already in progress when the group reopens', async () => {
+    const { wrapper, ops } = await mountView()
+    let resolveSave!: (result: unknown) => void
+    ops.setOpsMonitoringAccountConcurrency.mockReturnValueOnce(new Promise((resolve) => { resolveSave = resolve }))
+    const group = wrapper.get('[data-testid="ops-group-toggle-11"]')
+    await group.trigger('click')
+    await flushPromises()
+    await saveGroupCapacity(wrapper, 17)
+
+    await group.trigger('click')
+    await flushPromises()
+    await group.trigger('click')
+    await flushPromises()
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(1)
+
+    resolveSave({ data: { data: { account_id: 21, concurrency: 17, current_concurrency: 6 } } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toBe('Concurrency 17 · Current concurrency 6')
+    expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries an account list failure on the next explicit expansion', async () => {
+    const { wrapper, ops } = await mountView()
+    ops.getOpsMonitoringGroupAccounts.mockRejectedValueOnce(new Error('account read unavailable'))
+    const group = wrapper.get('[data-testid="ops-group-toggle-11"]')
+    await group.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ops-group-accounts"]').text()).toContain('account read unavailable')
+
+    await group.trigger('click')
+    await flushPromises()
+    await group.trigger('click')
+    await flushPromises()
+
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toContain('Concurrency 5')
+    expect(wrapper.get('[data-testid="ops-group-accounts"]').text()).not.toContain('account read unavailable')
   })
 
   it('keeps the previous concurrency and shows the server error inline when the save fails', async () => {

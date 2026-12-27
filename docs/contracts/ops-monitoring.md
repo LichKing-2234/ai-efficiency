@@ -498,7 +498,9 @@ the same loaded collection and request state. There is no pagination.
 - Rate fields (`sla`, `error_rate`, `upstream_error_rate`) arrive as fractions
   and are rendered as percentages; only the representation changes.
 - Expanding a group loads its account list and shows the remaining group
-  metrics. Each account row shows its proxy binding, its upstream concurrency
+  metrics. Collapsing and reopening it makes a new account read. A reopen
+  during an outstanding account read or capacity save waits for that result
+  instead of starting a competing read. Each row shows its proxy binding, upstream concurrency
   capacity (`并发数` / `当前并发`), and an inline 设置 control that opens an
   explicit-save editor for the configured concurrency. The editor's accepted
   range is an integer from 1 to 10000, matching the upstream account editor's
@@ -507,9 +509,10 @@ the same loaded collection and request state. There is no pagination.
   place from the verified read-back capacity; a failed save keeps the previous
   value and renders the error inline. A proxy offers an explicit egress probe
   action that shows the measured IP, location, latency, check time, and a cached
-  marker. The probe action and the manual refresh both ask for a fresh read
-  rather than replaying a cached one; a manual refresh also reloads the
-  concurrency-filter index when that filter is active. A group failure does not remove, reorder,
+  marker. The probe and group refresh actions both ask for a fresh read. The
+  group refresh reloads the group snapshot and the concurrency-filter index
+  when that filter is active. Reopen a group to refresh its account list.
+  A group failure does not remove, reorder,
   or block any other row's expansion.
 - Account capacity state is scoped to the expansion that started the save:
   switching Provider or window resets it, and an editor closes only after its
