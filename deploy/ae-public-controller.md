@@ -27,7 +27,10 @@
 - `.github/workflows/ci.yml`、`deploy/ae-delivery`、`deploy/delivery`、`deploy/test/delivery_support.py` 及同级全部 `test_delivery*.py`。其余工作流和部署测试必须已经与 `C` 一致。
 - 当同树现场端或其测试使用 `deploy/isolated` 时，受信提交还须包含 `deploy/delivery/isolated-v1.json`。这个对象只有 `version=1`、`runtime` 和 `tests`。后两项均为非空对象，键为**直接子文件名**，值为原文件字节的 `sha256:` 摘要。`runtime` 精确列出 `deploy/isolated` 中的 Python 模块与 SQL 文件，至少一个 Python 模块。只允许 `__init__.py` 或以小写字母开头、主体为小写字母数字和下划线、后缀为 `.py` 或 `.sql` 的文件。`tests` 精确列出 `deploy/test/test_delivery_isolated*.py`，星号只取小写字母、数字和下划线。
 - 两组文件必须为普通非可执行 UTF-8 文本。拒绝缺件、混版、额外文件或目录、链接、二进制及越界路径。`AE_TOOL` 绑定清单字节和每份运行文件，`isolated/` 前缀防止同名模块相互覆盖。清单也固定对应测试字节。受信人要逐件查明实现和数据均可公开，不得夹带现场记录、私有配置或业务修复。
+- [一次受理入口](ae-intake.md)只运行于工具检出 `C`。其中 `deploy/delivery/intake-v1.json` 是纳入 `AE_TOOL` 的字节清单，`runtime` 和 `tests` 的键相对 `deploy`，值为 SHA-256。仅该清单随既有控制目录进入应用树。禁止把 `ae-intake`、`ae-intake-peer`、`intake/` 或受理说明叠入应用。普通工具 CI 核清单并走合成前台链，公开演练 CI 核应用侧排除边界。
 - [本机现场实现](ae-isolated.md)随 `deploy/delivery/private_field.py`、[精确清单](delivery/isolated-v1.json)和对应测试在同一工具树内核定。任一依赖变化均需重新核清单、工具与 CI 固定值。仅按实际合入的同版主线重新审批。
+
+已由[受理端](ae-intake.md)登记的单由程序完成下列操作，不要另建应用或重复检出。
 
 以下是有权准备应用检出时的本地操作。`APP` 须已分离检出红版，本机 Git 配置和空钩子目录须经核查。以 Git 对象直接核对内容和模式。`C` 的业务树不会整体复制到演练。
 

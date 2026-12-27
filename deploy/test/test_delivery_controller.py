@@ -172,11 +172,13 @@ class Controls(unittest.TestCase):
         caller = ctx.config["coordinator"]
         bound = dict(id=ctx.config["run"], consumer_generation=ctx.config["generation"])
         with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=caller), patch.object(orca, "call") as api:
-            for run in (None, dict(bound, id="run_other"), dict(bound, consumer_generation=1)):
+            for run in (None, dict(bound, id="run_other"), dict(bound, consumer_generation=1),
+                        dict(bound, coordinator_handle="orca_session_id:" + uid(333)),
+                        dict(bound, isWorker=True), dict(bound, dispatch_id="ctx_other")):
                 api.return_value = dict(run=run)
                 with self.assertRaisesRegex(Blocked, "wrong-orca-run"):
                     orca.binding(ctx)
-            api.return_value = dict(run=bound)
+            api.return_value = dict(run=dict(bound, coordinator_handle=None))
             orca.binding(ctx)
             self.assertTrue(all(c.args == (ctx, "run-current", "--from", caller) for c in api.call_args_list))
             api.reset_mock()

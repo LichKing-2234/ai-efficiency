@@ -835,12 +835,16 @@ class Goal:
         facts.mandate(self.config)
         self.verify()
 
-    def verify(self):
+    def verify(self, *, sample=None):
         c = self.config
         raw, original = raw_file(self.root / "mandate.json"), raw_file(self.root / "original")
         require(directory(self.root) == c["location"] and sha256(raw) == self.anchor and frame(raw) == c
                 and original and sha256(original) == digest(c["goal"])
-                and c["received_at"] <= now_ms(), "wrong-goal-mandate")
+                and c["received_at"] <= (verified_at := now_ms()), "wrong-goal-mandate")
+        # Only the intake caller owns a serial batch window. Give it this
+        # exact read, without moving the mandate checks or taking a new one.
+        if sample is not None:
+            sample(verified_at)
         if "origin_route" in c:
             routing.verify_mapping(self, verify_proof)
         for grant in c.get("coverage", {}).get("work", {}).values():

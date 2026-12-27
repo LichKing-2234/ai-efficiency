@@ -1,0 +1,20 @@
+#!/usr/bin/env -S python3 -IBS
+"""Single-use, foreground local preparation for the public rehearsal controller."""
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.pycache_prefix = os.devnull
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery.common import Blocked, response_bytes, verify_intake
+
+try:
+    verify_intake()
+except (Blocked, OSError, ValueError, TypeError, RecursionError):
+    sys.stdout.buffer.write(response_bytes(dict(reason="wrong-intake-inventory"), False))
+    sys.exit(1)
+from intake.entry import main
+
+if __name__ == "__main__":
+    sys.exit(main())

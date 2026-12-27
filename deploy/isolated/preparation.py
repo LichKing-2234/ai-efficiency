@@ -41,22 +41,29 @@ def validate_plan(config, required):
     business.verify_scopes(freeze)
     require(type(plan["version"]) is int and plan["version"] == 1 and plan["authority"] == AUTHORITY,
             "missing-profile-authority")
-    for pin in fields(config["clients"], "colima docker limactl compose buildx").values():
+    return validate_resources(plan, required, clients=config["clients"], limits=config["limits"],
+                              previous=fields(config["inputs"], "previous")["previous"],
+                              probe_index=freeze["references"][public_inputs.PROBE_INDEX])
+
+
+def validate_resources(resources, required, *, clients, limits, previous, probe_index):
+    """Check inputs known before registration. Issued jobs must still pass validate_plan."""
+    for pin in fields(clients, "colima docker limactl compose buildx").values():
         digest(pin)
-    vm = fields(plan["vm"], "cpu memory root data")
+    vm = fields(resources["vm"], "cpu memory root data")
     require(all(type(n) is int and 0 < n <= VM_MAX[k] for k, n in vm.items())
             and vm["cpu"] >= 2 and vm["cpu"] * 1000 >= required["cpu_millis"]
             and vm["memory"] * GIB >= required["memory_bytes"]
-            and min(vm["data"], vm["root"]) * GIB >= required["disk_bytes"] + config["limits"]["reserve"],
+            and min(vm["data"], vm["root"]) * GIB >= required["disk_bytes"] + limits["reserve"],
             "insufficient-planned-profile")
-    public_inputs.validate_sources(plan["sources"])
-    parent = sha256(plan["sources"]["probe_index"].encode())
-    require(parent == freeze["references"][public_inputs.PROBE_INDEX], "wrong-probe-index")
-    old = fields(fields(config["inputs"], "previous")["previous"], "index child reproduce")
+    public_inputs.validate_sources(resources["sources"])
+    parent = sha256(resources["sources"]["probe_index"].encode())
+    require(parent == probe_index, "wrong-probe-index")
+    old = fields(previous, "index child reproduce")
     require(old["reproduce"] == dict(origin=policy.RED, storage="local-oci")
             and len({digest(old["index"]), digest(old["child"]), policy.RED["record"], parent,
-                     *plan["sources"]["images"].values()}) == 8, "wrong-prepared-predecessor")
-    return approved_peak(config["limits"], plan, old)
+                     *resources["sources"]["images"].values()}) == 8, "wrong-prepared-predecessor")
+    return approved_peak(limits, resources, old)
 
 
 def approved_peak(limits, plan, previous):

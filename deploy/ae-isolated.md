@@ -33,6 +33,8 @@ from delivery.private_field import read_intake
 result = read_intake(root=R, repo=APP, source=source, references=references, originals=originals)
 ~~~
 
+[一次受理端](ae-intake.md)在登记前先通过 `intake_inventory` 和 `check_intake_materials` 核九件既有原件与已冻结的设置。待实际专属工位及预算可用后自动补入计划并调用上面的五参数接口。四件输入安装后、签发前，独立策略端以相同五个关键字调用 `delivery.private_field.verify_intake`，只读复编并逐字节比对这四件，另核恢复摘要。只有复编可使用只读目录。首次编译和现场动作仍核原写能力。
+
 - `R` 与 `APP` 均为规范绝对 `pathlib.Path`。`R` 是本单已保留的仓外私有目录，属当前受托人，权限 0700，须足够短以容纳本单 Unix 套接字。已有 `grant.json`、现场、执行链或状态目录即停。已受理的单只能由控制器按原件恢复。
 - `source` 恰含 `commit tree tool criteria`。先从外部审定记录取得这四项，核对真实主线、工具检出和 CI 两个固定值。按[受信起点](ae-public-controller.md#受信交付文件)先核干净分离的历史红版，覆盖获准路径后生成唯一单亲 `SEED`。`APP` 和工具检出分离。调用及首次进控制器时 `APP HEAD = plan.seed = flow.main = intent.base = SEED`，`control.default.commit = source.commit = C`。
 - `references` 与 `originals` 是相同十个键的字典。前者由独立保管人提供各份原件的 SHA-256，后者为逐份未改写的 `bytes`，每件大于零且不超过 4 MiB。七个公开发行键为 [PROBE_INDEX 和六个 PYPI 值](isolated/public_inputs.py)，保留上游原始字节。另三件如下，均为 `delivery.flow.wire` 规范 JSON 字节，含末尾单个 LF，各含 `version=1` 和上述同版 `source`。缺失判据、版本冲突、摘要不符或发件人未核实时不得继续。

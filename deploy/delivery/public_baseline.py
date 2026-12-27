@@ -53,6 +53,11 @@ def verify_manifest(path, baseline):
     """Check the actual index and target manifest bytes independently of a tag or success flag."""
     index = raw_file(path / "previous-index.oci")
     child = raw_file(path / "previous-manifest.oci")
+    verify_manifest_bytes(index, child, baseline)
+
+
+def verify_manifest_bytes(index, child, baseline):
+    """Also usable by an independent intake reader with no writable staging directory."""
     require(sha256(index) == baseline["index"] and sha256(child) == baseline["image"], "wrong-red-digest")
     root, manifest = decode(index), decode(child)
     os_name, arch = baseline["platform"].split("/")

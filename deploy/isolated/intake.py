@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from delivery import private_order, public_baseline, public_order, workflow
 from delivery.assurance import git, validate_oracle
 from delivery.common import ROOT, commit, digest, fields, fingerprint, identifier, require, sha256
-from delivery.flow import LIMIT, directory, frame, wire
+from delivery.flow import LIMIT, directory, frame, raw_file, wire
 
 from . import directory as directory_plan
 from . import business, formal, matrix, policy, preparation, profile, public_inputs, refs
@@ -28,25 +28,33 @@ def inputs(source, references, originals):
             and all(type(raw) is bytes and 0 < len(raw) <= LIMIT and sha256(raw) == references[name]
                     for name, raw in originals.items()), "unanchored-intake-original")
 
-    def record(name, required, optional=""):
-        data = fields(frame(originals[name + ".json"]), "version source " + required, optional)
-        require(type(data["version"]) is int and data["version"] == 1 and data["source"] == source,
-                "mixed-intake-version")
-        return data
-
-    plan = record("plan", "seed order control clients limits vm bounds operations", "egress")
+    plan = record(source, originals["plan.json"], "seed order control clients limits vm bounds operations", "egress")
     fields(plan["order"], "id node authority release")
     require(type(plan["control"]) is dict and DERIVED.isdisjoint(plan["control"]), "derived-intake-field")
-    previous = record("previous-source", "origin platform index child revision")
+    require(plan["order"]["release"] != policy.RED["version"], "wrong-red-predecessor")
+    previous, oracle = originals_for_suite(source, originals)
+    return plan, previous, oracle
+
+
+def record(source, raw, required, optional=""):
+    data = fields(frame(raw), "version source " + required, optional)
+    require(type(data["version"]) is int and data["version"] == 1 and data["source"] == source,
+            "mixed-intake-version")
+    return data
+
+
+def originals_for_suite(source, originals):
+    previous = record(source, originals["previous-source.json"], "origin platform index child revision")
     require(previous["origin"] == policy.RED and previous["platform"] == PLATFORM
-            and identifier(previous["revision"]) and digest(previous["index"]) != digest(previous["child"])
-            and plan["order"]["release"] != policy.RED["version"], "wrong-red-predecessor")
-    oracle = record("oracle", "inspector description requirements cases bindings red directory selection")
+            and identifier(previous["revision"]) and digest(previous["index"]) != digest(previous["child"]),
+            "wrong-red-predecessor")
+    oracle = record(source, originals["oracle.json"],
+                    "inspector description requirements cases bindings red directory selection")
     fields(oracle["bindings"], "candidate promoted")
     fields(oracle["red"], "case step defect")
     text = oracle["description"]
     require(type(text) is str and 0 < len(text.strip()) <= 32768, "invalid-private-requirement")
-    return plan, previous, oracle
+    return previous, oracle
 
 
 def binding(flow, retention):
@@ -95,10 +103,7 @@ def checkout(root, repo, seed):
     return location
 
 
-def compile_inputs(root, repo, source, adapter, references, originals):
-    plan, previous, oracle = inputs(source, references, originals)
-    seed = plan["seed"]
-    location = checkout(root, repo, seed)
+def frozen_suite(oracle, adapter):
     rows = oracle["bindings"]
     count = matrix.directory_contract(rows["candidate"])
     require(matrix.WRITES <= {r["probe"] for r in rows["candidate"]}, "missing-isolated-write-coverage")
@@ -107,12 +112,52 @@ def compile_inputs(root, repo, source, adapter, references, originals):
     validate_oracle(suite)
     formal.bind_suite(suite, rows, executor)
     directory_keys = directory_plan.bind(oracle["directory"], rows["candidate"])
-    requirement = dict(description=oracle["description"], oracle=suite)
-    red = dict(oracle["red"], index=previous["index"])
+    red = oracle["red"]
     digest(red["defect"])
     baseline = [r for r in rows["candidate"] if all(r[k] == red[k] for k in ("case", "step"))]
     require(len(baseline) == 1, "wrong-red-comparison")
     retention = business.freeze_selection(oracle, directory_keys)
+    return suite, count, directory_keys, baseline, retention
+
+
+def predecessor(previous):
+    return dict(index=previous["index"], child=previous["child"],
+                reproduce=dict(origin=policy.RED, storage="local-oci"))
+
+
+def check_materials(source, adapter, originals, settings):
+    """Read just the nine existing originals. No order, plan reference, root or worktree yet."""
+    require(type(originals) is dict and originals.keys() == INPUTS - {"plan.json"}
+            and all(type(raw) is bytes and 0 < len(raw) <= LIMIT for raw in originals.values()),
+            "wrong-intake-references")
+    previous, oracle = originals_for_suite(source, originals)
+    _, _, directory_keys, baseline, _ = frozen_suite(oracle, adapter)
+    policy.executor(adapter, "promoted", oracle["bindings"]["promoted"])
+    policy.promoted_reads(oracle["bindings"]["promoted"])
+    public_baseline.validate(dict(oracle["red"], index=previous["index"]))
+    require(policy.baseline_read(baseline[0]["probe"], baseline[0]["parameters"], True),
+            "unsupported-baseline-read")
+    directory_plan.operations(dict(directory=directory_keys, operations=settings["operations"]))
+    actors = settings["field_actors"]
+    require(digest(oracle["inspector"]) not in actors.values(), "non-independent-actor")
+    if "egress" in settings:
+        from .egress import validate
+        validate(settings["egress"], actors["preflight"])
+    resources = dict(vm=settings["vm"], bounds=settings["bounds"],
+                     sources=public_inputs.release_sources({k: originals[k] for k in RELEASES}))
+    preparation.validate_resources(resources, settings["capacity"], clients=settings["clients"],
+                                   limits=settings["limits"], previous=predecessor(previous),
+                                   probe_index=sha256(originals[public_inputs.PROBE_INDEX]))
+
+
+def compile_inputs(root, repo, source, adapter, references, originals, *, readback=False):
+    plan, previous, oracle = inputs(source, references, originals)
+    seed = plan["seed"]
+    location = checkout(root, repo, seed)
+    rows = oracle["bindings"]
+    suite, count, directory_keys, baseline, retention = frozen_suite(oracle, adapter)
+    requirement = dict(description=oracle["description"], oracle=suite)
+    red = dict(oracle["red"], index=previous["index"])
     control = dict(plan["control"], version=2, repository_id=public_order.REPOSITORY_ID,
                    default=dict(ref="main", commit=source["commit"]), red=red,
                    requirement=sha256(wire(requirement)))
@@ -127,16 +172,14 @@ def compile_inputs(root, repo, source, adapter, references, originals):
     if "egress" in plan:
         prepare["egress"] = plan["egress"]
     actors, local = control["field_actors"], control["local"]
-    old = dict(index=previous["index"], child=previous["child"], reproduce=dict(origin=policy.RED,
-                                                                               storage="local-oci"))
     config = dict(version=2, adapter=adapter, clients=plan["clients"], limits=plan["limits"], prepare=prepare,
-                  inputs=dict(previous=old), bindings=dict(rows, red=baseline),
+                  inputs=dict(previous=predecessor(previous)), bindings=dict(rows, red=baseline),
                   custody=dict(root=str(root), location=location, actors=fingerprint(actors)))
     control["field"] = sha256(wire(config))
     private_order.validate_control(control, public_order.REPOSITORY, public=True)
     verify_freeze(prepare, flow)
     site = {k: control[k] for k in ("local", "field", "capacity")}
-    base = policy.validate_inputs(config, site, actors, root)
+    base = policy.validate_inputs(config, site, actors, root, readback=readback)
     recovery = preparation.recovery(config, local)
     name = local["name"]
     target = dict(context=name, namespace=name, repository="ae-p1.invalid/" + name, workload="ae",
@@ -154,6 +197,8 @@ def compile_inputs(root, repo, source, adapter, references, originals):
     files = {"flow.json": wire(flow), "requirement.json": wire(requirement), "field.json": wire(config),
              "previous.json": wire(record)}
     require(all(len(raw) <= LIMIT for raw in files.values()), "flow-input-too-large")
+    if readback:
+        require(all(raw_file(root / name) == body for name, body in files.items()), "changed-intake-input")
     anchors = {k: sha256(raw) for k, raw in files.items()}
     policy.check_target(dict(base, anchor=anchors["flow.json"], platform=PLATFORM))
     profile.Profile(root, anchors["flow.json"], config["clients"])  # path length, no VM access
