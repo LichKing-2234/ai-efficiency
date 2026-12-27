@@ -73,6 +73,7 @@ def parse():
             sub.add_argument("--timeout", type=int, default=180)
             sub.add_argument("--authority-fd", type=int)
             sub.add_argument("--adapter-fd", type=int)
+            sub.add_argument("--intake-watch-fd", type=int, help=argparse.SUPPRESS)
             sub.add_argument("--controller", action="store_true",
                              help="use the two native peers for one authorized rehearsal")
             sub.add_argument("--public-rehearsal", metavar="TRUSTED_SIGNERS",
@@ -302,6 +303,9 @@ def run(args):
             raise Blocked("goal-uncovered", **view)
         return view
     if command == "flow":
+        require(args.intake_watch_fd is None or
+                (args.controller and args.public_rehearsal and not args.status and args.intake_watch_fd > 2),
+                "usage")
         if args.controller:
             from delivery.controller import control
             return control(args)

@@ -50,16 +50,23 @@ def public(ctx):
     return ctx.order.get("lane") == LANE
 
 
+def validate_paths(paths):
+    require(type(paths) is list and paths and all(type(p) is str for p in paths)
+            and len(set(paths)) == len(paths), "invalid-path-allowlist")
+    for path in paths:
+        require(re.fullmatch(r"(?:frontend/src/(?:[\w@-]+/)*[\w.-]+\.(?:ts|vue)"
+                             r"|backend/internal/(?:[\w-]+/)*[\w.-]+\.go)", path, re.ASCII)
+                and not path.endswith(".d.ts") and not path.split("/")[-1].startswith("."),
+                "unapproved-public-path")
+
+
 def validate_target(control, scm):
     require(scm == REPOSITORY and control["repository_id"] == REPOSITORY_ID
             and control["default"]["ref"] == "main" and control["version"] == 2
             and control["protection"] in ("public-exclusive", "server")
             and re.fullmatch(r"ae-rehearsal/[a-z0-9][a-z0-9-]{15,39}/candidate", control["branch"]),
             "wrong-public-target")
-    for path in control["paths"]:
-        require(re.fullmatch(r"(?:frontend/src/(?:[\w@-]+/)*[\w.-]+\.(?:ts|vue)"
-                             r"|backend/internal/(?:[\w-]+/)*[\w.-]+\.go)", path, re.ASCII)
-                and not path.endswith(".d.ts"), "unapproved-public-path")
+    validate_paths(control["paths"])
     budget = fields(control["budget"], "workflow workflow_id runner additional_microusd")
     require(digest(budget["workflow"]) and type(budget["workflow_id"]) is int and budget["workflow_id"] > 0
             and budget["runner"] == RUNNER and type(budget["additional_microusd"]) is int
@@ -277,7 +284,7 @@ def verify_workflow(raw, source, expected):
         require(raw.count(literal) == 1, "wrong-ci-workflow")
         raw = raw.replace(literal, name.encode())
     # Exclude only the two checked pins above to avoid a self-referential tool hash.
-    require(sha256(raw) == "sha256:73cd55be21b243c5bf9fa7cf7a4669c6516907de3db52c94f990263f3bc7208f", "wrong-ci-workflow")
+    require(sha256(raw) == "sha256:a865aac89ca3b505e9cd9c2139e3e6bda981a1dfd394ca523647720473022b29", "wrong-ci-workflow")
 
 
 def publication(ctx, head, tree):

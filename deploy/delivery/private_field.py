@@ -8,6 +8,8 @@ from .common import (ROOT, Blocked, commit, digest, fields, fingerprint, isolate
                      tool_version)
 
 PROTOCOL = "ae-private-field-v2"
+_INTAKE_ERRORS = (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError,
+                  OSError, subprocess.SubprocessError)
 ACTIONS = frozenset({"preflight", "provision", "build", "inspect-artifact", "observe", "verify-local",
                      "assign", "measure", "resume-read", "prepare-promotion", "promote", "inspect-promotion",
                      "restore", "inspect-restore", "close", "inspect-close"})
@@ -46,22 +48,53 @@ def _load(tree, config):
     return field
 
 
+def _intake_adapter(source):
+    fields(source, "commit tree tool criteria")
+    commit(source["commit"])
+    commit(source["tree"])
+    require(tool_version() == source["tool"] and source["criteria"] == sha256(CRITERIA.read_bytes()),
+            "tool-mismatch")
+    check_source(source)
+    adapter = fingerprint({p.name: sha256(p.read_bytes()) for p in isolated_files(ROOT, tests=True)
+                           if p.parent == ROOT.parent / "isolated"})
+    _load(source["tree"], {"adapter": adapter})
+    return adapter
+
+
+def intake_inventory(source):
+    """Discover the public originals only from the authenticated same-tree P1."""
+    _intake_adapter(source)
+    from isolated import intake, policy
+    return intake.RELEASES, policy.RED
+
+
+def check_intake_materials(*, source, originals, settings):
+    """Validate all preexisting material before even reserving a local registration."""
+    try:
+        adapter = _intake_adapter(source)
+        from isolated.intake import check_materials
+        check_materials(source, adapter, originals, settings)
+    except _INTAKE_ERRORS:
+        raise Blocked("invalid-field-intake") from None
+
+
 def read_intake(*, root, repo, source, references, originals):
     """Compile independently anchored public inputs in memory. No grant, job or effect."""
     try:
-        fields(source, "commit tree tool criteria")
-        commit(source["commit"])
-        commit(source["tree"])
-        require(tool_version() == source["tool"] and source["criteria"] == sha256(CRITERIA.read_bytes()),
-                "tool-mismatch")
-        check_source(source)
-        adapter = fingerprint({p.name: sha256(p.read_bytes()) for p in isolated_files(ROOT, tests=True)
-                               if p.parent == ROOT.parent / "isolated"})
-        _load(source["tree"], {"adapter": adapter})
+        adapter = _intake_adapter(source)
         from isolated.intake import compile_inputs
         return compile_inputs(root, repo, source, adapter, references, originals)
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError,
-            OSError, subprocess.SubprocessError):
+    except _INTAKE_ERRORS:
+        raise Blocked("invalid-field-intake") from None
+
+
+def verify_intake(*, root, repo, source, references, originals):
+    """Recompile and compare the already installed inputs in the read-only policy domain."""
+    try:
+        adapter = _intake_adapter(source)
+        from isolated.intake import compile_inputs
+        return compile_inputs(root, repo, source, adapter, references, originals, readback=True)
+    except _INTAKE_ERRORS:
         raise Blocked("invalid-field-intake") from None
 
 

@@ -48,6 +48,8 @@ def binding(ctx, *, strict=False):
                 and {"id", "consumer_generation"} <= result["run"].keys(), "wrong-orca-run")
     bound = result["run"]
     require(type(bound) is dict and bound["id"] == c["run"]
+            and bound.get("coordinator_handle") in (None, c["coordinator"])
+            and not any(bound.get(k) for k in ("dispatch_id", "dispatchId", "task_id", "taskId", "isWorker"))
             and type(bound["consumer_generation"]) is int and bound["consumer_generation"] == c["generation"],
             "wrong-orca-run")
 

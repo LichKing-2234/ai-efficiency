@@ -185,6 +185,12 @@ jobs:
           grep -E '^test_full_chain .*test_delivery_flow\.LocalChain\.test_full_chain.* ok$' "$RUNNER_TEMP/ae-delivery.log"
           grep -E '^test_private_chain_.*test_delivery_controller\.ControllerChain\.test_private_chain_.* ok$' "$RUNNER_TEMP/ae-delivery.log"
           grep -E '^test_public_chain_.*test_delivery_public\.PublicDelivery\.test_public_chain_.* ok$' "$RUNNER_TEMP/ae-delivery.log"
+          python3 -IBS -c 'import os, pathlib, sys; sys.path.insert(0, str(pathlib.Path("deploy").resolve())); from delivery.common import verify_intake; verify_intake(application=os.environ["AE_PUBLIC_REHEARSAL"] == "true")'
+          if [[ "$AE_PUBLIC_REHEARSAL" != true ]]; then
+            python3 -IBS -m unittest discover -s deploy/intake/tests -p 'test_*.py' -v 2>&1 | tee "$RUNNER_TEMP/ae-intake.log"
+            grep -E '^test_transient_holder_.*test_once_cli\.OnceChain\.test_transient_holder_.* ok$' "$RUNNER_TEMP/ae-intake.log"
+            grep -E '^test_linked_foreground_.*test_goal_link\.LinkedIntake\.test_linked_foreground_.* ok$' "$RUNNER_TEMP/ae-intake.log"
+          fi
       - name: Verify frozen AE delivery controls and targeted mutations offline
         env:
           GIT_ALLOW_PROTOCOL: ''
@@ -193,7 +199,7 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_CONFIG_GLOBAL: /dev/null
-          AE_TOOL: 'sha256:fa48b5df579c8ae112accba0db2b412206b1f378c05161dfb489cd488051477d'
+          AE_TOOL: 'sha256:fb3a4b4073ea8e744aefe42e779b334e9592bc726317799d119b3859935d1e37'
           AE_CRITERIA: 'sha256:d1ef135729a5ca11c87299f9ddd5e182fa1737c3e8ecdde6f3cc9100943d8605'
         run: |
           tree="$(git -c core.fsmonitor=false rev-parse --verify 'HEAD^{tree}')"

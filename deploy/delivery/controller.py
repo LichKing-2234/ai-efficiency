@@ -675,6 +675,13 @@ def control(args, *, goal=None):
     require(args.grant and args.record is args.seal is args.authority_fd is args.adapter_fd is None
             and (args.head is None or args.resume or args.status)
             and 1 <= args.max_steps <= 256 and 1 <= args.timeout <= 900, "usage")
+    watch_fd = getattr(args, "intake_watch_fd", None)
+    if watch_fd is not None:
+        require(goal is None and args.public_rehearsal and not args.status and watch_fd > 2, "usage")
+        from .common import verify_intake
+        verify_intake()
+        from intake.relay import Observer
+        os.set_inheritable(watch_fd, False)
     ctx = PrivateOrder(args)
     if goal is not None and not args.status:
         goal.attach(ctx)
@@ -682,6 +689,15 @@ def control(args, *, goal=None):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         bootstrap(ctx, args)
+        if watch_fd is not None:
+            # The original Run checks the custodian's opening before the driver can write.
+            observer = Observer(watch_fd, ctx.anchor)
+            try:
+                observer.attach(ctx)
+            except BaseException:
+                observer.close()
+                raise
+            goal = observer
         with ledger(ctx, "driver") as log:
             return drive(ctx, args, log)
     except BlockingIOError:
@@ -690,3 +706,5 @@ def control(args, *, goal=None):
         os.close(fd)
         if goal is not None and not args.status:
             goal.boundary("before-return")
+            if watch_fd is not None:
+                goal.close()

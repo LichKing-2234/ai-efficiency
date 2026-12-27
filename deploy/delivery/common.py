@@ -165,9 +165,48 @@ def isolated_files(root, *, tests=False):
     return result
 
 
+def verify_intake(root=ROOT, *, application=False):
+    """Only an inert inventory travels in the public overlay. Run the outer program only on C."""
+    deploy = root.parent
+    index = root / "intake-v1.json"
+    package = deploy / "intake"
+    tests = package / "tests"
+    launchers = {"ae-intake", "ae-intake-peer"}
+    failure = "wrong-intake-inventory"
+
+    def read_file(path):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve() == path
+                and (info.st_mode & 0o100 if path.name in launchers else not info.st_mode & 0o111), failure)
+        return path.read_bytes()
+
+    inventory = fields(decode(read_file(index)), "version runtime tests")
+    runtime, checks = inventory["runtime"], inventory["tests"]
+    require(type(inventory["version"]) is int and inventory["version"] == 1
+            and type(runtime) is dict and type(checks) is dict and checks
+            and launchers | {"intake/__init__.py", "intake/entry.py", "intake/peer.py"} <= runtime.keys()
+            and all(name in launchers or re.fullmatch(r"intake/(?:__init__|[a-z][a-z0-9_]*)\.py", name)
+                    for name in runtime)
+            and all(re.fullmatch(r"intake/tests/[a-z][a-z0-9_]*\.py", name) for name in checks)
+            and all(digest(v) for v in (*runtime.values(), *checks.values())), failure)
+    if application:
+        require(not any(os.path.lexists(deploy / name) for name in (*launchers, "intake", "ae-intake.md")),
+                "intake-in-application")
+        return
+    require(all(p.is_dir() and not p.is_symlink() for p in (package, tests))
+            and set(package.iterdir()) == {tests} | {deploy / k for k in runtime.keys() - launchers}
+            and set(tests.iterdir()) == {deploy / k for k in checks}, failure)
+    for name, anchor in {**runtime, **checks}.items():
+        require(sha256(read_file(deploy / name)) == anchor, failure)
+    return fingerprint({"deploy/" + name: anchor for name, anchor in runtime.items()})
+
+
 def tool_files(root=ROOT, *, tests=False):
+    if any(os.path.lexists(root.parent / name) for name in ("ae-intake", "ae-intake-peer")):
+        verify_intake(root)
     return [root.parent / "ae-delivery", *sorted(root.glob("*.py")),
-            *sorted(root.glob("assurance-v*.json")), *isolated_files(root, tests=tests)]
+            *sorted(root.glob("assurance-v*.json")), *sorted(root.glob("intake-v1.json")),
+            *isolated_files(root, tests=tests)]
 
 
 def tool_version(root=ROOT):

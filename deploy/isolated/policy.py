@@ -267,7 +267,7 @@ def promoted_reads(bindings):
     return probes
 
 
-def validate_inputs(config, site, actors, root):
+def validate_inputs(config, site, actors, root, *, readback=False):
     """Structural checks shared by the in-memory compiler and the issued field path."""
     from delivery.local_acceptance import capacity, local_target
     fields(site, "local field capacity")
@@ -282,9 +282,12 @@ def validate_inputs(config, site, actors, root):
            + ("prepare" if "prepare" in config else "engine backing helpers"))
     require(type(config["version"]) is int and config["version"] == 2, "wrong-isolated-field")
     custody = fields(config["custody"], "root location actors")
+    # Only the independent recompiler of an existing installation is read-only.
+    # Initial compilation, issued validation and every FieldJob still require write access.
+    access = os.R_OK | os.X_OK if readback else os.R_OK | os.X_OK | os.W_OK
     require(root == Path(custody["root"]) and root.is_absolute() and root.resolve(strict=True) == root
             and not root.is_relative_to(ROOT.parent.parent) and directory(root) == custody["location"]
-            and os.access(root, os.R_OK | os.W_OK | os.X_OK) and custody["actors"] == fingerprint(actors),
+            and os.access(root, access) and custody["actors"] == fingerprint(actors),
             "wrong-isolated-custody")
     bindings = fields(config["bindings"], "red candidate promoted")
     executors = {k: executor(config["adapter"], k, v) for k, v in bindings.items()}
