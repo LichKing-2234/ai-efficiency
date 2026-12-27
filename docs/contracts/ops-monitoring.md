@@ -237,6 +237,10 @@ whose group is absent from the snapshot is ignored for filtering.
 - A successful account-concurrency save from the expansion patches the loaded
   index entry with the verified read-back `concurrency`, so the filtered row
   set reacts immediately to the operator's own write.
+- A fresh account list from an expanded group also updates known capacities in
+  the loaded index. It keeps the index's group memberships and performs
+  no new index request. An older account read cannot overwrite a replacement
+  index, a later read or a verified save.
 - The filter displays no number of its own: no matched-account count, maximum,
   minimum, average, sum, or ratio of account concurrency appears in a row, in
   the filter control, or in the empty state.
@@ -516,9 +520,13 @@ the same loaded collection and request state. There is no pagination.
   or block any other row's expansion.
 - Account capacity state is scoped to the expansion that started the save:
   switching Provider or window resets it, and an editor closes only after its
-  own save is confirmed. A late reply from a superseded expansion cannot
+  own save is confirmed. Verified capacity updates every open group showing
+  that account in the current Provider and window. An account list that was
+  requested before the save finished cannot replace that read-back. A late
+  reply from a superseded expansion cannot
   update the visible account, save status, or concurrency filter index. It
-  does not reverse the upstream write, which a fresh expansion reads back.
+  releases its own pending state without reversing the upstream write, which
+  a fresh expansion reads back.
 - A Provider or window change clears the previous snapshot and cancels its
   pending read. Only a response for the current Provider and window can
   populate the group list. While it loads, the page shows a loading state.
