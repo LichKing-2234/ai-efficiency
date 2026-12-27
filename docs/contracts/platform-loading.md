@@ -240,10 +240,12 @@ Page loading follows these rules:
   sync, load with the account UI.
 - Chart and other heavy modules load behind async boundaries when their data is
   usable. Hidden Settings sections and unopened queues do not issue requests.
-- Work Items shows an empty state only after the current session loads counts
-  and confirms there are no visible items. A failed read offers an in-place
-  retry. Previously loaded cards in the current session remain visible with
-  the error, and a session replacement clears them.
+- Work Items shows cards or an empty state after the current session has a
+  confirmed profile and a successful count response. The sidebar count also
+  waits for the profile. A profile failure offers a profile retry and a count
+  failure offers a count retry. Previously loaded cards in the current session
+  remain visible after a failed count refresh. A session replacement clears
+  them.
 - Responsive layouts render one record subtree from one loaded collection.
   Desktop and mobile presentations share data and request state instead of
   mounting duplicate hidden trees.

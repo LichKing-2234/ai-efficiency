@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppLayout from '@/components/AppLayout.vue'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { formatWorkItemCount, useWorkItemsStore } from '@/stores/workItems'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
@@ -8,10 +9,22 @@ import { useI18n } from '@/i18n'
 const { t } = useI18n()
 const auth = useAuthStore()
 const workItems = useWorkItemsStore()
+const profileFailed = ref(false)
+let disposed = false
+
+async function loadProfile(retry = false) {
+  const ownsSession = captureSessionOwner()
+  profileFailed.value = false
+  const user = await (retry ? auth.ensureUser() : auth.waitForProfile())
+  if (disposed || !ownsSession()) return
+  profileFailed.value = user === null
+}
 
 onMounted(() => {
+  void loadProfile()
   void workItems.loadCounts()
 })
+onBeforeUnmount(() => { disposed = true })
 
 const quotaResetCount = computed(() => (
   auth.isAdmin
@@ -21,7 +34,20 @@ const quotaResetCount = computed(() => (
 const aiAccessSetupCount = computed(() => workItems.counts.ai_access_setup_count)
 const offboardingCount = computed(() => auth.isAdmin ? workItems.counts.offboarding_count : 0)
 const hasVisibleWork = computed(() => aiAccessSetupCount.value > 0 || quotaResetCount.value > 0 || offboardingCount.value > 0)
-const showLoading = computed(() => !workItems.error && (!workItems.loaded || (workItems.loading && !hasVisibleWork.value)))
+const hasProfile = computed(() => auth.user !== null)
+const errorMessage = computed(() => {
+  if (!hasProfile.value) return profileFailed.value ? t('workItems.profileLoadFailed') : ''
+  return workItems.error ? t('workItems.loadFailed') : ''
+})
+const showLoading = computed(() => !errorMessage.value && (!hasProfile.value || !workItems.loaded || (workItems.loading && !hasVisibleWork.value)))
+
+function retry() {
+  if (!hasProfile.value) {
+    void loadProfile(true)
+    return
+  }
+  void workItems.loadCounts({ force: true })
+}
 </script>
 
 <template>
@@ -33,20 +59,20 @@ const showLoading = computed(() => !workItems.error && (!workItems.loaded || (wo
       </div>
 
       <el-alert
-        v-if="workItems.error"
+        v-if="errorMessage"
         :closable="false"
-        :title="t('workItems.loadFailed')"
+        :title="errorMessage"
         show-icon
         type="warning"
       >
-        <el-button link type="primary" @click="workItems.loadCounts({ force: true })">
+        <el-button link type="primary" @click="retry">
           {{ t('pagination.retry') }}
         </el-button>
       </el-alert>
 
       <el-skeleton v-if="showLoading" :rows="3" animated />
 
-      <div v-else-if="workItems.loaded && hasVisibleWork" class="grid gap-3 lg:grid-cols-2">
+      <div v-else-if="hasProfile && workItems.loaded && hasVisibleWork" class="grid gap-3 lg:grid-cols-2">
         <RouterLink
           v-if="aiAccessSetupCount > 0"
           to="/user"
@@ -90,7 +116,7 @@ const showLoading = computed(() => !workItems.error && (!workItems.loaded || (wo
         </RouterLink>
       </div>
 
-      <el-empty v-else-if="workItems.loaded && !workItems.error" :description="t('workItems.empty')" />
+      <el-empty v-else-if="hasProfile && workItems.loaded && !workItems.error" :description="t('workItems.empty')" />
     </div>
   </AppLayout>
 </template>
