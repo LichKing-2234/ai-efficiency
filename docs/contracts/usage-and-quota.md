@@ -280,6 +280,11 @@ route for one authorized local member. Their Department Management page offers t
   snapshot or populate the shared cache. An authorization failure, canceled
   request or missing primary statistics cannot be treated as a trend outage.
 
+Leaving the page can cancel several Team Usage reads at once. Each handler
+checks its own request and error before recording a
+[client cancellation](platform-loading.md#observability-and-privacy).
+The multiplier update retains its normal write error handling.
+
 The representative view groups simultaneous request failures into one
 retryable warning. Retry preserves the requested dates and member cursor
 and reloads affected reads. An unavailable selected range in a successful

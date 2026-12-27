@@ -14,6 +14,7 @@ import (
 	entuser "github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/auth"
 	authpkg "github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/kirocredits"
 	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/readcache"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -25,6 +26,7 @@ import (
 	"github.com/gin-gonic/gin"
 	redis "github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type fakeTeamUsageService struct {
@@ -35,6 +37,7 @@ type fakeTeamUsageService struct {
 	trendFn            func(context.Context, int, teamusage.OverviewParams) (*teamusage.TrendResponse, error)
 	membersFn          func(context.Context, int, teamusage.MembersParams) (*teamusage.MembersResponse, error)
 	organizationFn     func(context.Context, int, teamusage.OrganizationParams) (*teamusage.OrganizationResponse, error)
+	creditsSubjectsFn  func(context.Context, int) ([]representativescope.Subject, error)
 	updateMultiplierFn func(context.Context, int, int, int64, teamusage.UpdateMultiplierRequest) (*teamusage.UpdateMultiplierResponse, error)
 	listAuditFn        func(context.Context, int, teamusage.AuditListParams) (*teamusage.AuditListResponse, error)
 	listAdminAuditFn   func(context.Context, teamusage.AdminAuditListParams) (*teamusage.AuditListResponse, error)
@@ -103,6 +106,9 @@ func (f *fakeTeamUsageService) Members(ctx context.Context, actorUserID int, par
 }
 
 func (f *fakeTeamUsageService) CreditsSubjects(ctx context.Context, actorUserID int) ([]representativescope.Subject, error) {
+	if f.creditsSubjectsFn != nil {
+		return f.creditsSubjectsFn(ctx, actorUserID)
+	}
 	return nil, nil
 }
 
@@ -957,6 +963,97 @@ func performTeamUsageRequest(router *gin.Engine, method, path, token string, bod
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
+}
+
+func TestTeamUsageReadCancellation(t *testing.T) {
+	for _, route := range []string{"summary", "trend", "members", "organization", "credits", "scope"} {
+		t.Run(route, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			disconnect := func(req context.Context) error {
+				cancel()
+				return req.Err()
+			}
+			svc := &fakeTeamUsageService{
+				summaryFn: func(c context.Context, _ int, _ teamusage.OverviewParams) (*teamusage.SummaryResponse, error) {
+					return nil, disconnect(c)
+				},
+				trendFn: func(c context.Context, _ int, _ teamusage.OverviewParams) (*teamusage.TrendResponse, error) {
+					return nil, disconnect(c)
+				},
+				membersFn: func(c context.Context, _ int, _ teamusage.MembersParams) (*teamusage.MembersResponse, error) {
+					return nil, fmt.Errorf("read team members snapshot: %w", fmt.Errorf("read team usage members cache: %w", disconnect(c)))
+				},
+				organizationFn: func(c context.Context, _ int, _ teamusage.OrganizationParams) (*teamusage.OrganizationResponse, error) {
+					return nil, fmt.Errorf("read team organization snapshot: %w", fmt.Errorf("read team usage organization cache: %w", disconnect(c)))
+				},
+				creditsSubjectsFn: func(c context.Context, _ int) ([]representativescope.Subject, error) {
+					return nil, fmt.Errorf("list relay users for team overview: %w", disconnect(c))
+				},
+				scopeFn: func(c context.Context, _ int) (*teamusage.ScopeResponse, error) {
+					return nil, disconnect(c)
+				},
+			}
+			resolver := teamUsageHTTPScopeResolver{scope: &representativescope.Scope{IsRepresentative: true}}
+			h := NewTeamUsageHandlerWithCredits(svc, resolver, &kirocredits.Service{})
+			core, logs := observer.New(zap.InfoLevel)
+			r := gin.New()
+			r.Use(middleware.RequestTelemetry(zap.New(core), "test"), middleware.RequestTimeout(time.Minute))
+			g := r.Group("/api/v1/user/team-usage", func(c *gin.Context) {
+				c.Set(auth.ContextKeyUser, &auth.UserContext{UserID: 1, Role: "user"})
+			})
+			g.GET("/summary", h.Summary)
+			g.GET("/trend", h.Trend)
+			g.GET("/members", h.Members)
+			g.GET("/organization", h.Organization)
+			g.GET("/credits", h.Credits)
+			g.GET("/scope", h.Scope)
+			path := "/api/v1/user/team-usage/" + route + "?start_date=2026-07-01&end_date=2026-07-07&granularity=day&timezone=UTC"
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+			if rec.Code != 499 || rec.Body.Len() != 0 {
+				t.Fatalf("got HTTP %d with %d bytes, want empty 499", rec.Code, rec.Body.Len())
+			}
+			events := logs.FilterMessage("http_request").All()
+			if len(events) != 1 {
+				t.Fatalf("got %d request events, want 1", len(events))
+			}
+			fields := events[0].ContextMap()
+			if fields["status_class"] != "4xx" || fields["error_class"] != "canceled" || fields["response_bytes"] != int64(0) {
+				t.Fatalf("unexpected cancellation telemetry %v", fields)
+			}
+		})
+	}
+}
+
+func TestTeamUsagePreservesFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		disconnected bool
+		err          error
+		want         int
+	}{
+		{"dependency canceled", http.MethodGet, false, context.Canceled, http.StatusInternalServerError},
+		{"deadline", http.MethodGet, true, context.DeadlineExceeded, http.StatusInternalServerError},
+		{"mixed failure", http.MethodGet, true, errors.Join(context.Canceled, errors.New("read failed")), http.StatusInternalServerError},
+		{"access denied", http.MethodGet, true, teamusage.ErrNotRepresentative, http.StatusForbidden},
+		{"multiplier write", http.MethodPut, true, context.Canceled, http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.disconnected {
+				cancel()
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(ctx, tc.method, "/", nil)
+			writeTeamUsageError(c, tc.err)
+			if rec.Code != tc.want || rec.Body.Len() == 0 {
+				t.Fatalf("got HTTP %d with %d bytes, want HTTP %d with error", rec.Code, rec.Body.Len(), tc.want)
+			}
+		})
+	}
 }
 
 func TestTeamUsageScopeReturnsRepresentativeDepartments(t *testing.T) {
