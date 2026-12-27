@@ -446,6 +446,37 @@ describe('OpsMonitoringView', () => {
     expect(groupNames(wrapper)).toEqual(['Group Alpha'])
     expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(2)
     expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledExactlyOnceWith(11, 21, 17, { provider_id: 7 })
+
+    ops.getOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: {
+      ...concurrencyIndexPayload,
+      accounts: [{ account_id: 21, concurrency: 23, group_ids: [12] }],
+    } } })
+    await wrapper.get('[data-testid="ops-refresh"]').trigger('click')
+    await flushPromises()
+    expect(groupNames(wrapper)).toEqual([])
+    await applyConcurrencyFilter(wrapper, 23)
+    expect(groupNames(wrapper)).toEqual(['Group Beta'])
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(3)
+  })
+
+  it('applies verified capacity to the first index response when the save confirms while it loads', async () => {
+    const { wrapper, ops } = await mountView()
+    let completeFirstIndex!: (response: unknown) => void
+    ops.getOpsMonitoringAccountConcurrency.mockReturnValueOnce(new Promise((resolve) => { completeFirstIndex = resolve }))
+    await applyConcurrencyFilter(wrapper, 5)
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    ops.setOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: { account_id: 21, concurrency: 17, current_concurrency: 4 } } })
+    await saveGroupCapacity(wrapper, 17)
+
+    completeFirstIndex({ data: { data: structuredClone(concurrencyIndexPayload) } })
+    await flushPromises()
+
+    expect(groupNames(wrapper)).toEqual([])
+    await applyConcurrencyFilter(wrapper, 17)
+    expect(groupNames(wrapper)).toEqual(['Group Alpha'])
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(1)
+    expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledExactlyOnceWith(11, 21, 17, { provider_id: 7 })
   })
 
   it('keeps a later group read when the earlier index refresh finishes afterwards', async () => {
@@ -469,6 +500,52 @@ describe('OpsMonitoringView', () => {
     await applyConcurrencyFilter(wrapper, 17)
     expect(groupNames(wrapper)).toEqual(['Group Alpha'])
     expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(2)
+    expect(ops.setOpsMonitoringAccountConcurrency).not.toHaveBeenCalled()
+
+    ops.getOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: {
+      ...concurrencyIndexPayload,
+      accounts: [{ account_id: 21, concurrency: 23, group_ids: [11] }],
+    } } })
+    await wrapper.get('[data-testid="ops-refresh"]').trigger('click')
+    await flushPromises()
+    expect(groupNames(wrapper)).toEqual([])
+    await applyConcurrencyFilter(wrapper, 23)
+    expect(groupNames(wrapper)).toEqual(['Group Alpha'])
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(3)
+  })
+
+  it.each(['first-index', 'index-then-detail'] as const)('reconciles a later detail request with %s responses', async (order) => {
+    const { wrapper, ops } = await mountView()
+    if (order === 'index-then-detail') await applyConcurrencyFilter(wrapper, 5)
+    let finishIndex!: (response: unknown) => void
+    ops.getOpsMonitoringAccountConcurrency.mockReturnValueOnce(new Promise(resolve => { finishIndex = resolve }))
+    if (order === 'first-index') await applyConcurrencyFilter(wrapper, 5)
+    else await wrapper.get('[data-testid="ops-refresh"]').trigger('click')
+    await flushPromises()
+
+    let finishDetail!: (response: unknown) => void
+    ops.getOpsMonitoringGroupAccounts.mockReturnValueOnce(new Promise(resolve => { finishDetail = resolve }))
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    if (order === 'index-then-detail') {
+      finishIndex({ data: { data: structuredClone(concurrencyIndexPayload) } })
+      await flushPromises()
+    }
+    finishDetail({ data: { data: {
+      ...accountsPayload,
+      accounts: [{ ...accountsPayload.accounts[0], concurrency: 17 }],
+    } } })
+    await flushPromises()
+    if (order === 'first-index') {
+      finishIndex({ data: { data: structuredClone(concurrencyIndexPayload) } })
+      await flushPromises()
+    }
+
+    expect(groupNames(wrapper)).toEqual([])
+    await applyConcurrencyFilter(wrapper, 17)
+    expect(groupNames(wrapper)).toEqual(['Group Alpha'])
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(order === 'first-index' ? 1 : 2)
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(1)
     expect(ops.setOpsMonitoringAccountConcurrency).not.toHaveBeenCalled()
   })
 

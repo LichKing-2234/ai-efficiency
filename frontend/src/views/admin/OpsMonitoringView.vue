@@ -51,6 +51,7 @@ interface OpsConcurrencyState {
 
 interface OpsConcurrencyIndexState {
   providerID: number
+  observationID: number
   asOf: string
   accounts: OpsMonitoringAccountConcurrency[]
 }
@@ -377,6 +378,7 @@ async function loadConcurrencyIndex() {
     const payload = response.data.data
     concurrencyIndex.value = {
       providerID: requestProviderID,
+      observationID,
       asOf: payload?.as_of ?? '',
       accounts: (payload?.accounts ?? []).map(account => {
         const newer = indexCapacityObservations.get(account.account_id)
@@ -385,7 +387,9 @@ async function loadConcurrencyIndex() {
           : account
       }),
     }
-    indexCapacityObservations.clear()
+    for (const [accountID, observed] of indexCapacityObservations) {
+      if (observed.id <= observationID) indexCapacityObservations.delete(accountID)
+    }
   } catch (err: any) {
     if (requestID !== concurrencyIndexRequestID || requestProviderID !== providerID.value) return
     // A failed read never filters rows and never pretends it was applied.
@@ -438,19 +442,22 @@ function patchConcurrencyIndexEntry(groupID: number, accountID: number, concurre
   index.accounts.push({ account_id: accountID, concurrency, group_ids: [groupID] })
 }
 
-function reconcileIndexCapacity(index: OpsConcurrencyIndexState, accounts: OpsMonitoringAccount[], observationID: number) {
+function reconcileIndexCapacity(accounts: OpsMonitoringAccount[], observationID: number) {
+  const index = concurrencyIndex.value
+  if ((!index && !concurrencyIndexLoading.value) || (index && index.observationID >= observationID)) return
   const capacityByID = new Map<number, number>()
   for (const account of accounts) {
     const capacity = finiteNumber(account.concurrency)
-    if (capacity !== null) capacityByID.set(account.account_id, capacity)
+    const previous = indexCapacityObservations.get(account.account_id)
+    if (capacity === null || (previous && previous.id > observationID)) continue
+    indexCapacityObservations.set(account.account_id, { id: observationID, capacity })
+    capacityByID.set(account.account_id, capacity)
   }
   // The index remains authoritative for membership. An account read can
-  // refresh a known capacity without guessing any missing group bindings.
-  for (const entry of index.accounts) {
+  // refresh known capacities, even when an earlier index read is still pending.
+  for (const entry of index?.accounts ?? []) {
     const capacity = capacityByID.get(entry.account_id)
-    if (capacity === undefined || (indexCapacityObservations.get(entry.account_id)?.id ?? 0) > observationID) continue
-    entry.concurrency = capacity
-    indexCapacityObservations.set(entry.account_id, { id: observationID, capacity })
+    if (capacity !== undefined) entry.concurrency = capacity
   }
 }
 
@@ -496,8 +503,6 @@ async function ensureAccounts(groupID: number) {
   // starting a detail read that could race with it on a quick reopen.
   if (state.loading || state.accounts.some(account => concurrencyStates[account.account_id]?.saving)) return
   const provider = providerID.value
-  const index = concurrencyIndex.value
-  const indexRequestID = concurrencyIndexRequestID
   const observationID = ++capacityObservationID
   const ownsSession = captureSessionOwner()
   const isCurrent = () => !disposed && ownsSession() && providerID.value === provider && accountStates[groupID] === state
@@ -520,9 +525,7 @@ async function ensureAccounts(groupID: number) {
       }
       if (account.proxy) proxyTests[String(account.proxy.proxy_id)] ??= { loading: false, error: '', result: null }
     }
-    if (index && index === concurrencyIndex.value && indexRequestID === concurrencyIndexRequestID) {
-      reconcileIndexCapacity(index, state.accounts, observationID)
-    }
+    reconcileIndexCapacity(state.accounts, observationID)
   } catch (err: any) {
     if (isCurrent()) state.error = err.response?.data?.message || err.message || t('opsMonitoring.accountsFailed')
   } finally {
