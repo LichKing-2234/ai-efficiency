@@ -422,6 +422,202 @@ class RecheckingStream(Stream):
         super().emit("body", request=request, **payload)
 
 
+class CallbackOrder(unit.Offline):
+    @staticmethod
+    def move(s, batch, anchor, *, before=False):
+        for row in batch:
+            s.rows.remove(row)
+        pos = s.rows.index(anchor) + int(not before)
+        s.rows[pos:pos] = batch
+
+    @staticmethod
+    def finish(s, cut=None):
+        # Only the order changes. Rebind the original requests, including
+        # the diagnostic and source links, in the original clock slots.
+        order = {r["seq"]: i for i, r in enumerate(s.rows, 1)}
+        times = sorted(r["us"] for r in s.rows)
+        for i, row in enumerate(s.rows, 1):
+            for k in ("request", "parent", "document", "release", "diagnostic"):
+                if type(row.get(k)) is int:
+                    row[k] = order[row[k]]
+            row.update(seq=i, us=times[i-1])
+        if cut:
+            s.rows = s.rows[:cut["seq"]]
+            s.time = cut["us"]
+            s.interrupt("TimeoutError")
+        else:
+            s.rows[-1]["first_error"] = next((r["seq"] for r in s.rows if r["event"] == "error"), None)
+            if s.n == 2:
+                s.row("redacted")["data"] = a.entry_data(s.rows)
+            s.reanchor()
+        return s.check()
+
+    def test_attach_waits_for_registered_tasks_not_every_dispatched_get(self):
+        for n in (2, 12, 210):
+            for when in ("before", "late", "cut", "during", "unregistered", "waiting"):
+                with self.subTest(n=n, when=when):
+                    s = Stream(n)
+                    attach = next(r for r in reversed(s.rows) if r["event"] == "attached")
+                    asset = next(r for r in reversed(s.rows) if r["event"] == "asset" and r["path"].endswith(".js"))
+                    reply = next(r for r in s.rows if r["event"] == "response" and r["request"] == asset["request"])
+                    body = next(r for r in s.rows if r["event"] == "body" and r["request"] == attach["request"])
+                    self.assertLess(reply["seq"], attach["request"])
+                    if when == "during":
+                        self.move(s, [reply], body)
+                    self.move(s, [reply, asset] if when == "unregistered" else [asset], attach, before=when == "before")
+                    if when in ("late", "cut"):
+                        with self.assertRaisesRegex(Blocked, "incomplete-browser-drain"):
+                            self.finish(s, attach if when == "cut" else None)
+                    else:
+                        self.finish(s, body if when == "waiting" else None)
+
+    def test_identical_script_urls_cannot_swap_batches(self):
+        class TwoScripts(Stream):
+            def exchange(self, path, *args, **kwargs):
+                if path.endswith(".js"):
+                    super().exchange(path, *args, **kwargs)
+                return super().exchange(path, *args, **kwargs)
+
+        for older_late in (False, True):
+            s = TwoScripts(2)
+            older, newer = [r for r in s.rows if r["event"] == "asset" and r["path"].endswith(".js")]
+            reply = next(r for r in s.rows if r["event"] == "response" and r["request"] == newer["request"])
+            self.move(s, [reply, newer], s.row("body"))
+            self.move(s, [older if older_late else newer], s.row("attached"))
+            if older_late:
+                with self.assertRaisesRegex(Blocked, "incomplete-browser-drain"):
+                    self.finish(s)
+            else:
+                self.finish(s)
+
+    def test_a_second_drain_includes_arrivals_during_the_first(self):
+        for n in (5, 34, 211):
+            for during in (True, False):
+                with self.subTest(n=n, during=during):
+                    s = Stream(n)
+                    asset = next(r for r in s.rows if r["event"] == "asset" and r["path"].endswith(".js"))
+                    reply = next(r for r in s.rows if r["event"] == "response" and r["request"] == asset["request"])
+                    option = next(r for r in s.rows if r["event"] == "response" and r.get("path") == a.OPTIONS)
+                    body = next(r for r in s.rows if r["event"] == "body" and r["request"] == option["request"])
+                    stop = (next(r for r in s.rows if r["event"] == "service" and r["path"] == a.CANDIDATES)
+                            if n == 34 else s.row("view"))
+                    self.move(s, [reply], option if during else body)
+                    self.move(s, [asset], stop)
+                    if during:
+                        with self.assertRaisesRegex(Blocked, "incomplete-browser-drain"):
+                            self.finish(s)
+                    else:
+                        self.finish(s)
+
+    def test_callback_cannot_be_deferred_past_its_own_observed_drain(self):
+        for n, point in ((11, "cold-resolved"), (210, "after-save"), (12, "leave"), (3, "received"),
+                         (6, "offered"), (28, "key-Enter")):
+            for before in (True, False):
+                with self.subTest(n=n, before=before):
+                    s = Stream(n)
+                    asset = next(r for r in s.rows if r["event"] == "asset" and r["path"].endswith(".js"))
+                    reply = next(r for r in s.rows if r["event"] == "response" and r["request"] == asset["request"])
+                    candidates = [r for r in s.rows if r["event"] in ("view", "state")
+                                  and r.get("name", r.get("point")) == point]
+                    stop = candidates[-1 if n == 28 else 0]
+                    if n not in (11, 210):
+                        self.move(s, [reply], next(r for r in s.rows if r["event"] == "action"
+                                                   and r["index"] == stop["index"]), before=True)
+                    elif n == 210:
+                        self.move(s, [reply], s.row("put-response"), before=True)
+                    self.move(s, [asset], stop, before=before)
+                    if before:
+                        self.finish(s)
+                    else:
+                        with self.assertRaisesRegex(Blocked, "incomplete-browser-drain"):
+                            self.finish(s)
+
+    def test_final_window_callback_in_a_failed_prefix(self):
+        for n in (23, 34):
+            for point in ("alter", "release", "awaiting", "body", "delivery", "index", "network", "missing"):
+                with self.subTest(n=n, point=point):
+                    s = Stream(n)
+                    sent = next(r for r in reversed(s.rows) if r["event"] == "release")
+                    rid = sent["request"]
+                    rows = {r["event"]: r for r in s.rows if r.get("request") == rid}
+                    if point in ("network", "missing"):
+                        # requestfailed can acknowledge a reserved slot before upstream.
+                        s.rows = s.rows[:rid]
+                        s.emit("error", request=rid, failure="network")
+                        if point == "network":
+                            s.emit("delivery", request=rid, index=sent["index"], failed=True)
+                        s.interrupt()
+                        if point == "missing":
+                            with self.assertRaisesRegex(Blocked, "wrong-client-delivery"):
+                                s.check()
+                        else:
+                            s.check()
+                    elif point == "alter":
+                        with self.assertRaisesRegex(Blocked, "changed-directory-release"):
+                            self.finish(s, rows[point])
+                    elif point in ("body", "index"):
+                        if point == "index":
+                            rows["delivery"]["index"] += 1
+                        with self.assertRaisesRegex(Blocked, "wrong-client-delivery"):
+                            self.finish(s, rows["delivery" if point == "index" else point])
+                    else:
+                        self.finish(s, s.rows[rows["body"]["seq"]-2] if point == "awaiting" else rows[point])
+
+    def test_candidate_route_reserves_the_query_before_fetching(self):
+        for change in (False, True):
+            s = Stream(34)
+            req = next(r for r in s.rows if r["event"] == "service" and r["path"] == a.CANDIDATES)
+            if change:
+                req["query"] = "source_id=10&department_external_id=wrong"
+                next(r for r in s.trace if r["path"] == a.CANDIDATES)["query"] = parse_qs(req["query"])
+                with self.assertRaisesRegex(Blocked, "wrong-directory-generation"):
+                    self.finish(s, req)
+            else:
+                self.finish(s, req)
+
+    def test_pending_source_can_link_during_cleanup_but_cannot_start_there(self):
+        for pending in (False, True):
+            s = RecheckingStream(32)
+            marker = s.row("source-read")
+            call = s.rows[marker["request"]-1]
+            body = next(r for r in s.rows if r["event"] == "body" and r["request"] == marker["parent"])
+            if pending:
+                self.move(s, [call], body, before=True)
+            s.rows = s.rows[:s.rows.index(marker)+1]
+            s.interrupt("TimeoutError")
+            self.move(s, [s.rows[-3]], body, before=True)
+            # All three callbacks happen after the main error and before
+            # the outer handler. No second request is made in cleanup.
+            marker["request"] = s.rows.index(call)+1
+            for i, row in enumerate(s.rows, 1):
+                row.update(seq=i, us=i)
+            s.rows[-1]["first_error"] = s.row("error")["seq"]
+            if pending:
+                self.assertEqual(s.check()["checkpoints"], 0)
+            else:
+                with self.assertRaisesRegex(Blocked, "wrong-direct-response"):
+                    s.check()
+
+    def test_linked_source_marks_its_parent_before_resume_but_can_reply_later(self):
+        for early, delayed in ((False, True), (True, False), (True, True)):
+            with self.subTest(early=early, delayed=delayed):
+                s = RecheckingStream(32)
+                marker = s.row("source-read")
+                start = marker["request"]-1
+                chain = s.rows[start:start+5]
+                body = next(r for r in s.rows if r["event"] == "body" and r["request"] == marker["parent"])
+                wait = next(r for r in reversed(s.rows) if r["event"] == "wait" and r["point"] == "render")
+                if early:
+                    self.move(s, [chain[0]], body, before=True)
+                later = chain if not early else chain[1:] if delayed else chain[2:]
+                self.move(s, later, wait)
+                if early and delayed:
+                    with self.assertRaisesRegex(Blocked, "wrong-source-cursor"):
+                        self.finish(s)
+                else:
+                    self.finish(s)
+
+
 class Observed(unit.Offline):
     def test_application_recheck_is_optional_and_tied_to_the_failed_generation(self):
         for n in (32, 38, 47, 209):

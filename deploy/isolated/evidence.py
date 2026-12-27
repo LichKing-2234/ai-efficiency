@@ -179,11 +179,11 @@ def _browser_event(row, request, prior, controlled_path, params):
                     and source["index"] == row["index"]
                     and (kind == "injection" or row.get("sha") == delivered["sha"]), "changed-isolated-release")
         elif kind == "delivery":
-            # A failed prefix can contain a failed receipt even when the upstream never arrived.
+            # Check the owner here. The window checks adjacency at its
+            # delivery step, after establishing which step was reached.
             require(type(row.get("failed")) is bool and (not source or source["index"] == row["index"])
-                    and ("network" in prior and prior["network"]["seq"] + 1 == row["seq"] if row["failed"]
-                         else source and "body" in prior and "failure" not in prior
-                         and prior["body"]["seq"] + 1 == row["seq"]), "wrong-client-delivery")
+                    and ("network" in prior if row["failed"] else
+                         source and "body" in prior and "failure" not in prior), "wrong-client-delivery")
 
 
 def _network_error(row, events, requests, linked, aborted, complete):
@@ -365,8 +365,11 @@ def _failure_tail(events, end, result, params):
                     "wrong-direct-response")
             restored.append(kind)
         else:
+            # A route already suspended on its parent or release event can
+            # finish linking during cleanup. No new service can start here.
             require(kind in ("error", "asset", "dom", "filtered", "response", "body", "delivery", "upstream",
-                             "write-upstream", "source-upstream", "alter", "release", "injection"),
+                             "write-upstream", "source-read", "source-upstream", "alter", "release", "injection")
+                    or kind in ("wait", "resume") and r.get("point") == "before-delivery",
                     "wrong-direct-response")
     if restored:
         changes = [r.get("operation") for r in events[:end] if r["event"] == "database-response"]
@@ -374,8 +377,37 @@ def _failure_tail(events, end, result, params):
                 ["database-request", "database-response"]), "wrong-direct-response")
 
 
-def _close(events, probe, complete):
+def callback_kind(path):
+    """Traffic.response enqueues only these two kinds of callbacks."""
+    if path in (OPTIONS, LEGACY, CONFIGS, CANDIDATES):
+        return "body"
+    if deployed_asset(path):
+        return "asset"
+
+
+def _results(linked, through, stop, *, refresh=False):
+    """A later main-thread operation proves Traffic.results actually returned."""
+    for prior in linked.values():
+        reply = prior.get("response")
+        if not reply or reply["seq"] >= stop or reply.get("channel") not in ("browser", "controlled"):
+            continue
+        kind = callback_kind(reply["path"])
+        # Immediately before refresh, results also indexed every tracked
+        # reply, including any registered during gather. Assets aren't indexed.
+        if kind and (reply["seq"] <= through or refresh and kind == "body"):
+            require(kind in prior and prior[kind]["seq"] < stop and "failure" not in prior,
+                    "incomplete-browser-drain")
+
+
+def _close(events, probe, complete, params, linked):
     """results() can drain after networkidle. No callbacks run inside the final synchronous reads."""
+    if "number" not in params and probe in ("browser.save", "browser.source"):
+        refresh = next((e["seq"] for e in events if e["event"] == "refresh"), None)
+        if refresh:
+            through = max((e["seq"] for e in events[:refresh-1] if e["event"] == "dom"
+                           or e["event"] == "state" and e.get("point") == "after-save"
+                           or e["event"] == "database-response" and e.get("operation") == "restore"), default=0)
+            _results(linked, through, refresh, refresh=True)
     done = next((e["seq"] for e in events if e["event"] == "resume" and e.get("point") == "complete"), None)
     if done is None:
         return  # An interrupted page need not reach complete. _session requires it for site observations.
@@ -393,6 +425,25 @@ def _close(events, probe, complete):
     if not complete and tail and tail[-1]["event"] == "error" and "status" in tail[-1]:
         tail = tail[:-1]  # The final synchronous GET failed and logged its own HTTP error.
     require([e["event"] for e in tail] == (expected if complete else expected[:len(tail)]), "wrong-browser-close")
+    if not complete and "number" not in params:
+        last_control = max((r["seq"] for r in events[done:after-1] if r["event"] == "dom"), default=done)
+        _results(linked, last_control, after)
+
+
+def _delayed_callback(events):
+    """The ordinary held GET waits once. It never enters Window.pending."""
+    held = [r for r in events if r["event"] in ("upstream", "release")
+            or r["event"] in ("wait", "resume") and r.get("point") == "before-delivery"]
+    if not held:
+        return
+    # The bare transport format has no measured page or mandatory pause.
+    if not events[0].get("dataset") and not any(r.get("point") == "before-delivery" for r in held):
+        return
+    kinds = [r["event"] for r in held]
+    require(kinds in (["upstream", "wait"], ["upstream", "wait", "resume", "release"])
+            and all(type(r.get("request")) is int and r["request"] == held[0]["request"] for r in held)
+            and all(a["seq"] + 1 == b["seq"] for a, b in zip(held[::2], held[1::2])),
+            "wrong-delayed-request")
 
 
 def _held_call(request, params):
@@ -441,6 +492,8 @@ def _requests(events, params, result):
     requests, responses, linked = {}, {}, {}
     probe = events[0]["probe"]
     complete = "failure" not in result
+    # Completed supplemental pages replay browser_reply in _page.
+    check_callbacks = "number" in params or not complete and probe.startswith("browser.")
     returned = returned_calls(events) if not complete else None
     if not complete:
         require(type(result["failure"]) is str and result["failure"] and events[-2]["event"] == "error"
@@ -484,7 +537,7 @@ def _requests(events, params, result):
                             and requests[rid]["path"] in (OPTIONS, LEGACY, CONFIGS, CANDIDATES)
                             and row.keys() == {"seq", "us", "event", "failure", "request"}
                             and "failure" not in linked[rid]
-                            and ("number" not in params or "body" not in linked[rid]
+                            and (not check_callbacks or "body" not in linked[rid]
                                  or linked[rid].get("parse-error") is True), "wrong-probe-failure")
                     linked[rid]["failure"] = row
                 elif "number" in params:
@@ -530,7 +583,7 @@ def _requests(events, params, result):
             require("body" not in row, "unexpected-probe-body")
         if request["channel"] == "browser":
             _browser_event(row, request, prior, controlled_path, params)
-            if "number" in params and event == "body" and not _body_callback(events, row, request, prior["response"]):
+            if check_callbacks and event == "body" and not _body_callback(events, row, request, prior["response"]):
                 prior["parse-error"] = True
             if "number" in params and event == "write-upstream" and 300 <= row["status"] < 400:
                 redirect = events[row["seq"]]
@@ -550,7 +603,7 @@ def _requests(events, params, result):
         # browser() calls network() once, before authenticated(). execute() can fail even earlier.
         require(requests.get(2, {}).get("channel") == "relay"
                 and (2 in responses or not complete and len(events) == 4), "missing-relay-check")
-        _close(events, probe, complete)
+        _close(events, probe, complete, params, linked)
     # Both call() and Traffic.response() log HTTP errors synchronously, on the original request.
     errors = [e for e in events if e["event"] == "error" and "status" in e]
     failed = [e for e in responses.values() if e["status"] >= 400]
@@ -561,6 +614,10 @@ def _requests(events, params, result):
         for err, reply in zip(errors, failed)), "wrong-http-error")
     if not complete:
         _failure_tail(events, stopped, result, params)
+        if probe == "browser.race" or "variants" in params:
+            _interrupted_window(events, params, requests, linked)
+    if controlled_path and probe != "browser.race" and "variants" not in params:
+        _delayed_callback(events)
     if complete or closed:
         for rid, request in requests.items():
             if request["channel"] != "browser":
@@ -568,9 +625,10 @@ def _requests(events, params, result):
             if closed:
                 require(rid in responses or "injection" in linked[rid] and "delivery" in linked[rid],
                         "unconfirmed-browser-request")
-            if deployed_asset(request["path"]):
+            kind = callback_kind(request["path"])
+            if kind == "asset":
                 require("asset" in linked[rid], "missing-deployed-asset")
-            elif request["path"] in (OPTIONS, LEGACY, CANDIDATES, CONFIGS):
+            elif kind == "body":
                 if rid in responses:
                     require("body" in linked[rid] and "failure" not in linked[rid], "missing-browser-body")
                 else:
@@ -636,53 +694,122 @@ def _release(events, params, requests, responses):
     return releases
 
 
+def window_requests(events, params, requests):
+    """The first eligible GETs acquire their slots before hold_response can yield."""
+    start = 0 if params["race"] == "cold" else next(
+        (e["seq"] for e in events if e["event"] == "state" and e.get("point") == "open"), len(events))
+    target = race_path(params["race"])
+    return [rid for rid, r in requests.items() if rid > start and r["channel"] == "browser"
+            and r["method"] == "GET" and r["path"] == target][:len(params["order"])]
+
+
+def _receipt(row, prior, rid, index, failed):
+    origin = prior["event"] == "error" and prior.get("failure") == "network" if failed else prior["event"] == "body"
+    require(origin and row["event"] == "delivery" and row["request"] == rid == prior.get("request")
+            and row["index"] == index and row["failed"] is failed and prior["seq"] + 1 == row["seq"],
+            "wrong-client-delivery")
+
+
+def _interrupted_window(events, params, requests, linked):
+    """Stopping may leave pending tasks. It cannot split a synchronous acknowledgement."""
+    slots = window_requests(events, params, requests)
+    waiting = None
+    for row in events:
+        kind = row["event"]
+        if kind in ("upstream", "alter", "release", "injection", "delivery"):
+            i = row["index"]
+            require(0 <= i < len(slots) and slots[i] == row["request"], "wrong-client-delivery")
+            if kind in ("release", "injection"):
+                require(waiting == i and (kind == "injection") == (i == params["abort"])
+                        and (kind != "injection" or row["fault"] == "abort-after-read"), "wrong-race-timeline")
+        if row.get("point") == "done" and kind in ("wait", "resume"):
+            i = row.get("index")
+            require(type(i) is int and 0 <= i < len(slots), "wrong-race-timeline")
+            if kind == "wait":
+                waiting = i
+            else:
+                received = linked[slots[i]].get("delivery")
+                require(received and received["seq"] < row["seq"] and received["failed"] is (i == params["abort"]),
+                        "wrong-client-delivery")
+                waiting = None
+    for i, rid in enumerate(slots):
+        history = linked[rid]
+        if "response" in history:
+            require(history["response"]["channel"] == "controlled", "wrong-race-window")
+        if "alter" in history:
+            require("release" in history and history["alter"]["seq"]+1 == history["release"]["seq"],
+                    "changed-directory-release")
+        # Either callback pops a pending slot. A read/parse exception in
+        # save_body bypasses acknowledge. requestfailed can precede upstream.
+        failed = "network" in history
+        if failed or "body" in history and "failure" not in history:
+            prior = history["network" if failed else "body"]
+            _receipt(events[prior["seq"]], prior, rid, i, failed)
+        else:
+            require("delivery" not in history, "wrong-client-delivery")
+    # A failed callback can acknowledge a slot even before the upstream
+    # arrived. Only the main program stages have to form a prefix.
+    _race_timeline(events, params, slots, complete=False)
+
+
+def _race_steps(params, complete):
+    yield "state", "open", None
+    for index in range(len(params["order"])):
+        yield "wait", "ready", index
+        yield "resume", "ready", index
+        yield "state", "pending-"+str(index), None
+    yield "state", "issued", None
+    for index in params["order"]:
+        yield "wait", "done", index
+        if complete:
+            yield "injection" if index == params["abort"] else "release", None, index
+            yield "delivery", None, index
+        yield "resume", "done", index
+        yield "wait", "render", None
+        yield "resume", "render", None
+        yield "state", "release-"+str(index), None
+    yield "wait", "settle", None
+    yield "resume", "settle", None
+    yield "state", "settled", None
+
+
 def _race(events, params, requests, responses):
     """Reconstruct Window.wait and the state machine in browser.race, not just the release order."""
-    releases = _release(events, params, requests, responses)
+    _release(events, params, requests, responses)
+    _race_timeline(events, params, window_requests(events, params, requests), complete=True)
+
+
+def _race_timeline(events, params, slots, *, complete):
+    steps = _race_steps(params, complete)
     held = {e["index"]: e for e in events if e["event"] == "upstream"}
-    stages = iter(e for e in events if e["event"] in ("state", "release", "injection", "delivery")
-                  or e.get("point") in ("ready", "done", "render", "settle"))
-
-    def step(kind, point=None, index=None):
-        row = next(stages, None)
-        require(row and row["event"] == kind and row.get("point") == point
-                and type(row.get("index")) is type(index) and row.get("index") == index
+    previous = 0
+    for row in events:
+        kind, point, i = row["event"], row.get("point"), row.get("index")
+        if kind in ("wait", "resume") and point == "complete":
+            require(next(steps, None) is None, "wrong-race-timeline")
+        if not (kind == "state" or point in ("ready", "done", "render", "settle")
+                or complete and kind in ("release", "injection", "delivery")):
+            continue
+        require(next(steps, None) == (kind, point, i) and (i is None or type(i) is int)
                 and (kind not in ("wait", "resume", "state") or "request" not in row), "wrong-race-timeline")
-        return row
-
-    opened = step("state", "open")["seq"]
-    # Only a cold deep link arms the window before the first DOM read.
-    previous = 0 if params["race"] == "cold" else opened
-    target = race_path(params["race"])
-    eligible = [rid for rid, request in requests.items() if rid > previous and request["channel"] == "browser"
-                and request["method"] == "GET" and request["path"] == target]
-    require(eligible[:len(held)] == [held[i]["request"] for i in range(len(held))], "wrong-race-window")
-    for i in range(len(held)):
-        step("wait", "ready", i)
-        ready = step("resume", "ready", i)
-        # A request and its fetch may precede wait(), but ready cannot resume before the fetch.
-        require(previous < held[i]["request"] < held[i]["seq"] < ready["seq"], "wrong-race-ready")
-        previous = step("state", "pending-" + str(i))["seq"]
-    step("state", "issued")
-    for sent in releases:
-        i = sent["index"]
-        step("wait", "done", i)
-        step(sent["event"], index=i)
-        received = step("delivery", index=i)
-        prior = events[received["seq"] - 2]
-        aborted = i == params["abort"]
-        require(received.get("failed") is aborted and sent["request"] == received["request"] == prior.get("request")
-                and (prior["event"] == "body" if not aborted else
-                     sent.get("fault") == "abort-after-read" and prior["event"] == "error"
-                     and prior.get("failure") == "network"), "wrong-client-delivery")
-        step("resume", "done", i)
-        step("wait", "render")
-        step("resume", "render")
-        step("state", "release-" + str(i))
-    step("wait", "settle")
-    step("resume", "settle")
-    step("state", "settled")
-    require(next(stages, None) is None, "wrong-race-timeline")
+        if kind == "state" and point == "open" and complete:
+            require(slots == [held[j]["request"] for j in range(len(held))], "wrong-race-window")
+        if complete and kind == "state" and (point.startswith("pending-") or point == "open" and params["race"] != "cold"):
+            previous = row["seq"]
+        if kind == "resume" and point == "ready":
+            # Both the request and fetch can precede wait. Only resume
+            # proves the fetch returned.
+            require(i in held and previous < held[i]["request"] < held[i]["seq"] < row["seq"], "wrong-race-ready")
+        if kind == "wait" and point == "render":
+            # Both drivers log wait before yielding after done. A receipt
+            # need not wake done immediately, and a prefix can stop earlier.
+            prior = events[row["seq"]-2]
+            require(prior["event"] == "resume" and prior.get("point") == "done", "wrong-race-timeline")
+        if kind == "injection":
+            require(row["fault"] == "abort-after-read", "wrong-client-delivery")
+        if kind == "delivery":
+            _receipt(row, events[row["seq"]-2], slots[i], i, i == params["abort"])
+    require(not complete or next(steps, None) is None, "wrong-race-timeline")
 
 
 def _save(events, put, responses, vector, catalog):

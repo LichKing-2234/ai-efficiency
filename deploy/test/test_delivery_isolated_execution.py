@@ -673,6 +673,15 @@ def move_callback(raw, kind="asset", path=None, *, before_end=0):
     return resequence(rows)
 
 
+def split_receipt(raw, kind):
+    rows = list(map(decode, raw.splitlines()))
+    receipt = next(e for e in rows if e["event"] == "delivery")
+    early = next(e for e in rows if e["event"] == kind and (kind != "resume" or e["point"] == "done"))
+    rows.remove(early)
+    rows.insert(rows.index(receipt), early)
+    return resequence(rows)
+
+
 def race_parameters(order, *, abort=None, cold=False):
     return dict(group="example-0", surface="users" if cold else "approval", width=390,
                 race="cold" if cold else "search", order=order, abort=abort,
@@ -680,6 +689,101 @@ def race_parameters(order, *, abort=None, cold=False):
 
 
 class SupplementalDriver(unit.Offline, unittest.IsolatedAsyncioTestCase):
+    @patch.object(probe, "event")
+    async def test_finish_bodies_waits_for_the_batch_it_took(self, event):
+        traffic = browser.Traffic(probe, "browser.deny", {}, {})
+        url = probe.ORIGIN + "/assets/example.js"
+        one, two = Mock(url=url), Mock(url=url)
+        traffic.ids = {one: 1, two: 2}
+        resume = asyncio.Event()
+
+        async def second():
+            await asyncio.wait_for(resume.wait(), 1)
+            return b"later"
+
+        async def first():
+            traffic.response(Mock(request=two, status=200, url=url, body=second))
+            return b"earlier"
+
+        traffic.response(Mock(request=one, status=200, url=url, body=first))
+        try:
+            await traffic.finish_bodies()
+            self.assertEqual(len(traffic.body_tasks), 1)
+            self.assertFalse(traffic.body_tasks[0].done())
+        finally:
+            resume.set()
+            await traffic.finish_bodies()
+        self.assertEqual([(c.args[0], c.kwargs["request"]) for c in event.call_args_list],
+                         [("response", 1), ("response", 2), ("asset", 1), ("asset", 2)])
+
+    async def test_prefix_cannot_split_receipt_or_resume_before_it(self):
+        site, key = self.s["local"]["name"], "b"*64
+        params = race_parameters([1, 0])
+        raw, original = await race_sample(probe.Catalog(site), key, params)
+        partial = dict(failure="TimeoutError", trace=original["trace"], vector=dict(blocked=[], put=None))
+        for stop in ("response", "body", "delivery", "resume"):
+            with self.subTest(stop=stop):
+                rows = list(map(decode, raw.splitlines()))
+                reply = next(e for e in rows if e["event"] == "response" and e.get("channel") == "controlled")
+                last = next(e for e in rows[reply["seq"]-1:] if e["event"] == stop)
+                prefix = rows[:last["seq"]]
+                if stop == "resume":
+                    prefix.remove(next(e for e in prefix if e["event"] == "delivery"))
+                data = resequence([*prefix, dict(seq=-1, event="error", failure="TimeoutError"),
+                                   dict(seq=-2, event="error", failure="TimeoutError"),
+                                   dict(rows[-1], result=fingerprint(partial))])
+                if stop in ("body", "resume"):
+                    with self.assertRaisesRegex(Blocked, "wrong-client-delivery"):
+                        evidence.check_capture(data, key, "browser.race", params, partial, site=site)
+                else:
+                    counts = evidence.check_capture(data, key, "browser.race", params, partial, site=site)
+                    self.assertEqual(counts["checkpoints"], 0)
+
+    async def test_render_wait_follows_done_before_the_next_callback_can_run(self):
+        site, key = self.s["local"]["name"], "a"*64
+        params = race_parameters([0, 1])
+        raw, result = await race_sample(probe.Catalog(site), key, params)
+        for before in (True, False):
+            rows = list(map(decode, raw.splitlines()))
+            asset = next(e for e in rows if e["event"] == "asset")
+            render = next(e for e in rows if e.get("point") == "render")
+            rows.remove(asset)
+            rows.insert(rows.index(render) + int(not before), asset)
+            if before:
+                with self.assertRaisesRegex(Blocked, "wrong-race-timeline"):
+                    evidence.check_capture(resequence(rows), key, "browser.race", params, result, site=site)
+            else:
+                evidence.check_capture(resequence(rows), key, "browser.race", params, result, site=site)
+
+    async def test_ordinary_held_route_can_finish_in_cleanup_without_a_window_receipt(self):
+        site, key = self.s["local"]["name"], "a"*64
+        cat = probe.Catalog(site)
+        raw, _ = await race_sample(cat, key, race_parameters([0, 1]))
+        rows = list(map(decode, raw.splitlines()))
+        opened = next(e for e in rows if e.get("point") == "open")
+        source = next(e for e in rows if e["event"] == "upstream")
+        rid = source["request"]
+        get = dict(rows[rid-1], query="q="+cat.other)
+        trace = [dict(path=probe.OPTIONS, method="GET", query=dict(q=[cat.other]), elapsed_ms=None)]
+        result = dict(failure="TimeoutError", trace=trace, vector=dict(blocked=[], put=None))
+        prefix = rows[:opened["seq"]]
+        prefix[0]["probe"] = "browser.reorder"
+        prefix[-1]["point"] = "opened"
+        wait = dict(seq=-1, event="wait", point="before-delivery", request=rid)
+        error = dict(seq=-2, event="error", failure=result["failure"])
+        resume = dict(wait, seq=-3, event="resume")
+        sent = dict(seq=-4, event="release", request=rid, index=0, sha=source["sha"])
+        end = [dict(error, seq=-5), dict(rows[-1], result=fingerprint(result))]
+        for valid, tail in ((True, [wait, error]), (True, [wait, error, resume, sent]),
+                            (False, [error]), (False, [wait, error, resume])):
+            data = resequence([dict(row) for row in [*prefix, get, source, *tail, *end]])
+            if not valid:
+                with self.assertRaisesRegex(Blocked, "wrong-delayed-request"):
+                    evidence.check_capture(data, key, "browser.reorder", {}, result, site=site)
+            else:
+                counts = evidence.check_capture(data, key, "browser.reorder", {}, result, site=site)
+                self.assertEqual(counts["checkpoints"], 0)
+
     async def test_network_failure_is_exclusive_and_belongs_to_the_injected_exchange(self):
         site, key = self.s["local"]["name"], "f"*64
         for abort in (None, 0):
@@ -1252,6 +1356,9 @@ class RacePort(PublicJobs, unittest.IsolatedAsyncioTestCase):
     async def test_failed_network_exchange_is_never_observed_or_replayed(self):
         await self.reject_first(lambda raw: failed_get(raw, "release"), "wrong-network-failure")
 
+    async def test_early_resume_keeps_the_timeline_diagnostic_at_first_read(self):
+        await self.reject_first(lambda raw: split_receipt(raw, "resume"), "wrong-race-timeline")
+
     async def test_real_failed_prefix_is_preserved_separately_and_never_reissued(self):
         job = await self.claim()
         rows = list(map(decode, self.raw.splitlines()))
@@ -1290,6 +1397,8 @@ class RacePort(PublicJobs, unittest.IsolatedAsyncioTestCase):
                    for p in ("issued", "release-0") for both in (False, True)]
         changes += [(failed_get(self.raw, p), "wrong-network-failure") for p in ("upstream", "release")]
         changes.append((move_callback(self.raw), "wrong-browser-close"))
+        changes.append((split_receipt(self.raw, "resume"), "wrong-race-timeline"))
+        changes.append((split_receipt(self.raw, "asset"), "wrong-client-delivery"))
         for raw, _ in changes:
             with patch.dict(self.originals, {source: raw}), self.assertRaisesRegex(Blocked, "changed-isolated-measurement"):
                 self.api.verify(job)

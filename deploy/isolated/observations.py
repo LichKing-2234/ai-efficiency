@@ -1,13 +1,15 @@
 """Reopen the fixed input program from original exchanges. No expectations, authority or dispatch."""
+import json
 import re
+from collections import deque
 from math import floor, ceil
 from decimal import Decimal, localcontext
 from urllib.parse import parse_qs, urlsplit
 
 from delivery.common import Blocked, canonical, decode, fields, require
 from . import interaction as ui, probe as a
-from .browser import current_config, input_node, permit_put, race_path, tracked_query
-from .evidence import response_json
+from .browser import current_config, input_node, permit_put, tracked_query
+from .evidence import callback_kind, response_json, window_requests
 
 
 def rows(events, kind):
@@ -257,6 +259,101 @@ def _sequence(events, p, cat, source, *, interrupted):
                         "wrong-directory-adjustment")
                 break
     require(seen == (expected[:len(seen)] if interrupted else expected), "wrong-directory-stage")
+    if p["number"] != 1:
+        _body_drains(events, p, cat)
+
+
+def _body_drains(events, p, cat):
+    """Reconstruct the guaranteed batches of Session's successful finish_bodies calls.
+
+    Registration follows response order. The swap itself has no event, so only
+    consume through a proven lower bound. A second swap must also cover arrivals
+    up to the last completion of the first batch, even with out-of-order bodies.
+    """
+    pending = deque()
+    finished = {}
+
+    def drain(through, stop):
+        require(through and through < stop, "missing-browser-response")
+        earliest = through
+        while pending and pending[0][0] <= through:
+            _, rid = pending.popleft()
+            require(rid in finished, "incomplete-browser-drain")
+            earliest = max(earliest, finished.pop(rid))
+        return earliest
+
+    def browse(stop):
+        drain(drain(first.get(a.OPTIONS), stop), stop)
+
+    n = p["number"]
+    first = {}
+    step = term = matched = config = None
+    database = resumed = start = 0
+    clicked = False
+    for row in events:
+        kind, seq = row["event"], row["seq"]
+        if kind == "response" and row.get("channel") in ("browser", "controlled"):
+            rid, path = row["request"], row["path"]
+            if callback_kind(path):
+                pending.append((seq, rid))
+                first.setdefault(path, seq)
+                request = events[rid-1]
+                if config is None and path == a.CONFIGS and request["method"] == "GET":
+                    config = row
+                if term and not matched and path == a.OPTIONS and parse_qs(request["query"]).get("q") == [cat.deb[1]]:
+                    matched = seq
+        elif kind in ("asset", "body"):
+            finished[row["request"]] = seq
+        elif kind == "error" and "failure" in row:
+            finished.pop(row.get("request"), None)
+        elif kind == "wait" and row["point"] in ("navigate", "revisit"):
+            # enter installed expect_response before calling navigate.
+            config = None
+        elif kind == "resume" and row["point"] in ("navigate", "revisit", "cold-readback"):
+            resumed = seq
+        elif kind == "attached":
+            rid = row["request"]
+            require(type(rid) is int and config and rid == config["request"], "wrong-directory-section")
+            drain(max(resumed, config["seq"]), seq)
+        elif kind == "database-response":
+            database = seq
+        elif kind == "state" and row["point"] == "after-save":
+            drain(database, seq)
+        elif kind == "state" and row["point"] == "cold-resolved":
+            drain(resumed, seq)
+        elif kind == "action":
+            step, start = row["name"], seq
+            first.clear()
+            clicked = False
+            if step == "term":
+                term, matched = seq, None
+        elif (kind == "dom" and row.get("input_type") == "click" and row.get("trusted") is True
+              and row.get("target") == ui.PICKER+"option-"+cat.target):
+            clicked = True
+        elif step and step.startswith("issue-") and p["race"] == "candidate" and (
+                kind == "service" and row["channel"] == "browser" and row["path"] == a.CANDIDATES
+                or kind == "wait" and row["point"] == "ready"):
+            # Both the reservation and ready.wait follow browse. Either can
+            # appear first. The held click itself never waits for its reply.
+            browse(seq)
+            step = None
+        elif kind == "view" and step:
+            if step in ("open", "tap", "tap-again", "tap-next", "retry") or step.startswith(("next-", "find-")):
+                browse(seq)
+            elif step.startswith("choose-") or step == "tap-option" or step == "offered" and clicked:
+                drain(first.get(a.CANDIDATES), seq)
+            elif step == "key-Enter" and n == 28:
+                # The pre-key active element was not recorded. Either browse
+                # or selection must have completed. Use the earlier bound.
+                option, choice = first.get(a.OPTIONS, seq), first.get(a.CANDIDATES, seq)
+                end = drain(min(option, choice), seq)
+                if option < choice:
+                    drain(min(end, choice), seq)
+            elif step == "received":
+                drain(matched and max(start, matched), seq)
+            elif step == "leave":
+                drain(start, seq)
+            step = None
 
 
 def _blocked(events, p, cat, source, actual):
@@ -396,6 +493,8 @@ def direct_prefix(events, p, cat, requests, responses, result):
     if n == 210:
         _save_progress(events, responses, cat, db, vector)
     response_window(events, p, cat, requests, responses, source)
+    if p.get("race") == "candidate":
+        source_recheck(events, p, cat, None, db)
 
 
 def inline(events, p, cat, direct, responses, snapshots):
@@ -448,30 +547,25 @@ def response_window(events, p, cat, requests, responses, source, actions=None):
                 "unexpected-directory-hold")
         return
     complete = actions is not None
-    held = rows(events, "upstream")
+    held = {r["index"]: r for r in rows(events, "upstream")}
     variants = p["variants"]
     opened = {r["name"]: r["seq"] for r in rows(events, "action")}
     ready = {r["index"]: r["seq"] for r in rows(events, "resume") if r["point"] == "ready"}
     waiting = {r["index"]: r["seq"] for r in rows(events, "wait") if r["point"] == "done"}
     done = {r["index"]: r["seq"] for r in rows(events, "resume") if r["point"] == "done"}
-    opened_at = next((r["seq"] for r in rows(events, "state") if r["point"] == "open"), len(events))
-    target = race_path(p["race"])
-    # Window reserves by request order, before waiting for the upstream.
-    # A failed request can acquire an index without an upstream receipt.
-    reserved = [rid for rid, r in requests.items() if rid > opened_at and r["channel"] == "browser"
-                and r["path"] == target and r["method"] == "GET"][:len(variants)]
-    for receipt in rows(events, "delivery"):
-        i = receipt["index"]
-        require(0 <= i < len(reserved) and receipt["request"] == reserved[i], "wrong-client-delivery")
-    for rid in reserved:
-        require(rid not in responses or responses[rid]["channel"] == "controlled", "wrong-race-window")
+    reserved = window_requests(events, p, requests)
     diagnostics = {rid: r for rid, r in requests.items() if r["channel"] == "api"
                    and urlsplit(r["path"]).path == a.CANDIDATES}
-    require(len(ready) <= len(held) <= len(variants)
+    require(ready.keys() <= held.keys() <= set(range(len(reserved))) and len(held) == len(rows(events, "upstream"))
             and (not complete or len(held) == len(variants)), "incomplete-directory-hold")
-    for i, prior in enumerate(held):
+    if p["race"] == "candidate":
+        # Each candidate route consumes the one query reserved by issue,
+        # even if the fetch fails before emitting any upstream event.
+        require(reserved == [rid for rid, r in requests.items()
+                             if r["channel"] == "browser" and r["path"] == a.CANDIDATES],
+                "wrong-directory-generation")
+    for i, rid in enumerate(reserved):
         kind = variants[i]
-        rid = prior["request"]
         request = requests[rid]
         mode, value = ui.issue(p, i, cat)
         if mode == "choose":
@@ -481,14 +575,17 @@ def response_window(events, p, cat, requests, responses, source, actions=None):
         else:
             path = a.lookup(page=value)
         expected = urlsplit(path)
-        stop = ready.get(i, len(events))
-        require(prior["index"] == i and rid == reserved[i] and rid < prior["seq"] < stop
-                and request["path"] == expected.path, "wrong-directory-generation")
         # The candidate route reserves a particular query. Page/search
         # windows hold by path alone until a complete run checks the action.
         if complete or p["race"] == "candidate":
-            require(opened["issue-"+str(i)] < rid and parse_qs(request["query"], keep_blank_values=True) ==
+            require(opened.get("issue-"+str(i), len(events)) < rid and parse_qs(request["query"], keep_blank_values=True) ==
                     parse_qs(expected.query), "wrong-directory-generation")
+        if i not in held:
+            continue
+        prior = held[i]
+        stop = ready.get(i, len(events))
+        require(prior["request"] == rid and rid < prior["seq"] < stop
+                and request["path"] == expected.path, "wrong-directory-generation")
         diag = None
         if kind == "diagnostic":
             # The await on the held body allows the main wait either side
@@ -952,29 +1049,56 @@ def walk(events, p, cat, data, start, finish):
 
 def source_recheck(events, params, cat, sample, db):
     """Re-derive one optional application recheck, never an inspector's request."""
-    issued = one([r for r in rows(sample, "state") if r["point"] == "issued"], "state")
-    calls = rows(sample, "service")
-    last_request = rows(events, "upstream")[-1]["request"]
-    following = [r for r in rows(events, "service") if r["channel"] == "browser"
-                 and (r["seq"] > issued["seq"] or r["path"] == a.CONFIGS and r["seq"] > last_request)]
+    complete = sample is not None
     markers = rows(events, "source-read")
     upstream = rows(events, "source-upstream")
-    require(calls == following and len(calls) == len(markers) == len(upstream) <= ui.recheck_limit(params),
+    issued = next((r for r in rows(events, "state") if r["point"] == "issued"), None)
+    browser = [r for r in rows(events, "service") if r["channel"] == "browser"]
+    choices = [r["seq"] for r in browser if r["path"] == a.CANDIDATES]
+    last_request = choices[-1] if len(choices) == len(params["order"]) else len(events)
+    calls = [r for r in browser if (issued and r["seq"] > issued["seq"])
+             or r["path"] == a.CONFIGS and r["seq"] > last_request]
+    if not issued:
+        require(not complete and not calls and not markers and not upstream, "unbound-panel-event")
+        return
+    require(len(upstream) <= len(markers) <= len(calls) <= ui.recheck_limit(params)
+            and (not complete or calls == rows(sample, "service") and len(upstream) == len(calls)),
             "unbound-panel-event")
     if not calls:
         return
-    call, marker, origin = calls[0], markers[0], upstream[0]
+    call = calls[0]
     rid = call["seq"]
     cursor = ui.recheck_origin(events[:rid-1], params, cat, db["source"])
-    require(cursor and marker["resource"] in ("xhr", "fetch") and marker["request"] == origin["request"] == rid
-            and canonical({k: marker[k] for k in cursor}) == canonical(cursor), "wrong-source-cursor")
-    receipt = one([r for r in rows(events, "delivery") if r["request"] == cursor["parent"]], "delivery")
-    anchor = one([r for r in rows(sample, "state") if r["point"] == "release-"+str(cursor["index"])], "state")
-    # Only the request and its parent marker must occur inside the release
-    # window. The asynchronous body task can drain until the browser closes.
+    require(cursor and call["path"] == a.CONFIGS and call["method"] == "GET" and not call["query"],
+            "wrong-source-cursor")
+    receipt = next((r for r in rows(events, "delivery") if r["request"] == cursor["parent"]), None)
+    done = next((r for r in rows(events, "resume") if r["point"] == "done" and r["index"] == cursor["index"]), None)
+    # The route sets linking before awaiting its parent's body. In that
+    # case only source-read can wake done. A later app request cannot
+    # retroactively delay an already acknowledged parent.
+    if receipt and rid < receipt["seq"] and done:
+        require(markers and markers[0]["seq"] < done["seq"], "wrong-source-cursor")
+    if receipt and not receipt["failed"] and receipt["seq"] < rid:
+        # save_body returns without yielding after acknowledge. Awaiting
+        # that already completed task cannot suspend the new route.
+        require(markers and markers[0]["seq"] == rid+1, "wrong-source-cursor")
+    if markers:
+        marker = markers[0]
+        anchor = next((r for r in rows(events, "state") if r["point"] == "release-"+str(cursor["index"])), None)
+        require(marker["resource"] in ("xhr", "fetch") and marker["request"] == rid
+                and (not upstream or upstream[0]["request"] == rid)
+                and canonical({k: marker[k] for k in cursor}) == canonical(cursor)
+                and receipt and not receipt["failed"] and receipt["seq"] < marker["seq"]
+                and (not anchor or marker["seq"] < anchor["seq"]), "wrong-source-cursor")
+    if any(r["request"] == rid for r in rows(events, "response")):
+        # forward_source checks the upstream before fulfilling the route.
+        require(upstream and current_config(a, json.loads(upstream[0]["body"].encode()), db),
+                "changed-failure-source")
+    if not complete:
+        return
+    # The asynchronous source response itself can drain until close.
     body = one([r for r in rows(events, "body") if r["request"] == rid], "body")
-    require(receipt["failed"] is False and receipt["seq"] < marker["seq"] < anchor["seq"]
-            and current_config(a, response_json(body["body"]), db), "changed-failure-source")
+    require(current_config(a, response_json(body["body"]), db), "changed-failure-source")
 
 
 def inspections(events, params, cat, sample, db):
