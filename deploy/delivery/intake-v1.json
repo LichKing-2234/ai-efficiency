@@ -61,7 +61,7 @@
     "intake/tests/test_retained.py": "sha256:5ebe8b47b5402eb814fd42fd03de344bec0f5e7dae4c1040ed471d05dec4d85c",
     "intake/tests/test_role_io.py": "sha256:a9fed9445ca066a611fcc08d5d4b68679e6ef74f1f9be4c4a0b416e93ac7e304",
     "intake/tests/test_seed.py": "sha256:430e5403152ba73af334fb839c2a6504265a754eb88c32b48cf50b3bcb35c3a2",
-    "intake/tests/test_site_link.py": "sha256:2662b3cb430c1e31b314038ce40b663bed6149c11a184be524ff094f0918e7c8",
+    "intake/tests/test_site_link.py": "sha256:6deecf737e68211d24f4ae9465c3fa9b71219ed35ff4c3c1e43ff8806a239f72",
     "intake/tests/test_supervised.py": "sha256:90f035622d298a3e6b40664237394c262c6b0afe92f6901784469241c81672f1"
   },
   "version": 1

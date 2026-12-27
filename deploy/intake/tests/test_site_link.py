@@ -12,7 +12,7 @@ from delivery import assurance
 from delivery.common import Blocked, fingerprint as h, sha256
 from delivery.flow import frame, raw_file, wire
 from delivery.private_order import put
-from intake import entry, goal_link, issuer, keeper, peer, seed, site_custody, site_link, sources
+from intake import commission, entry, goal_link, issuer, keeper, peer, seed, site_custody, site_link, sources
 from isolated import site_check
 
 
@@ -119,7 +119,89 @@ class SiteLink(unittest.TestCase):
             self.assertEqual(self.call("prepare")["reason"], site_link.CHANGED)
         self.assertFalse(host.order.exists() or (host.case.home / "custody/root").exists())
 
+    def read_commissions(self):
+        # The managed fixture runs every port in one interpreter. Freeze its launch
+        # members before the first intent, including across a monitor restart.
+        host = self.host
+        members = {role: dict(port.client) for role, port in host.clients.items()}
+        self.assertEqual(members["origin"]["session"], host.native.route["session"])
+        readers = {}
+        for role in ("monitor", "origin"):
+            port = host.clients[role]
+            comm = object.__new__(commission.Commission)
+            comm.role, comm.scope, comm.members = role, port.scope, members
+            comm.storage, comm.pin = port.storage, host.case.pin
+            comm.policy = host.fact(host.case.original, "policy", "")
+            self.assertEqual(comm.policy.pop("signer"), port.keys[sources.POLICY])
+            comm.enroll(host.proof)
+            readers[role] = comm
+        return readers
+
+    def read_link(self, readers, saved):
+        rows = saved["rows"]
+        permit = rows["open"]["anchor"]["permit"]
+        monitor = self.host.peers["monitor"]
+        self.assertEqual(monitor.permit, permit)
+        intent = rows["intent-site"]
+        held = frame(raw_file(self.path))
+        self.assertEqual((held["head"], held["intent"]), (saved["site_intent"]["head"], h(intent)))
+        self.assertEqual(intent["inputs"]["next_at"], permit["through"] * 1000)
+        # Only the bounded read uses these commissions. Keep the original managed
+        # admission, custody history and policy signer for the entire preparation.
+        for role, comm in readers.items():
+            endpoint = self.host.peers[role]
+            self.assertEqual(comm.members[role], endpoint.identity)
+            self.assertEqual(comm.proof, permit["origin"])
+            self.assertEqual(endpoint.identity["through"], permit["through"])
+            self.assertEqual(comm.policy["through"], permit["through"])
+            endpoint.ports.commission = comm
+        return dict(monitor=monitor.monitor, key=self.host.key, order=rows["inputs"]["flow.json"],
+                    grant=rows["inputs"]["grant.json"])
+
+    def current_binding(self, links, expires):
+        port = links["monitor"].ports
+        start = len(port.proofs)
+        result = site_link.association(**links)
+        pairs = port.proofs[start:]
+        self.assertEqual(len(pairs), 4)
+        members, proof = port.commission.members, port.commission.proof
+        until = min(expires, port.commission.policy["through"]) * 1000
+        for i in (0, 2):
+            request, reply = frame(pairs[i]), frame(pairs[i + 1])
+            self.assertEqual(request["action"], "current")
+            self.assertEqual(request["query"], dict(key=links["key"], cursor=proof["cursor"], until=until))
+            self.assertEqual(request["launch"], members["monitor"]["launch"])
+            self.assertEqual(reply["launch"], members["origin"]["launch"])
+            self.assertEqual(reply["result"], proof)
+        return result
+
+    def test_bounded_association_requires_the_original_monitor_in_both_domains(self):
+        readers = self.read_commissions()
+        self.assertEqual(self.call("accept")["reason"], "controller-stopped")
+        saved = self.saved()
+        links = self.read_link(readers, saved)
+        host = self.host
+        monitor, origin = host.clients["monitor"], host.clients["origin"]
+        calls, reads = len(host.calls), len(host.native.calls)
+        with patch.object(monitor, "commission", None), self.assertRaisesRegex(Blocked, "unverified-intake-peer"):
+            site_link.association(**links)
+        self.assertEqual(len(host.calls), calls)
+        with patch.object(origin, "commission", None), self.assertRaisesRegex(Blocked, goal_link.WRONG):
+            site_link.association(**links)
+        with patch.object(monitor, "client", dict(monitor.client, launch=h("other-launch"))), \
+                self.assertRaisesRegex(Blocked, goal_link.WRONG):
+            site_link.association(**links)
+        peer_origin = host.peers["origin"]
+        with patch.object(peer_origin, "identity", dict(peer_origin.identity, session=test_cli.CALLER)), \
+                self.assertRaisesRegex(Blocked, "origin-context-required"):
+            site_link.association(**links)
+        self.assertEqual(host.calls[calls:], [("monitor", "origin", "current")] * 3)
+        self.assertEqual(len(host.native.calls), reads)
+        self.assertEqual(self.saved(), saved)
+        self.assertEqual((self.sends(), len(host.argv), host.signed), (1, 1, [host.key]))
+
     def test_lost_binding_reply_reopens_only_the_same_bytes_and_p0_can_read_the_link(self):
+        readers = self.read_commissions()
         original = self.client.exchange
         host = self.host
 
@@ -150,9 +232,8 @@ class SiteLink(unittest.TestCase):
         stages = ["open", "field-freeze", "order", "intent-site", "receipt-site", "intent-inspect-0",
                   "prepared", "intent-grant", "inputs", "launch"]
         self.assertEqual([k for k in rows if k in stages], stages)
-        links = dict(monitor=host.peers["monitor"].monitor, key=host.key, order=rows["inputs"]["flow.json"],
-                     grant=rows["inputs"]["grant.json"])
-        result = site_link.association(**links)
+        links = self.read_link(readers, self.saved())
+        result = self.current_binding(links, rows["receipt-grant"]["grant"]["expires_at"])
         expected = dict(self.site.expected, order=links["order"], **{
             k: rows["inputs"][k + ".json"] for k in ("field", "requirement", "previous")})
         self.assertEqual(result, dict(expected, binding=sha256(wire(expected))))
@@ -177,13 +258,17 @@ class SiteLink(unittest.TestCase):
                                          actor={"kind": "owner"}, data={}))
             return answer
 
+        calls = len(host.calls)
         with patch.object(site_check, "bind", side_effect=withdraw), \
                 self.assertRaisesRegex(Blocked, "revoked-or-changed-delegation"):
             site_link.association(**links)
+        self.assertEqual(host.calls[calls:], [("monitor", "origin", "current")] * 2)
+        self.assertEqual(raw_file(self.path), initial)
         self.assertEqual(self.sends(), 1)
         self.assertEqual(self.saved()["rows"], rows)
 
     def test_association_is_current_only_but_the_archive_can_still_be_checked(self):
+        readers = self.read_commissions()
         host = self.host
         due = host.now + 180
         host.data["tariffs"]["through"] = due
@@ -194,12 +279,11 @@ class SiteLink(unittest.TestCase):
         grant = rows["receipt-grant"]["grant"]
         self.assertEqual(grant["expires_at"], due)
         self.assertLess(due, rows["open"]["anchor"]["permit"]["through"])
-        links = dict(monitor=monitor, key=host.key, order=rows["inputs"]["flow.json"],
-                     grant=rows["inputs"]["grant.json"])
+        links = self.read_link(readers, original)
         now = [due * 1000 - 1]
         with patch.object(time, "time", side_effect=lambda: now[0] / 1000), \
                 patch.object(time, "time_ns", side_effect=lambda: now[0] * 1_000_000):
-            self.assertEqual(site_link.association(**links)["binding"], rows["receipt-site"]["binding"])
+            self.assertEqual(self.current_binding(links, due)["binding"], rows["receipt-site"]["binding"])
             bind = site_check.bind
 
             def late(**kwargs):
@@ -207,15 +291,19 @@ class SiteLink(unittest.TestCase):
                 now[0] += 1
                 return answer
 
+            calls = len(host.calls)
             with patch.object(site_check, "bind", side_effect=late), \
                     self.assertRaisesRegex(Blocked, "expired-private-grant"):
                 site_link.association(**links)
+            self.assertEqual(host.calls[calls:], [("monitor", "origin", "current")])
+            calls = len(host.calls)
             for delta in (0, 1):
                 now[0] = due * 1000 + delta
                 receipt = keeper.authorization(monitor.ports, self.vault, host.key)
                 self.assertEqual(receipt["grant"], links["grant"])
                 with self.assertRaisesRegex(Blocked, "expired-private-grant"):
                     site_link.association(**links)
+                self.assertEqual(len(host.calls), calls)
         self.assertEqual(original, self.saved())
         self.assertEqual((self.sends(), host.signed, len(host.argv)), (1, [host.key], 1))
 
