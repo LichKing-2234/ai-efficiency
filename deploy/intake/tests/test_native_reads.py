@@ -96,6 +96,7 @@ class NativeReads(unittest.TestCase):
                 self.assertTrue((c.archive / ("started-" + c.c.key[7:])).is_file())
                 original = c.archived
                 self.calls.clear()
+                c.c.release_first()
                 self.assertEqual(c.run_one("resume"), "prepared" if original else "unknown-intake-effect")
                 self.assertEqual(c.archived, original)
                 self.assertNotIn("sent-inspect", c.actions())

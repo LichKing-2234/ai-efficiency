@@ -82,8 +82,9 @@ class Boundary(unittest.TestCase):
     def ask(self, action, query, **kw):
         if action == "goal-check":
             self.events.append(query["event"])
-            if query["event"] == "before-return":
-                self.delay("return")
+            if query["event"] == "before-return" and self.where == "release-at-return":
+                self.delay("release-at-return")
+                self.c.release_first()
         if action in ("inspect", "original-inspection", "issue"):
             return self.c.ask(action, query, **kw)
         return self.c.route(action, query)
@@ -220,6 +221,7 @@ class Boundary(unittest.TestCase):
                 first, archived = self.c.first, self.archived
                 sent = self.actions().count("sent-inspect")
                 self.assertNotIn("prepared", self.c.rows)
+                self.c.release_first()
                 self.assertEqual(self.run_one("resume"), "prepared")
                 self.assertEqual(self.c.first, first)
                 self.assertEqual(sent + self.actions().count("sent-inspect"), 1)
@@ -227,6 +229,7 @@ class Boundary(unittest.TestCase):
                 self.assertEqual(self.archived, archived or self.c.rows["receipt-inspect-1"]["original"])
         with self.fixture("prepare", "access", 0, other="other"):
             self.assertEqual(self.run_one("prepare"), goal_link.STALE)
+            self.c.release_first()
             self.assertEqual(self.run_one("resume"), "goal-not-available")
             self.assertFalse(self.trace)
 
@@ -244,6 +247,8 @@ class Boundary(unittest.TestCase):
                 original = self.archived
                 self.c.args.action = "status"
                 self.assertTrue(entry.operate(self.c.args, self.ports)["pending"])
+                if not lost:
+                    self.c.release_first()
                 self.assertEqual(self.run_one("resume"), "prepared" if original else "unknown-intake-effect")
                 self.assertEqual(self.actions().count("sent-original-inspection"), 1)
                 self.assertNotIn("sent-inspect", self.actions())
@@ -363,7 +368,7 @@ class Boundary(unittest.TestCase):
                 monitor.inspection_window(overlapping, key, self.subject)
 
     def test_later_return_head_does_not_renew_a_finished_preparation(self):
-        with self.fixture("prepare", "return", 0, other="intake"):
+        with self.fixture("prepare", "release-at-return", 0, other="intake"):
             self.assertEqual(self.run_one("prepare"), goal_link.STALE)
             self.assertIn("prepared", self.c.rows)
             self.assertEqual(self.events.count("before-return"), 1)

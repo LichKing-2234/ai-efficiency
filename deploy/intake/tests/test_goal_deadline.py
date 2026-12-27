@@ -18,6 +18,11 @@ from intake import batch, custody, entry, goal_link, peer, relay, supervised
 sample = test_supervised.sample
 
 
+def release_first(origin):
+    """An owner original about A, independent of expiry and of any other assignment."""
+    return origin.t.record("released", ref=origin.ref, reason="resolved")
+
+
 class Deadline(unittest.TestCase):
     def setUp(self):
         self.origin = x = test_supervised.Delegated()
@@ -366,7 +371,8 @@ class Deadline(unittest.TestCase):
         with self.delay_reply(lambda: setattr(self.t, "now", self.due)), self.assertRaises(Blocked):
             self.deliver("resume")
         self.book.save.assert_not_called()
-        state = self.origin.tick("resume")
+        state = self.origin.tick("resume", [release_first(self.origin)])
+        self.assertFalse(state["indeterminate"])
         self.assertEqual(state["active"], [self.other])
         with self.assertRaisesRegex(Blocked, "stopped-before-write"):
             self.deliver("resume")
@@ -376,7 +382,8 @@ class Deadline(unittest.TestCase):
     def test_another_stage_cannot_renew_the_expired_assignment(self):
         self.enroll(other="other")
         self.t.now = self.due
-        state = self.origin.tick("entrusted")
+        state = self.origin.tick("entrusted", [release_first(self.origin)])
+        self.assertFalse(state["indeterminate"])
         self.assertEqual(state["active"], [self.other])
         with self.assertRaisesRegex(Blocked, "goal-not-available"):
             self.deliver()

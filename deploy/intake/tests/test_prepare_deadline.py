@@ -5,6 +5,7 @@ import sys
 import time
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -41,6 +42,9 @@ class Preparation(unittest.TestCase):
             self.key = self.permit["origin"]["key"]
             self.head = self.first = None
             self.rows, self.writes, self.reads = {}, [], []
+            self.next_originals, self.events = [], []
+            if other:
+                self.other = case.other
             self.change = lambda where: None
             self.ports.registration = dict(id="test", at=self.t.now//1000, prefix="synthetic", site=h("site"))
             site = SimpleNamespace(digest=h("recipe"), red={"index": h("index")})
@@ -69,13 +73,22 @@ class Preparation(unittest.TestCase):
             replace(native, "invoke", test_goal_link.registration)
             yield
 
+    def release_first(self):
+        self.next_originals.append(test_goal_deadline.release_first(self.origin))
+
     def route(self, action, query):
         if action == "goal-check":
-            state = self.origin.tick(query["event"])
+            originals, self.next_originals = self.next_originals, []
+            state = self.origin.tick(query["event"], originals)
+            self.events.append((query["event"], state))
+            if originals:
+                self.assertFalse(state["indeterminate"])
+                self.assertEqual(state["active"], [self.other])
             self.change("after-tick")
             result = self.ask(action, query)
             self.assertEqual(result["head"], state["head"])
             return result
+        self.events.append((action, None))
         if action == "lookup":
             kind = query["kind"]
             self.reads.append(kind)
@@ -153,6 +166,7 @@ class Preparation(unittest.TestCase):
                         if delta >= 0:
                             saved = self.first, self.rows["seed"]
                             self.args.action = "resume"
+                            self.release_first()
                             self.assertEqual(self.attempt(), "before-bind")
                             self.assertEqual((self.first, self.rows["seed"]), saved)
                             self.assertEqual(started, ["read", "read", "import"])
@@ -242,41 +256,98 @@ class Preparation(unittest.TestCase):
                 self.assertIn("intent-register", self.rows)
                 self.assertEqual(self.writes, [])
 
+    def assert_pending_reopen(self):
+        start = len(self.events)
+        prior = self.first, self.head, wire(self.rows), self.reads[:], self.writes[:]
+        self.assertEqual(self.attempt(), "independent-goal-check-unavailable")
+        checks = self.events[start:]
+        self.assertEqual([event for event, _ in checks], ["entrusted", "blocked", "before-return"])
+        for _, state in checks:
+            self.assertEqual(state["pending_coverage"], [self.origin.ref])
+            self.assertEqual(state["active"], [self.other])
+            self.assertTrue(state["covered"] and state["indeterminate"])
+            self.assertFalse(state["can_return"])
+        self.assertEqual((self.first, self.head, wire(self.rows), self.reads, self.writes), prior)
+
     def test_expired_view_only_reopens_with_an_eligible_current_assignment(self):
-        for stage in ("intake", "other"):
-            with self.subTest(stage=stage), self.trial("prepare", other=stage):
+        for stage, released in product(("intake", "other"), (False, True)):
+            with self.subTest(stage=stage, released=released), self.trial("prepare", other=stage):
                 self.move_at("budget", 0)
                 self.assertEqual(self.attempt(), goal_link.STALE)
                 original = self.first
                 self.assertTrue(original)
+                self.assertEqual(self.t.now, self.due)
+                self.assertEqual(list(self.rows), ["open"])
                 self.assertEqual(self.writes, [])
+                if not released:
+                    self.assert_pending_reopen()
+                    continue
+                self.release_first()
                 if stage == "intake":
                     self.assertEqual(self.attempt(), "unknown-reply")
                     self.assertEqual(self.attempt(), "unknown-intake-effect")
                     self.assertEqual(self.writes, [("add", 0)])
+                    self.assertEqual(self.reads.count("original"), 1)
                 else:
                     self.assertEqual(self.attempt(), "goal-not-available")
                     self.assertEqual(self.writes, [])
                 self.assertEqual(self.first, original)
 
-    def test_late_success_is_recorded_before_refusing_further_work(self):
-        with self.trial("accept", other="intake"):
-            def call(ctx, verb, *args, **kwargs):
-                if getattr(ctx, "ports", None) is not self.ports:
-                    return self.call(ctx, verb, *args, **kwargs)
-                if verb == "show":
-                    raise Blocked("reading-prior-registration")
-                self.assertEqual(verb, "add")
-                self.writes.append(verb)
-                self.t.now = self.due
-                return {}
+    def test_late_release_must_come_from_the_owner(self):
+        with self.trial("prepare", other="intake"):
+            self.move_at("budget", 0)
+            self.assertEqual(self.attempt(), goal_link.STALE)
+            original = self.first
+            self.assertTrue(original)
+            self.assertEqual(self.t.now, self.due)
+            proof = test_goal_deadline.release_first(self.origin)
+            wrong = self.t.record("released", ref=self.origin.ref, reason="resolved",
+                                  by=self.origin.seat["session"])
+            with self.assertRaisesRegex(Blocked, "wrong-goal-release"):
+                self.origin.tick("entrusted", [wrong])
+            self.t.now += 1
+            self.assert_pending_reopen()
+            self.next_originals.append(proof)  # Recorded at D, first delivered at D+1.
+            self.assertEqual(self.attempt(), "unknown-reply")
+            self.assertEqual(self.attempt(), "unknown-intake-effect")
+            self.assertEqual(self.writes, [("add", 1)])
+            self.assertEqual(self.reads.count("original"), 1)
+            self.assertEqual(self.first, original)
 
-            with patch.object(orca, "call", call):
-                self.assertEqual(self.attempt(), goal_link.STALE)
-                self.assertIn("receipt-register", self.rows)
+    def test_late_success_is_recorded_before_refusing_further_work(self):
+        for released in (False, True):
+            with self.subTest(released=released), self.trial("accept", other="intake"):
+                self.check_late_success(released)
+
+    def check_late_success(self, released):
+        reads = []
+
+        def call(ctx, verb, *args, **kwargs):
+            if getattr(ctx, "ports", None) is not self.ports:
+                return self.call(ctx, verb, *args, **kwargs)
+            if verb == "show":
+                reads.append(verb)
+                raise Blocked("reading-prior-registration")
+            self.assertEqual(verb, "add")
+            self.writes.append(verb)
+            self.t.now = self.due
+            return {}
+
+        with patch.object(orca, "call", call):
+            self.assertEqual(self.attempt(), goal_link.STALE)
+            self.assertIn("receipt-register", self.rows)
+            self.assertTrue(self.first)
+            self.assertEqual((self.t.now, self.writes, reads), (self.due, ["add"], []))
+            saved = self.first, self.head, wire(self.rows["receipt-register"])
+            if released:
+                self.release_first()
                 self.assertEqual(self.attempt(), "reading-prior-registration")
-            self.assertEqual(self.writes, ["add"])
-            self.assertNotIn("intent-slot-implementation", self.rows)
+            else:
+                self.assert_pending_reopen()
+        self.assertEqual(reads, ["show"] if released else [])
+        self.assertEqual((self.first, self.head, wire(self.rows["receipt-register"])), saved)
+        self.assertEqual(self.writes, ["add"])
+        self.assertNotIn("intent-slot-implementation", self.rows)
 
     def test_deadline_or_role_cannot_be_relabelled_on_the_same_head(self):
         with self.trial("accept"):
