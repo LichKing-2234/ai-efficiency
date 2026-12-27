@@ -514,6 +514,9 @@ the same loaded collection and request state. There is no pagination.
 - Account capacity state is scoped to the expansion that started the save:
   switching Provider or window resets it, and an editor closes only after its
   own save is confirmed. Other rows and the group collection keep their state.
-- A failed refresh never clears data already on screen: the last snapshot stays
-  rendered and the failure is shown as a notice above it. The whole-page error
-  state is reserved for a read that produced no snapshot at all.
+- A Provider or window change clears the previous snapshot and cancels its
+  pending read. Only a response for the current Provider and window can
+  populate the group list. While it loads, the page shows a loading state.
+  A failed refresh of the same Provider and window preserves its last snapshot
+  with an inline notice. A failed read without a snapshot for that selection
+  shows the whole-page error state.

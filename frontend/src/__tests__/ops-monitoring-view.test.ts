@@ -437,11 +437,56 @@ describe('OpsMonitoringView', () => {
   it('loads the groups again for the selected window', async () => {
     const { wrapper, ops } = await mountView()
 
+    ops.getOpsMonitoringGroups.mockResolvedValueOnce({ data: { data: { ...groupsPayload, window: '6h' } } })
     await wrapper.get('input[value="6h"]').setValue(true)
     await flushPromises()
 
     expect(ops.getOpsMonitoringGroups).toHaveBeenCalledTimes(2)
     expect(ops.getOpsMonitoringGroups.mock.calls[1][0]).toMatchObject({ provider_id: 7, window: '6h' })
+  })
+
+  it('keeps the latest window when a superseded read finishes later', async () => {
+    const { wrapper, ops } = await mountView()
+    let resolveSixHours!: (result: unknown) => void
+    ops.getOpsMonitoringGroups.mockReturnValueOnce(new Promise((resolve) => { resolveSixHours = resolve }))
+    await wrapper.get('input[value="6h"]').setValue(true)
+    await flushPromises()
+
+    expect(groupNames(wrapper)).toEqual([])
+    expect(wrapper.find('[data-testid="ops-empty"]').exists()).toBe(false)
+    const sixHourRead = ops.getOpsMonitoringGroups.mock.calls[1][1] as AbortSignal
+
+    ops.getOpsMonitoringGroups.mockResolvedValueOnce({ data: { data: {
+      ...groupsPayload,
+      window: '24h',
+      start_time: '2026-10-13T14:00:00Z',
+      failed_group_count: 0,
+      groups: [{ ...groupsPayload.groups[0], group_name: 'Current window' }],
+    } } })
+    await wrapper.get('input[value="24h"]').setValue(true)
+    await flushPromises()
+    resolveSixHours({ data: { data: { ...groupsPayload, window: '6h' } } })
+    await flushPromises()
+
+    expect(sixHourRead.aborted).toBe(true)
+    expect(groupNames(wrapper)).toEqual(['Current window'])
+    expect(wrapper.get('[data-testid="ops-window-range"]').text()).toContain('Last 24 hours')
+  })
+
+  it('does not leave the previous window visible when the new window fails', async () => {
+    const { wrapper, ops } = await mountView()
+    ops.getOpsMonitoringGroups.mockRejectedValueOnce(new Error('window unavailable'))
+    await wrapper.get('input[value="6h"]').setValue(true)
+    await flushPromises()
+
+    expect(groupNames(wrapper)).toEqual([])
+    expect(wrapper.find('[data-testid="ops-window-range"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="ops-error-state"]').text()).toContain('window unavailable')
+
+    await wrapper.get('input[value="1h"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ops-error-state"]').exists()).toBe(false)
+    expect(groupNames(wrapper)).toContain('Group Alpha')
   })
 
   it('defaults to the primary provider when several service endpoints exist', async () => {
@@ -831,6 +876,7 @@ describe('OpsMonitoringView', () => {
     const { wrapper, ops } = await mountView()
 
     await applyConcurrencyFilter(wrapper, 30)
+    ops.getOpsMonitoringGroups.mockResolvedValueOnce({ data: { data: { ...groupsPayload, window: '6h' } } })
     await wrapper.get('input[value="6h"]').setValue(true)
     await flushPromises()
 
@@ -848,6 +894,7 @@ describe('OpsMonitoringView', () => {
 
     const selects = wrapper.findAllComponents({ name: 'ElSelect' })
     expect(selects).toHaveLength(2)
+    ops.getOpsMonitoringGroups.mockResolvedValueOnce({ data: { data: { ...groupsPayload, provider_id: 3 } } })
     selects[0].vm.$emit('change', 3)
     await flushPromises()
 

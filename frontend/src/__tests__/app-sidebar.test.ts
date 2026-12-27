@@ -159,6 +159,17 @@ describe('AppSidebar', () => {
     expect(wrapper.get('div.border-t.p-4').classes()).toContain('border-slate-200')
   })
 
+  it.each([false, true])('uses the Usage Center heading in Chinese navigation (mobile: %s)', async (mobile) => {
+    await setLocale('zh-CN')
+    const router = createTestRouter()
+    await router.push('/usage')
+    await router.isReady()
+    const wrapper = mount(AppSidebar, { props: { mobile }, global: { plugins: [createPinia(), router] } })
+
+    expect(wrapper.get('nav a[href="/usage"]').text()).toBe('AI 用量中心')
+    wrapper.unmount()
+  })
+
   it('renders friendly navigation links for regular users', async () => {
     const router = createTestRouter()
     await router.push('/')
@@ -584,7 +595,7 @@ describe('AppSidebar', () => {
     const linkTexts = wrapper.findAll('a').map((l) => l.text())
     expect(wrapper.text()).toContain('我的工作')
     expect(wrapper.text()).not.toContain('代码与 PR')
-    expect(linkTexts).toContain('AI 使用中心')
+    expect(linkTexts).toContain('AI 用量中心')
     expect(linkTexts).toContain('AI 接入与配置')
     expect(linkTexts).not.toContain('我的用量')
     expect(linkTexts).not.toContain('AI 开发动态')

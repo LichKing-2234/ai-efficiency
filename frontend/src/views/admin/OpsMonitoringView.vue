@@ -82,7 +82,7 @@ const providerID = ref(0)
 const window = ref<OpsMonitoringWindow>('1h')
 const platform = ref('')
 const data = ref<OpsMonitoringGroupsData | null>(null)
-const loading = ref(false)
+const loading = ref(true)
 const error = ref('')
 const autoRefresh = ref(false)
 const expandedGroupIDs = ref<string[]>([])
@@ -100,6 +100,8 @@ const concurrencyIndexLoading = ref(false)
 const concurrencyIndexError = ref('')
 let concurrencyIndexRequestID = 0
 let autoRefreshTimer: ReturnType<typeof setInterval> | null = null
+let groupsRequest: AbortController | undefined
+let disposed = false
 
 const groups = computed(() => data.value?.groups ?? [])
 const failedGroupCount = computed(() => data.value?.failed_group_count ?? 0)
@@ -292,25 +294,40 @@ async function loadProviders() {
 }
 
 async function loadGroups(force = false) {
-  if (!providerID.value) return
+  const provider = providerID.value
+  const requestedWindow = window.value
+  if (!provider) return
+  if (groupsRequest && !force) return
+  groupsRequest?.abort()
+  const request = new AbortController()
+  groupsRequest = request
   loading.value = true
   error.value = ''
   try {
     const response = await getOpsMonitoringGroups({
-      provider_id: providerID.value,
-      window: window.value,
+      provider_id: provider,
+      window: requestedWindow,
       // `force` skips the 60-second snapshot cache read: only an explicit
       // refresh asks upstream now. Automatic ticks keep reading the cache.
       force,
       // The platform filter is applied client-side so its options can be
       // derived from every loaded group.
-    })
-    applyGroups(response.data.data ?? null)
+    }, request.signal)
+    if (groupsRequest !== request) return
+    const snapshot = response.data.data
+    if (!snapshot || snapshot.provider_id !== provider || snapshot.window !== requestedWindow) {
+      throw new Error(t('opsMonitoring.loadFailed'))
+    }
+    applyGroups(snapshot)
   } catch (err: any) {
+    if (groupsRequest !== request) return
     // No automatic retry: surface the failure and let the operator refresh.
     error.value = err.response?.data?.message || err.message || t('opsMonitoring.loadFailed')
   } finally {
-    loading.value = false
+    if (groupsRequest === request) {
+      groupsRequest = undefined
+      loading.value = false
+    }
   }
 }
 
@@ -397,21 +414,27 @@ async function refreshManually() {
   await Promise.all(tasks)
 }
 
+function changeGroupScope() {
+  groupsRequest?.abort()
+  groupsRequest = undefined
+  data.value = null
+  resetDetails()
+  void loadGroups()
+}
+
 function selectProvider(value: unknown) {
   const next = Number(value)
   if (!Number.isFinite(next) || next === providerID.value) return
   providerID.value = next
-  resetDetails()
   resetConcurrencyIndex()
-  void loadGroups()
+  changeGroupScope()
 }
 
 function selectWindow(value: unknown) {
   if (value !== '1h' && value !== '6h' && value !== '24h') return
   if (value === window.value) return
   window.value = value
-  resetDetails()
-  void loadGroups()
+  changeGroupScope()
 }
 
 async function ensureAccounts(groupID: number) {
@@ -533,10 +556,17 @@ onMounted(async () => {
   } catch (err: any) {
     error.value = err.response?.data?.message || err.message || t('opsMonitoring.loadFailed')
   }
-  await loadGroups()
+  if (disposed) return
+  if (providerID.value) await loadGroups()
+  else loading.value = false
 })
 
-onBeforeUnmount(stopAutoRefresh)
+onBeforeUnmount(() => {
+  disposed = true
+  groupsRequest?.abort()
+  groupsRequest = undefined
+  stopAutoRefresh()
+})
 </script>
 
 <template>
@@ -645,7 +675,8 @@ onBeforeUnmount(stopAutoRefresh)
       </section>
 
       <section v-else class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-        <el-empty v-if="!sortedGroups.length" data-testid="ops-empty" :description="emptyDescription" />
+        <p v-if="loading && !hasSnapshot" role="status" class="p-4 text-sm text-slate-500">{{ t('settings.loading') }}</p>
+        <el-empty v-else-if="!sortedGroups.length" data-testid="ops-empty" :description="emptyDescription" />
         <div v-else-if="wideContentLayout" data-testid="ops-group-table-layout">
           <el-table
             :data="sortedGroups"

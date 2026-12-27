@@ -7,7 +7,7 @@ const zhCN = {
   'app.close': '关闭',
   'nav.myWorkSection': '我的工作',
   'nav.codeSection': '代码与 PR',
-  'nav.myUsage': 'AI 使用中心',
+  'nav.myUsage': 'AI 用量中心',
   'nav.workItems': '待处理',
   'nav.mySetup': 'AI 接入与配置',
   'pagination.range': '显示第 {start}-{end} 项，共 {total} 项',
