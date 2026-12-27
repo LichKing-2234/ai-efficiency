@@ -30,6 +30,26 @@ let latestAuthExpiry: AuthExpiryEvent | null = null
 const transitionListeners = new Set<(event: BrowserSessionTransition) => void>()
 const expiryListeners = new Set<(event: AuthExpiryEvent) => void>()
 
+// A different tab may replace storage without advancing our generation.
+// Preserve an operation's owner only through rotations witnessed locally
+// from the exact pair it owned. No token is decoded or written here.
+let observed: { session: BrowserSessionSnapshot } | undefined
+
+export function sameBrowserSession(a: BrowserSessionSnapshot, b: BrowserSessionSnapshot) {
+  return a.generation === b.generation && a.accessToken === b.accessToken && a.refreshToken === b.refreshToken
+}
+
+function currentOwner() {
+  const session = readBrowserSession()
+  if (!observed || !sameBrowserSession(observed.session, session)) observed = { session }
+  return observed
+}
+
+export function captureSessionOwner() {
+  const owner = currentOwner()
+  return () => owner === currentOwner()
+}
+
 function copySnapshot(snapshot: BrowserSessionSnapshot): BrowserSessionSnapshot {
   return { ...snapshot }
 }
@@ -54,6 +74,11 @@ function transition(
   current: BrowserSessionSnapshot,
 ) {
   persist(current)
+  if (kind === 'rotate' && observed && sameBrowserSession(observed.session, previous)) {
+    observed.session = current
+  } else {
+    observed = undefined
+  }
   for (const listener of transitionListeners) {
     listener({
       kind,

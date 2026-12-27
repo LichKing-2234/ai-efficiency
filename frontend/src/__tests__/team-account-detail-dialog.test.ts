@@ -92,6 +92,19 @@ describe('TeamAccountDetailDialog permissions', () => {
     expect(body.find('[data-testid="team-account-remove-manager-448"]').exists()).toBe(false)
   })
 
+  it('keeps an inactive account readable on the administrator console', async () => {
+    const { body, api, wrapper } = await mountAs(1, 'admin')
+    vi.mocked(api.getAdminTeamAccount).mockResolvedValueOnce({
+      data: { data: { ...detail, status: 'suspended' } },
+    } as any)
+    await body.get('[data-testid="team-account-detail-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.getAdminTeamAccount).toHaveBeenCalledTimes(2)
+    expect(body.find('[data-testid="team-account-detail-summary"]').exists()).toBe(true)
+    expect(body.find('[data-testid="team-account-transfer"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('shows owner-only controls to the owner', async () => {
     const { body } = await mountAs(447)
     expect(body.find('[data-testid="team-account-transfer"]').exists()).toBe(true)
@@ -111,7 +124,7 @@ describe('TeamAccountDetailDialog permissions', () => {
     expect(api.syncTeamAccountRelayName).not.toHaveBeenCalled()
     await button.trigger('click')
     await flushPromises()
-    expect(api.syncTeamAccountRelayName).toHaveBeenCalledWith(6, mode === 'user' ? 'account' : 'admin')
+    expect(api.syncTeamAccountRelayName).toHaveBeenCalledWith(6, mode === 'user' ? 'account' : 'admin', expect.any(Function))
     expect(body.get('[data-testid="team-account-detail-summary"] code').text()).toBe('team-123')
     expect(body.get('[data-testid="team-account-relay-display-name"]').text()).toContain('Example / Platform (team-123)')
     confirm.mockRestore()
@@ -127,7 +140,7 @@ describe('TeamAccountDetailDialog permissions', () => {
     await body.get('[data-testid="team-account-add-manager"]').trigger('click')
     await flushPromises()
 
-    expect(api.addTeamAccountManager).toHaveBeenCalledWith(6, 448)
+    expect(api.addTeamAccountManager).toHaveBeenCalledWith(6, 448, expect.any(Function))
     expect(success).toHaveBeenCalledWith('该用户已经是管理员')
     success.mockRestore()
   })
