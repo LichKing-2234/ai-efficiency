@@ -250,8 +250,8 @@ describe('i18n locale loading', () => {
       ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2244)
-    expect(chineseKeys).toHaveLength(2244)
+    expect(englishKeys).toHaveLength(2245)
+    expect(chineseKeys).toHaveLength(2245)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
     expect(englishKeys).toContain('usageDashboard.statsPending')
@@ -279,6 +279,8 @@ describe('i18n locale loading', () => {
     expect(englishKeys).toContain('user.ccSwitchTutorialTitle')
     expect(englishKeys).toContain('auth.profileLoadFailed')
     expect(chineseKeys).toContain('auth.profileLoadFailed')
+    expect(enUS['workItems.profileLoadFailed']).toBe('Could not load your profile to confirm which work items you can view.')
+    expect(zhCN['workItems.profileLoadFailed']).toBe('加载身份资料失败，暂时无法确认你可查看的待办。')
     expect(englishKeys).toContain('auth.oidcLoginRetry')
     expect(chineseKeys).toContain('auth.oidcLoginRetry')
     expect(chineseKeys).toContain('user.ccSwitchStep2')

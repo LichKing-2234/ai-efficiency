@@ -245,7 +245,10 @@ Page loading follows these rules:
   waits for the profile. A profile failure offers a profile retry and a count
   failure offers a count retry. Previously loaded cards in the current session
   remain visible after a failed count refresh. A session replacement clears
-  them.
+  them. An old count response or queued refresh cannot publish after a
+  different tab replaces the stored session, even before the page processes
+  the storage notification. A token rotation within the same session
+  preserves its pending count read.
 - Responsive layouts render one record subtree from one loaded collection.
   Desktop and mobile presentations share data and request state instead of
   mounting duplicate hidden trees.

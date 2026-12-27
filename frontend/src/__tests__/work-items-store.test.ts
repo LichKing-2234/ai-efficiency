@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { readBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
 import { useWorkItemsStore } from '@/stores/workItems'
 
 vi.mock('@/api/workItems', () => ({
@@ -32,8 +33,9 @@ function countsResponse(total: number) {
 
 describe('work items store', () => {
   beforeEach(() => {
+    localStorage.clear()
     setActivePinia(createPinia())
-    vi.clearAllMocks()
+    vi.resetAllMocks()
   })
 
   it('deduplicates concurrent count loads from the sidebar and work-items page', async () => {
@@ -99,6 +101,76 @@ describe('work items store', () => {
     expect(store.totalCount).toBe(1)
     expect(store.loaded).toBe(true)
     expect(store.error).toBe('')
+  })
+
+  it('accepts an in-flight result after a token rotation in the same session', async () => {
+    const api = await import('@/api/workItems')
+    const pending = deferred<ReturnType<typeof countsResponse>>()
+    vi.mocked(api.getWorkItemCounts).mockReturnValueOnce(pending.promise as ReturnType<typeof api.getWorkItemCounts>)
+    replaceBrowserSession({ accessToken: 'test-old-token', refreshToken: 'test-old-refresh' })
+    const store = useWorkItemsStore()
+    const load = store.loadCounts()
+
+    rotateBrowserSession(readBrowserSession().generation, { accessToken: 'test-rotated-token', refreshToken: 'test-rotated-refresh' })
+    pending.resolve(countsResponse(2))
+    await load
+
+    expect(store.totalCount).toBe(2)
+    expect(store.loaded).toBe(true)
+    expect(store.loading).toBe(false)
+    expect(api.getWorkItemCounts).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops a late result and queued refresh when another tab replaces the stored identity', async () => {
+    const api = await import('@/api/workItems')
+    const pending = deferred<ReturnType<typeof countsResponse>>()
+    vi.mocked(api.getWorkItemCounts).mockReturnValueOnce(pending.promise as ReturnType<typeof api.getWorkItemCounts>)
+    replaceBrowserSession({ accessToken: 'test-old-token', refreshToken: 'test-old-refresh' })
+    const store = useWorkItemsStore()
+    const load = store.loadCounts()
+    const queued = store.loadCounts({ force: true })
+
+    localStorage.setItem('token', 'test-new-token')
+    pending.resolve(countsResponse(9))
+    await Promise.all([load, queued])
+
+    expect(store.totalCount).toBe(0)
+    expect(store.loaded).toBe(false)
+    expect(store.loading).toBe(false)
+    expect(store.error).toBe('')
+    expect(api.getWorkItemCounts).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['pending', 'loaded', 'failed'] as const)('leaves the new session %s when the earlier response arrives', async (state) => {
+    const api = await import('@/api/workItems')
+    const earlier = deferred<ReturnType<typeof countsResponse>>()
+    const replacement = deferred<ReturnType<typeof countsResponse>>()
+    vi.mocked(api.getWorkItemCounts)
+      .mockReturnValueOnce(earlier.promise as ReturnType<typeof api.getWorkItemCounts>)
+      .mockReturnValueOnce(replacement.promise as ReturnType<typeof api.getWorkItemCounts>)
+    replaceBrowserSession({ accessToken: 'test-old-token', refreshToken: 'test-old-refresh' })
+    const store = useWorkItemsStore()
+    const oldLoad = store.loadCounts()
+
+    localStorage.setItem('token', 'test-new-token')
+    const newLoad = store.loadCounts()
+    expect(api.getWorkItemCounts).toHaveBeenCalledTimes(2)
+    if (state === 'loaded') replacement.resolve(countsResponse(1))
+    if (state === 'failed') replacement.reject(new Error('new session unavailable'))
+    if (state !== 'pending') await newLoad
+
+    earlier.resolve(countsResponse(9))
+    await oldLoad
+
+    expect(store.totalCount).toBe(state === 'loaded' ? 1 : 0)
+    expect(store.loaded).toBe(state === 'loaded')
+    expect(store.loading).toBe(state === 'pending')
+    expect(store.error).toBe(state === 'failed' ? 'failed' : '')
+    if (state === 'pending') {
+      replacement.resolve(countsResponse(1))
+      await newLoad
+      expect(store.totalCount).toBe(1)
+    }
   })
 
   it('queues one fresh request when force loading during an in-flight request', async () => {
