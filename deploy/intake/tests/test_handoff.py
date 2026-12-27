@@ -1,5 +1,6 @@
 """Three synthetic item pages and two official mailbox projections. No live Orca or user context."""
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,10 +11,11 @@ from unittest.mock import Mock, patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (0, 2)]
 import test_origin
+from delivery import goal, native_process
 from delivery.common import Blocked, canonical, decode, fingerprint as h
 from delivery.flow import wire
 from delivery.private_order import folder
-from intake import custody, handoff, issuer, keeper, origin, peer, sources
+from intake import custody, goal_link, handoff, issuer, keeper, oneshot, origin, peer, sources
 from samples import Simulated, coverage
 
 SESSION = test_origin.SESSION
@@ -41,6 +43,7 @@ class Mail:
         self.other = dict(id="msg_non_target", type="handoff", payload="not JSON, never parse this")
         self.mail = [self.other] * 289 + [self.row]
         self.narrow = []
+        self.extended = []
         self.metadata = {}
         self.recent = dict(id=self.row["id"], type="handoff", subject=self.row["subject"],
                            body=self.row["body"], payload=content, **{"from": SENDER})
@@ -86,8 +89,11 @@ class Mail:
                 result = dict(run=self.shown)
             elif args[1] == "inbox":
                 if "--terminal" in args:
-                    assert args[2:-3] == ["--terminal", "run:" + run, "--limit", "1000", "--full"]
-                    result = dict(messages=self.narrow, count=len(self.narrow))
+                    limit = args[5]
+                    assert limit in ("1000", "2000")
+                    assert args[2:-3] == ["--terminal", "run:" + run, "--limit", limit, "--full"]
+                    rows = self.narrow if limit == "1000" else self.extended
+                    result = dict(messages=rows, count=len(rows))
                 else:
                     assert args[2:-3] == ["--run", run, "--limit", "500", "--full"]
                     result = dict(messages=self.mail, count=len(self.mail))
@@ -97,10 +103,328 @@ class Mail:
                 result = dict(messages=self.check)
         return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
 
+    def expanded_mail(self, now, *, size=1120):
+        """A complete independent terminal index, without the text of other messages."""
+        targets = [row for row in self.mail if row is not self.other]
+        self.mail = [dict(id="msg_run_%s" % n) for n in range(500)]
+        self.extended = [dict(id="msg_box_%s" % n) for n in range(size)]
+        self.extended[1000] = targets[0]
+        self.extended[5] = dict(self.row, id="msg_context", type="question")
+        for n, row in enumerate(targets[1:]):
+            self.extended[900 - n] = row
+        self.narrow = deepcopy(self.extended[:1000])
+        r = self.run
+        binding = h([r["id"], r["consumer_generation"], r["coordinator_handle"], r["legacy"], r["created_at"]])
+        scope = h(["ae-origin-inbox-v1", self.route["orca"], self.route["session"], binding,
+                   "run:" + r["id"], self.request["sender"], self.request["handoff"]])
+        return dict(version=1, scope=scope, at=now - 10, through=now + 1000, limit=2000, filters=[],
+                    removed=0, changes=0, count=size, ids=h([r["id"] for r in self.extended]),
+                    original=h("synthetic independent retained inventory"))
+
+    def limits(self):
+        return [args[args.index("--limit") + 1] for args in self.calls if "inbox" in args]
+
     def resolve(self):
         with patch.dict(os.environ, ORCA_AGENT_SESSION_ID=self.route["session"]), \
                 patch.object(origin, "invoke", self.invoke):
             return origin.resolve(self.route, Path.cwd())
+
+
+class ExtendedInbox(unittest.TestCase):
+    NOW = 1704067200000
+
+    def setUp(self):
+        self.now = self.NOW
+        self.trust = Path("synthetic-origin-view")
+        self.mail = m = Mail()
+        for i in range(4):
+            mid = "msg_amendment_%d" % i
+            payload = m.row["payload"].replace("your owner", "someone Orca cannot name")
+            clock = "2023-11-14T22:13:%dZ" % (21 + i)
+            m.request.setdefault("updates", []).append(mid)
+            m.mail.append(dict(m.row, id=mid, payload=payload, created_at=clock, delivered_at=clock))
+            m.check.append(dict(m.recent, id=mid, payload=decode(payload.encode())))
+        self.expected = m.resolve()
+        m.calls.clear()
+        self.index = m.expanded_mail(self.now)
+        self.reads = []
+        self.change = lambda verb, result: None
+
+        def held(root, name, reason):
+            self.assertEqual((root, name), (self.trust, "handoff-window"))
+            self.reads.append(self.now)
+            return wire(self.index)
+
+        def invoke(ctx, name, args):
+            result = m.invoke(ctx, name, args)
+            key = args[args.index("--limit") + 1] if "inbox" in args else args[1]
+            self.change(key, result)
+            return result
+
+        for mock in (patch.dict(os.environ, ORCA_AGENT_SESSION_ID=SESSION),
+                     patch.object(sources, "original", side_effect=held),
+                     patch.object(origin, "invoke", side_effect=invoke),
+                     patch.object(goal, "now_ms", side_effect=lambda: self.now)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def resolve(self):
+        self.mail.calls.clear()
+        self.reads.clear()
+        return origin.resolve(self.mail.route, Path.cwd(), trust=self.trust)
+
+    def test_complete_one_read_no_new_entitlement_or_residual_mail(self):
+        for size in (1001, 1999):
+            m = self.mail
+            m.extended = m.extended[:size]
+            m.extended.extend(dict(id="msg_extra_%d" % n) for n in range(size - len(m.extended)))
+            self.index.update(count=size, ids=h([r["id"] for r in m.extended]))
+            # Only the first 1000 belong to the smaller terminal projection.
+            for _ in range(2):
+                self.assertEqual(self.resolve(), self.expected)
+                self.assertEqual(m.limits(), ["500", "1000", "2000"])
+                self.assertEqual(self.reads, [self.now, self.now])
+                self.assertEqual([a[1] for a in m.calls].count("check"), 1)
+                self.assertEqual([a[-1] for a in m.calls if "--after" in a], ["e50", "e100"])
+        m.extended[10].update(body="x" * (4 * 1024 * 1024))
+        self.assertEqual(self.resolve(), self.expected)  # stdout is not a single IPC frame
+        self.assertNotIn(b"msg_", wire(self.expected))
+
+    def test_only_saturation_can_open_a_wider_read(self):
+        m = self.mail
+        targets = [m.row, *m.extended[897:901]]
+        with patch.object(m, "mail", m.mail[:494] + targets):
+            self.assertEqual(self.resolve(), self.expected)
+            self.assertEqual(m.limits(), ["500"])
+        with patch.object(m, "narrow", m.narrow[:998] + [m.row]):
+            self.assertEqual(self.resolve(), self.expected)
+            self.assertEqual(m.limits(), ["500", "1000"])
+            self.assertFalse(self.reads)
+        for obj, rows, limits in (("mail", m.mail[:-1], ["500"]), ("narrow", m.narrow[:-1], ["500", "1000"])):
+            with patch.object(m, obj, rows), self.assertRaises(Blocked):
+                self.resolve()
+            self.assertEqual(m.limits(), limits)
+        m.mail[1] = deepcopy(m.narrow[900])
+        for bad in (dict(body="drift"), dict(payload=m.mail[1]["payload"] + " "), dict(status="queued"),
+                    dict(type="question"), dict(delivered_at=None), dict(run_id="run_wrong"), dict(extra=1)):
+            with self.subTest(bad=bad), patch.dict(m.narrow[900], bad), self.assertRaises(Blocked):
+                self.resolve()
+            self.assertEqual(m.limits(), ["500", "1000"])
+            self.assertFalse(self.reads)
+        m.narrow[899] = m.narrow[900]
+        with self.assertRaises(Blocked):
+            self.resolve()
+        self.assertEqual(m.limits(), ["500", "1000"])
+
+    def test_all_targets_already_visible_do_not_prove_an_exhaustive_terminal(self):
+        m = self.mail
+        m.extended[700], m.extended[1000] = m.extended[1000], m.extended[700]
+        m.narrow = deepcopy(m.extended[:1000])
+        m.mail = m.mail[:495] + [m.row, *m.narrow[897:901]]
+        self.index["ids"] = h([r["id"] for r in m.extended])
+        with self.assertRaisesRegex(Blocked, handoff.TRUNCATED):
+            origin.resolve(m.route, Path.cwd())
+        self.assertEqual(m.limits(), ["500", "1000"])
+        self.assertEqual(self.resolve(), self.expected)
+        self.assertEqual(m.limits(), ["500", "1000", "2000"])
+        # A plausible returned count and all targets are still insufficient
+        # if the independent inventory contains more entries.
+        with patch.object(m, "extended", m.extended[:-1]), self.assertRaisesRegex(Blocked, handoff.TRUNCATED):
+            self.resolve()
+        self.assertFalse(any("check" in args for args in m.calls))
+
+    def test_no_splicing_or_resolving_a_conflict_by_rereading(self):
+        m = self.mail
+        m.mail[1] = deepcopy(m.row)  # absent at 1000, still compared at 2000
+        self.assertEqual(self.resolve(), self.expected)
+        for row in (m.extended[1000], m.extended[900]):
+            for delta in (dict(payload=row["payload"] + " "), dict(body="different"),
+                          dict(extra=None), dict(queued=True), dict(type="question")):
+                with self.subTest(delta=delta), patch.dict(row, delta), self.assertRaises(Blocked):
+                    self.resolve()
+                self.assertEqual(m.limits(), ["500", "1000", "2000"])
+                self.assertFalse(any("check" in a for a in m.calls))
+        for rows in (m.extended[:1000], m.extended[:-1], m.extended + [dict(id="msg_late")],
+                     m.extended + [m.row], m.extended + [m.extended[2]],
+                     m.extended + [dict(id="msg_over_%d" % i) for i in range(2000 - len(m.extended))]):
+            with patch.object(m, "extended", rows), self.assertRaises(Blocked):
+                self.resolve()
+            self.assertEqual(m.limits(), ["500", "1000", "2000"])
+        for position in (0, 1000):
+            with patch.dict(m.extended[position], id="msg_replaced"), \
+                    patch.dict(self.index, ids=h([r["id"] for r in m.extended])), self.assertRaises(Blocked):
+                self.resolve()
+        for bad in (m.check[1:], m.check + m.check[:1], m.check[:-1], [dict(m.recent, type="question"), *m.check[1:]]):
+            with patch.object(m, "check", bad), self.assertRaises(Blocked):
+                self.resolve()
+            self.assertNotIn("item", [a[1] for a in m.calls])
+        with patch.dict(m.recent, subject="changed"), self.assertRaises(Blocked):
+            self.resolve()
+
+    def test_no_inventory_by_inference_or_unbound_index(self):
+        m = self.mail
+        with self.assertRaisesRegex(Blocked, handoff.TRUNCATED):
+            origin.resolve(m.route, Path.cwd())
+        self.assertEqual(m.limits(), ["500", "1000"])
+        for bad in (dict(at=self.NOW + 1), dict(through=self.NOW), dict(through=self.NOW + 300000),
+                    dict(limit=1000), dict(filters=["handoff"]), dict(removed=1), dict(changes=1),
+                    dict(count=True), dict(count=1000), dict(count=2000), dict(version=True),
+                    dict(scope=h("another CLI, generation or terminal")), dict(original=""), dict(override=True)):
+            with self.subTest(bad=bad), patch.dict(self.index, bad), self.assertRaises(Blocked):
+                self.resolve()
+            self.assertEqual(m.limits(), ["500", "1000"])
+        for bad in (dict(ids=h("stale")), dict(count=len(m.extended)+1)):
+            with patch.dict(self.index, bad), self.assertRaises(Blocked):
+                self.resolve()
+            self.assertEqual(m.limits(), ["500", "1000", "2000"])
+        m.page_change = lambda *_: self.index.update(original=h("changed custody"))
+        with self.assertRaisesRegex(Blocked, handoff.TRUNCATED):
+            self.resolve()
+        self.assertEqual(len(self.reads), 2)
+
+    def test_identity_time_order_and_selectors_do_not_expand(self):
+        m = self.mail
+        m.request["updates"].reverse()
+        with self.assertRaises(Blocked):
+            self.resolve()
+        self.assertEqual(m.limits(), ["500", "1000"])
+        m.request["updates"].reverse()
+        with patch.dict(m.request, updates=["msg_context"]), self.assertRaises(Blocked):
+            self.resolve()
+        with patch.dict(m.request, limit=5000), self.assertRaises(Blocked):
+            self.resolve()
+        self.assertFalse(m.limits())
+        amendments = ["msg_step_%d" % n for n in range(1000)]
+        handoff.selectors(dict(m.request, updates=amendments[:-1]))
+        with self.assertRaises(Blocked):
+            handoff.selectors(dict(m.request, updates=amendments))
+        m.page_change = lambda *_: m.run.update(consumer_generation=5)
+        with self.assertRaisesRegex(Blocked, "wrong-origin-run"):
+            self.resolve()
+        m.run["consumer_generation"] = 4
+        m.page_change = lambda *_: m.rows[-1].update(kind="withdrawn")
+        with self.assertRaisesRegex(Blocked, "revoked"):
+            self.resolve()
+
+    def test_counts_flags_and_failures_are_checked_at_each_command(self):
+        for step in ("500", "1000", "2000", "check"):
+            extra = () if step == "check" else (dict(effective_limit=1500), dict(filtered=True),
+                                                dict(full=False), dict(limit=None), dict(filters=["other"]))
+            for delta in (*extra, dict(run_id="run_elsewhere"), dict(status="partial"), dict(has_more=None), dict(hasMore=0), dict(nextCursor="other"), dict(partial=True),
+                          dict(count=True), dict(total=0), dict(truncated=True), dict(messages_truncated=True),
+                          dict(complete=False), dict(pageInfo={"hasNextPage": True}), dict(continuationToken="more"),
+                          dict(mutation=dict(bodyTruncated=True)), dict(error="unavailable")):
+                def change(key, reply):
+                    if key == step:
+                        body = decode(reply.stdout)
+                        body["result"].update(delta)
+                        reply.stdout = wire(body)
+                self.change = change
+                with self.subTest(step=step, fields=list(delta)), self.assertRaises(Blocked):
+                    self.resolve()
+                last = self.mail.calls[-1]
+                self.assertEqual(step, last[last.index("--limit") + 1] if "inbox" in last else last[1])
+
+    def test_foreground_current_and_association_use_the_same_origin_and_no_cache(self):
+        m = self.mail
+        through = self.now // 1000 + 5
+        holder = dict(role="monitor", through=through - 1)
+        comm = SimpleNamespace(root=self.trust, policy=dict(through=through), members=dict(monitor=holder))
+        ports = SimpleNamespace(root=self.trust, commission=comm, identity=lambda *_: dict(through=through))
+        server = peer.Peer("origin", ports, None)
+        current = {k: self.expected[k] for k in ("key", "cursor")}
+        self.assertEqual(oneshot._owner(comm, m.route), self.expected)
+        self.assertEqual(m.limits(), ["500", "1000", "2000"])
+        with patch.object(peer, "route", return_value=m.route):
+            for action, query in (("resolve", {}), ("current", current),
+                                  ("current", dict(current, until=self.now + 500))):
+                m.calls.clear()
+                self.assertEqual(server.handle(action, query, holder), self.expected)
+                self.assertEqual(m.limits(), ["500", "1000", "2000"])
+            self.assertEqual(len(self.reads), 8)
+            for action, query, end in (("resolve", {}, self.now + 4000),
+                                       ("current", dict(current, until=self.now + 500), self.now + 500)):
+                self.now = self.NOW
+                m.calls.clear()
+                self.change = lambda key, _: setattr(self, "now", end) if key == "1000" else None
+                with self.assertRaises(Blocked):
+                    server.handle(action, query, holder)
+                self.assertEqual(m.limits(), ["500", "1000"])
+            self.assertEqual(len(self.reads), 8)
+        self.assertIsNone(goal_link.association_limit())
+
+    def test_live_and_enrolled_routes_take_only_their_own_protected_view(self):
+        m = self.mail
+        through = self.now // 1000 + 10
+        query = dict(key=self.expected["key"], event="entrusted", link=h("example goal"))
+        caller = dict(role=sources.POLICY, through=through)
+        for facts in (None, self.trust):
+            with self.subTest(native=facts is None):
+                root = self.trust if facts is None else Path("unrelated")
+                server = peer.Peer("origin", SimpleNamespace(root=root, scope=h(m.route),
+                                   identity=lambda *_: dict(through=through, subject=h("origin"))), facts)
+                with patch.object(peer, "route", return_value=m.route), patch.object(goal_link, "Watch") as watch:
+                    self.assertIs(server.handle("goal-check", query, caller), watch.return_value.answer.return_value)
+                    self.assertEqual(watch.call_args.args[0], self.trust)
+                    self.assertEqual(watch.call_args.kwargs["until"], through * 1000)
+        self.assertEqual(m.limits(), ["500", "1000", "2000"] * 2)
+
+    def test_timeout_cannot_use_partial_output_or_open_another_window(self):
+        m = self.mail
+        for step in ("500", "1000", "2000", "check"):
+            m.calls.clear()
+            def timeout(key, result):
+                if key == step:
+                    failure = subprocess.TimeoutExpired("fictional", 45, output=result.stdout)
+                    with patch.object(native_process, "environment", return_value={}), \
+                            patch.object(native_process, "program", return_value="fictional"), \
+                            patch.object(subprocess, "run", side_effect=failure) as transport:
+                        try:
+                            native_process.invoke(SimpleNamespace(root=self.trust), "orca", m.calls[-1])
+                        finally:
+                            self.assertEqual(transport.call_args.kwargs["timeout"], 45)
+                            transport.assert_called_once()
+            self.change = timeout
+            with self.subTest(step=step), self.assertRaisesRegex(Blocked, "native-read-unavailable"):
+                self.resolve()
+            self.assertEqual(m.calls[-1][1] if step == "check" else m.limits()[-1], step)
+            self.assertIsNone(goal_link.command_limit())
+
+    def test_inventory_can_expire_before_launch_or_during_last_read(self):
+        m = self.mail
+        for late in (1, 2):
+            self.now = self.NOW
+            m.calls.clear()
+            def read(*_):
+                if fact.call_count == late:
+                    self.now = self.index["through"]
+                return wire(self.index)
+            with patch.object(sources, "original", side_effect=read) as fact, self.assertRaises(Blocked):
+                self.resolve()
+            self.assertEqual(fact.call_count, late)
+            self.assertEqual(m.limits(), ["500", "1000"] if late == 1 else ["500", "1000", "2000"])
+            self.assertIsNone(goal_link.command_limit())
+
+    def test_original_and_enclosing_deadlines_bound_each_request_and_final_use(self):
+        m = self.mail
+        end = self.index["through"]
+        for outer, inner in ((end - 10, end), (end + 10, end), (end, end)):
+            for step in ("1000", "2000", "check", "item", "run-show", "show"):
+                for delta in (-1, 0, 1):
+                    self.now = self.NOW
+                    def advance(key, reply):
+                        if key == step and (key not in ("show", "run-show") or "2000" in m.limits()):
+                            self.now = min(outer, inner) + delta
+                    self.change = advance
+                    with self.subTest(outer=outer, step=step, delta=delta), goal_link.commands(outer):
+                        if delta < 0:
+                            self.assertEqual(self.resolve(), self.expected)
+                        else:
+                            with self.assertRaises(Blocked):
+                                self.resolve()
+                            self.assertEqual(m.calls[-1][1] if step not in ("1000", "2000") else m.limits()[-1], step)
+                            self.assertLessEqual(len(self.reads), 1)
+        self.assertIsNone(goal_link.command_limit())
 
 
 class HandoffTests(unittest.TestCase):

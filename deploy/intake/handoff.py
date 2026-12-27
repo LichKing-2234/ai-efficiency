@@ -5,15 +5,17 @@ and no clocks. Keep it separate and compare only the common fields. No mail is e
 """
 import re
 import time
+from contextlib import ExitStack, contextmanager
 
-from delivery import goal_native, orca
-from delivery.common import Blocked, canonical, decode, fields, fingerprint, identifier, require, sha256
+from delivery import goal, goal_native, orca
+from delivery.common import MAX_AGE, Blocked, canonical, decode, digest, fields, fingerprint, identifier, require, sha256
 from delivery.peers import session, worker_time
 from delivery.private_order import natural
 from . import batch_clock
 
 LIMIT = 500
 MAILBOX_LIMIT = 1000
+EXTENDED_LIMIT = 2000
 MISSING = "native-owner-original-unavailable"
 INVALID = "unverified-owner-handoff"
 TRUNCATED = "truncated-native-handoff"
@@ -42,18 +44,69 @@ def timestamp(value):
     return stamp * 10**9 + ns
 
 
-def read(ctx, invoke, *args):
-    result = invoke(ctx, "orca", ["orchestration", *args, "--environment", "local", "--json"])
+def checkpoint():
+    # The association, enclosing command window and first batch can all
+    # expire between two calls, or between return and use of a result.
+    from . import goal_link
     batch_clock.checkpoint()
+    goal_link.check_deadline(goal_link.command_limit())
+
+
+def intact(part):
+    """Only inspect command flags or the selected row, never its user payload."""
+    for name, value in part.items():
+        key = name.replace("_", "").lower()
+        if key.endswith("truncated") or key in ("hasmore", "hasnext", "hasnextpage", "more", "partial",
+                                               "incomplete", "capped", "overflow"):
+            require(value is False, TRUNCATED)
+        elif key in ("complete", "iscomplete"):
+            require(value is True, TRUNCATED)
+        elif key in ("nextcursor", "nextpage", "next", "continuationtoken", "pageinfo", "pagination"):
+            require(value is None, TRUNCATED)
+
+
+def check_window(response, args):
+    # The recent check is not an inventory. It need not carry inbox
+    # timestamps, an inbox limit, or the entire history of the Run.
+    data = response["result"]
+    rows = data.get("messages")
+    run = args[2].removeprefix("run:")
+    limit = int(args[args.index("--limit") + 1]) if args[0] == "inbox" else None
+    require(type(rows) is list and (limit is None or ("count" in data and len(rows) <= limit)), TRUNCATED)
+    for part in orca.command_parts(response):
+        require(goal_native.no_failure(part), MISSING)
+        intact(part)
+        require(all(part.get(k, run) == run for k in ("run_id", "runId")), TRUNCATED)
+        if "status" in part:
+            require(text(part["status"]) and orca.status_code(part["status"]) not in
+                    ("partial", "incomplete", "truncated", "unknown", "timeout", "timed_out",
+                     "cancelled", "canceled", "unavailable"), TRUNCATED)
+        for key in ("count", "total", "totalCount", "total_count"):
+            if key in part:
+                require(type(part[key]) is int and part[key] == len(rows), TRUNCATED)
+        if limit is not None:
+            for key in ("limit", "effectiveLimit", "effective_limit"):
+                if key in part:
+                    require(type(part[key]) is int and part[key] == limit, TRUNCATED)
+            require(part.get("full", True) is True and part.get("filtered", False) is False
+                    and part.get("filters", []) in ([], {}), TRUNCATED)
+            if args[1] == "--terminal":
+                require(part.get("terminal", args[2]) == args[2], TRUNCATED)
+
+
+def read(ctx, invoke, *args):
+    checkpoint()
+    result = invoke(ctx, "orca", ["orchestration", *args, "--environment", "local", "--json"])
+    checkpoint()
     require(type(result.returncode) is int and result.returncode == 0 and result.stdout, MISSING)
     try:
         response = decode(result.stdout)
     except (ValueError, RecursionError, AttributeError):
         raise Blocked(MISSING) from None
+    checkpoint()
     data = orca.read_result(response, MISSING)
     if args[0] in ("inbox", "check"):
-        # Match goal_native.local_read without treating message payloads as command flags.
-        require(all(goal_native.no_failure(part) for part in orca.command_parts(response)), MISSING)
+        check_window(response, args)
     return data
 
 
@@ -80,29 +133,24 @@ def bound(ctx, invoke, route):
     return current(ctx, invoke, route["session"], request["run"], request["generation"], "wrong-origin-run")
 
 
-def find(result, request, *, limit=None):
-    rows = result.get("messages")
-    require(type(rows) is list and (limit is None or len(rows) <= limit)
-            and (limit is None or "count" in result), TRUNCATED)
-    for name in ("count", "total"):
-        if name in result:
-            require(type(result[name]) is int and result[name] == len(rows), TRUNCATED)
-    require(not any(result.get(k) for k in ("nextCursor", "next_cursor", "truncated", "hasMore", "has_more")),
-            TRUNCATED)
-    # Orca has no by-ID mailbox command. Inspect only IDs on other rows and retain nothing from them.
-    require(all(type(row) is dict and text(row.get("id")) for row in rows), TRUNCATED)
-    matches = [row for row in rows if row["id"] == request["handoff"]]
-    require(len(matches) <= 1, "ambiguous-native-decision")
-    if not matches:
-        return None
-    row = matches[0]
-    require(row.get("type") == "handoff" and not any(row.get(k) for k in
-            ("dispatch_id", "task_id", "dispatchId", "taskId", "revokedAt", "forwarded", "deletedAt")), INVALID)
-    require(not any(row.get(k) for k in ("truncated", "bodyTruncated", "payloadTruncated")), TRUNCATED)
-    return row
+def selected(data, targets):
+    """Read each ID once. No unrelated content leaves the current response."""
+    wanted, found, ids = set(targets), {}, []
+    for row in data["messages"]:
+        require(type(row) is dict and text(row.get("id")), TRUNCATED)
+        key = row["id"]
+        ids.append(key)
+        if key not in wanted:
+            continue
+        require(key not in found, "ambiguous-native-decision")
+        require(row.get("type") == "handoff" and not any(row.get(k) for k in
+                ("dispatch_id", "task_id", "dispatchId", "taskId", "revokedAt", "forwarded", "deletedAt")), INVALID)
+        intact(row)
+        found[key] = row
+    return ids, found
 
 
-def envelope(row, check, request, *, initial):
+def original(row, request, *, initial):
     run = request["run"]
     sender = row.get("from_handle")
     require(row.get("run_id") == run and text(sender) and sender == request["sender"]
@@ -126,43 +174,117 @@ def envelope(row, check, request, *, initial):
     signals, invalid, mixed = goal_native.delivery_signals((row,), row)
     require(not invalid and not mixed and signals.get("delivered") is True
             and row.get("deliveredAt", row["delivered_at"]) == row["delivered_at"], INVALID)
+    address = {k: row[k] for k in ("id", "type", "run_id", "to_handle", "from_handle", "created_at", "delivered_at")}
+    event = dict(created=created, delivered=delivered,
+                 envelope=fingerprint([address, sha256(row["payload"].encode()), row["subject"], row["body"]]))
+    return event, payload
+
+
+def compare(row, check, payload):
     require(check is not None and check.get("from") == row["from_handle"]
             and type(check.get("payload")) is dict and canonical(check["payload"]) == canonical(payload)
             and all(check.get(k) == row[k] for k in ("subject", "body")), "conflicting-native-handoff")
-    envelope = {k: row[k] for k in ("id", "type", "run_id", "to_handle", "from_handle", "created_at", "delivered_at")}
-    return dict(created=created, delivered=delivered,
-                envelope=fingerprint([envelope, sha256(row["payload"].encode()), row["subject"], row["body"]]))
 
 
-def inbox(ctx, invoke, request, *, timeline=None):
-    """Only explicitly scoped follow-ups can change the mandate. They never grant another use."""
+def envelope(row, check, request, *, initial):
+    event, payload = original(row, request, initial=initial)
+    compare(row, check, payload)
+    return event
+
+
+class Reading(ExitStack):
+    """Keep a narrower original-source cutoff through the caller's identity and item checks."""
+    def __init__(self, trust, here, binding):
+        super().__init__()
+        self.trust, self.here, self.binding = trust, here, binding
+        self.expanded = False
+
+    @contextmanager
+    def inventory(self, ctx, request, started):
+        # Neither a count of returned rows nor a recent check establishes
+        # the retained total. Only the origin's independently protected
+        # native inventory can supply the missing comparison.
+        from . import goal_link, sources
+        require(self.trust is not None, TRUNCATED)
+        checkpoint()
+        raw = sources.original(self.trust, "handoff-window", TRUNCATED)
+        checkpoint()
+        record = fields(decode(raw), "version scope at through limit filters removed changes count ids original")
+        scope = fingerprint(["ae-origin-inbox-v1", digest(ctx.config["binaries"]["orca"]), self.here,
+                             digest(self.binding), "run:" + request["run"], request["sender"], request["handoff"]])
+        at, through = record["at"], record["through"]
+        require(all(type(record[k]) is int for k in
+                    ("version", "at", "through", "limit", "removed", "changes", "count"))
+                and record["version"] == 1 and record["scope"] == scope
+                and record["limit"] == EXTENDED_LIMIT and record["filters"] == []
+                and record["removed"] == record["changes"] == 0
+                and MAILBOX_LIMIT < record["count"] < EXTENDED_LIMIT
+                and digest(record["ids"]) and digest(record["original"])
+                and at <= started <= goal.now_ms() < through <= at + MAX_AGE * 1000, TRUNCATED)
+        with goal_link.commands(through):
+            self.expanded = True
+            yield record
+            # A stale or withdrawn inventory cannot justify the final
+            # projection. Never try to find a replacement after a failure.
+            checkpoint()
+            current = sources.original(self.trust, "handoff-window", TRUNCATED)
+            checkpoint()
+            require(current == raw and started <= goal.now_ms(), TRUNCATED)
+            checkpoint()
+
+
+def inbox(ctx, invoke, request, *, timeline=None, reading=None):
+    """Each new window is a fresh observation, never a page to splice onto another."""
     run = selectors(request)["run"]
-    full = read(ctx, invoke, "inbox", "--run", run, "--limit", str(LIMIT), "--full")
-    targets = [dict(handoff=x) for x in [request["handoff"], *request.get("updates", [])]]
-    rows = [find(full, target, limit=LIMIT) for target in targets]
-    if full["count"] == LIMIT:
-        # No cursor is promised. A saturated second window cannot prove uniqueness.
-        box = read(ctx, invoke, "inbox", "--terminal", "run:" + run, "--limit", str(MAILBOX_LIMIT), "--full")
-        for n, target in enumerate(targets):
-            narrow = find(box, target, limit=MAILBOX_LIMIT)
-            require(box["count"] < MAILBOX_LIMIT and narrow is not None
-                    and (rows[n] is None or canonical(narrow) == canonical(rows[n])), TRUNCATED)
-            rows[n] = narrow
-    require(all(rows), MISSING)
-    checked = read(ctx, invoke, "check", "--run", run, "--all", "--types", "handoff")
-    original, *updates = [envelope(row, find(checked, target), request, initial=n == 0)
-                          for n, (row, target) in enumerate(zip(rows, targets))]
+    targets = [request["handoff"], *request.get("updates", [])]
+    started = goal.now_ms()
+    seen = {}
+    def window(limit, *address):
+        data = read(ctx, invoke, "inbox", *address, "--limit", str(limit), "--full")
+        ids, rows = selected(data, targets)
+        checkpoint()
+        # Check all visible originals before a wider read. Compare a
+        # reappearance even if a window in between did not contain it.
+        observations = {}
+        for key in targets:
+            if key in rows:
+                full = canonical(rows[key])
+                require(key not in seen or seen[key][0] == full, TRUNCATED)
+                event, payload = original(rows[key], request, initial=key == targets[0])
+                observations[key] = event, payload
+                seen[key] = full, event
+        events = [seen[key][1] for key in targets if key in seen]
+        require(all(left["delivered"] <= right["created"] for left, right in zip(events, events[1:])), INVALID)
+        checkpoint()
+        return ids, rows, observations
+
+    ids, rows, observations = window(LIMIT, "--run", run)
+    if len(ids) == LIMIT:
+        terminal = ("--terminal", "run:" + run)
+        ids, rows, observations = window(MAILBOX_LIMIT, *terminal)
+        if len(ids) == MAILBOX_LIMIT:
+            previous = set(ids)
+            require(reading is not None and len(previous) == MAILBOX_LIMIT, TRUNCATED)
+            proof = reading.enter_context(reading.inventory(ctx, request, started))
+            ids, rows, observations = window(EXTENDED_LIMIT, *terminal)
+            require(len(ids) == len(set(ids)) == proof["count"] and previous <= set(ids)
+                    and fingerprint(ids) == proof["ids"], TRUNCATED)
+        require(len(rows) == len(targets), TRUNCATED)
+    else:
+        require(len(rows) == len(targets), MISSING)
+    _, recent = selected(read(ctx, invoke, "check", "--run", run, "--all", "--types", "handoff"), targets)
+    for key in targets:
+        compare(rows[key], recent.get(key), observations[key][1])
+    first, *updates = [observations[key][0] for key in targets]
     if updates:
-        require(all(left["delivered"] <= right["created"] for left, right in
-                    zip([original, *updates], updates)), INVALID)
-        original["updates"] = fingerprint(updates)
-        original["last_delivery"] = updates[-1]["delivered"]
+        first["updates"] = fingerprint(updates)
+        first["last_delivery"] = updates[-1]["delivered"]
+    checkpoint()
     if timeline is not None:
-        # Retain the exact clock strings. Converting seconds to an integer millisecond
-        # timestamp must not discard the native clock's uncertainty.
-        timeline.extend(dict(envelope=event["envelope"], created=row["created_at"], delivered=row["delivered_at"])
-                        for row, event in zip(rows, (original, *updates)))
-    return original
+        # Retain the exact clock strings. Never infer order from mailbox position.
+        timeline.extend(dict(envelope=observations[k][0]["envelope"], created=rows[k]["created_at"],
+                             delivered=rows[k]["delivered_at"]) for k in targets)
+    return first
 
 
 def text(value):

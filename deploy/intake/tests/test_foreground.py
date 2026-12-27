@@ -21,6 +21,7 @@ from test_handoff import Mail, SESSION
 
 def window(role):
     comm = object.__new__(commission.Commission)
+    comm.root = Path("synthetic-origin-view")
     comm.role, comm.action = role, "accept"
     comm.scope, comm.authority, comm.evidence = h("example"), h("policy"), h("enforcement")
     comm.subjects = {name: h(name) for name in oneshot.ROLES}

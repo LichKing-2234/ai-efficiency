@@ -206,7 +206,7 @@ def observe_bound(trust, ref):
     """
     ports = sources.Sources(trust, probe_source=True)
     identity = ports.identity(os.getpid(), "origin")
-    watch = goal_link.Watch(trust, identity["subject"], expected=ports.scope)
+    watch = goal_link.Watch(trust, identity["subject"], expected=ports.scope, until=identity["through"] * 1000)
     ctx, source = watch.watch, watch.source()
     index = sources.fact(trust, "goal-batch", batch.MISSING)
     require("handover" in ctx.config and identity["session"] == ctx.config["coordinator"]

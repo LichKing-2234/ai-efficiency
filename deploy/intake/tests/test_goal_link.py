@@ -102,7 +102,7 @@ class BeforeAdmission(unittest.TestCase):
     def setup_target(self, *, local=True, upstream=None, before_anchor=None):
         t = self.target = Target(self, local=local, upstream=upstream, before_anchor=before_anchor)
         self.ports = Mock(scope=t.link)
-        self.ports.identity.return_value = dict(subject=t.source["subject"])
+        self.ports.identity.return_value = dict(subject=t.source["subject"], through=t.now // 1000 + 3600)
         for p in (patch.dict(os.environ, {"ORCA_AGENT_SESSION_ID": t.caller}, clear=True),
                   patch.object(sources, "Sources", return_value=self.ports),
                   patch.object(sources, "original", side_effect=t.external),
@@ -158,7 +158,8 @@ class BeforeAdmission(unittest.TestCase):
     def test_origin_keeps_its_foreground_prompt_and_first_failure(self):
         t = self.setup_target()
         t.now += 900001
-        policy = dict(coordinator=test_handoff.SENDER, goal=t.link, binaries=t.config["binaries"])
+        policy = dict(coordinator=test_handoff.SENDER, goal=t.link, binaries=t.config["binaries"],
+                      through=self.ports.identity.return_value["through"])
         comm = SimpleNamespace(root=t.trust, policy=policy, paths={}, scope=h(t.mail.route),
                                subjects=dict(origin=t.source["subject"]), binding=dict(id="run_other"))
         comm.enroll = lambda proof: setattr(comm, "key", proof["key"])

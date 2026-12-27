@@ -117,6 +117,44 @@ class FirstBatch(unittest.TestCase):
                     self.read()
                 self.assertEqual(seen, [1])
 
+    def test_expanded_series_and_decision_recheck_each_live_snapshot(self):
+        self.worker()
+        for n in (1, 3, 5, 7):
+            self.extend(n)
+        t, m = self.t, self.t.mail
+        m.route["request"] = dict(m.request, updates=[r["id"] for r in self.series[1:]])
+        self.batch["decision"] = dict(route=m.route, expected=issuer.mandate(m.resolve()))
+        original = self.read()
+        m.calls.clear()
+        index = m.expanded_mail(t.now)
+        t.fragments["handoff-window"] = wire(index)
+        self.assertEqual(self.read(), original)
+        # Early receipt, then the series and the independent decision on both sides of the work.
+        self.assertEqual(m.limits(), ["500", "1000", "2000"] * 5)
+        self.assertEqual([a[1] for a in m.calls].count("check"), 5)
+        self.assertEqual([a[-1] for a in m.calls if "--after" in a], ["e50", "e100"] * 2)
+        t.fragments["handoff-window"] = wire(dict(index, ids=h("unrelated inventory")))
+        with self.assertRaisesRegex(Blocked, handoff.TRUNCATED):
+            self.read()
+        self.assertFalse((t.home / "continuity").exists())
+        self.ports.ask.assert_not_called()
+
+    def test_expanded_series_without_a_decision_still_binds_the_chat_instance(self):
+        self.worker()
+        t, m = self.t, self.t.mail
+        t.fragments["handoff-window"] = wire(m.expanded_mail(t.now))
+
+        def move(ctx, name, args):
+            result = m.invoke(ctx, name, args)
+            if "2000" in args:
+                m.chat["places"][0]["instanceId"] = "different-instance"
+            return result
+
+        with patch.object(batch, "invoke", side_effect=move), self.assertRaisesRegex(Blocked, batch.DRIFT):
+            self.read()
+        self.assertEqual(m.limits()[-3:], ["500", "1000", "2000"])
+        self.assertFalse((t.home / "continuity").exists())
+
     def test_exact_seconds_all_amendments_and_latest_owner_tail_before_return(self):
         t = self.t
         self.worker()

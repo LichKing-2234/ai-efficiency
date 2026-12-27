@@ -43,7 +43,7 @@ class Batch:
                     **goal_handover.inventory(self.originals, self.observations, self.attempts))
 
 
-def series(ctx, source, entries):
+def series(ctx, source, entries, reading):
     require(type(entries) is list and entries, MISSING)
     request = source["request"]
     for row in entries:
@@ -52,7 +52,7 @@ def series(ctx, source, entries):
     require(entries[0] == dict(id=request["handoff"], envelope=source["envelope"]), DRIFT)
     selected = dict(request, updates=[row["id"] for row in entries[1:]])
     timeline = []
-    handoff.inbox(ctx, invoke, selected, timeline=timeline)
+    handoff.inbox(ctx, invoke, selected, timeline=timeline, reading=reading)
     require([row["envelope"] for row in timeline] == [row["envelope"] for row in entries], DRIFT)
     return timeline
 
@@ -63,20 +63,28 @@ def authority(watch, source, batch):
     request = source["request"]
     require(c["owner"] == c["coordinator"] != c["origin"] == request["sender"], HOLDER)
     here = dict(request=request, session=c["coordinator"])
-    run = handoff.bound(watch.watch, invoke, here)
-    timeline = series(watch.watch, source, batch["series"])
-    require(handoff.timestamp(timeline[-1]["delivered"]) <= batch["at"] * 1_000_000, DRIFT)
-    if batch["decision"] is not None:
-        from .issuer import mandate
-        decision = fields(batch["decision"], "route expected")
-        route = decision["route"]
-        require(route["session"] == c["coordinator"] and route["orca"] == c["binaries"]["orca"]
-                and all(route["request"].get(k) == v for k, v in request.items())
-                and route["request"].get("updates", []) == [r["id"] for r in batch["series"][1:]], DRIFT)
-        proof = origin.resolve(route, seed.CONTROL)
-        require(proof["key"] == watch.key and mandate(proof) == digest(decision["expected"])
-                and proof["last"] <= batch["at"], DRIFT)
-    require(handoff.bound(watch.watch, invoke, here) == run, DRIFT)
+    with goal_link.commands(watch.read_until):
+        run = handoff.bound(watch.watch, invoke, here)
+        with handoff.Reading(watch.trust, here["session"], run) as reading:
+            timeline = series(watch.watch, source, batch["series"], reading)
+            require(handoff.timestamp(timeline[-1]["delivered"]) <= batch["at"] * 1_000_000, DRIFT)
+            if batch["decision"] is not None:
+                from .issuer import mandate
+                decision = fields(batch["decision"], "route expected")
+                route = decision["route"]
+                require(route["session"] == c["coordinator"] and route["orca"] == c["binaries"]["orca"]
+                        and all(route["request"].get(k) == v for k, v in request.items())
+                        and route["request"].get("updates", []) == [r["id"] for r in batch["series"][1:]], DRIFT)
+                proof = origin.resolve(route, seed.CONTROL, trust=watch.trust)
+                require(proof["key"] == watch.key and mandate(proof) == digest(decision["expected"])
+                        and proof["last"] <= batch["at"], DRIFT)
+            require(handoff.bound(watch.watch, invoke, here) == run, DRIFT)
+            # A series without a decision never visits origin.resolve.
+            # Keep an expanded read in the same chat as the first receipt.
+            if reading.expanded:
+                require((run, origin.identify(watch.watch, here["session"], chat=True)) == watch.origin_binding,
+                        DRIFT)
+            handoff.checkpoint()
     return run, timeline
 
 
@@ -869,7 +877,7 @@ def prepare(trust):
     """Project to the single existing holder. Do not enroll, append, check, send or assume import."""
     ports = sources.Sources(trust, probe_source=True)
     identity = ports.identity(os.getpid(), "origin")
-    watch = goal_link.Watch(trust, identity["subject"], expected=ports.scope)
+    watch = goal_link.Watch(trust, identity["subject"], expected=ports.scope, until=identity["through"] * 1000)
     ctx, source = watch.watch, watch.source()
     delegated = "handover" in ctx.config
     batch = fields(sources.fact(trust, "goal-batch", MISSING),
