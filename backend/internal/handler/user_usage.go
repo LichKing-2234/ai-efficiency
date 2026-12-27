@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/personalusage"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -177,6 +178,9 @@ func writeUserUsageError(c *gin.Context, operation string, err error) {
 	}
 	if errors.Is(err, personalusage.ErrConfiguration) {
 		pkg.Error(c, http.StatusUnprocessableEntity, operation+": "+err.Error())
+		return
+	}
+	if middleware.AbortCanceledRead(c, err) {
 		return
 	}
 	pkg.Error(c, http.StatusBadGateway, operation+": "+err.Error())
