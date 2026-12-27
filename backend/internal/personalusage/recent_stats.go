@@ -56,6 +56,9 @@ func (s *Service) RecentStats(ctx context.Context, actorID int) (*RecentStatsRes
 		result.Value, err = load(ctx)
 	}
 	if err != nil {
+		if errors.Is(err, relay.ErrUsageLoginRateLimited) {
+			return nil, relay.ErrUsageLoginRateLimited
+		}
 		if denied := usageAccessError(err); denied != nil {
 			return nil, denied
 		}

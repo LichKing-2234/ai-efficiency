@@ -349,8 +349,7 @@ func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPo
 		if cacheErr != nil {
 			return unavailablePoolUsageResponse(), nil
 		}
-		s.attachPoolContext(ctx, subject, result.Value.Groups)
-		s.attachUserConcurrency(ctx, subject, &result.Value)
+		s.enrichPool(ctx, subject, &result.Value)
 		asOf := result.AsOf
 		return &GroupPoolUsageResponse{
 			PoolUsage: result.Value,
@@ -365,8 +364,7 @@ func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPo
 	if err != nil {
 		return unavailablePoolUsageResponse(), nil
 	}
-	s.attachPoolContext(ctx, subject, pool.Groups)
-	s.attachUserConcurrency(ctx, subject, &pool)
+	s.enrichPool(ctx, subject, &pool)
 	return &GroupPoolUsageResponse{
 		PoolUsage: pool,
 		PoolUsageFreshness: PoolUsageFreshness{

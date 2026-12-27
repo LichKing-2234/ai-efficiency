@@ -27,6 +27,16 @@ export { listTeamAccounts } from './teamAccountList'
 
 const ADMIN_BASE = '/admin/team-accounts'
 
+type RequestGuard = () => boolean
+
+function options(isRequestCurrent?: RequestGuard): [] | [{ isRequestCurrent: RequestGuard }] {
+  return isRequestCurrent ? [{ isRequestCurrent }] : []
+}
+
+function emptyPost(isRequestCurrent?: RequestGuard): [] | [undefined, { isRequestCurrent: RequestGuard }] {
+  return isRequestCurrent ? [undefined, { isRequestCurrent }] : []
+}
+
 function accountPath(base: string, id: number, suffix = '') {
   return `${base}/${id}${suffix}`
 }
@@ -34,12 +44,12 @@ function accountPath(base: string, id: number, suffix = '') {
 // User routes. Administrators may use them as well; the backend widens the
 // actor scope for admins.
 
-export function createTeamAccount(data: TeamAccountCreateRequest) {
-  return client.post<ApiResponse<TeamAccountSummary>>(USER_BASE, data)
+export function createTeamAccount(data: TeamAccountCreateRequest, isRequestCurrent?: RequestGuard) {
+  return client.post<ApiResponse<TeamAccountSummary>>(USER_BASE, data, ...options(isRequestCurrent))
 }
 
-export function getTeamAccount(id: number) {
-  return client.get<ApiResponse<TeamAccountDetail>>(accountPath(USER_BASE, id))
+export function getTeamAccount(id: number, isRequestCurrent?: RequestGuard) {
+  return client.get<ApiResponse<TeamAccountDetail>>(accountPath(USER_BASE, id), ...options(isRequestCurrent))
 }
 
 export function getAdminTeamAccountGroupOptions(userID?: number) {
@@ -48,8 +58,8 @@ export function getAdminTeamAccountGroupOptions(userID?: number) {
   })
 }
 
-export function revealTeamAccountCredentials(id: number) {
-  return client.post<ApiResponse<TeamAccountCredentials>>(accountPath(USER_BASE, id, '/credentials'))
+export function revealTeamAccountCredentials(id: number, isRequestCurrent?: RequestGuard) {
+  return client.post<ApiResponse<TeamAccountCredentials>>(accountPath(USER_BASE, id, '/credentials'), ...emptyPost(isRequestCurrent))
 }
 
 export function createTeamAccountKey(id: number, data: TeamAccountKeyCreateRequest) {
@@ -62,37 +72,39 @@ export function revokeTeamAccountKey(id: number, keyID: number) {
   )
 }
 
-export function syncTeamAccountRelayName(id: number, surface: 'account' | 'admin') {
+export function syncTeamAccountRelayName(id: number, surface: 'account' | 'admin', isRequestCurrent?: RequestGuard) {
   return client.post<ApiResponse<{ display_name: string; updated: boolean }>>(
     accountPath(surface === 'admin' ? ADMIN_BASE : USER_BASE, id, '/sync-relay-name'),
+    ...emptyPost(isRequestCurrent),
   )
 }
 
-export function addTeamAccountManager(id: number, userID: number) {
+export function addTeamAccountManager(id: number, userID: number, isRequestCurrent?: RequestGuard) {
   return client.post<ApiResponse<TeamAccountManagerAddResponse>>(accountPath(USER_BASE, id, '/managers'), {
     user_id: userID,
-  })
+  }, ...options(isRequestCurrent))
 }
 
-export function removeTeamAccountManager(id: number, userID: number) {
+export function removeTeamAccountManager(id: number, userID: number, isRequestCurrent?: RequestGuard) {
   return client.delete<ApiResponse<TeamAccountManagerRemoveResponse>>(
     accountPath(USER_BASE, id, `/managers/${userID}`),
+    ...options(isRequestCurrent),
   )
 }
 
-export function transferTeamAccount(id: number, newOwnerUserID: number) {
+export function transferTeamAccount(id: number, newOwnerUserID: number, isRequestCurrent?: RequestGuard) {
   return client.post<ApiResponse<TeamAccountTransferResponse>>(accountPath(USER_BASE, id, '/transfer'), {
     new_owner_user_id: newOwnerUserID,
-  })
+  }, ...options(isRequestCurrent))
 }
 
-export function getTeamAccountUsage(id: number, params?: TeamAccountUsageParams) {
-  return client.get<ApiResponse<TeamAccountUsage>>(accountPath(USER_BASE, id, '/usage'), { params })
+export function getTeamAccountUsage(id: number, params?: TeamAccountUsageParams, isRequestCurrent?: RequestGuard) {
+  return client.get<ApiResponse<TeamAccountUsage>>(accountPath(USER_BASE, id, '/usage'), { isRequestCurrent, params })
 }
 
-export function listTeamAccountEvents(id: number, limit = 100) {
+export function listTeamAccountEvents(id: number, limit = 100, isRequestCurrent?: RequestGuard) {
   return client.get<ApiResponse<TeamAccountEventListResponse>>(accountPath(USER_BASE, id, '/events'), {
-    params: { limit },
+    isRequestCurrent, params: { limit },
   })
 }
 
@@ -112,12 +124,12 @@ export function updateAdminTeamAccountGroups(id: number, groupIDs: number[]) {
   })
 }
 
-export function getAdminTeamAccount(id: number) {
-  return client.get<ApiResponse<TeamAccountDetail>>(accountPath(ADMIN_BASE, id))
+export function getAdminTeamAccount(id: number, isRequestCurrent?: RequestGuard) {
+  return client.get<ApiResponse<TeamAccountDetail>>(accountPath(ADMIN_BASE, id), ...options(isRequestCurrent))
 }
 
-export function revealAdminTeamAccountCredentials(id: number) {
-  return client.post<ApiResponse<TeamAccountCredentials>>(accountPath(ADMIN_BASE, id, '/credentials'))
+export function revealAdminTeamAccountCredentials(id: number, isRequestCurrent?: RequestGuard) {
+  return client.post<ApiResponse<TeamAccountCredentials>>(accountPath(ADMIN_BASE, id, '/credentials'), ...emptyPost(isRequestCurrent))
 }
 
 export function createAdminTeamAccountKey(id: number, data: TeamAccountKeyCreateRequest) {
@@ -130,31 +142,32 @@ export function revokeAdminTeamAccountKey(id: number, keyID: number) {
   )
 }
 
-export function addAdminTeamAccountManager(id: number, userID: number) {
+export function addAdminTeamAccountManager(id: number, userID: number, isRequestCurrent?: RequestGuard) {
   return client.post<ApiResponse<TeamAccountManagerAddResponse>>(accountPath(ADMIN_BASE, id, '/managers'), {
     user_id: userID,
-  })
+  }, ...options(isRequestCurrent))
 }
 
-export function removeAdminTeamAccountManager(id: number, userID: number) {
+export function removeAdminTeamAccountManager(id: number, userID: number, isRequestCurrent?: RequestGuard) {
   return client.delete<ApiResponse<TeamAccountManagerRemoveResponse>>(
     accountPath(ADMIN_BASE, id, `/managers/${userID}`),
+    ...options(isRequestCurrent),
   )
 }
 
-export function transferAdminTeamAccount(id: number, newOwnerUserID: number) {
+export function transferAdminTeamAccount(id: number, newOwnerUserID: number, isRequestCurrent?: RequestGuard) {
   return client.post<ApiResponse<TeamAccountTransferResponse>>(accountPath(ADMIN_BASE, id, '/transfer'), {
     new_owner_user_id: newOwnerUserID,
-  })
+  }, ...options(isRequestCurrent))
 }
 
-export function getAdminTeamAccountUsage(id: number, params?: TeamAccountUsageParams) {
-  return client.get<ApiResponse<TeamAccountUsage>>(accountPath(ADMIN_BASE, id, '/usage'), { params })
+export function getAdminTeamAccountUsage(id: number, params?: TeamAccountUsageParams, isRequestCurrent?: RequestGuard) {
+  return client.get<ApiResponse<TeamAccountUsage>>(accountPath(ADMIN_BASE, id, '/usage'), { isRequestCurrent, params })
 }
 
-export function listAdminTeamAccountEvents(id: number, limit = 100) {
+export function listAdminTeamAccountEvents(id: number, limit = 100, isRequestCurrent?: RequestGuard) {
   return client.get<ApiResponse<TeamAccountEventListResponse>>(accountPath(ADMIN_BASE, id, '/events'), {
-    params: { limit },
+    isRequestCurrent, params: { limit },
   })
 }
 
@@ -169,16 +182,16 @@ export interface TeamAccountUserOption {
   email: string
 }
 
-export function listTeamAccountUserOptions(id: number, q: string, purpose: 'manager' | 'transfer' = 'manager') {
+export function listTeamAccountUserOptions(id: number, q: string, purpose: 'manager' | 'transfer' = 'manager', isRequestCurrent?: RequestGuard) {
   return client.get<ApiResponse<{ items: TeamAccountUserOption[] }>>(
     accountPath(USER_BASE, id, '/user-options'),
-    { params: { q, purpose } },
+    { isRequestCurrent, params: { q, purpose } },
   )
 }
 
-export function listAdminTeamAccountUserOptions(id: number, q: string) {
+export function listAdminTeamAccountUserOptions(id: number, q: string, isRequestCurrent?: RequestGuard) {
   return client.get<ApiResponse<{ items: TeamAccountUserOption[] }>>(
     accountPath(ADMIN_BASE, id, '/user-options'),
-    { params: { q } },
+    { isRequestCurrent, params: { q } },
   )
 }

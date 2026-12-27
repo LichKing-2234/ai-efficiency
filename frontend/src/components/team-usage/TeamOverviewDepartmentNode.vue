@@ -19,7 +19,7 @@ const props = defineProps<{
   isConnected: (member: TeamOverviewMember) => boolean
   memberKey: (member: TeamOverviewMember) => string
   memberTestId: (member: TeamOverviewMember) => string
-  formatCost: (value: number) => string
+  formatCost: (value: number, unavailable?: boolean) => string
   formatMemberUsage: (member: TeamOverviewMember) => string
   formatDepartmentTokenSummary: (node: TeamUsageOrganizationDepartment) => string
   departmentMemberCountLabel: (count: number) => string
@@ -74,7 +74,7 @@ function toggleNode() {
     <div class="flex shrink-0 flex-wrap gap-2 text-xs text-gray-600">
       <span class="rounded-full bg-gray-100 px-2 py-0.5">{{ props.departmentMemberCountLabel(props.node.aggregate_member_count) }}</span>
       <span class="rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700">{{ props.connectedMemberCountLabel(props.node.connected_member_count) }}</span>
-      <span class="rounded-full bg-blue-50 px-2 py-0.5 text-blue-700">{{ props.formatCost(props.node.range_actual_cost) }}</span>
+      <span class="rounded-full bg-blue-50 px-2 py-0.5 text-blue-700">{{ props.formatCost(props.node.range_actual_cost, props.node.range_cost_unavailable) }}</span>
       <span class="rounded-full bg-violet-50 px-2 py-0.5 text-violet-700">{{ props.formatDepartmentTokenSummary(props.node) }}<UsagePairInfo /></span>
     </div>
   </div>
@@ -128,7 +128,7 @@ function toggleNode() {
           <div class="mt-1 truncate text-xs text-gray-500">{{ member.email }}</div>
         </div>
         <div class="flex shrink-0 flex-wrap items-center gap-2 text-xs text-gray-600">
-          <span class="tabular-nums text-gray-900">{{ props.formatCost(member.range_actual_cost) }}</span>
+          <span class="tabular-nums text-gray-900">{{ props.formatCost(member.range_actual_cost, member.range_cost_unavailable) }}</span>
           <span class="tabular-nums">{{ props.formatMemberUsage(member) }}<UsagePairInfo /></span>
           <ElButton
             :disabled="!props.canOpen(member)"

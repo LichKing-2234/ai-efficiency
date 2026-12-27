@@ -377,7 +377,7 @@ func TestPrewarmReaderAuthorizedRosterAbsenceAndEligibilityFailuresSelectFallbac
 		wantReads   int
 	}{
 		{name: "custom", params: OverviewParams{StartDate: "2026-07-01", EndDate: "2026-07-21", Granularity: "day", Timezone: "UTC"}, wantOutcome: PrewarmReadIneligible},
-		{name: "timezone without manifest", params: OverviewParams{StartDate: "2026-07-21", EndDate: "2026-07-21", Granularity: "hour", Timezone: "Asia/Shanghai"}, wantOutcome: PrewarmReadMiss, wantReads: 1},
+		{name: "timezone without either manifest", params: OverviewParams{StartDate: "2026-07-21", EndDate: "2026-07-21", Granularity: "hour", Timezone: "Asia/Shanghai"}, wantOutcome: PrewarmReadMiss, wantReads: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			before := store.GetCalls()

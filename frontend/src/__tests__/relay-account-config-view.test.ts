@@ -19,6 +19,11 @@ const resetCredits = new Map<number, number | null>([
   [14, null],
 ])
 
+function creditSnapshot(id: number) {
+  const available = resetCredits.get(id) ?? null
+  return { reset_credits_available: available, reset_credit_expiries: Array(available ?? 0).fill('2099-01-01T00:00:00Z') }
+}
+
 const accounts = [
   { id: 11, name: 'Account Alpha', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, group_relationships: [{ group_id: 42, priority: 0 }] },
   { id: 12, name: 'Account Beta', platform: 'openai', type: 'apikey', status: 'active', schedulable: false, group_relationships: [{ group_id: 43, priority: 0 }] },
@@ -28,7 +33,7 @@ const accounts = [
 
 const baselinePage = {
   baseline_account_id: 0,
-  items: accounts.map((account) => ({ account, configuration: { model_mapping: { 'gpt-4': 'gpt-4' } }, reset_credits_available: resetCredits.get(account.id) ?? null })),
+  items: accounts.map((account) => ({ account, configuration: { model_mapping: { 'gpt-4': 'gpt-4' } }, ...creditSnapshot(account.id) })),
   total: accounts.length,
 }
 
@@ -39,13 +44,13 @@ const diffPage = {
     {
       account: accounts[0],
       configuration: { model_mapping: { 'gpt-4': 'gpt-4' }, extra: { privacy_mode: true } },
-      reset_credits_available: resetCredits.get(11),
+      ...creditSnapshot(11),
       diff: { matches: true },
     },
     {
       account: accounts[1],
       configuration: {},
-      reset_credits_available: resetCredits.get(12),
+      ...creditSnapshot(12),
       diff: {
         matches: false,
         missing_keys: ['model_mapping'],
@@ -56,13 +61,13 @@ const diffPage = {
     {
       account: accounts[2],
       configuration: { model_mapping: { 'gpt-4': 'gpt-4' }, extra: { privacy_mode: true } },
-      reset_credits_available: resetCredits.get(13),
+      ...creditSnapshot(13),
       diff: { matches: true },
     },
     {
       account: accounts[3],
       configuration: { model_mapping: { 'gpt-4': 'gpt-4' } },
-      reset_credits_available: resetCredits.get(14),
+      ...creditSnapshot(14),
       diff: { matches: false, differing_keys: ['extra.privacy_mode'] },
     },
   ],
@@ -89,6 +94,7 @@ async function mountView() {
           groups: [
             { group_id: '42', group_name: 'Group Alpha', platform: 'openai' },
             { group_id: '43', group_name: 'Group Beta', platform: 'anthropic' },
+            { group_id: '44', group_name: 'Group Composite', platform: 'composite' },
           ],
         }, { id: 8, name: 'relay-secondary', display_name: 'Relay Secondary', groups: [{ group_id: '44', group_name: 'Group Gamma', platform: 'openai' }] }],
       },
@@ -159,6 +165,29 @@ describe('AdminRelayAccountsView', () => {
     expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenCalledWith({ provider_id: 7, platform: 'openai' })
     expect(wrapper.find('[data-testid="deviation-match-11"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="deviation-diff-12"]').exists()).toBe(false)
+  })
+
+  it('shows native platforms and filters by the actual Composite membership', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    const adminUsers = await import('@/api/adminUsers')
+    expect(adminUsers.listAdminUserSubscriptionOptions).toHaveBeenCalledWith('relay-accounts')
+    const page = structuredClone(diffPage)
+    page.items[0]!.account!.group_relationships = [{ group_id: 44, priority: 1 }]
+    page.items[1]!.account!.platform = 'anthropic'
+    page.items[1]!.account!.group_relationships = [{ group_id: 44, priority: 1 }]
+    page.items[2]!.account!.group_relationships = [{ group_id: 45, priority: 1 }]
+    page.items.splice(3)
+    relayPlanning.listRelayAccountConfigurations.mockResolvedValue({ data: { data: page } })
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="group-filter"]').setValue('44')
+    expect(wrapper.get('[data-testid="account-row-11"]').text()).toContain('openai')
+    expect(wrapper.get('[data-testid="account-row-12"]').text()).toContain('anthropic')
+    expect(wrapper.get('[data-testid="account-row-12"]').text()).toContain('Group Composite')
+    expect(wrapper.find('[data-testid="account-row-13"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="select-target-12"] input').element as HTMLInputElement).disabled).toBe(true)
+    expect(wrapper.get('[data-testid="deviation-summary"]').text()).toContain('0 account(s) deviate')
+    wrapper.unmount()
   })
 
   it('reloads with the baseline and marks a matching account as not selectable', async () => {
@@ -235,6 +264,378 @@ describe('AdminRelayAccountsView', () => {
     expect(wrapper.find('[data-testid="account-row-12"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="account-row-13"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="account-row-14"]').exists()).toBe(false)
+  })
+
+  it('keeps the target and comparison when switching between narrow and wide layouts', async () => {
+    let resize: ((event: { matches: boolean }) => void) | undefined
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false,
+      addEventListener: (_: string, callback: typeof resize) => {
+        if (query === '(min-width: 1280px)') resize = callback
+      },
+      removeEventListener: vi.fn(),
+    }))
+    try {
+      const { wrapper, relayPlanning } = await mountView()
+      await choosePlatformAndBaseline(wrapper)
+      const rows = wrapper.get('[data-testid="account-config-rows"]')
+      await rows.get('[data-testid="select-target-12"] input').setValue(true)
+      await rows.get('[data-testid="toggle-keys-12"]').trigger('click')
+      resize?.({ matches: true })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="account-config-rows"]').exists()).toBe(false)
+      const table = wrapper.get('[data-testid="account-config-table"]')
+      expect((table.get('[data-testid="select-target-12"] input').element as HTMLInputElement).checked).toBe(true)
+      expect(table.get('[data-testid="deviation-keys-12"]').text()).toContain('model_mapping')
+      expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenCalledTimes(2)
+      wrapper.unmount()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('includes group differences only after opt-in and reviews all affected relationships', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await choosePlatformAndBaseline(wrapper)
+    const groups = wrapper.get('[data-testid="copy-groups"] input')
+    expect((groups.element as HTMLInputElement).checked).toBe(false)
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    const page = structuredClone(diffPage)
+    page.items[2]!.account!.group_relationships = [{ group_id: 99, priority: 1 }]
+    page.items[2]!.diff = { matches: false, differing_keys: ['group_ids'] }
+    relayPlanning.listRelayAccountConfigurations.mockResolvedValueOnce({ data: { data: page } })
+    await groups.setValue(true)
+    await flushPromises()
+    expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenLastCalledWith({
+      platform: 'openai', provider_id: 7, baseline_account_id: 11, copy_groups: true,
+    })
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    expect(wrapper.get('[data-testid="deviation-summary"]').text()).toContain('0 target(s) selected')
+    await wrapper.get('[data-testid="select-target-13"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[data-testid="apply-dialog"]')
+    expect(dialog.text()).toContain('Replace')
+    expect(dialog.text()).toContain('Group Alpha (#42)')
+    expect(dialog.text()).toContain('Remove #99')
+    expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(relayPlanning.applyRelayAccountConfiguration).toHaveBeenCalledWith({
+      provider_id: 7, platform: 'openai', baseline_account_id: 11, target_account_ids: [13],
+      copy_groups: true, expected_group_ids: { 11: [42], 13: [99] },
+    })
+    wrapper.unmount()
+  })
+
+  it('can select just groups and requires a fresh review after a conflict', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await choosePlatformAndBaseline(wrapper)
+    await wrapper.get('[data-testid="groups-only"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="include-key-model_mapping"] input').element as HTMLInputElement).checked).toBe(false)
+    expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenLastCalledWith(expect.objectContaining({
+      copy_groups: true, groups_only: true,
+    }))
+    await wrapper.get('[data-testid="select-target-14"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    relayPlanning.applyRelayAccountConfiguration.mockRejectedValueOnce({ response: { status: 409 } })
+    const before = relayPlanning.listRelayAccountConfigurations.mock.calls.length
+    await wrapper.get('[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(relayPlanning.applyRelayAccountConfiguration).toHaveBeenCalledTimes(1)
+    expect(relayPlanning.applyRelayAccountConfiguration).toHaveBeenCalledWith(expect.objectContaining({
+      copy_groups: true, groups_only: true, target_account_ids: [14], expected_group_ids: { 11: [42], 14: [] },
+    }))
+    expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenCalledTimes(before + 1)
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    expect(wrapper.get('[data-testid="deviation-summary"]').text()).toContain('0 target(s) selected')
+    await wrapper.get('[data-testid="clear-baseline"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="copy-groups"] input').element as HTMLInputElement).checked).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['refresh', 'apply'])('recovers a departed Composite baseline on settings-only %s', async (action) => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    const conflict = { response: { status: 409 } }
+    const list = relayPlanning.listRelayAccountConfigurations
+    const before = list.mock.calls.length
+    if (action === 'refresh') {
+      list.mockRejectedValueOnce(conflict)
+    } else {
+      await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+      await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+      relayPlanning.applyRelayAccountConfiguration.mockRejectedValueOnce(conflict)
+    }
+    list.mockResolvedValueOnce({ data: { data: { ...baselinePage, items: baselinePage.items.slice(1), total: 3 } } })
+    await wrapper.get(action === 'refresh' ? '[data-testid="refresh-accounts"]' : '[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenCalledTimes(before + (action === 'refresh' ? 2 : 1))
+    expect(list).toHaveBeenLastCalledWith({ provider_id: 7, platform: 'composite' })
+    expect(relayPlanning.applyRelayAccountConfiguration).toHaveBeenCalledTimes(action === 'refresh' ? 0 : 1)
+    expect(wrapper.get('[data-testid="baseline-account"]').text()).toBe('No baseline selected')
+    expect(wrapper.find('[data-testid="account-row-11"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="account-row-12"]').text()).toContain('Account Beta')
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['combined', 'partial', 'groups-only'])('retains %s choices but drops targets after a failed comparison', async (mode) => {
+    const { wrapper, relayPlanning } = await mountView()
+    await choosePlatformAndBaseline(wrapper)
+    if (mode === 'groups-only') {
+      await wrapper.get('[data-testid="groups-only"]').trigger('click')
+    } else {
+      await wrapper.get('[data-testid="copy-groups"] input').setValue(true)
+    }
+    await flushPromises()
+    if (mode === 'partial') {
+      await wrapper.get('[data-testid="include-key-model_mapping"] input').setValue(false)
+      await flushPromises()
+    }
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    const list = relayPlanning.listRelayAccountConfigurations
+    const selection = list.mock.calls.at(-1)![0]
+    list.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Comparison unavailable' } } })
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    expect(wrapper.text()).toContain('Comparison unavailable')
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(selection)
+    const checked = (name: string) => (wrapper.get(`[data-testid="${name}"] input`).element as HTMLInputElement).checked
+    expect(checked('copy-groups')).toBe(true)
+    expect(checked('include-key-model_mapping')).toBe(mode === 'combined')
+    expect(checked('include-key-extra.privacy_mode')).toBe(mode !== 'groups-only')
+    expect(checked('select-target-12')).toBe(false)
+    expect(wrapper.get('[data-testid="open-apply-dialog"]').attributes('disabled')).toBeDefined()
+    expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['settings', 'combined', 'partial', 'groups-only', 'network'])('rechecks a failed %s submission without reusing its targets', async (mode) => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    if (mode === 'groups-only') {
+      await wrapper.get('[data-testid="groups-only"]').trigger('click')
+    } else if (mode !== 'settings') {
+      await wrapper.get('[data-testid="copy-groups"] input').setValue(true)
+    }
+    await flushPromises()
+    if (mode === 'partial') {
+      await wrapper.get('[data-testid="include-key-model_mapping"] input').setValue(false)
+      await flushPromises()
+    }
+    const list = relayPlanning.listRelayAccountConfigurations
+    const apply = relayPlanning.applyRelayAccountConfiguration
+    const selection = list.mock.calls.at(-1)![0]
+    const before = list.mock.calls.length
+    for (const id of [12, 14]) {
+      await wrapper.get(`[data-testid="select-target-${id}"] input`).setValue(true)
+    }
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    const reloaded = structuredClone(diffPage)
+    reloaded.items[3]!.account!.platform = 'anthropic'
+    list.mockResolvedValue({ data: { data: reloaded } })
+    apply.mockRejectedValueOnce(mode === 'network' ? new Error('Connection lost') : {
+      response: { status: 422, data: { message: 'Target platform changed' } },
+    })
+    await wrapper.get('[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ target_account_ids: [12, 14] }))
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    expect(list).toHaveBeenCalledTimes(before + 1)
+    expect(list).toHaveBeenLastCalledWith(selection)
+    expect((wrapper.get('[data-testid="select-target-14"] input').element as HTMLInputElement).disabled).toBe(true)
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(selection)
+    expect((wrapper.get('[data-testid="select-target-12"] input').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.get('[data-testid="open-apply-dialog"]').attributes('disabled')).toBeDefined()
+    expect(apply).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('requires new targets if a combined refresh loses every selected setting', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await choosePlatformAndBaseline(wrapper)
+    await wrapper.get('[data-testid="copy-groups"] input').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    const page = structuredClone(diffPage)
+    page.items[0]!.configuration = {}
+    page.items[1]!.diff = { matches: false, differing_keys: ['group_ids'] }
+    relayPlanning.listRelayAccountConfigurations.mockResolvedValueOnce({ data: { data: page } })
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="select-target-12"] input').element as HTMLInputElement).checked).toBe(false)
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenLastCalledWith(expect.objectContaining({
+      copy_groups: true, groups_only: true,
+    }))
+    expect((wrapper.get('[data-testid="include-key-model_mapping"] input').element as HTMLInputElement).checked).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the baseline on an unrelated validation error', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    const list = relayPlanning.listRelayAccountConfigurations
+    const before = list.mock.calls.length
+    list.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Invalid selection' } } })
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenCalledTimes(before + 1)
+    expect(wrapper.text()).toContain('Invalid selection')
+    expect(wrapper.find('[data-testid="clear-baseline"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('shows remaining accounts if the baseline has left Composite before confirmation', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('composite')
+    await flushPromises()
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="groups-only"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    const conflict = { response: { status: 409 } }
+    relayPlanning.applyRelayAccountConfiguration.mockRejectedValueOnce(conflict)
+    relayPlanning.listRelayAccountConfigurations
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ data: { data: { ...baselinePage, items: baselinePage.items.slice(1), total: 3 } } })
+    await wrapper.get('[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(relayPlanning.applyRelayAccountConfiguration).toHaveBeenCalledTimes(1)
+    expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenLastCalledWith({ provider_id: 7, platform: 'composite' })
+    expect(wrapper.get('[data-testid="baseline-account"]').text()).toBe('No baseline selected')
+    expect(wrapper.find('[data-testid="account-row-11"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="account-row-12"]').text()).toContain('Account Beta')
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps settings unchecked after deselecting groups and blocks an empty copy', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await choosePlatformAndBaseline(wrapper)
+    await wrapper.get('[data-testid="groups-only"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="open-apply-dialog"]').text()).toBe('Copy groups only')
+    await wrapper.get('[data-testid="copy-groups"] input').setValue(false)
+    await flushPromises()
+    expect((wrapper.get('[data-testid="include-key-model_mapping"] input').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.text()).toContain('Select at least one setting or group membership')
+    expect((wrapper.get('[data-testid="select-target-12"] input').element as HTMLInputElement).disabled).toBe(true)
+    await wrapper.get('[data-testid="include-key-model_mapping"] input').setValue(true)
+    await flushPromises()
+    expect((wrapper.get('[data-testid="select-target-12"] input').element as HTMLInputElement).disabled).toBe(false)
+    expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenLastCalledWith({
+      provider_id: 7, platform: 'openai', baseline_account_id: 11, ignore_keys: 'extra.privacy_mode',
+    })
+    expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('shows priority-only changes and a group read-back failure on a baseline without settings', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    await wrapper.get('[data-testid="platform-select"]').setValue('openai')
+    await flushPromises()
+    const page = structuredClone(diffPage)
+    page.items[0]!.configuration = {}
+    page.items[0]!.account!.group_relationships = [{ group_id: 42, priority: 2 }, { group_id: 43, priority: 1 }]
+    page.items[1]!.account!.group_relationships = [{ group_id: 42, priority: 1 }, { group_id: 43, priority: 2 }]
+    page.items[1]!.diff = { matches: false, differing_keys: ['group_ids'] }
+    relayPlanning.listRelayAccountConfigurations.mockResolvedValue({ data: { data: page } })
+    relayPlanning.applyRelayAccountConfiguration.mockResolvedValueOnce({ data: { data: {
+      results: [{ account_id: 12, applied: false, diff: page.items[1]!.diff }],
+    } } })
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="copy-groups"] input').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="confirm-group-order"]').text()).toBe('Group Beta (#43) → Group Alpha (#42)')
+    expect(wrapper.get('[data-testid="confirm-target-list"]').text()).toContain('Reorder groups only')
+    await wrapper.get('[data-testid="confirm-apply"]').trigger('click')
+    await flushPromises()
+    expect(relayPlanning.applyRelayAccountConfiguration).toHaveBeenCalledWith({
+      provider_id: 7, platform: 'openai', baseline_account_id: 11, target_account_ids: [12],
+      copy_groups: true, groups_only: true, expected_group_ids: { 11: [43, 42], 12: [42, 43] },
+    })
+    expect(wrapper.get('[data-testid="apply-result-12"]').text()).toContain('Group membership or order still differs')
+    wrapper.unmount()
+  })
+
+  it('expires configuration credits even if the page stays open', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2098-12-31T23:59:59Z'))
+    const { wrapper } = await mountView()
+    try {
+      await choosePlatformAndBaseline(wrapper)
+      expect(wrapper.get('[data-testid="reset-credits-11"]').text()).toBe('3')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.get('[data-testid="reset-credits-11"]').text()).toBe('0')
+      expect(wrapper.get('[data-testid="reset-credits-14"]').text()).toBe('—')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([true, false])('drops expired copy targets only when filtered (filtered: %s)', async filtered => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2098-12-31T23:59:59Z'))
+    const { wrapper, relayPlanning } = await mountView()
+    try {
+      const page = structuredClone(diffPage)
+      Object.assign(page.items[1]!, { reset_credits_available: 1, reset_credit_expiries: ['2099-01-01T00:00:00Z'] })
+      Object.assign(page.items[3]!, { reset_credits_available: 1, reset_credit_expiries: ['2099-01-02T00:00:00Z'] })
+      await choosePlatformAndBaseline(wrapper)
+      relayPlanning.listRelayAccountConfigurations.mockResolvedValueOnce({ data: { data: page } })
+      await wrapper.get('[data-testid="groups-only"]').trigger('click')
+      await flushPromises()
+      const filter = wrapper.get('[data-testid="reset-credits-filter"]')
+      if (filtered) await filter.setValue('1')
+      for (const id of [12, 14]) {
+        await wrapper.get(`[data-testid="select-target-${id}"] input`).setValue(true)
+      }
+      await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+      expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(true)
+      const calls = relayPlanning.listRelayAccountConfigurations.mock.calls.length
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(!filtered)
+      expect(wrapper.get('[data-testid="deviation-summary"]').text()).toContain(filtered ? '1 target(s) selected' : '2 target(s) selected')
+      if (filtered) await filter.setValue('')
+      const selected = (id: number) => (wrapper.get(`[data-testid="select-target-${id}"] input`).element as HTMLInputElement).checked
+      expect(selected(12)).toBe(!filtered)
+      expect(selected(14)).toBe(true)
+      expect(relayPlanning.listRelayAccountConfigurations).toHaveBeenCalledTimes(calls)
+      expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('shows the cached reset-credit count and marks an unqueried account', async () => {
@@ -439,7 +840,9 @@ describe('AdminRelayAccountsView', () => {
     await wrapper.get('[data-testid="include-key-model_mapping"] input').setValue(false)
     await wrapper.get('[data-testid="include-key-extra.privacy_mode"] input').setValue(false)
     const currentPage = structuredClone(diffPage)
-    currentPage.items[1]!.diff = { matches: false, missing_keys: ['model_mapping'], differing_keys: [], additional_keys: [] }
+    // Keep an included key in the newer comparison so there is still something to copy.
+    Object.assign(currentPage.items[0]!.configuration.extra!, { codex_cli_only: true })
+    currentPage.items[1]!.diff = { matches: false, missing_keys: ['extra.codex_cli_only'], differing_keys: [], additional_keys: [] }
     newer.resolve({ data: { data: currentPage } })
     await flushPromises()
     older.resolve({ data: { data: structuredClone(diffPage) } })

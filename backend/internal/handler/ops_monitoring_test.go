@@ -27,6 +27,8 @@ type opsMonitoringProviderStub struct {
 	updateErr          error
 }
 
+func capacityValue(value int) *int { return &value }
+
 func (p *opsMonitoringProviderStub) ListPlatformGroups(context.Context) ([]relay.Group, error) {
 	return p.groups, nil
 }
@@ -60,7 +62,7 @@ func (p *opsMonitoringProviderStub) UpdateAccountConcurrency(_ context.Context, 
 	if p.updateErr != nil {
 		return nil, p.updateErr
 	}
-	return &relay.AccountCapacity{AccountID: accountID, Concurrency: concurrency, CurrentConcurrency: 2}, nil
+	return &relay.AccountCapacity{AccountID: accountID, Concurrency: concurrency, CurrentConcurrency: capacityValue(2)}, nil
 }
 
 func (p *opsMonitoringProviderStub) TestProxy(_ context.Context, proxyID int64) (*relay.ProxyEgressCheck, error) {
@@ -399,7 +401,7 @@ func TestOpsMonitoringUpdateAccountConcurrencyRejectsInvalidIDs(t *testing.T) {
 }
 
 func TestOpsMonitoringUpdateAccountConcurrencyRejectsProviderWithoutUpdater(t *testing.T) {
-	provider := &opsMonitoringReaderOnlyProvider{accounts: []relay.GroupAccount{{AccountID: 50, Concurrency: 5}}}
+	provider := &opsMonitoringReaderOnlyProvider{accounts: []relay.GroupAccount{{AccountID: 50, Concurrency: capacityValue(5)}}}
 	engine := newOpsMonitoringTestRouter(t, provider)
 	recorder, body := opsMonitoringJSON(t, engine, http.MethodPut, "/api/v1/admin/ops-monitoring/groups/7/accounts/50/concurrency?provider_id=1", `{"concurrency":20}`)
 	if recorder.Code != http.StatusUnprocessableEntity {

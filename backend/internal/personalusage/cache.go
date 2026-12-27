@@ -307,7 +307,9 @@ func (c *Cache) loadAuthoritative(ctx context.Context, key string, stale *usageV
 		c.record("error")
 		return nil, err
 	}
-	if write {
+	// A partial read can be shown now, but must not replace a complete
+	// generation or suppress a retry for the missing section.
+	if write && len(loaded.SectionErrors) == 0 {
 		encoded, encodeErr := json.Marshal(envelope)
 		if encodeErr != nil {
 			c.record("error")
@@ -326,6 +328,16 @@ func (c *Cache) loadAuthoritative(ctx context.Context, key string, stale *usageV
 	return result, nil
 }
 
+func canServeStale(ctx context.Context, failure error) bool {
+	return !errors.Is(ctx.Err(), context.Canceled) &&
+		!errors.Is(failure, context.Canceled) &&
+		!errors.Is(failure, relay.ErrInvalidCredentials) &&
+		!errors.Is(failure, relay.ErrUsageForbidden) &&
+		!errors.Is(failure, relay.ErrExtraVerificationRequired) &&
+		!errors.Is(failure, relay.ErrUsageOriginIdentityMismatch) &&
+		!errors.Is(failure, ErrConfiguration)
+}
+
 // staleIfError returns the eligible stale generation for a transient
 // authoritative-refresh failure. The refresh flight detaches caller context
 // cancellation, so a non-nil flight context error is either the flight's own
@@ -337,13 +349,7 @@ func (c *Cache) staleIfError(ctx context.Context, stale *usageValueEnvelope, fai
 	if stale == nil || c.now().After(stale.StaleUntil) {
 		return nil, false
 	}
-	if errors.Is(failure, relay.ErrInvalidCredentials) || errors.Is(failure, relay.ErrUsageOriginIdentityMismatch) || errors.Is(failure, ErrConfiguration) {
-		return nil, false
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(ctxErr, context.DeadlineExceeded) {
-		return nil, false
-	}
-	if errors.Is(failure, context.Canceled) {
+	if !canServeStale(ctx, failure) {
 		return nil, false
 	}
 	c.record("error")
@@ -428,7 +434,7 @@ func validEnvelope(envelope *usageValueEnvelope) bool {
 	if freshWindow < 15*time.Second || freshWindow > 30*time.Second || staleWindow <= freshWindow || staleWindow > 2*time.Minute {
 		return false
 	}
-	return envelope.Usage.Stats != nil && envelope.Usage.Trend != nil && envelope.Usage.Models != nil
+	return len(envelope.Usage.SectionErrors) == 0 && envelope.Usage.Trend != nil && envelope.Usage.Models != nil
 }
 
 func cacheResultFromEnvelope(envelope *usageValueEnvelope, cacheStatus, sourceStatus string) *CacheResult {

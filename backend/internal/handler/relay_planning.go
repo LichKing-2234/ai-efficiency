@@ -57,14 +57,22 @@ func (h *RelayPlanningHandler) SearchAccounts(c *gin.Context) {
 func (h *RelayPlanningHandler) ListAccountConfigurations(c *gin.Context) {
 	providerID, _ := strconv.Atoi(strings.TrimSpace(c.Query("provider_id")))
 	baselineAccountID, _ := strconv.ParseInt(strings.TrimSpace(c.Query("baseline_account_id")), 10, 64)
+	copyGroups, groupErr := strconv.ParseBool(c.DefaultQuery("copy_groups", "false"))
+	groupsOnly, onlyErr := strconv.ParseBool(c.DefaultQuery("groups_only", "false"))
+	if groupErr != nil || onlyErr != nil {
+		pkg.Error(c, http.StatusBadRequest, "invalid group copy options")
+		return
+	}
 	result, err := h.service.ListAccountConfigurations(c.Request.Context(), relayplanning.ListAccountConfigurationsRequest{
 		ProviderID:        providerID,
 		Platform:          c.Query("platform"),
 		BaselineAccountID: baselineAccountID,
 		IgnoreKeys:        ignoreKeysQuery(c),
+		CopyGroups:        copyGroups,
+		GroupsOnly:        groupsOnly,
 	})
 	if err != nil {
-		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
+		writeAccountConfigurationError(c, err)
 		return
 	}
 	pkg.Success(c, result)
@@ -92,10 +100,18 @@ func (h *RelayPlanningHandler) ApplyAccountConfiguration(c *gin.Context) {
 	}
 	result, err := h.service.ApplyAccountConfiguration(c.Request.Context(), req)
 	if err != nil {
-		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
+		writeAccountConfigurationError(c, err)
 		return
 	}
 	pkg.Success(c, result)
+}
+
+func writeAccountConfigurationError(c *gin.Context, err error) {
+	status := http.StatusUnprocessableEntity
+	if errors.Is(err, relayplanning.ErrAccountGroupReviewChanged) {
+		status = http.StatusConflict
+	}
+	pkg.Error(c, status, err.Error())
 }
 
 func (h *RelayPlanningHandler) Preview(c *gin.Context) {
@@ -136,12 +152,57 @@ func (h *RelayPlanningHandler) Execute(c *gin.Context) {
 
 func (h *RelayPlanningHandler) ListMappings(c *gin.Context) {
 	providerID, _ := strconv.Atoi(strings.TrimSpace(c.Query("provider_id")))
-	items, err := h.service.ListMappings(c.Request.Context(), providerID)
+	summary := strings.EqualFold(strings.TrimSpace(c.Query("summary")), "true") || strings.TrimSpace(c.Query("summary")) == "1"
+	refresh := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") || strings.TrimSpace(c.Query("refresh")) == "1"
+	if refresh {
+		h.service.RefreshProviderFacts(c.Request.Context(), providerID)
+	}
+	var (
+		items []relayplanning.Mapping
+		err   error
+	)
+	if summary {
+		items, err = h.service.ListMappingSummaries(c.Request.Context(), providerID)
+	} else {
+		items, err = h.service.ListMappings(c.Request.Context(), providerID)
+	}
 	if err != nil {
 		pkg.Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	pkg.Success(c, gin.H{"items": items})
+	if summary {
+		// The summary response is already written; fill the provider-facts
+		// cache in the background so the first full mapping or Replan click is
+		// not the request that pays for Relay reads.
+		h.service.WarmProviderFacts(c.Request.Context(), items)
+	}
+}
+
+func (h *RelayPlanningHandler) WeekUsage(c *gin.Context) {
+	providerID, err := strconv.Atoi(c.Query("provider_id"))
+	if err != nil || providerID <= 0 {
+		pkg.Error(c, http.StatusBadRequest, "provider_id is required")
+		return
+	}
+	read := h.service.WeekUsage
+	keyBy := c.Query("key_by")
+	if keyBy == "user_id" {
+		read = h.service.MemberWeekUsage
+	} else if keyBy != "" {
+		pkg.Error(c, http.StatusBadRequest, "unsupported week usage key")
+		return
+	}
+	usage, err := read(c.Request.Context(), providerID)
+	if err != nil {
+		pkg.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	result := gin.H{"items": usage}
+	if keyBy != "" {
+		result["key_by"] = keyBy
+	}
+	pkg.Success(c, result)
 }
 
 func (h *RelayPlanningHandler) AuditLegacyMigration(c *gin.Context) {
@@ -354,20 +415,12 @@ func (h *RelayPlanningHandler) Replan(c *gin.Context) {
 		pkg.Error(c, http.StatusBadRequest, "invalid mapping id")
 		return
 	}
-	var req struct {
-		DepartmentID      string                                `json:"department_id"`
-		SelectedUserIDs   []int                                 `json:"selected_user_ids"`
-		Assignments       []relayplanning.Assignment            `json:"assignments"`
-		MemberSources     map[string]int64                      `json:"member_sources"`
-		RemovedUserIDs    []int                                 `json:"removed_user_ids"`
-		MemberActions     map[string]relayplanning.MemberAction `json:"member_actions"`
-		AdoptRelayUserIDs []int64                               `json:"adopt_relay_user_ids"`
-	}
+	var req relayplanning.ReplanPreviewRequest
 	if err := c.ShouldBindJSON(&req); err != nil && err != io.EOF {
 		pkg.Error(c, http.StatusBadRequest, "invalid replan request")
 		return
 	}
-	plan, err := h.service.Replan(c.Request.Context(), id, req.SelectedUserIDs, req.Assignments, req.MemberSources, req.RemovedUserIDs, req.MemberActions, req.AdoptRelayUserIDs, req.DepartmentID)
+	plan, err := h.service.PreviewReplan(c.Request.Context(), id, req)
 	if err != nil {
 		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -433,6 +486,15 @@ func writeRelayPlanningExecutionError(c *gin.Context, err error) {
 		})
 		return
 	}
+	var poolBlocked *relayplanning.AccountPoolBlockedError
+	if errors.As(err, &poolBlocked) {
+		pkg.ErrorWithDetails(c, http.StatusConflict, poolBlocked.Error(), gin.H{
+			"error_code": "account_pool_blocked",
+			"blockers":   poolBlocked.Blockers,
+			"retryable":  false,
+		})
+		return
+	}
 	var legacy *relayplanning.LegacyOperationConflictError
 	if errors.As(err, &legacy) {
 		pkg.ErrorWithDetails(c, http.StatusConflict, legacy.Error(), gin.H{
@@ -455,4 +517,59 @@ func writeRelayPlanningExistingMappingError(c *gin.Context, err error) bool {
 		"mapping_id": existing.MappingID,
 	})
 	return true
+}
+
+func (h *RelayPlanningHandler) PreviewMappingRepair(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		pkg.Error(c, http.StatusBadRequest, "方案编号无效")
+		return
+	}
+	result, err := h.service.PreviewMappingRepair(c.Request.Context(), id)
+	if err != nil {
+		writeRepairError(c, err, false)
+		return
+	}
+	pkg.Success(c, result)
+}
+
+func (h *RelayPlanningHandler) ExecuteMappingRepair(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	var req relayplanning.MappingRepairRequest
+	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil {
+		pkg.Error(c, http.StatusBadRequest, "请核对方案和选中的修复项")
+		return
+	}
+	actor := appauth.GetUserContext(c)
+	if actor == nil || actor.UserID <= 0 {
+		pkg.Error(c, http.StatusUnauthorized, "请重新登录")
+		return
+	}
+	req.InitiatedByUserID = actor.UserID
+	result, err := h.service.ExecuteMappingRepair(c.Request.Context(), id, req)
+	if err != nil {
+		writeRepairError(c, err, true)
+		return
+	}
+	pkg.Success(c, result)
+}
+
+func writeRepairError(c *gin.Context, err error, executing bool) {
+	var failedRead *relayplanning.InspectionReadError
+	var active *relayplanning.ActiveRelationshipOperationError
+	var legacy *relayplanning.LegacyOperationConflictError
+	switch {
+	case errors.Is(err, relayplanning.ErrStaleRepair):
+		pkg.ErrorWithDetails(c, http.StatusConflict, relayplanning.ErrStaleRepair.Error(), gin.H{"error_code": "stale_relay_repair", "retryable": false})
+	case errors.As(err, &active) || errors.As(err, &legacy):
+		pkg.ErrorWithDetails(c, http.StatusConflict, "方案存在未完成的操作，请刷新并查看处理进度。", gin.H{"error_code": "active_operation", "retryable": false})
+	case errors.Is(err, relayplanning.ErrInvalidRepair):
+		pkg.Error(c, http.StatusBadRequest, relayplanning.ErrInvalidRepair.Error())
+	case executing:
+		pkg.Error(c, http.StatusUnprocessableEntity, "修复结果尚未确认，请刷新方案查看实际状态和未完成操作。")
+	case errors.As(err, &failedRead):
+		pkg.Error(c, http.StatusBadGateway, failedRead.Error())
+	default:
+		pkg.Error(c, http.StatusBadGateway, "暂时无法核对 Relay 订阅和 Key，请稍后重新查看。")
+	}
 }

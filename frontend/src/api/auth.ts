@@ -18,7 +18,8 @@ export interface AuthOptions {
   oidc_label?: string
 }
 
-export function login(req: LoginRequest) {
+export function login(req: LoginRequest, isRequestCurrent?: () => boolean) {
+  if (isRequestCurrent) return client.post<ApiResponse<AuthTokenPayload>>('/auth/login', req, { isRequestCurrent })
   return client.post<ApiResponse<AuthTokenPayload>>('/auth/login', req)
 }
 
@@ -34,7 +35,8 @@ export function refresh(token: string) {
   return client.post<ApiResponse<AuthTokenPayload>>('/auth/refresh', { refresh_token: token })
 }
 
-export function getMe() {
+export function getMe(isRequestCurrent?: () => boolean) {
+  if (isRequestCurrent) return client.get<ApiResponse<User>>('/auth/me', { isRequestCurrent })
   return client.get<ApiResponse<User>>('/auth/me')
 }
 

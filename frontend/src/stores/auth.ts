@@ -3,6 +3,7 @@ import { computed, onScopeDispose, ref } from 'vue'
 import { completeOIDC as apiCompleteOIDC, devLogin as apiDevLogin, getMe, login as apiLogin } from '@/api/auth'
 import { resetSessionResources } from '@/stores/sessionResources'
 import {
+  captureSessionOwner,
   clearBrowserSession,
   expireBrowserSession,
   onBrowserSessionTransition,
@@ -13,14 +14,19 @@ import { clearImpersonationReturn } from '@/auth/impersonation'
 import type { AuthTokenPayload } from '@/api/auth'
 import type { User, LoginRequest } from '@/types'
 
+export class LoginProfileError extends Error {}
+
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
   const tokenValue = ref<string | null>(readBrowserSession().accessToken)
   let currentUserRequest: CurrentUserRequest | null = null
+  let identityCurrent = captureSessionOwner()
+  let loginAttempt = 0
 
   const stopSessionTransition = onBrowserSessionTransition((event) => {
     tokenValue.value = event.current.accessToken
-    if (event.kind !== 'rotate') {
+    if (event.kind !== 'rotate' || !identityCurrent()) {
+      identityCurrent = captureSessionOwner()
       user.value = null
       currentUserRequest = null
       resetSessionResources()
@@ -42,7 +48,7 @@ export const useAuthStore = defineStore('auth', () => {
   const isAuthenticated = computed(() => !!token.value)
   const isAdmin = computed(() => user.value?.role === 'admin')
 
-  async function installLoginPayload(payload: AuthTokenPayload): Promise<User | null> {
+  async function installLoginPayload(payload: AuthTokenPayload, attempt: number, formActive?: () => boolean): Promise<User | null> {
     const accessToken = payload.tokens?.access_token || payload.token
     const refreshToken = payload.tokens?.refresh_token || payload.refresh_token || null
     if (!accessToken) {
@@ -53,74 +59,102 @@ export const useAuthStore = defineStore('auth', () => {
     // survive across accounts.
     clearImpersonationReturn()
     replaceBrowserSession({ accessToken, refreshToken })
-    const user = await ensureUser()
+    const installed = identityCurrent
+    const current = () => installed() && attempt === loginAttempt && (!formActive || formActive())
+    const user = formActive ? await requestIdentity(current) : await ensureUser()
+    if (!current()) return null
+    if (formActive && !user) throw new LoginProfileError()
     if (user) {
       localStorage.removeItem('oidc_logout_requested')
     }
     return user
   }
 
-  async function login(req: LoginRequest): Promise<User | null> {
-    const res = await apiLogin(req)
-    const data = res.data.data
-    if (!data) {
+  async function signIn(
+    load: () => Promise<AuthTokenPayload | null | undefined>,
+    { oidcCurrent, formActive }: { oidcCurrent?: () => boolean; formActive?: () => boolean } = {},
+  ) {
+    // A new explicit attempt supersedes an unfinished one. A suppressed
+    // OIDC handoff is not a new sign-in attempt.
+    const allowed = () => (!formActive || formActive())
+      && (!oidcCurrent || (oidcCurrent() && localStorage.getItem('oidc_logout_requested') !== '1'))
+    if (!allowed()) return null
+    const attempt = ++loginAttempt
+    const owner = captureSessionOwner()
+    const current = () => attempt === loginAttempt && owner() && allowed()
+    try {
+      const payload = await load()
+      if (!current() || !payload) return null
+      return installLoginPayload(payload, attempt, formActive)
+    } catch (error) {
+      if (current()) throw error
       return null
     }
-    return installLoginPayload(data)
   }
 
-  async function devLogin(): Promise<User | null> {
-    const res = await apiDevLogin()
-    const data = res.data.data
-    if (!data) {
-      return null
-    }
-    return installLoginPayload(data)
+  function login(req: LoginRequest, formActive = () => true) {
+    return signIn(async () => (await apiLogin(req)).data.data, { formActive })
   }
 
-  async function completeOIDC(): Promise<User | null> {
-    const capturedGeneration = readBrowserSession().generation
-    if (localStorage.getItem('oidc_logout_requested') === '1') {
-      return null
-    }
-    const res = await apiCompleteOIDC()
-    if (readBrowserSession().generation !== capturedGeneration
-      || localStorage.getItem('oidc_logout_requested') === '1') {
-      return null
-    }
-    const data = res.data.data
-    if (!data) return null
-    const user = await installLoginPayload(data)
-    if (readBrowserSession().generation !== capturedGeneration + 1) {
-      return null
-    }
-    return user
+  function devLogin() {
+    return signIn(async () => (await apiDevLogin()).data.data)
   }
 
-  function fetchMe(): Promise<User | null> {
+  function completeOIDC(active = () => true) {
+    return signIn(async () => (await apiCompleteOIDC()).data.data, { oidcCurrent: active })
+  }
+
+  // Never reuse a cached user or an in-flight /me from a previous tab identity.
+  function syncIdentity() {
+    if (identityCurrent()) return
+    identityCurrent = captureSessionOwner()
+    tokenValue.value = readBrowserSession().accessToken
+    user.value = null
+    currentUserRequest = null
+    resetSessionResources()
+  }
+
+  function fetchMe() {
+    return requestIdentity()
+  }
+
+  function requestIdentity(formCurrent?: () => boolean): Promise<User | null> {
+    syncIdentity()
+    const owner = formCurrent ?? identityCurrent
     const captured = readBrowserSession()
     if (!captured.accessToken) {
       user.value = null
       return Promise.resolve(null)
     }
-    if (currentUserRequest?.generation === captured.generation) {
+    if (currentUserRequest) {
       return currentUserRequest.promise
     }
 
     let request!: CurrentUserRequest
     const promise = (async (): Promise<User | null> => {
       try {
-        const res = await getMe()
-        if (readBrowserSession().generation !== captured.generation) {
+        // Only an interactive form login retries transient profile errors.
+        // Share both reads in this flight. Never repeat the credential POST.
+        const res = await getMe(owner).catch(error => {
+          if (formCurrent && owner() && [500, 502, 503, 504].includes(error?.response?.status)) {
+            return getMe(owner)
+          }
+          throw error
+        })
+        if (!owner()) {
           return null
         }
         const currentUser = res.data.data ?? null
         user.value = currentUser
         return currentUser
       } catch (error: any) {
-        if (readBrowserSession().generation !== captured.generation) {
+        if (!owner()) {
           return null
         }
+        // A terminal retry can finish after another legitimate rotation.
+        // Only its actual bearer may invalidate the still-current identity.
+        const sent = error?.config?.headers?.Authorization
+        if (sent && sent !== `Bearer ${readBrowserSession().accessToken}`) return null
         user.value = null
         if (error?.response?.status === 401) {
           expireBrowserSession(captured.generation)
@@ -132,12 +166,13 @@ export const useAuthStore = defineStore('auth', () => {
         }
       }
     })()
-    request = { generation: captured.generation, promise }
+    request = { promise }
     currentUserRequest = request
     return promise
   }
 
   function ensureUser(): Promise<User | null> {
+    syncIdentity()
     if (user.value) {
       return Promise.resolve(user.value)
     }
@@ -160,6 +195,5 @@ export const useAuthStore = defineStore('auth', () => {
 })
 
 type CurrentUserRequest = {
-  generation: number
   promise: Promise<User | null>
 }

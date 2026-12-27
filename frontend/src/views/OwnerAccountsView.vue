@@ -458,6 +458,7 @@
 </template>
 
 <script setup lang="ts">
+import { liveCredits } from '@/composables/useQuotaReadings'
 import { useOwnerAccountUpdates, type AccountUpdateOutcome } from '@/composables/useOwnerAccountUpdates'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -601,7 +602,15 @@ function latestObservation<T extends { observed_at?: string | null }>(listed: T 
 }
 
 function quotaFor(account: OwnerAccount) {
-  return latestObservation(account.quota, localQuota[account.id]) ?? null
+  const quota = latestObservation(account.quota, localQuota[account.id])
+  if (!quota) return null
+  const live = liveCredits(quota.reset_credits_remaining, quota.reset_credit_expiries, now.value)
+  return {
+    ...quota,
+    reset_credits_remaining: live?.available ?? 0,
+    reset_credit_expiries: live?.expires_at ?? [],
+    reset_credits_unknown: !live || (quota.reset_credits_unknown && !live.available),
+  }
 }
 
 function referralFor(account: OwnerAccount) {

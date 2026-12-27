@@ -19,6 +19,8 @@ type recoveryProvider struct {
 	*replanRetryProvider
 	groups   []relay.Group
 	accounts []relay.Account
+	// accountWrites counts SetAccountGroupRelationship calls.
+	accountWrites int
 }
 
 type cancelDuringSubscriptionRecoveryProvider struct {
@@ -65,7 +67,7 @@ func TestBuildDurableStepPlansFreezesReviewedAPIKeysAndResumeOnlyCreation(t *tes
 		Assignments: []Assignment{{Index: 0, TargetGroupName: "Reviewed Target"}},
 		TargetSummaries: []TargetChangeSummary{{
 			Index:   0,
-			APIKeys: []APIKeyChange{{RelayUserID: 42, FromGroupID: 101, ToGroupID: 102, Count: 2}},
+			APIKeys: []APIKeyChange{{RelayUserID: 42, FromGroupID: 101, ToGroupID: 102, Count: 1}},
 		}},
 		relationshipSnapshot: relationshipSnapshot{Users: []relationshipUserFact{{RelayUserID: 42, APIKeys: []relationshipAPIKeyFact{{ID: 502, GroupID: 102}, {ID: 999, GroupID: 777}, {ID: 501, GroupID: 101}}}}},
 	}
@@ -85,12 +87,12 @@ func TestBuildDurableStepPlansFreezesReviewedAPIKeysAndResumeOnlyCreation(t *tes
 	if createStep == nil || !createStep.ResumeSupported || createStep.RestoreSupported {
 		t.Fatalf("create step = %+v, want Resume only", createStep)
 	}
-	if keyStep == nil || fmt.Sprint(keyStep.ReviewedResourceIDs) != "[501 502]" {
+	if keyStep == nil || fmt.Sprint(keyStep.ReviewedResourceIDs) != "[501]" {
 		got := "<missing>"
 		if keyStep != nil {
 			got = fmt.Sprint(keyStep.ReviewedResourceIDs)
 		}
-		t.Fatalf("reviewed API Key IDs = %s, want frozen sorted [501 502]", got)
+		t.Fatalf("reviewed API Key IDs = %s, want frozen sorted [501]", got)
 	}
 }
 
@@ -148,6 +150,7 @@ func (p *recoveryProvider) ListAccountsForPlatform(_ context.Context, platform s
 func (p *recoveryProvider) SetAccountGroupRelationship(_ context.Context, accountID, groupID int64, _ []relay.AccountGroupRelationship, desiredPriority *int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.accountWrites++
 	for index := range p.accounts {
 		if p.accounts[index].ID != accountID {
 			continue

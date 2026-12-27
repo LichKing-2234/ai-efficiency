@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,8 @@ type opsProviderStub struct {
 	concurrencyMembershipsErr error
 	concurrencyListCalls      int
 }
+
+func capacityValue(value int) *int { return &value }
 
 func (p *opsProviderStub) ListPlatformGroups(context.Context) ([]relay.Group, error) {
 	if p.groupsErr != nil {
@@ -84,7 +87,7 @@ func (p *opsProviderStub) UpdateAccountConcurrency(_ context.Context, accountID 
 	if p.updaterErr != nil {
 		return nil, p.updaterErr
 	}
-	return &relay.AccountCapacity{AccountID: accountID, Concurrency: concurrency, CurrentConcurrency: current}, nil
+	return &relay.AccountCapacity{AccountID: accountID, Concurrency: concurrency, CurrentConcurrency: &current}, nil
 }
 
 func (p *opsProviderStub) ListAccountConcurrencyMemberships(context.Context) ([]relay.AccountConcurrencyMembership, error) {
@@ -635,7 +638,7 @@ func TestGroupAccountsRejectsInvalidGroupID(t *testing.T) {
 func TestSetAccountConcurrencyWritesMembershipVerifiedCapacity(t *testing.T) {
 	provider := newStubProvider()
 	provider.accounts = map[int64][]relay.GroupAccount{
-		7: {{AccountID: 50, Name: "alice@example.com", Concurrency: 5, CurrentConcurrency: 2}},
+		7: {{AccountID: 50, Name: "alice@example.com", Concurrency: capacityValue(5), CurrentConcurrency: capacityValue(2)}},
 	}
 	provider.currentConcurrency = 2
 	service, _ := newTestService(provider, nil)
@@ -646,8 +649,8 @@ func TestSetAccountConcurrencyWritesMembershipVerifiedCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SetAccountConcurrency() error = %v", err)
 	}
-	want := &relay.AccountCapacity{AccountID: 50, Concurrency: 20, CurrentConcurrency: 2}
-	if capacity == nil || *capacity != *want {
+	want := &relay.AccountCapacity{AccountID: 50, Concurrency: 20, CurrentConcurrency: capacityValue(2)}
+	if !reflect.DeepEqual(capacity, want) {
 		t.Fatalf("SetAccountConcurrency() capacity = %#v, want %#v", capacity, want)
 	}
 	if provider.accountListCalls != 1 {
@@ -664,7 +667,7 @@ func TestSetAccountConcurrencyWritesMembershipVerifiedCapacity(t *testing.T) {
 func TestSetAccountConcurrencySkipsUpstreamWhenValueAlreadyMatches(t *testing.T) {
 	provider := newStubProvider()
 	provider.accounts = map[int64][]relay.GroupAccount{
-		7: {{AccountID: 50, Name: "alice@example.com", Concurrency: 20, CurrentConcurrency: 4}},
+		7: {{AccountID: 50, Name: "alice@example.com", Concurrency: capacityValue(20), CurrentConcurrency: capacityValue(4)}},
 	}
 	service, _ := newTestService(provider, nil)
 
@@ -674,8 +677,8 @@ func TestSetAccountConcurrencySkipsUpstreamWhenValueAlreadyMatches(t *testing.T)
 	if err != nil {
 		t.Fatalf("SetAccountConcurrency() error = %v", err)
 	}
-	want := &relay.AccountCapacity{AccountID: 50, Concurrency: 20, CurrentConcurrency: 4}
-	if capacity == nil || *capacity != *want {
+	want := &relay.AccountCapacity{AccountID: 50, Concurrency: 20, CurrentConcurrency: capacityValue(4)}
+	if !reflect.DeepEqual(capacity, want) {
 		t.Fatalf("SetAccountConcurrency() capacity = %#v, want listed facts %#v", capacity, want)
 	}
 	if provider.updaterCalls != 0 {
@@ -686,7 +689,7 @@ func TestSetAccountConcurrencySkipsUpstreamWhenValueAlreadyMatches(t *testing.T)
 func TestSetAccountConcurrencyRejectsAccountOutsideGroup(t *testing.T) {
 	provider := newStubProvider()
 	provider.accounts = map[int64][]relay.GroupAccount{
-		7: {{AccountID: 50, Name: "alice@example.com", Concurrency: 5, CurrentConcurrency: 2}},
+		7: {{AccountID: 50, Name: "alice@example.com", Concurrency: capacityValue(5), CurrentConcurrency: capacityValue(2)}},
 	}
 	service, _ := newTestService(provider, nil)
 
@@ -702,7 +705,7 @@ func TestSetAccountConcurrencyRejectsAccountOutsideGroup(t *testing.T) {
 }
 
 func TestSetAccountConcurrencyRejectsProviderWithoutUpdaterCapability(t *testing.T) {
-	provider := &opsReaderOnlyStub{accounts: []relay.GroupAccount{{AccountID: 50, Concurrency: 5}}}
+	provider := &opsReaderOnlyStub{accounts: []relay.GroupAccount{{AccountID: 50, Concurrency: capacityValue(5)}}}
 	service, _ := newTestService(provider, nil)
 
 	_, err := service.SetAccountConcurrency(context.Background(), SetAccountConcurrencyRequest{

@@ -47,6 +47,7 @@ type refresher struct {
 type refreshCycleResult struct {
 	planned      int
 	published    int
+	todayOnly    bool
 	sourceCounts map[PrewarmSourceClass]int
 }
 
@@ -121,7 +122,7 @@ func (r *refresher) Refresh(parent context.Context) (err error) {
 	defer func() {
 		outcome := PrewarmRefreshSuccess
 		switch {
-		case err != nil && result.published > 0:
+		case err != nil && (result.published > 0 || result.todayOnly):
 			outcome = PrewarmRefreshPartial
 		case err != nil:
 			outcome = PrewarmRefreshError
@@ -218,9 +219,10 @@ func (r *refresher) refreshOwned(
 		lane := lanes[<-laneResults]
 		if len(lane.failures) > 0 {
 			failures = append(failures, errors.Join(lane.failures...))
-			continue
-		}
-		if !refreshManifestReferencesPresent(lane.manifest) {
+			if lane.manifest.TodayHour.Key == "" {
+				continue
+			}
+		} else if !refreshManifestReferencesPresent(lane.manifest) {
 			failures = append(failures, fmt.Errorf(
 				"timezone %s prewarm manifest is incomplete", lane.identity.Timezone,
 			))
@@ -255,7 +257,23 @@ func (r *refresher) refreshOwned(
 			continue
 		}
 		lane.manifest.CreatedAt = r.now().UTC()
-		published, publishErr := r.cache.PublishManifest(ctx, leaseKey, token, lane.manifest)
+		todayOnly := len(lane.failures) > 0
+		var published bool
+		var publishErr error
+		if !todayOnly {
+			published, publishErr = r.cache.PublishManifest(ctx, leaseKey, token, lane.manifest)
+			if errors.Is(publishErr, errPrewarmPublicationWindow) {
+				failures = append(failures, fmt.Errorf("publish timezone %s: %w", lane.identity.Timezone, publishErr))
+				todayOnly = true
+			}
+		}
+		if todayOnly {
+			// Historical failure must not hide a complete Today. Never
+			// replace the full manifest or carry over a partial history.
+			m := lane.manifest
+			m.History6d, m.History29d = PrewarmValueReference{}, PrewarmValueReference{}
+			published, publishErr = r.cache.publishManifest(ctx, leaseKey, token, m, todayManifest)
+		}
 		if publishErr != nil {
 			failures = append(failures, fmt.Errorf(
 				"publish timezone %s prewarm manifest: %w", lane.identity.Timezone, publishErr,
@@ -268,6 +286,10 @@ func (r *refresher) refreshOwned(
 				"publish timezone %s prewarm manifest: %w", lane.identity.Timezone, errPrewarmRefreshLeaseLost,
 			)
 			failures = append(failures, publicationFenceErr)
+			continue
+		}
+		if todayOnly {
+			result.todayOnly = true
 			continue
 		}
 		result.published++

@@ -17,6 +17,7 @@ vi.mock('web-vitals', () => ({
 }))
 
 import { submitWebVital } from '@/api/telemetry'
+import { clearBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
 import {
   normalizeWebVitalsRoute,
   readWebVitalsSampleRate,
@@ -43,13 +44,14 @@ describe('web vitals reporting', () => {
     vitalMocks.onINP.mockClear()
     vitalMocks.onCLS.mockClear()
     vitalMocks.onTTFB.mockClear()
+    clearBrowserSession()
     localStorage.clear()
   })
 
   it('samples once and reports four metrics against the initial normalized route', async () => {
     const submit = vi.fn().mockResolvedValue(undefined)
+    localStorage.setItem('token', 'test-access-token')
     const started = startWebVitalsReporting({
-      token: 'test-access-token',
       path: '/repos/44?email=alice@example.com#private',
       sampleRate: 0.1,
       random: () => 0.05,
@@ -78,6 +80,75 @@ describe('web vitals reporting', () => {
     expect(serialized).not.toContain('private-LCP-id')
     expect(serialized).not.toContain('alice@example.com')
     expect(serialized).not.toContain('44')
+  })
+
+  it('drops late metrics once the original access token approaches expiry without refreshing it', async () => {
+    const now = Math.floor(Date.now() / 1000) * 1000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const fetchSpy = vi.fn().mockResolvedValue({ ok: true, status: 202 })
+    vi.stubGlobal('fetch', fetchSpy)
+    try {
+      const payload = btoa(JSON.stringify({ exp: now / 1000 + 60 }))
+      localStorage.setItem('token', `test.${payload}.signature`)
+      localStorage.setItem('refresh_token', 'test-refresh')
+      startWebVitalsReporting({ sampleRate: 1 })
+      await vi.waitFor(() => expect(vitalMocks.onTTFB).toHaveBeenCalledOnce())
+      vitalMocks.callbacks.get('TTFB')!(metric('TTFB', 20, 'navigate'))
+      expect(fetchSpy).toHaveBeenCalledOnce()
+      clock.mockReturnValue(now + 45_000)
+      vitalMocks.callbacks.get('LCP')!(metric('LCP', 450, 'navigate'))
+      clock.mockReturnValue(now + 61_000)
+      vitalMocks.callbacks.get('INP')!(metric('INP', 150, 'navigate'))
+      expect(fetchSpy).toHaveBeenCalledOnce()
+      expect(localStorage.getItem('refresh_token')).toBe('test-refresh')
+    } finally {
+      clock.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('follows same-session rotations but never attributes the page to a later login', async () => {
+    const submit = vi.fn().mockResolvedValue(undefined)
+    const session = replaceBrowserSession({ accessToken: 'first', refreshToken: 'refresh' })
+    startWebVitalsReporting({ sampleRate: 1, submit })
+    await vi.waitFor(() => expect(vitalMocks.onLCP).toHaveBeenCalledOnce())
+    const report = () => vitalMocks.callbacks.get('LCP')!(metric('LCP', 900, 'navigate'))
+
+    rotateBrowserSession(session.generation, { accessToken: 'rotated', refreshToken: 'next' })
+    report()
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ metric: 'LCP' }), 'rotated')
+    replaceBrowserSession({ accessToken: 'another-user', refreshToken: null })
+    report()
+    clearBrowserSession()
+    report()
+    expect(submit).toHaveBeenCalledOnce()
+  })
+
+  it('drops a delayed sample when another tab replaces the login', async () => {
+    const submit = vi.fn().mockResolvedValue(undefined)
+    localStorage.setItem('token', 'initial')
+    startWebVitalsReporting({ sampleRate: 1, submit })
+    await vi.waitFor(() => expect(vitalMocks.onINP).toHaveBeenCalledOnce())
+    localStorage.setItem('token', 'unrelated')
+    vitalMocks.callbacks.get('INP')!(metric('INP', 100, 'navigate'))
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it('skips reporting if browser storage becomes unavailable', async () => {
+    const submit = vi.fn().mockResolvedValue(undefined)
+    localStorage.setItem('token', 'initial')
+    startWebVitalsReporting({ sampleRate: 1, submit })
+    await vi.waitFor(() => expect(vitalMocks.onCLS).toHaveBeenCalledOnce())
+    const blocked = vi.spyOn(localStorage, 'getItem').mockImplementation(() => {
+      throw new DOMException('Blocked', 'SecurityError')
+    })
+    try {
+      vitalMocks.callbacks.get('CLS')!(metric('CLS', 0.01, 'navigate'))
+      expect(submit).not.toHaveBeenCalled()
+      expect(startWebVitalsReporting({ sampleRate: 1, submit })).toBe(false)
+    } finally {
+      blocked.mockRestore()
+    }
   })
 
   it('waits for the final initial route and refreshed token before reporting', async () => {
@@ -114,8 +185,9 @@ describe('web vitals reporting', () => {
   })
 
   it('does not register callbacks without auth or when the page is not sampled', () => {
-    expect(startWebVitalsReporting({ token: null, sampleRate: 1, random: () => 0 })).toBe(false)
-    expect(startWebVitalsReporting({ token: 'token', sampleRate: 0.1, random: () => 0.1 })).toBe(false)
+    expect(startWebVitalsReporting({ sampleRate: 1, random: () => 0 })).toBe(false)
+    localStorage.setItem('token', 'token')
+    expect(startWebVitalsReporting({ sampleRate: 0.1, random: () => 0.1 })).toBe(false)
     expect(vitalMocks.onLCP).not.toHaveBeenCalled()
     expect(vitalMocks.onINP).not.toHaveBeenCalled()
     expect(vitalMocks.onCLS).not.toHaveBeenCalled()

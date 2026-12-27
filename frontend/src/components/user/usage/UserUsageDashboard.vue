@@ -7,7 +7,7 @@
         class="inline-flex items-center rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
       >
         <span aria-hidden="true" class="mr-1">←</span>
-        {{ t('usageDashboard.backToTeamOverview') }}
+        {{ t('usageDashboard.backToDepartmentManagement') }}
       </RouterLink>
     </div>
 
@@ -49,6 +49,7 @@
       <Suspense>
         <UsageGroupQuotaSection
           :quotas="currentGroupQuotas"
+          :pool-loading="poolLoading"
           :pool-usage="props.memberRoute ? null : personalPoolUsage"
           :loading="quotaLoading && !currentGroupQuotas"
           :range-label="selectedRangeLabel"
@@ -151,7 +152,7 @@
         :range-label="snapshotRangeLabel"
         :hide-cost="props.homeMode"
         :loading="showSnapshotLoading"
-        :range-failed="!currentSnapshot && !!usageErrorKind"
+        :trend-unavailable="!!currentSnapshot?.section_errors?.trend || (!currentSnapshot && !!usageErrorKind)"
         :stats-error="statsError"
         :stats-pending="statsPending"
         :previous-average="previousAverage?.average_duration_ms"
@@ -160,6 +161,7 @@
       <div v-if="hasUsableUsage || showRangePlaceholders" class="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
         <UsageTrendChart
           :data="currentSnapshot?.trend ?? []"
+          :unavailable="!!currentSnapshot?.section_errors?.trend"
           :loading="showSnapshotLoading"
           :kiro-by-day="props.memberRoute ? memberKiroByDay : (kiroUsage?.status === 'ok' ? kiroUsage.by_day : [])"
           :kiro-loading="kiroLoading"
@@ -167,6 +169,7 @@
         />
         <UsageModelChart
           :data="currentSnapshot?.models ?? []"
+          :unavailable="!!currentSnapshot?.section_errors?.models"
           :kiro-data="props.memberRoute ? memberKiroModels : (kiroUsage?.status === 'ok' ? kiroUsage.by_model : [])"
           :loading="showSnapshotLoading"
           :kiro-loading="kiroLoading"

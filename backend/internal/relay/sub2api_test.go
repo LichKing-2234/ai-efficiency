@@ -1125,7 +1125,7 @@ func TestListAllowedGroupsForUserUsesUserFactsAndGroupDetails(t *testing.T) {
 	}
 	if diff := cmp.Diff([]relay.Group{
 		{ID: 5, Name: "Group Gamma", Platform: "anthropic", SubscriptionType: "subscription", AllowMessagesDispatch: true},
-		{ID: 6, Name: "Group Alpha", Platform: "openai", IsExclusive: true, SubscriptionType: "standard"},
+		{ID: 6, Name: "Group Alpha", Platform: "openai", IsExclusive: true, SubscriptionType: "standard", Status: "active"},
 	}, groups); diff != "" {
 		t.Fatalf("allowed groups mismatch (-want +got):\n%s", diff)
 	}
@@ -1462,10 +1462,14 @@ func TestListUserSubscriptionsPreservesRenewalRelationshipFacts(t *testing.T) {
 	expiresAt := time.Date(2026, time.September, 1, 0, 0, 0, 0, time.UTC)
 	want := []relay.UserSubscription{{
 		ID: 71, UserID: 11, GroupID: 101, Status: "active", ExpiresAt: expiresAt,
+		StartsAt:          time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC),
 		DailyUsageMissing: true, WeeklyUsageMissing: true, MonthlyUsageMissing: true,
 	}}
 	if got := subscriptions; !cmp.Equal(got, want) {
 		t.Fatalf("subscriptions mismatch (-want +got):\n%s", cmp.Diff(want, got))
+	}
+	if raw, err := json.Marshal(subscriptions); err != nil || strings.Contains(string(raw), "starts_at") || strings.Contains(string(raw), "StartsAt") {
+		t.Fatalf("start date should stay internal, got %s (err %v)", raw, err)
 	}
 }
 
@@ -4018,8 +4022,8 @@ func TestListPlatformGroupsReturnsActivePlatformSummaries(t *testing.T) {
 		t.Fatalf("ListPlatformGroups() unexpected error: %v", err)
 	}
 	if diff := cmp.Diff([]relay.Group{
-		{ID: 5, Name: "Group Gamma", Platform: "anthropic", AccountCount: 4, ActiveAccountCount: 3},
-		{ID: 6, Name: "Group Alpha", Platform: "openai", AllowMessagesDispatch: true, AccountCount: 14, ActiveAccountCount: 13},
+		{ID: 5, Name: "Group Gamma", Platform: "anthropic", Status: "active", AccountCount: 4, ActiveAccountCount: 3},
+		{ID: 6, Name: "Group Alpha", Platform: "openai", Status: "active", AllowMessagesDispatch: true, AccountCount: 14, ActiveAccountCount: 13},
 	}, groups); diff != "" {
 		t.Fatalf("groups mismatch (-want +got):\n%s", diff)
 	}
@@ -4849,6 +4853,21 @@ func TestSub2APIGetUsageDashboardForUserUsesAdminFilteredEndpoints(t *testing.T)
 	}
 }
 
+func TestUserStatsIgnoresContradictoryUserID(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/dashboard/users-usage", func(w http.ResponseWriter, r *http.Request) {
+		writeOriginEnvelope(w, map[string]any{"stats": map[string]any{
+			"101": map[string]any{"user_id": 102, "range_actual_cost": 9},
+			"103": map[string]any{"range_actual_cost": 0},
+		}})
+	})
+	reader := newTestProvider(t, mux).(relay.TeamUsageSummaryProvider)
+	got, err := reader.GetBatchUserUsageStats(context.Background(), []int64{101, 102, 103}, relay.TeamUsageSummaryParams{})
+	if err != nil || len(got) != 1 || got[103].UserID != 103 {
+		t.Fatalf("conflicting user facts: %v %v", got, err)
+	}
+}
+
 func TestSub2APIGetBatchUserUsageStatsPostsUserIDs(t *testing.T) {
 	var body map[string]any
 	var trendRequests atomic.Int32
@@ -5152,6 +5171,21 @@ func TestSub2APIReadRequestUsageReturnsTwoRowsWhenExactTotalIsHigher(t *testing.
 		t.Fatalf("rows = %d, want ambiguity sentinel of two rows", len(rows))
 	}
 }
+func TestScopedCostDistinguishesMissingActualCost(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/dashboard/groups", func(w http.ResponseWriter, r *http.Request) {
+		writeOriginEnvelope(w, map[string]any{"groups": []any{
+			map[string]any{"group_id": 101, "cost": 3},
+			map[string]any{"group_id": 101, "cost": 3, "actual_cost": 0},
+		}})
+	})
+	reader := newTestProvider(t, mux).(relay.TeamUserGroupUsageProvider)
+	rows, err := reader.GetUserGroupUsage(context.Background(), 10, relay.TeamUsageSummaryParams{})
+	if err != nil || len(rows) != 2 || rows[0] == rows[1] {
+		t.Fatalf("expected unknown and zero costs to differ: %v %v", rows, err)
+	}
+}
+
 func TestSub2APIGetUserGroupUsageUsesDashboardGroupsContract(t *testing.T) {
 	var seenQuery url.Values
 	var seenMethod, seenAdminKey string
@@ -5519,6 +5553,31 @@ func TestSub2APIGetUserUsageTrendRejectsNonPositiveUserID(t *testing.T) {
 	}
 }
 
+func TestGroupAccountConcurrencyDistinguishesOmittedNullAndZero(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/accounts", func(w http.ResponseWriter, r *http.Request) {
+		writeOriginEnvelope(w, map[string]any{"items": []any{
+			map[string]any{"id": 11, "current_concurrency": nil},
+			map[string]any{"id": 12, "concurrency": 4, "current_concurrency": 0},
+		}, "page": 1, "pages": 1})
+	})
+	accounts, err := newTestProvider(t, mux).(relay.GroupOpsHealthReader).ListGroupAccounts(context.Background(), 7)
+	if err != nil || len(accounts) != 2 {
+		t.Fatalf("accounts: %v %v", accounts, err)
+	}
+	data, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(data, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0]["current_concurrency"] != nil || rows[0]["concurrency"] != nil || rows[1]["current_concurrency"] != float64(0) || rows[1]["concurrency"] != float64(4) {
+		t.Fatal(string(data))
+	}
+}
+
 func TestListGroupAccountsProjectsConfiguredAndCurrentConcurrency(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/admin/accounts", func(w http.ResponseWriter, r *http.Request) {
@@ -5547,8 +5606,8 @@ func TestListGroupAccountsProjectsConfiguredAndCurrentConcurrency(t *testing.T) 
 	if len(accounts) != 1 {
 		t.Fatalf("accounts = %d, want 1", len(accounts))
 	}
-	if accounts[0].Concurrency != 20 || accounts[0].CurrentConcurrency != 7 {
-		t.Fatalf("concurrency projection = %d/%d, want 20/7", accounts[0].Concurrency, accounts[0].CurrentConcurrency)
+	if accounts[0].Concurrency == nil || *accounts[0].Concurrency != 20 || accounts[0].CurrentConcurrency == nil || *accounts[0].CurrentConcurrency != 7 {
+		t.Fatalf("concurrency projection = %v/%v, want 20/7", accounts[0].Concurrency, accounts[0].CurrentConcurrency)
 	}
 }
 
@@ -5759,7 +5818,7 @@ func TestUpdateAccountConcurrencySendsPartialPutAndReturnsVerifiedCapacity(t *te
 	if putCalls != 1 || getCalls != 1 {
 		t.Fatalf("upstream calls = %d PUT / %d GET, want 1/1", putCalls, getCalls)
 	}
-	want := &relay.AccountCapacity{AccountID: 11, Concurrency: 20, CurrentConcurrency: 3}
+	want := &relay.AccountCapacity{AccountID: 11, Concurrency: 20, CurrentConcurrency: intPtr(3)}
 	if diff := cmp.Diff(want, capacity); diff != "" {
 		t.Fatalf("capacity mismatch (-want +got):\n%s", diff)
 	}
@@ -5890,5 +5949,65 @@ func TestGetUserKeepsInactiveSubscribedGroupWithStatus(t *testing.T) {
 		{ID: 8, Name: "Group Paused", Platform: "composite", Status: "inactive", SubscriptionType: "subscription"},
 	}, user.AllowedGroups); diff != "" {
 		t.Fatalf("subscribed groups mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRemoveReviewedSubscriptionPinsExactID(t *testing.T) {
+	var deletes atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/users/42/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"data":[{"id":77,"user_id":42,"group_id":5,"status":"active"},{"id":78,"user_id":42,"group_id":6,"status":"active"}]}`)
+	})
+	mux.HandleFunc("/api/v1/admin/subscriptions/77", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("method %s", r.Method)
+		}
+		deletes.Add(1)
+		fmt.Fprint(w, `{"code":0,"data":{}}`)
+	})
+	writer := newTestProvider(t, mux).(interface {
+		RemoveReviewedSubscription(context.Context, int64, relay.ReviewedSubscription, relay.ReviewedSubscription) error
+	})
+	src := relay.ReviewedSubscription{ID: 77, GroupID: 5, Expiry: time.Time{}.Format(time.RFC3339Nano)}
+	dst := relay.ReviewedSubscription{ID: 78, GroupID: 6, Expiry: src.Expiry}
+	for i := 0; i < 4; i++ {
+		source, target := src, dst
+		switch i {
+		case 0:
+			source.ID = 76
+		case 1:
+			source.Expiry = "changed"
+		case 2:
+			target.GroupID = 7
+		case 3:
+			target.ID = 79
+		}
+		if err := writer.RemoveReviewedSubscription(context.Background(), 42, source, target); err == nil || deletes.Load() != 0 {
+			t.Fatalf("replacement deleted: %v", err)
+		}
+	}
+	if err := writer.RemoveReviewedSubscription(context.Background(), 42, src, dst); err != nil || deletes.Load() != 1 {
+		t.Fatalf("reviewed removal: %v", err)
+	}
+}
+
+func TestRepairCreationDoesNotAcceptConcurrentSubscription(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/subscriptions/assign", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"reason":"SUBSCRIPTION_ALREADY_EXISTS"}`)
+	})
+	p := newTestProvider(t, mux)
+	if err := p.(interface {
+		AssignSubscriptionForUser(context.Context, int64, int64, int) error
+	}).AssignSubscriptionForUser(context.Background(), 42, 5, 365); err != nil {
+		t.Errorf("ordinary assign: %v", err)
+	}
+	if err := p.(interface {
+		CreateRepairSubscription(context.Context, int64, int64, int, string) error
+	}).CreateRepairSubscription(context.Background(), 42, 5, 365, "ae-repair-1-42-5"); err == nil {
+		t.Fatal("concurrent creation incorrectly accepted")
 	}
 }

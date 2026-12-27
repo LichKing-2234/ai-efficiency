@@ -697,3 +697,31 @@ func TestSettleStaleSweepsMarksAbandoned(t *testing.T) {
 		t.Fatalf("latest = %#v, want abandoned", latest)
 	}
 }
+
+func TestIncompleteResetCreditsStayUnknownInQuotaResults(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		credits *relay.OwnerAccountResetCredits
+		unknown bool
+	}{
+		{"missing", nil, true},
+		{"unverified", &relay.OwnerAccountResetCredits{IncompleteExpiry: true}, true},
+		{"known empty", &relay.OwnerAccountResetCredits{}, false},
+		{"verified lower bound", &relay.OwnerAccountResetCredits{Available: 1, ExpiresAt: []time.Time{now.Add(time.Hour)}, IncompleteExpiry: true}, false},
+		{"known remaining", &relay.OwnerAccountResetCredits{Available: 1, ExpiresAt: []time.Time{now.Add(time.Hour)}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := snapshotFromAccount(relay.OwnerAccount{UsageUpdatedAt: &now, ResetCredits: tc.credits})
+			observation := observationFromQuota(1, &relay.OpenAIQuota{ResetCredits: tc.credits}, now)
+			if snapshot == nil || snapshot.UsageUpdatedAt == nil || observation.ObservedAt != now {
+				t.Fatal("missing reset credits must not discard other quota facts")
+			}
+			for source, got := range map[string]*ResetCredits{"directory": snapshot.ResetCredits, "sweep": observation.ResetCredits} {
+				if (got == nil) != tc.unknown || got != nil && got.Available != tc.credits.Available {
+					t.Errorf("%s reset credits = %+v, unknown = %t", source, got, tc.unknown)
+				}
+			}
+		})
+	}
+}

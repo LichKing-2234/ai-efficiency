@@ -182,7 +182,7 @@ func TestMappingAssignmentsFromPlanKeepsTargetGroupOwnership(t *testing.T) {
 	assignments, sources := mappingAssignmentsFromPlan(&Plan{
 		Candidates:  []Candidate{{UserID: 7, SourceGroupID: 20}, {UserID: 8}},
 		Assignments: []Assignment{{Index: 0, UserIDs: []int{7}}, {Index: 1, UserIDs: []int{8}}},
-	}, []int64{101, 102})
+	}, []int64{101, 102}, nil, nil)
 	if !reflect.DeepEqual(assignments, map[string]int64{"7": 101, "8": 102}) {
 		t.Fatalf("assignments = %#v", assignments)
 	}
@@ -679,12 +679,12 @@ func TestMappingRenewalServiceBindsTermAndRetriesFailedMemberWithStableKey(t *te
 	mapping := client.RelayGroupMapping.Create().SetProviderID(7).SetDepartmentExternalID("dept-renewal-service").SetDepartmentName("Department Renewal").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{101, 102, 103, 104}).SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): 101, fmt.Sprint(bob.ID): 102, fmt.Sprint(carol.ID): 103, fmt.Sprint(dana.ID): 104}).SaveX(ctx)
 	provider := &renewalServiceTestProvider{
 		users: map[int64]*relay.User{
-			41: {ID: 41, Username: alice.Username, Email: alice.Email},
-			42: {ID: 42, Username: bob.Username, Email: bob.Email},
-			43: {ID: 43, Username: carol.Username, Email: carol.Email},
-			44: {ID: 44, Username: dana.Username, Email: dana.Email},
+			41: {ID: 41, Status: "active", Username: alice.Username, Email: alice.Email},
+			42: {ID: 42, Status: "active", Username: bob.Username, Email: bob.Email},
+			43: {ID: 43, Status: "active", Username: carol.Username, Email: carol.Email},
+			44: {ID: 44, Status: "active", Username: dana.Username, Email: dana.Email},
 		},
-		groups: []relay.Group{{ID: 101, Name: "Group Active", Platform: "openai"}, {ID: 102, Name: "Group Expired", Platform: "openai"}, {ID: 103, Name: "Group Missing", Platform: "openai"}, {ID: 104, Name: "Group Suspended", Platform: "openai"}, {ID: 999, Name: "Group Drift", Platform: "openai"}},
+		groups: []relay.Group{{ID: 101, Name: "Group Active", Platform: "openai", Status: "active"}, {ID: 102, Name: "Group Expired", Platform: "openai", Status: "active"}, {ID: 103, Name: "Group Missing", Platform: "openai", Status: "active"}, {ID: 104, Name: "Group Suspended", Platform: "openai", Status: "active"}, {ID: 999, Name: "Group Drift", Platform: "openai", Status: "active"}},
 		subscriptions: map[int64][]relay.UserSubscription{
 			41: {{ID: 1, UserID: 41, GroupID: 101, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}, {ID: 4, UserID: 41, GroupID: 999, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}},
 			42: {{ID: 2, UserID: 42, GroupID: 102, Status: "expired", ExpiresAt: time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)}},
@@ -729,21 +729,21 @@ func TestMappingRenewalServiceBindsTermAndRetriesFailedMemberWithStableKey(t *te
 	if err != nil {
 		t.Fatalf("execute renewal: %v", err)
 	}
-	if len(result.Members) != 4 || result.Members[0].Status != "succeeded" || result.Members[0].Action != "extend" || result.Members[1].Status != "failed" || result.Members[1].Action != "renew" || result.Members[2].Status != "succeeded" || result.Members[2].Action != "create" || result.Members[3].Status != "skipped" || result.Members[3].Action != "skip" {
+	if len(result.Members) != 4 || result.Members[0].Status != "succeeded" || result.Members[0].Action != "extend" || result.Members[1].Status != "failed" || result.Members[1].Action != "renew" || result.Members[2].Status != "skipped" || result.Members[2].Action != "skip" || result.Members[3].Status != "skipped" || result.Members[3].Action != "skip" {
 		t.Fatalf("member results = %+v, want active/expired/missing/suspended outcomes", result.Members)
 	}
 	writeKeys := make(map[int64]string, len(provider.writes))
 	for _, write := range provider.writes {
 		writeKeys[write.userID] = write.operationKey
 	}
-	if len(provider.writes) != 3 || writeKeys[41] == "" || writeKeys[42] == "" || writeKeys[43] == "" || writeKeys[41] == writeKeys[42] || writeKeys[42] == writeKeys[43] || writeKeys[41] == writeKeys[43] {
-		t.Fatalf("renewal writes = %+v, want three distinct deterministic member keys", provider.writes)
+	if len(provider.writes) != 2 || writeKeys[41] == "" || writeKeys[42] == "" || writeKeys[43] != "" || writeKeys[41] == writeKeys[42] {
+		t.Fatalf("renewal writes = %+v, want two distinct deterministic member keys", provider.writes)
 	}
 	failedKey := writeKeys[42]
 	delete(provider.failures, int64(42))
 	retry, err := service.ExecuteMappingRenewal(ctx, mapping.ID, MappingRenewalExecuteRequest{RenewalDays: days365, Members: []MappingRenewalReviewedMember{{UserID: result.Members[1].UserID, TargetGroupID: result.Members[1].TargetGroupID, PlannedAction: result.Members[1].Action}}, ExpectedRelationshipFingerprint: result.Preview.RelationshipFingerprint, OperationKey: "renewal-service-1", Retry: true})
 	lastWrite := provider.writes[len(provider.writes)-1]
-	if err != nil || len(retry.Members) != 1 || retry.Members[0].Status != "succeeded" || len(provider.writes) != 4 || lastWrite.userID != 42 || lastWrite.operationKey != failedKey {
+	if err != nil || len(retry.Members) != 1 || retry.Members[0].Status != "succeeded" || len(provider.writes) != 3 || lastWrite.userID != 42 || lastWrite.operationKey != failedKey {
 		t.Fatalf("retry/result/writes = %v/%+v/%+v, want failed member with stable key", err, retry, provider.writes)
 	}
 }
@@ -846,13 +846,13 @@ func TestMappingRenewalExecutionCompletesLargeRosterBeforeDeadlineAndKeepsResult
 		relayUserID := int64(100 + index)
 		local := client.User.Create().SetUsername(fmt.Sprintf("renewal-user-%02d", index)).SetEmail(fmt.Sprintf("renewal-%02d@example.com", index)).SetAuthSource("ldap").SetRelayUserID(int(relayUserID)).SaveX(ctx)
 		assignments[strconv.Itoa(local.ID)] = 101
-		users[relayUserID] = &relay.User{ID: relayUserID, Username: local.Username, Email: local.Email}
+		users[relayUserID] = &relay.User{ID: relayUserID, Status: "active", Username: local.Username, Email: local.Email}
 		subscriptions[relayUserID] = []relay.UserSubscription{{ID: int64(1000 + index), UserID: relayUserID, GroupID: 101, Status: "active", ExpiresAt: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}}
 		reviewed = append(reviewed, MappingRenewalReviewedMember{UserID: local.ID, TargetGroupID: 101, PlannedAction: "extend"})
 	}
 	mapping := client.RelayGroupMapping.Create().SetProviderID(7).SetDepartmentExternalID("dept-renewal-concurrency").SetDepartmentName("Department Renewal").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{101}).SetMemberAssignments(assignments).SaveX(ctx)
 	provider := &renewalServiceTestProvider{
-		users: users, groups: []relay.Group{{ID: 101, Name: "Group Target", Platform: "openai"}}, subscriptions: subscriptions, failures: make(map[int64]error), writeDelay: 100 * time.Millisecond,
+		users: users, groups: []relay.Group{{ID: 101, Name: "Group Target", Platform: "openai", Status: "active"}}, subscriptions: subscriptions, failures: make(map[int64]error), writeDelay: 100 * time.Millisecond,
 	}
 	service := NewService(client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) { return provider, nil }), nil)
 	service.now = func() time.Time { return time.Date(2029, time.January, 1, 0, 0, 0, 0, time.UTC) }
@@ -1645,6 +1645,12 @@ func newRelayTestUser(userID, relayUserID int) *ent.User {
 	return &ent.User{ID: userID, Username: "alice", Email: "alice@example.com", RelayUserID: &relayUserID}
 }
 
+func buildCandidateForTest(service *Service, ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, platformGroupIDs map[int64]struct{}, departments []*adminusers.Department, globalStats map[int64]relay.TeamUserUsageStats, now time.Time) Candidate {
+	candidate := service.buildCandidateRelationships(ctx, p, requestFacts, u, source, platform, departmentWarning, departments)
+	loadCandidateUsage(ctx, p, &candidate, platformGroupIDs, globalStats, nil, now)
+	return candidate
+}
+
 func previewCandidateForTest(t *testing.T, p relay.Provider, globalStats map[int64]relay.TeamUserUsageStats, now time.Time) Candidate {
 	t.Helper()
 	groups, err := p.(relay.PlatformGroupLister).ListPlatformGroups(context.Background())
@@ -1652,7 +1658,7 @@ func previewCandidateForTest(t *testing.T, p relay.Provider, globalStats map[int
 		t.Fatalf("list platform groups: %v", err)
 	}
 	service := &Service{}
-	return service.buildCandidate(context.Background(), p, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet(groups, "openai"), nil, globalStats, nil, now)
+	return buildCandidateForTest(service, context.Background(), p, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet(groups, "openai"), nil, globalStats, now)
 }
 
 func TestBuildCandidateScopesUsageToPlatformGroupsAndComputesPeakRequests(t *testing.T) {
@@ -1677,7 +1683,7 @@ func TestBuildCandidateScopesUsageToPlatformGroupsAndComputesPeakRequests(t *tes
 		},
 	}
 	departments := []*adminusers.Department{{ExternalID: "dept-alpha", Name: "Department Alpha", DisplayPath: "Department Alpha"}}
-	candidate := (&Service{}).buildCandidate(context.Background(), provider, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet([]relay.Group{{ID: 101, Platform: "openai"}, {ID: 300, Platform: "anthropic"}}, "openai"), departments, nil, nil, now)
+	candidate := buildCandidateForTest(&Service{}, context.Background(), provider, newPlanningRequestFacts(), newRelayTestUser(1, 1001), relay.Group{ID: 20, Platform: "openai"}, "openai", "", platformGroupIDSet([]relay.Group{{ID: 101, Platform: "openai"}, {ID: 300, Platform: "anthropic"}}, "openai"), departments, nil, now)
 	if !candidate.UsageKnown {
 		t.Fatal("platform-scoped usage read must be known even when rows are filtered out")
 	}
@@ -1798,6 +1804,13 @@ func TestLoadPeakHourlyRequestsIgnoresPartialCurrentHourOnly(t *testing.T) {
 	}}}
 	if got := loadPeakHourlyRequests(context.Background(), provider, 1001, now); got != nil {
 		t.Fatalf("peak hour requests = %#v, want nil when the current hour is the only sample", got)
+	}
+}
+
+func TestPlatformGroupUsageMissingCostOnlyAffectsItsPlatform(t *testing.T) {
+	rows := []relay.GroupUsageStat{{GroupID: 101, ActualCostMissing: true}, {GroupID: 300, ActualCost: 0}}
+	if !platformGroupUsage(rows, map[int64]struct{}{101: {}}).CostUnknown || platformGroupUsage(rows, map[int64]struct{}{300: {}}).CostUnknown {
+		t.Fatal("incomplete costs must be scoped to the selected platform")
 	}
 }
 
@@ -2008,10 +2021,12 @@ func TestMappingRelationshipWarningsUseDisplayLabels(t *testing.T) {
 			904: {101},
 		},
 	}
-	warnings := mappingRelationshipWarnings(facts, Mapping{
+	mapping := Mapping{
 		GroupIDs:          []int64{101, 102},
 		MemberAssignments: map[string]int64{"44": 101, "45": 102},
-	}, map[int64]string{101: "Group Gamma", 102: "Group Delta"})
+	}
+	mapping.checkMemberRelationships(facts, map[int64]string{101: "Group Gamma", 102: "Group Delta"})
+	warnings := mapping.AlignmentDifferences
 	want := []string{
 		"unmanaged relay member 900 (external@example.com) in target group 101 (Group Gamma)",
 		"unmanaged relay member 901 (relay-only) in target group 101 (Group Gamma)",
@@ -2024,7 +2039,7 @@ func TestMappingRelationshipWarningsUseDisplayLabels(t *testing.T) {
 	assertWarningSet(t, warnings, want)
 }
 
-func TestAccountPoolWarningsUseDisplayLabelsAndDriftDetail(t *testing.T) {
+func TestAccountPoolAdvisoriesUseDisplayLabels(t *testing.T) {
 	pools := []TargetAccountPool{
 		{
 			TargetGroupID: 20,
@@ -2032,71 +2047,40 @@ func TestAccountPoolWarningsUseDisplayLabelsAndDriftDetail(t *testing.T) {
 				{ID: 111, Name: "Account Beta", Priority: 1},
 				{ID: 62, Name: "Account Alpha", Priority: 2},
 			},
-			Desired: []AccountIntent{{AccountID: 62, Priority: 1}, {AccountID: 111, Priority: 2}},
-			Drift:   true,
 		},
 		{
 			TargetGroupID: 21,
 			Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}},
-			Desired:       []AccountIntent{{AccountID: 62, Priority: 1}},
 		},
 	}
-	warnings := accountPoolWarnings(pools, true, map[int64]string{20: "Group Epsilon", 21: "Group Zeta"}, map[int64]string{62: "Account Alpha", 111: "Account Beta"})
+	warnings := accountPoolAdvisories(pools, map[int64]string{20: "Group Epsilon", 21: "Group Zeta"}, map[int64]string{62: "Account Alpha", 111: "Account Beta"})
 	want := []string{
 		"target group 20 (Group Epsilon) has multiple Accounts",
 		"account 62 (Account Alpha) is reused across target groups 20 (Group Epsilon), 21 (Group Zeta)",
-		"target group 20 (Group Epsilon) account relationships drifted: expected Accounts [62 (Account Alpha), 111 (Account Beta)]; observed Accounts [111 (Account Beta), 62 (Account Alpha)]",
 	}
 	assertWarningSet(t, warnings, want)
 }
 
-func TestAccountPoolWarningHalvesStaySeparate(t *testing.T) {
-	pools := []TargetAccountPool{
-		{
-			TargetGroupID: 20,
-			Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}, {ID: 111, Name: "Account Beta", Priority: 2}},
-			Desired:       []AccountIntent{{AccountID: 62, Priority: 1}, {AccountID: 111, Priority: 2}},
-		},
-		{
-			TargetGroupID: 21,
-			Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}, {ID: 111, Name: "Account Beta", Priority: 2}},
-			Desired:       []AccountIntent{{AccountID: 13, Priority: 1}},
-			Drift:         true,
-		},
-	}
-	groupLabels := map[int64]string{20: "Group Epsilon", 21: "Group Zeta"}
-	accountLabels := map[int64]string{13: "Account Gamma", 62: "Account Alpha", 111: "Account Beta"}
-	advisories := accountPoolAdvisories(pools, true, groupLabels, accountLabels)
-	if len(advisories) != 1 || advisories[0] != "target group 20 (Group Epsilon) has multiple Accounts" {
-		t.Fatalf("advisories = %#v, want only the multi-Account advisory", advisories)
-	}
-	drift := accountPoolDriftWarnings(pools, true, groupLabels, accountLabels)
-	wantDrift := "target group 21 (Group Zeta) account relationships drifted: expected Accounts [13 (Account Gamma)]; observed Accounts [62 (Account Alpha), 111 (Account Beta)]"
-	if len(drift) != 1 || drift[0] != wantDrift {
-		t.Fatalf("drift warnings = %#v, want %q", drift, wantDrift)
-	}
-}
-
-func TestAccountPoolWarningsDegradeToBareIDsWithoutLabels(t *testing.T) {
+func TestAccountPoolAdvisoriesDescribeTheRelayPoolNotTheSavedOne(t *testing.T) {
 	pools := []TargetAccountPool{{
-		TargetGroupID: 7,
-		Current:       []TargetAccount{{ID: 13, Priority: 3}},
-		Drift:         true,
+		TargetGroupID: 21,
+		Current:       []TargetAccount{{ID: 62, Name: "Account Alpha", Priority: 1}},
+		Desired:       []AccountIntent{{AccountID: 13, Priority: 1}, {AccountID: 14, Priority: 1}},
 	}}
-	warnings := accountPoolWarnings(pools, true, nil, nil)
-	want := []string{"target group 7 account relationships drifted: expected Accounts []; observed Accounts [13]"}
-	assertWarningSet(t, warnings, want)
+	if warnings := accountPoolAdvisories(pools, nil, nil); len(warnings) != 0 {
+		t.Fatalf("advisories = %#v, want none for a single Relay-bound Account", warnings)
+	}
 }
 
 func TestBuildCandidateLabelsUserWithoutRelayMapping(t *testing.T) {
 	service := &Service{}
-	candidate := service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 7, Username: "alice", Email: "alice@example.com"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, time.Now().UTC())
+	candidate := buildCandidateForTest(service, context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 7, Username: "alice", Email: "alice@example.com"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, time.Now().UTC())
 	assertWarningSet(t, candidate.Warnings, []string{"user 7 (alice@example.com) has no relay mapping"})
 
-	candidate = service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 8, Username: "bob"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, time.Now().UTC())
+	candidate = buildCandidateForTest(service, context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 8, Username: "bob"}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, time.Now().UTC())
 	assertWarningSet(t, candidate.Warnings, []string{"user 8 (bob) has no relay mapping"})
 
-	candidate = service.buildCandidate(context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 9}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, nil, time.Now().UTC())
+	candidate = buildCandidateForTest(service, context.Background(), nil, newPlanningRequestFacts(), &ent.User{ID: 9}, relay.Group{ID: 20, Platform: "openai"}, "openai", "", nil, nil, nil, time.Now().UTC())
 	assertWarningSet(t, candidate.Warnings, []string{"user 9 has no relay mapping"})
 }
 
@@ -2126,7 +2110,7 @@ func (p *accountWarningProvider) ListAccountsForPlatform(context.Context, string
 	return p.accounts, nil
 }
 
-func TestGetMappingEmitsLabeledAccountDriftDetail(t *testing.T) {
+func TestGetMappingAlignsSavedAccountsToRelayAndKeepsLabeledAdvisories(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
 	providerRow := client.RelayProvider.Create().
@@ -2162,19 +2146,23 @@ func TestGetMappingEmitsLabeledAccountDriftDetail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMapping() error = %v", err)
 	}
-	if len(got.AccountPools) != 1 || !got.AccountPools[0].Drift {
-		t.Fatalf("account pools = %+v, want one drifting pool", got.AccountPools)
+	if len(got.AccountPools) != 1 {
+		t.Fatalf("account pools = %+v, want one pool", got.AccountPools)
 	}
-	wantDrift := "target group 20 (Group Beta) account relationships drifted: expected Accounts [62 (Account Alpha), 111 (Account Beta)]; observed Accounts [13 (Account Gamma), 62 (Account Alpha)]"
-	if !containsWarning(got.Warnings, wantDrift) {
-		t.Fatalf("GetMapping warnings = %#v, want %q", got.Warnings, wantDrift)
+	for _, warning := range got.Warnings {
+		if strings.Contains(warning, "drifted") {
+			t.Fatalf("GetMapping warnings = %#v, want no Account drift", got.Warnings)
+		}
+	}
+	if want := []AccountIntent{{AccountID: 13, Priority: 1}, {AccountID: 62, Priority: 1}}; !reflect.DeepEqual(got.DesiredAccounts["20"], want) {
+		t.Fatalf("GetMapping desired accounts = %+v, want the Relay-bound %+v", got.DesiredAccounts["20"], want)
 	}
 	if !containsWarning(got.Warnings, "target group 20 (Group Beta) has multiple Accounts") {
 		t.Fatalf("GetMapping warnings = %#v, want labeled multi-Account warning", got.Warnings)
 	}
 }
 
-func TestListMappingsLabelsCrossMappingConflictAndDepartment(t *testing.T) {
+func TestListMappingsSeparatesSharedMembersFromDepartmentDrift(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
 	providerRow := client.RelayProvider.Create().
@@ -2214,24 +2202,70 @@ func TestListMappingsLabelsCrossMappingConflictAndDepartment(t *testing.T) {
 	if len(mappings) != 2 {
 		t.Fatalf("mapping count = %d, want 2", len(mappings))
 	}
-	aliceConflict := fmt.Sprintf("user %d (alice@example.com) is assigned in multiple mappings", alice.ID)
-	carolConflict := fmt.Sprintf("user %d (carol@example.org) is assigned in multiple mappings", carol.ID)
-	for _, want := range []string{aliceConflict, carolConflict, "department dept-alpha (Department Alpha) is unavailable"} {
-		if !containsWarning(mappings[0].AlignmentDifferences, want) {
-			t.Fatalf("mapping 0 differences = %#v, want %q", mappings[0].AlignmentDifferences, want)
+	for _, mapping := range mappings {
+		if !reflect.DeepEqual(mapping.SharedMemberIDs, []int{alice.ID, carol.ID}) {
+			t.Fatalf("shared_member_ids = %v, want only Alice and Carol", mapping.SharedMemberIDs)
 		}
 	}
-	for _, want := range []string{aliceConflict, carolConflict, "department dept-beta (Department Beta) is unavailable", "target group 102 is unavailable"} {
+	if !containsWarning(mappings[0].AlignmentDifferences, "department dept-alpha (Department Alpha) is unavailable") {
+		t.Fatalf("mapping 0 lost department drift: %v", mappings[0].AlignmentDifferences)
+	}
+	for _, want := range []string{"department dept-beta (Department Beta) is unavailable", "target group 102 is unavailable"} {
 		if !containsWarning(mappings[1].AlignmentDifferences, want) {
 			t.Fatalf("mapping 1 differences = %#v, want %q", mappings[1].AlignmentDifferences, want)
 		}
 	}
-	if containsWarning(mappings[1].AlignmentDifferences, fmt.Sprintf("user %d (bob@example.org) is assigned in multiple mappings", bob.ID)) {
-		t.Fatalf("mapping 1 differences = %#v, bob is only assigned once and must not conflict", mappings[1].AlignmentDifferences)
+	wantFirstLabels := map[string]MemberProfile{
+		aliceKey: {Username: "alice", Email: "alice@example.com"},
+		carolKey: {Username: "carol", Email: "carol@example.org"},
+	}
+	if !reflect.DeepEqual(mappings[0].MemberLabels, wantFirstLabels) {
+		t.Fatalf("mapping 0 member_labels = %#v, want only its own members %#v", mappings[0].MemberLabels, wantFirstLabels)
+	}
+	wantSecondLabels := map[string]MemberProfile{
+		aliceKey: {Username: "alice", Email: "alice@example.com"},
+		bobKey:   {Username: "bob", Email: "bob@example.org"},
+		carolKey: {Username: "carol", Email: "carol@example.org"},
+	}
+	if !reflect.DeepEqual(mappings[1].MemberLabels, wantSecondLabels) {
+		t.Fatalf("mapping 1 member_labels = %#v, want only its own members %#v", mappings[1].MemberLabels, wantSecondLabels)
 	}
 	for _, mapping := range mappings {
 		if mapping.Alignment != "drifted" || len(mapping.Warnings) != 0 {
 			t.Fatalf("mapping = %+v, want drifted differences without Account advisories", mapping)
+		}
+	}
+}
+
+func TestMappingSummariesScopeSharedMembersToProviderAndPlatform(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	first := client.RelayProvider.Create().SetName("first").SetDisplayName("First").SetBaseURL("https://one.example.com").SetAdminAPIKey("test").SaveX(ctx)
+	second := client.RelayProvider.Create().SetName("second").SetDisplayName("Second").SetBaseURL("https://two.example.com").SetAdminAPIKey("test").SaveX(ctx)
+	alice := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").SetAuthSource(entuser.AuthSourceLdap).SaveX(ctx)
+	for i, scope := range []struct {
+		provider int
+		platform string
+	}{
+		{first.ID, "openai"}, {first.ID, "OpenAI"}, {first.ID, "openai"},
+		{first.ID, "anthropic"}, {second.ID, "openai"},
+	} {
+		group := int64(101 + i)
+		client.RelayGroupMapping.Create().SetProviderID(scope.provider).SetPlatform(scope.platform).
+			SetDepartmentExternalID(fmt.Sprintf("dept-%d", i)).SetTemplateGroupID(10).SetGroupIds([]int64{group}).
+			SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): group, "0": group, "-1": group, "x": group, "9999999": group}).SaveX(ctx)
+	}
+	mappings, err := NewService(client, nil, nil).ListMappingSummaries(ctx, 0)
+	if err != nil || len(mappings) != 5 {
+		t.Fatalf("list summaries: %v, count=%d", err, len(mappings))
+	}
+	for i, mapping := range mappings {
+		var want []int
+		if i < 3 {
+			want = []int{alice.ID}
+		}
+		if !reflect.DeepEqual(mapping.SharedMemberIDs, want) || mapping.Alignment != "unknown" {
+			t.Fatalf("mapping %d: shared=%v want=%v, alignment=%s want unknown", i, mapping.SharedMemberIDs, want, mapping.Alignment)
 		}
 	}
 }
@@ -2359,10 +2393,12 @@ func TestMappingRelationshipWarningsIgnoreOrganizationAccounts(t *testing.T) {
 		activeGroupsByUserID:     map[int64][]int64{447: {67}},
 		organizationRelayUserIDs: map[int64]struct{}{447: {}},
 	}
-	warnings := mappingRelationshipWarnings(facts, Mapping{
+	mapping := Mapping{
 		GroupIDs:          []int64{67},
 		MemberAssignments: map[string]int64{},
-	}, map[int64]string{67: "Group Target"})
+	}
+	mapping.checkMemberRelationships(facts, map[int64]string{67: "Group Target"})
+	warnings := mapping.AlignmentDifferences
 	if len(warnings) != 0 {
 		t.Fatalf("organization account produced drift warnings: %v", warnings)
 	}

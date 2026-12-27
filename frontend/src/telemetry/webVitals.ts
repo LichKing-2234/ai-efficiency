@@ -1,4 +1,5 @@
 import type { Metric } from 'web-vitals'
+import { isAccessTokenExpiring, onBrowserSessionTransition, readBrowserSession } from '@/auth/browserSession'
 import { submitWebVital, type WebVitalMetric, type WebVitalPayload } from '@/api/telemetry'
 
 const staticRoutes = new Set([
@@ -20,7 +21,6 @@ type SubmitWebVital = (payload: WebVitalPayload, token: string) => Promise<void>
 type WebVitalsModule = Pick<typeof import('web-vitals'), 'onLCP' | 'onINP' | 'onCLS' | 'onTTFB'>
 
 export interface WebVitalsReportingOptions {
-  token?: string | null
   path?: string
   sampleRate?: number
   random?: () => number
@@ -33,7 +33,7 @@ export interface WebVitalsReadyRouter {
   currentRoute: { value: { path: string } }
 }
 
-export type WebVitalsAfterRouterReadyOptions = Omit<WebVitalsReportingOptions, 'token' | 'path'>
+export type WebVitalsAfterRouterReadyOptions = Omit<WebVitalsReportingOptions, 'path'>
 
 export function readWebVitalsSampleRate(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === '') {
@@ -68,8 +68,17 @@ export function normalizeWebVitalsRoute(raw: string): string {
   return 'unmatched'
 }
 
+function readReportingToken() {
+  try {
+    return readBrowserSession().accessToken
+  } catch {
+    // The browser may block storage between sampling and page hide.
+    return null
+  }
+}
+
 export function startWebVitalsReporting(options: WebVitalsReportingOptions = {}): boolean {
-  const token = options.token === undefined ? localStorage.getItem('token') : options.token
+  let token = readReportingToken()
   if (!token) {
     return false
   }
@@ -81,7 +90,23 @@ export function startWebVitalsReporting(options: WebVitalsReportingOptions = {})
   const route = normalizeWebVitalsRoute(options.path ?? window.location.pathname)
   const submit = options.submit ?? submitWebVital
   const loadWebVitals = options.loadWebVitals ?? (() => import('web-vitals'))
+  // Keep the initial page bound to its login, even for metrics delivered on page hide.
+  function stop() {
+    token = null
+    unsubscribe()
+  }
+  const unsubscribe = onBrowserSessionTransition(({ kind, previous, current }) => {
+    if (kind === 'rotate' && previous.accessToken === token) {
+      token = current.accessToken
+    } else {
+      stop()
+    }
+  })
   const report = (metric: Metric) => {
+    if (!token) return
+    // Another tab can replace localStorage without a transition in this page.
+    if (readReportingToken() !== token) return stop()
+    if (isAccessTokenExpiring(token)) return
     const payload: WebVitalPayload = {
       metric: metric.name as WebVitalMetric,
       value: metric.value,
@@ -98,7 +123,7 @@ export function startWebVitalsReporting(options: WebVitalsReportingOptions = {})
       onCLS(report)
       onTTFB(report)
     })
-    .catch(() => undefined)
+    .catch(stop)
   return true
 }
 

@@ -1,7 +1,7 @@
 # Usage and Quota Contract
 
 This contract describes personal AI Usage, the shared usage-window preference,
-representative scope, Team Usage/member views, quota presentation, OAuth pool
+pool and representative scopes, Team Usage/member views, quota presentation, OAuth pool
 projection, and delegated rate-multiplier control. Read it before changing
 usage range semantics, representative authorization, quota display, or member
 multiplier writes.
@@ -17,7 +17,7 @@ used by the existing usage row contract.
 
 ## Shared AI Usage Window
 
-Personal, Team, and selected-member AI Usage share one browser-profile
+Personal, pool, department, and selected-member AI Usage share one browser-profile
 preference with exactly three values: `today`, `7d`, and `30d`. Missing,
 invalid, or unreadable storage falls back to `30d`.
 
@@ -30,16 +30,13 @@ The preference belongs to browser origin/profile, not an authenticated user. It
 survives logout, does not synchronize across tabs/devices, and contains no
 identity or usage data.
 
-Personal AI Usage adds one personal-only selection that is never persisted: a
-custom `start_date`/`end_date` pair picked from the date range control on the
-dashboard toolbar. It is not a preference value, so restoring a browser profile
-always yields one of the three stored windows, Team Usage never sees it, and an
-explicit custom selection never rewrites the stored preference. Both endpoints
-are inclusive dates; a single-day pick uses hourly granularity and any longer
-pick uses daily granularity. Future dates are not selectable. The two date
+Personal AI Usage, Pool Overview and Department Management also support a custom selection. The
+custom dates apply only to the current view. They never rewrite the saved
+preset or transfer to another view. The dates are inclusive. Single-day
+picks use hourly granularity and longer ranges use daily granularity. Future dates are not selectable. The two date
 controls always mirror the effective range, so selecting 今天/7 天/30 天 fills
 them with the corresponding start and end dates, and editing either date moves
-the selection to the custom range. Both AI Usage and Team Overview share one
+the selection to the custom range. The views share one
 range control component. The quota card's subscription-window line follows the
 same span rule as the backend, so a one-day pick shows the daily quota, up to
 seven days shows the weekly quota, and longer picks show the monthly quota.
@@ -53,9 +50,12 @@ user-origin capability.
 
 Usage, group quota, and OAuth pool are independent sections:
 
-- Usage returns range stats, trend, models, and explicit freshness.
-- Group quota is a fresh request branch with `ok`, `empty`, or `unavailable`
-  state. Quota failure does not erase usage.
+- Usage returns range trends, models, and explicit freshness. The browser
+  computes selected-window totals from trend points. The response card defaults to the last five minutes. Users can select
+  the all-time average separately.
+- Group quota has its own request, freshness and `ok`, `empty`, or `unavailable`
+  state. A pending or transiently failing usage read leaves quota cards usable.
+  An access denial or invalid credentials clear previously displayed data.
 - OAuth pool usage is optional and privacy-safe. Failure or missing snapshots
   hides/degrades only that pool section.
 
@@ -68,10 +68,11 @@ fresh window the cache performs one collapsed authoritative refresh. A previous
 generation is returned as stale only while the request is still before that
 generation's hard stale deadline.
 
-Stale-if-error applies to usage only: it covers transient Relay failures —
+For the dashboard snapshot, stale-if-error covers transient Relay failures —
 including Relay login/usage-origin deadline and transport failures — and the
 bounded internal refresh-flight deadline. It never covers caller cancellation,
-invalid Relay credentials, Relay identity-mismatch or binding-integrity
+invalid Relay credentials, required extra verification, an access denial,
+Relay identity-mismatch or binding-integrity
 failures, configuration failures raised before the cache, a cold miss, or a
 generation whose hard stale deadline has passed. A stale response remains a
 successful HTTP response with `usage_freshness.cache_status=stale` and
@@ -79,7 +80,17 @@ successful HTTP response with `usage_freshness.cache_status=stale` and
 The refresh-flight deadline stays strictly longer than the bounded Relay
 user-origin deadline, so the flight timer cannot preempt the origin failure that
 stale-if-error classifies. Quota and subscription facts are never copied from a
-stale usage generation.
+stale usage generation. Standalone quota, pool and stats reads use their own
+freshness windows in the [platform loading contract](./platform-loading.md).
+
+Overlapping personal trend/model, subscription progress and response stats
+reads on the same provider instance with identical credentials share only
+their in-flight Relay login and identity lookup. Each caller retains its own
+deadline and identity checks. The adapter discards the result after the
+flight and never persists a session token. Login rate limits return HTTP
+429 when no eligible snapshot is available. Denied reads return 403 and
+invalid credentials return 409. The browser does not automatically retry
+these responses or describe every 5xx as a timeout.
 
 ## Personal Quota Presentation
 
@@ -189,18 +200,65 @@ No current snapshot or no representative roots yields no delegated scope.
 Redis or another optimization failure falls back to PostgreSQL; an
 authoritative error fails closed.
 
-Directory-only rows remain visible in Team Overview with stable directory
+Directory-only rows remain visible in Department Management with stable directory
 identity and `selectable=false`. They may resolve exact-email Relay usage for
 read-only overview aggregation, but member detail and mutation require a
 positive scoped local user and Relay binding.
 
 ## Team and Member Views
 
-Personal `/usage` is current-user-only. Representatives use Team Overview for
-their subtree and a dedicated selected-member route for one authorized local
-member.
+Personal `/usage` is current-user-only. Pool Overview (号池概览) at
+`/usage/pools` is open to signed-in users. Department Management (部门管理)
+at `/usage/team` preserves representative functionality and organization
+account management. A bookmark to that page redirects to Pool Overview for a
+member who has neither role. Department sharing through the two former
+peer endpoints has been removed.
 
-Team Overview:
+### Pool Overview
+
+- `GET /user/pool-usage/pools` lists active primary-provider Relay groups
+  owned by active group mappings that match the platform and the actor's
+  valid subscription. Department and administrator roles do not expand
+  this scope. A member can switch between their eligible pools.
+- `GET /user/pool-usage/ranking` requires `group_id`. Both this request and
+  the trend request use inclusive `start_date` and `end_date`, `timezone`
+  and `granularity`. The limit is 30 calendar days, with hourly data for
+  a single day. Relay labels buckets in its database time zone. Relay
+  includes 24 hours from midnight on the final date. The browser highlights
+  that difference when daylight saving time changes on the last day.
+- Both reads check the current primary provider, the requesting identity,
+  active pool subscriptions and the current Directory before querying
+  usage. The service checks the scope again before returning results.
+  The roster includes active, matched personal AE accounts in this pool
+  whose Relay ID and normalized email agree. Offboarded users and disabled
+  bindings are excluded. When Relay omits nested subscription identities,
+  the fallback identity directory may be cached for up to one minute.
+  Subscription authorization is never served from a stale directory.
+  More than 500 verified members returns 422.
+- The ranking lists local ID, display name, a self marker, Token total
+  and actual charges in USD. Complete empty results count as zero.
+  No Relay identity, email, key, quota or request details are returned.
+  The primary source is Relay `/admin/dashboard/user-breakdown` filtered
+  by group. At the 200-row upstream limit, a separate pool series supplies
+  the full denominator and at most three workers fill missing authorized
+  rows from per-user series. A failed completion cannot yield a partial
+  ranking with invented zeros.
+- `GET /user/pool-usage/trend` requires `group_id`. Omitting `user_id`
+  gives the pool series. A positive AE user ID must resolve inside the
+  current pool. Relay `/admin/dashboard/trend` receives the group and,
+  for an individual, that person's Relay user ID. Unfiltered per-user
+  trends and provider-wide prewarming cannot provide pool totals.
+- Trends show Token counts and actual charges by hour or day. Users can
+  compare up to five members and toggle the pool total.
+- The ranking shows each member's Token and cost shares for the selected
+  range. Both denominators include all pool usage, including former members.
+  Search, pagination and chart selection leave these totals unchanged.
+  A zero denominator has no percentage. Ranking ties share rank.
+
+### Representative overview
+
+Representatives retain their existing subtree and a dedicated selected-member
+route for one authorized local member. Their Department Management page offers the following features.
 
 - Uses the shared Today/7 Days/30 Days range for summary, ranking, trend,
   members, and organization branches.
@@ -208,18 +266,26 @@ Team Overview:
   labeled as direct financial cost.
 - Includes the complete authorized Directory roster, including unmatched or
   no-usage members as non-selectable rows.
+- Clears summary, trend, members and Credits on a window or timezone change
+  before publishing independent responses for the new selection.
 - Deduplicates canonical members for team/subtree totals while allowing one
   multi-membership member to appear in each direct department branch.
 - Shows team/member/department usage and availability states, but never quota
   cards, subscription rows, or multiplier controls.
+- On a prewarm miss, a shared read starts the authorized statistics batches
+  and trend in parallel. The default 10-second trend deadline fits inside
+  the 16-second shared read and 29-second snapshot refresh. A trend timeout
+  preserves known usage and marks the trend unavailable. Each section may
+  serve an eligible stale snapshot. Partial results never replace a healthy
+  snapshot or populate the shared cache. An authorization failure, canceled
+  request or missing primary statistics cannot be treated as a trend outage.
 
-Selected-member detail revalidates the target against current scope and reads
-usage through Relay admin aggregate capabilities rather than impersonating the
-member. It exposes active subscription rows and delegated multiplier controls
-only when the target is manageable.
-
-Administrator role alone does not widen normal Team Usage routes. Admin-wide
-audit remains a separate administrator surface.
+The representative view groups simultaneous request failures into one
+retryable warning. Retry preserves the requested dates and member cursor
+and reloads affected reads. An unavailable selected range in a successful
+HTTP response is also retryable. The authorized organization account panel
+and independently available Credits remain usable. An authorization denial
+clears usage and invalidates pending responses.
 
 The team usage refresh and the organization account list refresh are separate
 controls. Team refresh keeps the current absolute dates and the current ranking
@@ -228,6 +294,22 @@ be refreshed separately. A same-window transient failure leaves the last
 successful section visible with a warning. Credits and organization failures
 also have independent retries. The mobile shortcut returns to these statuses
 or refreshes the same window. A scope denial still clears all team usage.
+
+When a range cost cannot be established, the member or department carries
+`range_cost_unavailable: true`. The numeric field remains compatible with
+older clients, while the UI shows a placeholder in place of a false zero.
+An unbound member does not invalidate the aggregate of connected members.
+
+Selected-member detail revalidates the target against current scope and reads
+usage through Relay admin aggregate capabilities rather than impersonating the
+member. It exposes active subscription rows and delegated multiplier controls
+only when the target is manageable. Changing the member ID resets all
+member state. A member response of 404 (unavailable or out of scope) also
+clears previously rendered usage on a same-window refresh. A pending member
+Credits read does not hold back Token charts.
+
+Administrator role alone does not widen normal Team Usage routes. Admin-wide
+audit remains a separate administrator surface.
 
 ## Delegated Rate Multiplier
 
@@ -319,7 +401,7 @@ accepted). Keys owned by other clients are never attributed.
   converted. A credit value that could not be read renders its reason in angle
   brackets (localized `<读取超时>` / `<读取失败>` / `<未接入 Kiro>`), never a bare
   placeholder that reads as zero.
-- The team member table has two rankings instead of a metric toggle: the Token
+- The representative member table has two rankings instead of a metric toggle: the Token
   ranking shows a single `Token/Credits` usage column (one pair per member) and
   the Credits ranking sorts the same members by credits with credits and Kiro
   request columns. The organization tree stays on pairs.
@@ -332,7 +414,7 @@ accepted). Keys owned by other clients are never attributed.
   Credits mode replaces the series with daily (hourly for today) credits plus
   request counts; it never overlays credits on token lines. Department/team
   total trends remain token-only because kiro2cc has no department attribution.
-- The team overview reads credits from `GET /user/team-usage/credits` (per
+- The representative overview reads credits from `GET /user/team-usage/credits` (per
   member, per department, per day) inside the caller's representative scope;
   member pages read the same data through
   `GET /user/team-usage/subjects/:user_id/usage/credits`. Both endpoints are
@@ -350,7 +432,11 @@ its own request, cache and section state.
 
 - `GET /user/usage/dashboard` returns the range snapshot and never requires the
   all-time stats. A failing section is named in `section_errors` while the rest
-  of the snapshot renders.
+  of the snapshot renders. A missing trend makes range totals unavailable.
+  A missing model breakdown leaves a complete trend usable. The UI distinguishes
+  unavailable sections from valid empty arrays. A partial result is returned
+  only to current callers and does not replace a complete cached generation.
+  If both sections fail, normal snapshot error and stale fallback rules apply.
 - `GET /user/usage/recent-stats` is the personal default. It reads the bound
   user's `/api/v1/usage` using the user's authenticated session. The adapter
   filters the UTC dates to the exact five minutes ending at `as_of`, inclusive.
@@ -404,12 +490,12 @@ retains earlier measurements and identifies a stale or failed read. Changing
 dates or timezone discards range measurements. A rejected authorization or
 invalid credential invalidates pending reads and clears personal data.
 
-### Pool tooltip group health
+### Pool tooltip group metrics
 
-The managed OAuth pool tooltip shows the pool group's Sub2API ops overview
-subset. Health is group-scoped upstream, so the tooltip shows the same
-`health_score` the admin Ops Monitoring surface shows rather than a derived
-per-account score.
+The managed OAuth pool tooltip shows the group's upstream error rate and
+TTFT p99 for the last hour. It omits the health score even when the response
+contains `health_score`. The owner account and Ops Monitoring pages retain
+their group health scores.
 
 The Relay adapter calls `/admin/ops/dashboard/overview?group_id=...` over the
 last hour per pooled group and keeps only the display subset: `health_score`,
@@ -419,8 +505,7 @@ absent rather than becoming a zero.
 
 The read is best-effort and bounded (5s total, 2s per group, 4 concurrent): a
 failed group simply has no `group_ops` and the rest of the pool snapshot still
-renders. Because the score includes the whole group's TTFT and infrastructure,
-the tooltip states that it is not an account-level metric.
+renders.
 
 Two live concurrency figures are attached to the pool response, both copied
 verbatim and read on every request (never cached — a cached load figure would
@@ -437,8 +522,11 @@ mislead):
   different quantity from the caller's own limit.
 
 Each figure carries `current_in_use`, `max_capacity`, `load_percentage`, and
-`waiting_in_queue`. The reads are bounded to 3 seconds and never block the pool
-section.
+`waiting_in_queue`. The two live reads each have a three-second budget. The caller
+read overlaps directory and account enrichment, and each response owns its
+enriched rows. An absent or pending response is distinct from an idle user.
+For a cold pool read, at most four groups fetch active OAuth accounts at
+once before the deduplicated batch usage read.
 
 ## Failure Boundaries
 
@@ -448,7 +536,7 @@ section.
   current facts.
 - A stale request generation cannot overwrite a newer browser range or
   selection.
-- Team Overview returns explicit unavailable reasons rather than ranking a
+- Department Management returns explicit unavailable reasons rather than ranking a
   truncated scope as complete.
 - Provider capability absence disables the affected read/write without
   broadening scope or falling back to another user/provider.

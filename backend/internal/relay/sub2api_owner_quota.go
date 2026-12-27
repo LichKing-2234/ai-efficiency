@@ -18,13 +18,8 @@ type sub2apiOpenAIQuotaUsage struct {
 		PrimaryWindow   *sub2apiOpenAIQuotaWindow `json:"primary_window"`
 		SecondaryWindow *sub2apiOpenAIQuotaWindow `json:"secondary_window"`
 	} `json:"rate_limit"`
-	RateLimitResetCredits *struct {
-		AvailableCount int `json:"available_count"`
-		Credits        []struct {
-			ExpiresAt string `json:"expires_at"`
-		} `json:"credits"`
-	} `json:"rate_limit_reset_credits"`
-	Credits *struct {
+	RateLimitResetCredits *sub2apiResetCreditsSnapshot `json:"rate_limit_reset_credits"`
+	Credits               *struct {
 		HasCredits bool    `json:"has_credits"`
 		Unlimited  bool    `json:"unlimited"`
 		Balance    *string `json:"balance"`
@@ -35,9 +30,9 @@ type sub2apiOpenAIQuotaUsage struct {
 // sub2apiOpenAIQuotaWindow keeps the upstream window identifier explicit. The
 // upstream reports reset times as unix seconds here, unlike the usage read.
 type sub2apiOpenAIQuotaWindow struct {
-	UsedPercent       float64 `json:"used_percent"`
-	LimitWindowSecond int64   `json:"limit_window_seconds"`
-	ResetAt           int64   `json:"reset_at"`
+	UsedPercent       *float64 `json:"used_percent"`
+	LimitWindowSecond int64    `json:"limit_window_seconds"`
+	ResetAt           int64    `json:"reset_at"`
 }
 
 // RefreshOpenAIQuota queries the account's quota and makes Sub2API persist the
@@ -126,12 +121,8 @@ func projectOpenAIQuota(payload sub2apiOpenAIQuotaUsage, now time.Time) (*OpenAI
 		quota.PrimaryWindow = projectOpenAIQuotaWindow(payload.RateLimit.PrimaryWindow)
 		quota.SecondaryWindow = projectOpenAIQuotaWindow(payload.RateLimit.SecondaryWindow)
 	}
-	if payload.RateLimitResetCredits != nil {
-		expiresAt := make([]string, 0, len(payload.RateLimitResetCredits.Credits))
-		for _, credit := range payload.RateLimitResetCredits.Credits {
-			expiresAt = append(expiresAt, credit.ExpiresAt)
-		}
-		quota.ResetCredits = projectOwnerAccountResetCredits(payload.RateLimitResetCredits.AvailableCount, expiresAt, now)
+	if credits := payload.RateLimitResetCredits; credits != nil && credits.AvailableCount != nil {
+		quota.ResetCredits = projectOwnerAccountResetCredits(*credits.AvailableCount, credits.expiries(), now)
 	}
 	if payload.Credits != nil {
 		quota.Credits = &OwnerAccountCredits{
@@ -148,11 +139,11 @@ func projectOpenAIQuota(payload sub2apiOpenAIQuotaUsage, now time.Time) (*OpenAI
 }
 
 func projectOpenAIQuotaWindow(window *sub2apiOpenAIQuotaWindow) *OpenAIQuotaWindow {
-	if window == nil {
+	if window == nil || window.UsedPercent == nil || *window.UsedPercent < 0 {
 		return nil
 	}
 	return &OpenAIQuotaWindow{
-		Utilization:   window.UsedPercent,
+		Utilization:   *window.UsedPercent,
 		WindowSeconds: window.LimitWindowSecond,
 		ResetsAt:      unixSecondsTime(window.ResetAt),
 	}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
+import { useQuotaReadings } from '@/composables/useQuotaReadings'
 import { Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from '@/i18n'
@@ -41,6 +42,7 @@ interface AccountQuotaRow {
   window7d: AccountQuotaUsageWindow | null
   creditsLabel: string
   resetCreditsLabel: string
+  resetObservedAt: string
   nearestExpiry: string
   observedAt: string
   hasObservation: boolean
@@ -52,6 +54,7 @@ interface AccountQuotaRow {
 }
 
 const items = ref<AccountQuotaItem[]>([])
+const readings = useQuotaReadings(() => items.value)
 const latestSweep = ref<AccountQuotaSweep | null>(null)
 const loading = ref(false)
 const starting = ref(false)
@@ -339,11 +342,11 @@ function creditsFor(item: AccountQuotaItem): AccountQuotaCredits | null {
 }
 
 function resetCreditsFor(item: AccountQuotaItem): AccountQuotaResetCredits | null {
-  return item.observation?.reset_credits ?? item.snapshot?.reset_credits ?? null
+  return readings.value.get(item.account.id)?.reset ?? null
 }
 
 function windowFor(item: AccountQuotaItem, windowSeconds: number): AccountQuotaUsageWindow | null {
-  return item.observation?.windows?.find((window) => window.window_seconds === windowSeconds) ?? null
+  return readings.value.get(item.account.id)?.windows.find((window) => window.window_seconds === windowSeconds) ?? null
 }
 
 function resetCreditsBucket(item: AccountQuotaItem): string {
@@ -441,6 +444,7 @@ function buildRow(item: AccountQuotaItem): AccountQuotaRow {
     window5h: windowFor(item, WINDOW_5H_SECONDS),
     window7d: windowFor(item, WINDOW_7D_SECONDS),
     creditsLabel: creditsLabelFor(creditsFor(item)),
+    resetObservedAt: formatBeijingDateTime(readings.value.get(item.account.id)?.creditTime),
     resetCreditsLabel: resetCredits ? String(resetCredits.available) : '—',
     nearestExpiry: nearestExpiryFor(resetCredits),
     observedAt: formatBeijingDateTime(observedAtValue),
@@ -625,7 +629,7 @@ function buildRow(item: AccountQuotaItem): AccountQuotaRow {
           <el-table-column :label="t('accountQuota.resetCredits')" min-width="150">
             <template #default="scope">
               <div :data-testid="`quota-reset-credits-${scope.row.account.id}`">
-                <div class="tabular-nums font-medium text-slate-900">{{ scope.row.resetCreditsLabel }}</div>
+                <div class="tabular-nums font-medium text-slate-900" :title="scope.row.resetObservedAt">{{ scope.row.resetCreditsLabel }}</div>
                 <div v-if="scope.row.nearestExpiry" class="text-xs text-slate-500">
                   {{ t('accountQuota.resetCreditsNearest', { time: scope.row.nearestExpiry }) }}
                 </div>

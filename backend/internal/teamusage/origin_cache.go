@@ -101,7 +101,8 @@ func applyOriginCacheDefaults(options *OriginCacheOptions) {
 		options.CommandTimeout = 100 * time.Millisecond
 	}
 	if options.RefreshTimeout <= 0 {
-		options.RefreshTimeout = 10 * time.Second
+		// Leave time for Relay stats and the bounded 10s trend, plus cache I/O.
+		options.RefreshTimeout = 16 * time.Second
 	}
 	if options.LeaseTTL <= 0 {
 		options.LeaseTTL = 45 * time.Second

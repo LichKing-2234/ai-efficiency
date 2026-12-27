@@ -48,6 +48,7 @@ type AccountView struct {
 // QuotaView is the expiry-clamped banked reset-credit and Codex credit snapshot.
 type QuotaView struct {
 	ResetCreditsRemaining int        `json:"reset_credits_remaining"`
+	ResetCreditsUnknown   bool       `json:"reset_credits_unknown"`
 	ResetCreditExpiries   []string   `json:"reset_credit_expiries"`
 	CodexCreditsUnlimited bool       `json:"codex_credits_unlimited"`
 	CodexCreditsBalance   *float64   `json:"codex_credits_balance"`
@@ -206,17 +207,25 @@ func (s *Service) accountView(account relay.OwnerAccount, facts *accountOperatio
 	return view
 }
 
+// The flag describes display confidence only. Keep the verified lower bound
+// and its expiries unchanged for quotaObservationResult and mutation gates.
+func (v *QuotaView) setResetCredits(credits *relay.OwnerAccountResetCredits) {
+	v.ResetCreditsUnknown = credits == nil || credits.IncompleteExpiry
+	v.ResetCreditExpiries = []string{}
+	if credits != nil {
+		v.ResetCreditsRemaining = credits.Available
+		for _, expiry := range credits.ExpiresAt {
+			v.ResetCreditExpiries = append(v.ResetCreditExpiries, expiry.UTC().Format(time.RFC3339))
+		}
+	}
+}
+
 func quotaViewFromAccount(account relay.OwnerAccount) *QuotaView {
 	if account.ResetCredits == nil && account.Credits == nil {
 		return nil
 	}
-	view := &QuotaView{AutoResetCredit: account.AutoResetCreditEnabled, ResetCreditExpiries: []string{}}
-	if account.ResetCredits != nil {
-		view.ResetCreditsRemaining = account.ResetCredits.Available
-		for _, expiry := range account.ResetCredits.ExpiresAt {
-			view.ResetCreditExpiries = append(view.ResetCreditExpiries, expiry.UTC().Format(time.RFC3339))
-		}
-	}
+	view := &QuotaView{AutoResetCredit: account.AutoResetCreditEnabled}
+	view.setResetCredits(account.ResetCredits)
 	if account.Credits != nil {
 		view.CodexCreditsUnlimited = account.Credits.Unlimited
 		view.CodexCreditsBalance = parseCreditBalance(account.Credits.Balance)
@@ -276,17 +285,13 @@ func mergeObservationResult(result, observation map[string]any) map[string]any {
 }
 
 func quotaViewFromObservation(quota *relay.OpenAIQuota, autoResetCredit bool) QuotaView {
-	view := QuotaView{AutoResetCredit: autoResetCredit, ResetCreditExpiries: []string{}}
+	view := QuotaView{AutoResetCredit: autoResetCredit}
 	if quota == nil {
+		view.setResetCredits(nil)
 		return view
 	}
 	view.ObservedAt = quota.ObservedAt
-	if quota.ResetCredits != nil {
-		view.ResetCreditsRemaining = quota.ResetCredits.Available
-		for _, expiry := range quota.ResetCredits.ExpiresAt {
-			view.ResetCreditExpiries = append(view.ResetCreditExpiries, expiry.UTC().Format(time.RFC3339))
-		}
-	}
+	view.setResetCredits(quota.ResetCredits)
 	if quota.Credits != nil {
 		view.CodexCreditsUnlimited = quota.Credits.Unlimited
 		view.CodexCreditsBalance = parseCreditBalance(quota.Credits.Balance)
