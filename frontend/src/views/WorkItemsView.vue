@@ -21,6 +21,7 @@ const quotaResetCount = computed(() => (
 const aiAccessSetupCount = computed(() => workItems.counts.ai_access_setup_count)
 const offboardingCount = computed(() => auth.isAdmin ? workItems.counts.offboarding_count : 0)
 const hasVisibleWork = computed(() => aiAccessSetupCount.value > 0 || quotaResetCount.value > 0 || offboardingCount.value > 0)
+const showLoading = computed(() => !workItems.error && (!workItems.loaded || (workItems.loading && !hasVisibleWork.value)))
 </script>
 
 <template>
@@ -37,11 +38,15 @@ const hasVisibleWork = computed(() => aiAccessSetupCount.value > 0 || quotaReset
         :title="t('workItems.loadFailed')"
         show-icon
         type="warning"
-      />
+      >
+        <el-button link type="primary" @click="workItems.loadCounts({ force: true })">
+          {{ t('pagination.retry') }}
+        </el-button>
+      </el-alert>
 
-      <el-skeleton v-if="workItems.loading && !workItems.loaded" :rows="3" animated />
+      <el-skeleton v-if="showLoading" :rows="3" animated />
 
-      <div v-else class="grid gap-3 lg:grid-cols-2">
+      <div v-else-if="workItems.loaded && hasVisibleWork" class="grid gap-3 lg:grid-cols-2">
         <RouterLink
           v-if="aiAccessSetupCount > 0"
           to="/user"
@@ -85,7 +90,7 @@ const hasVisibleWork = computed(() => aiAccessSetupCount.value > 0 || quotaReset
         </RouterLink>
       </div>
 
-      <el-empty v-if="!workItems.loading && !hasVisibleWork" :description="t('workItems.empty')" />
+      <el-empty v-else-if="workItems.loaded && !workItems.error" :description="t('workItems.empty')" />
     </div>
   </AppLayout>
 </template>

@@ -4,6 +4,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import WorkItemsView from '@/views/WorkItemsView.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useWorkItemsStore } from '@/stores/workItems'
+import { getWorkItemCounts } from '@/api/workItems'
 import { setLocale } from '@/i18n'
 
 vi.mock('@/api/auth', () => ({
@@ -61,6 +63,56 @@ beforeEach(async () => {
 })
 
 describe('WorkItemsView', () => {
+  it.each(['user', 'admin'] as const)('shows the empty state for a confirmed zero count (%s)', async (role) => {
+    vi.mocked(getWorkItemCounts).mockResolvedValueOnce({
+      data: { data: {
+        quota_reset_approval_count: 0,
+        quota_reset_admin_count: 0,
+        ai_access_setup_count: 0,
+        offboarding_count: 0,
+        total_count: 0,
+      } },
+    } as Awaited<ReturnType<typeof getWorkItemCounts>>)
+
+    const wrapper = await mountWorkItemsView(role)
+
+    expect(wrapper.find('.el-empty').exists()).toBe(true)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it.each(['user', 'admin'] as const)('can retry an initial failure without claiming there is no work (%s)', async (role) => {
+    vi.mocked(getWorkItemCounts).mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = await mountWorkItemsView(role)
+
+    expect(wrapper.get('[role="alert"]').text()).toContain('Failed to load pending work counts')
+    expect(wrapper.find('.el-empty').exists()).toBe(false)
+
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+
+    expect(getWorkItemCounts).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('a[href="/usage/quota-reset"]').exists()).toBe(true)
+  })
+
+  it('keeps the last successful cards on failure but clears them when the session resets', async () => {
+    const wrapper = await mountWorkItemsView('admin')
+    const store = useWorkItemsStore()
+    vi.mocked(getWorkItemCounts).mockRejectedValueOnce(new Error('unavailable'))
+
+    await store.loadCounts({ force: true })
+    await flushPromises()
+
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+    expect(wrapper.find('main a[href="/admin/directory/offboarding"]').exists()).toBe(true)
+
+    store.resetCounts()
+    await flushPromises()
+
+    expect(wrapper.find('main a[href="/admin/directory/offboarding"]').exists()).toBe(false)
+    expect(wrapper.find('.el-empty').exists()).toBe(false)
+  })
+
   it('shows an Element Plus loading state while uncached work items are pending', async () => {
     const api = await import('@/api/workItems') as any
     api.getWorkItemCounts.mockReturnValue(new Promise(() => {}))
