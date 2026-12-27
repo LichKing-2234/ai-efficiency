@@ -189,6 +189,20 @@ func (s *Service) loadPoolContext(ctx context.Context, subject *resolvedSubject,
 	return result, nil
 }
 
+// The flight may hand the same groups to several waiters. Only decorate
+// request-local rows. The caller's live limit is independent of the directory.
+func (s *Service) enrichPool(ctx context.Context, subject *resolvedSubject, pool *relay.UserUsageGroupPoolUsageState) {
+	pool.Groups = slices.Clone(pool.Groups)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.attachUserConcurrency(ctx, subject, pool)
+	}()
+	s.attachPoolContext(ctx, subject, pool.Groups)
+	wg.Wait()
+}
+
 // attachPoolContext decorates mapped pools with their upstream accounts and
 // observed members. It is best effort: the pool metrics stay usable when the
 // directory is unavailable.

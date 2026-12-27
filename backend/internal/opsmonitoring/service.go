@@ -353,10 +353,10 @@ func (s *Service) SetAccountConcurrency(ctx context.Context, request SetAccountC
 	if listed == nil {
 		return nil, fmt.Errorf("account %d is not a member of group %d", request.AccountID, request.GroupID)
 	}
-	if listed.Concurrency == request.Concurrency {
+	if listed.Concurrency != nil && *listed.Concurrency == request.Concurrency {
 		return &relay.AccountCapacity{
 			AccountID:          listed.AccountID,
-			Concurrency:        listed.Concurrency,
+			Concurrency:        *listed.Concurrency,
 			CurrentConcurrency: listed.CurrentConcurrency,
 		}, nil
 	}

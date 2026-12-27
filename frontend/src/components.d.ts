@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    AccountConfigDifference: typeof import('./components/admin/AccountConfigDifference.vue')['default']
     AccountQuotaPanel: typeof import('./components/admin/AccountQuotaPanel.vue')['default']
     AdminDepartmentPicker: typeof import('./components/admin/AdminDepartmentPicker.vue')['default']
     AdminSubscriptionResults: typeof import('./components/admin/AdminSubscriptionResults.vue')['default']
@@ -75,6 +76,8 @@ declare module 'vue' {
     OwnerAccountOperationStatus: typeof import('./components/owner-accounts/OwnerAccountOperationStatus.vue')['default']
     OwnerAccountResetDialog: typeof import('./components/owner-accounts/OwnerAccountResetDialog.vue')['default']
     OwnerAccountUsageSection: typeof import('./components/owner-accounts/OwnerAccountUsageSection.vue')['default']
+    PoolRanking: typeof import('./components/pool-usage/PoolRanking.vue')['default']
+    PoolTrend: typeof import('./components/pool-usage/PoolTrend.vue')['default']
     QuotaResetApprovalSettings: typeof import('./components/settings/QuotaResetApprovalSettings.vue')['default']
     QuotaResetDecisionDialog: typeof import('./components/quota-reset/QuotaResetDecisionDialog.vue')['default']
     QuotaResetOwnerGuide: typeof import('./components/quota-reset/QuotaResetOwnerGuide.vue')['default']
@@ -82,6 +85,14 @@ declare module 'vue' {
     QuotaResetRequestList: typeof import('./components/quota-reset/QuotaResetRequestList.vue')['default']
     QuotaResetRequestModal: typeof import('./components/quota-reset/QuotaResetRequestModal.vue')['default']
     QuotaResetWorkflowTimeline: typeof import('./components/quota-reset/QuotaResetWorkflowTimeline.vue')['default']
+    RelayCopyMemberDialog: typeof import('./components/admin/relay-planning/RelayCopyMemberDialog.vue')['default']
+    RelayMappingRepairDialog: typeof import('./components/admin/relay-planning/RelayMappingRepairDialog.vue')['default']
+    RelayMappingRepairItems: typeof import('./components/admin/relay-planning/RelayMappingRepairItems.vue')['default']
+    RelayPlanDiffDialog: typeof import('./components/admin/relay-planning/RelayPlanDiffDialog.vue')['default']
+    RelayTreeDriftAction: typeof import('./components/admin/relay-planning/RelayTreeDriftAction.vue')['default']
+    RelayTreeGroupMetrics: typeof import('./components/admin/relay-planning/RelayTreeGroupMetrics.vue')['default']
+    RelayTreeMemberSearch: typeof import('./components/admin/relay-planning/RelayTreeMemberSearch.vue')['default']
+    RelayTreeWorkbench: typeof import('./components/admin/relay-planning/RelayTreeWorkbench.vue')['default']
     RepositoryOperationsSection: typeof import('./components/repos/RepositoryOperationsSection.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

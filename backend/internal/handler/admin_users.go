@@ -454,7 +454,7 @@ func (h *AdminUsersHandler) ListSubscriptionOptions(c *gin.Context) {
 			ID:          p.ID,
 			Name:        p.Name,
 			DisplayName: p.DisplayName,
-			Groups:      adminSubscriptionGroupsFromRelay(groups),
+			Groups:      adminGroupOptionsFromRelay(groups, c.Query("scope") == "relay-accounts"),
 		})
 	}
 
@@ -1151,14 +1151,16 @@ func (h *AdminUsersHandler) subscriptionTargetsForScope(c *gin.Context, req admi
 	return targets, true
 }
 
-func adminSubscriptionGroupsFromRelay(groups []relay.Group) []adminSubscriptionGroupRow {
+// Account membership includes standard groups too. Subscription callers and
+// validators keep the narrower set regardless of the account page's filters.
+func adminGroupOptionsFromRelay(groups []relay.Group, includeStandard bool) []adminSubscriptionGroupRow {
 	rows := make([]adminSubscriptionGroupRow, 0, len(groups))
 	for _, group := range groups {
 		if group.ID <= 0 || strings.TrimSpace(group.Platform) == "" {
 			continue
 		}
 		subscriptionType := strings.TrimSpace(group.SubscriptionType)
-		if subscriptionType != "" && !strings.EqualFold(subscriptionType, "subscription") {
+		if !includeStandard && subscriptionType != "" && !strings.EqualFold(subscriptionType, "subscription") {
 			continue
 		}
 		groupID := strconv.FormatInt(group.ID, 10)
@@ -1178,7 +1180,7 @@ func adminSubscriptionGroupsFromRelay(groups []relay.Group) []adminSubscriptionG
 
 func hasAssignableAdminSubscriptionGroup(groups []relay.Group, groupID int64) bool {
 	target := strconv.FormatInt(groupID, 10)
-	for _, group := range adminSubscriptionGroupsFromRelay(groups) {
+	for _, group := range adminGroupOptionsFromRelay(groups, false) {
 		if group.GroupID == target {
 			return true
 		}

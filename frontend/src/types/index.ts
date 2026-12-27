@@ -1173,7 +1173,6 @@ export interface TeamUsageSummaryResponse extends TeamUsageSnapshotFreshness {
 }
 
 export interface TeamOverviewMember {
-  range_cost_unavailable?: boolean
   rank?: number
   subject_type?: string
   user_id: number
@@ -1185,6 +1184,7 @@ export interface TeamOverviewMember {
   department_display_path: string
   relay_user_id?: number | null
   range_actual_cost: number
+  range_cost_unavailable?: boolean
   today_actual_cost: number
   total_actual_cost: number
   total_tokens?: number | null
@@ -1254,7 +1254,6 @@ export interface TeamUsageMembersResponse extends TeamUsageSnapshotFreshness {
 }
 
 export interface TeamUsageOrganizationDepartment {
-  range_cost_unavailable?: boolean
   department_external_id: string
   parent_external_id?: string | null
   name: string
@@ -1266,6 +1265,7 @@ export interface TeamUsageOrganizationDepartment {
   aggregate_member_count: number
   connected_member_count: number
   range_actual_cost: number
+  range_cost_unavailable?: boolean
   range_total_tokens?: number | null
 }
 
@@ -1550,8 +1550,8 @@ export interface OwnerAccountUsage {
 }
 
 export interface OwnerAccountQuota {
-  reset_credits_unknown?: boolean
   reset_credits_remaining: number
+  reset_credits_unknown?: boolean
   reset_credit_expiries: string[]
   codex_credits_unlimited: boolean
   codex_credits_balance: number | null

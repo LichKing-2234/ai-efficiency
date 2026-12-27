@@ -19,7 +19,12 @@ platform_negative_line="$(grep -n "      - '!v\\*-cli\\.\\*'" "$PLATFORM_WORKFLO
 test -n "$platform_positive_line"
 test -n "$platform_negative_line"
 test "$platform_positive_line" -lt "$platform_negative_line"
-grep -q "Platform release workflow must not publish CLI bridge tag" "$PLATFORM_WORKFLOW"
+bash "$ROOT_DIR/test/platform-release-source-test.sh"
+grep -Fq 'bash deploy/platform-release-source.sh prepare' "$PLATFORM_WORKFLOW"
+grep -Fq 'bash deploy/platform-release-source.sh ensure' "$PLATFORM_WORKFLOW"
+test "$(grep -Fc 'bash deploy/platform-release-source.sh publish' "$PLATFORM_WORKFLOW")" -eq 2
+test "$(grep -Fc 'ref: ${{ needs.prepare.outputs.commit_sha }}' "$PLATFORM_WORKFLOW")" -eq 7
+grep -Fq 'GORELEASER_CURRENT_TAG: ${{ needs.prepare.outputs.tag }}' "$PLATFORM_WORKFLOW"
 
 grep -q "      - 'ae-cli/v\\*'" "$CLI_WORKFLOW"
 grep -q -- "--latest=false" "$CLI_WORKFLOW"

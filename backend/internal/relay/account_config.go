@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // AccountConfiguration is the allow-listed account-level configuration that AI
@@ -35,19 +37,16 @@ type AccountConfigurationDiff struct {
 	AdditionalKeys []string `json:"additional_keys,omitempty"`
 }
 
-// AccountConfigurationRecord is one account's entry in a configuration read: the
-// allow-listed configuration a copy may apply, plus the reset-credit count the
-// copy page displays and filters by.
+// AccountConfigurationRecord ties safe membership and configuration to the
+// same upstream account observation. Only Configuration is a settings payload.
 //
-// ResetCreditsAvailable is a display-only observation, not configuration. It
-// never joins the copy allow-list, is never compared against a baseline, and is
-// never written to an account. A nil value means no cached upstream reset-credit
-// snapshot has been observed for the account, which is rendered as unknown
-// rather than as zero; an observed snapshot reports only credits that have not
-// expired.
+// Reset credit counts and expiries stay outside the copy and comparison
+// allow-list. A nil count means neither verified credits nor a known zero.
 type AccountConfigurationRecord struct {
+	Account               Account
 	Configuration         AccountConfiguration
 	ResetCreditsAvailable *int
+	ResetCreditExpiries   []string
 }
 
 const (
@@ -290,13 +289,9 @@ func FilterAccountConfiguration(configuration AccountConfiguration, ignoredKeys 
 // private configuration field stays unmaterialized rather than being decoded and
 // then dropped.
 type sub2apiAccountConfigItem struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	Platform    string `json:"platform"`
-	Type        string `json:"type"`
-	Status      string `json:"status"`
-	Schedulable bool   `json:"schedulable"`
+	sub2apiAccountMetadata
 	Credentials struct {
+		PlanType     string            `json:"plan_type"`
 		ModelMapping map[string]string `json:"model_mapping"`
 	} `json:"credentials"`
 	Extra sub2apiAccountConfigExtra `json:"extra"`
@@ -320,8 +315,7 @@ type sub2apiAccountConfigExtra struct {
 	AutoResetCreditExpiryLeadMins json.RawMessage `json:"auto_reset_credit_expiry_lead_minutes"`
 	OpenAICompactMode             json.RawMessage `json:"openai_compact_mode"`
 	// ResetCreditsSnapshot is display-only; it is projected onto
-	// AccountConfigurationRecord.ResetCreditsAvailable, never onto
-	// AccountConfiguration.
+	// AccountConfigurationRecord, never onto AccountConfiguration.
 	ResetCreditsSnapshot json.RawMessage `json:"codex_reset_credit_snapshot"`
 }
 
@@ -380,22 +374,15 @@ func projectAccountConfigurationRecord(item sub2apiAccountConfigItem) (AccountCo
 	if err != nil {
 		return AccountConfigurationRecord{}, err
 	}
-	return AccountConfigurationRecord{
-		Configuration:         config,
-		ResetCreditsAvailable: projectResetCreditsAvailable(item.Extra.ResetCreditsSnapshot),
-	}, nil
-}
-
-// projectResetCreditsAvailable clamps the cached reset-credit snapshot to the
-// credits that are still unexpired, which is the same count the owner console
-// reports. It is a display-only observation: the value is never compared,
-// copied, or stored, and an undecodable snapshot is unknown rather than zero.
-func projectResetCreditsAvailable(raw json.RawMessage) *int {
-	credits := decodeOwnerAccountResetCreditsSnapshot(raw)
-	if credits == nil {
-		return nil
+	record := AccountConfigurationRecord{Account: item.safeAccount(item.Credentials.PlanType), Configuration: config}
+	credits := decodeOwnerAccountResetCreditsSnapshot(item.Extra.ResetCreditsSnapshot)
+	if credits != nil && (credits.Available > 0 || !credits.IncompleteExpiry) {
+		record.ResetCreditsAvailable = &credits.Available
+		for _, expiry := range credits.ExpiresAt {
+			record.ResetCreditExpiries = append(record.ResetCreditExpiries, expiry.UTC().Format(time.RFC3339))
+		}
 	}
-	return &credits.Available
+	return record, nil
 }
 
 func decodeAccountConfigPage(data json.RawMessage) ([]sub2apiAccountConfigItem, int, error) {
@@ -412,21 +399,38 @@ func decodeAccountConfigPage(data json.RawMessage) ([]sub2apiAccountConfigItem, 
 	return page.Items, page.Pages, nil
 }
 
-// ReadAccountConfigurations returns the allow-listed configuration of every
-// account on one platform, keyed by account ID, together with the display-only
-// reset-credit count the copy page shows. An account without configuration is
-// present with an empty value so callers can still reason about it.
+// Composite is a group platform. Its members keep their native platform.
+// Scope only this admin read by membership, leaving planning and usage reads
+// on their existing native-platform contracts.
 func (s *sub2apiRelay) ReadAccountConfigurations(ctx context.Context, platform string) (map[int64]AccountConfigurationRecord, error) {
-	platform = strings.TrimSpace(platform)
+	platform = strings.ToLower(strings.TrimSpace(platform))
 	if platform == "" {
 		return nil, fmt.Errorf("relay: read account configurations: platform is required")
 	}
 	out := map[int64]AccountConfigurationRecord{}
+	composite := platform == "composite"
+	compositeIDs := make(map[int64]bool)
+	if composite {
+		groups, err := s.ListPlatformGroups(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("relay: list composite groups: %w", err)
+		}
+		for _, group := range groups {
+			if group.ID > 0 && strings.EqualFold(group.Platform, platform) {
+				compositeIDs[group.ID] = true
+			}
+		}
+		if len(compositeIDs) == 0 {
+			return out, nil
+		}
+	}
 	for page := 1; ; page++ {
 		query := url.Values{}
 		query.Set("page", strconv.Itoa(page))
 		query.Set("page_size", "1000")
-		query.Set("platform", platform)
+		if !composite {
+			query.Set("platform", platform)
+		}
 		resp, err := s.doAdminRequest(ctx, http.MethodGet, "/api/v1/admin/accounts?"+query.Encode(), nil)
 		if err != nil {
 			return nil, fmt.Errorf("relay: read account configurations for platform %s: %w", platform, err)
@@ -454,9 +458,17 @@ func (s *sub2apiRelay) ReadAccountConfigurations(ctx context.Context, platform s
 			return nil, fmt.Errorf("relay: read account configurations for platform %s: decode page: %w", platform, err)
 		}
 		for _, item := range items {
+			if !composite && !strings.EqualFold(strings.TrimSpace(item.Platform), platform) {
+				continue
+			}
 			record, err := projectAccountConfigurationRecord(item)
 			if err != nil {
 				return nil, fmt.Errorf("relay: read account configurations for platform %s: project account %d: %w", platform, item.ID, err)
+			}
+			if composite && !slices.ContainsFunc(record.Account.GroupRelationships, func(rel AccountGroupRelationship) bool {
+				return compositeIDs[rel.GroupID]
+			}) {
+				continue
 			}
 			out[item.ID] = record
 		}
@@ -466,11 +478,9 @@ func (s *sub2apiRelay) ReadAccountConfigurations(ctx context.Context, platform s
 	}
 }
 
-// ApplyAccountConfiguration merges the allow-listed configuration onto existing
-// accounts. The upstream call is a single key-level JSONB merge, so it neither
-// carries credential material nor replaces the stored credential document, and a
-// concurrent token refresh cannot be clobbered in either direction.
-func (s *sub2apiRelay) ApplyAccountConfiguration(ctx context.Context, accountIDs []int64, config AccountConfiguration) error {
+// ApplyAccountConfiguration sends the reviewed relationships separately from
+// the settings merge. Neither operation replaces the credentials document.
+func (s *sub2apiRelay) ApplyAccountConfiguration(ctx context.Context, accountIDs []int64, config AccountConfiguration, groupIDs []int64) error {
 	if len(accountIDs) == 0 {
 		return fmt.Errorf("relay: apply account configuration: at least one account id is required")
 	}
@@ -478,6 +488,9 @@ func (s *sub2apiRelay) ApplyAccountConfiguration(ctx context.Context, accountIDs
 	// `column || $1::jsonb`, and `jsonb || NULL` resolves to NULL, so a null
 	// section would wipe the stored column rather than leaving it alone.
 	payload := map[string]any{"account_ids": accountIDs}
+	if groupIDs != nil {
+		payload["group_ids"] = groupIDs
+	}
 	if len(config.ModelMapping) > 0 {
 		payload["credentials"] = map[string]any{accountModelMappingKey: config.ModelMapping}
 	}

@@ -11,7 +11,7 @@ import type {
   RelayPlanningUserSearchItem,
   RelayPlanningUserSearchPage,
 } from '@/api/relayPlanning'
-import { isRequestTimeout } from '@/api/client'
+import { isNetworkInterruption } from '@/api/client'
 
 // Accounts sharing a target carry no scheduling preference over each other, so
 // AI Efficiency reviews and submits every account relationship at this priority.
@@ -30,11 +30,12 @@ export interface RelayPlanningReviewedPreviewRequest {
 export interface RelayPlanningExecuteRequest extends RelayPlanningRequest {
   operation_key: string
   expected_relationship_fingerprint: string
+  expected_effects_fingerprint?: string
 }
 
 export interface RelayPlanningWorkflowOptions {
-  previewInitial: (request: RelayPlanningRequest) => Promise<RelayPlanningPlan | null>
-  previewReplan: (mappingID: number, request: RelayPlanningReviewedPreviewRequest) => Promise<RelayPlanningPlan | null>
+  previewInitial: (request: RelayPlanningRequest, signal: AbortSignal) => Promise<RelayPlanningPlan | null>
+  previewReplan: (mappingID: number, request: RelayPlanningReviewedPreviewRequest, signal: AbortSignal) => Promise<RelayPlanningPlan | null>
   executeInitial: (request: RelayPlanningExecuteRequest) => Promise<RelayPlanningExecution | null>
   executeReplan: (mappingID: number, request: RelayPlanningExecuteRequest) => Promise<RelayPlanningExecution | null>
   searchUsers: (params: { provider_id: number; platform: string; q: string; page: number; page_size: number }) => Promise<RelayPlanningUserSearchPage>
@@ -84,14 +85,30 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
   const accountSearchRequestIDs = new Map<number, number>()
   const searchDelayMS = 300
   let planRequestGeneration = 0
+  let planPreviewController: AbortController | null = null
 
   function invalidatePlanRequests(closeConfirmation = true) {
     planRequestGeneration += 1
+    planPreviewController?.abort()
+    planPreviewController = null
     loading.value = false
     confirming.value = false
-    executing.value = false
     if (closeConfirmation) confirmDialogOpen.value = false
     return planRequestGeneration
+  }
+
+  function startPlanPreview() {
+    const generation = invalidatePlanRequests()
+    planPreviewController = new AbortController()
+    return { generation, signal: planPreviewController.signal }
+  }
+
+  function cancelPlanPreview() {
+    if (planPreviewController) invalidatePlanRequests()
+  }
+
+  function finishPlanPreview(generation: number) {
+    if (isCurrentPlanRequest(generation)) planPreviewController = null
   }
 
   function isCurrentPlanRequest(generation: number) {
@@ -226,6 +243,9 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
         reviewedSources[String(userID)] = sourceGroupID
       }
     }
+    for (const [key, action] of Object.entries(actions)) {
+      if (action.mode === 'add_additionally' && !removedUserIDs.value.has(Number(key))) reviewedSources[key] = 0
+    }
     return {
       selected_user_ids: Array.from(selected),
       assignments,
@@ -270,11 +290,11 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
   }
 
   async function preview(request: RelayPlanningRequest) {
-    const generation = invalidatePlanRequests()
+    const { generation, signal } = startPlanPreview()
     loading.value = true
     try {
       lastExecution.value = null
-      const nextPlan = await options.previewInitial(request)
+      const nextPlan = await options.previewInitial(request, signal)
       if (!isCurrentPlanRequest(generation)) return
       applyPlan(nextPlan)
       activeMappingID.value = null
@@ -291,64 +311,76 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
     } finally {
+      finishPlanPreview(generation)
       if (isCurrentPlanRequest(generation)) loading.value = false
     }
   }
 
-  async function openReplan(mapping: RelayPlanningMapping) {
-    const generation = invalidatePlanRequests()
+  async function openReplan(
+    mapping: RelayPlanningMapping,
+    prefetchedBaseline?: Promise<{ mapping: RelayPlanningMapping; plan: RelayPlanningPlan | null } | null>,
+    canInstall?: (source: RelayPlanningMapping, result: RelayPlanningPlan) => boolean,
+  ) {
+    const { generation, signal } = startPlanPreview()
     lastExecution.value = null
-    const retryRemovedUserIDs = retryRemovalUserIDs(mapping)
-    const lockedRetryRemovedUserIDs = retryRemovedUserIDs.filter((userID) => {
-      const entry = mapping.operation_state?.[`member:${userID}`]
-      return entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined
-    })
-    const retryActions = retryMemberActions(mapping)
-    const retryRequest: RelayPlanningReviewedPreviewRequest = {
-      ...(retryRemovedUserIDs.length ? { removed_user_ids: retryRemovedUserIDs } : {}),
-      ...(Object.keys(retryActions).length ? { member_actions: retryActions } : {}),
-    }
     try {
-      const nextPlan = await options.previewReplan(mapping.id, retryRequest)
-      if (!isCurrentPlanRequest(generation)) return null
+      const baseline = prefetchedBaseline ? await prefetchedBaseline : { mapping, plan: null }
+      if (!baseline || !isCurrentPlanRequest(generation)) return null
+      const currentMapping = baseline.mapping
+      const retryRemovedUserIDs = retryRemovalUserIDs(currentMapping)
+      const lockedRetryRemovedUserIDs = retryRemovedUserIDs.filter((userID) => {
+        const entry = currentMapping.operation_state?.[`member:${userID}`]
+        return entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined
+      })
+      const retryActions = retryMemberActions(currentMapping)
+      const retryRequest: RelayPlanningReviewedPreviewRequest = {
+        ...(retryRemovedUserIDs.length ? { removed_user_ids: retryRemovedUserIDs } : {}),
+        ...(Object.keys(retryActions).length ? { member_actions: retryActions } : {}),
+      }
+      const nextPlan = baseline.plan ?? await options.previewReplan(currentMapping.id, retryRequest, signal)
+      if (!isCurrentPlanRequest(generation) || !nextPlan) return null
+      if (canInstall && !canInstall(currentMapping, nextPlan)) return null
       applyPlan(nextPlan)
-      activeMappingID.value = mapping.id
-		reviewLocked.value = mapping.status === 'needs_retry'
-      activeMappingMemberAssignments.value = { ...(mapping.member_assignments ?? {}) }
-      activeMappingMemberSources.value = { ...(mapping.member_sources ?? {}) }
+      activeMappingID.value = currentMapping.id
+      reviewLocked.value = currentMapping.status === 'needs_retry'
+      activeMappingMemberAssignments.value = { ...(currentMapping.member_assignments ?? {}) }
+      activeMappingMemberSources.value = { ...(currentMapping.member_sources ?? {}) }
       selectedUnmanagedRelayIDs.value = new Set()
       removedUserIDs.value = new Set(retryRemovedUserIDs)
       lockedRemovalSourceUserIDs.value = new Set(lockedRetryRemovedUserIDs)
-		removalSources.value = Object.fromEntries(retryRemovedUserIDs.map((userID) => {
+      removalSources.value = Object.fromEntries(retryRemovedUserIDs.map((userID) => {
         const key = String(userID)
-        const entry = mapping.operation_state?.[`member:${key}`]
-			if (Object.prototype.hasOwnProperty.call(mapping.member_sources ?? {}, key)) return [key, Number(mapping.member_sources?.[key] ?? 0)]
-			if (entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined) return [key, Number(entry.source_group_id || 0)]
-			return [key, null]
-		}))
+        const entry = currentMapping.operation_state?.[`member:${key}`]
+        if (Object.prototype.hasOwnProperty.call(currentMapping.member_sources ?? {}, key)) return [key, Number(currentMapping.member_sources?.[key] ?? 0)]
+        if (entry?.source_reviewed === 'true' || entry?.source_group_id !== undefined) return [key, Number(entry.source_group_id || 0)]
+        return [key, null]
+      }))
       memberActions.value = retryActions
       managedAssignmentsByUser.value = {}
       operationKey.value = options.createOperationKey()
-      return nextPlan
+      return currentMapping
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
       return null
+    } finally {
+      finishPlanPreview(generation)
     }
   }
 
   async function changeReplanDepartment(departmentID: string) {
     if (!activeMappingID.value || !plan.value || reviewLocked.value) return
-    const generation = invalidatePlanRequests()
+    const { generation, signal } = startPlanPreview()
     loading.value = true
     try {
       const nextPlan = await options.previewReplan(activeMappingID.value, {
         department_id: departmentID.trim(),
         ...reviewedState(),
-      })
+      }, signal)
       if (isCurrentPlanRequest(generation) && nextPlan) applyPlan(nextPlan)
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
     } finally {
+      finishPlanPreview(generation)
       if (isCurrentPlanRequest(generation)) loading.value = false
     }
   }
@@ -442,7 +474,8 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     for (const assignment of plan.value.assignments) {
       assignment.user_ids = (assignment.user_ids ?? []).filter((id) => id !== userID)
     }
-    if (targetIndex !== null) plan.value.assignments[targetIndex]?.user_ids.push(userID)
+    const targetAssignment = targetIndex === null ? undefined : plan.value.assignments.find((item) => item.index === targetIndex)
+    if (targetAssignment) targetAssignment.user_ids.push(userID)
     const nextRemoved = new Set(removedUserIDs.value)
 		const nextRemovalSources = { ...removalSources.value }
     if (targetIndex === null && activeMappingMemberAssignments.value[String(userID)]) {
@@ -460,7 +493,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     removalSources.value = nextRemovalSources
 		const candidate = plan.value.candidates.find((item) => item.user_id === userID)
 		if (candidate) {
-			const targetID = targetIndex === null ? 0 : Number(plan.value.assignments[targetIndex]?.target_group_id || 0)
+			const targetID = targetIndex === null ? 0 : Number(targetAssignment?.target_group_id || 0)
 			const baselineTarget = Number(activeMappingMemberAssignments.value[String(userID)] || 0)
 			candidate.disposition = targetIndex === null
 				? candidate.can_add ? 'available' : 'excluded'
@@ -502,6 +535,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
 			removalSources.value = { ...removalSources.value, [key]: groupID }
 			return
 		}
+		if (memberActions.value[key]?.mode === 'add_additionally') return
 		if (Number(memberSources.value[key] || 0) === groupID) return
     if (!markPlanEdited()) return
 		memberSources.value = { ...memberSources.value, [key]: groupID }
@@ -572,8 +606,9 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
 
   function setMemberAction(userID: number, mode: RelayPlanningMemberAction['mode']) {
     const current = memberActions.value[String(userID)]
-    if (!current || current.mode === mode) return
+    if (!current || current.mode === mode || (!activeMappingID.value && mode === 'move_here')) return
     if (!markPlanEdited()) return
+    if (mode === 'add_additionally') memberSources.value = { ...memberSources.value, [String(userID)]: 0 }
     memberActions.value = {
       ...memberActions.value,
       [String(userID)]: { ...current, mode },
@@ -593,7 +628,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     if (previous) clearTimeout(previous)
     const searchRequestID = (targetSearchRequestIDs.get(targetIndex) ?? 0) + 1
     targetSearchRequestIDs.set(targetIndex, searchRequestID)
-    const generation = invalidatePlanRequests()
+    const { generation, signal } = startPlanPreview()
     search.loading = true
     target.user_ids.push(item.user_id)
     const selected = new Set(assignments.flatMap((assignment) => assignment.user_ids))
@@ -603,14 +638,15 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     let nextMemberActions = memberActions.value
     const managedAssignments = (item.managed_assignments ?? []).filter((assignment) => assignment.mapping_id !== activeMappingID.value)
     if (managedAssignments.length > 0) {
+      if (!activeMappingID.value) nextMemberSources[String(item.user_id)] = 0
       nextManagedAssignmentsByUser = {
         ...managedAssignmentsByUser.value,
         [String(item.user_id)]: managedAssignments,
       }
       nextMemberActions = {
         ...memberActions.value,
-        [String(item.user_id)]: memberActions.value[String(item.user_id)] ?? {
-          mode: 'move_here',
+        [String(item.user_id)]: (activeMappingID.value ? memberActions.value[String(item.user_id)] : undefined) ?? {
+          mode: activeMappingID.value ? 'move_here' : 'add_additionally',
           from_mapping_id: managedAssignments[0].mapping_id,
         },
       }
@@ -619,7 +655,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     request.selected_user_ids.sort((left, right) => left - right)
     try {
       const nextPlan = activeMappingID.value
-        ? await options.previewReplan(activeMappingID.value, request)
+        ? await options.previewReplan(activeMappingID.value, request, signal)
         : await options.previewInitial({
             provider_id: plan.value.provider_id,
             department_id: plan.value.department_id,
@@ -628,14 +664,16 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
             source_group_id: plan.value.source_group_id,
             weekly_cost_target: plan.value.weekly_cost_target,
             ...request,
-          })
+          }, signal)
       if (!isCurrentPlanRequest(generation) || !nextPlan) return
       applyPlan(nextPlan)
       managedAssignmentsByUser.value = nextManagedAssignmentsByUser
       memberActions.value = nextMemberActions
+      if (nextMemberActions[String(item.user_id)]?.mode === 'add_additionally') memberSources.value[String(item.user_id)] = 0
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
     } finally {
+      finishPlanPreview(generation)
       if (targetSearchRequestIDs.get(targetIndex) === searchRequestID) search.loading = false
     }
   }
@@ -755,7 +793,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
   async function requestConfirmation() {
     if (!plan.value) return
     if (hasUnreviewedRemovalSources.value) return { kind: 'unreviewed_removal_sources' as const }
-    const generation = invalidatePlanRequests()
+    const { generation, signal } = startPlanPreview()
     confirming.value = true
     try {
       const reviewedRequest = reviewedState()
@@ -763,7 +801,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
         ? await options.previewReplan(activeMappingID.value, {
             department_id: plan.value.department_id,
             ...reviewedRequest,
-          })
+          }, signal)
         : await options.previewInitial({
             provider_id: plan.value.provider_id,
             department_id: plan.value.department_id,
@@ -772,13 +810,15 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
             source_group_id: plan.value.source_group_id,
             weekly_cost_target: plan.value.weekly_cost_target,
             ...reviewedRequest,
-          })
+          }, signal)
       if (!isCurrentPlanRequest(generation)) return
-      applyPlan(nextPlan ?? plan.value)
+      if (!nextPlan?.relationship_fingerprint) throw new Error('未取得最新预览，请重新核对改动。')
+      applyPlan(nextPlan)
       confirmDialogOpen.value = true
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
     } finally {
+      finishPlanPreview(generation)
       if (isCurrentPlanRequest(generation)) confirming.value = false
     }
   }
@@ -796,8 +836,10 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
 
   async function executeConfirmed() {
     if (!plan.value) return { kind: 'empty' as const }
+    if (executing.value) return { kind: 'busy' as const }
     if (hasUnreviewedRemovalSources.value) return { kind: 'unreviewed_removal_sources' as const }
     const generation = invalidatePlanRequests(false)
+    const mappingID = activeMappingID.value
     executing.value = true
     const request: RelayPlanningExecuteRequest = {
       provider_id: plan.value.provider_id,
@@ -808,31 +850,32 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
       weekly_cost_target: plan.value.weekly_cost_target,
       ...reviewedState(),
       expected_relationship_fingerprint: plan.value.relationship_fingerprint,
+      expected_effects_fingerprint: plan.value.effects_fingerprint,
       operation_key: operationKey.value || options.createOperationKey(),
     }
     try {
-      const execution = activeMappingID.value
-        ? await options.executeReplan(activeMappingID.value, request)
+      const execution = mappingID
+        ? await options.executeReplan(mappingID, request)
         : await options.executeInitial(request)
-      if (!isCurrentPlanRequest(generation)) return { kind: 'superseded' as const }
-      lastExecution.value = execution
-      applyPlan(execution?.plan ?? plan.value)
-      operationKey.value = request.operation_key
-      confirmDialogOpen.value = false
+      // The confirmed batch needs the write outcome even if the plan on screen changed.
+      if (isCurrentPlanRequest(generation)) {
+        lastExecution.value = execution
+        applyPlan(execution?.plan ?? plan.value)
+        operationKey.value = request.operation_key
+        confirmDialogOpen.value = false
+      }
       return { kind: 'success' as const, execution }
     } catch (error) {
-      if (!isCurrentPlanRequest(generation)) return { kind: 'superseded' as const }
       const refreshedPlan = staleRefreshedPlan(error)
-      if (refreshedPlan !== undefined) {
+      if (isCurrentPlanRequest(generation)) {
         if (refreshedPlan) applyPlan(refreshedPlan)
         confirmDialogOpen.value = false
-        return { kind: 'stale' as const }
       }
-      confirmDialogOpen.value = false
-      if (isRequestTimeout(error)) return { kind: 'detached' as const }
+      if (refreshedPlan !== undefined) return { kind: 'stale' as const }
+      if (isNetworkInterruption(error)) return { kind: 'detached' as const }
       throw error
     } finally {
-      if (isCurrentPlanRequest(generation)) executing.value = false
+      executing.value = false
     }
   }
 
@@ -901,6 +944,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     requestConfirmation,
     executeConfirmed,
     closeConfirmation,
+    cancelPlanPreview,
     reset,
     setTargetName,
     toggleTargetRename,
@@ -916,6 +960,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     addPreviewAccount,
     removePreviewAccount,
     setMemberAction,
+    recalculateAssignments,
     addSearchedUser,
     scheduleUserSearch,
     searchUserPage,

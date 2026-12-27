@@ -5,6 +5,7 @@ import { relayPlanningMessages } from '@/locales/relayPlanning'
 import { directoryOffboardingMessages } from '@/locales/directoryOffboarding'
 import { opsMonitoringMessages } from '@/locales/opsMonitoring'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
+import { poolUsageMessages } from '@/locales/poolUsage'
 import { teamAccountsMessages } from '@/locales/teamAccounts'
 import { onboardingMessages } from '@/locales/onboarding'
 import { usageReadMessages } from '@/locales/usageRead'
@@ -233,6 +234,7 @@ describe('i18n locale loading', () => {
       ...Object.keys(usageReadMessages['en-US']),
       ...Object.keys(adminReviewMessages['en-US']),
       ...Object.keys(quotaResetMessages['en-US']),
+      ...Object.keys(poolUsageMessages['en-US']).map(key => 'poolUsage.' + key),
     ].sort()
     const chineseKeys = [
       ...Object.keys(zhCN),
@@ -245,10 +247,11 @@ describe('i18n locale loading', () => {
       ...Object.keys(usageReadMessages['zh-CN']),
       ...Object.keys(adminReviewMessages['zh-CN']),
       ...Object.keys(quotaResetMessages['zh-CN']),
+      ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2160)
-    expect(chineseKeys).toHaveLength(2160)
+    expect(englishKeys).toHaveLength(2244)
+    expect(chineseKeys).toHaveLength(2244)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
     expect(englishKeys).toContain('usageDashboard.statsPending')
@@ -258,6 +261,15 @@ describe('i18n locale loading', () => {
     expect(englishKeys).toContain('adminReview.changed')
     expect(englishKeys).toContain('quotaReset.backToGroup')
     expect(englishKeys).toContain('ownerAccounts.reviewedUpdate')
+    expect(englishKeys).toContain('relayPlanning.renewalBlockedCount')
+    expect(englishKeys).toContain('relayPlanning.renewalSummary')
+    expect(englishKeys).toContain('relayPlanning.copyAccountGroups')
+    expect(chineseKeys).toContain('relayPlanning.groupReviewChanged')
+    expect(englishKeys).toContain('poolUsage.tokenShare')
+    expect(chineseKeys).toContain('poolUsage.costShare')
+    expect(englishKeys).toContain('relayPlanning.operationUnconfirmed')
+    expect(englishKeys).toContain('relayPlanning.newPlanAdditional')
+    expect(chineseKeys).toContain('relayPlanning.newPlanAdditional')
     expect(englishKeys).toContain('user.relayCorrelationId')
     expect(chineseKeys).toContain('user.relayCorrelationId')
     expect(englishKeys).toContain('user.ccSwitchStep2')
@@ -265,6 +277,8 @@ describe('i18n locale loading', () => {
     expect(englishKeys).toContain('user.ccSwitchSecretHint')
     expect(englishKeys).toContain('user.manualConfigEnvHint')
     expect(englishKeys).toContain('user.ccSwitchTutorialTitle')
+    expect(englishKeys).toContain('auth.profileLoadFailed')
+    expect(chineseKeys).toContain('auth.profileLoadFailed')
     expect(englishKeys).toContain('auth.oidcLoginRetry')
     expect(chineseKeys).toContain('auth.oidcLoginRetry')
     expect(chineseKeys).toContain('user.ccSwitchStep2')

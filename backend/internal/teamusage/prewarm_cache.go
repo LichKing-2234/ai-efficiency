@@ -41,6 +41,7 @@ const (
 )
 
 var errPrewarmCacheInvalid = errors.New("invalid team usage prewarm cache")
+var errPrewarmPublicationWindow = errors.New("team usage prewarm manifest TTL plus command margin would reach earliest hard expiry")
 
 type PrewarmCacheIdentity struct {
 	ProviderID      int
@@ -84,6 +85,23 @@ type PrewarmManifest struct {
 	TodayHour       PrewarmValueReference `json:"today_hour"`
 }
 
+// Older workers and readers only use the full v3 key. The Today fallback
+// commits the same two moving references under a separate key.
+type prewarmManifestKind string
+
+const (
+	fullManifest  prewarmManifestKind = ""
+	todayManifest prewarmManifestKind = ":today"
+)
+
+func (kind prewarmManifestKind) key(namespace string, identity PrewarmCacheIdentity) (string, error) {
+	key, err := prewarmManifestKeyForIdentity(namespace, prewarmCacheSchemaVersion, identity)
+	if err != nil {
+		return "", err
+	}
+	return boundedPrewarmKey(key + string(kind))
+}
+
 type PrewarmValueStatus string
 
 const (
@@ -120,8 +138,12 @@ type prewarmReferencedValueError struct {
 func (e *prewarmReferencedValueError) Error() string { return e.err.Error() }
 func (e *prewarmReferencedValueError) Unwrap() error { return e.err }
 
+func prewarmMovingSelection() prewarmReadSelection {
+	return prewarmReadSelection{currentStats: true, todayHour: true}
+}
+
 func prewarmSelectionForWindow(class PrewarmWindowClass) (prewarmReadSelection, error) {
-	selection := prewarmReadSelection{currentStats: true, todayHour: true}
+	selection := prewarmMovingSelection()
 	switch class {
 	case PrewarmWindowToday:
 	case PrewarmWindow7d:
@@ -224,12 +246,22 @@ func (c *PrewarmCache) read(
 	identity PrewarmCacheIdentity,
 	selection prewarmReadSelection,
 ) (result *PrewarmCacheResult, found bool, err error) {
-	manifestKey, err := prewarmManifestKeyForIdentity(c.options.Namespace, prewarmCacheSchemaVersion, identity)
+	kind := fullManifest
+	manifestKey, err := kind.key(c.options.Namespace, identity)
 	if err != nil {
 		return nil, false, err
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, c.options.ReadTimeout)
 	encodedManifest, err := c.store.Get(commandCtx, manifestKey)
+	// Only a genuine key miss may use the fallback. Share the first GET's
+	// deadline and never mask an invalid full generation or a Redis failure.
+	if errors.Is(err, readcache.ErrMiss) && selection == prewarmMovingSelection() {
+		kind = todayManifest
+		manifestKey, err = kind.key(c.options.Namespace, identity)
+		if err == nil {
+			encodedManifest, err = c.store.Get(commandCtx, manifestKey)
+		}
+	}
 	cancel()
 	if errors.Is(err, readcache.ErrMiss) {
 		return nil, false, nil
@@ -242,7 +274,7 @@ func (c *PrewarmCache) read(
 		return nil, false, fmt.Errorf("%w: decode team usage prewarm manifest: %w", errPrewarmCacheInvalid, err)
 	}
 	now := c.now()
-	if err := validatePrewarmManifest(c.options.Namespace, identity, manifest, now, false); err != nil {
+	if err := kind.validate(c.options.Namespace, identity, manifest, now, false); err != nil {
 		return nil, false, fmt.Errorf("%w: validate team usage prewarm manifest: %w", errPrewarmCacheInvalid, err)
 	}
 
@@ -359,6 +391,15 @@ func (c *PrewarmCache) PublishManifest(
 	leaseKey, token string,
 	manifest PrewarmManifest,
 ) (published bool, err error) {
+	return c.publishManifest(ctx, leaseKey, token, manifest, fullManifest)
+}
+
+func (c *PrewarmCache) publishManifest(
+	ctx context.Context,
+	leaseKey, token string,
+	manifest PrewarmManifest,
+	kind prewarmManifestKind,
+) (published bool, err error) {
 	if err := validatePrewarmLeaseInput(leaseKey, token, manifestTTL); err != nil {
 		return false, err
 	}
@@ -367,33 +408,38 @@ func (c *PrewarmCache) PublishManifest(
 		Timezone: manifest.Timezone, AnchorDate: manifest.AnchorDate,
 	}
 	now := c.now()
-	if err := validatePrewarmManifest(c.options.Namespace, identity, manifest, now, true); err != nil {
+	if err := kind.validate(c.options.Namespace, identity, manifest, now, true); err != nil {
 		return false, fmt.Errorf("validate team usage prewarm manifest: %w", err)
 	}
-	if err := validatePrewarmPublicationWindow(now, c.options.WriteTimeout, manifest); err != nil {
+	if _, err := kind.publicationTTL(now, c.options.WriteTimeout, manifest); err != nil {
 		return false, err
 	}
 	encoded, err := encodePrewarmJSON(manifest, prewarmManifestMaxBytes)
 	if err != nil {
 		return false, fmt.Errorf("encode team usage prewarm manifest: %w", err)
 	}
-	_, _, statuses, complete, err := c.readReferencedValues(ctx, manifest, now, prewarmAllReferencesSelection(), false)
+	selection := prewarmAllReferencesSelection()
+	if kind == todayManifest {
+		selection = prewarmMovingSelection()
+	}
+	_, _, statuses, complete, err := c.readReferencedValues(ctx, manifest, now, selection, false)
 	if err != nil {
 		return false, fmt.Errorf("validate team usage prewarm values before publication: %w", err)
 	} else if !complete {
-		missing := prewarmUnavailableReferenceIndexes(statuses, prewarmAllReferencesSelection())
+		missing := prewarmUnavailableReferenceIndexes(statuses, selection)
 		missingErr := &prewarmReferencedValueError{indexes: missing, err: readcache.ErrMiss}
 		return false, fmt.Errorf("validate team usage prewarm values before publication: %w", missingErr)
 	}
-	key, err := prewarmManifestKeyForIdentity(c.options.Namespace, prewarmCacheSchemaVersion, identity)
+	key, err := kind.key(c.options.Namespace, identity)
 	if err != nil {
 		return false, err
 	}
-	if err := validatePrewarmPublicationWindow(c.now(), c.options.WriteTimeout, manifest); err != nil {
+	ttl, err := kind.publicationTTL(c.now(), c.options.WriteTimeout, manifest)
+	if err != nil {
 		return false, err
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, c.options.WriteTimeout)
-	published, err = c.store.SetIfLeaseOwned(commandCtx, leaseKey, token, key, encoded, manifestTTL)
+	published, err = c.store.SetIfLeaseOwned(commandCtx, leaseKey, token, key, encoded, ttl)
 	cancel()
 	if err != nil {
 		return false, fmt.Errorf("publish team usage prewarm manifest: %w", err)
@@ -575,7 +621,7 @@ func (c *PrewarmCache) readReferencedValues(
 	return current, result, statuses, complete, nil
 }
 
-func validatePrewarmManifest(
+func (kind prewarmManifestKind) validate(
 	namespace string,
 	identity PrewarmCacheIdentity,
 	manifest PrewarmManifest,
@@ -608,6 +654,12 @@ func validatePrewarmManifest(
 	}
 	totalBytes := 0
 	for _, item := range segmentRefs {
+		if kind == todayManifest && item.class != SegmentTodayHour {
+			if item.ref != (PrewarmValueReference{}) {
+				return fmt.Errorf("today manifest cannot contain %s", item.class)
+			}
+			continue
+		}
 		if err := validatePrewarmSegmentReferenceMetadata(namespace, identity, item.class, item.ref, now, requireHardValid); err != nil {
 			return fmt.Errorf("%s reference: %w", item.class, err)
 		}
@@ -624,17 +676,23 @@ func validatePrewarmManifest(
 	return nil
 }
 
-func validatePrewarmPublicationWindow(now time.Time, commandMargin time.Duration, manifest PrewarmManifest) error {
+func (kind prewarmManifestKind) publicationTTL(now time.Time, commandMargin time.Duration, manifest PrewarmManifest) (time.Duration, error) {
 	earliestHardExpiry := manifest.CurrentStats.HardExpiresAt
 	for _, ref := range [...]PrewarmValueReference{manifest.History29d, manifest.History6d, manifest.TodayHour} {
-		if ref.HardExpiresAt.Before(earliestHardExpiry) {
+		if !ref.HardExpiresAt.IsZero() && ref.HardExpiresAt.Before(earliestHardExpiry) {
 			earliestHardExpiry = ref.HardExpiresAt
 		}
 	}
-	if !now.Add(manifestTTL + commandMargin).Before(earliestHardExpiry) {
-		return fmt.Errorf("team usage prewarm manifest TTL plus command margin would reach earliest hard expiry")
+	// Slow historical calls can consume over a minute of the moving
+	// values' four-minute lifetime. Only the fallback may use a shorter TTL.
+	ttl := manifestTTL
+	if kind == todayManifest {
+		ttl = min(ttl, earliestHardExpiry.Sub(now)-commandMargin-time.Millisecond)
 	}
-	return nil
+	if ttl < time.Millisecond || !now.Add(ttl+commandMargin).Before(earliestHardExpiry) {
+		return 0, errPrewarmPublicationWindow
+	}
+	return ttl, nil
 }
 
 func validatePrewarmCurrentReference(

@@ -37,6 +37,7 @@ type Query struct {
 	MemberUserIDs               []int
 	MemberEmails                []string
 	MemberExternalIDs           []string
+	MemberDepartmentIDs         []string // Direct memberships, falling back to the primary department.
 	RepresentativeDepartmentIDs []string
 	IncludeMemberships          bool
 	AllUsers                    bool
@@ -44,6 +45,7 @@ type Query struct {
 	UserEmails                  []string
 	KnownUsers                  []User
 	MatchUsersForMembers        bool
+	PersonalUsersOnly           bool // Exclude SSO-only and team-account identities.
 }
 
 type Department struct {

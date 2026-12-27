@@ -147,7 +147,9 @@ Query: `provider_id` (required). Returns `{group_id, as_of, accounts[]}` with
 the privacy-safe account projection, its `proxy` object when one is bound, and
 the account's configured `concurrency` together with upstream's live
 `current_concurrency`. This layer loads on demand when a row expands and is never
-cache-warmed with the group table.
+cache-warmed with the group table. A missing or null concurrency field
+is returned as null and displayed as unknown. Only an explicit zero denotes
+zero. A verified update also preserves a missing current count as null.
 
 ### `GET /admin/ops-monitoring/accounts/concurrency`
 

@@ -119,38 +119,56 @@ func (s *Service) loadTeamUsageScopeOrigin(
 		return nil, err
 	}
 	relayUserIDs = sortedUniqueInt64s(relayUserIDs)
-	statsByRelayUserID, err := s.loadTeamUsageStats(ctx, summaryProvider, relayUserIDs, nil, relay.TeamUsageSummaryParams{
-		StartDate: strings.TrimSpace(params.StartDate), EndDate: strings.TrimSpace(params.EndDate),
-		Granularity: strings.TrimSpace(params.Granularity), Timezone: strings.TrimSpace(params.Timezone),
-	})
-	if err != nil {
-		return nil, err
-	}
 	origin := &teamUsageScopeOrigin{
-		RelayUserIDs: relayUserIDs, StatsByRelayUserID: statsByRelayUserID,
-		PointsByUser: make(map[int64][]relay.UsageTrendPoint, len(relayUserIDs)), subjects: subjects,
+		RelayUserIDs: relayUserIDs, subjects: subjects,
+		StatsByRelayUserID: make(map[int64]relay.TeamUserUsageStats, len(relayUserIDs)),
+		PointsByUser:       make(map[int64][]relay.UsageTrendPoint, len(relayUserIDs)),
 	}
 	if len(relayUserIDs) == 0 {
 		return origin, nil
 	}
 
-	trendCtx := ctx
-	var cancel context.CancelFunc
-	if s.teamOverviewTrendTimeout > 0 {
-		trendCtx, cancel = context.WithTimeout(ctx, s.teamOverviewTrendTimeout)
-	}
-	if cancel != nil {
-		defer cancel()
-	}
-	loadedPoints, err := trendProvider.GetUsageTrendForUsers(trendCtx, relayUserIDs, relay.TeamMemberTrendParams{
+	// Both calls use the same already-authorized IDs. A slow stats batch
+	// must not consume the time reserved for the independent range trend.
+	window := relay.TeamMemberTrendParams{
 		StartDate: strings.TrimSpace(params.StartDate), EndDate: strings.TrimSpace(params.EndDate),
 		Granularity: strings.TrimSpace(params.Granularity), Timezone: strings.TrimSpace(params.Timezone),
+	}
+	trendCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var loadedPoints map[int64][]relay.UsageTrendPoint
+	var trendErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		readCtx := trendCtx
+		if s.teamOverviewTrendTimeout > 0 {
+			var stop context.CancelFunc
+			readCtx, stop = context.WithTimeout(trendCtx, s.teamOverviewTrendTimeout)
+			defer stop()
+		}
+		loadedPoints, trendErr = trendProvider.GetUsageTrendForUsers(readCtx, relayUserIDs, window)
+	}()
+
+	origin.StatsByRelayUserID, err = s.loadTeamUsageStats(ctx, summaryProvider, relayUserIDs, nil, relay.TeamUsageSummaryParams{
+		StartDate: window.StartDate, EndDate: window.EndDate,
+		Granularity: window.Granularity, Timezone: window.Timezone,
 	})
 	if err != nil {
-		if isHardOverviewTrendError(err) {
-			return nil, fmt.Errorf("get usage trend for team scope origin: %w", err)
-		}
-		origin.sourceErr = err
+		cancel()
+	}
+	<-done
+	if isHardOverviewTrendError(trendErr) {
+		return nil, fmt.Errorf("get usage trend for team scope origin: %w", trendErr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if trendErr != nil {
+		origin.sourceErr = trendErr
 		for _, relayUserID := range relayUserIDs {
 			origin.PointsByUser[relayUserID] = []relay.UsageTrendPoint{}
 		}

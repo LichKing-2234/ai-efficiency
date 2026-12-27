@@ -450,6 +450,10 @@ func main() {
 	if err != nil {
 		logger.Fatal("initialize Ops Monitoring cache", zap.Error(err))
 	}
+	relayPlanningCache, err := relayplanning.NewCache(redisStore, relayplanning.CacheOptions{Namespace: cfg.Redis.Namespace})
+	if err != nil {
+		logger.Fatal("initialize Relay Planning cache", zap.Error(err))
+	}
 	teamUsageSnapshotCache, err := teamusage.NewSnapshotCache(
 		redisStore,
 		teamusage.SnapshotCacheOptions{
@@ -728,6 +732,7 @@ func main() {
 			AttributionReadinessAvailable:    cfg.Attribution.ReadinessAvailable,
 			GuidesConfig:                     cfg.Guides,
 			OpsMonitoringCache:               opsMonitoringCache,
+			RelayPlanningCache:               relayPlanningCache,
 			OwnerAccounts:                    ownerAccountService,
 			OwnerAccountImpersonationEnabled: cfg.Relay.OwnerAccountImpersonationEnabled,
 			AccountQuota:                     accountQuotaService,

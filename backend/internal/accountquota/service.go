@@ -424,6 +424,15 @@ func projectAccount(account relay.OwnerAccount) AccountQuotaAccount {
 	return projected
 }
 
+// Count only verified, unexpired credits. Missing expiry details cannot
+// establish that an account has no remaining credits.
+func displayResetCredits(credits *relay.OwnerAccountResetCredits) *ResetCredits {
+	if credits == nil || (credits.IncompleteExpiry && credits.Available == 0) {
+		return nil
+	}
+	return &ResetCredits{Available: credits.Available, ExpiresAt: formatExpiries(credits.ExpiresAt)}
+}
+
 func snapshotFromAccount(account relay.OwnerAccount) *Snapshot {
 	snapshot := &Snapshot{UsageUpdatedAt: account.UsageUpdatedAt, ObservedAt: account.UsageUpdatedAt}
 	if account.Credits != nil {
@@ -437,12 +446,7 @@ func snapshotFromAccount(account relay.OwnerAccount) *Snapshot {
 			snapshot.ObservedAt = &observed
 		}
 	}
-	if account.ResetCredits != nil {
-		snapshot.ResetCredits = &ResetCredits{
-			Available: account.ResetCredits.Available,
-			ExpiresAt: formatExpiries(account.ResetCredits.ExpiresAt),
-		}
-	}
+	snapshot.ResetCredits = displayResetCredits(account.ResetCredits)
 	if snapshot.Credits == nil && snapshot.ResetCredits == nil && snapshot.UsageUpdatedAt == nil {
 		return nil
 	}

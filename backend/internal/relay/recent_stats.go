@@ -59,7 +59,7 @@ func (s *sub2apiRelay) ReadUserRecentStats(ctx context.Context, login, password 
 	if relayUserID <= 0 || asOf.IsZero() {
 		return nil, ErrRecentUsageIncomplete
 	}
-	token, user, err := s.loginSessionToken(ctx, login, password)
+	token, user, err := s.usageLogin(ctx, login, password)
 	if err != nil {
 		return nil, fmt.Errorf("relay: login for recent usage: %w", err)
 	}

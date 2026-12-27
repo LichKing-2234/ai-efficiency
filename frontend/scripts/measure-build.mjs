@@ -150,14 +150,20 @@ assert(chartRuntimeFiles.size > 0, 'at least one emitted Chart.js/vue-chartjs ru
 const indexHtml = await readEmittedFile('index.html')
 assert(!indexHtml.toString('utf8').includes('/vite.svg'), 'emitted index.html must not contain /vite.svg')
 
-// ElMessageBox/ElMessage are imported as JS helpers, so their Element Plus
-// styles are not pulled in by the template resolver. Guard the explicit import.
-const emittedCss = new Set(Object.values(manifest).flatMap((chunk) => chunk.css ?? []))
-const cssSources = await Promise.all([...emittedCss].map((file) => readEmittedFile(file)))
-assert(
-  cssSources.some((css) => css.toString('utf8').includes('.el-overlay-message-box')),
-  'message-box styles must be bundled for ElMessageBox confirms',
-)
+// A direct visit cannot depend on CSS loaded by a different lazy page.
+// Imperative Element Plus helpers are invisible to the template resolver.
+for (const source of [
+  'src/views/admin/RelayPlanningView.vue',
+  'src/views/admin/TeamAccountsView.vue',
+  'src/components/team-accounts/TeamAccountSection.vue',
+]) {
+  const closure = staticClosure([app.key, manifestEntryForSource(source).key])
+  const styles = [...filesForClosure(closure)].filter((file) => file.endsWith('.css'))
+  const css = (await Promise.all(styles.map((file) => readEmittedFile(file)))).join('\n')
+  assert(css.includes('.el-overlay-message-box') && css.includes('.el-message-box{'),
+    `${source} must load ElMessageBox styles on direct entry`)
+  assert(css.includes('.el-message{'), `${source} must load ElMessage styles on direct entry`)
+}
 
 const initialShellRow = await measure('Initial shell', filesForClosure(entryClosure, true))
 const defaultUsageRow = await measure('Default English `/usage`', filesForClosure(usageClosure, true))

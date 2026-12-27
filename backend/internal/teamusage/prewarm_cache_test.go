@@ -385,7 +385,7 @@ func TestPrewarmCacheGenerationLimitCountsTrendSegmentsOnly(t *testing.T) {
 	manifest.History6d.SerializedBytes = prewarmSegmentMaxBytes - 2
 	manifest.TodayHour.SerializedBytes = 1
 
-	if err := validatePrewarmManifest("test", identity, manifest, generatedAt, false); err != nil {
+	if err := fullManifest.validate("test", identity, manifest, generatedAt, false); err != nil {
 		t.Fatalf("validatePrewarmManifest(trend below 16MiB) error = %v", err)
 	}
 }
@@ -1265,6 +1265,43 @@ func testPrewarmSegment(t *testing.T, identity PrewarmCacheIdentity, generatedAt
 		Timezone: identity.Timezone, AnchorDate: identity.AnchorDate, Class: class, Coverage: coverage,
 		Points:        []relay.ProviderWideTrendPoint{{UserID: 101, Date: label, ActualCost: 0.5, TotalTokens: &tokens}},
 		ResponseBytes: 128, PointCount: 1, UniqueUserCount: 1, Complete: true,
+	}
+}
+
+func TestPrewarmTodayFallbackNeverMasksOrReplacesFullManifest(t *testing.T) {
+	now := testPrewarmGeneratedAt()
+	cache, server := newRedisPrewarmCache(t, func() time.Time { return now })
+	id := testPrewarmIdentity()
+	provider := newRefresherTestProvider([]int64{101})
+	provider.failHistory = true
+	worker := mustRefresher(t, staticRefresherBindingResolver{binding: refresherBinding(provider)}, cache,
+		refresherTestOptions([]string{id.Timezone}, cache.now, "today-only"))
+	if err := worker.Refresh(t.Context()); err == nil {
+		t.Fatal("expected synthetic history error")
+	}
+	todayKey, _ := todayManifest.key("test", id)
+	fullKey, _ := fullManifest.key("test", id)
+	today, err := server.Get(todayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A recovered (or older) worker writes the regular v3 key.
+	full := seedRefresherManifest(t, cache, id, now, "recovered")
+	if result, found, err := cache.ReadWindow(t.Context(), id, PrewarmWindowToday); err != nil || !found || result.Manifest != full {
+		t.Fatalf("full manifest must take priority: %+v/%v", result, err)
+	}
+	raw, err := server.Get(fullKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Set(fullKey, today)
+	if _, _, err := cache.ReadWindow(t.Context(), id, PrewarmWindowToday); !errors.Is(err, errPrewarmCacheInvalid) {
+		t.Fatalf("today-only bytes on the full key must be invalid, not bypassed: %v", err)
+	}
+	server.Del(fullKey)
+	server.Set(todayKey, raw)
+	if _, _, err := cache.ReadWindow(t.Context(), id, PrewarmWindowToday); !errors.Is(err, errPrewarmCacheInvalid) {
+		t.Fatalf("fallback cannot contain history: %v", err)
 	}
 }
 

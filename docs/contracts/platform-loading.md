@@ -70,8 +70,14 @@ usage (`/user/usage/group-pool-usage`) have a shared auxiliary read model
 (`personal_group_quotas`, `personal_group_pool_usage`) keyed by provider and
 configuration version, actor, relay user, binding version, and (for quotas) the
 requested window. Entries are fresh for 60 seconds and servable as stale for 15
-minutes, refresh single-flight with stale-if-error, and never cache an origin
-failure as a value. Pool usage is current state, so its key omits the window.
+minutes after the fresh window. All-time stats are fresh for five minutes and
+eligible for fallback for another hour. These reads collapse identical
+in-flight loads within a process and never cache an origin failure as a
+value. Pool usage and all-time stats are current state, so their keys omit
+the window. Both continue across browser date changes when still pending.
+The dashboard cache validates the range trend and models independently of
+the optional all-time stats. A missing or failed section cannot replace a
+complete generation.
 
 Recent stats (`/user/usage/recent-stats`) use a separate fresh-only
 `personal_recent_stats` cache for 30 seconds from completion, keyed by the
@@ -171,11 +177,37 @@ deadline, two seconds by default. The response always reports each check:
 Redis is non-critical because normal cache-backed reads have authoritative
 fallbacks. The optional Team Usage worker is not a readiness dependency.
 
+## Team Overview cold reads
+
+On a prewarm miss, the shared authorized Relay fallback starts the batch
+statistics and range trend reads concurrently. It retains the trend limit
+of 10 seconds. The shared origin has a 16-second refresh deadline and the
+outer snapshot 29 seconds, allowing time for mapping, prewarm lookup and
+Redis operations within the default 35-second HTTP request. A caller can
+cancel its wait independently. The authorized roster and source keys
+remain unchanged.
+
+A transient trend error does not replace a good summary, member,
+organization or trend snapshot with missing totals. When there is no usable
+same-scope, same-window snapshot, available partial data can be returned
+without caching it as a successful refresh. A retry can recover immediately.
+
 ## Frontend Loading
 
 API calls remain in `frontend/src/api`; stores and domain composables own shared
 request state, deduplication, and freshness. Views compose those owners and keep
 independent data branches independent.
+
+Relay Planning opens renewal review immediately and cancels superseded
+preview reads. First previews can share concurrent reads per provider and
+reuse tree facts with a known cache age of at most 15 seconds. `observed_at`
+reports the older observation. Explicit live reads, confirmation, post-write
+reconciliation and subscription repair bypass that reuse. Groups,
+relationships and required repair account bindings load independently.
+The relationship directory reads page one, then at most two pages at once
+in order. Invalid pages, duplicate identities and inconsistent pagination
+metadata fail the whole read. Callers must never infer missing subscriptions
+from a failed directory read.
 
 Page loading follows these rules:
 
@@ -186,8 +218,25 @@ Page loading follows these rules:
   loading, success, empty, stale, and error states.
 - Each replaceable request branch has cancellation or a generation guard so an
   older response cannot overwrite a newer range, filter, route, or subject.
+- Pool Overview starts pool discovery only when opened and does not wait
+  for representative discovery. Ranking and full-pool trend reads can
+  finish independently. Member trends load on selection, initially for
+  up to three people. Switching between Token and cost uses
+  the same series. Retry keeps successful series. Pool and date changes
+  cancel previous requests. A scope rejection removes the entire result.
+- The backend coalesces concurrent pool lookups. It caches successful
+  measurements for one minute by provider/version, group, date window,
+  granularity, timezone and subject. The cache does not grant access.
+  It limits simultaneous origin measurement requests to six per process.
+- Department Management waits for role discovery before requesting
+  representative data. The overview and organization account section use
+  the same scope. A manager opening the team route directly reuses the
+  visibility check's list on that entry only. See the [session and account
+  refresh rules](team-accounts.md#session-changes-in-the-usage-center).
+  Concurrent cold reads of the same Relay directory
+  share a bounded fetch. A canceled caller can stop waiting independently.
 - The personal usage dashboard imports only the organization account list for
-  the team tab visibility check. Team account actions, including Relay name
+  the team account visibility check. Team account actions, including Relay name
   sync, load with the account UI.
 - Chart and other heavy modules load behind async boundaries when their data is
   usable. Hidden Settings sections and unopened queues do not issue requests.
@@ -234,12 +283,23 @@ Each request accepts a bounded valid `X-Request-ID` or generates one, returns it
 to the caller, and propagates it to instrumented dependency requests. Request
 telemetry records normalized route, method, status class, duration, response
 bytes, in-flight work, and release. Dependency telemetry records bounded
-dependency/operation, method, status/error class, duration, and release.
+dependency/operation, method, status/error class, duration, and release. Relay
+dashboards used by Planning also log an allowlisted route name. The operation
+label, metric dimensions, and privacy boundary apply as before.
 
 Metrics separately expose database-pool, Redis-pool, application-cache, request,
 dependency, and browser behavior. Cache metrics use a stable cache name and a
 closed outcome vocabulary. Browser telemetry accepts only bounded LCP, INP,
-CLS, and TTFB samples with normalized route and navigation type.
+CLS, and TTFB samples with normalized route and navigation type. A sampled
+page starts with its current access token and only adopts rotations it
+observes within that login. It skips samples within 15 seconds of expiry
+or later, and stops reporting on logout, a different login, an unobserved
+token change, or unavailable browser storage. Optional samples never
+trigger a refresh or retry. The backend remains the authorization boundary.
+
+Relay repair, recovery, renewal and account adoption confirmations may
+refresh credentials before dispatch. They never replay a write after HTTP
+401. An ambiguous response prompts reconciliation without a second write.
 
 Metric labels and structured events exclude request IDs as labels, raw paths or
 queries, request/response bodies, SQL parameters, user identity, email, cache
