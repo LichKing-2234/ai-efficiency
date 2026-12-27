@@ -28,9 +28,23 @@ the legacy `v*-cli.*` shape. It validates backend, frontend embedding, and
 deploy assets; publishes the multi-architecture platform image and backend
 bundle; and owns the repository-level latest release under normal operation.
 
-Platform manual dispatch may create the requested platform tag when it does not
-exist, then builds from that exact tag. Platform artifacts do not contain the
-CLI.
+Platform releases start at the current tip of `origin/main`. Before tagging,
+verify the merged PR, the four successful CI jobs for the main push, and the
+deployed commit's ancestry for the target. If the live history diverges,
+reconcile it through a PR that preserves the original production commit.
+
+The [platform workflow](../../.github/workflows/release.yml) checks the event
+commit and checkout against the remote main tip. A pushed tag must resolve to
+that commit. Manual dispatch runs from `main` and may create a missing tag at
+the verified commit after validation. It cannot move an existing tag or
+recreate one observed at preparation and deleted during validation.
+
+All validation and publication jobs check out the same commit SHA. The
+[source check](../../deploy/platform-release-source.sh) reads main and the
+tag again before tagging and before each image or binary publication step.
+If main has advanced, verify its new tip and use a fresh tag. Do not rerun
+release workflows from older branches or tags. Platform artifacts exclude
+the CLI.
 
 ## CLI Release
 
