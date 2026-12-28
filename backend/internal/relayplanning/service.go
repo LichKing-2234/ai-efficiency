@@ -344,32 +344,33 @@ func (assignment Assignment) MarshalJSON() ([]byte, error) {
 }
 
 type Plan struct {
-	DepartmentChange          *DepartmentChange     `json:"department_change,omitempty"`
-	RepairItems               []MappingRepairItem   `json:"repair_items,omitempty"`
-	ProviderID                int                   `json:"provider_id"`
-	DepartmentID              string                `json:"department_id"`
-	DepartmentName            string                `json:"department_name"`
-	Platform                  string                `json:"platform"`
-	TemplateGroupID           int64                 `json:"template_group_id"`
-	TemplateGroupName         string                `json:"template_group_name"`
-	SourceGroupID             int64                 `json:"source_group_id"`
-	SourceGroupName           string                `json:"source_group_name"`
-	WeeklyCostTarget          float64               `json:"weekly_cost_target"`
-	RecommendedCount          int                   `json:"recommended_group_count"`
-	GroupCount                int                   `json:"group_count"`
-	Candidates                []Candidate           `json:"candidates"`
-	Assignments               []Assignment          `json:"assignments"`
-	TemplateAccounts          []TargetAccount       `json:"template_accounts"`
-	UnmanagedMembers          []UnmanagedMember     `json:"unmanaged_members,omitempty"`
-	TargetSummaries           []TargetChangeSummary `json:"target_summaries"`
-	Warnings                  []string              `json:"warnings,omitempty"`
-	GeneratedAt               time.Time             `json:"generated_at"`
-	MappingID                 int                   `json:"mapping_id,omitempty"`
-	RelationshipFingerprint   string                `json:"relationship_fingerprint"`
-	EffectsFingerprint        string                `json:"effects_fingerprint"`
-	AccountsReviewed          bool                  `json:"accounts_reviewed"`
-	AccountPoolBlockers       []AccountPoolBlocker  `json:"account_pool_blockers,omitempty"`
-	GlobalRankOmitted         bool                  `json:"global_rank_omitted,omitempty"`
+	RepresentativeRename      *representativeRenameTarget `json:"representative_rename,omitempty"`
+	DepartmentChange          *DepartmentChange           `json:"department_change,omitempty"`
+	RepairItems               []MappingRepairItem         `json:"repair_items,omitempty"`
+	ProviderID                int                         `json:"provider_id"`
+	DepartmentID              string                      `json:"department_id"`
+	DepartmentName            string                      `json:"department_name"`
+	Platform                  string                      `json:"platform"`
+	TemplateGroupID           int64                       `json:"template_group_id"`
+	TemplateGroupName         string                      `json:"template_group_name"`
+	SourceGroupID             int64                       `json:"source_group_id"`
+	SourceGroupName           string                      `json:"source_group_name"`
+	WeeklyCostTarget          float64                     `json:"weekly_cost_target"`
+	RecommendedCount          int                         `json:"recommended_group_count"`
+	GroupCount                int                         `json:"group_count"`
+	Candidates                []Candidate                 `json:"candidates"`
+	Assignments               []Assignment                `json:"assignments"`
+	TemplateAccounts          []TargetAccount             `json:"template_accounts"`
+	UnmanagedMembers          []UnmanagedMember           `json:"unmanaged_members,omitempty"`
+	TargetSummaries           []TargetChangeSummary       `json:"target_summaries"`
+	Warnings                  []string                    `json:"warnings,omitempty"`
+	GeneratedAt               time.Time                   `json:"generated_at"`
+	MappingID                 int                         `json:"mapping_id,omitempty"`
+	RelationshipFingerprint   string                      `json:"relationship_fingerprint"`
+	EffectsFingerprint        string                      `json:"effects_fingerprint"`
+	AccountsReviewed          bool                        `json:"accounts_reviewed"`
+	AccountPoolBlockers       []AccountPoolBlocker        `json:"account_pool_blockers,omitempty"`
+	GlobalRankOmitted         bool                        `json:"global_rank_omitted,omitempty"`
 	relationshipSnapshot      relationshipSnapshot
 	executionBlockers         []replanRosterBlocker
 	unavailableTargetGroupIDs []int64

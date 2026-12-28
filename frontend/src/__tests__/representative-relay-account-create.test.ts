@@ -1,20 +1,26 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
+  confirmRepresentativeRelayRename,
   createRepresentativeRelayAccount,
   createRepresentativeRelayAccounts,
+  getRepresentativeRelayPlan,
   getRepresentativeRelayPool,
   listRepresentativeRelayGroups,
+  previewRepresentativeRelayRename,
 } from '@/api/representativeRelayAccounts'
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
 
 vi.mock('@/api/representativeRelayAccounts', () => ({
+  confirmRepresentativeRelayRename: vi.fn(),
   createRepresentativeRelayAccount: vi.fn(),
   createRepresentativeRelayAccounts: vi.fn(),
+  getRepresentativeRelayPlan: vi.fn(),
   getRepresentativeRelayPool: vi.fn(),
   getRepresentativeRelayAccountDetail: vi.fn(),
   listRepresentativeRelayGroups: vi.fn(),
+  previewRepresentativeRelayRename: vi.fn(),
   saveRepresentativeRelayDraft: vi.fn(),
 }))
 
@@ -25,7 +31,8 @@ const pool = {
   group_name: 'Group Alpha', revision: '2026-12-23T00:00:00Z', editable: true,
   create_api_key_account: true, accounts: [],
 }
-const mountView = () => mount(RepresentativeRelayAccountsView, {
+const mountView = (planning = false) => mount(RepresentativeRelayAccountsView, {
+  props: { planning },
   global: {
     stubs: {
       AppLayout: { template: '<main><slot /></main>' },
@@ -34,6 +41,77 @@ const mountView = () => mount(RepresentativeRelayAccountsView, {
       teleport: true,
     },
   },
+})
+
+it('reviews a rename before confirming it for the selected group', async () => {
+  const renamed = 'Reviewed Group Alpha'
+  const review = { group_id: group.group_id, current_name: pool.group_name, new_name: renamed, fingerprint: 'reviewed-group-name' }
+  vi.mocked(getRepresentativeRelayPlan)
+    .mockResolvedValueOnce({ ...pool, planned_members: [{ user_id: 12, username: 'fixture-member' }], rename_available: true })
+    .mockResolvedValue({ ...pool, group_name: renamed, planned_members: [{ user_id: 12, username: 'fixture-member' }], rename_available: true })
+  vi.mocked(previewRepresentativeRelayRename).mockResolvedValue(review)
+
+  const view = mountView(true)
+  try {
+    await flushPromises()
+    expect(view.text()).toContain('Members in the saved plan')
+    expect(view.text()).toContain('fixture-member')
+    expect(view.text()).not.toContain('Create API key account')
+    await view.findAll('button').find((button) => button.text() === 'Rename this group')!.trigger('click')
+    await view.get('input[aria-label="New name"]').setValue(renamed)
+    await view.findAll('button').find((button) => button.text() === 'Review name change')!.trigger('click')
+    await flushPromises()
+    expect(previewRepresentativeRelayRename).toHaveBeenCalledExactlyOnceWith(group, renamed)
+    expect(confirmRepresentativeRelayRename).not.toHaveBeenCalled()
+    await view.findAll('button').find((button) => button.text() === 'Confirm rename')!.trigger('click')
+    await flushPromises()
+    expect(confirmRepresentativeRelayRename).toHaveBeenCalledExactlyOnceWith(group, review, expect.any(String))
+    expect(getRepresentativeRelayPlan).toHaveBeenCalledTimes(2)
+    expect(view.text()).toContain(renamed)
+  } finally {
+    view.unmount()
+  }
+})
+
+it('reloads the selected group when switching from its accounts page to its planning page', async () => {
+  vi.mocked(getRepresentativeRelayPool).mockResolvedValue(pool)
+  vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({
+    ...pool, planned_members: [{ user_id: 12, username: 'fixture-planned-member' }], rename_available: true,
+  })
+  const view = mountView()
+  try {
+    await flushPromises()
+    expect(getRepresentativeRelayPool).toHaveBeenCalledExactlyOnceWith(group)
+    await view.setProps({ planning: true })
+    await flushPromises()
+    expect(getRepresentativeRelayPlan).toHaveBeenCalledExactlyOnceWith(group)
+    expect(view.text()).toContain('fixture-planned-member')
+    expect(view.text()).toContain('Rename this group')
+    await view.setProps({ planning: false })
+    await flushPromises()
+    expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
+    expect(view.text()).not.toContain('fixture-planned-member')
+  } finally {
+    view.unmount()
+  }
+})
+
+it('keeps the pending group options when changing pages before selection', async () => {
+  let resolveGroups!: (groups: Array<typeof group>) => void
+  vi.mocked(listRepresentativeRelayGroups).mockReturnValueOnce(new Promise((resolve) => { resolveGroups = resolve }))
+  vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({ ...pool, planned_members: [], rename_available: true })
+  const view = mountView()
+  try {
+    await view.setProps({ planning: true })
+    resolveGroups([group])
+    await flushPromises()
+    expect(listRepresentativeRelayGroups).toHaveBeenCalledTimes(1)
+    expect(getRepresentativeRelayPool).not.toHaveBeenCalled()
+    expect(getRepresentativeRelayPlan).toHaveBeenCalledExactlyOnceWith(group)
+    expect(view.text()).toContain('Rename this group')
+  } finally {
+    view.unmount()
+  }
 })
 
 beforeEach(() => {

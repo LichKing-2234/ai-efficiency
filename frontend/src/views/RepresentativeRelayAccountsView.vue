@@ -6,21 +6,37 @@ import { usePageOwner } from '@/composables/usePageSession'
 import {
   createRepresentativeRelayAccount,
   createRepresentativeRelayAccounts,
+  confirmRepresentativeRelayRename,
+  getRepresentativeRelayPlan,
   getRepresentativeRelayPool,
   getRepresentativeRelayAccountDetail,
   listRepresentativeRelayGroups,
+  previewRepresentativeRelayRename,
   saveRepresentativeRelayDraft,
   type RepresentativeAccountCreateResult,
   type RepresentativeRelayGroup,
   type RepresentativeRelayAccountDetail,
   type RepresentativeRelayPool,
+  type RepresentativeRelayPlan,
+  type RepresentativeRenamePreview,
 } from '@/api/representativeRelayAccounts'
 import { useI18n } from '@/i18n'
 
+const props = defineProps<{ planning?: boolean }>()
 const { t, locale } = useI18n()
 const ownsPage = usePageOwner()
 const copy = computed(() => locale.value === 'zh-CN' ? {
   group: 'Relay 分组',
+  plannedMembers: '已保存的规划成员',
+  noPlannedMembers: '本组的规划暂未分配成员',
+  renameGroup: '修改本组名称',
+  newGroupName: '新名称',
+  currentGroupName: '现有名称',
+  reviewRename: '预览名称变更',
+  confirmRename: '确认改名',
+  renamed: '分组名称已更新',
+  renamePreviewFailed: '无法预览名称变更，请核对名称和分组状态。',
+  renameFailed: '未能确认改名结果，请刷新分组后核对。',
   noGroups: '当前没有获准管理的 Relay 分组',
   search: '搜索账号名称、ID 或类型',
   account: '账号',
@@ -58,6 +74,16 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   otherGroup: '其他获准分组',
 } : {
   group: 'Relay group',
+  plannedMembers: 'Members in the saved plan',
+  noPlannedMembers: 'The saved plan has no members assigned to this group.',
+  renameGroup: 'Rename this group',
+  newGroupName: 'New name',
+  currentGroupName: 'Current name',
+  reviewRename: 'Review name change',
+  confirmRename: 'Confirm rename',
+  renamed: 'Group name updated',
+  renamePreviewFailed: 'Could not review the name change. Check the name and group status.',
+  renameFailed: 'Could not confirm the rename. Refresh the group and check the result.',
   noGroups: 'You do not have any assigned Relay groups.',
   search: 'Search by account name, ID, or type',
   account: 'Account',
@@ -98,6 +124,13 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
 const groups = ref<RepresentativeRelayGroup[]>([])
 const groupKey = ref('')
 const pool = ref<RepresentativeRelayPool | null>(null)
+const plannedMembers = ref<RepresentativeRelayPlan['planned_members']>([])
+const renameAvailable = ref(false)
+const renameOpen = ref(false)
+const renameBusy = ref(false)
+const renameName = ref('')
+const renameError = ref('')
+const renameReview = ref<RepresentativeRenamePreview | null>(null)
 const search = ref('')
 const selected = ref<number[]>([])
 const loading = ref(true)
@@ -134,8 +167,12 @@ async function loadPool() {
   const target = group.value
   detailOpen.value = false
   directOpen.value = false
+  renameOpen.value = false
+  renameReview.value = null
   ++detailRequest
   pool.value = null
+  plannedMembers.value = []
+  renameAvailable.value = false
   selected.value = []
   error.value = ''
   if (!target) {
@@ -144,9 +181,13 @@ async function loadPool() {
   }
   loading.value = true
   try {
-    const next = await getRepresentativeRelayPool(target)
+    const planning = props.planning
+    const plan = planning ? await getRepresentativeRelayPlan(target) : null
+    const next = planning ? plan : await getRepresentativeRelayPool(target)
     if (!ownsRequest(captured)) return
     pool.value = next
+    plannedMembers.value = plan?.planned_members ?? []
+    renameAvailable.value = plan?.rename_available ?? false
     selected.value = next?.accounts.filter((account) => account.desired).map((account) => account.id) ?? []
   } catch {
     if (ownsRequest(captured)) error.value = copy.value.unavailable
@@ -155,7 +196,10 @@ async function loadPool() {
   }
 }
 
-watch(groupKey, () => {
+watch([groupKey, () => props.planning], ([nextGroup], [previousGroup]) => {
+  // Both routes share the same group options. Preserve the initial lookup
+  // if navigation occurs before there is a selected group.
+  if (!nextGroup && !previousGroup) return
   batchResults.value = []
   search.value = ''
   void loadPool()
@@ -205,6 +249,53 @@ async function refreshAfterWrite(captured: number, target: RepresentativeRelayGr
   const refreshRequest = request
   await refreshed
   return ownsRequest(refreshRequest) && groupKey.value === key
+}
+
+function openRename() {
+  if (!renameAvailable.value || !pool.value || !ownsPage()) return
+  renameName.value = pool.value.group_name
+  renameReview.value = null
+  renameError.value = ''
+  renameOpen.value = true
+}
+
+watch(renameName, () => { renameReview.value = null })
+
+async function reviewRename() {
+  const target = group.value
+  if (!target || renameBusy.value || !renameName.value.trim() || !ownsPage()) return
+  const captured = request
+  renameBusy.value = true
+  renameError.value = ''
+  renameReview.value = null
+  try {
+    const review = await previewRepresentativeRelayRename(target, renameName.value)
+    if (!ownsRequest(captured) || !renameOpen.value) return
+    if (review) renameReview.value = review
+    else renameError.value = copy.value.renamePreviewFailed
+  } catch {
+    if (ownsRequest(captured) && renameOpen.value) renameError.value = copy.value.renamePreviewFailed
+  } finally {
+    renameBusy.value = false
+  }
+}
+
+async function confirmRename() {
+  const target = group.value
+  const review = renameReview.value
+  if (!target || !review || review.group_id !== target.group_id ||
+      review.new_name !== renameName.value.trim() || renameBusy.value || !ownsPage()) return
+  const captured = request
+  renameBusy.value = true
+  renameReview.value = null
+  try {
+    await confirmRepresentativeRelayRename(target, review, crypto.randomUUID())
+    if (await refreshAfterWrite(captured, target) && pool.value) ElMessage.success(copy.value.renamed)
+  } catch {
+    if (await refreshAfterWrite(captured, target)) error.value = copy.value.renameFailed
+  } finally {
+    renameBusy.value = false
+  }
 }
 
 async function applyDirect() {
@@ -277,28 +368,38 @@ onUnmounted(() => {
 <template>
   <AppLayout>
     <section class="mx-auto max-w-5xl space-y-5" v-loading="loading">
-      <h1 class="text-2xl font-semibold text-slate-900">{{ t('nav.relayAccounts') }}</h1>
+      <h1 class="text-2xl font-semibold text-slate-900">{{ t(planning ? 'nav.relayPlanning' : 'nav.relayAccounts') }}</h1>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <el-button v-if="error && !groups.length" :disabled="loading" @click="loadGroups">{{ copy.refresh }}</el-button>
       <el-empty v-if="!loading && !error && !groups.length" :description="copy.noGroups" />
       <div v-if="groups.length" class="flex flex-wrap items-end gap-3">
         <label class="flex min-w-0 grow flex-col gap-1 text-sm sm:max-w-xl">
           {{ copy.group }}
-          <el-select v-model="groupKey" :aria-label="copy.group" :disabled="saving || directSaving" class="w-full">
+          <el-select v-model="groupKey" :aria-label="copy.group" :disabled="saving || directSaving || renameBusy" class="w-full">
             <el-option
               v-for="item in groups" :key="keyFor(item)" :value="keyFor(item)"
               :label="`${item.department_name} · ${item.provider_name} · ${item.platform} · #${item.group_id}`"
             />
           </el-select>
         </label>
-        <el-button :disabled="loading || saving || directSaving" @click="loadPool">{{ copy.refresh }}</el-button>
-        <el-button v-if="pool?.create_api_key_account" type="primary" @click="openDirect">{{ copy.create }}</el-button>
+        <el-button :disabled="loading || saving || directSaving || renameBusy" @click="loadPool">{{ copy.refresh }}</el-button>
+        <el-button v-if="planning && renameAvailable" :disabled="saving" @click="openRename">{{ copy.renameGroup }}</el-button>
+        <el-button v-if="!planning && pool?.create_api_key_account" type="primary" @click="openDirect">{{ copy.create }}</el-button>
       </div>
       <template v-if="pool">
         <div class="space-y-1">
           <h2 class="text-lg font-medium">{{ pool.group_name }}</h2>
           <p class="text-sm text-slate-600">{{ pool.editable ? copy.review : copy.locked }}</p>
         </div>
+        <section v-if="planning" class="space-y-2 rounded-lg border border-slate-200 px-4 py-3">
+          <h3 class="font-medium text-slate-900">{{ copy.plannedMembers }}</h3>
+          <p v-if="!plannedMembers.length" class="text-sm text-slate-500">{{ copy.noPlannedMembers }}</p>
+          <ul v-else class="grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
+            <li v-for="member in plannedMembers" :key="member.user_id">
+              {{ member.username }} <span class="text-slate-500">#{{ member.user_id }}</span>
+            </li>
+          </ul>
+        </section>
         <el-input v-model="search" :aria-label="copy.search" :placeholder="copy.search" clearable class="max-w-sm" />
         <el-checkbox-group v-model="selected" :disabled="saving || !pool.editable">
           <el-table :data="filtered" row-key="id" stripe>
@@ -334,6 +435,24 @@ onUnmounted(() => {
           </li>
         </ul>
       </section>
+      <el-dialog
+        v-if="planning" v-model="renameOpen" :title="copy.renameGroup" width="min(32rem, 92vw)"
+        :close-on-click-modal="!renameBusy" :close-on-press-escape="!renameBusy" :show-close="!renameBusy"
+      >
+        <label class="flex flex-col gap-2">
+          {{ copy.newGroupName }}
+          <el-input v-model="renameName" :aria-label="copy.newGroupName" :maxlength="100" :disabled="renameBusy" />
+        </label>
+        <el-alert v-if="renameError" class="mt-3" :title="renameError" type="error" :closable="false" />
+        <dl v-if="renameReview" class="mt-4 grid grid-cols-2 gap-2 text-sm">
+          <dt>{{ copy.currentGroupName }}</dt><dd class="break-words">{{ renameReview.current_name }}</dd>
+          <dt>{{ copy.newGroupName }}</dt><dd class="break-words">{{ renameReview.new_name }}</dd>
+        </dl>
+        <template #footer>
+          <el-button v-if="!renameReview" :loading="renameBusy" :disabled="!renameName.trim() || renameName.trim() === pool?.group_name" @click="reviewRename">{{ copy.reviewRename }}</el-button>
+          <el-button v-else type="primary" :loading="renameBusy" @click="confirmRename">{{ copy.confirmRename }}</el-button>
+        </template>
+      </el-dialog>
       <el-dialog
         v-model="directOpen" :title="copy.create" width="min(36rem, 92vw)"
         :close-on-click-modal="!directSaving" :close-on-press-escape="!directSaving" :show-close="!directSaving"
