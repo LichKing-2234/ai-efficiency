@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import { useMediaQuery } from '@/composables/useMediaQuery'
@@ -12,26 +12,29 @@ import {
   removeDirectoryOffboardingWhitelist,
   restoreDirectoryOffboardingCandidate,
 } from '@/api/directory'
+import { usePageOwner } from '@/composables/usePageSession'
 import { useI18n } from '@/i18n'
 import { directoryOffboardingMessages } from '@/locales/directoryOffboarding'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { useWorkItemsStore } from '@/stores/workItems'
 import type { DirectoryOffboardingCandidate, DirectoryOffboardingDisabledEntry, DirectoryOffboardingWhitelistEntry } from '@/types'
 import { authSourceLabel, offboardingReasonLabel, offboardingStatusLabel, offboardingTriggerLabel } from '@/utils/displayLabels'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { FULL_PAGE_SIZES, fullPageSize, positivePage } from '@/utils/pagination'
 
+const pageCurrent = usePageOwner()
 const route = useRoute()
 const router = useRouter()
 const { locale, t: baseT } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'directoryOffboarding.', directoryOffboardingMessages)
 const workItems = useWorkItemsStore()
 const candidates = ref<DirectoryOffboardingCandidate[]>([])
-const q = ref(typeof route.query.q === 'string' ? route.query.q : '')
-const page = ref(positivePage(route.query.page))
-const pageSize = ref(fullPageSize(route.query.page_size))
+const q = ref('')
+const page = ref(1)
+const pageSize = ref(20)
 const desktopPagination = useMediaQuery('(min-width: 768px)', true)
 const total = ref(0)
-const confirmations = ref<Record<number, string>>({})
+const confirmationEmail = ref('')
 const loading = ref(false)
 const disableDialogOpen = ref(false)
 const selectedCandidate = ref<DirectoryOffboardingCandidate | null>(null)
@@ -53,7 +56,7 @@ function tabFromQuery(value: unknown): OffboardingTab {
 const activeTab = ref<OffboardingTab>(tabFromQuery(route.query.tab))
 
 const whitelist = ref<DirectoryOffboardingWhitelistEntry[]>([])
-const whitelistQuery = ref(typeof route.query.q === 'string' ? route.query.q : '')
+const whitelistQuery = ref('')
 const whitelistPage = ref(1)
 const whitelistPageSize = ref(20)
 const whitelistTotal = ref(0)
@@ -70,7 +73,7 @@ const whitelistDialogError = ref('')
 const removingWhitelistUserID = ref<number | null>(null)
 
 const disabledUsers = ref<DirectoryOffboardingDisabledEntry[]>([])
-const disabledQuery = ref(typeof route.query.q === 'string' ? route.query.q : '')
+const disabledQuery = ref('')
 const disabledPage = ref(1)
 const disabledPageSize = ref(20)
 const disabledTotal = ref(0)
@@ -102,13 +105,24 @@ const disableConfirmationMatches = computed(() => (
   selectedCandidate.value ? confirmed(selectedCandidate.value) : false
 ))
 
-onMounted(() => {
-  if (activeTab.value === 'whitelist') void loadWhitelist()
-  else if (activeTab.value === 'disabled') void loadDisabled()
-  else void loadCandidates()
+// A page transition may keep the previous rows, but a new search has a
+// different set of people and must not offer actions on the old results.
+const searches = { candidates: '', whitelist: '', disabled: '' }
+let disposed = false
+onBeforeUnmount(() => {
+  disposed = true
+  requestGeneration++
+  whitelistGeneration++
+  disabledGeneration++
 })
 
 async function loadCandidates(allowPageClamp = true, pushHistory = false) {
+  if (disposed) return
+  if (searches.candidates !== q.value.trim()) {
+    searches.candidates = q.value.trim()
+    candidates.value = []
+    total.value = 0
+  }
   const generation = ++requestGeneration
   loading.value = true
   error.value = ''
@@ -126,7 +140,7 @@ async function loadCandidates(allowPageClamp = true, pushHistory = false) {
       page.value = lastPage
       return loadCandidates(false, pushHistory)
     }
-    syncQuery(pushHistory)
+    syncQuery('candidates', pushHistory)
     return true
   } catch (e: any) {
     if (generation !== requestGeneration) return undefined
@@ -137,7 +151,8 @@ async function loadCandidates(allowPageClamp = true, pushHistory = false) {
   }
 }
 
-function syncQuery(pushHistory = false) {
+function syncQuery(owner: OffboardingTab, pushHistory = false) {
+  if (disposed || activeTab.value !== owner) return
   const query: Record<string, string> = {}
   if (activeTab.value === 'whitelist') {
     // Each tab keeps its own search term, so the shared `q` query parameter must
@@ -171,18 +186,22 @@ function selectTab(tab: OffboardingTab) {
   disabledError.value = ''
   restoreError.value = ''
   if (tab === 'whitelist') {
-    whitelistQuery.value = q.value
     void loadWhitelist()
   } else if (tab === 'disabled') {
-    disabledQuery.value = q.value
     void loadDisabled()
   } else {
     void loadCandidates()
   }
-  syncQuery()
+  syncQuery(tab)
 }
 
 async function loadWhitelist() {
+  if (disposed) return
+  if (searches.whitelist !== whitelistQuery.value.trim()) {
+    searches.whitelist = whitelistQuery.value.trim()
+    whitelist.value = []
+    whitelistTotal.value = 0
+  }
   const generation = ++whitelistGeneration
   whitelistLoading.value = true
   whitelistError.value = ''
@@ -209,6 +228,12 @@ async function loadWhitelist() {
 }
 
 async function loadDisabled() {
+  if (disposed) return
+  if (searches.disabled !== disabledQuery.value.trim()) {
+    searches.disabled = disabledQuery.value.trim()
+    disabledUsers.value = []
+    disabledTotal.value = 0
+  }
   const generation = ++disabledGeneration
   disabledLoading.value = true
   disabledError.value = ''
@@ -237,18 +262,16 @@ async function loadDisabled() {
 async function searchDisabled() {
   disabledPage.value = 1
   const loaded = await loadDisabled()
-  if (loaded) syncQuery(true)
+  if (loaded) syncQuery('disabled', true)
 }
 
 async function changeDisabledPage(nextPage: number) {
   if (nextPage < 1 || nextPage > disabledTotalPages.value || nextPage === disabledPage.value || disabledLoading.value) return
   const previousPage = disabledPage.value
   disabledPage.value = nextPage
-  if (await loadDisabled() === false) {
-    disabledPage.value = previousPage
-    return
-  }
-  syncQuery(true)
+  const loaded = await loadDisabled()
+  if (loaded === false) disabledPage.value = previousPage
+  if (loaded) syncQuery('disabled', true)
 }
 
 function operatorLabel(entry: DirectoryOffboardingDisabledEntry) {
@@ -273,24 +296,31 @@ function closeRestoreDialog() {
 }
 
 async function confirmRestore(entry: DirectoryOffboardingDisabledEntry) {
-  if (restoringUserID.value !== null) return
+  if (!pageCurrent()) return
+  if (entry !== restoreTarget.value || restoringUserID.value !== null) return
   restoringUserID.value = entry.user_id
   restoreError.value = ''
   disabledMessage.value = ''
   disabledError.value = ''
+  const session = captureSessionOwner()
+  const active = () => !disposed && restoreTarget.value === entry
   try {
     await restoreDirectoryOffboardingCandidate(entry.user_id)
+    if (!session()) return
+    workItems.invalidateCounts()
+    const counts = workItems.loadCounts({ force: true })
+    if (!active()) return
     disabledMessage.value = t('directoryOffboarding.restored', { email: entry.email })
     restoreDialogOpen.value = false
     restoreTarget.value = null
     const remainingTotal = Math.max(0, disabledTotal.value - 1)
     disabledPage.value = Math.min(disabledPage.value, Math.max(1, Math.ceil(remainingTotal / disabledPageSize.value)))
-    workItems.invalidateCounts()
     await Promise.all([
-      loadDisabled(),
-      workItems.loadCounts({ force: true }),
+      loadDisabled().then(loaded => { if (loaded) syncQuery('disabled') }),
+      counts,
     ])
   } catch (e: any) {
+    if (!active() || !session()) return
     restoreError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.restoreFailed')
   } finally {
     restoringUserID.value = null
@@ -300,18 +330,16 @@ async function confirmRestore(entry: DirectoryOffboardingDisabledEntry) {
 async function searchWhitelist() {
   whitelistPage.value = 1
   const loaded = await loadWhitelist()
-  if (loaded) syncQuery(true)
+  if (loaded) syncQuery('whitelist', true)
 }
 
 async function changeWhitelistPage(nextPage: number) {
   if (nextPage < 1 || nextPage > whitelistTotalPages.value || nextPage === whitelistPage.value || whitelistLoading.value) return
   const previousPage = whitelistPage.value
   whitelistPage.value = nextPage
-  if (await loadWhitelist() === false) {
-    whitelistPage.value = previousPage
-    return
-  }
-  syncQuery(true)
+  const loaded = await loadWhitelist()
+  if (loaded === false) whitelistPage.value = previousPage
+  if (loaded) syncQuery('whitelist', true)
 }
 
 function openWhitelistDialog(candidate: DirectoryOffboardingCandidate) {
@@ -328,24 +356,31 @@ function closeWhitelistDialog() {
 }
 
 async function submitWhitelist() {
+  if (!pageCurrent()) return
   const candidate = whitelistCandidate.value
   if (!candidate || !canSubmitWhitelist.value) return
   whitelistSubmitting.value = true
   whitelistDialogError.value = ''
+  const session = captureSessionOwner()
+  const active = () => !disposed && whitelistCandidate.value === candidate
   try {
     await addDirectoryOffboardingWhitelist(candidate.user_id, { reason: whitelistReason.value.trim() })
+    if (!session()) return
+    workItems.invalidateCounts()
+    const counts = workItems.loadCounts({ force: true })
+    if (!active()) return
     whitelistDialogOpen.value = false
     whitelistCandidate.value = null
     message.value = t('directoryOffboarding.addedToWhitelist', { email: candidate.email })
-    workItems.invalidateCounts()
     await Promise.all([
       loadCandidates(),
       // The whitelist badge is visible from both tabs, so it must refresh even
       // when the add happened from the candidate list.
-      loadWhitelist(),
-      workItems.loadCounts({ force: true }),
+      loadWhitelist().then(loaded => { if (loaded) syncQuery('whitelist') }),
+      counts,
     ])
   } catch (e: any) {
+    if (!active() || !session()) return
     whitelistDialogError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.addWhitelistFailed')
   } finally {
     whitelistSubmitting.value = false
@@ -353,6 +388,7 @@ async function submitWhitelist() {
 }
 
 async function removeWhitelistEntry(entry: DirectoryOffboardingWhitelistEntry) {
+  if (!pageCurrent()) return
   if (removingWhitelistUserID.value !== null) return
   removingWhitelistUserID.value = entry.user_id
   whitelistError.value = ''
@@ -364,7 +400,7 @@ async function removeWhitelistEntry(entry: DirectoryOffboardingWhitelistEntry) {
     const remainingTotal = Math.max(0, whitelistTotal.value - 1)
     whitelistPage.value = Math.min(whitelistPage.value, Math.max(1, Math.ceil(remainingTotal / whitelistPageSize.value)))
     await Promise.all([
-      loadWhitelist(),
+      loadWhitelist().then(loaded => { if (loaded) syncQuery('whitelist') }),
       workItems.loadCounts({ force: true }),
     ])
   } catch (e: any) {
@@ -398,14 +434,26 @@ async function changePageSize(nextPageSize: number) {
 }
 
 watch(
-  () => route.fullPath,
+  [activeTab, () => route.query.q, () => route.query.page, () => route.query.page_size],
   () => {
+    // History may move even while a modal is locked for submission.
+    disableDialogOpen.value = whitelistDialogOpen.value = restoreDialogOpen.value = false
+    selectedCandidate.value = null
+    whitelistCandidate.value = null
+    restoreTarget.value = null
+  },
+)
+
+watch(
+  () => route.fullPath,
+  (_, previousPath) => {
     if (route.path !== '/admin/directory/offboarding') return
     const nextQuery = typeof route.query.q === 'string' ? route.query.q : ''
     const nextPage = positivePage(route.query.page)
     const nextPageSize = fullPageSize(route.query.page_size)
     const nextTab = tabFromQuery(route.query.tab)
-    if (nextTab !== activeTab.value) {
+    const enteringTab = previousPath === undefined || nextTab !== activeTab.value
+    if (enteringTab) {
       activeTab.value = nextTab
       message.value = ''
       error.value = ''
@@ -417,10 +465,14 @@ watch(
     }
     if (nextTab === 'whitelist') {
       if (
-        whitelistQuery.value === nextQuery
+        !enteringTab && whitelistQuery.value === nextQuery
         && whitelistPage.value === nextPage
         && whitelistPageSize.value === nextPageSize
       ) return
+      if (whitelistPage.value !== nextPage || whitelistPageSize.value !== nextPageSize) {
+        whitelist.value = []
+        whitelistTotal.value = 0
+      }
       whitelistQuery.value = nextQuery
       whitelistPage.value = nextPage
       whitelistPageSize.value = nextPageSize
@@ -429,10 +481,14 @@ watch(
     }
     if (nextTab === 'disabled') {
       if (
-        disabledQuery.value === nextQuery
+        !enteringTab && disabledQuery.value === nextQuery
         && disabledPage.value === nextPage
         && disabledPageSize.value === nextPageSize
       ) return
+      if (disabledPage.value !== nextPage || disabledPageSize.value !== nextPageSize) {
+        disabledUsers.value = []
+        disabledTotal.value = 0
+      }
       disabledQuery.value = nextQuery
       disabledPage.value = nextPage
       disabledPageSize.value = nextPageSize
@@ -440,19 +496,24 @@ watch(
       return
     }
     if (
-      q.value === nextQuery
+      !enteringTab && q.value === nextQuery
       && page.value === nextPage
       && pageSize.value === nextPageSize
     ) return
+    if (page.value !== nextPage || pageSize.value !== nextPageSize) {
+      candidates.value = []
+      total.value = 0
+    }
     q.value = nextQuery
     page.value = nextPage
     pageSize.value = nextPageSize
     void loadCandidates()
   },
+  { immediate: true },
 )
 
 function confirmed(candidate: DirectoryOffboardingCandidate) {
-  return (confirmations.value[candidate.user_id] || '').trim().toLowerCase() === candidate.email.trim().toLowerCase()
+  return confirmationEmail.value.trim().toLowerCase() === candidate.email.trim().toLowerCase()
 }
 
 function formatTimestamp(value: string | null | undefined) {
@@ -477,6 +538,7 @@ function openDisableDialog(candidate: DirectoryOffboardingCandidate) {
   message.value = ''
   error.value = ''
   disableError.value = ''
+  confirmationEmail.value = ''
   selectedCandidate.value = candidate
   disableDialogOpen.value = true
 }
@@ -488,27 +550,34 @@ function closeDisableDialog() {
 }
 
 async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
-  if (!confirmed(candidate) || disablingUserID.value !== null) return
+  if (!pageCurrent()) return
+  if (candidate !== selectedCandidate.value || !confirmed(candidate) || disablingUserID.value !== null) return
   disablingUserID.value = candidate.user_id
   message.value = ''
   error.value = ''
   disableError.value = ''
+  const session = captureSessionOwner()
+  const active = () => !disposed && selectedCandidate.value === candidate
   try {
     await disableDirectoryRelayUser(candidate.user_id, {
-      confirm_email: confirmations.value[candidate.user_id].trim(),
+      confirm_email: confirmationEmail.value.trim(),
       reason: 'missing_from_latest_full_company_directory',
     })
+    if (!session()) return
+    workItems.invalidateCounts()
+    const counts = workItems.loadCounts({ force: true })
+    if (!active()) return
     message.value = t('directoryOffboarding.disabled', { email: candidate.email })
     const remainingTotal = Math.max(0, total.value - 1)
     page.value = Math.min(page.value, Math.max(1, Math.ceil(remainingTotal / pageSize.value)))
-    workItems.invalidateCounts()
     await Promise.all([
       loadCandidates(),
-      workItems.loadCounts({ force: true }),
+      counts,
     ])
     disableDialogOpen.value = false
     selectedCandidate.value = null
   } catch (e: any) {
+    if (!active() || !session()) return
     disableError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.disableFailed')
   } finally {
     disablingUserID.value = null
@@ -591,7 +660,9 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
         type="error"
         :closable="false"
         show-icon
-      />
+      >
+        <ElButton data-testid="offboarding-page-retry" link type="primary" @click="loadCandidates()">{{ baseT('pagination.retry') }}</ElButton>
+      </ElAlert>
 
       <section data-testid="offboarding-work-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
         <div class="flex flex-col gap-2 border-b border-slate-200 p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -743,7 +814,9 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           :closable="false"
           show-icon
           class="max-w-5xl"
-        />
+        >
+          <ElButton data-testid="offboarding-page-retry" link type="primary" @click="loadDisabled()">{{ baseT('pagination.retry') }}</ElButton>
+        </ElAlert>
 
         <section data-testid="offboarding-disabled-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
           <div class="flex flex-col gap-2 border-b border-slate-200 p-4 sm:flex-row sm:items-center">
@@ -867,7 +940,9 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           :closable="false"
           show-icon
           class="max-w-5xl"
-        />
+        >
+          <ElButton data-testid="offboarding-page-retry" link type="primary" @click="loadWhitelist()">{{ baseT('pagination.retry') }}</ElButton>
+        </ElAlert>
 
         <section data-testid="offboarding-whitelist-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
           <div class="flex flex-col gap-2 border-b border-slate-200 p-4 sm:flex-row sm:items-center">
@@ -1077,7 +1152,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
         <label class="mt-4 block text-xs font-medium uppercase tracking-wide text-gray-500">
           {{ t('adminUsers.disableUserConfirmHint', { email: selectedCandidate.email }) }}
           <ElInput
-            v-model="confirmations[selectedCandidate.user_id]"
+            v-model="confirmationEmail"
             :data-testid="`confirm-email-${selectedCandidate.user_id}`"
             class="mt-1 block w-full"
             autofocus

@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { createProvider, deleteProvider, listProviders, updateProvider } from '@/api/scmProvider'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
+import SettingsLoadError from './SettingsLoadError.vue'
+import { useSettingsRead } from './useSettingsRead'
 import { useI18n } from '@/i18n'
 import { useSettingsResourcesStore } from '@/stores/settingsResources'
 import type { SCMProvider } from '@/types'
@@ -13,7 +15,6 @@ const isDesktop = useWideContentLayout()
 const settingsResources = useSettingsResourcesStore()
 const { credentials } = storeToRefs(settingsResources)
 const providers = ref<SCMProvider[]>([])
-const loading = ref(true)
 const confirmingProviderId = ref<number | null>(null)
 const deletingProviderId = ref<number | null>(null)
 const showDialog = ref(false)
@@ -31,8 +32,6 @@ const form = ref({
 const formError = ref('')
 const formLoading = ref(false)
 
-onMounted(fetchProviders)
-
 function formatDate(date: string) {
   return new Date(date).toLocaleDateString(locale.value)
 }
@@ -47,25 +46,30 @@ function providerStatusType(status: string) {
   return 'info'
 }
 
-async function fetchProviders() {
-  loading.value = true
-  try {
-    const response = await listProviders()
-    const data = response.data.data
-    providers.value = Array.isArray(data) ? data : (data as any)?.items ?? []
-  } catch {
-    providers.value = []
-  } finally {
-    loading.value = false
-  }
-}
+const { loading, failed, load: fetchProviders, current } = useSettingsRead(listProviders, ({ data }) => {
+  const items = Array.isArray(data.data) ? data.data : data.data?.items
+  if (!Array.isArray(items)) throw new Error('Missing code platforms')
+  providers.value = items
+})
 
 function closeProviderDialog() {
   showDialog.value = false
 }
 
-async function openAddDialog() {
+const pendingProvider = ref<SCMProvider>()
+const credentialRequest = ref(0)
+
+async function openDialog(provider?: SCMProvider) {
+  const request = ++credentialRequest.value
+  pendingProvider.value = provider
   await settingsResources.loadCredentials()
+  if (!current() || request !== credentialRequest.value || settingsResources.credentialsError
+    || !settingsResources.credentialsLoaded || settingsResources.credentialsLoading) return
+  if (provider) openEditDialog(provider)
+  else openAddDialog()
+}
+
+function openAddDialog() {
   editingId.value = null
   const defaultAPICredential = credentials.value.find((credential) => credential.kind !== 'ssh_username_with_private_key')?.id ?? 0
   form.value = {
@@ -81,8 +85,7 @@ async function openAddDialog() {
   showDialog.value = true
 }
 
-async function openEditDialog(provider: SCMProvider) {
-  await settingsResources.loadCredentials()
+function openEditDialog(provider: SCMProvider) {
   editingId.value = provider.id
   const defaultAPICredential = credentials.value.find((credential) => credential.kind !== 'ssh_username_with_private_key')?.id ?? 0
   form.value = {
@@ -109,6 +112,8 @@ function onTypeChange() {
 }
 
 async function handleSubmit() {
+  if (formLoading.value || !current()) return
+  const submitted = form.value
   formError.value = ''
   if (!form.value.name) { formError.value = t('settings.nameRequired'); return }
   if (!form.value.base_url) { formError.value = t('settings.baseUrlRequired'); return }
@@ -138,9 +143,11 @@ async function handleSubmit() {
       if (form.value.ssh_host.trim()) data.ssh_host = form.value.ssh_host.trim()
       await createProvider(data)
     }
-    showDialog.value = false
+    if (!current()) return
+    if (form.value === submitted) showDialog.value = false
     await fetchProviders()
   } catch (error: any) {
+    if (!current() || form.value !== submitted) return
     formError.value = error.response?.data?.message || t('settings.operationFailed')
   } finally {
     formLoading.value = false
@@ -185,13 +192,19 @@ function cancelProviderDelete(event: MouseEvent, close: (event: MouseEvent) => v
         <h2 class="text-xl font-bold text-gray-900">{{ t('settings.codePlatforms') }}</h2>
         <p class="mt-1 text-sm text-gray-500">{{ t('settings.codePlatformsHelp') }}</p>
       </div>
-      <ElButton v-if="providers.length > 0" type="primary" @click="openAddDialog">
+      <ElButton v-if="!failed && !loading && providers.length > 0" type="primary" @click="openDialog()">
         {{ t('settings.addProvider') }}
       </ElButton>
     </div>
 
+    <SettingsLoadError
+      v-if="credentialRequest && settingsResources.credentialsError"
+      :resource="t('settings.credentialStore')"
+      @retry="openDialog(pendingProvider)"
+    />
     <div v-if="loading" class="py-12 text-center text-gray-500">{{ t('settings.loading') }}</div>
 
+    <SettingsLoadError v-else-if="failed" :resource="t('settings.codePlatforms')" @retry="fetchProviders" />
     <div v-else class="rounded-lg bg-white shadow">
       <ElEmpty
         v-if="providers.length === 0"
@@ -199,7 +212,7 @@ function cancelProviderDelete(event: MouseEvent, close: (event: MouseEvent) => v
         :description="t('settings.noScmProviders')"
         :image-size="64"
       >
-        <ElButton data-testid="settings-empty-add-platform" type="primary" @click="openAddDialog">
+        <ElButton data-testid="settings-empty-add-platform" type="primary" @click="openDialog()">
           {{ t('settings.addProvider') }}
         </ElButton>
       </ElEmpty>
@@ -226,7 +239,7 @@ function cancelProviderDelete(event: MouseEvent, close: (event: MouseEvent) => v
             </div>
           </dl>
           <div class="mt-3 flex flex-wrap gap-3 text-sm">
-            <ElButton :data-testid="`provider-edit-${p.id}`" link type="primary" @click="openEditDialog(p)">{{ t('settings.edit') }}</ElButton>
+            <ElButton :data-testid="`provider-edit-${p.id}`" link type="primary" @click="openDialog(p)">{{ t('settings.edit') }}</ElButton>
             <ElPopconfirm
               :title="`${t('settings.confirm')} ${t('settings.delete')}?`"
               :teleported="false"
@@ -288,7 +301,7 @@ function cancelProviderDelete(event: MouseEvent, close: (event: MouseEvent) => v
         <ElTableColumn :label="t('settings.actions')" min-width="140" align="right">
           <template #default="{ row: p }">
             <div class="flex justify-end gap-1">
-              <ElButton :data-testid="`provider-edit-${p.id}`" class="!ml-0" link type="primary" @click="openEditDialog(tableProvider(p))">{{ t('settings.edit') }}</ElButton>
+              <ElButton :data-testid="`provider-edit-${p.id}`" class="!ml-0" link type="primary" @click="openDialog(tableProvider(p))">{{ t('settings.edit') }}</ElButton>
               <ElPopconfirm
                 :title="`${t('settings.confirm')} ${t('settings.delete')}?`"
                 :teleported="false"

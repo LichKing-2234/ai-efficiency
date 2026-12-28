@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeft } from '@element-plus/icons-vue'
 import AppLayout from '@/components/AppLayout.vue'
@@ -19,6 +19,7 @@ const repoId = computed(() => {
   return Number.isInteger(value) && value > 0 ? value : null
 })
 let requestSequence = 0
+onBeforeUnmount(() => { requestSequence++ })
 
 async function loadRepository() {
   const sequence = ++requestSequence

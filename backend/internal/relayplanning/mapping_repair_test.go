@@ -417,3 +417,33 @@ func TestRepairOverlapsIndependentReads(t *testing.T) {
 		t.Fatalf("unexpected preview %v %v", preview, err)
 	}
 }
+
+func TestInterruptedRepairLocksMaintenanceEvenAfterExternalAlignment(t *testing.T) {
+	ctx := context.Background()
+	f, p := newRepairFixture(t)
+	req := repairRequest(t, f, "remove")
+	p.failRemoval = true
+	if _, err := f.service.ExecuteMappingRepair(ctx, f.mapping.ID, req); err == nil {
+		t.Fatal("expected interrupted repair")
+	}
+	previous := p.subscriptions
+	p.subscriptions = p.subscriptions[:3]
+	before := f.client.RelayGroupMapping.GetX(ctx, f.mapping.ID)
+	_, err := f.service.Rebind(ctx, before.ID, "", 10, 20, []int64{102, 101}, "active")
+	_, adoptErr := f.service.AdoptCurrentAccounts(ctx, before.ID)
+	after := f.client.RelayGroupMapping.GetX(ctx, before.ID)
+	if err == nil || adoptErr == nil || before.UpdatedAt != after.UpdatedAt || !reflect.DeepEqual(before.GroupIds, after.GroupIds) || after.AccountManagementInitialized || len(p.removed)+len(p.bound)+p.assignmentCalls != 0 {
+		t.Fatalf("rebind=%v adopt=%v groups=%v adopted=%t", err, adoptErr, after.GroupIds, after.AccountManagementInitialized)
+	}
+
+	p.subscriptions = append(previous[:3:3], previous[4])
+	p.failRemoval = false
+	op := f.client.RelationshipOperation.Query().OnlyX(ctx)
+	if _, err := f.service.Recover(ctx, RecoveryRequest{OperationID: op.ID, Direction: RecoveryResume, InitiatedByUserID: f.dave.ID}); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := f.service.Rebind(ctx, before.ID, "", 10, 20, []int64{102, 101}, "active")
+	if err != nil || !reflect.DeepEqual(rebound.GroupIDs, []int64{102, 101}) || !reflect.DeepEqual(p.removed, []int64{55}) {
+		t.Fatalf("post-recovery rebind: %v removed=%v", err, p.removed)
+	}
+}

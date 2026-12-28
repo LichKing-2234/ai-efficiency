@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import {
   getOIDCSettings,
   resetOIDCSettings,
@@ -8,11 +8,12 @@ import {
   type OIDCSettings as OIDCSettingsPayload,
   type OIDCSettingsUpdate,
 } from '@/api/settings'
+import SettingsLoadError from './SettingsLoadError.vue'
+import { useSettingsRead } from './useSettingsRead'
 import { useI18n } from '@/i18n'
 
 const { t } = useI18n()
 
-const loading = ref(false)
 const saving = ref(false)
 const testing = ref(false)
 const resetting = ref(false)
@@ -75,18 +76,10 @@ function errorMessage(err: unknown, fallback: string) {
   return response?.data?.message || fallback
 }
 
-async function fetchSettings() {
-  loading.value = true
-  error.value = ''
-  try {
-    const { data } = await getOIDCSettings()
-    if (data.data) applySettings(data.data)
-  } catch (err) {
-    error.value = errorMessage(err, t('settings.oidcLoadFailed'))
-  } finally {
-    loading.value = false
-  }
-}
+const { loading, failed, load: fetchSettings } = useSettingsRead(getOIDCSettings, ({ data }) => {
+  if (!data.data) throw new Error('Missing OIDC configuration')
+  applySettings(data.data)
+})
 
 async function handleSave() {
   saving.value = true
@@ -136,12 +129,13 @@ async function handleReset() {
   }
 }
 
-onMounted(fetchSettings)
 </script>
 
 <template>
   <ElCard shadow="never" class="mt-4">
-    <div class="space-y-4">
+    <SettingsLoadError v-if="failed" resource="OIDC" @retry="fetchSettings" />
+    <p v-else-if="loading">{{ t('settings.loading') }}</p>
+    <div v-else class="space-y-4">
       <div class="flex items-start justify-between">
         <div>
           <h3 class="text-base font-semibold text-gray-900">{{ t('settings.oidcTitle') }}</h3>

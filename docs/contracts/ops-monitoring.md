@@ -237,6 +237,12 @@ whose group is absent from the snapshot is ignored for filtering.
 - A successful account-concurrency save from the expansion patches the loaded
   index entry with the verified read-back `concurrency`, so the filtered row
   set reacts immediately to the operator's own write.
+- A fresh account list from an expanded group also updates known capacities in
+  the loaded index. It keeps the index's group memberships and performs
+  no new index request. An older account read cannot overwrite a replacement
+  index, a later read or a verified save. A full index read updates memberships.
+  For accounts present in that index, it keeps capacities from verified saves
+  and later-started account reads, regardless of which read finishes first.
 - The filter displays no number of its own: no matched-account count, maximum,
   minimum, average, sum, or ratio of account concurrency appears in a row, in
   the filter control, or in the empty state.
@@ -498,7 +504,9 @@ the same loaded collection and request state. There is no pagination.
 - Rate fields (`sla`, `error_rate`, `upstream_error_rate`) arrive as fractions
   and are rendered as percentages; only the representation changes.
 - Expanding a group loads its account list and shows the remaining group
-  metrics. Each account row shows its proxy binding, its upstream concurrency
+  metrics. Collapsing and reopening it makes a new account read. A reopen
+  during an outstanding account read or capacity save waits for that result
+  instead of starting a competing read. Each row shows its proxy binding, upstream concurrency
   capacity (`并发数` / `当前并发`), and an inline 设置 control that opens an
   explicit-save editor for the configured concurrency. The editor's accepted
   range is an integer from 1 to 10000, matching the upstream account editor's
@@ -507,13 +515,24 @@ the same loaded collection and request state. There is no pagination.
   place from the verified read-back capacity; a failed save keeps the previous
   value and renders the error inline. A proxy offers an explicit egress probe
   action that shows the measured IP, location, latency, check time, and a cached
-  marker. The probe action and the manual refresh both ask for a fresh read
-  rather than replaying a cached one; a manual refresh also reloads the
-  concurrency-filter index when that filter is active. A group failure does not remove, reorder,
+  marker. The probe and group refresh actions both ask for a fresh read. The
+  group refresh reloads the group snapshot and the concurrency-filter index
+  when that filter is active. Reopen a group to refresh its account list.
+  A group failure does not remove, reorder,
   or block any other row's expansion.
 - Account capacity state is scoped to the expansion that started the save:
   switching Provider or window resets it, and an editor closes only after its
-  own save is confirmed. Other rows and the group collection keep their state.
-- A failed refresh never clears data already on screen: the last snapshot stays
-  rendered and the failure is shown as a notice above it. The whole-page error
-  state is reserved for a read that produced no snapshot at all.
+  own save is confirmed. Verified capacity updates every open group showing
+  that account in the current Provider and window. An account list that was
+  requested before the save finished cannot replace that read-back. A late
+  reply from a superseded expansion cannot
+  update the visible account, save status, or concurrency filter index. It
+  releases its own pending state without reversing the upstream write, which
+  a fresh expansion reads back.
+- A Provider or window change clears the previous snapshot and cancels its
+  pending read. Only a response for the current Provider and window can
+  populate the group list. While it loads, the page shows a loading state.
+  A failed refresh of the same Provider and window preserves its last snapshot
+  with an inline notice. A failed read without a snapshot for that selection
+  shows the whole-page error state. If initial Provider discovery fails, manual
+  refresh retries discovery before loading the group snapshot.

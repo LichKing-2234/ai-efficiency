@@ -39,6 +39,14 @@ loaded action stays usable across an asset rotation. Opening the dialog
 reads the current group options. Only an options read failure shows the
 options error. The page sends a request only on explicit submission.
 
+The application dialog on both entry points belongs to the identity that
+loaded its options. A changed identity discards the draft. Submission checks
+ownership even before a storage event arrives. Creation, cancellation, approval,
+rejection and retry check browser session ownership again at HTTP dispatch.
+The personal card distinguishes a failed profile check from a failed options
+request. A queue selected while the profile is loading survives verification
+of the same session.
+
 Users can type a reason before choosing a group. It belongs to their first
 selection if that group has a limit and is discarded if it is unlimited.
 Each limited group keeps a separate in-memory draft until the dialog closes.
@@ -214,13 +222,34 @@ resolution can still affect which source receives the replacement.
 ## Workbench and Work Items
 
 The quota-reset workbench has independent requester, assigned-approval, and
-administrator queues. Route entry loads requester history only; hidden queues
-load on first selection. Each queue owns its request/error generation, and an
-authoritative read failure clears stale history for that queue.
+administrator queues. The workbench waits for the user profile before selecting
+a queue. Entry and history navigation honor `queue` and `request_id` for the
+current role, defaulting to requester history. Hidden queues load on first
+selection. A notification targeting an absent request rechecks the queue
+instead of reusing incomplete history. Initial entry uses the guarded profile
+read even if it settled before the component mounted. A failed profile read
+remains visible until Refresh retries identity loading before fetching history.
+Each queue owns its request/error generation, and an authoritative read
+failure clears stale history for that queue.
+
+A change of user or role clears queued results, the selected request and open
+dialogs. The workbench rechecks session ownership on storage changes and
+window focus. Locally rotating the same session or refreshing the same user and
+role preserves the selection and decision draft. Leaving the page stops further
+pagination. Only one action per queue can be in flight, and its result belongs
+to the initiating identity. While a cancellation, decision or retry is pending,
+the request ID remains locked across Back and Forward. Completion notifies the
+current workbench of the same session, even when the original view has left.
+It refreshes affected visible history and Work Items once, invalidates hidden
+overlapping queues, and does not replay the mutation. A failed operation releases
+its lock without fabricating a decision. A different login inherits neither the
+lock nor the completion.
 
 Creating a request from any queue switches to unfiltered requester history
 and reloads it. The admin queue is invalidated for administrators. Both entry
-points refresh Work Items counts on success.
+points refresh Work Items counts on success, including after leaving the
+page while the same requester remains signed in. A failed submission or
+changed requester cannot trigger that refresh.
 
 When later steps are queued, the administrator's approval dialog explains
 that approval skips those steps and starts the reset immediately. The timeline

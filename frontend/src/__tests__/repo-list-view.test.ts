@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { createRouter, createMemoryHistory } from 'vue-router'
+import { createRouter, createMemoryHistory, RouterView } from 'vue-router'
 import { ElDialog, ElMessage, ElPagination } from 'element-plus'
+import WorkItemsView from '@/views/WorkItemsView.vue'
 import RepoListView from '@/views/repos/RepoListView.vue'
 import { setLocale } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
@@ -14,6 +15,8 @@ async function clickRepoPage(wrapper: ReturnType<typeof mount>, direction: 'prev
   await wrapper.get(`[data-testid="repo-pagination"] .btn-${direction}`).trigger('click')
   await flushPromises()
 }
+
+vi.mock('@/api/workItems', () => ({ getWorkItemCounts: vi.fn().mockResolvedValue({ data: { data: { total_count: 0 } } }) }))
 
 vi.mock('@/api/repo', () => ({
   listRepos: vi.fn().mockResolvedValue({ data: { data: { items: [], total: 0, page: 1, page_size: 20 } } }),
@@ -953,6 +956,86 @@ describe('RepoListView', () => {
     expect(router.currentRoute.value.query.page_size).toBe('50')
   })
 
+  it('R03 withdraws the previous scope on 503 and retries the active selection', async () => {
+    const { listRepos } = await import('@/api/repo')
+    const { wrapper, router } = await mountRepoList(sampleRepos, '/repos?scope=org', { admin: true })
+    expect(wrapper.text()).toContain('org/repo-a')
+    vi.mocked(listRepos).mockRejectedValueOnce({ response: { status: 503, data: { message: 'Scope unavailable' } } })
+    await router.push('/repos?scope=team')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="repo-list-error"]').text()).toContain('Scope unavailable')
+    expect(wrapper.find('[data-testid="repo-row"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="repo-list-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('team/repo-c')
+    expect(wrapper.text()).not.toContain('org/repo-a')
+  })
+
+  it.each(['same admin', 'other admin'])('R10 ignores creation from a departed scope on return as %s', async identity => {
+    const api = await import('@/api/repo')
+    let finish!: () => void
+    vi.mocked(api.createRepoDirect).mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ data: { data: sampleRepos[0] } } as any)
+    }))
+    vi.mocked(api.getRepoInventory).mockResolvedValue({ data: { data: buildInventory(sampleRepos) } } as any)
+    vi.mocked(api.listRepos).mockImplementation(async params => ({ data: { data: filterReposForParams(sampleRepos, params) } }) as any)
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+    auth.user = { id: 1, username: 'alice', email: 'alice@example.com', role: 'admin', auth_source: 'sso' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/repos', component: RepoListView },
+      { path: '/work-items', component: WorkItemsView },
+    ] })
+    await router.push('/repos?scope=org')
+    const wrapper = withTeleportedContent(mount(RouterView, {
+      global: { plugins: [pinia, router], stubs: { AppLayout: { template: '<main><slot /></main>' } } },
+    }))
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text().includes('Add Repo'))!.trigger('click')
+    await flushPromises()
+    await wrapper.get('input[placeholder*="github.com"]').setValue('https://scm.example.com/org/new')
+    await wrapper.findAll('button').find(button => button.text() === 'Add')!.trigger('click')
+    expect(api.createRepoDirect).toHaveBeenCalledOnce()
+    await router.push('/work-items')
+    await flushPromises()
+    expect(wrapper.findComponent(WorkItemsView).exists()).toBe(true)
+    if (identity === 'other admin') {
+      auth.token = 'fixture-second'
+      auth.user = { id: 2, username: 'bob', email: 'bob@example.org', role: 'admin', auth_source: 'sso' }
+    }
+    await router.push('/repos?scope=team')
+    await flushPromises()
+    expect(wrapper.text()).toContain('team/repo-c')
+    finish()
+    await flushPromises()
+    expect(router.currentRoute.value.query.scope).toBe('team')
+    expect(wrapper.text()).toContain('team/repo-c')
+    expect(wrapper.text()).not.toContain('org/repo-a')
+    expect(api.listRepos).toHaveBeenCalledTimes(2)
+  })
+
+  it('X12 hides page one after page two fails in history, then recovers the requested page', async () => {
+    const { listRepos } = await import('@/api/repo')
+    const repos = Array.from({ length: 21 }, (_, index) => ({
+      ...sampleRepos[0], id: index + 1, name: 'sample-' + index, full_name: 'org/sample-' + index,
+    }))
+    const { wrapper, router } = await mountRepoList(repos, '/repos?scope=org', { admin: true })
+    expect(wrapper.findAll('[data-testid="repo-row"]')).toHaveLength(20)
+    vi.mocked(listRepos).mockRejectedValueOnce({ response: { status: 503, data: { message: 'Page unavailable' } } })
+    await router.push('/repos?scope=org&page=2')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Page unavailable')
+    expect(wrapper.find('[data-testid="repo-row"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Showing 21-21')
+    await wrapper.get('[data-testid="repo-list-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="repo-row"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('org/sample-20')
+    router.back()
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="repo-row"]')).toHaveLength(20)
+  })
+
   it('reloads repository state when browser history restores an earlier query', async () => {
     const { listRepos } = await import('@/api/repo')
     const { router } = await mountRepoList(sampleRepos, '/repos?provider=scm_provider:1&scope=org')
@@ -1051,6 +1134,38 @@ describe('RepoListView', () => {
 
     expect(deleteRepo).not.toHaveBeenCalled()
     expect(wrapper.findAll('button').some((button) => button.text() === 'Delete')).toBe(true)
+  })
+
+  it.each(['invalid', 'https://scm.example.com/team'])('does not create the previous repository after replacing its URL with %s', async (url) => {
+    const { createRepoDirect } = await import('@/api/repo')
+    const { wrapper } = await mountRepoList([], '/repos', { admin: true })
+    await wrapper.findAll('button').find(button => button.text().includes('Add Repo'))!.trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[placeholder*="github.com"]')
+    await input.setValue('https://scm.example.com/team/old')
+    expect(wrapper.find('[data-testid="repo-clone-url"]').exists()).toBe(true)
+    await input.setValue(url)
+    await wrapper.findAll('button').find(button => button.text() === 'Add')!.trigger('click')
+    await flushPromises()
+    expect(createRepoDirect).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="repo-clone-url"]').exists()).toBe(false)
+  })
+
+  it('submits the corrected repository only once before the next render', async () => {
+    const { createRepoDirect } = await import('@/api/repo')
+    const { wrapper } = await mountRepoList([], '/repos', { admin: true })
+    await wrapper.findAll('button').find(button => button.text().includes('Add Repo'))!.trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[placeholder*="github.com"]')
+    await input.setValue('invalid')
+    await input.setValue('https://scm.example.com/team/correct')
+    const add = wrapper.findAll('button').find(button => button.text() === 'Add')!.element as HTMLButtonElement
+    add.click()
+    add.click()
+    await flushPromises()
+    expect(createRepoDirect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      full_name: 'team/correct', clone_url: 'https://scm.example.com/team/correct.git',
+    }))
   })
 
   it('submits add repo form successfully', async () => {
@@ -1266,6 +1381,63 @@ describe('RepoListView', () => {
 
     // Should not crash, no parsed info shown
     expect(wrapper.find('[data-testid="repo-clone-url"]').exists()).toBe(false)
+  })
+
+  it.each(['automatic', 'explicit'])('X17 updates the %s provider selection when the repository URL changes', async mode => {
+    const { createRepoDirect } = await import('@/api/repo')
+    const { listProviders } = await import('@/api/scmProvider')
+    vi.mocked(listProviders).mockResolvedValueOnce({ data: { data: [
+      { id: 3, name: 'Source A', type: 'github', base_url: 'https://a.example.com' },
+      { id: 4, name: 'Source B', type: 'github', base_url: 'https://b.example.com' },
+    ] } } as any)
+    vi.mocked(createRepoDirect).mockResolvedValueOnce({ data: { data: {} } } as any)
+    const { wrapper } = await mountRepoList([], '/repos', { admin: true })
+    await wrapper.findAll('button').find(b => b.text() === 'Add Repo')!.trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[placeholder*="github.com"]')
+    await input.setValue('https://b.example.com/org/first')
+    expect(wrapper.get('[data-testid="repo-provider-select"]').text()).toContain('Source B')
+    if (mode === 'explicit') {
+      const select = wrapper.findAllComponents({ name: 'ElSelect' }).find(s => s.attributes('data-testid') === 'repo-provider-select')!
+      select.vm.$emit('update:modelValue', 3)
+      select.vm.$emit('change', 3)
+      await wrapper.vm.$nextTick()
+    }
+    await input.setValue('https://c.example.com/org/second')
+    await wrapper.findAll('button').find(b => b.text() === 'Add')!.trigger('click')
+    await flushPromises()
+    expect(createRepoDirect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      scm_provider_id: mode === 'explicit' ? 3 : 0, full_name: 'org/second',
+    }))
+  })
+
+  it.each(['success', 'failure'])('X18 isolates a reopened add form from a late %s', async outcome => {
+    const { createRepoDirect } = await import('@/api/repo')
+    let finish!: () => void
+    vi.mocked(createRepoDirect).mockReset().mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve({ data: { data: {} } } as any)
+        : reject({ response: { data: { message: 'Old create failed' } } })
+    })).mockResolvedValueOnce({ data: { data: {} } } as any)
+    const { wrapper } = await mountRepoList([], '/repos', { admin: true })
+    const click = async (label: string) => {
+      await wrapper.findAll('button').find(b => b.text() === label)!.trigger('click')
+      await flushPromises()
+    }
+    const input = () => wrapper.get('input[placeholder*="github.com"]')
+    await click('Add Repo')
+    await input().setValue('https://a.example.com/org/first')
+    await click('Add')
+    await click('Cancel')
+    await click('Add Repo')
+    await input().setValue('https://b.example.com/org/second')
+    finish()
+    await flushPromises()
+    expect(wrapper.getComponent(ElDialog).props('modelValue')).toBe(true)
+    expect((input().element as HTMLInputElement).value).toBe('https://b.example.com/org/second')
+    expect(wrapper.text()).not.toContain('Old create failed')
+    await click('Add')
+    expect(createRepoDirect).toHaveBeenCalledTimes(2)
+    expect(createRepoDirect).toHaveBeenLastCalledWith(expect.objectContaining({ full_name: 'org/second' }))
   })
 
   it('auto-selects provider matching URL origin', async () => {

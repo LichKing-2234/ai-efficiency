@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
+import { replaceBrowserSession } from '@/auth/browserSession'
 import { useRepoStore } from '@/stores/repo'
 
 vi.mock('@/api/repo', () => ({
@@ -13,6 +15,62 @@ describe('Repo Store', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+  })
+
+  it.each(['create', 'delete'])('keeps the new scope intact after a previous %s resolves', async operation => {
+    const api = await import('@/api/repo')
+    const store = useRepoStore()
+    const page = (id: number) => ({ data: { data: { items: [{ id }], total: 1, page: 1, page_size: 20 } } }) as any
+    vi.mocked(api.listRepos).mockResolvedValueOnce(page(1)).mockResolvedValueOnce(page(2))
+    await store.fetchRepos({ scope: 'alpha' })
+    let finish!: (result: any) => void
+    const pending = new Promise<any>(resolve => { finish = resolve })
+    vi.mocked(operation === 'create' ? api.createRepo : api.deleteRepo).mockReturnValueOnce(pending)
+    const write = operation === 'create' ? store.createRepo({ name: 'new' }) : store.deleteRepo(1)
+    await store.fetchRepos({ scope: 'beta' })
+    finish({ data: { data: { id: 3 } } })
+    await write
+    expect(store.repos.map(row => row.id)).toEqual([2])
+    expect(store.total).toBe(1)
+  })
+
+  it.each(['success', 'failure'])('ignores a superseded inventory %s', async outcome => {
+    const { getRepoInventory } = await import('@/api/repo')
+    const store = useRepoStore()
+    let finish!: () => void
+    vi.mocked(getRepoInventory).mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve({ data: { data: [] } } as any) : reject(new Error('Older inventory'))
+    })).mockResolvedValueOnce({ data: { data: [{ provider_key: 'scm_provider:2' }] } } as any)
+    const oldRead = store.fetchInventory()
+    await store.fetchInventory()
+    finish()
+    await oldRead
+    expect(store.inventory.map(provider => provider.provider_key)).toEqual(['scm_provider:2'])
+    expect(store.inventoryError).toBeNull()
+    expect(store.inventoryLoading).toBe(false)
+  })
+
+  it('resets the scoped list and inventory before another administrator mounts', async () => {
+    useAuthStore()
+    const store = useRepoStore()
+    const api = await import('@/api/repo')
+    vi.mocked(api.listRepos).mockResolvedValueOnce({ data: { data: {
+      items: [{ id: 1 }], total: 21, page: 2, page_size: 20, selection: { scope: 'alpha' },
+    } } } as any)
+    vi.mocked(api.getRepoInventory).mockResolvedValueOnce({ data: { data: [{ provider_key: 'scm_provider:1' }] } } as any)
+    await Promise.all([store.fetchRepos(), store.fetchInventory()])
+    let finish!: (response: any) => void
+    vi.mocked(api.listRepos).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const late = store.fetchRepos()
+    replaceBrowserSession({ accessToken: 'fixture-other-admin', refreshToken: null })
+    finish({ data: { data: { items: [{ id: 9 }], total: 1 } } })
+    await late
+    expect(store.repos).toEqual([])
+    expect(store.inventory).toEqual([])
+    expect(store.selection).toBeNull()
+    expect(store.page).toBe(1)
+    expect(store.total).toBe(0)
+    expect(store.loading || store.loaded || store.inventoryLoaded).toBe(false)
   })
 
   it('starts with empty repos', () => {

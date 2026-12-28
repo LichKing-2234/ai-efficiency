@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import { registerSessionResourceReset } from '@/stores/sessionResources'
 import { listRepos, getRepoInventory, createRepo as apiCreateRepo, deleteRepo as apiDeleteRepo } from '@/api/repo'
 import type { RepoConfig, RepoInventoryProviderSummary, RepoListParams, RepoListSelection } from '@/types'
 
@@ -18,6 +19,21 @@ export const useRepoStore = defineStore('repo', () => {
   const inventory = ref<RepoInventoryProviderSummary[]>([])
   const selection = ref<RepoListSelection | null>(null)
   let listRequestGeneration = 0
+  let inventoryRequestGeneration = 0
+
+  registerSessionResourceReset('repo', () => {
+    listRequestGeneration++
+    inventoryRequestGeneration++
+    repos.value = []
+    inventory.value = []
+    currentRepo.value = null
+    selection.value = null
+    total.value = 0
+    page.value = 1
+    pageSize.value = 20
+    error.value = inventoryError.value = null
+    loading.value = loaded.value = inventoryLoading.value = inventoryLoaded.value = false
+  })
 
   async function fetchRepos(params: RepoListParams = {}) {
     const requestGeneration = ++listRequestGeneration
@@ -51,28 +67,36 @@ export const useRepoStore = defineStore('repo', () => {
   }
 
   async function fetchInventory() {
+    const generation = ++inventoryRequestGeneration
     inventoryLoading.value = true
     inventoryError.value = null
     try {
       const res = await getRepoInventory()
+      if (generation !== inventoryRequestGeneration) return
       inventory.value = res.data.data ?? []
     } catch (e: any) {
+      if (generation !== inventoryRequestGeneration) return
       inventoryError.value = e.response?.data?.message || 'Failed to fetch repo inventory'
     } finally {
-      inventoryLoading.value = false
-      inventoryLoaded.value = true
+      if (generation === inventoryRequestGeneration) {
+        inventoryLoading.value = false
+        inventoryLoaded.value = true
+      }
     }
   }
 
   async function createRepo(data: Partial<RepoConfig>) {
+    const generation = listRequestGeneration
     const res = await apiCreateRepo(data)
-    if (res.data.data) {
+    if (generation === listRequestGeneration && res.data.data) {
       repos.value.push(res.data.data)
     }
   }
 
   async function deleteRepo(id: number) {
+    const generation = listRequestGeneration
     await apiDeleteRepo(id)
+    if (generation !== listRequestGeneration) return
     repos.value = repos.value.filter((r) => r.id !== id)
     total.value = Math.max(0, total.value - 1)
   }

@@ -238,6 +238,10 @@ func (s *Service) repairSnapshot(ctx context.Context, id int) (*repairSnapshot, 
 			r.block(item, "成员归属无法确认，请核对个人账号和 Relay 绑定。")
 			continue
 		}
+		if remote.SubscriptionsUnavailable {
+			r.block(item, "未返回成员订阅列表，请刷新后重新核对。")
+			continue
+		}
 		active := remote.ActiveSubscriptionGroupIDs()
 		item.TargetActive = slices.Contains(active, target)
 		extra := []int64{}
@@ -494,7 +498,7 @@ func (s *Service) ExecuteMappingRepair(ctx context.Context, id int, req MappingR
 	if err = exe.dispatch(ctx); err != nil {
 		return nil, err
 	}
-	if err = s.verifyInitialOperationSteps(ctx, r.provider, exe, m.Platform); err != nil {
+	if err = s.verifyInitialOperationSteps(ctx, r.provider, exe, m.Platform, nil); err != nil {
 		// Once dispatched, earlier steps may already have written. Never report
 		// a no-write preview conflict or invite a blind retry.
 		return nil, fmt.Errorf("repair %d interrupted: %v", exe.operationID, err)
@@ -632,7 +636,7 @@ func (s *Service) reconcileRepairStep(ctx context.Context, p relay.Provider, ste
 		if src.ID == 0 && len(moves) > 0 {
 			return nil, ErrStaleRepair
 		}
-		return recoverAPIKeyStep(ctx, p, step, "target")
+		return recoverAPIKeyStep(ctx, p, step, "target", nil)
 	}
 	if step.Action != "remove" || g.Source <= 0 || len(moves) > 0 || g.BeforeSource.ID == 0 {
 		return nil, ErrStaleRepair

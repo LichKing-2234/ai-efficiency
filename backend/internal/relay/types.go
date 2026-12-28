@@ -303,8 +303,11 @@ func ReviewSubscription(subs []UserSubscription, uid, gid int64, now time.Time) 
 // UserRelationship is one provider-directory identity with the complete
 // subscription facts returned on the same page.
 type UserRelationship struct {
-	User          User
-	Subscriptions []UserSubscription
+	// Legacy directories can omit the collection or return null. Neither
+	// confirms the absence of subscriptions for this identity.
+	SubscriptionsUnavailable bool `json:",omitempty"`
+	User                     User
+	Subscriptions            []UserSubscription
 }
 
 func (relationship UserRelationship) ActiveSubscriptionGroupIDs() []int64 {
@@ -856,4 +859,27 @@ func ParseGroupOpsSummary(groupID int64, overview json.RawMessage) GroupOpsSumma
 	summary.RequestCountSLA = payload.RequestCountSLA
 	summary.TTFTP99Ms = payload.TTFT.P99
 	return summary
+}
+
+// MatchesMappingSubscription requires one identifiable row in the reviewed
+// user's collection. Mapping membership uses active status, not renewal dates.
+func MatchesMappingSubscription(subs []UserSubscription, userID, groupID, subscriptionID int64) bool {
+	if userID <= 0 || groupID <= 0 || subscriptionID <= 0 {
+		return false
+	}
+	found := false
+	for _, sub := range subs {
+		id := sub.GroupID
+		if id <= 0 && sub.Group != nil {
+			id = sub.Group.ID
+		}
+		if id != groupID {
+			continue
+		}
+		if found || sub.ID != subscriptionID || sub.UserID != userID || !strings.EqualFold(strings.TrimSpace(sub.Status), "active") {
+			return false
+		}
+		found = true
+	}
+	return found
 }

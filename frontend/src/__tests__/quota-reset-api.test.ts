@@ -43,7 +43,7 @@ describe('quota reset api', () => {
     expect(mockClient.post).toHaveBeenCalledWith('/user/quota-reset/requests', {
       group_id: '42',
       reason: 'Need reset',
-    })
+    }, { isRequestCurrent: expect.any(Function) })
     expect(mockClient.get).toHaveBeenCalledWith('/user/quota-reset/approvals', {
       params: { status: 'pending' },
     })
@@ -76,10 +76,10 @@ describe('quota reset api', () => {
     })
     expect(mockClient.post).toHaveBeenCalledWith('/admin/quota-reset/requests/99/approve', {
       decision_reason: 'Approved',
-    })
+    }, { isRequestCurrent: expect.any(Function) })
     expect(mockClient.post).toHaveBeenCalledWith('/user/quota-reset/approvals/98/approve', {
       decision_reason: 'Looks valid',
-    })
+    }, { isRequestCurrent: expect.any(Function) })
     expect(mockClient.get).toHaveBeenCalledWith('/admin/quota-reset/approver-configs')
     expect(mockClient.get).toHaveBeenCalledWith('/admin/quota-reset/approver-candidates', {
       params: { source_id: 1, department_external_id: 'department-alpha' },

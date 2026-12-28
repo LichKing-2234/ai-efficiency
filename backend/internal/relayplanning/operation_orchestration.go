@@ -43,6 +43,7 @@ type durableStepPlan struct {
 }
 
 type durableExecution struct {
+	keySteps    []*ent.RelationshipOperationStep
 	client      *ent.Client
 	operationID int
 	attemptID   int
@@ -97,6 +98,9 @@ func (s *Service) beginReplanDurableExecution(ctx context.Context, mapping Mappi
 		return nil, active
 	}
 	mappingIDs := map[int]struct{}{mapping.ID: {}}
+	if change := plan.DepartmentChange; change != nil && change.DestinationID > 0 {
+		mappingIDs[change.DestinationID] = struct{}{}
+	}
 	for _, action := range req.MemberActions {
 		if action.Mode == "move_here" && action.FromMappingID > 0 {
 			mappingIDs[action.FromMappingID] = struct{}{}
@@ -107,17 +111,22 @@ func (s *Service) beginReplanDurableExecution(ctx context.Context, mapping Mappi
 		ids = append(ids, id)
 	}
 	sort.Ints(ids)
-	mappings := make([]Mapping, 0, len(ids))
-	for _, id := range ids {
-		row, loadErr := s.client.RelayGroupMapping.Get(ctx, id)
-		if loadErr != nil {
-			return nil, fmt.Errorf("load affected Mapping %d: %w", id, loadErr)
-		}
-		mappings = append(mappings, mappingFromEnt(row))
-	}
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin relationship operation transaction: %w", err)
+	}
+	if err := checkDepartmentChange(ctx, tx.Client(), plan, 0); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	mappings := make([]Mapping, 0, len(ids))
+	for _, id := range ids {
+		row, loadErr := tx.RelayGroupMapping.Get(ctx, id)
+		if loadErr != nil {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("load affected Mapping %d: %w", id, loadErr)
+		}
+		mappings = append(mappings, mappingFromEnt(row))
 	}
 	execution, err := persistDurableExecution(ctx, tx.Client(), mappings, plan, req, buildDurableStepPlans(plan))
 	if err != nil {
@@ -200,6 +209,7 @@ func persistDurableExecution(ctx context.Context, client *ent.Client, mappings [
 			return nil, fmt.Errorf("persist Relationship Operation ownership for Mapping %d: %w", mapping.ID, err)
 		}
 	}
+	var keySteps []*ent.RelationshipOperationStep
 	for _, step := range steps {
 		create := client.RelationshipOperationStep.Create().
 			SetOperationID(operation.ID).
@@ -229,8 +239,12 @@ func persistDurableExecution(ctx context.Context, client *ent.Client, mappings [
 		if step.ReviewedStatus != "" {
 			create.SetReviewedStatus(step.ReviewedStatus)
 		}
-		if _, err := create.Save(ctx); err != nil {
+		stored, err := create.Save(ctx)
+		if err != nil {
 			return nil, fmt.Errorf("persist Relationship Operation step %q: %w", step.Key, err)
+		}
+		if plan.DepartmentChange != nil && (retainedKeyStep(stored) || stored.RelationshipType == "api_keys") {
+			keySteps = append(keySteps, stored)
 		}
 	}
 	attempt, err := client.RelationshipOperationAttempt.Create().
@@ -242,7 +256,7 @@ func persistDurableExecution(ctx context.Context, client *ent.Client, mappings [
 	if err != nil {
 		return nil, fmt.Errorf("persist Relationship Operation attempt: %w", err)
 	}
-	return &durableExecution{operationID: operation.ID, attemptID: attempt.ID}, nil
+	return &durableExecution{operationID: operation.ID, attemptID: attempt.ID, keySteps: keySteps}, nil
 }
 
 func buildDurableStepPlans(plan *Plan) []durableStepPlan {
@@ -287,10 +301,20 @@ func buildDurableStepPlans(plan *Plan) []durableStepPlan {
 			if member.UserID == 0 {
 				stepKey = fmt.Sprintf("target:%d:relay:%d:%s", target.Index, member.RelayUserID, member.Action)
 			}
-			steps = append(steps, durableStepPlan{Key: stepKey, Action: member.Action, RelationshipType: "managed_member", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: member.UserID, RelayUserID: member.RelayUserID, SourceGroupID: member.FromGroupID, TargetGroupID: member.ToGroupID, ExpectedResult: map[string]any{"target_group_id": member.ToGroupID, "from_mapping_id": member.FromMappingID, "return_group_id": member.ReturnGroupID, "additionally": member.Additionally}, ResumeSupported: true, RestoreSupported: true})
+			// Target-only removal makes no Key write. Freeze the previously
+			// reviewed IDs for read-only checks before deletion and promotion.
+			var retainedKeys []int64
+			if plan.DepartmentChange != nil && plan.DepartmentChange.DestinationID > 0 && member.Action == "remove" && member.ToGroupID == 0 {
+				retainedKeys = reviewedAPIKeyIDs(plan.relationshipSnapshot, member.RelayUserID, member.FromGroupID)
+			}
+			steps = append(steps, durableStepPlan{Key: stepKey, Action: member.Action, ReviewedResourceIDs: retainedKeys, RelationshipType: "managed_member", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: member.UserID, RelayUserID: member.RelayUserID, SourceGroupID: member.FromGroupID, TargetGroupID: member.ToGroupID, ExpectedResult: map[string]any{"target_group_id": member.ToGroupID, "from_mapping_id": member.FromMappingID, "return_group_id": member.ReturnGroupID, "additionally": member.Additionally}, ResumeSupported: true, RestoreSupported: true})
 		}
 		for _, subscription := range target.Subscriptions {
-			steps = append(steps, durableStepPlan{Key: fmt.Sprintf("target:%d:subscription:%d:%s:%d", target.Index, subscription.RelayUserID, subscription.Action, subscription.GroupID), Action: subscription.Action, RelationshipType: "subscription", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: subscription.UserID, RelayUserID: subscription.RelayUserID, TargetGroupID: subscription.GroupID, ExpectedResult: map[string]any{"target_active": subscription.Action == "add", "baseline_active": subscription.Action != "add"}, ResumeSupported: true, RestoreSupported: true})
+			var reviewedIDs []int64
+			if subscription.ReviewedSubscriptionID > 0 {
+				reviewedIDs = []int64{subscription.ReviewedSubscriptionID}
+			}
+			steps = append(steps, durableStepPlan{ReviewedResourceIDs: reviewedIDs, Key: fmt.Sprintf("target:%d:subscription:%d:%s:%d", target.Index, subscription.RelayUserID, subscription.Action, subscription.GroupID), Action: subscription.Action, RelationshipType: "subscription", Direction: relationshipoperationstep.DirectionTarget, LocalUserID: subscription.UserID, RelayUserID: subscription.RelayUserID, TargetGroupID: subscription.GroupID, ExpectedResult: map[string]any{"target_active": subscription.Action == "add", "baseline_active": subscription.Action != "add"}, ResumeSupported: true, RestoreSupported: true})
 		}
 		for _, key := range target.APIKeys {
 			ids := reviewedAPIKeyIDs(plan.relationshipSnapshot, key.RelayUserID, key.FromGroupID)
@@ -358,7 +382,7 @@ func (execution *durableExecution) verifyStep(ctx context.Context, key string, e
 	return nil
 }
 
-func (s *Service) verifyInitialOperationSteps(ctx context.Context, provider relay.Provider, execution *durableExecution, platform string) error {
+func (s *Service) verifyInitialOperationSteps(ctx context.Context, provider relay.Provider, execution *durableExecution, platform string, guard *mergeSubscriptionGuard) error {
 	steps, err := execution.client.RelationshipOperationStep.Query().Where(
 		relationshipoperationstep.OperationIDEQ(execution.operationID),
 	).Order(ent.Asc(relationshipoperationstep.FieldID)).All(ctx)
@@ -366,12 +390,15 @@ func (s *Service) verifyInitialOperationSteps(ctx context.Context, provider rela
 		return fmt.Errorf("load Relationship Operation steps for initial readback: %w", err)
 	}
 	resolveRecoveryStepGroupIDs(steps)
+	if guard != nil {
+		guard.steps = steps
+	}
 	for _, step := range steps {
-		if err := s.convergeRecoveryStep(ctx, provider, step, RecoveryResume, platform); err != nil {
+		if err := s.convergeRecoveryStep(ctx, provider, step, RecoveryResume, platform, guard); err != nil {
 			return fmt.Errorf("verify initial Relationship Operation step %q: %w", step.StepKey, err)
 		}
 	}
-	return nil
+	return guard.verifyReviewedKeys(ctx, steps)
 }
 
 func (execution *durableExecution) finishInterrupted(ctx context.Context, result map[string]any) error {

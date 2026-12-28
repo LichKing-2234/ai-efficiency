@@ -161,10 +161,22 @@ whitelisted user is refused until the entry is removed. Adding or removing an
 entry advances the Work Items revision in the same transaction as the
 whitelist mutation, matching every other candidate-set change.
 
+The candidates, whitelist and disabled tabs restore their own search and
+pagination from the active URL on entry and history navigation. A late list
+response cannot rewrite another tab or page. A new search withdraws the
+previous results even if the new read fails. Tab or page history changes
+dismiss disable, whitelist and restore dialogs, even during submission. A
+late failure cannot reopen an old action. A late success can refresh the
+same session’s Work Items counts. If a page restored from browser history
+fails to load, the user can retry that page without acting on old rows.
+Removing the last
+entry on a page updates the URL after the preceding page loads.
+
 Disabling requires administrator authentication, exact email confirmation, and
-the fixed missing-directory reason. Immediately before mutation, the service
-re-resolves the current source/run and confirms that the user is still absent
-and still has a Relay binding.
+the fixed missing-directory reason. Reopening a cancelled disable dialog
+requires a fresh confirmation, including for the same user. Immediately before
+mutation, the service re-resolves the current source/run and confirms that the
+user is still absent and still has a Relay binding.
 
 The service then:
 

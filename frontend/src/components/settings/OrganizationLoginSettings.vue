@@ -2,6 +2,8 @@
 import { onMounted, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import client from '@/api/client'
+import SettingsLoadError from './SettingsLoadError.vue'
+import { useSettingsRead } from './useSettingsRead'
 import { useI18n } from '@/i18n'
 import DirectorySyncSettings from '@/components/settings/DirectorySyncSettings.vue'
 import OIDCSettings from '@/components/settings/OIDCSettings.vue'
@@ -17,14 +19,11 @@ const ldapTesting = ref(false)
 const ldapError = ref('')
 const ldapSuccess = ref('')
 
-onMounted(() => {
-  void settingsResources.loadCredentials()
-  void fetchLDAPConfig()
-})
+onMounted(() => { void settingsResources.loadCredentials() })
 
-async function fetchLDAPConfig() {
-  try {
-    const { data } = await client.get('/admin/settings/ldap')
+const { loading, failed, load: fetchLDAPConfig } = useSettingsRead(
+  () => client.get('/admin/settings/ldap'),
+  ({ data }) => {
     const settings = data.data
     ldapForm.value = {
       url: settings.url || '',
@@ -34,10 +33,8 @@ async function fetchLDAPConfig() {
       user_filter: settings.user_filter || '',
       tls: settings.tls || false,
     }
-  } catch {
-    // An empty form represents an unconfigured directory.
-  }
-}
+  },
+)
 
 async function handleSaveLDAP() {
   ldapError.value = ''
@@ -80,7 +77,9 @@ async function handleTestLDAP() {
     <p class="text-sm text-gray-500">{{ t('settings.organizationLoginSubtitle') }}</p>
     <OIDCSettings />
     <ElCard shadow="never" class="mt-4">
-      <div class="space-y-4">
+      <SettingsLoadError v-if="failed" resource="LDAP" @retry="fetchLDAPConfig" />
+      <p v-else-if="loading">{{ t('settings.loading') }}</p>
+      <div v-else class="space-y-4">
         <div>
           <label class="block text-sm font-medium text-gray-700">{{ t('settings.ldapUrl') }}</label>
           <ElInput v-model="ldapForm.url" placeholder="ldap://ldap.example.com:389" class="mt-1" />
@@ -120,6 +119,7 @@ async function handleTestLDAP() {
         </div>
       </div>
     </ElCard>
+    <SettingsLoadError v-if="settingsResources.credentialsError" :resource="t('settings.credentialStore')" @retry="settingsResources.loadCredentials()" />
     <QuotaResetApprovalSettings :credentials="credentials" />
     <DirectorySyncSettings />
   </div>

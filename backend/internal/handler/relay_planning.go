@@ -257,6 +257,10 @@ func (h *RelayPlanningHandler) PreviewRecovery(c *gin.Context) {
 	}
 	result, err := h.service.PreviewRecovery(c.Request.Context(), id, req.Direction)
 	if err != nil {
+		if writeMergeRelationshipError(c, err) {
+			return
+		}
+
 		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -284,6 +288,10 @@ func (h *RelayPlanningHandler) ConfirmRecovery(c *gin.Context) {
 	}
 	result, err := h.service.ConfirmRecovery(c.Request.Context(), request)
 	if err != nil {
+		if writeMergeRelationshipError(c, err) {
+			return
+		}
+
 		var stale *relayplanning.StaleRecoveryError
 		if errors.As(err, &stale) {
 			pkg.ErrorWithDetails(c, http.StatusConflict, stale.Error(), gin.H{"error_code": "stale_recovery_preview", "reason": stale.Reason, "current_preview": stale.Current})
@@ -453,7 +461,19 @@ func (h *RelayPlanningHandler) ReplanExecute(c *gin.Context) {
 	pkg.Success(c, result)
 }
 
+func writeMergeRelationshipError(c *gin.Context, err error) bool {
+	var issue *relayplanning.MergeRelationshipError
+	if !errors.As(err, &issue) {
+		return false
+	}
+	pkg.ErrorWithDetails(c, http.StatusUnprocessableEntity, issue.Error(), gin.H{"error_code": "merge_relationship_changed", "mapping_id": issue.MappingID, "reason": issue.Reason, "member_id": issue.MemberID, "group_id": issue.GroupID})
+	return true
+}
+
 func writeRelayPlanningExecutionError(c *gin.Context, err error) {
+	if writeMergeRelationshipError(c, err) {
+		return
+	}
 	if writeRelayPlanningExistingMappingError(c, err) {
 		return
 	}

@@ -57,6 +57,63 @@ describe('RepositoryOperationsSection', () => {
     vi.mocked(provider.listProviders).mockResolvedValue({ data: { data: [] } } as any)
   })
 
+  async function openOperations() {
+    const repoApi = await import('@/api/repo')
+    const providers = await import('@/api/scmProvider')
+    const repo = { id: 9, name: 'alpha', status: 'active', binding_state: 'bound', scm_provider_id: 3, edges: {} }
+    vi.mocked(providers.listProviders).mockResolvedValue({ data: { data: [{ id: 3, name: 'Source A' }, { id: 4, name: 'Source B' }] } } as any)
+    vi.mocked(repoApi.getRepo).mockResolvedValue({ data: { data: repo } } as any)
+    vi.mocked(repoApi.updateRepo).mockResolvedValue({ data: { data: repo } } as any)
+    const wrapper = mount(RepositoryOperationsSection, { props: { repoId: 9, repo: repo as any }, global: { plugins: [createPinia()] } })
+    await flushPromises()
+    return { wrapper, repoApi }
+  }
+
+  it('R04 preserves an unsaved provider through sync and saves the reviewed selection', async () => {
+    const { wrapper, repoApi } = await openOperations()
+    wrapper.getComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 4)
+    await wrapper.get('[data-testid="repo-sync-prs"]').trigger('click')
+    await flushPromises()
+    expect(repoApi.getRepo).toHaveBeenCalledWith(9)
+    await wrapper.get('[data-testid="repo-save-binding"]').trigger('click')
+    expect(repoApi.updateRepo).toHaveBeenCalledExactlyOnceWith(9, { scm_provider_id: 4 })
+  })
+
+  it('R05 ignores late recovery errors after an explicit successful sync', async () => {
+    const pr = await import('@/api/pr')
+    let reject!: (reason: Error) => void
+    vi.mocked(pr.getLatestPRSyncJob).mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    const { wrapper } = await openOperations()
+    await wrapper.get('[data-testid="repo-sync-prs"]').trigger('click')
+    await flushPromises()
+    reject(new Error('Stale recovery'))
+    await flushPromises()
+    expect(wrapper.find('.el-alert--success').exists()).toBe(true)
+    expect(wrapper.find('.el-alert--error').exists()).toBe(false)
+  })
+
+  it.each(['recover', 'start', 'poll'])('R06 never resumes polling after unmount during %s', async stage => {
+    const pr = await import('@/api/pr')
+    let resolve!: (value: any) => void
+    const pending = new Promise<any>(done => { resolve = done })
+    const request = stage === 'recover' ? pr.getLatestPRSyncJob : stage === 'start' ? pr.syncPRs : pr.getPRSyncJob
+    vi.mocked(request).mockReturnValueOnce(pending)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const { wrapper } = await openOperations()
+      if (stage !== 'recover') await wrapper.get('[data-testid="repo-sync-prs"]').trigger('click')
+      await flushPromises()
+      wrapper.unmount()
+      const calls = vi.mocked(pr.getPRSyncJob).mock.calls.length
+      resolve({ data: { data: { job_id: 44, id: 44, status: 'running' } } })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(pr.getPRSyncJob).toHaveBeenCalledTimes(calls)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('owns lazy operations loading and starts PR sync only after an explicit click', async () => {
     const pr = await import('@/api/pr')
     const wrapper = mount(RepositoryOperationsSection, {

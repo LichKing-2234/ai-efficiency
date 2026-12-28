@@ -1,17 +1,25 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { checkSystemUpdate, getSystemVersion } from '@/api/system'
+import SettingsLoadError from './SettingsLoadError.vue'
+import { useSettingsRead } from './useSettingsRead'
 import { useI18n } from '@/i18n'
 import type { SystemVersionStatus } from '@/types'
 
 const { t } = useI18n()
 const systemVersion = ref<SystemVersionStatus | null>(null)
-const systemVersionLoading = ref(false)
 const systemVersionChecking = ref(false)
 const systemVersionMessage = ref('')
 const systemVersionMessageKind = ref<'success' | 'error' | ''>('')
 
-onMounted(fetchSystemVersion)
+const { loading: systemVersionLoading, failed, load: fetchSystemVersion } = useSettingsRead(getSystemVersion, ({ data }) => {
+  systemVersion.value = versionStatus(data.data)
+})
+
+function versionStatus(value?: SystemVersionStatus | null) {
+  if (!value?.version || typeof value.check_enabled !== 'boolean') throw new Error('Missing version status')
+  return value
+}
 
 const checkDisabled = computed(() => (
   systemVersionChecking.value ||
@@ -27,35 +35,19 @@ function formatBuildTime(date?: string) {
   return parsed.toLocaleString()
 }
 
-async function fetchSystemVersion() {
-  systemVersionLoading.value = true
-  try {
-    const response = await getSystemVersion()
-    systemVersion.value = response.data.data ?? null
-  } catch {
-    systemVersion.value = null
-  } finally {
-    systemVersionLoading.value = false
-  }
-}
-
 function setSystemVersionMessage(kind: 'success' | 'error', message: string) {
   systemVersionMessageKind.value = kind
   systemVersionMessage.value = message
 }
 
 async function handleCheckUpdates() {
-  if (systemVersion.value?.check_enabled === false) {
-    setSystemVersionMessage('error', t('settings.versionCheckUnavailable'))
-    return
-  }
-
+  if (checkDisabled.value) return
   systemVersionChecking.value = true
   systemVersionMessage.value = ''
   systemVersionMessageKind.value = ''
   try {
     const response = await checkSystemUpdate()
-    systemVersion.value = response.data.data ?? null
+    systemVersion.value = versionStatus(response.data.data)
     if (systemVersion.value?.update_available) {
       setSystemVersionMessage('success', t('settings.updateAvailable'))
     } else if (systemVersion.value?.check_error) {
@@ -79,7 +71,11 @@ async function handleCheckUpdates() {
     <ElCard shadow="never">
       <div v-if="systemVersionLoading" class="text-sm text-gray-500">{{ t('settings.versionLoading') }}</div>
 
-      <div v-else class="space-y-4">
+      <div v-else-if="failed" class="space-y-3">
+        <ElTag data-testid="deployment-update-check-status" type="info">{{ t('settings.unknown') }}</ElTag>
+        <SettingsLoadError :resource="t('settings.currentVersion')" @retry="fetchSystemVersion" />
+      </div>
+      <div v-else-if="systemVersion" class="space-y-4">
         <div class="flex items-center justify-between">
           <div>
             <div class="text-sm text-gray-500">{{ t('settings.currentVersion') }}</div>

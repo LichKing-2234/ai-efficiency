@@ -183,6 +183,7 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import { usePageOwner } from '@/composables/usePageSession'
 import { useRoute } from 'vue-router'
 import { getUserKiroUsage, getUserUsageDashboard, getUserUsageStats, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
 import UsageReadStatus from '@/components/usage/UsageReadStatus.vue'
@@ -254,6 +255,7 @@ const usageErrorKind = ref<UsageErrorKind>('')
 const { locale, t: baseT } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'usageRead.', usageReadMessages)
 const route = useRoute()
+const pageCurrent = usePageOwner()
 let requestGeneration = 0
 let usageController: AbortController | null = null
 let statsController: AbortController | null = null
@@ -415,6 +417,7 @@ function handleRangeSelection(selection: UsageRangeSelection) {
 }
 
 function loadDashboard({ keepStats = false } = {}): Promise<void> {
+  if (!pageCurrent()) return Promise.resolve()
   const requestedRange = rangeSelection.value
   const generation = ++requestGeneration
   abortRangeRequests()
@@ -551,7 +554,7 @@ async function loadPersonalSnapshot(generation: number, requestedRange: UsageRan
   usageErrorKind.value = ''
   try {
     const response = await getUserUsageDashboard(params, controller.signal)
-    if (generation !== requestGeneration || controller.signal.aborted) return
+    if (generation !== requestGeneration || controller.signal.aborted || !pageCurrent()) return
     const next = response.data.data
     if (!next) throw new Error('Missing usage snapshot')
     snapshot.value = next
@@ -589,7 +592,7 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
 
   const quotaTask = getUserUsageGroupQuotas(params, nextQuotaController.signal)
     .then((response) => {
-      if (generation !== requestGeneration || nextQuotaController.signal.aborted) return
+      if (generation !== requestGeneration || nextQuotaController.signal.aborted || !pageCurrent()) return
       personalQuotas.value = response.data.data?.group_quotas ?? null
     })
     .catch((error: any) => {

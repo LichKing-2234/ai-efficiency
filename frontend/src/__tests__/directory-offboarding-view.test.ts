@@ -6,7 +6,7 @@ import { ElDialog, ElPagination } from 'element-plus'
 import DirectoryOffboardingView from '@/views/admin/DirectoryOffboardingView.vue'
 import { setLocale } from '@/i18n'
 import { useWorkItemsStore } from '@/stores/workItems'
-import { withTeleportedContent } from './helpers/teleport'
+import { cleanupTeleportedContent, withTeleportedContent } from './helpers/teleport'
 
 vi.mock('@/api/directory', () => ({
   listDirectoryOffboardingCandidates: vi.fn(),
@@ -180,6 +180,7 @@ async function mountOffboarding(configureMocks?: (api: any) => void, path = '/ad
 
 describe('DirectoryOffboardingView', () => {
   beforeEach(() => {
+    cleanupTeleportedContent()
     vi.resetAllMocks()
     setLocale('en-US')
   })
@@ -261,6 +262,199 @@ describe('DirectoryOffboardingView', () => {
     expect(card.text()).not.toContain('relay_sso')
     expect(card.text()).not.toContain('missing_from_latest_full_company_directory')
     expect(card.text()).not.toContain('Enter bob@example.org to confirm')
+  })
+
+  it('requires fresh confirmation when reopening a cancelled disable for the same person', async () => {
+    const { wrapper, api } = await mountOffboarding()
+    const open = async () => {
+      await wrapper.get('[data-testid="disable-relay-user-7"]').trigger('click')
+      await flushPromises()
+    }
+    await open()
+    await wrapper.get('[data-testid="confirm-email-7"]').setValue('bob@example.org')
+    await wrapper.get('.el-dialog__footer button:first-child').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="confirm-email-7"]').exists()).toBe(false)
+    expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
+    await open()
+    expect(wrapper.get('[data-testid="confirm-disable-relay-user-7"]').attributes('disabled')).toBeDefined()
+  })
+
+  it.each(['disabled', 'whitelist'])('restores the %s link on first load and loads candidates on history entry', async (tab) => {
+    const { api, router } = await mountOffboarding(undefined, `/admin/directory/offboarding?tab=${tab}&q=alice&page=2&page_size=50`)
+    const read = tab === 'disabled' ? api.listDirectoryDisabledOffboarding : api.listDirectoryOffboardingWhitelist
+    expect(read).toHaveBeenCalledWith({ q: 'alice', page: 2, page_size: 50 })
+    expect(api.listDirectoryOffboardingCandidates).not.toHaveBeenCalled()
+    await router.push('/admin/directory/offboarding')
+    await flushPromises()
+    expect(api.listDirectoryOffboardingCandidates).toHaveBeenCalledWith({ q: '', page: 1, page_size: 20 })
+  })
+
+  it.each(['disabled', 'whitelist'])('reads the %s tab when only the history tab changes', async (tab) => {
+    const { api, router } = await mountOffboarding()
+    await router.push({ query: { tab } })
+    await flushPromises()
+    const read = tab === 'disabled' ? api.listDirectoryDisabledOffboarding : api.listDirectoryOffboardingWhitelist
+    expect(read).toHaveBeenCalledOnce()
+    router.back()
+    await flushPromises()
+    expect(api.listDirectoryOffboardingCandidates).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['disabled', 'whitelist'])('updates the %s URL when a mutation removes the last page', async (tab) => {
+    const { api, router, wrapper } = await mountOffboarding((api) => {
+      api.listDirectoryDisabledOffboarding.mockResolvedValueOnce(disabledPage([disabledEntry(9, 'dave', 'dave@example.org')], 2, 21))
+      api.listDirectoryOffboardingWhitelist.mockResolvedValueOnce(whitelistPage([whitelistEntry(11, 'carol', 'carol@example.com')], 2, 21))
+    }, `/admin/directory/offboarding?tab=${tab}&page=2`)
+    if (tab === 'disabled') {
+      await wrapper.get('[data-testid="restore-relay-user-9"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="confirm-restore-9"]').trigger('click')
+      expect(api.restoreDirectoryOffboardingCandidate).toHaveBeenCalledWith(9)
+    } else {
+      await wrapper.get('[data-testid="remove-whitelist-11"]').trigger('click')
+      expect(api.removeDirectoryOffboardingWhitelist).toHaveBeenCalledWith(11)
+    }
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ tab })
+  })
+
+  it.each(['whitelist', 'disabled'])('retains the %s search across a round trip to candidates', async (tab) => {
+    const { wrapper, router } = await mountOffboarding()
+    const switchTo = async (name: string) => {
+      await wrapper.get(`[data-testid="offboarding-tab-${name}"]`).trigger('click')
+      await flushPromises()
+    }
+    await switchTo(tab)
+    await wrapper.get('input[type="search"]').setValue('alice')
+    await wrapper.get(`[data-testid="offboarding-${tab}-search"]`).trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBe('alice')
+    await switchTo('candidates')
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+    await switchTo(tab)
+    expect(router.currentRoute.value.query.q).toBe('alice')
+  })
+
+  it.each(['disable', 'whitelist'])('D02 dismisses the previous %s target on Back and Forward', async action => {
+    const { wrapper, api, router } = await mountOffboarding((api) => {
+      api.listDirectoryOffboardingCandidates.mockImplementation(({ q }: { q: string }) =>
+        Promise.resolve(candidatePage([candidate(q === 'alice' ? 8 : 7, q, q + '@example.com')])))
+    }, '/admin/directory/offboarding?q=alice')
+    await wrapper.get('input[type="search"]').setValue('bob')
+    await wrapper.get('[data-testid="offboarding-search"]').trigger('click')
+    await flushPromises()
+    const disable = action === 'disable'
+    await wrapper.get(disable ? '[data-testid="disable-relay-user-7"]' : '[data-testid="add-whitelist-7"]').trigger('click')
+    await flushPromises()
+    const field = disable ? '[data-testid="confirm-email-7"]' : '[data-testid="offboarding-whitelist-reason"]'
+    await wrapper.get(field).setValue(disable ? 'bob@example.com' : 'Advisor')
+    router.back()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="offboarding-candidate-8"]').exists()).toBe(true)
+    const button = wrapper.find(disable ? '[data-testid="confirm-disable-relay-user-7"]' : '[data-testid="offboarding-whitelist-submit"]')
+    if (button.exists()) await button.trigger('click')
+    expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
+    expect(api.addDirectoryOffboardingWhitelist).not.toHaveBeenCalled()
+    expect(wrapper.find(field).exists()).toBe(false)
+    router.forward()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="offboarding-candidate-7"]').exists()).toBe(true)
+    expect(wrapper.find(field).exists()).toBe(false)
+  })
+
+  it('D02 closes restore on history navigation out of the disabled tab', async () => {
+    const { wrapper, router, api } = await mountOffboarding()
+    await router.push({ query: { tab: 'disabled' } })
+    await flushPromises()
+    await wrapper.get('[data-testid="restore-relay-user-9"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="confirm-restore-9"]').exists()).toBe(true)
+    router.back()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="confirm-restore-9"]').exists()).toBe(false)
+    expect(api.restoreDirectoryOffboardingCandidate).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['candidates', 'listDirectoryOffboardingCandidates', 'disable-relay-user-7', 'offboarding-search'],
+    ['whitelist', 'listDirectoryOffboardingWhitelist', 'remove-whitelist-11', 'offboarding-whitelist-search'],
+    ['disabled', 'listDirectoryDisabledOffboarding', 'restore-relay-user-9', 'offboarding-disabled-search'],
+  ])('D03 removes obsolete %s actions after a failed new query and supports retry', async (tab, read, button, search) => {
+    const { wrapper, api } = await mountOffboarding(undefined, '/admin/directory/offboarding?tab=' + tab)
+    const action = () => wrapper.find(`[data-testid="${button}"]`)
+    expect(action().exists()).toBe(true)
+    api[read].mockRejectedValueOnce({ response: { status: 503, data: { message: 'Unavailable' } } })
+    await wrapper.get('input[type="search"]').setValue('new')
+    await wrapper.get(`[data-testid="${search}"]`).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Unavailable')
+    expect(action().exists()).toBe(false)
+    await wrapper.get(`[data-testid="${search}"]`).trigger('click')
+    await flushPromises()
+    expect(action().exists()).toBe(true)
+    expect(api[read]).toHaveBeenLastCalledWith({ q: 'new', page: 1, page_size: 20 })
+  })
+
+  it.each(['failed', 'succeeded'])('X08 detaches an in-flight disable on Back without reviving it after %s', async outcome => {
+    const pending = deferred<void>()
+    const { wrapper, api, router, workItems } = await mountOffboarding((api) => {
+      api.listDirectoryOffboardingCandidates.mockImplementation(({ q }: { q: string }) =>
+        Promise.resolve(candidatePage([candidate(q === 'alice' ? 8 : 7, q, q + '@example.com')])))
+      api.disableDirectoryRelayUser.mockImplementationOnce(async () => {
+        await pending.promise
+        if (outcome === 'failed') throw new Error('Old disable failed')
+      })
+    }, '/admin/directory/offboarding?q=alice')
+    const invalidate = vi.spyOn(workItems, 'invalidateCounts')
+    await router.push({ query: { q: 'bob' } })
+    await flushPromises()
+    await wrapper.get('[data-testid="disable-relay-user-7"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="confirm-email-7"]').setValue('bob@example.com')
+    await wrapper.get('[data-testid="confirm-disable-relay-user-7"]').trigger('click')
+    router.back()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="offboarding-candidate-8"]').exists()).toBe(true)
+    expect.soft(wrapper.find('[data-testid="confirm-disable-relay-user-7"]').exists()).toBe(false)
+    pending.resolve()
+    await flushPromises()
+    const stale = wrapper.find('[data-testid="confirm-disable-relay-user-7"]')
+    if (stale.exists()) await stale.trigger('click')
+    expect(api.disableDirectoryRelayUser).toHaveBeenCalledTimes(1)
+    expect(invalidate).toHaveBeenCalledTimes(outcome === 'succeeded' ? 1 : 0)
+    expect(wrapper.text()).not.toContain('bob@example.com')
+    expect(wrapper.text()).not.toContain('Old disable failed')
+    await wrapper.get('[data-testid="disable-relay-user-8"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="confirm-disable-relay-user-8"]').attributes('disabled')).toBeDefined()
+  })
+
+  it.each([
+    ['candidates', 'listDirectoryOffboardingCandidates', 'disable-relay-user-7'],
+    ['whitelist', 'listDirectoryOffboardingWhitelist', 'remove-whitelist-7'],
+    ['disabled', 'listDirectoryDisabledOffboarding', 'restore-relay-user-7'],
+  ])('X09 withdraws stale actions on failed %s history pagination and retries page two', async (tab, read, oldAction) => {
+    const { wrapper, api, router } = await mountOffboarding((api) => {
+      api[read].mockImplementation(({ page }: { page: number }) => {
+        const entry = tab === 'whitelist' ? whitelistEntry : tab === 'disabled' ? disabledEntry : candidate
+        return Promise.resolve({ data: { data: { items: [entry(page + 6, 'user-' + page, 'user-' + page + '@example.org')], total: 21, page, page_size: 20 } } })
+      })
+    }, '/admin/directory/offboarding?tab=' + tab + '&q=user')
+    expect(wrapper.find(`[data-testid="${oldAction}"]`).exists()).toBe(true)
+    api[read].mockRejectedValueOnce({ response: { status: 503, data: { message: 'Page unavailable' } } })
+    await router.push({ query: { tab, q: 'user', page: '2' } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Page unavailable')
+    expect(wrapper.text()).not.toContain('Showing 21-21')
+    expect(wrapper.find(`[data-testid="${oldAction}"]`).exists()).toBe(false)
+    await wrapper.get('[data-testid="offboarding-page-retry"]').trigger('click')
+    await flushPromises()
+    expect(api[read]).toHaveBeenLastCalledWith({ q: 'user', page: 2, page_size: 20 })
+    expect(wrapper.text()).toContain('user-2@example.org')
+    router.back()
+    await flushPromises()
+    expect(wrapper.find(`[data-testid="${oldAction}"]`).exists()).toBe(true)
   })
 
   it('requires email confirmation before disabling relay user', async () => {

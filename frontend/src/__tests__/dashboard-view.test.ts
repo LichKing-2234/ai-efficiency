@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { useAuthStore } from '@/stores/auth'
 import DashboardView from '@/views/DashboardView.vue'
 import { setLocale } from '@/i18n'
 import { getUserUsageDashboard, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas, getUserUsageStats } from '@/api/userUsage'
@@ -1804,7 +1805,9 @@ describe('DashboardView', () => {
     const router = createTestRouter()
     await router.push('/')
     await router.isReady()
-    const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [createPinia(), router] } }))
+    const pinia = createPinia()
+    useAuthStore(pinia).user = { id: 10, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [pinia, router] } }))
     await flushPromises()
     await vi.dynamicImportSettled()
     await flushPromises()
@@ -1855,7 +1858,9 @@ describe('DashboardView', () => {
     const router = createTestRouter()
     await router.push('/')
     await router.isReady()
-    const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [createPinia(), router] } }))
+    const pinia = createPinia()
+    useAuthStore(pinia).user = { id: 10, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [pinia, router] } }))
     await flushPromises()
     await vi.dynamicImportSettled()
     await flushPromises()
@@ -1912,7 +1917,9 @@ describe('DashboardView', () => {
     const router = createTestRouter()
     await router.push('/')
     await router.isReady()
-    const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [createPinia(), router] } }))
+    const pinia = createPinia()
+    useAuthStore(pinia).user = { id: 10, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    const wrapper = withTeleportedContent(mount(DashboardView, { global: { plugins: [pinia, router] } }))
     await flushPromises()
     await vi.dynamicImportSettled()
     await flushPromises()
