@@ -1,18 +1,21 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
+  confirmRepresentativeAccountPool,
   confirmRepresentativeRelayRename,
   createRepresentativeRelayAccount,
   createRepresentativeRelayAccounts,
   getRepresentativeRelayPlan,
   getRepresentativeRelayPool,
   listRepresentativeRelayGroups,
+  previewRepresentativeAccountPool,
   previewRepresentativeRelayRename,
 } from '@/api/representativeRelayAccounts'
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
 
 vi.mock('@/api/representativeRelayAccounts', () => ({
+  confirmRepresentativeAccountPool: vi.fn(),
   confirmRepresentativeRelayRename: vi.fn(),
   createRepresentativeRelayAccount: vi.fn(),
   createRepresentativeRelayAccounts: vi.fn(),
@@ -20,6 +23,7 @@ vi.mock('@/api/representativeRelayAccounts', () => ({
   getRepresentativeRelayPool: vi.fn(),
   getRepresentativeRelayAccountDetail: vi.fn(),
   listRepresentativeRelayGroups: vi.fn(),
+  previewRepresentativeAccountPool: vi.fn(),
   previewRepresentativeRelayRename: vi.fn(),
   saveRepresentativeRelayDraft: vi.fn(),
 }))
@@ -124,7 +128,40 @@ it('does not offer creation when the current group lacks the capability', async 
   const view = mountView()
   await flushPromises()
   expect(view.text()).not.toContain('Create API key account')
+  expect(view.text()).not.toContain('Edit account pool')
   view.unmount()
+})
+
+it('reviews a direct relationship edit before confirming and refreshing the selected group', async () => {
+  const shared = { id: 25, name: 'Shared account', type: 'oauth', status: 'active', attached: true, desired: true, group_priority: 2 }
+  vi.mocked(getRepresentativeRelayPool)
+    .mockResolvedValueOnce({ ...pool, apply_account_pool: true, accounts: [shared] })
+    .mockResolvedValue({ ...pool, apply_account_pool: true, accounts: [] })
+  const review = {
+    operation_key: 'fixture-operation', binding: 'fixture-binding', expires_at: '2026-12-28T10:00:00Z',
+    changes: [{ account_id: 25, account_name: shared.name, group_id: group.group_id, group_name: 'Group Alpha', before: 2, after: null }],
+  }
+  vi.mocked(previewRepresentativeAccountPool).mockResolvedValue(review)
+  const view = mountView()
+  try {
+    await flushPromises()
+    await view.findAll('button').find((button) => button.text() === 'Edit account pool')!.trigger('click')
+    await flushPromises()
+    await view.get('[role="dialog"][aria-label="Edit Relay account pools"] input[type="checkbox"]').setValue(false)
+    await view.findAll('button').find((button) => button.text() === 'Preview changes')!.trigger('click')
+    await flushPromises()
+    const change = { account_id: shared.id, group_id: group.group_id, priority: null, remove: true }
+    expect(previewRepresentativeAccountPool).toHaveBeenCalledExactlyOnceWith(group, [change])
+    expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
+    expect(view.text()).toContain('2 → Unbound')
+    await view.findAll('button').find((button) => button.text() === 'Confirm and apply')!.trigger('click')
+    await flushPromises()
+    expect(confirmRepresentativeAccountPool).toHaveBeenCalledExactlyOnceWith(group, [change], review)
+    expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
+    expect(view.text()).not.toContain(shared.name)
+  } finally {
+    view.unmount()
+  }
 })
 
 it('creates within the selected group and refreshes the scoped pool', async () => {

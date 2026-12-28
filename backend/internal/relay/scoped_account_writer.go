@@ -32,6 +32,7 @@ type scopedAccountWriterConfig struct {
 	Platform   string  `json:"platform"`
 	GroupIDs   []int64 `json:"group_ids"`
 	CreateKey  string  `json:"create_key"`
+	PoolKey    string  `json:"pool_key"`
 }
 
 type ScopedAccountWriter struct {
@@ -72,29 +73,38 @@ func LoadScopedAccountWriters(path string, client *http.Client) (*ScopedAccountW
 		provider int
 		group    int64
 	}
-	seenGroups := map[groupKey]bool{}
+	seenCreateGroups := map[groupKey]bool{}
+	seenPoolGroups := map[groupKey]bool{}
 	seenKeys := map[string]bool{}
 	for index, entry := range entries {
 		entry.Origin = scopedAccountOrigin(entry.Origin)
 		entry.Platform = strings.ToLower(strings.TrimSpace(entry.Platform))
 		if entry.ProviderID <= 0 || entry.Origin == "" || entry.Platform == "" || entry.Platform == "composite" ||
-			len(entry.GroupIDs) == 0 || len(entry.GroupIDs) > 100 || entry.CreateKey == "" {
+			len(entry.GroupIDs) == 0 || len(entry.GroupIDs) > 100 || entry.CreateKey == "" && entry.PoolKey == "" {
 			return nil, fmt.Errorf("invalid Relay representative writer entry %d", index+1)
 		}
-		if !scopedAdminKeyFormat.MatchString(entry.CreateKey) {
-			return nil, fmt.Errorf("invalid restricted key format at Relay representative writer entry %d", index+1)
-		}
-		keyID := entry.CreateKey[len("adm_sc_") : len("adm_sc_")+24]
-		if seenKeys[keyID] {
-			return nil, fmt.Errorf("reused restricted key at Relay representative writer entry %d", index+1)
-		}
-		seenKeys[keyID] = true
-		for _, groupID := range entry.GroupIDs {
-			key := groupKey{entry.ProviderID, groupID}
-			if groupID <= 0 || seenGroups[key] {
-				return nil, fmt.Errorf("invalid or overlapping group at Relay representative writer entry %d", index+1)
+		for _, enrollment := range []struct {
+			secret string
+			groups map[groupKey]bool
+		}{{entry.CreateKey, seenCreateGroups}, {entry.PoolKey, seenPoolGroups}} {
+			if enrollment.secret == "" {
+				continue
 			}
-			seenGroups[key] = true
+			if !scopedAdminKeyFormat.MatchString(enrollment.secret) {
+				return nil, fmt.Errorf("invalid restricted key format at Relay representative writer entry %d", index+1)
+			}
+			keyID := enrollment.secret[len("adm_sc_") : len("adm_sc_")+24]
+			if seenKeys[keyID] {
+				return nil, fmt.Errorf("reused restricted key at Relay representative writer entry %d", index+1)
+			}
+			seenKeys[keyID] = true
+			for _, groupID := range entry.GroupIDs {
+				key := groupKey{entry.ProviderID, groupID}
+				if groupID <= 0 || enrollment.groups[key] {
+					return nil, fmt.Errorf("invalid or overlapping group at Relay representative writer entry %d", index+1)
+				}
+				enrollment.groups[key] = true
+			}
 		}
 		writers.entries = append(writers.entries, &ScopedAccountWriter{config: entry, client: &isolatedClient})
 	}
@@ -119,7 +129,7 @@ func (w *ScopedAccountWriters) ForGroup(providerID int, origin, platform string,
 	origin = scopedAccountOrigin(origin)
 	for _, writer := range w.entries {
 		entry := writer.config
-		if entry.ProviderID == providerID && entry.Origin == origin && entry.Platform == platform && slices.Contains(entry.GroupIDs, groupID) {
+		if writer.CanCreate() && entry.ProviderID == providerID && entry.Origin == origin && entry.Platform == platform && slices.Contains(entry.GroupIDs, groupID) {
 			return writer
 		}
 	}
@@ -131,7 +141,7 @@ func (w *ScopedAccountWriter) GroupIDs() []int64 { return slices.Clone(w.config.
 func (w *ScopedAccountWriter) CanCreate() bool {
 	// These platforms use their own default API endpoint for an API-key account.
 	// This surface accepts no caller-selected origin, proxy, or OAuth login.
-	return slices.Contains([]string{"openai", "anthropic", "gemini"}, w.config.Platform)
+	return w.config.CreateKey != "" && slices.Contains([]string{"openai", "anthropic", "gemini"}, w.config.Platform)
 }
 
 func (w *ScopedAccountWriter) CreateAPIKeyAccount(ctx context.Context, groupID int64, name, apiKey string) (int64, error) {

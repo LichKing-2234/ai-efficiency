@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
+import RepresentativeAccountPoolEditor from '@/components/relay/RepresentativeAccountPoolEditor.vue'
 import { usePageOwner } from '@/composables/usePageSession'
 import {
   createRepresentativeRelayAccount,
@@ -40,6 +41,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   noGroups: '当前没有获准管理的 Relay 分组',
   search: '搜索账号名称、ID 或类型',
   account: '账号',
+  editPool: '直接修改账号池',
   details: '账号配置',
   create: '新建 API Key 账号',
   addAccount: '再添加一个账号',
@@ -87,6 +89,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   noGroups: 'You do not have any assigned Relay groups.',
   search: 'Search by account name, ID, or type',
   account: 'Account',
+  editPool: 'Edit account pool',
   details: 'Account configuration',
   create: 'Create API key account',
   addAccount: 'Add another account',
@@ -124,6 +127,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
 const groups = ref<RepresentativeRelayGroup[]>([])
 const groupKey = ref('')
 const pool = ref<RepresentativeRelayPool | null>(null)
+const poolEditorOpen = ref(false)
 const plannedMembers = ref<RepresentativeRelayPlan['planned_members']>([])
 const renameAvailable = ref(false)
 const renameOpen = ref(false)
@@ -167,6 +171,7 @@ async function loadPool() {
   const target = group.value
   detailOpen.value = false
   directOpen.value = false
+  poolEditorOpen.value = false
   renameOpen.value = false
   renameReview.value = null
   ++detailRequest
@@ -249,6 +254,15 @@ async function refreshAfterWrite(captured: number, target: RepresentativeRelayGr
   const refreshRequest = request
   await refreshed
   return ownsRequest(refreshRequest) && groupKey.value === key
+}
+
+async function finishPoolEdit(verified: boolean) {
+  const target = group.value
+  if (!target) return
+  if (await refreshAfterWrite(request, target) && pool.value) {
+    if (verified) ElMessage.success(copy.value.applied)
+    else error.value = copy.value.directFailed
+  }
 }
 
 function openRename() {
@@ -384,6 +398,9 @@ onUnmounted(() => {
         </label>
         <el-button :disabled="loading || saving || directSaving || renameBusy" @click="loadPool">{{ copy.refresh }}</el-button>
         <el-button v-if="planning && renameAvailable" :disabled="saving" @click="openRename">{{ copy.renameGroup }}</el-button>
+        <el-button v-if="pool?.apply_account_pool" type="primary" :disabled="saving || directSaving || renameBusy" @click="poolEditorOpen = true">
+          {{ copy.editPool }}
+        </el-button>
         <el-button v-if="!planning && pool?.create_api_key_account" type="primary" @click="openDirect">{{ copy.create }}</el-button>
       </div>
       <template v-if="pool">
@@ -426,6 +443,10 @@ onUnmounted(() => {
           {{ copy.save }}
         </el-button>
       </template>
+      <RepresentativeAccountPoolEditor
+        v-if="poolEditorOpen && group && pool" :anchor="group" :groups="groups" :initial-pool="pool"
+        @close="poolEditorOpen = false" @refresh="finishPoolEdit"
+      />
       <section v-if="batchResults.length" class="space-y-2" aria-live="polite">
         <h2 class="text-lg font-medium">{{ copy.batchResult }}</h2>
         <ul class="divide-y divide-slate-200">

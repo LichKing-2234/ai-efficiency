@@ -19,6 +19,7 @@ export interface RepresentativeRelayAccount {
   status: string
   attached: boolean
   desired: boolean
+  group_priority?: number
 }
 
 export interface RepresentativeRelayPool {
@@ -27,6 +28,7 @@ export interface RepresentativeRelayPool {
   editable: boolean
   accounts: RepresentativeRelayAccount[]
   create_api_key_account: boolean
+  apply_account_pool?: boolean
 }
 
 export async function listRepresentativeRelayGroups() {
@@ -77,6 +79,41 @@ export function saveRepresentativeRelayDraft(group: RepresentativeRelayGroup, re
   return client.put(`${path}/groups/${group.group_id}/draft`, { revision, account_ids: accountIDs }, {
     params: { provider_id: group.provider_id },
   })
+}
+
+export interface RepresentativePoolChange {
+  account_id: number
+  group_id: string
+  priority: number | null
+  remove?: true
+}
+
+export interface RepresentativePoolPreview {
+  operation_key: string
+  expires_at: string
+  binding: string
+  changes: Array<{
+    account_id: number
+    account_name: string
+    group_id: string
+    group_name: string
+    before: number | null
+    after: number | null
+  }>
+}
+
+export async function previewRepresentativeAccountPool(group: RepresentativeRelayGroup, changes: RepresentativePoolChange[]) {
+  const response = await client.post<ApiResponse<RepresentativePoolPreview>>(
+    `${path}/groups/${group.group_id}/pool/preview`, { changes }, { params: { provider_id: group.provider_id } },
+  )
+  return response.data.data ?? null
+}
+
+export function confirmRepresentativeAccountPool(group: RepresentativeRelayGroup, changes: RepresentativePoolChange[], preview: RepresentativePoolPreview) {
+  const { operation_key, expires_at, binding } = preview
+  return client.post(`${path}/groups/${group.group_id}/pool/confirm`, {
+    changes, review: { operation_key, expires_at, binding },
+  }, { params: { provider_id: group.provider_id }, skipAuthReplay: true })
 }
 
 export interface RepresentativeRelayAccountDetail {

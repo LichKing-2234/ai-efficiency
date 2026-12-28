@@ -100,14 +100,15 @@ type Group struct {
 // not represented; PlanType is whitelisted from the credential blob on its own
 // so the projection never carries the blob itself.
 type Account struct {
-	ID                 int64                      `json:"id"`
-	Name               string                     `json:"name"`
-	Platform           string                     `json:"platform"`
-	Type               string                     `json:"type"`
-	Status             string                     `json:"status"`
-	Schedulable        bool                       `json:"schedulable"`
-	PlanType           string                     `json:"plan_type,omitempty"`
-	GroupRelationships []AccountGroupRelationship `json:"group_relationships"`
+	ID                          int64                      `json:"id"`
+	Name                        string                     `json:"name"`
+	Platform                    string                     `json:"platform"`
+	Type                        string                     `json:"type"`
+	Status                      string                     `json:"status"`
+	Schedulable                 bool                       `json:"schedulable"`
+	PlanType                    string                     `json:"plan_type,omitempty"`
+	GroupRelationships          []AccountGroupRelationship `json:"group_relationships"`
+	RelationshipPrioritiesKnown bool                       `json:"-"`
 }
 
 type AccountGroupRelationship struct {

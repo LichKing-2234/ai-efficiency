@@ -3291,7 +3291,23 @@ func (s *sub2apiRelay) getAccountRelationshipSnapshot(ctx context.Context, accou
 }
 
 func safeAccountFromSub2API(item sub2apiAccountSummary) Account {
-	return item.safeAccount(item.Credentials.PlanType)
+	account := item.safeAccount(item.Credentials.PlanType)
+	// Relay omits both collections for unbound Accounts. An explicit nonempty
+	// group_ids without account_groups only supplies a positional fallback.
+	account.RelationshipPrioritiesKnown = item.GroupIDs == nil || len(item.GroupIDs) == len(item.AccountGroups)
+	seen := make(map[int64]bool, len(item.AccountGroups))
+	for _, relationship := range item.AccountGroups {
+		if relationship.GroupID <= 0 || seen[relationship.GroupID] {
+			account.RelationshipPrioritiesKnown = false
+		}
+		seen[relationship.GroupID] = true
+	}
+	for _, groupID := range item.GroupIDs {
+		if !seen[groupID] {
+			account.RelationshipPrioritiesKnown = false
+		}
+	}
+	return account
 }
 
 func (item sub2apiAccountMetadata) safeAccount(planType string) Account {

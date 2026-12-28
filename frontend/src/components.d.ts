@@ -95,6 +95,7 @@ declare module 'vue' {
     RelayTreeMemberSearch: typeof import('./components/admin/relay-planning/RelayTreeMemberSearch.vue')['default']
     RelayTreeWorkbench: typeof import('./components/admin/relay-planning/RelayTreeWorkbench.vue')['default']
     RepositoryOperationsSection: typeof import('./components/repos/RepositoryOperationsSection.vue')['default']
+    RepresentativeAccountPoolEditor: typeof import('./components/relay/RepresentativeAccountPoolEditor.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     SelectedSubjectSubscriptionRows: typeof import('./components/user/usage/SelectedSubjectSubscriptionRows.vue')['default']
