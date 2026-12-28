@@ -2,6 +2,7 @@ package testdb
 
 import (
 	"context"
+	"net/url"
 	"testing"
 )
 
@@ -55,5 +56,36 @@ func TestWithSearchPathValueRejectsNonPostgresScheme(t *testing.T) {
 	_, err := withSearchPathValue("https://db.example.com/postgres", "test_schema")
 	if err == nil {
 		t.Fatal("expected error for non-Postgres URL scheme")
+	}
+}
+
+func TestHostedPostgresFixtureKeepsAsyncCommitInItsTestSession(t *testing.T) {
+	const dsn = "postgres://fixture@127.0.0.1:5432/postgres?sslmode=disable"
+	t.Setenv("GITHUB_ACTIONS", "false")
+	if got := hostedPostgresFixtureDSN(dsn); got != dsn {
+		t.Fatal("local test DSN changed")
+	}
+
+	t.Setenv("GITHUB_ACTIONS", "true")
+	got, err := withSearchPathValue(hostedPostgresFixtureDSN(dsn), "test_fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := parsed.Query()
+	if params.Get("synchronous_commit") != "off" || params.Get("search_path") != "test_fixture" || params.Get("sslmode") != "disable" {
+		t.Fatal("test session did not retain isolation and fixture options")
+	}
+	for _, other := range []string{
+		"postgres://fixture@db.example.test:5432/postgres?sslmode=disable",
+		"postgres://fixture@127.0.0.1:15432/postgres?sslmode=disable",
+		dsn + "&synchronous_commit=on",
+	} {
+		if got := hostedPostgresFixtureDSN(other); got != other {
+			t.Fatal("non-fixture or explicitly configured connection changed")
+		}
 	}
 }

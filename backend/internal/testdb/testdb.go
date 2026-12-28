@@ -82,6 +82,7 @@ func openAdminDB(t *testing.T, envDSN string) (*sql.DB, string, error) {
 
 	var attempts []string
 	for _, dsn := range candidates {
+		dsn = hostedPostgresFixtureDSN(dsn)
 		adminDB, err := sql.Open("postgres", dsn)
 		if err != nil {
 			attempts = append(attempts, fmt.Sprintf("%s: open failed: %v", dsn, err))
@@ -98,6 +99,25 @@ func openAdminDB(t *testing.T, envDSN string) (*sql.DB, string, error) {
 	}
 
 	return nil, "", fmt.Errorf("all postgres admin DSN candidates failed (%s)", strings.Join(attempts, "; "))
+}
+
+func hostedPostgresFixtureDSN(dsn string) string {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		return dsn
+	}
+	u, err := url.Parse(dsn)
+	if err != nil || u.Scheme != "postgres" || u.Host != "127.0.0.1:5432" || u.Path != "/postgres" {
+		return dsn
+	}
+	params := u.Query()
+	if params.Get("sslmode") != "disable" || params.Has("synchronous_commit") {
+		return dsn
+	}
+	// The hosted PostgreSQL service is disposable. Preserve transaction ordering
+	// and visibility without waiting for a runner disk flush on every commit.
+	params.Set("synchronous_commit", "off")
+	u.RawQuery = params.Encode()
+	return u.String()
 }
 
 func withSearchPath(t *testing.T, dsn, schema string) string {

@@ -40,7 +40,6 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --tmpfs /var/lib/postgresql/data:rw,nosuid,size=2g
           --health-cmd "pg_isready -U postgres -d postgres"
           --health-interval 5s
           --health-timeout 5s
@@ -67,8 +66,7 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Test backend
         working-directory: backend
-        # Integration test packages create schemas on the same PostgreSQL instance.
-        run: go test -p 1 ./...
+        run: go test ./...
       - name: Race test Relay Planning delivery safety
         working-directory: backend
         run: go test -race ./internal/relayplanning -run '^TestPhase2' -count=1

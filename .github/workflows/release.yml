@@ -77,7 +77,6 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --tmpfs /var/lib/postgresql/data:rw,nosuid,size=2g
           --health-cmd "pg_isready -U postgres -d postgres"
           --health-interval 5s
           --health-timeout 5s
@@ -96,8 +95,7 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Test backend
         working-directory: backend
-        # Keep the same PostgreSQL test scheduling as pull-request CI.
-        run: go test -p 1 ./...
+        run: go test ./...
 
   frontend-test:
     name: verify / frontend
