@@ -5,6 +5,7 @@ import {
   confirmRepresentativeRelayRename,
   createRepresentativeRelayAccount,
   createRepresentativeRelayAccounts,
+  getRepresentativeRelayNavigation,
   getRepresentativeRelayPlan,
   getRepresentativeRelayPool,
   getRepresentativePoolOperation,
@@ -16,12 +17,16 @@ import {
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
 import { createPinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import AppSidebar from '@/components/AppSidebar.vue'
+import { useAuthStore } from '@/stores/auth'
 
 vi.mock('@/api/representativeRelayAccounts', () => ({
   confirmRepresentativeAccountPool: vi.fn(),
   confirmRepresentativeRelayRename: vi.fn(),
   createRepresentativeRelayAccount: vi.fn(),
   createRepresentativeRelayAccounts: vi.fn(),
+  getRepresentativeRelayNavigation: vi.fn(),
   getRepresentativeRelayPlan: vi.fn(),
   getRepresentativeRelayPool: vi.fn(),
   getRepresentativePoolOperation: vi.fn(),
@@ -31,6 +36,10 @@ vi.mock('@/api/representativeRelayAccounts', () => ({
   previewRepresentativeAccountPool: vi.fn(),
   previewRepresentativeRelayRename: vi.fn(),
   saveRepresentativeRelayDraft: vi.fn(),
+}))
+
+vi.mock('@/api/workItems', () => ({
+  getWorkItemCounts: vi.fn().mockResolvedValue({ data: { data: { total_count: 0 } } }),
 }))
 
 const group = {
@@ -205,7 +214,7 @@ it('checks the same operation instead of submitting again after an unknown recei
 it('lets the actor check a pending receipt after refresh without a represented group', async () => {
   const operation = { operation_key: 'pending-fixture-operation' }
   vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
-  vi.mocked(listPendingRepresentativePoolOperations).mockResolvedValue([operation])
+  vi.mocked(listPendingRepresentativePoolOperations).mockResolvedValueOnce([operation]).mockResolvedValue([])
   vi.mocked(getRepresentativePoolOperation).mockResolvedValueOnce('unknown').mockResolvedValueOnce('committed')
   const view = mountView()
   try {
@@ -225,6 +234,133 @@ it('lets the actor check a pending receipt after refresh without a represented g
     expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
   } finally {
     view.unmount()
+  }
+})
+
+it('keeps a settled receipt out of the page and sidebar when an older list arrives', async () => {
+  const settled = { operation_key: 'settled-fixture-operation' }
+  const other = { operation_key: 'another-fixture-operation' }
+  let resolveOldList!: (operations: Array<typeof settled>) => void
+  let resolveFreshList!: (operations: Array<typeof settled>) => void
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(getRepresentativeRelayNavigation).mockResolvedValue({ has_groups: false })
+  vi.mocked(listPendingRepresentativePoolOperations)
+    .mockRejectedValueOnce(new Error('Fixture list unavailable'))
+    .mockReturnValueOnce(new Promise((resolve) => { resolveOldList = resolve }))
+    .mockResolvedValueOnce([settled])
+    .mockReturnValueOnce(new Promise((resolve) => { resolveFreshList = resolve }))
+  vi.mocked(getRepresentativePoolOperation).mockResolvedValue('committed')
+
+  const pinia = createPinia()
+  useAuthStore(pinia).user = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/relay-accounts', component: RepresentativeRelayAccountsView },
+      ...['/usage', '/user', '/work-items'].map((path) => ({ path, component: { template: '<div />' } })),
+    ],
+  })
+  await router.push('/relay-accounts')
+  const view = mount(RepresentativeRelayAccountsView, {
+    global: {
+      plugins: [pinia, router],
+      stubs: {
+        AppLayout: {
+          props: ['representativeRelayNavigation'],
+          components: { AppSidebar },
+          template: '<AppSidebar :representative-relay-navigation="representativeRelayNavigation" /><main><slot /></main>',
+        },
+      },
+    },
+  })
+  try {
+    await flushPromises()
+    const retry = view.findAll('main button').find((button) => button.text() === 'Refresh')!
+    await retry.trigger('click')
+    await retry.trigger('click')
+    await flushPromises()
+    expect(view.get('nav a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+    const check = view.findAll('main button').find((button) => button.text().includes('settled-'))!
+    await check.trigger('click')
+    await flushPromises()
+    expect(view.find('nav a[href="/relay-accounts"]').exists()).toBe(false)
+
+    resolveOldList([settled])
+    await flushPromises()
+    expect(view.get('main').text()).not.toContain('settled-')
+    expect(view.find('nav a[href="/relay-accounts"]').exists()).toBe(false)
+
+    resolveFreshList([other])
+    await flushPromises()
+    expect(view.get('main').text()).toContain('another-')
+    expect(view.get('main').text()).not.toContain('settled-')
+    expect(view.get('nav a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+    expect(getRepresentativePoolOperation).toHaveBeenCalledExactlyOnceWith(settled.operation_key)
+    expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
+  } finally {
+    view.unmount()
+  }
+})
+
+it('keeps other pending receipts on a refresh failure and reloads them on retry', async () => {
+  const settled = { operation_key: 'settled-fixture-operation' }
+  const other = { operation_key: 'another-fixture-operation' }
+  const added = { operation_key: 'new-item-fixture-operation' }
+  let resolveRetry!: (operations: Array<typeof settled>) => void
+  let resolveAfterSettlement!: (operations: Array<typeof settled>) => void
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(listPendingRepresentativePoolOperations)
+    .mockResolvedValueOnce([settled, other])
+    .mockRejectedValueOnce(new Error('Fixture list unavailable'))
+    .mockReturnValueOnce(new Promise((resolve) => { resolveRetry = resolve }))
+    .mockReturnValueOnce(new Promise((resolve) => { resolveAfterSettlement = resolve }))
+  vi.mocked(getRepresentativePoolOperation).mockResolvedValueOnce('rejected').mockResolvedValueOnce('committed')
+  const view = mountView()
+  try {
+    await flushPromises()
+    await view.findAll('button').find((button) => button.text().includes('settled-'))!.trigger('click')
+    await flushPromises()
+    expect(view.text()).toContain('Could not load the account pool changes awaiting verification.')
+    expect(view.text()).not.toContain('settled-')
+    expect(view.text()).toContain('another-')
+    await view.findAll('button').find((button) => button.text() === 'Refresh')!.trigger('click')
+    await flushPromises()
+    await view.findAll('button').find((button) => button.text().includes('another-'))!.trigger('click')
+    await flushPromises()
+    resolveRetry([other])
+    await flushPromises()
+    expect(view.text()).not.toContain('another-')
+    resolveAfterSettlement([added])
+    await flushPromises()
+    expect(view.text()).toContain('new-item')
+    expect(view.text()).not.toContain('another-')
+    expect(view.text()).not.toContain('settled-')
+    expect(view.text()).not.toContain('Could not load the account pool changes awaiting verification.')
+    expect(getRepresentativePoolOperation).toHaveBeenNthCalledWith(1, settled.operation_key)
+    expect(getRepresentativePoolOperation).toHaveBeenNthCalledWith(2, other.operation_key)
+    expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
+  } finally {
+    view.unmount()
+  }
+})
+
+it('does not publish a pending receipt list returned to the previous session', async () => {
+  replaceBrowserSession({ accessToken: 'representative-a', refreshToken: null })
+  let resolveList!: (operations: Array<{ operation_key: string }>) => void
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(listPendingRepresentativePoolOperations).mockReturnValueOnce(new Promise((resolve) => { resolveList = resolve }))
+  const view = mountView()
+  try {
+    await flushPromises()
+    replaceBrowserSession({ accessToken: 'representative-b', refreshToken: null })
+    resolveList([{ operation_key: 'previous-fixture-operation' }])
+    await flushPromises()
+    expect(view.text()).not.toContain('previous')
+    expect(view.text()).not.toContain('Check account pool result')
+    expect(getRepresentativePoolOperation).not.toHaveBeenCalled()
+  } finally {
+    view.unmount()
+    clearBrowserSession()
   }
 })
 

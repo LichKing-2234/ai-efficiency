@@ -18,7 +18,7 @@ const props = defineProps<{
   groups: RepresentativeRelayGroup[]
   initialPool: RepresentativeRelayPool
 }>()
-const emit = defineEmits<{ close: []; applied: []; pending: [] }>()
+const emit = defineEmits<{ close: []; applied: [operationKey: string]; pending: []; settled: [operationKey: string] }>()
 const { locale } = useI18n()
 const copy = computed(() => locale.value === 'zh-CN' ? {
   title: '预览 Relay 账号池变更', group: '编辑分组', account: '账号', attached: '绑定', priority: '分组内优先级',
@@ -156,7 +156,7 @@ async function confirm() {
   const review = preview.value
   try {
     await confirmRepresentativeAccountPool(props.anchor, previewChanges.value, review)
-    if (active) emit('applied')
+    if (active) emit('applied', review.operation_key)
   } catch (cause) {
     if (!active) return
     const response = isAxiosError(cause) ? cause.response : undefined
@@ -169,6 +169,7 @@ async function confirm() {
     } else {
       preview.value = null
       error.value = reason === 'administrator_review_required' ? copy.value.administratorReview : changeError(cause)
+      if (reason === 'not_committed') emit('settled', review.operation_key)
     }
   } finally {
     if (active) busy.value = false
@@ -180,14 +181,15 @@ async function check() {
   busy.value = true
   error.value = ''
   try {
-    const result = await getRepresentativePoolOperation(pending.value)
+    const key = pending.value
+    const result = await getRepresentativePoolOperation(key)
     if (!active) return
-    if (result === 'committed') emit('applied')
+    if (result === 'committed') emit('applied', key)
     if (result === 'rejected') {
       pending.value = ''
       preview.value = null
       error.value = copy.value.rejected
-      emit('pending')
+      emit('settled', key)
     }
   } catch {
     if (active) error.value = copy.value.pending

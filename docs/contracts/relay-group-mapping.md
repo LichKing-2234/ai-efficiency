@@ -1364,7 +1364,11 @@ when their grants no longer include the edited groups. This status list
 exposes no old group or account facts. The account navigation offers a
 receipt link when that actor has pending status and no representative
 groups. Resolving the last pending operation removes that link. Navigation
-checks use the authenticated actor and do not read Relay. A check uses the original Provider
+checks use the authenticated actor and do not read Relay. The application
+layout shares its one lookup between desktop and mobile navigation. The
+representative pages use their own group and pending-operation reads for
+navigation. They refresh the pending list after a terminal receipt and
+discard earlier list results. A check uses the original Provider
 configuration and scoped enrollment. An administrator can check durable
 evidence through the current Provider configuration after credential
 rotation, with the source and operation identity pinned to the accepted

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { getRepresentativeRelayNavigation, type RepresentativeRelayNavigation } from '@/api/representativeRelayAccounts'
+import { computed, onMounted } from 'vue'
+import type { RepresentativeRelayNavigation } from '@/api/representativeRelayAccounts'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkItemsStore } from '@/stores/workItems'
@@ -47,27 +47,11 @@ const workItemsLinkClass = computed(() => [
 ])
 
 const ownsPage = usePageOwner()
-const relayNavigation = ref<RepresentativeRelayNavigation>({ has_groups: false })
 const pageNavigation = computed(() => props.representativeRelayNavigation?.actorId === auth.user?.id
   ? props.representativeRelayNavigation
   : undefined)
-const hasRelayGroups = computed(() => Boolean(auth.user && !auth.isAdmin && ownsPage() &&
-  (pageNavigation.value?.has_groups ?? relayNavigation.value.has_groups)))
-const hasPendingPoolOperations = computed(() => Boolean(auth.user && ownsPage() &&
-  (pageNavigation.value?.has_pending_operations ?? relayNavigation.value.has_pending_operations)))
-
-watch(() => auth.user, async (user, _previous, onCleanup) => {
-  let current = true
-  onCleanup(() => { current = false })
-  relayNavigation.value = { has_groups: false }
-  if (!user || !ownsPage()) return
-  try {
-    const navigation = await getRepresentativeRelayNavigation()
-    if (current && ownsPage()) relayNavigation.value = navigation
-  } catch {
-    // Only show links backed by the current session's navigation facts.
-  }
-}, { immediate: true, flush: 'sync' })
+const hasRelayGroups = computed(() => Boolean(auth.user && !auth.isAdmin && ownsPage() && pageNavigation.value?.has_groups))
+const hasPendingPoolOperations = computed(() => Boolean(auth.user && ownsPage() && pageNavigation.value?.has_pending_operations))
 
 onMounted(() => {
   void workItems.loadCounts()

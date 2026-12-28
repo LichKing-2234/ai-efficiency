@@ -172,6 +172,8 @@ const createRows = ref<Array<{ id: number; name: string; apiKey: string }>>([])
 const batchResults = ref<Array<RepresentativeAccountCreateResult & { name: string }>>([])
 let request = 0
 let detailRequest = 0
+let pendingPoolsRequest = 0
+let disposed = false
 
 const keyFor = (group: RepresentativeRelayGroup) => `${group.provider_id}/${group.group_id}`
 const group = computed(() => groups.value.find((item) => keyFor(item) === groupKey.value))
@@ -281,42 +283,52 @@ async function refreshAfterWrite(captured: number, target: RepresentativeRelayGr
   return ownsRequest(refreshRequest) && groupKey.value === key
 }
 
-async function finishPoolEdit() {
-  void loadPendingPools()
+async function finishPoolEdit(key: string) {
+  if (!ownsPage()) return
+  settlePendingPool(key)
   await loadGroups()
   if (ownsPage()) ElMessage.success(copy.value.applied)
 }
 
 async function loadPendingPools() {
-  if (!ownsPage()) return
+  if (disposed || !ownsPage()) return
+  const captured = ++pendingPoolsRequest
   try {
     const operations = await listPendingRepresentativePoolOperations()
-    if (ownsPage()) {
+    if (captured === pendingPoolsRequest && ownsPage()) {
       pendingPools.value = operations
       pendingPoolsLoaded.value = true
       pendingPoolsUnavailable.value = false
     }
   } catch {
-    if (ownsPage()) pendingPoolsUnavailable.value = true
+    if (captured === pendingPoolsRequest && ownsPage()) pendingPoolsUnavailable.value = true
   }
 }
 
+function settlePendingPool(key: string) {
+  if (disposed || !ownsPage()) return
+  pendingPools.value = pendingPools.value.filter((item) => item.operation_key !== key)
+  // The receipt settles this operation before any older list response can
+  // publish again. Refresh the list to pick up other outstanding work.
+  void loadPendingPools()
+}
+
 async function checkPendingPool(key: string) {
-  if (checkingPool.value || !ownsPage()) return
+  if (checkingPool.value || disposed || !ownsPage()) return
   checkingPool.value = key
   try {
     const result = await getRepresentativePoolOperation(key)
-    if (!ownsPage()) return
+    if (disposed || !ownsPage()) return
     if (result === 'unknown') {
       ElMessage.info(copy.value.poolUnknown)
       return
     }
-    pendingPools.value = pendingPools.value.filter((item) => item.operation_key !== key)
+    settlePendingPool(key)
     if (result === 'committed') ElMessage.success(copy.value.applied)
     else ElMessage.info(copy.value.poolRejected)
     if (group.value) await loadGroups()
   } catch {
-    if (ownsPage()) ElMessage.info(copy.value.poolUnknown)
+    if (!disposed && ownsPage()) ElMessage.info(copy.value.poolUnknown)
   } finally {
     if (ownsPage()) checkingPool.value = ''
   }
@@ -439,8 +451,10 @@ onMounted(() => {
   void loadPendingPools()
 })
 onUnmounted(() => {
+  disposed = true
   request++
   detailRequest++
+  pendingPoolsRequest++
 })
 </script>
 
@@ -522,7 +536,7 @@ onUnmounted(() => {
       </template>
       <RepresentativeAccountPoolEditor
         v-if="poolEditorOpen && group && pool" :anchor="group" :groups="groups" :initial-pool="pool"
-        @close="poolEditorOpen = false" @applied="finishPoolEdit" @pending="loadPendingPools"
+        @close="poolEditorOpen = false" @applied="finishPoolEdit" @pending="loadPendingPools" @settled="settlePendingPool"
       />
       <section v-if="batchResults.length" class="space-y-2" aria-live="polite">
         <h2 class="text-lg font-medium">{{ copy.batchResult }}</h2>

@@ -1,21 +1,44 @@
 <script setup lang="ts">
-import { defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { Close, Menu, Switch } from '@element-plus/icons-vue'
 import AppSidebar from './AppSidebar.vue'
 // Loaded only when an impersonation session exists, so the shared shell stays inside its budget.
 const ImpersonationBanner = defineAsyncComponent(() => import('./ImpersonationBanner.vue'))
 import ElementPlusLocaleProvider from './ElementPlusLocaleProvider.vue'
 import { useDesktopLayout } from '@/composables/useMediaQuery'
+import { usePageOwner } from '@/composables/usePageSession'
 import { useI18n } from '@/i18n'
-import type { RepresentativeRelayNavigation } from '@/api/representativeRelayAccounts'
+import { getRepresentativeRelayNavigation, type RepresentativeRelayNavigation } from '@/api/representativeRelayAccounts'
+import { useAuthStore } from '@/stores/auth'
 
-defineProps<{
+const props = defineProps<{
   representativeRelayNavigation?: Partial<RepresentativeRelayNavigation> & { actorId: number }
 }>()
 
+const auth = useAuthStore()
+const ownsPage = usePageOwner()
 const mobileNavOpen = ref(false)
 const desktopLayout = useDesktopLayout()
 const { languageToggleLabel, t, toggleLocale } = useI18n()
+const fetchedNavigation = ref<RepresentativeRelayNavigation & { actorId: number }>()
+const pageNavigation = computed(() => props.representativeRelayNavigation?.actorId === auth.user?.id
+  ? props.representativeRelayNavigation
+  : undefined)
+const relayNavigation = computed(() => pageNavigation.value ?? fetchedNavigation.value)
+
+watch([() => auth.user?.id, () => auth.user?.role, () => pageNavigation.value?.actorId], async ([actorId, , pageActorId], _previous, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  fetchedNavigation.value = undefined
+  // Receipt pages provide navigation from their own group and receipt reads.
+  if (actorId === undefined || pageActorId !== undefined || !ownsPage()) return
+  try {
+    const navigation = await getRepresentativeRelayNavigation()
+    if (current && ownsPage()) fetchedNavigation.value = { ...navigation, actorId }
+  } catch {
+    // The sidebar only displays confirmed navigation facts.
+  }
+}, { immediate: true, flush: 'sync' })
 
 function openMobileNav() {
   mobileNavOpen.value = true
@@ -49,7 +72,7 @@ watch(desktopLayout, (isDesktop) => {
         </el-button>
       </header>
 
-      <AppSidebar :representative-relay-navigation="representativeRelayNavigation" class="hidden h-screen md:flex" />
+      <AppSidebar :representative-relay-navigation="relayNavigation" class="hidden h-screen md:flex" />
 
       <main class="min-h-screen min-w-0 flex-1 overflow-auto p-4 sm:p-6 lg:p-8 md:h-screen md:min-h-0">
         <ImpersonationBanner />
@@ -76,7 +99,7 @@ watch(desktopLayout, (isDesktop) => {
           />
         </template>
         <div id="mobile-navigation" class="h-full">
-          <AppSidebar v-if="mobileNavOpen" :representative-relay-navigation="representativeRelayNavigation" mobile @navigate="closeMobileNav" />
+          <AppSidebar v-if="mobileNavOpen" :representative-relay-navigation="relayNavigation" mobile @navigate="closeMobileNav" />
         </div>
       </el-drawer>
     </div>
