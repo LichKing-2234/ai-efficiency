@@ -1,6 +1,6 @@
 import { clearBrowserSession, readBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { ElDialog, ElDrawer, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
 import { CanceledError } from 'axios'
 import client from '@/api/client'
@@ -178,6 +178,8 @@ function existingMappingConflict() {
 	}
 }
 
+const mountedWrappers = new Set<VueWrapper>()
+
 async function mountView(initialMappings: any[] = [], wide = false, previewPlan = plan) {
 	if (!window.location.search.includes('view=')) window.history.replaceState({}, '', '/?view=list')
 	const mediaQuery = {
@@ -234,6 +236,7 @@ async function mountView(initialMappings: any[] = [], wide = false, previewPlan 
       },
     },
   })
+  mountedWrappers.add(wrapper)
   await flushPromises()
   return { wrapper, relayPlanning, matchMedia }
 }
@@ -340,6 +343,13 @@ async function renameTreeFixtureGroup(wrapper: ReturnType<typeof mount>, mapping
 }
 
 describe('RelayPlanningView', () => {
+  afterEach(() => {
+    for (const wrapper of mountedWrappers) {
+      if (wrapper.exists()) wrapper.unmount()
+    }
+    mountedWrappers.clear()
+  })
+
   beforeEach(() => {
 		vi.restoreAllMocks()
 		vi.resetAllMocks()
