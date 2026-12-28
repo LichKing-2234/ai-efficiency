@@ -266,7 +266,9 @@ async function reviewRename() {
   renameReview.value = null
   try {
     const review = await previewRepresentativeRelayRename(target, renameName.value)
-    if (ownsRequest(captured) && renameOpen.value) renameReview.value = review
+    if (!ownsRequest(captured) || !renameOpen.value) return
+    if (review) renameReview.value = review
+    else renameError.value = copy.value.renamePreviewFailed
   } catch {
     if (ownsRequest(captured) && renameOpen.value) renameError.value = copy.value.renamePreviewFailed
   } finally {
