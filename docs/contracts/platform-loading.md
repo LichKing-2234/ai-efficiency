@@ -219,15 +219,25 @@ Page loading follows these rules:
 - Each replaceable request branch has cancellation or a generation guard so an
   older response cannot overwrite a newer range, filter, route, or subject.
 - Pool Overview starts pool discovery only when opened and does not wait
-  for representative discovery. Ranking and full-pool trend reads can
-  finish independently. Member trends load on selection, initially for
-  up to three people. Switching between Token and cost uses
-  the same series. Retry keeps successful series. Pool and date changes
-  cancel previous requests. A scope rejection removes the entire result.
+  for representative discovery. Ranking selects up to three initial member
+  trends. Users can request the full-pool series even while ranking loads.
+  The chart also requests it if ranking fails or the selection is empty
+  after ranking. Hiding a series cancels its pending read and clears its
+  error. Switching between Token and cost or retrying reuses successful
+  series. Pool and date changes cancel previous requests. A scope
+  rejection removes the entire result.
 - The backend coalesces concurrent pool lookups. It caches successful
   measurements for one minute by provider/version, group, date window,
   granularity, timezone and subject. The cache does not grant access.
   It limits simultaneous origin measurement requests to six per process.
+  A cold read starts with one whole-window measurement. On a timeout
+  with a live caller, the same shared read can make one recovery attempt
+  under its original 20-second deadline and slot. It reads two safe parts
+  sequentially or retries the original window once. If that budget expires
+  or recovery times out, a one-minute hint for this exact key lets a retry
+  start with the recovery strategy. It contains no measurements or errors.
+  Cancellations, invalid responses, access failures and mixed errors do
+  not trigger recovery. See the [pool aggregation rules](usage-and-quota.md#pool-overview).
 - Department Management waits for role discovery before requesting
   representative data. The overview and organization account section use
   the same scope. A manager opening the team route directly reuses the
@@ -270,7 +280,7 @@ decompression tests.
 
 ## Observability and Privacy
 
-Personal usage, team account usage (both user and admin routes), Team Usage
+Personal usage, Pool Overview, team account usage (both user and admin routes), Team Usage
 (including scope and Credits), and Work Items counts GET handlers recognize
 an abandoned read only when the incoming request is canceled and the read
 fails with `context.Canceled`, possibly wrapped as a single cause. They record HTTP 499
@@ -279,6 +289,12 @@ with an empty body, `status_class=4xx` and `error_class=canceled` on the
 A canceled dependency with an active caller, a deadline, mixed failures and
 writes keep their existing error responses. A remaining waiter can still
 finish a shared read.
+
+For Pool Overview ranking and trend reads returning 503 or taking at least
+five seconds to succeed, `pool_usage_read` records the request ID,
+`read_kind` (`ranking`, `pool_trend` or `member_trend`) and `window_days`
+(1–30). The matching `http_request` event provides duration and status.
+The extra event contains no dates, group or member IDs, or error text.
 
 Each request accepts a bounded valid `X-Request-ID` or generates one, returns it
 to the caller, and propagates it to instrumented dependency requests. Request

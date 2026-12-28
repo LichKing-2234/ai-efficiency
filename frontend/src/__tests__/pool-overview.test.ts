@@ -51,8 +51,7 @@ describe('pool overview', () => {
     await flushPromises()
     await vi.dynamicImportSettled()
     const values = () => JSON.parse(view.get('[data-testid="plot"]').text()).datasets[0].data
-    const calls = requests.trend.mock.calls.length
-    expect(calls).toBeGreaterThan(1)
+    expect(requests.trend.mock.calls.map(([params]) => params.user_id)).toEqual([7, 8, 9])
     const trend = view.get('[data-testid="pool-trends"]')
     expect(trend.findAll('[data-testid^="metric-"]').map(button => button.text())).toEqual(['Token', '金额'])
     expect(trend.text()).not.toContain('占比')
@@ -61,12 +60,82 @@ describe('pool overview', () => {
     expect(view.get('[data-testid="pool-ranking"]').text()).toContain('Token 占比')
     await view.get('[data-testid="metric-cost"]').trigger('click')
     expect(values()).toEqual([1,0])
-    expect(requests.trend).toHaveBeenCalledTimes(calls)
+    expect(requests.trend).toHaveBeenCalledTimes(3)
+    view.unmount()
+  })
+
+  it('lets the user request the pool total while ranking is pending, without fetching it by default', async () => {
+    let finish!: (data: typeof ranking) => void
+    requests.ranking.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const view = open()
+    await flushPromises()
+    const trend = view.get('[data-testid="pool-trends"]')
+    expect(requests.trend).not.toHaveBeenCalled()
+    expect(trend.text()).toContain('加载中')
+    const toggle = trend.get('input[type=checkbox]')
+    await toggle.setValue(true)
+    await flushPromises()
+    await vi.dynamicImportSettled()
+    const lines = () => JSON.parse(trend.get('[data-testid="plot"]').text()).datasets
+    expect(lines().map((line: { label: string }) => line.label)).toEqual(['全池'])
+    finish(ranking)
+    await flushPromises()
+    expect(lines()).toHaveLength(4)
+    await toggle.setValue(false)
+    expect(lines()).toHaveLength(3)
+    await toggle.setValue(true)
+    expect(lines()).toHaveLength(4)
+    expect(requests.trend.mock.calls.map(([params]) => params.user_id)).toEqual([undefined, 7, 8, 9])
+    view.unmount()
+  })
+
+  it('keeps the fallback total visible when retrying a failed ranking', async () => {
+    let finish!: (data: typeof ranking) => void
+    requests.ranking.mockRejectedValueOnce(new Error('timeout'))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const view = open()
+    await flushPromises()
+    await vi.dynamicImportSettled()
+    expect(requests.trend).toHaveBeenCalledTimes(1)
+    expect(requests.trend.mock.calls[0][0]).not.toHaveProperty('user_id')
+    expect(view.get('[data-testid="plot"]').text()).toContain('全池')
+    await view.get('[role=alert] button').trigger('click')
+    expect(view.get('[data-testid="plot"]').text()).toContain('全池')
+    finish(ranking)
+    await flushPromises()
+    expect(view.get('[data-testid="plot"]').text()).not.toContain('全池')
+    expect(requests.trend).toHaveBeenCalledTimes(4)
+    view.unmount()
+  })
+
+  it('drops hidden total errors and cancels a re-request without losing the other series', async () => {
+    const view = open()
+    await flushPromises()
+    await vi.dynamicImportSettled()
+    const trend = view.get('[data-testid="pool-trends"]')
+    const toggle = trend.get('input[type=checkbox]')
+    requests.trend.mockRejectedValueOnce(new Error('timeout'))
+    await toggle.setValue(true)
+    await flushPromises()
+    expect(trend.get('[role=alert]').text()).toContain('全池')
+    await toggle.setValue(false)
+    expect(trend.find('[role=alert]').exists()).toBe(false)
+    let reject!: (reason: unknown) => void
+    requests.trend.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
+    await toggle.setValue(true)
+    const signal = requests.trend.mock.lastCall![1]
+    await toggle.setValue(false)
+    expect(signal.aborted).toBe(true)
+    reject(new Error('late timeout'))
+    await flushPromises()
+    expect(trend.find('[role=alert]').exists()).toBe(false)
+    expect(trend.get('[data-testid="plot"]').text()).toContain('Alice')
+    expect(requests.trend).toHaveBeenCalledTimes(5)
     view.unmount()
   })
 
   it('preserves rankings and retries only the failed trend', async () => {
-    requests.trend.mockRejectedValueOnce(new Error('pool timeout'))
+    requests.trend.mockRejectedValueOnce(new Error('member timeout'))
     const view = open()
     await flushPromises()
     const calls = requests.trend.mock.calls.length
@@ -113,6 +182,8 @@ describe('pool overview', () => {
     for (const checkbox of view.findAll('[data-pool-member] input:checked')) {
       await checkbox.setValue(false)
     }
+    await flushPromises()
+    expect(requests.trend.mock.calls.map(([params]) => params.user_id)).toEqual([7, 8, 9, undefined])
     const datasets = JSON.parse(view.get('[data-testid="plot"]').text()).datasets
     expect(datasets).toHaveLength(1)
     expect(datasets[0].data).toEqual([60, 0])
