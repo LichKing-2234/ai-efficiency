@@ -16,7 +16,15 @@ deploy/ae-intake first-batch --trust "$ORIGIN_VIEW"
 
 [首批核对](intake/batch.py)验证启动身份、原协调会话和 Run 代次。此路径适用于原负责人兼原协调、另一原聊天委托的场景。按独立登记的消息 ID 对照原 Run 的完整收件箱和非消费 handoff 投影。每次接续须同源，匿名转述不赋权。保留创建、投递原串和首次时钟精度。原委托有 `handover` 时，入口和清单都按首次投递原串以 `goal_native.milliseconds` 核 `received_at`，不足一毫秒的尾数向上取整。整秒投递的锚取该秒下界，首段起算另按秒末和最早见证中较早者核定。普通直读仍取原纳秒值的整毫秒部分。原锚不符或旧账无法判明欠发时停查，后续交接不移钟。
 
-命令只返回数量和状态。缺当前覆盖、缺页、过期、撤权、冲突或未知写入均拒绝。程序内由原端调用 `intake.batch.prepare(trust)` 获得不可变的 `Batch`。`commitments()` 只给出 `goal anchor head holder received` 和三组原字节摘要。原件是 `(摘要, 规范 JSON 加 LF 字节)`，观察及尝试各是规范字节序列。历史空档仅留下 `missed`，不追发。首批核对不会创建目标、登记新持有人、导入事实、发送、签发或启动业务。成功时 `imported`、`admitted`、`can_return` 均为假。
+原协调的命令只返回数量和状态。缺当前覆盖、缺页、过期、撤权、冲突或未知写入均拒绝。程序内由原端调用 `intake.batch.prepare(trust)` 获得不可变的 `Batch`。`commitments()` 只给出 `goal anchor head holder received` 和三组原字节摘要。原件是 `(摘要, 规范 JSON 加 LF 字节)`，观察及尝试各是规范字节序列。历史空档仅留下 `missed`，不追发。首批核对不会创建目标、登记新持有人、导入事实、发送、签发或启动业务。成功时 `imported`、`admitted`、`can_return` 均为假。
+
+### 原事项换聊天后只读查账
+
+获准的新协调在自己的本机聊天中使用同一条 `first-batch` 命令。独立保管方须给该进程有效的 `origin` 只读视图，保留原主体、`roles.scope=fingerprint(goal)`、原目录及外锚。`goal.request`、首件双方、原 Run 和代次、原键、首钟及监督席都不改。旧版没有 `goal.holder` 的直管原账仍须由 `goal-batch.holder` 逐项核原键、原锚和原协调。
+
+仅支持原生事项上一次可核的直接转交。`goal-batch.decision.route` 的会话、Run 和代次定位现核查者，`request.handoff` 和 `sender` 仍指首件及原委托方。`updates` 对应独立固定的 `series` 后续各项，末项是原委托方给现聊天的同单交接。仍在同一 Run 时重核全序列。跨 Run 时先查现 Run 的交接原件。若完整核对未见该号，只能在当前聊天自己的信箱核同号直投原行和非消费投影。直投可早于工作 Run 的创建，须由原委托方发给现聊天，且 `thread_id` 为空。`run_id` 按发件方原值核入信封，不查询发件方或原协调的 Run。保管方用[原生核对](intake/transfer.py)的 `decision` 首个返回值固定 `expected`，独立核准原事项、原提问和主人回答、唯一 `reassigned` 及其后全部决定。两轮均核实际聊天、当前 Run 绑定、事项持有人和完整分页。缺证、另一次转交或核查中变动均停。
+
+`original-history` 只展示独立账头下最后一次检查的 `checked_at`、当时覆盖、原空档、两级待发时点、已记尝试及未决数。受派原账还须核 `goal-checkpoint`、原导入头和原持有人固定件。没有可信检查时停查。没有受理原件不能推断未消费，已有受理须按原键核两份回执。未决意图和旧址投递不明只由原端查原号。换手不刷新覆盖、不产生可导入批次、不授权 `watch`、受理、恢复或发件。旧版可凭原权单独发件，原账锁只能串行化访问，无法证明旧权失效或在途已清。
 
 ### 首批来源和交接
 
