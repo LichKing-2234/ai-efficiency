@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from '@/i18n'
+import { concurrencyLabel } from '@/utils/concurrencyLabel'
 import type { UserUsageGroupPoolUsageItem } from '@/types'
 
 defineProps<{
@@ -43,12 +44,6 @@ function planTypeLabel(value?: string) {
 function formatGroupRate(value?: number | null) {
   if (value == null || !Number.isFinite(value)) return '—'
   return `${(value * 100).toFixed(2)}%`
-}
-
-function concurrencyLabel(current?: number | null, max?: number | null) {
-  const used = current ?? 0
-  const limit = max ?? 0
-  return limit > 0 ? `${used} / ${limit}` : String(used)
 }
 
 function concurrencyPercent(value?: number | null, current?: number | null, max?: number | null) {
@@ -126,13 +121,16 @@ onBeforeUnmount(() => {
               #{{ account.id }} {{ account.name }}
               <template v-if="account.plan_type"> · {{ planTypeLabel(account.plan_type) }}</template>
             </div>
-            <div v-if="account.concurrency" :data-testid="`usage-pool-concurrency-${account.id}`" class="mt-0.5 text-[11px] opacity-80">
+            <div v-if="account.concurrency_unavailable" class="mt-0.5 text-[11px] opacity-60">
+              {{ t('usageDashboard.poolUsageAccountConcurrencyUnavailable') }}
+            </div>
+            <div v-else-if="account.concurrency" :data-testid="`usage-pool-concurrency-${account.id}`" class="mt-0.5 text-[11px] opacity-80">
               {{ t('usageDashboard.poolUsageAccountConcurrency') }}
               <span
                 :class="concurrencyClass(concurrencyPercent(account.concurrency.load_percentage, account.concurrency.current_in_use, account.concurrency.max_capacity))"
                 class="font-medium tabular-nums"
               >
-                {{ concurrencyLabel(account.concurrency.current_in_use, account.concurrency.max_capacity) }}
+                {{ concurrencyLabel(account.concurrency) }}
               </span>
               <span v-if="concurrencyPercent(account.concurrency.load_percentage, account.concurrency.current_in_use, account.concurrency.max_capacity) != null">
                 ({{ concurrencyPercent(account.concurrency.load_percentage, account.concurrency.current_in_use, account.concurrency.max_capacity) }}%)

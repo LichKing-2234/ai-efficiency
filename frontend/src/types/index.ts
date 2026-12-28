@@ -1026,6 +1026,7 @@ export interface UserUsageGroupPoolUsageAccount {
   plan_type?: string
   /** Live per-account concurrency, shared by everyone in the pool. */
   concurrency?: AccountLiveConcurrency | null
+  concurrency_unavailable?: boolean
 }
 
 export interface UserUsageGroupPoolUsageItem {

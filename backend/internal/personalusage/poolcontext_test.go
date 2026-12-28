@@ -68,6 +68,7 @@ func (s *poolContextProviderStub) loadCount() int {
 
 func newPoolContextStub() *poolContextProviderStub {
 	return &poolContextProviderStub{
+		accountConc: map[string]any{},
 		accounts: []relay.Account{
 			{ID: 2, Name: "second@example.com", Platform: "openai", Type: "oauth", Status: "active", PlanType: "prolite", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 42, Priority: 2}}},
 			{ID: 1, Name: "upstream@example.com", Platform: "openai", Type: "oauth", Status: "active", PlanType: "pro", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 42, Priority: 1}}},
@@ -281,9 +282,47 @@ func TestGroupPoolUsageAttachesLiveAccountConcurrency(t *testing.T) {
 	if first.Concurrency.MaxCapacity == nil || *first.Concurrency.MaxCapacity != 20 {
 		t.Fatalf("account 1 max_capacity = %+v", first.Concurrency)
 	}
-	// An account with no upstream activity simply has no concurrency row.
-	if group.Accounts[1].Concurrency != nil {
-		t.Fatalf("account 2 concurrency = %+v, want nil", group.Accounts[1].Concurrency)
+	idle := group.Accounts[1]
+	if idle.Concurrency != nil || idle.ConcurrencyUnavailable {
+		t.Fatalf("account 2 should be idle: %+v", idle)
+	}
+
+	// A subsequent failure is independent of the caller's read and must not
+	// populate the account directory with a live failure or stale count.
+	stub.accountConc = nil
+	stub.userConc = map[string]any{"7": map[string]any{"user_id": 7, "current_in_use": 6}}
+	failed, err := service.GroupPoolUsage(context.Background(), poolContextRequest(userID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range failed.PoolUsage.Groups[0].Accounts {
+		if !account.ConcurrencyUnavailable || account.Concurrency != nil {
+			t.Fatalf("account should be unavailable: %+v", account)
+		}
+	}
+	if failed.PoolUsage.UserConcurrency == nil || failed.PoolUsage.UserConcurrencyUnavailable {
+		t.Fatalf("expected successful caller read: %+v", failed.PoolUsage)
+	}
+
+	stub.accountConc = map[string]any{
+		"1": map[string]any{"account_id": 1, "current_in_use": 0},
+		"2": nil,
+	}
+	stub.userConc = nil
+	recovered, err := service.GroupPoolUsage(context.Background(), poolContextRequest(userID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := recovered.PoolUsage.Groups[0].Accounts
+	if accounts[0].ConcurrencyUnavailable || accounts[0].Concurrency == nil ||
+		accounts[0].Concurrency.CurrentInUse == nil || *accounts[0].Concurrency.CurrentInUse != 0 {
+		t.Fatalf("account should recover with explicit zero: %+v", accounts[0])
+	}
+	if !accounts[1].ConcurrencyUnavailable || !recovered.PoolUsage.UserConcurrencyUnavailable {
+		t.Fatalf("expected unreadable account row and caller failure: %+v", recovered.PoolUsage)
+	}
+	if stub.loadCount() != 1 || first.ConcurrencyUnavailable || *first.Concurrency.CurrentInUse != 7 {
+		t.Fatal("live reads must leave the cached directory and older responses untouched")
 	}
 }
 

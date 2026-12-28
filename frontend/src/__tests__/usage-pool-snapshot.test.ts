@@ -75,6 +75,29 @@ describe('UsagePoolSnapshot', () => {
     expect(wrapper.find('[data-testid="usage-pool-concurrency-62"]').exists()).toBe(false)
   })
 
+  it('distinguishes a failed account read, an idle account, and a partial measurement', async () => {
+    await setLocale('zh-CN')
+    const item = poolItem(null)
+    item.accounts = [
+      { id: 61, name: 'Account Alpha', concurrency_unavailable: true },
+      { id: 62, name: 'Account Beta' },
+      { id: 63, name: 'Account Gamma', concurrency: { max_capacity: 20, waiting_in_queue: 1 } },
+    ]
+    const wrapper = mount(UsagePoolSnapshot, { props: { item } })
+    const [failed, idle, partial] = wrapper.findAll('li')
+    expect(failed.text()).toContain('暂不可用')
+    expect(idle.text()).toContain('当前无并发活动')
+    expect(partial.text()).toContain('— / 20')
+    expect(partial.text()).toContain('排队 1')
+
+    await wrapper.setProps({ item: {
+      ...item,
+      accounts: [{ id: 61, name: 'Account Alpha', concurrency: { current_in_use: 0, max_capacity: 20 } }],
+    } })
+    expect(wrapper.get('[data-testid="usage-pool-concurrency-61"]').text()).toContain('0 / 20')
+    expect(wrapper.text()).not.toContain('暂不可用')
+  })
+
   it('omits group metrics when the group ops read failed', async () => {
     await setLocale('zh-CN')
     const wrapper = mount(UsagePoolSnapshot, { props: { item: poolItem(null) } })

@@ -3,6 +3,8 @@ package relay
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -642,8 +644,10 @@ type UserUsageGroupPoolUsageAccount struct {
 	PlanType string `json:"plan_type,omitempty"`
 	// Concurrency is this account's live Sub2API concurrency, copied verbatim
 	// from /admin/ops/concurrency. It is shared by everyone in the pool, so it
-	// is not the caller's own limit. Nil means Sub2API reported no activity.
+	// is not the caller's own limit.
 	Concurrency *AccountConcurrency `json:"concurrency,omitempty"`
+	// A missing Concurrency row means no activity only after a successful read.
+	ConcurrencyUnavailable bool `json:"concurrency_unavailable,omitempty"`
 }
 
 type TeamUserUsageStats struct {
@@ -757,31 +761,12 @@ type UserConcurrency struct {
 // ParseUserConcurrency extracts one user's row from the upstream user
 // concurrency map. The map is keyed by the string form of the user id. Sub2API
 // omits users with no activity, so a missing row is not an error.
-func ParseUserConcurrency(payload json.RawMessage, userID int64) (*UserConcurrency, bool) {
-	if len(payload) == 0 || userID <= 0 {
-		return nil, false
+func ParseUserConcurrency(payload json.RawMessage, userID int64) (*UserConcurrency, error) {
+	rows, err := parseConcurrencyMap(payload)
+	if err != nil {
+		return nil, err
 	}
-	var rows map[string]struct {
-		UserID         int64    `json:"user_id"`
-		CurrentInUse   *int64   `json:"current_in_use"`
-		MaxCapacity    *int64   `json:"max_capacity"`
-		LoadPercentage *float64 `json:"load_percentage"`
-		WaitingInQueue *int64   `json:"waiting_in_queue"`
-	}
-	if err := json.Unmarshal(payload, &rows); err != nil {
-		return nil, false
-	}
-	row, ok := rows[strconv.FormatInt(userID, 10)]
-	if !ok {
-		return nil, false
-	}
-	return &UserConcurrency{
-		UserID:         row.UserID,
-		CurrentInUse:   row.CurrentInUse,
-		MaxCapacity:    row.MaxCapacity,
-		LoadPercentage: row.LoadPercentage,
-		WaitingInQueue: row.WaitingInQueue,
-	}, true
+	return parseConcurrencyRow[UserConcurrency](rows[strconv.FormatInt(userID, 10)])
 }
 
 // AccountConcurrency is one upstream account's live concurrency from Sub2API.
@@ -796,40 +781,46 @@ type AccountConcurrency struct {
 }
 
 // ParseAccountConcurrencies extracts the requested accounts' rows from the
-// upstream account concurrency map. Accounts with no activity are absent
-// upstream, so a missing row is not an error.
-func ParseAccountConcurrencies(payload json.RawMessage, accountIDs []int64) map[int64]AccountConcurrency {
-	out := make(map[int64]AccountConcurrency, len(accountIDs))
-	if len(payload) == 0 || len(accountIDs) == 0 {
-		return out
+// upstream account concurrency map. An absent key means no activity. A present
+// key with a nil value means that account's row could not be decoded.
+func ParseAccountConcurrencies(payload json.RawMessage, accountIDs []int64) (map[int64]*AccountConcurrency, error) {
+	rows, err := parseConcurrencyMap(payload)
+	if err != nil {
+		return nil, err
 	}
-	var rows map[string]struct {
-		AccountID      int64    `json:"account_id"`
-		CurrentInUse   *int64   `json:"current_in_use"`
-		MaxCapacity    *int64   `json:"max_capacity"`
-		LoadPercentage *float64 `json:"load_percentage"`
-		WaitingInQueue *int64   `json:"waiting_in_queue"`
-	}
-	if err := json.Unmarshal(payload, &rows); err != nil {
-		return out
-	}
+	out := make(map[int64]*AccountConcurrency, len(accountIDs))
 	for _, accountID := range accountIDs {
-		if accountID <= 0 {
-			continue
-		}
-		row, ok := rows[strconv.FormatInt(accountID, 10)]
-		if !ok {
-			continue
-		}
-		out[accountID] = AccountConcurrency{
-			AccountID:      row.AccountID,
-			CurrentInUse:   row.CurrentInUse,
-			MaxCapacity:    row.MaxCapacity,
-			LoadPercentage: row.LoadPercentage,
-			WaitingInQueue: row.WaitingInQueue,
+		if row, ok := rows[strconv.FormatInt(accountID, 10)]; ok {
+			// A bad row must not hide valid measurements from other accounts.
+			out[accountID], _ = parseConcurrencyRow[AccountConcurrency](row)
 		}
 	}
-	return out
+	return out, nil
+}
+
+func parseConcurrencyMap(payload json.RawMessage) (map[string]json.RawMessage, error) {
+	var rows map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &rows); err != nil {
+		return nil, fmt.Errorf("decode concurrency map: %w", err)
+	}
+	if rows == nil {
+		return nil, errors.New("missing concurrency map")
+	}
+	return rows, nil
+}
+
+func parseConcurrencyRow[T UserConcurrency | AccountConcurrency](payload json.RawMessage) (*T, error) {
+	if len(payload) == 0 {
+		return nil, nil
+	}
+	var row *T
+	if err := json.Unmarshal(payload, &row); err != nil {
+		return nil, fmt.Errorf("decode concurrency row: %w", err)
+	}
+	if row == nil {
+		return nil, errors.New("null concurrency row")
+	}
+	return row, nil
 }
 
 // ParseGroupOpsSummary extracts the display subset from one raw overview. A

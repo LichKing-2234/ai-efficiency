@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import QuotaResetRequestAction from '@/components/quota-reset/QuotaResetRequestAction.vue'
 import { useI18n } from '@/i18n'
+import { concurrencyLabel } from '@/utils/concurrencyLabel'
 import type { UserUsageGroupPoolUsageState, UserUsageGroupQuotaState } from '@/types'
 
 const UsagePoolSnapshot = defineAsyncComponent(() => import('./UsagePoolSnapshot.vue'))
@@ -113,12 +114,6 @@ function poolItem(groupID: string) {
 const userConcurrency = computed(() => props.poolUsage?.user_concurrency ?? null)
 const userConcurrencyUnavailable = computed(() => !props.poolUsage || props.poolUsage.status === 'unavailable' || props.poolUsage.user_concurrency_unavailable === true)
 
-function concurrencyLabel(current?: number | null, max?: number | null) {
-  const used = current ?? 0
-  const limit = max ?? 0
-  return limit > 0 ? `${used} / ${limit}` : String(used)
-}
-
 function concurrencyPercent(value?: number | null, current?: number | null, max?: number | null) {
   if (value != null && Number.isFinite(value)) return Math.round(value)
   if (current != null && max != null && max > 0) return Math.round((current / max) * 100)
@@ -169,7 +164,7 @@ onBeforeUnmount(() => {
           </span>
           <template v-else>
             <span :class="concurrencyClass(userConcurrencyPercent)" class="font-semibold tabular-nums">
-              {{ concurrencyLabel(userConcurrency.current_in_use, userConcurrency.max_capacity) }}
+              {{ concurrencyLabel(userConcurrency) }}
             </span>
             <span v-if="userConcurrencyPercent != null" class="text-gray-500">
               ({{ userConcurrencyPercent }}%)
