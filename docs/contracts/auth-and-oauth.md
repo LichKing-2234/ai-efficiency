@@ -258,6 +258,14 @@ The browser owns one generation-aware session:
   membership. Resource denials and temporary failures do not end the login.
 - Logout or terminal expiry clears both tokens, advances the generation, and
   resets session-owned application resources.
+- The application shell checks protected route ownership on storage changes,
+  window focus and navigation, and before forwarding click and submit events.
+  If another tab replaces the session, the shell withdraws the old route tree,
+  rechecks the profile through the shared identity read, and mounts a fresh
+  route for the new actor. A failed profile check can be retried in place.
+  A non-administrator leaving an administrator identity goes to personal usage
+  if the active page requires an administrator. Ordinary refocus and a locally
+  observed rotation preserve the current page and its drafts.
 - A current-user read belongs to the browser session that requested it.
   Concurrent reads share work only while that owner remains current. A
   locally observed rotation from its exact token pair preserves ownership.

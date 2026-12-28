@@ -155,6 +155,7 @@ func TestSaveReplannedMappingTransfersHistoricalOperationOwnership(t *testing.T)
 		Assignments: []Assignment{{Index: 0, TargetGroupID: 101, UserIDs: []int{7}}},
 		Candidates:  []Candidate{{UserID: 7, SourceGroupID: 20}},
 	}
+	plan.DepartmentChange = reviewedDepartmentChange(sourceRow, targetRow, plan.DepartmentID)
 	merged, err := saveReplannedMappingWithClient(ctx, client, &current, plan, []int64{101}, executionState("history-transfer", nil, nil))
 	if err != nil {
 		t.Fatalf("saveReplannedMappingWithClient() error = %v", err)

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { storeToRefs } from 'pinia'
 import { createCredential, deleteCredential, updateCredential } from '@/api/credential'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
+import SettingsLoadError from './SettingsLoadError.vue'
 import { useI18n } from '@/i18n'
 import { useSettingsResourcesStore } from '@/stores/settingsResources'
 import type { Credential } from '@/types'
@@ -10,8 +12,9 @@ import { credentialKindLabel, credentialSummaryLabel } from '@/utils/displayLabe
 
 const { t } = useI18n()
 const isDesktop = useWideContentLayout()
+const current = captureSessionOwner()
 const settingsResources = useSettingsResourcesStore()
-const { credentials } = storeToRefs(settingsResources)
+const { credentials, credentialsError, credentialsLoading, credentialsLoaded } = storeToRefs(settingsResources)
 const confirmingCredentialId = ref<number | null>(null)
 const deletingCredentialId = ref<number | null>(null)
 const showCredentialDialog = ref(false)
@@ -89,6 +92,8 @@ function buildCredentialPayload() {
 }
 
 async function handleCredentialSubmit() {
+  if (credentialFormLoading.value || !current()) return
+  const submitted = credentialForm.value
   credentialFormError.value = ''
   if (!credentialForm.value.name) {
     credentialFormError.value = t('settings.nameRequired')
@@ -108,9 +113,11 @@ async function handleCredentialSubmit() {
     } else {
       await createCredential(payload)
     }
-    showCredentialDialog.value = false
+    if (!current()) return
+    if (credentialForm.value === submitted) showCredentialDialog.value = false
     await settingsResources.loadCredentials({ force: true })
   } catch (error: any) {
+    if (!current() || credentialForm.value !== submitted) return
     credentialFormError.value = error.response?.data?.message || t('settings.operationFailed')
   } finally {
     credentialFormLoading.value = false
@@ -123,6 +130,7 @@ async function confirmDeleteCredential(id: number, event: MouseEvent, close: (ev
   deletingCredentialId.value = id
   try {
     await deleteCredential(id)
+    if (!current()) return
     confirmingCredentialId.value = null
     close(event)
     await settingsResources.loadCredentials({ force: true })
@@ -155,12 +163,14 @@ function cancelCredentialDelete(event: MouseEvent, close: (event: MouseEvent) =>
         <h2 class="text-xl font-bold text-gray-900">{{ t('settings.credentialStore') }}</h2>
         <p class="mt-1 text-sm text-gray-500">{{ t('settings.credentialStoreHelp') }}</p>
       </div>
-      <ElButton v-if="credentials.length > 0" type="primary" @click="openAddCredentialDialog">
+      <ElButton v-if="!credentialsLoading && !credentialsError && credentials.length > 0" type="primary" @click="openAddCredentialDialog">
         {{ t('settings.addCredential') }}
       </ElButton>
     </div>
 
-    <div class="rounded-lg bg-white shadow">
+    <SettingsLoadError v-if="credentialsError" :resource="t('settings.credentialStore')" @retry="settingsResources.loadCredentials()" />
+    <p v-else-if="credentialsLoading || !credentialsLoaded">{{ t('settings.loading') }}</p>
+    <div v-else class="rounded-lg bg-white shadow">
       <ElEmpty
         v-if="credentials.length === 0"
         data-testid="settings-empty-credentials"

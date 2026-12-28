@@ -48,6 +48,12 @@ provider. A missing encrypted Relay credential produces an unconfigured view;
 a valid binding/credential reads the current user's usage through the Relay
 user-origin capability.
 
+The protected page session owns the personal dashboard, its quota cards and
+the application dialog. A session replacement withdraws the previous content.
+Only after verifying the new actor does the application remount the dashboard
+and load that actor's usage, quotas and scope. A late reply from the previous
+mount cannot update the replacement.
+
 Usage, group quota, and OAuth pool are independent sections:
 
 - Usage returns range trends, models, and explicit freshness. The browser

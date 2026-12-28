@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { Loading } from '@element-plus/icons-vue'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { isNetworkInterruption } from '@/api/client'
 import RelayMappingRepairItems from './RelayMappingRepairItems.vue'
 import {
@@ -11,12 +12,13 @@ import {
   type RelayPlanningMapping,
 } from '@/api/relayPlanning'
 
-const props = defineProps<{ mapping: RelayPlanningMapping; group?: { id: number; name: string }; draftPending: boolean; advisories: string[] }>()
+const props = defineProps<{ mapping: RelayPlanningMapping; group?: { id: number; name: string }; draftPending: boolean; unavailable?: boolean; advisories: string[] }>()
 const emit = defineEmits<{
   close: []
   finish: [result: 'applied' | 'refresh' | 'repair-unknown', message: string]
 }>()
 const controller = new AbortController()
+const ownsSession = captureSessionOwner()
 const preview = shallowRef<RelayMappingRepairPreview | null>(null)
 const selected = ref<string[]>([])
 const checking = ref(false)
@@ -41,10 +43,10 @@ const items = computed(() => {
 const hasSelectable = computed(() => items.value.some(item => canSelectRelayRepair(item)))
 const chosen = computed(() => items.value.filter(item => canSelectRelayRepair(item) && selected.value.includes(item.id)))
 const visible = computed(() => reviewing.value ? chosen.value : items.value)
-const canReview = computed(() => !props.draftPending && !checking.value && !submitting.value && chosen.value.length > 0)
+const canReview = computed(() => !props.unavailable && !props.draftPending && !checking.value && !submitting.value && chosen.value.length > 0)
 
 async function check() {
-  if (checking.value || submitting.value) return
+  if (!ownsSession() || checking.value || submitting.value) return
   checking.value = true
   preview.value = null
   selected.value = []
@@ -52,19 +54,19 @@ async function check() {
   error.value = ''
   try {
     const data = (await previewRelayMappingRepair(props.mapping.id, controller.signal)).data.data
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || !ownsSession()) return
     if (!data || data.mapping_id !== props.mapping.id || !data.relationship_fingerprint || !Array.isArray(data.items)) {
       throw new Error('未能读取完整的修复清单，请重新检查。')
     }
     preview.value = data
   } catch (err) {
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || !ownsSession()) return
     const failure = err as { response?: { data?: { message?: string; details?: { error_code?: string } } }; message?: string }
     if (!props.draftPending && failure.response?.data?.details?.error_code === 'active_operation') {
       emit('finish', 'refresh', '此方案已有未完成的操作，正在刷新处理进度。')
       return
     }
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || !ownsSession()) return
     error.value = isNetworkInterruption(err) ? '连接中断，请在网络恢复后重新检查。'
       : failure.response?.data?.message || failure.message || '读取 Relay 失败，请重新检查。'
   } finally {
@@ -74,7 +76,7 @@ async function check() {
 
 async function confirm() {
   const plan = preview.value
-  if (!plan || !reviewing.value || !canReview.value) return
+  if (!ownsSession() || !plan || !reviewing.value || !canReview.value) return
   submitting.value = true
   const ids = chosen.value.map(item => item.id)
   try {
@@ -83,17 +85,17 @@ async function confirm() {
       item_ids: ids,
       operation_key: crypto.randomUUID(),
     })).data.data
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || !ownsSession()) return
     if (!result || result.mapping_id !== plan.mapping_id || result.applied !== ids.length) {
       emit('finish', 'repair-unknown', '修复结果尚未确认，正在核对 Relay，请勿重复提交。')
       return
     }
     emit('finish', 'applied', `已修复 ${result.applied} 项，正在刷新分组映射。`)
   } catch (err) {
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || !ownsSession()) return
     const { response } = err as { response?: { status: number; data?: { details?: { error_code?: string }; message?: string } } }
     if (response?.status === 409 && response.data?.details?.error_code === 'stale_relay_repair') {
-      notice.value = '订阅或方案已变化，未执行修复。请根据最新清单重新选择。'
+      notice.value = '订阅或方案已变化，未执行修复。'
       submitting.value = false
       await check()
     } else if (response?.status === 401) {
@@ -122,11 +124,12 @@ onBeforeUnmount(() => controller.abort())
         <span class="break-words font-medium text-slate-800">{{ group?.name || mapping.department_name }} · {{ mapping.platform.toLowerCase() === 'openai' ? 'OpenAI' : mapping.platform }}</span>
         <span v-if="preview && hasSelectable" class="text-xs">已选 {{ chosen.length }} 项</span>
       </div>
+      <p v-if="unavailable" role="alert" class="text-amber-800">方案状态已变化。请关闭后重新核对。</p>
       <p v-if="draftPending" role="alert" class="rounded-md bg-amber-50 px-3 py-2 text-amber-800">当前有未应用的改动。请先应用或撤销草稿，再修复订阅。</p>
       <ul v-if="!reviewing && advisories.length" class="max-h-32 space-y-1 overflow-auto rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
         <li v-for="line in advisories" :key="line">{{ line }}</li>
       </ul>
-      <p v-if="notice && !reviewing" role="alert" class="rounded-md bg-amber-50 px-3 py-2 text-amber-800">{{ notice }}</p>
+      <p v-if="notice && !reviewing" role="alert" class="rounded-md bg-amber-50 px-3 py-2 text-amber-800">{{ notice }}{{ hasSelectable ? '请根据最新清单重新选择。' : '' }}</p>
       <div v-if="checking" role="status" class="flex items-center gap-2 py-4">
         <el-icon class="is-loading"><Loading /></el-icon>正在核对 Relay 当前订阅…
       </div>
@@ -143,7 +146,7 @@ onBeforeUnmount(() => controller.abort())
           </ul>
           <RelayMappingRepairItems
             v-if="visible.length" v-model:selected="selected" :items="visible"
-            :validity-days="preview.validity_days" :selectable="!reviewing" :disabled="draftPending"
+            :validity-days="preview.validity_days" :selectable="!reviewing && hasSelectable" :disabled="draftPending || unavailable"
           />
         </div>
       </template>

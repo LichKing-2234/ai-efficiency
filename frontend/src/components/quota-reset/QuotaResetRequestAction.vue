@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { createQuotaResetRequest, getQuotaResetOptions } from '@/api/quotaReset'
+import { captureSessionOwner, readBrowserSession } from '@/auth/browserSession'
+import { usePageOwner } from '@/composables/usePageSession'
+import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
 import { useWorkItemsStore } from '@/stores/workItems'
 import type { QuotaResetOptionGroup } from '@/types'
@@ -14,30 +17,62 @@ const workItems = useWorkItemsStore()
 const groups = ref<QuotaResetOptionGroup[] | null>(null)
 const loading = ref(false)
 const submitting = ref(false)
+const auth = useAuthStore()
+const pageCurrent = usePageOwner()
 let disposed = false
-onBeforeUnmount(() => { disposed = true })
+let owner: (() => boolean) | null = null
+
+function discard() {
+  owner = null
+  groups.value = null
+  loading.value = false
+  submitting.value = false
+}
+
+function checkOwner() {
+  if (owner && !owner()) discard()
+}
+
+watch([() => auth.user?.id, () => auth.user?.role], discard, { flush: 'sync' })
+onBeforeUnmount(() => {
+  disposed = true
+  discard()
+})
 
 async function open() {
-  if (loading.value || submitting.value || groups.value) return
+  if (!pageCurrent() || loading.value || submitting.value || groups.value) return
+  if (!auth.user || auth.token !== readBrowserSession().accessToken) {
+    if (!await auth.ensureUser()) {
+      if (!disposed) ElMessage.error(t('auth.profileLoadFailed'))
+      return
+    }
+    if (disposed || loading.value || groups.value) return
+  }
+  const current = captureSessionOwner()
+  owner = current
   loading.value = true
   try {
     const response = await getQuotaResetOptions()
-    if (!disposed) groups.value = response.data.data?.groups ?? []
+    if (owner === current && current()) groups.value = response.data.data?.groups ?? []
   } catch {
-    if (!disposed) ElMessage.error(t('quotaReset.optionsLoadFailed'))
+    if (owner === current && current()) ElMessage.error(t('quotaReset.optionsLoadFailed'))
   } finally {
-    loading.value = false
+    if (owner === current) loading.value = false
   }
 }
 
 async function submit(payload: { group_id: string; reason: string }) {
-  if (submitting.value || !groups.value) return
+  if (!pageCurrent()) return
+  checkOwner()
+  const current = owner
+  if (submitting.value || !groups.value || !current || !auth.user) return
+  const actor = auth.user.id
   submitting.value = true
   try {
     await createQuotaResetRequest(payload)
   } catch (error) {
     const message = (error as { response?: { data?: { message?: string } } })?.response?.data?.message
-    if (disposed) return
+    if (owner !== current || !current()) return
     if (message === 'subscription_limit_required') {
       groups.value = null
       ElMessage.error(t('quotaReset.subscriptionLimitRequired'))
@@ -46,12 +81,14 @@ async function submit(payload: { group_id: string; reason: string }) {
     }
     return
   } finally {
-    submitting.value = false
+    if (owner === current) submitting.value = false
   }
-  if (disposed) return
-  groups.value = null
+  // The shared badge can outlive this dialog, but belongs to the same actor.
+  if (!current() || auth.user?.id !== actor) return
   workItems.invalidateCounts()
   void workItems.loadCounts({ force: true })
+  if (owner !== current) return
+  discard()
   ElMessage.success(t('quotaReset.requestSubmitted'))
   emit('created')
 }
@@ -74,7 +111,7 @@ async function submit(payload: { group_id: string; reason: string }) {
     open
     :groups="groups"
     :submitting="submitting"
-    @close="!submitting && (groups = null)"
+    @close="!submitting && discard()"
     @submit="submit"
   />
 </template>

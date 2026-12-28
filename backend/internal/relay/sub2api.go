@@ -1074,7 +1074,7 @@ func (s *sub2apiRelay) relationshipPage(ctx context.Context, page int) (relation
 			}
 			subscriptions = append(subscriptions, subscription)
 		}
-		relationships = append(relationships, UserRelationship{User: user, Subscriptions: subscriptions})
+		relationships = append(relationships, UserRelationship{User: user, Subscriptions: subscriptions, SubscriptionsUnavailable: facts.Subscriptions == nil})
 	}
 	return relationshipBatch{rows: relationships, pages: data.Pages, total: data.Total, pageSize: data.PageSize}, nil
 }
@@ -3562,6 +3562,23 @@ func (s *sub2apiRelay) RemoveSubscriptionForUser(ctx context.Context, userID, gr
 	}
 
 	return s.deleteSubscription(ctx, subscription.ID)
+}
+
+// RemoveSubscriptionByID pins a reviewed mapping removal, including a
+// Target-only exit with no receiving subscription. Never resolve a new
+// subscription by group after the last identity check.
+func (s *sub2apiRelay) RemoveSubscriptionByID(ctx context.Context, userID, groupID, subscriptionID int64) error {
+	if userID <= 0 || groupID <= 0 || subscriptionID <= 0 {
+		return fmt.Errorf("missing reviewed subscription identity")
+	}
+	subs, err := s.ListUserSubscriptions(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if !MatchesMappingSubscription(subs, userID, groupID, subscriptionID) {
+		return fmt.Errorf("reviewed subscription changed")
+	}
+	return s.deleteSubscription(ctx, subscriptionID)
 }
 
 // RemoveReviewedSubscription deletes only the reviewed subscription. A lookup

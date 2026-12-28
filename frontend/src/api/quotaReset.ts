@@ -1,4 +1,5 @@
 import client from './client'
+import { captureSessionOwner } from '@/auth/browserSession'
 import type {
   ApiResponse,
   QuotaResetApproverCandidateListResponse,
@@ -28,7 +29,7 @@ export function getQuotaResetOptions() {
 }
 
 export function createQuotaResetRequest(data: { group_id: string; reason: string }) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>('/user/quota-reset/requests', data)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>('/user/quota-reset/requests', data, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function listMyQuotaResetRequests(params?: QuotaResetListParams) {
@@ -36,7 +37,7 @@ export function listMyQuotaResetRequests(params?: QuotaResetListParams) {
 }
 
 export function cancelQuotaResetRequest(id: number) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/requests/${id}/cancel`)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/requests/${id}/cancel`, undefined, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function listQuotaResetApprovals(params?: QuotaResetListParams) {
@@ -44,15 +45,15 @@ export function listQuotaResetApprovals(params?: QuotaResetListParams) {
 }
 
 export function approveQuotaResetRequest(id: number, data: { decision_reason: string }) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/approvals/${id}/approve`, data)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/approvals/${id}/approve`, data, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function rejectQuotaResetRequest(id: number, data: { decision_reason: string }) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/approvals/${id}/reject`, data)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/approvals/${id}/reject`, data, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function retryQuotaResetRequest(id: number) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/approvals/${id}/retry-reset`)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/user/quota-reset/approvals/${id}/retry-reset`, undefined, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function listAdminQuotaResetRequests(params?: QuotaResetListParams) {
@@ -60,15 +61,15 @@ export function listAdminQuotaResetRequests(params?: QuotaResetListParams) {
 }
 
 export function adminApproveQuotaResetRequest(id: number, data: { decision_reason: string }) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/admin/quota-reset/requests/${id}/approve`, data)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/admin/quota-reset/requests/${id}/approve`, data, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function adminRejectQuotaResetRequest(id: number, data: { decision_reason: string }) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/admin/quota-reset/requests/${id}/reject`, data)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/admin/quota-reset/requests/${id}/reject`, data, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function adminRetryQuotaResetRequest(id: number) {
-  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/admin/quota-reset/requests/${id}/retry-reset`)
+  return client.post<ApiResponse<QuotaResetRequestSummary>>(`/admin/quota-reset/requests/${id}/retry-reset`, undefined, { isRequestCurrent: captureSessionOwner() })
 }
 
 export function getQuotaResetApproverConfigs() {

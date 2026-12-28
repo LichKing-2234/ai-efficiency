@@ -711,3 +711,20 @@ it('does not hide a genuine row or department discrepancy when an assignment is 
   expect(wrapper.get('[data-testid="tree-repair-1-100"]').text()).toBe('修复')
   expect(wrapper.get('[data-testid="tree-shared-members-1"]').text()).toContain('多方案成员')
 })
+
+it('keeps a known missing row actionable while marking only the incomplete member group unknown', async () => {
+  const m = { ...fixture(1, 2), member_assignments: { '1': 100, '2': 101 }, alignment: 'drifted',
+    unknown_subscription_member_ids: [2],
+    alignment_issues: [{ kind: 'missing', group_ids: [100], user_id: 1, message: 'missing' }] }
+  const { wrapper } = await openTree([m, fixture(2)])
+  expect(wrapper.findAll('.tree-drift-label')).toHaveLength(1)
+  expect(wrapper.get('[data-testid="tree-repair-1-100"]').text()).toBe('修复')
+  expect(wrapper.get('[data-testid="tree-group-head-1-1"]').text()).toContain('订阅未知')
+  expect(wrapper.findAll('[data-testid^="tree-subscription-unknown-"]')).toHaveLength(1)
+  expect(wrapper.find('[data-testid="tree-repair-1-101"]').exists()).toBe(false)
+  delete (m as Partial<typeof m>).unknown_subscription_member_ids
+  await wrapper.get('[data-testid="tree-refresh"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('[data-testid^="tree-subscription-unknown-"]').exists()).toBe(false)
+  expect(wrapper.get('[data-testid="tree-repair-1-100"]').text()).toBe('修复')
+})

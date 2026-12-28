@@ -97,6 +97,7 @@ declare module 'vue' {
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     SelectedSubjectSubscriptionRows: typeof import('./components/user/usage/SelectedSubjectSubscriptionRows.vue')['default']
+    SettingsLoadError: typeof import('./components/settings/SettingsLoadError.vue')['default']
     TeamAccountCredentialsDialog: typeof import('./components/team-accounts/TeamAccountCredentialsDialog.vue')['default']
     TeamAccountDepartmentPicker: typeof import('./components/team-accounts/TeamAccountDepartmentPicker.vue')['default']
     TeamAccountDetailDialog: typeof import('./components/team-accounts/TeamAccountDetailDialog.vue')['default']

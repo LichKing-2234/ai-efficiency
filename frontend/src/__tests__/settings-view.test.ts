@@ -324,6 +324,129 @@ describe('SettingsView', () => {
     await resetApiMocks()
   })
 
+  it.each(['ai-services', 'code-platforms', 'advanced-credentials', 'deployment-runtime'])(
+    'shows a recoverable read failure instead of configuration facts in %s', async section => {
+      const reads = {
+        'ai-services': (await import('@/api/relayProvider')).listRelayProviders,
+        'code-platforms': (await import('@/api/scmProvider')).listProviders,
+        'advanced-credentials': (await import('@/api/credential')).listCredentials,
+        'deployment-runtime': (await import('@/api/system')).getSystemVersion,
+      }
+      const read = vi.mocked(reads[section as keyof typeof reads])
+      read.mockRejectedValueOnce({ response: { status: 503 } })
+      const wrapper = await mountSettings({ credentials: [] }, '/settings?section=' + section)
+      const panel = wrapper.get('#settings-panel-' + section)
+      expect.soft(panel.find('.el-empty').exists()).toBe(false)
+      if (section === 'deployment-runtime') {
+        expect.soft(panel.find('[data-testid="deployment-update-check-status"]').text()).toBe('unknown')
+      }
+      expect(panel.find('.el-alert--error').exists()).toBe(true)
+      await panel.get('.el-alert button').trigger('click')
+      await flushPromises()
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(panel.find('.el-alert--error').exists()).toBe(false)
+      expect(panel.find(section === 'deployment-runtime' ? '[data-testid="deployment-update-check-status"]' : '.el-empty').exists()).toBe(true)
+    },
+  )
+
+  it('resolves same-route section changes, history and late reads without replacing unrelated query keys', async () => {
+    const old = deferred<any>()
+    const { listRelayProviders } = await import('@/api/relayProvider')
+    vi.mocked(listRelayProviders).mockReturnValueOnce(old.promise)
+    const wrapper = await mountSettings(undefined, '/settings?ref=test')
+    const router = wrapper.vm.$router
+    await router.push('/settings?ref=test&section=code-platforms')
+    await vi.dynamicImportSettled()
+    expect(wrapper.find('#settings-panel-code-platforms').exists()).toBe(true)
+    router.back()
+    await flushPromises()
+    await vi.dynamicImportSettled()
+    old.reject({ response: { status: 503 } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="settings-empty-ai-services"]').exists()).toBe(true)
+    await openSettingsSection(wrapper, 'deployment-runtime')
+    expect(router.currentRoute.value.query).toEqual({ ref: 'test', section: 'deployment-runtime' })
+    await router.push('/settings?section=constructor')
+    await vi.dynamicImportSettled()
+    expect(wrapper.find('#settings-panel-ai-services').exists()).toBe(true)
+  })
+
+  it('keeps the configuration dialog closed until the credential list is available', async () => {
+    const { listCredentials } = await import('@/api/credential')
+    vi.mocked(listCredentials).mockRejectedValueOnce({ response: { status: 503 } })
+    const wrapper = await mountSettings(undefined, '/settings?section=code-platforms')
+    await wrapper.get('[data-testid="settings-empty-add-platform"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="code-platform-dialog"]').exists()).toBe(false)
+    await wrapper.get('.el-alert button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="code-platform-dialog"]').exists()).toBe(true)
+  })
+
+  it('does not show an editable blank LDAP configuration when reading it fails', async () => {
+    const client = (await import('@/api/client')).default
+    let failLDAP = true
+    vi.mocked(client.get).mockImplementation(async path => {
+      if (path === '/admin/settings/ldap' && failLDAP) {
+        failLDAP = false
+        throw { response: { status: 503 } }
+      }
+      return { data: { data: {} } }
+    })
+    const wrapper = await mountSettings(undefined, '/settings?section=organization-login')
+    expect(wrapper.find('#ldap-tls').exists()).toBe(false)
+    await wrapper.get('.el-alert--error button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#ldap-tls').exists()).toBe(true)
+    expect(client.put).not.toHaveBeenCalled()
+  })
+
+  it('keeps a successful write separate from a failed list refresh and retries only the read', async () => {
+    const { listRelayProviders, updateRelayProvider } = await import('@/api/relayProvider')
+    const wrapper = await mountSettings({
+      relayProviders: [{ id: 1, name: 'alpha', display_name: 'Alpha', base_url: 'https://relay.example.com', enabled: true }],
+    })
+    vi.mocked(listRelayProviders).mockRejectedValueOnce({ response: { status: 503 } })
+    await wrapper.get('[data-testid="relay-provider-edit-1"]').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === 'Update Service Endpoint')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.el-empty').exists()).toBe(false)
+    await wrapper.get('.el-alert--error button').trigger('click')
+    await flushPromises()
+    expect(updateRelayProvider).toHaveBeenCalledTimes(1)
+    expect(listRelayProviders).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not let a delayed provider save close a new dialog', async () => {
+    const { updateRelayProvider } = await import('@/api/relayProvider')
+    const saving = deferred<any>()
+    vi.mocked(updateRelayProvider).mockReturnValueOnce(saving.promise)
+    const wrapper = await mountSettings({
+      relayProviders: [1, 2].map(id => ({ id, name: 'relay-' + id, display_name: 'Relay ' + id, base_url: 'https://relay.example.com' })),
+    })
+    await wrapper.get('[data-testid="relay-provider-edit-1"]').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === 'Update Service Endpoint')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === 'Cancel')!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="relay-provider-edit-2"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('input[name="relay-provider-display-name"]').setValue('Beta')
+    saving.resolve({ data: { data: { id: 1 } } })
+    await flushPromises()
+    expect(wrapper.getComponent(ElDialog).props('modelValue')).toBe(true)
+    expect((wrapper.get('input[name="relay-provider-display-name"]').element as HTMLInputElement).value).toBe('Beta')
+    expect(updateRelayProvider).toHaveBeenCalledTimes(1)
+  })
+
+  it('accepts the successful null slice emitted by an empty Relay directory', async () => {
+    const { listRelayProviders } = await import('@/api/relayProvider')
+    vi.mocked(listRelayProviders).mockResolvedValueOnce({ data: { data: null } } as any)
+    const wrapper = await mountSettings()
+    expect(wrapper.find('[data-testid="settings-empty-ai-services"]').exists()).toBe(true)
+  })
+
   it('loads only Relay providers for the default section', async () => {
     const { listProviders } = await import('@/api/scmProvider')
     const { listRelayProviders } = await import('@/api/relayProvider')

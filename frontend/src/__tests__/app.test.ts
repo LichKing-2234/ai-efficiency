@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia } from 'pinia'
+import { createRouter, createMemoryHistory } from 'vue-router'
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { useGlobalConfig } from 'element-plus/es/components/config-provider/index.mjs'
@@ -22,12 +24,13 @@ describe('App', () => {
     await preloadI18nForTest()
   })
 
-  it('renders the active route', () => {
-    const wrapper = mount(App, {
-      global: { stubs: { RouterView: RouteViewStub } },
-    })
+  it('renders the active route', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: RouteViewStub }] })
+    await router.push('/')
+    const wrapper = mount(App, { global: { plugins: [createPinia(), router] } })
 
     expect(wrapper.find('[data-testid="route-view"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 
   it('provides the reactive Element Plus locale at the shared route shell boundary', async () => {

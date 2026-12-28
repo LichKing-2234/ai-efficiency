@@ -32,6 +32,25 @@ SCM-dependent operations still require a binding and return the stable
 | Direct admin create without provider | Yes | Yes | Create a visible unbound repo, then attempt deterministic binding. |
 | Admin auto-bind repair | No | Yes | Repair existing unbound active or webhook-failed repos. |
 
+Editing the repository URL in the administrator add dialog clears the previous
+derived identity before parsing the new value. An incomplete or unrecognized
+URL cannot submit a previous repository. An automatic provider match belongs
+to the current URL. With no match the server receives provider ID zero and
+applies its normal matching rules. An explicit selection survives URL edits.
+An earlier submission cannot close or set errors on a reopened add dialog.
+Each dialog accepts one create at a time. After leaving repository administration, a delayed list response or
+failed detail lookup cannot navigate away from the new page or rewrite its URL.
+
+Changing the provider, binding filter, scope or URL page withdraws rows
+from the old selection. A failed lookup presents a retry for the new selection. Inventory
+and list reads have independent generations. A mutation that completes after
+leaving the workbench cannot refresh the new list from its previous scope.
+
+On the detail page, PR sync and webhook readback preserve a pending provider
+selection. Saving sends the selected provider. Starting a sync supersedes
+initial job recovery. Leaving the page stops polling and prevents late results
+from scheduling more polls.
+
 Finding an existing repo during normal ensure may refresh identity metadata but
 does not overwrite its binding or auto-bind an existing unbound row. Existing
 unbound rows are repaired only by the explicit administrator batch action or

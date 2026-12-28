@@ -8,6 +8,7 @@ import 'element-plus/es/components/message-box/style/css'
 import AppLayout from '@/components/AppLayout.vue'
 import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
 import { useI18n } from '@/i18n'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { relayPlanningMessages } from '@/locales/relayPlanning'
 import { listAdminUserSubscriptionOptions } from '@/api/adminUsers'
 import { canRenewMember, useRelayMappingRenewal } from '@/composables/useRelayMappingRenewal'
@@ -116,6 +117,10 @@ function rejectBusyDraft() {
 	return Boolean(text)
 }
 const pagePreviewController = new AbortController()
+// Storage can change before the view is unmounted. Rotating credentials
+// within the same session preserves the owner of an outstanding request.
+const ownsSession = captureSessionOwner()
+const pageExpired = () => pagePreviewController.signal.aborted || !ownsSession()
 let prefetchController = new AbortController()
 const treePrefetchedPlans = new Map<number, { plan: RelayPlanningPlan; at: number; mapping: RelayPlanningMapping }>()
 const treePrefetchPromises = new Map<number, Promise<RelayPlanningPlan | null>>()
@@ -160,7 +165,7 @@ let operationPollInFlight = false
 const {
 	renewalDialogOpen, renewalLoadingID, renewalPreviewLoading, renewalDepartment, renewalMapping,
 	renewalDays, renewalPreview, renewalPreviewError, selectedRenewalUserIDs, renewalExecuting, renewalExecution,
-	renewalUnconfirmed, renewalReviewNotice, renewalRetryNotice, failedRenewalMembers, canConfirmRenewal, renewMapping, closeRenewalOperation,
+	renewalUnconfirmed, renewalSelectionBlocked, renewalReviewNotice, renewalRetryNotice, failedRenewalMembers, canConfirmRenewal, renewMapping, closeRenewalOperation,
 	refreshRenewalPreview, toggleRenewalMember, confirmMappingRenewal, retryMappingRenewalFailures,
 } = useRelayMappingRenewal({
 	t,
@@ -171,8 +176,7 @@ const {
 })
 const rebindPendingID = ref<number | null>(null)
 const rebindDialogOpen = ref(false)
-const rebindMappingID = ref<number | null>(null)
-const rebindContext = reactive({ provider_id: 0, platform: '' })
+const rebindMapping = shallowRef<RelayPlanningMapping>()
 const rebindForm = reactive({ department_id: '', template_group_id: 0, source_group_id: 0, group_ids: [] as number[] })
 const accountMappingID = ref<number | null>(null)
 const accountDraftBaseline = ref('')
@@ -230,7 +234,6 @@ const {
 	memberSources,
 	targetSearches,
 	previewAccountSearches,
-	displayedEligibleMemberCount,
 	unassignedCandidates,
 	hasTargetNameErrors,
 	hasUnreviewedRemovalSources,
@@ -292,8 +295,8 @@ const paginatedMappings = computed(() => {
   const start = (mappingPage.value - 1) * mappingPageSize
   return mappings.value.slice(start, start + mappingPageSize)
 })
-const rebindGroups = computed(() => (providers.value.find((item) => item.id === rebindContext.provider_id)?.groups ?? [])
-  .filter((group) => group.platform === rebindContext.platform))
+const rebindGroups = computed(() => (providers.value.find((item) => item.id === rebindMapping.value?.provider_id)?.groups ?? [])
+  .filter((group) => group.platform === rebindMapping.value?.platform))
 const targetNameErrors = computed(() => Object.fromEntries(Object.entries(reviewedPlanWorkflow.targetNameErrorCodes.value).map(([index, code]) => [
 	Number(index),
 	t(code === 'required'
@@ -452,12 +455,20 @@ function handleWizardPlatformChange() {
 	prepareWizardDefaults()
 }
 
-const wizardSourceMode = computed<'department' | 'migration'>({
-	get: () => (form.source_group_id ? 'migration' : 'department'),
-	set: (value) => {
-		form.source_group_id = 0
-		if (value === 'department') resetPlan()
-	},
+// Migration is an explicit choice even before a source has been selected.
+const wizardSourceMode = ref<'department' | 'migration'>('department')
+const wizardSourceRequired = computed(() => wizardSourceMode.value === 'migration'
+	&& !groups.value.some(group => Number(group.group_id) === Number(form.source_group_id) && Number(group.group_id) > 0))
+
+function chooseWizardSource(mode: 'department' | 'migration') {
+	if (wizardSourceMode.value === mode) return
+	wizardSourceMode.value = mode
+	form.source_group_id = 0
+	resetPlan()
+}
+
+watch(createPlanOpen, open => {
+	if (!open && (loading.value || confirming.value)) cancelPlanPreview()
 })
 
 const treeHasPlanChanges = computed(() => {
@@ -593,11 +604,13 @@ async function openNewPlan() {
 		form.weekly_cost_target = 0
 	}
 	prepareWizardDefaults()
+	wizardSourceMode.value = form.source_group_id ? 'migration' : 'department'
 	createStep.value = plan.value && !activeMappingID.value ? 2 : 1
 	createPlanOpen.value = true
 }
 
 async function previewFromForm() {
+	if (createPlanOpen.value && wizardSourceRequired.value) return
 	await preview()
 	if (pagePreviewController.signal.aborted || !treeMode.value || !plan.value || error.value) return
 	if (activeMappingID.value) {
@@ -731,7 +744,7 @@ const repairAdvisories = computed(() => {
 		if (/^(unmanaged (relay )?member |member .* is subscribed to target group |mapping member .* is missing from target group )/.test(raw)) return []
 		if (raw === 'Account relationship readback is unavailable') return ['无法读取 Relay 账号绑定。请先检查 Relay 连接，再刷新分组映射。']
 		const reason = translateWarning(raw)
-		if (raw.startsWith('department ')) return [reason + '。请先核对组织架构中的部门归属和目录同步状态。订阅修复不会更改方案归属。']
+		if (raw.startsWith('department ')) return [reason + '。' + t('relayPlanning.departmentHelp')]
 		if (raw.includes('group') || raw.startsWith('relay groups unavailable')) return [reason + '。请在 Relay 核对分组是否存在且可用，再刷新分组映射。']
 		if (raw.includes('multiple mappings')) return [reason + '。多方案分配本身无需修复。']
 		return [reason]
@@ -742,7 +755,7 @@ type RepairOutcome = 'applied' | 'refresh' | 'repair-unknown'
 
 async function finishTreeRepair(result: RepairOutcome, message: string, mapping = treeIssueMapping.value) {
 	treeIssueMapping.value = null
-	if (!mapping || pagePreviewController.signal.aborted) return
+	if (!mapping || pageExpired()) return
 	if (result === 'applied') ElMessage.success(message)
 	else ElMessage.warning(message)
 	if (!treeMode.value) {
@@ -779,7 +792,7 @@ function prefetchFirstTreeMapping() {
 
 // Why a mapping cannot be read ahead of time, or null when it can.
 function treePrefetchBlockReason(target: RelayPlanningMapping): string | null {
-	if (!treeMode.value || pagePreviewController.signal.aborted) return '页面已关闭'
+	if (!treeMode.value || pageExpired()) return '页面已关闭'
 	if (treeApplication.value) return '正在应用改动，请稍候再操作'
 	if (treeBaselineOutdated.value) return '方案状态待核对，请先刷新后再操作'
 	const mapping = mappings.value.find(item => item.id === target.id)
@@ -1259,9 +1272,27 @@ async function retryFailedExecution() {
 	if (await replan(mapping)) await requestTreeConfirmation()
 }
 
+// A batch can change mappings other than the currently selected one.
+// Extra membership only writes the destination. Moving also owns the source.
+const reviewedTransfers = shallowRef(new Map<number, RelayPlanningMapping>())
+const transferReviewUnavailable = computed(() => {
+	if (!treeConfirmOpen.value || treeApplication.value) return false
+	const ids = new Set(pendingAccountTransfers.value.map(item => item.mappingID))
+	for (const item of pendingTransfers.value) {
+		ids.add(item.targetMappingID)
+		if (item.mode === 'move') ids.add(item.sourceMappingID)
+	}
+	for (const id of ids) {
+		const current = currentReviewMapping(reviewedTransfers.value.get(id))
+		if (!current || mappingLocked(current)) return true
+	}
+	return false
+})
+
 async function requestTreeConfirmation() {
-	if (pagePreviewController.signal.aborted || !plan.value || confirming.value || treeDraftBusy.value) return false
+	if (pageExpired() || !plan.value || confirming.value || treeDraftBusy.value) return false
 	try {
+		reviewedTransfers.value = new Map(mappings.value.map(mapping => [mapping.id, mapping]))
 		await requestReviewedConfirmation()
 		if (confirmDialogOpen.value) {
 			confirmDialogOpen.value = false
@@ -1271,7 +1302,7 @@ async function requestTreeConfirmation() {
 				transferReviewLoading.value = true
 				try {
 					const reviews = await previewMemberTransfers(pendingTransfers.value)
-					if (pagePreviewController.signal.aborted || reviewed !== plan.value || treePlanLoading.value || treeBaselineOutdated.value) return false
+					if (pageExpired() || reviewed !== plan.value || treePlanLoading.value || treeBaselineOutdated.value) return false
 					transferReviews.value = reviews
 				} finally {
 					transferReviewLoading.value = false
@@ -1281,13 +1312,14 @@ async function requestTreeConfirmation() {
 		}
 		return treeConfirmOpen.value
 	} catch (err: any) {
-		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return false
+		if (await recoverExistingMapping(err) || pageExpired()) return false
 		ElMessage.error(isNetworkInterruption(err) ? '网络中断，暂时无法核对改动。草稿已保留，请稍后重试。' : requestErrorMessage(err, t('relayPlanning.refreshPlanFailed')))
 		return false
 	}
 }
 
 async function confirmWizard() {
+	if (wizardSourceRequired.value) return
 	const opened = await requestTreeConfirmation()
 	if (opened) {
 		createStep.value = 3
@@ -1297,12 +1329,12 @@ async function confirmWizard() {
 
 async function executeTreeConfirmation() {
 	if (treeDraftBusy.value || confirming.value || accountSaving.value || !treeConfirmOpen.value) return
-	if (plan.value?.global_rank_omitted && !canOmitTreeGlobalRank(activeMapping.value)) {
+	if (executionUnavailable.value || (plan.value?.global_rank_omitted && !canOmitTreeGlobalRank(activeMapping.value))) {
 		treeConfirmOpen.value = false
 		ElMessage.warning('方案状态有变化，请重新核对改动。')
 		return
 	}
-	if (treeDetailsLoading.value || treeDetailsError.value) return
+	if (treeDetailsLoading.value || treeDetailsError.value || transferReviewUnavailable.value) return
 	const application = applyTreeConfirmation()
 	treeApplication.value = application
 	try {
@@ -1348,7 +1380,7 @@ async function applyTreeConfirmation() {
 		if (!uncertainMapping.value) {
 			const partial = treeWriteState.value === 'applied'
 			treeWriteState.value = 'interrupted'
-			if (!pagePreviewController.signal.aborted) {
+			if (!pageExpired()) {
 				ElMessage.error((partial ? '部分改动已生效。' : '') + requestErrorMessage(error, '改动未完成，请重新核对。'))
 			}
 			if (!partial && isNetworkInterruption(error)) return false
@@ -1357,7 +1389,7 @@ async function applyTreeConfirmation() {
 	if (pendingTransfers.value.length < pending.length || pendingAccountTransfers.value.length < pendingAccounts.length) {
 		treeUndoStack.value = []
 	}
-	if (pagePreviewController.signal.aborted) return false
+	if (pageExpired()) return false
 	if (affectsAccountDraft && accountMappingID.value === draftMappingID) closeManagedAccountDraft()
 	treeBaselineOutdated.value = true
 	// Acknowledge only the entire confirmed batch. Keep treeApplication
@@ -1589,6 +1621,7 @@ async function previewMemberTransfers(transfers: PendingMemberTransfer[], afterW
 }
 
 async function executeTransfer(mappingID: number, request: RelayPlanningExecuteRequest) {
+	if (!ownsSession()) throw new Error(t('relayPlanning.reviewUnavailable'))
 	const before = mappings.value.find(mapping => mapping.id === mappingID)
 	if (!before) throw new Error('未找到目标方案，请刷新后重新核对。')
 	try {
@@ -1603,6 +1636,7 @@ async function executeTransfer(mappingID: number, request: RelayPlanningExecuteR
 
 async function applyPendingMemberTransfers(reviews: Awaited<ReturnType<typeof previewMemberTransfers>>, earlierWrite: boolean) {
 	for (const review of reviews) {
+		if (!ownsSession()) return
 		// A previous write may have edited this very destination. Rebuild from
 		// its current bindings so an earlier removal cannot be added back.
 		const next = earlierWrite ? (await previewMemberTransfers(review.items, true))[0] : review
@@ -1631,8 +1665,29 @@ async function applyPendingMemberTransfers(reviews: Awaited<ReturnType<typeof pr
 	}
 }
 
+const mergedMappingID = ref<number | null>(null)
+const mergedMappingNotice = ref<HTMLElement | null>(null)
+
+// The source no longer exists after a merge. Retire the review before
+// refreshing so a slow or failed list request cannot replay its old ID.
+async function finishMappingMerge(sourceID: number, destinationID: number, receipt?: RelayPlanningExecution) {
+	if (activeMappingID.value === sourceID) {
+		resetPlan()
+		if (receipt) lastExecution.value = receipt
+	}
+	if (selectedTreeMappingID.value === sourceID) selectedTreeMappingID.value = destinationID
+	mergedMappingID.value = destinationID
+	mappings.value = mappings.value.filter(row => row.id !== sourceID)
+	await loadMappings({ refresh: true }).catch(() => null)
+	if (pageExpired() || mergedMappingID.value !== destinationID) return
+	const index = mappings.value.findIndex(row => row.id === destinationID)
+	if (index >= 0) mappingPage.value = Math.floor(index / mappingPageSize) + 1
+	await nextTick()
+	if (!pageExpired()) mergedMappingNotice.value?.focus()
+}
+
 async function reviewRecovery(mapping: RelayPlanningMapping, direction: 'resume' | 'restore') {
-	if (!mapping.active_operation || recoveryLoading.value) return
+	if (pageExpired() || !mapping.active_operation || recoveryLoading.value) return
 	recoveryMapping.value = mapping
 	recoveryDirection.value = direction
 	recoveryPreview.value = null
@@ -1640,8 +1695,11 @@ async function reviewRecovery(mapping: RelayPlanningMapping, direction: 'resume'
 	recoveryDialogOpen.value = true
 	recoveryLoading.value = true
 	try {
-		recoveryPreview.value = (await previewRelayPlanningRecovery(mapping.active_operation.id, direction)).data.data ?? null
+		const response = await previewRelayPlanningRecovery(mapping.active_operation.id, direction)
+		if (pageExpired() || !recoveryDialogOpen.value) return
+		recoveryPreview.value = response.data.data ?? null
 	} catch (requestError) {
+		if (pageExpired() || !recoveryDialogOpen.value) return
 		recoveryError.value = requestErrorMessage(requestError, t('relayPlanning.recoveryPreviewFailed'))
 	} finally {
 		recoveryLoading.value = false
@@ -1654,15 +1712,16 @@ const repairBlockerMessage = '订阅或 API Key 关系已变化，已停止执�
 
 async function confirmRecovery() {
 	const preview = recoveryPreview.value
-	if (!preview || preview.external_blocker || repairRecoveryBlocked.value || recoveryConfirming.value) return
+	if (pageExpired() || !preview || recoveryUnavailable.value || preview.external_blocker || repairRecoveryBlocked.value || recoveryConfirming.value) return
 	recoveryConfirming.value = true
 	recoveryError.value = ''
 	try {
-		await confirmRelayPlanningRecovery(preview.operation.id, {
+		const result = (await confirmRelayPlanningRecovery(preview.operation.id, {
 			direction: preview.direction,
 			expected_baseline_revisions: preview.baseline_revisions,
 			expected_relationship_fingerprint: preview.relationship_fingerprint,
-		}, repairRecovery.value)
+		}, repairRecovery.value)).data.data
+		if (pageExpired() || recoveryPreview.value !== preview) return
 		if (repairRecovery.value) {
 			recoveryDialogOpen.value = false
 			await finishTreeRepair('applied', '修复已完成，正在刷新分组映射。', recoveryMapping.value)
@@ -1670,8 +1729,13 @@ async function confirmRecovery() {
 		}
 		ElMessage.success(t(preview.direction === 'resume' ? 'relayPlanning.resumeCompleted' : 'relayPlanning.restoreCompleted'))
 		recoveryDialogOpen.value = false
-		await loadMappings()
+		if (result?.lifecycle === 'applied' && result.merged_mapping_id && result.merged_source_id) {
+			await finishMappingMerge(result.merged_source_id, result.merged_mapping_id)
+		} else {
+			await loadMappings()
+		}
 	} catch (requestError) {
+		if (pageExpired() || recoveryPreview.value !== preview) return
 		const { response } = requestError as {
 			response?: { status?: number; data?: { details?: {
 				error_code?: string
@@ -1679,6 +1743,11 @@ async function confirmRecovery() {
 			} } }
 		}
 		const details = response?.data?.details
+		if (details?.error_code === 'merge_relationship_changed' || (details?.error_code === 'stale_recovery_preview' && !details.current_preview)) {
+			recoveryPreview.value = null
+			recoveryError.value = requestErrorMessage(requestError, t('relayPlanning.recoveryConfirmFailed'))
+			return
+		}
 		if (preview.repair_items?.length) {
 			// Recovery can commit individual steps before the server reports an
 			// error. Never keep the previous confirmation live after an attempt.
@@ -1703,6 +1772,7 @@ async function confirmRecovery() {
 			// The recovery may still be running server-side; refresh and let the
 			// operation poller report the real outcome instead of a false failure.
 			await loadMappings().catch(() => {})
+			if (pageExpired()) return
 			const refreshed = mappings.value.find((item) => item.id === recoveryMapping.value?.id)
 			if (refreshed && isOperatingMapping(refreshed)) {
 				ElMessage.info(t('relayPlanning.operationStillRunning'))
@@ -1720,6 +1790,44 @@ async function confirmRecovery() {
 function labeledWarningReference(id: string, label?: string): string {
   return label ? `${id} (${label})` : id
 }
+
+const planWarnings = computed(() => {
+	const current = plan.value
+	if (!current) return []
+	return (current.warnings ?? []).flatMap(warning => {
+		if (warning !== 'user is not a member of the selected source group') return [translateWarning(warning)]
+		const affected = current.candidates.filter(candidate => candidate.warnings?.includes(warning))
+		if (!affected.length) return [translateWarning(warning)]
+		return [true, false].flatMap(selected => {
+			const users = affected.filter(candidate => selectedUserIDs.value.has(candidate.user_id) === selected)
+				.map(candidate => '#' + candidate.user_id).join(', ')
+			return users ? [t(selected ? 'relayPlanning.selectedSourceWarning' : 'relayPlanning.unselectedSourceWarning', { users })] : []
+		})
+	})
+})
+
+const departmentMismatch = computed(() => !treeMode.value && activeMappingID.value !== null && !!plan.value && form.department_id !== plan.value.department_id)
+const departmentReview = computed(() => {
+	const current = plan.value
+	const change = current?.department_change
+	if (!current || !change) return ''
+	const lines = [t('relayPlanning.departmentReview', { id: current.mapping_id ?? activeMappingID.value ?? '—', source: change.source_department_id, name: current.department_name, department: change.department_id })]
+	if (change.destination_id) {
+		const assignments = (members: Record<string, number | string>) => Object.entries(members).map(([id, group]) => '#' + id + ' → #' + group).join(', ') || '—'
+		const groups = new Set<number | string>(change.destination_group_ids)
+		const retained = change.destination_assignments ?? {}
+		lines.push(t('relayPlanning.departmentMerge', { id: change.destination_id, revision: change.destination_revision ?? '—', groups: [...groups].join(', ') || '—', members: assignments(retained) }))
+		const combined: Record<string, number | string> = { ...retained }
+		for (const assignment of current.assignments) {
+			const target = assignment.target_group_id || assignment.target_group_name || String(assignment.index + 1)
+			groups.add(target)
+			for (const user of assignment.user_ids) combined[user] ??= target
+		}
+		lines.push(t('relayPlanning.departmentResult', { count: Object.keys(combined).length, groups: [...groups].join(', ') }), assignments(combined))
+	}
+	if (change.blocker) lines.push(t(`relayPlanning.departmentBlock_${change.blocker}` as const))
+	return lines.join('\n')
+})
 
 function translateWarning(warning: string): string {
   void locale.value
@@ -1763,6 +1871,8 @@ function translateWarning(warning: string): string {
   if (unmanaged) return t('relayPlanning.warningUnmanagedMember', { user: labeledWarningReference(unmanaged[1], unmanaged[2]), group: labeledWarningReference(unmanaged[3], unmanaged[4]) })
   const wrongGroup = warning.match(/^member (\d+)(?: \((.+)\))? is subscribed to target group (\d+)(?: \((.+)\))? instead of (\d+)(?: \((.+)\))?$/)
   if (wrongGroup) return t('relayPlanning.warningWrongTargetGroup', { user: labeledWarningReference(wrongGroup[1], wrongGroup[2]), actual: labeledWarningReference(wrongGroup[3], wrongGroup[4]), expected: labeledWarningReference(wrongGroup[5], wrongGroup[6]) })
+  const unknown = warning.match(/^成员 #(\d+) 的分组 #(\d+) 订阅未知，请刷新后核对。$/)
+  if (unknown) return t('relayPlanning.warningUnknownSubscription', { user: unknown[1], group: unknown[2] })
   const missing = warning.match(/^mapping member (\d+)(?: \((.+)\))? is missing from target group (\d+)(?: \((.+)\))?$/)
   if (missing) return t('relayPlanning.warningMissingTargetMembership', { user: labeledWarningReference(missing[1], missing[2]), group: labeledWarningReference(missing[3], missing[4]) })
   const targetMatch = warning.match(/^(.*) exceeds the planning target$/)
@@ -1997,7 +2107,24 @@ function planningRequest(): RelayPlanningRequest {
 
 function requestErrorMessage(requestError: unknown, fallback: string) {
 	if (isNetworkInterruption(requestError)) return '连接中断，请在网络恢复后重试。'
-	const error = requestError as { response?: { data?: { message?: string } }; message?: string }
+	const error = requestError as { response?: { data?: { message?: string; details?: {
+		error_code?: string; mapping_id?: number; member_id?: number; group_id?: number; reason?: string
+	} } }; message?: string }
+	const issue = error.response?.data?.details
+	if (issue?.error_code === 'merge_relationship_changed') {
+		const reason = issue.reason === 'residual_subscription'
+			? (locale.value === 'zh-CN' ? '原目标订阅仍存在，暂停或过期不等于已移除' : 'The original subscription still exists, even if suspended or expired')
+			: t(issue.reason === 'key' ? 'relayPlanning.apiKeyChanges'
+			: issue.reason === 'group' ? 'relayPlanning.retainedGroup'
+				: issue.reason === 'drift' ? 'relayPlanning.retainedDrift' : 'relayPlanning.retainedUnknown')
+		const scope = [
+			issue.mapping_id && t('relayPlanning.reviewMapping', { id: issue.mapping_id }),
+			issue.group_id && t('relayPlanning.reviewGroup', { id: issue.group_id }),
+			issue.member_id && t('relayPlanning.reviewMember', { id: issue.member_id }),
+		].filter(Boolean).join(' / ')
+		return t('relayPlanning.retainedHelp', { reason, scope })
+	}
+	if (/department .* is unavailable|load relay planning department name/.test(error.response?.data?.message ?? '')) return t('relayPlanning.departmentUnavailable')
 	return error.response?.data?.message || error.message || fallback
 }
 
@@ -2043,7 +2170,7 @@ async function loadFullMappings() {
 }
 
 async function loadMappings(options: { refresh?: boolean; full?: boolean } = {}) {
-  if (pagePreviewController.signal.aborted) return null
+  if (pageExpired()) return null
   const request = ++mappingsRequest
   treeDetailsRequest++
   treeDetailsLoading.value = false
@@ -2055,7 +2182,7 @@ async function loadMappings(options: { refresh?: boolean; full?: boolean } = {})
     const summary = treeMode.value && !options.full
     const providerID = treeMode.value ? undefined : form.provider_id || undefined
     const response = await readRelayState(() => listRelayGroupMappings(providerID, summary, refresh), pagePreviewController.signal)
-    if (request !== mappingsRequest || pagePreviewController.signal.aborted) return null
+    if (request !== mappingsRequest || pageExpired()) return null
     const items = response.data.data?.items
     if (!Array.isArray(items)) throw new Error('方案列表未返回完整数据')
     mappings.value = items
@@ -2072,7 +2199,7 @@ async function loadMappings(options: { refresh?: boolean; full?: boolean } = {})
     scheduleOperationPoll()
     return request
   } catch (err: any) {
-    if (request !== mappingsRequest || pagePreviewController.signal.aborted) return null
+    if (request !== mappingsRequest || pageExpired()) return null
     mappingsError.value = requestErrorMessage(err, '分组映射加载失败')
     throw err
   } finally {
@@ -2137,7 +2264,7 @@ function conflictingMappingID(err: any) {
 }
 
 async function recoverExistingMapping(err: any) {
-	if (pagePreviewController.signal.aborted) return false
+	if (pageExpired()) return false
 	const mappingID = conflictingMappingID(err)
 	if (!mappingID) return false
 	try {
@@ -2145,7 +2272,7 @@ async function recoverExistingMapping(err: any) {
 	} catch {
 		return false
 	}
-	if (pagePreviewController.signal.aborted) return false
+	if (pageExpired()) return false
 	const mapping = mappings.value.find((item) => item.id === mappingID)
 	if (!mapping) return false
 	closeConfirmation()
@@ -2276,19 +2403,19 @@ async function adoptCurrentAccounts(mapping: RelayPlanningMapping) {
 		} finally {
 			accountConfirming.value = false
 		}
-		if (accountMapping.value !== mapping || !accountDraftEditable.value || pagePreviewController.signal.aborted) return
+		if (accountMapping.value !== mapping || !accountDraftEditable.value || pageExpired()) return
 	}
 	accountSaving.value = true
 	try {
 		const response = await adoptCurrentRelayAccounts(mapping.id)
-		if (pagePreviewController.signal.aborted || accountMapping.value !== mapping) return
+		if (pageExpired() || accountMapping.value !== mapping) return
 		const result = response.data.data
 		if (result?.id !== mapping.id || !result.account_management_initialized) throw new Error()
 		replaceMapping(result)
 		initializeAccountDraft(result)
 		ElMessage.success(t('relayPlanning.accountsAdopted'))
 	} catch (err) {
-		if (pagePreviewController.signal.aborted || accountMapping.value !== mapping) return
+		if (pageExpired() || accountMapping.value !== mapping) return
 		const status = (err as { response?: { status?: number } })?.response?.status
 		if (!status || status === 408 || status >= 500) accountAdoptionUnconfirmed.value = mapping
 		else ElMessage.error(requestErrorMessage(err, t('relayPlanning.accountSaveFailed')))
@@ -2312,7 +2439,7 @@ async function preview() {
   try {
     await previewReviewedPlan(request)
   } catch (err: any) {
-		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return
+		if (await recoverExistingMapping(err) || pageExpired()) return
     error.value = err.response?.data?.message || err.message || t('relayPlanning.previewFailed')
   }
 }
@@ -2325,6 +2452,7 @@ function resetPlan() {
 }
 
 async function handleDepartmentChange() {
+	if (createPlanOpen.value) form.source_group_id = 0
 	if (!activeMappingID.value) {
 		resetPlan()
 		return
@@ -2337,6 +2465,7 @@ async function handleDepartmentChange() {
 }
 
 async function addSearchedUser(targetIndex: number, item: RelayPlanningUserSearchItem) {
+	if (departmentMismatch.value || loading.value) return
 	try {
 		await addSearchedUserToReview(targetIndex, item)
 	} catch (err: any) {
@@ -2345,22 +2474,23 @@ async function addSearchedUser(targetIndex: number, item: RelayPlanningUserSearc
 }
 
 async function requestExecution() {
-  if (!plan.value) return
+  if (!plan.value || departmentMismatch.value || loading.value) return
   try {
     await requestReviewedConfirmation()
   } catch (err: any) {
-		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return
+		if (await recoverExistingMapping(err) || pageExpired()) return
     ElMessage.error(isNetworkInterruption(err) ? '网络中断，暂时无法核对改动。草稿已保留，请稍后重试。' : requestErrorMessage(err, t('relayPlanning.refreshPlanFailed')))
   }
 }
 
 async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
-  if (!plan.value) return false
+  if (pageExpired() || !plan.value || executionUnavailable.value || blockedPoolMessage.value) return false
 	try {
 		const outcome = await executeReviewedPlan()
+		if (!ownsSession()) return false
 		if (outcome.kind !== 'success' && outcome.kind !== 'detached' && outcome.kind !== 'stale') return false
 		if (outcome.kind === 'success' && executionInterrupted(outcome.execution)) {
-			if (!pagePreviewController.signal.aborted) {
+			if (!pageExpired()) {
 				ElMessage.error(t('relayPlanning.executionInterrupted'))
 				if (treeMode.value) {
 					treeWriteState.value = 'interrupted'
@@ -2372,7 +2502,7 @@ async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
 			}
 			return false
 		}
-		if (pagePreviewController.signal.aborted) return outcome.kind === 'success'
+		if (pageExpired()) return outcome.kind === 'success'
 		if (outcome.kind === 'detached' || (outcome.kind === 'success' && !outcome.execution)) {
 			// A lost response may hide committed changes. Reuse the same
 			// post-write baseline check before allowing any more draft edits.
@@ -2383,7 +2513,7 @@ async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
 				await refreshTreeBaseline()
 			} else {
 				const read = await loadMappings({ full: true, refresh: true }).catch(() => null)
-				if (pagePreviewController.signal.aborted) return false
+				if (pageExpired()) return false
 				const current = activeMapping.value ?? (plan.value && existingMappingFor(plan.value))
 				ElMessage.info(read && current && isOperatingMapping(current)
 					? t('relayPlanning.operationStillRunning')
@@ -2392,20 +2522,26 @@ async function executeConfirmed(refreshAfterWrite = true): Promise<boolean> {
 			return false
 		}
 		if (outcome.kind === 'stale') {
-      ElMessage.warning(t('relayPlanning.stalePlan'))
+      ElMessage.warning(t(outcome.departmentUnavailable ? 'relayPlanning.departmentUnavailable' : 'relayPlanning.stalePlan'))
       return false
     }
-    if (refreshAfterWrite) await loadMappings().catch(() => {})
-		if (refreshAfterWrite && !pagePreviewController.signal.aborted) ElMessage.success(t('relayPlanning.executionFinished'))
+    const receipt = outcome.execution
+		const sourceID = receipt?.plan?.mapping_id
+		const mergedID = receipt?.plan?.department_change?.destination_id
+		if (refreshAfterWrite && sourceID && mergedID && receipt?.mapping?.id === mergedID) {
+			await finishMappingMerge(sourceID, mergedID, receipt)
+		} else if (refreshAfterWrite) await loadMappings().catch(() => {})
+		if (refreshAfterWrite && !pageExpired()) ElMessage.success(t('relayPlanning.executionFinished'))
 		return true
   } catch (err: any) {
-		if (await recoverExistingMapping(err) || pagePreviewController.signal.aborted) return false
+		if (await recoverExistingMapping(err) || pageExpired()) return false
     if (err.response?.data?.details?.error_code === 'account_pool_blocked') {
       const reasons = (err.response.data.details.blockers ?? []).map((item: { reason: string }) => translateWarning(item.reason))
       ElMessage.error('未写入 Relay：' + (reasons.join('；') || '有分组仍有成员但没有账号'))
       return false
     }
-    ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.executionFailed'))
+    ElMessage.error(requestErrorMessage(err, t('relayPlanning.executionFailed')))
+		if (err.response?.data?.details?.error_code === 'merge_relationship_changed') await loadMappings({ refresh: true }).catch(() => null)
 		return false
   }
 }
@@ -2419,6 +2555,7 @@ async function applyPendingAccountTransfers(transfers: PendingAccountTransfer[])
 		grouped.set(transfer.mappingID, list)
 	}
 	for (const [mappingID, items] of grouped) {
+		if (!ownsSession()) return
 		const base = await readRelayState(() => previewRelayReplan(mappingID, replanInput(mappingID, {})))
 		const basePlan = base.data.data
 		if (!basePlan) throw new Error('目标方案预检失败')
@@ -2486,6 +2623,7 @@ async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPla
     const guard = pendingTreeSelection.value?.mappingID === mapping.id ? canInstallTreeSelection : undefined
     const openedMapping = await openReviewedReplan(mapping, baseline, guard)
     if (!openedMapping || pagePreviewController.signal.aborted) return false
+    mergedMappingID.value = null
     if (focus) selectedTreeMappingID.value = openedMapping.id
     form.provider_id = openedMapping.provider_id
     form.department_id = openedMapping.department_id
@@ -2504,12 +2642,48 @@ async function replan(mapping: RelayPlanningMapping, prefetch?: RelayPlanningPla
   }
 }
 
+// A different mapping can keep polling while a drawer is open. Gate the
+// submitted action against the latest row without replacing edited inputs.
+function currentReviewMapping(opened?: RelayPlanningMapping | null) {
+	if (!opened) return
+	const latest = mappings.value.find(item => item.id === opened.id)
+	return latest && sameTreeBaseline(opened, latest) ? latest : undefined
+}
+
+const rebindUnavailable = computed(() => {
+	const latest = currentReviewMapping(rebindMapping.value)
+	return !latest || mappingLocked(latest)
+})
+const recoveryUnavailable = computed(() => {
+	const latest = currentReviewMapping(recoveryMapping.value)
+	return !latest || latest.active_operation?.id !== recoveryMapping.value?.active_operation?.id
+		|| !recoveryAvailable(latest, recoveryDirection.value)
+})
+const repairUnavailable = computed(() => {
+	const opened = treeIssueMapping.value
+	const latest = currentReviewMapping(opened)
+	return !latest || latest.alignment !== 'drifted' || containmentMode(latest) !== 'none'
+		|| (latest.shared_member_ids ?? []).join() !== (opened?.shared_member_ids ?? []).join()
+		|| (latest.unknown_subscription_member_ids ?? []).join() !== (opened?.unknown_subscription_member_ids ?? []).join()
+})
+const executionUnavailable = computed(() => {
+	if (activeMappingID.value === null) return false
+	if (!activeMapping.value || replanLocked(activeMapping.value) || departmentMismatch.value) return true
+	const change = plan.value?.department_change
+	if (!change) return false
+	if (change.blocker) return true
+	const destination = mappings.value.find(row => row.provider_id === activeMapping.value?.provider_id
+		&& row.platform === activeMapping.value?.platform && row.department_id === change.department_id)
+	if ((destination?.id ?? 0) !== change.destination_id) return true
+	return !!destination && (replanLocked(destination) || !!destination.active_operation
+		|| (destination.baseline_revision !== undefined && destination.baseline_revision !== change.destination_revision))
+})
+const blockedPoolMessage = computed(() => plan.value?.account_pool_blockers?.map(item => translateWarning(item.reason)).join('；'))
+
 function rebind(mapping: RelayPlanningMapping) {
 	if (mappingLocked(mapping)) return
 	if (rebindPendingID.value !== null) return
-	rebindMappingID.value = mapping.id
-	rebindContext.provider_id = mapping.provider_id
-	rebindContext.platform = mapping.platform
+	rebindMapping.value = mapping
 	rebindForm.department_id = mapping.department_id
 	rebindForm.template_group_id = mapping.template_group_id || mapping.source_group_id
 	rebindForm.source_group_id = mapping.source_group_id
@@ -2518,7 +2692,7 @@ function rebind(mapping: RelayPlanningMapping) {
 }
 
 async function submitRebind() {
-	if (rebindMappingID.value === null || rebindPendingID.value !== null) return
+	if (pageExpired() || !rebindMapping.value || rebindUnavailable.value || rebindPendingID.value !== null) return
 	if (!rebindForm.department_id.trim()) {
 		ElMessage.error(t('relayPlanning.departmentIdRequired'))
 		return
@@ -2531,7 +2705,7 @@ async function submitRebind() {
 		ElMessage.error(t('relayPlanning.numericGroupIdsRequired'))
 		return
 	}
-	const mappingID = rebindMappingID.value
+	const mappingID = rebindMapping.value.id
 	rebindPendingID.value = mappingID
 	try {
 		await rebindRelayGroupMapping(mappingID, {
@@ -2540,11 +2714,14 @@ async function submitRebind() {
 			source_group_id: rebindForm.source_group_id,
 			group_ids: [...rebindForm.group_ids],
 		})
+		if (pageExpired()) return
 		await loadMappings()
+		if (pageExpired()) return
 		rebindDialogOpen.value = false
 		ElMessage.success(t('relayPlanning.mappingRebound'))
 	} catch (err: any) {
-		ElMessage.error(err.response?.data?.message || err.message || t('relayPlanning.rebindFailed'))
+		if (pageExpired()) return
+		ElMessage.error(requestErrorMessage(err, t('relayPlanning.rebindFailed')))
 	} finally {
 		rebindPendingID.value = null
 	}
@@ -2667,7 +2844,7 @@ onBeforeUnmount(() => {
             </template>
           </template>
           <el-button v-else data-testid="preview-allocation" type="primary" :loading="loading" @click="previewFromForm">{{ t('relayPlanning.preview') }}</el-button>
-          <el-button v-if="plan && !treeMode" data-testid="open-execution-confirmation" :icon="Check" type="success" :loading="confirming" :disabled="plan.group_count === 0 || hasTargetNameErrors || hasUnreviewedRemovalSources || (!activeMappingID && selectedUserIDs.size === 0 && selectedUnmanagedRelayIDs.size === 0)" @click="requestExecution">{{ t(reviewLocked ? 'relayPlanning.continueExactOperation' : 'relayPlanning.confirmExecute') }}</el-button>
+          <el-button v-if="plan && !treeMode" data-testid="open-execution-confirmation" :icon="Check" type="success" :loading="confirming" :disabled="loading || departmentMismatch || plan.group_count === 0 || hasTargetNameErrors || hasUnreviewedRemovalSources || (!activeMappingID && selectedUserIDs.size === 0 && selectedUnmanagedRelayIDs.size === 0)" @click="requestExecution">{{ t(reviewLocked ? 'relayPlanning.continueExactOperation' : 'relayPlanning.confirmExecute') }}</el-button>
         </div>
         <el-alert v-if="error" class="mt-4" type="error" :closable="false" :title="error" />
       </section>
@@ -2839,11 +3016,13 @@ onBeforeUnmount(() => {
 		<fieldset class="contents" :disabled="reviewLocked" :aria-disabled="reviewLocked">
         <div class="grid gap-4 sm:grid-cols-3">
           <div class="rounded-lg border border-slate-200 bg-white p-4"><div class="text-xs text-slate-500">{{ t('relayPlanning.plannedGroups') }}</div><div class="mt-1 text-2xl font-semibold">{{ plan.group_count }}</div><div v-if="plan.group_count !== plan.recommended_group_count" class="mt-1 text-xs text-slate-500">{{ t('relayPlanning.recommended') }}: {{ plan.recommended_group_count }}</div></div>
-          <div class="rounded-lg border border-slate-200 bg-white p-4"><div class="text-xs text-slate-500">{{ t('relayPlanning.selectedEligibleMembers') }}</div><div class="mt-1 text-2xl font-semibold">{{ displayedEligibleMemberCount }}</div></div>
+          <div class="rounded-lg border border-slate-200 bg-white p-4"><div class="text-xs text-slate-500">{{ t('relayPlanning.selectedMembers') }}</div><div data-testid="plan-selected-members" class="mt-1 text-2xl font-semibold">{{ selectedUserIDs.size }}</div></div>
           <div class="rounded-lg border border-slate-200 bg-white p-4"><div class="text-xs text-slate-500">{{ t('relayPlanning.planningTarget') }}</div><div class="mt-1 text-2xl font-semibold">${{ plan.weekly_cost_target.toFixed(2) }}</div></div>
         </div>
-        <el-alert v-if="plan.warnings?.length" type="warning" :closable="false" :title="t('relayPlanning.reviewWarnings')" class="whitespace-pre-line">
-          <template #default>{{ plan.warnings.map(translateWarning).join('\n') }}</template>
+        <p v-if="departmentMismatch && !loading" role="alert" data-testid="department-preview-error" class="break-words text-sm text-red-700">{{ t('relayPlanning.departmentMismatch', { department: form.department_id }) }}</p>
+        <p v-else-if="departmentReview" data-testid="department-change" class="max-h-52 overflow-y-auto whitespace-pre-line break-words text-sm" :class="plan.department_change?.blocker ? 'text-red-700' : 'text-slate-800'">{{ departmentReview }}</p>
+        <el-alert v-if="planWarnings.length" type="warning" :closable="false" :title="t('relayPlanning.reviewWarnings')" class="whitespace-pre-line">
+          <template #default><span data-testid="plan-warnings">{{ planWarnings.join('\n') }}</span></template>
         </el-alert>
         <div class="rounded-lg border border-slate-200 bg-white p-4">
           <div class="mb-2 text-sm font-semibold text-slate-900">{{ t('relayPlanning.candidatesRank') }}</div>
@@ -2940,7 +3119,7 @@ onBeforeUnmount(() => {
 						<div v-if="targetSearches[assignment.index]?.items.length" class="mt-2 divide-y divide-slate-100 border-y border-slate-100">
 							<div v-for="item in targetSearches[assignment.index]?.items ?? []" :key="item.user_id" class="flex items-center justify-between gap-3 py-2 text-sm">
                   <span class="min-w-0"><span class="block truncate font-medium">{{ item.username || item.email }}</span><span class="block truncate text-xs text-slate-500">{{ item.department?.display_path || item.department?.name || '-' }}</span><span v-if="item.disabled_reason" class="block text-xs text-amber-700">{{ item.disabled_reason }}</span></span>
-                  <el-button :data-testid="`add-searched-user-${assignment.index}-${item.user_id}`" size="small" type="primary" :disabled="!item.selectable" @click="addSearchedUser(assignment.index, item)">{{ t('relayPlanning.add') }}</el-button>
+                  <el-button :data-testid="`add-searched-user-${assignment.index}-${item.user_id}`" size="small" type="primary" :disabled="!item.selectable || loading || departmentMismatch" @click="addSearchedUser(assignment.index, item)">{{ t('relayPlanning.add') }}</el-button>
                 </div>
 							<el-pagination v-if="(targetSearches[assignment.index]?.total ?? 0) > (targetSearches[assignment.index]?.page_size ?? 20)" :data-testid="`target-user-pagination-${assignment.index}`" class="mt-2 justify-end" size="small" background :layout="desktopPagination ? 'prev, pager, next' : 'prev, slot, next'" :pager-count="5" :current-page="targetSearches[assignment.index]?.page ?? 1" :page-size="targetSearches[assignment.index]?.page_size ?? 20" :total="targetSearches[assignment.index]?.total ?? 0" :disabled="targetSearches[assignment.index]?.loading" @current-change="(page) => searchUserPage(assignment.index, page)">
 								<span v-if="!desktopPagination" class="px-1 text-xs text-slate-500">{{ baseT('pagination.pageOf', { page: targetSearches[assignment.index]?.page ?? 1, pages: Math.ceil((targetSearches[assignment.index]?.total ?? 0) / (targetSearches[assignment.index]?.page_size ?? 20)) }) }}</span>
@@ -3009,6 +3188,7 @@ onBeforeUnmount(() => {
 
       <section v-if="!treeMode" class="rounded-lg border border-slate-200 bg-white p-4">
         <div v-if="!treeMode" class="mb-2 flex items-center justify-between"><div class="text-sm font-semibold text-slate-900">{{ t('relayPlanning.managedMappings') }}</div><span class="text-xs text-slate-500">{{ t('relayPlanning.groupIdsAuthoritative') }}</span></div>
+        <p v-if="mergedMappingID" ref="mergedMappingNotice" tabindex="-1" role="status" data-testid="merged-mapping" class="my-2 break-words text-sm text-slate-700">{{ t('relayPlanning.mergedMapping', { id: mergedMappingID }) }}</p>
         <el-empty v-if="!mappings.length" :description="t('relayPlanning.noMappings')" />
         <div v-if="!treeMode && mappings.length && !wideContentLayout" data-testid="mapping-card-layout" class="space-y-3">
           <article v-for="mapping in paginatedMappings" :key="mapping.id" class="rounded-md border border-slate-200 p-3">
@@ -3109,6 +3289,7 @@ onBeforeUnmount(() => {
 			<el-alert v-if="renewalPreviewError" data-testid="renewal-preview-error" class="mt-3" type="error" :closable="false" show-icon :title="renewalPreviewError">
 				<el-button data-testid="retry-renewal-preview" text type="primary" @click="refreshRenewalPreview">{{ t('relayPlanning.retry') }}</el-button>
 			</el-alert>
+			<el-alert v-if="renewalSelectionBlocked" type="warning" :closable="false" :title="t('relayPlanning.reviewUnavailable')" />
 			<el-alert v-if="renewalReviewNotice" data-testid="renewal-review-alert" class="mt-3" type="warning" :closable="false" show-icon :title="renewalReviewNotice" />
 			<el-alert v-if="renewalRetryNotice" data-testid="renewal-retry-blocked" class="mt-3" type="warning" :closable="false" show-icon :title="renewalRetryNotice" />
 			<el-empty v-if="renewalPreview && !renewalPreview.members.length" :description="t('relayPlanning.renewalEmpty')" :image-size="48" />
@@ -3163,13 +3344,16 @@ onBeforeUnmount(() => {
         :close-on-press-escape="!executing"
         @update:model-value="(value) => { if (!value) closeConfirmation() }"
       >
-		<el-alert type="warning" :closable="false" show-icon :title="t(activeMappingID ? 'relayPlanning.executeReviewedWarning' : 'relayPlanning.executeWarning')" />
+		<el-alert v-if="executionUnavailable" type="warning" :closable="false" :title="t('relayPlanning.reviewUnavailable')" />
+		<el-alert v-else-if="blockedPoolMessage" type="error" :closable="false" :title="blockedPoolMessage" />
+		<el-alert v-else type="warning" :closable="false" show-icon :title="t(activeMappingID ? 'relayPlanning.executeReviewedWarning' : 'relayPlanning.executeWarning')" />
+        <p v-if="departmentReview" data-testid="confirm-department-change" class="mt-3 max-h-52 overflow-y-auto whitespace-pre-line break-words text-sm">{{ departmentReview }}</p>
         <dl v-if="plan" class="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
           <dt class="text-slate-500">{{ t('relayPlanning.templateGroup') }}</dt><dd class="min-w-0 break-words font-medium text-slate-900">{{ plan.template_group_name }} (#{{ plan.template_group_id }})</dd>
           <dt class="text-slate-500">{{ t('relayPlanning.migrationSource') }}</dt><dd class="min-w-0 break-words font-medium text-slate-900">{{ plan.source_group_name }} (#{{ plan.source_group_id }})</dd>
-          <dt class="text-slate-500">{{ t('relayPlanning.members') }}</dt><dd class="font-medium text-slate-900">{{ selectedUserIDs.size }}</dd>
+          <dt class="text-slate-500">{{ t(plan.department_change?.destination_id ? 'relayPlanning.sourceMappingMembers' : 'relayPlanning.members') }}</dt><dd class="font-medium text-slate-900">{{ selectedUserIDs.size }}</dd>
 			<dt v-if="removedUserIDs.size" class="text-slate-500">{{ t('relayPlanning.removals') }}</dt><dd v-if="removedUserIDs.size" class="font-medium text-slate-900">{{ removedUserIDs.size }}</dd>
-          <dt class="text-slate-500">{{ t('relayPlanning.targetGroups') }}</dt>
+          <dt class="text-slate-500">{{ t(plan.department_change?.destination_id ? 'relayPlanning.sourceMappingGroups' : 'relayPlanning.targetGroups') }}</dt>
           <dd class="max-h-48 space-y-1 overflow-y-auto font-medium text-slate-900">
 				<div v-for="assignment in plan.assignments" :key="assignment.index" class="break-words">{{ assignment.target_group_name || `Group ${assignment.index + 1}` }} ({{ t('relayPlanning.memberCount', { count: assignment.user_ids?.length ?? 0 }) }})</div>
 			  </dd>
@@ -3199,7 +3383,7 @@ onBeforeUnmount(() => {
 			<div v-if="plan && !planCancelsOrMovesRelay" class="mt-3 text-xs text-slate-500" data-testid="confirm-no-relay-cancel">不取消订阅、不迁移 API Key</div>
 			<template #footer>
 	          <el-button :disabled="executing" @click="closeConfirmation">{{ t('relayPlanning.cancel') }}</el-button>
-          <el-button data-testid="confirm-execution" type="danger" :loading="executing" :aria-busy="executing" @click="executeConfirmed()">{{ executing ? '正在应用，等待结果…' : t(activeMappingID ? 'relayPlanning.applyReviewedChanges' : 'relayPlanning.createAndMigrate') }}</el-button>
+          <el-button data-testid="confirm-execution" type="danger" :disabled="executionUnavailable || !!blockedPoolMessage" :loading="executing" :aria-busy="executing" @click="executeConfirmed()">{{ executing ? '正在应用，等待结果…' : t(activeMappingID ? 'relayPlanning.applyReviewedChanges' : 'relayPlanning.createAndMigrate') }}</el-button>
 			</template>
 		</el-dialog>
 
@@ -3217,6 +3401,7 @@ onBeforeUnmount(() => {
 			<div v-loading="recoveryLoading" class="min-h-24">
 				<el-alert v-if="recoveryError" data-testid="recovery-error" type="error" :closable="false" show-icon :title="recoveryError" />
 				<template v-if="recoveryPreview">
+					<el-alert v-if="recoveryUnavailable" type="warning" :closable="false" :title="t('relayPlanning.reviewUnavailable')" />
 					<el-alert v-if="recoveryPreview.resume_only" class="mb-3" type="warning" :closable="false" show-icon :title="t('relayPlanning.resumeOnly')" />
 					<el-alert v-if="recoveryPreview.external_blocker?.resource_type === 'repair'" data-testid="recovery-external-blocker" class="mb-3" type="error" :closable="false" show-icon :title="repairBlockerMessage" />
 					<el-alert v-else-if="recoveryPreview.external_blocker" data-testid="recovery-external-blocker" class="mb-3" type="error" :closable="false" show-icon :title="t('relayPlanning.externalBlocker')" :description="t('relayPlanning.externalBlockerDetail', { type: recoveryPreview.external_blocker.resource_type, id: recoveryPreview.external_blocker.resource_id })" />
@@ -3241,7 +3426,7 @@ onBeforeUnmount(() => {
 			<template #footer>
 				<div class="flex flex-wrap justify-end gap-2">
 					<el-button :disabled="recoveryConfirming" @click="recoveryDialogOpen = false">{{ t('relayPlanning.cancel') }}</el-button>
-					<el-button data-testid="confirm-recovery" :type="recoveryDirection === 'restore' ? 'warning' : 'primary'" :loading="recoveryConfirming" :disabled="!recoveryPreview || repairRecoveryBlocked || Boolean(recoveryPreview.external_blocker)" @click="confirmRecovery">{{ t('relayPlanning.confirmRecovery') }}</el-button>
+					<el-button data-testid="confirm-recovery" :type="recoveryDirection === 'restore' ? 'warning' : 'primary'" :loading="recoveryConfirming" :disabled="!recoveryPreview || recoveryUnavailable || repairRecoveryBlocked || Boolean(recoveryPreview.external_blocker)" @click="confirmRecovery">{{ t('relayPlanning.confirmRecovery') }}</el-button>
 				</div>
 			</template>
 		</el-drawer>
@@ -3257,7 +3442,8 @@ onBeforeUnmount(() => {
 			:close-on-click-modal="rebindPendingID === null"
 			:close-on-press-escape="rebindPendingID === null"
 		>
-			<el-alert type="warning" :closable="false" show-icon :title="t('relayPlanning.confirmRebindMessage')" />
+			<el-alert v-if="rebindUnavailable" data-testid="rebind-unavailable" type="warning" :closable="false" show-icon :title="t('relayPlanning.reviewUnavailable')" />
+			<el-alert v-else type="warning" :closable="false" show-icon :title="t('relayPlanning.confirmRebindMessage')" />
 			<div class="mt-5 grid gap-4">
 				<el-form-item :label="t('relayPlanning.department')" class="!mb-0 min-w-0">
 					<AdminDepartmentPicker
@@ -3286,7 +3472,7 @@ onBeforeUnmount(() => {
 			</div>
 			<template #footer>
 				<el-button :disabled="rebindPendingID !== null" @click="rebindDialogOpen = false">{{ t('relayPlanning.cancel') }}</el-button>
-				<el-button data-testid="confirm-rebind" type="primary" :loading="rebindPendingID !== null" @click="submitRebind">{{ t('relayPlanning.confirm') }}</el-button>
+				<el-button data-testid="confirm-rebind" type="primary" :disabled="rebindUnavailable" :loading="rebindPendingID !== null" @click="submitRebind">{{ t('relayPlanning.confirm') }}</el-button>
 			</template>
 		</el-drawer>
       <RelayCopyMemberDialog
@@ -3307,6 +3493,7 @@ onBeforeUnmount(() => {
         :mapping="treeIssueMapping"
         :group="treeIssueGroup"
         :draft-pending="repairDraftPending"
+        :unavailable="repairUnavailable"
         :advisories="repairAdvisories"
         @close="treeIssueMapping = null"
         @finish="finishTreeRepair"
@@ -3368,15 +3555,15 @@ onBeforeUnmount(() => {
               <div>
                 <span class="text-[11px] font-medium text-slate-600">这些人从哪来？</span>
                 <div class="mt-1 space-y-2">
-                  <button type="button" data-testid="wizard-source-department" class="w-full rounded-md border px-3 py-2 text-left" :class="wizardSourceMode === 'department' ? 'border-blue-300 bg-blue-50/60' : 'border-slate-200 bg-white hover:bg-slate-50'" @click="wizardSourceMode = 'department'">
+                  <button type="button" data-testid="wizard-source-department" class="w-full rounded-md border px-3 py-2 text-left" :class="wizardSourceMode === 'department' ? 'border-blue-300 bg-blue-50/60' : 'border-slate-200 bg-white hover:bg-slate-50'" @click="chooseWizardSource('department')">
                     <div class="flex items-center gap-2 text-xs font-medium text-slate-800"><span class="h-2 w-2 rounded-full" :class="wizardSourceMode === 'department' ? 'bg-blue-600' : 'bg-slate-300'"></span>部门现有成员</div>
                     <div class="mt-1 pl-4 text-[10px] leading-4 text-slate-500">只给选中的成员新增订阅，不改动他们已有的分组。</div>
                   </button>
-                  <button type="button" data-testid="wizard-source-migration" class="w-full rounded-md border px-3 py-2 text-left" :class="wizardSourceMode === 'migration' ? 'border-blue-300 bg-blue-50/60' : 'border-slate-200 bg-white hover:bg-slate-50'" @click="wizardSourceMode = 'migration'">
+                  <button type="button" data-testid="wizard-source-migration" class="w-full rounded-md border px-3 py-2 text-left" :class="wizardSourceMode === 'migration' ? 'border-blue-300 bg-blue-50/60' : 'border-slate-200 bg-white hover:bg-slate-50'" @click="chooseWizardSource('migration')">
                     <div class="flex items-center gap-2 text-xs font-medium text-slate-800"><span class="h-2 w-2 rounded-full" :class="wizardSourceMode === 'migration' ? 'bg-blue-600' : 'bg-slate-300'"></span>从旧分组迁移</div>
                     <div class="mt-1 pl-4 text-[10px] leading-4 text-slate-500">从旧分组迁入，会移除旧分组的订阅，并把 Key 迁到新分组。</div>
                   </button>
-                  <el-select v-if="wizardSourceMode === 'migration'" v-model="form.source_group_id" data-testid="wizard-source-group-select" class="w-full" filterable :placeholder="t('relayPlanning.selectTemplateGroup')" @change="resetPlan">
+                  <el-select v-if="wizardSourceMode === 'migration'" :model-value="form.source_group_id || undefined" data-testid="wizard-source-group-select" class="w-full" filterable placeholder="请选择迁移来源分组" @change="value => { form.source_group_id = Number(value); resetPlan() }">
                     <el-option v-for="item in groups" :key="item.group_id" :label="`${item.group_name} (#${item.group_id})`" :value="Number(item.group_id)" />
                   </el-select>
                 </div>
@@ -3434,12 +3621,12 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-2">
             <el-button @click="createPlanOpen = false">取消</el-button>
             <template v-if="!wizardSummary">
-              <el-button data-testid="wizard-preview" type="primary" :loading="loading" @click="previewFromForm">生成分配</el-button>
+              <el-button data-testid="wizard-preview" type="primary" :disabled="wizardSourceRequired" :loading="loading" @click="previewFromForm">生成分配</el-button>
             </template>
             <template v-else>
-              <el-button :loading="loading" @click="previewFromForm">重新生成</el-button>
+              <el-button :loading="loading" :disabled="wizardSourceRequired" @click="previewFromForm">重新生成</el-button>
               <el-button data-testid="wizard-adjust-tree" @click="createPlanOpen = false">去树里调整</el-button>
-              <el-button data-testid="wizard-confirm" type="primary" :loading="confirming" @click="confirmWizard">下一步：对比确认</el-button>
+              <el-button data-testid="wizard-confirm" type="primary" :disabled="wizardSourceRequired" :loading="confirming" @click="confirmWizard">下一步：对比确认</el-button>
             </template>
           </div>
         </template>
@@ -3458,6 +3645,7 @@ onBeforeUnmount(() => {
         :details-loading="treeDetailsLoading"
         :details-error="treeDetailsError"
         :transfer-summaries="transferSummaries"
+        :transfer-unavailable="transferReviewUnavailable"
         :busy-text="treeSubmissionText"
         @confirm="executeTreeConfirmation"
         @remove-pending-transfer="removePendingTransfer"

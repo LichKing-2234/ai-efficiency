@@ -110,7 +110,7 @@ function handleNavigate() {
         <el-icon class="mr-3"><Document /></el-icon>
         <span class="min-w-0 flex-1 truncate">{{ t('nav.workItems') }}</span>
         <el-badge
-          v-if="workItems.totalCount > 0"
+          v-if="auth.user && workItems.totalCount > 0"
           data-testid="sidebar-work-items-badge"
           class="ml-2 shrink-0"
           :value="workItems.badgeLabel"

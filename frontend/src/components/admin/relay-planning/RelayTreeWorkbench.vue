@@ -159,7 +159,7 @@ const draggingPendingTransferID = ref<string | null>(null)
 const pendingAccountDrag = ref<{ account: RelayPlanningAccount; sourceMappingID: number; sourceGroupIndex: number; transferID: string | null } | null>(null)
 const dragMode = ref<'move' | 'copy'>('move')
 const dragCopy = ref(false)
-const editingGroup = ref<{ key: string; name: string } | null>(null)
+const editingGroup = ref<{ key: string; name: string; targetGroupID?: number } | null>(null)
 const renameInputs = ref<HTMLInputElement[]>([])
 const pendingExpandIndex = ref<number | null>(null)
 const pendingPlatformKey = ref<string | null>(null)
@@ -562,7 +562,12 @@ const departments = computed<TreeDepartment[]>(() => {
 const issues = computed(() => {
   const rows = new Map<string, number>()
   const departments = new Set<number>()
+  const unknown = new Set<string>()
   if (!props.hideIssues) for (const mapping of props.mappings) {
+    for (const uid of mapping.unknown_subscription_member_ids ?? []) {
+      const id = mapping.member_assignments?.[String(uid)]
+      if (id) unknown.add(mapping.id + ':' + id)
+    }
     if (mapping.alignment !== 'drifted') continue
     if (!mapping.alignment_issues?.length) departments.add(mapping.id)
     for (const issue of mapping.alignment_issues ?? []) {
@@ -574,7 +579,7 @@ const issues = computed(() => {
       }
     }
   }
-  return { rows, departments }
+  return { rows, departments, unknown }
 })
 
 function issueCount(platform: TreePlatform, group: TreeGroup) {
@@ -717,9 +722,32 @@ function isExpanded(platform: TreePlatform, group: TreeGroup): boolean {
   return expandedGroups.value.has(`${platform.key}:${group.index}`)
 }
 
+// A poll can discover an unavailable group while the draft is still open.
+const unavailableTargets = computed(() => {
+  const ids = new Set<number>()
+  for (const item of props.plan?.assignments ?? []) {
+    if (item.target_unavailable && item.target_group_id) ids.add(item.target_group_id)
+  }
+  const mapping = props.mappings.find(item => item.id === props.activeMappingId)
+  for (const issue of mapping?.alignment_issues ?? []) {
+    if (issue.kind === 'group_unavailable') for (const id of issue.group_ids ?? []) ids.add(id)
+  }
+  return ids
+})
+
+watch(unavailableTargets, ids => {
+  const id = editingGroup.value?.targetGroupID
+  if (id && ids.has(id)) editingGroup.value = null
+})
+
+function canRename(platform: TreePlatform, group: TreeGroup) {
+  return platform.active && !props.reviewLocked && (!group.targetGroupID || !unavailableTargets.value.has(group.targetGroupID))
+}
+
 async function beginRename(platform: TreePlatform, group: TreeGroup) {
+  if (!canRename(platform, group)) return
   const key = groupKey(platform, group)
-  editingGroup.value = { key, name: group.name }
+  editingGroup.value = { key, name: group.name, targetGroupID: group.targetGroupID }
   await nextTick()
   if (editingGroup.value?.key === key) renameInputs.value[0]?.focus()
 }
@@ -729,7 +757,7 @@ function commitRename(platform: TreePlatform, group: TreeGroup) {
   if (!edit || edit.key !== groupKey(platform, group)) return
   editingGroup.value = null
   const name = edit.name.trim()
-  if (name && platform.active && !props.reviewLocked) {
+  if (name && canRename(platform, group)) {
     emit('rename-group', { mappingId: platform.mapping?.id ?? null, index: group.index, name })
   }
 }
@@ -1838,7 +1866,7 @@ function reviewLockedMessage() {
                       <span v-for="(part, index) in groupNameParts(group.name)" :key="index"
                         :class="index === 0 ? 'truncate' : 'tree-group-suffix max-w-[70%] shrink-0 truncate'">{{ part }}</span>
                     </span>
-                    <button v-if="platform.active && !reviewLocked && isSelected(platform, group)" type="button" class="shrink-0 rounded px-1 text-[11px] text-blue-600 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(platform, group)">✎ 重命名</button>
+                    <button v-if="canRename(platform, group) && isSelected(platform, group)" type="button" class="shrink-0 rounded px-1 text-[11px] text-blue-600 hover:bg-blue-50" :data-testid="`tree-group-rename-trigger-${platform.mapping?.id ?? 'new'}-${group.index}`" title="重命名" @click.stop="beginRename(platform, group)">✎ 重命名</button>
                   </template>
                 </div>
                 <div class="tree-group-facts flex shrink-0 flex-wrap items-center gap-2">
@@ -1849,6 +1877,9 @@ function reviewLockedMessage() {
                   </span>
                   <span v-if="groupWeekCost(group) !== undefined" class="whitespace-nowrap rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200" title="所列成员在该服务商所有平台近 7 个 UTC 日的实付费用合计">近7天 ${{ groupWeekCost(group) }}</span>
                 </div>
+                <span v-if="issues.unknown.has(platform.key + ':' + group.targetGroupID)"
+                  :data-testid="'tree-subscription-unknown-' + platform.key + '-' + group.targetGroupID"
+                  class="text-xs text-amber-700" title="部分成员未返回订阅列表，请刷新后核对。">订阅未知</span>
                 <RelayTreeDriftAction v-if="platform.mapping && group.targetGroupID && issueCount(platform, group)"
                   class="ml-auto" :disabled="repairBusy" :test-id="'tree-repair-' + platform.key + '-' + group.targetGroupID"
                   :label="'修复' + group.name + '的 ' + issueCount(platform, group) + ' 项关系漂移'"

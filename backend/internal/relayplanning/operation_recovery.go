@@ -33,10 +33,12 @@ type RecoveryRequest struct {
 }
 
 type RecoveryResult struct {
-	OperationID int               `json:"operation_id"`
-	Direction   RecoveryDirection `json:"direction"`
-	Lifecycle   string            `json:"lifecycle"`
-	AttemptID   int               `json:"attempt_id"`
+	MergedMappingID int               `json:"merged_mapping_id,omitempty"`
+	MergedSourceID  int               `json:"merged_source_id,omitempty"`
+	OperationID     int               `json:"operation_id"`
+	Direction       RecoveryDirection `json:"direction"`
+	Lifecycle       string            `json:"lifecycle"`
+	AttemptID       int               `json:"attempt_id"`
 }
 
 type ExternalRecoveryBlockerError struct {
@@ -76,6 +78,10 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 			return nil, fmt.Errorf("step %q does not support %s", step.StepKey, req.Direction)
 		}
 	}
+	reviewed, err := s.checkRecoveryDepartment(ctx, operation, req.Direction, steps)
+	if err != nil {
+		return nil, err
+	}
 	attempt, err := s.startRecoveryAttempt(ctx, operation, req)
 	if err != nil {
 		return nil, err
@@ -95,7 +101,7 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 	// Recovery converges Relay relationships and Accounts; cached provider facts
 	// are stale even when a later step fails after an earlier write succeeded.
 	defer s.invalidateProviderFacts(ctx, operation.ProviderID, operation.Platform)
-	if err := recoverEmptyPoolStatus(ctx, provider, operation, steps, req.Direction); err != nil {
+	if err := recoverEmptyPoolStatus(ctx, provider, operation, steps, req.Direction, false); err != nil {
 		_ = s.failRecoveryAttempt(ctx, operation.ID, attempt.ID, err)
 		return nil, err
 	}
@@ -114,8 +120,12 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 		return 0
 	}
 	sort.SliceStable(steps, func(i, j int) bool { return phase(steps[i]) < phase(steps[j]) })
+	guard := s.mergeGuard(provider, reviewed)
+	if guard != nil {
+		guard.steps = steps
+	}
 	for _, step := range steps {
-		if err := s.convergeRecoveryStep(ctx, provider, step, req.Direction, operation.Platform); err != nil {
+		if err := s.convergeRecoveryStep(ctx, provider, step, req.Direction, operation.Platform, guard); err != nil {
 			var blocker *ExternalRecoveryBlockerError
 			if ent.IsNotFound(err) {
 				blocker = &ExternalRecoveryBlockerError{ResourceType: step.RelationshipType, Relationship: step.StepKey}
@@ -131,11 +141,20 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 		}
 	}
 	if req.Direction == RecoveryResume {
+		if err := guard.verifyReviewedKeys(ctx, steps); err != nil {
+			_ = s.failRecoveryAttempt(ctx, operation.ID, attempt.ID, err)
+			return nil, err
+		}
 		if err := s.promoteRecoveryTarget(ctx, operation, attempt.ID); err != nil {
 			_ = s.failRecoveryAttempt(ctx, operation.ID, attempt.ID, err)
 			return nil, err
 		}
-		return &RecoveryResult{OperationID: operation.ID, Direction: req.Direction, Lifecycle: string(relationshipoperation.LifecycleApplied), AttemptID: attempt.ID}, nil
+		result := &RecoveryResult{OperationID: operation.ID, Direction: req.Direction, Lifecycle: string(relationshipoperation.LifecycleApplied), AttemptID: attempt.ID}
+		if reviewed != nil && reviewed.DepartmentChange.DestinationID > 0 {
+			result.MergedMappingID = reviewed.DepartmentChange.DestinationID
+			result.MergedSourceID = reviewed.MappingID
+		}
+		return result, nil
 	}
 	lifecycle := relationshipoperation.LifecycleRestored
 	if err := s.finishRecovery(ctx, operation.ID, attempt.ID, lifecycle, req.Direction); err != nil {
@@ -148,7 +167,7 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 // A successful final Account removal does not prove that the subsequent
 // deactivation succeeded. Retry only that status write on an empty Group.
 // Never infer an old status, reactivate a Group or remove new bindings.
-func recoverEmptyPoolStatus(ctx context.Context, provider relay.Provider, operation *ent.RelationshipOperation, steps []*ent.RelationshipOperationStep, direction RecoveryDirection) error {
+func recoverEmptyPoolStatus(ctx context.Context, provider relay.Provider, operation *ent.RelationshipOperation, steps []*ent.RelationshipOperationStep, direction RecoveryDirection, previewOnly bool) error {
 	removals := map[int64]*string{}
 	for _, step := range steps {
 		if step.RelationshipType == "account_group" && step.Action == "remove" {
@@ -197,16 +216,52 @@ func recoverEmptyPoolStatus(ctx context.Context, provider relay.Provider, operat
 	updater, _ := provider.(relay.GroupStatusUpdater)
 	accounts, _ := provider.(relay.AccountRelationshipReader)
 	users, _ := provider.(relay.UserSubscriptionDirectoryProvider)
-	if updater == nil || accounts == nil || users == nil {
+	directory, _ := provider.(relay.UserRelationshipSnapshotReader)
+	if updater == nil || accounts == nil || (users == nil && directory == nil) {
 		return fmt.Errorf("cannot safely retry group deactivation: verify manually")
 	}
 	bindings, err := accounts.ListAccountsForPlatform(ctx, operation.Platform)
 	if err != nil {
 		return err
 	}
-	_, subscriptions, err := users.ListUsersWithActiveSubscriptions(ctx)
-	if err != nil {
-		return err
+	var subscriptions map[int64][]int64
+	if directory != nil {
+		rows, err := directory.ListUserRelationships(ctx)
+		if err != nil {
+			return fmt.Errorf("verify subscribers before deactivation: %w", redactProviderReadError(err))
+		}
+		subscriptions = make(map[int64][]int64, len(rows))
+		for _, row := range rows {
+			if row.SubscriptionsUnavailable {
+				return fmt.Errorf("订阅列表不完整，无法确认分组无人使用。请刷新后重试。")
+			}
+			subscriptions[row.User.ID] = row.ActiveSubscriptionGroupIDs()
+		}
+		// A reviewed member of a different Target can have a secondary
+		// subscription here. Page counts cannot prove that their row exists.
+		identities := make(map[int]int64, len(plan.Candidates))
+		for _, candidate := range plan.Candidates {
+			identities[candidate.UserID] = candidate.RelayUserID
+		}
+		for _, target := range plan.Assignments {
+			for _, uid := range target.UserIDs {
+				if _, ok := subscriptions[identities[uid]]; !ok {
+					return fmt.Errorf("无法核实方案成员的订阅，已停止停用分组。请刷新后重试。")
+				}
+			}
+		}
+		for _, step := range steps {
+			if id := int64PointerValue(step.RelayUserID); id > 0 {
+				if _, ok := subscriptions[id]; !ok {
+					return fmt.Errorf("无法核实已审阅成员的订阅，已停止停用分组。请刷新后重试。")
+				}
+			}
+		}
+	} else {
+		_, subscriptions, err = users.ListUsersWithActiveSubscriptions(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	for _, id := range retry {
 		for _, account := range bindings {
@@ -219,6 +274,9 @@ func recoverEmptyPoolStatus(ctx context.Context, provider relay.Provider, operat
 				return fmt.Errorf("group %d still has subscribers: verify deactivation manually", id)
 			}
 		}
+	}
+	if previewOnly {
+		return nil
 	}
 	for _, id := range retry {
 		if err := updater.UpdateGroupStatus(ctx, id, "inactive"); err != nil {
@@ -375,7 +433,7 @@ func (s *Service) startRecoveryAttempt(ctx context.Context, operation *ent.Relat
 	return attempt, nil
 }
 
-func (s *Service) convergeRecoveryStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, direction RecoveryDirection, platform string) error {
+func (s *Service) convergeRecoveryStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, direction RecoveryDirection, platform string, guard *mergeSubscriptionGuard) error {
 	dbCtx := context.WithoutCancel(ctx)
 	if _, err := s.client.RelationshipOperationStep.UpdateOneID(step.ID).SetLifecycle(relationshipoperationstep.LifecycleDispatched).Save(dbCtx); err != nil {
 		return err
@@ -407,9 +465,9 @@ func (s *Service) convergeRecoveryStep(ctx context.Context, provider relay.Provi
 		case "account_group":
 			effect, err = recoverAccountStep(ctx, provider, step, desiredSide, platform)
 		case "subscription":
-			effect, err = recoverSubscriptionStep(ctx, provider, step, desiredSide)
+			effect, err = recoverSubscriptionStep(ctx, provider, step, desiredSide, guard)
 		case "api_keys":
-			effect, err = recoverAPIKeyStep(ctx, provider, step, desiredSide)
+			effect, err = recoverAPIKeyStep(ctx, provider, step, desiredSide, guard)
 		default:
 			err = fmt.Errorf("unsupported relationship type %q", step.RelationshipType)
 		}
@@ -537,7 +595,7 @@ func recoverAccountStep(ctx context.Context, provider relay.Provider, step *ent.
 	return map[string]any{"account_id": accountID, "group_id": groupID, "priority": want}, nil
 }
 
-func recoverSubscriptionStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, side string) (map[string]any, error) {
+func recoverSubscriptionStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, side string, guard *mergeSubscriptionGuard) (map[string]any, error) {
 	lister, ok := provider.(relay.UserSubscriptionLister)
 	if !ok {
 		return nil, fmt.Errorf("Relay provider does not support subscription readback")
@@ -549,6 +607,22 @@ func recoverSubscriptionStep(ctx context.Context, provider relay.Provider, step 
 		return nil, err
 	}
 	if active != want {
+		if guard != nil && mergeTargetVerified(step) {
+			return nil, &MergeRelationshipError{MappingID: guard.plan.MappingID, MemberID: intPointerValue(step.LocalUserID), GroupID: groupID, Reason: "drift"}
+		}
+		var receiving int64
+		if !want && guard != nil {
+			for _, target := range guard.plan.TargetSummaries {
+				for _, member := range target.Members {
+					if member.RelayUserID == relayUserID && member.FromGroupID == groupID {
+						receiving = member.ToGroupID
+					}
+				}
+			}
+		}
+		if err := guard.beforeWrite(ctx, relayUserID, receiving); err != nil {
+			return nil, err
+		}
 		if want {
 			writer, ok := provider.(subscriptionAssigner)
 			if !ok {
@@ -562,7 +636,7 @@ func recoverSubscriptionStep(ctx context.Context, provider relay.Provider, step 
 			if !ok {
 				return nil, fmt.Errorf("Relay provider does not support subscription removal")
 			}
-			if err := writer.RemoveSubscriptionForUser(ctx, relayUserID, groupID); err != nil && !isNotFoundError(err) {
+			if err := guard.remove(ctx, writer, relayUserID, groupID); err != nil && !isNotFoundError(err) {
 				return nil, err
 			}
 		}
@@ -579,7 +653,7 @@ func reviewedKeyGroup(step *ent.RelationshipOperationStep, groupID int64) bool {
 	return groupID > 0 && (groupID == int64PointerValue(step.SourceGroupID) || groupID == int64PointerValue(step.TargetGroupID))
 }
 
-func recoverAPIKeyStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, side string) (map[string]any, error) {
+func recoverAPIKeyStep(ctx context.Context, provider relay.Provider, step *ent.RelationshipOperationStep, side string, guard *mergeSubscriptionGuard) (map[string]any, error) {
 	binder, ok := provider.(relay.APIKeyGroupBinder)
 	if !ok {
 		return nil, fmt.Errorf("Relay provider does not support API Key binding")
@@ -603,6 +677,12 @@ func recoverAPIKeyStep(ctx context.Context, provider relay.Provider, step *ent.R
 			return nil, &ExternalRecoveryBlockerError{ResourceType: "api_key", ResourceID: keyID, Relationship: step.StepKey}
 		}
 		if apiKeyGroupID(key) != want {
+			if guard != nil && mergeTargetVerified(step) {
+				return nil, &MergeRelationshipError{MappingID: guard.plan.MappingID, MemberID: intPointerValue(step.LocalUserID), GroupID: want, Reason: "key"}
+			}
+			if err := guard.beforeWrite(ctx, relayUserID, want); err != nil {
+				return nil, err
+			}
 			if err := binder.BindAPIKeyToGroup(ctx, keyID, want); err != nil {
 				return nil, err
 			}
@@ -724,28 +804,52 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 	if alreadyPromoted {
 		return s.finishRecovery(dbCtx, operation.ID, attemptID, relationshipoperation.LifecycleApplied, RecoveryResume)
 	}
+	if err := s.verifyMergeScope(ctx, &plan, false, nil); err != nil {
+		return err
+	}
 	tx, err := s.client.Tx(dbCtx)
 	if err != nil {
 		return err
 	}
 	rollback := func(cause error) error { _ = tx.Rollback(); return cause }
-	result, err := saveMappingWithClient(dbCtx, tx.Client(), &plan, groupIDs, state)
+	if err := checkDepartmentChange(dbCtx, tx.Client(), &plan, operation.ID); err != nil {
+		return rollback(err)
+	}
+	now := time.Now().UTC()
+	resultFact := map[string]any{"direction": string(RecoveryResume), "status": string(relationshipoperation.LifecycleApplied)}
+	if err := finishRecoveryWithClient(dbCtx, tx.Client(), operation.ID, attemptID, relationshipoperation.LifecycleApplied, RecoveryResume, resultFact, now); err != nil {
+		return rollback(err)
+	}
+	var result *Mapping
+	if plan.DepartmentChange != nil {
+		primary, errLoad := tx.RelayGroupMapping.Get(dbCtx, plan.MappingID)
+		if errLoad != nil {
+			return rollback(errLoad)
+		}
+		baseline := mappingFromEnt(primary)
+		result, err = saveReplannedMappingWithClient(dbCtx, tx.Client(), &baseline, &plan, groupIDs, state)
+	} else {
+		result, err = saveMappingWithClient(dbCtx, tx.Client(), &plan, groupIDs, state)
+	}
 	if err != nil {
 		return rollback(err)
 	}
-	primaryRevision := int64(0)
-	for _, owner := range owners {
-		if owner.MappingID == result.ID {
-			primaryRevision = owner.BaselineRevision
-			break
+	// Merging advances the surviving destination in saveReplannedMappingWithClient.
+	if plan.DepartmentChange == nil || plan.DepartmentChange.DestinationID == 0 {
+		primaryRevision := int64(0)
+		for _, owner := range owners {
+			if owner.MappingID == result.ID {
+				primaryRevision = owner.BaselineRevision
+				break
+			}
+		}
+		updated, err := tx.RelayGroupMapping.Update().Where(relaygroupmapping.IDEQ(result.ID), relaygroupmapping.BaselineRevisionEQ(primaryRevision)).AddBaselineRevision(1).Save(dbCtx)
+		if err != nil || updated != 1 {
+			return rollback(fmt.Errorf("promote recovery target baseline: revision changed"))
 		}
 	}
-	updated, err := tx.RelayGroupMapping.Update().Where(relaygroupmapping.IDEQ(result.ID), relaygroupmapping.BaselineRevisionEQ(primaryRevision)).AddBaselineRevision(1).Save(dbCtx)
-	if err != nil || updated != 1 {
-		return rollback(fmt.Errorf("promote recovery target baseline: revision changed"))
-	}
 	for _, owner := range owners {
-		if owner.MappingID == result.ID {
+		if owner.MappingID == result.ID || owner.MappingID == plan.MappingID {
 			continue
 		}
 		var baseline Mapping
@@ -757,11 +861,6 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 		if err != nil || updated != 1 {
 			return rollback(fmt.Errorf("promote affected Mapping %d: revision changed", owner.MappingID))
 		}
-	}
-	now := time.Now().UTC()
-	resultFact := map[string]any{"direction": string(RecoveryResume), "status": string(relationshipoperation.LifecycleApplied)}
-	if err := finishRecoveryWithClient(dbCtx, tx.Client(), operation.ID, attemptID, relationshipoperation.LifecycleApplied, RecoveryResume, resultFact, now); err != nil {
-		return rollback(err)
 	}
 	return tx.Commit()
 }

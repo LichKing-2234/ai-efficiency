@@ -342,7 +342,7 @@ func TestRelayPlanningCacheRoundTripsFactsWithVersionedKeysAndTTLs(t *testing.T)
 	cache.writeAccounts(ctx, 7, " OpenAI ", accounts)
 
 	wantGroupsKey := "relay-planning:relayplanning:groups:v1:" + planningFactsKeyDigest(`{"schema_version":1,"kind":"groups","provider_id":7}`)
-	wantRelationshipsKey := "relay-planning:relayplanning:relationships:v1:" + planningFactsKeyDigest(`{"schema_version":1,"kind":"relationships","provider_id":7}`)
+	wantRelationshipsKey := "relay-planning:relayplanning:relationships:v1:" + planningFactsKeyDigest(`{"schema_version":2,"kind":"relationships","provider_id":7}`)
 	wantAccountsKey := "relay-planning:relayplanning:accounts:v1:" + planningFactsKeyDigest(`{"schema_version":1,"kind":"accounts","provider_id":7,"platform":"openai"}`)
 	if got := cache.groupsKey(7); got != wantGroupsKey {
 		t.Fatalf("groups key = %q, want %q", got, wantGroupsKey)

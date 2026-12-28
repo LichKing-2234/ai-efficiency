@@ -1,3 +1,4 @@
+import { captureSessionOwner } from '@/auth/browserSession'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
 	executeRelayMappingRenewal,
@@ -76,7 +77,7 @@ export function useRelayMappingRenewal({ t, mapping, locked, selectedID, request
 			if (failed.status !== 'failed') continue
 			const fresh = current.get(failed.user_id)
 			// Without a preview the button can only request a fresh read.
-			if (hasRenewalIdentity(failed) && (!result?.preview || (fresh && canRenewMember(fresh)
+			if (!renewalMapping.value?.shared_member_ids?.includes(failed.user_id) && hasRenewalIdentity(failed) && (!result?.preview || (fresh && canRenewMember(fresh)
 				&& fresh.expected_target_group_id === failed.target_group_id
 				&& fresh.relay_user_id === failed.relay_user_id && fresh.subscription_id === failed.subscription_id))) {
 				eligible.push(failed)
@@ -89,11 +90,13 @@ export function useRelayMappingRenewal({ t, mapping, locked, selectedID, request
 	const failedRenewalMembers = computed(() => renewalRetries.value.eligible)
 	const renewalRetryNotice = computed(() => renewalRetries.value.blocked.length
 		? t('relayPlanning.renewalRetryBlocked', { members: renewalRetries.value.blocked.join(', ') }) : '')
-	const canConfirmRenewal = computed(() => !renewalExecuting.value && !renewalExecution.value && !renewalUnconfirmed.value
+	const renewalSelectionBlocked = computed(() => !renewalExecution.value && !!renewalMapping.value?.shared_member_ids?.some(id => selectedRenewalUserIDs.value.has(id)))
+	const canConfirmRenewal = computed(() => !renewalSelectionBlocked.value && !renewalExecuting.value && !renewalExecution.value && !renewalUnconfirmed.value
 		&& !pending.value && !!renewalPreview.value && renewalDays.value === renewalPreview.value.renewal_days
 		&& selectedRenewalUserIDs.value.size > 0 && !!renewalMapping.value && !locked(renewalMapping.value))
 	let selectAll = true
 	let disposed = false
+	const ownsSession = captureSessionOwner()
 
 	function cancelRead() {
 		pending.value?.controller.abort()
@@ -170,13 +173,13 @@ export function useRelayMappingRenewal({ t, mapping, locked, selectedID, request
 		try {
 			const refresh = renewalUnconfirmed.value || !!renewalExecution.value
 			const { data } = await previewRelayMappingRenewal(id, { renewal_days: days, ...(refresh && { refresh: true }) }, controller.signal)
-			if (controller.signal.aborted || days !== renewalDays.value) return
+			if (!ownsSession() || controller.signal.aborted || days !== renewalDays.value) return
 			const next = data.data
 			if (!matchesPreview(next)) throw new Error(t('relayPlanning.renewalPreviewFailed'))
 			if (renewalExecution.value && !renewalUnconfirmed.value) reviewFreshPreview(next)
 			else applyRenewalPreview(next)
 		} catch (error) {
-			if (!controller.signal.aborted && days === renewalDays.value) {
+			if (ownsSession() && !controller.signal.aborted && days === renewalDays.value) {
 				renewalPreviewError.value = requestErrorMessage(error, t('relayPlanning.renewalPreviewFailed'))
 			}
 		} finally {
@@ -223,7 +226,7 @@ export function useRelayMappingRenewal({ t, mapping, locked, selectedID, request
 	}
 
 	async function submitMappingRenewal(members: RelayPlanningMappingRenewalReviewedMember[], fingerprint: string, retry: boolean) {
-		if (!members.length || renewalMappingID.value === null || renewalExecuting.value || pending.value || renewalUnconfirmed.value) return
+		if (!ownsSession() || !members.length || renewalMappingID.value === null || renewalExecuting.value || pending.value || renewalUnconfirmed.value) return
 		renewalReviewNotice.value = ''
 		renewalExecuting.value = true
 		try {
@@ -234,7 +237,7 @@ export function useRelayMappingRenewal({ t, mapping, locked, selectedID, request
 				operation_key: renewalOperationKey.value,
 				retry,
 			})
-			if (disposed) return
+			if (disposed || !ownsSession()) return
 			const next = response.data.data
 			if (!next || next.mapping_id !== renewalMappingID.value || next.renewal_days !== renewalDays.value
 				|| next.operation_key !== renewalOperationKey.value || !matchesReceipt(next.members, members)
@@ -250,7 +253,7 @@ export function useRelayMappingRenewal({ t, mapping, locked, selectedID, request
 			if (next.preview) applyRenewalPreview(next.preview)
 			else renewalPreview.value = null
 		} catch (error) {
-			if (disposed) return
+			if (disposed || !ownsSession()) return
 			const { response } = error as { response?: { status: number; data?: {
 				details?: { error_code?: string; refreshed_preview?: RelayPlanningMappingRenewalPreview }
 			} } }
@@ -279,7 +282,7 @@ export function useRelayMappingRenewal({ t, mapping, locked, selectedID, request
 	return {
 		renewalDialogOpen, renewalLoadingID, renewalPreviewLoading, renewalDepartment, renewalMapping,
 		renewalDays, renewalPreview, renewalPreviewError, selectedRenewalUserIDs, renewalExecuting, renewalExecution,
-		renewalUnconfirmed, renewalReviewNotice, renewalRetryNotice, failedRenewalMembers, canConfirmRenewal, renewMapping, closeRenewalOperation,
+		renewalUnconfirmed, renewalSelectionBlocked, renewalReviewNotice, renewalRetryNotice, failedRenewalMembers, canConfirmRenewal, renewMapping, closeRenewalOperation,
 		refreshRenewalPreview, toggleRenewalMember, confirmMappingRenewal, retryMappingRenewalFailures,
 	}
 }

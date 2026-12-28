@@ -6011,3 +6011,33 @@ func TestRepairCreationDoesNotAcceptConcurrentSubscription(t *testing.T) {
 		t.Fatal("concurrent creation incorrectly accepted")
 	}
 }
+
+func TestMergeRemovalDeletesOnlyReviewedSubscriptionID(t *testing.T) {
+	var deletes atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/admin/users/44/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"data":[{"id":809,"user_id":44,"group_id":102,"status":"active"}]}`)
+	})
+	mux.HandleFunc("/api/v1/admin/subscriptions/809", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		deletes.Add(1)
+		fmt.Fprint(w, `{"code":0,"data":{}}`)
+	})
+	writer, ok := newTestProvider(t, mux).(interface {
+		RemoveSubscriptionByID(context.Context, int64, int64, int64) error
+	})
+	if !ok {
+		t.Fatal("no exact subscription removal")
+	}
+	for _, id := range []int64{0, 802} {
+		if err := writer.RemoveSubscriptionByID(context.Background(), 44, 102, id); err == nil || deletes.Load() != 0 {
+			t.Fatal("deleted replacement subscription")
+		}
+	}
+	if err := writer.RemoveSubscriptionByID(context.Background(), 44, 102, 809); err != nil || deletes.Load() != 1 {
+		t.Fatalf("exact remove failed: %v", err)
+	}
+}

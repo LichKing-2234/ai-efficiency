@@ -809,6 +809,47 @@ describe('RelayTreeWorkbench', () => {
     expect(wrapper.emitted('remove-account')?.[0]?.[0]).toMatchObject({ accountID: 11, assignmentIndex: 0 })
   })
 
+  it.each(['initial', 'preview', 'poll', 'blur'])('prevents renaming an unavailable target (%s)', async condition => {
+    const two = { ...mapping, group_ids: [101, 104] }
+    const second = { ...plan.assignments[0], index: 1, target_group_id: 104, target_group_name: 'Group Delta', user_ids: [] }
+    const active = { ...plan, group_count: 2, assignments: [plan.assignments[0], second] }
+    const unavailable = { ...active, assignments: [plan.assignments[0], { ...second, target_unavailable: true }] }
+    const wrapper = mount(RelayTreeWorkbench, {
+      props: {
+        mappings: [two], providers, plan: condition === 'initial' ? unavailable : active, activeMappingId: 9,
+        selectedUserIds: new Set<number>([1, 2]), removedUserIds: new Set<number>(), removalSources: {},
+        selectedUnmanagedRelayIds: new Set<number>(), reviewLocked: false, loading: false,
+      },
+    })
+    const trigger = '[data-testid="tree-group-rename-trigger-9-1"]'
+    const input = '[data-testid="tree-group-rename-9-1"]'
+    await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
+    if (condition !== 'initial') {
+      await wrapper.get(trigger).trigger('click')
+      const previous = wrapper.get(input)
+      await previous.setValue('stale name')
+      if (condition === 'preview') await wrapper.setProps({ plan: unavailable })
+      else await wrapper.setProps({ mappings: [{ ...two, alignment: 'drifted', alignment_issues: [
+        { kind: 'group_unavailable', group_ids: [104], message: 'unavailable' },
+      ] }] })
+      if (condition !== 'blur') await previous.trigger('keydown.enter')
+      await previous.trigger('blur')
+    }
+    expect(wrapper.emitted('rename-group')).toBeUndefined()
+    expect(wrapper.find(input).exists()).toBe(false)
+    expect(wrapper.find(trigger).exists()).toBe(false)
+    await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="tree-group-rename-trigger-9-0"]').exists()).toBe(true)
+    await wrapper.setProps({ plan: active, mappings: [two] })
+    await wrapper.get('[data-testid="tree-group-head-9-1"]').trigger('click')
+    await wrapper.get(trigger).trigger('click')
+    expect((wrapper.get(input).element as HTMLInputElement).value).toBe('Group Delta')
+    await wrapper.get(input).setValue('Group Echo')
+    await wrapper.get(input).trigger('keydown.enter')
+    expect(wrapper.emitted('rename-group')).toEqual([[{ mappingId: 9, index: 1, name: 'Group Echo' }]])
+    wrapper.unmount()
+  })
+
   it('edits only the selected group when two departments share an assignment index', async () => {
     const productMapping = {
       ...mapping,
@@ -870,6 +911,20 @@ describe('RelayTreeWorkbench', () => {
 })
 
 describe('RelayPlanDiffDialog', () => {
+  it('honors a server blocker without a visible roster even if the group looks empty', () => {
+    const reason = '无法核实全部订阅，请刷新后再清空分组。'
+    const wrapper = mount(RelayPlanDiffDialog, {
+      props: { modelValue: true, mapping, providers, plan: { ...plan,
+        account_pool_blockers: [{ index: 0, target_group_id: 101, member_count: 0, reason }],
+        assignments: [{ ...plan.assignments[0], user_ids: [], desired_accounts: [], accounts: [] }],
+      } },
+      global: { stubs: { teleport: true } },
+    })
+    expect(wrapper.get('[data-testid="confirm-tree-execution"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="account-pool-blocked"]').text()).toContain(reason)
+    expect(wrapper.find('[data-testid="account-deactivation-warning"]').exists()).toBe(false)
+  })
+
   it('blocks confirmation with the server reason while a group keeps members but loses every account', async () => {
     const emptied = {
       ...plan,

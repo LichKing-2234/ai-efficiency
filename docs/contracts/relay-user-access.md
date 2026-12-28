@@ -283,6 +283,12 @@ The browser treats an Access Group as the first-class selection. Provider and
 group changes reset every visible state that depends on that selection before
 new requests start.
 
+The provider list reads up to two independent Relay providers concurrently.
+Each provider still reads the current user's keys before checking their allowed
+groups. The response keeps the primary provider first and retains the configured
+order. A failed provider read cancels the remaining reads and returns an error
+without a partial credential list.
+
 The workflow separates business facts from the visible step:
 
 - Opening the page or changing provider/group shows the Access Group step even

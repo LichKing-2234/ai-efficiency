@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch, type Component } from 'vue'
+import { computed, defineAsyncComponent, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
@@ -27,7 +27,15 @@ const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const hasWideSettingsNavigation = useWideContentLayout()
-const activeSection = ref<SettingsSection>(initialSettingsSection())
+const activeSection = computed<SettingsSection>({
+  get: settingsSectionFromRoute,
+  set(section) {
+    const query = { ...route.query }
+    if (section === 'ai-services') delete query.section
+    else query.section = section
+    void router.replace({ query, hash: route.hash })
+  },
+})
 const settingsSections = computed<Array<{ id: SettingsSection; label: string }>>(() => [
   { id: 'ai-services', label: t('settings.aiServices') },
   { id: 'code-platforms', label: t('settings.codePlatforms') },
@@ -36,18 +44,11 @@ const settingsSections = computed<Array<{ id: SettingsSection; label: string }>>
   { id: 'advanced-credentials', label: t('settings.advancedCredentials') },
 ])
 
-watch(activeSection, replaceSettingsQuery)
-
-function initialSettingsSection(): SettingsSection {
+function settingsSectionFromRoute(): SettingsSection {
   const section = route.query.section
   return typeof section === 'string' && Object.prototype.hasOwnProperty.call(settingsSectionLoaders, section)
     ? section as SettingsSection
     : 'ai-services'
-}
-
-function replaceSettingsQuery() {
-  const query = activeSection.value === 'ai-services' ? {} : { section: activeSection.value }
-  void router.replace({ query })
 }
 </script>
 

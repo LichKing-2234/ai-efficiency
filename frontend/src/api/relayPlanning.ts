@@ -59,6 +59,15 @@ export interface RelayPlanningUnmanagedMember {
 }
 
 export interface RelayPlanningPlan {
+  department_change?: {
+    source_department_id: string
+    department_id: string
+    destination_id: number
+    destination_revision?: number
+    destination_group_ids?: number[]
+    destination_assignments?: Record<string, number>
+    blocker?: 'shared' | 'busy' | 'group' | 'drift' | 'unverified'
+  }
   provider_id: number
   department_id: string
   department_name: string
@@ -127,6 +136,7 @@ export interface RelayPlanningMapping {
   weekly_cost_target: number
   member_assignments?: Record<string, number>
   shared_member_ids?: number[]
+  unknown_subscription_member_ids?: number[]
   member_labels?: Record<string, { username?: string; email?: string }>
   member_sources?: Record<string, number>
 	account_management_initialized: boolean
@@ -178,6 +188,8 @@ export interface RelayPlanningRecoveryPreview {
 }
 
 export interface RelayPlanningRecoveryResult {
+	merged_mapping_id?: number
+	merged_source_id?: number
 	operation_id: number
 	direction: 'resume' | 'restore'
 	lifecycle: 'applied' | 'restored'
