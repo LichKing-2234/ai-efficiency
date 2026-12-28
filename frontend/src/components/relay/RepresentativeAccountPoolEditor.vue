@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import {
   confirmRepresentativeAccountPool,
+  getRepresentativePoolOperation,
   getRepresentativeRelayPool,
   previewRepresentativeAccountPool,
   type RepresentativePoolChange,
@@ -17,29 +18,39 @@ const props = defineProps<{
   groups: RepresentativeRelayGroup[]
   initialPool: RepresentativeRelayPool
 }>()
-const emit = defineEmits<{ close: []; refresh: [verified: boolean] }>()
+const emit = defineEmits<{ close: []; applied: [] }>()
 const { locale } = useI18n()
 const copy = computed(() => locale.value === 'zh-CN' ? {
-  title: '直接修改 Relay 账号池', group: '编辑分组', account: '账号', attached: '绑定', priority: '分组内优先级',
-  review: '预览变更', confirm: '确认并应用', back: '继续编辑', changes: (n: number) => `${n} 项待确认`,
+  title: '预览 Relay 账号池变更', group: '编辑分组', account: '账号', attached: '绑定', priority: '分组内优先级',
+  review: '预览变更', back: '继续编辑', changes: (n: number) => `${n} 项待预览`,
+  administratorReview: '请通过账号池草稿交由管理员审阅。',
+  confirm: '确认并应用', check: '核对结果', pending: 'Relay 尚未确认结果。可以查询状态，勿重复提交。',
+  rejected: 'Relay 拒绝了此变更，请刷新后重新预览。',
   missing: (ids: string[]) => `缺少这些分组的代表权限：${ids.join('、')}。`,
   scope: '当前代表权限无法覆盖此账号池变更。',
+  session: '登录会话已经失效，请重新登录后再预览。',
   impact: '无法确认变更的影响范围。请刷新并核对分组和账号。',
+  authority: '无法核实 Relay 读写来自同一数据源。请刷新后重试。',
   last: '仍有成员的分组必须保留至少一个账号。',
   stale: '预览已失效或 Relay 状态已变化。请刷新后重新预览。',
-  unavailable: '当前分组未提供直接修改账号池的能力。',
-  failed: '未能确认 Relay 写入结果。请刷新并核对当前账号池。',
+  unavailable: '当前分组未提供账号池预览。',
+  failed: '无法预览账号池变更。请刷新后再试。',
   unbound: '未绑定', cancel: '取消',
 } : {
-  title: 'Edit Relay account pools', group: 'Group to edit', account: 'Account', attached: 'Bound', priority: 'Group priority',
-  review: 'Preview changes', confirm: 'Confirm and apply', back: 'Continue editing', changes: (n: number) => `${n} pending changes`,
+  title: 'Preview Relay account pool changes', group: 'Group to edit', account: 'Account', attached: 'Bound', priority: 'Group priority',
+  review: 'Preview changes', back: 'Continue editing', changes: (n: number) => `${n} changes to preview`,
+  administratorReview: 'Save an account pool draft for administrator review.',
+  confirm: 'Confirm and apply', check: 'Check result', pending: 'The Relay result is pending verification. Check its status before making another change.',
+  rejected: 'Relay rejected the change. Refresh and preview again.',
   missing: (ids: string[]) => `You need representative access to these groups: ${ids.join(', ')}.`,
   scope: 'Your current representative grants do not cover this account pool change.',
+  session: 'Your session is no longer valid. Sign in again and preview the change.',
   impact: 'The effect of this change could not be verified. Refresh and review the groups and accounts.',
+  authority: 'Relay reads and writes could not be verified against the same data source. Refresh and try again.',
   last: 'A group with members must keep at least one account.',
   stale: 'The review expired or the Relay state changed. Refresh and preview again.',
-  unavailable: 'This group does not support direct account pool changes.',
-  failed: 'The Relay result could not be verified. Refresh and check the current account pool.',
+  unavailable: 'This group does not support account pool previews.',
+  failed: 'The account pool changes could not be previewed. Refresh and try again.',
   unbound: 'Unbound', cancel: 'Cancel',
 })
 
@@ -48,6 +59,7 @@ const pool = ref<RepresentativeRelayPool | null>(props.initialPool)
 const changes = ref<Record<string, RepresentativePoolChange>>({})
 const preview = ref<RepresentativePoolPreview | null>(null)
 const previewChanges = ref<RepresentativePoolChange[]>([])
+const pending = ref(props.initialPool.pending_pool_operation ?? '')
 const busy = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -69,7 +81,7 @@ watch(groupID, async (id) => {
   try {
     const result = await getRepresentativeRelayPool(group)
     if (!active || captured !== request) return
-    if (result?.apply_account_pool) pool.value = result
+    if (result?.preview_account_pool) pool.value = result
     else error.value = copy.value.unavailable
   } catch {
     if (active && captured === request) error.value = copy.value.scope
@@ -106,7 +118,9 @@ function changeError(cause: unknown) {
       return copy.value.missing(ids.map((id) => `#${id}`))
     }
     case 'scope': return copy.value.scope
+    case 'session_revoked': return copy.value.session
     case 'impact': return copy.value.impact
+    case 'authority': return copy.value.authority
     case 'last_account': return copy.value.last
     case 'stale': return copy.value.stale
     case 'unavailable': return copy.value.unavailable
@@ -133,38 +147,64 @@ async function review() {
 }
 
 async function confirm() {
-  if (busy.value || !preview.value) return
+  if (busy.value || !preview.value?.can_confirm) return
   busy.value = true
   error.value = ''
+  const review = preview.value
   try {
-    await confirmRepresentativeAccountPool(props.anchor, previewChanges.value, preview.value)
-    if (active) emit('refresh', true)
+    await confirmRepresentativeAccountPool(props.anchor, previewChanges.value, review)
+    if (active) emit('applied')
   } catch (cause) {
     if (!active) return
-    preview.value = null
-    if (!isAxiosError(cause) || !cause.response ||
-        cause.response.status >= 500 && cause.response.data?.details?.reason !== 'unavailable') {
-      emit('refresh', false)
-      return
+    const response = isAxiosError(cause) ? cause.response : undefined
+    const reason = response?.data?.details?.reason
+    if (!response || reason === 'pending' || reason === 'unverified' ||
+        response.status >= 500 && reason !== 'unavailable' && reason !== 'authority' && reason !== 'administrator_review_required') {
+      pending.value = review.operation_key
+    } else {
+      preview.value = null
+      error.value = reason === 'administrator_review_required' ? copy.value.administratorReview : changeError(cause)
     }
-    error.value = changeError(cause)
   } finally {
     if (active) busy.value = false
   }
 }
+
+async function check() {
+  if (busy.value || !pending.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await getRepresentativePoolOperation(props.anchor, pending.value)
+    if (!active) return
+    if (result === 'committed') emit('applied')
+    if (result === 'rejected') {
+      pending.value = ''
+      preview.value = null
+      error.value = copy.value.rejected
+    }
+  } catch {
+    if (active) error.value = copy.value.pending
+  } finally {
+    if (active) busy.value = false
+  }
+}
+
 </script>
 
 <template>
   <el-dialog :model-value="true" :title="copy.title" width="min(44rem, 94vw)" append-to-body align-center
     :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" @close="emit('close')">
     <el-alert v-if="error" :title="error" class="mb-3" type="error" :closable="false" />
-    <div v-if="preview" class="max-h-[55vh] overflow-y-auto">
+    <p v-if="pending" aria-live="polite">{{ copy.pending }}</p>
+    <div v-else-if="preview" class="max-h-[55vh] overflow-y-auto">
       <ul class="divide-y divide-slate-200">
         <li v-for="edit in preview.changes" :key="`${edit.group_id}/${edit.account_id}`" class="space-y-1 py-2">
           <p>{{ edit.group_name }} · {{ edit.account_name }}</p>
           <p class="text-sm text-slate-600">{{ edit.before ?? copy.unbound }} → {{ edit.after ?? copy.unbound }}</p>
         </li>
       </ul>
+      <p v-if="!preview.can_confirm" class="mt-2 text-sm text-slate-600">{{ copy.administratorReview }}</p>
     </div>
     <div v-else v-loading="loading" class="space-y-3">
       <label class="flex flex-col gap-1">
@@ -196,9 +236,12 @@ async function confirm() {
       <p v-if="allChanges.length" aria-live="polite" class="text-sm text-slate-600">{{ copy.changes(allChanges.length) }}</p>
     </div>
     <template #footer>
-      <el-button v-if="preview" :disabled="busy" @click="preview = null">{{ copy.back }}</el-button>
-      <el-button v-else :disabled="busy" @click="emit('close')">{{ copy.cancel }}</el-button>
-      <el-button v-if="preview" type="primary" :loading="busy" @click="confirm">{{ copy.confirm }}</el-button>
+      <el-button :disabled="busy" @click="emit('close')">{{ copy.cancel }}</el-button>
+      <el-button v-if="pending" type="primary" :loading="busy" @click="check">{{ copy.check }}</el-button>
+      <template v-else-if="preview">
+        <el-button :disabled="busy" @click="preview = null">{{ copy.back }}</el-button>
+        <el-button v-if="preview.can_confirm" type="primary" :loading="busy" @click="confirm">{{ copy.confirm }}</el-button>
+      </template>
       <el-button v-else type="primary" :loading="busy" :disabled="loading || !allChanges.length" @click="review">{{ copy.review }}</el-button>
     </template>
   </el-dialog>

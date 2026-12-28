@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -14,9 +15,11 @@ const (
 
 // UserContext holds the authenticated user's information in request context.
 type UserContext struct {
-	UserID   int    `json:"user_id"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
+	UserID               int       `json:"user_id"`
+	Username             string    `json:"username"`
+	Role                 string    `json:"role"`
+	AccessTokenIssuedAt  time.Time `json:"-"`
+	AccessTokenExpiresAt time.Time `json:"-"`
 }
 
 // RequireAuth returns a Gin middleware that validates JWT tokens.
@@ -44,11 +47,18 @@ func RequireAuth(svc *Service) gin.HandlerFunc {
 		username, _ := claims["username"].(string)
 		role, _ := claims["role"].(string)
 
-		c.Set(ContextKeyUser, &UserContext{
-			UserID:   int(userID),
-			Username: username,
-			Role:     role,
-		})
+		issuedAt, _ := issuedAtFromClaims(claims)
+		expiresAt, _ := claims.GetExpirationTime()
+		user := &UserContext{
+			UserID:              int(userID),
+			Username:            username,
+			Role:                role,
+			AccessTokenIssuedAt: issuedAt,
+		}
+		if expiresAt != nil {
+			user.AccessTokenExpiresAt = expiresAt.Time
+		}
+		c.Set(ContextKeyUser, user)
 		c.Next()
 	}
 }

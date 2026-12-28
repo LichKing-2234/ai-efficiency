@@ -44,12 +44,13 @@ type RepresentativeAccount struct {
 }
 
 type RepresentativeAccountPool struct {
-	GroupName           string                  `json:"group_name"`
-	Revision            time.Time               `json:"revision"`
-	Editable            bool                    `json:"editable"`
-	Accounts            []RepresentativeAccount `json:"accounts"`
-	CreateAPIKeyAccount bool                    `json:"create_api_key_account"`
-	ApplyAccountPool    bool                    `json:"apply_account_pool"`
+	GroupName            string                  `json:"group_name"`
+	Revision             time.Time               `json:"revision"`
+	Editable             bool                    `json:"editable"`
+	Accounts             []RepresentativeAccount `json:"accounts"`
+	CreateAPIKeyAccount  bool                    `json:"create_api_key_account"`
+	PreviewAccountPool   bool                    `json:"preview_account_pool"`
+	PendingPoolOperation string                  `json:"pending_pool_operation,omitempty"`
 }
 
 type RepresentativeAccountDetail struct {
@@ -61,9 +62,11 @@ type RepresentativeAccountDetail struct {
 }
 
 type RepresentativeAccountPoolRequest struct {
-	ActorID    int
-	ProviderID int
-	GroupID    int64
+	ActorID              int
+	ProviderID           int
+	GroupID              int64
+	AccessTokenIssuedAt  time.Time `json:"-"`
+	AccessTokenExpiresAt time.Time `json:"-"`
 }
 
 type representativeGroupKey struct {
@@ -294,7 +297,10 @@ func (s *Service) representativeAccountPool(ctx context.Context, req Representat
 	}
 	writer := s.representativeAccountWriter(req, facts)
 	pool.CreateAPIKeyAccount = writer != nil && writer.CanCreate()
-	pool.ApplyAccountPool = poolEditable && s.representativePoolWriter(req, facts, []int64{req.GroupID}).AccountPoolAvailable(ctx)
+	pool.PreviewAccountPool = poolEditable && s.representativePoolWriter(req, facts, []int64{req.GroupID}).AccountPoolPreviewAvailable(ctx)
+	if !poolEditable {
+		pool.PendingPoolOperation = s.pendingRepresentativePool(ctx, req, facts.row.ID)
+	}
 	for _, account := range facts.visible {
 		attached := belongsToAccountGroup(account, req.GroupID)
 		pool.Accounts = append(pool.Accounts, RepresentativeAccount{

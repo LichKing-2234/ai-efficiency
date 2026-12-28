@@ -27,12 +27,13 @@ type ScopedAccountWriters struct {
 }
 
 type scopedAccountWriterConfig struct {
-	ProviderID int     `json:"provider_id"`
-	Origin     string  `json:"origin"`
-	Platform   string  `json:"platform"`
-	GroupIDs   []int64 `json:"group_ids"`
-	CreateKey  string  `json:"create_key"`
-	PoolKey    string  `json:"pool_key"`
+	ProviderID        int     `json:"provider_id"`
+	Origin            string  `json:"origin"`
+	Platform          string  `json:"platform"`
+	GroupIDs          []int64 `json:"group_ids"`
+	CreateKey         string  `json:"create_key"`
+	PoolKey           string  `json:"pool_key"`
+	PoolSubmitEnabled bool    `json:"pool_submit_enabled,omitempty"`
 }
 
 type ScopedAccountWriter struct {
@@ -80,7 +81,8 @@ func LoadScopedAccountWriters(path string, client *http.Client) (*ScopedAccountW
 		entry.Origin = scopedAccountOrigin(entry.Origin)
 		entry.Platform = strings.ToLower(strings.TrimSpace(entry.Platform))
 		if entry.ProviderID <= 0 || entry.Origin == "" || entry.Platform == "" || entry.Platform == "composite" ||
-			len(entry.GroupIDs) == 0 || len(entry.GroupIDs) > 100 || entry.CreateKey == "" && entry.PoolKey == "" {
+			len(entry.GroupIDs) == 0 || len(entry.GroupIDs) > 100 || entry.CreateKey == "" && entry.PoolKey == "" ||
+			entry.PoolSubmitEnabled && entry.PoolKey == "" {
 			return nil, fmt.Errorf("invalid Relay representative writer entry %d", index+1)
 		}
 		for _, enrollment := range []struct {

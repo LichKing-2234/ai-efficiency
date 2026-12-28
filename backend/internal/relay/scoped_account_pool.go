@@ -10,18 +10,45 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 )
 
 var (
-	ErrScopedAccountPoolUnavailable = errors.New("Relay account pool batch capability is unavailable")
-	ErrScopedAccountPoolScope       = errors.New("Relay denied the account pool change")
-	ErrScopedAccountPoolStale       = errors.New("Relay account relationships changed")
+	ErrScopedAccountPoolUnavailable = errors.New("Relay account pool capability is unavailable")
+	ErrAccountPoolAuthority         = errors.New("the Relay account pool data source cannot be verified")
+	ErrScopedPoolSubscriptions      = errors.New("Relay group has active subscriptions")
+	ErrScopedPoolRejected           = errors.New("Relay rejected the account pool change")
+	ErrScopedPoolStale              = errors.New("the reviewed Relay account pool changed")
 )
 
 const scopedAccountPoolPath = "/api/v1/admin/accounts/group-relationships"
+const accountPoolAuthorityHeader = "X-Relay-Authority-ID"
+
+type accountPoolAuthorityContextKey struct{}
+
+func WithAccountPoolAuthority(ctx context.Context, authorityID string) context.Context {
+	return context.WithValue(ctx, accountPoolAuthorityContextKey{}, authorityID)
+}
+
+type AccountPoolCapability struct {
+	Version                int    `json:"version"`
+	AuthorityID            string `json:"authority_id"`
+	LocalSubscriptionGuard bool   `json:"local_subscription_guard"`
+}
+
+type accountPoolResponse struct {
+	Code   *int   `json:"code"`
+	Reason string `json:"reason"`
+	Data   struct {
+		AccountPoolCapability
+		OperationKey string `json:"operation_key"`
+		Status       string `json:"status"`
+	} `json:"data"`
+}
 
 type ScopedAccountPoolBatch struct {
+	AuthorityID        string                    `json:"authority_id,omitempty"`
 	OperationKey       string                    `json:"operation_key"`
 	Platform           string                    `json:"platform"`
 	Accounts           []ScopedAccountPoolChange `json:"accounts"`
@@ -60,21 +87,36 @@ func (w *ScopedAccountWriters) ForPool(providerID int, origin, platform string, 
 	return nil
 }
 
-type scopedAccountPoolEnvelope struct {
-	Code   *int   `json:"code"`
-	Reason string `json:"reason"`
-	Data   struct {
-		Version      int    `json:"version"`
-		OperationKey string `json:"operation_key"`
-	} `json:"data"`
+// AccountPoolPreviewAvailable checks the Relay wire contract. It does not
+// authorize an AE representative to submit a Relay mutation.
+func (w *ScopedAccountWriter) AccountPoolPreviewAvailable(ctx context.Context) bool {
+	return w.accountPoolCapability(ctx).Version == 1
 }
 
-func (w *ScopedAccountWriter) AccountPoolAvailable(ctx context.Context) bool {
-	if w == nil || w.config.PoolKey == "" {
-		return false
+func (w *ScopedAccountWriter) AccountPoolSubmitConfigured() bool {
+	return w != nil && w.config.PoolSubmitEnabled && w.config.PoolKey != ""
+}
+
+func (w *ScopedAccountWriter) AccountPoolSubmitAuthority(ctx context.Context) (string, error) {
+	if !w.AccountPoolSubmitConfigured() {
+		return "", ErrScopedAccountPoolUnavailable
 	}
-	status, result, err := w.accountPoolRequest(ctx, http.MethodGet, "/capability", nil)
-	return err == nil && status == http.StatusOK && result.Code != nil && *result.Code == 0 && result.Data.Version == 1
+	capability := w.accountPoolCapability(ctx)
+	if capability.Version != 1 || !capability.LocalSubscriptionGuard || capability.AuthorityID == "" {
+		return "", ErrAccountPoolAuthority
+	}
+	return capability.AuthorityID, nil
+}
+
+func (w *ScopedAccountWriter) accountPoolCapability(ctx context.Context) AccountPoolCapability {
+	if w == nil || w.config.PoolKey == "" {
+		return AccountPoolCapability{}
+	}
+	status, result, err := w.poolRequest(ctx, http.MethodGet, "/capability", "", nil)
+	if err != nil || status != http.StatusOK || result.Code == nil || *result.Code != 0 {
+		return AccountPoolCapability{}
+	}
+	return result.Data.AccountPoolCapability
 }
 
 func (w *ScopedAccountWriter) AccountPoolReviewBinding(facts []byte) string {
@@ -84,58 +126,63 @@ func (w *ScopedAccountWriter) AccountPoolReviewBinding(facts []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func (w *ScopedAccountWriter) ApplyAccountPool(ctx context.Context, batch ScopedAccountPoolBatch) error {
-	if w == nil || w.config.PoolKey == "" || batch.Platform != w.config.Platform {
-		return ErrScopedAccountPoolUnavailable
+func (w *ScopedAccountWriter) SubmitAccountPool(ctx context.Context, batch ScopedAccountPoolBatch) error {
+	if !w.AccountPoolSubmitConfigured() || batch.AuthorityID == "" || batch.Platform != w.config.Platform {
+		return ErrAccountPoolAuthority
 	}
-	for _, account := range batch.Accounts {
-		if !slices.Contains(w.config.GroupIDs, account.RequiredGroupID) ||
-			slices.ContainsFunc(account.Edits, func(edit ScopedAccountPoolEdit) bool {
-				return !slices.Contains(w.config.GroupIDs, edit.GroupID)
-			}) {
-			return ErrScopedAccountPoolScope
-		}
-	}
-	payload, err := json.Marshal(batch)
+	data, err := json.Marshal(batch)
 	if err != nil {
-		return ErrScopedAccountWriteRejected
+		return ErrScopedPoolRejected
 	}
-	status, result, err := w.accountPoolRequest(ctx, http.MethodPost, "/batch", payload)
+	status, result, err := w.poolRequest(ctx, http.MethodPost, "/batch", batch.AuthorityID, data)
 	if err != nil {
 		return ErrUpstreamOutcomeUnknown
 	}
 	switch {
-	case status == http.StatusOK && result.Code != nil && *result.Code == 0 && result.Data.OperationKey == batch.OperationKey:
+	case status == http.StatusOK && result.Code != nil && *result.Code == 0 &&
+		result.Data.OperationKey == batch.OperationKey && result.Data.AuthorityID == batch.AuthorityID:
 		return nil
-	case status == http.StatusForbidden:
-		return ErrScopedAccountPoolScope
-	case status == http.StatusConflict && (result.Reason == "ACCOUNT_POOL_STALE" || result.Reason == "ACCOUNT_POOL_OPERATION_CONFLICT"):
-		return ErrScopedAccountPoolStale
-	case status == http.StatusUnprocessableEntity && result.Reason == "ACCOUNT_POOL_INVALID":
-		return ErrScopedAccountWriteRejected
-	case status == http.StatusUnauthorized || status == http.StatusNotFound || status == http.StatusLocked ||
-		status == http.StatusServiceUnavailable && result.Reason == "ACCOUNT_POOL_UNAVAILABLE":
-		return ErrScopedAccountPoolUnavailable
+	case status == http.StatusConflict && result.Reason == "ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS":
+		return ErrScopedPoolSubscriptions
+	case status == http.StatusConflict && result.Reason == "ACCOUNT_POOL_AUTHORITY_MISMATCH":
+		return ErrAccountPoolAuthority
+	case status == http.StatusConflict && result.Reason == "ACCOUNT_POOL_STALE":
+		return ErrScopedPoolStale
+	case status == http.StatusForbidden && result.Reason == "ACCOUNT_POOL_SCOPE_DENIED",
+		status == http.StatusUnprocessableEntity && result.Reason == "ACCOUNT_POOL_INVALID":
+		return ErrScopedPoolRejected
 	default:
 		return ErrUpstreamOutcomeUnknown
 	}
 }
 
-func (w *ScopedAccountWriter) accountPoolRequest(ctx context.Context, method, suffix string, body []byte) (int, scopedAccountPoolEnvelope, error) {
-	var result scopedAccountPoolEnvelope
-	req, err := http.NewRequestWithContext(ctx, method, w.config.Origin+scopedAccountPoolPath+suffix, bytes.NewReader(body))
+func (w *ScopedAccountWriter) AccountPoolCommitted(ctx context.Context, authorityID, operationKey string) bool {
+	if !w.AccountPoolSubmitConfigured() || authorityID == "" {
+		return false
+	}
+	status, result, err := w.poolRequest(ctx, http.MethodGet, "/operations/"+url.PathEscape(operationKey), authorityID, nil)
+	return err == nil && status == http.StatusOK && result.Code != nil && *result.Code == 0 &&
+		result.Data.OperationKey == operationKey && result.Data.AuthorityID == authorityID && result.Data.Status == "committed"
+}
+
+func (w *ScopedAccountWriter) poolRequest(ctx context.Context, method, endpoint, authorityID string, body []byte) (int, accountPoolResponse, error) {
+	var result accountPoolResponse
+	req, err := http.NewRequestWithContext(ctx, method, w.config.Origin+scopedAccountPoolPath+endpoint, bytes.NewReader(body))
 	if err != nil {
 		return 0, result, err
 	}
 	req.Header.Set("X-API-Key", w.config.PoolKey)
+	if authorityID != "" {
+		req.Header.Set(accountPoolAuthorityHeader, authorityID)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := w.client.Do(req)
+	response, err := w.client.Do(req)
 	if err != nil {
 		return 0, result, err
 	}
-	defer resp.Body.Close()
-	err = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&result)
-	return resp.StatusCode, result, err
+	defer response.Body.Close()
+	err = json.NewDecoder(io.LimitReader(response.Body, 16<<10)).Decode(&result)
+	return response.StatusCode, result, err
 }

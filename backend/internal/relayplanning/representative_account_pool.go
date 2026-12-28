@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/google/uuid"
 )
@@ -18,9 +19,12 @@ import (
 const representativePoolReviewLifetime = 5 * time.Minute
 
 var (
-	ErrRepresentativePoolImpact  = errors.New("the effect of this Relay account pool change cannot be verified")
-	ErrRepresentativePoolMembers = errors.New("a group would lose its last account while it has members")
-	ErrRepresentativePoolStale   = errors.New("the Relay account pool review expired or changed")
+	ErrRepresentativePoolImpact     = errors.New("the effect of this Relay account pool change cannot be verified")
+	ErrRepresentativePoolMembers    = errors.New("a group would lose its last account while it has members")
+	ErrRepresentativePoolStale      = errors.New("the Relay account pool review expired or changed")
+	ErrRepresentativePoolDelegation = errors.New("Relay account pool changes require administrator review")
+	ErrRepresentativePoolPending    = errors.New("this Relay account pool review already has a pending result")
+	ErrRepresentativePoolSession    = errors.New("the authenticated session is no longer valid for this request")
 )
 
 type RepresentativePoolScopeError struct {
@@ -46,7 +50,8 @@ type RepresentativePoolReview struct {
 
 type RepresentativePoolPreview struct {
 	RepresentativePoolReview
-	Changes []RepresentativePoolChangeSummary `json:"changes"`
+	Changes    []RepresentativePoolChangeSummary `json:"changes"`
+	CanConfirm bool                              `json:"can_confirm"`
 }
 
 type RepresentativePoolChangeSummary struct {
@@ -93,7 +98,10 @@ func (s *Service) PreviewRepresentativePoolChange(ctx context.Context, req Repre
 		return nil, err
 	}
 	review.Binding = plan.bind(req, review)
-	return &RepresentativePoolPreview{RepresentativePoolReview: review, Changes: plan.summary}, nil
+	return &RepresentativePoolPreview{
+		RepresentativePoolReview: review, Changes: plan.summary,
+		CanConfirm: plan.batch.AuthorityID != "" && plan.writer.AccountPoolSubmitConfigured(),
+	}, nil
 }
 
 func (s *Service) ConfirmRepresentativePoolChange(ctx context.Context, req RepresentativeAccountPoolRequest, changes []RepresentativePoolChange, review RepresentativePoolReview) error {
@@ -107,24 +115,10 @@ func (s *Service) ConfirmRepresentativePoolChange(ctx context.Context, req Repre
 	if !hmac.Equal([]byte(review.Binding), []byte(plan.bind(req, review))) {
 		return ErrRepresentativePoolStale
 	}
-	if err := s.recheckRepresentativePoolScope(ctx, req, plan); err != nil {
-		return err
+	if plan.batch.AuthorityID == "" || !plan.writer.AccountPoolSubmitConfigured() {
+		return ErrRepresentativePoolDelegation
 	}
-	if !s.currentTime().Before(review.ExpiresAt) {
-		return ErrRepresentativePoolStale
-	}
-	err = plan.writer.ApplyAccountPool(ctx, plan.batch)
-	if err != nil && !errors.Is(err, relay.ErrUpstreamOutcomeUnknown) {
-		return err
-	}
-	defer s.invalidateProviderFacts(context.WithoutCancel(ctx), req.ProviderID, plan.batch.Platform)
-
-	// A lost receipt can be resolved by scoped, authoritative readback. The
-	// reviewed mutation is never replayed here.
-	if !s.verifyRepresentativePoolChange(ctx, req, plan) {
-		return relay.ErrUpstreamOutcomeUnknown
-	}
-	return nil
+	return s.submitRepresentativePool(ctx, req, plan, review)
 }
 
 func (p *representativePoolChangePlan) bind(req RepresentativeAccountPoolRequest, review RepresentativePoolReview) string {
@@ -166,6 +160,35 @@ func (s *Service) planRepresentativePoolChange(ctx context.Context, req Represen
 	}
 	slices.Sort(editGroups)
 
+	scope, err := resolveRepresentativeGroups(ctx, s.client, req.ActorID, req.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	source := scope.mappings[representativeGroupKey{req.ProviderID, req.GroupID}]
+	if source == nil {
+		return nil, &RepresentativePoolScopeError{GroupIDs: []int64{req.GroupID}}
+	}
+	var missing []int64
+	for _, id := range editGroups {
+		if scope.mappings[representativeGroupKey{req.ProviderID, id}] == nil {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, &RepresentativePoolScopeError{GroupIDs: missing}
+	}
+	writer := s.representativeAccountWriters.ForPool(req.ProviderID, scope.providerOrigins[req.ProviderID], source.Platform, editGroups)
+	authorityID := ""
+	if writer.AccountPoolSubmitConfigured() {
+		authorityID, err = writer.AccountPoolSubmitAuthority(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ctx = relay.WithAccountPoolAuthority(ctx, authorityID)
+	} else if !writer.AccountPoolPreviewAvailable(ctx) {
+		return nil, relay.ErrScopedAccountPoolUnavailable
+	}
+
 	facts, err := s.readRepresentativePool(ctx, req)
 	if errors.Is(err, ErrRepresentativeAccountScope) {
 		return nil, &RepresentativePoolScopeError{GroupIDs: []int64{req.GroupID}}
@@ -173,8 +196,12 @@ func (s *Service) planRepresentativePoolChange(ctx context.Context, req Represen
 	if err != nil {
 		return nil, err
 	}
+	if facts.row.ID != source.ID || facts.mappings.providerVersions[req.ProviderID] != scope.providerVersions[req.ProviderID] {
+		return nil, ErrRepresentativePoolStale
+	}
 	plan := &representativePoolChangePlan{
-		batch:           relay.ScopedAccountPoolBatch{OperationKey: key, Platform: facts.row.Platform},
+		writer:          writer,
+		batch:           relay.ScopedAccountPoolBatch{OperationKey: key, Platform: facts.row.Platform, AuthorityID: authorityID},
 		revisions:       make(map[int64]representativePoolRevision),
 		providerVersion: facts.mappings.providerVersions[req.ProviderID],
 	}
@@ -182,7 +209,7 @@ func (s *Service) planRepresentativePoolChange(ctx context.Context, req Represen
 	for _, group := range facts.groupList {
 		groups[group.ID] = group
 	}
-	var missing []int64
+	missing = missing[:0]
 	for _, id := range editGroups {
 		row := facts.mappings.mappings[representativeGroupKey{req.ProviderID, id}]
 		if row == nil {
@@ -211,10 +238,6 @@ func (s *Service) planRepresentativePoolChange(ctx context.Context, req Represen
 			checkedMapping[row.ID] = true
 		}
 		plan.revisions[id] = representativePoolRevision{row.ID, row.UpdatedAt}
-	}
-	plan.writer = s.representativePoolWriter(req, facts, editGroups)
-	if !plan.writer.AccountPoolAvailable(ctx) {
-		return nil, relay.ErrScopedAccountPoolUnavailable
 	}
 	keyGroups := plan.writer.GroupIDs()
 	lastAccountID := int64(0)
@@ -286,7 +309,7 @@ func (s *Service) planRepresentativePoolChange(ctx context.Context, req Represen
 	if err := guardRepresentativePoolRemoval(ctx, req, facts, plan); err != nil {
 		return nil, err
 	}
-	if err := s.recheckRepresentativePoolScope(ctx, req, plan); err != nil {
+	if err := recheckRepresentativePoolScope(ctx, s.client, req, plan); err != nil {
 		return nil, err
 	}
 	return plan, nil
@@ -362,8 +385,8 @@ func guardRepresentativePoolRemoval(ctx context.Context, req RepresentativeAccou
 	return nil
 }
 
-func (s *Service) recheckRepresentativePoolScope(ctx context.Context, req RepresentativeAccountPoolRequest, plan *representativePoolChangePlan) error {
-	scope, err := resolveRepresentativeGroups(ctx, s.client, req.ActorID, req.ProviderID)
+func recheckRepresentativePoolScope(ctx context.Context, client *ent.Client, req RepresentativeAccountPoolRequest, plan *representativePoolChangePlan) error {
+	scope, err := resolveRepresentativeGroups(ctx, client, req.ActorID, req.ProviderID)
 	if err != nil {
 		return err
 	}
@@ -397,38 +420,4 @@ func (s *Service) recheckRepresentativePoolScope(ctx context.Context, req Repres
 		return ErrRepresentativeAccountScope
 	}
 	return nil
-}
-
-func (s *Service) verifyRepresentativePoolChange(ctx context.Context, req RepresentativeAccountPoolRequest, plan *representativePoolChangePlan) bool {
-	if s.recheckRepresentativePoolScope(ctx, req, plan) != nil {
-		return false
-	}
-	provider, err := s.resolver.Resolve(ctx, req.ProviderID)
-	if err != nil {
-		return false
-	}
-	reader, ok := provider.(relay.AccountRelationshipReader)
-	if !ok {
-		return false
-	}
-	accounts, err := reader.ListAccountsForPlatform(ctx, plan.batch.Platform)
-	if err != nil {
-		return false
-	}
-	byID := make(map[int64]relay.Account, len(accounts))
-	for _, account := range accounts {
-		byID[account.ID] = account
-	}
-	for _, edit := range plan.summary {
-		account := byID[edit.AccountID]
-		if account.ID == 0 || !sameAccountPlatform(account.Platform, plan.batch.Platform) ||
-			!account.RelationshipPrioritiesKnown {
-			return false
-		}
-		actual := representativePoolPriority(account, edit.GroupID)
-		if edit.After == nil && actual != nil || edit.After != nil && (actual == nil || *edit.After != *actual) {
-			return false
-		}
-	}
-	return true
 }

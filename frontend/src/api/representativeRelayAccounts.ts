@@ -28,7 +28,8 @@ export interface RepresentativeRelayPool {
   editable: boolean
   accounts: RepresentativeRelayAccount[]
   create_api_key_account: boolean
-  apply_account_pool?: boolean
+  preview_account_pool?: boolean
+  pending_pool_operation?: string
 }
 
 export async function listRepresentativeRelayGroups() {
@@ -92,6 +93,7 @@ export interface RepresentativePoolPreview {
   operation_key: string
   expires_at: string
   binding: string
+  can_confirm?: boolean
   changes: Array<{
     account_id: number
     account_name: string
@@ -114,6 +116,14 @@ export function confirmRepresentativeAccountPool(group: RepresentativeRelayGroup
   return client.post(`${path}/groups/${group.group_id}/pool/confirm`, {
     changes, review: { operation_key, expires_at, binding },
   }, { params: { provider_id: group.provider_id }, skipAuthReplay: true })
+}
+
+export async function getRepresentativePoolOperation(group: RepresentativeRelayGroup, operationKey: string) {
+  const response = await client.get<ApiResponse<{ status: 'committed' | 'rejected' | 'unknown' }>>(
+    `${path}/groups/${group.group_id}/pool/operations/${encodeURIComponent(operationKey)}`,
+    { params: { provider_id: group.provider_id } },
+  )
+  return response.data.data?.status ?? 'unknown'
 }
 
 export interface RepresentativeRelayAccountDetail {

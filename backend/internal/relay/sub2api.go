@@ -4133,6 +4133,20 @@ func (s *sub2apiRelay) doAdminRequestWithOperationKey(ctx context.Context, metho
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if authorityID, _ := ctx.Value(accountPoolAuthorityContextKey{}).(string); authorityID != "" {
+		req.Header.Set(accountPoolAuthorityHeader, authorityID)
+		client := *s.client
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK || resp.Header.Get(accountPoolAuthorityHeader) != authorityID {
+			resp.Body.Close()
+			return nil, ErrAccountPoolAuthority
+		}
+		return resp, nil
+	}
 	return s.client.Do(req)
 }
 

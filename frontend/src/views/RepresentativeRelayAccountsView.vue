@@ -41,7 +41,8 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   noGroups: '当前没有获准管理的 Relay 分组',
   search: '搜索账号名称、ID 或类型',
   account: '账号',
-  editPool: '直接修改账号池',
+  editPool: '预览账号池变更',
+  checkPool: '核对账号池结果',
   details: '账号配置',
   create: '新建 API Key 账号',
   addAccount: '再添加一个账号',
@@ -89,7 +90,8 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   noGroups: 'You do not have any assigned Relay groups.',
   search: 'Search by account name, ID, or type',
   account: 'Account',
-  editPool: 'Edit account pool',
+  editPool: 'Preview account pool changes',
+  checkPool: 'Check account pool result',
   details: 'Account configuration',
   create: 'Create API key account',
   addAccount: 'Add another account',
@@ -256,13 +258,9 @@ async function refreshAfterWrite(captured: number, target: RepresentativeRelayGr
   return ownsRequest(refreshRequest) && groupKey.value === key
 }
 
-async function finishPoolEdit(verified: boolean) {
+async function finishPoolEdit() {
   const target = group.value
-  if (!target) return
-  if (await refreshAfterWrite(request, target) && pool.value) {
-    if (verified) ElMessage.success(copy.value.applied)
-    else error.value = copy.value.directFailed
-  }
+  if (target && await refreshAfterWrite(request, target) && pool.value) ElMessage.success(copy.value.applied)
 }
 
 function openRename() {
@@ -398,9 +396,10 @@ onUnmounted(() => {
         </label>
         <el-button :disabled="loading || saving || directSaving || renameBusy" @click="loadPool">{{ copy.refresh }}</el-button>
         <el-button v-if="planning && renameAvailable" :disabled="saving" @click="openRename">{{ copy.renameGroup }}</el-button>
-        <el-button v-if="pool?.apply_account_pool" type="primary" :disabled="saving || directSaving || renameBusy" @click="poolEditorOpen = true">
+        <el-button v-if="pool?.preview_account_pool" :disabled="saving || directSaving || renameBusy" @click="poolEditorOpen = true">
           {{ copy.editPool }}
         </el-button>
+        <el-button v-if="pool?.pending_pool_operation" @click="poolEditorOpen = true">{{ copy.checkPool }}</el-button>
         <el-button v-if="!planning && pool?.create_api_key_account" type="primary" @click="openDirect">{{ copy.create }}</el-button>
       </div>
       <template v-if="pool">
@@ -445,7 +444,7 @@ onUnmounted(() => {
       </template>
       <RepresentativeAccountPoolEditor
         v-if="poolEditorOpen && group && pool" :anchor="group" :groups="groups" :initial-pool="pool"
-        @close="poolEditorOpen = false" @refresh="finishPoolEdit"
+        @close="poolEditorOpen = false" @applied="finishPoolEdit"
       />
       <section v-if="batchResults.length" class="space-y-2" aria-live="polite">
         <h2 class="text-lg font-medium">{{ copy.batchResult }}</h2>

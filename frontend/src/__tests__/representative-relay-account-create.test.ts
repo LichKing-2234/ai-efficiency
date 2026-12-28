@@ -7,6 +7,7 @@ import {
   createRepresentativeRelayAccounts,
   getRepresentativeRelayPlan,
   getRepresentativeRelayPool,
+  getRepresentativePoolOperation,
   listRepresentativeRelayGroups,
   previewRepresentativeAccountPool,
   previewRepresentativeRelayRename,
@@ -21,6 +22,7 @@ vi.mock('@/api/representativeRelayAccounts', () => ({
   createRepresentativeRelayAccounts: vi.fn(),
   getRepresentativeRelayPlan: vi.fn(),
   getRepresentativeRelayPool: vi.fn(),
+  getRepresentativePoolOperation: vi.fn(),
   getRepresentativeRelayAccountDetail: vi.fn(),
   listRepresentativeRelayGroups: vi.fn(),
   previewRepresentativeAccountPool: vi.fn(),
@@ -128,15 +130,13 @@ it('does not offer creation when the current group lacks the capability', async 
   const view = mountView()
   await flushPromises()
   expect(view.text()).not.toContain('Create API key account')
-  expect(view.text()).not.toContain('Edit account pool')
+  expect(view.text()).not.toContain('Preview account pool changes')
   view.unmount()
 })
 
-it('reviews a direct relationship edit before confirming and refreshing the selected group', async () => {
+it('shows the authorized relationship impact and the administrator review requirement', async () => {
   const shared = { id: 25, name: 'Shared account', type: 'oauth', status: 'active', attached: true, desired: true, group_priority: 2 }
-  vi.mocked(getRepresentativeRelayPool)
-    .mockResolvedValueOnce({ ...pool, apply_account_pool: true, accounts: [shared] })
-    .mockResolvedValue({ ...pool, apply_account_pool: true, accounts: [] })
+  vi.mocked(getRepresentativeRelayPool).mockResolvedValue({ ...pool, preview_account_pool: true, accounts: [shared] })
   const review = {
     operation_key: 'fixture-operation', binding: 'fixture-binding', expires_at: '2026-12-28T10:00:00Z',
     changes: [{ account_id: 25, account_name: shared.name, group_id: group.group_id, group_name: 'Group Alpha', before: 2, after: null }],
@@ -145,20 +145,53 @@ it('reviews a direct relationship edit before confirming and refreshing the sele
   const view = mountView()
   try {
     await flushPromises()
-    await view.findAll('button').find((button) => button.text() === 'Edit account pool')!.trigger('click')
+    await view.findAll('button').find((button) => button.text() === 'Preview account pool changes')!.trigger('click')
     await flushPromises()
-    await view.get('[role="dialog"][aria-label="Edit Relay account pools"] input[type="checkbox"]').setValue(false)
+    await view.get('[role="dialog"][aria-label="Preview Relay account pool changes"] input[type="checkbox"]').setValue(false)
     await view.findAll('button').find((button) => button.text() === 'Preview changes')!.trigger('click')
     await flushPromises()
     const change = { account_id: shared.id, group_id: group.group_id, priority: null, remove: true }
     expect(previewRepresentativeAccountPool).toHaveBeenCalledExactlyOnceWith(group, [change])
-    expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
     expect(view.text()).toContain('2 → Unbound')
+    expect(view.text()).toContain('Save an account pool draft for administrator review.')
+    expect(view.text()).not.toContain('Confirm and apply')
+    expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(1)
+  } finally {
+    view.unmount()
+  }
+})
+
+it('checks the same operation instead of submitting again after an unknown receipt', async () => {
+  const shared = { id: 25, name: 'Shared account', type: 'oauth', status: 'active', attached: true, desired: true, group_priority: 2 }
+  vi.mocked(getRepresentativeRelayPool)
+    .mockResolvedValueOnce({ ...pool, preview_account_pool: true, accounts: [shared] })
+    .mockResolvedValue({ ...pool, preview_account_pool: true, accounts: [] })
+  const review = {
+    operation_key: 'fixture-operation', binding: 'fixture-binding', expires_at: '2026-12-28T10:00:00Z', can_confirm: true,
+    changes: [{ account_id: 25, account_name: shared.name, group_id: group.group_id, group_name: 'Group Alpha', before: 2, after: null }],
+  }
+  vi.mocked(previewRepresentativeAccountPool).mockResolvedValue(review)
+  vi.mocked(confirmRepresentativeAccountPool).mockRejectedValue({
+    isAxiosError: true, response: { status: 502, data: { details: { reason: 'unverified' } } },
+  })
+  vi.mocked(getRepresentativePoolOperation).mockResolvedValue('committed')
+  const view = mountView()
+  try {
+    await flushPromises()
+    await view.findAll('button').find((button) => button.text() === 'Preview account pool changes')!.trigger('click')
+    await flushPromises()
+    await view.get('[role="dialog"][aria-label="Preview Relay account pool changes"] input[type="checkbox"]').setValue(false)
+    await view.findAll('button').find((button) => button.text() === 'Preview changes')!.trigger('click')
+    await flushPromises()
     await view.findAll('button').find((button) => button.text() === 'Confirm and apply')!.trigger('click')
     await flushPromises()
-    expect(confirmRepresentativeAccountPool).toHaveBeenCalledExactlyOnceWith(group, [change], review)
+    expect(view.text()).toContain('The Relay result is pending verification.')
+    expect(view.text()).not.toContain('Confirm and apply')
+    await view.findAll('button').find((button) => button.text() === 'Check result')!.trigger('click')
+    await flushPromises()
+    expect(confirmRepresentativeAccountPool).toHaveBeenCalledTimes(1)
+    expect(getRepresentativePoolOperation).toHaveBeenCalledExactlyOnceWith(group, review.operation_key)
     expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
-    expect(view.text()).not.toContain(shared.name)
   } finally {
     view.unmount()
   }

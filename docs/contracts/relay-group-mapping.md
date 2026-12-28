@@ -1284,9 +1284,11 @@ until administrator recovery. That recovery checks the original Provider
 configuration, the reviewed group and both names. It leaves every account,
 assignment, subscription and API Key in place.
 
-The page can preview and confirm changes to account bindings and their
-relationship priorities when the Provider exposes the restricted account pool
-batch capability. It also saves account pool drafts for administrator review.
+The page can preview changes to account bindings and their relationship
+priorities when the Provider exposes the restricted account pool capability.
+It saves account pool drafts for administrator review. Direct confirmation
+also requires an explicitly enabled enrollment and identity-bound Relay
+reads, writes and receipts.
 Department changes, membership migrations and administrator recovery stay in
 the administrator workbench.
 
@@ -1321,14 +1323,14 @@ Successful saves log the actor, provider, group and selected account IDs and
 reload through the scoped read. Administrators apply saved drafts in Relay
 Planning.
 
-### Direct account pool changes
+### Account pool change preview
 
-Both representative pages offer direct editing when a dedicated restricted
+Both representative pages offer a preview when a dedicated restricted
 pool key covers the selected group and Relay answers the capability check
-with version 1. A batch can edit multiple active groups of the same Provider
-and native platform. Only an account currently attached to one of the actor's
-authorized active groups can be edited. A local priority change or detach on a
-shared account leaves its other bindings in place.
+with version 1. A preview can cover multiple active groups on the same
+Provider and native platform. An account must have a current binding in an
+active group the representative can manage. The preview only shows explicit
+changes in authorized groups.
 
 AE verifies current direct grants before showing the review and again on
 Confirm. The review binds the actor, Provider configuration, Mapping
@@ -1340,26 +1342,33 @@ Clearing a group's pool requires current evidence that it has no planned
 members or active subscriptions. A change that would leave the account
 entirely ungrouped is outside the representative scope.
 
-Confirm sends one request to the dedicated Relay endpoint, with a unique
-operation key and expected state for each edited relationship. A batch that
-removes bindings also carries the reviewed account count of each group losing
-a binding. Relay checks the key, the existing authorized account binding, and
-the edited groups, priorities and reviewed counts inside the transaction that
-writes the complete batch. The transaction leaves untouched relations as
-they were. AE verifies the resulting relationships with fresh reads. After an unknown response it
-reads back the pool and sends no second mutation. The page refreshes after a
-verified write and asks the user to review the refreshed state if the outcome
-remains uncertain.
+With submission enabled, AE binds the preview and the reviewed Relay reads to
+one persisted Relay authority identity. AE rechecks the signed access token's
+expiry and the actor's persisted revocation boundary, current Directory grants,
+Mapping and Provider facts in the same local transaction that admits one
+dispatch and acquires ownership of the affected Mappings. A revocation that
+commits before admission rejects the operation. An admitted operation can send
+its one reviewed batch even if the actor's grants later change. AE sends only
+the edited relationships with the pinned Relay authority and operation key.
+Relay checks the authority and the actual edited relationships, account counts
+and active subscriptions in its write transaction.
+
+A committed Relay receipt settles the AE operation and releases its affected
+Mapping ownership. While the outcome is unknown, the same actor can query
+the original operation key. This performs a receipt read through the original
+Provider configuration and scoped enrollment. AE neither resubmits the
+operation nor releases ownership on an absent or unverified receipt.
 
 Operators register a separate `pool_key` in the same server-only writer file
-used for representative account operations. The Relay key grants
-`accounts.group_relationships.write` to eligible account types and
-`groups.capacity.read` to protect pool count checks, scoped to the
-configured native platform and concrete enrolled groups. The enrollment must
-cover all edited groups and a currently authorized binding for every account
-in the batch. Pool and creation enrollments can cover the same group using
-different keys. A pool-only enrollment needs no `create_key`. Older Relay
-versions continue to expose the administrator draft workflow.
+used for representative account operations. The Relay capability check
+accepts the restricted `accounts.group_relationships.write` permission.
+The enrollment must cover the explicitly edited groups and one currently
+authorized binding for each account. Pool and creation enrollments can cover
+the same group using different keys. A pool-only enrollment needs no
+`create_key`. The `pool_submit_enabled` option is off by default. Confirmation
+without an enabled enrollment returns `administrator_review_required` before
+dispatch. Older Relay versions continue to expose the administrator draft
+workflow.
 
 ### Direct creation with a restricted Relay key
 
