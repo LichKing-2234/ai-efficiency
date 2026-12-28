@@ -94,6 +94,12 @@ const router = createRouter({
       component: () => import('@/views/RepresentativeRelayAccountsView.vue'),
     },
     {
+      path: '/relay-planning',
+      name: 'RepresentativeRelayPlanning',
+      component: () => import('@/views/RepresentativeRelayAccountsView.vue'),
+      props: { planning: true },
+    },
+    {
       path: '/admin/relay-accounts',
       name: 'AdminRelayAccounts',
       component: () => import('@/router/relayAccountsRoute').then(({ loadRelayAccountsView }) => loadRelayAccountsView()),

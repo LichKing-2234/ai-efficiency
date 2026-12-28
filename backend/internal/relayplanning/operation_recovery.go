@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -350,7 +351,7 @@ func preflightRecoveryResources(ctx context.Context, provider relay.Provider, pl
 				}
 				return nil, nil, err
 			}
-			if group == nil {
+			if group == nil || !representativeRenameRecoveryMatches(step, group) {
 				return step, &ExternalRecoveryBlockerError{ResourceType: "group", ResourceID: id, Relationship: step.StepKey}, nil
 			}
 		}
@@ -496,7 +497,7 @@ func recoverGroupStep(ctx context.Context, provider relay.Provider, step *ent.Re
 		}
 		return nil, err
 	}
-	if group == nil {
+	if group == nil || !representativeRenameRecoveryMatches(step, group) {
 		return nil, &ExternalRecoveryBlockerError{ResourceType: "group", ResourceID: groupID, Relationship: step.StepKey}
 	}
 	if step.Action == "create" {
@@ -526,11 +527,22 @@ func recoverGroupStep(ctx context.Context, provider relay.Provider, step *ent.Re
 			return nil, err
 		}
 		group, err = reader.GetGroup(ctx, group.ID)
-		if err != nil || group == nil || group.Name != want {
+		if err != nil || group == nil || group.Name != want || !representativeRenameRecoveryMatches(step, group) {
 			return nil, fmt.Errorf("Group rename readback did not match")
 		}
 	}
 	return map[string]any{"group_id": group.ID, "name": group.Name}, nil
+}
+
+func representativeRenameRecoveryMatches(step *ent.RelationshipOperationStep, group *relay.Group) bool {
+	if !boolValue(step.ExpectedResult["representative_rename"]) {
+		return true
+	}
+	return group.ID == int64PointerValue(step.TargetGroupID) &&
+		sameAccountPlatform(group.Platform, stringValue(step.ExpectedResult["platform"])) &&
+		strings.EqualFold(group.Status, "active") &&
+		(group.Name == stringValue(step.ExpectedResult["baseline_name"]) ||
+			group.Name == stringValue(step.ExpectedResult["target_name"]))
 }
 
 // accountStepWantedPriority is the Relay priority a recovery or verification
@@ -717,6 +729,21 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 	steps, err := s.client.RelationshipOperationStep.Query().Where(relationshipoperationstep.OperationIDEQ(operation.ID)).All(dbCtx)
 	if err != nil {
 		return err
+	}
+	if rename := plan.RepresentativeRename; rename != nil {
+		if len(owners) != 1 || owners[0].MappingID != plan.MappingID || len(steps) != 1 ||
+			!boolValue(steps[0].ExpectedResult["representative_rename"]) ||
+			int64PointerValue(steps[0].TargetGroupID) != rename.GroupID {
+			return ErrRepresentativeRenameChanged
+		}
+		current, err := s.client.RelayGroupMapping.Get(dbCtx, plan.MappingID)
+		if err != nil {
+			return err
+		}
+		if current.BaselineRevision != owners[0].BaselineRevision || !slices.Contains(current.GroupIds, rename.GroupID) {
+			return ErrRepresentativeRenameChanged
+		}
+		return s.finishRecovery(dbCtx, operation.ID, attemptID, relationshipoperation.LifecycleApplied, RecoveryResume)
 	}
 	// A repair converges Relay to the existing mapping. It must never promote
 	// an empty replan roster or rewrite the saved member sources on resume.

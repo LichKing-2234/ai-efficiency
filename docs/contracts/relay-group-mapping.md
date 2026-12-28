@@ -1266,6 +1266,29 @@ Current callers retain their implemented Provider capability grouping and
 fallback ownership. `relay.Provider` remains capability-level rather than a
 workflow-level facade.
 
+## Representative group planning
+
+The authenticated `/relay-planning` page opens the directly represented
+groups from the AE account's current Directory grants. The selected group
+shows its saved planned roster and its observed account pool separately.
+The roster includes only the assigned user ID and username for that target.
+The administrator workbench and its routes retain administrator access.
+
+A representative can review and confirm a new name for one active Relay group
+in their scope. The reviewed fingerprint binds the actor, provider version,
+Mapping revision, exact group, current name, and proposed name. AE rechecks
+the scope and the current group after acquiring Mapping operation ownership.
+Confirmation sends only a name update using the existing Relay connection
+and reads back the result. An interrupted confirmation holds its Mapping
+until administrator recovery. That recovery checks the reviewed group and
+names and leaves every account, assignment, subscription and API Key in place.
+
+The page also saves account pool drafts for administrator review. The current
+Relay account-binding interface updates the account's full group ordering,
+so this page does not confirm pool drafts directly. Department changes,
+membership migrations and administrator recovery stay in the administrator
+workbench.
+
 ## Representative account drafts
 
 The authenticated `/relay-accounts` page uses `/api/v1/user/relay-accounts`.

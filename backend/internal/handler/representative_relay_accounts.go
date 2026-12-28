@@ -42,6 +42,61 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 		}
 		pkg.Success(c, pool)
 	})
+	routes.GET("/groups/:group_id/plan", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		plan, err := service.RepresentativeGroupPlan(c.Request.Context(), req)
+		if err != nil {
+			writeRepresentativePlanningError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, plan)
+	})
+	routes.POST("/groups/:group_id/plan/rename/preview", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		var input struct {
+			Name string `json:"name"`
+		}
+		if !decodeRepresentativeAccountJSON(c, &input) {
+			return
+		}
+		preview, err := service.PreviewRepresentativeGroupRename(c.Request.Context(), req, input.Name)
+		if err != nil {
+			writeRepresentativePlanningError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, preview)
+	})
+	routes.POST("/groups/:group_id/plan/rename/confirm", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		var input struct {
+			Name         string `json:"name"`
+			Fingerprint  string `json:"fingerprint"`
+			OperationKey string `json:"operation_key"`
+		}
+		if !decodeRepresentativeAccountJSON(c, &input) {
+			return
+		}
+		result, err := service.ConfirmRepresentativeGroupRename(c.Request.Context(), req, input.Name, input.Fingerprint, input.OperationKey)
+		if err != nil {
+			writeRepresentativePlanningError(c, err)
+			return
+		}
+		logger.Info("representative renamed Relay group", zap.Int("actor_id", req.ActorID),
+			zap.Int("provider_id", req.ProviderID), zap.Int64("group_id", req.GroupID), zap.Int("operation_id", result.OperationID))
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, result)
+	})
 	routes.GET("/groups/:group_id/accounts/:account_id", func(c *gin.Context) {
 		req, ok := representativeAccountPoolRequest(c)
 		if !ok {
@@ -192,5 +247,19 @@ func writeRepresentativeAccountError(c *gin.Context, err error) {
 		pkg.Error(c, http.StatusBadGateway, "Relay may have applied the change; refresh before trying again")
 	default:
 		pkg.Error(c, http.StatusBadGateway, "Relay account data is temporarily unavailable")
+	}
+}
+
+func writeRepresentativePlanningError(c *gin.Context, err error) {
+	var busy *relayplanning.ActiveRelationshipOperationError
+	switch {
+	case errors.Is(err, relayplanning.ErrRepresentativeRenameInvalid):
+		pkg.Error(c, http.StatusBadRequest, relayplanning.ErrRepresentativeRenameInvalid.Error())
+	case errors.As(err, &busy), errors.Is(err, relayplanning.ErrRepresentativeRenameUnavailable):
+		pkg.Error(c, http.StatusConflict, relayplanning.ErrRepresentativeRenameUnavailable.Error())
+	case errors.Is(err, relayplanning.ErrRepresentativeRenameChanged):
+		pkg.Error(c, http.StatusConflict, relayplanning.ErrRepresentativeRenameChanged.Error())
+	default:
+		writeRepresentativeAccountError(c, err)
 	}
 }

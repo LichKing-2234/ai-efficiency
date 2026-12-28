@@ -148,6 +148,17 @@ function handleNavigate() {
         {{ t('nav.relayAccounts') }}
       </RouterLink>
 
+      <RouterLink
+        v-if="hasRelayGroups"
+        to="/relay-planning"
+        class="flex min-h-11 items-center rounded-md px-3 py-2 text-sm font-medium hover:bg-gray-800"
+        :active-class="activeNavigationClass"
+        @click="handleNavigate"
+      >
+        <el-icon class="mr-3"><Switch /></el-icon>
+        {{ t('nav.relayPlanning') }}
+      </RouterLink>
+
       <div
         v-if="auth.isAdmin"
         class="mt-3 border-t pt-3"

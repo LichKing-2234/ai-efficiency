@@ -75,6 +75,10 @@ USER_ROUTE_CASES = (
         "path": "/relay-accounts",
         "selector": "main .el-empty:has-text('You do not have any assigned Relay groups')",
     },
+    {
+        "path": "/relay-planning",
+        "selector": "main .el-empty:has-text('You do not have any assigned Relay groups')",
+    },
     {"path": "/work-items", "selector": "main h1:has-text('Work Items')"},
     {
         "path": "/user",

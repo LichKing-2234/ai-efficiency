@@ -41,6 +41,38 @@ export async function getRepresentativeRelayPool(group: RepresentativeRelayGroup
   return response.data.data ?? null
 }
 
+export interface RepresentativeRelayPlan extends RepresentativeRelayPool {
+  planned_members: Array<{ user_id: number; username: string }>
+  rename_available: boolean
+}
+
+export interface RepresentativeRenamePreview {
+  group_id: string
+  current_name: string
+  new_name: string
+  fingerprint: string
+}
+
+export async function getRepresentativeRelayPlan(group: RepresentativeRelayGroup) {
+  const response = await client.get<ApiResponse<RepresentativeRelayPlan>>(`${path}/groups/${group.group_id}/plan`, {
+    params: { provider_id: group.provider_id },
+  })
+  return response.data.data ?? null
+}
+
+export async function previewRepresentativeRelayRename(group: RepresentativeRelayGroup, name: string) {
+  const response = await client.post<ApiResponse<RepresentativeRenamePreview>>(
+    `${path}/groups/${group.group_id}/plan/rename/preview`, { name }, { params: { provider_id: group.provider_id } },
+  )
+  return response.data.data
+}
+
+export function confirmRepresentativeRelayRename(group: RepresentativeRelayGroup, preview: RepresentativeRenamePreview, operationKey: string) {
+  return client.post(`${path}/groups/${group.group_id}/plan/rename/confirm`, {
+    name: preview.new_name, fingerprint: preview.fingerprint, operation_key: operationKey,
+  }, { params: { provider_id: group.provider_id }, skipAuthReplay: true })
+}
+
 export function saveRepresentativeRelayDraft(group: RepresentativeRelayGroup, revision: string, accountIDs: number[]) {
   return client.put(`${path}/groups/${group.group_id}/draft`, { revision, account_ids: accountIDs }, {
     params: { provider_id: group.provider_id },

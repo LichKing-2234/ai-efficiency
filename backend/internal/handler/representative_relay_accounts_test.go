@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/ai-efficiency/backend/ent/directorydepartment"
+	"github.com/ai-efficiency/backend/ent/relationshipoperation"
+	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
@@ -24,6 +26,34 @@ type representativeAccountFixtureProvider struct {
 	*relayPlanningSearchProvider
 	configurationReads     int
 	afterConfigurationRead func()
+	afterGroupRead         func()
+	loseRenameReceipt      bool
+}
+
+func (p *representativeAccountFixtureProvider) GetGroup(_ context.Context, id int64) (*relay.Group, error) {
+	for _, group := range p.groups {
+		if group.ID == id {
+			if p.afterGroupRead != nil {
+				p.afterGroupRead()
+			}
+			return &group, nil
+		}
+	}
+	return nil, nil
+}
+
+func (p *representativeAccountFixtureProvider) RenameGroup(_ context.Context, id int64, name string) (*relay.Group, error) {
+	for i := range p.groups {
+		if p.groups[i].ID == id {
+			p.groups[i].Name = name
+			p.events = append(p.events, fmt.Sprintf("rename:%d", id))
+			if p.loseRenameReceipt {
+				return nil, errors.New("synthetic lost rename receipt")
+			}
+			return &p.groups[i], nil
+		}
+	}
+	return nil, fmt.Errorf("fixture group %d not found", id)
 }
 
 func (p *representativeAccountFixtureProvider) ReadAccountConfigurations(context.Context, string) (map[int64]relay.AccountConfigurationRecord, error) {
@@ -62,6 +92,10 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	mappingID := createMapping(provider.ID, "dept-alpha", 11, 15)
 	createMapping(provider.ID, "dept-child", 12)
 	createMapping(otherProvider.ID, "dept-child", 11)
+	db.RelayGroupMapping.UpdateOneID(mappingID).SetMemberAssignments(map[string]int64{
+		fmt.Sprint(representative.ID): 11,
+		fmt.Sprint(member.ID):         15,
+	}).SaveX(ctx)
 	account := func(id int64, name, platform string, groupIDs ...int64) relay.Account {
 		relationships := make([]relay.AccountGroupRelationship, 0, len(groupIDs))
 		for i, groupID := range groupIDs {
@@ -71,11 +105,11 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	}
 	upstream := &representativeAccountFixtureProvider{relayPlanningSearchProvider: &relayPlanningSearchProvider{
 		groups: []relay.Group{
-			{ID: 11, Name: "Group Alpha", Platform: "openai"},
+			{ID: 11, Name: "Group Alpha", Platform: "openai", Status: "active"},
 			{ID: 12, Name: "Private Child Name", Platform: "openai"},
 			{ID: 13, Name: "Template", Platform: "openai"},
 			{ID: 14, Name: "Source", Platform: "openai"},
-			{ID: 15, Name: "Sibling", Platform: "openai"},
+			{ID: 15, Name: "Sibling", Platform: "openai", Status: "active"},
 		},
 		accounts: []relay.Account{
 			account(21, "Owned Account", "openai", 11),
@@ -109,6 +143,7 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	registerRepresentativeAccountRoutes(router.Group("/user/relay-accounts"), service, zap.NewNop())
 	admin := router.Group("/admin/relay-planning", auth.RequireAdmin())
 	admin.GET("/accounts", NewRelayPlanningHandler(service).SearchAccounts)
+	admin.POST("/operations/:operation_id/recovery/preview", NewRelayPlanningHandler(service).PreviewRecovery)
 
 	send := func(actor, method, path, body string, status int) string {
 		t.Helper()
@@ -138,6 +173,29 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	}
 	if resolutions != 0 {
 		t.Fatalf("forbidden requests read upstream %d times", resolutions)
+	}
+	planPath := groupURL(provider.ID, 11, "/plan")
+	send("", http.MethodGet, planPath, "", 401)
+	send("member", http.MethodGet, planPath, "", 403)
+	send("rep", http.MethodGet, groupURL(provider.ID, 12, "/plan"), "", 403)
+	send("rep", http.MethodGet, groupURL(otherProvider.ID, 11, "/plan"), "", 403)
+	plan := send("rep", http.MethodGet, planPath, "", 200)
+	var planningResponse struct {
+		Data struct {
+			PlannedMembers []struct {
+				UserID   int    `json:"user_id"`
+				Username string `json:"username"`
+			} `json:"planned_members"`
+			CreateAPIKeyAccount bool `json:"create_api_key_account"`
+		}
+	}
+	if err := json.Unmarshal([]byte(plan), &planningResponse); err != nil {
+		t.Fatal(err)
+	}
+	if members := planningResponse.Data.PlannedMembers; len(members) != 1 ||
+		members[0].UserID != representative.ID || members[0].Username != representative.Username ||
+		planningResponse.Data.CreateAPIKeyAccount || strings.Contains(plan, "rep@example.com") {
+		t.Fatalf("unexpected planning projection: %s", plan)
 	}
 	readPool := func() relayplanning.RepresentativeAccountPool {
 		t.Helper()
@@ -224,6 +282,7 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 
 	db.DirectoryDepartment.UpdateOneID(alpha.ID).SetMetadata(map[string]any{}).SaveX(ctx)
 	send("rep", http.MethodGet, path, "", 403)
+	send("rep", http.MethodGet, planPath, "", 403)
 	send("rep", http.MethodPut, draftPath, draft("[22]"), 403)
 	if result := send("rep", http.MethodGet, "/user/relay-accounts/options", "", 200); !strings.Contains(result, `"data":[]`) {
 		t.Fatalf("revoked representative has group options: %s", result)
@@ -233,5 +292,91 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	send("rep", http.MethodGet, adminPath, "", 403)
 	if result := send("admin", http.MethodGet, adminPath, "", 200); !strings.Contains(result, "Private Child Account") {
 		t.Fatalf("admin account search changed: %s", result)
+	}
+
+	db.DirectoryDepartment.UpdateOneID(alpha.ID).SetMetadata(grant).SaveX(ctx)
+	beforeRename := db.RelayGroupMapping.GetX(ctx, mappingID)
+	previewPath := groupURL(provider.ID, 11, "/plan/rename/preview")
+	confirmPath := groupURL(provider.ID, 11, "/plan/rename/confirm")
+	preview := func(name string) relayplanning.RepresentativeGroupRenamePreview {
+		t.Helper()
+		body := send("rep", http.MethodPost, previewPath, fmt.Sprintf(`{"name":%q}`, name), 200)
+		var reply struct {
+			Data relayplanning.RepresentativeGroupRenamePreview
+		}
+		if err := json.Unmarshal([]byte(body), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Data
+	}
+	confirm := func(review relayplanning.RepresentativeGroupRenamePreview, operationKey string, expected int) {
+		t.Helper()
+		send("rep", http.MethodPost, confirmPath,
+			fmt.Sprintf(`{"name":%q,"fingerprint":%q,"operation_key":%q}`, review.NewName, review.Fingerprint, operationKey), expected)
+	}
+	send("member", http.MethodPost, previewPath, `{"name":"Reviewed Alpha"}`, 403)
+	send("rep", http.MethodPost, groupURL(provider.ID, 12, "/plan/rename/preview"), `{"name":"Reviewed Child"}`, 403)
+	send("rep", http.MethodPost, previewPath, `{"name":"Sibling"}`, 400)
+	review := preview("Reviewed Alpha")
+	if review.GroupID != 11 || review.CurrentName != "Group Alpha" || review.Fingerprint == "" || len(upstream.events) != 0 {
+		t.Fatalf("invalid or mutating rename preview: %+v %v", review, upstream.events)
+	}
+	forged := fmt.Sprintf(`{"name":%q,"fingerprint":%q,"operation_key":"outside-group-confirm"}`, review.NewName, review.Fingerprint)
+	send("member", http.MethodPost, confirmPath, forged, 403)
+	send("rep", http.MethodPost, groupURL(provider.ID, 12, "/plan/rename/confirm"), forged, 403)
+	send("rep", http.MethodPost, groupURL(otherProvider.ID, 11, "/plan/rename/confirm"), forged, 403)
+	upstream.groups[0].Name = "External Alpha"
+	confirm(review, "stale-group-name-preview", 409)
+	if len(upstream.events) != 0 {
+		t.Fatalf("stale rename wrote to Relay: %v", upstream.events)
+	}
+	review = preview("Reviewed Alpha")
+	upstream.afterGroupRead = func() {
+		db.DirectoryDepartment.UpdateOneID(alpha.ID).SetMetadata(map[string]any{}).SaveX(ctx)
+	}
+	confirm(review, "revoked-group-name-confirm", 403)
+	upstream.afterGroupRead = nil
+	if len(upstream.events) != 0 || db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).ExistX(ctx) {
+		t.Fatalf("pre-dispatch revocation wrote to Relay or left ownership: %v", upstream.events)
+	}
+	db.DirectoryDepartment.UpdateOneID(alpha.ID).SetMetadata(grant).SaveX(ctx)
+	review = preview("Reviewed Alpha")
+	confirm(review, "owned-group-name-confirm", 200)
+	if !reflect.DeepEqual(upstream.events, []string{"rename:11"}) ||
+		upstream.groups[0].Name != "Reviewed Alpha" || upstream.groups[1].Name != "Private Child Name" ||
+		upstream.groups[4].Name != "Sibling" {
+		t.Fatalf("rename affected the wrong Relay target: %+v %v", upstream.groups, upstream.events)
+	}
+
+	review = preview("Interrupted Alpha")
+	upstream.loseRenameReceipt = true
+	confirm(review, "lost-group-name-confirm", 502)
+	upstream.loseRenameReceipt = false
+	pending := db.RelationshipOperation.Query().Where(relationshipoperation.LifecycleEQ(relationshipoperation.LifecycleInterrupted)).OnlyX(ctx)
+	recoveryPath := fmt.Sprintf("/admin/relay-planning/operations/%d/recovery/preview", pending.ID)
+	send("rep", http.MethodPost, recoveryPath, `{"direction":"resume"}`, 403)
+	upstream.groups[0].Name = "Another Alpha"
+	blocked, err := service.PreviewRecovery(ctx, pending.ID, relayplanning.RecoveryResume)
+	if err != nil || blocked.ExternalBlocker == nil {
+		t.Fatalf("recovery allowed overwriting a different live name: %+v %v", blocked, err)
+	}
+	upstream.groups[0].Name = "Interrupted Alpha"
+	recovery, err := service.PreviewRecovery(ctx, pending.ID, relayplanning.RecoveryResume)
+	if err != nil || recovery.ExternalBlocker != nil {
+		t.Fatalf("recovery could not verify the observed rename: %+v %v", recovery, err)
+	}
+	if _, err := service.ConfirmRecovery(ctx, relayplanning.RecoveryConfirmRequest{
+		OperationID: pending.ID, Direction: relayplanning.RecoveryResume, InitiatedByUserID: member.ID,
+		ExpectedBaselineRevisions: recovery.BaselineRevisions, ExpectedRelationshipFingerprint: recovery.RelationshipFingerprint,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterRename := db.RelayGroupMapping.GetX(ctx, mappingID)
+	if !reflect.DeepEqual(upstream.events, []string{"rename:11", "rename:11"}) ||
+		!reflect.DeepEqual(beforeRename.MemberAssignments, afterRename.MemberAssignments) ||
+		!reflect.DeepEqual(beforeRename.DesiredAccounts, afterRename.DesiredAccounts) ||
+		!reflect.DeepEqual(beforeRename.GroupIds, afterRename.GroupIds) ||
+		beforeRename.BaselineRevision != afterRename.BaselineRevision {
+		t.Fatalf("rename or recovery replayed writes or promoted unrelated mapping changes: %v", upstream.events)
 	}
 }

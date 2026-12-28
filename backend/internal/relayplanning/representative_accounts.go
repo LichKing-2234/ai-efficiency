@@ -160,12 +160,14 @@ func (s *Service) RepresentativeAccountGroups(ctx context.Context, actorID int) 
 }
 
 type representativePoolFacts struct {
-	provider relay.Provider
-	name     string
-	row      *ent.RelayGroupMapping
-	groups   map[int64]string
-	mappings representativeGroups
-	visible  map[int64]relay.Account
+	provider  relay.Provider
+	name      string
+	target    relay.Group
+	groupList []relay.Group
+	row       *ent.RelayGroupMapping
+	groups    map[int64]string
+	mappings  representativeGroups
+	visible   map[int64]relay.Account
 }
 
 func (s *Service) readRepresentativePool(ctx context.Context, req RepresentativeAccountPoolRequest) (*representativePoolFacts, error) {
@@ -195,11 +197,11 @@ func (s *Service) readRepresentativeRelayFacts(ctx context.Context, req Represen
 		return nil, err
 	}
 	platforms := make(map[int64]string, len(groups))
-	var targetName string
+	var target relay.Group
 	for _, group := range groups {
 		platforms[group.ID] = group.Platform
 		if group.ID == req.GroupID {
-			targetName = group.Name
+			target = group
 		}
 	}
 	if !sameAccountPlatform(platforms[req.GroupID], row.Platform) {
@@ -226,7 +228,7 @@ func (s *Service) readRepresentativeRelayFacts(ctx context.Context, req Represen
 		return nil, ErrRepresentativeAccountDraft
 	}
 	facts := &representativePoolFacts{
-		provider: provider, name: targetName, row: row, groups: platforms, mappings: current,
+		provider: provider, name: target.Name, target: target, groupList: groups, row: row, groups: platforms, mappings: current,
 		visible: make(map[int64]relay.Account),
 	}
 	for _, account := range accounts {
@@ -261,6 +263,10 @@ func (s *Service) RepresentativeAccountPool(ctx context.Context, req Representat
 	if err != nil {
 		return nil, err
 	}
+	return s.representativeAccountPool(ctx, req, facts)
+}
+
+func (s *Service) representativeAccountPool(ctx context.Context, req RepresentativeAccountPoolRequest, facts *representativePoolFacts) (*RepresentativeAccountPool, error) {
 	editable, err := representativeDraftEditable(ctx, s.client, facts.row)
 	if err != nil {
 		return nil, err
