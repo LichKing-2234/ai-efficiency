@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { createRelayProvider, deleteRelayProvider, listRelayProviders, updateRelayProvider } from '@/api/relayProvider'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
+import SettingsLoadError from './SettingsLoadError.vue'
+import { useSettingsRead } from './useSettingsRead'
 import { useI18n } from '@/i18n'
 import type { RelayProvider } from '@/types'
 
 const { t } = useI18n()
 const isDesktop = useWideContentLayout()
-const relayLoading = ref(true)
 const relayProviders = ref<RelayProvider[]>([])
 const confirmingRelayId = ref<number | null>(null)
 const deletingRelayId = ref<number | null>(null)
@@ -29,24 +30,15 @@ watch(isKiro2CC, (value) => {
 const relayFormError = ref('')
 const relayFormLoading = ref(false)
 
-onMounted(fetchRelayProviders)
-
 function tableRelayProvider(row: unknown) {
   return row as RelayProvider
 }
 
-async function fetchRelayProviders() {
-  relayLoading.value = true
-  try {
-    const response = await listRelayProviders()
-    const data = response.data.data
-    relayProviders.value = Array.isArray(data) ? data : []
-  } catch {
-    relayProviders.value = []
-  } finally {
-    relayLoading.value = false
-  }
-}
+const { loading: relayLoading, failed, load: fetchRelayProviders, current } = useSettingsRead(listRelayProviders, ({ data }) => {
+  // The handler returns a nil slice (JSON null) when no provider exists.
+  if (data.data !== null && !Array.isArray(data.data)) throw new Error('Missing service endpoints')
+  relayProviders.value = data.data ?? []
+})
 
 function closeRelayDialog() {
   showRelayDialog.value = false
@@ -83,6 +75,8 @@ function openEditRelayDialog(provider: RelayProvider) {
 }
 
 async function handleRelaySubmit() {
+  if (relayFormLoading.value || !current()) return
+  const submitted = relayForm.value
   relayFormError.value = ''
   if (!relayForm.value.name.trim()) { relayFormError.value = t('settings.nameRequired'); return }
   if (!relayForm.value.display_name.trim()) { relayFormError.value = t('settings.displayNameRequired'); return }
@@ -111,9 +105,11 @@ async function handleRelaySubmit() {
         enabled: relayForm.value.enabled,
       })
     }
-    showRelayDialog.value = false
+    if (!current()) return
+    if (relayForm.value === submitted) showRelayDialog.value = false
     await fetchRelayProviders()
   } catch (error: any) {
+    if (!current() || relayForm.value !== submitted) return
     relayFormError.value = error.response?.data?.message || t('settings.operationFailed')
   } finally {
     relayFormLoading.value = false
@@ -159,13 +155,14 @@ function cancelRelayDelete(event: MouseEvent, close: (event: MouseEvent) => void
         <h3 class="mt-3 text-base font-semibold text-gray-900">{{ t('settings.relayProviders') }}</h3>
         <p class="mt-1 text-sm text-gray-500">{{ t('settings.relayProvidersHelp') }}</p>
       </div>
-      <ElButton v-if="relayProviders.length > 0" type="primary" @click="openAddRelayDialog">
+      <ElButton v-if="!failed && !relayLoading && relayProviders.length > 0" type="primary" @click="openAddRelayDialog">
         {{ t('settings.addRelayProvider') }}
       </ElButton>
     </div>
 
     <div v-if="relayLoading" class="text-center text-gray-500 py-12">{{ t('settings.loadingRelayProviders') }}</div>
 
+    <SettingsLoadError v-else-if="failed" :resource="t('settings.relayProviders')" @retry="fetchRelayProviders" />
     <div v-else class="rounded-lg bg-white shadow">
       <ElEmpty
         v-if="relayProviders.length === 0"

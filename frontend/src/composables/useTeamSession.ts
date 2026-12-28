@@ -1,6 +1,7 @@
 import { inject, onScopeDispose, provide, ref, type InjectionKey } from 'vue'
 import { onBrowserSessionTransition, readBrowserSession } from '@/auth/browserSession'
 import type { TeamAccountSummary, TeamUsageScopeResponse } from '@/types'
+import { usePageSessionCheck } from '@/composables/usePageSession'
 import { useAuthStore } from '@/stores/auth'
 
 type TeamSession = ReturnType<typeof createTeamSession>
@@ -30,6 +31,7 @@ export function useTeamSession(): TeamSession {
 // response boundary, and accept only rotations observed by this tab.
 function createTeamSession() {
   const auth = useAuthStore()
+  const pageCheck = usePageSessionCheck()
   let session = readBrowserSession()
   const generation = ref<number | null>(session.generation)
   const external = ref(false)
@@ -40,7 +42,8 @@ function createTeamSession() {
     const stored = readBrowserSession()
     if (stored.generation !== session.generation || stored.accessToken !== session.accessToken
       || stored.refreshToken !== session.refreshToken || auth.token !== stored.accessToken) {
-      external.value = true
+      external.value = !pageCheck
+      pageCheck?.()
       generation.value = null
       return false
     }
@@ -50,7 +53,8 @@ function createTeamSession() {
   const stop = onBrowserSessionTransition(({ kind, previous, current: next }) => {
     if (kind === 'rotate' && (previous.accessToken !== session.accessToken
       || previous.refreshToken !== session.refreshToken || generation.value == null)) {
-      external.value = true
+      external.value = !pageCheck
+      pageCheck?.()
       generation.value = null
       return
     }
@@ -59,13 +63,17 @@ function createTeamSession() {
     generation.value = next.accessToken ? next.generation : null
   })
   const check = () => { current() }
-  window.addEventListener('storage', check)
-  window.addEventListener('focus', check)
+  if (!pageCheck) {
+    window.addEventListener('storage', check)
+    window.addEventListener('focus', check)
+  }
   onScopeDispose(() => {
     disposed = true
     stop()
-    window.removeEventListener('storage', check)
-    window.removeEventListener('focus', check)
+    if (!pageCheck) {
+      window.removeEventListener('storage', check)
+      window.removeEventListener('focus', check)
+    }
   })
   check()
   return { generation, current, external }

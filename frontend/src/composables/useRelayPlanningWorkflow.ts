@@ -11,6 +11,7 @@ import type {
   RelayPlanningUserSearchItem,
   RelayPlanningUserSearchPage,
 } from '@/api/relayPlanning'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { isNetworkInterruption } from '@/api/client'
 
 // Accounts sharing a target carry no scheduling preference over each other, so
@@ -57,6 +58,7 @@ interface RelayPlanningSearchState<T> {
 }
 
 export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) {
+  const ownsSession = captureSessionOwner()
   const loading = ref(false)
   const confirming = ref(false)
   const executing = ref(false)
@@ -112,7 +114,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
   }
 
   function isCurrentPlanRequest(generation: number) {
-    return generation === planRequestGeneration
+    return generation === planRequestGeneration && ownsSession()
   }
 
   function markPlanEdited() {
@@ -121,9 +123,6 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
 		return true
   }
 
-  const displayedEligibleMemberCount = computed(() => plan.value?.candidates.filter((candidate) => (
-    candidate.eligible && (!activeMappingID.value || selectedUserIDs.value.has(candidate.user_id))
-  )).length ?? 0)
   const unassignedCandidates = computed(() => plan.value?.candidates.filter((candidate) => (
     candidate.can_add && !selectedUserIDs.value.has(candidate.user_id)
   )) ?? [])
@@ -376,7 +375,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
         department_id: departmentID.trim(),
         ...reviewedState(),
       }, signal)
-      if (isCurrentPlanRequest(generation) && nextPlan) applyPlan(nextPlan)
+      if (isCurrentPlanRequest(generation) && nextPlan?.department_id === departmentID.trim()) applyPlan(nextPlan)
     } catch (error) {
       if (isCurrentPlanRequest(generation)) throw error
     } finally {
@@ -655,7 +654,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     request.selected_user_ids.sort((left, right) => left - right)
     try {
       const nextPlan = activeMappingID.value
-        ? await options.previewReplan(activeMappingID.value, request, signal)
+        ? await options.previewReplan(activeMappingID.value, { ...request, department_id: plan.value.department_id }, signal)
         : await options.previewInitial({
             provider_id: plan.value.provider_id,
             department_id: plan.value.department_id,
@@ -665,7 +664,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
             weekly_cost_target: plan.value.weekly_cost_target,
             ...request,
           }, signal)
-      if (!isCurrentPlanRequest(generation) || !nextPlan) return
+      if (!isCurrentPlanRequest(generation) || !nextPlan || nextPlan.department_id !== plan.value?.department_id) return
       applyPlan(nextPlan)
       managedAssignmentsByUser.value = nextManagedAssignmentsByUser
       memberActions.value = nextMemberActions
@@ -812,7 +811,7 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
             ...reviewedRequest,
           }, signal)
       if (!isCurrentPlanRequest(generation)) return
-      if (!nextPlan?.relationship_fingerprint) throw new Error('未取得最新预览，请重新核对改动。')
+      if (!nextPlan?.relationship_fingerprint || nextPlan.department_id !== plan.value?.department_id) throw new Error('未取得最新预览，请重新核对改动。')
       applyPlan(nextPlan)
       confirmDialogOpen.value = true
     } catch (error) {
@@ -871,7 +870,10 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
         if (refreshedPlan) applyPlan(refreshedPlan)
         confirmDialogOpen.value = false
       }
-      if (refreshedPlan !== undefined) return { kind: 'stale' as const }
+      if (refreshedPlan !== undefined) {
+        const details = (error as { response?: { data?: { details?: { differences?: string[] } } } }).response?.data?.details
+        return { kind: 'stale' as const, departmentUnavailable: details?.differences?.includes('destination department unavailable') }
+      }
       if (isNetworkInterruption(error)) return { kind: 'detached' as const }
       throw error
     } finally {
@@ -933,7 +935,6 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
     suggestedGroupAccountDefaults,
     targetSearches,
     previewAccountSearches,
-    displayedEligibleMemberCount,
     unassignedCandidates,
     targetNameErrorCodes,
     hasTargetNameErrors,

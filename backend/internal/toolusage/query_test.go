@@ -16,6 +16,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/toolusageevent"
 	"github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/testdb"
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestEventSummaryAndListShareFilterSemantics(t *testing.T) {
@@ -33,6 +34,14 @@ func TestEventSummaryAndListShareFilterSemantics(t *testing.T) {
 		want   []string
 	}{
 		{"time inclusive", queryFilter{From: from, To: to}, []string{"time-from", "time-to"}},
+		{"same instant across calendar dates", queryFilter{
+			From: from.In(time.FixedZone("west", -7*60*60)),
+			To:   from.In(time.FixedZone("east", 8*60*60)),
+		}, []string{"time-from"}},
+		{"one microsecond inside both bounds", queryFilter{
+			From: from.Add(time.Microsecond),
+			To:   to.Add(-time.Microsecond),
+		}, nil},
 		{"tool", queryFilter{Tool: "codex"}, []string{"q-session"}},
 		{"repo", queryFilter{RepoID: fixture.Alpha.RepoConfigID}, []string{"q-dedupe"}},
 		{"bound", queryFilter{BindingStatus: "bound"}, []string{"q-commit"}},
@@ -51,7 +60,7 @@ func TestEventSummaryAndListShareFilterSemantics(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			filter := tt.filter
 			switch tt.name {
-			case "time inclusive", "unbound":
+			case "time inclusive", "same instant across calendar dates", "one microsecond inside both bounds", "unbound":
 				filter.ActorUserID = fixture.Alpha.UserID
 				filter.ActorRole = string(user.RoleUser)
 			case "tool", "repo", "bound":
@@ -385,8 +394,14 @@ func TestListEventsDefaultsToTwenty(t *testing.T) {
 		SourceBasename:     "event-124.jsonl",
 		BindingStatus:      "bound",
 	}
-	if !reflect.DeepEqual(first, wantFirst) {
+	// PostgreSQL may return the same instant in the session time zone.
+	if !cmp.Equal(first, wantFirst) {
 		t.Fatalf("first row = %+v, want %+v", first, wantFirst)
+	}
+	later := wantFirst
+	later.ObservedEndAt = later.ObservedEndAt.Add(time.Microsecond)
+	if cmp.Equal(first, later) {
+		t.Fatal("event comparison accepted a different instant on the same day")
 	}
 }
 

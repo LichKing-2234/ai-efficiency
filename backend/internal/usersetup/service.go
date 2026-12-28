@@ -27,6 +27,8 @@ var ErrGroupNotAvailable = errors.New("access group is not open yet")
 
 var groupCredentialCreateLocks sync.Map
 
+const providerSummaryConcurrency = 2
+
 type ProviderResolver interface {
 	Resolve(ctx context.Context, providerID int) (relay.Provider, error)
 }
@@ -150,32 +152,69 @@ func (s *Service) ListProviders(ctx context.Context, req ListProvidersRequest) (
 	}
 
 	result := &ListProvidersResponse{
-		Providers: make([]ProviderSummary, 0, len(providers)),
+		Providers: make([]ProviderSummary, len(providers)),
 	}
-	for _, p := range providers {
-		rp, err := s.resolver.Resolve(ctx, p.ID)
-		if err != nil {
-			return nil, fmt.Errorf("resolve relay provider %d: %w", p.ID, err)
-		}
-		keys, err := rp.ListUserAPIKeys(ctx, int64(*u.RelayUserID))
-		if err != nil {
-			return nil, fmt.Errorf("list user api keys for provider %d: %w", p.ID, err)
-		}
-		groups, err := s.summarizeGroups(ctx, p, rp, int64(*u.RelayUserID), u.Username, u.Email, keys)
-		if err != nil {
-			return nil, fmt.Errorf("summarize provider %d groups: %w", p.ID, err)
-		}
-		result.Providers = append(result.Providers, ProviderSummary{
-			ID:           p.ID,
-			Name:         p.Name,
-			DisplayName:  p.DisplayName,
-			BaseURL:      p.BaseURL,
-			DefaultModel: p.DefaultModel,
-			IsPrimary:    p.IsPrimary,
-			Groups:       groups,
-		})
+	if len(providers) == 0 {
+		return result, nil
+	}
+
+	// Each provider still checks its allowed groups after reading its keys.
+	// Providers are independent, and indexing the results preserves display order.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	jobs := make(chan int, len(providers))
+	for index := range providers {
+		jobs <- index
+	}
+	close(jobs)
+	var workers sync.WaitGroup
+	for range min(providerSummaryConcurrency, len(providers)) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				summary, err := s.readProviderSummary(ctx, providers[index], u)
+				if err != nil {
+					cancel(err)
+					return
+				}
+				result.Providers[index] = summary
+			}
+		}()
+	}
+	workers.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+func (s *Service) readProviderSummary(ctx context.Context, provider *ent.RelayProvider, u *ent.User) (ProviderSummary, error) {
+	rp, err := s.resolver.Resolve(ctx, provider.ID)
+	if err != nil {
+		return ProviderSummary{}, fmt.Errorf("resolve relay provider %d: %w", provider.ID, err)
+	}
+	relayUserID := int64(*u.RelayUserID)
+	keys, err := rp.ListUserAPIKeys(ctx, relayUserID)
+	if err != nil {
+		return ProviderSummary{}, fmt.Errorf("list user api keys for provider %d: %w", provider.ID, err)
+	}
+	groups, err := s.summarizeGroups(ctx, provider, rp, relayUserID, u.Username, u.Email, keys)
+	if err != nil {
+		return ProviderSummary{}, fmt.Errorf("summarize provider %d groups: %w", provider.ID, err)
+	}
+	return ProviderSummary{
+		ID:           provider.ID,
+		Name:         provider.Name,
+		DisplayName:  provider.DisplayName,
+		BaseURL:      provider.BaseURL,
+		DefaultModel: provider.DefaultModel,
+		IsPrimary:    provider.IsPrimary,
+		Groups:       groups,
+	}, nil
 }
 
 func (s *Service) CreateGroupCredential(ctx context.Context, req CreateGroupCredentialRequest) (*CreateGroupCredentialResult, error) {

@@ -1,3 +1,4 @@
+import { clearBrowserSession, readBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { ElDialog, ElDrawer, ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
@@ -214,6 +215,7 @@ async function mountView(initialMappings: any[] = [], wide = false, previewPlan 
         AppLayout: { template: '<div><slot /></div>' },
         ElFormItem: { props: ['label'], template: '<label>{{ label }}<slot /></label>' },
         ElSelect: {
+          name: 'ElSelect',
           props: ['modelValue'],
           emits: ['update:modelValue', 'change'],
           template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value); $emit(\'change\', $event.target.value)"><slot /></select>',
@@ -1152,6 +1154,15 @@ describe('RelayPlanningView', () => {
 		expect(wrapper.text()).toContain('Account #11 (Account Alpha) is reused across Target Groups 101 (Group Beta), 102 (Group Gamma)')
 	})
 
+	it('separates an unknown subscription warning from a missing subscription in both locales', async () => {
+		const warning = '成员 #2 的分组 #102 订阅未知，请刷新后核对。'
+		const { wrapper } = await mountView([mappingWithWarnings([warning])])
+		expect(wrapper.text()).toContain('Subscription status for member #2 in Group #102 is unknown')
+		await setLocale('zh-CN')
+		expect(wrapper.text()).toContain(warning)
+		wrapper.unmount()
+	})
+
 	it('localizes a labeled unmanaged-member warning in both locales', async () => {
 		const warnings = ['unmanaged member 447 (alice@example.com) in target group 67 (Group Gamma)']
 
@@ -1308,6 +1319,200 @@ describe('RelayPlanningView', () => {
 		await wrapper.get('[data-testid="remove-suggested-group-1"]').trigger('click')
 		expect(wrapper.findAll('[data-testid^="suggested-group-"]')).toHaveLength(1)
 		expect(wrapper.find('[data-testid="remove-suggested-group-0"]').exists()).toBe(false)
+	})
+
+	it.each(['zh-CN', 'en-US'] as const)('counts retained members and identifies source warnings in %s', async locale => {
+		await setLocale(locale)
+		const warning = 'user is not a member of the selected source group'
+		const saved = [1, 2, 4, 5, 7]
+		const roster = { ...plan, mapping_id: 9, warnings: [warning],
+			candidates: Array.from({ length: 8 }, (_, offset) => {
+				const id = offset + 1
+				return { ...plan.candidates[0], user_id: id, username: 'member' + id, email: undefined,
+					eligible: id === 6, selected: saved.includes(id), can_retain: saved.includes(id),
+					disposition: saved.includes(id) ? 'retained' : 'available',
+					warnings: [3, 8].includes(id) ? [warning] : [] }
+			}),
+			assignments: [{ ...plan.assignments[0], target_group_id: 101, user_ids: [...saved] }] }
+		const { wrapper, relayPlanning } = await mountView([existingMapping])
+		relayPlanning.previewRelayReplan.mockResolvedValue({ data: { data: roster } })
+		await wrapper.get('[data-testid="replan-mapping-9"]').trigger('click')
+		await flushPromises()
+		expect(wrapper.get('[data-testid="plan-selected-members"]').text()).toContain('5')
+		const warnings = wrapper.get('[data-testid="plan-warnings"]').text()
+		expect(warnings).toContain('#3')
+		expect(warnings).toContain('#8')
+		expect(warnings).not.toContain('#1 ')
+		expect(warnings).toContain(locale === 'zh-CN' ? '未选' : 'Unselected')
+		wrapper.unmount()
+	})
+
+	it.each(['same name', 'different name', 'late add'])('keeps the new Replan department when adding a search result (%s)', async mode => {
+		const { wrapper, relayPlanning: api } = await mountView([existingMapping])
+		const admin = await import('@/api/adminUsers') as any
+		const target = mode === 'same name' ? existingMapping.department_name : 'Team Five'
+		admin.listAdminUserDepartmentOptions.mockResolvedValue({ data: { data: { items: [
+			{ external_id: 'child', name: target, display_path: 'Parent / ' + target },
+			{ external_id: 'root', name: 'Parent', display_path: 'Parent' },
+		] } } })
+		const held = deferredValue<unknown>()
+		const result = (department: string, ids: number[]) => ({ data: { data: {
+			...plan, mapping_id: 9, department_id: department,
+			candidates: ids.map(user_id => ({ ...plan.candidates[0], user_id, source_group_id: 0 })),
+			assignments: [{ ...plan.assignments[0], target_group_id: 101, user_ids: ids }],
+		} } })
+		api.previewRelayReplan.mockImplementation((_id: number, body: any) => {
+			if (mode === 'late add' && body.selected_user_ids?.includes(6)) return held.promise
+			return Promise.resolve(result(body.department_id ?? existingMapping.department_id, body.selected_user_ids ?? [1]))
+		})
+		api.executeRelayReplan.mockResolvedValue({ data: { data: { plan, groups: [], accounts: [], members: [] } } })
+		api.searchRelayPlanningUsers.mockResolvedValue({ data: { data: { items: [
+			{ user_id: 6, relay_user_id: 46, username: 'frank', email: 'frank@example.org', selectable: true },
+		], total: 1, page: 1, page_size: 20 } } })
+		const control = (name: string) => wrapper.get(`[data-testid="${name}"]`)
+		const click = async (name: string) => {
+			await control(name).trigger('click')
+			await flushPromises()
+		}
+		try {
+			await click('replan-mapping-9')
+			await selectPlanningDepartment(wrapper, 'child')
+			await flushPromises()
+			await control('target-user-search-0').setValue('frank')
+			await vi.waitFor(() => expect(wrapper.find('[data-testid="add-searched-user-0-6"]').exists()).toBe(true))
+			await click('add-searched-user-0-6')
+			const add = api.previewRelayReplan.mock.calls.at(-1)[1]
+			expect(add.selected_user_ids).toContain(6)
+			if (mode === 'late add') {
+				await selectPlanningDepartment(wrapper, 'root')
+				held.resolve(result('child', [1, 6]))
+				await flushPromises()
+			}
+			const expected = mode === 'late add' ? 'root' : 'child'
+			expect(control('department-select').text()).toContain(expected === 'root' ? 'Parent' : 'Parent / ' + target)
+			await click('open-execution-confirmation')
+			const review = api.previewRelayReplan.mock.calls.at(-1)[1]
+			await click('confirm-execution')
+			const execute = api.executeRelayReplan.mock.calls[0][1]
+			expect([add.department_id, review.department_id, execute.department_id]).toEqual(['child', expected, expected])
+			expect(execute.selected_user_ids).toEqual(mode === 'late add' ? [1] : [1, 6])
+		} finally {
+			wrapper.unmount()
+		}
+	})
+
+	async function mountDepartmentMerge(blocker = '') {
+		const destination = { ...existingMapping, id: 12, department_id: 'child', baseline_revision: 4, group_ids: [201], member_assignments: { '7': 201 } }
+		const { wrapper, relayPlanning: api } = await mountView([existingMapping, destination])
+		const admin = await import('@/api/adminUsers') as any
+		admin.listAdminUserDepartmentOptions.mockResolvedValue({ data: { data: { items: [
+			{ external_id: 'child', name: 'Team Five', display_path: 'Parent / Team Five' },
+		] } } })
+		const preview = { ...plan, mapping_id: 9, department_id: 'child', department_name: 'Team Five',
+			assignments: [{ ...plan.assignments[0], target_group_id: 101, user_ids: [1] }],
+			department_change: { source_department_id: 'dept-alpha', department_id: 'child', destination_id: 12,
+				destination_revision: 4, destination_group_ids: [201], destination_assignments: { '7': 201 }, blocker } }
+		api.previewRelayReplan.mockResolvedValueOnce({ data: { data: plan } }).mockResolvedValue({ data: { data: preview } })
+		return { wrapper, api, preview, destination }
+	}
+
+	it.each(['', 'drift', 'shared', 'unverified', 'busy'])('reviews the destination before merging (%s)', async blocker => {
+		const { wrapper, api } = await mountDepartmentMerge(blocker)
+		try {
+			await wrapper.get('[data-testid="replan-mapping-9"]').trigger('click')
+			await flushPromises()
+			await selectPlanningDepartment(wrapper, 'child')
+			const check = (testID: string) => {
+				const text = wrapper.get('[data-testid="' + testID + '"]').text()
+				for (const fact of ['dept-alpha', 'child', '#12', '#7 → #201', '#1 → #101']) expect(text).toContain(fact)
+			}
+			check('department-change')
+			await wrapper.get('[data-testid="open-execution-confirmation"]').trigger('click')
+			await flushPromises()
+			check('confirm-department-change')
+			const submit = wrapper.get('[data-testid="confirm-execution"]')
+			expect(submit.attributes('disabled') !== undefined).toBe(Boolean(blocker))
+			if (blocker) {
+				await submit.trigger('click')
+				expect(api.executeRelayReplan).not.toHaveBeenCalled()
+			}
+		} finally { wrapper.unmount() }
+	})
+
+	it.each(['execute', 'resume'])('retires the source review after merge via %s', async mode => {
+		const { wrapper, api, preview, destination } = await mountDepartmentMerge()
+		const merged = { ...destination, baseline_revision: 5, group_ids: [201, 101], member_assignments: { '7': 201, '1': 101 } }
+		const click = async (name: string) => {
+			await wrapper.get('[data-testid="' + name + '"]').trigger('click')
+			await flushPromises()
+		}
+		try {
+			await click('replan-mapping-9')
+			await selectPlanningDepartment(wrapper, 'child')
+			await click('open-execution-confirmation')
+			expect.soft(wrapper.text()).toContain('Source mapping members')
+			if (mode === 'resume') {
+				const active_operation = { ...interruptedOperation, affected_mapping_ids: [9, 12] }
+				api.listRelayGroupMappings.mockResolvedValueOnce({ data: { data: { items: [existingMapping, destination].map(row => ({ ...row, alignment: 'operating', active_operation })) } } })
+				api.executeRelayReplan.mockResolvedValueOnce({ data: { data: { plan: preview, mappings: [{ status: 'skipped' }] } } })
+				api.previewRelayPlanningRecovery.mockResolvedValueOnce({ data: { data: { ...recoveryPreview, operation: active_operation } } })
+				api.confirmRelayPlanningRecovery.mockResolvedValueOnce({ data: { data: { lifecycle: 'applied', merged_mapping_id: 12, merged_source_id: 9 } } })
+			} else {
+				api.executeRelayReplan.mockResolvedValueOnce({ data: { data: { plan: preview, mapping: merged, members: [], groups: [] } } })
+			}
+			api.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [merged] } } })
+			await click('confirm-execution')
+			if (mode === 'resume') {
+				await click('resume-operation-12')
+				await click('confirm-recovery')
+			}
+			expect(wrapper.find('[data-testid="replan-mapping-9"]').exists()).toBe(false)
+			expect(wrapper.find('[data-testid="open-execution-confirmation"]').exists()).toBe(false)
+			expect(wrapper.get('[data-testid="merged-mapping"]').text()).toContain('#12')
+			api.previewRelayReplan.mockResolvedValueOnce(treePlanResponse(merged))
+			await click('replan-mapping-12')
+			expect(api.previewRelayReplan.mock.calls.at(-1)[0]).toBe(12)
+			expect(api.executeRelayReplan).toHaveBeenCalledTimes(1)
+		} finally { wrapper.unmount() }
+	})
+
+	it.each(['group', 'drift', 'unverified', 'key'])('closes stale recovery confirmation on retained destination %s', async reason => {
+		const row = { ...existingMapping, alignment: 'operating', active_operation: interruptedOperation }
+		const { wrapper, relayPlanning: api } = await mountView([row])
+		api.confirmRelayPlanningRecovery.mockRejectedValueOnce({ response: { status: 422, data: { details: {
+			error_code: 'merge_relationship_changed', mapping_id: 12, group_id: 201, member_id: 7, reason,
+		} } } })
+		try {
+			await wrapper.get('[data-testid="resume-operation-9"]').trigger('click')
+			await flushPromises()
+			const submit = wrapper.get('[data-testid="confirm-recovery"]')
+			await submit.trigger('click')
+			await flushPromises()
+			const detail = wrapper.get('[data-testid="recovery-error"]').text()
+			for (const fact of ['#12', '#201', '#7', 'Merge paused']) expect(detail).toContain(fact)
+			if (reason === 'key') expect(detail).toContain('API Key')
+			const currentSubmit = wrapper.get('[data-testid="confirm-recovery"]')
+			expect(currentSubmit.attributes('disabled')).toBeDefined()
+			await currentSubmit.trigger('click')
+			expect(api.confirmRelayPlanningRecovery).toHaveBeenCalledTimes(1)
+		} finally { wrapper.unmount() }
+	})
+
+	it('keeps a failed department preview from submitting the previous ID', async () => {
+		const { wrapper, relayPlanning: api } = await mountView([existingMapping])
+		const admin = await import('@/api/adminUsers') as any
+		admin.listAdminUserDepartmentOptions.mockResolvedValue({ data: { data: { items: [
+			{ external_id: 'child', name: 'Team Five', display_path: 'Parent / Team Five' },
+		] } } })
+		api.previewRelayReplan.mockResolvedValueOnce({ data: { data: plan } }).mockRejectedValueOnce(new Error('offline'))
+		try {
+			await wrapper.get('[data-testid="replan-mapping-9"]').trigger('click')
+			await flushPromises()
+			await selectPlanningDepartment(wrapper, 'child')
+			expect(wrapper.get('[data-testid="open-execution-confirmation"]').attributes('disabled')).toBeDefined()
+			expect(wrapper.get('[data-testid="department-preview-error"]').text()).toContain('child')
+			expect(api.executeRelayReplan).not.toHaveBeenCalled()
+		} finally { wrapper.unmount() }
 	})
 
 	it('keeps Replan active and previews the new department when its binding changes', async () => {
@@ -1982,6 +2187,168 @@ describe('RelayPlanningView', () => {
 		}
 	})
 
+	const pollingPeer = { ...treeMapping(10, 'Other'), alignment: 'operating', active_operation: { ...interruptedOperation, id: 88, lifecycle: 'applying' } }
+
+	async function pollMappings(api: any, current: unknown) {
+		api.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: current ? [current, pollingPeer] : [pollingPeer] } } })
+		await vi.advanceTimersByTimeAsync(5100)
+		await flushPromises()
+	}
+
+	it.each([
+		['shared', { shared_member_ids: [1] }],
+		['drifted', { alignment: 'drifted' }],
+		['operating', { alignment: 'operating' }],
+		['unknown', { alignment: 'unknown' }],
+		['revised', { baseline_revision: 2 }],
+		['removed', null],
+		['unchanged', {}],
+	] as const)('poll while editing Rebind: %s', async (name, change) => {
+		vi.useFakeTimers()
+		const original = { ...existingMapping, alignment: 'aligned', baseline_revision: 1 }
+		const { wrapper, relayPlanning } = await mountView([original, pollingPeer])
+		try {
+			const adminUsers = await import('@/api/adminUsers') as any
+			adminUsers.listAdminUserDepartmentOptions.mockResolvedValue({ data: { data: { items: [
+				{ external_id: 'dept-beta', name: 'Beta', display_path: 'Beta' },
+			] } } })
+			await wrapper.get('[data-testid="rebind-mapping-9"]').trigger('click')
+			await flushPromises()
+			const picker = wrapper.get('[data-testid="rebind-department-select"]')
+			await picker.get('[data-testid="admin-department-picker-trigger"]').trigger('click')
+			await flushPromises()
+			await picker.get('[data-testid="admin-department-picker-option-dept-beta"]').trigger('click')
+			await pollMappings(relayPlanning, change && { ...original, ...change })
+			expect(relayPlanning.listRelayGroupMappings).toHaveBeenCalledTimes(2)
+			const submit = () => wrapper.get('[data-testid="confirm-rebind"]')
+			relayPlanning.rebindRelayGroupMapping.mockResolvedValue({ data: { data: original } })
+			if (name !== 'unchanged') {
+				await submit().trigger('click')
+				expect(relayPlanning.rebindRelayGroupMapping).not.toHaveBeenCalled()
+				expect(submit().attributes('disabled')).toBeDefined()
+				expect(wrapper.get('[data-testid="rebind-unavailable"]').text()).toBeTruthy()
+				await pollMappings(relayPlanning, original)
+			}
+			expect(submit().attributes('disabled')).toBeUndefined()
+			await submit().trigger('click')
+			await flushPromises()
+			expect(relayPlanning.rebindRelayGroupMapping).toHaveBeenCalledTimes(1)
+			expect(relayPlanning.rebindRelayGroupMapping).toHaveBeenCalledWith(9, expect.objectContaining({ department_id: 'dept-beta' }))
+		} finally {
+			wrapper.unmount()
+			vi.useRealTimers()
+		}
+	})
+
+	it.each(['adopt', 'renew', 'resume', 'replan', 'repair'])('poll while confirming %s rejects an operation owned elsewhere', async action => {
+		vi.useFakeTimers()
+		window.history.replaceState({}, '', action === 'repair' ? '/?view=tree' : '/?view=list')
+		const fixture = repairFixture()
+		const current = action === 'repair' ? fixture.mapping : action === 'resume'
+			? { ...existingMapping, alignment: 'operating', active_operation: interruptedOperation }
+			: { ...existingMapping, account_management_initialized: false, alignment: 'aligned' }
+		const { wrapper, relayPlanning } = await mountView([current, pollingPeer])
+		try {
+			const click = async (id: string) => {
+				await wrapper.get(`[data-testid="${id}"]`).trigger('click')
+				await flushPromises()
+			}
+			let confirm = ''
+			switch (action) {
+				case 'adopt':
+					await click('manage-accounts-9')
+					confirm = 'adopt-current-accounts-9'
+					break
+				case 'renew':
+					await click('renew-mapping-9')
+					confirm = 'confirm-renewal'
+					break
+				case 'resume':
+					await click('resume-operation-9')
+					confirm = 'confirm-recovery'
+					break
+				case 'replan':
+					relayPlanning.previewRelayReplan.mockResolvedValue(treePlanResponse(existingMapping))
+					await click('replan-mapping-9')
+					await click('open-execution-confirmation')
+					confirm = 'confirm-execution'
+					break
+				case 'repair':
+					relayPlanning.previewRelayMappingRepair.mockResolvedValue({ data: { data: fixture.preview } })
+					await treeButton(wrapper, /^修复$/).trigger('click')
+					await flushPromises()
+					await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+					await treeButton(wrapper, /^开始修复$/).trigger('click')
+					await flushPromises()
+					break
+			}
+			const button = () => confirm ? wrapper.find(`[data-testid="${confirm}"]`) : wrapper.findAll('button').find(item => item.text() === '确认修复')
+			expect(button()?.exists()).toBe(true)
+			expect(button()?.attributes('disabled')).toBeUndefined()
+			await pollMappings(relayPlanning, { ...current, alignment: 'operating', active_operation: { ...pollingPeer.active_operation, id: 99 } })
+			const after = button()
+			if (after?.exists()) await after.trigger('click')
+			for (const write of ['adoptCurrentRelayAccounts', 'executeRelayMappingRenewal', 'confirmRelayPlanningRecovery', 'executeRelayReplan', 'executeRelayMappingRepair']) {
+				expect(relayPlanning[write], write).not.toHaveBeenCalled()
+			}
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+			vi.useRealTimers()
+		}
+	})
+
+	it.each(['renew', 'repair'])('poll while confirming %s does not submit newly shared members', async (action) => {
+		vi.useFakeTimers()
+		const repair = action === 'repair'
+		window.history.replaceState({}, '', repair ? '/?view=tree' : '/?view=list')
+		const fixture = repairFixture()
+		const current = repair ? fixture.mapping : renewalMapping
+		const { wrapper, relayPlanning } = await mountView([current, pollingPeer])
+		try {
+			if (repair) {
+				relayPlanning.previewRelayMappingRepair.mockResolvedValue({ data: { data: fixture.preview } })
+				await treeButton(wrapper, /^修复$/).trigger('click')
+				await flushPromises()
+				await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+				await treeButton(wrapper, /^开始修复$/).trigger('click')
+			} else {
+				await wrapper.get('[data-testid="renew-mapping-9"]').trigger('click')
+			}
+			await flushPromises()
+			const button = () => repair ? treeButton(wrapper, /^确认修复$/) : wrapper.get('[data-testid="confirm-renewal"]')
+			expect(button().attributes('disabled')).toBeUndefined()
+			await pollMappings(relayPlanning, { ...current, shared_member_ids: [repair ? 133 : 1] })
+			await button().trigger('click')
+			expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
+			expect(relayPlanning.executeRelayMappingRenewal).not.toHaveBeenCalled()
+			expect(button().attributes('disabled')).toBeDefined()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+			vi.useRealTimers()
+		}
+	})
+
+	it('blocks list confirmation when Relay cannot prove a pool is empty', async () => {
+		const { wrapper, relayPlanning } = await mountView([existingMapping])
+		const response = treePlanResponse(existingMapping)
+		const reason = '无法核实分组 #101 的全部订阅。'
+		relayPlanning.previewRelayReplan.mockResolvedValueOnce(response).mockResolvedValueOnce({
+			data: { data: { ...response.data.data, account_pool_blockers: [{ index: 0, target_group_id: 101, member_count: 0, reason }] } },
+		})
+		await wrapper.get('[data-testid="replan-mapping-9"]').trigger('click')
+		await flushPromises()
+		await wrapper.get('[data-testid="open-execution-confirmation"]').trigger('click')
+		await flushPromises()
+		const submit = wrapper.get('[data-testid="confirm-execution"]')
+		await submit.trigger('click')
+		expect(relayPlanning.executeRelayReplan).not.toHaveBeenCalled()
+		expect(submit.attributes('disabled')).toBeDefined()
+		expect(wrapper.text()).toContain(reason)
+		wrapper.unmount()
+	})
+
 	it('polls mappings until a durable Relationship Operation settles', async () => {
 		vi.useFakeTimers()
 		try {
@@ -2568,6 +2935,34 @@ describe('RelayPlanningView', () => {
 		expect((wrapper.get('[data-testid="candidate-target-2"]').element as HTMLSelectElement).value).toBe('')
 	})
 
+	it('retains Rebind inputs after a rejected update and reloads only after explicit retry', async () => {
+		const mapping = { ...existingMapping, group_ids: [101, 102] }
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		const error = vi.spyOn(ElMessage, 'error').mockImplementation(() => undefined as any)
+		const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as any)
+		relayPlanning.rebindRelayGroupMapping.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Group #102 still has members' } } })
+			.mockResolvedValueOnce({ data: { data: mapping } })
+		await wrapper.get('[data-testid="rebind-mapping-9"]').trigger('click')
+		const targets = () => wrapper.findAllComponents({ name: 'ElSelect' }).find(item => item.attributes('data-testid') === 'rebind-targets-select')!
+		targets().vm.$emit('update:modelValue', [101])
+		await flushPromises()
+		const submit = () => wrapper.get('[data-testid="confirm-rebind"]')
+		await submit().trigger('click')
+		await flushPromises()
+		expect(error).toHaveBeenCalledWith('Group #102 still has members')
+		expect(success).not.toHaveBeenCalled()
+		expect(relayPlanning.rebindRelayGroupMapping).toHaveBeenCalledWith(9, expect.objectContaining({ group_ids: [101] }))
+		expect(targets().props('modelValue')).toEqual([101])
+		targets().vm.$emit('update:modelValue', [102, 101])
+		await flushPromises()
+		await submit().trigger('click')
+		await flushPromises()
+		expect(relayPlanning.rebindRelayGroupMapping).toHaveBeenLastCalledWith(9, expect.objectContaining({ group_ids: [102, 101] }))
+		expect(success).toHaveBeenCalledTimes(1)
+		expect(wrapper.findAllComponents(ElDrawer).some(item => item.props('modelValue'))).toBe(false)
+		wrapper.unmount()
+	})
+
 	it('opens one centered Rebind form and locks the final submission', async () => {
 		const mapping = {
 			id: 9,
@@ -2617,6 +3012,108 @@ describe('RelayPlanningView', () => {
 
 		resolveRebind({ data: { data: mapping } })
 		await flushPromises()
+	})
+
+	it.each([
+		['resume', 'leave'], ['resume', 'replace'], ['restore', 'replace'],
+		['resume', 'rotate'], ['rebind', 'leave'], ['rebind', 'replace'],
+		['rebind', 'error'], ['rebind', 'rotate'], ['replan', 'replace'],
+		['repair', 'replace'], ['repair', 'leave'], ['repair', 'rotate'],
+		['repair', 'stale'], ['resume', 'timeout'], ['renewal', 'timeout'],
+	])('scopes %s receipt effects to the submitting page (%s)', async (action, change) => {
+		const renewal = action === 'resume' || action === 'restore'
+		const repair = action === 'repair'
+		const fixture = repairFixture()
+		window.history.replaceState({}, '', repair ? '/?view=tree' : '/?view=list')
+		replaceBrowserSession({ accessToken: 'fixture-a', refreshToken: null })
+		const row = renewal ? { ...existingMapping, alignment: 'operating', active_operation: interruptedOperation }
+			: repair ? fixture.mapping : action === 'renewal' ? renewalMapping : existingMapping
+		const { wrapper, relayPlanning: api } = await mountView([row])
+		const receipt = deferredValue<any>()
+		const click = async (id: string) => {
+			await wrapper.get('[data-testid="' + id + '"]').trigger('click')
+			await flushPromises()
+		}
+		const call = renewal ? api.confirmRelayPlanningRecovery : repair ? api.executeRelayMappingRepair
+			: action === 'replan' ? api.executeRelayReplan : action === 'renewal' ? api.executeRelayMappingRenewal : api.rebindRelayGroupMapping
+		call.mockReturnValueOnce(receipt.promise)
+		try {
+			if (renewal) {
+				await click(action + '-operation-9')
+				await click('confirm-recovery')
+			} else if (action === 'renewal') {
+				await click('renew-mapping-9')
+				await click('confirm-renewal')
+			} else if (repair) {
+				api.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: fixture.preview } })
+				await treeButton(wrapper, /^修复$/).trigger('click')
+				await flushPromises()
+				await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+				await treeButton(wrapper, /^开始修复$/).trigger('click')
+				await treeButton(wrapper, /^确认修复$/).trigger('click')
+				await flushPromises()
+			} else if (action === 'replan') {
+				api.previewRelayReplan.mockResolvedValue(treePlanResponse(existingMapping))
+				await click('replan-mapping-9')
+				await click('open-execution-confirmation')
+				await click('confirm-execution')
+			} else {
+				await click('rebind-mapping-9')
+				await click('confirm-rebind')
+			}
+			expect(call).toHaveBeenCalledTimes(1)
+			if (change === 'leave' || change === 'error') wrapper.unmount()
+			else if (change === 'rotate') rotateBrowserSession(readBrowserSession().generation, { accessToken: 'rotated-a', refreshToken: null })
+			else localStorage.setItem('token', 'fixture-b')
+			const notices = ['success', 'error', 'warning', 'info'].map(kind =>
+				vi.spyOn(ElMessage, kind as 'success').mockImplementation(() => undefined as any))
+			const prior = api.listRelayGroupMappings.mock.calls.length
+			if (change === 'stale') receipt.reject(Object.assign(new Error(), { response: { status: 409, data: { details: { error_code: 'stale_relay_repair' } } } }))
+			else if (change === 'timeout') receipt.reject(new Error('timeout of 3000ms exceeded'))
+			else if (change === 'error') receipt.reject(new Error('stale rejection'))
+			else receipt.resolve({ data: { data: repair ? { mapping_id: fixture.mapping.id, applied: 1 } : { lifecycle: 'applied', plan, groups: [], members: [], accounts: [] } } })
+			await flushPromises()
+			expect(call).toHaveBeenCalledTimes(1)
+			if (change === 'stale') expect(api.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
+			if (action === 'renewal') expect(api.previewRelayMappingRenewal).toHaveBeenCalledTimes(1)
+			if (change === 'rotate') expect(notices[0]).toHaveBeenCalledTimes(1)
+			else {
+				for (const notice of notices) expect.soft(notice).not.toHaveBeenCalled()
+				expect(api.listRelayGroupMappings.mock.calls).toHaveLength(prior)
+			}
+		} finally {
+			if (change !== 'leave' && change !== 'error') wrapper.unmount()
+			clearBrowserSession()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it.each([['list', 'en-US'], ['tree', 'en-US'], ['list', 'zh-CN'], ['tree', 'zh-CN']] as const)('prevents %s recovery of a residual inactive subscription until a fresh review (%s)', async (view, language) => {
+		await setLocale(language)
+		window.history.replaceState({}, '', '/?view=' + view)
+		const row = { ...existingMapping, alignment: 'operating', active_operation: interruptedOperation }
+		const { wrapper, relayPlanning: api } = await mountView([row])
+		const open = async () => {
+			await wrapper.get('[data-testid="' + (view === 'tree' ? 'tree-recovery-9' : 'resume-operation-9') + '"]').trigger('click')
+			await flushPromises()
+		}
+		try {
+			api.previewRelayPlanningRecovery.mockRejectedValueOnce({ response: { status: 422, data: { details: {
+				error_code: 'merge_relationship_changed', reason: 'residual_subscription', mapping_id: 9, member_id: 5, group_id: 102,
+			} } } })
+			await open()
+			const error = wrapper.get('[data-testid="recovery-error"]').text()
+			for (const fragment of ['#5', '#102', language === 'zh-CN' ? '原目标订阅仍存在' : 'subscription still exists']) expect.soft(error).toContain(fragment)
+			expect(wrapper.get('[data-testid="confirm-recovery"]').attributes('disabled')).toBeDefined()
+			expect(api.confirmRelayPlanningRecovery).not.toHaveBeenCalled()
+			await wrapper.get('[data-testid="recovery-dialog"]').findAll('button').find(button => button.text() === (language === 'zh-CN' ? '取消' : 'Cancel'))!.trigger('click')
+			await flushPromises()
+			await open()
+			expect(wrapper.get('[data-testid="confirm-recovery"]').attributes('disabled')).toBeUndefined()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
 	})
 
 	it('reviews and confirms explicit durable recovery commands on the mobile mapping card', async () => {
@@ -2877,6 +3374,61 @@ describe('RelayPlanningView', () => {
 		}
 	})
 
+	it.each(['source locked', 'second source locked', 'source gone', 'source revised', 'target locked', 'unrelated', 'copy'])('poll after transfer review: %s', async change => {
+		vi.useFakeTimers()
+		window.history.replaceState({}, '', '/?view=tree')
+		const a = treeMapping(9, 'Alpha')
+		const b = treeMapping(10, 'Beta')
+		const second = { ...treeMapping(12, 'Second'), member_assignments: { '2': 104 } }
+		const peer = { ...pollingPeer, id: 11, department_id: 'dept-other', group_ids: [103] }
+		const api = await import('@/api/relayPlanning') as any
+		api.previewRelayReplan.mockImplementation((id: number, request: { assignments?: RelayPlanningAssignment[] }) =>
+			Promise.resolve(treePlanResponse(id === a.id ? a : b, request.assignments)))
+		const { wrapper } = await mountView([a, b, peer, second])
+		try {
+			await wrapper.get('[data-testid="tree-group-head-9-0"]').trigger('click')
+			await flushPromises()
+			if (change === 'copy') await treeButton(wrapper, /^复制$/).trigger('click')
+			await wrapper.get('[data-testid="tree-member-1"]').trigger('dragstart', { dataTransfer: { setData: () => {}, effectAllowed: 'move' } })
+			await wrapper.get('[data-testid="tree-group-10-0"]').trigger('drop', { dataTransfer: { getData: () => 'user:1' } })
+			await flushPromises()
+			if (change === 'second source locked') {
+				wrapper.getComponent({ name: 'RelayTreeWorkbench' }).vm.$emit('transfer-member', {
+					mode: 'move', userID: 2, userName: 'bob', sourceMappingID: 12, sourceMappingName: 'Second',
+					sourceGroupIndex: 0, sourceGroupName: 'Group Delta', targetMappingID: 10, targetMappingName: 'Beta',
+					targetGroupID: 102, targetGroupIndex: 0, targetGroupName: 'Group Beta',
+				})
+				await flushPromises()
+			}
+			await treeButton(wrapper, /^应用改动/).trigger('click')
+			await flushPromises()
+			const submit = () => wrapper.get('[data-testid="confirm-tree-execution"]')
+			expect(submit().attributes('disabled')).toBeUndefined()
+			const locked = { alignment: 'operating', active_operation: peer.active_operation }
+			const items = [
+				...(change === 'source gone' ? [] : [{ ...a, ...(change === 'source revised' ? { baseline_revision: 2 }
+					: change === 'source locked' || change === 'copy' ? locked : {}) }]),
+				{ ...b, ...(change === 'target locked' ? locked : {}) }, peer,
+				{ ...second, ...(change === 'second source locked' ? locked : {}) },
+			]
+			api.listRelayGroupMappings.mockResolvedValue({ data: { data: { items } } })
+			await vi.advanceTimersByTimeAsync(5100)
+			await flushPromises()
+			if (change === 'unrelated' || change === 'copy') {
+				expect(submit().attributes('disabled')).toBeUndefined()
+			} else {
+				await submit().trigger('click')
+				expect(api.executeRelayReplan).not.toHaveBeenCalled()
+				expect(submit().attributes('disabled')).toBeDefined()
+				expect(wrapper.get('[data-testid="diff-details-blocker"]').text()).toContain('返回调整')
+			}
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+			vi.useRealTimers()
+		}
+	})
+
 	it.each(['switching to a prefetched mapping', 'leaving the page', 'target effects change'])('rechecks effects during a confirmed cross-mapping batch (%s)', async (action) => {
 		window.history.replaceState({}, '', '/?view=tree&safe=0')
 		const [a, b] = [treeMapping(9, 'Department Alpha'), treeMapping(10, 'Department Beta')]
@@ -3065,6 +3617,7 @@ describe('RelayPlanningView', () => {
 			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]')
 			expect(dialog.text()).toContain(reason)
 			expect(dialog.text()).not.toContain('请勾选')
+			expect(dialog.find('input[type="checkbox"]').exists()).toBe(false)
 			expect(dialog.text()).not.toContain('开始修复')
 			await treeButton(dialog, /^关闭$/).trigger('click')
 			expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
@@ -3183,6 +3736,34 @@ describe('RelayPlanningView', () => {
 			wrapper.unmount()
 		}
 		window.history.replaceState({}, '', '/')
+	})
+
+	it('removes selection guidance when stale repair becomes protected only', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, item, preview } = repairFixture()
+		const { wrapper, relayPlanning } = await mountView([mapping])
+		try {
+			const blocked = { ...item, id: 'blocked', user_id: 15, action: 'blocked', reason: '无法核实成员身份' }
+			relayPlanning.previewRelayMappingRepair
+				.mockResolvedValueOnce({ data: { data: { ...preview, items: [item, blocked] } } })
+				.mockResolvedValueOnce({ data: { data: { ...preview, relationship_fingerprint: 'observed-v2', items: [blocked] } } })
+			relayPlanning.executeRelayMappingRepair.mockRejectedValueOnce({ response: { status: 409, data: { details: { error_code: 'stale_relay_repair' } } } })
+			await treeButton(wrapper, /^修复$/).trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+			await treeButton(wrapper, /^开始修复$/).trigger('click')
+			await treeButton(wrapper, /^确认修复$/).trigger('click')
+			await flushPromises()
+			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]')
+			expect(dialog.text()).toContain('未执行修复')
+			expect(dialog.text()).toContain(blocked.reason)
+			expect(dialog.text()).not.toMatch(/重新选择|请勾选|已选|开始修复|确认修复/)
+			expect(dialog.find('input').exists()).toBe(false)
+			expect(relayPlanning.executeRelayMappingRepair).toHaveBeenCalledTimes(1)
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
 	})
 
 	it('reviews only selected repairs, explains blocked items and clears choices after a stale preview', async () => {
@@ -3337,6 +3918,7 @@ describe('RelayPlanningView', () => {
 	})
 
 	it('explains non-subscription drift without duplicating stale subscription warnings', async () => {
+		await setLocale('zh-CN')
 		window.history.replaceState({}, '', '/?view=tree')
 		const { mapping, preview } = repairFixture()
 		const alignment_differences = [
@@ -3353,6 +3935,7 @@ describe('RelayPlanningView', () => {
 			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]').text()
 			expect(dialog).toContain('1683921')
 			expect(dialog).toContain('组织架构')
+			expect(dialog).toContain('重新规划')
 			expect(dialog).toContain('Template')
 			expect(dialog).toContain('账号绑定')
 			expect(dialog).not.toContain('stale@example.com')
@@ -4249,6 +4832,56 @@ describe('RelayPlanningView', () => {
 		await flushPromises()
 		expect(wrapper.get('[data-testid="tree-group-9-0"]').find('[data-testid="tree-member-1"]').exists()).toBe(false)
 		window.history.replaceState({}, '', '/')
+	})
+
+	it.each(['toggle', 'cancel', 'department'])('reviews only the selected wizard migration source after %s', async action => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { wrapper, relayPlanning } = await mountView()
+		const control = (name: string) => wrapper.get(`[data-testid="${name}"]`)
+		const click = async (name: string) => { await control(name).trigger('click'); await flushPromises() }
+		try {
+			await click('tree-new-plan')
+			await click('admin-department-picker-trigger')
+			await click('admin-department-picker-option-dept-alpha')
+			await control('wizard-template-group-select').setValue('42')
+			await click('wizard-source-migration')
+			expect(wrapper.find('[data-testid="wizard-source-group-select"]').exists()).toBe(true)
+			expect(control('wizard-preview').attributes('disabled')).toBeDefined()
+			await click('wizard-preview')
+			expect(relayPlanning.previewRelayPlan).not.toHaveBeenCalled()
+			await control('wizard-source-group-select').setValue('42')
+			expect(control('wizard-preview').attributes('disabled')).toBeUndefined()
+			const pending = deferredValue<unknown>()
+			relayPlanning.previewRelayPlan.mockImplementationOnce(() => pending.promise)
+			await click('wizard-preview')
+			expect(relayPlanning.previewRelayPlan.mock.calls[0][0]).toMatchObject({ source_group_id: 42, department_id: 'dept-alpha' })
+			if (action === 'cancel') {
+				await treeButton(control('create-plan-dialog'), /^取消$/).trigger('click')
+				await flushPromises()
+				await click('tree-new-plan')
+			} else if (action === 'department') {
+				const users = await import('@/api/adminUsers') as any
+				users.listAdminUserDepartmentOptions.mockResolvedValue({ data: { data: { items: [{ external_id: 'dept-beta', name: 'Beta', display_path: 'Beta' }] } } })
+				await click('admin-department-picker-trigger')
+				await click('admin-department-picker-option-dept-beta')
+				expect(control('wizard-preview').attributes('disabled')).toBeDefined()
+			} else {
+				await click('wizard-source-department')
+			}
+			pending.resolve({ data: { data: plan } })
+			await flushPromises()
+			expect(wrapper.find('[data-testid="wizard-confirm"]').exists()).toBe(false)
+			if (action === 'department') await click('wizard-source-department')
+			expect(wrapper.find('[data-testid="wizard-source-group-select"]').exists()).toBe(false)
+			if (action !== 'cancel') {
+				await click('wizard-preview')
+				expect(relayPlanning.previewRelayPlan.mock.calls[1][0]).toMatchObject({ source_group_id: 0 })
+			}
+			expect(relayPlanning.executeRelayPlan).not.toHaveBeenCalled()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
 	})
 
 	it.each([false, true])('opens a new plan without borrowing another mapping in the inspector (existing: %s)', async hasOther => {

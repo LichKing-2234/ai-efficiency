@@ -20,6 +20,7 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
   const tokenValue = ref<string | null>(readBrowserSession().accessToken)
   let currentUserRequest: CurrentUserRequest | null = null
+  let latestProfileRead: Promise<User | null> | null = null
   let identityCurrent = captureSessionOwner()
   let loginAttempt = 0
 
@@ -29,6 +30,7 @@ export const useAuthStore = defineStore('auth', () => {
       identityCurrent = captureSessionOwner()
       user.value = null
       currentUserRequest = null
+      latestProfileRead = null
       resetSessionResources()
     }
   })
@@ -111,6 +113,7 @@ export const useAuthStore = defineStore('auth', () => {
     tokenValue.value = readBrowserSession().accessToken
     user.value = null
     currentUserRequest = null
+    latestProfileRead = null
     resetSessionResources()
   }
 
@@ -168,6 +171,7 @@ export const useAuthStore = defineStore('auth', () => {
     })()
     request = { promise }
     currentUserRequest = request
+    latestProfileRead = promise
     return promise
   }
 
@@ -182,6 +186,13 @@ export const useAuthStore = defineStore('auth', () => {
     return fetchMe()
   }
 
+  // A protected view can observe the router's initial attempt even if it
+  // finished before the view mounted. An explicit retry uses ensureUser.
+  function waitForProfile(): Promise<User | null> {
+    syncIdentity()
+    return latestProfileRead ?? ensureUser()
+  }
+
   function logout() {
     localStorage.setItem('oidc_logout_requested', '1')
     // Logging out must also drop any impersonated session link so the next
@@ -191,7 +202,7 @@ export const useAuthStore = defineStore('auth', () => {
     clearBrowserSession()
   }
 
-  return { user, token, isAuthenticated, isAdmin, login, devLogin, completeOIDC, logout, fetchMe, ensureUser }
+  return { user, token, isAuthenticated, isAdmin, login, devLogin, completeOIDC, logout, fetchMe, ensureUser, waitForProfile }
 })
 
 type CurrentUserRequest = {

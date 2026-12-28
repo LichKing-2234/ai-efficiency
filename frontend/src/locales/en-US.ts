@@ -308,6 +308,7 @@ const enUS = {
   'workItems.offboardingHelp': 'Handle directory users missing from the current company snapshot.',
   'workItems.empty': 'No pending work items.',
   'workItems.loadFailed': 'Failed to load pending work counts.',
+  'workItems.profileLoadFailed': 'Could not load your profile to confirm which work items you can view.',
   'usageDashboard.today': 'Today',
   'usageDashboard.sevenDays': '7 Days',
   'usageDashboard.thirtyDays': '30 Days',

@@ -168,6 +168,9 @@ func (s *Service) PreviewRecovery(ctx context.Context, operationID int, directio
 	if err != nil {
 		return nil, err
 	}
+	if _, err := s.checkRecoveryDepartment(ctx, operation, direction, steps); err != nil {
+		return nil, err
+	}
 	preview := &RecoveryPreview{Operation: *summary, Direction: direction, BaselineRevisions: map[string]int64{}, ResumeOnly: !containsString(operation.SupportedDirections, string(RecoveryRestore)), ObservedFacts: []map[string]any{}}
 	if _, repair := operation.TargetSnapshot["repair_items"]; repair {
 		var plan Plan
@@ -205,6 +208,9 @@ func (s *Service) PreviewRecovery(ctx context.Context, operationID int, directio
 		}
 		preview.RelationshipFingerprint = jsonFingerprint(preview)
 		return preview, nil
+	}
+	if err := recoverEmptyPoolStatus(ctx, provider, operation, steps, direction, true); err != nil {
+		return nil, err
 	}
 	facts, err := observeRecoveryFacts(ctx, provider, operation.Platform, steps)
 	if err != nil {

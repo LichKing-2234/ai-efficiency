@@ -90,7 +90,7 @@ func (c *Cache) groupsKey(providerID int) string {
 
 func (c *Cache) relationshipsKey(providerID int) string {
 	return c.key("relationships", providerFactsCacheDimensions{
-		SchemaVersion: relayPlanningCacheSchemaVersion,
+		SchemaVersion: 2, // v1 collapsed omitted and null collections into empty arrays.
 		Kind:          "relationships",
 		ProviderID:    providerID,
 	})

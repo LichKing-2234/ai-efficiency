@@ -155,6 +155,36 @@ describe('AdminRelayAccountsView', () => {
     vi.resetAllMocks()
   })
 
+  it('P15 distinguishes an unavailable list, retry and a successful empty response', async () => {
+    const { wrapper, relayPlanning } = await mountView()
+    const first = deferredResponse()
+    relayPlanning.listRelayAccountConfigurations.mockReturnValueOnce(first.promise)
+    await wrapper.get('[data-testid="platform-select"]').setValue('openai')
+    const empty = 'No accounts found for this platform'
+    expect.soft(wrapper.text()).not.toContain(empty)
+    first.reject(new Error('503'))
+    await flushPromises()
+    expect(wrapper.find('.el-alert--error').exists()).toBe(true)
+    expect.soft(wrapper.text()).not.toContain(empty)
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.el-alert--error').exists()).toBe(false)
+    await wrapper.get('[data-testid="set-baseline-11"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="select-target-12"] input').setValue(true)
+    await wrapper.get('[data-testid="open-apply-dialog"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="confirm-target-list"]').text()).toContain('Account Beta')
+    await wrapper.get('[data-testid="apply-dialog"] .el-dialog__footer button').trigger('click')
+    expect(wrapper.getComponent(ElDialog).props('modelValue')).toBe(false)
+    expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    relayPlanning.listRelayAccountConfigurations.mockResolvedValueOnce({ data: { data: { items: [], total: 0 } } })
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(empty)
+    wrapper.unmount()
+  })
+
   it('loads accounts for the chosen platform without a baseline first', async () => {
     const { wrapper, relayPlanning } = await mountView()
 

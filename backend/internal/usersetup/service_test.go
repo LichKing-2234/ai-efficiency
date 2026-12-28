@@ -204,6 +204,122 @@ func (f *fakeRelayProvider) GetUserUsageDashboard(ctx context.Context, login, pa
 	return nil, errors.New("not implemented")
 }
 
+func TestListProvidersOverlapsIndependentProvidersAndKeepsPrimaryFirst(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	secondary := client.RelayProvider.Create().
+		SetName("secondary").SetDisplayName("Secondary").SetBaseURL("https://secondary.example.org").
+		SetAdminAPIKey("test-admin-key").SetEnabled(true).SaveX(ctx)
+	primary := client.RelayProvider.Create().
+		SetName("primary").SetDisplayName("Primary").SetBaseURL("https://primary.example.org").
+		SetAdminAPIKey("test-admin-key").SetEnabled(true).SetIsPrimary(true).SaveX(ctx)
+	actor := client.User.Create().SetUsername("alice").SetEmail("alice@example.org").
+		SetAuthSource(user.AuthSourceRelaySSO).SetRelayUserID(17).SaveX(ctx)
+	secondaryStarted := make(chan struct{})
+	primaryRelay := &fakeRelayProvider{
+		listUserAPIKeysFn: func(ctx context.Context, _ int64) ([]relay.APIKey, error) {
+			select {
+			case <-secondaryStarted:
+				return nil, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		listAllowedGroupsForUserFn: func(context.Context, int64) ([]relay.Group, error) {
+			return []relay.Group{{ID: 42, Name: "Group Alpha", Platform: "openai"}}, nil
+		},
+	}
+	secondaryRelay := &fakeRelayProvider{
+		listUserAPIKeysFn: func(context.Context, int64) ([]relay.APIKey, error) {
+			close(secondaryStarted)
+			return nil, nil
+		},
+		listAllowedGroupsForUserFn: func(context.Context, int64) ([]relay.Group, error) {
+			return []relay.Group{{ID: 43, Name: "Group Beta", Platform: "anthropic"}}, nil
+		},
+	}
+	svc := usersetup.NewService(client, usersetup.ProviderResolverFunc(func(_ context.Context, id int) (relay.Provider, error) {
+		switch id {
+		case primary.ID:
+			return primaryRelay, nil
+		case secondary.ID:
+			return secondaryRelay, nil
+		default:
+			return nil, fmt.Errorf("unexpected provider %d", id)
+		}
+	}))
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	result, err := svc.ListProviders(ctx, usersetup.ListProvidersRequest{UserID: actor.ID})
+	if err != nil {
+		t.Fatalf("ListProviders() unexpected error: %v", err)
+	}
+	if len(result.Providers) != 2 || result.Providers[0].ID != primary.ID || result.Providers[1].ID != secondary.ID {
+		t.Fatalf("expected primary and secondary result order, got %+v", result.Providers)
+	}
+	if len(result.Providers[0].Groups) != 1 || result.Providers[0].Groups[0].GroupID != "42" ||
+		len(result.Providers[1].Groups) != 1 || result.Providers[1].Groups[0].GroupID != "43" {
+		t.Fatalf("expected each provider's own eligible group, got %+v", result.Providers)
+	}
+}
+
+func TestListProvidersCancelsRemainingReadsWithoutReturningPartialCredentials(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	primary := client.RelayProvider.Create().
+		SetName("primary").SetDisplayName("Primary").SetBaseURL("https://primary.example.org").
+		SetAdminAPIKey("test-admin-key").SetEnabled(true).SetIsPrimary(true).SaveX(ctx)
+	secondary := client.RelayProvider.Create().
+		SetName("secondary").SetDisplayName("Secondary").SetBaseURL("https://secondary.example.org").
+		SetAdminAPIKey("test-admin-key").SetEnabled(true).SaveX(ctx)
+	actor := client.User.Create().SetUsername("alice").SetEmail("alice@example.org").
+		SetAuthSource(user.AuthSourceRelaySSO).SetRelayUserID(17).SaveX(ctx)
+	primaryStarted := make(chan struct{})
+	primaryCanceled := make(chan struct{})
+	failure := errors.New("test upstream failure")
+	primaryRelay := &fakeRelayProvider{
+		listUserAPIKeysFn: func(ctx context.Context, _ int64) ([]relay.APIKey, error) {
+			close(primaryStarted)
+			<-ctx.Done()
+			close(primaryCanceled)
+			return nil, ctx.Err()
+		},
+	}
+	secondaryRelay := &fakeRelayProvider{
+		listUserAPIKeysFn: func(ctx context.Context, _ int64) ([]relay.APIKey, error) {
+			select {
+			case <-primaryStarted:
+				return nil, failure
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	svc := usersetup.NewService(client, usersetup.ProviderResolverFunc(func(_ context.Context, id int) (relay.Provider, error) {
+		switch id {
+		case primary.ID:
+			return primaryRelay, nil
+		case secondary.ID:
+			return secondaryRelay, nil
+		default:
+			return nil, fmt.Errorf("unexpected provider %d", id)
+		}
+	}))
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	result, err := svc.ListProviders(ctx, usersetup.ListProvidersRequest{UserID: actor.ID})
+	if result != nil || !errors.Is(err, failure) {
+		t.Fatalf("expected the upstream error without a partial result, got result=%v error=%v", result, err)
+	}
+	select {
+	case <-primaryCanceled:
+	default:
+		t.Fatal("remaining provider read was not canceled before returning")
+	}
+}
+
 func TestListProvidersReturnsOnlyAllowedGroups(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)

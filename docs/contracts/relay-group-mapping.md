@@ -65,6 +65,10 @@ changing the active plan. The operator can jump to each occurrence.
 
 Pending cross-mapping member changes are previewed on each destination before
 confirmation. The dialog shows the destination's subscription and Key changes.
+Before submitting, the tree checks the latest polled baselines and locks of
+each transfer destination, each actual move source and each edited Account
+mapping. A copy leaves the original mapping untouched. Polling an unrelated
+operation does not invalidate the reviewed transfers.
 After an earlier write in the same batch, a changed relationship fingerprint
 requires an identical reviewed effect set to continue. A changed effect set
 stops the remaining writes and requires review again. An interrupted result,
@@ -204,6 +208,13 @@ refreshes the mapping list and opens that Replan. Initial Execute performs the
 same fresh collision check before any Relay or mapping write, so a stale client
 or direct API caller cannot replace the saved Target IDs or Replan Baseline.
 
+The tree creation wizard keeps the migration choice separate from the
+selected source ID. Migration requires an explicit source on the selected
+Provider and Platform before Preview or Confirm. Changing the scope clears
+the old source. Switching to department-based addition clears the migration
+source and invalidates the previous review. Closing the wizard cancels a
+pending preview without executing it.
+
 Candidate behavior depends on the reviewed source:
 
 - With a Migration Source, source members with valid local Relay mappings may
@@ -338,6 +349,13 @@ remain visible in the execution result.
 
 ## Stable Mapping and Replan
 
+Adding a searched user keeps the current Replan department in the new
+preview, final review and execution request. Only the saved department
+can use its stored display name when the department is absent. A different
+destination must resolve by external ID during preview and fresh execution
+preflight. Losing it invalidates the review before any operation or write.
+Renaming the same department does not change its identity.
+
 Replan keeps every existing Target's stable ID and original order. It may
 change the reviewed member matrix and selected Target names/Accounts, and it may
 append empty proposed Targets without Relay Group IDs. It does not remove,
@@ -350,6 +368,80 @@ Account intent, operation state, and source-department history are combined;
 duplicate Groups and members are retained once. Released Relationship Operation
 ownership records are rehomed to the destination before the source Mapping is
 removed, so historical recovery evidence remains addressable.
+
+For a department change, Preview and Confirm show both external IDs.
+When merging, they include the destination Mapping ID, revision, retained
+Groups and member assignments, and the combined roster. The reviewed
+fingerprint binds both saved scopes, including the absence of a destination.
+A different destination, a changed Mapping, unavailable department or Target,
+active ownership, unverified or drifted membership, or shared assignments
+blocks the change before any Operation or Relay write. This also applies to
+department-only changes. It does not require the former department to remain
+in the Directory. Rebind revalidates the requested department even when its
+ID is unchanged. Editing a saved Mapping never substitutes a same-name ID.
+
+A Replan with Relay effects acquires both existing Mappings before dispatch.
+Promotion advances the surviving destination revision, releases the current
+Operation and transfers history in the same transaction. Resume rechecks
+the destination and uses the same merge. A legacy cross-department Operation
+without reviewed destination evidence cannot Resume into a guessed target.
+Restore remains available when all reviewed steps support reversal.
+
+Verify the combined roster against the union of source and destination
+Groups with fresh Relay facts before promotion, before Resume Preview or
+replay, and after resumed steps. Only the exact reviewed subscription
+pairs may be in transition before replay. The identity and subscription
+collection for each affected member must still be present in the batch.
+Before creating a retry attempt, and before dispatching a member write,
+verify that the affected member's live batch and personal subscription
+reads agree in the reviewed scope. A missing row, omitted or null collection,
+or inconsistent membership cannot authorize a grant, Key move or removal.
+A migration may have both subscriptions during the move, but must not lose
+both. Unrelated groups remain outside this comparison.
+The final check includes the original and surviving rosters and every
+reviewed removal. Absence from the resulting roster is not evidence
+that the old subscription is gone. A removed user still needs a complete
+batch row. The batch and personal read must agree on all managed Groups
+and any reviewed return Group after the last mutation. The original Target
+must be absent even if a residual subscription is inactive. If a suspended
+or expired record is already visible in the batch or personal read,
+Resume Preview and Confirm report the member and group before starting an
+attempt. Recovery never deletes that inactive record automatically. A reviewed
+return subscription must be active even if it was already present and
+required no grant. A Target-only removal can leave the user with no
+subscriptions. A merge can leave the Mapping with no members.
+
+After the final subscription write, the reviewed Key IDs must still belong
+to the reviewed destination. A Target-only removal records their IDs on
+the member step solely to check that they stayed on the original Target.
+Verify these retained bindings during Resume Preview and Confirm, before a
+new attempt, and again before deleting the subscription. A changed or
+unverifiable binding stops the deletion. Unrelated or newly observed Keys
+do not enter the reviewed set. An old member step with no recorded Key
+IDs does not infer any from the current group.
+No Key move is inferred. Resume checks completed target receipts before
+retrying. A new conflicting subscription or a reversed Key binding after
+verified completion stops promotion and cannot authorize another write.
+Interrupted operations keep both owners and can be rechecked after correction.
+A merge removal binds the reviewed subscription ID to the effects fingerprint
+and immutable Operation. The adapter deletes that ID only. If the remaining
+deletion cannot be matched to the same record, including a legacy operation
+with no ID evidence, the operator must inspect it manually. A provably
+completed deletion does not require another delete. Keep receiving
+subscription and Key readback evidence even if a later source removal fails.
+
+A reviewed last Account removal may deactivate
+its empty Target. Changes in unrelated Groups do not block the merge. A change or an unavailable read prevents promotion. A dispatched
+operation remains interrupted with both baselines held. Retry converges
+verified effects without repeating successful writes. Restore does not
+require a valid destination. A successful merge or Resume identifies the
+surviving Mapping, retires the deleted source review, and focuses the
+destination notice. Confirm separates the source-side count from the
+combined count.
+
+The selected count follows the checked roster, including retained members.
+Source warnings identify the affected selected or unselected candidates.
+A department selection without a matching Preview cannot be confirmed.
 
 Opening Replan reconstructs the last confirmed `member_assignments` as the
 zero-change Replan Baseline:
@@ -423,7 +515,18 @@ only work uses the same Preview/fingerprint/Confirm/retry gate as member changes
 Rebind changes only the persisted mapping relationship. It requires explicit
 confirmation and revalidates the department plus Template, Migration Source,
 and Target IDs against the selected Platform before persistence. It performs no
-background member move or Relay relationship rewrite.
+background member move or Relay relationship rewrite. An active mapping
+requires at least one Target. Rebind must keep every Target referenced by
+a saved assignment, including when changing status. Restoring omitted
+Target IDs is possible when live subscriptions match the assignments.
+
+Rebind and Adopt Current check live member relationships and same-Provider,
+same-Platform shared assignments before saving. Rebind checks both the old
+and requested Target scope. Unknown or drifted membership, shared members,
+a concurrently changed row or active Operation ownership prevents the
+maintenance update. Sharing a Target ID alone does not imply shared members.
+Expanding the Target scope also requires complete subscription collections
+for unassigned identities, which might belong to the additional groups.
 
 If a saved department is absent from the current Directory snapshot, mapping
 reads preserve the relationship, mark it unavailable, and offer same-Platform
@@ -605,7 +708,16 @@ already holds without any Account and that the operator did not edit is left
 unchanged: Confirm writes no Group status for it. The informational
 `no_accounts` status on an empty Group does not interrupt unrelated writes.
 
+If the directory omits a subscription collection or returns null, Preview
+and fresh Confirm block removing the final Account even when no member is
+visible. A zero known count with a blocker means membership is unverified.
+An explicit empty collection remains a valid observation. An unchanged
+empty pool and changes that leave an Account bound do not require this proof.
+
 After an interrupted removal of a last Account, Resume verifies deactivation.
+Recovery Preview and Resume check the current directory before retrying a
+status change. Incomplete subscription collections and missing identities
+for any reviewed Target assignment or member step prevent the retry.
 A status retry requires an originally active, still active Group with no
 bindings or subscribers. It reads the status back before completing. Missing
 baseline status or conflicting facts require manual review. Restore does not
@@ -942,7 +1054,17 @@ with its own target groups. Sharing by itself does not contribute an
 alignment issue. The tree shows the saved locations under 多方案成员.
 Locating a member expands their rows without changing the selected plan.
 A real difference shows 关系漂移 and a separate 修复 button. A blocked-only
-repair review explains the blockers and has no submission action.
+repair review explains the blockers without selection controls or a submission action.
+
+For a managed identity whose batch row omits `subscriptions` or returns
+null, the list identifies the member in `unknown_subscription_member_ids`
+and marks the saved group as 订阅未知. This is not a missing subscription.
+Alignment is unknown in the absence of another difference or Operation.
+Known differences on other rows remain visible. Repair blocks the unknown
+member. An explicit empty array still contributes a missing Target and
+repair checks personal facts before authorizing an addition. Renewal keeps
+its independent personal lookup. The list uses the batch only. The raw
+relationship cache distinguishes unavailable and empty collections.
 
 Shared assignments retain the existing transfer, account adoption and
 department rebinding restrictions. Renewal and repair still check ownership
@@ -964,6 +1086,14 @@ direction, revision map, and fingerprint; changed facts return categorized HTTP
 409 with the current Preview before any write.
 
 The Relay Planning UI displays Alignment separately from Operation Lifecycle.
+Operation polling can replace the facts under an open review. A stale or
+locked Rebind keeps its inputs and explains why Confirm is unavailable.
+Replan, repair and recovery check current ownership before submitting.
+After a page closes or the browser session owner changes, a late response
+cannot display a notification, refresh the next session's data, or redirect
+its user. Token rotation for the same session preserves the pending action.
+Renewal excludes newly shared members from retry and cannot submit while
+a newly shared member is selected.
 Operating Mappings remain locked. An unowned drifted Mapping can open a separate
 subscription repair review. Ordinary Replan remains a local draft. A known
 member or group issue still allows renewal review for unaffected members.

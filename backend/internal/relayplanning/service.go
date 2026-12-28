@@ -342,6 +342,7 @@ func (assignment Assignment) MarshalJSON() ([]byte, error) {
 }
 
 type Plan struct {
+	DepartmentChange          *DepartmentChange     `json:"department_change,omitempty"`
 	RepairItems               []MappingRepairItem   `json:"repair_items,omitempty"`
 	ProviderID                int                   `json:"provider_id"`
 	DepartmentID              string                `json:"department_id"`
@@ -407,10 +408,11 @@ type MemberChange struct {
 }
 
 type SubscriptionChange struct {
-	UserID      int    `json:"user_id,omitempty"`
-	RelayUserID int64  `json:"relay_user_id"`
-	Action      string `json:"action"`
-	GroupID     int64  `json:"group_id,omitempty"`
+	ReviewedSubscriptionID int64  `json:"reviewed_subscription_id,omitempty,string"`
+	UserID                 int    `json:"user_id,omitempty"`
+	RelayUserID            int64  `json:"relay_user_id"`
+	Action                 string `json:"action"`
+	GroupID                int64  `json:"group_id,omitempty"`
 }
 
 type APIKeyChange struct {
@@ -469,6 +471,7 @@ type Mapping struct {
 	Status                       string                        `json:"status"`
 	WeeklyCostTarget             float64                       `json:"weekly_cost_target"`
 	MemberAssignments            map[string]int64              `json:"member_assignments,omitempty"`
+	UnknownSubscriptionMemberIDs []int                         `json:"unknown_subscription_member_ids,omitempty"`
 	SharedMemberIDs              []int                         `json:"shared_member_ids,omitempty"`
 	MemberLabels                 map[string]MemberProfile      `json:"member_labels,omitempty"`
 	MemberSources                map[string]int64              `json:"member_sources,omitempty"`
@@ -652,9 +655,12 @@ func (e *AccountPoolBlockedError) Error() string {
 // reviewed plan but holds no Account. Emptying a pool is fine once its members
 // have moved away in the same plan; leaving or sending members to an empty pool
 // is not, because Confirm would deactivate the Group under them.
-func accountPoolBlockers(plan *Plan, groupLabels map[int64]string, activeGroupsByUser map[int64][]int64) []AccountPoolBlocker {
+func accountPoolBlockers(plan *Plan, groupLabels map[int64]string, facts *planningRequestFacts) []AccountPoolBlocker {
 	var blockers []AccountPoolBlocker
-	for _, assignment := range plan.Assignments {
+	incomplete := facts.relationships != nil && slices.ContainsFunc(facts.relationships.relationships, func(row relay.UserRelationship) bool {
+		return row.SubscriptionsUnavailable
+	})
+	for index, assignment := range plan.Assignments {
 		if len(assignment.DesiredAccounts) > 0 {
 			continue
 		}
@@ -663,7 +669,7 @@ func accountPoolBlockers(plan *Plan, groupLabels map[int64]string, activeGroupsB
 		groupID := assignment.TargetGroupID
 		remaining := map[int64]bool{}
 		if groupID > 0 {
-			for relayID, groups := range activeGroupsByUser {
+			for relayID, groups := range facts.activeGroupsByUser {
 				if slices.Contains(groups, groupID) {
 					remaining[relayID] = true
 				}
@@ -696,6 +702,14 @@ func accountPoolBlockers(plan *Plan, groupLabels map[int64]string, activeGroupsB
 		}
 		memberCount := len(remaining)
 		if memberCount == 0 {
+			// Missing subscription rows do not prove that an existing pool
+			// is safe to clear. An untouched empty pool has no removal step.
+			if incomplete && groupID > 0 && slices.ContainsFunc(plan.TargetSummaries[index].Accounts, func(change AccountChange) bool { return change.Action == "remove" }) {
+				blockers = append(blockers, AccountPoolBlocker{
+					Index: assignment.Index, TargetGroupID: groupID, TargetGroupName: assignment.TargetGroupName,
+					Reason: fmt.Sprintf("无法核实分组 #%d 的全部订阅。请保留至少一个账号，或刷新并核实后再清空。", groupID),
+				})
+			}
 			continue
 		}
 		name := fmt.Sprintf("group %d", assignment.Index+1)
@@ -1182,7 +1196,9 @@ func (s *Service) previewWithFacts(ctx context.Context, req PreviewRequest, fact
 	}
 	if currentDepartmentName, nameErr := s.departmentName(ctx, req.DepartmentID); nameErr == nil {
 		departmentName = currentDepartmentName
-	} else if mapping == nil {
+	} else if mapping == nil || req.DepartmentID != mapping.DepartmentExternalID {
+		// Only the saved department may fall back to its display snapshot.
+		// A newly selected destination must still exist at execution preflight.
 		return nil, fmt.Errorf("load relay planning department name: %w", nameErr)
 	}
 	if err := s.assignTargets(ctx, req, groups, departmentName, assignments); err != nil {
@@ -1264,11 +1280,20 @@ func (s *Service) previewWithFacts(ctx context.Context, req PreviewRequest, fact
 	assignCandidateDispositions(mapping, plan.Candidates, plan.Assignments)
 	plan.DepartmentName = departmentName
 	if mapping != nil && req.DepartmentID != mapping.DepartmentExternalID {
-		if destination, destinationErr := s.client.RelayGroupMapping.Query().Where(
+		destination, destinationErr := s.client.RelayGroupMapping.Query().Where(
 			relaygroupmapping.ProviderIDEQ(mapping.ProviderID),
 			relaygroupmapping.DepartmentExternalIDEQ(req.DepartmentID),
 			relaygroupmapping.PlatformEQ(mapping.Platform),
-		).Only(ctx); destinationErr == nil {
+		).Only(ctx)
+		if destinationErr != nil && !ent.IsNotFound(destinationErr) {
+			return nil, fmt.Errorf("load department destination: %w", destinationErr)
+		}
+		plan.DepartmentChange = reviewedDepartmentChange(mapping, destination, req.DepartmentID)
+		plan.DepartmentChange.Blocker, err = s.departmentChangeBlocker(ctx, p, facts, mapping, destination, plan, req)
+		if err != nil {
+			return nil, err
+		}
+		if destination != nil {
 			for _, groupID := range mapping.GroupIds {
 				if containsInt64(destination.GroupIds, groupID) {
 					plan.Warnings = append(plan.Warnings, fmt.Sprintf("target group %s is already managed by destination mapping", groupWarningRef(groupLabels, groupID)))
@@ -1298,7 +1323,7 @@ func (s *Service) previewWithFacts(ctx context.Context, req PreviewRequest, fact
 		return nil, fmt.Errorf("fingerprint relay relationships: %w", err)
 	}
 	if mapping != nil && plan.AccountsReviewed {
-		plan.AccountPoolBlockers = accountPoolBlockers(plan, groupLabels, facts.activeGroupsByUser)
+		plan.AccountPoolBlockers = accountPoolBlockers(plan, groupLabels, facts)
 		for _, blocker := range plan.AccountPoolBlockers {
 			plan.Warnings = append(plan.Warnings, blocker.Reason)
 		}
@@ -1849,9 +1874,9 @@ func (s *Service) Execute(ctx context.Context, req ExecuteRequest) (*ExecutionRe
 				continue
 			}
 			if candidate.SourceGroupID > 0 {
-				member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, targetID, candidate.SourceGroupID, member)
+				member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, targetID, candidate.SourceGroupID, member, nil)
 			} else {
-				member = executeMemberMigration(ctx, p, assigner, nil, nil, candidate, targetID, 0, member)
+				member = executeMemberMigration(ctx, p, assigner, nil, nil, candidate, targetID, 0, member, nil)
 			}
 			memberResults = append(memberResults, member)
 		}
@@ -1888,7 +1913,7 @@ func (s *Service) Execute(ctx context.Context, req ExecuteRequest) (*ExecutionRe
 	mergeAccountResultsIntoState(state, accountResults)
 	applied := operationStatus(state) == "active"
 	if applied {
-		if verifyErr := s.verifyInitialOperationSteps(ctx, p, durable, plan.Platform); verifyErr != nil {
+		if verifyErr := s.verifyInitialOperationSteps(ctx, p, durable, plan.Platform, s.mergeGuard(p, plan)); verifyErr != nil {
 			if finishErr := durable.finishInterrupted(ctx, map[string]any{"mapping_id": initialMapping.ID, "status": "interrupted"}); finishErr != nil {
 				return nil, errors.Join(verifyErr, finishErr)
 			}
@@ -2119,6 +2144,7 @@ type relationshipAccountFact struct {
 }
 
 type relationshipMappingFact struct {
+	DepartmentChange             *DepartmentChange                `json:"department_change,omitempty"`
 	ID                           int                              `json:"id"`
 	ProviderID                   int                              `json:"provider_id"`
 	Platform                     string                           `json:"platform"`
@@ -2182,12 +2208,13 @@ type relationshipUserFact struct {
 }
 
 type relationshipSubscriptionFact struct {
-	GroupID int64  `json:"group_id"`
-	Status  string `json:"status"`
+	subscriptionID int64
+	GroupID        int64  `json:"group_id"`
+	Status         string `json:"status"`
 }
 
 func relationshipSubscriptionFromRelay(subscription relay.UserSubscription) relationshipSubscriptionFact {
-	return relationshipSubscriptionFact{GroupID: subscription.GroupID, Status: strings.ToLower(strings.TrimSpace(subscription.Status))}
+	return relationshipSubscriptionFact{subscriptionID: subscription.ID, GroupID: subscription.GroupID, Status: strings.ToLower(strings.TrimSpace(subscription.Status))}
 }
 
 type relationshipRenewalFact struct {
@@ -2262,6 +2289,11 @@ func (s *Service) relationshipFingerprint(ctx context.Context, provider relay.Pr
 	}
 
 	mappingIDs := make(map[int]struct{})
+	if change := plan.DepartmentChange; change != nil && change.DestinationID > 0 {
+		mappingIDs[change.DestinationID] = struct{}{}
+		// Retained members are already bound by DepartmentChange and checked
+		// against the batch snapshot. Do not fetch unrelated personal Keys.
+	}
 	if req.ExistingMappingID > 0 {
 		mappingIDs[req.ExistingMappingID] = struct{}{}
 	}
@@ -2298,6 +2330,9 @@ func (s *Service) relationshipFingerprint(ctx context.Context, provider relay.Pr
 			return "", fmt.Errorf("mapping %d does not belong to the selected provider and platform", mappingID)
 		}
 		fact := relationshipMappingFact{ID: mapping.ID, ProviderID: mapping.ProviderID, Platform: strings.ToLower(strings.TrimSpace(mapping.Platform)), GroupIDs: append([]int64(nil), mapping.GroupIds...), AccountManagementInitialized: mapping.AccountManagementInitialized}
+		if mapping.ID == plan.MappingID {
+			fact.DepartmentChange = plan.DepartmentChange
+		}
 		sort.Slice(fact.GroupIDs, func(i, j int) bool { return fact.GroupIDs[i] < fact.GroupIDs[j] })
 		for _, groupID := range mapping.GroupIds {
 			if groupID > 0 {
@@ -2563,6 +2598,9 @@ func (s *Service) relationshipFingerprint(ctx context.Context, provider relay.Pr
 	snapshot.Users = userFacts
 	plan.relationshipSnapshot = snapshot
 	plan.TargetSummaries = buildTargetChangeSummaries(req, plan)
+	if plan.DepartmentChange != nil && plan.DepartmentChange.DestinationID > 0 {
+		pinMergeRemovals(plan.TargetSummaries, userFacts)
+	}
 	// The required fingerprint must bind the writes even when an older client
 	// omits expected_effects_fingerprint. Equal live facts can describe both a
 	// target-only addition and a destructive migration.
@@ -2694,6 +2732,8 @@ func stalePlanFromPreviewError(expected string, previewErr error) *StalePlanErro
 	} else {
 		message := strings.ToLower(previewErr.Error())
 		switch {
+		case strings.Contains(message, "department"):
+			difference = "destination department unavailable"
 		case strings.Contains(message, "migration source") || strings.Contains(message, "source group"):
 			difference = "migration source Group changed or is no longer available"
 		case strings.Contains(message, "template group"):
@@ -3150,6 +3190,14 @@ func (s *Service) ListMappings(ctx context.Context, providerID int) ([]Mapping, 
 	}
 	for i := range out {
 		facts := providerFacts[out[i].ProviderID]
+		if len(out[i].UnknownSubscriptionMemberIDs) > 0 {
+			if out[i].Alignment == "aligned" {
+				out[i].Alignment = "unknown"
+			}
+			for _, uid := range out[i].UnknownSubscriptionMemberIDs {
+				out[i].Warnings = append(out[i].Warnings, fmt.Sprintf("成员 #%d 的分组 #%d 订阅未知，请刷新后核对。", uid, out[i].MemberAssignments[strconv.Itoa(uid)]))
+			}
+		}
 		if facts.relationshipErr != nil || facts.provider == nil {
 			if out[i].Alignment != "operating" {
 				out[i].Alignment = "unknown"
@@ -3718,6 +3766,62 @@ func canonicalRelationshipTime(value *time.Time) string {
 	return value.UTC().Format(time.RFC3339Nano)
 }
 
+// Maintenance changes local state without a Relationship Operation. Check
+// current membership independently of the list cache and condition the write
+// on the same row and absence of an operation owner.
+func (s *Service) maintenanceUpdate(ctx context.Context, row *ent.RelayGroupMapping, provider relay.Provider, targets []int64) (*ent.RelayGroupMappingUpdateOne, error) {
+	facts, err := s.loadMappingRelationshipFacts(ctx, row.ProviderID, provider, true)
+	if err != nil {
+		return nil, fmt.Errorf("verify mapping subscriptions: %w", err)
+	}
+	if facts == nil {
+		return nil, fmt.Errorf("mapping subscriptions are unavailable")
+	}
+	mapping := mappingFromEnt(row)
+	// Check both the old scope and the proposed one. An incomplete legacy
+	// group list can be restored when Relay still matches the saved assignments.
+	if len(facts.unknownSubscriptions) > 0 && slices.ContainsFunc(targets, func(id int64) bool { return !slices.Contains(row.GroupIds, id) }) {
+		return nil, fmt.Errorf("订阅列表不完整，无法核实新增分组的成员。请刷新后重试。")
+	}
+	mapping.GroupIDs = append(slices.Clone(row.GroupIds), targets...)
+	mapping.checkMemberRelationships(facts, nil)
+	if len(mapping.AlignmentIssues) > 0 || len(mapping.UnknownSubscriptionMemberIDs) > 0 {
+		return nil, fmt.Errorf("成员订阅有差异或尚未核实，请刷新后核对再提交。")
+	}
+	shared, err := s.hasSharedAssignments(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	if shared {
+		return nil, fmt.Errorf("此方案有多方案成员，无法修改归属或接管账号。")
+	}
+	return row.Update().Where(
+		relaygroupmapping.UpdatedAtEQ(row.UpdatedAt),
+		relaygroupmapping.Not(relaygroupmapping.HasRelationshipOperationMappingsWith(relationshipoperationmapping.ActiveEQ(true))),
+	), nil
+}
+
+func (s *Service) hasSharedAssignments(ctx context.Context, row *ent.RelayGroupMapping) (bool, error) {
+	if len(row.MemberAssignments) > 0 {
+		others, err := s.client.RelayGroupMapping.Query().Where(
+			relaygroupmapping.ProviderIDEQ(row.ProviderID),
+			relaygroupmapping.IDNEQ(row.ID),
+			relaygroupmapping.PlatformEqualFold(row.Platform),
+		).Select(relaygroupmapping.FieldMemberAssignments).All(ctx)
+		if err != nil {
+			return false, fmt.Errorf("check shared mapping assignments: %w", err)
+		}
+		for _, other := range others {
+			for uid := range other.MemberAssignments {
+				if _, shared := row.MemberAssignments[uid]; shared {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
 func (s *Service) AdoptCurrentAccounts(ctx context.Context, id int) (*Mapping, error) {
 	if id <= 0 {
 		return nil, fmt.Errorf("mapping id is required")
@@ -3756,7 +3860,11 @@ func (s *Service) AdoptCurrentAccounts(ctx context.Context, id int) (*Mapping, e
 			desired[key] = append(desired[key], map[string]int64{"account_id": account.ID, "priority": int64(accountPriority)})
 		}
 	}
-	row, err = row.Update().SetAccountManagementInitialized(true).SetDesiredAccounts(desired).Save(ctx)
+	update, err := s.maintenanceUpdate(ctx, row, provider, nil)
+	if err != nil {
+		return nil, err
+	}
+	row, err = update.SetAccountManagementInitialized(true).SetDesiredAccounts(desired).Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("adopt current account relationships: %w", err)
 	}
@@ -3916,21 +4024,23 @@ func (s *Service) Rebind(ctx context.Context, id int, departmentID string, templ
 		departmentID = row.DepartmentExternalID
 	}
 	departmentID = strings.TrimSpace(departmentID)
-	departmentName := row.DepartmentName
-	if departmentID != row.DepartmentExternalID {
-		name, nameErr := s.departmentName(ctx, departmentID)
-		if nameErr != nil {
-			return nil, fmt.Errorf("department %s is unavailable: %w", departmentID, nameErr)
-		}
-		departmentName = name
-	}
 	if templateGroupID <= 0 || sourceGroupID <= 0 {
 		return nil, fmt.Errorf("template_group_id and source_group_id are required")
 	}
 	if status == "" {
 		status = "active"
 	}
-	groups, groupsErr := s.listPlatformGroups(ctx, row.ProviderID)
+	if len(groupIDs) == 0 && status == "active" {
+		return nil, fmt.Errorf("an active mapping requires at least one target group")
+	}
+	if s.resolver == nil {
+		return nil, fmt.Errorf("relay provider resolver is unavailable")
+	}
+	provider, err := s.resolver.Resolve(ctx, row.ProviderID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve relay provider: %w", err)
+	}
+	groups, groupsErr := listPlatformGroups(ctx, provider)
 	if groupsErr != nil {
 		return nil, fmt.Errorf("validate relay group mapping groups: %w", groupsErr)
 	}
@@ -3955,7 +4065,20 @@ func (s *Service) Rebind(ctx context.Context, id int, departmentID string, templ
 			return nil, targetErr
 		}
 	}
-	row, err = s.client.RelayGroupMapping.UpdateOneID(id).
+	for _, target := range row.MemberAssignments {
+		if _, kept := seenGroups[target]; !kept {
+			return nil, fmt.Errorf("分组 #%d 仍有成员，请保留该组，或先在方案中调整成员。", target)
+		}
+	}
+	update, err := s.maintenanceUpdate(ctx, row, provider, groupIDs)
+	if err != nil {
+		return nil, err
+	}
+	departmentName, nameErr := s.departmentName(ctx, departmentID)
+	if nameErr != nil {
+		return nil, fmt.Errorf("department %s is unavailable: %w", departmentID, nameErr)
+	}
+	row, err = update.
 		SetDepartmentExternalID(departmentID).
 		SetDepartmentName(departmentName).
 		SetSourceDepartmentIds(mergeDepartmentIDs(append(append([]string(nil), row.SourceDepartmentIds...), row.DepartmentExternalID), departmentID)).
@@ -3967,6 +4090,9 @@ func (s *Service) Rebind(ctx context.Context, id int, departmentID string, templ
 		SetStatus(status).
 		Save(ctx)
 	if err != nil {
+		if ent.IsNotFound(err) {
+			return nil, fmt.Errorf("方案已变更或有操作未完成，请刷新后核对。")
+		}
 		return nil, fmt.Errorf("rebind relay group mapping: %w", err)
 	}
 	mapping := mappingFromEnt(row)
@@ -3985,6 +4111,10 @@ func (s *Service) listPlatformGroups(ctx context.Context, providerID int) ([]rel
 	if err != nil {
 		return nil, fmt.Errorf("resolve relay provider: %w", err)
 	}
+	return listPlatformGroups(ctx, p)
+}
+
+func listPlatformGroups(ctx context.Context, p relay.Provider) ([]relay.Group, error) {
 	lister, ok := p.(relay.PlatformGroupLister)
 	if !ok {
 		return nil, fmt.Errorf("relay provider does not support group listing")
@@ -4514,8 +4644,8 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	if len(remaining) != 0 {
 		return nil, &StalePlanError{ExpectedFingerprint: req.ExpectedRelationshipFingerprint, CurrentFingerprint: plan.RelationshipFingerprint, RefreshedPlan: plan, Differences: []string{"managed members omitted without explicit removal"}}
 	}
-	if departmentMigrationOnly(*mapping, req, plan) {
-		return s.persistDepartmentMigration(ctx, mapping, plan, req.OperationKey)
+	if change := plan.DepartmentChange; change != nil && change.Blocker != "" {
+		return nil, &StalePlanError{ExpectedFingerprint: req.ExpectedRelationshipFingerprint, CurrentFingerprint: plan.RelationshipFingerprint, RefreshedPlan: plan, Differences: []string{change.Blocker}}
 	}
 	if len(plan.executionBlockers) > 0 || len(plan.unavailableTargetGroupIDs) > 0 {
 		differences := replanRosterDifferences(plan.executionBlockers)
@@ -4537,8 +4667,17 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	if err := validateLegacyRetryReadback(mapping, plan, memberIntents); err != nil {
 		return nil, err
 	}
+	if departmentMigrationOnly(*mapping, req, plan) {
+		if err := s.verifyMergeScope(ctx, plan, false, nil); err != nil {
+			return nil, err
+		}
+		return s.persistDepartmentMigration(ctx, mapping, plan, req.OperationKey)
+	}
 	if isZeroChangeReplan(*mapping, plan, req) {
 		return &ExecutionResult{Plan: plan, Groups: []GroupResult{}, Accounts: []AccountResult{}, Members: []MemberResult{}, Mappings: []MappingPersistenceResult{{MappingID: mapping.ID, Role: "destination", Status: "unchanged"}}, Mapping: mapping}, nil
+	}
+	if err := s.verifyMergeScope(ctx, plan, true, nil); err != nil {
+		return nil, err
 	}
 	durable, err := s.beginReplanDurableExecution(ctx, *mapping, plan, req)
 	if err != nil {
@@ -4552,6 +4691,11 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	p, err := s.resolver.Resolve(ctx, mapping.ProviderID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve relay provider for replan: %w", err)
+	}
+	mergeGuard := s.mergeGuard(p, plan)
+	if mergeGuard != nil {
+		mergeGuard.execution = durable
+		mergeGuard.steps = durable.keySteps
 	}
 	assigner, _ := p.(subscriptionAssigner)
 	remover, _ := p.(subscriptionRemover)
@@ -4676,12 +4820,14 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 		}
 		member = completedMemberStepsFromState(mapping.OperationState, "member:"+key, member, candidate, intent)
 		if sourceGroupID > 0 {
-			member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, sourceGroupID, targetGroupID, member)
+			member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, sourceGroupID, targetGroupID, member, mergeGuard)
 		} else if !hasActiveSubscription(relationshipUserFact{Subscriptions: candidate.relationshipSubscriptions}, targetGroupID) {
 			member.SourceRemoval = "unchanged"
 		} else if remover == nil {
 			member.Error = "relay provider does not support subscription removal"
-		} else if removeErr := remover.RemoveSubscriptionForUser(ctx, candidate.RelayUserID, targetGroupID); removeErr != nil && !isNotFoundError(removeErr) {
+		} else if err := mergeGuard.beforeWrite(ctx, candidate.RelayUserID, 0); err != nil {
+			member.Error = err.Error()
+		} else if removeErr := mergeGuard.remove(ctx, remover, candidate.RelayUserID, targetGroupID); removeErr != nil && !isNotFoundError(removeErr) {
 			member.SourceRemoval = "failed"
 			member.Error = removeErr.Error()
 		} else {
@@ -4731,20 +4877,20 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 					continue
 				}
 				member.Action = "move_here"
-				member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, targetID, fromGroupID, member)
+				member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, targetID, fromGroupID, member, mergeGuard)
 				transferUpdates = append(transferUpdates, transferUpdate{mapping: transferSource, userID: userID, result: member})
 			} else if action.Mode == "add_additionally" {
 				member.Action = "add_additionally"
-				member = executeMemberMigration(ctx, p, assigner, nil, nil, candidate, targetID, 0, member)
+				member = executeMemberMigration(ctx, p, assigner, nil, nil, candidate, targetID, 0, member, mergeGuard)
 			} else if !retry && intent.Action == "retain" {
 				member.Subscription = "unchanged"
 				member.SourceRemoval = "skipped"
 			} else if fromGroupID > 0 {
-				member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, targetID, fromGroupID, member)
+				member = executeMemberMigration(ctx, p, assigner, remover, binder, candidate, targetID, fromGroupID, member, mergeGuard)
 			} else {
-				member = executeMemberMigration(ctx, p, assigner, nil, nil, candidate, targetID, 0, member)
+				member = executeMemberMigration(ctx, p, assigner, nil, nil, candidate, targetID, 0, member, mergeGuard)
 			}
-			if member.Error == "" && plannedAPIKeyChange(plan, assignment.Index, candidate.RelayUserID, fromGroupID, targetID) {
+			if mergeGuard == nil && member.Error == "" && plannedAPIKeyChange(plan, assignment.Index, candidate.RelayUserID, fromGroupID, targetID) {
 				stepKey := fmt.Sprintf("target:%d:api-keys:%d:%d:%d", assignment.Index, candidate.RelayUserID, fromGroupID, targetID)
 				if verifyErr := durable.verifyStep(ctx, stepKey, map[string]any{
 					"reviewed_api_key_ids": append([]int64(nil), member.reviewedAPIKeys.IDs...),
@@ -4846,7 +4992,7 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	}
 	applied := operationStatus(state) == "active"
 	if applied {
-		if verifyErr := s.verifyInitialOperationSteps(ctx, p, durable, plan.Platform); verifyErr != nil {
+		if verifyErr := s.verifyInitialOperationSteps(ctx, p, durable, plan.Platform, s.mergeGuard(p, plan)); verifyErr != nil {
 			if finishErr := durable.finishInterrupted(ctx, map[string]any{"mapping_id": mapping.ID, "status": "interrupted"}); finishErr != nil {
 				return nil, errors.Join(verifyErr, finishErr)
 			}
@@ -4861,6 +5007,9 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 			return nil, fmt.Errorf("finish interrupted Relationship Operation: %w", err)
 		}
 		return &ExecutionResult{Plan: plan, Groups: groupResults, Accounts: accountResults, Members: memberResults, Mappings: mappingResults, Mapping: mapping}, nil
+	}
+	if err := s.verifyMergeScope(ctx, plan, false, nil); err != nil {
+		return nil, err
 	}
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
@@ -4883,6 +5032,18 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 			}
 		}
 		return &MappingPersistenceError{Cause: cause, Results: mappingResults}
+	}
+	if err := checkDepartmentChange(ctx, tx.Client(), plan, durable.operationID); err != nil {
+		return nil, rollback(0, err)
+	}
+	// History must move only after releasing our own ownership. Finish and
+	// promotion share the transaction, including rollback on any later error.
+	resultID := mapping.ID
+	if change := plan.DepartmentChange; change != nil && change.DestinationID > 0 {
+		resultID = change.DestinationID
+	}
+	if err := durable.finishApplied(ctx, tx.Client(), map[string]any{"mapping_id": resultID, "status": "applied"}, time.Now().UTC()); err != nil {
+		return nil, rollback(0, err)
 	}
 	resultMapping, err := saveReplannedMappingWithClient(ctx, tx.Client(), mapping, plan, append([]int64(nil), mapping.GroupIDs...), state)
 	if err != nil {
@@ -4926,9 +5087,6 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 			return nil, rollback(index+1, fmt.Errorf("source Mapping %d baseline revision changed during execution", sourceID))
 		}
 	}
-	if err := durable.finishApplied(ctx, tx.Client(), map[string]any{"mapping_id": mapping.ID, "status": "applied"}, time.Now().UTC()); err != nil {
-		return nil, rollback(len(mappingResults)-1, err)
-	}
 	if err := tx.Commit(); err != nil {
 		_ = tx.Rollback()
 		for index := range mappingResults {
@@ -4951,7 +5109,7 @@ func departmentMigrationOnly(mapping Mapping, req ExecuteRequest, plan *Plan) bo
 		return false
 	}
 	for _, assignment := range plan.Assignments {
-		if assignment.RenameSelected {
+		if assignment.RenameSelected || assignment.TargetGroupID == 0 {
 			return false
 		}
 		for _, userID := range assignment.UserIDs {
@@ -5012,6 +5170,10 @@ func (s *Service) persistDepartmentMigration(ctx context.Context, mapping *Mappi
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("start department migration transaction: %w", err)
+	}
+	if err := checkDepartmentChange(ctx, tx.Client(), plan, 0); err != nil {
+		_ = tx.Rollback()
+		return nil, err
 	}
 	state := executionState(operationKey, nil, nil)
 	resultMapping, saveErr := saveReplannedMappingWithClient(ctx, tx.Client(), mapping, plan, append([]int64(nil), mapping.GroupIDs...), state)
@@ -5377,12 +5539,15 @@ func apiKeyResultForID(results []string, keyID int64) string {
 	return strconv.FormatInt(keyID, 10) + ":succeeded"
 }
 
-func executeMemberMigration(ctx context.Context, provider relay.Provider, assigner subscriptionAssigner, remover subscriptionRemover, binder relay.APIKeyGroupBinder, candidate *Candidate, targetGroupID, fromGroupID int64, member MemberResult) MemberResult {
+func executeMemberMigration(ctx context.Context, provider relay.Provider, assigner subscriptionAssigner, remover subscriptionRemover, binder relay.APIKeyGroupBinder, candidate *Candidate, targetGroupID, fromGroupID int64, member MemberResult, guard *mergeSubscriptionGuard) MemberResult {
 	if member.Subscription != "succeeded" {
 		if hasActiveSubscription(relationshipUserFact{Subscriptions: candidate.relationshipSubscriptions}, targetGroupID) {
 			member.Subscription = "unchanged"
 		} else if assigner == nil {
 			member.Error = "relay provider does not support subscription assignment"
+			return member
+		} else if err := guard.beforeWrite(ctx, candidate.RelayUserID, 0); err != nil {
+			member.Error = err.Error()
 			return member
 		} else if err := assigner.AssignSubscriptionForUser(ctx, candidate.RelayUserID, targetGroupID, defaultValidityDays); err != nil && !isAlreadyAssignedError(err) {
 			member.Error = err.Error()
@@ -5409,6 +5574,10 @@ func executeMemberMigration(ctx context.Context, provider relay.Provider, assign
 		for _, key := range keys {
 			if key.GroupID != fromGroupID || completedKeyIDs[key.ID] || (member.reviewedAPIKeys.Frozen && !slices.Contains(member.reviewedAPIKeys.IDs, key.ID)) {
 				continue
+			}
+			if err := guard.beforeWrite(ctx, candidate.RelayUserID, targetGroupID); err != nil {
+				member.Error = err.Error()
+				return member
 			}
 			reviewedIDs = append(reviewedIDs, key.ID)
 			if bindErr := binder.BindAPIKeyToGroup(ctx, key.ID, targetGroupID); bindErr != nil {
@@ -5455,6 +5624,10 @@ func executeMemberMigration(ctx context.Context, provider relay.Provider, assign
 				member.Error = "API key readback did not match the reviewed target"
 				return member
 			}
+			if err := guard.recordKeyReadback(ctx, candidate.RelayUserID, fromGroupID, targetGroupID, reviewedIDs); err != nil {
+				member.Error = err.Error()
+				return member
+			}
 		}
 	}
 	if member.SourceRemoval == "succeeded" || !hasActiveSubscription(relationshipUserFact{Subscriptions: candidate.relationshipSubscriptions}, fromGroupID) {
@@ -5464,7 +5637,11 @@ func executeMemberMigration(ctx context.Context, provider relay.Provider, assign
 		member.SourceRemoval = "skipped"
 		return member
 	}
-	if err := remover.RemoveSubscriptionForUser(ctx, candidate.RelayUserID, fromGroupID); err != nil && !isNotFoundError(err) {
+	if err := guard.beforeWrite(ctx, candidate.RelayUserID, targetGroupID); err != nil {
+		member.Error = err.Error()
+		return member
+	}
+	if err := guard.remove(ctx, remover, candidate.RelayUserID, fromGroupID); err != nil && !isNotFoundError(err) {
 		member.SourceRemoval = "failed"
 		member.Error = err.Error()
 		return member
@@ -5638,7 +5815,7 @@ func verifyRemovalRelationshipReadback(ctx context.Context, provider relay.Provi
 		}
 		problems := make([]string, 0, 3)
 		relationship, found := relationships[candidate.RelayUserID]
-		if !found {
+		if !found || relationship.SubscriptionsUnavailable {
 			member.Error = "relationship readback failed: Relay user is unavailable"
 			continue
 		}
@@ -6159,6 +6336,10 @@ func loadCandidateRelayFacts(ctx context.Context, p relay.Provider, requestFacts
 		usedSubscriptions := false
 		var subscriptions []relay.UserSubscription
 		if relationship != nil {
+			if relationship.SubscriptionsUnavailable {
+				facts.groupErr = errors.New("subscription collection unavailable")
+				return
+			}
 			subscriptions = relationship.Subscriptions
 			usedSubscriptions = true
 		} else if lister, ok := p.(relay.UserSubscriptionLister); ok {
@@ -6716,9 +6897,13 @@ func saveReplannedMappingWithClient(ctx context.Context, client *ent.Client, cur
 		relaygroupmapping.DepartmentExternalIDEQ(plan.DepartmentID),
 		relaygroupmapping.PlatformEQ(current.Platform),
 	).Only(ctx)
+	if plan.DepartmentChange == nil || (ent.IsNotFound(err) && plan.DepartmentChange.DestinationID != 0) ||
+		(err == nil && target.ID != plan.DepartmentChange.DestinationID) {
+		return nil, fmt.Errorf("department destination was not reviewed")
+	}
 	if ent.IsNotFound(err) {
 		assignments, sources := mappingAssignmentsFromPlan(plan, groupIDs, current.MemberAssignments, current.MemberSources)
-		updated, updateErr := client.RelayGroupMapping.UpdateOneID(current.ID).
+		update := client.RelayGroupMapping.UpdateOneID(current.ID).
 			SetDepartmentExternalID(plan.DepartmentID).
 			SetDepartmentName(plan.DepartmentName).
 			SetSourceDepartmentIds(mergeDepartmentIDs(append(append([]string(nil), current.SourceDepartmentIDs...), current.DepartmentID), plan.DepartmentID)).
@@ -6731,12 +6916,16 @@ func saveReplannedMappingWithClient(ctx context.Context, client *ent.Client, cur
 			SetMemberSources(sources).
 			SetOperationState(mergeOperationState(current.OperationState, state)).
 			SetWeeklyCostTarget(plan.WeeklyCostTarget).
-			SetStatus(operationStatus(mergeOperationState(current.OperationState, state))).
-			Save(ctx)
+			SetStatus(operationStatus(mergeOperationState(current.OperationState, state)))
+		if plan.AccountsReviewed {
+			update.SetAccountManagementInitialized(true).SetDesiredAccounts(accountIntentsToStorage(desiredAccountsForGroupIDs(plan.Assignments, groupIDs)))
+		}
+		updated, updateErr := update.Save(ctx)
 		if updateErr != nil {
 			return nil, fmt.Errorf("persist migrated relay group mapping: %w", updateErr)
 		}
-		return &Mapping{ID: updated.ID, ProviderID: updated.ProviderID, DepartmentID: updated.DepartmentExternalID, DepartmentName: updated.DepartmentName, SourceDepartmentIDs: mergeDepartmentIDs(updated.SourceDepartmentIds, updated.DepartmentExternalID), Platform: updated.Platform, TemplateGroupID: updated.TemplateGroupID, TemplateGroupName: updated.TemplateGroupName, SourceGroupID: updated.SourceGroupID, SourceGroupName: updated.SourceGroupName, GroupIDs: append([]int64(nil), updated.GroupIds...), Status: updated.Status, WeeklyCostTarget: updated.WeeklyCostTarget, MemberAssignments: cloneInt64Map(updated.MemberAssignments), MemberSources: cloneInt64Map(updated.MemberSources), AccountManagementInitialized: updated.AccountManagementInitialized, DesiredAccounts: accountIntentsFromStorage(updated.DesiredAccounts), OperationState: cloneOperationState(updated.OperationState), UpdatedAt: updated.UpdatedAt}, nil
+		migrated := mappingFromEnt(updated)
+		return &migrated, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load destination relay group mapping: %w", err)
@@ -6759,8 +6948,13 @@ func saveReplannedMappingWithClient(ctx context.Context, client *ent.Client, cur
 		}
 	}
 	mergedState := mergeOperationState(target.OperationState, mergeOperationState(current.OperationState, state))
-	mergedDesired := mergeDesiredAccounts(target.DesiredAccounts, accountIntentsToStorage(current.DesiredAccounts))
+	sourceDesired := current.DesiredAccounts
+	if plan.AccountsReviewed {
+		sourceDesired = desiredAccountsForGroupIDs(plan.Assignments, groupIDs)
+	}
+	mergedDesired := mergeDesiredAccounts(target.DesiredAccounts, accountIntentsToStorage(sourceDesired))
 	updated, updateErr := target.Update().
+		AddBaselineRevision(1).SetDepartmentName(plan.DepartmentName).
 		SetSourceDepartmentIds(mergeDepartmentIDs(append(append(append(append([]string(nil), target.SourceDepartmentIds...), target.DepartmentExternalID), current.SourceDepartmentIDs...), current.DepartmentID), plan.DepartmentID)).
 		SetGroupIds(mergedGroups).
 		SetMemberAssignments(mergedAssignments).
@@ -7270,6 +7464,10 @@ func (mapping *Mapping) checkGroupAvailability(groups []relay.Group) {
 }
 
 type mappingRelationshipFacts struct {
+	// Keep a reference to the same batch for removals that require absence
+	// of any subscription, including a suspended row.
+	snapshot                 *providerRelationshipSnapshot
+	unknownSubscriptions     map[int]bool
 	users                    []relay.User
 	localByRelay             map[int64]int
 	localLabels              map[int]string
@@ -7396,6 +7594,7 @@ func mappingRelationshipFactsFromSnapshot(ctx context.Context, client *ent.Clien
 		return nil, fmt.Errorf("load local Relay user bindings from relationship snapshot: %w", err)
 	}
 	facts := &mappingRelationshipFacts{
+		snapshot:             snapshot,
 		users:                make([]relay.User, 0, len(snapshot.relationships)),
 		localByRelay:         make(map[int64]int, len(localUsers)),
 		localLabels:          localUserWarningLabels(localUsers),
@@ -7408,6 +7607,13 @@ func mappingRelationshipFactsFromSnapshot(ctx context.Context, client *ent.Clien
 	}
 	for _, relationship := range snapshot.relationships {
 		facts.users = append(facts.users, relationship.User)
+		if relationship.SubscriptionsUnavailable {
+			if facts.unknownSubscriptions == nil {
+				facts.unknownSubscriptions = make(map[int]bool)
+			}
+			facts.unknownSubscriptions[facts.localByRelay[relationship.User.ID]] = true
+			continue
+		}
 		facts.activeGroupsByUserID[relationship.User.ID] = relationship.ActiveSubscriptionGroupIDs()
 	}
 	return facts, nil
@@ -7469,6 +7675,10 @@ func (mapping *Mapping) checkMemberRelationships(facts *mappingRelationshipFacts
 		}
 	}
 	for userID, groupID := range expected {
+		if facts.unknownSubscriptions[userID] {
+			mapping.UnknownSubscriptionMemberIDs = append(mapping.UnknownSubscriptionMemberIDs, userID)
+			continue
+		}
 		if _, exists := actual[userID][groupID]; !exists {
 			message := fmt.Sprintf("mapping member %s is missing from target group %s", warningRef(int64(userID), facts.localLabels[userID]), groupWarningRef(groupLabels, groupID))
 			if len(actual[userID]) == 0 {
@@ -7480,6 +7690,7 @@ func (mapping *Mapping) checkMemberRelationships(facts *mappingRelationshipFacts
 			}
 		}
 	}
+	slices.Sort(mapping.UnknownSubscriptionMemberIDs)
 }
 
 func (s *Service) loadUnmanagedMembers(ctx context.Context, provider relay.Provider, requestFacts *planningRequestFacts, providerVersion int64, mapping *ent.RelayGroupMapping, platformGroupIDs map[int64]struct{}, now time.Time) ([]UnmanagedMember, error) {

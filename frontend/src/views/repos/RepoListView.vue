@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import AppPageHeader from '@/components/AppPageHeader.vue'
 import { useRepoStore } from '@/stores/repo'
 import { listProviders } from '@/api/scmProvider'
 import { autoBindUnboundRepos, createRepoDirect, repairFailedWebhooks } from '@/api/repo'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { useAuthStore } from '@/stores/auth'
+import { usePageOwner } from '@/composables/usePageSession'
 import { useI18n } from '@/i18n'
 import { useMediaQuery } from '@/composables/useMediaQuery'
 import type { RepoConfig, RepoInventoryProviderSummary, RepoInventoryScopeSummary, RepoListParams, SCMProvider } from '@/types'
@@ -15,6 +17,7 @@ import { FULL_PAGE_SIZES, fullPageSize, positivePage } from '@/utils/pagination'
 
 type BindingFilter = 'all' | 'bound' | 'unbound'
 
+const pageCurrent = usePageOwner()
 const route = useRoute()
 const router = useRouter()
 const repoStore = useRepoStore()
@@ -83,14 +86,22 @@ const parsedInfo = ref<{ origin: string; project: string; repo: string; type: 'g
 const addError = ref('')
 const addLoading = ref(false)
 
+const listScope = computed(() => JSON.stringify([bindingFilter.value, selectedProviderKey.value, selectedScope.value]))
+const loadedScope = ref<string>()
+const pageContext = computed(() => JSON.stringify([listScope.value, currentPage.value, currentPageSize.value]))
+const rowsCurrent = computed(() => loadedScope.value === pageContext.value)
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
+
 onMounted(() => {
   const listRequest = repoStore.fetchRepos(buildListParams())
   const inventoryRequest = refreshInventoryOnly()
 
   void listRequest.then((applied) => {
-    if (!applied) return
+    if (!applied || disposed) return
     hydrateServerPagination()
     hydrateServerSelection()
+    loadedScope.value = pageContext.value
     syncRepoQuery()
   })
   void inventoryRequest.then(() => {
@@ -210,21 +221,33 @@ async function refreshInventoryOnly() {
   await repoStore.fetchInventory()
 }
 
-async function refreshWorkbench() {
+function captureWorkbench() {
+  const owner = captureSessionOwner()
+  const actor = auth.user?.id
+  const scope = listScope.value
+  return () => !disposed && owner() && actor === auth.user?.id && scope === listScope.value
+}
+
+async function refreshWorkbench(current: () => boolean) {
+  if (!current()) return
   await refreshInventoryOnly()
+  if (!current()) return
   ensureSelectionFromInventory()
   await fetchSelectedRepos()
 }
 
 async function fetchSelectedRepos(pushHistory = false) {
+  if (disposed) return false
   const applied = await repoStore.fetchRepos(buildListParams())
-  if (!applied) return false
+  if (!applied || disposed) return false
   hydrateServerPagination()
+  loadedScope.value = pageContext.value
   syncRepoQuery(pushHistory)
   return true
 }
 
 function syncRepoQuery(pushHistory = false) {
+  if (disposed) return
   const query: Record<string, string> = {}
   if (bindingFilter.value !== 'all') {
     query.binding = bindingFilter.value
@@ -323,7 +346,16 @@ function goToDetail(repo: RepoConfig) {
   router.push(`/repos/${repo.id}`)
 }
 
+let addAttempt = 0
+let explicitProvider = false
+watch(showAddDialog, visible => {
+  if (!visible) addAttempt++
+}, { flush: 'sync' })
+
 async function openAddDialog() {
+  const attempt = ++addAttempt
+  addLoading.value = false
+  explicitProvider = false
   addError.value = ''
   repoUrl.value = ''
   cloneProtocol.value = 'http'
@@ -332,12 +364,11 @@ async function openAddDialog() {
   addForm.value = { scm_provider_id: 0, name: '', full_name: '', clone_url: '', default_branch: 'main' }
   try {
     const res = await listProviders()
+    if (attempt !== addAttempt || disposed) return
     const data = res.data.data
     providers.value = Array.isArray(data) ? data : (data as any)?.items ?? []
-    if (providers.value.length > 0) {
-      addForm.value.scm_provider_id = providers.value[0].id
-    }
   } catch {
+    if (attempt !== addAttempt || disposed) return
     providers.value = []
   }
   showAddDialog.value = true
@@ -348,32 +379,36 @@ function closeAddDialog() {
 }
 
 async function handleAddRepo() {
+  if (!pageCurrent()) return
+  if (addLoading.value) return
   addError.value = ''
   if (!addForm.value.full_name) {
     addError.value = t('repos.invalidUrl')
     return
   }
+  const attempt = addAttempt
   addLoading.value = true
+  const current = captureWorkbench()
   try {
-    await createRepoDirect(addForm.value)
-    showAddDialog.value = false
-    await refreshWorkbench()
+    await createRepoDirect({ ...addForm.value })
+    if (attempt === addAttempt) closeAddDialog()
+    await refreshWorkbench(current)
   } catch (e: any) {
+    if (attempt !== addAttempt) return
     addError.value = e.response?.data?.message || t('repos.addFailed')
   } finally {
-    addLoading.value = false
+    if (attempt === addAttempt) addLoading.value = false
   }
 }
 
 function parseRepoUrl() {
   const url = repoUrl.value.trim()
-  if (!url) {
-    addForm.value.name = ''
-    addForm.value.full_name = ''
-    addForm.value.clone_url = ''
-    parsedInfo.value = null
-    return
-  }
+  addForm.value.name = ''
+  addForm.value.full_name = ''
+  addForm.value.clone_url = ''
+  parsedInfo.value = null
+  if (!explicitProvider) addForm.value.scm_provider_id = 0
+  if (!url) return
 
   let parsed: URL
   try {
@@ -431,7 +466,13 @@ function onSshHostInput() {
   updateCloneUrl()
 }
 
+function selectAddProvider(id: number) {
+  explicitProvider = true
+  addForm.value.scm_provider_id = id
+}
+
 function autoSelectProvider(urlOrigin: string) {
+  if (explicitProvider) return
   const match = providers.value.find((p) => {
     try {
       return new URL(p.base_url).origin === urlOrigin
@@ -445,11 +486,13 @@ function autoSelectProvider(urlOrigin: string) {
 }
 
 async function confirmDelete(id: number) {
+  if (!pageCurrent()) return
   if (deletingRepoID.value !== null) return
   deletingRepoID.value = id
+  const current = captureWorkbench()
   try {
     await repoStore.deleteRepo(id)
-    await refreshWorkbench()
+    await refreshWorkbench(current)
   } catch (error: any) {
     ElMessage.error(error?.response?.data?.message || error?.message || t('repos.deleteFailed'))
   } finally {
@@ -458,9 +501,11 @@ async function confirmDelete(id: number) {
 }
 
 async function handleAutoBindUnbound() {
+  if (!pageCurrent()) return
   autoBindLoading.value = true
   autoBindMessage.value = ''
   autoBindError.value = ''
+  const current = captureWorkbench()
   try {
     const res = await autoBindUnboundRepos()
     const summary = res.data.data?.summary
@@ -475,7 +520,7 @@ async function handleAutoBindUnbound() {
     } else {
       autoBindMessage.value = t('repos.autoBindComplete')
     }
-    await refreshWorkbench()
+    await refreshWorkbench(current)
   } catch (error: any) {
     autoBindError.value = error?.response?.data?.message || t('repos.autoBindFailed')
   } finally {
@@ -484,9 +529,11 @@ async function handleAutoBindUnbound() {
 }
 
 async function handleRepairFailedWebhooks() {
+  if (!pageCurrent()) return
   webhookRepairLoading.value = true
   webhookRepairMessage.value = ''
   webhookRepairError.value = ''
+  const current = captureWorkbench()
   try {
     const res = await repairFailedWebhooks({ force: false })
     const summary = res.data.data?.summary
@@ -499,7 +546,7 @@ async function handleRepairFailedWebhooks() {
     } else {
       webhookRepairMessage.value = t('repos.webhookRepairComplete')
     }
-    await refreshWorkbench()
+    await refreshWorkbench(current)
   } catch (error: any) {
     webhookRepairError.value = error?.response?.data?.message || t('repos.webhookRepairFailed')
   } finally {
@@ -639,7 +686,9 @@ function repoStatusType(status: string) {
           :closable="false"
           show-icon
           :title="repoStore.error"
-        />
+        >
+          <el-button data-testid="repo-list-retry" link type="primary" @click="fetchSelectedRepos()">{{ t('pagination.retry') }}</el-button>
+        </el-alert>
         <el-alert
           v-if="repoStore.inventoryError"
           data-testid="repo-inventory-error"
@@ -650,10 +699,10 @@ function repoStatusType(status: string) {
           :title="repoStore.inventoryError"
         />
 
-        <el-skeleton v-if="repoStore.loading && !repoStore.loaded" class="p-5" :rows="6" animated />
+        <el-skeleton v-if="repoStore.loading && (!repoStore.loaded || !rowsCurrent)" class="p-5" :rows="6" animated />
 
         <div
-          v-else-if="repoStore.loaded && repoStore.repos.length === 0 && (repoStore.error || repoStore.inventoryError)"
+          v-else-if="repoStore.loaded && ((!rowsCurrent && repoStore.error) || (repoStore.repos.length === 0 && (repoStore.error || repoStore.inventoryError)))"
         />
 
         <el-empty
@@ -813,7 +862,12 @@ function repoStatusType(status: string) {
         <div class="space-y-3">
           <div>
             <label class="block text-sm font-medium text-gray-700">{{ t('repos.scmProvider') }}</label>
-            <el-select v-model="addForm.scm_provider_id" data-testid="repo-provider-select" class="mt-1 w-full">
+            <el-select
+              :model-value="addForm.scm_provider_id || undefined"
+              data-testid="repo-provider-select"
+              class="mt-1 w-full"
+              @update:model-value="selectAddProvider"
+            >
               <el-option v-for="p in providers" :key="p.id" :value="p.id" :label="`${p.name} (${scmProviderTypeLabel(p.type, t)})`" />
             </el-select>
             <p v-if="providers.length === 0" class="mt-1 text-xs text-red-500">{{ t('repos.noScmProviders') }}</p>

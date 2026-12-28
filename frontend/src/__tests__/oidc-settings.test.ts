@@ -41,6 +41,18 @@ describe('OIDCSettings', () => {
     vi.mocked(getOIDCSettings).mockResolvedValue(apiResponse(environmentSettings()) as any)
   })
 
+  it('withholds defaults and mutations until the configuration read succeeds', async () => {
+    vi.mocked(getOIDCSettings).mockRejectedValueOnce({ response: { status: 503 } })
+    const wrapper = mount(OIDCSettings)
+    await flushPromises()
+    expect(wrapper.find('#oidc-enabled').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Deployment configuration')
+    await wrapper.get('.el-alert--error button').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('#oidc-enabled').element as HTMLInputElement).checked).toBe(true)
+    expect(updateOIDCSettings).not.toHaveBeenCalled()
+  })
+
   it('renders the stored settings and their source', async () => {
     const wrapper = mount(OIDCSettings)
     await flushPromises()

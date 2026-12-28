@@ -560,7 +560,8 @@ onMounted(async () => {
                 </div>
               </div>
 
-              <el-table v-if="wideLayout" data-testid="account-config-table" :data="visibleItems" stripe :row-key="(row) => String(row.account.id)">
+              <el-skeleton v-if="loading && !visibleItems.length" :rows="3" animated />
+              <el-table v-else-if="wideLayout && !error" data-testid="account-config-table" :data="visibleItems" stripe :row-key="(row) => String(row.account.id)">
                 <el-table-column :label="t('relayPlanning.baseline')" width="136">
                   <template #default="scope">
                     <el-tag v-if="scope.row.account.id === baselineAccountID" type="warning" data-testid="baseline-tag">{{ t('relayPlanning.baseline') }}</el-tag>
@@ -649,7 +650,7 @@ onMounted(async () => {
                   </div>
                 </li>
               </ul>
-              <p v-else class="py-6 text-center text-sm text-slate-500">{{ t('relayPlanning.accountConfigNoAccounts') }}</p>
+              <p v-else-if="!error" class="py-6 text-center text-sm text-slate-500">{{ t('relayPlanning.accountConfigNoAccounts') }}</p>
 
               <div class="mt-4 flex flex-wrap items-center gap-2">
                 <el-button data-testid="open-apply-dialog" type="primary" :icon="CopyDocument" :disabled="loading || applying || !hasBaseline || selectedItems.length === 0" @click="openApplyDialog">{{ copyGroups ? groupCopyLabel : t('relayPlanning.copyBaselineConfig') }}</el-button>

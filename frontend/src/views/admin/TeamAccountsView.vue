@@ -9,7 +9,8 @@ import TeamAccountDepartmentPicker from '@/components/team-accounts/TeamAccountD
 import TeamAccountGroupShuttle from '@/components/team-accounts/TeamAccountGroupShuttle.vue'
 import TeamAccountTransferDialog from '@/components/team-accounts/TeamAccountTransferDialog.vue'
 import { useTeamAccountLogin } from '@/composables/useTeamAccountLogin'
-import { listAdminUserSubscriptionOptions } from '@/api/adminUsers'
+import { useTeamSession } from '@/composables/useTeamSession'
+import { useAuthStore } from '@/stores/auth'
 import {
   createAdminTeamAccount,
   getAdminTeamAccountGroupOptions,
@@ -27,16 +28,9 @@ import {
   teamAccountStatusLabelKey,
   teamAccountStatusTagType,
 } from '@/utils/teamAccounts'
-import type { AdminUser, TeamAccountStatus, TeamAccountSummary } from '@/types'
+import type { AdminUser, TeamAccountDetail, TeamAccountGroupOptions, TeamAccountGroupOption, TeamAccountStatus, TeamAccountSummary } from '@/types'
 
-interface RelayGroupOption {
-  providerId: number
-  providerLabel: string
-  groupId: number
-  name: string
-  platform: string
-}
-
+type GroupTarget = TeamAccountSummary & Pick<TeamAccountDetail, 'available_groups'>
 type StatusFilter = 'all' | TeamAccountStatus
 
 const { t: baseT, locale } = useI18n()
@@ -63,7 +57,32 @@ const statusDialogOpen = ref(false)
 const statusTarget = ref<TeamAccountSummary | null>(null)
 const statusNext = ref<TeamAccountStatus>('suspended')
 const statusConfirmText = ref('')
-const { loginAs, pendingAccountID } = useTeamAccountLogin()
+const auth = useAuthStore()
+const session = useTeamSession()
+const { loginAs, pendingAccountID } = useTeamAccountLogin(session)
+const detailRevision = ref(0)
+let listRequest = 0
+let identity = 0
+
+watch([session.generation, () => auth.user?.id, () => auth.user?.role], () => {
+  identity++
+  listRequest++
+  accounts.value = []
+  error.value = ''
+  loading.value = false
+  createOpen.value = detailOpen.value = transferOpen.value = statusDialogOpen.value = false
+  groupsTarget.value = null
+  creating.value = groupsSaving.value = false
+  statusUpdatingID.value = null
+  if (auth.isAdmin && session.current()) void loadAccounts()
+})
+
+function currentOperator() {
+  const owner = identity
+  const generation = session.generation.value
+  return () => owner === identity && session.current(generation)
+}
+
 const statusConfirmed = computed(() => {
   const target = statusTarget.value
   if (!target) return false
@@ -83,63 +102,74 @@ function closeStatusDialog() {
   statusDialogOpen.value = false
 }
 
-const groupsDialogOpen = ref(false)
+const groupsTarget = ref<GroupTarget | null>(null)
 const groupsSaving = ref(false)
-const groupsTarget = ref<TeamAccountSummary | null>(null)
 const groupsSelection = ref<number[]>([])
+const editOptions = ref<TeamAccountGroupOption[] | null>(null)
+const editLoadFailed = ref(false)
+const createOptions = ref<TeamAccountGroupOptions | null>(null)
+const createLoadFailed = ref(false)
+const createAdditionalGroupIDs = ref<number[]>([])
 
-async function openGroupsDialog(account: TeamAccountSummary) {
-  if (groupsSaving.value) return
+watch([detailOpen, selectedAccountID], () => {
+  groupsTarget.value = null
+})
+
+function openGroupsDialog(account: GroupTarget) {
+  if (groupsSaving.value || !detailOpen.value || account.id !== selectedAccountID.value) return
   groupsTarget.value = account
-  groupsDialogOpen.value = true
-  groupsSelection.value = []
-  try {
-    const response = await getAdminTeamAccountGroupOptions()
-    createGroupOptions.value = response.data.data?.groups ?? []
-    groupsSelection.value = (account as { available_groups?: { id: number }[] }).available_groups?.map((group) => group.id) ?? []
-  } catch {
-    ElMessage.error(t('teamAccounts.admin.groupsSaveFailed'))
-  }
 }
 
-function toggleGroupSelection(groupID: number) {
-  const next = new Set(groupsSelection.value)
-  if (next.has(groupID)) {
-    next.delete(groupID)
-  } else {
-    next.add(groupID)
+// An opening owns its own options, including when the same account is reopened.
+watch(groupsTarget, loadEditOptions)
+async function loadEditOptions() {
+  const account = groupsTarget.value
+  const current = currentOperator()
+  const request = ++editRequest
+  editOptions.value = null
+  editLoadFailed.value = false
+  groupsSelection.value = []
+  if (!account || !current()) return
+  try {
+    const { data } = await getAdminTeamAccountGroupOptions()
+    if (!current() || request !== editRequest) return
+    if (!Array.isArray(data.data?.groups)) throw new Error('Missing group options')
+    // Detail omits available_groups for an account without subscriptions.
+    const subscribed = account.available_groups ?? []
+    const listed = new Set(data.data.groups.map(group => group.id))
+    editOptions.value = [...data.data.groups, ...subscribed.filter(group => !listed.has(group.id))]
+    groupsSelection.value = subscribed.map(group => group.id)
+  } catch {
+    if (current() && request === editRequest) editLoadFailed.value = true
   }
-  groupsSelection.value = Array.from(next)
 }
 
 async function saveAccountGroups() {
   const target = groupsTarget.value
-  if (!target || groupsSaving.value) return
+  const current = currentOperator()
+  if (!target || !editOptions.value || groupsSaving.value || !current()) return
   if (!groupsSelection.value.length) {
     ElMessage.error(t('teamAccounts.admin.groupsRequired'))
     return
   }
   groupsSaving.value = true
   try {
-    await updateAdminTeamAccountGroups(target.id, groupsSelection.value)
+    await updateAdminTeamAccountGroups(target.id, [...groupsSelection.value])
+    if (!current() || groupsTarget.value !== target) return
     ElMessage.success(t('teamAccounts.admin.groupsSaved'))
-    groupsDialogOpen.value = false
-    await loadAccounts()
+    groupsTarget.value = null
+    // A list refresh contains summaries only. Retire the old detail before the next edit.
+    detailRevision.value++
+    void loadAccounts()
   } catch (error: unknown) {
-    ElMessage.error(teamAccountErrorMessage(error, t('teamAccounts.admin.groupsSaveFailed')))
+    if (current() && groupsTarget.value === target) ElMessage.error(teamAccountErrorMessage(error, t('teamAccounts.admin.groupsSaveFailed')))
   } finally {
-    groupsSaving.value = false
+    if (current()) groupsSaving.value = false
   }
 }
 
-const groupOptions = ref<RelayGroupOption[]>([])
-const groupsLoading = ref(false)
-const createAdditionalGroupIDs = ref<number[]>([])
-const createGroupOptions = ref<{ id: number; name: string; platform: string }[]>([])
-const createDefaultGroupIDs = ref<number[]>([])
-const createGrantableGroupIDs = ref<number[]>([])
-const createOwnerGroupIDs = ref<number[]>([])
-
+let editRequest = 0
+let createRequest = 0
 const statusOptions = computed<TeamAccountStatus[]>(() => ['active', 'suspended', 'orphaned'])
 
 const filteredAccounts = computed(() => {
@@ -179,16 +209,22 @@ onMounted(() => {
 })
 
 async function loadAccounts() {
+  const current = currentOperator()
+  if (!current()) return
+  const request = ++listRequest
   loading.value = true
   error.value = ''
   try {
     const response = await listAdminTeamAccounts()
-    accounts.value = response.data.data?.items ?? []
+    if (!current() || request !== listRequest) return
+    if (!Array.isArray(response.data.data?.items)) throw new Error('Missing team accounts')
+    accounts.value = response.data.data.items
   } catch (e: unknown) {
+    if (!current() || request !== listRequest) return
     accounts.value = []
     error.value = teamAccountErrorMessage(e, t('teamAccounts.admin.loadFailed'))
   } finally {
-    loading.value = false
+    if (current() && request === listRequest) loading.value = false
   }
 }
 
@@ -197,51 +233,40 @@ function onCreateDepartmentChange() {
   // event, so any change here comes from the operator: drop the user and their
   // group prefill.
   createForm.ownerUserID = null
-  createAdditionalGroupIDs.value = [...createDefaultGroupIDs.value]
 }
 
-async function onOwnerSelected(user: AdminUser | null) {
-  if (!user) return
-  const departmentId = user.department?.external_id
-  if (departmentId && createForm.departmentExternalId !== departmentId) {
-    createForm.departmentExternalId = departmentId
-  }
-  // The account starts with the owner's own access groups plus the defaults.
-  await loadCreateGroupOptions(user.id)
-  createAdditionalGroupIDs.value = Array.from(new Set([
-    ...createDefaultGroupIDs.value,
-    ...createOwnerGroupIDs.value,
-  ]))
+function onOwnerSelected(user: AdminUser | null) {
+  const departmentId = user?.department?.external_id
+  if (departmentId) createForm.departmentExternalId = departmentId
 }
 
-async function loadCreateGroupOptions(ownerUserID?: number) {
-  try {
-    const response = await getAdminTeamAccountGroupOptions(ownerUserID)
-    const options = response.data.data
-    createGroupOptions.value = options?.groups ?? []
-    createDefaultGroupIDs.value = options?.default_group_ids ?? []
-    createGrantableGroupIDs.value = options?.grantable_group_ids ?? []
-    createOwnerGroupIDs.value = options?.owner_group_ids ?? []
-  } catch {
-    createGroupOptions.value = []
-    createDefaultGroupIDs.value = []
-    createGrantableGroupIDs.value = []
-    createOwnerGroupIDs.value = []
-  }
-}
-
-async function openCreate() {
-  void ensureGroupOptions()
+watch([createOpen, () => createForm.ownerUserID], loadCreateGroupOptions)
+async function loadCreateGroupOptions() {
+  const request = ++createRequest
+  const current = currentOperator()
+  createOptions.value = null
+  createLoadFailed.value = false
   createAdditionalGroupIDs.value = []
+  if (!createOpen.value || !current()) return
+  try {
+    const { data } = await getAdminTeamAccountGroupOptions(createForm.ownerUserID ?? undefined)
+    if (!current() || request !== createRequest) return
+    const options = data.data
+    if (!options || !Array.isArray(options.groups) || !Array.isArray(options.owner_group_ids)
+      || !Array.isArray(options.grantable_group_ids)) throw new Error('Missing group options')
+    createOptions.value = options
+    createAdditionalGroupIDs.value = [...new Set([...(options.default_group_ids ?? []), ...options.owner_group_ids])]
+  } catch {
+    if (current() && request === createRequest) createLoadFailed.value = true
+  }
+}
+
+function openCreate() {
   createForm.name = ''
   createForm.departmentExternalId = ''
   createForm.ownerUserID = null
   createError.value = ''
   createOpen.value = true
-  await loadCreateGroupOptions()
-  // Administrators start from the account defaults; extra groups are granted
-  // by hand through the shuttle.
-  createAdditionalGroupIDs.value = [...createDefaultGroupIDs.value]
 }
 
 function closeCreate() {
@@ -250,7 +275,8 @@ function closeCreate() {
 }
 
 async function submitCreate() {
-  if (creating.value) return
+  const current = currentOperator()
+  if (creating.value || !createOptions.value || !current()) return
   if (!createForm.name.trim()) {
     createError.value = t('teamAccounts.nameRequired')
     return
@@ -267,12 +293,14 @@ async function submitCreate() {
       name: createForm.name.trim(),
       department_external_id: createForm.departmentExternalId.trim() || undefined,
       owner_user_id: ownerUserID,
-      additional_group_ids: createAdditionalGroupIDs.value.filter((id) => !createDefaultGroupIDs.value.includes(id)),
+      additional_group_ids: createAdditionalGroupIDs.value.filter((id) => !createOptions.value?.default_group_ids?.includes(id)),
     })
+    if (!current()) return
     ElMessage.success(t('teamAccounts.admin.createSuccess'))
     createOpen.value = false
     await loadAccounts()
   } catch (e: unknown) {
+    if (!current()) return
     const message = teamAccountErrorMessage(e, t('teamAccounts.admin.createFailed'))
     if (message.includes('already has a team account')) {
       createError.value = t('teamAccounts.departmentTaken')
@@ -282,7 +310,7 @@ async function submitCreate() {
       createError.value = message
     }
   } finally {
-    creating.value = false
+    if (current()) creating.value = false
   }
 }
 
@@ -305,38 +333,22 @@ function handleTransferred() {
 
 async function submitStatusChange() {
   const target = statusTarget.value
-  if (!target || !statusConfirmed.value || statusUpdatingID.value !== null) return
+  const current = currentOperator()
+  if (!current() || !target || !statusConfirmed.value || statusUpdatingID.value !== null) return
   const nextStatus = statusNext.value
   statusUpdatingID.value = target.id
   try {
     await setAdminTeamAccountStatus(target.id, nextStatus)
+    if (!current()) return
     ElMessage.success(t('teamAccounts.admin.statusUpdated'))
     statusDialogOpen.value = false
+    detailRevision.value++
     await loadAccounts()
   } catch (e: unknown) {
+    if (!current()) return
     ElMessage.error(teamAccountErrorMessage(e, t('teamAccounts.admin.statusUpdateFailed')))
   } finally {
-    statusUpdatingID.value = null
-  }
-}
-
-async function ensureGroupOptions() {
-  if (groupOptions.value.length > 0 || groupsLoading.value) return
-  groupsLoading.value = true
-  try {
-    const response = await listAdminUserSubscriptionOptions()
-    const providers = response.data.data?.providers ?? []
-    groupOptions.value = providers.flatMap((provider) => provider.groups.map((group) => ({
-      providerId: provider.id,
-      providerLabel: provider.display_name || provider.name,
-      groupId: Number(group.group_id),
-      name: group.group_name,
-      platform: group.platform,
-    })))
-  } catch {
-    groupOptions.value = []
-  } finally {
-    groupsLoading.value = false
+    if (current()) statusUpdatingID.value = null
   }
 }
 
@@ -381,7 +393,9 @@ function statusActionType(account: TeamAccountSummary): 'warning' | 'success' {
         :closable="false"
         show-icon
         :title="error"
-      />
+      >
+        <ElButton @click="loadAccounts">{{ t('teamAccounts.reload') }}</ElButton>
+      </ElAlert>
 
       <section
         data-testid="admin-team-account-surface"
@@ -410,10 +424,10 @@ function statusActionType(account: TeamAccountSummary): 'warning' | 'success' {
               :value="status"
             />
           </ElSelect>
-          <span class="text-sm text-gray-500 lg:ml-auto">{{ t('teamAccounts.admin.totalCount', { count: total }) }}</span>
+          <span v-if="!error && !loading" class="text-sm text-gray-500 lg:ml-auto">{{ t('teamAccounts.admin.totalCount', { count: total }) }}</span>
         </div>
 
-        <div class="p-4">
+        <div v-if="!error" class="p-4">
           <ElSkeleton v-if="loading && accounts.length === 0" :rows="3" animated />
           <ElEmpty v-else-if="pageAccounts.length === 0" :description="t('teamAccounts.admin.empty')" />
           <div v-else data-testid="admin-team-account-grid" class="grid gap-4 lg:grid-cols-2">
@@ -558,12 +572,17 @@ function statusActionType(account: TeamAccountSummary): 'warning' | 'success' {
           <div class="block text-sm">
             <span class="font-medium text-gray-700">{{ t('teamAccounts.additionalGroups') }}</span>
             <p class="mb-1 text-xs text-slate-500">{{ t('teamAccounts.additionalGroupsHint') }}</p>
+            <ElAlert v-if="createLoadFailed" type="error" :closable="false" :title="t('adminUsers.loadSubscriptionsFailed')">
+              <ElButton @click="loadCreateGroupOptions">{{ t('teamAccounts.reload') }}</ElButton>
+            </ElAlert>
+            <p v-else-if="!createOptions">{{ t('teamAccounts.loading') }}</p>
             <TeamAccountGroupShuttle
+              v-else
               v-model="createAdditionalGroupIDs"
               data-testid="admin-team-account-create-groups"
-              :groups="createGroupOptions"
-              :default-group-ids="createDefaultGroupIDs"
-              :grantable-group-ids="createGrantableGroupIDs"
+              :groups="createOptions.groups"
+              :default-group-ids="createOptions.default_group_ids"
+              :grantable-group-ids="createOptions.grantable_group_ids"
               :disabled="creating"
             />
           </div>
@@ -584,7 +603,7 @@ function statusActionType(account: TeamAccountSummary): 'warning' | 'success' {
               data-testid="admin-team-account-create-submit"
               type="primary"
               :loading="creating"
-              :disabled="creating"
+              :disabled="creating || !createOptions"
               @click="submitCreate"
             >
               {{ creating ? t('teamAccounts.creating') : t('teamAccounts.admin.create') }}
@@ -595,6 +614,7 @@ function statusActionType(account: TeamAccountSummary): 'warning' | 'success' {
 
 
       <TeamAccountDetailDialog
+        :key="detailRevision"
         v-model="detailOpen"
         :account-id="selectedAccountID"
         :account="selectedAccount"
@@ -623,7 +643,11 @@ function statusActionType(account: TeamAccountSummary): 'warning' | 'success' {
       </TeamAccountDetailDialog>
 
       <ElDialog
-        v-model="groupsDialogOpen"
+        :model-value="!!groupsTarget"
+        :show-close="!groupsSaving"
+        :close-on-click-modal="!groupsSaving"
+        :close-on-press-escape="!groupsSaving"
+        @update:model-value="value => { if (!value && !groupsSaving) groupsTarget = null }"
         data-testid="admin-team-account-groups-dialog"
         append-to-body
         align-center
@@ -631,20 +655,24 @@ function statusActionType(account: TeamAccountSummary): 'warning' | 'success' {
         width="min(100%, 34rem)"
       >
         <p class="mb-2 text-sm text-slate-500">{{ t('teamAccounts.admin.editGroupsHint') }}</p>
-        <div class="flex max-h-80 flex-col gap-2 overflow-y-auto">
-          <label v-for="group in createGroupOptions" :key="group.id" class="flex items-center gap-2 text-sm">
+        <ElAlert v-if="editLoadFailed" type="error" :closable="false" :title="t('adminUsers.loadSubscriptionsFailed')">
+          <ElButton @click="loadEditOptions">{{ t('teamAccounts.reload') }}</ElButton>
+        </ElAlert>
+        <p v-else-if="!editOptions">{{ t('teamAccounts.loading') }}</p>
+        <div v-else class="flex max-h-80 flex-col gap-2 overflow-y-auto">
+          <label v-for="group in editOptions" :key="group.id" class="flex items-center gap-2 text-sm">
             <input
               type="checkbox"
               :value="group.id"
-              :checked="groupsSelection.includes(group.id)"
-              @change="toggleGroupSelection(group.id)"
+              v-model="groupsSelection"
+              :disabled="groupsSaving"
             />
             <span>{{ group.platform ? `${group.name} (${group.platform})` : group.name }}</span>
           </label>
         </div>
         <template #footer>
-          <ElButton :disabled="groupsSaving" @click="groupsDialogOpen = false">{{ t('teamAccounts.cancel') }}</ElButton>
-          <ElButton type="primary" :loading="groupsSaving" data-testid="admin-team-account-groups-save" @click="saveAccountGroups">
+          <ElButton :disabled="groupsSaving" @click="groupsTarget = null">{{ t('teamAccounts.cancel') }}</ElButton>
+          <ElButton type="primary" :loading="groupsSaving" :disabled="!editOptions || groupsSaving" data-testid="admin-team-account-groups-save" @click="saveAccountGroups">
             {{ t('teamAccounts.admin.saveGroups') }}
           </ElButton>
         </template>

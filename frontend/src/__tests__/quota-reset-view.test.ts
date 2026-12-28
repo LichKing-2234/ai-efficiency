@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { createPinia, setActivePinia } from 'pinia'
-import { createRouter, createMemoryHistory } from 'vue-router'
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import { createRouter, createMemoryHistory, RouterView } from 'vue-router'
 import { ElDialog } from 'element-plus'
+import { readBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
+import { installAuthNavigationGuards } from '@/router/authGuard'
 import QuotaResetView from '@/views/QuotaResetView.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkItemsStore } from '@/stores/workItems'
@@ -125,7 +127,8 @@ function createTestRouter() {
   return createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/usage/quota-reset', component: QuotaResetView },
+      { path: '/login', name: 'Login', component: { template: '<main>Sign in</main>' }, meta: { public: true } },
+      { path: '/usage/quota-reset', name: 'UsageQuotaReset', component: QuotaResetView },
       { path: '/usage', component: { template: '<div>Usage</div>' } },
       { path: '/usage/team', component: { template: '<div>Team</div>' } },
     ],
@@ -204,6 +207,138 @@ describe('QuotaResetView', () => {
     expect(api.listQuotaResetApprovals).not.toHaveBeenCalled()
     expect(api.listAdminQuotaResetRequests).not.toHaveBeenCalled()
     expect(counts.getWorkItemCounts).toHaveBeenCalledTimes(2)
+  })
+
+  it('follows an approval deep link and Back while the workbench remains mounted', async () => {
+    const wrapper = await mountQuotaResetView()
+    const router = wrapper.vm.$router
+    await router.push('/usage/quota-reset?queue=approvals&request_id=2')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quota-reset-workflow-timeline"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="quota-reset-approve-2"]').trigger('click')
+    router.back()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Group Alpha')
+    expect(wrapper.find('[data-testid="quota-reset-decision-dialog"]').exists()).toBe(false)
+  })
+
+  it('drops the old admin history after switching to an ordinary requester during a delayed read', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const pending = deferred<any>()
+    api.listAdminQuotaResetRequests.mockReturnValueOnce(pending.promise)
+    const wrapper = await mountQuotaResetView('admin', '/usage/quota-reset?queue=admin')
+    const auth = useAuthStore()
+    auth.token = 'fixture-requester'
+    auth.user = { id: 10, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    await flushPromises()
+    pending.resolve({ data: { data: { items: [approvalRequest], page: 1, total: 1 } } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Group Beta')
+    expect(wrapper.text()).toContain('Group Alpha')
+    expect(api.listMyQuotaResetRequests).toHaveBeenCalledOnce()
+  })
+
+  it('closes the previous approver comment and reloads history when the user changes', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const wrapper = await mountQuotaResetView('user', '/usage/quota-reset?queue=approvals')
+    await wrapper.get('[data-testid="quota-reset-approve-2"]').trigger('click')
+    await wrapper.get('[data-testid="quota-reset-decision-comment"]').setValue('Previous reviewer draft')
+    api.listQuotaResetApprovals.mockResolvedValue({ data: { data: { items: [], total: 0 } } })
+    useAuthStore().user = { id: 30, username: 'carol', email: 'carol@example.com', role: 'user', auth_source: 'ldap' }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quota-reset-decision-comment"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Group Beta')
+    expect(api.approveQuotaResetRequest).not.toHaveBeenCalled()
+    expect(api.listQuotaResetApprovals).toHaveBeenCalledTimes(2)
+  })
+
+  it('stops loading further pages after leaving the queue route', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const pending = deferred<any>()
+    api.listMyQuotaResetRequests.mockReturnValueOnce(pending.promise)
+    const wrapper = await mountQuotaResetView()
+    wrapper.unmount()
+    pending.resolve({ data: { data: { items: Array.from({ length: 100 }, (_, id) => ({ ...mineRequest, id: id + 1 })), total: 101 } } })
+    await flushPromises()
+    expect(api.listMyQuotaResetRequests).toHaveBeenCalledOnce()
+  })
+
+  it('accepts one cancellation before repaint and ignores its completion after a change of requester', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const pending = deferred<any>()
+    api.cancelQuotaResetRequest.mockReturnValue(pending.promise)
+    const wrapper = await mountQuotaResetView()
+    const cancel = wrapper.get('[data-testid="quota-reset-cancel-1"]').element as HTMLButtonElement
+    cancel.click()
+    cancel.click()
+    await flushPromises()
+    expect(api.cancelQuotaResetRequest).toHaveBeenCalledTimes(1)
+    expect(api.cancelQuotaResetRequest).toHaveBeenCalledWith(1)
+    api.listMyQuotaResetRequests.mockResolvedValue({ data: { data: { items: [], total: 0 } } })
+    useAuthStore().user = { id: 30, username: 'carol', email: 'carol@example.com', role: 'user', auth_source: 'ldap' }
+    await flushPromises()
+    expect(api.listMyQuotaResetRequests).toHaveBeenCalledTimes(2)
+    pending.resolve({ data: { data: { ...mineRequest, status: 'cancelled' } } })
+    await flushPromises()
+    expect(api.listMyQuotaResetRequests).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).not.toContain('Group Alpha')
+  })
+
+  it('opens the admin link after guarded profile hydration and drops the dialog on logout before navigation', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const account = await import('@/api/auth') as any
+    const profile = deferred<any>()
+    account.getMe.mockReturnValueOnce(profile.promise)
+    api.listAdminQuotaResetRequests.mockResolvedValue({ data: { data: { items: [approvalRequest], total: 1 } } })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore(pinia)
+    auth.token = 'fixture-admin'
+    const router = createTestRouter()
+    const removeGuards = installAuthNavigationGuards(router)
+    await router.push('/usage/quota-reset?queue=admin&request_id=2')
+    const wrapper = withTeleportedContent(mount(RouterView, { global: { plugins: [pinia, router] } }))
+    try {
+      expect(account.getMe).toHaveBeenCalledOnce()
+      expect(api.listAdminQuotaResetRequests).not.toHaveBeenCalled()
+      profile.resolve({ data: { data: { id: 99, username: 'admin', email: 'admin@example.com', role: 'admin', auth_source: 'ldap' } } })
+      await flushPromises()
+      expect(api.listAdminQuotaResetRequests).toHaveBeenCalledOnce()
+      expect(api.listMyQuotaResetRequests).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="quota-reset-workflow-timeline"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="quota-reset-approve-2"]').trigger('click')
+      await wrapper.get('[data-testid="quota-reset-decision-comment"]').setValue('Release check')
+      auth.logout()
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-testid="quota-reset-decision-comment"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('Group Beta')
+      await router.push('/login')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Sign in')
+      expect(api.adminApproveQuotaResetRequest).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      removeGuards()
+      disposePinia(pinia)
+    }
+  })
+
+  it('preserves the selected approval and comment across a local rotation and same-user profile refresh', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const account = await import('@/api/auth') as any
+    localStorage.setItem('token', 'fixture-reviewer')
+    const wrapper = await mountQuotaResetView('user', '/usage/quota-reset?queue=approvals&request_id=2')
+    const auth = useAuthStore()
+    account.getMe.mockResolvedValueOnce({ data: { data: { ...auth.user } } })
+    await wrapper.get('[data-testid="quota-reset-approve-2"]').trigger('click')
+    const comment = '[data-testid="quota-reset-decision-comment"]'
+    await wrapper.get(comment).setValue('Build verified')
+    expect(rotateBrowserSession(readBrowserSession().generation, { accessToken: 'fixture-rotation', refreshToken: null })).not.toBeNull()
+    await auth.fetchMe()
+    await flushPromises()
+    expect((wrapper.get(comment).element as HTMLTextAreaElement).value).toBe('Build verified')
+    expect(wrapper.find('[data-testid="quota-reset-workflow-timeline"]').exists()).toBe(true)
+    expect(api.listQuotaResetApprovals).toHaveBeenCalledOnce()
   })
 
   it('opens approval deep links in the approval queue and selects the request', async () => {

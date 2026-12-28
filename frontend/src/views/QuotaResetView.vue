@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { captureSessionOwner } from '@/auth/browserSession'
 import QuotaResetRequestList from '@/components/quota-reset/QuotaResetRequestList.vue'
 import QuotaResetRequestAction from '@/components/quota-reset/QuotaResetRequestAction.vue'
 import QuotaResetDecisionDialog from '@/components/quota-reset/QuotaResetDecisionDialog.vue'
@@ -19,6 +20,7 @@ import {
 } from '@/api/quotaReset'
 import { useI18n } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
+import { useQuotaResetActions, type QueueMode } from '@/stores/quotaResetActions'
 import { useWorkItemsStore } from '@/stores/workItems'
 import type { QuotaResetRequestSummary, QuotaResetStatus } from '@/types'
 
@@ -27,7 +29,7 @@ const auth = useAuthStore()
 const workItems = useWorkItemsStore()
 const route = useRoute()
 
-type QueueMode = 'mine' | 'approvals' | 'admin'
+const actions = useQuotaResetActions()
 type QueueStatus = 'idle' | 'loading' | 'loaded' | 'error'
 type FilterMode = 'all' | 'pending' | 'processed' | 'failed'
 type QueueLoader = (params: QuotaResetListParams) => ReturnType<typeof listMyQuotaResetRequests>
@@ -87,6 +89,10 @@ const queueGenerations: Record<QueueMode, number> = { mine: 0, approvals: 0, adm
 const activeRequests: Partial<Record<QueueMode, ActiveQueueRequest>> = {}
 const filters: FilterMode[] = ['all', 'pending', 'processed', 'failed']
 const queuePageSize = 100
+const identityVersion = ref(0)
+const checkingProfile = ref(false)
+let ownsSession = captureSessionOwner()
+let disposed = false
 
 const currentQueue = computed(() => queues[activeQueue.value])
 const skipsRemainingSteps = computed(() =>
@@ -103,10 +109,11 @@ function queueLoader(mode: QueueMode): QueueLoader {
   return listMyQuotaResetRequests
 }
 
-async function loadAllQueuePages(loader: QueueLoader) {
+async function loadAllQueuePages(loader: QueueLoader, current: () => boolean) {
   const items: QuotaResetRequestSummary[] = []
   for (let page = 1; ; page += 1) {
     const response = await loader({ page, page_size: queuePageSize })
+    if (!current()) return null
     const data = response.data.data
     const pageItems = data?.items ?? []
     items.push(...pageItems)
@@ -135,7 +142,7 @@ function syncSelectedRequest(mode: QueueMode, items: QuotaResetRequestSummary[])
 }
 
 function loadQueue(mode: QueueMode, options: { force?: boolean } = {}): Promise<void> {
-  if (mode === 'admin' && !auth.isAdmin) return Promise.resolve()
+  if (disposed || !auth.user || !ownsSession() || (mode === 'admin' && !auth.isAdmin)) return Promise.resolve()
 
   const state = queues[mode]
   const activeRequest = activeRequests[mode]
@@ -145,6 +152,7 @@ function loadQueue(mode: QueueMode, options: { force?: boolean } = {}): Promise<
   }
 
   const generation = ++queueGenerations[mode]
+  const current = () => !disposed && queueGenerations[mode] === generation && ownsSession()
   state.status = 'loading'
   state.items = []
   state.total = 0
@@ -157,14 +165,14 @@ function loadQueue(mode: QueueMode, options: { force?: boolean } = {}): Promise<
   activeRequests[mode] = request
   request.promise = (async () => {
     try {
-      const result = await loadAllQueuePages(queueLoader(mode))
-      if (queueGenerations[mode] !== generation) return
+      const result = await loadAllQueuePages(queueLoader(mode), current)
+      if (!result || !current()) return
       state.items = result.items
       state.total = result.total
       state.status = 'loaded'
       syncSelectedRequest(mode, result.items)
     } catch {
-      if (queueGenerations[mode] !== generation) return
+      if (!current()) return
       state.items = []
       state.total = 0
       state.error = t('quotaReset.loadFailed')
@@ -176,13 +184,20 @@ function loadQueue(mode: QueueMode, options: { force?: boolean } = {}): Promise<
   return request.promise
 }
 
+let pendingSelection: { mode: QueueMode; current: () => boolean } | null = null
+
 function selectQueue(mode: QueueMode) {
   if (mode === 'admin' && !auth.isAdmin) return
+  if (!auth.user) pendingSelection = { mode, current: captureSessionOwner() }
   activeQueue.value = mode
   void loadQueue(mode)
 }
 
 function refreshActiveQueue() {
+  if (!auth.user || !ownsSession()) {
+    void checkProfile()
+    return
+  }
   void loadQueue(activeQueue.value, { force: true })
 }
 
@@ -218,32 +233,39 @@ const overlappingQueues: Record<QueueMode, QueueMode[]> = {
   admin: ['mine', 'approvals'],
 }
 
-async function withAction(sourceQueue: QueueMode, action: () => Promise<unknown>) {
+watch(() => actions.applied, change => {
+  if (!change || disposed || !ownsSession()) return
+  for (const mode of [change.source, ...overlappingQueues[change.source]]) {
+    if (mode === 'admin' && !auth.isAdmin) continue
+    if (mode === activeQueue.value || (mode === change.source && queues[mode].status !== 'idle')) {
+      void loadQueue(mode, { force: true })
+    } else {
+      invalidateQueue(mode)
+    }
+  }
+}, { flush: 'sync' })
+
+async function withAction(id: number, sourceQueue: QueueMode, action: () => Promise<unknown>) {
   const sourceState = queues[sourceQueue]
+  if (sourceState.actionBusy || disposed || !auth.user || !ownsSession()) return false
+  const version = identityVersion.value
+  const current = () => version === identityVersion.value && ownsSession()
   sourceState.actionBusy = true
   try {
-    await action()
-    const refreshTargets = new Set<QueueMode>([sourceQueue])
-    for (const mode of overlappingQueues[sourceQueue]) {
-      if (mode === 'admin' && !auth.isAdmin) continue
-      invalidateQueue(mode)
-      if (activeQueue.value === mode) refreshTargets.add(mode)
-    }
-    workItems.invalidateCounts()
-    void workItems.loadCounts({ force: true })
-    await Promise.all(Array.from(refreshTargets, (mode) => loadQueue(mode, { force: true })))
+    const succeeded = await actions.perform(id, sourceQueue, action)
+    if (!succeeded || disposed || !current()) return false
     ElMessage.success(t('quotaReset.actionSucceeded'))
     return true
   } catch {
-    ElMessage.error(t('quotaReset.actionFailed'))
+    if (!disposed && current()) ElMessage.error(t('quotaReset.actionFailed'))
     return false
   } finally {
-    sourceState.actionBusy = false
+    if (current()) sourceState.actionBusy = false
   }
 }
 
 function handleCancel(item: QuotaResetRequestSummary) {
-  void withAction('mine', () => cancelQuotaResetRequest(item.id))
+  void withAction(item.id, 'mine', () => cancelQuotaResetRequest(item.id))
 }
 
 function handleDecision(item: QuotaResetRequestSummary, action: 'approve' | 'reject') {
@@ -263,7 +285,8 @@ async function confirmDecision(comment: string) {
   const item = decisionRequest.value
   const sourceQueue = decisionQueue.value
   if (!item || !sourceQueue) return
-  if (await withAction(sourceQueue, () => submitDecision(item, comment, sourceQueue))) {
+  const succeeded = await withAction(item.id, sourceQueue, () => submitDecision(item, comment, sourceQueue))
+  if (succeeded && decisionRequest.value === item) {
     decisionRequest.value = null
     decisionQueue.value = null
   }
@@ -276,7 +299,7 @@ function handleSelect(item: QuotaResetRequestSummary) {
 function handleRetry(item: QuotaResetRequestSummary) {
   const sourceQueue = activeQueue.value
   const retry = sourceQueue === 'admin' ? adminRetryQuotaResetRequest : retryQuotaResetRequest
-  void withAction(sourceQueue, () => retry(item.id))
+  void withAction(item.id, sourceQueue, () => retry(item.id))
 }
 
 function closeDecisionDialog() {
@@ -284,10 +307,51 @@ function closeDecisionDialog() {
   decisionQueue.value = null
 }
 
-onMounted(() => {
-  void workItems.loadCounts()
-  void loadQueue(activeQueue.value)
+function restoreQueue(mode = initialQueue()) {
+  closeDecisionDialog()
+  selectedRequest.value = null
+  activeFilter.value = 'all'
+  activeQueue.value = mode
+  const state = currentQueue.value
+  syncSelectedRequest(activeQueue.value, state.items)
+  const target = initialRequestID()
+  const missing = target !== null && !state.items.some(item => item.id === target)
+  void loadQueue(activeQueue.value, { force: missing && state.status !== 'idle' })
+}
+
+// An already mounted workbench can outlive a sign-in in another tab.
+// Reuse the store's identity check and its single in-flight profile read.
+let profileAttempt = 0
+async function checkProfile(retry = true) {
+  const attempt = ++profileAttempt
+  checkingProfile.value = true
+  try {
+    await (retry ? auth.ensureUser() : auth.waitForProfile())
+  } finally {
+    if (attempt === profileAttempt) checkingProfile.value = false
+  }
+}
+
+if (!auth.user) void checkProfile(false)
+
+watch([() => auth.user?.id, () => auth.user?.role], () => {
+  identityVersion.value++
+  ownsSession = captureSessionOwner()
+  for (const mode of ['mine', 'approvals', 'admin'] as const) {
+    invalidateQueue(mode)
+    queues[mode].actionBusy = false
+  }
+  const selected = pendingSelection
+  pendingSelection = null
+  if (auth.user) void workItems.loadCounts()
+  restoreQueue(auth.user && selected?.current() ? selected.mode : initialQueue())
+}, { immediate: true, flush: 'sync' })
+
+watch([() => route.query.queue, () => route.query.request_id], () => {
+  pendingSelection = null
+  if (route.path === '/usage/quota-reset') restoreQueue()
 })
+onBeforeUnmount(() => { disposed = true })
 </script>
 
 <template>
@@ -338,7 +402,7 @@ onMounted(() => {
             </span>
           </ElRadioButton>
         </ElRadioGroup>
-        <QuotaResetRequestAction @created="showCreatedRequest" />
+        <QuotaResetRequestAction v-if="auth.user" :key="identityVersion" @created="showCreatedRequest" />
 
         <div class="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
           <label class="flex min-w-0 flex-1 items-center gap-2 text-sm text-slate-600 sm:flex-none">
@@ -359,8 +423,8 @@ onMounted(() => {
           </label>
           <ElButton
             data-testid="quota-reset-refresh"
-            :loading="currentQueue.status === 'loading'"
-            :disabled="currentQueue.status === 'loading' || currentQueue.actionBusy"
+            :loading="checkingProfile || currentQueue.status === 'loading'"
+            :disabled="checkingProfile || currentQueue.status === 'loading' || currentQueue.actionBusy"
             @click="refreshActiveQueue"
           >
             {{ t('quotaReset.refresh') }}
@@ -368,11 +432,14 @@ onMounted(() => {
         </div>
       </section>
 
-      <ElAlert v-if="currentQueue.error" type="error" :closable="false" :title="currentQueue.error" />
+      <p v-if="!auth.user && checkingProfile" role="status">{{ t('settings.loading') }}</p>
+      <ElAlert v-else-if="!auth.user" type="error" :closable="false" :title="t('auth.profileLoadFailed')" />
+      <ElAlert v-else-if="currentQueue.error" type="error" :closable="false" :title="currentQueue.error" />
 
       <QuotaResetRequestList
-        v-if="!currentQueue.error"
+        v-if="auth.user && !currentQueue.error"
         :items="visibleItems"
+        :pending="actions.pending"
         :loading="currentQueue.status === 'loading' || currentQueue.actionBusy"
         :mode="activeQueue"
         :actor-user-id="auth.user?.id"

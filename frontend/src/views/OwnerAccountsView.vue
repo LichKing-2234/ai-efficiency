@@ -479,7 +479,7 @@ import {
 import { useI18n } from '@/i18n'
 import { ownerAccountsMessages } from '@/locales/ownerAccounts'
 import { useAuthStore } from '@/stores/auth'
-import { replaceBrowserSession } from '@/auth/browserSession'
+import { captureSessionOwner, replaceBrowserSession } from '@/auth/browserSession'
 import { stashImpersonationReturn } from '@/auth/impersonation'
 import { useMediaQuery, useWideContentLayout } from '@/composables/useMediaQuery'
 import { FULL_PAGE_SIZES, fullPageSize, positivePage } from '@/utils/pagination'
@@ -959,13 +959,40 @@ function changePageSize(nextPageSize: number) {
   updateQuery({ page: 1, page_size: nextPageSize })
 }
 
+// A confirmation and its pending callbacks belong to one opening, even
+// when history returns to the same page and the same account ID.
+let dialogVersion = 0
+let sameSession = captureSessionOwner()
+
+function closeActions() {
+  closeResetDialog()
+  closeInviteDialog()
+}
+
+function currentTarget(target: OwnerAccount) {
+  return !disposed && sameSession() && mutationsEnabled.value &&
+    shownAccounts.value.some(row => row.id === target.id && row.email === target.email && row.name === target.name)
+}
+
+watch([page, pageSize, filter, () => auth.user?.id, () => auth.user?.role], closeActions, { flush: 'sync' })
+watch([shownAccounts, mutationsEnabled], () => {
+  if (resetTarget.value && (!currentTarget(resetTarget.value) || unknownFor(resetTarget.value, 'reset_credit'))) closeResetDialog()
+  if (inviteTarget.value && (!currentTarget(inviteTarget.value) || unknownFor(inviteTarget.value, 'send_invitation'))) closeInviteDialog()
+})
+
 function openResetDialog(account: OwnerAccount) {
+  closeActions()
+  sameSession = captureSessionOwner()
+  if (loading.value || !currentTarget(account)) return
   resetTarget.value = account
   resetDialogError.value = ''
   resetDialogOpen.value = true
 }
 
 function closeResetDialog() {
+  dialogVersion++
+  resetTarget.value = null
+  resetRefreshing.value = false
   resetDialogOpen.value = false
   resetSubmitting.value = false
 }
@@ -976,52 +1003,61 @@ function closeResetDialog() {
 // bypasses a cooldown that the operator already spent.
 async function refreshResetQuota() {
   const target = resetTarget.value
-  if (!target || resetRefreshing.value || cooldownActive(target.id)) return
+  if (!target || !currentTarget(target) || resetRefreshing.value || cooldownActive(target.id)) return
+  const version = dialogVersion
   resetRefreshing.value = true
   resetDialogError.value = ''
   try {
     const response = await refreshOwnerAccountQuota(target.id)
+    if (version !== dialogVersion || !currentTarget(target)) return
     const quota = response.data.data?.quota
     if (quota) localQuota[target.id] = quota
   } catch (error) {
+    if (version !== dialogVersion || !currentTarget(target)) return
     if (errorCode(error) === 'refresh-cooldown') {
       cooldowns[target.id] = cooldownFromError(error)
     } else {
       resetDialogError.value = operationErrorMessage(error)
     }
   } finally {
-    resetRefreshing.value = false
+    if (version === dialogVersion) resetRefreshing.value = false
   }
 }
 
 function openInviteDialog(account: OwnerAccount) {
+  closeActions()
+  sameSession = captureSessionOwner()
+  if (loading.value || !currentTarget(account)) return
   inviteTarget.value = account
   inviteDialogError.value = ''
   inviteDialogOpen.value = true
 }
 
 function closeInviteDialog() {
+  dialogVersion++
+  inviteTarget.value = null
   inviteDialogOpen.value = false
   inviteSubmitting.value = false
 }
 
 async function submitInvite(payload: { email: string; program_id: string | null; consent: boolean }) {
   const target = inviteTarget.value
-  if (!target || inviteSubmitting.value) return
+  if (!target || !currentTarget(target) || inviteSubmitting.value) return
+  const version = dialogVersion
   inviteSubmitting.value = true
   inviteDialogError.value = ''
   try {
     const response = await createOwnerAccountInvitation(target.id, payload)
+    if (version !== dialogVersion || !currentTarget(target)) return
     const operationID = response.data.data?.operation_id
     if (!operationID) throw new Error('missing operation id')
-    inviteDialogOpen.value = false
-    inviteTarget.value = null
+    closeInviteDialog()
     operations[target.id] = { id: operationID, action: 'send_invitation', status: 'running' }
     startOperationPolling(target.id, operationID, 'send_invitation')
   } catch (error) {
-    inviteDialogError.value = operationErrorMessage(error)
+    if (version === dialogVersion && currentTarget(target)) inviteDialogError.value = operationErrorMessage(error)
   } finally {
-    inviteSubmitting.value = false
+    if (version === dialogVersion) inviteSubmitting.value = false
   }
 }
 
@@ -1165,21 +1201,22 @@ function historyForAccount(accountID: number) {
 
 async function submitReset() {
   const target = resetTarget.value
-  if (!target || resetSubmitting.value) return
+  if (!target || !currentTarget(target) || resetSubmitting.value || resetRefreshing.value) return
+  const version = dialogVersion
   resetSubmitting.value = true
   resetDialogError.value = ''
   try {
     const response = await createOwnerAccountReset(target.id, { confirm: true })
+    if (version !== dialogVersion || !currentTarget(target)) return
     const operationID = response.data.data?.operation_id
     if (!operationID) throw new Error('missing operation id')
-    resetDialogOpen.value = false
-    resetTarget.value = null
+    closeResetDialog()
     operations[target.id] = { id: operationID, action: 'reset_credit', status: 'running' }
     startOperationPolling(target.id, operationID, 'reset_credit')
   } catch (error) {
-    resetDialogError.value = operationErrorMessage(error)
+    if (version === dialogVersion && currentTarget(target)) resetDialogError.value = operationErrorMessage(error)
   } finally {
-    resetSubmitting.value = false
+    if (version === dialogVersion) resetSubmitting.value = false
   }
 }
 

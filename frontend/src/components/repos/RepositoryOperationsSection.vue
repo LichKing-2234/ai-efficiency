@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { getRepo, repairWebhook, updateRepo } from '@/api/repo'
 import { getLatestPRSyncJob, getPRSyncJob, syncPRs } from '@/api/pr'
 import { listProviders } from '@/api/scmProvider'
+import { usePageOwner } from '@/composables/usePageSession'
 import { useI18n } from '@/i18n'
 import type { PRSyncJob, RepoConfig, SCMProvider } from '@/types'
 import { repositoryStatusLabel } from '@/utils/displayLabels'
 
+const pageCurrent = usePageOwner()
 const props = defineProps<{ repoId: number; repo: RepoConfig }>()
 const emit = defineEmits<{ repoUpdated: [RepoConfig] }>()
 const { t } = useI18n()
@@ -27,6 +29,9 @@ const webhookForce = ref(false)
 const webhookMessage = ref('')
 const webhookError = ref('')
 let syncPollTimer: number | undefined
+let syncGeneration = 0
+let refreshGeneration = 0
+let disposed = false
 
 const isUnbound = computed(() => repo.value.binding_state === 'unbound')
 const webhookMissing = computed(() => !repo.value.webhook_id)
@@ -36,7 +41,10 @@ onMounted(() => {
   void loadProviders()
   void recoverSyncJob()
 })
-onUnmounted(() => {
+onBeforeUnmount(() => {
+  disposed = true
+  syncGeneration++
+  refreshGeneration++
   if (syncPollTimer != null) window.clearTimeout(syncPollTimer)
 })
 
@@ -52,24 +60,32 @@ async function loadProviders() {
   } finally { providersLoading.value = false }
 }
 
-async function refreshRepo() {
+async function refreshRepo(savedProvider?: number) {
+  if (disposed) return
+  const generation = ++refreshGeneration
   const response = await getRepo(props.repoId)
   const value = response.data.data
-  if (!value) return
+  if (!value || generation !== refreshGeneration) return
+  const previous = repo.value.edges?.scm_provider?.id ?? repo.value.scm_provider_id ?? 0
   repo.value = value
-  selectedProviderId.value = value.edges?.scm_provider?.id ?? value.scm_provider_id ?? 0
+  if (selectedProviderId.value === (savedProvider ?? previous)) {
+    selectedProviderId.value = value.edges?.scm_provider?.id ?? value.scm_provider_id ?? 0
+  }
   emit('repoUpdated', value)
 }
 
 async function saveBinding() {
+  if (!pageCurrent()) return
+  if (disposed || bindingSaving.value) return
+  const provider = selectedProviderId.value
   bindingSaving.value = true
   bindingMessage.value = ''
   bindingError.value = ''
   try {
-    await updateRepo(props.repoId, selectedProviderId.value
-      ? { scm_provider_id: selectedProviderId.value }
+    await updateRepo(props.repoId, provider
+      ? { scm_provider_id: provider }
       : { clear_scm_provider: true } as any)
-    await refreshRepo()
+    await refreshRepo(provider)
     bindingMessage.value = t('repoDetail.bindingSaved')
   } catch (error: any) {
     bindingError.value = error?.response?.data?.message || error?.message || t('repoDetail.bindingSaveFailed')
@@ -80,24 +96,29 @@ function terminal(job: PRSyncJob) {
   return ['completed', 'failed', 'cancelled'].includes(job.status)
 }
 async function recoverSyncJob() {
+  const generation = ++syncGeneration
   try {
     const response = await getLatestPRSyncJob(props.repoId)
     const job = response.data.data
-    if (!job) return
+    if (!job || generation !== syncGeneration) return
     syncJob.value = job
     if (!terminal(job)) {
       syncing.value = true
-      schedulePoll(job.id)
+      schedulePoll(job.id, generation)
     }
   } catch (error: any) {
+    if (generation !== syncGeneration) return
     syncError.value = error?.response?.data?.message || t('repoDetail.syncProgressFailed')
   }
 }
-function schedulePoll(id: number) {
+function schedulePoll(id: number, generation: number) {
   if (syncPollTimer != null) window.clearTimeout(syncPollTimer)
-  syncPollTimer = window.setTimeout(() => void pollSyncJob(id), 1500)
+  syncPollTimer = window.setTimeout(() => void pollSyncJob(id, generation), 1500)
 }
 async function startSync() {
+  if (!pageCurrent()) return
+  if (disposed || syncing.value) return
+  const generation = ++syncGeneration
   syncing.value = true
   syncMessage.value = ''
   syncError.value = ''
@@ -105,15 +126,18 @@ async function startSync() {
     const response = await syncPRs(props.repoId)
     const id = response.data.data?.job_id
     if (!id) throw new Error(t('repoDetail.prSyncJobMissing'))
-    await pollSyncJob(id)
+    await pollSyncJob(id, generation)
   } catch (error: any) {
+    if (generation !== syncGeneration) return
     syncing.value = false
     syncError.value = error?.response?.data?.message || error?.message || t('repoDetail.syncFailed')
   }
 }
-async function pollSyncJob(id: number) {
+async function pollSyncJob(id: number, generation: number) {
+  if (generation !== syncGeneration) return
   try {
     const response = await getPRSyncJob(id)
+    if (generation !== syncGeneration) return
     const job = response.data.data
     if (!job) throw new Error(t('repoDetail.syncProgressFailed'))
     syncJob.value = job
@@ -127,14 +151,16 @@ async function pollSyncJob(id: number) {
       }
       return
     }
-    schedulePoll(job.id)
+    schedulePoll(job.id, generation)
   } catch (error: any) {
+    if (generation !== syncGeneration) return
     syncing.value = false
     syncError.value = error?.response?.data?.message || error?.message || t('repoDetail.syncProgressFailed')
   }
 }
 
 async function repair() {
+  if (!pageCurrent()) return
   webhookRepairing.value = true
   webhookMessage.value = ''
   webhookError.value = ''

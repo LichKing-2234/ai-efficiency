@@ -7,6 +7,7 @@ import type { QuotaResetRequestSummary, QuotaResetStatus } from '@/types'
 const props = defineProps<{
   items: QuotaResetRequestSummary[]
   loading?: boolean
+  pending?: ReadonlyMap<number, symbol>
   mode: 'mine' | 'approvals' | 'admin'
   actorUserId?: number
   selectedRequestId?: number
@@ -130,14 +131,14 @@ function isSelected(item: QuotaResetRequestSummary) {
               {{ t('quotaReset.workflow') }}
             </ElButton>
             <ElButton
-              v-if="canCancel(item)"
+              v-if="!pending?.has(item.id) && canCancel(item)"
               :data-testid="`quota-reset-cancel-${item.id}`"
               @click.stop="emit('cancel', item)"
             >
               {{ t('quotaReset.cancelRequest') }}
             </ElButton>
             <ElButton
-              v-if="canDecide(item)"
+              v-if="!pending?.has(item.id) && canDecide(item)"
               type="primary"
               :data-testid="`quota-reset-approve-${item.id}`"
               @click.stop="emit('approve', item)"
@@ -145,7 +146,7 @@ function isSelected(item: QuotaResetRequestSummary) {
               {{ t('quotaReset.approve') }}
             </ElButton>
             <ElButton
-              v-if="canDecide(item)"
+              v-if="!pending?.has(item.id) && canDecide(item)"
               type="danger"
               plain
               :data-testid="`quota-reset-reject-${item.id}`"
@@ -154,7 +155,7 @@ function isSelected(item: QuotaResetRequestSummary) {
               {{ t('quotaReset.reject') }}
             </ElButton>
             <ElButton
-              v-if="canRetry(item)"
+              v-if="!pending?.has(item.id) && canRetry(item)"
               type="primary"
               plain
               :data-testid="`quota-reset-retry-${item.id}`"

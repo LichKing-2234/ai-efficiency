@@ -59,6 +59,7 @@ const props = defineProps<{
   // Account and group details are still being read, or the read failed.
   detailsLoading?: boolean
   detailsError?: string
+  transferUnavailable?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -455,12 +456,15 @@ const accountRemovedCount = computed(() => groups.value.reduce((sum, group) => s
 // confirmed: Confirm would deactivate it under those members. Emptying a pool
 // is fine once its members have moved away in the same plan.
 const serverBlockedGroupIDs = computed(() => new Set((props.plan.account_pool_blockers ?? []).map((item) => Number(item.target_group_id)).filter((id) => id > 0)))
-const blockedPoolGroups = computed(() => groups.value.filter((group) => (
-  group.rightExists && group.right.length > 0 && group.rightAccounts.length === 0 && (
-    (group.mappingID === props.mapping?.id && serverBlockedGroupIDs.value.has(Number(group.id)))
-    || (group.pendingTouched && group.poolsKnown)
-  )
-)))
+// Relay-only subscribers and incomplete directories are absent from the
+// visible roster. A server blocker remains authoritative in either case.
+const unknownPoolReasons = computed(() => (props.plan.account_pool_blockers ?? [])
+  .filter(item => item.member_count === 0).map(item => item.reason))
+const blockedPoolGroups = computed(() => groups.value.filter(group =>
+  (group.mappingID === props.mapping?.id && serverBlockedGroupIDs.value.has(Number(group.id)))
+  || (group.pendingTouched && group.poolsKnown && group.rightExists && group.right.length > 0 && group.rightAccounts.length === 0)
+))
+const poolBlocked = computed(() => !!props.plan.account_pool_blockers?.length || blockedPoolGroups.value.length > 0)
 const blockedPoolKeys = computed(() => new Set(blockedPoolGroups.value.map((group) => group.key)))
 const clearedAccountGroups = computed(() => groups.value.filter((group) => (
   group.leftAccounts.length > 0 && group.rightAccounts.length === 0 && group.accountRemoved.length > 0 && !blockedPoolKeys.value.has(group.key)
@@ -472,6 +476,7 @@ const accountsUnknown = computed(() => groups.value.some((group) => group.leftEx
 const unknownAccountsText = computed(() => (props.detailsLoading ? '账号信息加载中…' : '账号信息暂不可用'))
 const detailsBlocker = computed(() => {
   if (props.detailsLoading) return '账号与分组详情还在加载，加载完成后才能确认。'
+  if (props.transferUnavailable) return '本次转移涉及的方案已变化或被锁定。请返回调整，刷新后重新核对。'
   if (props.detailsError) return `账号与分组详情加载失败：${props.detailsError}。请先刷新页面数据后再确认。`
   return ''
 })
@@ -621,8 +626,9 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           <div v-if="unassignedRemovedIDs.length" class="mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700">
             {{ unassignedRemovedIDs.length }} 人将仅从受管组移出，不回到旧组。
           </div>
-          <div v-if="blockedPoolGroups.length" class="mt-2 rounded border border-red-400 bg-red-50 px-2 py-1.5 text-[11px] font-semibold text-red-800" data-testid="account-pool-blocked">
-            无法确认：{{ blockedPoolGroups.map((group) => group.mappingName + ' / ' + group.name).join('、') }} 仍有成员但没有账号。请为它们添加账号，或把该组成员一并移到其他分组。
+          <div v-if="poolBlocked" class="mt-2 rounded border border-red-400 bg-red-50 px-2 py-1.5 text-[11px] font-semibold text-red-800" data-testid="account-pool-blocked">
+            <template v-if="unknownPoolReasons.length">{{ unknownPoolReasons.join('；') }}</template>
+            <template v-else>无法确认：{{ blockedPoolGroups.map((group) => group.mappingName + ' / ' + group.name).join('、') }} 仍有成员但没有账号。请为它们添加账号，或把该组成员一并移到其他分组。</template>
           </div>
           <div v-if="clearedAccountGroups.length" class="mt-2 rounded border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] text-red-800" data-testid="account-deactivation-warning">
             ⚠ 账号池将被清空：{{ clearedAccountGroups.map((group) => group.name).join('、') }}。应用后这些分组会被停用（inactive），账号实体不会被删除。
@@ -632,7 +638,7 @@ const affectedGroups = computed(() => groups.value.filter((group) => (
           </div>
           <div class="mt-2 flex flex-wrap justify-end gap-2">
             <button type="button" :disabled="!!busyText" class="h-8 rounded border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700" @click="emit('update:modelValue', false); emit('cancel')">返回调整</button>
-            <button type="button" :aria-busy="!!busyText" class="inline-flex h-8 items-center justify-center gap-2 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-500" data-testid="confirm-tree-execution" :disabled="confirmDisabled || blockedPoolGroups.length > 0" @click="emit('confirm')">
+            <button type="button" :aria-busy="!!busyText" class="inline-flex h-8 items-center justify-center gap-2 rounded bg-blue-600 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-500" data-testid="confirm-tree-execution" :disabled="confirmDisabled || poolBlocked" @click="emit('confirm')">
               <span v-if="busyText" role="status" aria-live="polite" class="inline-flex items-center gap-2">
                 <span aria-hidden="true" class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent motion-reduce:animate-none" />
                 {{ busyText }}

@@ -733,7 +733,7 @@ describe('reset credit flow', () => {
     vi.mocked(refreshOwnerAccountUsage).mockResolvedValue({ data: { data: { account_id: 1, usage: usagePayload } } } as any)
     vi.mocked(refreshOwnerAccountQuota).mockResolvedValue({ data: { data: { account_id: 1, quota: ownerAccount(1).quota } } } as any)
     vi.mocked(refreshOwnerAccountReferral).mockResolvedValue({ data: { data: { account_id: 1, referral: ownerAccount(1).referral } } } as any)
-    vi.mocked(createOwnerAccountReset).mockResolvedValue({ data: { data: { operation_id: 77 } } } as any)
+    vi.mocked(createOwnerAccountReset).mockReset().mockResolvedValue({ data: { data: { operation_id: 77 } } } as any)
     vi.mocked(getOwnerAccountOperation).mockResolvedValue({
       data: { data: { id: 77, account_id: 1, action: 'reset_credit', status: 'succeeded', result: { windows_reset: 2 }, started_at: '2026-10-23T12:00:00Z' } },
     } as any)
@@ -741,6 +741,75 @@ describe('reset credit flow', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('P11 retires the acknowledged reset on history back from account 7 to page two', async () => {
+    vi.mocked(listOwnerAccounts).mockImplementation(async ({ page } = {}) =>
+      accountPage([ownerAccount(page === 2 ? 28 : 7)], 21, page) as any)
+    const { wrapper, router } = await createHarness('/usage/accounts?page=2')
+    await flushPromises()
+    await router.push('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-use-reset-7"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-reset-ack"] input').setValue(true)
+    const confirm = wrapper.get('[data-testid="owner-account-reset-confirm"]')
+    expect(confirm.attributes('disabled')).toBeUndefined()
+    router.back()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="owner-account-use-reset-28"]').exists()).toBe(true)
+    await confirm.trigger('click')
+    expect(createOwnerAccountReset).not.toHaveBeenCalled()
+    expect(wrapper.findComponent(OwnerAccountResetDialog).exists()).toBe(false)
+  })
+
+  it.each(['filter', 'role', 'page size', 'replacement'])('retires reset on %s change', async change => {
+    const { wrapper, router } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-use-reset-1"]').trigger('click')
+    await flushPromises()
+    const auth = useAuthStore(testPinia)
+    try {
+      if (change === 'filter') await wrapper.get('[data-testid="owner-filter-review"]').trigger('click')
+      if (change === 'page size') await router.push('/usage/accounts?page_size=50')
+      if (change === 'role') auth.user = { id: 1, role: 'admin', username: 'alice', email: 'alice@example.com' } as any
+      if (change === 'replacement') {
+        vi.mocked(listOwnerAccounts).mockResolvedValueOnce(accountPage([ownerAccount(2)]) as any)
+        await wrapper.get('[data-testid="owner-reload-list"]').trigger('click')
+      }
+      await flushPromises()
+      expect(wrapper.findComponent(OwnerAccountResetDialog).exists()).toBe(false)
+      expect(createOwnerAccountReset).not.toHaveBeenCalled()
+    } finally {
+      auth.user = null
+    }
+  })
+
+  it('keeps a delayed rejection out of a new page and allows an explicit retry there', async () => {
+    const first = deferred<any>()
+    vi.mocked(createOwnerAccountReset).mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error('503'))
+    const { wrapper, router } = await createHarness('/usage/accounts')
+    await flushPromises()
+    for (const id of [1, 2]) {
+      await wrapper.get('[data-testid="owner-account-use-reset-' + id + '"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="owner-account-reset-ack"] input').setValue(true)
+      if (id === 1) {
+        await wrapper.get('[data-testid="owner-account-reset-confirm"]').trigger('click')
+        vi.mocked(listOwnerAccounts).mockResolvedValueOnce(accountPage([ownerAccount(2)], 21, 2) as any)
+        await router.push('/usage/accounts?page=2')
+        await flushPromises()
+      }
+    }
+    first.reject(new Error('503'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="owner-account-reset-error"]').exists()).toBe(false)
+    for (let i = 0; i < 2; i++) {
+      await wrapper.get('[data-testid="owner-account-reset-confirm"]').trigger('click')
+      await flushPromises()
+    }
+    expect(vi.mocked(createOwnerAccountReset).mock.calls.map(([id]) => id)).toEqual([1, 2, 2])
   })
 
   it('disables the reset action without unexpired credits and explains why', async () => {
@@ -986,6 +1055,23 @@ describe('invitation flow', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('dismisses a prepared invitation when paging to another account', async () => {
+    const { wrapper, router } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-invite-1"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-account-invite-email"]').setValue('bob@example.org')
+    await wrapper.get('[data-testid="owner-account-invite-consent"] input').setValue(true)
+    const confirm = wrapper.get('[data-testid="owner-account-invite-confirm"]')
+    expect(confirm.attributes('disabled')).toBeUndefined()
+    vi.mocked(listOwnerAccounts).mockResolvedValueOnce(accountPage([ownerAccount(2)], 21, 2) as any)
+    await router.push('/usage/accounts?page=2')
+    await flushPromises()
+    await confirm.trigger('click')
+    expect(createOwnerAccountInvitation).not.toHaveBeenCalled()
+    expect(wrapper.findComponent(OwnerAccountInviteDialog).exists()).toBe(false)
   })
 
   it('shows program, capacity, identity notice, irreversible warning and consent', async () => {

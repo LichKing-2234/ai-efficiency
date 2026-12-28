@@ -17,6 +17,7 @@ import (
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/testdb"
+	"github.com/google/go-cmp/cmp"
 	_ "github.com/lib/pq"
 )
 
@@ -331,7 +332,7 @@ func TestLargeEventFixturePreservesFiltersAndBounds(t *testing.T) {
 			if len(wantRows) > MaxEventPageSize {
 				wantRows = wantRows[:MaxEventPageSize]
 			}
-			if !reflect.DeepEqual(rows, wantRows) {
+			if !cmp.Equal(rows, wantRows) {
 				t.Fatalf("visible rows differ:\n got: %+v\nwant: %+v", rows, wantRows)
 			}
 
@@ -375,7 +376,7 @@ func TestLargeEventFixtureNormalizesPageBounds(t *testing.T) {
 			if len(rows) != tt.wantLimit {
 				t.Fatalf("rows = %d, want normalized page size %d", len(rows), tt.wantLimit)
 			}
-			if !reflect.DeepEqual(rows, wantRows[:tt.wantLimit]) {
+			if !cmp.Equal(rows, wantRows[:tt.wantLimit]) {
 				t.Fatalf("normalized page differs from deterministic first page")
 			}
 			assertListSQLShape(t, requireRecordedListQuery(t, env.recorder.snapshot()))
@@ -424,7 +425,7 @@ func TestLargeEventFixtureStablePages(t *testing.T) {
 					t.Fatalf("rows out of global order at %d: previous=%+v current=%+v", i, allRows[i-1], row)
 				}
 			}
-			if !reflect.DeepEqual(allRows, wantRows) {
+			if !cmp.Equal(allRows, wantRows) {
 				t.Fatalf("concatenated visible rows differ from fixture order")
 			}
 		})
