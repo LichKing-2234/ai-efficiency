@@ -5,8 +5,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import test_delivery_isolated as unit
 from delivery import common, private_field
@@ -192,6 +193,99 @@ class JobCase(unit.Offline):
             facts = store.Facts(self.root, job.accepted["request"]).load()
             self.assertEqual(terminal(job, result), facts.terminal(result["data"]))
         return result
+
+
+class FactWait(JobCase):
+    def setUp(self):
+        super().setUp()
+        self.pending = self.job()
+        self.writer = store.Facts(self.root, self.pending.accepted["request"])
+        self.writer.begin(self.pending, ["preflight"], 500)
+        self.probe = self.preflight()
+        self.writer.save("preflight", field.sample(self.writer, **self.probe.return_value))
+
+        # Like CPython's kqueue, this queue has close but no context manager methods.
+        self.queue = Mock(spec_set=["control", "close"])
+        self.events = self.replace("isolated.store.select", new=SimpleNamespace(
+            kqueue=Mock(return_value=self.queue), kevent=Mock(), KQ_FILTER_VNODE=-4,
+            KQ_EV_ADD=1, KQ_NOTE_WRITE=2, KQ_NOTE_RENAME=4, KQ_NOTE_DELETE=8))
+
+    def check_closed(self, seconds=None):
+        self.events.kqueue.assert_called_once_with()
+        fd = self.events.kevent.call_args.args[0]
+        self.events.kevent.assert_called_once_with(fd, filter=-4, flags=1, fflags=2 | 4 | 8)
+        calls = [call([self.events.kevent.return_value], 0, 0)]
+        if seconds is not None:
+            calls.append(call([], 1, seconds))
+        self.assertEqual(self.queue.control.call_args_list, calls)
+        self.queue.close.assert_called_once_with()
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_timeout_leaves_the_original_pending(self):
+        def timeout(changes, count, seconds):
+            if not changes:
+                self.assertEqual((count, seconds), (1, 1))
+                self.assertFalse(Event().wait(seconds))
+            return []
+
+        self.queue.control.side_effect = timeout
+        self.assertIsNone(self.api.wait(self.pending, 1))
+        self.check_closed(1)
+        self.assertIsNone(self.api.original(self.pending))
+        self.assertIsNone(self.api.verify(self.pending))
+        self.probe.assert_not_called()
+
+    def check_arrival(self, during_registration):
+        def publish(changes, count, seconds):
+            if bool(changes) == during_registration:
+                self.writer.finish()
+            return [] if changes else [self.events.kevent.return_value]
+
+        self.queue.control.side_effect = publish
+        self.assertIsNone(self.api.wait(self.pending, 300))
+        self.check_closed(None if during_registration else 300)
+        result = self.api.original(self.pending)
+        self.assertEqual(field_result(self.pending, result)["outcome"], "done")
+        self.probe.assert_not_called()
+        self.assertEqual(self.api.verify(self.pending), result)
+        self.probe.assert_called_once_with()
+
+    def test_registration_reread_finds_the_seal_without_blocking(self):
+        self.check_arrival(True)
+
+    def test_event_wakes_the_reader_for_the_same_seal(self):
+        self.check_arrival(False)
+
+    def test_registration_and_wait_errors_release_both_descriptors(self):
+        for seconds in (None, 1):
+            with self.subTest(seconds=seconds):
+                self.events.kqueue.reset_mock()
+                self.events.kevent.reset_mock()
+                error = OSError("watch failed")
+                self.queue.control.side_effect = [error] if seconds is None else [[], error]
+                with self.assertRaises(OSError) as caught:
+                    self.api.wait(self.pending, 1)
+                self.assertIs(caught.exception, error)
+                self.check_closed(seconds)
+                self.assertIsNone(self.api.original(self.pending))
+        self.probe.assert_not_called()
+
+    def test_unrelated_directory_event_cannot_complete_the_request(self):
+        self.queue.control.side_effect = [[], [self.events.kevent.return_value]]
+        self.assertIsNone(self.api.wait(self.pending, 1))
+        self.check_closed(1)
+        self.assertIsNone(self.api.original(self.pending))
+        self.assertIsNone(self.api.verify(self.pending))
+        self.probe.assert_not_called()
+
+    def test_without_a_watch_only_an_existing_original_can_return_immediately(self):
+        with patch.object(store, "select", object()):
+            with self.assertRaisesRegex(Blocked, "unconfirmed-field-effect"):
+                self.api.wait(self.pending, 1)
+            self.writer.finish()
+            self.assertIsNone(self.api.wait(self.pending, 1))
+        self.probe.assert_not_called()
 
 
 class V2Port(JobCase):

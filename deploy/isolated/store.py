@@ -4,6 +4,7 @@ import re
 import select
 import stat
 import time
+from contextlib import closing
 
 from delivery.common import Blocked, digest, fields, fingerprint, require, sha256
 from delivery.flow import directory, frame, wire
@@ -231,10 +232,11 @@ class Facts:
             raise Blocked("unconfirmed-field-effect")
         fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            with select.kqueue() as queue:
+            with closing(select.kqueue()) as queue:
                 event = select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD,
                                       fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE)
                 queue.control([event], 0, 0)
+                # A seal may have arrived between the first lookup and registration.
                 if not self.present():
                     queue.control([], 1, seconds)
         finally:
