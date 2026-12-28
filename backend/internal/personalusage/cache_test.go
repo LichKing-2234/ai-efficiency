@@ -61,9 +61,41 @@ func (s *fakeUsageStore) Get(_ context.Context, key string) ([]byte, error) {
 	return append([]byte(nil), value.value...), nil
 }
 
+func (s *fakeUsageStore) MGet(_ context.Context, keys ...string) ([][]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	values := make([][]byte, len(keys))
+	for i, key := range keys {
+		if lease, ok := s.leases[key]; ok && lease.expiresAt.After(s.now()) {
+			values[i] = []byte(lease.token)
+		} else if v, ok := s.values[key]; ok {
+			values[i] = append([]byte(nil), v.value...)
+		}
+	}
+	return values, nil
+}
+
 func (s *fakeUsageStore) Set(_ context.Context, key string, value []byte, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.setLocked(key, value, ttl)
+}
+
+func (s *fakeUsageStore) SetIfLeaseOwned(_ context.Context, leaseKey, token, key string, value []byte, ttl time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lease, ok := s.leases[leaseKey]
+	if !ok || lease.token != token || !lease.expiresAt.After(s.now()) {
+		return false, nil
+	}
+	err := s.setLocked(key, value, ttl)
+	return err == nil, err
+}
+
+func (s *fakeUsageStore) setLocked(key string, value []byte, ttl time.Duration) error {
 	s.setCalls++
 	if s.setErr != nil {
 		return s.setErr

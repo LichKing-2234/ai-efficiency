@@ -248,7 +248,7 @@ func TestStatsPreviousAverageLifetimeAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	previous := PreviousAverage{AverageDurationMs: 23.5, AsOf: at}
-	service.rememberAverage(ctx, key, previous)
+	service.rememberAverage(ctx, key, previous, store.Set)
 	entry := store.values[base+":average"]
 	var fields map[string]any
 	if len(store.values) != 1 || entry.ttl != 24*time.Hour || json.Unmarshal(entry.value, &fields) != nil || len(fields) != 2 {

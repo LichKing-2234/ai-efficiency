@@ -42,13 +42,16 @@ func (d *poolTestDirectory) VerifyPoolScope(_ context.Context, id int, scope *Po
 type poolTestRelay struct {
 	relay.Provider
 	rows      []relay.PoolUsageRow
+	readMu    sync.Mutex
 	reads     int
 	breakdown func(context.Context, int64, relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error)
 	trend     func(int64, *int64, relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error)
 }
 
 func (p *poolTestRelay) PoolBreakdown(ctx context.Context, g int64, params relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
+	p.readMu.Lock()
 	p.reads++
+	p.readMu.Unlock()
 	if p.breakdown != nil {
 		return p.breakdown(ctx, g, params)
 	}

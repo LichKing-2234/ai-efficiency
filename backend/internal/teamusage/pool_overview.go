@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type PoolOverview struct {
 	breakdown poolReads[poolPart[relay.PoolUsageRow]]
 	series    poolReads[relay.PoolTrendPoint]
 	slots     chan struct{}
+	turns     sync.Map // (provider, pool) -> next opportunity to start a wide read or retry
 }
 
 func NewPoolOverview(access poolAccess) *PoolOverview {
@@ -46,7 +48,7 @@ type poolEntry[T any] struct {
 }
 
 func (c *poolReads[T]) read(ctx context.Context, key string, slots chan struct{}, load func(ctx context.Context, splitFirst bool) ([]T, error)) ([]T, error) {
-	return c.flight.Do(ctx, key, 20*time.Second, func(ctx context.Context) ([]T, error) {
+	return c.flight.Do(ctx, key, poolReadBudget, func(ctx context.Context) ([]T, error) {
 		c.mu.Lock()
 		hit := c.values[key]
 		c.mu.Unlock()
@@ -74,23 +76,32 @@ func (c *poolReads[T]) read(ctx context.Context, key string, slots chan struct{}
 		} else if values == nil {
 			values = []T{}
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.values == nil {
-			c.values = make(map[string]poolEntry[T])
-		}
-		if len(c.values) >= 512 {
-			for k, v := range c.values {
-				if !time.Now().Before(v.until) {
-					delete(c.values, k)
-				}
-			}
-		}
-		if _, exists := c.values[key]; exists || len(c.values) < 512 {
-			c.values[key] = poolEntry[T]{values: values, until: time.Now().Add(time.Minute), splitNext: err != nil}
-		}
+		c.remember(key, values, err != nil)
 		return values, err
 	})
+}
+
+func (c *poolReads[T]) remember(key string, values []T, splitNext bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.values == nil {
+		c.values = make(map[string]poolEntry[T])
+	}
+	if len(c.values) >= 512 {
+		for k, v := range c.values {
+			if !now.Before(v.until) {
+				delete(c.values, k)
+			}
+		}
+	}
+	// A late timeout must not replace a successful shared measurement.
+	if current := c.values[key]; splitNext && !current.splitNext && now.Before(current.until) {
+		return
+	}
+	if _, exists := c.values[key]; exists || len(c.values) < 512 {
+		c.values[key] = poolEntry[T]{values: values, until: now.Add(time.Minute), splitNext: splitNext}
+	}
 }
 
 type PoolRanking struct {
@@ -146,11 +157,7 @@ func (s *PoolOverview) Ranking(ctx context.Context, actor int, groupID int64, pa
 	if err != nil {
 		return nil, err
 	}
-	parts, err := s.breakdown.read(ctx, req.key(), s.slots, func(ctx context.Context, splitFirst bool) ([]poolPart[relay.PoolUsageRow], error) {
-		return readPoolParts(ctx, req.params, splitFirst, func(w relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
-			return req.reader.PoolBreakdown(ctx, groupID, w)
-		})
-	})
+	parts, err := s.rankingParts(ctx, *req)
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +189,55 @@ func (s *PoolOverview) Ranking(ctx context.Context, actor int, groupID int64, pa
 		return nil, err
 	}
 	return result, nil
+}
+
+// Read long ranges in two independently cached halves. Only cold origin
+// reads need to stagger their starts, so cache hits never wait for a turn.
+func (s *PoolOverview) rankingParts(ctx context.Context, req poolRequest) ([]poolPart[relay.PoolUsageRow], error) {
+	windows := poolWindows(req.params, poolRankWholeDays)
+	if len(windows) == 1 {
+		return s.readBreakdown(ctx, req, poolDirect)
+	}
+	deadline := time.Now().Add(poolReadBudget)
+	ctx, stop := context.WithDeadline(ctx, deadline)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var halves [2][]poolPart[relay.PoolUsageRow]
+	fetch := func(i int) {
+		sub := req
+		sub.params = windows[i]
+		parts, err := s.readBreakdown(ctx, sub, poolRankingHalf)
+		if err != nil {
+			// The common deadline can expire before the second flight's
+			// own timer. Keep the retry hint for that half as well.
+			if err == context.DeadlineExceeded && !time.Now().Before(deadline) {
+				s.breakdown.remember(sub.key(), nil, true)
+			}
+			cancel(err)
+			return
+		}
+		halves[i] = parts
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fetch(0)
+	}()
+	fetch(1)
+	<-done
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	return slices.Concat(halves[:]...), nil
+}
+
+func (s *PoolOverview) readBreakdown(ctx context.Context, req poolRequest, mode poolReadMode) ([]poolPart[relay.PoolUsageRow], error) {
+	return s.breakdown.read(ctx, req.key(), s.slots, func(ctx context.Context, splitFirst bool) ([]poolPart[relay.PoolUsageRow], error) {
+		return readPoolParts(ctx, s, &req, splitFirst, mode, func(w relay.TeamMemberTrendParams) ([]relay.PoolUsageRow, error) {
+			return req.reader.PoolBreakdown(ctx, req.scope.Pool.GroupID, w)
+		})
+	})
 }
 
 func (s *PoolOverview) rankPart(ctx context.Context, actor int, req *poolRequest, rows []relay.PoolUsageRow) (*PoolRanking, error) {
@@ -331,10 +387,13 @@ func (s *PoolOverview) points(ctx context.Context, req *poolRequest, relayID int
 	key := fmt.Sprintf("%s/%d", req.key(), relayID)
 	return s.series.read(ctx, key, s.slots, func(ctx context.Context, splitFirst bool) ([]relay.PoolTrendPoint, error) {
 		var userID *int64
+		mode := poolDirect
 		if relayID != 0 {
 			userID = &relayID
+		} else if len(poolWindows(req.params, poolRankWholeDays)) == 2 {
+			mode = poolWideTotal
 		}
-		parts, err := readPoolParts(ctx, req.params, splitFirst, func(w relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error) {
+		parts, err := readPoolParts(ctx, s, req, splitFirst, mode, func(w relay.TeamMemberTrendParams) ([]relay.PoolTrendPoint, error) {
 			return req.reader.PoolTrend(ctx, req.scope.Pool.GroupID, userID, w)
 		})
 		if err != nil {

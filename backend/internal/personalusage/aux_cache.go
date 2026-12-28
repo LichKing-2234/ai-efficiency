@@ -55,6 +55,8 @@ type auxCacheResult[T any] struct {
 	CacheStatus string
 }
 
+type auxSet func(context.Context, string, []byte, time.Duration) error
+
 // auxCache is a small Redis read model for personal usage side reads that do
 // not belong to the dashboard snapshot. It keeps the same fresh/stale +
 // single-flight + stale-if-error contract as the dashboard cache.
@@ -124,30 +126,36 @@ func (c *auxCache[T]) cacheKey(dimensions any) (string, error) {
 // GetOrLoad shares a refresh per key within the process. Only an eligible
 // refresh failure may return an older value.
 func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(context.Context) (T, error)) (auxCacheResult[T], error) {
-	var zero auxCacheResult[T]
 	if c == nil || c.store == nil {
-		return zero, errors.New("aux cache is not configured")
+		return auxCacheResult[T]{}, errors.New("aux cache is not configured")
 	}
+	return c.getOrLoad(ctx, dimensions, load, c.store.Set)
+}
+
+// The stats owner supplies a lease-checked writer. A nil writer allows
+// authoritative reads during a coordination outage without publishing.
+func (c *auxCache[T]) getOrLoad(ctx context.Context, dimensions any, load func(context.Context) (T, error), set auxSet) (auxCacheResult[T], error) {
+	var zero auxCacheResult[T]
 	key, err := c.cacheKey(dimensions)
 	if err != nil {
 		return zero, err
 	}
 	now := c.now()
-	if current, ok := c.read(ctx, key); ok && c.isFresh(current, now) {
+	if current := c.read(ctx, key); c.isFresh(current, now) {
 		c.record("fresh")
 		return auxCacheResult[T]{Value: current.Value, AsOf: current.GeneratedAt, CacheStatus: "fresh"}, nil
 	}
 
 	result, err := c.flights.Do(ctx, key, c.refresh, func(flightCtx context.Context) (auxFlightResult[T], error) {
 		now := c.now()
-		stale, hasStale := c.read(flightCtx, key)
-		if hasStale && c.isFresh(stale, now) {
+		stale := c.read(flightCtx, key)
+		if c.isFresh(stale, now) {
 			return auxFlightResult[T]{envelope: stale}, nil
 		}
 		value, loadErr := load(flightCtx)
 		if loadErr != nil {
 			c.record("error")
-			if hasStale && c.usable(stale, c.now()) && canServeStale(flightCtx, loadErr) {
+			if c.usable(stale, c.now()) && canServeStale(flightCtx, loadErr) {
 				c.record("stale")
 				return auxFlightResult[T]{envelope: stale, stale: true}, nil
 			}
@@ -162,7 +170,7 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 			StaleUntil:    now.Add(c.fresh + c.stale),
 			Value:         value,
 		}
-		c.write(flightCtx, key, envelope)
+		c.write(flightCtx, key, envelope, set)
 		return auxFlightResult[T]{envelope: envelope}, nil
 	})
 	if err != nil {
@@ -182,28 +190,29 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 	return auxCacheResult[T]{Value: result.envelope.Value, AsOf: result.envelope.GeneratedAt, CacheStatus: status}, nil
 }
 
-func (c *auxCache[T]) read(ctx context.Context, key string) (*auxValueEnvelope[T], bool) {
+func (c *auxCache[T]) read(ctx context.Context, key string) *auxValueEnvelope[T] {
 	if c == nil || c.store == nil {
-		return nil, false
+		return nil
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, c.command)
 	defer cancel()
 	raw, err := c.store.Get(commandCtx, key)
 	if err != nil {
-		return nil, false
+		return nil
 	}
-	var envelope auxValueEnvelope[T]
-	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return nil, false
-	}
-	if envelope.SchemaVersion != auxCacheSchemaVersion {
-		return nil, false
-	}
-	return &envelope, true
+	return c.decode(raw)
 }
 
-func (c *auxCache[T]) write(ctx context.Context, key string, envelope *auxValueEnvelope[T]) {
-	if c == nil || c.store == nil || envelope == nil {
+func (c *auxCache[T]) decode(raw []byte) *auxValueEnvelope[T] {
+	var envelope auxValueEnvelope[T]
+	if len(raw) == 0 || json.Unmarshal(raw, &envelope) != nil || envelope.SchemaVersion != auxCacheSchemaVersion {
+		return nil
+	}
+	return &envelope
+}
+
+func (c *auxCache[T]) write(ctx context.Context, key string, envelope *auxValueEnvelope[T], set auxSet) {
+	if set == nil || envelope == nil {
 		return
 	}
 	raw, err := json.Marshal(envelope)
@@ -212,7 +221,7 @@ func (c *auxCache[T]) write(ctx context.Context, key string, envelope *auxValueE
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, c.command)
 	defer cancel()
-	_ = c.store.Set(commandCtx, key, raw, envelope.StaleUntil.Sub(c.now()))
+	_ = set(commandCtx, key, raw, envelope.StaleUntil.Sub(c.now()))
 }
 
 func (c *auxCache[T]) isFresh(envelope *auxValueEnvelope[T], now time.Time) bool {

@@ -159,48 +159,18 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 	}
 	key := statsDimensions(subject)
 	response, err := s.statsRefresh.read(ctx, key, request.PreferPrevious, func(refreshCtx context.Context, publish func(PreviousAverage)) (*StatsResponse, error) {
-		load := func(loadCtx context.Context) (relay.UserUsageDashboardStats, error) {
-			// Limit only expensive origin reads. Fresh cards are still served at capacity.
-			select {
-			case s.statsRefresh.slots <- struct{}{}:
-				defer func() { <-s.statsRefresh.slots }()
-			default:
-				return relay.UserUsageDashboardStats{}, errors.New("usage stats refresh capacity reached")
-			}
-			stats, err := reader.ReadUserUsageStats(loadCtx, relay.UserUsageStatsRequest{
-				Login: subject.login, Password: subject.password, RelayUserID: subject.relayUserID,
-				OnAuthenticated: func() {
-					if prior, ok := s.previousAverage(loadCtx, key); ok {
-						publish(prior)
-					}
-				},
-			})
-			if err != nil {
-				return relay.UserUsageDashboardStats{}, err
-			}
-			if stats == nil {
-				return relay.UserUsageDashboardStats{}, errors.New("empty usage stats")
-			}
-			return *stats, nil
-		}
-		var result auxCacheResult[relay.UserUsageDashboardStats]
-		var loadErr error
+		var owner *statsLease
 		if s.statsCache != nil {
-			result, loadErr = s.statsCache.GetOrLoad(refreshCtx, key, load)
-		} else {
-			result.Value, loadErr = load(refreshCtx)
-			result.AsOf = time.Now().UTC()
-		}
-		if loadErr != nil {
-			if denied := usageAccessError(loadErr); denied != nil {
-				return nil, denied
+			var fresh *StatsResponse
+			fresh, owner = s.claimStats(refreshCtx, key, publish)
+			if fresh != nil {
+				return fresh, nil
 			}
-			return unavailableStats(loadErr), nil
+			if owner != nil {
+				defer owner.release()
+			}
 		}
-		if result.CacheStatus == "miss" {
-			s.rememberAverage(refreshCtx, key, PreviousAverage{AverageDurationMs: result.Value.AverageDurationMs, AsOf: result.AsOf})
-		}
-		return &StatsResponse{Stats: &result.Value, Available: true, AsOf: &result.AsOf, CacheStatus: result.CacheStatus}, nil
+		return s.refreshStats(refreshCtx, subject, reader, publish, owner)
 	})
 	if response != nil && response.Previous != nil && !response.Previous.usable(s.statsCache.now()) {
 		// Only pending responses carry a preview. They are per-waiter values.
@@ -212,6 +182,59 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 		return unavailableStats(context.DeadlineExceeded), nil
 	}
 	return response, err
+}
+
+func (s *Service) refreshStats(refreshCtx context.Context, subject *resolvedSubject, reader relay.UserUsageStatsReader, publish func(PreviousAverage), owner *statsLease) (*StatsResponse, error) {
+	key := statsDimensions(subject)
+	var set auxSet
+	if owner != nil {
+		set = owner.set
+	}
+	load := func(loadCtx context.Context) (relay.UserUsageDashboardStats, error) {
+		// Limit only expensive origin reads. Fresh cards are still served at capacity.
+		select {
+		case s.statsRefresh.slots <- struct{}{}:
+			defer func() { <-s.statsRefresh.slots }()
+		default:
+			return relay.UserUsageDashboardStats{}, errors.New("usage stats refresh capacity reached")
+		}
+		stats, err := reader.ReadUserUsageStats(loadCtx, relay.UserUsageStatsRequest{
+			Login: subject.login, Password: subject.password, RelayUserID: subject.relayUserID,
+			OnAuthenticated: func() {
+				if prior, ok := s.previousAverage(loadCtx, key); ok {
+					publish(prior)
+					if owner != nil {
+						owner.confirmPreview(loadCtx)
+					}
+				}
+			},
+		})
+		if err != nil {
+			return relay.UserUsageDashboardStats{}, err
+		}
+		if stats == nil {
+			return relay.UserUsageDashboardStats{}, errors.New("empty usage stats")
+		}
+		return *stats, nil
+	}
+	var result auxCacheResult[relay.UserUsageDashboardStats]
+	var loadErr error
+	if s.statsCache != nil {
+		result, loadErr = s.statsCache.getOrLoad(refreshCtx, key, load, set)
+	} else {
+		result.Value, loadErr = load(refreshCtx)
+		result.AsOf = time.Now().UTC()
+	}
+	if loadErr != nil {
+		if denied := usageAccessError(loadErr); denied != nil {
+			return nil, denied
+		}
+		return unavailableStats(loadErr), nil
+	}
+	if result.CacheStatus == "miss" {
+		s.rememberAverage(refreshCtx, key, PreviousAverage{AverageDurationMs: result.Value.AverageDurationMs, AsOf: result.AsOf}, set)
+	}
+	return &StatsResponse{Stats: &result.Value, Available: true, AsOf: &result.AsOf, CacheStatus: result.CacheStatus}, nil
 }
 
 // Preserve access denials through an asynchronous read without retaining raw

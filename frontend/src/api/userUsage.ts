@@ -41,7 +41,10 @@ export async function getUserUsageStats(
 ) {
   if (scope === 'recent') {
     signal?.throwIfAborted()
-    return client.get<ApiResponse<UserUsageStatsResponse<UserRecentStats>>>('/user/usage/recent-stats', { signal })
+    return client.get<ApiResponse<UserUsageStatsResponse<UserRecentStats>>>('/user/usage/recent-stats', {
+      params: { prepare_history: true },
+      signal,
+    })
   }
   const { start_date, end_date, granularity, timezone } = params
   const deadline = Date.now() + 200_000

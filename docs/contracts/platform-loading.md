@@ -48,7 +48,7 @@ Refresh behavior preserves these invariants:
 - Identical work in one process shares one bounded flight. One caller leaving
   does not cancel work needed by remaining waiters; the load is canceled when
   no waiter remains or its shared timeout expires. A pending personal stats
-  job remains a waiter until completion or its own deadline.
+  job or an admitted preparation remains a waiter until completion or its own deadline.
 - Cross-replica refresh ownership uses a random-token Redis lease. Publication
   and release verify the token, so a late owner cannot overwrite or release a
   newer owner's work.
@@ -89,14 +89,33 @@ a time, discarding nested associations. The 100, 500 and 1,000 row prefixes
 have decompressed body limits of 4, 8 and 16 MiB respectively. An over-limit
 response cannot populate the cache. For expanded reads and decode failures
 the adapter logs only the requested page size, bytes read, whether the byte
-limit was exceeded and decode success. The browser issues a single request
-without polling or automatically starting an all-time aggregation. Raw usage
-rows are never cached.
+limit was exceeded and decode success. The browser issues one recent
+request without polling. Raw usage rows are never cached.
 
-All-time personal stats load on demand. They use the current provider ID and version, actor, Relay
-user and binding version for both the Redis entry and the in-process refresh.
-The last caller leaving before a pending reply cancels that refresh. After a
-pending reply, the service owns one bounded refresh across requests. At most
+The personal page sends `prepare_history=true` on that request. A successful
+recent result can start an exact all-time read in the background, including
+on a recent cache hit. A one-second admission check runs off the request
+path. With healthy Redis, at most one preparation runs per deployment
+namespace. Each binding can start one preparation per hour, including
+unsuccessful attempts. A fresh result, an existing refresh or a busy
+slot skips the hint. There is no queue, scheduled refresh or directory scan.
+
+All-time reads use the current provider ID and version, actor, Relay user
+and binding version for the Redis entry and the in-process refresh. Manual
+reads bypass the preparation limits and join an existing job. A Redis
+lease coordinates replicas. The owner checks the cache again and only
+the current owner can publish the result and compact average. After
+identity confirmation, an owner with a valid previous average can mark
+its lease ID for previews. Other replicas read the result, lease ID and
+marker together every 250 ms. They can show the previous average only
+when the live lease ID matches the marker and the average is still valid.
+The marker contains no user data and grants nothing after ownership
+changes. When Redis coordination fails, preparation is skipped and manual
+refreshes can still read the origin without publishing an unowned result.
+
+The last caller leaving before a pending reply cancels a foreground-only
+refresh. The service owns a bounded refresh after a pending reply or
+when preparing history. At most
 eight origin reads run per process. The dedicated stats client allows three
 minutes for the all-time read, including a login limited to 30 seconds.
 The cache flight has a three-second margin and the job has a further three
@@ -230,10 +249,19 @@ Page loading follows these rules:
   measurements for one minute by provider/version, group, date window,
   granularity, timezone and subject. The cache does not grant access.
   It limits simultaneous origin measurement requests to six per process.
-  A cold read starts with one whole-window measurement. On a timeout
-  with a live caller, the same shared read can make one recovery attempt
-  under its original 20-second deadline and slot. It reads two safe parts
-  sequentially or retries the original window once. If that budget expires
+  A ranking longer than 15 days can use two balanced calendar windows.
+  Each has its own measurement key and slot. The two share one 20-second
+  budget. For these ranges, a process staggers cold ranking reads and
+  full-pool trend reads for the same provider and pool. The next read
+  can start when the previous one finishes or after 600 ms, whichever
+  comes first. Cache hits, member trends, short ranges and unsafe cuts
+  skip this delay. All trends, short rankings and unsafe cuts keep a
+  single initial measurement. A timeout with a live caller permits one
+  recovery attempt within the existing budget and slot. Whole-window
+  reads can use two safe parts sequentially or retry the original window
+  once. A failed half retries that half once. Concurrent timeouts allow
+  outstanding reads to drain, and retries for the same provider and
+  pool run one at a time. If that budget expires
   or recovery times out, a one-minute hint for this exact key lets a retry
   start with the recovery strategy. It contains no measurements or errors.
   Cancellations, invalid responses, access failures and mixed errors do
